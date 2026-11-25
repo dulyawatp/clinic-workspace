@@ -9,6 +9,7 @@ import { Button } from "../../ui/Button";
 import { PageHeader } from "../../ui/PageHeader";
 import { StatePanel } from "../../ui/StatePanel";
 import { WriteGate } from "../../ui/WriteGate";
+import type { NativeLimitedAppointmentRead } from "../../transport/native/appointment";
 import {
   cancelNativeAppointment,
   NativeAppointmentWriteError,
@@ -40,11 +41,41 @@ function failureKey(code: string): string {
   }
 }
 
+function LimitedAppointmentDetail({ appointment }: { appointment: NativeLimitedAppointmentRead }) {
+  const { t } = useTranslation();
+  const fields = [
+    ["liveAppointments.patientName", appointment.patient_display_name],
+    ["liveAppointments.patientNumber", appointment.patient_number],
+    ["liveAppointments.reference", appointment.appointment_id],
+    ["appointment.date", appointment.appointment_date],
+    ["appointment.time", appointment.appointment_time],
+    ["appointment.status", appointment.status],
+  ] as const;
+  return (
+    <>
+      <PageHeader
+        title={t("appointment.detail")}
+        breadcrumb={<Link to={ROUTES.appointments}>{t("appointment.calendar")}</Link>}
+      />
+      <div className="shell-page-body">
+        <section className="appointment-card" aria-labelledby="live-detail-title">
+          <h2 id="live-detail-title">{t("appointment.detail")}</h2>
+          <dl className="appointment-detail-list">
+            {fields.map(([label, value]) => (
+              <div key={label}><dt>{t(label)}</dt><dd>{value}</dd></div>
+            ))}
+          </dl>
+        </section>
+      </div>
+    </>
+  );
+}
+
 export function LiveAppointmentPage({ id }: { id: string }) {
   const { t } = useTranslation();
   const { session } = useSession();
   const queryClient = useQueryClient();
-  const detail = useLiveAppointment(id);
+  const detail = useLiveAppointment(id, true);
   const [open, setOpen] = useState(false);
   const [date, setDate] = useState("");
   const [time, setTime] = useState("");
@@ -76,6 +107,8 @@ export function LiveAppointmentPage({ id }: { id: string }) {
       </div>
     );
 
+  if ("patient_number" in detail.data)
+    return <LimitedAppointmentDetail appointment={detail.data} />;
   const appointment = detail.data;
   const canReschedule = appointment.can_reschedule;
   // Display only: a terminal row has no designed source transition left. The
@@ -195,6 +228,15 @@ export function LiveAppointmentPage({ id }: { id: string }) {
   }
 
   const receptionIntake = session?.user.roles.includes("REC") && appointment.is_fixture === false;
+  const productionPolicy = appointment.encounter_launch_policy === "production" ||
+    (appointment.encounter_launch_policy === undefined && appointment.native_checkin_enabled !== undefined);
+  const legacyEncounterAction = appointment.encounter_launch_policy === "legacy";
+  const doctorEncounterAction = session?.mode === "live" &&
+    session.user.roles.length === 1 && session.user.roles[0] === "DOC" &&
+    appointment.is_fixture === false;
+  // Lifecycle is only a prerequisite. The linked GET verifies access and the
+  // check-in witness, and requires an existing draft for a Closed appointment.
+  const encounterCandidate = appointment.status === "Checked In" || appointment.status === "Closed";
   const nativeId = appointment.native_appointment_id;
   const labReports = appointment.is_fixture === false && (
     <section className={receptionIntake ? "visit-preview-card appointment-intake-lab" : "appointment-card"}
@@ -280,11 +322,17 @@ export function LiveAppointmentPage({ id }: { id: string }) {
           </dl>
 
           <div className="appointment-actions">
-            {appointment.is_fixture === false && <Link
-              className={`pc-button pc-button--${receptionIntake ? "secondary" : "primary"}`}
-              to={ROUTES.linkedVisit(appointment.appointment_id)}>
-              {t("workspace.openEncounter")}
-            </Link>}
+            {(legacyEncounterAction || (productionPolicy && doctorEncounterAction)) && (legacyEncounterAction || encounterCandidate ? (
+              <Link className={`pc-button pc-button--${receptionIntake ? "secondary" : "primary"}`} to={ROUTES.linkedVisit(appointment.appointment_id)}>
+                {t("workspace.openEncounter")}
+              </Link>
+            ) : (
+              <p className="appointment-write-note" role="status">
+                {t(appointment.status === "Scheduled"
+                  ? "workspace.encounterCheckInRequired"
+                  : "workspace.encounterUnavailableForStatus")}
+              </p>
+            ))}
             {!canReschedule ? (
               <p className="appointment-write-note" role="status">
                 {t("appointmentWrite.rescheduleUnavailable")}

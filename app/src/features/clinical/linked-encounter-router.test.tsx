@@ -11,6 +11,7 @@ import { renderWithDataRouter } from "../../test/render";
 import type { LinkedMedication } from "../../transport/native/linked-encounter";
 
 const METHOD = "/api/method/clinic_ui.api.encounters.";
+const APPOINTMENT_VIEW = "/api/method/clinic_ui.api.appointments.view";
 const NOTES_LIST = "/api/method/frappe.client.get_list";
 const NOTE_READ = "/api/method/frappe.client.get";
 const REF = "wsa1_0123456789abcdef0123456789abcdef_0123456789abcdef_abcdefghijklmnop";
@@ -27,8 +28,18 @@ const notes = { state: "available", items: [note], next_offset: null };
 const emptyMedications = { state: "available" as const, complete: true, items: [] };
 const draft = { context: { ...context, status: "Closed" }, encounter, notes, medications: emptyMedications };
 const completed = { ...draft, encounter: { ...encounter, docstatus: 1 } };
+const detail = {
+  workspace_patient_id: "WS-PAT", appointment_id: REF, appointment_date: "2026-11-20",
+  appointment_time: "09:30:00", status: "Checked In", modified: VERSION,
+  can_reschedule: false, can_checkin: false, is_fixture: false,
+  encounter_launch_policy: "production",
+};
 
-function setup(path: string, role: "REC" | "PHA" = "REC") {
+function setup(path: string, role: "DOC" | "REC" | "PHA" = "REC") {
+  if (role === "DOC") {
+    server.use(http.get(NATIVE_BOOTSTRAP, () =>
+      nativeSession("DOC", { "read.patient": "enabled", "read.appointment": "read_only" })));
+  }
   return renderWithDataRouter(appRoutes, { initialEntries: [path], role, sessionMode: "live" });
 }
 
@@ -48,11 +59,7 @@ beforeEach(() => {
   sessionStorage.clear();
   server.use(
     http.get(NATIVE_BOOTSTRAP, () => nativeSession("REC", { "read.patient": "enabled", "read.appointment": "read_only" })),
-    http.get("/api/method/clinic_ui.api.appointments.view", () => reply({
-      workspace_patient_id: "WS-PAT", appointment_id: REF, appointment_date: "2026-11-20",
-      appointment_time: "09:30:00", status: "Open", modified: VERSION,
-      can_reschedule: false, can_checkin: false, is_fixture: false,
-    })),
+    http.get(APPOINTMENT_VIEW, () => reply(detail)),
   );
 });
 afterEach(() => {
@@ -62,13 +69,29 @@ afterEach(() => {
   sessionStorage.clear();
 });
 
+it("preserves legacy reception encounter launch for an Open nonfixture appointment", async () => {
+  server.use(http.get(APPOINTMENT_VIEW, () => reply({ ...detail, status: "Open", encounter_launch_policy: "legacy" })));
+  setup(ROUTES.appointment(REF), "REC");
+  expect(await screen.findByRole("link", { name: "Open encounter" })).toHaveAttribute(
+    "href", ROUTES.linkedVisit(REF),
+  );
+});
+
+it("fails closed when a nonfixture detail has no policy or production compatibility marker", async () => {
+  const { encounter_launch_policy: _policy, ...unqualified } = detail;
+  server.use(http.get(APPOINTMENT_VIEW, () => reply(unqualified)));
+  setup(ROUTES.appointment(REF), "DOC");
+  expect(await screen.findByTestId("appointment-reference")).toBeVisible();
+  expect(screen.queryByRole("link", { name: "Open encounter" })).not.toBeInTheDocument();
+});
+
 it("selects native prescription masters, adds to the draft, and submits once with native request readback", async () => {
   const saved = vi.fn();
   const submitted = vi.fn();
   let record = withPrescriptions();
   server.use(
     http.get(`${METHOD}open_for_appointment`, () => reply(saved.mock.calls.length ? record : {
-      context, encounter: null, notes: { ...notes, items: [] }, medications: emptyMedications,
+      context: { ...context, status: "Checked In" }, encounter: null, notes: { ...notes, items: [] }, medications: emptyMedications,
     })),
     http.get("/api/resource/Item", ({ request }) => {
       const params = new URL(request.url).searchParams;
@@ -94,7 +117,7 @@ it("selects native prescription masters, adds to the draft, and submits once wit
       return reply(record);
     }),
   );
-  const page = setup(ROUTES.appointment(REF));
+  const page = setup(ROUTES.appointment(REF), "DOC");
   const user = userEvent.setup();
   await user.click(await screen.findByRole("link", { name: "Open encounter" }));
   expect(await screen.findByText("No prescriptions recorded.")).toBeVisible();
@@ -289,26 +312,135 @@ it.each([
   expect(screen.queryByRole("button", { name: "Add prescription" })).not.toBeInTheDocument();
 });
 
+it.each([
+  ["en", "Open encounter", "The patient must be checked in before you can open an encounter."],
+  ["th", "เปิดการตรวจ", "ต้องเช็กอินผู้ป่วยก่อนเปิดการตรวจ"],
+] as const)("explains the check-in prerequisite in %s without opening a linked read", async (locale, launch, message) => {
+  localStorage.setItem(LOCALE_KEY, locale);
+  const linked = vi.fn(() => reply(draft));
+  server.use(
+    http.get(APPOINTMENT_VIEW, () => reply({ ...detail, status: "Scheduled" })),
+    http.get(`${METHOD}open_for_appointment`, linked),
+  );
+  setup(ROUTES.appointment(REF), "DOC");
+  expect(await screen.findByText("Scheduled")).toBeVisible();
+  expect(screen.queryByRole("link", { name: launch })).not.toBeInTheDocument();
+  expect(screen.getByText(message)).toBeVisible();
+  expect(linked).not.toHaveBeenCalled();
+});
+
+it.each(["Open", "Confirmed", "Cancelled", "No Show", "Checked Out", "Other"])(
+  "does not offer launch or prescribe check-in for unsupported status %s", async (status) => {
+    server.use(http.get(APPOINTMENT_VIEW, () => reply({ ...detail, status })));
+    setup(ROUTES.appointment(REF), "DOC");
+    expect(await screen.findByText(status, { selector: "dd" })).toBeVisible();
+    expect(screen.queryByRole("link", { name: "Open encounter" })).not.toBeInTheDocument();
+    expect(screen.getByText("An encounter cannot be opened from this appointment status.")).toBeVisible();
+  },
+);
+
 it.each([true, false, undefined] as const)("shows the launch according to the authoritative is_fixture=%s flag", async (is_fixture) => {
-  server.use(http.get("/api/method/clinic_ui.api.appointments.view", () => reply({
-    workspace_patient_id: "WS-PAT", appointment_id: REF, appointment_date: "2026-11-20",
-    appointment_time: "09:30:00", status: "Open", modified: VERSION,
-    can_reschedule: false, can_checkin: false, is_fixture,
+  const { encounter_launch_policy, ...withoutPolicy } = detail;
+  server.use(http.get(APPOINTMENT_VIEW, () => reply({
+    ...withoutPolicy, is_fixture, ...(is_fixture === false ? { encounter_launch_policy } : {}),
   })));
-  setup(ROUTES.appointment(REF));
+  setup(ROUTES.appointment(REF), "DOC");
   expect(await screen.findByTestId("appointment-reference")).toBeVisible();
   if (is_fixture !== false) expect(screen.queryByRole("link", { name: "Open encounter" })).not.toBeInTheDocument();
   else expect(screen.getByRole("link", { name: "Open encounter" })).toBeVisible();
 });
 
+it("shows no linked launch on a full native detail in the Reception workspace", async () => {
+  setup(ROUTES.appointment(REF));
+  expect(await screen.findByTestId("appointment-reference")).toBeVisible();
+  expect(screen.queryByRole("link", { name: "Open encounter" })).not.toBeInTheDocument();
+});
+
+it("keeps a limited Reception detail read-only even when the patient is checked in", async () => {
+  const linked = vi.fn(() => reply(draft));
+  server.use(
+    http.get(APPOINTMENT_VIEW, () => reply({
+      appointment_id: REF, appointment_date: detail.appointment_date, appointment_time: detail.appointment_time,
+      patient_number: "HLC-PAT-2026-00001", patient_display_name: "Reception patient", status: "Checked In",
+      modified: VERSION, can_reschedule: false, can_checkin: false,
+    })),
+    http.get(`${METHOD}open_for_appointment`, linked),
+  );
+  setup(ROUTES.appointment(REF));
+  expect(await screen.findByText("Reception patient")).toBeVisible();
+  expect(screen.queryByRole("link", { name: "Open encounter" })).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: /check in|reschedule|cancel appointment|no-show/i })).not.toBeInTheDocument();
+  expect(linked).not.toHaveBeenCalled();
+});
+
+it("keeps a denied Doctor appointment detail out of the encounter workflow", async () => {
+  const linked = vi.fn(() => reply(draft));
+  server.use(
+    http.get(APPOINTMENT_VIEW, () => new HttpResponse(null, { status: 403 })),
+    http.get(`${METHOD}open_for_appointment`, linked),
+  );
+  setup(ROUTES.appointment(REF), "DOC");
+  expect(await screen.findByText("Your account does not have permission for this action.")).toBeVisible();
+  expect(screen.queryByRole("link", { name: "Open encounter" })).not.toBeInTheDocument();
+  expect(linked).not.toHaveBeenCalled();
+});
+
+it.each([
+  ["Checked In", 403, "Permission denied", false],
+  ["Closed", 417, "This encounter is unavailable.", false],
+  ["Checked In", 503, "The service is unavailable. Try again.", true],
+] as const)("uses the native GET, not %s status, to handle HTTP %i", async (status, code, message, retry) => {
+  const linked = vi.fn(() => HttpResponse.json({ exception: "Private diagnostic" }, { status: code }));
+  const posts = postSpy();
+  try {
+    server.use(
+      http.get(APPOINTMENT_VIEW, () => reply({ ...detail, status })),
+      http.get(`${METHOD}open_for_appointment`, linked),
+    );
+    const page = setup(ROUTES.appointment(REF), "DOC");
+    const launch = await screen.findByRole("link", { name: "Open encounter" });
+    expect(linked).not.toHaveBeenCalled();
+    await userEvent.setup().click(launch);
+    expect(await screen.findByText(message)).toBeVisible();
+    expect(page.router.state.location.pathname + page.router.state.location.search).toBe(ROUTES.linkedVisit(REF));
+    expect(linked).toHaveBeenCalledTimes(1);
+    expect(screen.queryByText("Private diagnostic")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Save draft" })).not.toBeInTheDocument();
+    if (retry) expect(screen.getByRole("button", { name: "Try again" })).toBeVisible();
+    else expect(screen.queryByRole("button", { name: "Try again" })).not.toBeInTheDocument();
+    expect(posts.posts).toEqual([]);
+  } finally {
+    posts.stop();
+  }
+});
+
+it.each([
+  [417, "This encounter is unavailable."],
+  [403, "Permission denied"],
+] as const)("keeps direct launch blocked on HTTP %i without a speculative appointment read", async (status, message) => {
+  const linked = vi.fn(() => new HttpResponse(null, { status }));
+  const appointment = vi.fn(() => reply({ ...detail, status: "Scheduled" }));
+  server.use(
+    http.get(APPOINTMENT_VIEW, appointment),
+    http.get(`${METHOD}open_for_appointment`, linked),
+  );
+  setup(ROUTES.linkedVisit(REF), "DOC");
+  expect(await screen.findByText(message)).toBeVisible();
+  expect(linked).toHaveBeenCalledTimes(1);
+  expect(appointment).not.toHaveBeenCalled();
+  expect(screen.queryByRole("button", { name: "Save draft" })).not.toBeInTheDocument();
+});
+
 it("starts from appointment detail, saves, reopens the same draft, and completes it once", async () => {
-  let current: unknown = { context, encounter: null, notes: { ...notes, items: [] }, medications: emptyMedications };
+  let current: unknown = { context: { ...context, status: "Checked In" }, encounter: null, notes: { ...notes, items: [] }, medications: emptyMedications };
+  let status = "Checked In";
   const opened = vi.fn();
   const saved = vi.fn();
   const submitted = vi.fn();
   let finish!: () => void;
   const blocked = new Promise<void>((resolve) => { finish = resolve; });
   server.use(
+    http.get(APPOINTMENT_VIEW, () => reply({ ...detail, status })),
     http.get(`${METHOD}open_for_appointment`, ({ request }) => {
       opened(new URL(request.url).searchParams.get("appointment_ref"));
       return reply(current);
@@ -318,6 +450,7 @@ it("starts from appointment detail, saves, reopens the same draft, and completes
     http.post(`${METHOD}save_linked`, async ({ request }) => {
       saved(await request.json(), request.headers.get("X-Frappe-CSRF-Token"));
       current = draft;
+      status = "Closed";
       return reply(current);
     }),
     http.post(`${METHOD}complete_linked`, async ({ request }) => {
@@ -328,9 +461,10 @@ it("starts from appointment detail, saves, reopens the same draft, and completes
     }),
   );
   const user = userEvent.setup();
-  const page = setup(ROUTES.appointment(REF));
+  const page = setup(ROUTES.appointment(REF), "DOC");
   const launch = await screen.findByRole("link", { name: "Open encounter" });
   expect(launch.getAttribute("href")).not.toContain(`/visits/${REF}`);
+  expect(opened).not.toHaveBeenCalled();
   await user.click(launch);
   expect(await screen.findByText(APT)).toBeVisible();
   expect(opened).toHaveBeenCalledWith(REF);
@@ -354,6 +488,7 @@ it("starts from appointment detail, saves, reopens the same draft, and completes
   }, "native-csrf");
   expect(page.router.state.location.pathname + page.router.state.location.search).toBe(canonical);
   await act(async () => page.router.navigate(ROUTES.appointment(REF)));
+  expect(await screen.findByText("Closed", { selector: "dd" })).toBeVisible();
   await user.click(await screen.findByRole("link", { name: "Open encounter" }));
   expect(await screen.findByText(note.text)).toBeVisible();
   expect(page.router.state.location.pathname + page.router.state.location.search).toBe(canonical);

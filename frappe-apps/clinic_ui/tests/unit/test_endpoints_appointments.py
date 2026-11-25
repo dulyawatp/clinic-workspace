@@ -214,13 +214,13 @@ class AppointmentSuccessTests(unittest.TestCase):
         self.assertEqual(fake.no_store_calls, 1)
         self.assertGreaterEqual(fake.traceback_suppressions, 1)
 
-    def test_signature_takes_the_gateway_and_nothing_else(self):
+    def test_signature_takes_gateway_and_optional_projection(self):
         parameters = list(
             inspect.signature(
                 appointments_endpoint.synthetic_appointments
             ).parameters
         )
-        self.assertEqual(parameters, ["gateway"])
+        self.assertEqual(parameters, ["gateway", "projection"])
 
 
 class AppointmentDenialTests(unittest.TestCase):
@@ -445,6 +445,18 @@ class BookedAppointmentDiscoveryTests(unittest.TestCase):
 
 
 class AppointmentDetailTests(unittest.TestCase):
+    def test_invalid_read_selectors_deny_without_caching(self):
+        for read, args in (
+            (appointments_endpoint.appointment_detail, ("APPT-1", "invalid")),
+            (appointments_endpoint.synthetic_appointments, ("invalid",)),
+        ):
+            with self.subTest(read=read.__name__):
+                fake = gateway()
+                with self.assertRaises(Denied):
+                    read(fake, *args)
+                self.assertEqual(fake.no_store_calls, 1)
+                self.assertEqual(fake.traceback_suppressions, 1)
+
     def test_an_unreadable_patient_fails_the_detail_closed(self):
         fake = gateway()
         fake.appointment_detail_map["NATIVE-APPT-1"] = {
@@ -480,6 +492,7 @@ class AppointmentDetailTests(unittest.TestCase):
         self.assertNotIn("PAT-1", repr(payload))
         fake._settings["clinic_ui_production_checkin_enabled"] = True
         self.assertEqual(appointments_endpoint.appointment_detail(fake, "APPT-1"), payload)
+        self.assertEqual(appointments_endpoint.appointment_detail(fake, "APPT-1", "1"), payload)
 
     def test_booked_detail_exposes_actions_only_to_its_creator(self):
         fake = gateway(
@@ -504,6 +517,8 @@ class AppointmentDetailTests(unittest.TestCase):
             "modified": "2026-11-14 09:30:00.123456",
         }
         own = appointments_endpoint.appointment_detail(fake, alias)
+        self.assertNotIn("encounter_launch_policy", own)
+        self.assertEqual(appointments_endpoint.appointment_detail(fake, alias, "1")["encounter_launch_policy"], "legacy")
         self.assertIs(own.get("is_fixture"), False)
         self.assertEqual(own["native_appointment_id"], "NATIVE-APPT-3")
         self.assertTrue(own["can_reschedule"])

@@ -24,13 +24,13 @@ from clinic_ui.runtime.frappe_gateway import Gateway
 
 
 @frappe.whitelist(methods=["GET"])
-def synthetic_appointments():
-    return appointments_endpoint.synthetic_appointments(Gateway())
+def synthetic_appointments(projection=None):
+    return appointments_endpoint.synthetic_appointments(Gateway(), projection=projection)
 
 
 @frappe.whitelist(methods=["GET"])
-def view(workspace_appointment_id=None):
-    return appointments_endpoint.appointment_detail(Gateway(), workspace_appointment_id)
+def view(workspace_appointment_id=None, include_encounter_policy=None):
+    return appointments_endpoint.appointment_detail(Gateway(), workspace_appointment_id, include_encounter_policy)
 
 
 @frappe.whitelist(methods=["POST"])

@@ -1,7 +1,13 @@
 import { HttpResponse, http } from "msw";
 import { afterEach, expect, it, vi } from "vitest";
 import { server } from "../../test/msw/server";
-import { fetchNativeAppointmentsBody, readNativeAppointmentItem } from "./appointment";
+import {
+  fetchNativeAppointmentDetailBody,
+  fetchNativeAppointmentsBody,
+  parseNativeAppointmentDetail,
+  parseNativeAppointmentRead,
+  readNativeAppointmentItem,
+} from "./appointment";
 import {
   clearNativeCsrfToken,
   fetchNativeSession,
@@ -38,6 +44,95 @@ it("accepts maximum-length opaque patient references", () => {
   const ref = `cpr1_${"a".repeat(803)}`;
   const item = { ...ITEMS.items[0], workspace_patient_id: ref };
   expect(readNativeAppointmentItem(item)).toEqual(item);
+});
+
+const limitedItem = {
+  appointment_id: "APPT-1",
+  appointment_date: "2026-11-20",
+  appointment_time: "09:30:00",
+  status: "Open",
+  patient_number: "HLC-PAT-2026-00001",
+  patient_display_name: "ริน & นที",
+};
+const limitedDetail = {
+  ...limitedItem,
+  modified: "2026-11-20 09:00:00.000000",
+  can_reschedule: false,
+  can_checkin: false,
+};
+
+it("accepts the exact limited read detail and keeps legacy item/write parsers strict", () => {
+  expect(parseNativeAppointmentRead(limitedDetail, "APPT-1")).toEqual(limitedDetail);
+  expect(() => readNativeAppointmentItem(limitedItem)).toThrow();
+  expect(() => parseNativeAppointmentDetail({ ...limitedItem, modified: limitedDetail.modified })).toThrow();
+});
+
+it("accepts only known encounter policies on nonfixture full reads", () => {
+  const full = { ...ITEMS.items[0], modified: limitedDetail.modified, can_reschedule: false,
+    can_checkin: false, is_fixture: false };
+  for (const policy of ["legacy", "production"] as const)
+    expect(parseNativeAppointmentRead({ ...full, encounter_launch_policy: policy }).encounter_launch_policy).toBe(policy);
+  for (const value of ["unknown", null, 1])
+    expect(() => parseNativeAppointmentRead({ ...full, encounter_launch_policy: value })).toThrow();
+  expect(() => parseNativeAppointmentRead({ ...full, is_fixture: true, encounter_launch_policy: "legacy" })).toThrow();
+  expect(() => parseNativeAppointmentRead({ ...limitedDetail, encounter_launch_policy: "production" })).toThrow();
+});
+
+it("opts in to encounter policy on the existing detail request only when requested", async () => {
+  const queries: string[] = [];
+  server.use(http.get("/api/method/clinic_ui.api.appointments.view", ({ request }) => {
+    queries.push(new URL(request.url).search);
+    return HttpResponse.json({ message: limitedDetail });
+  }));
+  const signal = new AbortController().signal;
+  await fetchNativeAppointmentDetailBody("APPT-1", signal);
+  await fetchNativeAppointmentDetailBody("APPT-1", signal, true);
+  expect(queries).toEqual([
+    "?workspace_appointment_id=APPT-1",
+    "?workspace_appointment_id=APPT-1&include_encounter_policy=1",
+  ]);
+});
+
+it("accepts the 140-character limit for a generated number", () => {
+  const detail = { ...limitedDetail, patient_number: `A${"0".repeat(139)}` };
+  expect(parseNativeAppointmentRead(detail)).toEqual(detail);
+});
+
+it.each([
+  "", "-PAT-1", "PAT-1-", "PAT", "1_23", "PAT 1", "PAT-๑", " PAT-1", "PAT-1\n",
+  `A${"0".repeat(140)}`, 123, null, undefined,
+])("rejects an invalid patient number %j", (patient_number) => {
+  expect(() => parseNativeAppointmentRead({ ...limitedDetail, patient_number }))
+    .toThrow(expect.objectContaining({ code: "UPSTREAM_UNAVAILABLE" }));
+});
+
+it.each([
+  { patient_display_name: undefined },
+  { patient_display_name: "<img src=x>" },
+  { patient_display_name: "XXXXXXXX" },
+  { patient_display_name: "Rin\u202E" },
+  { patient_display_name: "𠮷".repeat(141) },
+  { workspace_patient_id: "patient-ref" },
+  { native_appointment_id: "APPT-1" },
+  { native_checkin_enabled: false },
+  { is_fixture: false },
+  { phone: "extra" },
+  { can_reschedule: true },
+  { can_checkin: true },
+  { can_reschedule: 0 },
+  { can_checkin: undefined },
+  { modified: undefined },
+  { modified: "wrong" },
+  { appointment_date: "2026-02-30" },
+  { appointment_time: "24:00" },
+])("rejects invalid or mixed limited detail fields %j", (change) => {
+  expect(() => parseNativeAppointmentRead({ ...limitedDetail, ...change }))
+    .toThrow(expect.objectContaining({ code: "UPSTREAM_UNAVAILABLE" }));
+});
+
+it("rejects limited detail for a different appointment", () => {
+  expect(() => parseNativeAppointmentRead(limitedDetail, "APPT-2"))
+    .toThrow(expect.objectContaining({ code: "UPSTREAM_UNAVAILABLE" }));
 });
 
 afterEach(() => {

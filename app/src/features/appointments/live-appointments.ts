@@ -4,18 +4,16 @@ import type { AppError } from "../../domain/errors";
 import { mapHttpError } from "../../transport/error-map";
 import {
   fetchNativeAppointmentsBody,
+  type NativeAppointmentItem,
+  type NativeAppointmentProjection,
+  type NativeLimitedAppointmentItem,
   readNativeAppointmentItem,
+  readNativeAppointmentListItem,
 } from "../../transport/native/appointment";
 import { nativeTransportEnabled } from "../../transport/native/flag";
 import { assertLegacyRoute } from "../../transport/native/legacy";
 
-export interface LiveAppointment {
-  workspace_patient_id: string;
-  appointment_id: string;
-  appointment_date: string;
-  appointment_time: string;
-  status: string;
-}
+type LiveAppointment = NativeAppointmentItem | NativeLimitedAppointmentItem;
 
 const unavailable = (): AppError => ({
   code: "UPSTREAM_UNAVAILABLE",
@@ -48,11 +46,14 @@ async function fetchProxyAppointmentsBody(
 }
 
 /**
- * Accepts the canonical native fields and the historical workspace aliases.
- * Unknown extra fields are ignored, and the duplicate-reference check keeps the
- * one-row-per-appointment contract.
+ * Only native messages may mark the limited projection, with exactly the
+ * projection and items fields. Legacy envelopes retain metadata tolerance.
  */
-function parseLiveAppointments(body: unknown): LiveAppointment[] {
+function parseLiveAppointments(
+  body: unknown,
+  native: boolean,
+  projection?: NativeAppointmentProjection,
+): LiveAppointment[] {
   if (
     !body ||
     typeof body !== "object" ||
@@ -61,33 +62,73 @@ function parseLiveAppointments(body: unknown): LiveAppointment[] {
     body.items.length > 1000
   )
     throw unavailable();
+  const marked = Object.hasOwn(body, "projection");
+  if (projection) {
+    if (
+      !native ||
+      !marked ||
+      !("projection" in body) ||
+      body.projection !== projection ||
+      Object.keys(body).length !== 2 ||
+      !Object.hasOwn(body, "items")
+    )
+      throw unavailable();
+  } else if (
+    marked &&
+    (!native ||
+      !("projection" in body) ||
+      body.projection !== "reception_read_only" ||
+      Object.keys(body).length !== 2 ||
+      !Object.hasOwn(body, "items"))
+  )
+    throw unavailable();
   const seen = new Set<string>();
-  return body.items.map((item: unknown) => {
-    const row = readNativeAppointmentItem(item);
+  const readItem =
+    native && !projection
+      ? readNativeAppointmentListItem
+      : readNativeAppointmentItem;
+  const rows = body.items.map((item: unknown) => {
+    const row = readItem(item);
+    const isLimited = "patient_number" in row;
+    if (!projection && marked !== isLimited) throw unavailable();
     if (seen.has(row.appointment_id)) throw unavailable();
     seen.add(row.appointment_id);
     return row;
   });
+  return rows;
 }
 
 async function fetchLiveAppointments(
   signal: AbortSignal,
+  projection?: NativeAppointmentProjection,
 ): Promise<LiveAppointment[]> {
-  const body = nativeTransportEnabled()
-    ? await fetchNativeAppointmentsBody(signal)
+  const native = nativeTransportEnabled();
+  if (projection && !native)
+    throw { code: "UNSUPPORTED", retryable: false } satisfies AppError;
+  const body = native
+    ? await fetchNativeAppointmentsBody(signal, projection)
     : await fetchProxyAppointmentsBody(signal);
-  return parseLiveAppointments(body);
+  return parseLiveAppointments(body, native, projection);
 }
 
-export function useLiveAppointments() {
+export function useLiveAppointments(projection?: NativeAppointmentProjection) {
   const { status, session, authGeneration } = useSession();
   return useQuery<LiveAppointment[], AppError>({
-    queryKey: ["live-appointments", session?.mode, authGeneration],
+    queryKey: [
+      "live-appointments",
+      session?.mode,
+      authGeneration,
+      projection ?? "default",
+    ],
     enabled:
       status === "authenticated" &&
       session?.mode === "live" &&
-      session.user.roles.some((role) => role === "REC" || role === "DOC"),
-    queryFn: ({ signal }) => fetchLiveAppointments(signal),
+      (projection
+        ? nativeTransportEnabled() &&
+          session.user.roles.length === 1 &&
+          session.user.roles[0] === "DOC"
+        : session.user.roles.some((role) => role === "REC" || role === "DOC")),
+    queryFn: ({ signal }) => fetchLiveAppointments(signal, projection),
     retry: false,
   });
 }

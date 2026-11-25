@@ -1264,6 +1264,165 @@ class Gateway:
                 names.append(name.strip())
         return names
 
+    def native_appointment_doctor_practitioner(self, actor):
+        """Resolve exactly one currently readable active practitioner for actor."""
+        from clinic_ui.runtime.production_read_gateway import _projected_fields_readable
+
+        try:
+            if (
+                not is_valid_text(actor, 140)
+                or actor != actor.strip()
+                or actor != self.frappe.session.user
+                or not _projected_fields_readable(
+                    self, "Healthcare Practitioner", ("user_id", "status")
+                )
+            ):
+                return None
+            rows = self.frappe.get_list(
+                "Healthcare Practitioner",
+                filters={"user_id": actor, "status": "Active"},
+                fields=["name", "user_id", "status"],
+                limit_page_length=2,
+            )
+            if not isinstance(rows, (list, tuple)) or len(rows) != 1 or not isinstance(rows[0], dict):
+                return None
+            row = rows[0]
+            name = row.get("name")
+            if (
+                not is_valid_text(name, 140)
+                or name != name.strip()
+                or row.get("user_id") != actor
+                or row.get("status") != "Active"
+            ):
+                return None
+            count = self.frappe.db.count(
+                "Healthcare Practitioner", filters={"user_id": actor, "status": "Active"}
+            )
+            if type(count) is not int or count != 1:
+                return None
+            doc = self.frappe.get_doc("Healthcare Practitioner", name)
+            if (
+                not self.frappe.has_permission(
+                    "Healthcare Practitioner", ptype="read", doc=doc, user=actor
+                )
+                or getattr(doc, "name", None) != name
+                or getattr(doc, "user_id", None) != actor
+                or getattr(doc, "status", None) != "Active"
+            ):
+                return None
+            return name
+        except Exception:
+            return None
+
+    def native_reception_appointment_profile_valid(self, profile):
+        """Verify pilot naming policy and configured leaf-to-company relationships."""
+        try:
+            if self.frappe.db.get_single_value("Healthcare Settings", "patient_name_by") != "Naming Series":
+                return False
+            patient_meta = self.frappe.get_meta("Patient")
+            if getattr(patient_meta, "autoname", None) != "naming_series:":
+                return False
+            field = patient_meta.get_field("naming_series")
+            options = getattr(field, "options", None)
+            if (getattr(field, "fieldtype", None) != "Select"
+                or not isinstance(options, str) or profile["patient_naming_series"] not in options.splitlines()):
+                return False
+            appt_meta = self.frappe.get_meta(APPOINTMENT_DOCTYPE)
+            patient_link = appt_meta.get_field("patient")
+            patient_name = appt_meta.get_field("patient_name")
+            if (getattr(patient_link, "fieldtype", None) != "Link"
+                or getattr(patient_link, "options", None) != "Patient"
+                or getattr(patient_name, "fieldtype", None) != "Data"
+                or getattr(patient_name, "fetch_from", None) != "patient.patient_name"):
+                return False
+            rules = self.frappe.get_all(
+                "Document Naming Rule", filters={"document_type": "Patient", "disabled": 0},
+                fields=["name"], limit_page_length=1,
+            )
+            if not isinstance(rules, (list, tuple)) or rules:
+                return False
+            for unit in profile["service_units"]:
+                row = self.frappe.db.get_value(
+                    "Healthcare Service Unit", unit, ["name", "company", "is_group", "allow_appointments"], as_dict=True
+                )
+                if not row or row.get("name") != unit or row.get("company") != profile["company"] or row.get("is_group") != 0 or row.get("allow_appointments") != 1:
+                    return False
+            return True
+        except Exception:
+            return False
+
+    def native_reception_appointment(self, appointment, *, detail=False):
+        """Read only checked Appointment fields from one authorized snapshot."""
+        from clinic_ui.runtime.production_read_gateway import _projected_fields_readable
+
+        fields = APPOINTMENT_DOCFIELD_FIELDS + ("patient_name", "company", "service_unit")
+        try:
+            if not is_valid_text(appointment, 140) or appointment != appointment.strip():
+                return None
+            doc = self.frappe.get_doc(APPOINTMENT_DOCTYPE, appointment)
+            if (getattr(doc, "name", None) != appointment
+                or not self.frappe.has_permission(APPOINTMENT_DOCTYPE, ptype="read", doc=doc, user=self.frappe.session.user)
+                or not _projected_fields_readable(self, APPOINTMENT_DOCTYPE, fields)):
+                return None
+            result = {}
+            for field in fields:
+                value = getattr(doc, field, None)
+                value = self._time_value(value) if field == "appointment_time" else self._text_value(value)
+                if not isinstance(value, str) or not value.strip():
+                    return None
+                if field in ("company", "service_unit") and value != value.strip():
+                    return None
+                result[field] = value.strip()
+            if detail:
+                modified = self._text_value(getattr(doc, "modified", None))
+                if not isinstance(modified, str) or not modified.strip():
+                    return None
+                result["modified"] = modified.strip()
+            return result
+        except Exception:
+            return None
+
+    def native_doctor_appointment(self, appointment, practitioner, *, detail=False):
+        """Authorize and project one native appointment document snapshot."""
+        from clinic_ui.runtime.production_read_gateway import _projected_fields_readable
+
+        try:
+            if (
+                not is_valid_text(appointment, 140)
+                or appointment != appointment.strip()
+                or not is_valid_text(practitioner, 140)
+                or practitioner != practitioner.strip()
+            ):
+                return None
+            doc = self.frappe.get_doc(APPOINTMENT_DOCTYPE, appointment)
+            if (
+                not self.frappe.has_permission(
+                    APPOINTMENT_DOCTYPE, ptype="read", doc=doc,
+                    user=self.frappe.session.user,
+                )
+                or getattr(doc, "name", None) != appointment
+                or not _projected_fields_readable(
+                    self, APPOINTMENT_DOCTYPE, APPOINTMENT_DOCFIELD_FIELDS + ("practitioner",)
+                )
+                or getattr(doc, "practitioner", None) != practitioner
+            ):
+                return None
+            result = {}
+            for field in APPOINTMENT_DOCFIELD_FIELDS:
+                value = getattr(doc, field, None)
+                value = self._time_value(value) if field == "appointment_time" else self._text_value(value)
+                if not isinstance(value, str) or not value.strip():
+                    return None
+                result[field] = value.strip()
+            if detail:
+                modified = self._text_value(getattr(doc, "modified", None))
+                if not isinstance(modified, str) or not modified.strip():
+                    return None
+                result["modified"] = modified.strip()
+            return result
+        except Exception:
+            return None
+
     def list_readable_appointments(self, limit):
         """Bounded, permission-aware Patient Appointment names for the user.
 

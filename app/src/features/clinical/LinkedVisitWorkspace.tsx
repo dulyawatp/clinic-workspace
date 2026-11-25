@@ -155,7 +155,13 @@ export function LinkedVisitWorkspace({ appointmentRef, encounterId, annotationCa
     refetchOnWindowFocus: false,
     refetchOnReconnect: false,
   });
-  if (query.isError) return <EncounterReadFailure error={query.error} onRetry={() => void query.refetch()} />;
+  if (query.isError) {
+    // A native validation refusal does not identify which linked prerequisite
+    // failed. Do not infer status or access, or issue another read to guess.
+    if (query.error.code === "VALIDATION")
+      return <StatePanel kind="error" title={t("workspace.linkedEncounterUnavailable")} />;
+    return <EncounterReadFailure error={query.error} onRetry={() => void query.refetch()} />;
+  }
   if (!query.data || !query.isFetchedAfterMount) return <StatePanel kind="loading" title={t("common.loading")} />;
   if (encounterId === null && query.data.encounter) {
     return <Navigate replace to={ROUTES.linkedVisit(appointmentRef, query.data.encounter.id)} />;

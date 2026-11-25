@@ -1,7 +1,7 @@
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { http, HttpResponse } from "msw";
 import { Route, Routes } from "react-router-dom";
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { ROUTES } from "../../app/routes";
 import { useSession } from "../../app/SessionProvider";
 import { coreData } from "../../fixtures/data";
@@ -13,6 +13,7 @@ import {
   postSpy,
 } from "../../test/network-spy";
 import { renderWithFixtures, setViewport } from "../../test/render";
+import { LiveAppointments } from "../appointments/LiveAppointments";
 import { DoctorHomePage } from "./DoctorHomePage";
 import { LabWorkspacePage } from "./LabWorkspacePage";
 import { followUpVisitsFor, labRequests, patientLabel } from "./sample-scope";
@@ -42,6 +43,11 @@ const READY = {
     },
   ],
 };
+
+beforeEach(() => {
+  // Cross-tab cases install their own channel; keep parallel tests off this one.
+  vi.stubGlobal("BroadcastChannel", undefined);
+});
 
 afterEach(() => {
   vi.unstubAllEnvs();
@@ -73,20 +79,27 @@ function mockAuthChannel() {
 
 function renderNativeDoctorHome(
   bootstrap: Parameters<typeof http.get>[1] = () => nativeSession("DOC"),
+  { locale = "en", showDefaultList = false }: {
+    locale?: "en" | "th";
+    showDefaultList?: boolean;
+  } = {},
 ) {
   vi.stubEnv("VITE_CLINIC_NATIVE", "1");
   server.use(http.get(NATIVE_BOOTSTRAP, bootstrap));
   function TestPage() {
-    const { refresh } = useSession();
+    const { refresh, session } = useSession();
     return (
       <>
         <button type="button" onClick={() => void refresh()}>Refresh session</button>
-        <DoctorHomePage />
+        {showDefaultList && session?.mode === "live" && <LiveAppointments />}
+        <Routes>
+          <Route path={ROUTES.doctor} element={<DoctorHomePage />} />
+        </Routes>
       </>
     );
   }
   return renderWithFixtures(
-    <LocaleProvider initial="en"><TestPage /></LocaleProvider>,
+    <LocaleProvider initial={locale}><TestPage /></LocaleProvider>,
     { path: ROUTES.doctor, sessionMode: "live" },
   );
 }
@@ -174,7 +187,263 @@ it.each([390, 834, 1440] as const)(
   },
 );
 
-it("reads only its recurring hours while the rest of the native day stays sample", async () => {
+const APPOINTMENTS = "/api/method/clinic_ui.api.appointments.synthetic_appointments";
+const APPOINTMENT_SCOPE = { "read.appointment": "read_only" } as const;
+const assignedRow = {
+  workspace_patient_id: "native-patient-ref",
+  appointment_id: "native-assigned-appt",
+  appointment_date: "2026-11-20",
+  appointment_time: "09:30:00",
+  status: "Open",
+};
+const projection = "doctor_assigned";
+const assignedResponse = (items: unknown[]) =>
+  HttpResponse.json({ message: { projection, items } });
+const hoursEmpty = () => HttpResponse.json({ message: { state: "empty" } });
+
+function expectNoSampleDay() {
+  const page = within(screen.getByTestId("doctor-home"));
+  expect(page.queryByTestId("sample-banner")).toBeNull();
+  expect(page.queryAllByText(/Nattida Srisawat|HP-01|DC-VIS/)).toHaveLength(0);
+  expect(page.queryByTestId("kpi-openDrafts")).toBeNull();
+  expect(page.queryByTestId("kpi-labsAwaiting")).toBeNull();
+  for (const link of page.queryAllByRole("link")) {
+    expect(link.getAttribute("href") ?? "").not.toMatch(/DC-VIS|\/labs(\/|$)/);
+  }
+}
+
+it.each([
+  ["en", "Doctor overview", "Assigned appointments", "Draft visits and lab results are not available here."],
+  ["th", "ภาพรวมงานของแพทย์", "นัดหมายที่ได้รับมอบหมาย", "ไม่สามารถดูฉบับร่างการตรวจและผลแล็บได้ในหน้านี้"],
+] as const)("labels assigned native appointments and unavailable work in %s", async (locale, overview, title, unavailable) => {
+  const selectors: string[] = [];
+  server.use(
+    http.get(APPOINTMENTS, ({ request }) => {
+      selectors.push(new URL(request.url).search);
+      return assignedResponse([assignedRow]);
+    }),
+    http.get(HOURS, () => HttpResponse.json({ message: READY })),
+  );
+  renderNativeDoctorHome(() => nativeSession("DOC", APPOINTMENT_SCOPE), { locale });
+
+  const link = await screen.findByRole("link", { name: assignedRow.appointment_id });
+  expect(selectors).toEqual(["?projection=doctor_assigned"]);
+  const assigned = within(screen.getByRole("region", { name: title }));
+  expect(screen.getAllByRole("heading", { level: 1 })).toHaveLength(1);
+  expect(screen.getByRole("heading", { level: 1, name: overview })).toBeVisible();
+  expect(assigned.getByRole("heading", { level: 2, name: title })).toBeVisible();
+  expect(assigned.getByRole("table", { name: title })).toBeVisible();
+  expect(link).toHaveAttribute("href", ROUTES.appointment(assignedRow.appointment_id));
+  for (const value of Object.values(assignedRow)) expect(assigned.getByText(value)).toBeVisible();
+  expect(screen.getByText(unavailable)).toBeVisible();
+  expect(await within(screen.getByTestId("doctor-hours")).findByText("Consultation 4")).toBeVisible();
+  expectNoSampleDay();
+});
+
+it.each([
+  ["empty", 200, "No appointments available to display."],
+  ["legacy lane denial", 403, "Your account does not have permission for this action."],
+  ["upstream error", 503, "The service is unavailable. Try again."],
+] as const)("keeps %s separate from the sample day", async (_case, status, text) => {
+  const read = vi.fn(({ request }: { request: Request }) =>
+    new URL(request.url).searchParams.get("projection") === projection
+      ? status === 200
+        ? assignedResponse([])
+        : new HttpResponse(null, { status })
+      : HttpResponse.json({ message: { items: [assignedRow] } }),
+  );
+  const proxy = vi.fn(() => HttpResponse.json({ items: [assignedRow] }));
+  server.use(
+    http.get(APPOINTMENTS, read),
+    http.get("*/api/live/synthetic-appointments", proxy),
+    http.get(HOURS, hoursEmpty),
+  );
+  renderNativeDoctorHome(() => nativeSession("DOC", APPOINTMENT_SCOPE));
+
+  expect(await screen.findByText(text)).toBeVisible();
+  if (status !== 200) expect(screen.getByRole("alert")).toHaveTextContent(text);
+  else expect(screen.queryByRole("alert")).toBeNull();
+  expect(screen.queryByRole("table")).toBeNull();
+  expect(read).toHaveBeenCalledTimes(1);
+  expect(proxy).not.toHaveBeenCalled();
+  expectNoSampleDay();
+});
+
+const limitedRow = {
+  appointment_id: "reception-row",
+  appointment_date: assignedRow.appointment_date,
+  appointment_time: assignedRow.appointment_time,
+  status: assignedRow.status,
+  patient_number: "HLC-PAT-2026-00001",
+  patient_display_name: "Reception Patient",
+};
+
+it.each([
+  ["unmarked legacy list", { items: [assignedRow] }],
+  ["unmarked empty", { items: [] }],
+  ["unknown marker", { projection: "doctor_assigned_v2", items: [] }],
+  ["Reception marker", { projection: "reception_read_only", items: [limitedRow] }],
+  ["limited row", { projection, items: [limitedRow] }],
+  ["mixed rows", { projection, items: [assignedRow, limitedRow] }],
+  ["extra envelope field", { projection, items: [], metadata: {} }],
+  ["bad items", { projection, items: {} }],
+  ["alternate identifier field", { projection, items: [{ ...assignedRow, native_patient_id: "other" }] }],
+  ["duplicate appointments", { projection, items: [assignedRow, assignedRow] }],
+])("rejects %s without retry or fallback", async (_case, message) => {
+  const read = vi.fn(() => HttpResponse.json({ message }));
+  const proxy = vi.fn(() => HttpResponse.json({ items: [assignedRow] }));
+  server.use(
+    http.get(APPOINTMENTS, read),
+    http.get("*/api/live/synthetic-appointments", proxy),
+    http.get(HOURS, hoursEmpty),
+  );
+  renderNativeDoctorHome(() => nativeSession("DOC", APPOINTMENT_SCOPE));
+
+  expect(await screen.findByRole("alert")).toHaveTextContent("The service is unavailable. Try again.");
+  expect(screen.queryByRole("table")).toBeNull();
+  expect(screen.queryByText("No appointments available to display.")).toBeNull();
+  expect(read).toHaveBeenCalledTimes(1);
+  expect(proxy).not.toHaveBeenCalled();
+  expectNoSampleDay();
+});
+
+it("isolates the assigned worklist from the unqualified list in the same session", async () => {
+  const genericRow = { ...assignedRow, appointment_id: "unqualified-appt" };
+  const selectors: string[] = [];
+  server.use(
+    http.get(APPOINTMENTS, ({ request }) => {
+      const query = new URL(request.url).search;
+      selectors.push(query);
+      return query === `?projection=${projection}`
+        ? assignedResponse([assignedRow])
+        : HttpResponse.json({ message: { items: [genericRow] } });
+    }),
+    http.get(HOURS, hoursEmpty),
+  );
+  renderNativeDoctorHome(() => nativeSession("DOC", APPOINTMENT_SCOPE), { showDefaultList: true });
+
+  const generic = within(await screen.findByRole("table", { name: "Appointments" }));
+  const assigned = within(await screen.findByRole("table", { name: "Assigned appointments" }));
+  expect(generic.getByText(genericRow.appointment_id)).toBeVisible();
+  expect(assigned.getByText(assignedRow.appointment_id)).toBeVisible();
+  expect(generic.queryByText(assignedRow.appointment_id)).toBeNull();
+  expect(assigned.queryByText(genericRow.appointment_id)).toBeNull();
+  expect(selectors.sort()).toEqual(["", "?projection=doctor_assigned"]);
+});
+
+it("does not fall back to sample without an appointment capability", async () => {
+  const fetchAppointments = vi.fn(() => assignedResponse([assignedRow]));
+  server.use(
+    http.get(APPOINTMENTS, fetchAppointments),
+    http.get(HOURS, () => HttpResponse.json({ message: { state: "empty" } })),
+  );
+  renderNativeDoctorHome();
+
+  expect(await hoursCard().findByText("No recurring working hours are set.")).toBeVisible();
+  expect(screen.getByText("Assigned appointments are not available.")).toBeVisible();
+  expect(fetchAppointments).not.toHaveBeenCalled();
+  expectNoSampleDay();
+});
+
+it.each(["demo session", "wrong role", "no session"] as const)(
+  "keeps native work unavailable for %s without reading appointments or hours",
+  async (disposition) => {
+    const read = vi.fn(() => assignedResponse([assignedRow]));
+    const hours = vi.fn(hoursEmpty);
+    const proxy = vi.fn(() => HttpResponse.json({ items: [assignedRow] }));
+    server.use(
+      http.get(APPOINTMENTS, read),
+      http.get(HOURS, hours),
+      http.get("*/api/live/synthetic-appointments", proxy),
+    );
+    renderNativeDoctorHome(async () => {
+      if (disposition === "wrong role") return nativeSession("REC", APPOINTMENT_SCOPE);
+      if (disposition === "no session") return new HttpResponse(null, { status: 401 });
+      const { message } = await nativeSession("DOC", APPOINTMENT_SCOPE).json();
+      return HttpResponse.json({ message: { ...message, mode: "demo" } });
+    });
+
+    expect(await screen.findByText("Assigned appointments are not available.")).toBeVisible();
+    expect(read).not.toHaveBeenCalled();
+    expect(hours).not.toHaveBeenCalled();
+    expect(proxy).not.toHaveBeenCalled();
+    expectNoSampleDay();
+  },
+);
+
+it("drops old assigned rows when the native session generation changes", async () => {
+  let epoch = "first-epoch";
+  const pending = deferred();
+  const fetchAppointments = vi.fn(async () => {
+    if (epoch === "first-epoch") return assignedResponse([assignedRow]);
+    await pending.promise;
+    return assignedResponse([]);
+  });
+  server.use(
+    http.get(APPOINTMENTS, fetchAppointments),
+    http.get(HOURS, () => HttpResponse.json({ message: { state: "empty" } })),
+  );
+  renderNativeDoctorHome(async () => {
+    const { message } = await nativeSession("DOC", APPOINTMENT_SCOPE).json();
+    return HttpResponse.json({ message: { ...message, sessionEpoch: epoch } });
+  });
+
+  try {
+    expect(await screen.findByText(assignedRow.appointment_id)).toBeVisible();
+    epoch = "second-epoch";
+    fireEvent.click(screen.getByRole("button", { name: "Refresh session" }));
+    await waitFor(() => expect(fetchAppointments).toHaveBeenCalledTimes(2));
+    expect(screen.queryByText(assignedRow.appointment_id)).toBeNull();
+    pending.resolve();
+    expect(await screen.findByText("No appointments available to display.")).toBeVisible();
+    expectNoSampleDay();
+  } finally {
+    pending.resolve();
+  }
+});
+
+it.each(["role", "epoch"] as const)("aborts the assigned read on %s change and ignores late rows", async (change) => {
+  let switched = false;
+  const pending = deferred();
+  const finished = deferred();
+  let firstSignal: AbortSignal | undefined;
+  const read = vi.fn(async ({ request }: { request: Request }) => {
+    if (switched) return assignedResponse([]);
+    firstSignal = request.signal;
+    await pending.promise;
+    finished.resolve();
+    return assignedResponse([assignedRow]);
+  });
+  server.use(http.get(APPOINTMENTS, read), http.get(HOURS, hoursEmpty));
+  renderNativeDoctorHome(async () => {
+    if (switched && change === "role") return nativeSession("REC", APPOINTMENT_SCOPE);
+    const { message } = await nativeSession("DOC", APPOINTMENT_SCOPE).json();
+    return HttpResponse.json({ message: {
+      ...message,
+      sessionEpoch: switched ? "replacement-epoch" : message.sessionEpoch,
+    } });
+  });
+  try {
+    await waitFor(() => expect(firstSignal).toBeDefined());
+    switched = true;
+    fireEvent.click(screen.getByRole("button", { name: "Refresh session" }));
+    const feedback = change === "role"
+      ? "Assigned appointments are not available."
+      : "No appointments available to display.";
+    expect(await screen.findByText(feedback)).toBeVisible();
+    if (change === "epoch")
+      expect(await hoursCard().findByText("No recurring working hours are set.")).toBeVisible();
+    expect(firstSignal?.aborted).toBe(true);
+    await act(async () => { pending.resolve(); await finished.promise; });
+    expect(screen.queryByText(assignedRow.appointment_id)).toBeNull();
+    expect(read).toHaveBeenCalledTimes(change === "role" ? 1 : 2);
+    expectNoSampleDay();
+  } finally {
+    pending.resolve();
+  }
+});
+
+it("reads recurring hours independently of unavailable appointments", async () => {
   const network = postSpy();
   const requests: Request[] = [];
   const onStart = ({ request }: { request: Request }) => requests.push(request);
@@ -187,13 +456,15 @@ it("reads only its recurring hours while the rest of the native day stays sample
   server.use(http.get(HOURS, fetchHours));
   renderNativeDoctorHome();
   try {
+    await waitFor(() => {
+      expect(fetchHours).toHaveBeenCalledTimes(1);
+      expect(hoursCard().getByText("Loading your working hours…")).toBeVisible();
+    });
     const card = hoursCard();
-    await waitFor(() => expect(fetchHours).toHaveBeenCalledTimes(1));
-    expect(card.getByText("Loading your working hours…")).toBeVisible();
     const hours = card.getByTestId("doctor-hours");
     expect(hours).toHaveAttribute("data-state", "loading");
     expect(within(hours).queryByTestId("doctor-hours-slot")).toBeNull();
-    expect(screen.getByTestId("sample-banner")).toBeVisible();
+    expectNoSampleDay();
     pending.resolve();
 
     const slots = await card.findAllByTestId("doctor-hours-slot");
@@ -423,7 +694,7 @@ it.each(["focus", "visibility"] as const)(
       pending.resolve();
       expect(await card.findByText("Your working hours are unavailable.")).toBeVisible();
       expect(card.queryAllByTestId("doctor-hours-slot")).toHaveLength(0);
-      expect(screen.getByTestId("sample-banner")).toBeVisible();
+      expectNoSampleDay();
       expect(fetchHours).toHaveBeenCalledTimes(1);
 
       phase = "recovered";

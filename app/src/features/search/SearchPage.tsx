@@ -3,6 +3,7 @@ import { useTranslation } from "react-i18next";
 import { RequireSession } from "../../app/guards";
 import { getCapability } from "../../domain/capability";
 import { toI18nKey } from "../../domain/errors";
+import { nativeTransportEnabled } from "../../transport/native/flag";
 import { Button } from "../../ui/Button";
 import { PageHeader } from "../../ui/PageHeader";
 import { StatePanel } from "../../ui/StatePanel";
@@ -87,7 +88,6 @@ function SearchResults({
 
 function SearchContent() {
   const { t } = useTranslation();
-  const { caps } = useCapabilities();
   const [text, setText] = useState("");
   const [settledText, setSettledText] = useState<string | null>("");
   const [page, setPage] = useState(1);
@@ -109,12 +109,6 @@ function SearchContent() {
     setPage(1);
     setFocusResults(false);
   }
-
-  const capability = getCapability(caps, "read.patient");
-  if (capability === "denied" || capability === "blocked_unverified")
-    return <PermissionDenied resource="search" />;
-  if (capability === "error_upstream")
-    return <StatePanel kind="error" title={t("errors.UPSTREAM_UNAVAILABLE")} />;
 
   return (
     <>
@@ -187,10 +181,32 @@ function SearchContent() {
   );
 }
 
+function SearchRouteContent() {
+  const { t } = useTranslation();
+  const { caps } = useCapabilities();
+  const capability = getCapability(caps, "read.patient");
+  if (capability === "denied" || capability === "blocked_unverified")
+    return <PermissionDenied resource="search" />;
+  if (capability === "error_upstream")
+    return <StatePanel kind="error" title={t("errors.UPSTREAM_UNAVAILABLE")} />;
+  if (!nativeTransportEnabled()) return <SearchContent />;
+
+  return (
+    <>
+      <PageHeader title={t("surface.APP-03")} />
+      <div className="shell-page-body">
+        <section className="search-card" aria-labelledby="native-search-title">
+          <h2 id="native-search-title">{t("search.liveUnavailable")}</h2>
+        </section>
+      </div>
+    </>
+  );
+}
+
 export function SearchPage() {
   return (
     <RequireSession>
-      <SearchContent />
+      <SearchRouteContent />
     </RequireSession>
   );
 }

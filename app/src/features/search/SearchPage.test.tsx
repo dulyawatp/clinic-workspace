@@ -15,11 +15,15 @@ import { App } from "../../app/App";
 import { RETURN_TO_KEY } from "../../app/return-to";
 import { ROUTES } from "../../app/routes";
 import { useSession } from "../../app/SessionProvider";
+import type { CapabilityMap, RoleCode } from "../../domain/capability";
 import { createHandlers } from "../../test/msw/handlers";
 import { server } from "../../test/msw/server";
+import { NATIVE_BOOTSTRAP, nativeSession } from "../../test/network-spy";
 import { renderWithFixtures, setViewport } from "../../test/render";
+import { CapabilityProvider } from "../shell/CapabilityProvider";
 import { LanguageToggle } from "../shell/LanguageToggle";
 import { SearchPage } from "./SearchPage";
+import * as patientSearch from "./usePatientSearch";
 
 const row = {
   id: "fixture-search",
@@ -48,9 +52,111 @@ function Controls() {
 }
 afterEach(() => {
   vi.useRealTimers();
+  vi.unstubAllEnvs();
   vi.restoreAllMocks();
   sessionStorage.removeItem(RETURN_TO_KEY);
 });
+
+function openNativeSearch(
+  role: RoleCode,
+  caps: CapabilityMap = { "read.patient": "read_only" },
+  presentationCaps?: CapabilityMap,
+) {
+  vi.stubEnv("VITE_CLINIC_NATIVE", "1");
+  const usePatientSearch = vi.spyOn(patientSearch, "usePatientSearch");
+  const proxyRead = vi.fn(() => HttpResponse.json({ items: [row], total: 1 }));
+  server.use(http.get(NATIVE_BOOTSTRAP, () => nativeSession(role, caps)));
+  renderWithFixtures(
+    <>
+      <LanguageToggle />
+      <Routes>
+        <Route
+          path={ROUTES.search}
+          element={
+            presentationCaps ? (
+              <CapabilityProvider value={presentationCaps}>
+                <SearchPage />
+              </CapabilityProvider>
+            ) : (
+              <SearchPage />
+            )
+          }
+        />
+      </Routes>
+    </>,
+    { path: ROUTES.search },
+  );
+  server.use(http.get("/api/read/patients", proxyRead));
+  return function expectNoSearch() {
+    expect(usePatientSearch).not.toHaveBeenCalled();
+    expect(proxyRead).not.toHaveBeenCalled();
+    expect(screen.queryByRole("searchbox")).not.toBeInTheDocument();
+    expect(screen.queryByRole("table")).not.toBeInTheDocument();
+    expect(screen.queryByText(row.fullName)).not.toBeInTheDocument();
+    expect(
+      screen.queryByText(/ไม่พบผู้ป่วยที่ตรงกับคำค้น|No patient matched/i),
+    ).not.toBeInTheDocument();
+  };
+}
+
+it.each(["DOC", "REC", "NUR"] as const)(
+  "native direct search tells %s in Thai and English that live search is unavailable without a directory link",
+  async (role) => {
+    const expectNoSearch = openNativeSearch(role);
+    expect(
+      await screen.findByRole("heading", {
+        name: "ยังไม่สามารถค้นหาผู้ป่วยจากข้อมูลจริงได้",
+      }),
+    ).toBeVisible();
+    expect(screen.queryByRole("link")).not.toBeInTheDocument();
+    expectNoSearch();
+
+    await userEvent.click(screen.getByRole("button", { name: "EN" }));
+    expect(
+      await screen.findByRole("heading", {
+        name: "Live patient search is unavailable",
+      }),
+    ).toBeVisible();
+    expect(screen.queryByRole("link")).not.toBeInTheDocument();
+    expectNoSearch();
+  },
+);
+
+it.each([
+  { role: "ADM", caps: { "read.patient": "read_only" } },
+  { role: "MGR", caps: { "read.patient": "read_only" } },
+  { role: "DOC", caps: {} },
+] as const)(
+  "native direct search offers no directory without both role and capability ($role, $caps)",
+  async ({ role, caps }) => {
+    const expectNoSearch = openNativeSearch(role, caps);
+    expect(
+      await screen.findByRole("heading", {
+        name: "ยังไม่สามารถค้นหาผู้ป่วยจากข้อมูลจริงได้",
+      }),
+    ).toBeVisible();
+    expect(screen.queryByRole("link")).not.toBeInTheDocument();
+    expectNoSearch();
+  },
+);
+
+it.each([
+  ["denied", "ไม่มีสิทธิ์เข้าถึงหน้านี้"],
+  ["blocked_unverified", "ไม่มีสิทธิ์เข้าถึงหน้านี้"],
+  ["error_upstream", "ระบบปลายทางไม่พร้อมใช้งาน กรุณาลองใหม่"],
+] as const)(
+  "native direct search preserves its %s presentation",
+  async (state, heading) => {
+    // Native bootstrap supplies read declarations; inject presentation outcomes
+    // separately so we don't treat them as native bootstrap states.
+    const expectNoSearch = openNativeSearch("DOC", undefined, {
+      "read.patient": state,
+    });
+    expect(await screen.findByRole("heading", { name: heading })).toBeVisible();
+    expect(screen.queryByRole("link")).not.toBeInTheDocument();
+    expectNoSearch();
+  },
+);
 
 it.each(["changed", "403"])(
   "cached A→B→A hides rows and totals until held confirmation (%s)",

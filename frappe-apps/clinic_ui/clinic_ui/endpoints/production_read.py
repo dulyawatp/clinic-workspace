@@ -43,7 +43,7 @@ def patient_ref_key(gateway):
         return None
 
 
-def authorize_if_selected(gateway, allowed_codes, *, begun=False, bootstrap=False, workspace=None):
+def authorize_if_selected(gateway, allowed_codes, *, begun=False, bootstrap=False, workspace=None, include_roles=False):
     """Return production settings and role, or None for the legacy lane."""
     enabled = gateway.setting(ENABLED)
     if (enabled is None or enabled is False) and "CLINIC_UI_PRODUCTION_MARKER_PATH" not in os.environ:
@@ -112,7 +112,8 @@ def authorize_if_selected(gateway, allowed_codes, *, begun=False, bootstrap=Fals
             role = workspace
         else:
             gateway.deny()
-        return settings, view, role, eligible
+        result = (settings, view, role, eligible)
+        return result + (fresh_roles,) if include_roles else result
 
     try:
         headers = gateway.frappe.local.request.headers
@@ -137,4 +138,5 @@ def authorize_if_selected(gateway, allowed_codes, *, begun=False, bootstrap=Fals
         gateway.deny()
     if role not in allowed_codes:
         gateway.deny()
-    return settings, view, role
+    result = (settings, view, role)
+    return result + (fresh_roles,) if include_roles else result

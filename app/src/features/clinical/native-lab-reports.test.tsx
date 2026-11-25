@@ -331,7 +331,7 @@ it.each(["mismatched encounter", "ineligible launch"] as const)("does not load a
   interceptUpload(upload);
   renderPage(reason === "ineligible launch" ? ROUTES.linkedVisit(REF) : linked, "DOC");
   expect(await screen.findByText(reason === "ineligible launch"
-    ? "Some details are invalid. Check them and try again." : "Encounter could not be loaded.")).toBeVisible();
+    ? "This encounter is unavailable." : "Encounter could not be loaded.")).toBeVisible();
   expect(screen.queryByLabelText("Lab report file")).not.toBeInTheDocument();
   expect(read).not.toHaveBeenCalled();
   expect(upload).not.toHaveBeenCalled();

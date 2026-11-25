@@ -4,9 +4,10 @@ import sys
 import unittest
 from datetime import datetime
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from clinic_ui.core import production_enrollment, production_patient_ref
+from clinic_ui.core.epoch import session_epoch
 from clinic_ui.endpoints import appointments, directory, patients, session
 from clinic_ui.runtime import production_read_gateway
 from .fake_gateway import Denied, FakeGateway, SECRET, session_view, settings
@@ -39,6 +40,13 @@ def gateway(**changes):
     )
     fake.patient_authority = {"PAT-1": "Patient One"}
     fake.readable_patients = ["PAT-1"]
+    fake.native_appointment_doctor_practitioner = lambda user: "DOC-1"
+    fake.native_appointment_assigned_practitioner = lambda name: "DOC-1"
+    def doctor_appointment(name, practitioner, *, detail=False):
+        if fake.native_appointment_assigned_practitioner(name) != practitioner:
+            return None
+        return fake.native_appointment_detail(name) if detail else fake.native_appointment_view(name)
+    fake.native_doctor_appointment = doctor_appointment
     def get_list(doctype, *, filters, fields, limit_page_length):
         assert fields == ["name"] and limit_page_length == 2
         names = fake.readable_patients if doctype == "Patient" else fake.readable_appointments
@@ -49,6 +57,460 @@ def gateway(**changes):
 
 
 class ProductionReadTests(unittest.TestCase):
+    def test_doctor_assigned_projection_preserves_scope_and_empty_marker(self):
+        fake = gateway(clinic_ui_production_role_map={"DOC": ["Doctor"]})
+        fake.current_session = session_view(roles=("Doctor",))
+        fake.readable_appointments = ["APT-1", "APT-2"]
+        row = {"patient": "PAT-1", "appointment_date": "2026-11-22",
+               "appointment_time": "09:30:00", "status": "Open",
+               "modified": "2026-11-22T09:00:00"}
+        fake.appointment_view_detail = {"APT-1": row, "APT-2": row}
+        fake.native_appointment_assigned_practitioner = lambda name: "DOC-1" if name == "APT-1" else "DOC-2"
+        with patch.object(production_enrollment, "verify_production_enrollment", return_value=True):
+            baseline = appointments.synthetic_appointments(fake)
+            result = appointments.synthetic_appointments(fake, projection="doctor_assigned")
+            self.assertEqual(result, {"projection": "doctor_assigned", "items": baseline["items"]})
+            self.assertEqual(len(result["items"]), 1)
+            fake.readable_appointments = []
+            self.assertEqual(appointments.synthetic_appointments(fake, projection="doctor_assigned"),
+                             {"projection": "doctor_assigned", "items": []})
+
+    def test_qualified_projection_denies_before_discovery(self):
+        for role, selector, enabled in (("Doctor", "unknown", True), ("Doctor", "", True),
+                                        ("Reception", "doctor_assigned", True),
+                                        ("Doctor", "doctor_assigned", False)):
+            with self.subTest(role=role, selector=selector, enabled=enabled):
+                fake = gateway(clinic_ui_production_role_map={"DOC": ["Doctor"], "REC": ["Reception"]},
+                               clinic_ui_production_read_enabled=enabled)
+                fake.current_session = session_view(roles=(role,))
+                fake.list_readable_appointments = Mock(side_effect=AssertionError("discovery"))
+                with patch.object(production_enrollment, "verify_production_enrollment", return_value=True):
+                    with self.assertRaises(Denied):
+                        appointments.synthetic_appointments(fake, projection=selector)
+                fake.list_readable_appointments.assert_not_called()
+
+    def test_doctor_assigned_projection_respects_workspace_and_epoch(self):
+        fake = gateway(clinic_ui_production_role_map={"DOC": ["Doctor"], "REC": ["Reception"]})
+        fake.current_session = session_view(roles=("Doctor", "Reception"))
+        request = fake.frappe.local.request
+        request.cookies = {"sid": fake.current_session.sid}
+        epoch = session_epoch(SECRET.encode(), fake.site, fake.current_session.sid)
+        fake.readable_appointments = []
+        with patch.object(production_enrollment, "verify_production_enrollment", return_value=True):
+            for workspace, supplied_epoch in (("REC", epoch), ("DOC", "stale")):
+                request.headers = {"X-Clinic-Workspace": workspace, "X-Clinic-Session-Epoch": supplied_epoch}
+                with self.assertRaises(Denied):
+                    appointments.synthetic_appointments(fake, projection="doctor_assigned")
+            request.headers = {"X-Clinic-Workspace": "DOC", "X-Clinic-Session-Epoch": epoch}
+            self.assertEqual(appointments.synthetic_appointments(fake, projection="doctor_assigned"),
+                             {"projection": "doctor_assigned", "items": []})
+
+    def test_reception_create_authority_preserves_independent_booking_and_limited_reads(self):
+        profile = {"site": "client.example", "company": "Clinic", "service_units": ["Room A"],
+                   "role_bundles": [["Reception"]], "patient_naming_series": "HLC-PAT-.YYYY.-"}
+        fake = gateway(clinic_ui_production_role_map={"REC": ["Reception"]},
+                       clinic_ui_production_reception_appointment_read=profile,
+                       clinic_ui_production_booking_enabled=True)
+        fake.current_session = session_view(roles=("Reception",))
+        fake.readable_appointments = ["APT-1"]
+        fake.frappe.local.request.cookies = {"sid": fake.current_session.sid}
+        fake.frappe.local.request.headers = {"X-Clinic-Workspace": "REC",
+            "X-Clinic-Session-Epoch": session_epoch(SECRET.encode(), fake.site, fake.current_session.sid)}
+        fake.native_reception_appointment_profile_valid = Mock(return_value=True)
+        fake.native_appointment_can_create = Mock(return_value=True)
+        fake.native_reception_appointment = Mock(return_value={
+            "patient": "HLC-PAT-2026-00001", "patient_name": "Example", "company": "Clinic",
+            "service_unit": "Room A", "appointment_date": "2026-11-22",
+            "appointment_time": "09:30:00", "status": "Open", "modified": "2026-11-22T09:00:00"})
+        fake.native_patient_can_read = Mock(side_effect=AssertionError("Patient lookup"))
+        with patch.object(production_enrollment, "verify_production_enrollment", return_value=True), \
+             patch.object(fake, "native_appointment_boundary_problem", return_value=None), \
+             patch.object(fake, "healthcare_appointment_side_effects_unsafe", return_value=False), \
+             patch.object(fake, "native_doctype_can_read", return_value=True):
+            try:
+                listing = appointments.synthetic_appointments(fake)
+            except Denied:
+                self.fail("native create authority incorrectly denied limited read")
+            self.assertEqual(listing["projection"], "reception_read_only")
+            self.assertNotIn("workspace_patient_id", listing["items"][0])
+            detail = appointments.appointment_detail(fake, "APT-1")
+            self.assertEqual((detail["can_reschedule"], detail["can_checkin"]), (False, False))
+            self.assertNotIn("workspace_patient_id", detail)
+            self.assertEqual(session.bootstrap(fake)["capabilities"]["write.appointment.book"], "enabled")
+            fake._settings["clinic_ui_production_reception_appointment_read"] = "invalid"
+            self.assertEqual(session.bootstrap(fake)["capabilities"]["write.appointment.book"], "enabled")
+            fake._settings["clinic_ui_production_booking_enabled"] = False
+            self.assertEqual(session.bootstrap(fake)["capabilities"]["write.appointment.book"], "read_only")
+
+    def test_malformed_profile_nonmember_preserves_legacy_reads_and_booking(self):
+        profile = {"site": "client.example", "company": None, "service_units": ["Room A"],
+                   "role_bundles": [["Other"]], "patient_naming_series": "HLC-PAT-.YYYY.-"}
+        fake = gateway(clinic_ui_production_role_map={"REC": ["Reception"]},
+                       clinic_ui_production_reception_appointment_read=profile)
+        fake.current_session = session_view(roles=("Reception",))
+        fake.fresh_user_roles = Mock(return_value=("Reception",))
+        fake.readable_appointments = ["APT-1"]
+        row = {"patient": "PAT-1", "appointment_date": "2026-11-22",
+               "appointment_time": "09:30:00", "status": "Open", "modified": "2026-11-22T09:00:00"}
+        fake.appointment_view_detail = {"APT-1": row}
+        fake.appointment_detail_map = {"APT-1": row}
+        with patch.object(production_enrollment, "verify_production_enrollment", return_value=True), \
+             patch.object(session, "_production_booking_enabled", return_value=True):
+            try:
+                bootstrap = session.bootstrap(fake)
+            except Denied:
+                self.fail("nonmember bootstrap denied")
+            self.assertEqual(bootstrap["capabilities"]["write.appointment.book"], "enabled")
+            listing = appointments.synthetic_appointments(fake)
+            self.assertEqual(set(listing), {"items"})
+            self.assertIn("workspace_patient_id", listing["items"][0])
+            self.assertIn("workspace_patient_id", appointments.appointment_detail(fake, "APT-1"))
+            self.assertEqual(fake.fresh_user_roles.call_count, 3)
+            fake._settings["clinic_ui_production_reception_appointment_read"] = {"role_bundles": [["Other"]]}
+            self.assertEqual(session.bootstrap(fake)["capabilities"]["write.appointment.book"], "enabled")
+            self.assertEqual(set(appointments.synthetic_appointments(fake)), {"items"})
+
+    def test_malformed_matching_or_unknown_profile_preserves_bootstrap_and_denies_reads(self):
+        profile = {"site": "client.example", "company": None, "service_units": ["Room A"],
+                   "role_bundles": [["Reception"]], "patient_naming_series": "HLC-PAT-.YYYY.-"}
+        fake = gateway(clinic_ui_production_role_map={"REC": ["Reception"]},
+                       clinic_ui_production_reception_appointment_read=profile)
+        fake.current_session = session_view(roles=("Reception",))
+        fake.readable_appointments = ["APT-1"]
+        with patch.object(production_enrollment, "verify_production_enrollment", return_value=True), \
+             patch.object(session, "_production_booking_enabled", return_value=True):
+            for value in (profile, {**profile, "role_bundles": "bad"},
+                          {**profile, "role_bundles": [["Other"], []]},
+                          {"role_bundles": [["Reception"]]}, "bad"):
+                fake._settings["clinic_ui_production_reception_appointment_read"] = value
+                try:
+                    bootstrap = session.bootstrap(fake)
+                except Denied:
+                    self.fail("matching or indeterminate bootstrap denied")
+                self.assertEqual(bootstrap["capabilities"]["write.appointment.book"], "enabled")
+                with self.assertRaises(Denied):
+                    appointments.synthetic_appointments(fake)
+                with self.assertRaises(Denied):
+                    appointments.appointment_detail(fake, "APT-1")
+
+    def test_reception_marker_roles_and_independent_bootstrap(self):
+        profile = {"site": "client.example", "company": "Clinic", "service_units": ["Room A"],
+                   "role_bundles": [["Reception"]], "patient_naming_series": "HLC-PAT-.YYYY.-"}
+        fake = gateway(clinic_ui_production_role_map={"REC": ["Reception"]},
+                       clinic_ui_production_reception_appointment_read=profile,
+                       clinic_ui_production_booking_enabled=True)
+        fake.current_session = session_view(roles=("Reception",))
+        request = fake.frappe.local.request
+        request.cookies = {"sid": fake.current_session.sid}
+        request.headers = {"X-Clinic-Workspace": "REC",
+                           "X-Clinic-Session-Epoch": session_epoch(SECRET.encode(), fake.site, fake.current_session.sid)}
+        fake.native_reception_appointment_profile_valid = Mock(return_value=True)
+        fake.fresh_user_roles = Mock(side_effect=[("Reception",), (), ("Reception",), ()])
+        fake.readable_appointments = []
+        with patch.object(production_enrollment, "verify_production_enrollment", return_value=True), \
+             patch.object(session, "_production_booking_enabled", return_value=True):
+            result = appointments.synthetic_appointments(fake)
+            self.assertEqual(result, {"projection": "reception_read_only", "items": []})
+            self.assertEqual(fake.fresh_user_roles.call_count, 1)
+            fake.fresh_user_roles.reset_mock(side_effect=True)
+            fake.fresh_user_roles.return_value = ("Reception",)
+            fake.native_reception_appointment_profile_valid.return_value = False
+            self.assertEqual(session.bootstrap(fake)["capabilities"]["write.appointment.book"], "enabled")
+            self.assertEqual(fake.fresh_user_roles.call_count, 1)
+
+    def test_nonmatching_reception_role_keeps_independent_booking(self):
+        profile = {"site": "client.example", "company": "Clinic", "service_units": ["Room A"],
+                   "role_bundles": [["Other"]], "patient_naming_series": "HLC-PAT-.YYYY.-"}
+        fake = gateway(clinic_ui_production_role_map={"REC": ["Reception"]},
+                       clinic_ui_production_reception_appointment_read=profile)
+        fake.current_session = session_view(roles=("Reception",))
+        with patch.object(production_enrollment, "verify_production_enrollment", return_value=True), \
+             patch.object(session, "_production_booking_enabled", return_value=True):
+            self.assertEqual(session.bootstrap(fake)["capabilities"]["write.appointment.book"], "enabled")
+
+    def test_reception_rejects_unsafe_names(self):
+        profile = {"site": "client.example", "company": "Clinic", "service_units": ["Room A"],
+                   "role_bundles": [["Reception"]], "patient_naming_series": "HLC-PAT-.YYYY.-"}
+        fake = gateway(clinic_ui_production_role_map={"REC": ["Reception"]},
+                       clinic_ui_production_reception_appointment_read=profile)
+        fake.current_session = session_view(roles=("Reception",))
+        fake.frappe.local.request.cookies = {"sid": fake.current_session.sid}
+        fake.frappe.local.request.headers = {"X-Clinic-Workspace": "REC",
+            "X-Clinic-Session-Epoch": session_epoch(SECRET.encode(), fake.site, fake.current_session.sid)}
+        fake.readable_appointments = ["APT-1"]
+        fake.native_reception_appointment_profile_valid = Mock(return_value=True)
+        fake.native_reception_appointment = Mock(return_value={
+            "patient": "HLC-PAT-2026-00001", "patient_name": "Example", "company": "Clinic",
+            "service_unit": "Room A", "appointment_date": "2026-11-22",
+            "appointment_time": "09:30:00", "status": "Open"})
+        with patch.object(production_enrollment, "verify_production_enrollment", return_value=True):
+            for name in ("XXXXXXXX", "<script>", "A\u200bB", "A\x01B", "A\ud800B"):
+                fake.native_reception_appointment.return_value["patient_name"] = name
+                self.assertEqual(appointments.synthetic_appointments(fake)["items"], [])
+
+    def test_reception_profile_fail_closed_and_no_row_fallback(self):
+        profile = {"site": "client.example", "company": "Clinic", "service_units": ["Room A"],
+                   "role_bundles": [["Reception", "Cashier"]], "patient_naming_series": "HLC-PAT-.YYYY.-"}
+        fake = gateway(clinic_ui_production_role_map={"REC": ["Reception"], "CAS": ["Cashier"]},
+                       clinic_ui_production_reception_appointment_read=profile)
+        fake.current_session = session_view(roles=("Reception", "Cashier"))
+        fake.readable_appointments = ["APT-1"]
+        request = fake.frappe.local.request
+        request.cookies = {"sid": fake.current_session.sid}
+        epoch = session_epoch(SECRET.encode(), fake.site, fake.current_session.sid)
+        request.headers = {"X-Clinic-Workspace": "REC", "X-Clinic-Session-Epoch": epoch}
+        fake.native_reception_appointment_profile_valid = Mock(return_value=True)
+        row = {"patient": "HLC-PAT-2026-00001", "patient_name": "Example", "company": "Clinic",
+               "service_unit": "Room A", "appointment_date": "2026-11-22",
+               "appointment_time": "09:30:00", "status": "Open", "modified": "2026-11-22T09:00:00"}
+        fake.native_reception_appointment = Mock(return_value=row)
+        fake.native_appointment_view = Mock(side_effect=AssertionError("legacy fallback"))
+        with patch.object(production_enrollment, "verify_production_enrollment", return_value=True):
+            for key, value in (("company", "Other"), ("service_unit", "Other"),
+                               ("patient", "HLC-PAT-2026-1"), ("patient_name", "")):
+                with self.subTest(key=key):
+                    fake.native_reception_appointment.return_value = {**row, key: value}
+                    self.assertEqual(appointments.synthetic_appointments(fake)["items"], [])
+                    with self.assertRaises(Denied):
+                        appointments.appointment_detail(fake, "APT-1")
+            fake.native_reception_appointment.return_value = row
+            fake.native_reception_appointment_profile_valid.return_value = False
+            with self.assertRaises(Denied):
+                appointments.synthetic_appointments(fake)
+            fake.native_reception_appointment_profile_valid.return_value = True
+            for headers in ({}, {"X-Clinic-Workspace": "REC", "X-Clinic-Session-Epoch": "stale"}):
+                request.headers = headers
+                with self.assertRaises(Denied):
+                    appointments.synthetic_appointments(fake)
+
+    def test_opted_in_reception_uses_snapshot_without_patient_authority(self):
+        profile = {
+            "site": "client.example", "company": "Clinic",
+            "service_units": ["Room A"], "role_bundles": [["Reception"]],
+            "patient_naming_series": "HLC-PAT-.YYYY.-",
+        }
+        fake = gateway(clinic_ui_production_role_map={"REC": ["Reception"]},
+                       clinic_ui_production_reception_appointment_read=profile)
+        fake.current_session = session_view(roles=("Reception",))
+        fake.readable_appointments = ["APT-1"]
+        request = fake.frappe.local.request
+        request.cookies = {"sid": fake.current_session.sid}
+        request.headers = {
+            "X-Clinic-Workspace": "REC",
+            "X-Clinic-Session-Epoch": session_epoch(SECRET.encode(), fake.site, fake.current_session.sid),
+        }
+        fake.native_reception_appointment_profile_valid = Mock(return_value=True)
+        fake.native_reception_appointment = Mock(return_value={
+            "patient": "HLC-PAT-2026-00001", "patient_name": "Example Patient",
+            "company": "Clinic", "service_unit": "Room A",
+            "appointment_date": "2026-11-22", "appointment_time": "09:30:00",
+            "status": "Open", "modified": "2026-11-22T09:00:00",
+        })
+        fake.native_patient_can_read = Mock(side_effect=AssertionError("Patient lookup"))
+        with patch.object(production_enrollment, "verify_production_enrollment", return_value=True):
+            rows = appointments.synthetic_appointments(fake)["items"]
+            self.assertEqual(len(rows), 1)
+            row = rows[0]
+            detail = appointments.appointment_detail(fake, "APT-1")
+        self.assertEqual(row, {
+            "appointment_id": "APT-1", "appointment_date": "2026-11-22",
+            "appointment_time": "09:30:00", "status": "Open",
+            "patient_number": "HLC-PAT-2026-00001", "patient_display_name": "Example Patient",
+        })
+        self.assertEqual(detail, {**row, "modified": "2026-11-22T09:00:00",
+                                  "can_reschedule": False, "can_checkin": False})
+
+    def test_doctor_list_and_detail_project_only_authorized_snapshot(self):
+        fake = gateway(clinic_ui_production_role_map={"DOC": ["Doctor"]})
+        fake.current_session = session_view(roles=("Doctor",))
+        fake.readable_appointments = ["APT-1"]
+        row = {"patient": "PAT-1", "appointment_date": "2026-11-22",
+               "appointment_time": "09:30:00", "status": "Open",
+               "modified": "2026-11-22T09:00:00"}
+        fake.native_doctor_appointment = Mock(return_value=row)
+        fake.native_appointment_view = Mock(side_effect=AssertionError("second read"))
+        fake.native_appointment_detail = Mock(side_effect=AssertionError("second read"))
+        with patch.object(production_enrollment, "verify_production_enrollment", return_value=True):
+            self.assertEqual(len(appointments.synthetic_appointments(fake)["items"]), 1)
+            self.assertEqual(appointments.appointment_detail(fake, "APT-1")["native_appointment_id"], "APT-1")
+            with self.assertRaises(Denied):
+                appointments.appointment_detail(fake, "APT-1", "other")
+            self.assertEqual(appointments.appointment_detail(fake, "APT-1", "1")["encounter_launch_policy"], "production")
+            self.assertEqual(fake.native_doctor_appointment.call_count, 3)
+        fake.native_appointment_view.assert_not_called()
+        fake.native_appointment_detail.assert_not_called()
+
+    def test_explicit_single_role_headers_and_fresh_role_revocation(self):
+        for role, native in (("REC", "Reception"), ("DOC", "Doctor")):
+            with self.subTest(role=role):
+                fake = gateway(clinic_ui_production_role_map={role: [native]})
+                fake.current_session = session_view(roles=(native,))
+                fake.readable_appointments = ["APT-1"]
+                row = {"patient": "PAT-1", "appointment_date": "2026-11-22",
+                       "appointment_time": "09:30:00", "status": "Open",
+                       "modified": "2026-11-22T09:00:00"}
+                fake.appointment_view_detail = {"APT-1": row}
+                fake.appointment_detail_map = {"APT-1": row}
+                request = fake.frappe.local.request
+                request.cookies = {"sid": fake.current_session.sid}
+                request.headers = {
+                    "X-Clinic-Workspace": role,
+                    "X-Clinic-Session-Epoch": session_epoch(SECRET.encode(), fake.site, fake.current_session.sid),
+                }
+                with patch.object(production_enrollment, "verify_production_enrollment", return_value=True):
+                    self.assertEqual(len(appointments.synthetic_appointments(fake)["items"]), 1)
+                    self.assertEqual(appointments.appointment_detail(fake, "APT-1")["native_appointment_id"], "APT-1")
+                    fake.fresh_roles = ()
+                    fake.readable_appointment_calls.clear()
+                    fake.appointment_views.clear()
+                    fake.appointment_detail_calls.clear()
+                    with self.assertRaises(Denied):
+                        appointments.synthetic_appointments(fake)
+                    with self.assertRaises(Denied):
+                        appointments.appointment_detail(fake, "APT-1")
+                    self.assertEqual(fake.readable_appointment_calls, [])
+                    self.assertEqual(fake.appointment_views, [])
+                    self.assertEqual(fake.appointment_detail_calls, [])
+
+    def test_appointment_discovery_exact_cap_is_complete(self):
+        fake = gateway(clinic_ui_production_role_map={"REC": ["Reception"]})
+        fake.current_session = session_view(roles=("Reception",))
+        fake.readable_appointments = [f"APT-{i}" for i in range(appointments.MAX_NATIVE_APPOINTMENTS)]
+        row = {"patient": "PAT-1", "appointment_date": "2026-11-22",
+               "appointment_time": "09:30:00", "status": "Open"}
+        fake.appointment_view_detail = {name: row for name in fake.readable_appointments}
+        with patch.object(production_enrollment, "verify_production_enrollment", return_value=True):
+            result = appointments.synthetic_appointments(fake)
+        self.assertEqual(len(result["items"]), appointments.MAX_NATIVE_APPOINTMENTS)
+        self.assertEqual(fake.readable_appointment_calls, [appointments.MAX_NATIVE_APPOINTMENTS + 1])
+
+    def test_appointment_discovery_cap_plus_one_denies_before_projection(self):
+        fake = gateway(clinic_ui_production_role_map={"REC": ["Reception"]})
+        fake.current_session = session_view(roles=("Reception",))
+        fake.readable_appointments = [f"APT-{i}" for i in range(appointments.MAX_NATIVE_APPOINTMENTS + 1)]
+        row = {"patient": "PAT-1", "appointment_date": "2026-11-22",
+               "appointment_time": "09:30:00", "status": "Open"}
+        fake.appointment_view_detail = {name: row for name in fake.readable_appointments}
+        with patch.object(production_enrollment, "verify_production_enrollment", return_value=True):
+            with self.assertRaises(Denied):
+                appointments.synthetic_appointments(fake)
+        self.assertEqual(fake.readable_appointment_calls, [appointments.MAX_NATIVE_APPOINTMENTS + 1])
+        self.assertEqual(fake.appointment_views, [])
+
+    def test_reception_cashier_workspace_and_epoch_gate_appointment_reads(self):
+        fake = gateway(clinic_ui_production_role_map={"REC": ["Reception"], "CAS": ["Cashier"]})
+        fake.current_session = session_view(roles=("Reception", "Cashier"))
+        fake.readable_appointments = ["APT-1"]
+        row = {"patient": "PAT-1", "appointment_date": "2026-11-22",
+               "appointment_time": "09:30:00", "status": "Open",
+               "modified": "2026-11-22T09:00:00"}
+        fake.appointment_view_detail = {"APT-1": row}
+        fake.appointment_detail_map = {"APT-1": row}
+        request = fake.frappe.local.request
+        request.cookies = {"sid": fake.current_session.sid}
+        epoch = session_epoch(SECRET.encode(), fake.site, fake.current_session.sid)
+        request.headers = {"X-Clinic-Workspace": "REC", "X-Clinic-Session-Epoch": epoch}
+        with patch.object(production_enrollment, "verify_production_enrollment", return_value=True):
+            self.assertEqual(len(appointments.synthetic_appointments(fake)["items"]), 1)
+            self.assertEqual(appointments.appointment_detail(fake, "APT-1")["native_appointment_id"], "APT-1")
+            for workspace, supplied_epoch in (("CAS", epoch), ("REC", "stale")):
+                request.headers.update({"X-Clinic-Workspace": workspace, "X-Clinic-Session-Epoch": supplied_epoch})
+                with self.subTest(workspace=workspace, epoch=supplied_epoch):
+                    with self.assertRaises(Denied):
+                        appointments.synthetic_appointments(fake)
+                    with self.assertRaises(Denied):
+                        appointments.appointment_detail(fake, "APT-1")
+            request.headers.update({"X-Clinic-Workspace": "REC", "X-Clinic-Session-Epoch": epoch})
+            fake.readable_appointments = []
+            self.assertEqual(appointments.synthetic_appointments(fake)["items"], [])
+            with self.assertRaises(Denied):
+                appointments.appointment_detail(fake, "APT-1")
+
+    def test_doctor_appointment_list_and_detail_exclude_foreign_assignment(self):
+        fake = gateway(clinic_ui_production_role_map={"DOC": ["Doctor"]})
+        fake.current_session = session_view(roles=("Doctor",))
+        fake.readable_appointments = ["APT-1", "APT-2"]
+        row = {
+            "patient": "PAT-1", "appointment_date": "2026-11-22",
+            "appointment_time": "09:30:00", "status": "Open",
+            "modified": "2026-11-22T09:00:00",
+        }
+        fake.appointment_view_detail = {"APT-1": row, "APT-2": row}
+        fake.appointment_detail_map = {"APT-1": row, "APT-2": row}
+        fake.native_appointment_doctor_practitioner = Mock(return_value="DOC-1")
+        fake.native_appointment_assigned_practitioner = lambda name: (
+            "DOC-1" if name == "APT-1" else "DOC-2"
+        )
+        with patch.object(production_enrollment, "verify_production_enrollment", return_value=True):
+            result = appointments.synthetic_appointments(fake)
+            self.assertEqual(len(result["items"]), 1)
+            fake.native_appointment_doctor_practitioner.assert_called_once_with(fake.current_session.user)
+            self.assertEqual(appointments.appointment_detail(fake, "APT-1")["native_appointment_id"], "APT-1")
+
+    def test_doctor_appointment_detail_excludes_foreign_assignment(self):
+        fake = gateway(clinic_ui_production_role_map={"DOC": ["Doctor"]})
+        fake.current_session = session_view(roles=("Doctor",))
+        fake.readable_appointments = ["APT-2"]
+        fake.appointment_detail_map = {"APT-2": {
+            "patient": "PAT-1", "appointment_date": "2026-11-22",
+            "appointment_time": "09:30:00", "status": "Open",
+            "modified": "2026-11-22T09:00:00",
+        }}
+        fake.native_appointment_doctor_practitioner = lambda user: "DOC-1"
+        fake.native_appointment_assigned_practitioner = lambda name: "DOC-2"
+        with patch.object(production_enrollment, "verify_production_enrollment", return_value=True):
+            with self.assertRaises(Denied):
+                appointments.appointment_detail(fake, "APT-2")
+
+    def test_doctor_mapping_missing_or_assignment_unset_fails_closed(self):
+        fake = gateway(clinic_ui_production_role_map={"DOC": ["Doctor"]})
+        fake.current_session = session_view(roles=("Doctor",))
+        fake.readable_appointments = ["APT-1"]
+        row = {
+            "patient": "PAT-1", "appointment_date": "2026-11-22",
+            "appointment_time": "09:30:00", "status": "Open",
+            "modified": "2026-11-22T09:00:00",
+        }
+        fake.appointment_view_detail = {"APT-1": row}
+        fake.appointment_detail_map = {"APT-1": row}
+        with patch.object(production_enrollment, "verify_production_enrollment", return_value=True):
+            fake.native_appointment_doctor_practitioner = lambda user: None
+            with self.assertRaises(Denied):
+                appointments.synthetic_appointments(fake)
+            with self.assertRaises(Denied):
+                appointments.appointment_detail(fake, "APT-1")
+            fake.native_appointment_doctor_practitioner = lambda user: "DOC-1"
+            fake.native_appointment_assigned_practitioner = lambda name: None
+            self.assertEqual(appointments.synthetic_appointments(fake)["items"], [])
+            with self.assertRaises(Denied):
+                appointments.appointment_detail(fake, "APT-1")
+
+    def test_doctor_reception_active_workspace_controls_assignment_scope(self):
+        fake = gateway(clinic_ui_production_role_map={"DOC": ["Doctor"], "REC": ["Reception"]})
+        fake.current_session = session_view(roles=("Doctor", "Reception"))
+        fake.readable_appointments = ["APT-1"]
+        row = {
+            "patient": "PAT-1", "appointment_date": "2026-11-22",
+            "appointment_time": "09:30:00", "status": "Open",
+            "modified": "2026-11-22T09:00:00",
+        }
+        fake.appointment_view_detail = {"APT-1": row}
+        fake.appointment_detail_map = {"APT-1": row}
+        fake.native_appointment_assigned_practitioner = lambda name: "DOC-OTHER"
+        request = fake.frappe.local.request
+        request.cookies = {"sid": fake.current_session.sid}
+        request.headers = {
+            "X-Clinic-Workspace": "DOC",
+            "X-Clinic-Session-Epoch": session_epoch(SECRET.encode(), fake.site, fake.current_session.sid),
+        }
+        with patch.object(production_enrollment, "verify_production_enrollment", return_value=True):
+            self.assertEqual(appointments.synthetic_appointments(fake)["items"], [])
+            with self.assertRaises(Denied):
+                appointments.appointment_detail(fake, "APT-1")
+            request.headers["X-Clinic-Workspace"] = "REC"
+            self.assertEqual(len(appointments.synthetic_appointments(fake)["items"]), 1)
+            self.assertEqual(appointments.appointment_detail(fake, "APT-1")["native_appointment_id"], "APT-1")
+
     def test_reception_appointment_detail_only_includes_readable_patient_name(self):
         fake = gateway(clinic_ui_production_role_map={"REC": ["Reception"]})
         fake.current_session = session_view(roles=("Reception",))
@@ -67,6 +529,8 @@ class ProductionReadTests(unittest.TestCase):
                 name.return_value = value
                 self.assertNotIn("patient_display_name", appointments.appointment_detail(fake, "APT-1"))
             fake._settings["clinic_ui_production_role_map"] = {"DOC": ["Reception"]}
+            fake.native_appointment_doctor_practitioner = lambda user: "DOC-1"
+            fake.native_appointment_assigned_practitioner = lambda name: "DOC-1"
             name.reset_mock()
             self.assertNotIn("patient_display_name", appointments.appointment_detail(fake, "APT-1"))
             name.assert_not_called()

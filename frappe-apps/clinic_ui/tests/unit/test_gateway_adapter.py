@@ -311,6 +311,175 @@ class GatewayTestCase(unittest.TestCase):
         return frappe_gateway.Gateway(frappe_module=stub)
 
 
+class DoctorAppointmentScopeAdapterTests(GatewayTestCase):
+    def setUp(self):
+        self.stub = FakeFrappe(session=types.SimpleNamespace(user="doctor@example.com"))
+        self.stub.meta.permlevels.update({"user_id": 0, "status": 0, "practitioner": 0})
+        self.stub.get_list_rows = [{"name": "DOC-1", "user_id": "doctor@example.com", "status": "Active"}]
+        self.stub.db.values[("__perm__", "APT-1", "read")] = True
+        self.stub.db.values[("Patient Appointment", "APT-1", "practitioner")] = "DOC-1"
+        self.stub.docs[("Patient Appointment", "APT-1")] = types.SimpleNamespace(
+            name="APT-1", practitioner="DOC-1", patient="PAT-1",
+            appointment_date="2026-11-22", appointment_time="09:30:00",
+            status="Open", modified="2026-11-22T09:00:00"
+        )
+        self.stub.db.count = lambda doctype, filters: 1
+        self.stub.docs[("Healthcare Practitioner", "DOC-1")] = types.SimpleNamespace(
+            name="DOC-1", user_id="doctor@example.com", status="Active"
+        )
+        self.stub.db.values[("__perm__", "DOC-1", "read")] = True
+        self.adapter = self.gateway(self.stub)
+
+    def test_reception_snapshot_requires_document_and_all_fields(self):
+        self.stub.meta.permlevels.update({"patient_name": 0, "company": 0, "service_unit": 0})
+        doc = self.stub.docs[("Patient Appointment", "APT-1")]
+        doc.patient_name, doc.company, doc.service_unit = "Example", "Clinic", "Room A"
+        method = getattr(self.adapter, "native_reception_appointment", lambda *a, **k: None)
+        result = method("APT-1", detail=True)
+        self.assertIsNotNone(result)
+        self.assertEqual(result["patient_name"], "Example")
+        for field in ("patient", "patient_name", "company", "service_unit"):
+            self.stub.meta.masked = [field]
+            self.assertIsNone(method("APT-1"))
+        self.stub.meta.masked = []
+        self.stub.db.values[("__perm__", "APT-1", "read")] = False
+        self.assertIsNone(method("APT-1"))
+
+    def test_reception_profile_rechecks_naming_and_unit_relationship(self):
+        profile = {"patient_naming_series": "HLC-PAT-.YYYY.-", "company": "Clinic",
+                   "service_units": ["Room A"]}
+        self.stub.db.get_single_value = mock.Mock(return_value="Naming Series")
+        patient_field = types.SimpleNamespace(fieldtype="Select", options="HLC-PAT-.YYYY.-\nER-.YYYY.-")
+        patient_meta = types.SimpleNamespace(autoname="naming_series:", get_field=lambda name: patient_field)
+        appt_meta = types.SimpleNamespace(get_field=lambda name: {
+            "patient": types.SimpleNamespace(fieldtype="Link", options="Patient"),
+            "patient_name": types.SimpleNamespace(fieldtype="Data", fetch_from="patient.patient_name")
+        }[name])
+        self.stub.get_meta = mock.Mock(side_effect=lambda name: patient_meta if name == "Patient" else appt_meta)
+        self.stub.get_all = mock.Mock(return_value=[])
+        self.stub.db.get_value = mock.Mock(return_value={"name": "Room A", "company": "Clinic", "is_group": 0,
+                                                         "allow_appointments": 1})
+        self.assertTrue(self.adapter.native_reception_appointment_profile_valid(profile))
+        for row in ({"name": "Room A", "company": "Other", "is_group": 0, "allow_appointments": 1},
+                    {"name": "Room A", "company": "Clinic", "is_group": 1, "allow_appointments": 1},
+                    {"name": "Room A", "company": "Clinic", "is_group": 0, "allow_appointments": 0}, None):
+            self.stub.db.get_value.return_value = row
+            self.assertFalse(self.adapter.native_reception_appointment_profile_valid(profile))
+        self.stub.db.get_value.return_value = {"name": "Room A", "company": "Clinic", "is_group": 0, "allow_appointments": 1}
+        self.stub.db.get_single_value.return_value = "Patient Name"
+        self.assertFalse(self.adapter.native_reception_appointment_profile_valid(profile))
+        self.stub.db.get_single_value.return_value = "Naming Series"
+        patient_field.options = "OTHER"
+        self.assertFalse(self.adapter.native_reception_appointment_profile_valid(profile))
+
+    def test_reception_profile_pins_naming_metadata_rules_and_canonical_unit(self):
+        profile = {"patient_naming_series": "HLC-PAT-.YYYY.-", "company": "Clinic",
+                   "service_units": ["Room A"]}
+        patient_field = types.SimpleNamespace(options="HLC-PAT-.YYYY.-", fieldtype="Select")
+        link = types.SimpleNamespace(fieldtype="Link", options="Patient")
+        snapshot = types.SimpleNamespace(fieldtype="Data", fetch_from="patient.patient_name")
+        patient_meta = types.SimpleNamespace(autoname="naming_series:", get_field=lambda name: patient_field)
+        appt_meta = types.SimpleNamespace(get_field=lambda name: {"patient": link, "patient_name": snapshot}[name])
+        self.stub.get_meta = mock.Mock(side_effect=lambda name: patient_meta if name == "Patient" else appt_meta)
+        self.stub.db.get_single_value = mock.Mock(return_value="Naming Series")
+        self.stub.db.get_value = mock.Mock(return_value={"name": "Room A", "company": "Clinic",
+                                                        "is_group": 0, "allow_appointments": 1})
+        self.stub.get_all = mock.Mock(return_value=[])
+        self.assertTrue(self.adapter.native_reception_appointment_profile_valid(profile))
+        for obj, attr, value in ((patient_meta, "autoname", "format:other"),
+                                 (link, "options", "Customer"),
+                                 (snapshot, "fetch_from", "patient.first_name")):
+            old = getattr(obj, attr)
+            setattr(obj, attr, value)
+            self.assertFalse(self.adapter.native_reception_appointment_profile_valid(profile))
+            setattr(obj, attr, old)
+        self.stub.get_all.return_value = [{"name": "RULE"}]
+        self.assertFalse(self.adapter.native_reception_appointment_profile_valid(profile))
+        self.stub.get_all.return_value = []
+        self.stub.db.get_value.return_value["name"] = "room a"
+        self.assertFalse(self.adapter.native_reception_appointment_profile_valid(profile))
+
+    def test_reception_snapshot_rejects_padded_location_links(self):
+        self.stub.meta.permlevels.update({"patient_name": 0, "company": 0, "service_unit": 0})
+        doc = self.stub.docs[("Patient Appointment", "APT-1")]
+        doc.patient_name, doc.company, doc.service_unit = "Example", "Clinic", "Room A"
+        self.assertIsNotNone(self.adapter.native_reception_appointment("APT-1"))
+        for field in ("company", "service_unit"):
+            original = getattr(doc, field)
+            setattr(doc, field, " " + original)
+            self.assertIsNone(self.adapter.native_reception_appointment("APT-1"))
+            setattr(doc, field, original)
+
+    def test_hidden_duplicate_and_exact_practitioner_denial(self):
+        counts = []
+        self.stub.db.count = lambda doctype, filters: counts.append((doctype, filters)) or 2
+        self.assertIsNone(self.adapter.native_appointment_doctor_practitioner("doctor@example.com"))
+        self.assertEqual(counts, [("Healthcare Practitioner", {"user_id": "doctor@example.com", "status": "Active"})])
+        self.stub.db.count = lambda doctype, filters: 1
+        self.stub.db.values[("__perm__", "DOC-1", "read")] = False
+        self.assertIsNone(self.adapter.native_appointment_doctor_practitioner("doctor@example.com"))
+        self.stub.db.values[("__perm__", "DOC-1", "read")] = True
+        self.stub.docs[("Healthcare Practitioner", "DOC-1")].user_id = "other"
+        self.assertIsNone(self.adapter.native_appointment_doctor_practitioner("doctor@example.com"))
+
+    def test_doctor_projection_uses_one_authorized_appointment_snapshot(self):
+        doc = types.SimpleNamespace(name="APT-1", practitioner="DOC-1", patient="PAT-1",
+            appointment_date="2026-11-22", appointment_time="09:30:00", status="Open",
+            modified="2026-11-22T09:00:00")
+        self.stub.docs[("Patient Appointment", "APT-1")] = doc
+        original_permission = self.stub.has_permission
+        def permission(*args, **kwargs):
+            result = original_permission(*args, **kwargs)
+            self.stub.db.values[("Patient Appointment", "APT-1", "practitioner")] = "DOC-2"
+            self.stub.db.values[("Patient Appointment", "APT-1", "patient")] = "PAT-FOREIGN"
+            return result
+        self.stub.has_permission = permission
+        method = getattr(self.adapter, "native_doctor_appointment", lambda *a, **k: None)
+        for detail in (False, True):
+            with self.subTest(detail=detail):
+                result = method("APT-1", "DOC-1", detail=detail)
+                self.assertIsNotNone(result)
+                self.assertEqual(result["patient"], "PAT-1")
+                self.assertEqual("modified" in result, detail)
+        self.assertEqual(self.stub.db.calls, [])
+        doc.practitioner = "DOC-2"
+        self.assertIsNone(method("APT-1", "DOC-1"))
+
+    def test_unique_active_mapping_and_current_assignment(self):
+        self.assertEqual(self.adapter.native_appointment_doctor_practitioner("doctor@example.com"), "DOC-1")
+        self.assertEqual(self.stub.get_list_calls[0], (
+            "Healthcare Practitioner", ["name", "user_id", "status"], None, 2,
+            {"filters": {"user_id": "doctor@example.com", "status": "Active"}},
+        ))
+        self.assertEqual(self.adapter.native_doctor_appointment("APT-1", "DOC-1")["patient"], "PAT-1")
+
+    def test_mapping_fails_closed_on_missing_ambiguous_and_invalid_rows(self):
+        valid = self.stub.get_list_rows[0]
+        for rows in ([], [valid, valid], [{"name": "DOC-1", "user_id": "other", "status": "Active"}],
+                     [{"name": "DOC-1", "user_id": "doctor@example.com", "status": "Disabled"}]):
+            with self.subTest(rows=rows):
+                self.stub.get_list_rows = rows
+                self.assertIsNone(self.adapter.native_appointment_doctor_practitioner("doctor@example.com"))
+        self.assertIsNone(self.adapter.native_appointment_doctor_practitioner("other"))
+
+    def test_mapping_and_assignment_fail_closed_on_denied_or_masked_fields(self):
+        for field in ("user_id", "status"):
+            self.stub.meta.masked = [field]
+            self.assertIsNone(self.adapter.native_appointment_doctor_practitioner("doctor@example.com"))
+        self.stub.meta.masked = ["practitioner"]
+        self.assertIsNone(self.adapter.native_doctor_appointment("APT-1", "DOC-1"))
+        self.stub.meta.masked = []
+        self.stub.meta.permlevels["user_id"] = 1
+        self.assertIsNone(self.adapter.native_appointment_doctor_practitioner("doctor@example.com"))
+        self.stub.meta.permlevels["user_id"] = 0
+        self.stub.meta.permlevels["practitioner"] = 1
+        self.assertIsNone(self.adapter.native_doctor_appointment("APT-1", "DOC-1"))
+        self.stub.meta.permlevels["practitioner"] = 0
+        self.stub.db.values[("__perm__", "APT-1", "read")] = False
+        self.assertIsNone(self.adapter.native_doctor_appointment("APT-1", "DOC-1"))
+        self.assertNotIn(("Patient Appointment", "APT-1", "practitioner"), self.stub.db.calls)
+
+
 class AnonymousResponseAdapterTests(GatewayTestCase):
     def test_respond_anonymous_sets_401_and_returns_a_fixed_code(self):
         stub = FakeFrappe()
