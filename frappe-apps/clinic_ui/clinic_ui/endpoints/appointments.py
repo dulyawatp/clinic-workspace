@@ -570,7 +570,7 @@ def _reception_profile(gateway, production):
     return profile
 
 
-def _production_appointment(gateway, appointment_id, *, detail=False, reception=False, practitioner=None, profile=None):
+def _production_appointment(gateway, appointment_id, *, detail=False, reception=False, practitioner=None, profile=None, strict=False):
     from clinic_ui.core import production_patient_ref
     from clinic_ui.endpoints import production_read
     from clinic_ui.runtime.production_read_gateway import exact_readable, patient_creation
@@ -578,10 +578,27 @@ def _production_appointment(gateway, appointment_id, *, detail=False, reception=
     if profile is not None:
         import re
         import unicodedata
-        row = gateway.native_reception_appointment(appointment_id, detail=detail)
+        try:
+            row = (gateway.native_reception_appointment(appointment_id, detail=detail, strict=True)
+                   if strict else gateway.native_reception_appointment(appointment_id, detail=detail))
+        except Exception:
+            gateway.deny()
         if not isinstance(row, dict) or row.get("company") != profile["company"] or row.get("service_unit") not in profile["service_units"]:
             return None
         patient, display = row.get("patient"), row.get("patient_name")
+        if strict:
+            if display == "XXXXXXXX":
+                return None
+            if (not is_valid_text(patient, 140) or patient != patient.strip()
+                or "<" in patient or ">" in patient
+                or any(unicodedata.category(char) in ("Cc", "Cf", "Cs") for char in patient)):
+                gateway.deny()
+            if not re.fullmatch(r"HLC-PAT-[0-9]{4}-[0-9]{5,}", patient, re.ASCII):
+                return None
+            if (not is_valid_text(display, 140) or display != display.strip()
+                or "<" in display or ">" in display
+                or any(unicodedata.category(char) in ("Cc", "Cf", "Cs") for char in display)):
+                gateway.deny()
         if (not isinstance(patient, str) or len(patient) > 140
             or not re.fullmatch(r"HLC-PAT-[0-9]{4}-[0-9]{5,}", patient, re.ASCII)
             or not is_valid_text(display, 140) or display != display.strip()
@@ -599,24 +616,37 @@ def _production_appointment(gateway, appointment_id, *, detail=False, reception=
                 item.update(modified=row["modified"], can_reschedule=False, can_checkin=False)
             return item
         except (KeyError, TypeError, ValueError):
+            if strict:
+                gateway.deny()
             return None
-    row = (
-        gateway.native_doctor_appointment(appointment_id, practitioner, detail=detail)
-        if practitioner is not None
-        else gateway.native_appointment_detail(appointment_id)
-        if detail else gateway.native_appointment_view(appointment_id)
-    )
+    try:
+        row = (
+            gateway.native_doctor_appointment(appointment_id, practitioner, detail=detail)
+            if practitioner is not None
+            else gateway.native_appointment_detail(appointment_id)
+            if detail else gateway.native_appointment_view(appointment_id, strict=True)
+            if strict else gateway.native_appointment_view(appointment_id)
+        )
+    except Exception:
+        if strict:
+            gateway.deny()
+        raise
     if not isinstance(row, dict):
         return None
     patient = row.get("patient")
-    if (
-        not is_valid_text(patient, 256)
-        or patient.startswith(patient_alias.PREFIX)
-        or not exact_readable(gateway, "Patient", patient)
-        or gateway.native_patient_can_read(patient) is not True
-    ):
+    if not is_valid_text(patient, 256) or patient.startswith(patient_alias.PREFIX):
+        if strict:
+            gateway.deny()
         return None
-    creation = patient_creation(gateway, patient)
+    if strict:
+        try:
+            creation = gateway.queue_patient_creation(patient)
+        except Exception:
+            gateway.deny()
+    else:
+        if not exact_readable(gateway, "Patient", patient) or gateway.native_patient_can_read(patient) is not True:
+            return None
+        creation = patient_creation(gateway, patient)
     if creation is None:
         return None
     try:
@@ -644,6 +674,8 @@ def _production_appointment(gateway, appointment_id, *, detail=False, reception=
                 result["patient_display_name"] = display_name.strip()
         return result
     except (KeyError, TypeError, ValueError):
+        if strict:
+            gateway.deny()
         return None
 
 
@@ -652,17 +684,34 @@ def synthetic_appointments(gateway, projection=None):
 
     if projection is not None:
         common.begin(gateway)
-        if projection != "doctor_assigned":
+        if projection not in ("doctor_assigned", "reception_queue"):
             gateway.deny()
     production = production_read.authorize_if_selected(
         gateway, APPOINTMENT_ROLE_CODES, begun=projection is not None, include_roles=True
     )
-    if projection is not None and (production is None or production[2] != "DOC"):
-        gateway.deny()
+    if projection is not None:
+        expected_role = "REC" if projection == "reception_queue" else "DOC"
+        if production is None or production[2] != expected_role:
+            gateway.deny()
+        if projection == "reception_queue":
+            headers = gateway.frappe.local.request.headers
+            if headers.get("X-Clinic-Workspace") != "REC" or not headers.get("X-Clinic-Session-Epoch"):
+                gateway.deny()
+            production_read.require_browser_session(gateway, production[1])
     if production is not None:
         profile = _reception_profile(gateway, production)
         practitioner = _production_doctor_practitioner(gateway, production)
-        names = gateway.list_readable_appointments(MAX_NATIVE_APPOINTMENTS + 1)
+        clinic_date = gateway.site_today() if projection == "reception_queue" else None
+        if projection == "reception_queue":
+            from datetime import date
+            try:
+                if not isinstance(clinic_date, str) or date.fromisoformat(clinic_date).isoformat() != clinic_date:
+                    gateway.deny()
+            except ValueError:
+                gateway.deny()
+            names = gateway.list_readable_appointments_for_date(clinic_date, MAX_NATIVE_APPOINTMENTS + 1)
+        else:
+            names = gateway.list_readable_appointments(MAX_NATIVE_APPOINTMENTS + 1)
         if not isinstance(names, (list, tuple)) or len(names) > MAX_NATIVE_APPOINTMENTS:
             gateway.deny()
         items = []
@@ -675,9 +724,17 @@ def synthetic_appointments(gateway, projection=None):
             ):
                 gateway.deny()
             seen.add(name)
-            item = _production_appointment(gateway, name, practitioner=practitioner, profile=profile)
+            item = _production_appointment(gateway, name, practitioner=practitioner, profile=profile,
+                                           strict=projection == "reception_queue")
             if item is not None:
+                if projection == "reception_queue":
+                    if item["appointment_date"] != clinic_date:
+                        gateway.deny()
+                    item.pop("workspace_patient_id", None)
                 items.append(item)
+        if projection == "reception_queue":
+            items.sort(key=lambda item: (item["appointment_time"] + (":00" if len(item["appointment_time"]) == 5 else ""), item["appointment_id"]))
+            return {"projection": "reception_queue", "clinic_date": clinic_date, "items": items}
         try:
             result = dto.build_appointments(items, reception=profile is not None)
             if profile is not None:

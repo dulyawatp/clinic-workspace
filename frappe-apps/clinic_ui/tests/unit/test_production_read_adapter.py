@@ -57,6 +57,152 @@ def gateway(**changes):
 
 
 class ProductionReadTests(unittest.TestCase):
+    def test_queue_limited_real_adapter_denies_malformed_identity_but_skips_mask_and_cohort(self):
+        from .test_gateway_adapter import DoctorAppointmentScopeAdapterTests
+
+        fake = self.queue_gateway(True)
+        fake.list_readable_appointments_for_date.return_value = ["APT-1"]
+        fixture = DoctorAppointmentScopeAdapterTests()
+        fixture.setUp()
+        stub, adapter = fixture.stub, fixture.adapter
+        stub.meta.permlevels.update({"patient_name": 0, "company": 0, "service_unit": 0})
+        doc = stub.docs[("Patient Appointment", "APT-1")]
+        doc.patient, doc.patient_name = "HLC-PAT-2026-00001", "Example"
+        doc.company, doc.service_unit, doc.appointment_date = "Clinic", "Room A", "2026-11-25"
+        fake.native_reception_appointment = adapter.native_reception_appointment
+        with patch.object(production_enrollment, "verify_production_enrollment", return_value=True):
+            for display in (" Example", "Example ", "Bad<name>", "Bad\x01name", "x" * 141):
+                doc.patient_name = display
+                with self.subTest(display=repr(display)), self.assertRaises(Denied):
+                    appointments.synthetic_appointments(fake, projection="reception_queue")
+            doc.patient_name = "XXXXXXXX"
+            self.assertEqual(appointments.synthetic_appointments(fake, projection="reception_queue")["items"], [])
+            doc.patient_name = "Example"
+            doc.patient = "OTHER-123"
+            self.assertEqual(appointments.synthetic_appointments(fake, projection="reception_queue")["items"], [])
+            doc.patient = "HLC-PAT-2026-00001"
+            doc.service_unit = "Other Room"
+            self.assertEqual(appointments.synthetic_appointments(fake, projection="reception_queue")["items"], [])
+
+    def test_queue_gateway_indeterminate_rows_deny_for_both_cohorts(self):
+        for limited in (False, True):
+            fake = self.queue_gateway(limited)
+            fake.list_readable_appointments_for_date.return_value = ["A"]
+            method = "native_reception_appointment" if limited else "native_appointment_view"
+            setattr(fake, method, Mock(side_effect=ValueError("unavailable")))
+            with self.subTest(limited=limited), patch.object(production_enrollment, "verify_production_enrollment", return_value=True):
+                with self.assertRaises(Denied):
+                    appointments.synthetic_appointments(fake, projection="reception_queue")
+                self.assertGreater(fake.no_store_calls, 0)
+
+    def test_queue_uses_real_gateway_strict_row_checks_for_both_cohorts(self):
+        from .test_gateway_adapter import DoctorAppointmentScopeAdapterTests, NativeAppointmentViewAdapterTests
+
+        for limited in (False, True):
+            with self.subTest(limited=limited):
+                fake = self.queue_gateway(limited)
+                fake.list_readable_appointments_for_date.return_value = ["APT-1"]
+                if limited:
+                    fixture = DoctorAppointmentScopeAdapterTests()
+                    fixture.setUp()
+                    stub, adapter = fixture.stub, fixture.adapter
+                    stub.meta.permlevels.update({"patient_name": 0, "company": 0, "service_unit": 0})
+                    doc = stub.docs[("Patient Appointment", "APT-1")]
+                    doc.patient, doc.patient_name, doc.company, doc.service_unit = "HLC-PAT-2026-00001", "Example", "Clinic", "Room A"
+                    doc.appointment_date = "2026-11-25"
+                    fake.native_reception_appointment = adapter.native_reception_appointment
+                    corrupt = lambda: setattr(doc, "appointment_time", None)
+                    deny = lambda: stub.db.values.__setitem__(("__perm__", "APT-1", "read"), False)
+                else:
+                    fixture = NativeAppointmentViewAdapterTests()
+                    stub = fixture.stub_with_appointment(True)
+                    stub.db.values[("__perm__", "APT-1", "read")] = True
+                    for field, value in (("patient", "PAT-1"), ("appointment_date", "2026-11-25"),
+                                         ("appointment_time", "09:30"), ("status", "Open")):
+                        stub.db.values[("Patient Appointment", "APT-1", field)] = value
+                    adapter = fixture.gateway(stub)
+                    fake.native_appointment_view = adapter.native_appointment_view
+                    corrupt = lambda: stub.db.values.__setitem__(("Patient Appointment", "APT-1", "appointment_time"), None)
+                    deny = lambda: stub.db.values.__setitem__(("__perm__", "APT-1", "read"), False)
+                with patch.object(production_enrollment, "verify_production_enrollment", return_value=True):
+                    self.assertEqual(len(appointments.synthetic_appointments(fake, projection="reception_queue")["items"]), 1)
+                    stub.meta.masked = ["status"]
+                    self.assertEqual(appointments.synthetic_appointments(fake, projection="reception_queue")["items"], [])
+                    stub.meta.masked = []
+                    corrupt()
+                    with self.assertRaises(Denied):
+                        appointments.synthetic_appointments(fake, projection="reception_queue")
+                    deny()
+                    self.assertEqual(appointments.synthetic_appointments(fake, projection="reception_queue")["items"], [])
+    def queue_gateway(self, limited=False):
+        profile = {"site": "client.example", "company": "Clinic", "service_units": ["Room A"],
+                   "role_bundles": [["Reception"]], "patient_naming_series": "HLC-PAT-.YYYY.-"}
+        fake = gateway(clinic_ui_production_role_map={"REC": ["Reception"], "DOC": ["Doctor"]},
+                       clinic_ui_production_reception_appointment_read=profile if limited else None)
+        fake.current_session = session_view(roles=("Reception",))
+        request = fake.frappe.local.request
+        request.cookies = {"sid": fake.current_session.sid}
+        request.headers = {"X-Clinic-Workspace": "REC",
+                           "X-Clinic-Session-Epoch": session_epoch(SECRET.encode(), fake.site, fake.current_session.sid)}
+        fake.site_today = Mock(return_value="2026-11-25")
+        fake.list_readable_appointments_for_date = Mock(return_value=[])
+        fake.native_reception_appointment_profile_valid = Mock(return_value=True)
+        fake.queue_patient_creation = Mock(side_effect=lambda patient: CREATION if patient == "PAT-1" else None)
+        return fake
+
+    def test_reception_queue_marked_sorted_and_no_patient_reference(self):
+        for limited in (False, True):
+            with self.subTest(limited=limited):
+                fake = self.queue_gateway(limited)
+                fake.list_readable_appointments_for_date.return_value = ["B", "A", "MASKED"]
+                row = {"patient": "PAT-1", "appointment_date": "2026-11-25",
+                       "appointment_time": "09:30", "status": "Open"}
+                fake.appointment_view_detail = {"A": row, "B": row}
+                limited_row = dict(row, patient="HLC-PAT-2026-00001", patient_name="Example",
+                                   company="Clinic", service_unit="Room A")
+                fake.native_reception_appointment = Mock(side_effect=lambda name, **kw:
+                    dict(limited_row, patient_name="XXXXXXXX") if name == "MASKED" else limited_row)
+                with patch.object(production_enrollment, "verify_production_enrollment", return_value=True):
+                    result = appointments.synthetic_appointments(fake, projection="reception_queue")
+                    fake.list_readable_appointments_for_date.assert_called_once_with("2026-11-25", 201)
+                    self.assertEqual(result["clinic_date"], "2026-11-25")
+                    self.assertEqual(result["projection"], "reception_queue")
+                    self.assertEqual([item["appointment_id"] for item in result["items"]], ["A", "B"])
+                    expected = {"appointment_id", "appointment_date", "appointment_time", "status"}
+                    if limited:
+                        expected |= {"patient_number", "patient_display_name"}
+                    self.assertTrue(all(set(item) == expected for item in result["items"]))
+                    fake.list_readable_appointments_for_date.return_value = []
+                    self.assertEqual(appointments.synthetic_appointments(fake, projection="reception_queue"),
+                                     {"projection": "reception_queue", "clinic_date": "2026-11-25", "items": []})
+
+    def test_reception_queue_denies_bad_discovery_or_date_mismatch(self):
+        fake = self.queue_gateway()
+        row = {"patient": "PAT-1", "appointment_date": "2026-11-26",
+               "appointment_time": "09:30", "status": "Open"}
+        fake.appointment_view_detail = {"A": row}
+        with patch.object(production_enrollment, "verify_production_enrollment", return_value=True):
+            for names in (None, ["A"] * 201, ["A", "A"], [""] , ["A"]):
+                with self.subTest(names=names):
+                    fake.list_readable_appointments_for_date.return_value = names
+                    with self.assertRaises(Denied):
+                        appointments.synthetic_appointments(fake, projection="reception_queue")
+            row["appointment_date"] = "not-a-date"
+            fake.list_readable_appointments_for_date.return_value = ["A"]
+            with self.assertRaises(Denied):
+                appointments.synthetic_appointments(fake, projection="reception_queue")
+
+    def test_reception_queue_requires_explicit_fresh_reception_context(self):
+        fake = self.queue_gateway()
+        with patch.object(production_enrollment, "verify_production_enrollment", return_value=True):
+            for headers in ({}, {"X-Clinic-Workspace": "DOC", "X-Clinic-Session-Epoch": "stale"},
+                            {"X-Clinic-Workspace": "REC", "X-Clinic-Session-Epoch": "stale"}):
+                fake.frappe.local.request.headers = headers
+                with self.assertRaises(Denied):
+                    appointments.synthetic_appointments(fake, projection="reception_queue")
+                self.assertGreater(fake.no_store_calls, 0)
+            fake.list_readable_appointments_for_date.assert_not_called()
+
     def test_doctor_assigned_projection_preserves_scope_and_empty_marker(self):
         fake = gateway(clinic_ui_production_role_map={"DOC": ["Doctor"]})
         fake.current_session = session_view(roles=("Doctor",))

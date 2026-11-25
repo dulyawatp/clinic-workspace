@@ -1351,7 +1351,25 @@ class Gateway:
         except Exception:
             return False
 
-    def native_reception_appointment(self, appointment, *, detail=False):
+    def _queue_fields_readable(self, fields):
+        """Distinguish known field restrictions from metadata failures."""
+        meta = self.frappe.get_meta(APPOINTMENT_DOCTYPE)
+        levels = meta.get_permlevel_access("read", user=self.frappe.session.user)
+        masked = meta.get_masked_fields()
+        if not isinstance(levels, (list, tuple, set)) or not isinstance(masked, (list, tuple)):
+            raise ValueError("appointment metadata unavailable")
+        if any(not isinstance(getattr(field, "fieldname", None), str) or not field.fieldname.strip() for field in masked):
+            raise ValueError("appointment metadata unavailable")
+        masked_names = {field.fieldname for field in masked}
+        for field in fields:
+            definition = meta.get_field(field)
+            if definition is None or not isinstance(getattr(definition, "permlevel", None), int):
+                raise ValueError("appointment metadata unavailable")
+            if field in masked_names or definition.permlevel not in levels:
+                return False
+        return True
+
+    def native_reception_appointment(self, appointment, *, detail=False, strict=False):
         """Read only checked Appointment fields from one authorized snapshot."""
         from clinic_ui.runtime.production_read_gateway import _projected_fields_readable
 
@@ -1360,19 +1378,30 @@ class Gateway:
             if not is_valid_text(appointment, 140) or appointment != appointment.strip():
                 return None
             doc = self.frappe.get_doc(APPOINTMENT_DOCTYPE, appointment)
-            if (getattr(doc, "name", None) != appointment
-                or not self.frappe.has_permission(APPOINTMENT_DOCTYPE, ptype="read", doc=doc, user=self.frappe.session.user)
-                or not _projected_fields_readable(self, APPOINTMENT_DOCTYPE, fields)):
+            permission = self.frappe.has_permission(APPOINTMENT_DOCTYPE, ptype="read", doc=doc, user=self.frappe.session.user)
+            if strict and type(permission) not in (bool, int):
+                raise ValueError("appointment permission unavailable")
+            if not permission:
+                return None
+            if getattr(doc, "name", None) != appointment:
+                if strict:
+                    raise ValueError("appointment identity unavailable")
+                return None
+            if not (self._queue_fields_readable(fields) if strict else _projected_fields_readable(self, APPOINTMENT_DOCTYPE, fields)):
                 return None
             result = {}
             for field in fields:
                 value = getattr(doc, field, None)
                 value = self._time_value(value) if field == "appointment_time" else self._text_value(value)
                 if not isinstance(value, str) or not value.strip():
+                    if strict:
+                        raise ValueError("appointment field unavailable")
                     return None
                 if field in ("company", "service_unit") and value != value.strip():
+                    if strict:
+                        raise ValueError("appointment field unavailable")
                     return None
-                result[field] = value.strip()
+                result[field] = value if strict and field in ("patient", "patient_name") else value.strip()
             if detail:
                 modified = self._text_value(getattr(doc, "modified", None))
                 if not isinstance(modified, str) or not modified.strip():
@@ -1380,6 +1409,8 @@ class Gateway:
                 result["modified"] = modified.strip()
             return result
         except Exception:
+            if strict:
+                raise ValueError("appointment unavailable") from None
             return None
 
     def native_doctor_appointment(self, appointment, practitioner, *, detail=False):
@@ -1463,6 +1494,34 @@ class Gateway:
                 names.append(name.strip())
         return names
 
+    def list_readable_appointments_for_date(self, clinic_date, limit):
+        """Discover a complete bounded site-day slice with native permissions."""
+        if (
+            not isinstance(clinic_date, str)
+            or not isinstance(limit, int) or isinstance(limit, bool)
+            or not 1 <= limit <= 1000
+        ):
+            return None
+        try:
+            if _date.fromisoformat(clinic_date).isoformat() != clinic_date:
+                return None
+            rows = self.frappe.get_list(
+                APPOINTMENT_DOCTYPE, filters={"appointment_date": clinic_date},
+                fields=["name"], order_by="modified desc, name asc",
+                limit_page_length=limit,
+            )
+        except Exception:
+            return None
+        if not isinstance(rows, (list, tuple)):
+            return None
+        names = []
+        for row in rows:
+            name = row.get("name") if hasattr(row, "get") else getattr(row, "name", None)
+            if not isinstance(name, str) or not name.strip() or name != name.strip():
+                return None
+            names.append(name)
+        return names
+
     @staticmethod
     def _text_value(value):
         """Return a JSON-safe scalar: text as-is, date/datetime as ISO, else None.
@@ -1513,7 +1572,7 @@ class Gateway:
             return None
         return text
 
-    def native_appointment_view(self, native_appointment_id):
+    def native_appointment_view(self, native_appointment_id, *, strict=False):
         """Allowlisted appointment fields under document and field-level rights.
 
         The document read permission is checked first. Every allowlisted field
@@ -1531,30 +1590,37 @@ class Gateway:
         try:
             frappe = self.frappe
             user = frappe.session.user
-            if not frappe.has_permission(
+            permission = frappe.has_permission(
                 APPOINTMENT_DOCTYPE,
                 ptype="read",
                 doc=native_appointment_id,
                 user=user,
-            ):
+            )
+            if strict and type(permission) not in (bool, int):
+                raise ValueError("appointment permission unavailable")
+            if not permission:
                 return None
-            meta = frappe.get_meta(APPOINTMENT_DOCTYPE)
-            accessible_permlevels = meta.get_permlevel_access("read", user=user)
-            for field in APPOINTMENT_DOCFIELD_FIELDS:
-                field_definition = meta.get_field(field)
-                if (
-                    field_definition is None
-                    or field_definition.permlevel not in accessible_permlevels
-                ):
+            if strict:
+                if not self._queue_fields_readable(APPOINTMENT_DOCFIELD_FIELDS):
                     return None
-            masked_fields = meta.get_masked_fields() or ()
-            masked_names = {
-                masked.fieldname
-                for masked in masked_fields
-                if getattr(masked, "fieldname", None)
-            }
-            if any(field in masked_names for field in APPOINTMENT_DOCFIELD_FIELDS):
-                return None
+            else:
+                meta = frappe.get_meta(APPOINTMENT_DOCTYPE)
+                accessible_permlevels = meta.get_permlevel_access("read", user=user)
+                for field in APPOINTMENT_DOCFIELD_FIELDS:
+                    field_definition = meta.get_field(field)
+                    if (
+                        field_definition is None
+                        or field_definition.permlevel not in accessible_permlevels
+                    ):
+                        return None
+                masked_fields = meta.get_masked_fields() or ()
+                masked_names = {
+                    masked.fieldname
+                    for masked in masked_fields
+                    if getattr(masked, "fieldname", None)
+                }
+                if any(field in masked_names for field in APPOINTMENT_DOCFIELD_FIELDS):
+                    return None
             detail = {}
             for field in APPOINTMENT_DOCFIELD_FIELDS:
                 value = frappe.db.get_value(
@@ -1565,9 +1631,13 @@ class Gateway:
                 else:
                     value = self._text_value(value)
                 if not isinstance(value, str) or not value.strip():
+                    if strict:
+                        raise ValueError("appointment field unavailable")
                     return None
                 detail[field] = value.strip()
         except Exception:
+            if strict:
+                raise ValueError("appointment unavailable") from None
             return None
         return detail
 
@@ -1631,6 +1701,32 @@ class Gateway:
             )
         except Exception:
             return False
+
+    def queue_patient_creation(self, patient):
+        """Check existing Patient authority without hiding indeterminate reads."""
+        try:
+            rows = self.frappe.get_list(
+                PATIENT_DOCTYPE, filters={"name": patient}, fields=["name"], limit_page_length=2
+            )
+            if not isinstance(rows, (list, tuple)):
+                raise ValueError("patient discovery unavailable")
+            if not rows:
+                return None
+            if len(rows) != 1 or not isinstance(rows[0], dict) or rows[0] != {"name": patient}:
+                raise ValueError("patient discovery unavailable")
+            allowed = self.frappe.has_permission(
+                PATIENT_DOCTYPE, ptype="read", doc=patient, user=self.frappe.session.user
+            )
+            if type(allowed) not in (bool, int):
+                raise ValueError("patient permission unavailable")
+            if not allowed:
+                return None
+            creation = self.frappe.db.get_value(PATIENT_DOCTYPE, patient, "creation")
+            if not isinstance(creation, _datetime) or creation.tzinfo is not None:
+                raise ValueError("patient creation unavailable")
+            return creation
+        except Exception:
+            raise ValueError("patient unavailable") from None
 
     def _encounter_read_denied(self):
         self.frappe.throw("Not permitted", self.frappe.PermissionError)

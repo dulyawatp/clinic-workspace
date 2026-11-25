@@ -640,7 +640,7 @@ class FakeGateway:
             raise self.patient_view_error
         return self.patient_view_detail.get(native_patient_id)
 
-    def native_appointment_view(self, native_appointment_id):
+    def native_appointment_view(self, native_appointment_id, *, strict=False):
         self.appointment_views.append(native_appointment_id)
         if self.appointment_view_error is not None:
             raise self.appointment_view_error

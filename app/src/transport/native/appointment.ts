@@ -303,6 +303,60 @@ export function parseNativeAppointmentRead(
 
 export type NativeAppointmentProjection = "doctor_assigned";
 
+const RECEPTION_QUEUE = "reception_queue";
+const MAX_RECEPTION_QUEUE_ITEMS = 200;
+const MAX_QUEUE_APPOINTMENT_ID_LENGTH = 140;
+
+interface NativeReceptionQueue {
+  clinic_date: string;
+  items: (NativeAppointmentFields | NativeLimitedAppointmentItem)[];
+}
+
+export async function fetchNativeReceptionQueue(
+  signal: AbortSignal,
+): Promise<NativeReceptionQueue> {
+  const body = await fetchNativeAppointmentsBody(signal, RECEPTION_QUEUE);
+  if (
+    !isRecord(body) ||
+    !hasExactKeys(body, ["projection", "clinic_date", "items"]) ||
+    body.projection !== RECEPTION_QUEUE ||
+    !isCalendarDate(body.clinic_date) ||
+    body.clinic_date.length !== 10 ||
+    !Array.isArray(body.items) ||
+    body.items.length > MAX_RECEPTION_QUEUE_ITEMS
+  )
+    throw unavailable();
+
+  const clinicDate = body.clinic_date;
+  const seen = new Set<string>();
+  let limitedCohort: boolean | undefined;
+  const items = body.items.map((value: unknown) => {
+    if (!isRecord(value)) throw unavailable();
+    const limited = hasExactKeys(value, LIMITED_ITEM_KEYS);
+    if (
+      (!limited && !hasExactKeys(value, COMMON_ITEM_KEYS)) ||
+      (limitedCohort !== undefined && limited !== limitedCohort)
+    )
+      throw unavailable();
+    limitedCohort = limited;
+
+    const row = limited
+      ? readLimitedItemFields(value)
+      : readCommonItemFields(value);
+    if (
+      row.appointment_date !== clinicDate ||
+      [...row.appointment_id].length > MAX_QUEUE_APPOINTMENT_ID_LENGTH ||
+      row.appointment_time !== row.appointment_time.trim() ||
+      row.status.match(STATUS)?.[0] !== row.status ||
+      seen.has(row.appointment_id)
+    )
+      throw unavailable();
+    seen.add(row.appointment_id);
+    return row;
+  });
+  return { clinic_date: clinicDate, items };
+}
+
 /**
  * Reads the native appointment list, optionally with an explicit projection.
  *
@@ -315,7 +369,7 @@ export type NativeAppointmentProjection = "doctor_assigned";
  */
 export async function fetchNativeAppointmentsBody(
   signal: AbortSignal,
-  projection?: NativeAppointmentProjection,
+  projection?: NativeAppointmentProjection | typeof RECEPTION_QUEUE,
 ): Promise<unknown> {
   const method = projection
     ? `${APPOINTMENTS_METHOD}?${new URLSearchParams({ projection })}`

@@ -12,12 +12,14 @@ import {
 } from "../../domain/queue";
 import { formatDateTime } from "../../i18n/format";
 import { useLocale } from "../../i18n/LocaleProvider";
+import { nativeTransportEnabled } from "../../transport/native/flag";
 import { useReadQuery } from "../../transport/read/query";
 import { Button } from "../../ui/Button";
 import { PageHeader } from "../../ui/PageHeader";
 import { StatePanel } from "../../ui/StatePanel";
 import { WriteGate } from "../../ui/WriteGate";
 import { useCapabilities } from "../shell/CapabilityProvider";
+import { NativeQueue } from "./NativeQueue";
 import { type QueueEntry, QueueRow } from "./QueueRow";
 
 interface QueueKpis {
@@ -49,7 +51,7 @@ function QueueContent() {
     );
   if (state === "error_upstream")
     return <StatePanel kind="error" title={t("errors.UPSTREAM_UNAVAILABLE")} />;
-  return <QueueView />;
+  return nativeTransportEnabled() ? <NativeQueue /> : <QueueView />;
 }
 
 function QueueView() {
