@@ -21,6 +21,12 @@ const ENC = "ENC-REAL";
 const VERSION = "2026-11-20 09:00:00.000001";
 const canonical = `${ROUTES.visit(ENC)}?appointment_ref=${REF}`;
 const reply = (message: unknown) => HttpResponse.json({ message });
+const enrolledSession = (role: "DOC" | "REC") => HttpResponse.json({ message: {
+  mode: "live", sessionEpoch: "native-epoch",
+  user: { id: `native|${role.toLowerCase()}`, displayName: `Native ${role}`, roles: [role] },
+  eligibleWorkspaces: [role], capabilities: { "read.patient": "enabled", "read.appointment": "read_only" },
+  csrfToken: "native-csrf",
+} });
 const context = { appointment: APT, patient: PAT, practitioner: "PRAC-REAL", status: "Open" };
 const encounter = { id: ENC, modified: VERSION, docstatus: 0, symptoms: ["Pain"], diagnoses: ["D-1"] };
 const note = { id: "NOTE-1", modified: VERSION, text: "Follow up next month." };
@@ -67,6 +73,75 @@ afterEach(() => {
   vi.restoreAllMocks();
   localStorage.removeItem(LOCALE_KEY);
   sessionStorage.clear();
+});
+
+it("opens independently authorized billing when enrolled doctor clinical access is refused", async () => {
+  const refs: string[] = [];
+  server.use(
+    http.get(NATIVE_BOOTSTRAP, () => enrolledSession("DOC")),
+    http.get(`${METHOD}open_for_appointment`, () => new HttpResponse(null, { status: 417 })),
+    http.get(`${METHOD}open_billing_for_appointment`, ({ request }) => {
+      refs.push(new URL(request.url).searchParams.get("appointment_ref") ?? "");
+      return reply({ appointment: APT });
+    }),
+  );
+  // Avoid setup's legacy DOC bootstrap override.
+  renderWithDataRouter(appRoutes, { initialEntries: [ROUTES.linkedVisit(REF)], role: "DOC", sessionMode: "live" });
+  expect(await screen.findByRole("button", { name: "Visit invoice" })).toBeVisible();
+  expect(refs).toEqual([REF]);
+  expect(screen.queryByText(note.text)).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Save draft" })).not.toBeInTheDocument();
+});
+
+it.each(["denied", "malformed", "mismatched encounter", "non-doctor"] as const)(
+  "does not expose billing for %s", async (scenario) => {
+    const reads = vi.fn();
+    const role = scenario === "non-doctor" ? "REC" : "DOC";
+    server.use(
+      http.get(NATIVE_BOOTSTRAP, () => enrolledSession(role)),
+      http.get(`${METHOD}open_for_appointment`, () => reply(draft)),
+      http.get(`${METHOD}open_billing_for_appointment`, () => {
+        reads();
+        return scenario === "denied" ? new HttpResponse(null, { status: 417 }) :
+          reply(scenario === "malformed" ? { appointment: APT, notes: [note] } : { appointment: APT });
+      }),
+    );
+    const route = scenario === "mismatched encounter" ? `${ROUTES.visit("OTHER")}?appointment_ref=${REF}` : canonical;
+    renderWithDataRouter(appRoutes, { initialEntries: [route], role, sessionMode: "live" });
+    if (scenario === "non-doctor") {
+      expect(await screen.findByRole("heading", { name: PAT })).toBeVisible();
+      expect(reads).not.toHaveBeenCalled();
+    } else {
+      await waitFor(() => expect(reads).toHaveBeenCalledTimes(1));
+      await screen.findByText(scenario === "mismatched encounter" ? "Encounter could not be loaded." : PAT);
+    }
+    expect(screen.queryByRole("button", { name: "Visit invoice" })).not.toBeInTheDocument();
+  },
+);
+
+it("discards delayed billing after navigating to another appointment", async () => {
+  let release!: () => void;
+  const delayed = new Promise<void>((resolve) => { release = resolve; });
+  const reads = vi.fn();
+  server.use(
+    http.get(NATIVE_BOOTSTRAP, () => enrolledSession("DOC")),
+    http.get(`${METHOD}open_for_appointment`, () => new HttpResponse(null, { status: 417 })),
+    http.get(`${METHOD}open_billing_for_appointment`, async ({ request }) => {
+      const ref = new URL(request.url).searchParams.get("appointment_ref");
+      reads(ref);
+      if (ref === REF) {
+        await delayed;
+        return reply({ appointment: APT });
+      }
+      return new HttpResponse(null, { status: 417 });
+    }),
+  );
+  const page = renderWithDataRouter(appRoutes, { initialEntries: [ROUTES.linkedVisit(REF)], role: "DOC", sessionMode: "live" });
+  await waitFor(() => expect(reads).toHaveBeenCalledWith(REF));
+  await act(async () => { await page.router.navigate(ROUTES.linkedVisit("OTHER-APT")); });
+  await waitFor(() => expect(reads).toHaveBeenCalledWith("OTHER-APT"));
+  await act(async () => { release(); await delayed; });
+  expect(screen.queryByRole("button", { name: "Visit invoice" })).not.toBeInTheDocument();
 });
 
 it("preserves legacy reception encounter launch for an Open nonfixture appointment", async () => {

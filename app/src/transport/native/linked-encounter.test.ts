@@ -1,7 +1,7 @@
 import { HttpResponse, http } from "msw";
 import { expect, it } from "vitest";
 import { server } from "../../test/msw/server";
-import { openLinkedEncounter } from "./linked-encounter";
+import { openLinkedBilling, openLinkedEncounter } from "./linked-encounter";
 
 const METHOD = "/api/method/clinic_ui.api.encounters.open_for_appointment";
 
@@ -33,5 +33,14 @@ it.each(["cpr1_", "cpr1_invalid!", `cpr1_${"a".repeat(804)}`, "p".repeat(257)])(
   "rejects malformed or oversized patient identity %s",
   async (patient) => {
     await expect(open(patient)).rejects.toEqual({ code: "MALFORMED", retryable: false });
+  },
+);
+
+it.each([{ appointment: "OTHER" }, { appointment: "APPT-1", notes: [] }, { appointment: "" }])(
+  "rejects invalid billing reference %o", async (message) => {
+    server.use(http.get("/api/method/clinic_ui.api.encounters.open_billing_for_appointment",
+      () => HttpResponse.json({ message })));
+    await expect(openLinkedBilling("APPT-1", new AbortController().signal))
+      .rejects.toEqual({ code: "MALFORMED", retryable: false });
   },
 );

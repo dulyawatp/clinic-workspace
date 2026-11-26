@@ -15,6 +15,7 @@ import {
   type LinkedClinical,
   type LinkedEncounter,
   type LinkedNote,
+  openLinkedBilling,
   openLinkedEncounter,
   saveLinkedEncounter,
   searchClinicalMaster,
@@ -142,7 +143,7 @@ export function LinkedVisitWorkspace({ appointmentRef, encounterId, annotationCa
   annotationCallbacks?: VisitAnnotationCallbacks;
 }) {
   const { t } = useTranslation();
-  const { authGeneration } = useSession();
+  const { authGeneration, session, status } = useSession();
   const query = useQuery<LinkedEncounter, EncounterReadError>({
     queryKey: ["linked-encounter", authGeneration, appointmentRef, encounterId],
     queryFn: async ({ signal }) => {
@@ -155,18 +156,34 @@ export function LinkedVisitWorkspace({ appointmentRef, encounterId, annotationCa
     refetchOnWindowFocus: false,
     refetchOnReconnect: false,
   });
+  const enrolledDoctor = status === "authenticated" && session?.mode === "live" &&
+    session.user.roles.length === 1 && session.user.roles[0] === "DOC" &&
+    session.eligibleWorkspaces?.includes("DOC") === true;
+  const billing = useQuery({
+    queryKey: ["linked-billing", authGeneration, session?.user.roles[0], appointmentRef, encounterId],
+    queryFn: ({ signal }) => openLinkedBilling(appointmentRef, signal),
+    enabled: enrolledDoctor,
+    retry: false,
+    gcTime: 0,
+    refetchOnWindowFocus: false,
+    refetchOnReconnect: false,
+  });
+  const billingAppointment = enrolledDoctor && billing.isFetchedAfterMount && billing.isSuccess &&
+    (encounterId === null || query.isSuccess) &&
+    (!query.isSuccess || query.data.context.appointment === billing.data) ? billing.data : null;
+  const invoice = billingAppointment ? <LinkedVisitInvoice appointment={billingAppointment} /> : null;
   if (query.isError) {
     // A native validation refusal does not identify which linked prerequisite
     // failed. Do not infer status or access, or issue another read to guess.
     if (query.error.code === "VALIDATION")
-      return <StatePanel kind="error" title={t("workspace.linkedEncounterUnavailable")} />;
-    return <EncounterReadFailure error={query.error} onRetry={() => void query.refetch()} />;
+      return <><StatePanel kind="error" title={t("workspace.linkedEncounterUnavailable")} />{invoice}</>;
+    return <><EncounterReadFailure error={query.error} onRetry={() => void query.refetch()} />{invoice}</>;
   }
-  if (!query.data || !query.isFetchedAfterMount) return <StatePanel kind="loading" title={t("common.loading")} />;
+  if (!query.data || !query.isFetchedAfterMount) return <><StatePanel kind="loading" title={t("common.loading")} />{invoice}</>;
   if (encounterId === null && query.data.encounter) {
     return <Navigate replace to={ROUTES.linkedVisit(appointmentRef, query.data.encounter.id)} />;
   }
-  return <LinkedVisit initial={query.data} appointmentRef={appointmentRef} annotationCallbacks={annotationCallbacks} />;
+  return <><LinkedVisit initial={query.data} appointmentRef={appointmentRef} annotationCallbacks={annotationCallbacks} />{invoice}</>;
 }
 
 type NoteEdit = {
@@ -228,9 +245,10 @@ function LinkedVisit({ initial, appointmentRef, annotationCallbacks }: {
 }) {
   const { t } = useTranslation();
   const { locale } = useLocale();
-  const { authGeneration, session } = useSession();
+  const { authGeneration, session, status } = useSession();
   // Billing is an authority of the active Doctor workspace; absent session fails closed.
-  const doctorBilling = session?.user.roles.includes("DOC") === true;
+  const doctorBilling = status === "authenticated" && session?.mode === "live" &&
+    session.user.roles.length === 1 && session.user.roles[0] === "DOC" && session.eligibleWorkspaces === undefined;
   const navigate = useNavigate();
   const [record, setRecord] = useState(initial);
   const [clinical, setClinical] = useState<LinkedClinical>({});

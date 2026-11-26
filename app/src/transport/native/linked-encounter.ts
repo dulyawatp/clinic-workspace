@@ -109,6 +109,13 @@ export async function openLinkedEncounter(ref: string, signal: AbortSignal, note
   const response = await frappeRequest(`${method}open_for_appointment?${params}`, { signal });
   return linkedProjection(response, ref, noteOffset, signal);
 }
+export async function openLinkedBilling(ref: string, signal: AbortSignal) {
+  const params = new URLSearchParams({ appointment_ref: ref });
+  const response = await frappeRequest(`${method}open_billing_for_appointment?${params}`, { signal, redirect: "error" });
+  const parsed = z.object({ message: z.object({ appointment: id }).strict() }).safeParse(await json(response, signal));
+  if (!parsed.success || (!alias.test(ref) && parsed.data.message.appointment !== ref)) throw invalidLinkedEncounter;
+  return parsed.data.message.appointment;
+}
 
 async function write(action: "save_linked" | "complete_linked", ref: string, body: object) {
   const token = nativeCsrfToken();
