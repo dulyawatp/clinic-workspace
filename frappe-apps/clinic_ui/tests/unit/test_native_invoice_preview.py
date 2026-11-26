@@ -25,6 +25,8 @@ class Invoice:
         self.checked_companies.append(self.values.get("company"))
         if action == self.denied:
             raise PermissionError(action)
+        if self.drift == "create" and action == "create" and "company" in self.values:
+            self.values["company"] = "Other Company"
 
     def __getattr__(self, name):
         if name == "company":
@@ -36,6 +38,8 @@ class Invoice:
 
     def validate_higher_perm_levels(self):
         self.events.append("validate_fields")
+        if self.drift == "validate":
+            self.values["company"] = "Other Company"
 
     def set_missing_values(self):
         self.events.append("missing")
@@ -124,6 +128,14 @@ class NativeInvoicePreviewTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             Gateway(frappe).preview_native_invoice({"customer": "C-1"})
         self.assertEqual(frappe.invoice.events, [])
+
+    def test_company_drift_before_defaults_and_calculation_is_rejected(self):
+        for drift in ("create", "validate"):
+            frappe = Frappe(drift=drift)
+            with self.subTest(drift=drift), self.assertRaises(ValueError):
+                Gateway(frappe).preview_native_invoice({"company": "CO-1", "customer": "C-1"})
+            self.assertNotIn("missing", frappe.invoice.events)
+            self.assertNotIn("calculate", frappe.invoice.events)
 
     def test_company_drift_from_defaults_is_rejected(self):
         frappe = Frappe(drift="missing")

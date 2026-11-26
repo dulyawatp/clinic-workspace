@@ -593,8 +593,10 @@ class Gateway:
 
         for key, value in fields(invoice.meta, data).items():
             invoice.set(key, value)
+        bound(invoice)
         invoice.check_permission("create")
         invoice.validate_higher_perm_levels()
+        bound(invoice)
         invoice.check_permission("read")
         invoice.set_missing_values()
         bound(invoice)
