@@ -45,7 +45,6 @@ const directLinks: Array<{
 }> = [
   { name: "appointments", role: "DOC", ui: () => <CalendarPage /> },
   { name: "lab photos", role: "DOC", ui: () => <LivePhotoWorkspace /> },
-  { name: "pharmacy stock", role: "PHA", ui: () => <PharmacyPage /> },
   { name: "reception queue", role: "REC", ui: () => <QueuePage /> },
 ];
 
@@ -66,6 +65,26 @@ it.each(directLinks)(
     expect(legacyCalls(fetchSpy)).toEqual([]);
   },
 );
+
+it("shows an unavailable pharmacy snapshot without touching the legacy proxy API", async () => {
+  vi.stubEnv("VITE_CLINIC_NATIVE", "1");
+  server.use(
+    http.get(BOOTSTRAP, () =>
+      HttpResponse.json({ message: liveMessage(["PHA"]) }),
+    ),
+  );
+  const fetchSpy = vi.spyOn(globalThis, "fetch");
+
+  renderWithFixtures(<PharmacyPage />, { role: "PHA", sessionMode: "live" });
+
+  expect(
+    await screen.findByRole("heading", {
+      name: /^(Current snapshot|ภาพรวมปัจจุบัน)$/,
+    }),
+  ).toBeVisible();
+  expect(screen.getByText(/^(Unavailable|ไม่พร้อมใช้งาน)$/)).toBeVisible();
+  expect(legacyCalls(fetchSpy)).toEqual([]);
+});
 
 it("never touches the legacy proxy API from a direct app link", async () => {
   vi.stubEnv("VITE_CLINIC_NATIVE", "1");

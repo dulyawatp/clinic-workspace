@@ -21,6 +21,7 @@ import {
   periodKeys,
 } from "../../fixtures/data-ops";
 import { useLocale } from "../../i18n/LocaleProvider";
+import { nativeTransportEnabled } from "../../transport/native/flag";
 import { useOpsCopy } from "../operations/ops-copy";
 import {
   itemName,
@@ -67,6 +68,32 @@ const TABS: ReadonlyArray<{ id: ReportTab; th: string; en: string }> = [
   },
 ];
 
+export function ManagementReportsPage() {
+  return nativeTransportEnabled() ? (
+    <NativeManagementReports />
+  ) : (
+    <FixtureManagementReports />
+  );
+}
+
+function NativeManagementReports() {
+  const { t } = useTranslation();
+
+  return (
+    <div data-surface="MGR-02" data-testid="management-reports">
+      <PageHeader
+        breadcrumb={<Link to={ROUTES.management}>{t("surface.MGR-01")}</Link>}
+        title={t("surface.MGR-02")}
+      />
+      <div className="pc-page__body">
+        <Card title={t("nav.reports")}>
+          <p className="pc-note">{t("common.unavailable")}</p>
+        </Card>
+      </div>
+    </div>
+  );
+}
+
 /**
  * MGR-02 management reports. Every tab is a scoped source-record view of the
  * sample data for the selected calendar period; totals come from the fixture
@@ -74,7 +101,7 @@ const TABS: ReadonlyArray<{ id: ReportTab; th: string; en: string }> = [
  * rows client-side as CSV — a local blob, no server export — and the inventory
  * and purchasing tabs add the derived transaction timelines.
  */
-export function ManagementReportsPage() {
+function FixtureManagementReports() {
   const { t } = useTranslation();
   const copy = useOpsCopy();
   const { locale } = useLocale();

@@ -1,3 +1,4 @@
+import { useTranslation } from "react-i18next";
 import { Link } from "react-router-dom";
 import { ROUTES } from "../../app/routes";
 import {
@@ -8,6 +9,7 @@ import {
   SampleBanner,
 } from "../../design/components";
 import { useLocale } from "../../i18n/LocaleProvider";
+import { nativeTransportEnabled } from "../../transport/native/flag";
 import { SurfaceIcon } from "../clinical/SurfaceIcon";
 import { useOpsCopy } from "../operations/ops-copy";
 import {
@@ -17,13 +19,48 @@ import {
   systemChecks,
 } from "../operations/system-gates";
 import { OpsNote, SourceNote } from "../operations/ops-ui";
+import { NativeAdminPage } from "./NativeAdminPage";
+
+export function AdminHomePage() {
+  return nativeTransportEnabled() ? <NativeAdminHome /> : <FixtureAdminHome />;
+}
+
+const ADMIN_LINKS = [
+  { to: ROUTES.adminUsers, label: "surface.ADM-02", icon: "users" },
+  { to: ROUTES.adminClinical, label: "surface.ADM-03", icon: "clipboard" },
+  { to: ROUTES.adminSettings, label: "surface.ADM-04", icon: "box" },
+  { to: ROUTES.adminSystem, label: "surface.ADM-05", icon: "pulse" },
+] as const;
+
+function NativeAdminHome() {
+  const { t } = useTranslation();
+
+  return (
+    <NativeAdminPage
+      surface="ADM-01"
+      testId="admin-home"
+      unavailableTitle="ops.v3.a41c7bdd18"
+    >
+      <nav className="pc-tilegrid" aria-label={t("surface.ADM-01")}>
+        {ADMIN_LINKS.map(({ to, label, icon }) => (
+          <Link className="pc-tile" to={to} key={to}>
+            <span className="pc-tile__icon">
+              <SurfaceIcon name={icon} />
+            </span>
+            <span className="pc-tile__label">{t(label)}</span>
+          </Link>
+        ))}
+      </nav>
+    </NativeAdminPage>
+  );
+}
 
 /**
  * ADM-01 setup overview. The readiness gate list renders each sample check with
  * its own status — unverified, extension required, or decision required — so the
  * page never flattens the eight rows into one "Unverified" chip.
  */
-export function AdminHomePage() {
+function FixtureAdminHome() {
   const copy = useOpsCopy();
   const { locale } = useLocale();
   const checks = systemChecks();

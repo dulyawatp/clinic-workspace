@@ -1264,6 +1264,41 @@ class Gateway:
                 names.append(name.strip())
         return names
 
+    def search_readable_patients(self, query, limit, offset):
+        """Permission-filtered bounded Patient search; never use raw SQL."""
+        if (
+            not isinstance(query, str)
+            or not isinstance(limit, int)
+            or isinstance(limit, bool)
+            or not 1 <= limit <= 100
+            or not isinstance(offset, int)
+            or isinstance(offset, bool)
+            or not 0 <= offset < 1000
+        ):
+            return None
+        # Escape SQL LIKE metacharacters so user input remains a literal term.
+        literal = query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        try:
+            rows = self.frappe.get_list(
+                PATIENT_DOCTYPE,
+                filters={"patient_name": ["like", f"%{literal}%"]},
+                fields=["name"],
+                order_by="name asc",
+                limit_start=offset,
+                limit_page_length=limit,
+            )
+        except Exception:
+            return None
+        if not isinstance(rows, (list, tuple)):
+            return None
+        names = []
+        for row in rows:
+            name = row.get("name") if hasattr(row, "get") else getattr(row, "name", None)
+            if not isinstance(name, str) or not name.strip():
+                return None
+            names.append(name.strip())
+        return names
+
     def native_appointment_doctor_practitioner(self, actor):
         """Resolve exactly one currently readable active practitioner for actor."""
         from clinic_ui.runtime.production_read_gateway import _projected_fields_readable
@@ -1765,22 +1800,38 @@ class Gateway:
             self._encounter_read_denied()
         return meta
 
-    def _production_encounter_patient_ref(self, patient):
+    def _production_patient_ref_optional(self, patient):
+        """Return an opaque ref only when current Patient detail is readable.
+
+        Unlike the encounter-facing strict wrapper, this projection never calls
+        ``frappe.throw``. Its helpers use permission predicates and return
+        ``False``/``None`` on refusal, so a skipped search candidate cannot add
+        a message to Frappe's successful response metadata.
+        """
         from clinic_ui.core import production_patient_ref
         from clinic_ui.endpoints import production_read
         from clinic_ui.runtime.production_read_gateway import exact_readable, patient_creation
 
         if not exact_readable(self, "Patient", patient) or self.native_patient_can_read(patient) is not True:
-            self._encounter_read_denied()
+            return None
         if self.native_patient_view(patient) is None:
-            self._encounter_read_denied()
+            return None
         creation = patient_creation(self, patient)
+        if creation is None:
+            return None
         try:
             return production_patient_ref.encode(
                 production_read.patient_ref_key(self), self.site, patient, creation
             )
         except ValueError:
+            return None
+
+    def _production_encounter_patient_ref(self, patient):
+        """Strict encounter wrapper; preserve denial behavior for callers."""
+        patient_ref = self._production_patient_ref_optional(patient)
+        if patient_ref is None:
             self._encounter_read_denied()
+        return patient_ref
 
     def _encounter_summary(self, row, production=False):
         patient = self._row_value(row, "patient")

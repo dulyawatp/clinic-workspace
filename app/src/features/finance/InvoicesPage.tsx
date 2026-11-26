@@ -15,6 +15,7 @@ import {
 } from "../../fixtures/data-authored";
 import { coreData } from "../../fixtures/data";
 import { useLocale } from "../../i18n/LocaleProvider";
+import { nativeTransportEnabled } from "../../transport/native/flag";
 import { useOpsCopy } from "../operations/ops-copy";
 import {
   allInvoices,
@@ -33,6 +34,7 @@ import {
   useOpsFormat,
 } from "../operations/ops-ui";
 import { InvoiceSubmitForm } from "./finance-write";
+import { NativeCashierInvoicesPage } from "./NativeCashierInvoicesPage";
 
 const TONES = {
   draft: "neutral",
@@ -45,6 +47,10 @@ const TONES = {
 const FILTERS = ["all", "outstanding", "draft", "unpaid", "partial", "paid", "cancelled"] as const;
 type InvoiceFilter = (typeof FILTERS)[number];
 
+export function InvoicesPage() {
+  return nativeTransportEnabled() ? <NativeCashierInvoicesPage /> : <FixtureInvoicesPage />;
+}
+
 /**
  * CAS-02 invoices. The list shows every sample document, including the authored
  * draft and cancelled invoices, because a cashier has to see what must not be
@@ -52,7 +58,7 @@ type InvoiceFilter = (typeof FILTERS)[number];
  * from the fixture totals; the discount and refund controls are designed
  * controls in an explicit not-connected state (no request is sent).
  */
-export function InvoicesPage() {
+function FixtureInvoicesPage() {
   const { t } = useTranslation();
   const copy = useOpsCopy();
   const { locale } = useLocale();

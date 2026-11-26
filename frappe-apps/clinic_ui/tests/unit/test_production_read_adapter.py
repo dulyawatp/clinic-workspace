@@ -10,6 +10,7 @@ from clinic_ui.core import production_enrollment, production_patient_ref
 from clinic_ui.core.epoch import session_epoch
 from clinic_ui.endpoints import appointments, directory, patients, session
 from clinic_ui.runtime import production_read_gateway
+from clinic_ui.runtime.frappe_gateway import Gateway
 from .fake_gateway import Denied, FakeGateway, SECRET, session_view, settings
 from .test_endpoints_patient_view import DETAIL
 
@@ -681,45 +682,7 @@ class ProductionReadTests(unittest.TestCase):
             self.assertNotIn("patient_display_name", appointments.appointment_detail(fake, "APT-1"))
             name.assert_not_called()
 
-    def test_checkin_probe_rejects_unknown_or_unsafe_evidence(self):
-        fake = gateway()
-        fake.frappe.conf = {}
-        fake.frappe.session = SimpleNamespace(user="staff")
-        fake.frappe.get_doc = lambda *_: SimpleNamespace(name="APT-1")
-        fake.frappe.has_permission = lambda *args, **kwargs: True
-        fake.native_appointment_boundary_problem = lambda: None
-        fake.healthcare_appointment_side_effects_unsafe = lambda: False
-        fake._checkin_profile_snapshot = lambda: {
-            "clinic_photos_installed": True,
-            "checkin_whitelisted_override": ("clinic_photos.visit.checkin.check_in_appointment",),
-        }
-        photos = SimpleNamespace(enabled_for_site=lambda *_: True)
-        with patch.dict(sys.modules, {"clinic_photos": SimpleNamespace(),
-                                     "clinic_photos.visit": SimpleNamespace(),
-                                     "clinic_photos.visit.runtime": photos}):
-            self.assertTrue(production_read_gateway.production_checkin_ready(fake, "APT-1"))
-            for name, replacement in (
-                ("has_permission", lambda *a, **k: None),
-                ("has_permission", lambda *a, **k: False),
-            ):
-                with patch.object(fake.frappe, name, replacement):
-                    self.assertFalse(production_read_gateway.production_checkin_ready(fake, "APT-1"))
-            for name, result in (("native_appointment_boundary_problem", "drift"),
-                                 ("healthcare_appointment_side_effects_unsafe", None),
-                                 ("healthcare_appointment_side_effects_unsafe", True),
-                                 ("_checkin_profile_snapshot", {"clinic_photos_installed": False, "checkin_whitelisted_override": ()}),
-                                 ("_checkin_profile_snapshot", {"clinic_photos_installed": True, "checkin_whitelisted_override": ("other",)})):
-                with patch.object(fake, name, return_value=result):
-                    self.assertFalse(production_read_gateway.production_checkin_ready(fake, "APT-1"))
-            photos.enabled_for_site = lambda *_: None
-            self.assertFalse(production_read_gateway.production_checkin_ready(fake, "APT-1"))
-            photos.enabled_for_site = lambda *_: True
-            with patch.object(fake.frappe, "get_doc", side_effect=RuntimeError("unavailable")):
-                self.assertFalse(production_read_gateway.production_checkin_ready(fake, "APT-1"))
-            with patch.object(fake.frappe, "get_doc", return_value=SimpleNamespace(name="OTHER")):
-                self.assertFalse(production_read_gateway.production_checkin_ready(fake, "APT-1"))
-
-    def test_production_checkin_requires_independent_reception_gate_and_safe_probes(self):
+    def test_production_detail_never_advertises_legacy_raw_checkin(self):
         fake = gateway(clinic_ui_production_checkin_enabled=True,
                        clinic_ui_production_role_map={"REC": ["Reception"]})
         fake.current_session = session_view(roles=("Reception",))
@@ -728,14 +691,13 @@ class ProductionReadTests(unittest.TestCase):
                "appointment_time": "09:30:00", "status": "Open",
                "modified": "2026-11-22T09:00:00"}
         fake.appointment_detail_map = {"APT-1": row}
-        with patch.object(production_enrollment, "verify_production_enrollment", return_value=True), \
-             patch.object(production_read_gateway, "production_checkin_ready", return_value=True, create=True):
-            self.assertIs(appointments.appointment_detail(fake, "APT-1")["native_checkin_enabled"], True)
+        with patch.object(production_enrollment, "verify_production_enrollment", return_value=True):
+            self.assertIs(appointments.appointment_detail(fake, "APT-1")["native_checkin_enabled"], False)
             fake._settings["clinic_ui_production_checkin_enabled"] = 1
             self.assertIs(appointments.appointment_detail(fake, "APT-1")["native_checkin_enabled"], False)
             fake._settings["clinic_ui_production_checkin_enabled"] = True
             fake._settings["clinic_ui_production_booking_enabled"] = False
-            self.assertIs(appointments.appointment_detail(fake, "APT-1")["native_checkin_enabled"], True)
+            self.assertIs(appointments.appointment_detail(fake, "APT-1")["native_checkin_enabled"], False)
             fake._settings["clinic_ui_production_role_map"] = {"DOC": ["Reception"]}
             self.assertIs(appointments.appointment_detail(fake, "APT-1")["native_checkin_enabled"], False)
 
@@ -991,3 +953,106 @@ class ProductionReadTests(unittest.TestCase):
             fake.frappe.get_list = lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError())
             with self.assertRaises(Denied):
                 patients.view(fake, patient_ref("PAT-1"))
+
+    def test_patient_search_uses_bounded_permission_filtered_literal_query(self):
+        fake = Gateway()
+        calls = []
+        fake._frappe = SimpleNamespace(
+            get_list=lambda doctype, **kwargs: (
+                calls.append((doctype, kwargs)) or [{"name": "PAT-1"}]
+            )
+        )
+        self.assertEqual(
+            fake.search_readable_patients(r"a%_b\\c", 21, 40), ["PAT-1"]
+        )
+        doctype, kwargs = calls[0]
+        self.assertEqual(doctype, "Patient")
+        self.assertEqual(
+            kwargs,
+            {
+                "filters": {"patient_name": ["like", r"%a\%\_b\\\\c%"]},
+                "fields": ["name"],
+                "order_by": "name asc",
+                "limit_start": 40,
+                "limit_page_length": 21,
+            },
+        )
+        self.assertNotIn("ignore_permissions", kwargs)
+        self.assertNotIn("ignore_user_permissions", kwargs)
+
+    def test_patient_search_rejects_bad_bounds_and_bad_query_results(self):
+        fake = Gateway()
+        calls = []
+        fake._frappe = SimpleNamespace(
+            get_list=lambda *args, **kwargs: calls.append((args, kwargs)) or [{"name": ""}]
+        )
+        self.assertIsNone(fake.search_readable_patients("x", 101, 0))
+        self.assertIsNone(fake.search_readable_patients("x", 1, 1000))
+        self.assertEqual(calls, [])
+        self.assertIsNone(fake.search_readable_patients("x", 1, 0))
+
+    def _patient_reference_gateway(self):
+        class PermissionDenied(Exception):
+            pass
+
+        local = SimpleNamespace(site="client.example", response={"message_log": []})
+
+        def throw(message, exception_type):
+            local.response["message_log"].append(message)
+            raise exception_type(message)
+
+        fake = Gateway()
+        fake._site_config = {
+            "clinic_ui_production_patient_ref_key":
+                base64.urlsafe_b64encode(REF_KEY).rstrip(b"=").decode("ascii")
+        }
+        fake._frappe = SimpleNamespace(
+            local=local,
+            PermissionError=PermissionDenied,
+            throw=throw,
+        )
+        return fake
+
+    def test_optional_patient_reference_denial_does_not_emit_frappe_message(self):
+        fake = self._patient_reference_gateway()
+        with patch.object(production_read_gateway, "exact_readable", return_value=True), \
+             patch.object(fake, "native_patient_can_read", return_value=True), \
+             patch.object(fake, "native_patient_view", return_value=None), \
+             patch.object(production_read_gateway, "patient_creation", return_value=CREATION), \
+             patch("clinic_ui.endpoints.production_read.patient_ref_key", return_value=REF_KEY):
+            self.assertIsNone(fake._production_patient_ref_optional("PAT-1"))
+        self.assertEqual(fake.frappe.local.response, {"message_log": []})
+
+    def test_optional_patient_reference_propagates_unexpected_adapter_error(self):
+        fake = self._patient_reference_gateway()
+        with patch.object(production_read_gateway, "exact_readable", return_value=True), \
+             patch.object(fake, "native_patient_can_read", return_value=True), \
+             patch.object(fake, "native_patient_view", side_effect=RuntimeError("adapter failed")):
+            with self.assertRaisesRegex(RuntimeError, "adapter failed"):
+                fake._production_patient_ref_optional("PAT-1")
+        self.assertEqual(fake.frappe.local.response, {"message_log": []})
+
+    def test_strict_encounter_reference_still_denies_and_success_is_unchanged(self):
+        fake = self._patient_reference_gateway()
+        with patch.object(production_read_gateway, "exact_readable", return_value=True), \
+             patch.object(fake, "native_patient_can_read", return_value=True), \
+             patch.object(fake, "native_patient_view", return_value=None):
+            with self.assertRaises(fake.frappe.PermissionError):
+                fake._production_encounter_patient_ref("PAT-1")
+        self.assertEqual(
+            fake.frappe.local.response["message_log"], ["Not permitted"]
+        )
+
+        fake.frappe.local.response["message_log"].clear()
+        with patch.object(production_read_gateway, "exact_readable", return_value=True), \
+             patch.object(fake, "native_patient_can_read", return_value=True), \
+             patch.object(fake, "native_patient_view", return_value=dict(DETAIL)), \
+             patch.object(production_read_gateway, "patient_creation", return_value=CREATION), \
+             patch("clinic_ui.endpoints.production_read.patient_ref_key", return_value=REF_KEY):
+            reference = fake._production_encounter_patient_ref("PAT-1")
+        self.assertEqual(
+            reference, production_patient_ref.encode(
+                REF_KEY, "client.example", "PAT-1", CREATION
+            )
+        )
+        self.assertEqual(fake.frappe.local.response, {"message_log": []})

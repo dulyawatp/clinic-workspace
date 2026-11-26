@@ -25,6 +25,14 @@ import { LanguageToggle } from "../shell/LanguageToggle";
 import { SearchPage } from "./SearchPage";
 import * as patientSearch from "./usePatientSearch";
 
+const searchNativeDirectory = vi.hoisted(() => vi.fn());
+vi.mock("../../transport/native/directory", async (importOriginal) => ({
+  ...(await importOriginal<
+    typeof import("../../transport/native/directory")
+  >()),
+  searchNativeDirectory,
+}));
+
 const row = {
   id: "fixture-search",
   hn: "FX-SEARCH",
@@ -54,6 +62,7 @@ afterEach(() => {
   vi.useRealTimers();
   vi.unstubAllEnvs();
   vi.restoreAllMocks();
+  searchNativeDirectory.mockReset();
   sessionStorage.removeItem(RETURN_TO_KEY);
 });
 
@@ -61,14 +70,35 @@ function openNativeSearch(
   role: RoleCode,
   caps: CapabilityMap = { "read.patient": "read_only" },
   presentationCaps?: CapabilityMap,
+  production = true,
 ) {
   vi.stubEnv("VITE_CLINIC_NATIVE", "1");
   const usePatientSearch = vi.spyOn(patientSearch, "usePatientSearch");
   const proxyRead = vi.fn(() => HttpResponse.json({ items: [row], total: 1 }));
-  server.use(http.get(NATIVE_BOOTSTRAP, () => nativeSession(role, caps)));
+  server.use(
+    http.get(NATIVE_BOOTSTRAP, () =>
+      production
+        ? HttpResponse.json({
+            message: {
+              mode: "live",
+              sessionEpoch: "production-test",
+              user: {
+                id: `native|${role}`,
+                displayName: `Native ${role}`,
+                roles: [role],
+              },
+              eligibleWorkspaces: [role],
+              capabilities: caps,
+              csrfToken: "native-csrf",
+            },
+          })
+        : nativeSession(role, caps),
+    ),
+  );
   renderWithFixtures(
     <>
       <LanguageToggle />
+      <Controls />
       <Routes>
         <Route
           path={ROUTES.search}
@@ -90,6 +120,7 @@ function openNativeSearch(
   return function expectNoSearch() {
     expect(usePatientSearch).not.toHaveBeenCalled();
     expect(proxyRead).not.toHaveBeenCalled();
+    expect(searchNativeDirectory).not.toHaveBeenCalled();
     expect(screen.queryByRole("searchbox")).not.toBeInTheDocument();
     expect(screen.queryByRole("table")).not.toBeInTheDocument();
     expect(screen.queryByText(row.fullName)).not.toBeInTheDocument();
@@ -100,27 +131,35 @@ function openNativeSearch(
 }
 
 it.each(["DOC", "REC", "NUR"] as const)(
-  "native direct search tells %s in Thai and English that live search is unavailable without a directory link",
+  "native search offers only explicit name search in Thai and English for %s",
   async (role) => {
-    const expectNoSearch = openNativeSearch(role);
+    const user = userEvent.setup();
+    openNativeSearch(role);
     expect(
-      await screen.findByRole("heading", {
-        name: "ยังไม่สามารถค้นหาผู้ป่วยจากข้อมูลจริงได้",
-      }),
+      await screen.findByRole("searchbox", { name: "ชื่อผู้ป่วย" }),
     ).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "EN" }));
+    const input = await screen.findByRole("searchbox", {
+      name: "Patient name",
+    });
+    await user.type(input, "Somchai");
     expect(screen.queryByRole("link")).not.toBeInTheDocument();
-    expectNoSearch();
-
-    await userEvent.click(screen.getByRole("button", { name: "EN" }));
     expect(
-      await screen.findByRole("heading", {
-        name: "Live patient search is unavailable",
-      }),
-    ).toBeVisible();
-    expect(screen.queryByRole("link")).not.toBeInTheDocument();
-    expectNoSearch();
+      screen.queryByText(/mobile number|phone or ID/i),
+    ).not.toBeInTheDocument();
+    expect(searchNativeDirectory).not.toHaveBeenCalled();
   },
 );
+
+it("leaves legacy native search unavailable with no request", async () => {
+  const expectNoSearch = openNativeSearch("REC", undefined, undefined, false);
+  expect(
+    await screen.findByRole("heading", {
+      name: "ยังไม่สามารถค้นหาผู้ป่วยจากข้อมูลจริงได้",
+    }),
+  ).toBeVisible();
+  expectNoSearch();
+});
 
 it.each([
   { role: "ADM", caps: { "read.patient": "read_only" } },
@@ -132,11 +171,161 @@ it.each([
     const expectNoSearch = openNativeSearch(role, caps);
     expect(
       await screen.findByRole("heading", {
-        name: "ยังไม่สามารถค้นหาผู้ป่วยจากข้อมูลจริงได้",
+        name: "ไม่มีสิทธิ์เข้าถึงหน้านี้",
       }),
     ).toBeVisible();
     expect(screen.queryByRole("link")).not.toBeInTheDocument();
     expectNoSearch();
+  },
+);
+
+it("native search sends a trimmed name and zero-based pages without storing the term in the URL", async () => {
+  const user = userEvent.setup();
+  const id = "cpr1_opaque_record_01";
+  const transport = await vi.importActual<
+    typeof import("../../transport/native/directory")
+  >("../../transport/native/directory");
+  searchNativeDirectory.mockImplementation(transport.searchNativeDirectory);
+  const reads: unknown[] = [];
+  server.use(
+    http.post(
+      "/api/method/clinic_ui.api.directory.search_patients",
+      async ({ request }) => {
+        const body = await request.json();
+        reads.push(body);
+        expect(new URL(request.url).search).toBe("");
+        return HttpResponse.json({
+          message:
+            reads.length === 1
+              ? {
+                  items: [
+                    {
+                      workspace_patient_id: id,
+                      display_name: "Somchai Example",
+                    },
+                  ],
+                  has_more: true,
+                }
+              : { items: [], has_more: false },
+        });
+      },
+    ),
+  );
+  openNativeSearch("REC");
+  await user.click(screen.getByRole("button", { name: "EN" }));
+  const input = await screen.findByRole("searchbox", { name: "Patient name" });
+  await user.type(input, "  Somchai  ");
+  expect(searchNativeDirectory).not.toHaveBeenCalled();
+  await user.click(screen.getByRole("button", { name: "Search" }));
+
+  const link = await screen.findByRole("link", { name: "Somchai Example" });
+  expect(link).toHaveAttribute("href", ROUTES.patient(id));
+  expect(screen.getByRole("region", { name: "Results" })).toHaveFocus();
+  expect(searchNativeDirectory).toHaveBeenNthCalledWith(
+    1,
+    "Somchai",
+    0,
+    expect.any(AbortSignal),
+  );
+  expect(screen.queryByText(id)).not.toBeInTheDocument();
+  expect(location.pathname + location.search).toBe(ROUTES.search);
+  expect(sessionStorage.getItem(RETURN_TO_KEY) ?? "").not.toContain("Somchai");
+
+  await user.click(screen.getByRole("button", { name: "Next" }));
+  expect(await screen.findByText("No matching records.")).toBeVisible();
+  expect(searchNativeDirectory).toHaveBeenNthCalledWith(
+    2,
+    "Somchai",
+    1,
+    expect.any(AbortSignal),
+  );
+  expect(reads).toEqual([
+    { query: "Somchai", page: 0 },
+    { query: "Somchai", page: 1 },
+  ]);
+  expect(screen.queryByRole("link")).not.toBeInTheDocument();
+  expect(screen.queryByText(/Page 2 of/i)).not.toBeInTheDocument();
+});
+
+it.each([
+  ["FORBIDDEN", "Permission denied"],
+  ["AUTH_EXPIRED", "Your session expired. Sign in again."],
+  ["UPSTREAM_UNAVAILABLE", "Live patient search is unavailable"],
+] as const)(
+  "native search distinguishes %s from a successful empty result",
+  async (code, title) => {
+    const user = userEvent.setup();
+    searchNativeDirectory.mockRejectedValue({
+      code,
+      retryable: code === "UPSTREAM_UNAVAILABLE",
+    });
+    openNativeSearch("NUR");
+    await user.click(screen.getByRole("button", { name: "EN" }));
+    await user.type(await screen.findByRole("searchbox"), "Somchai{Enter}");
+    expect(await screen.findByRole("heading", { name: title })).toBeVisible();
+    expect(screen.queryByText("No matching records.")).not.toBeInTheDocument();
+    expect(screen.queryByRole("link")).not.toBeInTheDocument();
+  },
+);
+
+it.each([
+  {
+    change: "identity",
+    role: "REC",
+    epoch: "replacement",
+    userId: "replacement",
+  },
+  { change: "workspace", role: "NUR", epoch: "production-test", userId: "REC" },
+])(
+  "native search cancels an in-flight page and clears the term on $change change",
+  async ({ role, epoch, userId }) => {
+    const user = userEvent.setup();
+    let complete!: (result: unknown) => void;
+    searchNativeDirectory.mockReturnValue(
+      new Promise((resolve) => {
+        complete = resolve;
+      }),
+    );
+    openNativeSearch("REC");
+    await user.type(await screen.findByRole("searchbox"), "Somchai{Enter}");
+    await waitFor(() => expect(searchNativeDirectory).toHaveBeenCalledOnce());
+    const signal = searchNativeDirectory.mock.calls[0]?.[2] as
+      | AbortSignal
+      | undefined;
+    if (!signal)
+      throw new Error("Expected an abort signal for the native search");
+    expect(signal.aborted).toBe(false);
+    server.use(
+      http.get(NATIVE_BOOTSTRAP, () =>
+        HttpResponse.json({
+          message: {
+            mode: "live",
+            sessionEpoch: epoch,
+            user: {
+              id: `native|${userId}`,
+              displayName: "Replacement",
+              roles: [role],
+            },
+            eligibleWorkspaces: [role],
+            capabilities: { "read.patient": "read_only" },
+            csrfToken: "native-replacement-csrf",
+          },
+        }),
+      ),
+    );
+    await user.click(screen.getByRole("button", { name: "Refresh session" }));
+    await waitFor(() => expect(signal.aborted).toBe(true));
+    await act(async () => {
+      complete({
+        items: [
+          { workspace_patient_id: "cpr1_stale", display_name: "Stale patient" },
+        ],
+        has_more: false,
+      });
+    });
+    expect(screen.getByRole("searchbox")).toHaveValue("");
+    expect(screen.queryByText("Stale patient")).not.toBeInTheDocument();
+    expect(searchNativeDirectory).toHaveBeenCalledOnce();
   },
 );
 

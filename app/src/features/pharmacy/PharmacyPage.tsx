@@ -3,14 +3,15 @@ import { useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Link } from "react-router-dom";
 import { z } from "zod";
-import { useSession } from "../../app/SessionProvider";
-import { type AppError, toI18nKey } from "../../domain/errors";
-import { mapHttpError } from "../../transport/error-map";
-import { assertLegacyRoute } from "../../transport/native/legacy";
 import { ROUTES } from "../../app/routes";
-import { SampleBanner } from "../../design/components";
+import { useSession } from "../../app/SessionProvider";
+import { Card, SampleBanner } from "../../design/components";
+import { type AppError, toI18nKey } from "../../domain/errors";
 import { opsData } from "../../fixtures/data-ops";
 import { useLocale } from "../../i18n/LocaleProvider";
+import { mapHttpError } from "../../transport/error-map";
+import { nativeTransportEnabled } from "../../transport/native/flag";
+import { assertLegacyRoute } from "../../transport/native/legacy";
 import { PageHeader } from "../../ui/PageHeader";
 import { StatePanel } from "../../ui/StatePanel";
 import { SurfaceIcon } from "../clinical/SurfaceIcon";
@@ -86,6 +87,64 @@ async function fetchStock(signal: AbortSignal) {
 }
 
 export function PharmacyPage() {
+  return nativeTransportEnabled() ? (
+    <NativePharmacyHome />
+  ) : (
+    <LegacyPharmacyPage />
+  );
+}
+
+const NATIVE_STOCK_LINKS = [
+  { to: ROUTES.pharmacyItems, label: "nav.items", icon: "box" },
+  { to: ROUTES.pharmacyBatches, label: "nav.batches", icon: "flask" },
+  { to: ROUTES.pharmacyBalances, label: "nav.balances", icon: "pulse" },
+  { to: ROUTES.pharmacyMovements, label: "nav.movements", icon: "clipboard" },
+  {
+    to: ROUTES.pharmacyPurchasing,
+    label: "nav.purchasing",
+    icon: "check-circle",
+  },
+  { to: ROUTES.pharmacyReceive, label: "nav.receive", icon: "download" },
+] as const;
+
+function NativePharmacyHome() {
+  const { t } = useTranslation();
+  const copy = useOpsCopy();
+  const { status, session } = useSession();
+  const canViewPharmacy =
+    status === "authenticated" && session?.user.roles.includes("PHA");
+
+  return (
+    <>
+      <PageHeader title={t("pharmacy.title")} />
+      <div className="shell-page-body">
+        {status === "loading" ? (
+          <StatePanel kind="loading" title={t("common.loading")} />
+        ) : !canViewPharmacy ? (
+          <StatePanel kind="permission-denied" title={t("state.denied.title")} />
+        ) : (
+          <>
+            <nav className="pc-tilegrid" aria-label={t("nav.group.stock")}>
+              {NATIVE_STOCK_LINKS.map(({ to, label, icon }) => (
+                <Link className="pc-tile" to={to} key={to}>
+                  <span className="pc-tile__icon">
+                    <SurfaceIcon name={icon} />
+                  </span>
+                  <span className="pc-tile__label">{t(label)}</span>
+                </Link>
+              ))}
+            </nav>
+            <Card title={copy("ภาพรวมปัจจุบัน", "Current snapshot")}>
+              <p className="pc-note">{t("common.unavailable")}</p>
+            </Card>
+          </>
+        )}
+      </div>
+    </>
+  );
+}
+
+function LegacyPharmacyPage() {
   const { t } = useTranslation();
   const copy = useOpsCopy();
   const { locale } = useLocale();

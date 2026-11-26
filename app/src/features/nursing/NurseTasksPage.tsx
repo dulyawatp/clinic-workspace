@@ -13,6 +13,7 @@ import type { NurseAssignment } from "../../fixtures/data-clinical";
 import { translateClinicalText } from "../../i18n";
 import { formatDateTime } from "../../i18n/format";
 import { useLocale } from "../../i18n/LocaleProvider";
+import { nativeTransportEnabled } from "../../transport/native/flag";
 import { LabStatusBadge } from "../clinical/LabPanels";
 import {
   labRequestsForPatient,
@@ -22,6 +23,7 @@ import {
   patientLabel,
   practitionerLabel,
 } from "../clinical/sample-scope";
+import { NativeNursingUnavailable } from "./NativeNursingUnavailable";
 
 type TaskTab = "vitals" | "prep" | "aftercare" | "lab";
 
@@ -67,12 +69,20 @@ function tabOf(value: string | null): TaskTab {
   return TABS.find((tab) => tab === value) ?? "vitals";
 }
 
+export function NurseTasksPage() {
+  return nativeTransportEnabled() ? (
+    <NativeNursingUnavailable surface="NUR-02" />
+  ) : (
+    <SampleNurseTasksPage />
+  );
+}
+
 /**
  * NUR-02 nursing tasks. Vitals, preparation, aftercare and lab dispatch are
  * designed forms over the authored assignment row; every save is a local demo
  * acknowledgement and says that nothing is sent to a server.
  */
-export function NurseTasksPage() {
+function SampleNurseTasksPage() {
   const { t } = useTranslation();
   const { locale } = useLocale();
   const [params, setParams] = useSearchParams();

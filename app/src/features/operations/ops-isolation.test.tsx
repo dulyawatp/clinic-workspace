@@ -1,7 +1,8 @@
-import { screen } from "@testing-library/react";
+import { screen, within } from "@testing-library/react";
 import { HttpResponse, http } from "msw";
 import type { ReactElement } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { ROUTES } from "../../app/routes";
 import type { RoleCode } from "../../domain/capability";
 import { AdminClinicalPage } from "../admin/AdminClinicalPage";
 import { AdminHomePage } from "../admin/AdminHomePage";
@@ -36,7 +37,6 @@ const surfaces: ReadonlyArray<{
   { name: "PHA-05", role: "PHA", testId: "pharmacy-receive", ui: () => <PharmacyReceivePage /> },
   { name: "PHA-07", role: "PHA", testId: "pharmacy-purchasing", ui: () => <PharmacyPurchasingPage /> },
   { name: "CAS-01", role: "CAS", testId: "cashier-page", ui: () => <CashierPage /> },
-  { name: "CAS-02", role: "CAS", testId: "invoices-page", ui: () => <InvoicesPage /> },
   { name: "MGR-01", role: "MGR", testId: "management-page", ui: () => <ManagementHomePage /> },
   { name: "MGR-02", role: "MGR", testId: "management-reports", ui: () => <ManagementReportsPage /> },
   { name: "ADM-01", role: "ADM", testId: "admin-home", ui: () => <AdminHomePage /> },
@@ -46,9 +46,9 @@ const surfaces: ReadonlyArray<{
   { name: "ADM-05", role: "ADM", testId: "admin-system", ui: () => <AdminSystemPage /> },
 ];
 
-describe("design surfaces have no transport", () => {
+describe("operations surfaces with no surface transport", () => {
   it.each(surfaces)(
-    "$name renders from fixtures without a read or write request",
+    "$name renders without a read or write after session bootstrap",
     async ({ role, testId, ui }) => {
       vi.stubEnv("VITE_CLINIC_NATIVE", "1");
       server.use(
@@ -69,6 +69,52 @@ describe("design surfaces have no transport", () => {
       }
     },
   );
+});
+
+it("CAS-02 native Invoices reads only submitted Sales Invoices with an outstanding balance", async () => {
+  vi.stubEnv("VITE_CLINIC_NATIVE", "1");
+  const salesInvoice = "/api/resource/Sales%20Invoice";
+  const invoiceId = "SINV-ISOLATION-01";
+  server.use(
+    http.get(NATIVE_BOOTSTRAP, () => nativeSession("CAS", {})),
+    http.get(salesInvoice, ({ request }) => {
+      const params = new URL(request.url).searchParams;
+      expect(JSON.parse(params.get("filters") ?? "null")).toEqual([
+        ["docstatus", "=", 1],
+        ["outstanding_amount", ">", 0],
+      ]);
+      return HttpResponse.json({
+        data: [{
+          name: invoiceId,
+          customer: "CUST-ISOLATION-01",
+          posting_date: "2026-11-25",
+          currency: "THB",
+          grand_total: 650,
+          outstanding_amount: 300,
+          docstatus: 1,
+        }],
+      });
+    }),
+  );
+  const fetchSpy = vi.spyOn(globalThis, "fetch");
+  const posts = postSpy();
+  try {
+    renderWithFixtures(<InvoicesPage />, { role: "CAS", path: ROUTES.invoices });
+    const table = await screen.findByRole("table", {
+      name: /ใบแจ้งหนี้ที่มียอดค้างชำระ|Unpaid invoices/,
+    });
+    expect(within(table).getByText(invoiceId)).toBeVisible();
+    expect(within(table).getAllByRole("row")).toHaveLength(2);
+    expect(screen.queryByText(/ข้อมูลตัวอย่าง|Demo data/)).not.toBeInTheDocument();
+    expect(screen.queryByTestId("invoice-write-form")).not.toBeInTheDocument();
+    expect(fetchSpy.mock.calls.map(([url, init]) => [
+      String(url).split("?")[0],
+      init?.method ?? "GET",
+    ])).toEqual([[NATIVE_BOOTSTRAP, "GET"], [salesInvoice, "GET"]]);
+    expect(posts.posts).toEqual([]);
+  } finally {
+    posts.stop();
+  }
 });
 
 describe("APP-04 integration-status truth", () => {

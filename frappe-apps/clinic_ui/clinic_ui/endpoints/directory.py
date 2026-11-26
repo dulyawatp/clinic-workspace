@@ -40,8 +40,14 @@ so no partial collision set is trusted.
 from collections import Counter
 
 from clinic_ui.core import dto, patient_alias, patient_write
-from clinic_ui.core.policy import DIRECTORY_ROLE_CODES
-from clinic_ui.endpoints import aliases, common
+from clinic_ui.core.policy import DIRECTORY_ROLE_CODES, PATIENT_VIEW_ROLE_CODES
+from clinic_ui.endpoints import aliases, common, production_read
+
+SEARCH_PAGE_SIZE = 20
+SEARCH_MAX_PAGE = 49
+SEARCH_SCAN_BATCH = 100
+SEARCH_MAX_SCAN = 1000
+SEARCH_MAX_QUERY_LENGTH = 80
 
 # Hard bound on the permission-aware native slice. The combined response is
 # further clamped to ``dto.MAX_DIRECTORY_ITEMS``.
@@ -217,3 +223,69 @@ def synthetic_patients(gateway):
         return dto.build_directory(items)
     except ValueError:
         gateway.deny()
+
+
+def search_patients(gateway, query, page=0):
+    """Search at most the first 1000 permission-filtered matches.
+
+    ``has_more`` means an additional row was independently verified readable
+    and projectable. The bounded scan can omit later matches; a false value
+    does not claim the site has no further matching Patients.
+    """
+    common.begin(gateway)
+    if production_read.authorize_if_selected(
+        gateway, PATIENT_VIEW_ROLE_CODES, begun=True
+    ) is None:
+        gateway.deny()
+    if (
+        not isinstance(query, str)
+        or not query.strip()
+        or query != query.strip()
+        or len(query) > SEARCH_MAX_QUERY_LENGTH
+        or any(ord(char) < 32 or ord(char) == 127 for char in query)
+        or isinstance(page, bool)
+        or not isinstance(page, int)
+        or page < 0
+        or page > SEARCH_MAX_PAGE
+    ):
+        gateway.deny()
+
+    # Frappe masks projected fields after SQL filtering; refuse before the
+    # query so a masked name cannot be used as a search oracle.
+    from clinic_ui.runtime.production_read_gateway import _projected_fields_readable
+
+    if not _projected_fields_readable(gateway, "Patient", ("patient_name",)):
+        gateway.deny()
+    start = page * SEARCH_PAGE_SIZE
+    end = start + SEARCH_PAGE_SIZE
+    verified = []
+    offset = 0
+    while offset < SEARCH_MAX_SCAN and len(verified) <= end:
+        limit = min(SEARCH_SCAN_BATCH, SEARCH_MAX_SCAN - offset)
+        rows = gateway.search_readable_patients(query, limit, offset)
+        if rows is None:
+            gateway.deny()
+        if len(rows) > limit:
+            gateway.deny()
+        for native_id in rows:
+            # Query filters are not authority: perform the exact native read
+            # and field projection checks before counting a row or continuing.
+            display_name = gateway.native_patient_display_name(native_id)
+            if display_name is None:
+                continue
+            patient_ref = gateway._production_patient_ref_optional(native_id)
+            if patient_ref is None:
+                continue
+            verified.append({
+                "workspace_patient_id": patient_ref,
+                "display_name": display_name,
+            })
+            if len(verified) > end:
+                break
+        offset += len(rows)
+        if len(rows) < limit:
+            break
+    return {
+        "items": verified[start:end],
+        "has_more": len(verified) > end,
+    }

@@ -7,11 +7,15 @@ import { ROUTES } from "../../app/routes";
 import { useSession } from "../../app/SessionProvider";
 import { useLocale } from "../../i18n/LocaleProvider";
 import { server } from "../../test/msw/server";
+import { NATIVE_BOOTSTRAP, nativeSession } from "../../test/network-spy";
 import { renderWithFixtures } from "../../test/render";
 import { navFor } from "../shell/nav";
 import { PharmacyPage } from "./PharmacyPage";
 
-afterEach(() => vi.restoreAllMocks());
+afterEach(() => {
+  vi.unstubAllEnvs();
+  vi.restoreAllMocks();
+});
 
 const item = {
   item_code: "S-1",
@@ -175,11 +179,66 @@ it("shows the labeled sample dashboard for fixture PHA without fetching live sto
   ).toBeVisible();
   const movements = screen.getByRole("region", { name: "การเคลื่อนไหวล่าสุด" });
   expect(within(movements).getByText("หน้ากากอนามัย (กล่อง)")).toBeVisible();
+  expect(document.querySelector("[data-stock-kpi]")).toBeInTheDocument();
   expect(screen.queryByRole("heading", { name: "รายการสินค้า" })).toBeNull();
   expect(screen.queryByText("ไม่มีสิทธิ์เข้าถึงหน้านี้")).toBeNull();
   expect(requests.mock.calls.map(([url]) => url)).not.toContain(
     "/api/live/synthetic-stock",
   );
+});
+
+it("native PHA-01 links to existing stock routes without sample quantities or requests after bootstrap", async () => {
+  vi.stubEnv("VITE_CLINIC_NATIVE", "1");
+  server.use(http.get(NATIVE_BOOTSTRAP, () => nativeSession("PHA", {})));
+  const fetchSpy = vi.spyOn(globalThis, "fetch");
+  renderWithFixtures(
+    <>
+      <Language />
+      <PharmacyPage />
+    </>,
+    { role: "PHA", path: ROUTES.pharmacy },
+  );
+  await userEvent.click(screen.getByRole("button", { name: "English" }));
+
+  const stock = await screen.findByRole("navigation", { name: "Stock" });
+  expect(screen.getByText("Current snapshot")).toBeVisible();
+  expect(screen.getByText("Unavailable")).toBeVisible();
+  for (const [label, route] of [
+    ["Items", ROUTES.pharmacyItems],
+    ["Batches & expiry", ROUTES.pharmacyBatches],
+    ["Balances & ledger", ROUTES.pharmacyBalances],
+    ["Transfers & usage", ROUTES.pharmacyMovements],
+    ["Purchasing", ROUTES.pharmacyPurchasing],
+    ["Receive stock", ROUTES.pharmacyReceive],
+  ] as const) {
+    expect(within(stock).getByRole("link", { name: label })).toHaveAttribute(
+      "href",
+      route,
+    );
+  }
+  expect(screen.queryByTestId("sample-banner")).not.toBeInTheDocument();
+  expect(document.querySelector("[data-stock-kpi]")).not.toBeInTheDocument();
+  expect(screen.queryByRole("table")).not.toBeInTheDocument();
+  expect(within(stock).queryByRole("button")).not.toBeInTheDocument();
+  expect(
+    fetchSpy.mock.calls.map(([url, init]) => [url, init?.method ?? "GET"]),
+  ).toEqual([[NATIVE_BOOTSTRAP, "GET"]]);
+});
+
+it("keeps native Pharmacy navigation unavailable to non-PHA users", async () => {
+  vi.stubEnv("VITE_CLINIC_NATIVE", "1");
+  server.use(http.get(NATIVE_BOOTSTRAP, () => nativeSession("DOC", {})));
+  const fetchSpy = vi.spyOn(globalThis, "fetch");
+  renderWithFixtures(<PharmacyPage />, {
+    role: "DOC",
+    path: ROUTES.pharmacy,
+  });
+  expect(await screen.findByText("ไม่มีสิทธิ์เข้าถึงหน้านี้")).toBeVisible();
+  expect(screen.queryByRole("navigation")).not.toBeInTheDocument();
+  expect(screen.queryByTestId("sample-banner")).not.toBeInTheDocument();
+  expect(
+    fetchSpy.mock.calls.map(([url, init]) => [url, init?.method ?? "GET"]),
+  ).toEqual([[NATIVE_BOOTSTRAP, "GET"]]);
 });
 
 it("advertises pharmacy to pharmacy roles only", () => {

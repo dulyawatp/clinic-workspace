@@ -3,7 +3,7 @@ import { useTranslation } from "react-i18next";
 import { Link } from "react-router-dom";
 import { useQueryClient } from "@tanstack/react-query";
 import { ROUTES } from "../../app/routes";
-import { useSession } from "../../app/SessionProvider";
+import { nativeWriteMarkerOwner, useSession } from "../../app/SessionProvider";
 import { toI18nKey } from "../../domain/errors";
 import { Button } from "../../ui/Button";
 import { PageHeader } from "../../ui/PageHeader";
@@ -22,6 +22,8 @@ import { ReturnVisitLink } from "./ReturnVisitLink";
 import { NativeLabReportPanel } from "../clinical/NativeLabReports";
 import { NativeVisitPhotos } from "../clinical/NativeVisitPhotos";
 import { ReceptionPhotoSteps } from "../clinical/VisitPhotoCapture";
+import { nativeTransportEnabled } from "../../transport/native/flag";
+import { ReceptionCheckInController } from "./ReceptionCheckInController";
 
 const TERMINAL_STATUSES = new Set(["Closed", "Cancelled", "No Show", "Checked Out"]);
 
@@ -41,7 +43,7 @@ function failureKey(code: string): string {
   }
 }
 
-function LimitedAppointmentDetail({ appointment }: { appointment: NativeLimitedAppointmentRead }) {
+function LimitedAppointmentDetail({ appointment, checkIn }: { appointment: NativeLimitedAppointmentRead; checkIn?: React.ReactNode }) {
   const { t } = useTranslation();
   const fields = [
     ["liveAppointments.patientName", appointment.patient_display_name],
@@ -65,6 +67,7 @@ function LimitedAppointmentDetail({ appointment }: { appointment: NativeLimitedA
               <div key={label}><dt>{t(label)}</dt><dd>{value}</dd></div>
             ))}
           </dl>
+          {checkIn}
         </section>
       </div>
     </>
@@ -73,7 +76,7 @@ function LimitedAppointmentDetail({ appointment }: { appointment: NativeLimitedA
 
 export function LiveAppointmentPage({ id }: { id: string }) {
   const { t } = useTranslation();
-  const { session } = useSession();
+  const { session, status, authGeneration } = useSession();
   const queryClient = useQueryClient();
   const detail = useLiveAppointment(id, true);
   const [open, setOpen] = useState(false);
@@ -107,8 +110,15 @@ export function LiveAppointmentPage({ id }: { id: string }) {
       </div>
     );
 
-  if ("patient_number" in detail.data)
-    return <LimitedAppointmentDetail appointment={detail.data} />;
+  if ("patient_number" in detail.data) {
+    const owner = nativeWriteMarkerOwner(session);
+    const eligibleMount = nativeTransportEnabled() && status === "authenticated" &&
+      session?.mode === "live" && session.user.roles.length === 1 &&
+      session.user.roles[0] === "REC" && detail.isFetchedAfterMount && !detail.isFetching && owner;
+    return <LimitedAppointmentDetail appointment={detail.data} checkIn={eligibleMount ?
+      <ReceptionCheckInController key={`${authGeneration}:${detail.data.appointment_id}:${detail.data.modified}`}
+        appointmentId={detail.data.appointment_id} modified={detail.data.modified} owner={owner} /> : undefined} />;
+  }
   const appointment = detail.data;
   const canReschedule = appointment.can_reschedule;
   // Display only: a terminal row has no designed source transition left. The

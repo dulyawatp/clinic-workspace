@@ -11,9 +11,11 @@ import {
 import { permissionMatrix } from "../../fixtures/data-authored";
 import { staff } from "../../fixtures/data-ops";
 import { useLocale } from "../../i18n/LocaleProvider";
+import { nativeTransportEnabled } from "../../transport/native/flag";
 import { useOpsCopy } from "../operations/ops-copy";
 import { OpsNote, SourceNote } from "../operations/ops-ui";
 import { AdminUserWriteForm } from "./admin-write";
+import { NativeAdminPage } from "./NativeAdminPage";
 
 const RIGHTS = [
   "read",
@@ -24,6 +26,20 @@ const RIGHTS = [
   "amend",
 ] as const;
 
+export function AdminUsersPage() {
+  return nativeTransportEnabled() ? (
+    <NativeAdminPage
+      surface="ADM-02"
+      testId="admin-users"
+      unavailableTitle="ownerStaff.directory"
+    >
+      <AdminUserWriteForm />
+    </NativeAdminPage>
+  ) : (
+    <FixtureAdminUsers />
+  );
+}
+
 /**
  * ADM-02 staff and role bundles plus the permission matrix. The matrix is a
  * presentation fixture (`verified: false`) shown read-only: this surface has no
@@ -31,7 +47,7 @@ const RIGHTS = [
  * notes keep the difference between a role-only demo login and a linked
  * practitioner explicit.
  */
-export function AdminUsersPage() {
+function FixtureAdminUsers() {
   const { t } = useTranslation();
   const copy = useOpsCopy();
   const { locale } = useLocale();

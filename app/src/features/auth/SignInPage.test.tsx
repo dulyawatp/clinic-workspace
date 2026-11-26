@@ -46,6 +46,33 @@ async function fillAndSubmit(password = "fixture") {
 }
 
 describe("SignInPage", () => {
+  it.each([
+    ["proxy", "0", true],
+    ["native", "1", false],
+  ])(
+    "shows evaluation warning only in proxy mode (%s)",
+    (_mode, flag, visible) => {
+      vi.stubEnv("VITE_CLINIC_NATIVE", flag);
+      try {
+        renderWithFixtures(<SignInPage />, {
+          authed: false,
+          path: ROUTES.login,
+        });
+        fireEvent.click(screen.getByRole("button", { name: "EN" }));
+        const warning = screen.queryByText(
+          "Evaluation environment. Do not enter real clinic credentials.",
+        );
+        const form = screen.getByRole("form");
+        expect(Boolean(warning)).toBe(visible);
+        expect(form).toHaveAttribute(
+          "aria-describedby",
+          visible ? "signin-help signin-evaluation" : "signin-help",
+        );
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    },
+  );
   it("starts Thai, exposes EN, labels credentials and never renders fixture account details", () => {
     renderWithFixtures(<SignInPage />, { authed: false, path: ROUTES.login });
     expect(screen.getByRole("button", { name: "EN" })).toBeVisible();

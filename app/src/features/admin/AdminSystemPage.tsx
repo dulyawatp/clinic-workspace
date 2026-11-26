@@ -10,6 +10,7 @@ import {
 } from "../../design/components";
 import { audit } from "../../fixtures/data-ops";
 import { useLocale } from "../../i18n/LocaleProvider";
+import { nativeTransportEnabled } from "../../transport/native/flag";
 import { useOpsCopy } from "../operations/ops-copy";
 import {
   CHECK_STATUS_COPY,
@@ -24,6 +25,7 @@ import {
   SourceNote,
   useOpsFormat,
 } from "../operations/ops-ui";
+import { NativeAdminPage } from "./NativeAdminPage";
 
 const TABS = [
   { id: "overview", th: "ตรวจความพร้อม", en: "Verification status" },
@@ -33,6 +35,14 @@ const TABS = [
 
 type TabId = (typeof TABS)[number]["id"];
 
+export function AdminSystemPage() {
+  return nativeTransportEnabled() ? (
+    <NativeAdminPage surface="ADM-05" testId="admin-system" />
+  ) : (
+    <FixtureAdminSystem />
+  );
+}
+
 /**
  * ADM-05 audit and readiness. Statuses stay as the fixture states them
  * (unverified / extension required / decision required), the audit trail lists
@@ -40,7 +50,7 @@ type TabId = (typeof TABS)[number]["id"];
  * gates are all unverified: prototype behaviour cannot pass an installed-site
  * contract gate.
  */
-export function AdminSystemPage() {
+function FixtureAdminSystem() {
   const copy = useOpsCopy();
   const { locale } = useLocale();
   const { dateTime } = useOpsFormat();

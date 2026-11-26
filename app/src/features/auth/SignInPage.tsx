@@ -7,6 +7,7 @@ import { SessionCheckPanel } from "../../app/SessionCheckPanel";
 import { useSession } from "../../app/SessionProvider";
 import { type AppError, fromWire, toI18nKey } from "../../domain/errors";
 import { postLogin } from "../../transport/auth";
+import { nativeTransportEnabled } from "../../transport/native/flag";
 import { Button } from "../../ui/Button";
 import { LanguageToggle } from "../shell/LanguageToggle";
 import { ShellBrand } from "../shell/SidebarNav";
@@ -14,6 +15,7 @@ import { WorkspaceChooser } from "./WorkspaceChooser";
 
 export function SignInPage() {
   const { t } = useTranslation();
+  const native = nativeTransportEnabled();
   const { refresh, status, workspaceHomePending } = useSession();
   const [checkingAfterLogin, setCheckingAfterLogin] = useState(false);
   const navigate = useNavigate();
@@ -163,7 +165,9 @@ export function SignInPage() {
             <form
               aria-labelledby="signin-title"
               aria-busy={pending}
-              aria-describedby="signin-help signin-evaluation"
+              aria-describedby={
+                native ? "signin-help" : "signin-help signin-evaluation"
+              }
               onSubmit={(event) => void submit(event)}
             >
               <div className="signin-field">
@@ -201,9 +205,11 @@ export function SignInPage() {
           <p id="signin-help" className="signin-help">
             {t("page.signin.help")}
           </p>
-          <p id="signin-evaluation" className="signin-evaluation">
-            {t("page.signin.demoNote")}
-          </p>
+          {!native && (
+            <p id="signin-evaluation" className="signin-evaluation">
+              {t("page.signin.demoNote")}
+            </p>
+          )}
         </div>
       </main>
     </div>

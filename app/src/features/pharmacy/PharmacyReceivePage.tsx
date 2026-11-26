@@ -11,6 +11,7 @@ import {
 } from "../../design/components";
 import { opsData } from "../../fixtures/data-ops";
 import { useLocale } from "../../i18n/LocaleProvider";
+import { nativeTransportEnabled } from "../../transport/native/flag";
 import { useOpsCopy } from "../operations/ops-copy";
 import {
   itemName,
@@ -27,6 +28,35 @@ import {
 import { ReceiveStockForm } from "./stock-write";
 import { PurchaseReceiptForm } from "./purchase-write";
 
+export function PharmacyReceivePage() {
+  return nativeTransportEnabled() ? (
+    <NativePharmacyReceivePage />
+  ) : (
+    <FixturePharmacyReceivePage />
+  );
+}
+
+function NativePharmacyReceivePage() {
+  const { t } = useTranslation();
+  const copy = useOpsCopy();
+
+  return (
+    <div data-surface="PHA-05" data-testid="pharmacy-receive">
+      <PageHeader
+        breadcrumb={<Link to={ROUTES.home}>{t("action.goHome")}</Link>}
+        title={t("nav.receive")}
+      />
+      <div className="pc-page__body">
+        <Card title={copy("ใบสั่งซื้อและใบรับ", "PO & receipt sources")}>
+          <p className="pc-note">{t("common.unavailable")}</p>
+        </Card>
+        <ReceiveStockForm />
+        <PurchaseReceiptForm />
+      </div>
+    </div>
+  );
+}
+
 /**
  * PHA-05 purchase-order receipt. Progress comes from the submitted-receipt
  * source lines (`poProgress`), never from the order's mutable counters, and the
@@ -36,7 +66,7 @@ import { PurchaseReceiptForm } from "./purchase-write";
  * disabled with that reason: the form demonstrates the designed fields, but
  * nothing is posted and no batch or ledger row is invented.
  */
-export function PharmacyReceivePage() {
+function FixturePharmacyReceivePage() {
   const { t } = useTranslation();
   const copy = useOpsCopy();
   const { locale } = useLocale();

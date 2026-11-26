@@ -4,6 +4,7 @@ import { http } from "msw";
 import { Route, Routes } from "react-router-dom";
 import { expect, it, vi } from "vitest";
 import { ROUTES } from "../../app/routes";
+import { useSession } from "../../app/SessionProvider";
 import { server } from "../../test/msw/server";
 import {
   NATIVE_BOOTSTRAP,
@@ -174,25 +175,64 @@ it.each([390, 834, 1440] as const)(
   },
 );
 
-it("renders the nursing cohort from sample rows without network in native mode", async () => {
-  vi.stubEnv("VITE_CLINIC_NATIVE", "1");
-  const network = postSpy();
-  const reads: string[] = [];
-  server.events.on("request:start", (event) => {
-    if (event.request.url.includes("/api/read/")) reads.push(event.request.url);
-  });
-  server.use(http.get(NATIVE_BOOTSTRAP, () => nativeSession("NUR")));
-  renderWithFixtures(<NurseHomePage />, {
-    path: ROUTES.nurse,
-    sessionMode: "live",
-  });
-  expect(await screen.findByTestId("sample-banner")).toBeVisible();
-  expect(reads).toEqual([]);
-  expect(network.posts).toEqual([]);
-  network.stop();
-  server.events.removeAllListeners("request:start");
-  vi.unstubAllEnvs();
-});
+function NativeNursingRoute({ page }: { page: "home" | "tasks" }) {
+  const { status } = useSession();
+  if (status !== "authenticated") return null;
+  return page === "home" ? <NurseHomePage /> : <NurseTasksPage />;
+}
+
+it.each([
+  { path: ROUTES.nurse, page: "home", title: "ผู้ป่วยที่ดูแล" },
+  { path: ROUTES.nurseTasks, page: "tasks", title: "งานพยาบาล" },
+  ...["vitals", "prep", "aftercare", "lab"].map((tab) => ({
+    path: `${ROUTES.nurseTasks}?patient=P-10241&appointment=DC-APT-3301&tab=${tab}`,
+    page: "tasks" as const,
+    title: "งานพยาบาล",
+  })),
+] as const)(
+  "shows only the disconnected state at $path in native mode",
+  async ({ path, page, title }) => {
+    vi.stubEnv("VITE_CLINIC_NATIVE", "1");
+    const requests: string[] = [];
+    const recordRequest = ({ request }: { request: Request }) => {
+      requests.push(`${request.method} ${new URL(request.url).pathname}`);
+    };
+    server.events.on("request:start", recordRequest);
+    server.use(http.get(NATIVE_BOOTSTRAP, () => nativeSession("NUR")));
+
+    try {
+      const { container, unmount } = renderWithFixtures(
+        <NativeNursingRoute page={page} />,
+        { path, sessionMode: "live" },
+      );
+      try {
+        expect(
+          await screen.findByRole("heading", { name: title }),
+        ).toBeVisible();
+        expect(screen.getByText("หน้านี้ยังไม่เชื่อมต่อข้อมูล")).toBeVisible();
+        expect(screen.queryByTestId("sample-banner")).not.toBeInTheDocument();
+        expect(
+          screen.queryByTestId("nurse-task-context"),
+        ).not.toBeInTheDocument();
+        expect(screen.queryByRole("table")).not.toBeInTheDocument();
+        expect(screen.queryByRole("button")).not.toBeInTheDocument();
+        expect(container.querySelector("form")).toBeNull();
+        expect(container).not.toHaveTextContent(/P-10241|DC-APT-3301/);
+        expect(screen.getAllByRole("link")).toHaveLength(1);
+        expect(screen.getByRole("link")).toHaveAttribute(
+          "href",
+          page === "home" ? ROUTES.home : ROUTES.nurse,
+        );
+        expect(requests).toEqual([`GET ${NATIVE_BOOTSTRAP}`]);
+      } finally {
+        unmount();
+      }
+    } finally {
+      server.events.removeListener("request:start", recordRequest);
+      vi.unstubAllEnvs();
+    }
+  },
+);
 
 it.each([390, 834, 1440] as const)(
   "keeps the cohort page usable at %i",

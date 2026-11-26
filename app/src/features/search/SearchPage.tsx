@@ -1,6 +1,7 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { RequireSession } from "../../app/guards";
+import { useSession } from "../../app/SessionProvider";
 import { getCapability } from "../../domain/capability";
 import { toI18nKey } from "../../domain/errors";
 import { nativeTransportEnabled } from "../../transport/native/flag";
@@ -9,6 +10,7 @@ import { PageHeader } from "../../ui/PageHeader";
 import { StatePanel } from "../../ui/StatePanel";
 import { useCapabilities } from "../shell/CapabilityProvider";
 import { PermissionDenied } from "../system/PermissionDenied";
+import { NativeSearchContent } from "./NativeSearchContent";
 import { SearchResultList } from "./SearchResultList";
 import { SEARCH_PAGE_SIZE, usePatientSearch } from "./usePatientSearch";
 
@@ -184,12 +186,27 @@ function SearchContent() {
 function SearchRouteContent() {
   const { t } = useTranslation();
   const { caps } = useCapabilities();
+  const { session } = useSession();
   const capability = getCapability(caps, "read.patient");
   if (capability === "denied" || capability === "blocked_unverified")
     return <PermissionDenied resource="search" />;
   if (capability === "error_upstream")
     return <StatePanel kind="error" title={t("errors.UPSTREAM_UNAVAILABLE")} />;
   if (!nativeTransportEnabled()) return <SearchContent />;
+
+  if (session?.mode === "live" && session.eligibleWorkspaces) {
+    const canSearch =
+      (caps["read.patient"] === "enabled" ||
+        caps["read.patient"] === "read_only") &&
+      session.user.roles.some(
+        (role) => role === "DOC" || role === "REC" || role === "NUR",
+      );
+    return canSearch ? (
+      <NativeSearchContent />
+    ) : (
+      <PermissionDenied resource="search" />
+    );
+  }
 
   return (
     <>

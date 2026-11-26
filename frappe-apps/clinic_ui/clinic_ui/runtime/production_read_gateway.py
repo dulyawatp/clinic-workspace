@@ -3,28 +3,6 @@
 from datetime import datetime
 
 
-def production_checkin_ready(gateway, appointment):
-    """Probe current native authority and the reviewed Photos boundary."""
-    try:
-        from clinic_photos.visit.runtime import enabled_for_site
-        from clinic_ui.core import appointment_contract
-
-        frappe = gateway.frappe
-        doc = frappe.get_doc("Patient Appointment", appointment)
-        return (
-            getattr(doc, "name", None) == appointment
-            and frappe.has_permission(
-                "Patient Appointment", ptype="write", doc=doc, user=frappe.session.user
-            ) is True
-            and enabled_for_site(gateway.site, frappe.conf) is True
-            and appointment_contract.checkin_profile(gateway._checkin_profile_snapshot()) == "photo"
-            and gateway.native_appointment_boundary_problem() is None
-            and gateway.healthcare_appointment_side_effects_unsafe() is False
-        )
-    except Exception:
-        return False
-
-
 def patient_creation(gateway, name):
     """Read creation only after caller checked current Patient authority."""
     try:

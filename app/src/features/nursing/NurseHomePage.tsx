@@ -14,6 +14,7 @@ import {
 } from "../../fixtures/data-clinical";
 import { formatDateTime, formatTime } from "../../i18n/format";
 import { useLocale } from "../../i18n/LocaleProvider";
+import { nativeTransportEnabled } from "../../transport/native/flag";
 import { SurfaceIcon } from "../clinical/SurfaceIcon";
 import {
   nurseCohort,
@@ -24,13 +25,22 @@ import {
   sampleStaffName,
   templateName,
 } from "../clinical/sample-scope";
+import { NativeNursingUnavailable } from "./NativeNursingUnavailable";
+
+export function NurseHomePage() {
+  return nativeTransportEnabled() ? (
+    <NativeNursingUnavailable surface="NUR-01" />
+  ) : (
+    <SampleNurseHomePage />
+  );
+}
 
 /**
  * NUR-01 assigned work. The cohort is the authored sample assignment list, not
  * a server assignment; the screen says so and keeps the responsible doctor and
  * preparation evidence next to each patient.
  */
-export function NurseHomePage() {
+function SampleNurseHomePage() {
   const { t } = useTranslation();
   const { locale } = useLocale();
   const first = nurseCohort[0];

@@ -17,6 +17,7 @@ import {
 import { opsData } from "../../fixtures/data-ops";
 import { formatMoney } from "../../i18n/format";
 import { useLocale } from "../../i18n/LocaleProvider";
+import { nativeTransportEnabled } from "../../transport/native/flag";
 import { useOpsCopy } from "../operations/ops-copy";
 import {
   itemName,
@@ -29,6 +30,7 @@ import {
   useOpsFormat,
 } from "../operations/ops-ui";
 import { AdminMasterWriteForm } from "./admin-write";
+import { NativeAdminPage } from "./NativeAdminPage";
 
 const TABS = [
   { id: "thresholds", th: "จุดสั่งซื้อ", en: "Reorder threshold" },
@@ -40,13 +42,29 @@ const TABS = [
 
 type TabId = (typeof TABS)[number]["id"];
 
+export function AdminSettingsPage() {
+  return nativeTransportEnabled() ? (
+    <NativeAdminPage surface="ADM-04" testId="admin-settings">
+      <AdminMasterWriteForm masterType="uom" />
+      <AdminMasterWriteForm masterType="supplier_group" />
+      <AdminMasterWriteForm masterType="warehouse" />
+      <AdminMasterWriteForm masterType="supplier" />
+      <AdminMasterWriteForm masterType="price_list" />
+      <AdminMasterWriteForm masterType="item" />
+      <AdminMasterWriteForm masterType="mode_of_payment" />
+    </NativeAdminPage>
+  ) : (
+    <FixtureAdminSettings />
+  );
+}
+
 /**
  * ADM-04 inventory, pricing and settings. Read-only: the sample thresholds are
  * per item–location (the retail shelf is intentionally unconfigured), and the
  * cash/card account codes are sample values that do not verify a chart of
  * accounts. No settings write is offered because no contract exists.
  */
-export function AdminSettingsPage() {
+function FixtureAdminSettings() {
   const { t } = useTranslation();
   const copy = useOpsCopy();
   const { locale } = useLocale();

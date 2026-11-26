@@ -858,13 +858,7 @@ def appointment_detail(gateway, workspace_appointment_id=None, include_encounter
             return result
         if include_encounter_policy == "1":
             result["encounter_launch_policy"] = "production"
-        from clinic_ui.runtime.production_read_gateway import production_checkin_ready
-
-        result["native_checkin_enabled"] = (
-            production[2] == "REC"
-            and gateway.setting("clinic_ui_production_checkin_enabled") is True
-            and production_checkin_ready(gateway, appointment_id) is True
-        )
+        result["native_checkin_enabled"] = False
         return result
 
     settings, view, role = common.authorize(gateway, APPOINTMENT_ROLE_CODES)

@@ -1,6 +1,8 @@
 import { useMemo, useState } from "react";
+import { useTranslation } from "react-i18next";
 import { Link } from "react-router-dom";
 import { ROUTES } from "../../app/routes";
+import { useSession } from "../../app/SessionProvider";
 import {
   Badge,
   Card,
@@ -12,6 +14,7 @@ import { confirmedRevenueSeries } from "../../fixtures/data-authored";
 import { coreData } from "../../fixtures/data";
 import { type RevenueDay, opsData, periodKeys } from "../../fixtures/data-ops";
 import { useLocale } from "../../i18n/LocaleProvider";
+import { nativeTransportEnabled } from "../../transport/native/flag";
 import { SurfaceIcon } from "../clinical/SurfaceIcon";
 import { useOpsCopy } from "../operations/ops-copy";
 import {
@@ -23,10 +26,60 @@ import {
   SourceNote,
   useOpsFormat,
 } from "../operations/ops-ui";
+import { canViewOwnerStaff } from "../owner-staff/access";
 
 type Period = "today" | "week" | "month";
 
 const PERIOD_DAYS: Record<Period, number> = { today: 1, week: 7, month: 30 };
+
+export function ManagementHomePage() {
+  return nativeTransportEnabled() ? (
+    <NativeManagementHome />
+  ) : (
+    <FixtureManagementHome />
+  );
+}
+
+function NativeManagementHome() {
+  const { t } = useTranslation();
+  const { session } = useSession();
+  const showStaff =
+    session &&
+    canViewOwnerStaff(session.mode, session.user.roles, session.capabilities);
+
+  return (
+    <div data-surface="MGR-01" data-testid="management-page">
+      <PageHeader title={t("surface.MGR-01")} />
+      <div className="pc-page__body">
+        <Card title={t("surface.MGR-02")}>
+          <p className="pc-note">{t("common.unavailable")}</p>
+        </Card>
+        <nav className="pc-tilegrid" aria-label={t("nav.group.oversight")}>
+          <Link className="pc-tile" to={ROUTES.pharmacyBalances}>
+            <span className="pc-tile__icon">
+              <SurfaceIcon name="pulse" />
+            </span>
+            <span className="pc-tile__label">{t("nav.balances")}</span>
+          </Link>
+          <Link className="pc-tile" to={ROUTES.pharmacyBatches}>
+            <span className="pc-tile__icon">
+              <SurfaceIcon name="box" />
+            </span>
+            <span className="pc-tile__label">{t("nav.batches")}</span>
+          </Link>
+          {showStaff ? (
+            <Link className="pc-tile" to={ROUTES.ownerStaff}>
+              <span className="pc-tile__icon">
+                <SurfaceIcon name="users" />
+              </span>
+              <span className="pc-tile__label">{t("nav.staff")}</span>
+            </Link>
+          ) : null}
+        </nav>
+      </div>
+    </div>
+  );
+}
 
 /**
  * MGR-01 clinic overview. The eight KPI tiles are `metrics(period)` values:
@@ -36,7 +89,7 @@ const PERIOD_DAYS: Record<Period, number> = { today: 1, week: 7, month: 30 };
  * confirmed-revenue series against invoiced and collected figures, and the same
  * numbers stay readable in the table beneath it.
  */
-export function ManagementHomePage() {
+function FixtureManagementHome() {
   const copy = useOpsCopy();
   const { locale } = useLocale();
   const { money, date } = useOpsFormat();
