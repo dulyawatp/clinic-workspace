@@ -44,3 +44,10 @@ it.each([{ appointment: "OTHER" }, { appointment: "APPT-1", notes: [] }, { appoi
       .rejects.toEqual({ code: "MALFORMED", retryable: false });
   },
 );
+
+it("rejects a native appointment returned for a different opaque alias", async () => {
+  server.use(http.get("/api/method/clinic_ui.api.encounters.open_billing_for_appointment",
+    () => HttpResponse.json({ message: { appointment: "APPT-1" } })));
+  await expect(openLinkedBilling("wsa1_0123456789abcdef0123456789abcdef_0123456789abcdef_abcdefghijklmnop",
+    new AbortController().signal)).rejects.toEqual({ code: "MALFORMED", retryable: false });
+});

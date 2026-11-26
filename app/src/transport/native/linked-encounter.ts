@@ -113,7 +113,7 @@ export async function openLinkedBilling(ref: string, signal: AbortSignal) {
   const params = new URLSearchParams({ appointment_ref: ref });
   const response = await frappeRequest(`${method}open_billing_for_appointment?${params}`, { signal, redirect: "error" });
   const parsed = z.object({ message: z.object({ appointment: id }).strict() }).safeParse(await json(response, signal));
-  if (!parsed.success || (!alias.test(ref) && parsed.data.message.appointment !== ref)) throw invalidLinkedEncounter;
+  if (!parsed.success || parsed.data.message.appointment !== ref) throw invalidLinkedEncounter;
   return parsed.data.message.appointment;
 }
 

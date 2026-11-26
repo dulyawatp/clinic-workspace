@@ -169,7 +169,7 @@ export function LinkedVisitWorkspace({ appointmentRef, encounterId, annotationCa
     refetchOnReconnect: false,
   });
   const billingAppointment = enrolledDoctor && billing.isFetchedAfterMount && billing.isSuccess &&
-    (encounterId === null || query.isSuccess) &&
+    (encounterId === null || (query.isSuccess && query.isFetchedAfterMount)) &&
     (!query.isSuccess || query.data.context.appointment === billing.data) ? billing.data : null;
   const invoice = billingAppointment ? <LinkedVisitInvoice appointment={billingAppointment} /> : null;
   if (query.isError) {
