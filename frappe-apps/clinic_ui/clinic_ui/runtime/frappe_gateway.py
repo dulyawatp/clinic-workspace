@@ -555,6 +555,14 @@ class Gateway:
             data = json.loads(data)
         if not isinstance(data, dict) or data.get("doctype", "Sales Invoice") != "Sales Invoice":
             raise ValueError("Expected a Sales Invoice draft")
+        # Company scopes the native User Permission checks and must not come from controller defaults.
+        company = data.get("company")
+        if not isinstance(company, str) or not company.strip():
+            raise ValueError("Expected an explicit invoice company")
+
+        def bound(invoice):
+            if invoice.company != company:
+                raise ValueError("Invoice company changed during preview")
 
         invoice = self.frappe.new_doc("Sales Invoice")
         invoice.check_permission("create")
@@ -589,7 +597,9 @@ class Gateway:
         invoice.validate_higher_perm_levels()
         invoice.check_permission("read")
         invoice.set_missing_values()
+        bound(invoice)
         invoice.calculate_taxes_and_totals()
+        bound(invoice)
         invoice.check_permission("read")
         invoice.apply_fieldlevel_read_permissions()
         return {"doctype": "Sales Invoice", "docstatus": 0,
