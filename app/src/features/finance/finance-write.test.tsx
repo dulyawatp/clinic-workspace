@@ -464,6 +464,7 @@ it("keeps the void/amend control not available", async () => {
 it("receives a payment with one allocation equal to the paid amount", async () => {
   const user = userEvent.setup();
   const bodies: Record<string, unknown>[] = [];
+  const acknowledge = vi.fn(ack);
   serve(ENABLED);
   server.use(
     http.post(RECEIVE, async ({ request }) => {
@@ -474,11 +475,10 @@ it("receives a payment with one allocation equal to the paid amount", async () =
           payment: "PE-1",
           invoice: "SINV-1",
           outstanding: 0,
-          ackToken: TOKEN,
         },
       });
     }),
-    http.post(ACK, ack),
+    http.post(ACK, acknowledge),
   );
   renderWithFixtures(<PaymentReceiveForm />, {
     role: "CAS",
@@ -499,11 +499,13 @@ it("receives a payment with one allocation equal to the paid amount", async () =
   });
   expect(JSON.stringify(bodies[0])).not.toMatch(/card_number|cvv|pan/i);
   expect(await within(form).findByRole("status")).toHaveTextContent(/PE-1.*ยอดค้างคงเหลือ 0\.00/);
+  expect(acknowledge).not.toHaveBeenCalled();
 });
 
 it("requires a terminal reference for a card payment and sends it", async () => {
   const user = userEvent.setup();
   const bodies: Record<string, unknown>[] = [];
+  const acknowledge = vi.fn(ack);
   serve(ENABLED);
   server.use(
     http.post(RECEIVE, async ({ request }) => {
@@ -513,12 +515,11 @@ it("requires a terminal reference for a card payment and sends it", async () => 
           status: "received",
           payment: "PE-1",
           invoice: "SINV-1",
-          outstanding: 15,
-          ackToken: TOKEN,
+          outstanding: 0,
         },
       });
     }),
-    http.post(ACK, ack),
+    http.post(ACK, acknowledge),
   );
   renderWithFixtures(<PaymentReceiveForm />, {
     role: "CAS",
@@ -552,8 +553,9 @@ it("requires a terminal reference for a card payment and sends it", async () => 
     allocations: [{ invoice: "SINV-1", amount: 5 }],
   });
   const confirmation = await within(form).findByRole("status");
-  expect(confirmation).toHaveTextContent(/PE-1.*ยอดค้างคงเหลือ 15\.00/);
+  expect(confirmation).toHaveTextContent(/PE-1.*ยอดค้างคงเหลือ 0\.00/);
   expect(confirmation).not.toHaveTextContent(/receipt|paid in full|ใบเสร็จ|ชำระครบ/i);
+  expect(acknowledge).not.toHaveBeenCalled();
 });
 
 it("keeps an unacknowledged payment uncertain without showing a payment ID or balance", async () => {

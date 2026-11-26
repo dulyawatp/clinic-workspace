@@ -216,9 +216,8 @@ def bootstrap_capabilities(
         capabilities["write.purchase_order.draft"] = ENABLED_STATE
     if write_purchase_order_submit is True:
         capabilities["write.purchase_order.submit"] = ENABLED_STATE
-    # Invoice submit and payment receive are two independent contract surfaces
-    # that share one site-config finance gate; bootstrap passes each only after
-    # that gate passes. Void/amend and refund stay read_only (both cut).
+    # Invoice submit and payment receive are advertised independently from their
+    # native prerequisites. Void/amend and refund stay read_only.
     if write_invoice_submit is True:
         capabilities["write.invoice.submit"] = ENABLED_STATE
     if write_payment_receive is True:

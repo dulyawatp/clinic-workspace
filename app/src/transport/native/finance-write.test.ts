@@ -3,15 +3,10 @@ import { financeWriteLocked, receivePayment } from "./finance-write";
 
 vi.mock("./session", () => ({ nativeCsrfToken: () => "csrf" }));
 
-const TOKEN = "a".repeat(64);
 const OPERATION = "finance-write-key-0001";
 
 function json(message: Record<string, unknown>, status = 200) {
   return new Response(JSON.stringify({ message }), { status });
-}
-
-function acknowledged() {
-  return json({ acknowledged: true });
 }
 
 function received(outstanding = 0) {
@@ -20,7 +15,6 @@ function received(outstanding = 0) {
     payment: "PE-1",
     invoice: "SINV-1",
     outstanding,
-    ackToken: TOKEN,
   });
 }
 
@@ -38,11 +32,11 @@ describe("native payment writes", () => {
     vi.restoreAllMocks();
   });
 
-  it("receives a payment with a matching allocation and acknowledges once", async () => {
+  it("confirms independent payments with one request each and no acknowledgement", async () => {
     const fetchMock = vi
       .spyOn(globalThis, "fetch")
       .mockResolvedValueOnce(received())
-      .mockResolvedValueOnce(acknowledged());
+      .mockResolvedValueOnce(received());
 
     const result = await receivePayment(PAYMENT);
 
@@ -52,7 +46,7 @@ describe("native payment writes", () => {
       invoice: "SINV-1",
       outstanding: 0,
     });
-    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(String(fetchMock.mock.calls[0]?.[0])).toContain(
       "clinic_ui.api.finance_write.receive_payment",
     );
@@ -62,6 +56,8 @@ describe("native payment writes", () => {
     expect(body).toEqual(PAYMENT);
     expect(JSON.stringify(body)).not.toMatch(/card|cvv|pan/i);
     expect(financeWriteLocked("payment_receive")).toBe(false);
+    await expect(receivePayment({ ...PAYMENT, operation_key: "finance-write-key-0002" })).resolves.toEqual(result);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
   it("refuses a receipt whose payload is not the reviewed shape", async () => {
@@ -71,7 +67,6 @@ describe("native payment writes", () => {
         payment: "PE-1",
         invoice: "SINV-1",
         outstanding: "0",
-        ackToken: TOKEN,
       }),
     );
 
@@ -81,21 +76,37 @@ describe("native payment writes", () => {
     expect(financeWriteLocked("payment_receive")).toBe(true);
   });
 
+  it("treats a legacy acknowledgement envelope as uncertain", async () => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(json({
+      status: "received", payment: "PE-1", invoice: "SINV-1", outstanding: 0,
+      ackToken: "a".repeat(64),
+    }));
+    await expect(receivePayment(PAYMENT)).rejects.toMatchObject({ code: "uncertain" });
+    expect(financeWriteLocked("payment_receive")).toBe(true);
+  });
+
   it.each([
     { invoice: "SINV-other", outstanding: 0 },
     { invoice: "SINV-1", outstanding: 0.01 },
-  ])("keeps the lock and never acknowledges an unexpected full settlement (%j)", async (result) => {
+  ])("keeps the lock for an unexpected full settlement (%j)", async (result) => {
     const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(json({
       status: "received",
       payment: "PE-1",
-      ackToken: TOKEN,
       ...result,
-    })).mockResolvedValueOnce(acknowledged());
+    }));
 
     await expect(receivePayment(PAYMENT, { expectFullSettlement: true })).rejects.toMatchObject({ code: "uncertain" });
     expect(financeWriteLocked("payment_receive")).toBe(true);
     await expect(receivePayment(PAYMENT, { expectFullSettlement: true })).rejects.toMatchObject({ code: "locked" });
     expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("preserves a legacy pending payment lock without dispatch", async () => {
+    localStorage.setItem("clinic.finance-write.pending.payment_receive", "1");
+    const fetchMock = vi.spyOn(globalThis, "fetch");
+    await expect(receivePayment(PAYMENT)).rejects.toMatchObject({ code: "locked" });
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(localStorage.getItem("clinic.finance-write.pending.payment_receive")).toBe("1");
   });
 
   it("maps a validation refusal and clears the pending lock", async () => {
@@ -107,6 +118,20 @@ describe("native payment writes", () => {
       code: "validation",
     });
     expect(financeWriteLocked("payment_receive")).toBe(false);
+  });
+
+  it.each([
+    [401, "auth", "AUTH"],
+    [403, "forbidden", "FORBIDDEN"],
+    [409, "conflict", "OPERATION_CONFLICT"],
+  ])("allows an independent payment after a %s refusal", async (status, code, refusal) => {
+    const fetchMock = vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(json({ code: refusal }, status))
+      .mockResolvedValueOnce(received());
+    await expect(receivePayment(PAYMENT)).rejects.toMatchObject({ code });
+    expect(financeWriteLocked("payment_receive")).toBe(false);
+    await expect(receivePayment({ ...PAYMENT, operation_key: "finance-write-key-0002" })).resolves.toMatchObject({ status: "received" });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
   it("never retries a payment after an uncertain dispatch", async () => {

@@ -333,24 +333,18 @@ def _purchase_write_flags(gateway, settings, role):
 def _finance_write_flags(gateway, settings, role, actor):
     """Return ``(invoice, payment)`` when each finance surface is open.
 
-    Independent of the purchasing and clinical flags: exact approved site,
-    boundary and installed-field preflight, the finance flag and the caller's
-    own native authority on the document it would write. The converted invoice
-    lane needs create and submit authority and does not need the historical
-    deployment marker or fence store. The fenced payment lane still needs both.
-    Customers, price lists, accounts, modes of payment and the discount
-    permission are decided per request; these flags only advertise that the
-    surface exists.
+    The converted invoice lane has no site/feature switch or controller pin;
+    the caller's own native authority and installed-field preflight determine
+    whether it is advertised. Payment likewise needs its installed fields and
+    the caller's native create/submit and invoice-read permissions; test-only
+    release, profile, slot, budget and controller checks do not advertise it.
+    These flags only advertise that the surface exists.
     """
 
     disabled = (False, False)
     if role not in (INVOICE_ROLE_CODES | PAYMENT_ROLE_CODES):
         return disabled
     try:
-        if gateway.native_finance_boundary_problem() is not None:
-            return disabled
-        if not settings.finance_write_enabled:
-            return disabled
         invoice_ok = (
             gateway.native_finance_invoice_install_problem() is None
             and gateway.native_finance_can_write("Sales Invoice") is True
@@ -370,40 +364,16 @@ def _finance_write_flags(gateway, settings, role, actor):
     except Exception:
         return disabled
     try:
-        lane = sit_payment_slot.payment_lane(gateway)
-        if lane == "shared_slot_v1":
-            payment_ok = (
-                role in PAYMENT_ROLE_CODES
-                and actor != write_fence.LATCH_ACTOR
-                and gateway.native_finance_settlement_verified() is True
-                and gateway.native_finance_payment_install_problem() is None
-                and gateway.native_finance_can_write("Payment Entry") is True
-                and gateway.native_finance_can_submit("Payment Entry") is True
-                and gateway.native_doctype_can_read("Sales Invoice") is True
-                and sit_payment_slot.read_slot(
-                    gateway, sit_payment_slot.DEPLOYMENT_ID
-                )["state"] == "available"
-            )
-        elif lane == "legacy":
-            payment_ok = (
-                role in PAYMENT_ROLE_CODES
-                and actor != write_fence.LATCH_ACTOR
-                and gateway.native_finance_settlement_verified() is True
-                and gateway.native_finance_payment_install_problem() is None
-                and gateway.write_deployment_approved() is True
-                and gateway.write_fence_ready() is True
-                and gateway.native_finance_can_write("Payment Entry") is True
-                and gateway.native_finance_can_submit("Payment Entry") is True
-                and gateway.native_doctype_can_read("Sales Invoice") is True
-            )
-            if payment_ok:
-                limit = finance_contract.budget(finance_contract.PAYMENT_KIND)
-                records = gateway.list_committed_finance_receipts(
-                    limit, kind=finance_contract.PAYMENT_KIND
-                )
-                payment_ok = len(records) < limit
-        else:
-            payment_ok = False
+        payment_ok = (
+            role in PAYMENT_ROLE_CODES
+            and actor != write_fence.LATCH_ACTOR
+            and gateway.native_finance_payment_install_problem() is None
+            and gateway.native_finance_can_write("Payment Entry") is True
+            and gateway.native_finance_can_submit("Payment Entry") is True
+            and gateway.native_doctype_can_read("Sales Invoice") is True
+            and gateway.native_doctype_can_read("GL Entry") is True
+            and gateway.native_doctype_can_read("Payment Ledger Entry") is True
+        )
     except Exception:
         payment_ok = False
     return invoice_ok, payment_ok
@@ -475,6 +445,9 @@ def bootstrap(gateway, workspace=None):
                     "eligibleWorkspaces": eligible,
                     "csrfToken": csrf_token,
                 }
+            write_invoice_submit, write_payment_receive = _finance_write_flags(
+                gateway, settings, role, view.user
+            )
             result = dto.build_bootstrap(
                 session_epoch=epoch,
                 user_id=view.user,
@@ -486,9 +459,13 @@ def bootstrap(gateway, workspace=None):
                     write_owner_staff=_production_owner_staff_enabled(
                         gateway, role, view.user
                     ),
+                    write_invoice_submit=write_invoice_submit,
+                    write_payment_receive=write_payment_receive,
                 ),
             )
             result["eligibleWorkspaces"] = eligible
+            if write_payment_receive:
+                result["paymentSettlement"] = "full_balance_v1"
             return result
         except ValueError:
             gateway.deny()

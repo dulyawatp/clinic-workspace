@@ -211,6 +211,18 @@ def _enabled(raw: Any) -> bool:
     return False
 
 
+def invoice_discount_policy(getter) -> bool:
+    """Return the invoice discount policy: default off, fail closed.
+
+    Independent of the finance write switch and site: the discount path is
+    gated only by its own flag, parsed with the same ``_enabled`` rules.
+    """
+
+    if not callable(getter):
+        return False
+    return _enabled(getter(INVOICE_DISCOUNT_ENABLED_KEY))
+
+
 def _role_map(raw: Any):
     if not isinstance(raw, dict) or not raw:
         return None
@@ -606,9 +618,8 @@ def load_settings(getter, site):
     ):
         return None
 
-    finance_write_enabled, invoice_discount_enabled = _finance_write_settings(
-        getter, site
-    )
+    finance_write_enabled, _unused_discount = _finance_write_settings(getter, site)
+    invoice_discount_enabled = invoice_discount_policy(getter)
 
     return Settings(
         role_map=role_map,

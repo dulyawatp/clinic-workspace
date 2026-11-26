@@ -8847,11 +8847,33 @@ class Gateway:
         """Read payment fields without consulting the legacy fence."""
         return self._native_finance_payment_detail(payload, include_legacy=False)
 
+    def _finance_caller_invoice_state(self, invoice):
+        """Null caller-facing status and outstanding unless both are readable.
+
+        Internal totals and postconditions keep the complete row. A caller who
+        cannot read either field unmasked gets ``None`` here, so the existing
+        payment refusal path decides rather than a settlement made from
+        hidden values. Any probe failure fails closed.
+        """
+
+        try:
+            readable = all(
+                self._finance_field_readable(finance_contract.INVOICE_DOCTYPE, field)
+                for field in ("status", "outstanding_amount")
+            )
+        except Exception:
+            readable = False
+        if readable:
+            return invoice
+        return {**invoice, "status": None, "outstanding_amount": None}
+
     def _native_finance_payment_detail(self, payload, *, include_legacy):
         try:
             company, _currency = self._purchase_company_currency()
             defaults = self._finance_company_defaults(company)
             invoice = self._finance_invoice_state(payload["invoice"])
+            if not include_legacy:
+                invoice = self._finance_caller_invoice_state(invoice)
             return {
                 "today": self.site_today(),
                 "company": company,
