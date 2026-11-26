@@ -55,6 +55,23 @@ def open_for_appointment(gateway, appointment_ref, note_offset=0):
     return result
 
 
+def open_billing_for_appointment(gateway, appointment_ref):
+    """Billing entry for an enrolled DOC session; returns only the verified native appointment id.
+
+    The legacy lane has no equivalent authorization and is denied here; the
+    existing legacy billing path is unaffected.
+    """
+    ref = _ref(appointment_ref)
+    if ref != ref.strip():
+        raise LinkedEncounterError("invalid appointment reference")
+    production = production_read.authorize_if_selected(gateway, frozenset({"DOC"}))
+    if production is None:
+        gateway.deny()
+    from clinic_ui.runtime.production_linked import billing_appointment
+
+    return {"appointment": billing_appointment(gateway, ref, production[1].user)}
+
+
 def save_linked(gateway, payload):
     production = production_read.authorize_if_selected(gateway, frozenset({"DOC"}))
     if production is not None and gateway.setting("clinic_ui_production_linked_draft_enabled") is not True:

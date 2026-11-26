@@ -84,82 +84,107 @@ def project_saved_draft(gateway, context, patient_ref, encounter_doc):
         raise LinkedEncounterError("linked visit unavailable") from None
 
 
+def _appointment_identity(gateway, native_appointment_id, actor, *, locked_appointment=None):
+    """Authorize the appointment, patient and active practitioner identity; no clinical witness.
+
+    Raises ValueError on any failure; public callers convert it to the linked failure.
+    """
+    frappe = gateway.frappe
+    if (
+        not _identity(native_appointment_id)
+        or not _identity(actor)
+        or actor != frappe.session.user
+        or not exact_readable(gateway, "Patient Appointment", native_appointment_id)
+    ):
+        raise ValueError()
+    if locked_appointment is None:
+        context = gateway.linked_context(native_appointment_id)
+    else:
+        if locked_appointment.name != native_appointment_id:
+            raise ValueError()
+        context = gateway._linked_context_from_doc(locked_appointment)
+    if (
+        not isinstance(context, dict)
+        or context.get("appointment") != native_appointment_id
+        or not _identity(context.get("patient"))
+        or not _identity(context.get("practitioner"))
+        or context.get("status") not in ("Checked In", "Closed")
+        or context.get("_alternative") is not False
+    ):
+        raise ValueError()
+    patient_ref = gateway._production_encounter_patient_ref(context["patient"])
+    if not isinstance(patient_ref, str) or not patient_ref:
+        raise ValueError()
+    if locked_appointment is not None:
+        from clinic_ui.core import production_patient_ref
+        from clinic_ui.endpoints import production_read
+
+        patient = frappe.get_doc("Patient", context["patient"], for_update=True)
+        patient.check_permission("read")
+        if patient.name != context["patient"] or not patient.creation:
+            raise ValueError()
+        current_ref = production_patient_ref.encode(
+            production_read.patient_ref_key(gateway), gateway.site,
+            patient.name, patient.creation,
+        )
+        if current_ref != patient_ref:
+            raise ValueError()
+    if not _projected_fields_readable(
+        gateway, "Healthcare Practitioner", ("user_id", "status")
+    ):
+        raise ValueError()
+    rows = frappe.get_list(
+        "Healthcare Practitioner",
+        filters={"user_id": actor, "status": "Active"},
+        fields=["name", "user_id", "status"],
+        limit_page_length=2,
+    )
+    if (
+        not isinstance(rows, (list, tuple))
+        or len(rows) != 1
+        or not isinstance(rows[0], dict)
+        or rows[0].get("name") != context["practitioner"]
+        or rows[0].get("user_id") != actor
+        or rows[0].get("status") != "Active"
+    ):
+        raise ValueError()
+    if locked_appointment is not None:
+        practitioner = frappe.get_doc(
+            "Healthcare Practitioner", context["practitioner"], for_update=True
+        )
+        practitioner.check_permission("read")
+        if (
+            practitioner.name != context["practitioner"]
+            or practitioner.user_id != actor
+            or practitioner.status != "Active"
+        ):
+            raise ValueError()
+    return context, patient_ref
+
+
 def read_context(gateway, native_appointment_id, actor, *, locked_appointment=None):
     """Return internal context and opaque patient reference; never publish context."""
     try:
-        frappe = gateway.frappe
-        if (
-            not _identity(native_appointment_id)
-            or not _identity(actor)
-            or actor != frappe.session.user
-            or not exact_readable(gateway, "Patient Appointment", native_appointment_id)
-        ):
-            raise ValueError()
-        if locked_appointment is None:
-            context = gateway.linked_context(native_appointment_id)
-        else:
-            if locked_appointment.name != native_appointment_id:
-                raise ValueError()
-            context = gateway._linked_context_from_doc(locked_appointment)
-        if (
-            not isinstance(context, dict)
-            or context.get("appointment") != native_appointment_id
-            or not _identity(context.get("patient"))
-            or not _identity(context.get("practitioner"))
-            or context.get("status") not in ("Checked In", "Closed")
-            or context.get("_alternative") is not False
-        ):
-            raise ValueError()
-        patient_ref = gateway._production_encounter_patient_ref(context["patient"])
-        if not isinstance(patient_ref, str) or not patient_ref:
-            raise ValueError()
-        if locked_appointment is not None:
-            from clinic_ui.core import production_patient_ref
-            from clinic_ui.endpoints import production_read
-
-            patient = frappe.get_doc("Patient", context["patient"], for_update=True)
-            patient.check_permission("read")
-            if patient.name != context["patient"] or not patient.creation:
-                raise ValueError()
-            current_ref = production_patient_ref.encode(
-                production_read.patient_ref_key(gateway), gateway.site,
-                patient.name, patient.creation,
-            )
-            if current_ref != patient_ref:
-                raise ValueError()
-        if not _projected_fields_readable(
-            gateway, "Healthcare Practitioner", ("user_id", "status")
-        ):
-            raise ValueError()
-        rows = frappe.get_list(
-            "Healthcare Practitioner",
-            filters={"user_id": actor, "status": "Active"},
-            fields=["name", "user_id", "status"],
-            limit_page_length=2,
+        context, patient_ref = _appointment_identity(
+            gateway, native_appointment_id, actor, locked_appointment=locked_appointment
         )
-        if (
-            not isinstance(rows, (list, tuple))
-            or len(rows) != 1
-            or not isinstance(rows[0], dict)
-            or rows[0].get("name") != context["practitioner"]
-            or rows[0].get("user_id") != actor
-            or rows[0].get("status") != "Active"
-        ):
-            raise ValueError()
-        if locked_appointment is not None:
-            practitioner = frappe.get_doc(
-                "Healthcare Practitioner", context["practitioner"], for_update=True
-            )
-            practitioner.check_permission("read")
-            if (
-                practitioner.name != context["practitioner"]
-                or practitioner.user_id != actor
-                or practitioner.status != "Active"
-            ):
-                raise ValueError()
         from clinic_photos.visit.state import has_checkin_witness
         if has_checkin_witness(native_appointment_id, context["patient"]) is not True:
             raise ValueError()
         return context, patient_ref
+    except Exception:
+        raise LinkedEncounterError("linked visit unavailable") from None
+
+
+def billing_appointment(gateway, native_appointment_id, actor):
+    """Verify the readable native appointment for billing; never reads the clinical witness.
+
+    Returns only the native appointment id.
+    """
+    try:
+        context, _ = _appointment_identity(gateway, native_appointment_id, actor)
+        if context["appointment"] != native_appointment_id:
+            raise ValueError()
+        return native_appointment_id
     except Exception:
         raise LinkedEncounterError("linked visit unavailable") from None
