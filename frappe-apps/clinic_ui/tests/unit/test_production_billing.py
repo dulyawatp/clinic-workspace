@@ -50,7 +50,8 @@ class ProductionBillingTest(unittest.TestCase):
     def test_billing_returns_only_the_verified_native_appointment_id(self):
         self.assertEqual(self.billing(), "APT-1")
         self.witness.assert_not_called()
-        for clinical in ("linked_find", "linked_project", "linked_save", "linked_complete", "_linked_project_doc"):
+        for clinical in ("linked_find", "linked_project", "linked_save", "linked_complete", "_linked_project_doc",
+                         "_production_encounter_patient_ref"):
             getattr(self.gateway, clinical).assert_not_called()
 
     def test_billing_accepts_checked_in_and_closed_only(self):

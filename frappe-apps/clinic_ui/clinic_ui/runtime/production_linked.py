@@ -84,12 +84,14 @@ def project_saved_draft(gateway, context, patient_ref, encounter_doc):
         raise LinkedEncounterError("linked visit unavailable") from None
 
 
-def _appointment_identity(gateway, native_appointment_id, actor, *, locked_appointment=None):
+def _appointment_identity(gateway, native_appointment_id, actor, *, locked_appointment=None, need_patient_ref=True):
     """Authorize the appointment, patient and active practitioner identity; no clinical witness.
 
     Raises ValueError on any failure; public callers convert it to the linked failure.
     """
     frappe = gateway.frappe
+    if not need_patient_ref and locked_appointment is not None:
+        raise ValueError()
     if (
         not _identity(native_appointment_id)
         or not _identity(actor)
@@ -112,9 +114,11 @@ def _appointment_identity(gateway, native_appointment_id, actor, *, locked_appoi
         or context.get("_alternative") is not False
     ):
         raise ValueError()
-    patient_ref = gateway._production_encounter_patient_ref(context["patient"])
-    if not isinstance(patient_ref, str) or not patient_ref:
-        raise ValueError()
+    patient_ref = None
+    if need_patient_ref:
+        patient_ref = gateway._production_encounter_patient_ref(context["patient"])
+        if not isinstance(patient_ref, str) or not patient_ref:
+            raise ValueError()
     if locked_appointment is not None:
         from clinic_ui.core import production_patient_ref
         from clinic_ui.endpoints import production_read
@@ -182,7 +186,9 @@ def billing_appointment(gateway, native_appointment_id, actor):
     Returns only the native appointment id.
     """
     try:
-        context, _ = _appointment_identity(gateway, native_appointment_id, actor)
+        context, _ = _appointment_identity(
+            gateway, native_appointment_id, actor, need_patient_ref=False
+        )
         if context["appointment"] != native_appointment_id:
             raise ValueError()
         return native_appointment_id

@@ -64,7 +64,9 @@ def open_billing_for_appointment(gateway, appointment_ref):
     ref = _ref(appointment_ref)
     if ref != ref.strip():
         raise LinkedEncounterError("invalid appointment reference")
-    production = production_read.authorize_if_selected(gateway, frozenset({"DOC"}))
+    production = production_read.authorize_if_selected(
+        gateway, frozenset({"DOC"}), strict_selection=True
+    )
     if production is None:
         gateway.deny()
     from clinic_ui.runtime.production_linked import billing_appointment

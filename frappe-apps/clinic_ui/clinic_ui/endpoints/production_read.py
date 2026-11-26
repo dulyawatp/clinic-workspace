@@ -43,7 +43,7 @@ def patient_ref_key(gateway):
         return None
 
 
-def authorize_if_selected(gateway, allowed_codes, *, begun=False, bootstrap=False, workspace=None, include_roles=False):
+def authorize_if_selected(gateway, allowed_codes, *, begun=False, bootstrap=False, workspace=None, include_roles=False, strict_selection=False):
     """Return production settings and role, or None for the legacy lane."""
     enabled = gateway.setting(ENABLED)
     if (enabled is None or enabled is False) and "CLINIC_UI_PRODUCTION_MARKER_PATH" not in os.environ:
@@ -121,7 +121,7 @@ def authorize_if_selected(gateway, allowed_codes, *, begun=False, bootstrap=Fals
         supplied_epoch = headers.get("X-Clinic-Session-Epoch")
     except AttributeError:
         gateway.deny()
-    if selected is None and supplied_epoch is None and len(eligible) == 1:
+    if not strict_selection and selected is None and supplied_epoch is None and len(eligible) == 1:
         role = eligible[0]
     elif (
         isinstance(selected, str)
