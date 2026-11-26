@@ -228,7 +228,9 @@ function LinkedVisit({ initial, appointmentRef, annotationCallbacks }: {
 }) {
   const { t } = useTranslation();
   const { locale } = useLocale();
-  const { authGeneration } = useSession();
+  const { authGeneration, session } = useSession();
+  // Billing is an authority of the active Doctor workspace; absent session fails closed.
+  const doctorBilling = session?.user.roles.includes("DOC") === true;
   const navigate = useNavigate();
   const [record, setRecord] = useState(initial);
   const [clinical, setClinical] = useState<LinkedClinical>({});
@@ -478,7 +480,7 @@ function LinkedVisit({ initial, appointmentRef, annotationCallbacks }: {
           {encounter && <div><dt>{t("clinical.encounterId")}</dt><dd>{encounter.id}</dd></div>}
         </dl>
       </header>
-      <LinkedVisitInvoice appointment={context.appointment} />
+      {doctorBilling && <LinkedVisitInvoice appointment={context.appointment} />}
       <EncounterLayout
         status={encounter ? <EncounterStatus status={encounter.docstatus} /> :
           <Badge tone="warning">{t("linkedEncounter.unsaved")}</Badge>}

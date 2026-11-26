@@ -568,6 +568,27 @@ it("lets Frappe decide linked encounter access without adding a clinic role gate
   expect(screen.queryByTestId("role-guard-denied")).not.toBeInTheDocument();
 });
 
+it.each([["DOC", true], ["REC", false], ["PHA", false]] as const)(
+  "gates visit billing on the Doctor workspace for %s on a native linked visit",
+  async (role, billing) => {
+    const billingReads = vi.fn();
+    server.use(
+      http.get(NATIVE_BOOTSTRAP, () => nativeSession(role, { "read.patient": "enabled", "read.appointment": "read_only" })),
+      http.get(`${METHOD}open_for_appointment`, () => reply(draft)),
+      http.get(NOTE_READ, ({ request }) => {
+        const doctype = new URL(request.url).searchParams.get("doctype");
+        if (doctype === "Patient Appointment" || doctype === "Patient") billingReads(doctype);
+        return reply({});
+      }),
+    );
+    setup(canonical, role);
+    expect(await screen.findByRole("heading", { name: PAT })).toBeVisible();
+    if (billing) expect(screen.getByRole("button", { name: "Visit invoice" })).toBeVisible();
+    else expect(screen.queryByRole("button", { name: "Visit invoice" })).not.toBeInTheDocument();
+    expect(billingReads).not.toHaveBeenCalled();
+  },
+);
+
 it.each(["submitted", "draft", "unavailable"] as const)("reconciles a lost submit response with a %s GET", async (result) => {
   const get = vi.fn();
   const post = vi.fn();
