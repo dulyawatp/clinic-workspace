@@ -10,7 +10,7 @@ Read alongside the primary-checkout anchor `docs/assessments/2026-11-25-full-rea
 
 | Scope | Confirmed | Not established |
 |---|---|---|
-| Current read-only UAT deployment on loopback `18089`, image `sha256:8fd3347606e636a549f84ff548d3d71b42f395b0c9235ad3619439247c8ae39e` | App-only backend/frontend deployment; native-served JavaScript byte-identical to the built asset; non-app target containers unchanged. Parent verified the rollback model, but did **not** exercise live rollback. Read-only browser checks described below; independent read-only full-row fingerprints match before/after for all five Scheduled Appointments (60 columns each) and five Patients (51 columns each). No business writes or permission/grant changes. No production or other site changed. Parent verified 24 private mode-0600 PNGs in three Playwright MCP role/set subdirectories (`screenshots-e4165ea` basename only), eight captures per set: EN/TH × 1920/1440/834/390 ×1080. Dimensions, PNG headers and hashes were checked. Per explicit user waiver for synthetic-only `18089` evidence, captures are unmasked. | No write workflow, Doctor draft/handoff, separate API/foreign-record denial, visual quality audit, search screenshots, or remaining four role sign-offs. The browser captures cover only the anonymous sign-in redirect (blank inputs), REC empty queue, and DOC assigned-list/hours states. Browser language assertions passed; no blocked requests were observed in the successful guarded calls. |
+| Current read-only UAT deployment on loopback `18089`, image `sha256:8fd3347606e636a549f84ff548d3d71b42f395b0c9235ad3619439247c8ae39e`, app revision `e4165ea` | App-only backend/frontend deployment; native-served JavaScript byte-identical to the built asset; non-app target containers unchanged. Parent verified the rollback model, but did **not** exercise live rollback. Read-only browser checks described below; independent read-only full-row fingerprints are byte-equivalent before/after for all five Scheduled Appointments (60 columns each) and five Patients (51 columns each), including after the approved synthetic CAS account setup and browser run. One setup exception: a synthetic CAS System User was created using the sole existing Accounts User mapping, assigned only the direct CAS role; no Role Profile, email queue, or existing account changes. No business writes or other permission/grant changes. No production or other site changed. Parent verified 24 private mode-0600 PNGs in three Playwright MCP role/set subdirectories (`screenshots-e4165ea` basename only), eight captures per set: EN/TH × 1920/1440/834/390 ×1080. Dimensions, PNG headers and hashes were checked. Per explicit user waiver for synthetic-only `18089` evidence, captures are unmasked. | No business workflow write, Doctor draft/handoff, separate API/foreign-record denial, visual quality audit, search screenshots, or sign-off for PHA, MGR/Owner, and ADM. CAS has read-only qualification only and no capture. The 24 browser captures cover only the anonymous sign-in redirect (blank inputs), REC empty queue, and DOC assigned-list/hours states. Browser language assertions passed; no blocked requests were observed in the successful guarded calls. |
 | Earlier `18089` candidate `ed68e4d71c5affd98181f4b729e64f61c73ec90c` (image `sha256:158911de86777b4e9bd2a82cb15d64d8ebfd28dd33c41ac0f12553dbe365224d`) | Historical: empty Reception queue (200/no-store, zero rows for clinic date 2026-11-25); five appointments still Scheduled on Nov 30; scoped Reception→Cashier UI denial | Superseded candidate; do not attribute these checks to the current image or infer any positive write workflow |
 | Disposable REC check-in proof, candidate `sha256:aaf85f8fddb58f58336b67df16352d0d1db66656c84593a985c9754cdafa7dce` | One approved synthetic check-in with independent readback (see REC section) | Current `18089` acceptance, Doctor handoff, witness/photo evidence, or any other role or count |
 
@@ -40,7 +40,7 @@ Do not convert missing UAT or missing installed dependencies into claims of miss
 | Approved scope / change approval reference | |
 | Effective role(s), user identity, workspace | |
 | Browser/version, viewport, locale | |
-| Screenshot evidence directory (private, numbered, masked) | |
+| Capture set reference (private basename, count, masking/waiver status) | |
 | Disposable REC check-in evidence (private; candidate, JSON pair, PNG count) | |
 | Status and blocker/issue references | |
 
@@ -122,7 +122,9 @@ Do not convert missing UAT or missing installed dependencies into claims of miss
 - [ ] **CAS-03 / F14 / AT-13/14 — Payment/receipt:** cash and credit-card as payment mode; posted amount, account, allocation and receipt correct. No card number/security code captured or logged. Payment write only with explicit approval; double-submit and timeout readback prove one posting.
 - [ ] **Refund/return:** separate authorized operation, correct source payment and audit; never treat cancellation as refund.
 - [ ] **REC-05 handoff:** cashier receives only eligible checkout; verifies correct patient and invoice before payment. No access to clinical note/photo unless separately authorized.
-- **Current evidence:** prior-image dual-role actor was denied appointment route in Cashier workspace as expected, but saw sample pending balances/invoices; payment/receipt persistence not tested. Treat route/sample issue as `[!]` upstream candidate issue, not positive billing evidence. A native Accounts User mapping exists, but no standalone test handle was available; the combined REC+CAS identity was not substituted. CAS remains unqualified.
+- **Current `18089` read-only evidence `[O]`:** standalone synthetic CAS System User qualified and logged in once; Cashier shell became ready. Invoices returned HTTP 200 and showed an empty native table; Payments returned HTTP 200 and showed an empty native table. No blocked requests. No screenshot was captured for CAS. No invoice, Payment Entry, ledger, receipt or other billing write was attempted; the separate disposable Cashier write request is not yet approved. This qualifies only the observed read-only shell/list behavior, not billing write workflows or full CAS sign-off.
+- **Account setup scope:** one synthetic CAS System User was explicitly approved and created through the sole existing Accounts User mapping, with only the direct CAS role; no Role Profile, email queue, or existing account was changed. This is the sole setup exception to the no-permission-change UAT run; it does not authorize broader role or account changes.
+- **Historical evidence:** on a prior image, a dual-role actor was denied the appointment route in Cashier workspace as expected but saw sample pending balances/invoices; payment/receipt persistence was not tested. Keep that as a prior-image issue observation only; it does not replace or extend the standalone CAS read-only check.
 
 ### MGR — Clinic Owner / Manager
 
@@ -184,7 +186,8 @@ These are applicability dispositions, not failed tests, implementation defects, 
 |---|---|
 | No eligible same-day synthetic appointment on `18089` | `[B]` for a future `18089` REC check-in test; the disposable `[D]` proof does not substitute for it |
 | Genuine photo witness / installed photo workflow absent | `[B]` for photo workflows and Doctor React draft/clinical handoff only; not a prerequisite for active native REC check-in |
-| No PHA, MGR/Owner or ADM production mapping/ordinary handle; CAS Accounts User mapping exists but lacks a standalone test handle | `[B]`; schedule authorized ordinary-role UAT; do not substitute combined REC+CAS access or infer implementation gaps |
+| No PHA, MGR/Owner or ADM production mapping/ordinary handle | `[B]`; schedule authorized ordinary-role UAT; do not infer implementation gaps |
+| CAS business-write scenario | `[B]` pending explicit approval of the separate disposable Cashier write request; no invoice, Payment Entry, ledger or receipt write/readback evidence exists |
 | Native queue reaches legacy proxy hook on prior candidate | `[!]` upstream potential issue; reproduce on pinned candidate and log privately with trace; do not add guards or claim fixed without evidence |
 | Prior-image Nursing sample data | Historical observation only; NUR is out of this rollout. Do not provision/test Nursing for this matrix or treat this as a rollout blocker. Preserve as historical evidence, not a current implementation claim. |
 | Cashier sample billing, native login demo/evaluation branding | `[!]` upstream potential issue from prior image; independently reproduce and report; not a pass/fail for untested functions |
@@ -202,7 +205,7 @@ These are applicability dispositions, not failed tests, implementation defects, 
 - [ ] Historical V3 applicability dispositions are recorded: NUR, vitals and aftercare N/A; treatment preparation and lab remain within the existing Doctor/Reception design.
 - [ ] Every approved write has independent readback; zero unexplained duplicates/mismatches.
 - [ ] All blockers/upstream issues have owners and dispositions; no missing UAT represented as missing implementation.
-- [ ] Evidence is numbered, masked, private and reproducible; no PHI or secrets in repository.
+- [ ] Evidence is numbered, private and reproducible; masked by default except for the explicitly waived synthetic-only `18089` capture set; no live patient data or secrets in repository.
 - [ ] Product/site owner, clinical safety reviewer and UAT lead sign/date:
 
 | Reviewer | Name / role | Decision | Date / evidence reference |
