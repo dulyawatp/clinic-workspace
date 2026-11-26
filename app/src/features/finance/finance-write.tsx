@@ -33,9 +33,8 @@ import { useCapabilities } from "../shell/CapabilityProvider";
  * submit, with no browser lock, no acknowledgement and no automatic retry. It
  * has no rate and no total field — the server prices every line from the
  * installed selling price list and the posted total is re-read, so the client's
- * arithmetic is never truth. The discount input appears only when the server's
- * own preview reports the permission-gated path as available, and it is an
- * absolute amount — no rate is ever implied. An unknown invoice outcome stops
+ * arithmetic is never truth. Cashier cannot enter an invoice discount.
+ * An unknown invoice outcome stops
  * the mounted form instead of offering a repeat. The payment form keeps its
  * fenced lane: one Payment Entry of type Receive whose single allocation equals
  * the paid amount, with no PAN/CVV field anywhere.
@@ -109,7 +108,6 @@ export function InvoiceSubmitForm() {
   const [dueDate, setDueDate] = useState("");
   const [item, setItem] = useState("");
   const [qty, setQty] = useState("");
-  const [discount, setDiscount] = useState("");
   const [preview, setPreview] = useState<InvoicePreview | null>(null);
   const [saving, setSaving] = useState(false);
   const [done, setDone] = useState<string | null>(null);
@@ -125,7 +123,6 @@ export function InvoiceSubmitForm() {
   if (!canWrite && !canLookup) return null;
 
   const amount = Number(qty);
-  const discountAmount = Number(discount);
 
   function payload() {
     return {
@@ -136,11 +133,6 @@ export function InvoiceSubmitForm() {
       items: [
         { item_code: item.trim(), qty: Number.isFinite(amount) ? amount : 0 },
       ],
-      ...(preview?.discount_available &&
-      Number.isFinite(discountAmount) &&
-      discountAmount > 0
-        ? { discount: discountAmount }
-        : {}),
     };
   }
 
@@ -277,17 +269,6 @@ export function InvoiceSubmitForm() {
             disabled={stopped}
             onChange={setQty}
           />
-          {preview?.discount_available ? (
-            <Field
-              id={`${id}-discount`}
-              label={t("financeWrite.discount")}
-              value={discount}
-              kind="number"
-              hint={t("financeWrite.discountHint")}
-              disabled={stopped}
-              onChange={setDiscount}
-            />
-          ) : null}
         </div>
         <div className="ops-form__actions">
           <Button type="submit" disabled={saving || stopped}>

@@ -1050,24 +1050,13 @@ def invoice_problems(detail, payload):
 
     discount = payload.get("discount") or 0.0
     if discount > 0:
-        if detail.get("discount_available") is not True:
-            problems.append(
-                (
-                    HTTP_REFUSED,
-                    "discount",
-                    DISCOUNT_NOT_ENABLED_MESSAGE,
-                )
+        problems.append(
+            (
+                HTTP_REFUSED,
+                "discount",
+                DISCOUNT_NOT_ENABLED_MESSAGE,
             )
-        else:
-            totals = invoice_totals(detail, payload)
-            if discount >= totals["net_total"]:
-                problems.append(
-                    (
-                        HTTP_REFUSED,
-                        "discount",
-                        "the discount exceeds the subtotal",
-                    )
-                )
+        )
     return tuple(problems)
 
 

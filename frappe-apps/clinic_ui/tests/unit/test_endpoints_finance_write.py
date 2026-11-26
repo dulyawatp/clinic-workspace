@@ -177,6 +177,28 @@ def committed(fake, kind="payment_receive", key=KEY):
 
 
 class PreviewTests(unittest.TestCase):
+    def test_cashier_discount_is_refused_even_with_legacy_support(self):
+        for method in (finance_write.save_invoice_draft, finance_write.submit_invoice):
+            with self.subTest(method=method.__name__):
+                fake = gateway(settings=write_settings(clinic_ui_invoice_discount_enabled=1))
+                original = fake.native_finance_invoice_detail
+                def supported(*args):
+                    return {**original(*args), "discount_available": True}
+                fake.native_finance_invoice_detail = supported
+                payload = method(fake, invoice_body(discount=10), CSRF)
+                self.assertEqual(payload.get("code"), "VALIDATION")
+                self.assertEqual(payload["problem"], "discount")
+                self.assertEqual(fake.finance_invoice_calls, [])
+                self.assertEqual(fake.commit_calls, 0)
+
+    def test_cashier_absent_and_zero_discount_remain_supported(self):
+        for method, status in ((finance_write.save_invoice_draft, "preview"),
+                               (finance_write.submit_invoice, "submitted")):
+            for overrides in ({}, {"discount": 0}):
+                with self.subTest(method=method.__name__, overrides=overrides):
+                    fake = gateway()
+                    self.assertEqual(method(fake, invoice_body(**overrides), CSRF)["status"], status)
+
     def test_the_preview_returns_server_totals_and_writes_nothing(self):
         fake = gateway()
 

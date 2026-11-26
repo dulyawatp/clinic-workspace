@@ -311,7 +311,7 @@ it("offers the discount only when the server advertises the path", async () => {
   expect(within(form).queryByLabelText("ส่วนลด (จำนวนเงิน)")).toBeNull();
 });
 
-it("shows the discount field and sends an absolute amount when available", async () => {
+it("never offers or sends a discount even when a stale preview advertises it", async () => {
   const user = userEvent.setup();
   const bodies: Record<string, unknown>[] = [];
   serve(ENABLED);
@@ -336,14 +336,14 @@ it("shows the discount field and sends an absolute amount when available", async
   await user.click(
     within(form).getByRole("button", { name: "ตรวจทานยอดจากเซิร์ฟเวอร์" }),
   );
-  const discount = await within(form).findByLabelText("ส่วนลด (จำนวนเงิน)");
-  await user.type(discount, "2");
+  await screen.findByTestId("invoice-preview");
+  expect(within(form).queryByLabelText("ส่วนลด (จำนวนเงิน)")).toBeNull();
   await user.click(
     within(form).getByRole("button", { name: "ยืนยันออกใบแจ้งหนี้" }),
   );
 
   await waitFor(() => expect(bodies).toHaveLength(1));
-  expect(bodies[0]?.discount).toBe(2);
+  expect(bodies[0]).not.toHaveProperty("discount");
   expect(bodies[0]).not.toHaveProperty("discount_percentage");
 });
 
