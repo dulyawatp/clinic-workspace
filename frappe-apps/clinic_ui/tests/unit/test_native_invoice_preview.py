@@ -11,6 +11,7 @@ class Invoice:
         self.values = {"doctype": "Sales Invoice", "docstatus": 0}
         self.meta = SimpleNamespace(fields=[
             SimpleNamespace(fieldname="customer", fieldtype="Link", options="Customer"),
+            SimpleNamespace(fieldname="discount_amount", fieldtype="Currency", options=None),
             SimpleNamespace(fieldname="additional_discount_percentage", fieldtype="Percent", options=None),
             SimpleNamespace(fieldname="grand_total", fieldtype="Currency", options=None),
             SimpleNamespace(fieldname="items", fieldtype="Table", options="Sales Invoice Item"),
@@ -76,6 +77,11 @@ class NativeInvoicePreviewTests(unittest.TestCase):
         self.assertEqual(result["additional_discount_percentage"], 5)
         self.assertEqual(frappe.invoice.events,
                          ["create", "create", "validate_fields", "read", "missing", "calculate", "read", "mask"])
+
+    def test_fixed_discount_survives_native_preview_fields(self):
+        result = Gateway(Frappe()).preview_native_invoice({"customer": "C-1", "discount_amount": 10})
+        self.assertEqual(result["discount_amount"], 10)
+        self.assertNotIn("customer", result)
 
     def test_create_or_read_denial_stops_calculation(self):
         for denied in ("create", "read"):

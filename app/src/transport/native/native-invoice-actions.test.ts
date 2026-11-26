@@ -100,4 +100,41 @@ describe("native invoice actions", () => {
     expect(native.insert).toHaveBeenCalledWith(expected);
     expect(native.submit).toHaveBeenCalledWith(calculated);
   });
+
+  it("sends a fixed discount to preview and insert, submits the saved draft, and shows the controller result", async () => {
+    const controller = { ...calculated, total: 100, discount_amount: 10, net_total: 90, total_taxes_and_charges: 0, taxes: [], grand_total: 90, rounded_total: 90 };
+    const input = { discount: { kind: "fixed" as const, value: "10" } };
+    native.preview.mockReset().mockResolvedValue(controller);
+    native.insert.mockReset().mockResolvedValue(controller);
+    native.submit.mockReset().mockResolvedValue({ ...controller, docstatus: 1 });
+    const actions = createNativeInvoiceActions(draft, vi.fn());
+    expect(await actions.reviewInvoice(input)).toMatchObject({ subtotal: 100, discount: 10, grandTotal: 90, roundedTotal: 90 });
+    expect(native.preview).toHaveBeenCalledWith({ ...draft, discount_amount: 10, additional_discount_percentage: 0 });
+    expect(await actions.submitInvoice(input)).toMatchObject({ status: "issued", invoice: { id: "INV-1", grandTotal: 90 } });
+    expect(native.insert).toHaveBeenCalledWith({ ...draft, discount_amount: 10, additional_discount_percentage: 0 });
+    expect(native.submit).toHaveBeenCalledOnce();
+    expect(native.submit).toHaveBeenCalledWith(controller);
+  });
+
+  it("returns a draft without submitting when the saved rounded total differs from the review", async () => {
+    native.preview.mockReset().mockResolvedValue(calculated);
+    native.insert.mockReset().mockResolvedValue({ ...calculated, rounded_total: 108 });
+    native.submit.mockReset();
+    const actions = createNativeInvoiceActions(draft, vi.fn());
+    await actions.reviewInvoice(none);
+    expect(await actions.submitInvoice(none)).toMatchObject({ status: "draft", draft: { id: "INV-1", review: { roundedTotal: 108 } } });
+    expect(native.submit).not.toHaveBeenCalled();
+  });
+
+  it("does not fall back or submit after a native denial on preview or insert", async () => {
+    native.preview.mockReset().mockRejectedValueOnce(new NativeInvoiceHttpError(403, { exception: "PermissionError" }));
+    native.insert.mockReset();
+    native.submit.mockReset();
+    const actions = createNativeInvoiceActions(draft, vi.fn());
+    await expect(actions.reviewInvoice(none)).rejects.toBeInstanceOf(NativeInvoiceHttpError);
+    expect(native.insert).not.toHaveBeenCalled();
+    native.insert.mockRejectedValueOnce(new NativeInvoiceHttpError(403, { exc_type: "PermissionError", exception: "frappe.exceptions.PermissionError" }));
+    expect(await actions.submitInvoice(none)).toEqual({ status: "rejected" });
+    expect(native.submit).not.toHaveBeenCalled();
+  });
 });
