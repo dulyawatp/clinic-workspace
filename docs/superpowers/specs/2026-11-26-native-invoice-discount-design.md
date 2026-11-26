@@ -1,5 +1,7 @@
 # Native Cashier invoice discount
 
+**Superseded — do not implement this design.** See the [Doctor-issued invoice discount design](2026-11-26-doctor-issued-invoice-discount-design.md). The sections below describe the previous proposal.
+
 ## Goal
 
 Let an authorized Cashier enter a fixed additional discount and see the reduced total calculated by ERPNext. Keep the existing `clinic_ui_invoice_discount_enabled` setting, including default-off behavior. Off or missing native support must not prevent ordinary undiscounted invoicing.

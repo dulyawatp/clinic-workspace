@@ -1,5 +1,7 @@
 # Native Invoice Discount Implementation Plan
 
+**Superseded — do not execute this plan.** This plan assumed Cashier entry. See the [Doctor-issued invoice discount design](../specs/2026-11-26-doctor-issued-invoice-discount-design.md) for the revised workflow.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Produce and verify a native discounted Cashier invoice preview.
