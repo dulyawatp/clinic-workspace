@@ -68,7 +68,9 @@ it("reads only submitted invoices with a positive balance and shows no native wr
   expect(within(table).getByText(/USD\s+50\.25/)).toBeVisible();
   expect(screen.queryByText("Should not render")).not.toBeInTheDocument();
   expect(screen.queryByText("Demo data")).not.toBeInTheDocument();
-  expect(screen.queryByRole("button")).not.toBeInTheDocument();
+  expect(screen.getAllByRole("button")).toEqual([
+    within(table).getByRole("button", { name: `View invoice details for ${row.name}` }),
+  ]);
   expect(
     fetchSpy.mock.calls.map(([url, init]) => [
       String(url).split("?")[0],

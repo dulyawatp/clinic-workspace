@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Link } from "react-router-dom";
 import { ROUTES } from "../../app/routes";
@@ -10,8 +10,13 @@ import {
   PAYABLE_INVOICE_PAGE_SIZE,
   PayableInvoiceReadError,
 } from "../../transport/native/payable-invoice";
+import {
+  getNativePostedInvoiceDetail,
+  NativePostedInvoiceError,
+  type NativePostedInvoiceDetail,
+} from "../../transport/native/posted-invoice";
 import { useCapabilities } from "../shell/CapabilityProvider";
-import { InvoiceSubmitForm } from "./finance-write";
+import { InvoiceSubmitForm, PostedInvoiceDetails } from "./finance-write";
 
 type InvoiceListResult =
   | Awaited<ReturnType<typeof listNativePayableInvoices>>
@@ -75,6 +80,13 @@ function OutstandingInvoices() {
   const { locale } = useLocale();
   const [offset, setOffset] = useState(0);
   const [result, setResult] = useState<InvoiceListResult | null>(null);
+  const [detail, setDetail] = useState<
+    | { status: "loading" | "denied" | "unavailable" }
+    | { status: "ready"; invoice: NativePostedInvoiceDetail }
+    | null
+  >(null);
+  const detailRequest = useRef<AbortController | null>(null);
+  useEffect(() => () => detailRequest.current?.abort(), []);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -96,8 +108,28 @@ function OutstandingInvoices() {
   }, [offset]);
 
   function showPage(nextOffset: number) {
+    detailRequest.current?.abort();
+    setDetail(null);
     setResult(null);
     setOffset(nextOffset);
+  }
+  async function loadDetail(invoiceId: string) {
+    detailRequest.current?.abort();
+    const request = new AbortController();
+    detailRequest.current = request;
+    setDetail({ status: "loading" });
+    try {
+      const invoice = await getNativePostedInvoiceDetail(invoiceId, request.signal);
+      if (!request.signal.aborted) setDetail({ status: "ready", invoice });
+    } catch (error) {
+      if (!request.signal.aborted) {
+        setDetail({
+          status: error instanceof NativePostedInvoiceError && error.reason === "denied"
+            ? "denied"
+            : "unavailable",
+        });
+      }
+    }
   }
 
   const page = result && typeof result !== "string" ? result : null;
@@ -153,7 +185,15 @@ function OutstandingInvoices() {
           ]}
           rows={page.rows.map((row) => [
             <span key="invoice" className="ops-mono">
-              {row.id}
+              {row.id}{" "}
+              <button
+                type="button"
+                className="pc-button pc-button--secondary pc-button--sm"
+                aria-label={t("financeWrite.detailActionFor", { id: row.id })}
+                onClick={() => void loadDetail(row.id)}
+              >
+                {t("financeWrite.detailAction")}
+              </button>
             </span>,
             row.customerName
               ? `${row.customerName} · ${row.customer}`
@@ -177,6 +217,13 @@ function OutstandingInvoices() {
           {t("common.loading")}
         </p>
       )}
+      {detail?.status === "loading" ? <p role="status">{t("financeWrite.detailLoading")}</p> : null}
+      {detail?.status === "denied" || detail?.status === "unavailable" ? (
+        <p role="alert" className="pc-error">
+          {t(detail.status === "denied" ? "financeWrite.detailDenied" : "financeWrite.detailUnavailable")}
+        </p>
+      ) : null}
+      {detail?.status === "ready" ? <PostedInvoiceDetails invoice={detail.invoice} /> : null}
     </Card>
   );
 }

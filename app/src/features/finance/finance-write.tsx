@@ -452,7 +452,7 @@ function InvoiceLookup({
   );
 }
 
-function PostedInvoiceDetails({ invoice }: { invoice: NativePostedInvoiceDetail }) {
+export function PostedInvoiceDetails({ invoice }: { invoice: NativePostedInvoiceDetail }) {
   const { t, i18n } = useTranslation();
   const id = useId();
   const amounts = new Intl.NumberFormat(i18n.resolvedLanguage, {
