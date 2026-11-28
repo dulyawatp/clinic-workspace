@@ -1,0 +1,6 @@
+<h1>Payment receipt</h1>
+<p>Payment: {{ doc.name | e }}</p>
+<p>Invoice: {{ doc.references[0].reference_name | e }}</p>
+<p>Date: {{ doc.posting_date | e }}</p>
+<p>Mode: {{ doc.mode_of_payment | e }}</p>
+<p>Amount: {{ doc.paid_amount | e }} {{ doc.paid_from_account_currency | e }}</p>

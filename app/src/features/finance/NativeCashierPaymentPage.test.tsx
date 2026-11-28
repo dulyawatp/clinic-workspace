@@ -254,7 +254,7 @@ it.each(["Cash", "Credit Card"])("rechecks and posts exactly one confirmed full 
   await act(async () => release());
   expect(await review().findByText("Payment received. Payment ID: PE-TEST-1.")).toHaveAttribute("role", "status");
   const print = await review().findByRole("link", { name: RECEIPT_NAME });
-  expect(print).toHaveAttribute("href", `/printview?doctype=Payment+Entry&name=${PAYMENT_ID}&format=Standard&no_letterhead=1`);
+  expect(print).toHaveAttribute("href", `/api/method/clinic_ui.api.payment_receipt.print_receipt?payment=${PAYMENT_ID}`);
   expect(print).toHaveAttribute("target", "_blank");
   expect(print).toHaveAttribute("rel", "noopener noreferrer");
   expect(calls).toEqual(["detail", "receive", "receipt"]);

@@ -1,0 +1,20 @@
+"""Same-origin native receipt endpoint."""
+
+import frappe
+from frappe.core.doctype.access_log.access_log import make_access_log
+from frappe.www.printview import get_rendered_template
+from werkzeug.wrappers import Response
+
+from clinic_ui.endpoints.payment_receipt import render_receipt
+from clinic_ui.runtime.frappe_gateway import Gateway
+
+
+@frappe.whitelist(methods=["GET"])
+def print_receipt(payment=None):
+    html = render_receipt(Gateway(), payment, get_rendered_template, make_access_log)
+    return Response(html, content_type="text/html; charset=utf-8", headers={
+        "Cache-Control": "no-store, private",
+        "Pragma": "no-cache",
+        "X-Content-Type-Options": "nosniff",
+        "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'",
+    })

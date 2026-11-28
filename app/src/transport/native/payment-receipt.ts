@@ -40,9 +40,5 @@ export async function getNativePaymentReceipt(
   const body: unknown = await response.json().catch(() => null);
   if (!receipt.safeParse(body).success) return null;
 
-  // The native print view independently checks print permission when opened.
-  const params = new URLSearchParams({
-    doctype: "Payment Entry", name: payment, format: "Standard", no_letterhead: "1",
-  });
-  return `/printview?${params}`;
+  return `/api/method/clinic_ui.api.payment_receipt.print_receipt?payment=${encodeURIComponent(payment)}`;
 }
