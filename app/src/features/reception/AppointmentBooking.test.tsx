@@ -59,17 +59,14 @@ afterEach(() => {
   clearNativeCsrfToken();
 });
 
-async function fillBooking(practitioner: boolean) {
+async function fillBooking() {
   const user = userEvent.setup();
   renderWithFixtures(<AppointmentBooking />, { path: "/clinic/reception?book=1" });
-  if (practitioner) {
-    await user.selectOptions(await screen.findByRole("combobox", { name: "จองตาม" }), "Practitioner");
-  }
   const links: [string, string][] = [
     ["ผู้ป่วย", "PAT-1"],
     ["บริษัท", "Hospital Co"],
-    practitioner ? ["แพทย์", "Doctor One"] : ["แผนก", "General Medicine"],
-    ["ประเภทนัดหมาย", practitioner ? "Doctor Visit" : "Department Visit"],
+    ["แพทย์", "Doctor One"],
+    ["ประเภทนัดหมาย", "Doctor Visit"],
   ];
   for (const [label, id] of links) {
     await screen.findByRole("option", { name: id });
@@ -81,6 +78,19 @@ async function fillBooking(practitioner: boolean) {
 
 const confirm = () => screen.getByRole("button", { name: "ยืนยันการจอง" });
 const times = () => screen.getByRole("combobox", { name: "เวลา" });
+
+it("opens directly to Doctor and an optional Department filter with no manual time entry", async () => {
+  const user = userEvent.setup();
+  renderWithFixtures(<AppointmentBooking />, { path: "/clinic/reception" });
+  await user.click(await screen.findByRole("button", { name: "เริ่มจองนัด" }));
+
+  expect(screen.queryByRole("combobox", { name: "จองตาม" })).not.toBeInTheDocument();
+  expect(screen.getByRole("combobox", { name: "แพทย์" })).toBeRequired();
+  expect(screen.getByRole("combobox", { name: "แผนก (ไม่บังคับ)" })).not.toBeRequired();
+  expect(screen.getAllByLabelText("เวลา")).toEqual([times()]);
+  expect(times()).toBeDisabled();
+  expect(confirm()).toBeDisabled();
+});
 
 it("shows only available times and books one native appointment with the chosen doctor and slot", async () => {
   const lookup = vi.fn();
@@ -98,7 +108,7 @@ it("shows only available times and books one native appointment with the chosen 
       });
     }),
   );
-  const user = await fillBooking(true);
+  const user = await fillBooking();
   const open = await screen.findByRole("option", { name: /10:00.*10:20/ });
   expect(screen.queryByRole("option", { name: /09:00/ })).not.toBeInTheDocument();
   expect(screen.queryByText(/PRIVATE-PATIENT/)).not.toBeInTheDocument();
@@ -127,7 +137,7 @@ it("clears selected times after date, doctor, or appointment context changes", a
     if (date === NEXT_DATE) return availability("11:00:00", "11:20:00");
     return availability();
   }));
-  const user = await fillBooking(true);
+  const user = await fillBooking();
   await user.selectOptions(times(), await screen.findByRole("option", { name: /10:00.*10:20/ }));
   expect(confirm()).toBeEnabled();
 
@@ -152,7 +162,7 @@ it("distinguishes an empty schedule from a failed availability lookup", async ()
     return date === DATE ? HttpResponse.json({ message: { slot_details: [] } }) :
       new HttpResponse(null, { status: 503 });
   }));
-  await fillBooking(true);
+  await fillBooking();
   expect(await screen.findByText("ไม่พบเวลาว่างในวันที่เลือก")).toBeVisible();
   fireEvent.change(screen.getByLabelText("วันที่"), { target: { value: NEXT_DATE } });
   expect(await screen.findByRole("alert")).toHaveTextContent("โหลดเวลาว่างไม่สำเร็จ");
@@ -174,7 +184,7 @@ it("cancels a pending lookup when the selected date changes", async () => {
     return availability("11:00:00", "11:20:00");
   }));
   try {
-    await fillBooking(true);
+    await fillBooking();
     await waitFor(() => expect(firstLookup).toHaveBeenCalledTimes(1));
     fireEvent.change(screen.getByLabelText("วันที่"), { target: { value: NEXT_DATE } });
     expect(await screen.findByRole("option", { name: /11:00.*11:20/ })).toBeVisible();
@@ -189,8 +199,8 @@ it("shows the native refusal without linking an appointment or sending a second 
   const book = vi.fn();
   server.use(
     http.post(AVAILABILITY, () => availability()),
-    http.post(BOOK, () => {
-      book();
+    http.post(BOOK, async ({ request }) => {
+      book(await request.json());
       return HttpResponse.json({
         exc_type: "OverlapError",
         _server_messages: JSON.stringify([JSON.stringify({
@@ -199,35 +209,13 @@ it("shows the native refusal without linking an appointment or sending a second 
       }, { status: 417 });
     }),
   );
-  const user = await fillBooking(true);
+  const user = await fillBooking();
   await user.selectOptions(times(), await screen.findByRole("option", { name: /10:00.*10:20/ }));
   await user.click(confirm());
   expect(await screen.findByRole("alert")).toHaveTextContent("Time is no longer available.");
   expect(screen.queryByRole("link")).not.toBeInTheDocument();
-  expect(book).toHaveBeenCalledTimes(1);
-});
-
-it("keeps Department booking on manual time without querying doctor availability", async () => {
-  const lookup = vi.fn();
-  const book = vi.fn();
-  server.use(
-    http.post(AVAILABILITY, () => { lookup(); return availability(); }),
-    http.post(BOOK, async ({ request }) => {
-      const payload = await request.json() as Record<string, unknown>;
-      book(payload);
-      return HttpResponse.json({
-        data: { ...payload, name: "HLC-APP-0002", status: "Scheduled", doctype: "Patient Appointment" },
-      });
-    }),
-  );
-  const user = await fillBooking(false);
-  expect(screen.queryByRole("combobox", { name: "แพทย์" })).not.toBeInTheDocument();
-  await user.type(screen.getByLabelText("เวลา"), "10:15");
-  await user.click(confirm());
-  await waitFor(() => expect(book).toHaveBeenCalledExactlyOnceWith({
-    appointment_for: "Department", patient: "PAT-1", company: "Hospital Co", department: "General Medicine",
-    appointment_type: "Department Visit", appointment_date: DATE, appointment_time: "10:15",
+  expect(book).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+    appointment_for: "Practitioner", practitioner: "Doctor One", appointment_date: DATE,
+    appointment_time: "10:00:00", service_unit: "Room One",
   }));
-  expect(await screen.findByRole("link", { name: "HLC-APP-0002" })).toBeVisible();
-  expect(lookup).not.toHaveBeenCalled();
 });
