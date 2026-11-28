@@ -2,13 +2,16 @@
 
 import re
 from decimal import Decimal, InvalidOperation
-from pathlib import Path
+
+from jinja2 import Environment, StrictUndefined
 
 from clinic_ui.endpoints import common, production_read
-
-FORMAT = "Clinic Payment Receipt"
-TEMPLATE = (Path(__file__).resolve().parents[1] / "clinic_ui" / "print_format"
-            / "clinic_payment_receipt" / "clinic_payment_receipt.html")
+TEMPLATE = """<h1>Payment receipt</h1>
+<p>Payment: {{ payment }}</p>
+<p>Invoice: {{ invoice }}</p>
+<p>Date: {{ posting_date }}</p>
+<p>Mode: {{ mode }}</p>
+<p>Amount: {{ amount }} {{ currency }}</p>"""
 
 
 def _identifier(value):
@@ -24,7 +27,7 @@ def _amount(value):
         return None
 
 
-def render_receipt(gateway, payment, render, audit):
+def render_receipt(gateway, payment, validate_print_permission, audit):
     common.begin(gateway)
     headers = gateway.frappe.local.request.headers
     if headers.get("X-Clinic-Workspace") is not None or headers.get("X-Clinic-Session-Epoch") is not None:
@@ -42,12 +45,6 @@ def render_receipt(gateway, payment, render, audit):
             or gateway.frappe.has_permission("Payment Entry", ptype="print", doc=doc, user=actor,
                                              ignore_share_permissions=True) is not True):
         gateway.deny()
-    fmt = gateway.frappe.get_doc("Print Format", FORMAT)
-    if (fmt.name != FORMAT or fmt.disabled != 0 or fmt.module != "Clinic UI"
-            or fmt.doc_type != "Payment Entry" or fmt.standard != "Yes"
-            or fmt.raw_printing or fmt.html or fmt.custom_format != 1
-            or fmt.print_format_type != "Jinja" or not TEMPLATE.is_file()):
-        gateway.deny()
     amount = _amount(doc.paid_amount)
     refs = doc.references
     if (doc.doctype != "Payment Entry" or doc.name != payment or doc.docstatus != 1
@@ -63,9 +60,15 @@ def render_receipt(gateway, payment, render, audit):
     if (ref.reference_doctype != "Sales Invoice" or not _identifier(ref.reference_name)
             or _amount(ref.allocated_amount) != amount):
         gateway.deny()
-    html = render(doc, print_format=fmt, no_letterhead=True, trigger_print=False)
+    validate_print_permission(doc)
+    env = Environment(autoescape=True, undefined=StrictUndefined)
+    env.globals.clear()
+    html = env.from_string(TEMPLATE).render(
+        payment=payment, invoice=ref.reference_name, posting_date=str(doc.posting_date),
+        mode=doc.mode_of_payment, amount=str(amount), currency=doc.paid_from_account_currency,
+    )
     if not isinstance(html, str) or not html:
         gateway.deny()
     audit(doctype="Payment Entry", document=payment, file_type="PDF", method="Print",
-          page=f"Print Format: {FORMAT}")
+          page="Clinic Payment Receipt")
     return html

@@ -1,8 +1,8 @@
 import unittest
-import json
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
+from jinja2 import TemplateSyntaxError, UndefinedError
 
 from clinic_ui.endpoints import payment_receipt
 
@@ -34,7 +34,7 @@ class ReceiptTests(unittest.TestCase):
             self.doc if dt == "Payment Entry" else self.format
         )
         self.gateway.deny.side_effect = PermissionError
-        self.render = Mock(return_value="<p>Receipt</p>")
+        self.render = Mock()
         self.audit = Mock()
         self.auth = patch.object(payment_receipt.production_read, "authorize_if_selected",
                                  return_value=(None, SimpleNamespace(sid="sid", user="cashier@example.test"), "CAS"))
@@ -48,18 +48,20 @@ class ReceiptTests(unittest.TestCase):
         return payment_receipt.render_receipt(self.gateway, name, self.render, self.audit)
 
     def test_success_uses_native_renderer_and_native_audit(self):
-        self.assertEqual(self.run_receipt(), "<p>Receipt</p>")
+        result = self.run_receipt()
+        self.assertIn("PAY-1", result)
+        self.assertIn("INV-1", result)
         self.gateway.mark_no_store.assert_called_once()
         self.gateway.suppress_traceback.assert_called_once()
+        self.gateway.frappe.get_doc.assert_called_once_with("Payment Entry", "PAY-1")
         self.assertEqual(self.gateway.frappe.has_permission.call_args_list, [
             call("Payment Entry", ptype="read", doc=self.doc, user="cashier@example.test", ignore_share_permissions=True),
             call("Payment Entry", ptype="print", doc=self.doc, user="cashier@example.test", ignore_share_permissions=True),
         ])
-        self.render.assert_called_once_with(self.doc, print_format=self.format,
-                                            no_letterhead=True, trigger_print=False)
+        self.render.assert_called_once_with(self.doc)
         self.audit.assert_called_once_with(doctype="Payment Entry", document="PAY-1",
                                            file_type="PDF", method="Print",
-                                           page="Print Format: Clinic Payment Receipt")
+                                           page="Clinic Payment Receipt")
     def test_native_read_and_print_both_required_before_receipt_fields(self):
         for denied in ("read", "print"):
             with self.subTest(denied=denied):
@@ -91,15 +93,37 @@ class ReceiptTests(unittest.TestCase):
                 self.render.assert_not_called()
                 self.audit.assert_not_called()
 
-    def test_versioned_format_has_native_sync_metadata(self):
+    def test_no_registered_print_format(self):
         root = Path(__file__).resolve().parents[2] / "clinic_ui" / "clinic_ui" / "print_format" / "clinic_payment_receipt"
-        metadata = json.loads((root / "clinic_payment_receipt.json").read_text())
-        self.assertEqual(metadata["doctype"], "Print Format")
-        self.assertEqual(metadata["name"], "Clinic Payment Receipt")
-        self.assertEqual(metadata["standard"], "Yes")
-        self.assertEqual(metadata["print_format_type"], "Jinja")
-        self.assertTrue(metadata["modified"])
-        self.assertTrue((root / "clinic_payment_receipt.html").is_file())
+        self.assertFalse((root / "clinic_payment_receipt.json").exists())
+        self.assertFalse((root / "clinic_payment_receipt.html").exists())
+
+    def test_native_print_denial_prevents_render_and_audit(self):
+        self.render.side_effect = PermissionError
+        with patch.object(payment_receipt, "Environment") as env:
+            with self.assertRaises(PermissionError):
+                self.run_receipt()
+            env.assert_not_called()
+        self.render.assert_called_once_with(self.doc)
+        self.audit.assert_not_called()
+
+    def test_private_template_escapes_values_and_omits_patient_data(self):
+        self.doc.name = 'PAY-<script>'
+        self.doc.references[0].reference_name = 'INV-<img>'
+        self.doc.party_name = "PRIVATE PATIENT"
+        html = self.run_receipt('PAY-<script>')
+        self.assertIn('PAY-&lt;script&gt;', html)
+        self.assertIn('INV-&lt;img&gt;', html)
+        self.assertNotIn('PRIVATE PATIENT', html)
+        self.assertNotIn('<script>', html)
+        self.assertIn('THB', html)
+
+    def test_template_has_no_doc_request_or_frappe_globals(self):
+        for name in ("doc", "request", "frappe"):
+            with self.subTest(name=name), patch.object(payment_receipt, "TEMPLATE", "{{ " + name + " }}"):
+                with self.assertRaises(UndefinedError):
+                    self.run_receipt()
+                self.audit.assert_not_called()
 
     def test_invalid_data_never_renders(self):
         cases = [
@@ -120,27 +144,24 @@ class ReceiptTests(unittest.TestCase):
                 self.render.assert_not_called()
                 self.audit.assert_not_called()
 
-    def test_invalid_format_and_legacy_lane_fail_closed(self):
-        for field, value in (("disabled", 1), ("module", "Other"),
-                             ("doc_type", "Sales Invoice"), ("standard", "No"),
-                             ("custom_format", 0), ("print_format_type", "JS"),
-                             ("html", "<script>bad</script>")):
-            with self.subTest(field=field):
-                original = getattr(self.format, field)
-                setattr(self.format, field, value)
-                with self.assertRaises(PermissionError):
-                    self.run_receipt()
-                setattr(self.format, field, original)
+    def test_legacy_lane_fail_closed(self):
         payment_receipt.production_read.authorize_if_selected.return_value = None
         with self.assertRaises(PermissionError):
             self.run_receipt()
         self.render.assert_not_called()
 
-    def test_missing_app_template_refuses_standard_fallback(self):
-        with patch.object(payment_receipt.Path, "is_file", return_value=False):
-            with self.assertRaises(PermissionError):
+    def test_inline_template_has_no_independent_missing_file_state(self):
+        self.assertFalse(hasattr(payment_receipt, "TEMPLATE_FILE"))
+        self.assertFalse(Path(payment_receipt.__file__).with_name("_payment_receipt_template.py").exists())
+        self.assertIsInstance(payment_receipt.TEMPLATE, str)
+
+    def test_template_render_failure_never_audits_or_returns_html(self):
+        with patch.object(payment_receipt, "TEMPLATE", "{{"):
+            with self.assertRaises(TemplateSyntaxError):
                 self.run_receipt()
-        self.render.assert_not_called()
+        self.render.assert_called_once_with(self.doc)
+        self.gateway.mark_no_store.assert_called_once()
+        self.audit.assert_not_called()
 
     def test_unknown_or_disabled_currency_is_rejected(self):
         for enabled in (None, 0):
