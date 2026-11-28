@@ -869,7 +869,13 @@ def synthetic_appointments(gateway, projection=None):
                     gateway.deny()
             except ValueError:
                 gateway.deny()
-            names = gateway.list_readable_appointments_for_date(clinic_date, MAX_NATIVE_APPOINTMENTS + 1)
+            if profile is None:
+                names = gateway.list_readable_appointments_for_date(clinic_date, MAX_NATIVE_APPOINTMENTS + 1)
+            else:
+                names = gateway.list_readable_appointments_for_date(
+                    clinic_date, MAX_NATIVE_APPOINTMENTS + 1,
+                    company=profile["company"], service_units=profile["service_units"],
+                )
         else:
             names = gateway.list_readable_appointments(MAX_NATIVE_APPOINTMENTS + 1)
         if not isinstance(names, (list, tuple)) or len(names) > MAX_NATIVE_APPOINTMENTS:

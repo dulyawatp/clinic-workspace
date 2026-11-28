@@ -1541,7 +1541,7 @@ class Gateway:
                 names.append(name.strip())
         return names
 
-    def list_readable_appointments_for_date(self, clinic_date, limit):
+    def list_readable_appointments_for_date(self, clinic_date, limit, *, company=None, service_units=None):
         """Discover a complete bounded site-day slice with native permissions."""
         if (
             not isinstance(clinic_date, str)
@@ -1549,11 +1549,20 @@ class Gateway:
             or not 1 <= limit <= 1000
         ):
             return None
+        filters = {"appointment_date": clinic_date}
+        if company is not None or service_units is not None:
+            if (
+                not isinstance(company, str) or not company.strip() or company != company.strip()
+                or not isinstance(service_units, list) or not service_units
+                or any(not isinstance(unit, str) or not unit.strip() or unit != unit.strip() for unit in service_units)
+            ):
+                return None
+            filters.update({"company": company, "service_unit": ["in", service_units]})
         try:
             if _date.fromisoformat(clinic_date).isoformat() != clinic_date:
                 return None
             rows = self.frappe.get_list(
-                APPOINTMENT_DOCTYPE, filters={"appointment_date": clinic_date},
+                APPOINTMENT_DOCTYPE, filters=filters,
                 fields=["name"], order_by="modified desc, name asc",
                 limit_page_length=limit,
             )

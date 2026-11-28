@@ -192,7 +192,11 @@ class ProductionReadTests(unittest.TestCase):
                     dict(limited_row, patient_name="XXXXXXXX") if name == "MASKED" else limited_row)
                 with patch.object(production_enrollment, "verify_production_enrollment", return_value=True):
                     result = appointments.synthetic_appointments(fake, projection="reception_queue")
-                    fake.list_readable_appointments_for_date.assert_called_once_with("2026-11-25", 201)
+                    if limited:
+                        fake.list_readable_appointments_for_date.assert_called_once_with(
+                            "2026-11-25", 201, company="Clinic", service_units=["Room A"])
+                    else:
+                        fake.list_readable_appointments_for_date.assert_called_once_with("2026-11-25", 201)
                     self.assertEqual(result["clinic_date"], "2026-11-25")
                     self.assertEqual(result["projection"], "reception_queue")
                     self.assertEqual([item["appointment_id"] for item in result["items"]], ["A", "B"])

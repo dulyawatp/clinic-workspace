@@ -1721,6 +1721,30 @@ class ReadableAppointmentListAdapterTests(GatewayTestCase):
         )
         return stub
 
+    def test_scoped_same_day_discovery_excludes_legacy_before_limit(self):
+        stub = self.doctor()
+        rows = [
+            {"name": "legacy", "appointment_date": "2026-11-25", "company": "Clinic", "service_unit": None},
+            {"name": "other", "appointment_date": "2026-11-25", "company": "Other", "service_unit": "Room A"},
+            {"name": "valid", "appointment_date": "2026-11-25", "company": "Clinic", "service_unit": "Room A"},
+        ]
+        def permission_list(doctype, *, filters, fields, order_by, limit_page_length):
+            return [{"name": row["name"]} for row in rows
+                    if row["appointment_date"] == filters["appointment_date"]
+                    and row["company"] == filters["company"]
+                    and row["service_unit"] in filters["service_unit"][1]][:limit_page_length]
+        stub.get_list = permission_list
+        gateway = self.gateway(stub)
+        self.assertEqual(gateway.list_readable_appointments_for_date(
+            "2026-11-25", 2, company="Clinic", service_units=["Room A"]), ["valid"])
+        self.assertEqual(gateway.list_readable_appointments_for_date(
+            "2026-11-25", 2, company="Clinic", service_units=["Empty"]), [])
+        for company, units in ((None, ["Room A"]), ("Clinic", []), ("Clinic", [""])):
+            self.assertIsNone(gateway.list_readable_appointments_for_date(
+                "2026-11-25", 2, company=company, service_units=units))
+        self.assertIsNone(gateway.list_readable_appointments_for_date(
+            "2026-11-25", 0, company="Clinic", service_units=["Room A"]))
+
     def test_same_day_discovery_filters_before_bound_and_rejects_malformed_rows(self):
         stub = self.doctor()
         stub.get_list_rows = [{"name": "APPT-1"}]
