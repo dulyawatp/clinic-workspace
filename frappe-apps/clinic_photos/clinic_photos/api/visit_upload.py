@@ -11,10 +11,10 @@ SAFE_DENIAL = "Visit photo request unavailable"
 SAFE_VALIDATION = "Invalid visit photo request"
 
 
-def _stage_visit_upload(payload, *, on_created):
+def _stage_visit_upload(payload, *, on_created, production_role):
     from clinic_photos.visit.intake import stage_visit_upload
 
-    return stage_visit_upload(payload, on_created=on_created)
+    return stage_visit_upload(payload, on_created=on_created, production_role=production_role)
 
 
 def _enqueue_visit(operation_id):
@@ -42,10 +42,9 @@ def capture(payload=None, **extra):
         fields.add("encounter")
     if set(payload) != fields:
         raise frappe.ValidationError(SAFE_VALIDATION)
-    photo_save.require_production_workspace(
+    role = photo_save.require_production_workspace(
         frozenset({"DOC"}) if payload["slot"] == "After" else frozenset({"DOC", "REC", "ADM"})
     )
-
     def register_notification(submitted):
         attempted = False
 
@@ -63,7 +62,7 @@ def capture(payload=None, **extra):
         frappe.db.after_commit.add(notify)
 
     try:
-        _stage_visit_upload(payload, on_created=register_notification)
+        _stage_visit_upload(payload, on_created=register_notification, production_role=role)
     except validation.PublicationValidationError:
         raise frappe.ValidationError(SAFE_VALIDATION) from None
     except Exception:

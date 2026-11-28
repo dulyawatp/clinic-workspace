@@ -56,6 +56,7 @@ from clinic_photos.publication.contracts import (
     SUBMITTED_STATE,
     SYNTHETIC_ORIGINAL_CREATE,
     VISIT_ORIGINAL_CREATE,
+    BeforeScope,
     PreparedOperation,
     PublicationValidationError,
     PublishedOutcome,
@@ -237,7 +238,10 @@ def payload_digest(request: SaveRequest) -> str:
 
 
 def _visit_json(binding: VisitBinding) -> str:
-    return json.dumps(asdict(binding), sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    value = asdict(binding)
+    if binding.before_scope is None:
+        del value["before_scope"]
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
 
 
 def _clean_text(value) -> bool:
@@ -400,6 +404,11 @@ def _request_from_row(row, kind: str, request_key: str) -> SaveRequest:
                 value = json.loads(encoded)
                 if not isinstance(value, dict):
                     raise ValueError
+                if "before_scope" in value:
+                    scope = value["before_scope"]
+                    if type(scope) is not dict:
+                        raise ValueError
+                    value["before_scope"] = BeforeScope(**scope)
                 binding = VisitBinding(**value)
                 if _visit_json(binding) != encoded:
                     raise ValueError

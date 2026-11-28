@@ -8,6 +8,7 @@ from unittest.mock import Mock, patch
 import pytest
 
 from clinic_photos.publication.contracts import VisitBinding
+from clinic_photos.publication.contracts import BeforeScope
 
 
 def test_private_capture_module_exists():
@@ -67,6 +68,26 @@ def test_after_locks_encounter_before_visit_and_checks_witness(visit):
     visit.capture.check_visit_authority(visit.binding)
     assert order[:2] == [("Patient Encounter", True), ("visit", True)]
     visit.capture.state.has_checkin_witness.assert_called_once_with("A", "P")
+
+def test_publication_rechecks_stamped_scope_after_visit_lock(visit):
+    before = replace(visit.binding, slot="Before", encounter=None, encounter_creation=None,
+                     before_scope=BeforeScope(version=1, kind="REC",
+                                              clinic_date="2026-11-25", company="Clinic"))
+    with patch.object(visit.capture, "_require_publication_scope", create=True, side_effect=PermissionError) as scope:
+        with pytest.raises(PermissionError):
+            visit.capture.check_visit_authority(before, publication=True)
+        scope.assert_called_once_with(before, visit.appointment)
+
+def test_unclassified_before_denied_only_at_production_publication(visit):
+    before = replace(visit.binding, slot="Before", encounter=None, encounter_creation=None)
+    visit.frappe.conf = {"clinic_ui_production_read_enabled": True}
+    visit.capture.check_visit_authority(before)
+    with pytest.raises(PermissionError):
+        visit.capture.check_visit_authority(before, publication=True)
+    non_rec = replace(before, before_scope=BeforeScope(version=1, kind="non_REC",
+                                                      clinic_date=None, company=None))
+    visit.capture.check_visit_authority(non_rec, publication=True)
+    visit.capture.check_visit_authority(visit.binding, publication=True)
 
 
 @pytest.mark.parametrize("field,value", [

@@ -58,6 +58,37 @@ def test_status_response_is_bounded_and_bound_to_server_identity(env):
     env.operation.actor = "other"
     assert env.api.capture_status(payload) == {"state": "not_found"}
 
+def test_capture_passes_only_server_selected_role_to_intake(env):
+    payload = {"appointment": "APT", "slot": "Before", "body_area": "Arm",
+               "viewpoint": "Front", "request_key": "visit-request-key-01", "image_base64": "encoded"}
+    with patch.object(env.api.photo_save, "require_production_workspace", return_value="DOC"), \
+         patch.object(env.api, "_stage_visit_upload") as stage:
+        assert env.api.capture(payload) == {"state": "pending"}
+        assert stage.call_args.kwargs["production_role"] == "DOC"
+        with pytest.raises(ValueError):
+            env.api.capture({**payload, "production_role": "REC"})
+
+def test_reception_before_intake_denial_is_safe(env):
+    payload = {"appointment": "APT", "slot": "Before", "body_area": "Arm",
+               "viewpoint": "Front", "request_key": "visit-request-key-01", "image_base64": "encoded"}
+    with patch.object(env.api.photo_save, "require_production_workspace", return_value="REC"), \
+         patch.object(env.api, "_stage_visit_upload", side_effect=PermissionError) as stage:
+        with pytest.raises(PermissionError):
+            env.api.capture(payload)
+        assert stage.call_args.kwargs["production_role"] == "REC"
+
+def test_reception_and_doctor_roles_forwarded_to_intake(env):
+    before = {"appointment": "APT", "slot": "Before", "body_area": "Arm",
+              "viewpoint": "Front", "request_key": "visit-request-key-01", "image_base64": "encoded"}
+    with patch.object(env.api.photo_save, "require_production_workspace", return_value="REC") as role, \
+         patch.object(env.api, "_stage_visit_upload") as stage:
+        assert env.api.capture(before) == {"state": "pending"}
+        assert stage.call_args.kwargs["production_role"] == "REC"
+        role.return_value = "DOC"
+        assert env.api.capture({**before, "slot": "After", "encounter": "E"}) == {"state": "pending"}
+        assert stage.call_args.kwargs["production_role"] == "DOC"
+        assert stage.call_count == 2
+
 
 @pytest.mark.parametrize("method,payload", [
     ("capture", {"appointment": "APT", "slot": "Before", "body_area": "Arm",
@@ -186,7 +217,7 @@ def test_capture_registers_created_once_after_commit_and_never_exposes_operation
     operation = types.SimpleNamespace(id="a" * 32)
     payload = {"appointment": "APT", "slot": "Before", "body_area": "Arm",
                "viewpoint": "Front", "request_key": "visit-request-key-01", "image_base64": "encoded"}
-    def stage(given, *, on_created):
+    def stage(given, *, on_created, production_role):
         assert given is payload
         on_created(operation)
         return operation
@@ -206,7 +237,7 @@ def test_capture_replay_does_not_register_and_callback_setup_failure_propagates(
     with patch.object(env.api, "_stage_visit_upload", return_value=operation):
         assert env.api.capture(payload) == {"state": "pending"}
         env.frappe.db.after_commit.add.assert_not_called()
-    def stage(given, *, on_created):
+    def stage(given, *, on_created, production_role):
         on_created(operation)
         return operation
     env.frappe.db.after_commit.add.side_effect = RuntimeError("registration error")
@@ -221,7 +252,7 @@ def test_capture_rollback_drops_notification_and_enqueue_failure_never_retries(e
     operation = types.SimpleNamespace(id="a" * 32)
     callbacks = []
     env.frappe.db.after_commit.add.side_effect = callbacks.append
-    def stage(given, *, on_created):
+    def stage(given, *, on_created, production_role):
         on_created(operation)
         return operation
     with patch.object(env.api, "_stage_visit_upload", side_effect=stage), \
