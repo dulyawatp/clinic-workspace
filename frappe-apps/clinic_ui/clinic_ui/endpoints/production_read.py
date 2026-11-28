@@ -43,7 +43,7 @@ def patient_ref_key(gateway):
         return None
 
 
-def authorize_if_selected(gateway, allowed_codes, *, begun=False, bootstrap=False, workspace=None, include_roles=False, strict_selection=False):
+def authorize_if_selected(gateway, allowed_codes, *, begun=False, bootstrap=False, workspace=None, include_roles=False, strict_selection=False, current_actor=False):
     """Return production settings and role, or None for the legacy lane."""
     enabled = gateway.setting(ENABLED)
     if (enabled is None or enabled is False) and "CLINIC_UI_PRODUCTION_MARKER_PATH" not in os.environ:
@@ -81,7 +81,25 @@ def authorize_if_selected(gateway, allowed_codes, *, begun=False, bootstrap=Fals
     except (AttributeError, OSError, TypeError, ValueError):
         gateway.deny()
     try:
-        fresh_roles = gateway.fresh_user_roles(view.user)
+        if current_actor:
+            account = frappe.db.get_value(
+                "User", view.user, ["name", "enabled", "user_type"],
+                as_dict=True, cache=False, for_update=True, wait=False,
+            )
+            rows = frappe.db.get_values(
+                "Has Role", {"parent": view.user, "parenttype": "User"}, "role",
+                cache=False, for_update=True, wait=False,
+            )
+            if (not account or account.get("name") != view.user or
+                account.get("enabled") != 1 or account.get("user_type") != "System User" or
+                not isinstance(rows, (list, tuple)) or
+                any(not isinstance(row, (list, tuple)) or len(row) != 1 or
+                    not isinstance(row[0], str) or not row[0] for row in rows) or
+                any(row[0] in ("System Manager", "Administrator") for row in rows)):
+                gateway.deny()
+            fresh_roles = tuple(row[0] for row in rows if row[0] not in policy.AUTOMATIC_FRAMEWORK_ROLES)
+        else:
+            fresh_roles = gateway.fresh_user_roles(view.user)
     except Exception:
         fresh_roles = None
     if not isinstance(fresh_roles, tuple):

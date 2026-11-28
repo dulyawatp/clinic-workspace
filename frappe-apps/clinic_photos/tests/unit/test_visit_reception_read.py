@@ -57,6 +57,15 @@ def env(monkeypatch):
     frappe.db.get_value = Mock(side_effect=lambda dt, name, fields, **kw:
         user if dt == "User" else row if dt == "Clinic Photo Save Operation" else None)
     frappe.db.sql = Mock(return_value=[("Receptionist",)])
+    consent = {"name": "A", "appointment": "A", "patient": "P",
+               "appointment_snapshot": "A", "patient_snapshot": "P",
+               "appointment_creation": "ac", "patient_creation": "pc",
+               "consent_granted": 1, "active_grant_audit": "G"}
+    audit = types.SimpleNamespace(name="G", appointment="A", patient="P", action="Granted", attested=1)
+    docs[("Clinic Visit Photo Consent Audit", "G")] = audit
+    frappe.db.get_value.side_effect = lambda dt, name, fields, **kw: (
+        user if dt == "User" else row if dt == "Clinic Photo Save Operation"
+        else consent if dt == "Clinic Visit Photo State" else None)
     module = importlib.import_module("clinic_photos.visit.reception_read")
     verify = Mock(return_value=operation)
     monkeypatch.setattr(module.journal, "load_verified_operation", verify)
@@ -65,13 +74,87 @@ def env(monkeypatch):
     monkeypatch.setattr(annotation_read, "read_verified_original_bytes", read)
     monkeypatch.setattr(module, "frappe", frappe)
     return types.SimpleNamespace(module=module, frappe=frappe, slot=slot, photo=photo,
-        file=file, row=row, user=user, operation=operation, verify=verify, read=read)
+        file=file, row=row, user=user, operation=operation, verify=verify, read=read,
+        consent=consent, audit=audit)
 
 
 def test_own_before_resolves_exact_proof_and_rechecks(env):
     assert env.module.read_own_before("A") == (PNG_BYTES, "image/png")
     assert env.verify.call_count == 2
     env.read.assert_called_once()
+
+def test_enrolled_reception_without_legacy_role_rechecks_proof(env):
+    env.frappe.db.sql.return_value = [("Healthcare Administrator",)]
+    current = Mock()
+    assert env.module.read_own_before("A", enrolled_reception=True, current_authority=current) == (PNG_BYTES, "image/png")
+    assert env.verify.call_count == 2
+    current.assert_called_once_with()
+    calls = [call for call in env.frappe.db.get_value.call_args_list if call.args[0] == "Clinic Visit Photo State"]
+    assert len(calls) == 2
+    assert calls[0].kwargs.get("for_update", False) is False
+    assert calls[1].kwargs["for_update"] is True and calls[1].kwargs["wait"] is False and calls[1].kwargs["cache"] is False
+
+
+@pytest.mark.parametrize("failure", ["revoked", "replaced", "audit", "identity"])
+def test_enrolled_consent_must_match_immutable_grant(env, failure):
+    if failure == "revoked": env.consent["consent_granted"] = 0
+    if failure == "replaced": env.consent["active_grant_audit"] = "other"
+    if failure == "audit": env.audit.attested = 0
+    if failure == "identity": env.consent["patient_creation"] = "other"
+    with pytest.raises(ValueError):
+        env.module.read_own_before("A", enrolled_reception=True, current_authority=Mock())
+    env.read.assert_not_called()
+
+
+@pytest.mark.parametrize("failure", ["revoked", "replaced", "authority"])
+def test_enrolled_final_current_checks_deny_after_io(env, failure):
+    current = Mock(side_effect=ValueError("denied") if failure == "authority" else None)
+    def read(*args):
+        if failure == "revoked": env.consent["consent_granted"] = 0
+        if failure == "replaced": env.consent["active_grant_audit"] = "other"
+        return PNG_BYTES
+    env.read.side_effect = read
+    with pytest.raises(ValueError):
+        env.module.read_own_before("A", enrolled_reception=True, current_authority=current)
+    current.assert_called_once_with()
+
+
+def test_enrolled_final_locks_follow_io_and_second_proof(env):
+    events = []
+    get_value = env.frappe.db.get_value.side_effect
+    def get(*args, **kwargs):
+        if args[0] == "Clinic Visit Photo State":
+            events.append("current consent" if kwargs.get("for_update") else "initial consent")
+        return get_value(*args, **kwargs)
+    env.frappe.db.get_value.side_effect = get
+    env.verify.side_effect = lambda *args: (events.append("proof"), env.operation)[1]
+    env.read.side_effect = lambda *args: (events.append("io"), PNG_BYTES)[1]
+    env.module.read_own_before("A", enrolled_reception=True,
+                               current_authority=lambda: events.append("current actor"))
+    assert events == ["proof", "initial consent", "io", "proof", "current actor", "current consent"]
+
+
+@pytest.mark.parametrize("failure", ["other", "unreadable", "privileged", "administrator", "file_owner"])
+def test_enrolled_reception_still_denies_ineligible_reads(env, failure):
+    env.frappe.db.sql.return_value = [("Healthcare Administrator",)]
+    if failure == "other": env.row["actor"] = "other"
+    if failure == "unreadable": env.frappe.has_permission.return_value = False
+    if failure == "privileged": env.frappe.db.sql.return_value.append(("System Manager",))
+    if failure == "administrator": env.frappe.db.sql.return_value.append(("Administrator",))
+    if failure == "file_owner": env.file.owner = "other"
+    with pytest.raises(ValueError):
+        env.module.read_own_before("A", enrolled_reception=True, current_authority=Mock())
+    env.read.assert_not_called()
+
+
+def test_enrolled_reception_rechecks_authority_after_bytes(env):
+    env.frappe.db.sql.return_value = [("Healthcare Administrator",)]
+    def read(*args):
+        env.frappe.db.sql.return_value.append(("System Manager",))
+        return PNG_BYTES
+    env.read.side_effect = read
+    with pytest.raises(ValueError):
+        env.module.read_own_before("A", enrolled_reception=True, current_authority=Mock())
 
 
 @pytest.mark.parametrize("failure", ["other", "role", "disabled", "query", "doc",

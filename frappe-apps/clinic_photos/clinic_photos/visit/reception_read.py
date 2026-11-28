@@ -36,7 +36,7 @@ def _generation(value):
     return value
 
 
-def _proof(appointment_name, user, site):
+def _proof(appointment_name, user, site, enrolled_reception):
     _require(frappe.session.user == user and frappe.local.site == site and
              enabled_for_site(site, frappe.conf) is True and
              type(getattr(frappe.db, "transaction_writes", None)) is int and
@@ -48,7 +48,7 @@ def _proof(appointment_name, user, site):
         "select role from `tabHas Role` where parent = %s and parenttype = 'User' order by name",
         (user,),
     )
-    _require(any(row == ("Receptionist",) for row in roles) and
+    _require((enrolled_reception is True or any(row == ("Receptionist",) for row in roles)) and
              not any(row in (("System Manager",), ("Administrator",)) for row in roles))
     appointment = _readable("Patient Appointment", appointment_name, user)
     _require(bool(appointment.patient) and bool(appointment.creation))
@@ -104,12 +104,34 @@ def _proof(appointment_name, user, site):
             reservation.expected_size, reservation.expected_sha256, published.creation_identity)
 
 
-def read_own_before(appointment):
+def _consent(binding, *, current=False):
+    fields = ["name", "appointment", "patient", "appointment_snapshot", "patient_snapshot",
+              "appointment_creation", "patient_creation", "consent_granted", "active_grant_audit"]
+    options = {"cache": False, "for_update": True, "wait": False} if current else {"cache": False}
+    row = frappe.db.get_value("Clinic Visit Photo State", binding.appointment, fields, as_dict=True, **options)
+    _require(row and row.get("name") == binding.appointment and
+             row.get("appointment") == binding.appointment and row.get("patient") == binding.patient and
+             row.get("appointment_snapshot") == binding.appointment and row.get("patient_snapshot") == binding.patient and
+             row.get("appointment_creation") == binding.appointment_creation and
+             row.get("patient_creation") == binding.patient_creation and
+             type(row.get("consent_granted")) is int and row.get("consent_granted") == 1 and
+             row.get("active_grant_audit") == binding.grant_audit and
+             type(binding.grant_audit) is str and bool(binding.grant_audit))
+    if not current:
+        audit = frappe.get_doc("Clinic Visit Photo Consent Audit", binding.grant_audit)
+        _require(audit.name == binding.grant_audit and audit.appointment == binding.appointment and
+                 audit.patient == binding.patient and audit.action == "Granted" and audit.attested == 1)
+
+
+def read_own_before(appointment, *, enrolled_reception=False, current_authority=None):
     from clinic_photos.visit.annotation_read import read_verified_original_bytes
 
     user, site = frappe.session.user, frappe.local.site
     _require(type(user) is str and bool(user) and type(site) is str and bool(site))
-    proof = _proof(appointment, user, site)
+    proof = _proof(appointment, user, site, enrolled_reception)
+    if enrolled_reception:
+        _require(callable(current_authority))
+        _consent(proof[10])
     data = read_verified_original_bytes(site, proof[11], proof[12], proof[14], proof[13])
     _require(type(data) is bytes and len(data) == proof[12] and
              hashlib.sha256(data).hexdigest() == proof[13])
@@ -120,5 +142,8 @@ def read_own_before(appointment):
         mime = "image/jpeg"
     else:
         raise ValueError("Visit photo request unavailable")
-    _require(_proof(appointment, user, site) == proof)
+    _require(_proof(appointment, user, site, enrolled_reception) == proof)
+    if enrolled_reception:
+        current_authority()
+        _consent(proof[10], current=True)
     return data, mime
