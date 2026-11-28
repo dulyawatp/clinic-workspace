@@ -43,12 +43,15 @@ function failureKey(code: string): string {
   }
 }
 
-function LimitedAppointmentDetail({ appointment, checkIn }: { appointment: NativeLimitedAppointmentRead; checkIn?: React.ReactNode }) {
+function LimitedAppointmentDetail({ appointment, checkIn, receptionIntake }: {
+  appointment: NativeLimitedAppointmentRead; checkIn?: React.ReactNode; receptionIntake: boolean;
+}) {
   const { t } = useTranslation();
+  const appointmentId = appointment.appointment_id;
   const fields = [
     ["liveAppointments.patientName", appointment.patient_display_name],
     ["liveAppointments.patientNumber", appointment.patient_number],
-    ["liveAppointments.reference", appointment.appointment_id],
+    ["liveAppointments.reference", appointmentId],
     ["appointment.date", appointment.appointment_date],
     ["appointment.time", appointment.appointment_time],
     ["appointment.status", appointment.status],
@@ -60,7 +63,8 @@ function LimitedAppointmentDetail({ appointment, checkIn }: { appointment: Nativ
         breadcrumb={<Link to={ROUTES.appointments}>{t("appointment.calendar")}</Link>}
       />
       <div className="shell-page-body">
-        <section className="appointment-card" aria-labelledby="live-detail-title">
+        <section className="appointment-card" aria-labelledby="live-detail-title"
+          style={receptionIntake ? { maxWidth: 1200, margin: "0 auto 14px" } : undefined}>
           <h2 id="live-detail-title">{t("appointment.detail")}</h2>
           <dl className="appointment-detail-list">
             {fields.map(([label, value]) => (
@@ -69,6 +73,20 @@ function LimitedAppointmentDetail({ appointment, checkIn }: { appointment: Nativ
           </dl>
           {checkIn}
         </section>
+        {receptionIntake && (
+          <div className="visit-workspace visit-preview appointment-intake">
+            <section className="visit-preview-card appointment-intake-card" aria-labelledby="reception-intake-heading">
+              <h2 id="reception-intake-heading">{t("appointmentIntake.confirm")}</h2>
+              <NativeVisitPhotos source={{ appointment: appointmentId }}
+                staffTarget={{ appointment: appointmentId }} receptionIntake />
+            </section>
+            <section className="visit-preview-card appointment-intake-lab" aria-labelledby="appointment-lab-reports">
+              <h2 id="appointment-lab-reports">{t("labReports.title")}</h2>
+              <NativeLabReportPanel context={{ kind: "appointment", id: appointmentId }}
+                uploadAppointmentRef={appointmentId} />
+            </section>
+          </div>
+        )}
       </div>
     </>
   );
@@ -112,10 +130,13 @@ export function LiveAppointmentPage({ id }: { id: string }) {
 
   if ("patient_number" in detail.data) {
     const owner = nativeWriteMarkerOwner(session);
-    const eligibleMount = nativeTransportEnabled() && status === "authenticated" &&
+    const freshReceptionDetail = nativeTransportEnabled() && status === "authenticated" &&
       session?.mode === "live" && session.user.roles.length === 1 &&
-      session.user.roles[0] === "REC" && detail.isFetchedAfterMount && !detail.isFetching && owner;
-    return <LimitedAppointmentDetail appointment={detail.data} checkIn={eligibleMount ?
+      session.user.roles[0] === "REC" && detail.isFetchedAfterMount;
+    const receptionIntake = freshReceptionDetail && detail.fetchStatus === "idle" &&
+      detail.data.reception_intake_eligible === true;
+    return <LimitedAppointmentDetail appointment={detail.data} receptionIntake={receptionIntake}
+      checkIn={freshReceptionDetail && !detail.isFetching && owner ?
       <ReceptionCheckInController key={`${authGeneration}:${detail.data.appointment_id}:${detail.data.modified}`}
         appointmentId={detail.data.appointment_id} modified={detail.data.modified} owner={owner} /> : undefined} />;
   }

@@ -194,7 +194,8 @@ export function VisitPhotoCapture({ target, activity, pair, intakeBefore }: {
     </div>}
   </>;
   const capture = <>
-    {upload && <>
+    {/* A workspace switch can preserve an unresolved After lock. Reception may not inspect it. */}
+    {upload && (intakeBefore === undefined || upload.slot === "Before") && <>
       <p className="pc-note" role="status">{t(`workspace.visitPhotos.upload.${upload.state}`)}</p>
       {upload.key && upload.state !== "sending" && upload.state !== "checking" && <div>
         <Button size="sm" variant="secondary" onClick={() => void checkUpload()}>{t("workspace.visitPhotos.check")}</Button>

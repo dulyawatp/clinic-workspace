@@ -1015,6 +1015,26 @@ def appointment_detail(gateway, workspace_appointment_id=None, include_encounter
         if result is None:
             gateway.deny()
         if profile is not None:
+            # Queue checks are advisory here: failure must not hide an otherwise
+            # readable detail. Compare the strict snapshot to the detail shown.
+            try:
+                from datetime import date
+                clinic_date = gateway.site_today()
+                if not isinstance(clinic_date, str) or date.fromisoformat(clinic_date).isoformat() != clinic_date:
+                    raise ValueError("invalid clinic date")
+                names = gateway.list_readable_appointments_for_date(clinic_date, MAX_NATIVE_APPOINTMENTS + 1)
+                if (not isinstance(names, (list, tuple)) or len(names) > MAX_NATIVE_APPOINTMENTS
+                    or any(not is_valid_text(name, appointment_write.MAX_APPOINTMENT_ID_LENGTH)
+                           or name.startswith(appointment_write.ALIAS_PREFIX) for name in names)
+                    or len(set(names)) != len(names)):
+                    raise ValueError("invalid queue")
+                if appointment_id in names:
+                    queue_item = _production_appointment(gateway, appointment_id, profile=profile, strict=True)
+                    if (queue_item is not None and queue_item["appointment_date"] == clinic_date
+                        and all(result.get(key) == value for key, value in queue_item.items())):
+                        result["reception_intake_eligible"] = True
+            except Exception:
+                pass
             return result
         if include_encounter_policy == "1":
             result["encounter_launch_policy"] = "production"

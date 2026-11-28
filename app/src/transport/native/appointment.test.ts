@@ -7,6 +7,7 @@ import {
   parseNativeAppointmentDetail,
   parseNativeAppointmentRead,
   readNativeAppointmentItem,
+  readNativeAppointmentListItem,
 } from "./appointment";
 import {
   clearNativeCsrfToken,
@@ -65,6 +66,24 @@ it("accepts the exact limited read detail and keeps legacy item/write parsers st
   expect(parseNativeAppointmentRead(limitedDetail, "APPT-1")).toEqual(limitedDetail);
   expect(() => readNativeAppointmentItem(limitedItem)).toThrow();
   expect(() => parseNativeAppointmentDetail({ ...limitedItem, modified: limitedDetail.modified })).toThrow();
+});
+
+it("accepts the intake witness only on limited detail", () => {
+  const intake = { reception_intake_eligible: true };
+  const detail = { ...limitedDetail, ...intake };
+  expect(parseNativeAppointmentRead(detail, "APPT-1")).toEqual(detail);
+  expect(() => readNativeAppointmentListItem({ ...limitedItem, ...intake })).toThrow();
+  const full = { ...ITEMS.items[0], modified: limitedDetail.modified };
+  expect(() => parseNativeAppointmentDetail({ ...full, ...intake })).toThrow();
+  expect(() => parseNativeAppointmentRead({
+    ...full, can_reschedule: false, can_checkin: false, is_fixture: false, ...intake,
+  })).toThrow();
+  expect(() => parseNativeAppointmentRead({ ...detail, native_appointment_id: "APPT-1" })).toThrow();
+});
+
+it.each([false, "true", null, 1, undefined])("rejects a non-literal intake witness %j", (witness) => {
+  expect(() => parseNativeAppointmentRead({ ...limitedDetail, reception_intake_eligible: witness }))
+    .toThrow(expect.objectContaining({ code: "UPSTREAM_UNAVAILABLE" }));
 });
 
 it("accepts only known encounter policies on nonfixture full reads", () => {

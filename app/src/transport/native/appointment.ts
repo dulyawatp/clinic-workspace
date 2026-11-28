@@ -191,6 +191,8 @@ export interface NativeLimitedAppointmentRead extends NativeLimitedAppointmentIt
   modified: string;
   can_reschedule: false;
   can_checkin: false;
+  /** Server-confirmed current queue; appointment_id is the native target. */
+  reception_intake_eligible?: true;
   is_fixture?: never;
   native_appointment_id?: never;
   native_checkin_enabled?: never;
@@ -243,7 +245,9 @@ export function parseNativeAppointmentRead(
 ): NativeAppointmentRead {
   if (!isRecord(value)) throw unavailable();
   if (Object.hasOwn(value, "patient_number")) {
-    if (!hasExactKeys(value, LIMITED_READ_KEYS) ||
+    const hasIntake = Object.hasOwn(value, "reception_intake_eligible");
+    if (!hasExactKeys(value, hasIntake ? [...LIMITED_READ_KEYS, "reception_intake_eligible"] : LIMITED_READ_KEYS) ||
+      (hasIntake && value.reception_intake_eligible !== true) ||
       value.can_reschedule !== false || value.can_checkin !== false)
       throw unavailable();
     const item = readLimitedItemFields(value);
@@ -252,6 +256,7 @@ export function parseNativeAppointmentRead(
       modified: readVersion(value.modified, item.appointment_id, expectedId),
       can_reschedule: false,
       can_checkin: false,
+      ...(hasIntake ? { reception_intake_eligible: true } : {}),
     };
   }
   const hasFixture = Object.hasOwn(value, "is_fixture");

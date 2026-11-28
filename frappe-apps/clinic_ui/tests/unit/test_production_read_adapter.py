@@ -151,6 +151,33 @@ class ProductionReadTests(unittest.TestCase):
         fake.queue_patient_creation = Mock(side_effect=lambda patient: CREATION if patient == "PAT-1" else None)
         return fake
 
+    def test_profiled_reception_detail_intake_eligibility_matches_queue(self):
+        fake = self.queue_gateway(True)
+        fake.readable_appointments = ["APT-1"]
+        row = {"patient": "HLC-PAT-2026-00001", "patient_name": "Example",
+               "company": "Clinic", "service_unit": "Room A",
+               "appointment_date": "2026-11-25", "appointment_time": "09:30",
+               "status": "Open", "modified": "2026-11-25 09:00:00"}
+        fake.native_reception_appointment = Mock(return_value=row)
+        fake.list_readable_appointments_for_date.return_value = ["APT-1"]
+        with patch.object(production_enrollment, "verify_production_enrollment", return_value=True):
+            result = appointments.appointment_detail(fake, "APT-1")
+            self.assertIs(result["reception_intake_eligible"], True)
+            self.assertNotIn("workspace_patient_id", result)
+            fake.list_readable_appointments_for_date.return_value = []
+            self.assertNotIn("reception_intake_eligible", appointments.appointment_detail(fake, "APT-1"))
+            fake.list_readable_appointments_for_date.return_value = ["APT-1"]
+            row["appointment_date"] = "2026-11-26"
+            self.assertNotIn("reception_intake_eligible", appointments.appointment_detail(fake, "APT-1"))
+            row["appointment_date"] = "2026-11-25"
+            for strict_value in (None, {**row, "patient_name": "Other"}):
+                fake.native_reception_appointment.side_effect = lambda name, **kw: strict_value if kw.get("strict") else row
+                self.assertNotIn("reception_intake_eligible", appointments.appointment_detail(fake, "APT-1"))
+            fake.native_reception_appointment.side_effect = lambda name, **kw: (_ for _ in ()).throw(ValueError()) if kw.get("strict") else row
+            self.assertNotIn("reception_intake_eligible", appointments.appointment_detail(fake, "APT-1"))
+            fake.list_readable_appointments_for_date.side_effect = ValueError()
+            self.assertNotIn("reception_intake_eligible", appointments.appointment_detail(fake, "APT-1"))
+
     def test_reception_queue_marked_sorted_and_no_patient_reference(self):
         for limited in (False, True):
             with self.subTest(limited=limited):
@@ -479,7 +506,9 @@ class ProductionReadTests(unittest.TestCase):
         fake.native_appointment_detail = Mock(side_effect=AssertionError("second read"))
         with patch.object(production_enrollment, "verify_production_enrollment", return_value=True):
             self.assertEqual(len(appointments.synthetic_appointments(fake)["items"]), 1)
-            self.assertEqual(appointments.appointment_detail(fake, "APT-1")["native_appointment_id"], "APT-1")
+            detail = appointments.appointment_detail(fake, "APT-1")
+            self.assertEqual(detail["native_appointment_id"], "APT-1")
+            self.assertNotIn("reception_intake_eligible", detail)
             with self.assertRaises(Denied):
                 appointments.appointment_detail(fake, "APT-1", "other")
             self.assertEqual(appointments.appointment_detail(fake, "APT-1", "1")["encounter_launch_policy"], "production")
