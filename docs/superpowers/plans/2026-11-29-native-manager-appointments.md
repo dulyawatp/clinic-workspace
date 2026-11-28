@@ -1,0 +1,18 @@
+# Native Manager appointments implementation plan
+
+**Design:** [Native Manager appointments](../specs/2026-11-29-native-manager-appointments-design.md)
+
+This is the first bounded MGR P0 vertical slice only. No code/site operation is authorized by this documentation plan.
+
+## Steps
+
+1. **Verify requirements and authorization seams.** Re-read V3 lines 274–278 and 733–736. Locate enrolled-user/session-epoch and same-session MGR checks, `clinic_ui_manager_appointments_company`, exact applicable native Company User Permission/readable-leaf resolution, and Company Read enforcement. Exclude DocShare as authority. Keep the installed MGR role `Purchase User`; do not modify role permissions.
+2. **Define and test the server contract first.** Add Python tests for exact MGR/session/workspace/epoch checks; setting plus exactly one matching applicable native Company User Permission/readable leaf; rejection of missing/ambiguous/group/default/unrelated/share-only/mismatched scope; raw Patient Appointment denial; supported status/date validation; unknown-parameter rejection; and the exact minimal DTO with practitioner always `null`.
+3. **Implement the dedicated bounded native API.** Add the proposed `clinic_ui.api.manager_appointments` endpoint using existing authorization helpers and the native appointment data source. Require the configured setting and intersect it with the native permission/readable leaf on every request. Define one clinic-local week/month anchor and one SQL cohort used for both count and page. Return capped paging metadata without hiding truncation.
+4. **Add native frontend adapter and UI tests.** Implement the typed adapter in `app/src/transport/native/manager-appointments.ts`; reject malformed DTOs and scope mismatches. Build only the first Home KPI and Reports drilldown under `app/src/features/manager/`. Preserve the exact date anchor through the direct Reports breadcrumb. Test reconciliation, empty/denied/error/pagination states, and verify rows have only nonlinked reference/date/status, show no company identity/selector, contain no patient data, and offer no export.
+5. **Separate scratch SQL proof from installed acceptance.** A MariaDB strict-mode scratch proof may verify query syntax, exact count/page cohort, and paging only. It is not evidence of installed authorization. After parent-owned deployment to `18093`, verify the setting/permission intersection for the ordinary MGR, denial for missing/mismatched/out-of-scope scope, direct native Patient Appointment read/report denial, exact date-anchor preservation, and same-query count/page reconciliation. Do not deploy or change site settings/permissions as part of this document-only task.
+6. **Run project checks and review scope.** Run focused Python and frontend tests, typecheck/lint as appropriate, then inspect the diff for data minimization, exact SQL cohort reuse, scope intersection, and no unrelated permission or workflow changes. `18093` is not currently deployed with this feature; no installed acceptance or full MGR sign-off may be claimed until parent-owned deployment and verification.
+
+## Stop conditions
+
+Stop if the site setting is absent, its value does not match exactly one applicable native Company User Permission/readable Company leaf, native Company Read is absent, same-session MGR identity cannot be established, the cohort cannot be bounded consistently, paging would silently truncate, or direct native Patient Appointment access must be granted for the feature to work. Record the blocker; do not treat a share or scratch SQL result as authorization evidence, broaden access, or claim full MGR/reporting sign-off.

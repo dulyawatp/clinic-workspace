@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useCallback, useMemo, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { ROUTES } from "../../app/routes";
 import {
@@ -41,6 +41,11 @@ import {
   useOpsFormat,
 } from "../operations/ops-ui";
 import { useTranslation } from "react-i18next";
+import {
+  managementHomeWithFilters,
+  NativeManagerAppointments,
+  useNativeManagerAuthority,
+} from "./NativeManagerAppointments";
 
 type Period = "today" | "week" | "month";
 const PERIOD_DAYS: Record<Period, number> = { today: 1, week: 7, month: 30 };
@@ -78,17 +83,25 @@ export function ManagementReportsPage() {
 
 function NativeManagementReports() {
   const { t } = useTranslation();
+  const [params] = useSearchParams();
+  const authority = useNativeManagerAuthority();
+  const scope = authority && !params.has("anchor") ? JSON.stringify([authority, params.toString()]) : null;
+  const [resolved, setResolved] = useState<{ scope: string; anchor: string } | null>(null);
+  // Never retain a period after its filters or workspace have changed, even on a later return to that URL.
+  if (resolved && resolved.scope !== scope) setResolved(null);
+  const onResolvedAnchor = useCallback((anchor: string) => {
+    if (scope !== null) setResolved({ scope, anchor });
+  }, [scope]);
+  const home = managementHomeWithFilters(params, resolved?.scope === scope ? resolved.anchor : undefined);
 
   return (
     <div data-surface="MGR-02" data-testid="management-reports">
       <PageHeader
-        breadcrumb={<Link to={ROUTES.management}>{t("surface.MGR-01")}</Link>}
+        breadcrumb={<Link to={home}>{t("surface.MGR-01")}</Link>}
         title={t("surface.MGR-02")}
       />
       <div className="pc-page__body">
-        <Card title={t("nav.reports")}>
-          <p className="pc-note">{t("common.unavailable")}</p>
-        </Card>
+        <NativeManagerAppointments detail onResolvedAnchor={onResolvedAnchor} />
       </div>
     </div>
   );

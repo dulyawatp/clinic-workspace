@@ -27,6 +27,7 @@ import {
   useOpsFormat,
 } from "../operations/ops-ui";
 import { canViewOwnerStaff } from "../owner-staff/access";
+import { NativeManagerAppointments } from "./NativeManagerAppointments";
 
 type Period = "today" | "week" | "month";
 
@@ -51,9 +52,7 @@ function NativeManagementHome() {
     <div data-surface="MGR-01" data-testid="management-page">
       <PageHeader title={t("surface.MGR-01")} />
       <div className="pc-page__body">
-        <Card title={t("surface.MGR-02")}>
-          <p className="pc-note">{t("common.unavailable")}</p>
-        </Card>
+        <NativeManagerAppointments />
         <nav className="pc-tilegrid" aria-label={t("nav.group.oversight")}>
           <Link className="pc-tile" to={ROUTES.pharmacyBalances}>
             <span className="pc-tile__icon">

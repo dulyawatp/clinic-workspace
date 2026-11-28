@@ -12,6 +12,7 @@ APP_ROOT = Path(__file__).resolve().parents[2]
 PACKAGE_ROOT = APP_ROOT / "clinic_ui"
 
 EXPECTED_ENDPOINTS = {
+    "clinic_ui.api.manager_appointments.report",
     "clinic_ui.api.payment_receipt.print_receipt",
     "clinic_ui.api.native_invoice.preview",
     "clinic_ui.api.session.bootstrap",
@@ -87,6 +88,7 @@ EXPECTED_ENDPOINTS = {
 }
 
 EXPECTED_METHODS = {
+    "clinic_ui.api.manager_appointments.report": ["GET"],
     "clinic_ui.api.payment_receipt.print_receipt": ["GET"],
     "clinic_ui.api.native_invoice.preview": ["POST"],
     "clinic_ui.api.session.bootstrap": ["GET"],
