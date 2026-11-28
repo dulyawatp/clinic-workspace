@@ -8,6 +8,7 @@ const samples = {
   batches: { name: "LOT-1", batch_id: "LOT-1", item: "MED-1", expiry_date: null, disabled: 0 },
   balances: { name: "BIN-1", item_code: "MED-1", warehouse: "Pharmacy", stock_uom: "Tablet", actual_qty: 42 },
   movements: { name: "SLE-1", item_code: "MED-1", warehouse: "Pharmacy", posting_date: "2026-01-01", posting_time: "12:00:00", actual_qty: -3, qty_after_transaction: 42, voucher_type: "Stock Entry", voucher_no: "STE-1", is_cancelled: 0 },
+  warehouses: { name: "Pharmacy", company: "Clinic", disabled: 0 },
 };
 
 it.each([
@@ -15,6 +16,7 @@ it.each([
   ["batches", "Batch", samples.batches, {}],
   ["balances", "Bin", samples.balances, {}],
   ["movements", "Stock Ledger Entry", samples.movements, { is_cancelled: 0 }],
+  ["warehouses", "Warehouse", samples.warehouses, { is_group: 0 }],
 ] as const)("reads %s with explicit fields and bounded paging", async (kind, doctype, row, filters) => {
   let requestUrl: URL | undefined;
   server.use(http.get(`http://localhost:5173/api/resource/${doctype}`, ({ request }) => {
@@ -29,11 +31,31 @@ it.each([
     expect(JSON.parse(requestUrl!.searchParams.get("filters")!)).toEqual(filters);
     expect(requestUrl!.searchParams.get("limit_start")).toBe("25");
     expect(requestUrl!.searchParams.get("limit_page_length")).toBe("26");
-    expect(requestUrl!.searchParams.get("order_by")).toBeTruthy();
+    expect(requestUrl!.searchParams.get("order_by")).toBe("name asc");
     expect(fetchSpy.mock.calls[0]?.[1]).toMatchObject({ credentials: "same-origin", cache: "no-store", redirect: "error", signal });
   } finally {
     fetchSpy.mockRestore();
   }
+});
+
+it.each([401, 403])("maps Warehouse HTTP %i to permission", async (status) => {
+  server.use(http.get("http://localhost:5173/api/resource/Warehouse", () => new HttpResponse(null, { status })));
+  await expect(readNativeInventory("warehouses", 0)).rejects.toMatchObject({ kind: "permission" });
+});
+
+it.each([
+  { data: [{ ...samples.warehouses, company: null }] },
+  { data: [{ ...samples.warehouses, disabled: "0" }] },
+  { data: Array(27).fill(samples.warehouses) },
+])("rejects malformed Warehouse data", async (body) => {
+  server.use(http.get("http://localhost:5173/api/resource/Warehouse", () => HttpResponse.json(body)));
+  await expect(readNativeInventory("warehouses", 0)).rejects.toMatchObject({ kind: "unavailable" });
+});
+
+it("returns a bounded Warehouse sentinel page", async () => {
+  const rows = Array.from({ length: 26 }, (_, i) => ({ ...samples.warehouses, name: `Warehouse-${i}` }));
+  server.use(http.get("http://localhost:5173/api/resource/Warehouse", () => HttpResponse.json({ data: rows })));
+  await expect(readNativeInventory("warehouses", 0)).resolves.toEqual({ rows: rows.slice(0, 25), hasMore: true });
 });
 
 it("returns multiple distinct batches, including null expiry", async () => {

@@ -1,6 +1,6 @@
 import { screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { http } from "msw";
+import { http, HttpResponse } from "msw";
 import type { ReactElement } from "react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { RequireSession } from "../../app/guards";
@@ -31,6 +31,10 @@ afterEach(() => {
 
 function open(page: ReactElement, path: string, caps: CapabilityMap = {}) {
   server.use(http.get(NATIVE_BOOTSTRAP, () => nativeSession("ADM", caps)));
+  const warehouseRead = path.split("?")[0] === ROUTES.adminSettings;
+  if (warehouseRead) {
+    server.use(http.get("/api/resource/Warehouse", () => HttpResponse.json({ data: [] })));
+  }
   const fetchSpy = vi.spyOn(globalThis, "fetch");
   renderWithFixtures(<RequireSession>{page}</RequireSession>, {
     role: "ADM",
@@ -38,18 +42,25 @@ function open(page: ReactElement, path: string, caps: CapabilityMap = {}) {
   });
   return () => {
     expect(
-      fetchSpy.mock.calls.map(([url, init]) => [url, init?.method ?? "GET"]),
-    ).toEqual([[NATIVE_BOOTSTRAP, "GET"]]);
+      fetchSpy.mock.calls.map(([url, init]) => [String(url).split("?")[0], init?.method ?? "GET"]),
+    ).toEqual([
+      [NATIVE_BOOTSTRAP, "GET"],
+      ...(warehouseRead ? [["/api/resource/Warehouse", "GET"]] : []),
+    ]);
   };
 }
 
-async function expectNoSampleData(title: string) {
+async function expectNoSampleData(title: string, warehouseRead = false) {
   expect(
     await screen.findByRole("heading", { name: title, level: 1 }),
   ).toBeVisible();
   expect(screen.getByText("Unavailable")).toBeVisible();
   expect(screen.queryByTestId("sample-banner")).not.toBeInTheDocument();
-  expect(screen.queryByRole("table")).not.toBeInTheDocument();
+  if (warehouseRead) {
+    expect(await screen.findByRole("table", { name: "Warehouses" })).toBeVisible();
+  } else {
+    expect(screen.queryByRole("table")).not.toBeInTheDocument();
+  }
   expect(screen.queryByRole("tablist")).not.toBeInTheDocument();
 }
 
@@ -80,10 +91,10 @@ it.each([
     <AdminSystemPage key="ADM-05" />,
   ],
 ] as const)(
-  "%s does not show sample data or make native requests after bootstrap",
+  "%s shows no sample data and makes only its expected native reads",
   async (surface, title, path, page) => {
-    const expectBootstrapOnly = open(page, path);
-    await expectNoSampleData(title);
+    const expectReads = open(page, path);
+    await expectNoSampleData(title, surface === "ADM-04");
     expect(screen.queryByRole("button")).not.toBeInTheDocument();
     if (surface === "ADM-01") {
       for (const [label, href] of [
@@ -101,7 +112,7 @@ it.each([
         document.querySelector(`a[href="${ROUTES.ownerStaff}"]`),
       ).not.toBeInTheDocument();
     }
-    expectBootstrapOnly();
+    expectReads();
   },
 );
 
@@ -151,10 +162,10 @@ it.each([
   "keeps exactly the authorized master creators on $title, with empty fields",
   async ({ page, route, title, masters }) => {
     const user = userEvent.setup();
-    const expectBootstrapOnly = open(page, route, {
+    const expectReads = open(page, route, {
       "write.admin.master": "enabled",
     });
-    await expectNoSampleData(title);
+    await expectNoSampleData(title, route === ROUTES.adminSettings);
     expect(
       screen.getAllByRole("button").map((button) => button.textContent),
     ).toEqual(masters.map((master) => `Create ${master}`));
@@ -167,6 +178,6 @@ it.each([
       expect(inputs.length).toBeGreaterThan(0);
       expect(inputs.every((input) => input.value === "")).toBe(true);
     }
-    expectBootstrapOnly();
+    expectReads();
   },
 );

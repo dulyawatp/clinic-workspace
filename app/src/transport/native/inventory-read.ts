@@ -1,10 +1,12 @@
 export type InventoryKind = "items" | "batches" | "balances" | "movements";
+type InventoryResourceKind = InventoryKind | "warehouses";
 
 export interface InventoryRows {
   items: { name: string; item_code: string; item_name: string; stock_uom: string; disabled: number; is_stock_item: number; has_batch_no: number };
   batches: { name: string; batch_id: string; item: string; expiry_date: string | null; disabled: number };
   balances: { name: string; item_code: string; warehouse: string; stock_uom: string; actual_qty: number };
   movements: { name: string; item_code: string; warehouse: string; posting_date: string; posting_time: string; actual_qty: number; qty_after_transaction: number; voucher_type: string; voucher_no: string; is_cancelled: number };
+  warehouses: { name: string; company: string; disabled: number };
 }
 
 export class InventoryReadError extends Error {
@@ -22,9 +24,10 @@ const resources = {
   batches: { doctype: "Batch", fields: ["name", "batch_id", "item", "expiry_date", "disabled"], numbers: ["disabled"], filters: {} },
   balances: { doctype: "Bin", fields: ["name", "item_code", "warehouse", "stock_uom", "actual_qty"], numbers: ["actual_qty"], filters: {} },
   movements: { doctype: "Stock Ledger Entry", fields: ["name", "item_code", "warehouse", "posting_date", "posting_time", "actual_qty", "qty_after_transaction", "voucher_type", "voucher_no", "is_cancelled"], numbers: ["actual_qty", "qty_after_transaction", "is_cancelled"], filters: { is_cancelled: 0 } },
+  warehouses: { doctype: "Warehouse", fields: ["name", "company", "disabled"], numbers: ["disabled"], filters: { is_group: 0 } },
 };
 
-export async function readNativeInventory<K extends InventoryKind>(
+export async function readNativeInventory<K extends InventoryResourceKind>(
   kind: K, offset: number, signal?: AbortSignal,
 ): Promise<{ rows: InventoryRows[K][]; hasMore: boolean }> {
   const resource = resources[kind];

@@ -42,7 +42,6 @@ const surfaces: ReadonlyArray<{
   { name: "ADM-01", role: "ADM", testId: "admin-home", ui: () => <AdminHomePage /> },
   { name: "ADM-02", role: "ADM", testId: "admin-users", ui: () => <AdminUsersPage /> },
   { name: "ADM-03", role: "ADM", testId: "admin-clinical", ui: () => <AdminClinicalPage /> },
-  { name: "ADM-04", role: "ADM", testId: "admin-settings", ui: () => <AdminSettingsPage /> },
   { name: "ADM-05", role: "ADM", testId: "admin-system", ui: () => <AdminSystemPage /> },
 ];
 
@@ -71,6 +70,41 @@ describe("operations surfaces with no surface transport", () => {
   );
 });
 
+it("ADM-04 reads only bounded Warehouse master records for ordinary ADM", async () => {
+  vi.stubEnv("VITE_CLINIC_NATIVE", "1");
+  const warehousePath = "/api/resource/Warehouse";
+  const fields = JSON.stringify(["name", "company", "disabled"]);
+  const filters = JSON.stringify({ is_group: 0 });
+  server.use(
+    http.get(NATIVE_BOOTSTRAP, () => nativeSession("ADM", {})),
+    http.get(warehousePath, () => HttpResponse.json({
+      data: [{ name: "WH-ISOLATION-01", company: "Clinic Co", disabled: 0 }],
+    })),
+  );
+  const fetchSpy = vi.spyOn(globalThis, "fetch");
+  const posts = postSpy();
+  try {
+    renderWithFixtures(<AdminSettingsPage />, { role: "ADM", path: ROUTES.adminSettings });
+    const table = await screen.findByRole("table", { name: /คลังสินค้า|Warehouses/ });
+    expect(within(table).getByText("WH-ISOLATION-01")).toBeVisible();
+    expect(fetchSpy.mock.calls.map(([input, init]) => {
+      const url = new URL(String(input), window.location.origin);
+      return [url.pathname, init?.method ?? "GET", [...url.searchParams].sort()];
+    })).toEqual([
+      [NATIVE_BOOTSTRAP, "GET", []],
+      [warehousePath, "GET", [
+        ["fields", fields],
+        ["filters", filters],
+        ["limit_page_length", "26"],
+        ["limit_start", "0"],
+        ["order_by", "name asc"],
+      ]],
+    ]);
+    expect(posts.posts).toEqual([]);
+  } finally {
+    posts.stop();
+  }
+});
 it("CAS-02 native Invoices reads only submitted Sales Invoices with an outstanding balance", async () => {
   vi.stubEnv("VITE_CLINIC_NATIVE", "1");
   const salesInvoice = "/api/resource/Sales%20Invoice";

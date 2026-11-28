@@ -8,11 +8,13 @@ export function NativeAdminPage({
   surface,
   testId,
   unavailableTitle = "liveAppointments.live",
+  showUnavailable = true,
   children,
 }: {
   surface: "ADM-01" | "ADM-02" | "ADM-03" | "ADM-04" | "ADM-05";
   testId: string;
   unavailableTitle?: string;
+  showUnavailable?: boolean;
   children?: ReactNode;
 }) {
   const { t } = useTranslation();
@@ -28,9 +30,11 @@ export function NativeAdminPage({
         title={t(`surface.${surface}`)}
       />
       <div className="pc-page__body">
-        <Card title={t(unavailableTitle)}>
-          <p className="pc-note">{t("common.unavailable")}</p>
-        </Card>
+        {showUnavailable && (
+          <Card title={t(unavailableTitle)}>
+            <p className="pc-note">{t("common.unavailable")}</p>
+          </Card>
+        )}
         {children}
       </div>
     </div>

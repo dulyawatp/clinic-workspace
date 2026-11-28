@@ -2,6 +2,7 @@ import { useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { useTranslation } from "react-i18next";
 import { ROUTES } from "../../app/routes";
+import { useSession } from "../../app/SessionProvider";
 import {
   Badge,
   Card,
@@ -30,6 +31,7 @@ import {
   useOpsFormat,
 } from "../operations/ops-ui";
 import { AdminMasterWriteForm } from "./admin-write";
+import { AdminWarehouseList } from "./AdminWarehouseList";
 import { NativeAdminPage } from "./NativeAdminPage";
 
 const TABS = [
@@ -43,8 +45,26 @@ const TABS = [
 type TabId = (typeof TABS)[number]["id"];
 
 export function AdminSettingsPage() {
-  return nativeTransportEnabled() ? (
-    <NativeAdminPage surface="ADM-04" testId="admin-settings">
+  return nativeTransportEnabled() ? <NativeAdminSettings /> : <FixtureAdminSettings />;
+}
+
+function NativeAdminSettings() {
+  const { status, session, authGeneration } = useSession();
+  const { locale } = useLocale();
+  const { t } = useTranslation();
+  const isAdmin = status === "authenticated" && session?.mode === "live" &&
+    session.user.roles.length === 1 && session.user.roles[0] === "ADM";
+
+  return (
+    <NativeAdminPage surface="ADM-04" testId="admin-settings" showUnavailable={!isAdmin}>
+      {isAdmin && (
+        <>
+          <AdminWarehouseList key={authGeneration} />
+          <Card title={locale === "th" ? "การตั้งค่าอื่น ๆ" : "Other setup sections"}>
+            <p className="pc-note">{t("common.unavailable")}</p>
+          </Card>
+        </>
+      )}
       <AdminMasterWriteForm masterType="uom" />
       <AdminMasterWriteForm masterType="supplier_group" />
       <AdminMasterWriteForm masterType="warehouse" />
@@ -53,8 +73,6 @@ export function AdminSettingsPage() {
       <AdminMasterWriteForm masterType="item" />
       <AdminMasterWriteForm masterType="mode_of_payment" />
     </NativeAdminPage>
-  ) : (
-    <FixtureAdminSettings />
   );
 }
 
