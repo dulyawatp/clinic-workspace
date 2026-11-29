@@ -14,7 +14,7 @@ EXPECTED = {
         "healthcare_tag": "v16.6.1",
         "healthcare_commit": "dda107b26e3a0fe1dbd65c7257371235de054a04",
     },
-    "reference": {
+    "reference_18093": {
         "image_digest": "sha256:738ae2f892caf1c0e448316dc5843e96dcc8b39ea2c57ad0f140b6f4fdb587c2",
         "observed_versions": {
             "frappe": "16.54.0", "erpnext": "16.52.1", "healthcare": "16.6.1",
@@ -44,8 +44,17 @@ EXPECTED = {
         )
     },
     "settings": {
-        "clinic_ui_production_booking_enabled": True,
-        "clinic_ui_manager_appointments_company": {"selector": "company"},
+        # These are future clean-site preconditions, not historical observations.
+        "clinic_ui_production_booking_enabled": {
+            "expected_current": {"state": "absent"},
+            "intended": True,
+            "source": "reference_18093",
+        },
+        "clinic_ui_manager_appointments_company": {
+            "expected_current": {"state": "absent"},
+            "intended": {"type": "Company", "selector": "company"},
+            "source": "reference_18093",
+        },
     },
 }
 

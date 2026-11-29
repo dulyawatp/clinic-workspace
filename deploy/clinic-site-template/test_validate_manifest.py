@@ -40,7 +40,7 @@ class ManifestTests(unittest.TestCase):
         self.reject(data)
 
     def test_exact_pins_and_observed_lineage(self):
-        for section in ("sit_components", "reference"):
+        for section in ("sit_components", "reference_18093"):
             for key in self.manifest[section]:
                 with self.subTest(section=section, key=key):
                     data = copy.deepcopy(self.manifest)
@@ -66,10 +66,48 @@ class ManifestTests(unittest.TestCase):
                 data[section][key] = "SECRET_SENTINEL"
                 self.reject(data)
 
+    def test_settings_are_fixed_deltas_with_reference_and_precondition(self):
+        settings = self.manifest["settings"]
+        expected = {
+            "clinic_ui_production_booking_enabled": {
+                "expected_current": {"state": "absent"},
+                "intended": True,
+                "source": "reference_18093",
+            },
+            "clinic_ui_manager_appointments_company": {
+                "expected_current": {"state": "absent"},
+                "intended": {"type": "Company", "selector": "company"},
+                "source": "reference_18093",
+            },
+        }
+        self.assertEqual(settings, expected)
+        self.assertIn("reference_18093", self.manifest)
+        validate_manifest.validate(self.manifest)
+
+        for name, delta in expected.items():
+            for field in delta:
+                with self.subTest(setting=name, missing=field):
+                    data = copy.deepcopy(self.manifest)
+                    del data["settings"][name][field]
+                    self.reject(data)
+                with self.subTest(setting=name, wrong=field):
+                    data = copy.deepcopy(self.manifest)
+                    data["settings"][name][field] = "SECRET_SENTINEL"
+                    self.reject(data)
+            data = copy.deepcopy(self.manifest)
+            data["settings"][name]["extra"] = "SECRET_SENTINEL"
+            self.reject(data)
+            data = copy.deepcopy(self.manifest)
+            data["settings"][name]["expected_current"]["extra"] = "SECRET_SENTINEL"
+            self.reject(data)
+        data = copy.deepcopy(self.manifest)
+        data["settings"]["clinic_ui_manager_appointments_company"]["intended"]["extra"] = "SECRET_SENTINEL"
+        self.reject(data)
+
     def test_unknown_fields_at_all_levels(self):
         additions = [
-            (), ("sit_components",), ("reference",), ("reference", "observed_versions"),
-            ("reference", "lineage"), ("role_mappings",), ("role_mappings", "REC"),
+            (), ("sit_components",), ("reference_18093",), ("reference_18093", "observed_versions"),
+            ("reference_18093", "lineage"), ("role_mappings",), ("role_mappings", "REC"),
             ("selectors",), ("selectors", "company"), ("settings",),
             ("settings", "clinic_ui_manager_appointments_company"),
         ]
