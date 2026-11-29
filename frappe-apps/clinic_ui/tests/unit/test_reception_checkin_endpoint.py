@@ -1,8 +1,9 @@
 import hashlib
 import json
+import sys
 import types
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from clinic_ui.core.epoch import session_epoch
 from clinic_ui.endpoints import reception_checkin as endpoint
@@ -24,7 +25,8 @@ class Gateway:
         self.snapshot = {"modified": "version", "patient": "private patient"}
         self.writes = 0
         self.native_calls = []
-        self.native_result = types.SimpleNamespace(name="apt", status="No Show")
+        self.native_result = types.SimpleNamespace(name="apt", status="Checked In", patient="patient")
+        self.profile = {"clinic_photos_installed": False, "checkin_whitelisted_override": []}
 
     def suppress_traceback(self): pass
     def mark_no_store(self): pass
@@ -38,6 +40,7 @@ class Gateway:
     def respond_write(self, status, body): return {"status_code": status, **body}
     def qualify(self, gateway, appointment_id, *, lock=False): return self.snapshot.copy()
     def perform(self, gateway, appointment_id, snapshot): self.writes += 1
+    def _checkin_profile_snapshot(self): return self.profile
     def get_attr(self, path):
         self.assert_native_path = path
         def native(appointment_id):
@@ -85,13 +88,57 @@ class CheckinTests(unittest.TestCase):
         token = self.confirmation()
         result = self.call(token)
         self.assertEqual(result, {
-            "status_code": 200, "appointment_id": "apt", "status": "No Show",
+            "status_code": 200, "appointment_id": "apt", "status": "Checked In",
         })
         self.assertEqual(self.gateway.native_calls, ["apt"])
         self.assertEqual(
             self.gateway.assert_native_path,
             "healthcare.healthcare.doctype.patient_appointment.patient_appointment.check_in_appointment",
         )
+        self.assertEqual(self.gateway.rollbacks, 0)
+    def test_photo_submit_dispatches_wrapper_and_requires_witness(self):
+        self.gateway.profile = {
+            "clinic_photos_installed": True,
+            "checkin_whitelisted_override": ["clinic_photos.visit.checkin.check_in_appointment"],
+        }
+        self.gateway.frappe.conf = {}
+        writer = Mock(return_value=self.gateway.native_result)
+        witness = Mock(return_value=True)
+        modules = {
+            "clinic_photos": Mock(), "clinic_photos.visit": Mock(),
+            "clinic_photos.visit.checkin": types.SimpleNamespace(check_in_appointment=writer),
+            "clinic_photos.visit.runtime": types.SimpleNamespace(enabled_for_site=Mock(return_value=True)),
+            "clinic_photos.visit.state": types.SimpleNamespace(has_checkin_witness=witness),
+        }
+        token = self.confirmation()
+        with patch.dict(sys.modules, modules):
+            self.assertEqual(self.call(token), {
+                "status_code": 200, "appointment_id": "apt", "status": "Checked In",
+            })
+        writer.assert_called_once_with("apt")
+        witness.assert_called_once_with("apt", "patient")
+        self.assertEqual(self.gateway.native_calls, [])
+        self.assertEqual(self.gateway.rollbacks, 0)
+    def test_photo_missing_witness_raises_without_retry_or_manual_rollback(self):
+        self.gateway.profile = {
+            "clinic_photos_installed": True,
+            "checkin_whitelisted_override": ["clinic_photos.visit.checkin.check_in_appointment"],
+        }
+        self.gateway.frappe.conf = {}
+        writer = Mock(return_value=self.gateway.native_result)
+        witness = Mock(return_value=False)
+        modules = {
+            "clinic_photos": Mock(), "clinic_photos.visit": Mock(),
+            "clinic_photos.visit.checkin": types.SimpleNamespace(check_in_appointment=writer),
+            "clinic_photos.visit.runtime": types.SimpleNamespace(enabled_for_site=Mock(return_value=True)),
+            "clinic_photos.visit.state": types.SimpleNamespace(has_checkin_witness=witness),
+        }
+        token = self.confirmation()
+        with patch.dict(sys.modules, modules), self.assertRaises(endpoint.WriteUncertain):
+            self.call(token)
+        writer.assert_called_once_with("apt")
+        witness.assert_called_once_with("apt", "patient")
+        self.assertEqual(self.gateway.native_calls, [])
         self.assertEqual(self.gateway.rollbacks, 0)
 
     def test_native_exception_escapes_as_sanitized_uncertain_failure_without_manual_rollback(self):

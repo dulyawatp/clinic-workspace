@@ -1,4 +1,5 @@
 import unittest
+import sys
 from datetime import datetime
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -15,6 +16,7 @@ class ProductionCheckinBoundaryTests(unittest.TestCase):
             with self.subTest(lock=lock):
                 gateway = Mock()
                 gateway.frappe.session.user = "rec@example.com"
+                gateway.site_today.return_value = "2026-11-26"
                 gateway._text_value.side_effect = FrappeGateway._text_value
                 profile = {"company": "Clinic", "service_units": ["Unit"]}
                 context = {
@@ -27,7 +29,8 @@ class ProductionCheckinBoundaryTests(unittest.TestCase):
                 }
                 gateway.frappe.get_doc.return_value = SimpleNamespace(
                     name="APT-1", modified=native_modified,
-                    company="Clinic", service_unit="Unit", status="No Show",
+                    company="Clinic", service_unit="Unit", status="Scheduled",
+                    appointment_date="2026-11-26",
                 )
                 gateway.frappe.has_permission.return_value = True
                 with patch.object(production_checkin, "_authority", return_value=context):
@@ -36,7 +39,7 @@ class ProductionCheckinBoundaryTests(unittest.TestCase):
                     result,
                     {"appointment_id": "APT-1", "modified": projected_modified},
                 )
-                gateway._text_value.assert_called_once_with(native_modified)
+                gateway._text_value.assert_any_call(native_modified)
 
     def test_native_datetime_stale_or_unrepresentable_version_still_fails_closed(self):
         projected = datetime(2026, 11, 26, 9, 30, 12, 123456)
@@ -66,9 +69,10 @@ class ProductionCheckinBoundaryTests(unittest.TestCase):
                         production_checkin.qualify(gateway, "APT-1", lock=True)
                     )
 
-    def test_qualification_uses_current_in_scope_appointment_without_new_status_rules(self):
+    def test_qualification_uses_current_eligible_appointment(self):
         gateway = Mock()
         gateway.frappe.session.user = "rec@example.com"
+        gateway.site_today.return_value = "2026-11-26"
         gateway._text_value.side_effect = FrappeGateway._text_value
         profile = {"company": "Clinic", "service_units": ["Unit"]}
         context = {
@@ -78,7 +82,7 @@ class ProductionCheckinBoundaryTests(unittest.TestCase):
         }
         gateway.frappe.get_doc.return_value = SimpleNamespace(
             name="APT-1", modified="current", company="Clinic",
-            service_unit="Unit", status="No Show",
+            service_unit="Unit", status="Scheduled", appointment_date="2026-11-26",
         )
         gateway.frappe.has_permission.return_value = True
         with patch.object(production_checkin, "_authority", return_value=context):
@@ -88,6 +92,97 @@ class ProductionCheckinBoundaryTests(unittest.TestCase):
             "Patient Appointment", "APT-1", for_update=True,
         )
         gateway.frappe.db.get_value.assert_not_called()
+    def test_qualification_rejects_wrong_day_and_invalid_state_on_both_reads(self):
+        gateway = Mock()
+        gateway.frappe.session.user = "rec@example.com"
+        gateway.site_today.return_value = "2026-11-26"
+        gateway._text_value.side_effect = FrappeGateway._text_value
+        context = {
+            "actor": "rec@example.com",
+            "profile": {"company": "Clinic", "service_units": ["Unit"]},
+            "appointment": {"appointment_id": "APT-1", "modified": "current"},
+        }
+        doc = SimpleNamespace(name="APT-1", modified="current", company="Clinic",
+                              service_unit="Unit", status="Scheduled",
+                              appointment_date="2026-11-26")
+        gateway.frappe.get_doc.return_value = doc
+        gateway.frappe.has_permission.return_value = True
+        with patch.object(production_checkin, "_authority", return_value=context):
+            for lock in (False, True):
+                for day, status in (("2026-11-27", "Scheduled"),
+                                    ("2026-11-26", "No Show"),
+                                    ("2026-11-26", "Checked In")):
+                    with self.subTest(lock=lock, day=day, status=status):
+                        doc.appointment_date, doc.status = day, status
+                        self.assertIsNone(production_checkin.qualify(gateway, "APT-1", lock=lock))
+
+class ProductionCheckinDispatchTests(unittest.TestCase):
+    def setUp(self):
+        self.gateway = Mock()
+        self.gateway.site = "clinic.local"
+        self.gateway.frappe.local.site = "clinic.local"
+        self.gateway.frappe.conf = {}
+        self.gateway._checkin_profile_snapshot.return_value = {
+            "clinic_photos_installed": True,
+            "checkin_whitelisted_override": ["clinic_photos.visit.checkin.check_in_appointment"],
+        }
+        self.writer = Mock(return_value=SimpleNamespace(name="APT-1", status="Checked In", patient="PAT-1"))
+        self.enabled = Mock(return_value=True)
+        self.witness = Mock(return_value=True)
+        modules = {
+            "clinic_photos": Mock(), "clinic_photos.visit": Mock(),
+            "clinic_photos.visit.checkin": SimpleNamespace(check_in_appointment=self.writer),
+            "clinic_photos.visit.runtime": SimpleNamespace(enabled_for_site=self.enabled),
+            "clinic_photos.visit.state": SimpleNamespace(has_checkin_witness=self.witness),
+        }
+        self.modules = patch.dict(sys.modules, modules)
+        self.modules.start()
+        self.addCleanup(self.modules.stop)
+    def test_photo_dispatch_checks_actual_witness(self):
+        self.assertEqual(production_checkin.perform(self.gateway, "APT-1"),
+                         {"appointment_id": "APT-1", "status": "Checked In"})
+        self.writer.assert_called_once_with("APT-1")
+        self.witness.assert_called_once_with("APT-1", "PAT-1")
+        self.gateway.frappe.get_attr.assert_not_called()
+    def test_missing_or_malformed_witness_or_result_raises(self):
+        for witness, status in ((False, "Checked In"), (None, "Checked In"),
+                                ("yes", "Checked In"), (True, "Open")):
+            with self.subTest(witness=witness, status=status):
+                self.witness.return_value = witness
+                self.writer.return_value.status = status
+                with self.assertRaises(RuntimeError):
+                    production_checkin.perform(self.gateway, "APT-1")
+    def test_writer_error_never_falls_back(self):
+        self.writer.side_effect = RuntimeError("failed")
+        with self.assertRaises(RuntimeError):
+            production_checkin.perform(self.gateway, "APT-1")
+        self.writer.assert_called_once_with("APT-1")
+        self.gateway.frappe.get_attr.assert_not_called()
+    def test_witness_error_propagates_after_single_dispatch(self):
+        self.witness.side_effect = RuntimeError("invalid witness")
+        with self.assertRaises(RuntimeError):
+            production_checkin.perform(self.gateway, "APT-1")
+        self.writer.assert_called_once_with("APT-1")
+        self.gateway.frappe.get_attr.assert_not_called()
+    def test_disabled_photo_site_still_uses_reviewed_wrapper(self):
+        self.enabled.return_value = False
+        self.assertEqual(production_checkin.perform(self.gateway, "APT-1")["status"], "Checked In")
+        self.writer.assert_called_once_with("APT-1")
+        self.witness.assert_not_called()
+    def test_unreviewed_override_is_rejected(self):
+        self.gateway._checkin_profile_snapshot.return_value["checkin_whitelisted_override"] = ["untrusted.writer"]
+        with self.assertRaises(RuntimeError):
+            production_checkin.perform(self.gateway, "APT-1")
+        self.writer.assert_not_called()
+        self.gateway.frappe.get_attr.assert_not_called()
+    def test_stock_dispatch_uses_pinned_native_writer(self):
+        self.gateway._checkin_profile_snapshot.return_value = {
+            "clinic_photos_installed": False, "checkin_whitelisted_override": [],
+        }
+        self.gateway.frappe.get_attr.return_value = self.writer
+        self.assertEqual(production_checkin.perform(self.gateway, "APT-1")["status"], "Checked In")
+        self.writer.assert_called_once_with("APT-1")
+        self.witness.assert_not_called()
 
     def test_qualification_rejects_out_of_scope_or_stale_locked_record(self):
         gateway = Mock()

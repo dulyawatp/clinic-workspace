@@ -1,6 +1,6 @@
 """Partial production check-in qualification; readiness remains closed."""
 
-from clinic_ui.core import appointment_write
+from clinic_ui.core import appointment_contract, appointment_write
 from clinic_ui.core.text import is_valid_text
 from clinic_ui.endpoints import appointments, production_read
 from clinic_ui.runtime.production_read_gateway import exact_readable
@@ -90,6 +90,7 @@ def qualify(gateway, appointment_id, *, lock=False):
             "Patient Appointment", ptype="write", doc=doc, user=actor
         )
         native_version = gateway._text_value(getattr(doc, "modified", None))
+        today = gateway.site_today()
         if (
             getattr(doc, "name", None) != appointment_id
             or not isinstance(native_version, str)
@@ -100,6 +101,9 @@ def qualify(gateway, appointment_id, *, lock=False):
             or write_permission != 1
             or getattr(doc, "company", None) != profile.get("company")
             or getattr(doc, "service_unit", None) not in profile.get("service_units", ())
+            or not isinstance(today, str)
+            or gateway._text_value(getattr(doc, "appointment_date", None)) != today
+            or getattr(doc, "status", None) not in ("Scheduled", *appointment_contract.CHECKIN_STATUSES)
         ):
             return None
         return {"appointment_id": appointment_id, "modified": expected_version}
@@ -108,14 +112,31 @@ def qualify(gateway, appointment_id, *, lock=False):
 
 
 def perform(gateway, appointment_id):
-    """Invoke the pinned Marley writer once and expose only its identity/state."""
-    writer = gateway.frappe.get_attr(
-        "healthcare.healthcare.doctype.patient_appointment."
-        "patient_appointment.check_in_appointment"
-    )
+    """Invoke only the reviewed native or photo check-in boundary once."""
+    profile = appointment_contract.checkin_profile(gateway._checkin_profile_snapshot())
+    if profile == "stock":
+        writer = gateway.frappe.get_attr(
+            "healthcare.healthcare.doctype.patient_appointment."
+            "patient_appointment.check_in_appointment"
+        )
+        witness_expected = False
+    elif profile == "photo":
+        from clinic_photos.visit.checkin import check_in_appointment
+        from clinic_photos.visit.runtime import enabled_for_site
+        writer = check_in_appointment
+        witness_expected = enabled_for_site(gateway.site, gateway.frappe.conf)
+        if type(witness_expected) is not bool:
+            raise RuntimeError("invalid visit feature state")
+    else:
+        raise RuntimeError("unreviewed native check-in boundary")
     result = writer(appointment_id)
     name = getattr(result, "name", None)
     status = getattr(result, "status", None)
-    if name != appointment_id or not isinstance(status, str) or not status:
+    if name != appointment_id or status != "Checked In":
         raise RuntimeError("native check-in returned an invalid result")
+    if witness_expected:
+        from clinic_photos.visit.state import has_checkin_witness
+        patient = getattr(result, "patient", None)
+        if not isinstance(patient, str) or not patient or has_checkin_witness(name, patient) is not True:
+            raise RuntimeError("native check-in witness missing")
     return {"appointment_id": name, "status": status}
