@@ -1,0 +1,100 @@
+"""Validate the reviewed, nonsecret template offline; never apply it."""
+
+import argparse
+import json
+from pathlib import Path
+
+
+EXPECTED = {
+    "schema_version": 1,
+    "sit_components": {
+        "erpnext_image": "frappe/erpnext:v16.52.1@sha256:88654c9f5fb8e47266b492932270239d4d7c3edd4af3966d0768616c0cd20a42",
+        "mariadb_image": "mariadb:11.8@sha256:d36f18d65a0459510b8b0f643b226a6d299e3206486e2b64ff20754a6d291707",
+        "redis_image": "redis:6.2-alpine@sha256:3f9c6e23ed6bea3b41d0ef709fc164c1a0b7c00d5a21a60e0e9c33ada5496881",
+        "healthcare_tag": "v16.6.1",
+        "healthcare_commit": "dda107b26e3a0fe1dbd65c7257371235de054a04",
+    },
+    "reference": {
+        "image_digest": "sha256:738ae2f892caf1c0e448316dc5843e96dcc8b39ea2c57ad0f140b6f4fdb587c2",
+        "observed_versions": {
+            "frappe": "16.54.0", "erpnext": "16.52.1", "healthcare": "16.6.1",
+            "clinic_ui": "0.0.1", "clinic_photos": "0.0.1",
+        },
+        "lineage": {
+            "earlier_booking_commit": "3c1332fea505893d3723e73a2f1cf97e9954ec04",
+            "earlier_warehouse_commit": "a3f438aa905338121d506360c8ea8ba70ad9662a",
+            "queue_photo_commit": "68be689c4e7a613218cf971a8a6a37da41fbd403",
+            "queue_photo_image_digest_prefix": "d17bfd286",
+            "manager_report_commit": "580197609ef4522ef7c9eb3a1a8698991742a85d",
+        },
+    },
+    "role_mappings": {
+        role: {"native_role": native, "status": "observed_uat_assumption_only"}
+        for role, native in (
+            ("REC", "Healthcare Administrator"), ("DOC", "Physician"),
+            ("PHA", "Stock Manager"), ("CAS", "Accounts User"),
+            ("MGR", "Purchase User"), ("ADM", "Item Manager"),
+        )
+    },
+    "selectors": {
+        name: {"type": doctype, "source": "operator_supplied", "required": True}
+        for name, doctype in (
+            ("company", "Company"), ("warehouse", "Warehouse"),
+            ("practitioner", "Healthcare Practitioner"),
+        )
+    },
+    "settings": {
+        "clinic_ui_production_booking_enabled": True,
+        "clinic_ui_manager_appointments_company": {"selector": "company"},
+    },
+}
+
+
+def validate(data):
+    def matches(value, expected):
+        if type(value) is not type(expected):
+            return False
+        if isinstance(expected, dict):
+            return value.keys() == expected.keys() and all(
+                matches(value[key], item) for key, item in expected.items()
+            )
+        return value == expected
+
+    if not matches(data, EXPECTED):
+        raise ValueError("Manifest does not match the reviewed schema and values")
+
+
+def _unique_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("Duplicate JSON key")
+        result[key] = value
+    return result
+
+
+def load_validate(path):
+    try:
+        with Path(path).open(encoding="utf-8") as source:
+            data = json.load(source, object_pairs_hook=_unique_object)
+        validate(data)
+    except (OSError, UnicodeError, ValueError, RecursionError):
+        raise ValueError("Invalid manifest") from None
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--check", nargs="?", const=Path(__file__).with_name("manifest.json"),
+                        required=True, type=Path, metavar="PATH")
+    args = parser.parse_args()
+    try:
+        load_validate(args.check)
+    except ValueError:
+        print("Invalid manifest")
+        return 1
+    print("Manifest valid")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

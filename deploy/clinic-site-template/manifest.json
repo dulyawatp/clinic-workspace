@@ -1,0 +1,44 @@
+{
+  "schema_version": 1,
+  "sit_components": {
+    "erpnext_image": "frappe/erpnext:v16.52.1@sha256:88654c9f5fb8e47266b492932270239d4d7c3edd4af3966d0768616c0cd20a42",
+    "mariadb_image": "mariadb:11.8@sha256:d36f18d65a0459510b8b0f643b226a6d299e3206486e2b64ff20754a6d291707",
+    "redis_image": "redis:6.2-alpine@sha256:3f9c6e23ed6bea3b41d0ef709fc164c1a0b7c00d5a21a60e0e9c33ada5496881",
+    "healthcare_tag": "v16.6.1",
+    "healthcare_commit": "dda107b26e3a0fe1dbd65c7257371235de054a04"
+  },
+  "reference": {
+    "image_digest": "sha256:738ae2f892caf1c0e448316dc5843e96dcc8b39ea2c57ad0f140b6f4fdb587c2",
+    "observed_versions": {
+      "frappe": "16.54.0",
+      "erpnext": "16.52.1",
+      "healthcare": "16.6.1",
+      "clinic_ui": "0.0.1",
+      "clinic_photos": "0.0.1"
+    },
+    "lineage": {
+      "earlier_booking_commit": "3c1332fea505893d3723e73a2f1cf97e9954ec04",
+      "earlier_warehouse_commit": "a3f438aa905338121d506360c8ea8ba70ad9662a",
+      "queue_photo_commit": "68be689c4e7a613218cf971a8a6a37da41fbd403",
+      "queue_photo_image_digest_prefix": "d17bfd286",
+      "manager_report_commit": "580197609ef4522ef7c9eb3a1a8698991742a85d"
+    }
+  },
+  "role_mappings": {
+    "REC": {"native_role": "Healthcare Administrator", "status": "observed_uat_assumption_only"},
+    "DOC": {"native_role": "Physician", "status": "observed_uat_assumption_only"},
+    "PHA": {"native_role": "Stock Manager", "status": "observed_uat_assumption_only"},
+    "CAS": {"native_role": "Accounts User", "status": "observed_uat_assumption_only"},
+    "MGR": {"native_role": "Purchase User", "status": "observed_uat_assumption_only"},
+    "ADM": {"native_role": "Item Manager", "status": "observed_uat_assumption_only"}
+  },
+  "selectors": {
+    "company": {"type": "Company", "source": "operator_supplied", "required": true},
+    "warehouse": {"type": "Warehouse", "source": "operator_supplied", "required": true},
+    "practitioner": {"type": "Healthcare Practitioner", "source": "operator_supplied", "required": true}
+  },
+  "settings": {
+    "clinic_ui_production_booking_enabled": true,
+    "clinic_ui_manager_appointments_company": {"selector": "company"}
+  }
+}
