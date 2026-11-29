@@ -857,6 +857,91 @@ class Gateway:
             raise LinkedEncounterError("medication item unavailable")
         return item, item_meta
 
+    def _linked_medication_strength(self, row, lock=False):
+        strength = self._row_value(row, "strength")
+        uom = self._row_value(row, "strength_uom")
+        if strength in (None, "", 0, 0.0, False) and uom in (None, ""):
+            return None
+        if isinstance(strength, bool) or not isinstance(strength, (int, float, Decimal)):
+            raise LinkedEncounterError("invalid medication strength")
+        value = Decimal(str(strength))
+        if (not value.is_finite() or value <= 0 or not isinstance(uom, str)
+                or not uom or uom != uom.strip()):
+            raise LinkedEncounterError("invalid medication strength")
+        parent = self._linked_fields("Patient Encounter", ("drug_prescription",))
+        child = self._linked_fields(
+            "Drug Prescription", ("strength", "strength_uom"), parent_meta=parent,
+        )
+        source = self._linked_fields("Medication", ("strength", "strength_uom"))
+        for meta in (child, source):
+            strength_field = meta.get_field("strength")
+            uom_field = meta.get_field("strength_uom")
+            if (strength_field is None or strength_field.fieldtype != "Float"
+                    or uom_field is None or uom_field.fieldtype != "Link"
+                    or uom_field.options != "UOM"):
+                raise LinkedFieldAccessError("medication strength schema unavailable")
+        name = self._row_value(row, "medication")
+        medication = (
+            self.frappe.get_doc("Medication", name, for_update=True)
+            if lock else self.frappe.get_doc("Medication", name)
+        )
+        medication.check_permission("read")
+        self.frappe.get_doc("UOM", uom).check_permission("read")
+        master_strength = getattr(medication, "strength", None)
+        if (medication.disabled or not medication.is_orderable
+                or isinstance(master_strength, bool)
+                or not isinstance(master_strength, (int, float, Decimal))
+                or not Decimal(str(master_strength)).is_finite()
+                or Decimal(str(master_strength)) != value
+                or getattr(medication, "strength_uom", None) != uom):
+            raise LinkedEncounterError("medication strength mismatch")
+        return (value, uom)
+
+    def _linked_medication_derived(self, row, lock=False, lock_item=False):
+        name = self._row_value(row, "drug_name")
+        interval = self._row_value(row, "interval")
+        unit = self._row_value(row, "interval_uom")
+        if interval not in (None, "", 0, 0.0, False):
+            raise LinkedEncounterError("unsupported medication interval")
+        if name in (None, "") and unit in (None, ""):
+            return
+        parent = self._linked_fields("Patient Encounter", ("drug_prescription",))
+        child = self._linked_fields(
+            "Drug Prescription", ("drug_name", "interval", "interval_uom"),
+            parent_meta=parent,
+        )
+        if any(child.get_field(field).fieldtype != kind for field, kind in (
+            ("drug_name", "Data"), ("interval", "Int"), ("interval_uom", "Select"),
+        )):
+            raise LinkedFieldAccessError("medication defaults schema unavailable")
+        if name not in (None, ""):
+            item, _ = self._linked_medication_pair(
+                self._row_value(row, "medication"), self._row_value(row, "drug_code"),
+            )
+            if lock_item:
+                item = self.frappe.get_doc(
+                    "Item", self._row_value(row, "drug_code"), for_update=True,
+                )
+                item.check_permission("read")
+                if item.disabled or not item.is_stock_item:
+                    raise LinkedEncounterError("medication item unavailable")
+            if not isinstance(name, str) or name != item.item_name:
+                raise LinkedEncounterError("medication name mismatch")
+        if unit not in (None, ""):
+            meta = self._linked_fields("Medication", ("default_interval_uom",))
+            if meta.get_field("default_interval_uom").fieldtype != "Select":
+                raise LinkedFieldAccessError("medication defaults schema unavailable")
+            medication_name = self._row_value(row, "medication")
+            medication = (
+                self.frappe.get_doc("Medication", medication_name, for_update=True)
+                if lock else self.frappe.get_doc("Medication", medication_name)
+            )
+            medication.check_permission("read")
+            if (medication.disabled or not medication.is_orderable
+                    or unit not in ("Day", "Hour")
+                    or unit != getattr(medication, "default_interval_uom", None)):
+                raise LinkedEncounterError("medication interval unit mismatch")
+
     def prescription_choices(self, context, search="", medication=None):
         # `context` is built from the permission-checked linked appointment.
         if not isinstance(context.get("appointment"), str):
@@ -1080,7 +1165,14 @@ class Gateway:
 
     def _linked_medication_supported(self, row, fields):
         allowed = {"drug_code", "drug_name", "dosage", "period", "dosage_form",
-                   "medication", "medication_request", "update_schedule"}
+                   "medication", "medication_request", "update_schedule", "strength", "strength_uom",
+                   "interval_uom"}
+        try:
+            self._linked_medication_strength(row)
+            self._linked_medication_derived(row)
+        except (self.frappe.PermissionError, self.frappe.DoesNotExistError,
+                LinkedFieldAccessError, LinkedEncounterError):
+            return False
         return (
             all(isinstance(self._row_value(row, key), str) and self._row_value(row, key).strip()
                 for key in ("drug_code", "dosage", "period", "dosage_form"))

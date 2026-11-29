@@ -1,5 +1,7 @@
+import copy
 import unittest
 from datetime import date, time, timedelta
+from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -27,6 +29,7 @@ class ProductionLinkedIssueTests(unittest.TestCase):
         )
         self.medication = child(
             name="MED-1", medication="FICTIONAL-SKINCARE",
+            doctype="Drug Prescription", parent="ENC-1", parenttype="Patient Encounter", parentfield="drug_prescription",
             drug_code="FICTIONAL-SERUM", dosage="FICTIONAL-DOSE",
             period="FICTIONAL-PERIOD", dosage_form="FICTIONAL-FORM",
             medication_request=None, update_schedule=1,
@@ -110,6 +113,8 @@ class ProductionLinkedIssueTests(unittest.TestCase):
         self.assertFalse(issue_capability(self.gateway, doc, projection))
 
     def get_doc(self, doctype, name, **kwargs):
+        if doctype == "Patient Encounter":
+            return self.encounter
         if doctype == "Medication":
             return child(name=name, disabled=0, is_orderable=1, check_permission=Mock())
         if doctype == "Clinical Procedure Template":
@@ -193,6 +198,80 @@ class ProductionLinkedIssueTests(unittest.TestCase):
         self.gateway._submit_linked_encounter_native.assert_called_once_with(
             self.encounter
         )
+
+    def test_matching_native_strength_pair_is_issued(self):
+        self.medication.strength = 0.1
+        self.medication.strength_uom = "MG"
+        self.medication.drug_name = "Fictional serum"
+        self.medication.interval_uom = "Day"
+        self.gateway._linked_medication_strength.return_value = (Decimal("0.1"), "MG")
+        second = copy.deepcopy(self.medication)
+        second.name = "MED-2"
+        self.encounter.drug_prescription.append(second)
+        def submit_both():
+            self.native_submit()
+            second.medication_request = "MR-2"
+        self.encounter.submit.side_effect = submit_both
+        def group_requests(query, params):
+            if "Medication Request" in query:
+                return [(row.medication_request,) for row in self.encounter.drug_prescription
+                        if row.medication_request]
+            return [("SR-1",)] if self.procedure.service_request else []
+        self.gateway.frappe.db.sql.side_effect = group_requests
+        self.assertIs(submit_locked_encounter(
+            self.gateway, self.appointment, self.encounter,
+            self.context, "ENC-1", "enc-v1",
+        ), self.encounter)
+
+    def test_native_submit_strength_mutation_fails_without_replay(self):
+        self.medication.strength = 10
+        self.medication.strength_uom = "MG"
+        self.gateway._linked_medication_strength.return_value = (10, "MG")
+        self.successful_submit()
+        def mutate():
+            self.native_submit()
+            persisted = copy.deepcopy(self.encounter)
+            persisted.drug_prescription[0].strength = 11
+            original = self.get_doc
+            self.gateway.frappe.get_doc.side_effect = lambda doctype, name, **kwargs: (
+                persisted if doctype == "Patient Encounter" else original(doctype, name, **kwargs)
+            )
+        self.encounter.submit.side_effect = mutate
+        with self.assertRaises(LinkedEncounterError):
+            submit_locked_encounter(
+                self.gateway, self.appointment, self.encounter,
+                self.context, "ENC-1", "enc-v1",
+            )
+        with self.assertRaises(LinkedEncounterError):
+            submit_locked_encounter(
+                self.gateway, self.appointment, self.encounter,
+                self.context, "ENC-1", "enc-v1",
+            )
+        self.gateway._submit_linked_encounter_native.assert_called_once()
+
+    def test_persisted_derived_field_mutations_fail(self):
+        for field, changed in (("drug_name", "Other"), ("interval_uom", "Hour")):
+            with self.subTest(field=field):
+                self.setUp()
+                self.medication.strength = 0.1
+                self.medication.strength_uom = "MG"
+                self.medication.drug_name = "Fictional serum"
+                self.medication.interval_uom = "Day"
+                self.gateway._linked_medication_strength.return_value = (Decimal("0.1"), "MG")
+                self.successful_submit()
+                def submit_changed():
+                    self.native_submit()
+                    persisted = copy.deepcopy(self.encounter)
+                    setattr(persisted.drug_prescription[0], field, changed)
+                    original = self.get_doc
+                    self.gateway.frappe.get_doc.side_effect = lambda doctype, name, **kwargs: (
+                        persisted if doctype == "Patient Encounter" else original(doctype, name, **kwargs)
+                    )
+                self.encounter.submit.side_effect = submit_changed
+                with self.assertRaises(LinkedEncounterError):
+                    submit_locked_encounter(self.gateway, self.appointment, self.encounter,
+                                            self.context, "ENC-1", "enc-v1")
+                self.gateway._submit_linked_encounter_native.assert_called_once()
 
     def test_native_order_date_and_time_representations_match_encounter(self):
         self.order_overrides["Service Request"] = {

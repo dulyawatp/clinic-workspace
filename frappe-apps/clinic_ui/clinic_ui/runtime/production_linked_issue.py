@@ -1,6 +1,7 @@
 """Submit a reviewed set of linked medication and procedure orders."""
 
 from datetime import date, datetime, time, timedelta
+from decimal import Decimal
 
 from clinic_ui.endpoints.linked_encounter import LinkedEncounterError
 
@@ -254,7 +255,28 @@ def submit_locked_encounter(gateway, appointment, encounter, context,
     ):
         raise LinkedEncounterError("order rows unavailable")
 
+    strength_pairs = {}
+    strength_rows = [row for row in medication_rows
+                     if not _empty(_value(row, "strength"))
+                     or not _empty(_value(row, "strength_uom"))
+                     or not _empty(_value(row, "interval_uom"))]
+    if any(not isinstance(_value(row, "medication"), str)
+           or not _value(row, "medication") for row in strength_rows):
+        raise LinkedEncounterError("unsupported medication row")
+    for row in sorted(strength_rows, key=lambda row: _value(row, "medication")):
+        pair = gateway._linked_medication_strength(row, lock=True)
+        if pair is not None:
+            strength_pairs[_value(row, "name")] = pair
+        gateway._linked_medication_derived(row, lock=True)
+    named_rows = [row for row in medication_rows if not _empty(_value(row, "drug_name"))]
+    if any(not isinstance(_value(row, "drug_code"), str) or not _value(row, "drug_code")
+           for row in named_rows):
+        raise LinkedEncounterError("unsupported medication row")
+    for row in sorted(named_rows, key=lambda row: _value(row, "drug_code")):
+        gateway._linked_medication_derived(row, lock_item=True)
+
     medications = {}
+    medication_snapshots = {}
     for row in medication_rows:
         row_id = _value(row, "name")
         medication = _value(row, "medication")
@@ -272,9 +294,9 @@ def submit_locked_encounter(gateway, appointment, encounter, context,
             raise LinkedEncounterError("unsupported medication row")
         _reject_extra_values(
             row,
-            {"name", "medication", "drug_code", "dosage", "period",
+            {"name", "medication", "drug_code", "drug_name", "dosage", "period",
              "dosage_form", "medication_request", "update_schedule",
-             "intent", "priority"},
+             "intent", "priority", "strength", "strength_uom", "interval_uom"},
         )
         gateway._linked_medication_pair(medication, item)
         for field, doctype in (
@@ -294,6 +316,12 @@ def submit_locked_encounter(gateway, appointment, encounter, context,
             {"intent": "Code Value", "priority": "Code Value"},
         )
         medications[row_id] = (medication, item, metadata)
+        medication_snapshots[row_id] = {
+            field: _value(row, field) for field in
+            ("medication", "drug_code", "drug_name", "dosage", "period", "dosage_form",
+             "interval", "interval_uom", "strength_uom",
+             "intent", "priority", "update_schedule")
+        }
 
     procedures = {}
     for row in procedure_rows:
@@ -357,8 +385,53 @@ def submit_locked_encounter(gateway, appointment, encounter, context,
     ):
         raise LinkedEncounterError("submitted encounter readback mismatch")
 
+    readback_medication_rows = encounter.drug_prescription
+    if medications:
+        persisted = gateway.frappe.get_doc("Patient Encounter", encounter_id)
+        persisted.check_permission("read")
+        if (persisted.name != encounter_id or persisted.docstatus != 1
+                or persisted.status != "Completed"
+                or persisted.appointment != appointment.name
+                or persisted.patient != appointment.patient
+                or persisted.practitioner != appointment.practitioner
+                or persisted.company != appointment.company):
+            raise LinkedEncounterError("submitted encounter readback mismatch")
+        persisted_rows = getattr(persisted, "drug_prescription", None)
+        if not isinstance(persisted_rows, (list, tuple)) or len(persisted_rows) != len(medications):
+            raise LinkedEncounterError("medication order link mismatch")
+        seen = set()
+        for row in persisted_rows:
+            row_id = _value(row, "name")
+            if (row_id not in medications
+                    or row_id in seen
+                    or _value(row, "doctype") != "Drug Prescription"
+                    or _value(row, "parent") != encounter_id
+                    or _value(row, "parenttype") != "Patient Encounter"
+                    or _value(row, "parentfield") != "drug_prescription"
+                    or any(_value(row, field) != value for field, value
+                           in medication_snapshots[row_id].items())):
+                raise LinkedEncounterError("medication order link mismatch")
+            _reject_extra_values(
+                row, {"name", "medication", "drug_code", "drug_name", "dosage", "period",
+                      "dosage_form", "medication_request", "update_schedule",
+                      "intent", "priority", "strength", "strength_uom", "interval_uom"},
+            )
+            seen.add(row_id)
+            if row_id in strength_pairs:
+                expected_strength, expected_uom = strength_pairs[row_id]
+                strength = _value(row, "strength")
+                if (isinstance(strength, bool)
+                        or not isinstance(strength, (int, float, Decimal))
+                        or not Decimal(str(strength)).is_finite()
+                        or Decimal(str(strength)) != expected_strength
+                        or _value(row, "strength_uom") != expected_uom):
+                    raise LinkedEncounterError("medication strength readback mismatch")
+            elif not _empty(_value(row, "strength")):
+                raise LinkedEncounterError("medication strength readback mismatch")
+        readback_medication_rows = persisted_rows
+
     medication_links = {}
-    for row in encounter.drug_prescription:
+    for row in readback_medication_rows:
         row_id = _value(row, "name")
         request = _value(row, "medication_request")
         if row_id not in medications or not isinstance(request, str) or not request:
@@ -390,7 +463,7 @@ def submit_locked_encounter(gateway, appointment, encounter, context,
         raise LinkedEncounterError("unexpected issued orders")
     for row_id, request_name in medication_links.items():
         medication, item, metadata = medications[row_id]
-        row = next(row for row in encounter.drug_prescription
+        row = next(row for row in readback_medication_rows
                    if _value(row, "name") == row_id)
         _check_order(gateway, "Medication Request", request_name, {
             "status": "active-Medication Request Status",
