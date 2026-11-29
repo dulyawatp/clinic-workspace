@@ -18,7 +18,7 @@ import { VisitChargesPage } from "./VisitChargesPage";
 const METHOD = "/api/method/clinic_ui.api.encounters.";
 const BILLING_PREVIEW = `${METHOD}billing_preview_for_appointment`;
 const CHARGE_DETAIL = `${METHOD}charge_detail_for_appointment`;
-const CHARGE_TITLE = "Appointment charge";
+const CHARGE_TITLE = "Consultation fee estimate";
 const APPOINTMENT_VIEW = "/api/method/clinic_ui.api.appointments.view";
 const NOTES_LIST = "/api/method/frappe.client.get_list";
 const NOTE_READ = "/api/method/frappe.client.get";
@@ -46,6 +46,14 @@ const notes = { state: "available", items: [note], next_offset: null };
 const emptyMedications = { state: "available" as const, complete: true, items: [] };
 const emptyProcedures = { state: "available" as const, complete: true, items: [] };
 const draft = { context: { ...context, status: "Closed" }, encounter, notes, medications: emptyMedications, procedures: emptyProcedures };
+const restrictedMedications = [
+  { id: "FICTIONAL-GLOW-GEL-ROW", medication: "Fictional Glow Aftercare", drug_code: "Fictional Glow Recovery Gel" },
+  { id: "FICTIONAL-PEARL-GEL-ROW", medication: "Fictional Pearl Aftercare", drug_code: "Fictional Pearl Recovery Gel" },
+];
+const restrictedChargeMedications = {
+  state: "available", complete: false, source: "restricted_identity",
+  items: restrictedMedications.map(({ id, medication, drug_code }) => ({ id, medication, item: drug_code, state: "unpriced" })),
+};
 const completed = { ...draft, encounter: { ...encounter, docstatus: 1 } };
 const detail = {
   workspace_patient_id: "WS-PAT", appointment_id: REF, appointment_date: "2026-11-20",
@@ -158,10 +166,82 @@ it("opens the read-only Visit Charges route for an exact authorized consultation
   renderWithDataRouter(appRoutes, { initialEntries: [ROUTES.visitCharges(APT)], role: "DOC", sessionMode: "live" });
   expect(await screen.findByRole("heading", { name: "Visit Charges" })).toBeVisible();
   expect(await screen.findByText(fictionalFee.service)).toBeVisible();
-  expect(screen.getByText(/THB\s+100\.00/)).toBeVisible();
+  const consultation = within(screen.getByRole("region", { name: CHARGE_TITLE }));
+  expect(consultation.getByText(/THB\s+100\.00/)).toBeVisible();
+  expect(consultation.getByText("This is not the visit total. Medication and procedure charges are not included.")).toBeVisible();
   expect(screen.getByText("Posted invoice details are unavailable from this page.")).toBeVisible();
   expect(screen.queryByRole("button", { name: "Visit invoice" })).not.toBeInTheDocument();
   expect(clinicalRead).not.toHaveBeenCalled();
+});
+
+it("shows restricted prescription identities without controls, dosage or issuance", async () => {
+  const writes = vi.fn();
+  server.use(
+    http.get(NATIVE_BOOTSTRAP, () => enrolledSession("DOC")),
+    http.get(`${METHOD}open_for_appointment`, () => reply({
+      ...draft, can_issue: true, medications: {
+        state: "unavailable", complete: false, items: [], display_items: restrictedMedications,
+      },
+    })),
+    http.post(`${METHOD}complete_linked`, writes),
+  );
+  renderWithDataRouter(appRoutes, { initialEntries: [canonical], role: "DOC", sessionMode: "live" });
+  const medications = within(await screen.findByRole("region", { name: "Medications" }));
+  expect(medications.getByText("Some prescription details are restricted. Only medication and stock item names are shown.")).toBeVisible();
+  for (const { id, medication, drug_code } of restrictedMedications) {
+    expect(medications.getByText(medication)).toBeVisible();
+    expect(medications.getByText(drug_code)).toBeVisible();
+    expect(medications.queryByText(id)).not.toBeInTheDocument();
+  }
+  expect(medications.queryByRole("button")).not.toBeInTheDocument();
+  expect(medications.queryByText(/dosage|quantity|issued/i)).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Review & submit" })).not.toBeInTheDocument();
+  expect(screen.queryByRole("link", { name: "Open encounter in Marley" })).not.toBeInTheDocument();
+  expect(writes).not.toHaveBeenCalled();
+});
+
+function renderRestrictedCharge(medications: unknown, procedures: unknown = emptyProcedures) {
+  server.use(
+    http.get(NATIVE_BOOTSTRAP, () => enrolledSession("DOC")),
+    http.get(`${METHOD}open_billing_for_appointment`, () => reply({ appointment: APT })),
+    http.get(BILLING_PREVIEW, () => reply(charge)),
+    http.get(CHARGE_DETAIL, () => reply({
+      appointment: APT, encounter: ENC, posted_details: { state: "unavailable" }, medications, procedures,
+    })),
+  );
+  renderWithDataRouter(appRoutes, { initialEntries: [ROUTES.visitCharges(APT)], role: "DOC", sessionMode: "live" });
+}
+
+it("shows restricted saved medication identities without inferring prices, totals or posting", async () => {
+  renderRestrictedCharge(restrictedChargeMedications);
+  const plan = within(await screen.findByRole("region", { name: "Saved treatment plan" }));
+  expect(await plan.findByText("Some prescription details are restricted. Only verified medication and stock item names are shown.")).toBeVisible();
+  expect(plan.getByText("Fictional Glow Aftercare")).toBeVisible();
+  expect(plan.getByText("Fictional Pearl Recovery Gel")).toBeVisible();
+  expect(plan.getAllByText("Not priced")).toHaveLength(2);
+  expect(plan.queryByText(/THB|total|could not be loaded/i)).not.toBeInTheDocument();
+  expect(await screen.findByText(/THB\s+100\.00/)).toBeVisible();
+  expect(screen.getByText("Posted invoice details are unavailable from this page.")).toBeVisible();
+});
+
+const restrictedLine = restrictedChargeMedications.items[0]!;
+it.each([
+  { ...restrictedChargeMedications, complete: true },
+  { ...restrictedChargeMedications, items: [{ ...restrictedLine, item: null }] },
+  { ...restrictedChargeMedications, items: [{ ...restrictedLine, state: "unsupported" }] },
+  { ...restrictedChargeMedications, items: [{ ...restrictedLine, unit_price: 80 }] },
+  { ...restrictedChargeMedications, items: [] },
+])("rejects unsafe restricted saved-plan data without hiding the independent consultation estimate", async (medications) => {
+  renderRestrictedCharge(medications);
+  expect(await screen.findByText("Saved plan details are unavailable.")).toBeVisible();
+  expect(await screen.findByText(/THB\s+100\.00/)).toBeVisible();
+  expect(screen.queryByText("Fictional Glow Aftercare")).not.toBeInTheDocument();
+});
+
+it("does not accept a restricted identity source on procedures", async () => {
+  renderRestrictedCharge(emptyMedications, { ...emptyProcedures, complete: false, source: "restricted_identity" });
+  expect(await screen.findByText("Saved plan details are unavailable.")).toBeVisible();
+  expect(await screen.findByText(/THB\s+100\.00/)).toBeVisible();
 });
 
 it("shows partial saved plan detail without pricing or exposing fields outside the native projection", async () => {
@@ -191,7 +271,7 @@ it("shows partial saved plan detail without pricing or exposing fields outside t
   expect(screen.getByText("Some saved plan items could not be loaded.")).toBeVisible();
   expect(screen.getByText("This part of the saved plan is unavailable.")).toBeVisible();
   expect(await screen.findByText("Appointment charge is unavailable.")).toBeVisible();
-  expect(screen.queryByText(/THB|total|No saved items/)).not.toBeInTheDocument();
+  expect(screen.queryByText(/THB|No saved items/)).not.toBeInTheDocument();
   expect(requests).toHaveLength(1);
   const request = requests[0]!;
   expect(request.method).toBe("GET");
@@ -311,7 +391,7 @@ it("uses the returned currency and Thai copy for a closed appointment charge", a
     http.get(BILLING_PREVIEW, () => reply({ ...charge, status: "Closed", currency: "EUR", amount: 125.125 })),
   );
   renderWithDataRouter(appRoutes, { initialEntries: [ROUTES.visitCharges(APT)], role: "DOC", sessionMode: "live" });
-  const review = within(await screen.findByRole("region", { name: "ค่าบริการสำหรับนัดหมาย" }));
+  const review = within(await screen.findByRole("region", { name: "ประมาณการค่าตรวจแพทย์" }));
   expect(await review.findByText(/EUR\s+125\.125/)).toBeVisible();
   expect(review.getByText("ค่าตรวจแพทย์ที่กำหนดไว้")).toBeVisible();
   expect(review.getByText("ปิดแล้ว")).toBeVisible();
@@ -327,7 +407,7 @@ it("shows already invoiced without a fee in Thai", async () => {
     http.get(BILLING_PREVIEW, () => reply({ ...charge, state: "not_billable", service: null, amount: null, currency: null })),
   );
   renderWithDataRouter(appRoutes, { initialEntries: [ROUTES.visitCharges(APT)], role: "DOC", sessionMode: "live" });
-  const review = within(await screen.findByRole("region", { name: "ค่าบริการสำหรับนัดหมาย" }));
+  const review = within(await screen.findByRole("region", { name: "ประมาณการค่าตรวจแพทย์" }));
   expect(await review.findByText("ออกใบแจ้งหนี้แล้ว")).toBeVisible();
   expect(review.queryByText(/ค่าตรวจแพทย์ที่กำหนดไว้|THB|฿/)).not.toBeInTheDocument();
 });

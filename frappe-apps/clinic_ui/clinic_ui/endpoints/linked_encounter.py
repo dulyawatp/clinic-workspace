@@ -213,18 +213,22 @@ def charge_detail_for_appointment(gateway, appointment_ref):
         if doc.name != encounter["id"] or doc.docstatus not in (0, 1):
             raise LinkedEncounterError("linked visit unavailable")
         projection = {
-            "medications": gateway._linked_medications(doc),
+            "medications": gateway._linked_medications(doc, display_identity=True),
             "procedures": gateway._linked_procedures(doc),
         }
 
     def rows(section, fields):
         source = projection[section]
         unavailable = {"state": "unavailable", "complete": False, "items": []}
+        restricted = (section == "medications" and source["state"] == "unavailable"
+                      and isinstance(source.get("display_items"), list)
+                      and bool(source["display_items"]))
         if source["state"] != "available":
-            return unavailable
+            if not restricted:
+                return unavailable
         items = []
         seen = set()
-        for row in source["items"]:
+        for row in source["display_items"] if restricted else source["items"]:
             row_id = row.get("id")
             if not isinstance(row_id, str) or not is_valid_identifier(row_id) or row_id in seen:
                 return unavailable
@@ -235,8 +239,10 @@ def charge_detail_for_appointment(gateway, appointment_ref):
                 if value is not None and (not isinstance(value, str) or not value.strip()):
                     return unavailable
                 item[output] = value
-            item["state"] = "unsupported" if section == "medications" and not row.get("supported") else "unpriced"
+            item["state"] = "unsupported" if not restricted and section == "medications" and not row.get("supported") else "unpriced"
             items.append(item)
+        if restricted:
+            return {"state": "available", "complete": False, "source": "restricted_identity", "items": items}
         return {"state": "available", "complete": source["complete"], "items": items}
 
     return {

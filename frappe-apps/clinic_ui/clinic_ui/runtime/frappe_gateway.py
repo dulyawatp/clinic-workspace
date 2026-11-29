@@ -1090,13 +1090,14 @@ class Gateway:
             and self._row_value(row, "update_schedule") in (None, 1, True)
         )
 
-    def _linked_medications(self, doc):
+    def _linked_medications(self, doc, display_identity=False):
         unavailable = {"state": "unavailable", "items": [], "complete": False}
         try:
             fields = self._linked_medication_schema()
             rows = doc.drug_prescription
             items = []
             checked = set()
+            restricted_uom = False
             references = {
                 "medication": "Medication",
                 "drug_code": "Item", "dosage": "Prescription Dosage",
@@ -1113,7 +1114,12 @@ class Gateway:
                         raise LinkedFieldAccessError("medication reference unavailable")
                     ref = (doctype, value)
                     if ref not in checked:
-                        self.frappe.get_doc(doctype, value).check_permission("read")
+                        try:
+                            self.frappe.get_doc(doctype, value).check_permission("read")
+                        except self.frappe.PermissionError:
+                            if not display_identity or field != "strength_uom":
+                                raise
+                            restricted_uom = True
                         checked.add(ref)
                 items.append({
                     "id": self._row_value(row, "name"),
@@ -1126,6 +1132,31 @@ class Gateway:
                     )},
                     "supported": self._linked_medication_supported(row, fields),
                 })
+            if restricted_uom:
+                display_items = []
+                seen = set()
+                for row in rows[:100]:
+                    row_id = self._row_value(row, "name")
+                    medication = self._row_value(row, "medication")
+                    item = self._row_value(row, "drug_code")
+                    if (self._row_value(row, "doctype") != "Drug Prescription"
+                            or self._row_value(row, "parent") != doc.name
+                            or self._row_value(row, "parenttype") != "Patient Encounter"
+                            or self._row_value(row, "parentfield") != "drug_prescription"
+                            or any(not isinstance(value, str) or not is_valid_identifier(value)
+                                   for value in (row_id, medication, item))
+                            or row_id in seen):
+                        continue
+                    seen.add(row_id)
+                    try:
+                        self._linked_medication_pair(medication, item)
+                    except (self.frappe.PermissionError, self.frappe.DoesNotExistError,
+                            LinkedFieldAccessError, LinkedEncounterError):
+                        continue
+                    display_items.append({"id": row_id, "medication": medication, "drug_code": item})
+                if display_items:
+                    unavailable["display_items"] = display_items
+                return unavailable
             return {"state": "available", "items": items, "complete": len(rows) <= 100}
         except (self.frappe.PermissionError, self.frappe.DoesNotExistError, LinkedFieldAccessError):
             return unavailable
@@ -1138,9 +1169,9 @@ class Gateway:
                     "procedures": {"state": "available", "items": [], "complete": True},
                     "notes": {"state": "available", "items": [], "next_offset": None}}
         doc = self.frappe.get_doc("Patient Encounter", encounter["id"])
-        return self._linked_project_doc(context, encounter, doc, note_offset)
+        return self._linked_project_doc(context, encounter, doc, note_offset, display_identity=True)
 
-    def _linked_project_doc(self, context, encounter, doc, note_offset=0):
+    def _linked_project_doc(self, context, encounter, doc, note_offset=0, display_identity=False):
         self._linked_validate_doc(context, doc)
         if doc.name != encounter["id"]:
             raise LinkedEncounterError("encounter identity mismatch")
@@ -1153,7 +1184,7 @@ class Gateway:
         return {
             "context": public_context,
             "encounter": {**encounter, "symptoms": symptoms, "diagnoses": diagnoses},
-            "medications": self._linked_medications(doc),
+            "medications": self._linked_medications(doc, display_identity=display_identity),
             "procedures": self._linked_procedures(doc),
             "notes": self._linked_notes(context, doc.name, note_offset),
         }

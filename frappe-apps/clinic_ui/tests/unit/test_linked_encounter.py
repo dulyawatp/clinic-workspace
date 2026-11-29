@@ -569,6 +569,41 @@ class ModelFrappe:
 
 
 class NativeModelFlowTests(unittest.TestCase):
+    def test_uom_denial_exposes_only_authorized_read_only_identity(self):
+        self.request(linked_encounter.save_linked, {"appointment_ref": "A1", "expected_version": None,
+            "clinical": {"medications": {"add": [{"medication": "FICTIONAL-SKINCARE", "drug_code": "ITEM-1", "dosage": "DOS-1", "period": "PER-1", "dosage_form": "FORM-1"}], "edit": []}}})
+        row = self.frappe.docs[("Patient Encounter", "E1")]["drug_prescription"][0]
+        row.update(doctype="Drug Prescription", parent="E1", parenttype="Patient Encounter", parentfield="drug_prescription", strength_uom="UOM-1")
+        self.frappe.denied.add(("UOM", "read", "UOM-1"))
+        before = copy.deepcopy(self.frappe.docs)
+        result = self.request(linked_encounter.open_for_appointment, "A1")
+        self.assertEqual(result["medications"], {"state": "unavailable", "items": [], "complete": False,
+            "display_items": [{"id": "DRUG-1", "medication": "FICTIONAL-SKINCARE", "drug_code": "ITEM-1"}]})
+        self.assertEqual(before, self.frappe.docs)
+        rows = self.frappe.docs[("Patient Encounter", "E1")]["drug_prescription"]
+        rows.insert(0, dict(row, name="DRUG-2", strength_uom=None, comment="SECRET DETAIL"))
+        two = self.request(linked_encounter.open_for_appointment, "A1")["medications"]
+        self.assertEqual(two["display_items"], [
+            {"id": "DRUG-2", "medication": "FICTIONAL-SKINCARE", "drug_code": "ITEM-1"},
+            {"id": "DRUG-1", "medication": "FICTIONAL-SKINCARE", "drug_code": "ITEM-1"}])
+        self.assertNotIn("SECRET DETAIL", repr(two))
+        rows.pop(0)
+        strict = self.gateway._linked_medications(self.frappe.get_doc("Patient Encounter", "E1"))
+        self.assertEqual(strict, {"state": "unavailable", "items": [], "complete": False})
+        self.frappe.denied.add(("Prescription Dosage", "read", "DOS-1"))
+        self.assertEqual(self.request(linked_encounter.open_for_appointment, "A1")["medications"],
+                         {"state": "unavailable", "items": [], "complete": False})
+        self.frappe.denied.remove(("Prescription Dosage", "read", "DOS-1"))
+        row["drug_code"] = "FACIAL-SERUM"
+        links = self.frappe.docs[("Medication", "FICTIONAL-SKINCARE")]["linked_items"]
+        self.frappe.docs[("Medication", "FICTIONAL-SKINCARE")]["linked_items"] = []
+        self.assertEqual(self.request(linked_encounter.open_for_appointment, "A1")["medications"],
+                         {"state": "unavailable", "items": [], "complete": False})
+        row["drug_code"] = "ITEM-1"
+        self.frappe.docs[("Medication", "FICTIONAL-SKINCARE")]["linked_items"] = links
+        row["parent"] = "OTHER"
+        self.assertEqual(self.request(linked_encounter.open_for_appointment, "A1")["medications"],
+                         {"state": "unavailable", "items": [], "complete": False})
     def setUp(self):
         self.frappe = ModelFrappe()
         self.gateway = NativeGateway(self.frappe)

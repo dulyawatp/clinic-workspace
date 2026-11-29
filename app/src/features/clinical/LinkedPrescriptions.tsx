@@ -185,7 +185,18 @@ export function LinkedPrescriptions({ medications, drafts, editable, locked, app
   const nextKey = useRef(0);
   const addControl = useRef<HTMLDivElement>(null);
   const focusDraft = useRef<number | null>(null);
-  if (medications.state === "unavailable") return <p className="pc-note">{t("linkedRx.unavailable")}</p>;
+  if (medications.state === "unavailable") {
+    if (!medications.display_items) return <p className="pc-note">{t("linkedRx.unavailable")}</p>;
+    return <div className="visit-preview-stack">
+      <p className="pc-note">{t("linkedRx.restricted")}</p>
+      {medications.display_items.map(({ id, medication, drug_code }) => (
+        <article className="visit-preview-stack visit-prescription-row" key={id}>
+          <h4><bdi>{medication}</bdi></h4>
+          {drug_code !== medication && <p className="pc-note"><bdi>{drug_code}</bdi></p>}
+        </article>
+      ))}
+    </div>;
+  }
   const editing = drafts.some(({ id }) => id !== null);
 
   function beginEdit(row: LinkedMedication) {

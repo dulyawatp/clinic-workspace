@@ -292,7 +292,8 @@ function LinkedVisit({ initial, appointmentRef, enrolledDoctor, annotationCallba
   const legacySubmit = status === "authenticated" && session?.mode === "live" && session.eligibleWorkspaces === undefined;
   const issueAllowed = legacySubmit || (enrolledDoctor && record.can_issue === true);
   const canSubmit = encounter?.docstatus === 0 && issueAllowed && canReviewPrescriptions && canReviewProcedures;
-  const deskHref = encounter && !canReviewPrescriptions ? deskEncounterHref(encounter.id) : null;
+  const showDeskFallback = !canReviewPrescriptions && !medications.display_items;
+  const deskHref = encounter && showDeskFallback ? deskEncounterHref(encounter.id) : null;
   useEffect(() => {
     if (confirm) confirmation.current?.focus();
     else if (completed && initial.encounter?.docstatus === 0) patientHeading.current?.focus();
@@ -702,7 +703,7 @@ function LinkedVisit({ initial, appointmentRef, enrolledDoctor, annotationCallba
               </div>
             </div>
           </>}
-          {!completed && encounter && !canReviewPrescriptions && <div className="visit-preview-stack">
+          {!completed && encounter && showDeskFallback && <div className="visit-preview-stack">
             <p className="pc-note">{t("linkedRx.completeInMarley")}</p>
             {deskHref && <div><a className="pc-button pc-button--secondary" href={deskHref}>{t("linkedRx.openInMarley")}</a></div>}
           </div>}

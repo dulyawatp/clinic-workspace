@@ -5,6 +5,15 @@ from clinic_ui.endpoints import linked_encounter
 
 
 class DoctorChargeDetailTest(unittest.TestCase):
+    def test_restricted_identity_is_unpriced_and_incomplete(self):
+        projection = {"encounter": {"id": "ENC-1"},
+            "medications": {"state": "unavailable", "complete": False, "items": [],
+                "display_items": [{"id": "MED-1", "medication": "M1", "drug_code": "I1"}]},
+            "procedures": {"state": "available", "complete": True, "items": []}}
+        result = linked_encounter.charge_detail_for_appointment(self.project(projection), "APT-1")
+        self.assertEqual(result["medications"], {"state": "available", "complete": False,
+            "source": "restricted_identity", "items": [
+                {"id": "MED-1", "medication": "M1", "item": "I1", "state": "unpriced"}]})
     def setUp(self):
         auth = patch.object(linked_encounter.production_read, "authorize_if_selected", return_value=(None, Mock()))
         auth.start()

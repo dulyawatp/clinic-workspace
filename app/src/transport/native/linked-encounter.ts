@@ -42,9 +42,12 @@ const medication = z.object({
   return Boolean(row.drug_code && row.dosage && row.period && row.dosage_form && !row.medication_request) &&
     update_schedule !== false && update_schedule !== 0 && !Object.values(nonstandard).some(Boolean);
 });
-const medications = z.discriminatedUnion("state", [
-  z.object({ state: z.literal("available"), complete: z.boolean(), items: z.array(medication).max(100) }),
-  z.object({ state: z.literal("unavailable"), complete: z.literal(false), items: z.tuple([]) }),
+const unavailableMedications = { state: z.literal("unavailable"), complete: z.literal(false), items: z.tuple([]) };
+const displayMedication = z.strictObject({ id, medication: id, drug_code: id });
+const medications = z.union([
+  z.object({ state: z.literal("available"), complete: z.boolean(), items: z.array(medication).max(100), display_items: z.never().optional() }),
+  z.object({ ...unavailableMedications, display_items: z.never().optional() }),
+  z.strictObject({ ...unavailableMedications, display_items: z.array(displayMedication).min(1).max(100) }),
 ]);
 const procedure = z.object({ id, procedure: id, issued: z.boolean() }).strict();
 const procedures = z.discriminatedUnion("state", [
@@ -105,12 +108,13 @@ async function linkedProjection(
   if (!parsed.success) throw invalidLinkedEncounter;
   const result = parsed.data.message;
   const { notes, encounter, context, medications: prescriptions, procedures: orders } = result;
+  const prescriptionRows = prescriptions.state === "available" ? prescriptions.items : prescriptions.display_items ?? [];
   if ((!alias.test(ref) && context.appointment !== ref) ||
       (!encounter && (notes.state !== "available" || notes.items.length || notes.next_offset !== null)) ||
       (!encounter && (!prescriptions.complete || prescriptions.items.length)) ||
       (!encounter && orders.state === "available" && (!orders.complete || orders.items.length)) ||
       (notes.next_offset !== null && notes.next_offset <= offset) ||
-      new Set(prescriptions.items.map((item) => item.id)).size !== prescriptions.items.length ||
+      new Set(prescriptionRows.map((item) => item.id)).size !== prescriptionRows.length ||
       new Set(orders.items.map((item) => item.id)).size !== orders.items.length ||
       new Set(notes.items.map((item) => item.id)).size !== notes.items.length) throw invalidLinkedEncounter;
   return result;

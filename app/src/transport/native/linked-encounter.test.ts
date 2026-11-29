@@ -83,6 +83,29 @@ const beautyVisit = {
   ...response("FICTIONAL-PEARL-PATIENT"),
   encounter: { id: "FICTIONAL-PEARL-VISIT", docstatus: 0, modified: "FICTIONAL-PEARL-VERSION", symptoms: [], diagnoses: [] },
 };
+const restrictedMedication = { id: "FICTIONAL-GLASS-ROW", medication: "FICTIONAL-GLASS-MED", drug_code: beautyItem.id };
+const unavailableMedications = { state: "unavailable", complete: false, items: [] };
+const restrictedMedications = { ...unavailableMedications, display_items: [restrictedMedication] };
+
+it.each([unavailableMedications, restrictedMedications])("preserves read-only prescription availability and optional identities", async (medications) => {
+  server.use(http.get(METHOD, () => HttpResponse.json({ message: { ...beautyVisit, medications } })));
+  await expect(openLinkedEncounter("APPT-1", new AbortController().signal)).resolves.toMatchObject({ medications });
+});
+
+it.each([
+  { ...restrictedMedications, display_items: [{ ...restrictedMedication, strength_uom: "Hidden unit" }] },
+  { ...restrictedMedications, display_items: [{ ...restrictedMedication, medication: null }] },
+  { ...restrictedMedications, display_items: [{ ...restrictedMedication, drug_code: " " }] },
+  { ...restrictedMedications, display_items: [restrictedMedication, restrictedMedication] },
+  { ...restrictedMedications, display_items: [] },
+  { ...restrictedMedications, display_items: Array.from({ length: 101 }, (_, index) => ({ ...restrictedMedication, id: `ROW-${index}` })) },
+  { ...restrictedMedications, complete: true },
+  { ...restrictedMedications, state: "available" },
+])("rejects unsafe restricted prescription identity responses", async (medications) => {
+  server.use(http.get(METHOD, () => HttpResponse.json({ message: { ...beautyVisit, medications } })));
+  await expect(openLinkedEncounter("APPT-1", new AbortController().signal))
+    .rejects.toEqual({ code: "MALFORMED", retryable: false });
+});
 
 it("scopes procedure choices to the appointment and preserves bounded-result status", async () => {
   const ref = "wsa1_0123456789abcdef0123456789abcdef_0123456789abcdef_abcdefghijklmnop";

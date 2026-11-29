@@ -43,6 +43,15 @@ const label = z.string().refine((value) => value.trim() !== "" && !/[\u0000-\u00
 const medicationLine = z.strictObject({
   id: rowId, medication: label, item: label, state: z.enum(["unpriced", "unsupported"]),
 });
+const restrictedMedicationLine = z.strictObject({
+  id: rowId, medication: rowId, item: rowId, state: z.literal("unpriced"),
+});
+const restrictedMedications = z.strictObject({
+  state: z.literal("available"),
+  complete: z.literal(false),
+  source: z.literal("restricted_identity"),
+  items: z.array(restrictedMedicationLine).min(1).max(100),
+});
 const procedureLine = z.strictObject({ id: rowId, procedure: label, state: z.literal("unpriced") });
 function section<T extends z.ZodType>(line: T) {
   return z.discriminatedUnion("state", [
@@ -53,7 +62,7 @@ function section<T extends z.ZodType>(line: T) {
 const detailProjection = z.strictObject({ message: z.strictObject({
   appointment: appointmentFields.appointment,
   encounter: rowId.nullable(),
-  medications: section(medicationLine),
+  medications: z.union([section(medicationLine), restrictedMedications]),
   procedures: section(procedureLine),
   posted_details: z.strictObject({ state: z.literal("unavailable") }),
 }) });

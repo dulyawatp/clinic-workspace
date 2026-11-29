@@ -4,14 +4,15 @@ import { Badge, Card } from "../../design/components";
 import { readDoctorVisitChargeDetail } from "../../transport/native/native-doctor-appointment-charge";
 
 type Line = { id: string; title: string | null; item?: string | null; state: "unpriced" | "unsupported" };
-type Part = { state: "available" | "unavailable"; complete: boolean; items: Line[] };
+type Part = { state: "available" | "unavailable"; complete: boolean; items: Line[]; source?: "restricted_identity" };
 
 function SavedPlanPart({ title, part }: { title: string; part: Part }) {
   const { t } = useTranslation();
   return <div className="visit-charges-plan-part">
     <h3>{title}</h3>
     {part.state === "unavailable" ? <p className="pc-note">{t("visitCharges.partUnavailable")}</p> : <>
-      {!part.complete ? <p className="pc-note">{t("visitCharges.partIncomplete")}</p> :
+      {!part.complete ? <p className="pc-note">{t(part.source === "restricted_identity" ?
+        "visitCharges.partRestricted" : "visitCharges.partIncomplete")}</p> :
         !part.items.length && <p className="pc-note">{t("visitCharges.partEmpty")}</p>}
       {part.items.length > 0 && <ul className="visit-charges-plan-lines">
         {part.items.map(({ id, title: name, item, state }) => <li key={id}>
