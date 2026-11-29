@@ -832,7 +832,7 @@ class Gateway:
                 or table.options != "Medication Linked Item"):
             raise LinkedFieldAccessError("medication links unavailable")
         child_meta = self._linked_fields(
-            "Medication Linked Item", ("parent", "parenttype", "parentfield", "item"),
+            "Medication Linked Item", ("item",),
             parent_meta=medication_meta,
         )
         if child_meta.get_field("item").options != "Item":
@@ -901,7 +901,7 @@ class Gateway:
         if medication_doc.disabled or not medication_doc.is_orderable:
             return {"items": [], "complete": True}
         child_meta = self._linked_fields(
-            "Medication Linked Item", ("parent", "parenttype", "parentfield", "item"),
+            "Medication Linked Item", ("item",),
             parent_meta=medication_meta,
         )
         table = medication_meta.get_field("linked_items")

@@ -474,7 +474,8 @@ class ModelFrappe:
     def get_meta(self, doctype):
         names = {
             "Medication": ("generic_name", "disabled", "is_orderable", "linked_items"),
-            "Medication Linked Item": ("parent", "parenttype", "parentfield", "item"),
+            # Native child ownership columns are not configurable DocFields.
+            "Medication Linked Item": ("item",),
             "Item": ("item_name", "disabled", "is_stock_item"),
             "Patient Encounter": ("symptoms", "diagnosis", "drug_prescription",
                                   "procedure_prescription", "submit_orders_on_save"),
@@ -514,7 +515,7 @@ class ModelFrappe:
                 }.get(name))) for name in names],
             get_permlevel_access=lambda *a, **kw: [0],
             get_masked_fields=lambda: [],
-            get_field=lambda field: SimpleNamespace(permlevel=0, reqd=1 if field == "procedure" else 0,
+            get_field=lambda field: None if doctype == "Medication Linked Item" and field not in names else SimpleNamespace(permlevel=0, reqd=1 if field == "procedure" else 0,
                 fieldtype=fieldtypes.get(field, {
                 "symptoms": "Table", "diagnosis": "Table", "drug_prescription": "Table",
                 "procedure_prescription": "Table",
