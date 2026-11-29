@@ -107,7 +107,10 @@ it("keeps a dirty fictional skin consultation draft open while charges use a sep
   fireEvent.change(input, { target: { value: "Discussed gentle aftercare for a fictional skin consultation." } });
   await user.click(screen.getByRole("link", { name: "Treatment Plan" }));
   expect(screen.getByRole("heading", { name: "Treatment Plan" })).toHaveFocus();
-  await user.click(screen.getByRole("link", { name: "Photos & Labs" }));
+  await user.click(screen.getByRole("link", { name: "Photos" }));
+  expect(screen.getByRole("heading", { name: "Same-visit photos" })).toHaveFocus();
+  await user.click(screen.getByRole("link", { name: "Labs" }));
+  expect(screen.getByRole("heading", { name: "Lab Results" })).toHaveFocus();
   await user.click(screen.getByRole("link", { name: "Assessment" }));
   expect(input).toHaveValue("Discussed gentle aftercare for a fictional skin consultation.");
   const charges = screen.getByRole("link", { name: "Visit Charges (opens in a new tab)" });
@@ -126,6 +129,21 @@ it("keeps a dirty fictional skin consultation draft open while charges use a sep
   await user.click(screen.getByRole("button", { name: "Stay on encounter" }));
   expect(history).toHaveFocus();
   expect(input).toHaveValue("Discussed gentle aftercare for a fictional skin consultation.");
+});
+
+it("links to distinct photo and lab headings in Thai", async () => {
+  localStorage.setItem(LOCALE_KEY, "th");
+  server.use(http.get(`${METHOD}open_for_appointment`, () => reply(draft)));
+  setup(canonical, "DOC");
+  const user = userEvent.setup();
+  const photos = await screen.findByRole("link", { name: "รูปถ่าย" });
+  const labs = screen.getByRole("link", { name: "ผลแล็บ" });
+  expect(photos).toHaveAttribute("href", "#visit-photos");
+  expect(labs).toHaveAttribute("href", "#visit-labs");
+  await user.click(photos);
+  expect(screen.getByRole("heading", { name: "ภาพถ่ายในการตรวจครั้งนี้" })).toHaveFocus();
+  await user.click(labs);
+  expect(screen.getByRole("heading", { name: "ผลแล็บ" })).toHaveFocus();
 });
 
 it("opens the read-only Visit Charges route for an exact authorized consultation", async () => {

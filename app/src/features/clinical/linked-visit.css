@@ -43,7 +43,7 @@ html:has(.linked-visit-actionbar) { scroll-padding-block-end: 7rem; }
 
 .linked-visit .visit-avatar svg,
 .linked-visit-nav svg,
-.linked-visit-section > h2 svg {
+.linked-visit-section-head h2 svg {
   flex: none;
   width: 1.15rem;
   height: 1.15rem;
@@ -85,6 +85,12 @@ html:has(.linked-visit-actionbar) { scroll-padding-block-end: 7rem; }
   align-items: start;
 }
 
+.linked-visit-column {
+  display: grid;
+  gap: var(--pc-sp-4);
+  min-width: 0;
+}
+
 .linked-visit-section {
   min-width: 0;
   border: 1px solid var(--linked-line);
@@ -92,18 +98,27 @@ html:has(.linked-visit-actionbar) { scroll-padding-block-end: 7rem; }
   background: var(--surface);
 }
 
-.linked-visit-section > h2 {
+.linked-visit-section-head,
+.linked-visit-section-head h2 {
   display: flex;
   align-items: center;
   gap: var(--pc-sp-2);
+}
+
+.linked-visit-section-head {
+  flex-wrap: wrap;
   padding: var(--pc-sp-3) var(--pc-sp-4);
   border-bottom: 1px solid var(--linked-line);
   border-radius: var(--pc-radius-l) var(--pc-radius-l) 0 0;
   background: var(--linked-tint);
+}
+
+.linked-visit-section-head h2 {
+  min-width: 0;
   scroll-margin-block-start: 7rem;
 }
 
-.linked-visit-section > h2 svg { color: var(--primary); }
+.linked-visit-section-head h2 svg { color: var(--primary); }
 
 .linked-visit-subsection {
   display: grid;
@@ -235,10 +250,6 @@ html:has(.linked-visit-actionbar) { scroll-padding-block-end: 7rem; }
   .linked-visit-sections {
     grid-template-columns: minmax(0, 1fr) minmax(17.5rem, .5fr);
   }
-  .linked-visit-section:last-child {
-    grid-column: 2;
-    grid-row: 1 / span 2;
-  }
 }
 
 @media (max-width: 767px) {
@@ -265,7 +276,7 @@ html:has(.linked-visit-actionbar) { scroll-padding-block-end: 7rem; }
   }
   .linked-visit-nav {
     display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
+    grid-template-columns: repeat(4, minmax(0, 1fr));
     gap: 0;
   }
   .linked-visit-nav a {
@@ -273,6 +284,7 @@ html:has(.linked-visit-actionbar) { scroll-padding-block-end: 7rem; }
     justify-content: center;
     gap: var(--pc-sp-1);
     padding: var(--pc-sp-1);
+    overflow-wrap: anywhere;
     font-size: .8125rem;
     text-align: center;
   }
