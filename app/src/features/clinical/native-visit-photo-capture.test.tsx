@@ -136,6 +136,56 @@ it("lets reception attest and supply a source, then refreshes options; revocatio
   expect(dispose.mock.calls).toEqual([["blob:synthetic-reception-before"], ["blob:synthetic-reception-after-revision"]]);
 });
 
+it("keeps pending photo consent during navigation and guards its write with the disclosure closed", async () => {
+  let resolveWrite!: (response: Response) => void;
+  const pending = new Promise<Response>((resolve) => { resolveWrite = resolve; });
+  const change = vi.fn(() => pending);
+  server.use(http.post(options, () => reply(flags())), http.post(`${photos}grant_consent`, change));
+  const { router } = setup("DOC", ROUTES.linkedVisit(ref, encounter));
+  const user = userEvent.setup();
+  await open();
+  const source = await screen.findByLabelText("Consent source");
+  await user.type(source, "Fictional skin consultation consent");
+  await act(async () => { await router.navigate(ROUTES.doctor); });
+  const prompt = await screen.findByRole("group", { name: "Leave encounter?" });
+  await user.click(within(prompt).getByRole("button", { name: "Stay on encounter" }));
+  expect(source).toHaveValue("Fictional skin consultation consent");
+  expect(change).not.toHaveBeenCalled();
+  try {
+    await user.click(screen.getByRole("checkbox", { name: "I confirm the patient consented to visit photos." }));
+    await user.click(screen.getByRole("button", { name: "Record consent" }));
+    await waitFor(() => expect(change).toHaveBeenCalledTimes(1));
+    await user.click(screen.getByText("View visit photos", { selector: "summary" }));
+    await act(async () => { await router.navigate(ROUTES.doctor); });
+    expect(await screen.findByText("Stay on this page while the encounter update is in progress.")).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Discard changes and leave" })).not.toBeInTheDocument();
+    expect(router.state.location.pathname).toBe(ROUTES.visit(encounter));
+    await user.click(screen.getByRole("button", { name: "Stay on encounter" }));
+    resolveWrite(reply({ ok: true }));
+    await open();
+    expect(await screen.findByText("Consent recorded.")).toBeVisible();
+    await act(async () => { await router.navigate(ROUTES.doctor); });
+    expect(router.state.location.pathname).toBe(ROUTES.doctor);
+  } finally {
+    resolveWrite(reply({ ok: true }));
+  }
+});
+
+it("preserves a selected fictional treatment photo when leaving is cancelled", async () => {
+  const send = vi.fn(() => new HttpResponse(null, { status: 403 }));
+  server.use(http.post(options, () => reply(flags(true, true))), http.post(`${upload}capture`, send));
+  const { router } = setup("DOC", ROUTES.linkedVisit(ref, encounter));
+  const user = userEvent.setup();
+  await open();
+  const input = await screen.findByLabelText<HTMLInputElement>("Before photo file");
+  await user.upload(input, new File([png], "fictional-pearl-facial.png", { type: "image/png" }));
+  await act(async () => { await router.navigate(ROUTES.doctor); });
+  const prompt = await screen.findByRole("group", { name: "Leave encounter?" });
+  await user.click(within(prompt).getByRole("button", { name: "Stay on encounter" }));
+  expect(input.files?.[0]?.name).toBe("fictional-pearl-facial.png");
+  expect(send).not.toHaveBeenCalled();
+});
+
 it("lets reception revoke with a protected Before photo without exposing preview or capture", async () => {
   const revoke = vi.fn().mockReturnValueOnce(new HttpResponse(null, { status: 503 })).mockImplementation(() => {
     active = false;

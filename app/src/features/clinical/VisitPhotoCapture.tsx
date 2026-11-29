@@ -2,6 +2,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { type FormEvent, type ReactNode, useId, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { nativeWriteMarkerOwner, useSession } from "../../app/SessionProvider";
+import { useVisitAttachmentNavigation } from "../../app/visit-attachment-navigation";
 import { Button } from "../../design/components";
 import { captureClinicRequestContext } from "../../transport/native/frappe";
 import {
@@ -227,6 +228,7 @@ function ConsentForm({ onGrant }: { onGrant: (evidence: string) => Promise<void>
   const hint = useId();
   const [attested, setAttested] = useState(false);
   const [source, setSource] = useState("");
+  useVisitAttachmentNavigation(attested || source.length > 0);
   const evidence = source.trim();
   const valid = attested && visitPhotoText(evidence, 3);
   return (
@@ -255,6 +257,8 @@ function CaptureForm({ slot, framing, onCapture }: {
   const { t } = useTranslation();
   const hint = useId();
   const [invalid, setInvalid] = useState(false);
+  const [dirty, setDirty] = useState(false);
+  useVisitAttachmentNavigation(dirty);
   const label = t(slot === "Before" ? "workspace.visitPhotos.before" : "workspace.visitPhotos.after");
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -269,10 +273,14 @@ function CaptureForm({ slot, framing, onCapture }: {
       return;
     }
     form.reset();
+    setDirty(false);
     void onCapture(slot, file, frame);
   }
   return (
-    <form noValidate className="visit-preview-stack visit-photo-capture" onSubmit={submit}>
+    <form noValidate className="visit-preview-stack visit-photo-capture" onSubmit={submit} onChange={(event) => {
+      const input = (name: string) => event.currentTarget.elements.namedItem(name) as HTMLInputElement | null;
+      setDirty(Boolean(input("file")?.files?.length || input("body_area")?.value || input("viewpoint")?.value));
+    }}>
       {slot === "Before" ? <>
         <label className="pc-field"><span className="pc-field__label">{t("workspace.visitPhotos.bodyArea")}</span>
           <input name="body_area" required maxLength={140} /></label>

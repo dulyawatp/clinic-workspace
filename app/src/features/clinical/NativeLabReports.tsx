@@ -1,6 +1,7 @@
 import { type InfiniteData, useInfiniteQuery } from "@tanstack/react-query";
 import { type FormEvent, useEffect, useId, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { useVisitAttachmentNavigation } from "../../app/visit-attachment-navigation";
 import { useSession } from "../../app/SessionProvider";
 import { Button } from "../../design/components";
 import { useLocale } from "../../i18n/LocaleProvider";
@@ -57,6 +58,7 @@ function AppointmentReportUpload({ appointmentRef, onRefresh }: { appointmentRef
   const [state, setState] = useState(() => readLock(key));
   const [busy, setBusy] = useState(false);
   const [file, setFile] = useState<File | null>(null);
+  const protectedVisit = useVisitAttachmentNavigation(state === "ready" && Boolean(file), busy);
   const [feedback, setFeedback] = useState<string | null>(null);
   useEffect(() => {
     mounted.current = true;
@@ -131,9 +133,15 @@ function AppointmentReportUpload({ appointmentRef, onRefresh }: { appointmentRef
           }} />
       </div>
       <p className="pc-note" id={`${inputId}-formats`}>{t("labReports.formats")}</p>
-      <div><Button type="submit" variant="primary" disabled={!file || busy}>
+      <div className="pc-row"><Button type="submit" variant="primary" disabled={!file || busy}>
         {t(busy ? "labReports.uploading" : "labReports.upload")}
-      </Button></div>
+      </Button>
+        {protectedVisit && file && !busy && <Button type="button" variant="secondary" onClick={() => {
+          setFile(null);
+          setFeedback(null);
+          if (input.current) input.current.value = "";
+        }}>{t("linkedWorkspace.clearLabFile")}</Button>}
+      </div>
       {feedback && <p role={feedback === "labReports.uploaded" ? "status" : "alert"}>{t(feedback)}</p>}
     </form>
   );

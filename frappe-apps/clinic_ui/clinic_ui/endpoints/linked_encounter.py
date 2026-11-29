@@ -191,6 +191,63 @@ def billing_preview_for_appointment(gateway, appointment_ref):
     return preview(gateway, ref)
 
 
+def charge_detail_for_appointment(gateway, appointment_ref):
+    production = production_read.authorize_if_selected(
+        gateway, frozenset({"DOC"}), strict_selection=True
+    )
+    if production is None:
+        gateway.deny()
+    ref = _ref(appointment_ref)
+    if ref != ref.strip():
+        raise LinkedEncounterError("invalid appointment reference")
+    from clinic_ui.runtime.production_linked import read_context
+    context, _patient_ref = read_context(gateway, ref, production[1].user)
+    encounter = gateway.linked_find(context)
+    if encounter is None:
+        projection = {
+            "medications": {"state": "available", "complete": True, "items": []},
+            "procedures": {"state": "available", "complete": True, "items": []},
+        }
+    else:
+        doc = gateway._linked_doc(context, encounter["id"])
+        if doc.name != encounter["id"] or doc.docstatus not in (0, 1):
+            raise LinkedEncounterError("linked visit unavailable")
+        projection = {
+            "medications": gateway._linked_medications(doc),
+            "procedures": gateway._linked_procedures(doc),
+        }
+
+    def rows(section, fields):
+        source = projection[section]
+        unavailable = {"state": "unavailable", "complete": False, "items": []}
+        if source["state"] != "available":
+            return unavailable
+        items = []
+        seen = set()
+        for row in source["items"]:
+            row_id = row.get("id")
+            if not isinstance(row_id, str) or not is_valid_identifier(row_id) or row_id in seen:
+                return unavailable
+            seen.add(row_id)
+            item = {"id": row_id}
+            for output, key in fields:
+                value = row.get(key)
+                if value is not None and (not isinstance(value, str) or not value.strip()):
+                    return unavailable
+                item[output] = value
+            item["state"] = "unsupported" if section == "medications" and not row.get("supported") else "unpriced"
+            items.append(item)
+        return {"state": "available", "complete": source["complete"], "items": items}
+
+    return {
+        "appointment": ref,
+        "encounter": encounter["id"] if encounter else None,
+        "medications": rows("medications", (("medication", "medication"), ("item", "drug_code"))),
+        "procedures": rows("procedures", (("procedure", "procedure"),)),
+        "posted_details": {"state": "unavailable"},
+    }
+
+
 def save_linked(gateway, payload):
     production = production_read.authorize_if_selected(gateway, frozenset({"DOC"}))
     if production is not None and gateway.setting("clinic_ui_production_linked_draft_enabled") is not True:

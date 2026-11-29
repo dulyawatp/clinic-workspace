@@ -1,6 +1,7 @@
 import { type CSSProperties, type ReactNode, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useSession } from "../../../app/SessionProvider";
+import { useVisitAttachmentNavigation } from "../../../app/visit-attachment-navigation";
 import { Badge, Button, Card, SampleBanner } from "../../../design/components";
 import type { AnnotationVersion } from "../../../fixtures/data-clinical";
 import type { Photo } from "../model";
@@ -237,6 +238,7 @@ export function AnnotationWorkspace({
   const [preview, setPreview] = useState<LayerShape | null>(null);
   const sequence = useRef(0);
   const [photoRatio, setPhotoRatio] = useState<number | null>();
+  useVisitAttachmentNavigation(Boolean(live && (canUndo(annotation) || textValue.trim())));
 
   if (frames.length === 0)
     return (

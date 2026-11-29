@@ -2,6 +2,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useId, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { nativeWriteMarkerOwner, useSession } from "../../../app/SessionProvider";
+import { useVisitAttachmentNavigation } from "../../../app/visit-attachment-navigation";
 import { Badge, Button } from "../../../design/components";
 import type { VisitAnnotationCallbacks, VisitAnnotationRead, VisitAnnotationTarget } from "../../../transport/native/visit-annotations";
 import { AnnotationWorkspace } from "./AnnotationWorkspace";
@@ -41,6 +42,7 @@ function SlotWorkspace({ target, imageUrl, callbacks, writesBlocked }: {
   const [notice, setNotice] = useState<Notice>("loading");
   const [revision, setRevision] = useState(0);
   const [busy, setBusy] = useState(false);
+  useVisitAttachmentNavigation(false, busy);
   const lifetime = useRef<AbortController | null>(null);
   const inFlight = useRef(false);
   const verifiedVersion = useRef<number | undefined>(undefined);

@@ -284,6 +284,48 @@ it("uploads one native appointment File from linked encounter and shows it acros
   expect(downloaded).not.toHaveBeenCalled();
 });
 
+it("keeps a selected fictional lab file and blocks leaving during its upload", async () => {
+  let finish!: (response: Response) => void;
+  const pending = new Promise<Response>((resolve) => { finish = resolve; });
+  const posted = vi.fn(() => pending);
+  server.use(
+    http.get(APPOINTMENT_VIEW, () => reply(realAppointment)),
+    http.get(`${METHODS}list_for_encounter`, () => list()),
+  );
+  interceptUpload(posted);
+  const { router } = renderPage(linked, "DOC");
+  const user = userEvent.setup();
+  const upload = await screen.findByLabelText<HTMLInputElement>("Lab report file");
+  const selected = new File(["%PDF-test"], "Fictional skin consultation.pdf", { type: "application/pdf" });
+  await user.upload(upload, selected);
+  const reload = new Event("beforeunload", { cancelable: true });
+  expect(window.dispatchEvent(reload)).toBe(false);
+  await act(async () => { await router.navigate(ROUTES.doctor); });
+  const prompt = await screen.findByRole("group", { name: "Leave encounter?" });
+  expect(within(prompt).getByRole("button", { name: "Discard changes and leave" })).toBeVisible();
+  expect(router.state.location.pathname).toBe(ROUTES.visit(ENC));
+  await user.click(within(prompt).getByRole("button", { name: "Stay on encounter" }));
+  expect(upload.files?.[0]?.name).toBe("Fictional skin consultation.pdf");
+  await user.click(screen.getByRole("button", { name: "Clear selected file" }));
+  expect(upload.files).toHaveLength(0);
+  await user.upload(upload, selected);
+  try {
+    await user.click(screen.getByRole("button", { name: "Upload lab report" }));
+    await waitFor(() => expect(posted).toHaveBeenCalledTimes(1));
+    await act(async () => { await router.navigate(ROUTES.doctor); });
+    expect(await screen.findByText("Stay on this page while the encounter update is in progress.")).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Discard changes and leave" })).not.toBeInTheDocument();
+    expect(router.state.location.pathname).toBe(ROUTES.visit(ENC));
+    await user.click(screen.getByRole("button", { name: "Stay on encounter" }));
+    finish(reply(receipt));
+    expect(await screen.findByText("Lab report uploaded.")).toBeVisible();
+    await act(async () => { await router.navigate(ROUTES.doctor); });
+    expect(router.state.location.pathname).toBe(ROUTES.doctor);
+  } finally {
+    finish(reply(receipt));
+  }
+});
+
 it("does not launch or load lab reports on a known fixture appointment", async () => {
   const item = vi.fn();
   server.use(

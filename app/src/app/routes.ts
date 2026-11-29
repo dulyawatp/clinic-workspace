@@ -52,6 +52,9 @@ export const ROUTES = {
     if (encounterId === undefined) params.set("launch", "1");
     return `${ROUTES.visit(encounterId ?? "appointment")}?${params}`;
   },
+  visitChargesPath: "/clinic/visits/appointment/charges",
+  visitCharges: (appointmentRef: string): string =>
+    `${ROUTES.visitChargesPath}?${new URLSearchParams({ appointment_ref: appointmentRef })}`,
   procedurePattern: "/clinic/procedures/:id",
   procedure: (id: string) => `/clinic/procedures/${encodeURIComponent(id)}`,
   labPattern: "/clinic/labs/:id",

@@ -1,9 +1,10 @@
 import { useQuery } from "@tanstack/react-query";
-import { useEffect, useId, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { Link, Navigate, useBeforeUnload, useNavigate } from "react-router-dom";
+import { Link, Navigate, useBeforeUnload, useBlocker, useNavigate } from "react-router-dom";
 import { ROUTES } from "../../app/routes";
 import { useSession } from "../../app/SessionProvider";
+import { VisitAttachmentNavigation, type VisitAttachmentState } from "../../app/visit-attachment-navigation";
 import { Badge, Button } from "../../design/components";
 import { formatDate } from "../../i18n/format";
 import { useLocale } from "../../i18n/LocaleProvider";
@@ -15,7 +16,6 @@ import {
   type LinkedClinical,
   type LinkedEncounter,
   type LinkedNote,
-  openLinkedBilling,
   openLinkedEncounter,
   saveLinkedEncounter,
   searchClinicalMaster,
@@ -24,16 +24,17 @@ import type { VisitAnnotationCallbacks } from "../../transport/native/visit-anno
 import { nativeVisitAnnotationCallbacks } from "../../transport/native/visit-annotations";
 import { StatePanel } from "../../ui/StatePanel";
 import { useLiveAppointment } from "../appointments/live-appointment";
-import { EncounterLayout, EncounterReadFailure, EncounterStatus, SavedTerms } from "./ApprovedVisitWorkspace";
-import { AppointmentChargeReview } from "./AppointmentChargeReview";
-import { LinkedVisitInvoice } from "./LinkedVisitInvoice";
+import { EncounterReadFailure, EncounterStatus, SavedTerms } from "./ApprovedVisitWorkspace";
 import { FormattedNoteEditor, FormattedNotePreview } from "./LinkedFormattedNote";
 import { LinkedPrescriptions, prescriptionChange, type PrescriptionDraft, PrescriptionRecovery } from "./LinkedPrescriptions";
 import { LinkedProcedures, procedureChange, type ProcedureDraft, ProcedureRecovery } from "./LinkedProcedures";
+import { LinkedVisitSections } from "./LinkedVisitSections";
 import { NativeLabReportPanel } from "./NativeLabReports";
 import { NativeVisitPhotos } from "./NativeVisitPhotos";
 import { encodeNoteText, noteContent, notePlainText, type NoteLine, parseFormattedNote, serializeFormattedNote } from "./linked-note-format";
 import { useLinkedMasterPicker } from "./linked-master-picker";
+import { SurfaceIcon } from "./SurfaceIcon";
+import "./linked-visit.css";
 
 type Kind = "symptoms" | "diagnoses";
 
@@ -151,35 +152,19 @@ export function LinkedVisitWorkspace({ appointmentRef, encounterId, annotationCa
   const enrolledDoctor = status === "authenticated" && session?.mode === "live" &&
     session.user.roles.length === 1 && session.user.roles[0] === "DOC" &&
     session.eligibleWorkspaces?.includes("DOC") === true;
-  const billing = useQuery({
-    queryKey: ["linked-billing", authGeneration, session?.user.roles[0], appointmentRef, encounterId],
-    queryFn: ({ signal }) => openLinkedBilling(appointmentRef, signal),
-    enabled: enrolledDoctor,
-    retry: false,
-    gcTime: 0,
-    refetchOnWindowFocus: false,
-    refetchOnReconnect: false,
-  });
-  const billingAppointment = enrolledDoctor && billing.isFetchedAfterMount && billing.isSuccess &&
-    (encounterId === null || (query.isSuccess && query.isFetchedAfterMount)) &&
-    (!query.isSuccess || query.data.context.appointment === billing.data) ? billing.data : null;
-  const chargeScope = JSON.stringify([authGeneration, session?.sessionEpoch, appointmentRef, encounterId]);
-  const charge = billingAppointment
-    ? <AppointmentChargeReview key={chargeScope} scope={chargeScope} appointment={billingAppointment} />
-    : null;
   if (query.isError) {
     // A native validation refusal does not identify which linked prerequisite
     // failed. Do not infer status or access, or issue another read to guess.
     if (query.error.code === "VALIDATION")
-      return <><StatePanel kind="error" title={t("workspace.linkedEncounterUnavailable")} />{charge}</>;
-    return <><EncounterReadFailure error={query.error} onRetry={() => void query.refetch()} />{charge}</>;
+      return <StatePanel kind="error" title={t("workspace.linkedEncounterUnavailable")} />;
+    return <EncounterReadFailure error={query.error} onRetry={() => void query.refetch()} />;
   }
-  if (!query.data || !query.isFetchedAfterMount) return <><StatePanel kind="loading" title={t("common.loading")} />{charge}</>;
+  if (!query.data || !query.isFetchedAfterMount) return <StatePanel kind="loading" title={t("common.loading")} />;
   if (encounterId === null && query.data.encounter) {
     return <Navigate replace to={ROUTES.linkedVisit(appointmentRef, query.data.encounter.id)} />;
   }
-  return <><LinkedVisit initial={query.data} appointmentRef={appointmentRef} enrolledDoctor={enrolledDoctor}
-    annotationCallbacks={annotationCallbacks} />{charge}</>;
+  return <LinkedVisit initial={query.data} appointmentRef={appointmentRef} enrolledDoctor={enrolledDoctor}
+    annotationCallbacks={annotationCallbacks} />;
 }
 
 type NoteEdit = {
@@ -242,15 +227,22 @@ function LinkedVisit({ initial, appointmentRef, enrolledDoctor, annotationCallba
   const { t } = useTranslation();
   const { locale } = useLocale();
   const { authGeneration, session, status } = useSession();
-  // Billing is an authority of the active Doctor workspace; absent session fails closed.
-  const doctorBilling = status === "authenticated" && session?.mode === "live" &&
-    session.user.roles.length === 1 && session.user.roles[0] === "DOC" && session.eligibleWorkspaces === undefined;
   const navigate = useNavigate();
   const [record, setRecord] = useState(initial);
   const [clinical, setClinical] = useState<LinkedClinical>({});
   const [edit, setEdit] = useState<NoteEdit | null>(null);
   const [prescriptions, setPrescriptions] = useState<PrescriptionDraft[]>([]);
   const [procedureDrafts, setProcedureDrafts] = useState<ProcedureDraft[]>([]);
+  const [attachments, setAttachments] = useState(() => new Map<string, VisitAttachmentState>());
+  const recordAttachment = useCallback((id: string, state: VisitAttachmentState | null) => {
+    setAttachments((current) => {
+      if (!state && !current.has(id)) return current;
+      const next = new Map(current);
+      if (state) next.set(id, state);
+      else next.delete(id);
+      return next;
+    });
+  }, []);
   const [confirm, setConfirm] = useState(false);
   const [busy, setBusy] = useState<Operation | null>(null);
   const saveKey = pendingKey("save", initial.context.appointment);
@@ -265,6 +257,9 @@ function LinkedVisit({ initial, appointmentRef, enrolledDoctor, annotationCallba
   const notePrompts = useId();
   const confirmation = useRef<HTMLDivElement>(null);
   const patientHeading = useRef<HTMLHeadingElement>(null);
+  const allowCanonicalReplace = useRef(false);
+  const exitPrompt = useRef<HTMLDivElement>(null);
+  const exitTrigger = useRef<HTMLElement | null>(null);
   useEffect(() => {
     const controller = new AbortController();
     readLifetime.current = controller;
@@ -309,6 +304,34 @@ function LinkedVisit({ initial, appointmentRef, enrolledDoctor, annotationCallba
   const showEmptyComposer = !readOnly && notes.state === "available" && !notes.items.length && notes.next_offset === null;
   const hasClinicalChanges = Object.keys(clinical).length > 0;
   const dirty = hasClinicalChanges || edit !== null || prescriptions.length > 0 || procedureDrafts.length > 0;
+  const attachmentStates = [...attachments.values()];
+  const attachmentDirty = attachmentStates.some((state) => state.dirty);
+  const attachmentBusy = attachmentStates.some((state) => state.busy);
+  const attachmentModal = attachmentStates.some((state) => state.modal);
+  const attachmentBlocked = attachmentDirty || attachmentBusy;
+  const writeBusy = attachmentBusy || busy === "save" || busy === "submit" || busy === "symptom" || busy === "check";
+  const leavingUnsafe = dirty || attachmentDirty || writeBusy;
+  const blocker = useBlocker(({ currentLocation, nextLocation }) =>
+    leavingUnsafe && !allowCanonicalReplace.current &&
+    (currentLocation.pathname !== nextLocation.pathname || currentLocation.search !== nextLocation.search));
+  const exitBlocked = blocker.state === "blocked";
+  useEffect(() => {
+    if (blocker.state !== "blocked") return;
+    // Drawing uses a modal dialog, so the inline encounter prompt would be inert.
+    if (attachmentModal) {
+      if (writeBusy) {
+        window.alert(t("linkedWorkspace.leaveBusy"));
+        blocker.reset();
+      } else if (window.confirm(t("linkedWorkspace.leaveHint"))) blocker.proceed();
+      else blocker.reset();
+      return;
+    }
+    const focused = document.activeElement;
+    if (!exitPrompt.current?.contains(focused)) {
+      exitTrigger.current = focused instanceof HTMLElement ? focused : null;
+      exitPrompt.current?.focus();
+    }
+  }, [blocker, attachmentModal, writeBusy, t]);
   const medication = prescriptions.length ? prescriptionChange(prescriptions, medications) : null;
   const procedureAdditions = procedureDrafts.length ? procedureChange(procedureDrafts, procedures) : undefined;
   const noteChanged = edit && (edit.rich ? edit.rich.html !== null && edit.rich.html !== edit.rich.baseline :
@@ -326,7 +349,7 @@ function LinkedVisit({ initial, appointmentRef, enrolledDoctor, annotationCallba
     (encounter !== null && !hasClinicalChanges && !noteChanged && !medication?.changes && !procedureAdditions) ||
     Boolean(edit && ((!edit.rich && !edit.text.trim()) || edit.rich?.html === null || (noteChanged && !edit.text.trim())));
   useBeforeUnload((event) => {
-    if ((uncertain?.kind === "save" || busy === "save") && dirty) {
+    if (leavingUnsafe) {
       event.preventDefault();
       event.returnValue = "";
     }
@@ -355,7 +378,13 @@ function LinkedVisit({ initial, appointmentRef, enrolledDoctor, annotationCallba
     setPageError(false);
     setRecord(next);
     if (next.encounter && (!encounter || next.encounter.docstatus === 1)) {
-      void navigate(ROUTES.linkedVisit(appointmentRef, next.encounter.id), { replace: true });
+      if (blocker.state === "blocked") blocker.reset();
+      allowCanonicalReplace.current = true;
+      try {
+        void navigate(ROUTES.linkedVisit(appointmentRef, next.encounter.id), { replace: true });
+      } finally {
+        allowCanonicalReplace.current = false;
+      }
     }
   }
 
@@ -384,7 +413,7 @@ function LinkedVisit({ initial, appointmentRef, enrolledDoctor, annotationCallba
   }
 
   function persist(kind: Write) {
-    if (readOnly || uncertain || (kind === "submit" && (!encounter || !canSubmit || dirty || !confirm))) return;
+    if (readOnly || uncertain || attachmentBlocked || (kind === "submit" && (!encounter || !canSubmit || dirty || !confirm))) return;
     if (kind === "save" && (confirm || cannotSave || (noteChanged && notes.state !== "available"))) return;
     const key = kind === "save" ? saveKey : submitKey;
     if (!key) return;
@@ -458,11 +487,25 @@ function LinkedVisit({ initial, appointmentRef, enrolledDoctor, annotationCallba
     });
   }
 
+  const leavePrompt = blocker.state === "blocked" && !attachmentModal &&
+    <div className="linked-visit-leave" role="group" aria-label={t("linkedWorkspace.leaveTitle")} ref={exitPrompt} tabIndex={-1}>
+      <p>{t(writeBusy ? "linkedWorkspace.leaveBusy" : "linkedWorkspace.leaveHint")}</p>
+      <div className="pc-row">
+        <Button variant="primary" onClick={() => {
+          blocker.reset();
+          if (exitTrigger.current?.isConnected && exitTrigger.current !== document.body) exitTrigger.current.focus();
+          else patientHeading.current?.focus();
+        }}>{t("linkedWorkspace.stay")}</Button>
+        {!writeBusy && <Button variant="secondary" onClick={() => blocker.proceed()}>{t("linkedWorkspace.discardLeave")}</Button>}
+      </div>
+    </div>;
+
   if (uncertain) {
     const notice = feedback ?? (busy ? "linkedEncounter.checking" :
       uncertain.kind === "submit" ? "linkedEncounter.stillDraft" : "linkedEncounter.saveUnverified");
     return (
       <div className="visit-preview-card visit-preview-actions visit-preview-stack">
+        {leavePrompt}
         <p role={busy && !feedback ? "status" : "alert"}>{t(notice)}</p>
         <div><Button disabled={Boolean(busy)} onClick={() => void run("check", (signal) => reconcile(uncertain, signal))}>
           {t(busy ? "common.loading" : "linkedEncounter.check")}
@@ -483,32 +526,40 @@ function LinkedVisit({ initial, appointmentRef, enrolledDoctor, annotationCallba
   }
   if (!initial.encounter && encounter) return <StatePanel kind="loading" title={t("common.loading")} />;
 
+  const pendingMedications = confirm && canSubmit ? medications.items.filter((row) => !row.medication_request) : [];
+  const pendingProcedures = confirm && canSubmit ? procedures.items.filter((row) => !row.issued) : [];
   return (
-    <div className="visit-workspace visit-preview">
-      <header className="visit-identity visit-preview-identity">
-        <div className="visit-preview-head">
+    <VisitAttachmentNavigation.Provider value={recordAttachment}>
+    <div className="visit-workspace visit-preview linked-visit">
+      <header className="visit-identity visit-preview-identity linked-visit-identity">
+        <div className="linked-visit-identity-row">
           <div className="visit-identity-heading">
-            <span className="visit-avatar" aria-hidden="true">✚</span>
-            <div><p>{t("clinical.patient")}{detail ? ` · ${context.patient}` : ""}</p>
-              <h2 ref={patientHeading} tabIndex={-1}>{detail?.patientName ?? context.patient}</h2></div>
+            <span className="visit-avatar" aria-hidden="true"><SurfaceIcon name="users" /></span>
+            <div className="linked-visit-patient">
+              <h2 ref={patientHeading} tabIndex={-1}><bdi>{detail?.patientName ?? context.patient}</bdi></h2>
+              {encounter ? <EncounterStatus status={encounter.docstatus} /> : <Badge tone="warning">{t("linkedEncounter.unsaved")}</Badge>}
+            </div>
           </div>
-          <Link className="pc-button pc-button--secondary" to={ROUTES.patientHistory(context.patient)}>
-            {t("workspace.patientHistory")}
-          </Link>
+          <div className="linked-visit-header-links">
+            <Link className="pc-button pc-button--secondary" to={ROUTES.patientHistory(context.patient)}>
+              {t("workspace.patientHistory")}
+            </Link>
+            {enrolledDoctor && <Link className="pc-button pc-button--secondary" to={ROUTES.visitCharges(context.appointment)}
+              target="_blank" rel="noopener noreferrer">
+              {t("visitCharges.title")} <span className="linked-visit-new-tab">{t("visitCharges.newTab")}</span>
+            </Link>}
+          </div>
         </div>
         <dl>
-          <div><dt>{t("liveAppointments.reference")}</dt><dd>{context.appointment}</dd></div>
-          <div><dt>{t("clinical.practitioner")}</dt><dd>{context.practitioner}</dd></div>
+          <div><dt>{t("liveAppointments.reference")}</dt><dd><bdi>{context.appointment}</bdi></dd></div>
+          <div><dt>{t("clinical.practitioner")}</dt><dd><bdi>{context.practitioner}</bdi></dd></div>
           {detail?.encounterDate && <div><dt>{t("clinical.started")}</dt><dd>
             <time dateTime={detail.encounterDate}>{formatDate(detail.encounterDate, locale)}</time>
           </dd></div>}
-          {encounter && <div><dt>{t("clinical.encounterId")}</dt><dd>{encounter.id}</dd></div>}
+          {encounter && <div><dt>{t("clinical.encounterId")}</dt><dd><bdi>{encounter.id}</bdi></dd></div>}
         </dl>
       </header>
-      {doctorBilling && <LinkedVisitInvoice appointment={context.appointment} />}
-      <EncounterLayout
-        status={encounter ? <EncounterStatus status={encounter.docstatus} /> :
-          <Badge tone="warning">{t("linkedEncounter.unsaved")}</Badge>}
+      <LinkedVisitSections
         details={<div className="visit-preview-stack">
           <div className="visit-preview-fields">
             {(["symptoms", "diagnoses"] as const).map((kind) => readOnly
@@ -592,31 +643,63 @@ function LinkedVisit({ initial, appointmentRef, enrolledDoctor, annotationCallba
           ? { kind: "encounter", id: encounter.id }
           : { kind: "appointment", id: appointmentRef }} uploadAppointmentRef={labUploadRef} />}
       />
-       {(feedback || !completed) && (
-        <div className="visit-preview-card visit-preview-actions visit-preview-stack">
+      {(feedback || !completed || exitBlocked) && (
+        <div className={`linked-visit-actionbar${confirm || exitBlocked ? " linked-visit-actionbar--expanded" : ""}`}>
+          {leavePrompt}
           {recoveryUnavailable && <p role="alert">{t("linkedEncounter.recoveryUnavailable")}</p>}
           {feedback && <p role={feedback === "linkedEncounter.saved" ? "status" : "alert"}>{t(feedback)}</p>}
+          {!completed && attachmentBlocked && <p className="pc-note" id={`${confirmLabel}-attachment`}>
+            {t("linkedWorkspace.finishAttachment")}
+          </p>}
           {confirm && canSubmit ? (
-            <div role="group" aria-labelledby={confirmLabel} aria-describedby={`${confirmLabel}-orders`}
-              className="visit-preview-stack" ref={confirmation} tabIndex={-1}>
-              <p id={confirmLabel}>{t("linkedEncounter.confirmHint")}</p>
+            <div role="group" aria-labelledby={confirmLabel} aria-describedby={`${confirmLabel}-warning ${confirmLabel}-orders`}
+              className="linked-visit-review visit-preview-stack" ref={confirmation} tabIndex={-1}>
+              <h2 id={confirmLabel}>{t("linkedEncounter.submit")}</h2>
+              <p id={`${confirmLabel}-warning`}>{t("linkedEncounter.confirmHint")}</p>
               <div id={`${confirmLabel}-orders`} className="visit-preview-stack">
                 <p className="pc-note">{t("linkedRx.submitWarning")}</p>
                 {procedures.items.length > 0 && <p className="pc-note">{t("linkedProcedure.submitWarning")}</p>}
               </div>
+              {pendingMedications.length + pendingProcedures.length > 0
+                ? <div className="linked-visit-review-orders">
+                  {pendingMedications.length > 0 && <div>
+                    <h3>{t("workspace.medications")}</h3>
+                    <ul>{pendingMedications.map((row) =>
+                      <li key={row.id}><bdi>{row.drug_code || t("linkedRx.itemUnavailable")}</bdi></li>)}</ul>
+                  </div>}
+                  {pendingProcedures.length > 0 && <div>
+                    <h3>{t("workspace.procedures")}</h3>
+                    <ul>{pendingProcedures.map((row) => <li key={row.id}><bdi>{row.procedure}</bdi></li>)}</ul>
+                  </div>}
+                </div>
+                : <p className="pc-note">{t("linkedWorkspace.noPendingOrders")}</p>}
               <div className="pc-row">
-                <Button variant="primary" disabled={Boolean(busy)} onClick={() => persist("submit")}>{t("linkedEncounter.confirm")}</Button>
-                <Button variant="secondary" disabled={Boolean(busy)} onClick={() => setConfirm(false)}>{t("linkedEncounter.back")}</Button>
+                <Button variant="primary" disabled={Boolean(busy) || attachmentBlocked}
+                  aria-describedby={attachmentBlocked ? `${confirmLabel}-attachment` : undefined}
+                  onClick={() => persist("submit")}>{t("linkedEncounter.confirm")}</Button>
+                <Button variant="secondary" disabled={Boolean(busy)} onClick={() => {
+                  setConfirm(false);
+                  requestAnimationFrame(() => document.getElementById(`${confirmLabel}-trigger`)?.focus());
+                }}>{t("linkedEncounter.back")}</Button>
               </div>
             </div>
           ) : !readOnly && <>
-            {encounter && dirty && <p className="pc-note">{t("linkedEncounter.saveBeforeSubmit")}</p>}
-            <div className="pc-row">
-              <Button variant="primary" disabled={locked || cannotSave}
-                onClick={() => persist("save")}>{t(busy === "save" ? "linkedEncounter.saving" : "linkedEncounter.save")}</Button>
-              {encounter && canSubmit && <Button variant="secondary" disabled={locked || dirty} onClick={() => setConfirm(true)}>
-                {t("linkedEncounter.submit")}
-              </Button>}
+            <div className="linked-visit-actionrow">
+              <div className="linked-visit-actionstatus">
+                <p>{t(dirty ? "linkedWorkspace.unsavedChanges" : encounter ? "linkedWorkspace.upToDate" : "linkedWorkspace.notSaved")}</p>
+                {encounter && canSubmit && dirty && <p className="pc-note" id={`${confirmLabel}-dirty`}>{t("linkedEncounter.saveBeforeSubmit")}</p>}
+              </div>
+              <div className="pc-row">
+                <Button variant={canSubmit && !dirty ? "secondary" : "primary"} disabled={locked || cannotSave || attachmentBlocked}
+                  aria-describedby={attachmentBlocked ? `${confirmLabel}-attachment` : undefined}
+                  onClick={() => persist("save")}>{t(busy === "save" ? "linkedEncounter.saving" : "linkedEncounter.save")}</Button>
+                {encounter && canSubmit && <Button id={`${confirmLabel}-trigger`} variant={dirty ? "secondary" : "primary"}
+                  aria-describedby={[dirty && `${confirmLabel}-dirty`, attachmentBlocked && `${confirmLabel}-attachment`]
+                    .filter(Boolean).join(" ") || undefined}
+                  disabled={locked || dirty || attachmentBlocked} onClick={() => setConfirm(true)}>
+                  {t("linkedEncounter.submit")}
+                </Button>}
+              </div>
             </div>
           </>}
           {!completed && encounter && !canReviewPrescriptions && <div className="visit-preview-stack">
@@ -629,5 +712,6 @@ function LinkedVisit({ initial, appointmentRef, enrolledDoctor, annotationCallba
         </div>
       )}
     </div>
+    </VisitAttachmentNavigation.Provider>
   );
 }

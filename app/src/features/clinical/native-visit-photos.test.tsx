@@ -12,6 +12,8 @@ import { renderWithDataRouter, setViewport } from "../../test/render";
 import type { VisitAnnotationCallbacks } from "../../transport/native/visit-annotations";
 import { LinkedVisitWorkspace } from "./LinkedVisitWorkspace";
 
+vi.mock("react-konva", () => import("../photos/annotate/konva-test-support"));
+
 const rpc = "/api/method/";
 const method = `${rpc}clinic_photos.api.visit_photos.`;
 const ref = "wsa1_0123456789abcdef0123456789abcdef_0123456789abcdef_abcdefghijklmnop";
@@ -228,7 +230,9 @@ it.each([
   { fixture: false, docstatus: 0, enabled: true, native: true, role: "REC", offerDrawing: false },
 ] as const)("gates linked drawing on native draft, role and capability ($fixture / $docstatus / $enabled / $native / $role)", async ({ fixture, docstatus, enabled, native, role, offerDrawing }) => {
   const read = vi.fn();
-  const drawingRead = vi.fn<VisitAnnotationCallbacks["read"]>().mockResolvedValue(null);
+  const guardDrawing = offerDrawing && !native;
+  const drawingRead = vi.fn<VisitAnnotationCallbacks["read"]>().mockResolvedValue(
+    guardDrawing ? { version: 0, annotation: null, canWrite: true, pendingRequestKey: null } : null);
   const drawingSubmit = vi.fn<VisitAnnotationCallbacks["submit"]>();
   const drawingStatus = vi.fn<VisitAnnotationCallbacks["status"]>();
   const nativeDrawingRead = vi.fn();
@@ -269,8 +273,11 @@ it.each([
     }),
   );
   const path = ROUTES.linkedVisit(ref, first.id);
-  renderWithDataRouter([{ path: ROUTES.visitPattern, element: <LinkedVisitWorkspace appointmentRef={ref} encounterId={first.id}
-    annotationCallbacks={native ? undefined : { read: drawingRead, submit: drawingSubmit, status: drawingStatus }} /> }],
+  const { router } = renderWithDataRouter([
+    { path: ROUTES.visitPattern, element: <LinkedVisitWorkspace appointmentRef={ref} encounterId={first.id}
+      annotationCallbacks={native ? undefined : { read: drawingRead, submit: drawingSubmit, status: drawingStatus }} /> },
+    { path: ROUTES.doctor, element: <h1>Doctor’s day</h1> },
+  ],
   { initialEntries: [path], role, sessionMode: "live" });
   const section = within(await screen.findByRole("region", { name: "Same-visit photos" }));
   if (fixture) {
@@ -288,7 +295,22 @@ it.each([
         const open = section.getByRole("button", { name: "Annotate Before photo" });
         await userEvent.setup().click(open);
         const dialog = section.getByRole("dialog", { name: "Annotate Before photo" });
-        expect(await within(dialog).findByText("Could not open this drawing.")).toBeVisible();
+        if (guardDrawing) {
+          const original = await within(dialog).findByRole("img", { name: "Before photo" });
+          Object.defineProperties(original, { naturalWidth: { value: 800 }, naturalHeight: { value: 500 } });
+          fireEvent.load(original);
+          const text = within(dialog).getByLabelText("Annotation text");
+          fireEvent.change(text, { target: { value: "Fictional treatment area" } });
+          const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
+          try {
+            await act(async () => { await router.navigate(ROUTES.doctor); });
+            expect(confirm).toHaveBeenCalledExactlyOnceWith("Leaving now will discard unsaved changes.");
+            expect(router.state.location.pathname).toBe(ROUTES.visit(first.id));
+            expect(text).toHaveValue("Fictional treatment area");
+          } finally {
+            confirm.mockRestore();
+          }
+        } else expect(await within(dialog).findByText("Could not open this drawing.")).toBeVisible();
         expect(originalRead.mock.calls).toEqual([
           [{ payload: { appointment: "APT-linked", slot: "Before" } }],
           [{ payload: { appointment: "APT-linked", slot: "Before" } }],

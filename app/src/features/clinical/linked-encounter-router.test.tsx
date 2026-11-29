@@ -13,9 +13,11 @@ import { NATIVE_BOOTSTRAP, nativeSession, postSpy } from "../../test/network-spy
 import { renderWithDataRouter } from "../../test/render";
 import type { LinkedMedication } from "../../transport/native/linked-encounter";
 import { LinkedVisitWorkspace } from "./LinkedVisitWorkspace";
+import { VisitChargesPage } from "./VisitChargesPage";
 
 const METHOD = "/api/method/clinic_ui.api.encounters.";
 const BILLING_PREVIEW = `${METHOD}billing_preview_for_appointment`;
+const CHARGE_DETAIL = `${METHOD}charge_detail_for_appointment`;
 const CHARGE_TITLE = "Appointment charge";
 const APPOINTMENT_VIEW = "/api/method/clinic_ui.api.appointments.view";
 const NOTES_LIST = "/api/method/frappe.client.get_list";
@@ -77,6 +79,7 @@ beforeEach(() => {
   server.use(
     http.get(NATIVE_BOOTSTRAP, () => nativeSession("REC", { "read.patient": "enabled", "read.appointment": "read_only" })),
     http.get(APPOINTMENT_VIEW, () => reply(detail)),
+    http.get(CHARGE_DETAIL, () => new HttpResponse(null, { status: 403 })),
   );
 });
 afterEach(() => {
@@ -85,6 +88,126 @@ afterEach(() => {
   localStorage.removeItem(LOCALE_KEY);
   sessionStorage.clear();
 });
+it("keeps a dirty fictional skin consultation draft open while charges use a separate tab", async () => {
+  const billingReads = vi.fn(() => reply({ appointment: APT }));
+  const preview = vi.fn(() => reply(charge));
+  server.use(
+    http.get(NATIVE_BOOTSTRAP, () => enrolledSession("DOC")),
+    http.get(`${METHOD}open_for_appointment`, () => reply(draft)),
+    http.get(`${METHOD}open_billing_for_appointment`, billingReads),
+    http.get(BILLING_PREVIEW, preview),
+  );
+  const { router } = renderWithDataRouter(appRoutes, {
+    initialEntries: [canonical], role: "DOC", sessionMode: "live",
+  });
+  const user = userEvent.setup();
+  const assessment = within(await screen.findByRole("region", { name: "Assessment" }));
+  await user.click(assessment.getByRole("button", { name: "Add clinical note" }));
+  const input = assessment.getByRole("textbox", { name: "Visit narrative" });
+  fireEvent.change(input, { target: { value: "Discussed gentle aftercare for a fictional skin consultation." } });
+  await user.click(screen.getByRole("link", { name: "Treatment Plan" }));
+  expect(screen.getByRole("heading", { name: "Treatment Plan" })).toHaveFocus();
+  await user.click(screen.getByRole("link", { name: "Photos & Labs" }));
+  await user.click(screen.getByRole("link", { name: "Assessment" }));
+  expect(input).toHaveValue("Discussed gentle aftercare for a fictional skin consultation.");
+  const charges = screen.getByRole("link", { name: "Visit Charges (opens in a new tab)" });
+  expect(charges).toHaveAttribute("href", ROUTES.visitCharges(APT));
+  expect(charges).toHaveAttribute("target", "_blank");
+  expect(charges).toHaveAttribute("rel", "noopener noreferrer");
+  await user.click(charges);
+  expect(router.state.location.pathname).toBe(ROUTES.visit(ENC));
+  expect(input).toHaveValue("Discussed gentle aftercare for a fictional skin consultation.");
+  expect(screen.queryByRole("region", { name: CHARGE_TITLE })).not.toBeInTheDocument();
+  expect(billingReads).not.toHaveBeenCalled();
+  expect(preview).not.toHaveBeenCalled();
+  const history = screen.getByRole("link", { name: "Patient History" });
+  await user.click(history);
+  expect(screen.getByRole("group", { name: "Leave encounter?" })).toHaveFocus();
+  await user.click(screen.getByRole("button", { name: "Stay on encounter" }));
+  expect(history).toHaveFocus();
+  expect(input).toHaveValue("Discussed gentle aftercare for a fictional skin consultation.");
+});
+
+it("opens the read-only Visit Charges route for an exact authorized consultation", async () => {
+  const clinicalRead = vi.fn(() => reply(draft));
+  const fictionalFee = { ...charge, service: "Fictional Skin Consultation" };
+  server.use(
+    http.get(NATIVE_BOOTSTRAP, () => enrolledSession("DOC")),
+    http.get(`${METHOD}open_for_appointment`, clinicalRead),
+    http.get(`${METHOD}open_billing_for_appointment`, () => reply({ appointment: APT })),
+    http.get(BILLING_PREVIEW, () => reply(fictionalFee)),
+  );
+  renderWithDataRouter(appRoutes, { initialEntries: [ROUTES.visitCharges(APT)], role: "DOC", sessionMode: "live" });
+  expect(await screen.findByRole("heading", { name: "Visit Charges" })).toBeVisible();
+  expect(await screen.findByText(fictionalFee.service)).toBeVisible();
+  expect(screen.getByText(/THB\s+100\.00/)).toBeVisible();
+  expect(screen.getByText("Posted invoice details are unavailable from this page.")).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Visit invoice" })).not.toBeInTheDocument();
+  expect(clinicalRead).not.toHaveBeenCalled();
+});
+
+it("shows partial saved plan detail without pricing or exposing fields outside the native projection", async () => {
+  const requests: Request[] = [];
+  server.use(
+    http.get(NATIVE_BOOTSTRAP, () => enrolledSession("DOC")),
+    http.get(`${METHOD}open_billing_for_appointment`, () => reply({ appointment: APT })),
+    http.get(BILLING_PREVIEW, () => new HttpResponse(null, { status: 417 })),
+    http.get(CHARGE_DETAIL, ({ request }) => {
+      requests.push(request);
+      return reply({
+        appointment: APT, encounter: ENC, posted_details: { state: "unavailable" },
+        medications: { state: "available", complete: false, items: [
+          { id: "GEL-1", medication: "Fictional Glow Aftercare", item: "Fictional Glow Recovery Gel", state: "unpriced" },
+          { id: "GEL-2", medication: null, item: "Fictional Night Recovery Gel", state: "unsupported" },
+        ] },
+        procedures: { state: "unavailable", complete: false, items: [] },
+      });
+    }),
+  );
+  renderWithDataRouter(appRoutes, { initialEntries: [ROUTES.visitCharges(APT)], role: "DOC", sessionMode: "live" });
+  expect(await screen.findByText("Fictional Glow Aftercare")).toBeVisible();
+  expect(screen.getByText("Fictional Glow Recovery Gel")).toBeVisible();
+  expect(screen.getByText("Fictional Night Recovery Gel")).toBeVisible();
+  expect(screen.getByText("Not priced")).toBeVisible();
+  expect(screen.getByText("Unsupported")).toBeVisible();
+  expect(screen.getByText("Some saved plan items could not be loaded.")).toBeVisible();
+  expect(screen.getByText("This part of the saved plan is unavailable.")).toBeVisible();
+  expect(await screen.findByText("Appointment charge is unavailable.")).toBeVisible();
+  expect(screen.queryByText(/THB|total|No saved items/)).not.toBeInTheDocument();
+  expect(requests).toHaveLength(1);
+  const request = requests[0]!;
+  expect(request.method).toBe("GET");
+  expect([...new URL(request.url).searchParams]).toEqual([["appointment_ref", APT]]);
+  expect(request.headers.get("X-Clinic-Workspace")).toBe("DOC");
+  expect(request.headers.get("X-Clinic-Session-Epoch")).toBe("native-epoch");
+});
+
+it.each(["denied", "wrong appointment", "unexpected price"] as const)(
+  "keeps authorized consultation independent when saved plan detail is %s",
+  async (scenario) => {
+    server.use(
+      http.get(NATIVE_BOOTSTRAP, () => enrolledSession("DOC")),
+      http.get(`${METHOD}open_billing_for_appointment`, () => reply({ appointment: APT })),
+      http.get(BILLING_PREVIEW, () => reply(charge)),
+      http.get(CHARGE_DETAIL, () => {
+        if (scenario === "denied") return new HttpResponse(null, { status: 403 });
+        return reply({
+          appointment: scenario === "wrong appointment" ? "OTHER-APT" : APT, encounter: ENC,
+          medications: emptyMedications, posted_details: { state: "unavailable" },
+          procedures: { ...emptyProcedures, items: [{
+            id: "PROC-1", procedure: "Fictional Pearl Facial", state: "unpriced",
+            ...(scenario === "unexpected price" ? { amount: 999 } : {}),
+          }] },
+        });
+      }),
+    );
+    renderWithDataRouter(appRoutes, { initialEntries: [ROUTES.visitCharges(APT)], role: "DOC", sessionMode: "live" });
+    expect(await screen.findByText(/THB\s+100\.00/)).toBeVisible();
+    expect(await screen.findByText(scenario === "denied" ?
+      "You do not have access to saved plan details for this visit." : "Saved plan details are unavailable.")).toBeVisible();
+    expect(screen.queryByText(/Fictional Pearl Facial|999/)).not.toBeInTheDocument();
+  },
+);
 
 it("opens independently authorized billing when enrolled doctor clinical access is refused", async () => {
   const refs: string[] = [];
@@ -102,7 +225,7 @@ it("opens independently authorized billing when enrolled doctor clinical access 
   );
   try {
     // Avoid setup's legacy DOC bootstrap override.
-    renderWithDataRouter(appRoutes, { initialEntries: [ROUTES.linkedVisit(APT)], role: "DOC", sessionMode: "live" });
+    renderWithDataRouter(appRoutes, { initialEntries: [ROUTES.visitCharges(APT)], role: "DOC", sessionMode: "live" });
     const review = within(await screen.findByRole("region", { name: CHARGE_TITLE }));
     expect(await review.findByText(/THB\s+100\.00/)).toBeVisible();
     expect(review.getByText("Configured consultation fee")).toBeVisible();
@@ -111,7 +234,6 @@ it("opens independently authorized billing when enrolled doctor clinical access 
     expect(review.queryByRole("button")).not.toBeInTheDocument();
     expect(review.queryByRole("link")).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Visit invoice" })).not.toBeInTheDocument();
-    expect(await screen.findByText("This encounter is unavailable.")).toBeVisible();
     expect(screen.queryByText(note.text)).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Save draft" })).not.toBeInTheDocument();
     expect(refs).toEqual([APT]);
@@ -155,7 +277,7 @@ it.each([
     http.get(`${METHOD}open_billing_for_appointment`, () => reply({ appointment: APT })),
     http.get(BILLING_PREVIEW, response),
   );
-  renderWithDataRouter(appRoutes, { initialEntries: [ROUTES.linkedVisit(APT)], role: "DOC", sessionMode: "live" });
+  renderWithDataRouter(appRoutes, { initialEntries: [ROUTES.visitCharges(APT)], role: "DOC", sessionMode: "live" });
   const review = within(await screen.findByRole("region", { name: CHARGE_TITLE }));
   expect(await review.findByText(message)).toBeVisible();
   expect(review.queryByText(/THB|UAT-1129-CONSULT|PAT-REAL/)).not.toBeInTheDocument();
@@ -170,7 +292,7 @@ it("uses the returned currency and Thai copy for a closed appointment charge", a
     http.get(`${METHOD}open_billing_for_appointment`, () => reply({ appointment: APT })),
     http.get(BILLING_PREVIEW, () => reply({ ...charge, status: "Closed", currency: "EUR", amount: 125.125 })),
   );
-  renderWithDataRouter(appRoutes, { initialEntries: [ROUTES.linkedVisit(APT)], role: "DOC", sessionMode: "live" });
+  renderWithDataRouter(appRoutes, { initialEntries: [ROUTES.visitCharges(APT)], role: "DOC", sessionMode: "live" });
   const review = within(await screen.findByRole("region", { name: "ค่าบริการสำหรับนัดหมาย" }));
   expect(await review.findByText(/EUR\s+125\.125/)).toBeVisible();
   expect(review.getByText("ค่าตรวจแพทย์ที่กำหนดไว้")).toBeVisible();
@@ -186,7 +308,7 @@ it("shows already invoiced without a fee in Thai", async () => {
     http.get(`${METHOD}open_billing_for_appointment`, () => reply({ appointment: APT })),
     http.get(BILLING_PREVIEW, () => reply({ ...charge, state: "not_billable", service: null, amount: null, currency: null })),
   );
-  renderWithDataRouter(appRoutes, { initialEntries: [ROUTES.linkedVisit(APT)], role: "DOC", sessionMode: "live" });
+  renderWithDataRouter(appRoutes, { initialEntries: [ROUTES.visitCharges(APT)], role: "DOC", sessionMode: "live" });
   const review = within(await screen.findByRole("region", { name: "ค่าบริการสำหรับนัดหมาย" }));
   expect(await review.findByText("ออกใบแจ้งหนี้แล้ว")).toBeVisible();
   expect(review.queryByText(/ค่าตรวจแพทย์ที่กำหนดไว้|THB|฿/)).not.toBeInTheDocument();
@@ -204,10 +326,10 @@ it("does not show billing when an alias response names another appointment", asy
     }),
     http.get(BILLING_PREVIEW, previews),
   );
-  renderWithDataRouter(appRoutes, { initialEntries: [ROUTES.linkedVisit(REF)], role: "DOC", sessionMode: "live" });
+  renderWithDataRouter(appRoutes, { initialEntries: [ROUTES.visitCharges(REF)], role: "DOC", sessionMode: "live" });
   await waitFor(() => expect(reads).toHaveBeenCalledTimes(1));
-  expect(await screen.findByText("This encounter is unavailable.")).toBeVisible();
-  await expect(screen.findByRole("region", { name: CHARGE_TITLE }, { timeout: 300 })).rejects.toThrow();
+  expect(await screen.findByText("Appointment charge is unavailable.")).toBeVisible();
+  expect(screen.queryByRole("region", { name: CHARGE_TITLE })).not.toBeInTheDocument();
   expect(previews).not.toHaveBeenCalled();
 });
 
@@ -222,7 +344,7 @@ function WaitForEnrolledSession() {
   return status === "authenticated" ? <CachedClinicalWorkspace generation={authGeneration} /> : null;
 }
 
-it("waits for fresh clinical identity before showing billing on an explicit encounter", async () => {
+it("waits for fresh clinical identity before linking to charges", async () => {
   let release!: () => void;
   const delayed = new Promise<void>((resolve) => { release = resolve; });
   const billingReads = vi.fn();
@@ -235,38 +357,43 @@ it("waits for fresh clinical identity before showing billing on an explicit enco
   );
   renderWithDataRouter([{ path: "/test", element: <WaitForEnrolledSession /> }],
     { initialEntries: ["/test"], role: "DOC", sessionMode: "live" });
-  await waitFor(() => expect(billingReads).toHaveBeenCalledTimes(1));
-  await expect(screen.findByRole("region", { name: CHARGE_TITLE }, { timeout: 300 })).rejects.toThrow();
-  expect(previews).not.toHaveBeenCalled();
+  await screen.findByText("Loading…");
+  expect(screen.queryByRole("link", { name: /Visit Charges/ })).not.toBeInTheDocument();
   await act(async () => { release(); await delayed; });
-  expect(await screen.findByText(/THB\s+100\.00/)).toBeVisible();
+  expect(await screen.findByRole("link", { name: /Visit Charges/ })).toBeVisible();
+  expect(billingReads).not.toHaveBeenCalled();
+  expect(previews).not.toHaveBeenCalled();
 });
 
-it.each(["denied", "malformed", "mismatched encounter", "non-doctor"] as const)(
+it.each(["denied", "malformed", "mismatched encounter", "non-doctor", "legacy doctor", "duplicate ref"] as const)(
   "does not expose billing for %s", async (scenario) => {
     const reads = vi.fn();
     const previews = vi.fn();
     const role = scenario === "non-doctor" ? "REC" : "DOC";
     server.use(
-      http.get(NATIVE_BOOTSTRAP, () => enrolledSession(role)),
+      http.get(NATIVE_BOOTSTRAP, () => scenario === "legacy doctor" ? nativeSession("DOC", {}) : enrolledSession(role)),
       http.get(`${METHOD}open_for_appointment`, () => reply(draft)),
       http.get(`${METHOD}open_billing_for_appointment`, () => {
         reads();
-        return scenario === "denied" ? new HttpResponse(null, { status: 417 }) :
+        return scenario === "denied" ? new HttpResponse(null, { status: 403 }) :
           reply(scenario === "malformed" ? { appointment: APT, notes: [note] } : { appointment: APT });
       }),
       http.get(BILLING_PREVIEW, previews),
     );
-    const route = `${ROUTES.visit(scenario === "mismatched encounter" ? "OTHER" : ENC)}?appointment_ref=${APT}`;
+    const route = scenario === "mismatched encounter" ? ROUTES.linkedVisit(APT, "OTHER") :
+      `${ROUTES.visitCharges(APT)}${scenario === "duplicate ref" ? `&appointment_ref=${APT}` : ""}`;
     renderWithDataRouter(appRoutes, { initialEntries: [route], role, sessionMode: "live" });
-    if (scenario === "non-doctor") {
-      expect(await screen.findByRole("heading", { name: PAT })).toBeVisible();
-      expect(reads).not.toHaveBeenCalled();
-    } else {
-      await waitFor(() => expect(reads).toHaveBeenCalledTimes(1));
-      await screen.findByText(scenario === "mismatched encounter" ? "Encounter could not be loaded." : PAT);
-    }
+    const message = scenario === "mismatched encounter" ? "Encounter could not be loaded." :
+      scenario === "malformed" ? "Appointment charge is unavailable." : "You do not have access to this appointment charge.";
+    expect(await screen.findByText(message)).toBeVisible();
+    if (scenario === "non-doctor")
+      expect(within(screen.getByRole("heading", { name: "Visit Charges" }).closest("header")!)
+        .getByRole("link", { name: "Today" })).toHaveAttribute("href", ROUTES.home);
+    else if (scenario !== "mismatched encounter")
+      expect(screen.getByRole("link", { name: "Doctor’s day" })).toHaveAttribute("href", ROUTES.doctor);
+    expect(reads).toHaveBeenCalledTimes(scenario === "denied" || scenario === "malformed" ? 1 : 0);
     expect(screen.queryByRole("region", { name: CHARGE_TITLE })).not.toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: /Visit Charges/ })).not.toBeInTheDocument();
     expect(previews).not.toHaveBeenCalled();
   },
 );
@@ -293,9 +420,9 @@ it("aborts a delayed charge preview when navigating to another appointment", asy
       return new HttpResponse(null, { status: 417 });
     }),
   );
-  const page = renderWithDataRouter(appRoutes, { initialEntries: [ROUTES.linkedVisit(APT)], role: "DOC", sessionMode: "live" });
+  const page = renderWithDataRouter(appRoutes, { initialEntries: [ROUTES.visitCharges(APT)], role: "DOC", sessionMode: "live" });
   await waitFor(() => expect(reads).toHaveBeenCalledWith(APT));
-  await act(async () => { await page.router.navigate(ROUTES.linkedVisit("OTHER-APT")); });
+  await act(async () => { await page.router.navigate(ROUTES.visitCharges("OTHER-APT")); });
   await waitFor(() => expect(reads).toHaveBeenCalledWith("OTHER-APT"));
   expect(signal?.aborted).toBe(true);
   await act(async () => { release(); await delayed; });
@@ -308,7 +435,7 @@ function ChargeEpochWorkspace() {
   if (status !== "authenticated") return null;
   return <>
     <button type="button" onClick={() => void refresh()}>Refresh session</button>
-    <LinkedVisitWorkspace appointmentRef={APT} encounterId={null} />
+    <VisitChargesPage />
   </>;
 }
 
@@ -330,8 +457,8 @@ it("aborts the charge preview and reads again under a new session epoch", async 
       return reply({ ...charge, service: "CURRENT-SERVICE", amount: 200 });
     }),
   );
-  renderWithDataRouter([{ path: "/test", element: <ChargeEpochWorkspace /> }],
-    { initialEntries: ["/test"], role: "DOC", sessionMode: "live" });
+  renderWithDataRouter([{ path: ROUTES.visitChargesPath, element: <ChargeEpochWorkspace /> }],
+    { initialEntries: [ROUTES.visitCharges(APT)], role: "DOC", sessionMode: "live" });
   try {
     await waitFor(() => expect(oldSignal).toBeDefined());
     epoch = "new-epoch";
@@ -482,7 +609,7 @@ it("browses procedure templates on open, stages independent rows, and saves only
   await user.type(second.getByRole("searchbox", { name: "Procedure template" }), "Velvet");
   await user.click(await second.findByRole("button", { name: choiceText(velvetMask) }));
   expect(lookup).toHaveBeenCalledWith("Velvet");
-  expect(screen.getByRole("button", { name: "Submit encounter" })).toBeDisabled();
+  expect(screen.getByRole("button", { name: "Review & submit" })).toBeDisabled();
   await user.click(add);
   const third = within(procedures.getByRole("group", { name: "New procedure 3" }));
   const saveButton = screen.getByRole("button", { name: "Save draft" });
@@ -523,7 +650,7 @@ it("retains staged procedure details without retrying an ambiguous save", async 
   await user.click(screen.getByRole("button", { name: "Save draft" }));
   expect(await screen.findByRole("heading", { name: "Your procedure changes" })).toBeVisible();
   expect(screen.getByText(pearlFacial.label)).toBeVisible();
-  expect(screen.queryByRole("button", { name: /add procedure|remove procedure|save draft|submit encounter/i })).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: /add procedure|remove procedure|save draft|review & submit/i })).not.toBeInTheDocument();
   await user.click(await screen.findByRole("button", { name: "Check encounter status" }));
   expect(save).toHaveBeenCalledTimes(1);
 });
@@ -537,7 +664,7 @@ it("fails closed when an older linked response omits procedures", async () => {
   setup(canonical, "DOC");
   expect(await screen.findByText("Procedure records are unavailable here.")).toBeVisible();
   expect(screen.getByText(note.text)).toBeVisible();
-  expect(screen.queryByRole("button", { name: /add procedure|submit encounter/i })).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: /add procedure|review & submit/i })).not.toBeInTheDocument();
   expect(lookup).not.toHaveBeenCalled();
 });
 
@@ -563,7 +690,7 @@ it("allows an enrolled Doctor to save procedure rows but not submit", async () =
   await user.click(screen.getByRole("button", { name: "Save draft" }));
   expect(await screen.findByText("No linked service request.")).toBeVisible();
   expect(screen.getByText("This encounter can’t be submitted in Clinic right now.")).toBeVisible();
-  expect(screen.queryByRole("button", { name: "Submit encounter" })).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Review & submit" })).not.toBeInTheDocument();
   expect(save).toHaveBeenCalledWith({
     appointment_ref: REF, expected_version: VERSION, clinical: { procedures: [pearlFacial.id] },
   });
@@ -631,7 +758,7 @@ it("enrolled issuance requires saving dirty edits and explicitly confirming mixe
   setupEnrolledIssuance();
   const user = userEvent.setup();
   try {
-    const submit = await screen.findByRole("button", { name: "Submit encounter" });
+    const submit = await screen.findByRole("button", { name: "Review & submit" });
     expect(submit).toBeEnabled();
     await user.click(screen.getByRole("button", { name: "Add procedure" }));
     await user.click(await screen.findByRole("button", { name: choiceText(velvetMask) }));
@@ -648,6 +775,10 @@ it("enrolled issuance requires saving dirty edits and explicitly confirming mixe
     }]]);
     expect(submitted).not.toHaveBeenCalled();
     await user.click(submit);
+    const review = within(screen.getByRole("group", { name: "Review & submit" }));
+    expect(review.getByText(enrolledDraft.medications.items[0]!.drug_code!)).toBeVisible();
+    expect(review.getByText(enrolledProcedure.procedure)).toBeVisible();
+    expect(review.getByText(addedProcedure.procedure)).toBeVisible();
     expect(screen.getByText("Marley can issue prescription orders when you submit this encounter.")).toBeVisible();
     expect(screen.getByText("Marley can issue procedure requests when you submit. This does not mark procedures as performed.")).toBeVisible();
     expect(submitted).not.toHaveBeenCalled();
@@ -684,7 +815,7 @@ it.each([
   );
   setupEnrolledIssuance();
   expect(await screen.findByRole("button", { name: "Save draft" })).toBeVisible();
-  expect(screen.queryByRole("button", { name: "Submit encounter" })).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Review & submit" })).not.toBeInTheDocument();
   expect(screen.queryByRole("button", { name: "Confirm submission" })).not.toBeInTheDocument();
   expect(submit).not.toHaveBeenCalled();
 });
@@ -705,7 +836,7 @@ it("keeps uncertain enrolled issuance locked across remount and never replays it
   );
   const page = setupEnrolledIssuance();
   const user = userEvent.setup();
-  await user.click(await screen.findByRole("button", { name: "Submit encounter" }));
+  await user.click(await screen.findByRole("button", { name: "Review & submit" }));
   await user.click(screen.getByRole("button", { name: "Confirm submission" }));
   await user.click(await screen.findByRole("button", { name: "Check encounter status" }));
   await waitFor(() => expect(read).toHaveBeenCalledTimes(3));
@@ -714,7 +845,7 @@ it("keeps uncertain enrolled issuance locked across remount and never replays it
   page.unmount();
   setupEnrolledIssuance();
   const check = await screen.findByRole("button", { name: "Check encounter status" });
-  expect(screen.queryByRole("button", { name: /submit encounter|confirm submission|save draft/i })).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: /review & submit|confirm submission|save draft/i })).not.toBeInTheDocument();
   current = issuedAftercare(current);
   await user.click(check);
   expect(await screen.findByText("Submitted")).toBeVisible();
@@ -742,7 +873,7 @@ it("renders procedure issuance only from the legacy submit response", async () =
   const user = userEvent.setup();
   const procedures = within(await screen.findByRole("region", { name: "Procedures" }));
   expect(procedures.queryByText("Issued")).not.toBeInTheDocument();
-  await user.click(screen.getByRole("button", { name: "Submit encounter" }));
+  await user.click(screen.getByRole("button", { name: "Review & submit" }));
   expect(screen.getByText("Marley can issue procedure requests when you submit. This does not mark procedures as performed.")).toBeVisible();
   expect(procedures.getByRole("button", { name: "Add procedure" })).toBeDisabled();
   await user.click(screen.getByRole("button", { name: "Confirm submission" }));
@@ -992,7 +1123,7 @@ it("selects native prescription masters, adds to the draft, and submits once wit
     },
   }]]);
   expect(screen.queryByText("MR-NATIVE-1")).not.toBeInTheDocument();
-  await user.click(screen.getByRole("button", { name: "Submit encounter" }));
+  await user.click(screen.getByRole("button", { name: "Review & submit" }));
   expect(screen.getByText("Marley can issue prescription orders when you submit this encounter.")).toBeVisible();
   const confirm = screen.getByRole("button", { name: "Confirm submission" });
   act(() => { fireEvent.click(confirm); fireEvent.click(confirm); });
@@ -1051,7 +1182,7 @@ it.each(["unavailable", "truncated"] as const)("does not present %s prescription
     expect(screen.queryByText("No prescriptions recorded.")).not.toBeInTheDocument();
     if (state === "unavailable") expect(screen.queryByRole("button", { name: "Add prescription" })).not.toBeInTheDocument();
     else expect(screen.getByText("ITEM-1")).toBeVisible();
-    expect(screen.queryByRole("button", { name: "Submit encounter" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Review & submit" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Confirm submission" })).not.toBeInTheDocument();
     expect(screen.getByRole("link", { name: "Open encounter in Marley" })).toHaveAttribute("href", `/desk/patient-encounter/${ENC}`);
     expect(screen.getByText("Review all prescriptions and complete this encounter in Marley.")).toBeVisible();
@@ -1352,7 +1483,7 @@ it("starts from appointment detail, saves, reopens the same draft, and completes
   await user.click(await screen.findByRole("link", { name: "Open encounter" }));
   expect(await screen.findByText(note.text)).toBeVisible();
   expect(page.router.state.location.pathname + page.router.state.location.search).toBe(canonical);
-  await user.click(screen.getByRole("button", { name: "Submit encounter" }));
+  await user.click(screen.getByRole("button", { name: "Review & submit" }));
   const confirm = screen.getByRole("button", { name: "Confirm submission" });
   act(() => {
     fireEvent.click(confirm);
@@ -1363,7 +1494,7 @@ it("starts from appointment detail, saves, reopens the same draft, and completes
   expect(screen.getByRole("button", { name: "Confirm submission" })).toBeDisabled();
   finish();
   expect(await screen.findByText("Submitted")).toBeVisible();
-  expect(screen.queryByRole("button", { name: /submit encounter|confirm submission|save draft/i })).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: /review & submit|confirm submission|save draft/i })).not.toBeInTheDocument();
   expect(page.router.state.location.pathname + page.router.state.location.search).toBe(canonical);
   page.unmount();
   setup(canonical);
@@ -1428,9 +1559,9 @@ it("lets Frappe decide linked encounter access without adding a clinic role gate
   expect(screen.queryByTestId("role-guard-denied")).not.toBeInTheDocument();
 });
 
-it.each([["DOC", true], ["REC", false], ["PHA", false]] as const)(
-  "gates visit billing on the Doctor workspace for %s on a native linked visit",
-  async (role, billing) => {
+it.each(["DOC", "REC", "PHA"] as const)(
+  "never loads or renders legacy finance panels for %s on a native linked visit",
+  async (role) => {
     const billingReads = vi.fn();
     const previews = vi.fn();
     server.use(
@@ -1445,8 +1576,7 @@ it.each([["DOC", true], ["REC", false], ["PHA", false]] as const)(
     );
     setup(canonical, role);
     expect(await screen.findByRole("heading", { name: PAT })).toBeVisible();
-    if (billing) expect(screen.getByRole("button", { name: "Visit invoice" })).toBeVisible();
-    else expect(screen.queryByRole("button", { name: "Visit invoice" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Visit invoice" })).not.toBeInTheDocument();
     expect(billingReads).not.toHaveBeenCalled();
     expect(previews).not.toHaveBeenCalled();
   },
@@ -1468,15 +1598,15 @@ it.each(["submitted", "draft", "unavailable"] as const)("reconciles a lost submi
   );
   setup(canonical);
   const user = userEvent.setup();
-  await user.click(await screen.findByRole("button", { name: "Submit encounter" }));
+  await user.click(await screen.findByRole("button", { name: "Review & submit" }));
   await user.click(screen.getByRole("button", { name: "Confirm submission" }));
   if (result === "submitted") expect(await screen.findByText("Submitted")).toBeVisible();
   else if (result === "draft") {
     expect(await screen.findByText("The encounter still appears as a draft. Submission is not confirmed.")).toBeVisible();
-    expect(screen.queryByRole("button", { name: "Submit encounter" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Review & submit" })).not.toBeInTheDocument();
   } else {
     expect(await screen.findByRole("button", { name: "Check encounter status" })).toBeEnabled();
-    expect(screen.queryByRole("button", { name: "Submit encounter" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Review & submit" })).not.toBeInTheDocument();
   }
   expect(get).toHaveBeenCalledTimes(2);
   expect(post).toHaveBeenCalledTimes(1);
@@ -1498,17 +1628,17 @@ it("keeps an ambiguous submit locked through repeated draft reads until a delaye
   );
   const page = setup(canonical);
   const user = userEvent.setup();
-  await user.click(await screen.findByRole("button", { name: "Submit encounter" }));
+  await user.click(await screen.findByRole("button", { name: "Review & submit" }));
   await user.click(screen.getByRole("button", { name: "Confirm submission" }));
   let check = await screen.findByRole("button", { name: "Check encounter status" });
   await user.click(check);
   await waitFor(() => expect(get).toHaveBeenCalledTimes(3));
   check = await screen.findByRole("button", { name: "Check encounter status" });
-  expect(screen.queryByRole("button", { name: /submit encounter|confirm submission|save draft/i })).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: /review & submit|confirm submission|save draft/i })).not.toBeInTheDocument();
   page.unmount();
   setup(canonical);
   check = await screen.findByRole("button", { name: "Check encounter status" });
-  expect(screen.queryByRole("button", { name: "Submit encounter" })).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Review & submit" })).not.toBeInTheDocument();
   current = completed;
   await user.click(check);
   expect(await screen.findByText("Submitted")).toBeVisible();
@@ -1532,12 +1662,12 @@ it("distinguishes a write explicitly rejected by Frappe from a lost submit respo
   );
   setup(canonical);
   const user = userEvent.setup();
-  await user.click(await screen.findByRole("button", { name: "Submit encounter" }));
+  await user.click(await screen.findByRole("button", { name: "Review & submit" }));
   await user.click(screen.getByRole("button", { name: "Confirm submission" }));
   expect(await screen.findByText("Marley rejected this change. Check the current record before trying again.")).toBeVisible();
   expect(get).toHaveBeenCalledTimes(1);
   await user.click(screen.getByRole("button", { name: "Check encounter status" }));
-  expect(await screen.findByRole("button", { name: "Submit encounter" })).toBeEnabled();
+  expect(await screen.findByRole("button", { name: "Review & submit" })).toBeEnabled();
   expect(get).toHaveBeenCalledTimes(2);
   expect(post).toHaveBeenCalledTimes(1);
 });
@@ -1683,7 +1813,7 @@ it("preserves coded changes and note input even when a delayed read matches the 
   expect(input).toHaveValue(noteText);
   expect(input).toHaveAttribute("readonly");
   expect(screen.getByText("Itching")).toBeVisible();
-  expect(screen.queryByRole("button", { name: /save draft|submit encounter/i })).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: /save draft|review & submit/i })).not.toBeInTheDocument();
   current = {
     ...draft,
     encounter: { ...encounter, modified: changedVersion, symptoms: ["Pain", "Itching"] },
@@ -1702,7 +1832,7 @@ it("preserves coded changes and note input even when a delayed read matches the 
   expect(input).toHaveAttribute("readonly");
   expect(screen.getByText("Itching")).toBeVisible();
   expect(screen.queryByText("Draft saved.")).not.toBeInTheDocument();
-  expect(screen.queryByRole("button", { name: /save draft|submit encounter/i })).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: /save draft|review & submit/i })).not.toBeInTheDocument();
   expect(get).toHaveBeenCalledTimes(4);
   expect(save.mock.calls).toEqual([[{
     appointment_ref: REF,
@@ -1720,7 +1850,7 @@ it("keeps draft reads and Patient History available when recovery marker reads a
     })),
   );
   const page = setup(canonical);
-  expect(await screen.findByRole("button", { name: "Submit encounter" })).toBeEnabled();
+  expect(await screen.findByRole("button", { name: "Review & submit" })).toBeEnabled();
   page.unmount();
   const read = Storage.prototype.getItem;
   vi.spyOn(Storage.prototype, "getItem").mockImplementation(function (this: Storage, key) {
@@ -1734,7 +1864,7 @@ it("keeps draft reads and Patient History available when recovery marker reads a
     expect(screen.getByText(note.text)).toBeVisible();
     const history = screen.getByRole("link", { name: "Patient History" });
     expect(history).toHaveAttribute("href", ROUTES.patientHistory(PAT));
-    expect(screen.queryByRole("button", { name: /save draft|submit encounter|add clinical note/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /save draft|review & submit|add clinical note/i })).not.toBeInTheDocument();
     await userEvent.setup().click(history);
     expect(await screen.findByRole("heading", { name: `Visit ${ENC}` })).toBeVisible();
     expect(posts.posts).toEqual([]);
@@ -1753,7 +1883,7 @@ it("sends no POST if browser storage silently drops the recovery marker", async 
   try {
     setup(canonical);
     const user = userEvent.setup();
-    await user.click(await screen.findByRole("button", { name: "Submit encounter" }));
+    await user.click(await screen.findByRole("button", { name: "Review & submit" }));
     await user.click(screen.getByRole("button", { name: "Confirm submission" }));
     expect(await screen.findByText("This browser could not protect against a repeat request. No changes were sent.")).toBeVisible();
     expect(screen.getByText(note.text)).toBeVisible();
@@ -1798,7 +1928,7 @@ it("does not treat an indistinguishable new note as proof of an ambiguous save",
   setup(canonical);
   expect(await screen.findByText("The save is not confirmed. Verify the encounter in Marley before making further changes.")).toBeVisible();
   expect(get).toHaveBeenCalledTimes(4);
-  expect(screen.queryByRole("button", { name: /save draft|submit encounter/i })).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: /save draft|review & submit/i })).not.toBeInTheDocument();
   expect(screen.queryByRole("textbox", { name: "Visit narrative" })).not.toBeInTheDocument();
   expect(save).toHaveBeenCalledTimes(1);
 });
@@ -1993,7 +2123,7 @@ it("distinguishes unavailable notes from an empty list and still submits the aut
   expect(await screen.findByText("Clinical notes are not available here.")).toBeVisible();
   expect(screen.queryByText("No clinical notes to display.")).not.toBeInTheDocument();
   expect(screen.queryByRole("button", { name: "Add clinical note" })).not.toBeInTheDocument();
-  await user.click(screen.getByRole("button", { name: "Submit encounter" }));
+  await user.click(screen.getByRole("button", { name: "Review & submit" }));
   await user.click(screen.getByRole("button", { name: "Confirm submission" }));
   expect(await screen.findByText("Submitted")).toBeVisible();
   expect(post).toHaveBeenCalledTimes(1);

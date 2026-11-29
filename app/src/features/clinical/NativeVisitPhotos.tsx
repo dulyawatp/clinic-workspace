@@ -1,5 +1,6 @@
 import { lazy, type ReactNode, Suspense, useEffect, useId, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { useVisitAttachmentNavigation } from "../../app/visit-attachment-navigation";
 import { useSession } from "../../app/SessionProvider";
 import type { VisitAnnotationCallbacks } from "../../transport/native/visit-annotations";
 import {
@@ -49,13 +50,29 @@ function VisitPhotoDisclosure({ source, title, target, drawing, comparison }: {
   source: Source; title: string; target?: VisitPhotoTarget; drawing?: Drawing; comparison: boolean;
 }) {
   const [open, setOpen] = useState(false);
-  return (
+  return target
+    ? <StaffPhotoDisclosure target={target} drawing={drawing} comparison={comparison} title={title} />
+    : (
     <details className="visit-photo-disclosure" onToggle={(event) => setOpen(event.currentTarget.open)}>
       <summary>{title}</summary>
-      {open && (target ? <StaffVisitPhotoPair target={target} drawing={drawing} comparison={comparison} />
-        : <VisitPhotoPair source={source} comparison={comparison} includeFraming={comparison} />)}
+      {open && <VisitPhotoPair source={source} comparison={comparison} includeFraming={comparison} />}
     </details>
   );
+}
+
+function StaffPhotoDisclosure({ target, drawing, comparison, title }: {
+  target: VisitPhotoTarget; drawing?: Drawing; comparison: boolean; title: string;
+}) {
+  const [open, setOpen] = useState(false);
+  // Activity contains only the existing session-scoped markers. Observe its
+  // writes even after closing the disclosure; never keep private views mounted.
+  const activity = useVisitPhotoActivity(target.appointment);
+  const { consent, upload } = activity.data;
+  useVisitAttachmentNavigation(false, Boolean(consent || upload?.state === "sending" || upload?.state === "checking"));
+  return <details className="visit-photo-disclosure" onToggle={(event) => setOpen(event.currentTarget.open)}>
+    <summary>{title}</summary>
+    {open && <StaffVisitPhotoPair target={target} drawing={drawing} comparison={comparison} activity={activity} />}
+  </details>;
 }
 
 function ReceptionVisitPhotos({ appointment }: { appointment: string }) {
@@ -97,10 +114,9 @@ function ReceptionBeforePhoto({ appointment }: { appointment: string }) {
   </div>;
 }
 
-function StaffVisitPhotoPair({ target, drawing, comparison }: {
-  target: VisitPhotoTarget; drawing?: Drawing; comparison?: boolean;
+function StaffVisitPhotoPair({ target, drawing, comparison, activity }: {
+  target: VisitPhotoTarget; drawing?: Drawing; comparison?: boolean; activity: ReturnType<typeof useVisitPhotoActivity>;
 }) {
-  const activity = useVisitPhotoActivity(target.appointment);
   const consentUncertain = Boolean(activity.data.consent) || activity.data.notice === "consentUnknown";
   return <VisitPhotoPair source={target} revision={activity.data.revision} includeFraming={Boolean(target.encounter) || comparison}
     drawing={drawing && target.encounter ? {
@@ -280,6 +296,7 @@ function VisitPhotoDrawing({ appointment, selection, drawing, onClose }: {
   const dialog = useRef<HTMLDialogElement>(null);
   const close = useRef<HTMLButtonElement>(null);
   const { slot, trigger } = selection;
+  useVisitAttachmentNavigation(false, false, true);
   const src = useVisitPhotoSource(appointment, slot);
   useEffect(() => {
     const frame = dialog.current;

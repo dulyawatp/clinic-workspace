@@ -238,6 +238,54 @@ class ProductionOpenTest(unittest.TestCase):
         self.assertEqual(result["medications"]["state"], "unavailable")
         self.gateway.linked_resolve.assert_not_called()
         self.witness.assert_called_once_with("APT-1", "PAT-1")
+    def test_charge_detail_uses_same_witness_and_exact_linked_projection(self):
+        from clinic_ui.endpoints import production_read
+        from clinic_ui.endpoints.linked_encounter import charge_detail_for_appointment
+        doc = types.SimpleNamespace(name="ENC-1", docstatus=0)
+        self.gateway._linked_doc = Mock(return_value=doc)
+        self.gateway._linked_medications = Mock(return_value={"state": "available", "complete": True, "items": [
+            {"id": "ROW-1", "medication": "MED-1", "drug_code": "ITEM-1", "supported": True},
+        ]})
+        self.gateway._linked_procedures = Mock(return_value={"state": "available", "complete": True, "items": []})
+        authorize = production_read.authorize_if_selected
+        with patch.object(production_read, "authorize_if_selected", side_effect=lambda *args, **kwargs:
+                          (None, self.gateway.current_session, "DOC") if kwargs.get("strict_selection")
+                          else authorize(*args, **kwargs)):
+            result = charge_detail_for_appointment(self.gateway, "APT-1")
+        self.assertEqual(result["encounter"], "ENC-1")
+        self.assertEqual(result["medications"]["items"][0]["id"], "ROW-1")
+        self.gateway.linked_find.assert_called_once_with(self.context)
+        self.witness.assert_called_once_with("APT-1", "PAT-1")
+    def test_charge_detail_denies_unwitnessed_visit_before_projection(self):
+        from clinic_ui.endpoints import production_read
+        from clinic_ui.endpoints.linked_encounter import LinkedEncounterError, charge_detail_for_appointment
+        self.witness.return_value = False
+        authorize = production_read.authorize_if_selected
+        with patch.object(production_read, "authorize_if_selected", side_effect=lambda *args, **kwargs:
+                          (None, self.gateway.current_session, "DOC") if kwargs.get("strict_selection")
+                          else authorize(*args, **kwargs)):
+            with self.assertRaises(LinkedEncounterError):
+                charge_detail_for_appointment(self.gateway, "APT-1")
+        self.gateway.linked_find.assert_not_called()
+        self.gateway.linked_project.assert_not_called()
+    def test_charge_detail_reads_closed_submitted_encounter(self):
+        from clinic_ui.endpoints import production_read
+        from clinic_ui.endpoints.linked_encounter import charge_detail_for_appointment
+        self.context["status"] = "Closed"
+        self.gateway.linked_find.return_value = {"id": "ENC-1", "modified": "v2", "docstatus": 1}
+        self.gateway._linked_doc = Mock(return_value=types.SimpleNamespace(name="ENC-1", docstatus=1))
+        self.gateway._linked_medications = Mock(return_value={"state": "available", "complete": True, "items": [
+            {"id": "ROW-1", "medication": "MED-1", "drug_code": "ITEM-1", "supported": True},
+        ]})
+        self.gateway._linked_procedures = Mock(return_value={"state": "available", "complete": True, "items": []})
+        authorize = production_read.authorize_if_selected
+        with patch.object(production_read, "authorize_if_selected", side_effect=lambda *args, **kwargs:
+                          (None, self.gateway.current_session, "DOC") if kwargs.get("strict_selection")
+                          else authorize(*args, **kwargs)):
+            result = charge_detail_for_appointment(self.gateway, "APT-1")
+        self.assertEqual(result["encounter"], "ENC-1")
+        self.assertEqual(result["medications"]["items"][0]["id"], "ROW-1")
+        self.gateway._linked_doc.assert_called_once_with(self.context, "ENC-1")
 
     def test_closed_requires_existing_draft(self):
         from clinic_ui.endpoints.linked_encounter import LinkedEncounterError, open_for_appointment
