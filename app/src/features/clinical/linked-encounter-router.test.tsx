@@ -359,6 +359,138 @@ it("fails closed when a nonfixture detail has no policy or production compatibil
   expect(screen.queryByRole("link", { name: "Open encounter" })).not.toBeInTheDocument();
 });
 
+it("browses and refines native clinical pickers only while open", async () => {
+  const diagnoses = vi.fn();
+  const symptoms = vi.fn();
+  let release!: () => void;
+  const pending = new Promise<void>((resolve) => { release = resolve; });
+  let oldSearchSignal: AbortSignal | undefined;
+  server.use(
+    http.get(`${METHOD}open_for_appointment`, () => reply(draft)),
+    http.get("/api/resource/Diagnosis", async ({ request }) => {
+      const params = new URL(request.url).searchParams;
+      const filters = params.get("filters");
+      diagnoses(filters, params.get("limit_page_length"));
+      if (filters?.includes("Old")) {
+        oldSearchSignal = request.signal;
+        await pending;
+      }
+      return HttpResponse.json({ data: [{ name: filters?.includes("Old") ? "Old diagnosis" :
+        filters?.includes("New") ? "New diagnosis" : "Browse diagnosis" }] });
+    }),
+    http.get("/api/resource/Complaint", ({ request }) => {
+      const params = new URL(request.url).searchParams;
+      symptoms(params.get("filters"), params.get("limit_page_length"));
+      return HttpResponse.json({ data: [{ name: "Browse symptom" }] });
+    }),
+  );
+  setup(canonical);
+  const user = userEvent.setup();
+  const diagnosis = await screen.findByRole("searchbox", { name: "Diagnoses" });
+  expect(diagnoses).not.toHaveBeenCalled();
+  expect(symptoms).not.toHaveBeenCalled();
+  await user.click(diagnosis);
+  expect(await screen.findByRole("button", { name: "Browse diagnosis" })).toBeVisible();
+  expect(diagnoses.mock.calls).toEqual([[null, "20"]]);
+  await user.type(diagnosis, "Old");
+  expect(screen.queryByRole("button", { name: "Browse diagnosis" })).not.toBeInTheDocument();
+  await waitFor(() => expect(diagnoses).toHaveBeenCalledWith('[["name","like","%Old%"]]', "20"));
+  await user.clear(diagnosis);
+  await user.type(diagnosis, "New");
+  const option = await screen.findByRole("button", { name: "New diagnosis" });
+  expect(oldSearchSignal?.aborted).toBe(true);
+  await act(async () => release());
+  expect(screen.queryByRole("button", { name: "Old diagnosis" })).not.toBeInTheDocument();
+  expect(diagnoses).toHaveBeenCalledWith('[["name","like","%New%"]]', "20");
+  await user.keyboard("{ArrowDown}");
+  expect(option).toHaveFocus();
+  await user.keyboard("{ArrowUp}");
+  expect(diagnosis).toHaveFocus();
+  await user.keyboard("{ArrowDown}");
+  await user.keyboard("{Escape}");
+  expect(diagnosis).toHaveFocus();
+  expect(screen.queryByRole("button", { name: "New diagnosis" })).not.toBeInTheDocument();
+  const symptom = screen.getByRole("searchbox", { name: "Symptoms" });
+  await user.tab({ shift: true }); // Existing selected symptom's remove button.
+  await user.tab({ shift: true });
+  expect(symptom).toHaveFocus();
+  expect(await screen.findByRole("button", { name: "Browse symptom" })).toBeVisible();
+  expect(symptoms.mock.calls).toEqual([[null, "20"]]);
+  await user.keyboard("{Escape}");
+  expect(screen.queryByRole("button", { name: "Browse symptom" })).not.toBeInTheDocument();
+});
+
+it("stages independent prescription rows and saves all complete additions together", async () => {
+  const saved = vi.fn();
+  const itemLookups = vi.fn();
+  let finishSave!: () => void;
+  const saving = new Promise<void>((resolve) => { finishSave = resolve; });
+  const first = { drug_code: "ITEM-1", dosage: "Daily", period: "5 Days", dosage_form: "Capsule" };
+  const second = { drug_code: "ITEM-2", dosage: "Twice daily", period: "7 Days", dosage_form: "Tablet" };
+  server.use(
+    http.get(`${METHOD}open_for_appointment`, () => reply(withPrescriptions())),
+    http.get("/api/resource/Item", ({ request }) => {
+      const params = new URL(request.url).searchParams;
+      itemLookups(params.get("filters"), params.get("or_filters"), params.get("limit_page_length"));
+      return HttpResponse.json({ data: [{ name: "ITEM-1", item_name: "Brand One" }, { name: "ITEM-2", item_name: "Brand Two" }] });
+    }),
+    http.get("/api/resource/Prescription%20Dosage", () => HttpResponse.json({ data: [{ name: "Daily" }, { name: "Twice daily" }] })),
+    http.get("/api/resource/Prescription%20Duration", () => HttpResponse.json({ data: [{ name: "5 Days" }, { name: "7 Days" }] })),
+    http.get("/api/resource/Dosage%20Form", () => HttpResponse.json({ data: [{ name: "Capsule" }, { name: "Tablet" }] })),
+    http.post(`${METHOD}save_linked`, async ({ request }) => {
+      saved(await request.json());
+      await saving;
+      return reply(withPrescriptions({ ...prescription, ...first }, { ...prescription, ...second, id: "RX-SECOND" }));
+    }),
+  );
+  setup(canonical);
+  const user = userEvent.setup();
+  const add = await screen.findByRole("button", { name: "Add prescription" });
+  await user.click(add);
+  await user.click(add);
+  const firstRow = within(screen.getByRole("group", { name: "New prescription 1" }));
+  const secondGroup = screen.getByRole("group", { name: "New prescription 2" });
+  const secondRow = within(secondGroup);
+  expect(secondGroup).toHaveFocus();
+  expect(itemLookups).not.toHaveBeenCalled();
+  for (const [row, fields] of [
+    [firstRow, { "Stock item": "Brand One · ITEM-1", Dosage: "Daily", Duration: "5 Days", "Dosage form": "Capsule" }],
+    [secondRow, { "Stock item": "Brand Two · ITEM-2", Dosage: "Twice daily", Duration: "7 Days", "Dosage form": "Tablet" }],
+  ] as const) {
+    for (const [label, option] of Object.entries(fields)) {
+      await user.click(row.getByRole("searchbox", { name: label }));
+      await user.click(await row.findByRole("button", { name: option }));
+    }
+  }
+  expect(itemLookups.mock.calls).toEqual(Array.from({ length: 2 }, () =>
+    ['[["disabled","=",0],["is_stock_item","=",1]]', null, "20"]));
+  expect(screen.getByRole("button", { name: "Save draft" })).toBeEnabled();
+  await user.click(add);
+  const extra = within(screen.getByRole("group", { name: "New prescription 3" }));
+  await user.click(extra.getByRole("searchbox", { name: "Stock item" }));
+  await user.click(await extra.findByRole("button", { name: "Brand Two · ITEM-2" }));
+  expect(screen.getByRole("button", { name: "Save draft" })).toBeDisabled();
+  await user.click(screen.getByRole("button", { name: "Save draft" }));
+  expect(saved).not.toHaveBeenCalled();
+  await user.click(extra.getByRole("button", { name: "Remove prescription" }));
+  expect(firstRow.getByText("Brand One · ITEM-1")).toBeVisible();
+  expect(secondRow.getByText("Brand Two · ITEM-2")).toBeVisible();
+  await user.click(screen.getByRole("button", { name: "Save draft" }));
+  expect(add).toBeDisabled();
+  const lockedItem = firstRow.getByRole("searchbox", { name: "Stock item" });
+  expect(lockedItem).toBeDisabled();
+  await user.click(lockedItem);
+  expect(itemLookups).toHaveBeenCalledTimes(3);
+  expect(firstRow.getByRole("button", { name: "Remove prescription" })).toBeDisabled();
+  await waitFor(() => expect(saved).toHaveBeenCalledTimes(1));
+  finishSave();
+  expect(await screen.findByText("Draft saved.")).toBeVisible();
+  expect(saved.mock.calls).toEqual([[{
+    appointment_ref: REF, expected_version: VERSION,
+    clinical: { medications: { add: [first, second], edit: [] } },
+  }]]);
+});
+
 it("selects native prescription masters, adds to the draft, and submits once with native request readback", async () => {
   const saved = vi.fn();
   const submitted = vi.fn();
@@ -370,7 +502,9 @@ it("selects native prescription masters, adds to the draft, and submits once wit
     http.get("/api/resource/Item", ({ request }) => {
       const params = new URL(request.url).searchParams;
       expect(JSON.parse(params.get("filters") ?? "")).toEqual([["disabled", "=", 0], ["is_stock_item", "=", 1]]);
-      expect(JSON.parse(params.get("or_filters") ?? "")).toEqual([["name", "like", "%Brand%"], ["item_name", "like", "%Brand%"]]);
+      const search = params.get("or_filters");
+      if (!search) return HttpResponse.json({ data: [] });
+      expect(JSON.parse(search)).toEqual([["name", "like", "%Brand%"], ["item_name", "like", "%Brand%"]]);
       expect(params.get("limit_page_length")).toBe("20");
       return HttpResponse.json({ data: [{ name: "ITEM-1", item_name: "Example Brand" }] });
     }),
@@ -536,10 +670,12 @@ it("shows denied prescription lookup honestly without a fallback catalog or free
     setup(canonical);
     const user = userEvent.setup();
     await user.click(await screen.findByRole("button", { name: "Add prescription" }));
-    await user.type(screen.getByRole("searchbox", { name: "Stock item" }), "Hidden");
+    const picker = screen.getByRole("searchbox", { name: "Stock item" });
+    expect(item).not.toHaveBeenCalled();
+    await user.click(picker);
     expect(await screen.findByText("Marley did not allow this lookup.")).toBeVisible();
     expect(item).toHaveBeenCalledTimes(1);
-    expect(screen.queryByRole("button", { name: /Hidden/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /ITEM-/ })).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Save draft" })).toBeDisabled();
     expect(posts.posts).toEqual([]);
   } finally {
@@ -1003,7 +1139,7 @@ it("creates a symptom once in the shared catalog and saves the combined selectio
 });
 
 it.each([
-  ["denied Complaint lookup", "Symptoms", "Dry eyes", 403, [], "Could not search clinic terms."],
+  ["denied Complaint lookup", "Symptoms", "Dry eyes", 403, [], "Marley did not allow this lookup."],
   ["already-selected exact symptom", "Symptoms", "pain", 200, [{ name: "Pain" }], "No matching terms."],
   ["empty Diagnosis lookup", "Diagnoses", "Dry eyes", 200, [], "No matching terms."],
 ] as const)("does not offer Create symptom for %s", async (_, label, text, status, data, message) => {

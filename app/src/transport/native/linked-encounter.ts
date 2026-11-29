@@ -144,10 +144,10 @@ export async function searchClinicalMaster(
   if (/[%_\\]/.test(search)) throw { code: "VALIDATION", retryable: false } satisfies AppError;
   const params = new URLSearchParams({
     fields: JSON.stringify(["name"]),
-    filters: JSON.stringify([["name", "like", `%${search}%`]]),
     order_by: "name asc",
     limit_page_length: "20",
   });
+  if (search) params.set("filters", JSON.stringify([["name", "like", `%${search}%`]]));
   const response = await fetch(`/api/resource/${doctype}?${params}`, {
     signal, credentials: "same-origin", cache: "no-store", headers: { accept: "application/json" },
   });
@@ -182,7 +182,9 @@ export type PrescriptionChoice = { id: string; label: string };
 export async function searchPrescriptionMaster(
   doctype: PrescriptionMaster, text: string, signal: AbortSignal,
 ): Promise<PrescriptionChoice[]> {
-  if (text.length > 100 || !id.safeParse(text).success) throw { code: "VALIDATION", retryable: false } satisfies AppError;
+  if (text && (text.length > 100 || !id.safeParse(text).success)) {
+    throw { code: "VALIDATION", retryable: false } satisfies AppError;
+  }
   const item = doctype === "Item";
   const exact = /[%_\\]/.test(text);
   const match = (field: string) => [field, exact ? "=" : "like", exact ? text : `%${text}%`];
@@ -190,11 +192,15 @@ export async function searchPrescriptionMaster(
     fields: JSON.stringify(item ? ["name", "item_name"] : ["name"]),
     // These two Item filters are used by pinned Marley's prescription query.
     // Its separate Medication Linked Item join is not an authorized client catalog.
-    filters: JSON.stringify(item ? [["disabled", "=", 0], ["is_stock_item", "=", 1]] : [match("name")]),
     order_by: "name asc",
     limit_page_length: "20",
   });
-  if (item) params.set("or_filters", JSON.stringify([match("name"), match("item_name")]));
+  if (item) {
+    params.set("filters", JSON.stringify([["disabled", "=", 0], ["is_stock_item", "=", 1]]));
+    if (text) params.set("or_filters", JSON.stringify([match("name"), match("item_name")]));
+  } else if (text) {
+    params.set("filters", JSON.stringify([match("name")]));
+  }
   const response = await fetch(`/api/resource/${encodeURIComponent(doctype)}?${params}`, {
     signal, credentials: "same-origin", cache: "no-store", headers: { accept: "application/json" },
   });

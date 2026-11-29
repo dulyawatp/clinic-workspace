@@ -32,6 +32,7 @@ import { LinkedPrescriptions, prescriptionChange, type PrescriptionDraft, Prescr
 import { NativeLabReportPanel } from "./NativeLabReports";
 import { NativeVisitPhotos } from "./NativeVisitPhotos";
 import { encodeNoteText, noteContent, notePlainText, type NoteLine, parseFormattedNote, serializeFormattedNote } from "./linked-note-format";
+import { useLinkedMasterPicker } from "./linked-master-picker";
 
 type Kind = "symptoms" | "diagnoses";
 
@@ -46,30 +47,17 @@ function ClinicalMasterPicker({ kind, selected, onChange, disabled, runCreate, c
   creating?: boolean;
 }) {
   const { t } = useTranslation();
-  const { authGeneration } = useSession();
-  const label = useId();
-  const [search, setSearch] = useState("");
-  const [settled, setSettled] = useState("");
   const [failedCreates, setFailedCreates] = useState(() => new Map<string, CreateFailure>());
-  const text = search.trim();
   const doctype = kind === "symptoms" ? "Complaint" : "Diagnosis";
-  useEffect(() => {
-    const timer = window.setTimeout(() => setSettled(text), 250);
-    return () => window.clearTimeout(timer);
-  }, [text]);
-  const query = useQuery({
-    queryKey: ["clinical-master", authGeneration, doctype, settled],
-    queryFn: ({ signal }) => searchClinicalMaster(doctype, settled, signal),
-    enabled: Boolean(settled) && !disabled,
-    retry: false,
-    gcTime: 0,
-  });
-  const loading = settled !== text || query.isFetching;
+  const picker = useLinkedMasterPicker(doctype, disabled, (term, signal) => searchClinicalMaster(doctype, term, signal), creating);
+  const { loading, query, text, visible } = picker;
+  const label = picker.field.id;
   const matches = query.data?.filter((value) => !selected.includes(value)) ?? [];
+  const lookupDenied = query.error?.code === "FORBIDDEN" || query.error?.code === "AUTH_EXPIRED";
   const nameKey = text.toLowerCase();
   const failure = failedCreates.get(nameKey);
   const exact = (value: string) => value.toLowerCase() === nameKey;
-  const canCreate = runCreate && !disabled && text && !loading && query.isSuccess &&
+  const canCreate = runCreate && visible && text && !loading && query.isSuccess &&
     !failure && !query.data?.some(exact) && !selected.some(exact);
 
   function create() {
@@ -79,7 +67,7 @@ function ClinicalMasterPicker({ kind, selected, onChange, disabled, runCreate, c
         const name = await createComplaint(text);
         if (signal.aborted) return;
         onChange([...selected, name]);
-        setSearch("");
+        picker.choose();
       } catch (error) {
         if (signal.aborted) return;
         const code = (error as EncounterReadError | undefined)?.code;
@@ -93,35 +81,37 @@ function ClinicalMasterPicker({ kind, selected, onChange, disabled, runCreate, c
 
   return (
     <div className="visit-preview-stack">
-      <div className="pc-field">
-        <label htmlFor={label}>{t(`workspace.${kind}`)}</label>
-        <input id={label} type="search" value={search} disabled={disabled} maxLength={100}
-          placeholder={t("linkedEncounter.search")} onChange={(event) => setSearch(event.target.value)} />
-      </div>
-      {!disabled && text && (
-        loading ? <p className="pc-note" role="status">{t("common.loading")}</p> :
-        query.isError ? <p className="pc-note" role="status">{t("linkedEncounter.searchUnavailable")}</p> :
-        matches.length === 0 ? <p className="pc-note" role="status">{t("linkedEncounter.noMatches")}</p> :
-        <ul className="visit-preview-choices">
-          {matches.map((value) => (
-            <li key={value}><button type="button" onClick={() => {
-              onChange([...selected, value]);
-              setSearch("");
-            }}>{value}</button></li>
-          ))}
-        </ul>
-      )}
-      {creating && <p className="pc-note" role="status">{t("linkedEncounter.creatingSymptom")}</p>}
-      {canCreate && <div className="visit-preview-stack">
-        <p id={`${label}-create`} className="pc-note">{t("linkedEncounter.createSymptomHint", { name: text })}</p>
-        <div><Button aria-describedby={`${label}-create`} onClick={create}>{t("linkedEncounter.createSymptom")}</Button></div>
-      </div>}
-      {failure && !disabled && <>
-        {!query.data?.some(exact) && <p className="pc-note" role="alert">{t(failure)}</p>}
-        {failure !== "linkedEncounter.writeDenied" && !query.data?.some(exact) && <div>
-          <Button disabled={loading} onClick={() => void query.refetch()}>{t("linkedEncounter.searchAgain")}</Button>
+      <div className="visit-preview-stack" {...picker.container}>
+        <div className="pc-field">
+          <label htmlFor={label}>{t(`workspace.${kind}`)}</label>
+          <input {...picker.field} placeholder={t("linkedEncounter.search")}
+            onChange={(event) => picker.change(event.target.value)} />
+        </div>
+        {visible && <div id={picker.popup} className="visit-preview-stack linked-master-picker-results">
+          {loading ? <p className="pc-note" role="status">{t("common.loading")}</p> :
+            query.isError ? <p className="pc-note" role="status">{t(lookupDenied ? "linkedRx.lookupDenied" : "linkedEncounter.searchUnavailable")}</p> :
+            matches.length === 0 ? <p className="pc-note" role="status">{t("linkedEncounter.noMatches")}</p> :
+            <ul className="visit-preview-choices">
+              {matches.map((value) => (
+                <li key={value}><button type="button" onClick={() => {
+                  onChange([...selected, value]);
+                  picker.choose();
+                }}>{value}</button></li>
+              ))}
+            </ul>}
+          {canCreate && <div className="visit-preview-stack">
+            <p id={`${label}-create`} className="pc-note">{t("linkedEncounter.createSymptomHint", { name: text })}</p>
+            <div><Button aria-describedby={`${label}-create`} onClick={create}>{t("linkedEncounter.createSymptom")}</Button></div>
+          </div>}
+          {failure && !query.data?.some(exact) && <>
+            <p className="pc-note" role="alert">{t(failure)}</p>
+            {failure !== "linkedEncounter.writeDenied" && <div>
+              <Button disabled={loading} onClick={() => void query.refetch()}>{t("linkedEncounter.searchAgain")}</Button>
+            </div>}
+          </>}
         </div>}
-      </>}
+        {creating && <p className="pc-note" role="status">{t("linkedEncounter.creatingSymptom")}</p>}
+      </div>
       {selected.length > 0 && <ul className="visit-preview-chips">
         {selected.map((value) => (
           <li key={value}>{value}<button type="button" disabled={disabled}
@@ -257,7 +247,7 @@ function LinkedVisit({ initial, appointmentRef, annotationCallbacks }: {
   const [record, setRecord] = useState(initial);
   const [clinical, setClinical] = useState<LinkedClinical>({});
   const [edit, setEdit] = useState<NoteEdit | null>(null);
-  const [prescription, setPrescription] = useState<PrescriptionDraft | null>(null);
+  const [prescriptions, setPrescriptions] = useState<PrescriptionDraft[]>([]);
   const [confirm, setConfirm] = useState(false);
   const [busy, setBusy] = useState<Operation | null>(null);
   const saveKey = pendingKey("save", initial.context.appointment);
@@ -310,8 +300,8 @@ function LinkedVisit({ initial, appointmentRef, annotationCallbacks }: {
   const readOnly = completed || recoveryUnavailable;
   const showEmptyComposer = !readOnly && notes.state === "available" && !notes.items.length && notes.next_offset === null;
   const hasClinicalChanges = Object.keys(clinical).length > 0;
-  const dirty = hasClinicalChanges || edit !== null || prescription !== null;
-  const medication = prescription ? prescriptionChange(prescription, medications) : null;
+  const dirty = hasClinicalChanges || edit !== null || prescriptions.length > 0;
+  const medication = prescriptions.length ? prescriptionChange(prescriptions, medications) : null;
   const noteChanged = edit && (edit.rich ? edit.rich.html !== null && edit.rich.html !== edit.rich.baseline :
     edit.text !== (edit.original ? noteContent(edit.original.text).text : ""));
   const saveInput: LinkedClinical = {
@@ -349,7 +339,7 @@ function LinkedVisit({ initial, appointmentRef, annotationCallbacks }: {
     setRecovery({ unavailable: false, uncertain: null });
     setClinical({});
     setEdit(null);
-    setPrescription(null);
+    setPrescriptions([]);
     setPageError(false);
     setRecord(next);
     if (next.encounter && (!encounter || next.encounter.docstatus === 1)) {
@@ -472,7 +462,7 @@ function LinkedVisit({ initial, appointmentRef, annotationCallbacks }: {
             {edit && <div className="pc-field">
               <label>{t("workspace.narrative")}<textarea readOnly value={edit.text} /></label>
             </div>}
-            {prescription && <PrescriptionRecovery draft={prescription} />}
+            {prescriptions.length > 0 && <PrescriptionRecovery drafts={prescriptions} />}
           </div>
         )}
       </div>
@@ -575,8 +565,8 @@ function LinkedVisit({ initial, appointmentRef, annotationCallbacks }: {
               {t("linkedEncounter.addNote")}
             </Button></div>)}
           </div>}
-        medications={<LinkedPrescriptions medications={medications} draft={prescription} editable={!readOnly}
-          locked={locked} onChange={setPrescription} />}
+        medications={<LinkedPrescriptions medications={medications} drafts={prescriptions} editable={!readOnly}
+          locked={locked} onChange={setPrescriptions} />}
         photos={confirmedNativeAppointment
            ? <NativeVisitPhotos source={{ appointment: context.appointment }} comparison
             drawing={encounter?.docstatus === 0
