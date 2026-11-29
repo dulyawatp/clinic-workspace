@@ -1,4 +1,4 @@
-import { type Dispatch, type SetStateAction, useEffect, useRef } from "react";
+import { type Dispatch, type SetStateAction, useEffect, useId, useRef } from "react";
 import { useTranslation } from "react-i18next";
 import { Badge, Button } from "../../design/components";
 import {
@@ -7,6 +7,7 @@ import {
   searchProcedureChoices,
 } from "../../transport/native/linked-encounter";
 import { useLinkedMasterPicker } from "./linked-master-picker";
+import { TreatmentSelection } from "./TreatmentSelection";
 
 export type ProcedureDraft = { key: number; choice: PrescriptionChoice | null };
 const maxAdditions = 100;
@@ -44,8 +45,9 @@ function ProcedurePicker({ appointmentRef, visitScope, draft, locked, onSelect }
   return (
     <div className="pc-field visit-preview-stack" {...picker.container}>
       <label htmlFor={picker.field.id}>{t("linkedProcedure.template")}</label>
-      {draft.choice && <p id={selection} className="pc-note"><ProcedureChoiceText choice={draft.choice} /></p>}
-      <input {...picker.field} aria-describedby={selection} placeholder={t("linkedProcedure.search")} onChange={(event) => {
+      {draft.choice && selection && <TreatmentSelection id={selection}><ProcedureChoiceText choice={draft.choice} /></TreatmentSelection>}
+      <input {...picker.field} aria-describedby={selection}
+        placeholder={t(draft.choice ? "linkedTreatment.replaceSearch" : "linkedProcedure.search")} onChange={(event) => {
         picker.change(event.target.value);
         if (draft.choice) onSelect(null);
       }} />
@@ -91,6 +93,7 @@ export function LinkedProcedures({ procedures, drafts, editable, locked, appoint
   onChange: Dispatch<SetStateAction<ProcedureDraft[]>>;
 }) {
   const { t } = useTranslation();
+  const savedHeading = useId();
   const nextKey = useRef(0);
   const addControl = useRef<HTMLDivElement>(null);
   const restoreFocus = useRef(false);
@@ -104,14 +107,18 @@ export function LinkedProcedures({ procedures, drafts, editable, locked, appoint
   return <div className="visit-preview-stack">
     {!procedures.complete && <p className="pc-note" role="status">{t("linkedProcedure.truncated")}</p>}
     {procedures.complete && !procedures.items.length && !drafts.length && <p className="pc-note">{t("linkedProcedure.empty")}</p>}
+    {procedures.items.length > 0 && <section aria-labelledby={savedHeading} className="visit-preview-stack linked-treatment-saved">
+    <h4 id={savedHeading} className="linked-treatment-label">{t("linkedTreatment.savedProcedures")}</h4>
     {procedures.items.map((row) => <article className="visit-preview-stack visit-prescription-row" key={row.id}>
       <div className="visit-preview-head">
-        <h4>{row.procedure}</h4>
+        <h5 className="linked-treatment-name"><bdi>{row.procedure}</bdi></h5>
         {row.issued && <Badge tone="success">{t("linkedProcedure.issued")}</Badge>}
       </div>
       {!row.issued && <p className="pc-note">{t("linkedProcedure.noRequest")}</p>}
     </article>)}
-    {editable ? <>
+    </section>}
+    {editable ? <div className="visit-preview-stack linked-treatment-editor">
+      {drafts.length > 0 && <h4 className="linked-treatment-label">{t("linkedTreatment.unsaved")}</h4>}
       {drafts.map((draft, index) => <fieldset key={draft.key} className="visit-preview-stack visit-prescription-draft">
         <legend>{t("linkedProcedure.new", { number: index + 1 })}</legend>
         <ProcedurePicker appointmentRef={appointmentRef} visitScope={visitScope} draft={draft} locked={locked}
@@ -127,6 +134,6 @@ export function LinkedProcedures({ procedures, drafts, editable, locked, appoint
         const key = nextKey.current++;
         onChange((current) => [...current, { key, choice: null }]);
       }}>{t("linkedProcedure.add")}</Button></div>
-    </> : drafts.length > 0 && <ProcedureRecovery drafts={drafts} />}
+    </div> : drafts.length > 0 && <ProcedureRecovery drafts={drafts} />}
   </div>;
 }

@@ -187,6 +187,7 @@ it("shows restricted prescription identities without controls, dosage or issuanc
   );
   renderWithDataRouter(appRoutes, { initialEntries: [canonical], role: "DOC", sessionMode: "live" });
   const medications = within(await screen.findByRole("region", { name: "Medications" }));
+  expect(medications.getByRole("region", { name: "Saved medications" })).toBeVisible();
   expect(medications.getByText("Some prescription details are restricted. Only medication and stock item names are shown.")).toBeVisible();
   for (const { id, medication, drug_code } of restrictedMedications) {
     expect(medications.getByText(medication)).toBeVisible();
@@ -195,9 +196,26 @@ it("shows restricted prescription identities without controls, dosage or issuanc
   }
   expect(medications.queryByRole("button")).not.toBeInTheDocument();
   expect(medications.queryByText(/dosage|quantity|issued/i)).not.toBeInTheDocument();
-  expect(screen.queryByRole("button", { name: "Review & submit" })).not.toBeInTheDocument();
+  const submit = screen.getByRole("button", { name: "Review & submit" });
+  expect(submit).toBeDisabled();
+  expect(submit).toHaveAccessibleDescription(
+    "This encounter can’t be submitted here because some saved prescription details are restricted. A clinician with access must review them first.");
+  await userEvent.setup().click(submit);
+  expect(screen.queryByRole("button", { name: "Confirm submission" })).not.toBeInTheDocument();
   expect(screen.queryByRole("link", { name: "Open encounter in Marley" })).not.toBeInTheDocument();
   expect(writes).not.toHaveBeenCalled();
+});
+
+it("denies submit when the server explicitly refuses in a legacy Doctor session", async () => {
+  const write = vi.fn();
+  server.use(
+    http.get(`${METHOD}open_for_appointment`, () => reply({ ...draft, can_issue: false })),
+    http.post(`${METHOD}complete_linked`, write),
+  );
+  setup(canonical, "DOC");
+  expect(await screen.findByText("This encounter can’t be submitted in Clinic right now.")).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Review & submit" })).not.toBeInTheDocument();
+  expect(write).not.toHaveBeenCalled();
 });
 
 function renderRestrictedCharge(medications: unknown, procedures: unknown = emptyProcedures) {
@@ -219,6 +237,7 @@ it("shows restricted saved medication identities without inferring prices, total
   expect(plan.getByText("Fictional Glow Aftercare")).toBeVisible();
   expect(plan.getByText("Fictional Pearl Recovery Gel")).toBeVisible();
   expect(plan.getAllByText("Not priced")).toHaveLength(2);
+  expect(plan.getByText(/“Not priced” means no charge was verified for this visit, not that the item is free/)).toBeVisible();
   expect(plan.queryByText(/THB|total|could not be loaded/i)).not.toBeInTheDocument();
   expect(await screen.findByText(/THB\s+100\.00/)).toBeVisible();
   expect(screen.getByText("Posted invoice details are unavailable from this page.")).toBeVisible();
@@ -687,6 +706,7 @@ it("browses procedure templates on open, stages independent rows, and saves only
   const user = userEvent.setup();
   const procedures = within(await screen.findByRole("region", { name: "Procedures" }));
   const add = procedures.getByRole("button", { name: "Add procedure" });
+  expect(within(procedures.getByRole("region", { name: "Saved procedures" })).getByText(issued.procedure)).toBeVisible();
   expect(procedures.getByText(issued.procedure)).toBeVisible();
   expect(procedures.getByText("Issued")).toBeVisible();
   expect(lookup).not.toHaveBeenCalled();
@@ -701,6 +721,8 @@ it("browses procedure templates on open, stages independent rows, and saves only
   expect(option).toHaveFocus();
   await user.keyboard("{Enter}");
   expect(input).toHaveFocus();
+  expect(input).toHaveAccessibleDescription(/Selected.*Fictional Pearl Facial/);
+  expect(procedures.getByRole("heading", { name: "Not saved yet" })).toBeVisible();
   expect(first.queryByRole("button", { name: choiceText(pearlFacial) })).not.toBeInTheDocument();
   await user.click(add);
   const second = within(procedures.getByRole("group", { name: "New procedure 2" }));
@@ -1046,6 +1068,8 @@ it("browses Medication, fills a sole linked Item, and saves two distinct pairs t
   expect(glowOption).toHaveFocus();
   await user.keyboard("{Enter}");
   expect(await firstRow.findByText(choiceText(glowGel))).toBeVisible();
+  expect(medication).toHaveAccessibleDescription(/Selected.*Fictional Glow Aftercare/);
+  expect(firstRow.getByRole("searchbox", { name: "Stock item" })).toHaveAccessibleDescription(/Selected.*Fictional Glow Recovery Gel/);
   await user.click(secondRow.getByRole("searchbox", { name: "Medication" }));
   await user.click(await secondRow.findByRole("button", { name: choiceText(veil) }));
   await user.click(secondRow.getByRole("searchbox", { name: "Stock item" }));
@@ -1125,13 +1149,13 @@ it("ignores a stale linked result and never fills from a filtered or incomplete 
   const item = screen.getByRole("searchbox", { name: "Stock item" });
   await user.click(item);
   expect(await screen.findByRole("button", { name: choiceText(veilGel) })).toBeVisible();
-  expect(screen.queryByText(choiceText(veilGel), { selector: "p" })).not.toBeInTheDocument();
+  expect(item).not.toHaveAccessibleDescription();
   await user.type(item, "Recovery");
   const filtered = await screen.findByRole("button", { name: choiceText(veilGel) });
-  expect(screen.queryByText(choiceText(veilGel), { selector: "p" })).not.toBeInTheDocument();
+  expect(item).not.toHaveAccessibleDescription();
   await user.click(filtered);
   await act(async () => { releaseGlow(); await pending; });
-  expect(screen.getByText(choiceText(veilGel), { selector: "p" })).toBeVisible();
+  expect(item).toHaveAccessibleDescription(`Selected ${choiceText(veilGel)}`);
   expect(screen.queryByText(choiceText(glowGel))).not.toBeInTheDocument();
 });
 
@@ -1160,7 +1184,7 @@ it("keeps an explicit Item selection when the unfiltered singleton arrives late"
     releaseBrowse();
     await user.click(item);
     expect(await screen.findByRole("button", { name: choiceText(veilGel) })).toBeVisible();
-    expect(screen.getByText(choiceText(veilCream), { selector: "p" })).toBeVisible();
+    expect(item).toHaveAccessibleDescription(`Selected ${choiceText(veilCream)}`);
   } finally {
     releaseBrowse();
   }

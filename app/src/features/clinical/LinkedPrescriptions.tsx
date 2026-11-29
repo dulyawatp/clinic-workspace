@@ -1,5 +1,5 @@
 import { type UseQueryResult, useQuery } from "@tanstack/react-query";
-import { type Dispatch, type SetStateAction, useEffect, useRef } from "react";
+import { type Dispatch, type SetStateAction, useEffect, useId, useRef } from "react";
 import { useTranslation } from "react-i18next";
 import { Badge, Button } from "../../design/components";
 import type { EncounterReadError } from "../../transport/native/encounter-read";
@@ -13,6 +13,7 @@ import {
   searchPrescriptionMaster,
 } from "../../transport/native/linked-encounter";
 import { useLinkedMasterPicker } from "./linked-master-picker";
+import { TreatmentSelection } from "./TreatmentSelection";
 
 const doseFields = [
   ["dosage", "Prescription Dosage"],
@@ -68,11 +69,16 @@ function MasterPicker({ field, value, locked, onSelect, lookup, scope, browse, h
   const { query } = picker;
   const kind = query.error?.code;
   const hintId = hint ? `${picker.field.id}-hint` : undefined;
+  const selectionId = value ? `${picker.field.id}-selection` : undefined;
+  const highlight = field === "medication" || field === "drug_code";
   return (
     <div className="pc-field visit-preview-stack" {...picker.container}>
       <label htmlFor={picker.field.id}>{t(`linkedRx.${field}`)}</label>
-      {value && <p className="pc-note">{choiceText(value)}</p>}
-      <input {...picker.field} aria-describedby={hintId} placeholder={t("linkedRx.search")} onChange={(event) => {
+      {value && selectionId && (highlight
+        ? <TreatmentSelection id={selectionId}><bdi>{choiceText(value)}</bdi></TreatmentSelection>
+        : <p id={selectionId} className="pc-note">{choiceText(value)}</p>)}
+      <input {...picker.field} aria-describedby={[selectionId, hintId].filter(Boolean).join(" ") || undefined}
+        placeholder={t(value && highlight ? "linkedTreatment.replaceSearch" : "linkedRx.search")} onChange={(event) => {
           picker.change(event.target.value);
           if (value && field !== "drug_code") onSelect(null);
         }} />
@@ -133,7 +139,6 @@ function PrescriptionDetails({ row }: { row: LinkedMedication }) {
     (value || unit) ? [value, unit].filter((part) => part !== null && part !== "").join(" ") : null;
   const fields: [string, string | number | null][] = [
     ["dosage", row.dosage || null], ["period", row.period || null], ["dosage_form", row.dosage_form || null],
-    ["medication", row.medication || null],
     ["comment", details.comment || null],
     ["interval", quantity(details.interval, details.interval_uom)],
     ["strength", quantity(details.strength, details.strength_uom)],
@@ -182,20 +187,22 @@ export function LinkedPrescriptions({ medications, drafts, editable, locked, app
   onChange: Dispatch<SetStateAction<PrescriptionDraft[]>>;
 }) {
   const { t } = useTranslation();
+  const savedHeading = useId();
   const nextKey = useRef(0);
   const addControl = useRef<HTMLDivElement>(null);
   const focusDraft = useRef<number | null>(null);
   if (medications.state === "unavailable") {
     if (!medications.display_items) return <p className="pc-note">{t("linkedRx.unavailable")}</p>;
-    return <div className="visit-preview-stack">
+    return <section aria-labelledby={savedHeading} className="visit-preview-stack linked-treatment-saved">
+      <h4 id={savedHeading} className="linked-treatment-label">{t("linkedTreatment.savedMedications")}</h4>
       <p className="pc-note">{t("linkedRx.restricted")}</p>
       {medications.display_items.map(({ id, medication, drug_code }) => (
         <article className="visit-preview-stack visit-prescription-row" key={id}>
-          <h4><bdi>{medication}</bdi></h4>
+          <h5 className="linked-treatment-name"><bdi>{medication}</bdi></h5>
           {drug_code !== medication && <p className="pc-note"><bdi>{drug_code}</bdi></p>}
         </article>
       ))}
-    </div>;
+    </section>;
   }
   const editing = drafts.some(({ id }) => id !== null);
 
@@ -225,12 +232,17 @@ export function LinkedPrescriptions({ medications, drafts, editable, locked, app
     <div className="visit-preview-stack">
       {!medications.complete && <p role="status" className="pc-note">{t("linkedRx.truncated")}</p>}
       {medications.complete && !medications.items.length && <p className="pc-note">{t("linkedRx.empty")}</p>}
+      {medications.items.length > 0 && <section aria-labelledby={savedHeading} className="visit-preview-stack linked-treatment-saved">
+      <h4 id={savedHeading} className="linked-treatment-label">{t("linkedTreatment.savedMedications")}</h4>
       {medications.items.map((row) => (
         <article className="visit-preview-stack visit-prescription-row" key={row.id}>
           <div className="visit-preview-head">
-            <h4>{row.drug_code || t("linkedRx.itemUnavailable")}</h4>
+            <h5 className="linked-treatment-name"><bdi>{row.medication || row.drug_code || t("linkedRx.itemUnavailable")}</bdi></h5>
             {row.medication_request && <Badge tone="success">{t("linkedRx.issued")}</Badge>}
           </div>
+          {row.medication && row.drug_code !== row.medication && <p className="pc-note">
+            <bdi>{row.drug_code || t("linkedRx.itemUnavailable")}</bdi>
+          </p>}
           <PrescriptionDetails row={row} />
           {!row.medication_request && <p className="pc-note">{t("linkedRx.noRequest")}</p>}
           {!row.supported && !row.medication_request && <p className="pc-note">{t("linkedRx.unsupported")}</p>}
@@ -241,7 +253,9 @@ export function LinkedPrescriptions({ medications, drafts, editable, locked, app
           </div>}
         </article>
       ))}
-      {editable ? <>
+      </section>}
+      {editable ? <div className="visit-preview-stack linked-treatment-editor">
+        {drafts.length > 0 && <h4 className="linked-treatment-label">{t("linkedTreatment.unsaved")}</h4>}
         {drafts.map((draft, index) => {
           const medication = draft.values.medication?.id ?? null;
           const scope = [visitScope, draft.key];
@@ -263,7 +277,7 @@ export function LinkedPrescriptions({ medications, drafts, editable, locked, app
                   onSelect={(choice) => selectItem(draft.key, medication, choice)}
                   onAutofill={(choice) => selectItem(draft.key, medication, choice, true)} />
               </>
-              : <p className="pc-note">{t("linkedRx.fixedItem", { item: draft.values.drug_code?.id })}</p>}
+              : <TreatmentSelection>{t("linkedRx.fixedItem", { item: draft.values.drug_code?.id })}</TreatmentSelection>}
             {doseFields.map(([field, doctype]) => (
               <MasterPicker key={field} field={field} value={draft.values[field]} locked={locked}
                 lookup={async (term, signal) => ({ items: await searchPrescriptionMaster(doctype, term, signal), complete: true })}
@@ -284,7 +298,7 @@ export function LinkedPrescriptions({ medications, drafts, editable, locked, app
           }}>
           {t("linkedRx.add")}
         </Button></div>}
-      </> : drafts.length > 0 && <PrescriptionRecovery drafts={drafts} />}
+      </div> : drafts.length > 0 && <PrescriptionRecovery drafts={drafts} />}
     </div>
   );
 }

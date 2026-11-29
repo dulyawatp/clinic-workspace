@@ -288,11 +288,13 @@ function LinkedVisit({ initial, appointmentRef, enrolledDoctor, annotationCallba
     ? identity.data : null;
   const completed = encounter?.docstatus === 1;
   const canReviewPrescriptions = medications.state === "available" && medications.complete;
+  const restrictedPrescriptions = medications.state === "unavailable" && Boolean(medications.display_items);
   const canReviewProcedures = procedures.state === "available" && procedures.complete;
   const legacySubmit = status === "authenticated" && session?.mode === "live" && session.eligibleWorkspaces === undefined;
-  const issueAllowed = legacySubmit || (enrolledDoctor && record.can_issue === true);
+  const issueAllowed = record.can_issue !== false && (legacySubmit || (enrolledDoctor && record.can_issue === true));
   const canSubmit = encounter?.docstatus === 0 && issueAllowed && canReviewPrescriptions && canReviewProcedures;
-  const showDeskFallback = !canReviewPrescriptions && !medications.display_items;
+  const reviewRestricted = encounter?.docstatus === 0 && restrictedPrescriptions;
+  const showDeskFallback = !canReviewPrescriptions && !restrictedPrescriptions;
   const deskHref = encounter && showDeskFallback ? deskEncounterHref(encounter.id) : null;
   useEffect(() => {
     if (confirm) confirmation.current?.focus();
@@ -689,15 +691,19 @@ function LinkedVisit({ initial, appointmentRef, enrolledDoctor, annotationCallba
               <div className="linked-visit-actionstatus">
                 <p>{t(dirty ? "linkedWorkspace.unsavedChanges" : encounter ? "linkedWorkspace.upToDate" : "linkedWorkspace.notSaved")}</p>
                 {encounter && canSubmit && dirty && <p className="pc-note" id={`${confirmLabel}-dirty`}>{t("linkedEncounter.saveBeforeSubmit")}</p>}
+                {reviewRestricted && <p className="pc-note linked-treatment-submit-reason" id={`${confirmLabel}-restricted`}>
+                  {t("linkedRx.restrictedSubmit")}
+                </p>}
               </div>
               <div className="pc-row">
                 <Button variant={canSubmit && !dirty ? "secondary" : "primary"} disabled={locked || cannotSave || attachmentBlocked}
                   aria-describedby={attachmentBlocked ? `${confirmLabel}-attachment` : undefined}
                   onClick={() => persist("save")}>{t(busy === "save" ? "linkedEncounter.saving" : "linkedEncounter.save")}</Button>
-                {encounter && canSubmit && <Button id={`${confirmLabel}-trigger`} variant={dirty ? "secondary" : "primary"}
-                  aria-describedby={[dirty && `${confirmLabel}-dirty`, attachmentBlocked && `${confirmLabel}-attachment`]
+                {(canSubmit || reviewRestricted) && <Button id={`${confirmLabel}-trigger`} variant={dirty || !canSubmit ? "secondary" : "primary"}
+                  aria-describedby={[canSubmit && dirty && `${confirmLabel}-dirty`, attachmentBlocked && `${confirmLabel}-attachment`,
+                    reviewRestricted && `${confirmLabel}-restricted`]
                     .filter(Boolean).join(" ") || undefined}
-                  disabled={locked || dirty || attachmentBlocked} onClick={() => setConfirm(true)}>
+                  disabled={!canSubmit || locked || dirty || attachmentBlocked} onClick={() => setConfirm(true)}>
                   {t("linkedEncounter.submit")}
                 </Button>}
               </div>

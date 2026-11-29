@@ -7,6 +7,17 @@ const visit = ROUTES.linkedVisit(appointment, encounter);
 const empty = { state: "available", complete: true, items: [] };
 const changedAt = "2026-11-20 09:30:00.000001";
 const consultation = "Fictional Skin Consultation";
+const savedMedication = "Fictional Pearl Barrier Repair Aftercare Gel for Sensitive Skin";
+const savedStock = "FICTIONALPEARLBARRIERREPAIRAFTERCAREGELSTOCKPACK";
+const selectedMedication = { id: "FICTIONALGLASSCALMINGRECOVERYMEDICATION", label: "Fictional Glass Skin Calming Recovery Gel for Sensitive Skin" };
+const selectedStock = { id: "FICTIONALGLASSCALMINGRECOVERYSTOCKTREATMENTPACK", label: "Fictional Glass Skin Calming Recovery Gel · Clinic Stock Pack" };
+const selectedProcedure = { id: "FICTIONALVELVETBARRIERREPAIRFACIALTREATMENTTEMPLATE", label: "Fictional Velvet Barrier Repair Facial for Sensitive Skin" };
+const rows = [{
+  id: "FICTIONAL-PEARL-RX", medication: savedMedication, drug_code: savedStock,
+  dosage: "Daily", period: "5 Days", dosage_form: "Gel", medication_request: null, supported: true,
+  details: { comment: null, interval: null, interval_uom: null, strength: null, strength_uom: null,
+    dosage_by_interval: false, number_of_repeats_allowed: null, intent: null, priority: null, update_schedule: 1 },
+}];
 const comparisonImage = Buffer.from(
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=", "base64",
 );
@@ -18,8 +29,8 @@ const photoReads = [
 
 test.skip(process.env.VITE_CLINIC_NATIVE !== "1", "Requires native transport in Vite.");
 
-for (const [width, height] of [[1440, 900], [1024, 900], [390, 844]] as const) {
-  test(`fictional Doctor encounter and charges at ${width}px`, async ({ page, context, baseURL }, info) => {
+for (const [width, height, restricted] of [[1440, 900, false], [1024, 900, false], [390, 844, false], [390, 844, true]] as const) {
+  test(`fictional Doctor ${restricted ? "restricted Treatment Plan" : "encounter and charges"} at ${width}px`, async ({ page, context, baseURL }, info) => {
     const calls: string[] = [];
     await context.addInitScript(() => localStorage.setItem("clinic.locale", "en"));
     await context.route((url) => /^https?:/.test(url.protocol) && url.origin !== baseURL, (route) => route.abort());
@@ -59,10 +70,18 @@ for (const [width, height] of [[1440, 900], [1024, 900], [390, 844]] as const) {
             context: { appointment, patient: "FICTIONAL-SKIN-PATIENT", practitioner: "FICTIONAL-DOCTOR", status: "Closed" },
             encounter: { id: encounter, modified: changedAt, docstatus: 0, symptoms: [], diagnoses: [] },
             notes: { state: "available", items: [], next_offset: null },
-            medications: empty,
+            medications: restricted ? { state: "unavailable", complete: false, items: [], display_items: [
+              { id: "FICTIONAL-PEARL-RX", medication: savedMedication, drug_code: savedStock },
+            ] } : { ...empty, items: rows },
             procedures: { ...empty, items: [{ id: "FICTIONAL-PEARL-ROW", procedure: "Fictional Pearl Facial", issued: false }] },
             can_issue: true,
           } } });
+        case "encounters.prescription_choices":
+          return route.fulfill({ json: { message: { complete: true,
+            items: url.searchParams.has("medication") ? [selectedStock] : [selectedMedication],
+          } } });
+        case "encounters.procedure_choices":
+          return route.fulfill({ json: { message: { complete: true, items: [selectedProcedure] } } });
         case "lab_reports.list_for_encounter":
           return route.fulfill({ json: { message: { items: [{
             id: "FICTIONAL-SKIN-LAB", name: "Fictional skin screening.pdf", sizeBytes: 1200,
@@ -97,6 +116,18 @@ for (const [width, height] of [[1440, 900], [1024, 900], [390, 844]] as const) {
       const bottomNav = await page.locator(".shell-nav--bottom").boundingBox();
       const bar = await actionbar.boundingBox();
       expect(bar!.y + bar!.height).toBeLessThanOrEqual(bottomNav!.y);
+    }
+    if (restricted) {
+      await page.getByRole("link", { name: "Treatment Plan" }).click();
+      const submit = page.getByRole("button", { name: "Review & submit" });
+      await expect(submit).toBeDisabled();
+      await expect(submit).toHaveAccessibleDescription(/saved prescription details are restricted/);
+      await expect(page.getByRole("region", { name: "Saved medications" }).getByText(savedMedication)).toBeVisible();
+      await expect(page.getByRole("button", { name: "Add prescription" })).toHaveCount(0);
+      expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
+      await page.screenshot({ path: info.outputPath("restricted-treatment.png"), fullPage: true });
+      expect(calls.every((call) => call.startsWith("GET "))).toBe(true);
+      return;
     }
     const photos = page.getByRole("region", { name: "Same-visit photos" });
     const labs = page.getByRole("region", { name: "Lab Results" });
@@ -159,6 +190,24 @@ for (const [width, height] of [[1440, 900], [1024, 900], [390, 844]] as const) {
     expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
     await page.screenshot({ path: info.outputPath("encounter.png"), fullPage: true });
 
+    await page.getByRole("link", { name: "Treatment Plan" }).click();
+    const treatment = page.getByRole("region", { name: "Treatment Plan", exact: true });
+    await expect(treatment.getByRole("region", { name: "Saved medications" }).getByText(savedMedication)).toBeVisible();
+    await expect(treatment.getByRole("region", { name: "Saved procedures" }).getByText("Fictional Pearl Facial")).toBeVisible();
+    await treatment.getByRole("button", { name: "Add prescription" }).click();
+    const medication = treatment.getByRole("searchbox", { name: "Medication", exact: true });
+    await medication.click();
+    await treatment.getByRole("button", { name: `${selectedMedication.label} · ${selectedMedication.id}` }).click();
+    await expect(medication).toHaveAccessibleDescription(`Selected ${selectedMedication.label} · ${selectedMedication.id}`);
+    await expect(treatment.getByRole("searchbox", { name: "Stock item" }))
+      .toHaveAccessibleDescription(`Selected ${selectedStock.label} · ${selectedStock.id}`);
+    await treatment.getByRole("button", { name: "Add procedure" }).click();
+    await treatment.getByRole("button", { name: `${selectedProcedure.label} · ${selectedProcedure.id}` }).click();
+    await expect(treatment.getByRole("searchbox", { name: "Procedure template" }))
+      .toHaveAccessibleDescription(`Selected ${selectedProcedure.label} · ${selectedProcedure.id}`);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
+    await page.screenshot({ path: info.outputPath("treatment-plan.png"), fullPage: true });
+
     const openCharges = context.waitForEvent("page");
     await page.getByRole("link", { name: "Visit Charges (opens in a new tab)" }).click();
     const charges = await openCharges;
@@ -166,7 +215,7 @@ for (const [width, height] of [[1440, 900], [1024, 900], [390, 844]] as const) {
     await expect(charges.getByRole("heading", { name: "Visit Charges" })).toBeVisible();
     await expect(charges.getByText(consultation)).toBeVisible();
     await expect(charges.getByText(/THB\s+1,800\.00/)).toBeVisible();
-    await expect(charges.getByText("Not priced")).toBeVisible();
+    await expect(charges.getByText("Not priced", { exact: true })).toBeVisible();
     await expect(charges.getByText("Posted invoice details are unavailable from this page.")).toBeVisible();
     expect(await charges.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
     await charges.screenshot({ path: info.outputPath("visit-charges.png"), fullPage: true });

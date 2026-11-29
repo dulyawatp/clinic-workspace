@@ -131,6 +131,56 @@ html:has(.linked-visit-actionbar) { scroll-padding-block-end: 7rem; }
   border-top: 1px solid var(--linked-line);
 }
 
+.linked-treatment-saved + .linked-treatment-editor {
+  border-block-start: 1px solid var(--linked-line);
+  padding-block-start: var(--pc-sp-3);
+}
+
+.linked-visit .linked-treatment-label {
+  font-size: .875rem;
+  font-weight: 700;
+}
+
+.linked-treatment-saved .visit-prescription-row {
+  border-color: var(--linked-line);
+  background: color-mix(in srgb, var(--primary) 3%, var(--surface));
+}
+
+.linked-treatment-name {
+  margin: 0;
+  color: var(--ink);
+  font-size: 1rem;
+  font-weight: 700;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.linked-treatment-selection {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  justify-items: start;
+  gap: var(--pc-sp-1);
+  padding: var(--pc-sp-2) var(--pc-sp-3);
+  border: 1px solid color-mix(in srgb, var(--primary) 25%, var(--linked-line));
+  border-radius: var(--pc-radius-m);
+  background: var(--linked-tint);
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+
+.linked-treatment-selection p {
+  max-width: 100%;
+  font-size: .9375rem;
+  font-weight: 700;
+}
+
+.linked-treatment-selection small {
+  color: var(--pc-ink-3);
+  font-weight: 500;
+}
+
+.linked-treatment-submit-reason { max-width: 58ch; }
+
 .linked-visit-actionbar,
 .linked-visit-leave {
   display: grid;
