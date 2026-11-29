@@ -74,6 +74,23 @@ def open_billing_for_appointment(gateway, appointment_ref):
     return {"appointment": billing_appointment(gateway, ref, production[1].user)}
 
 
+def billing_preview_for_appointment(gateway, appointment_ref):
+    production = production_read.authorize_if_selected(
+        gateway, frozenset({"DOC"}), strict_selection=True
+    )
+    if production is None:
+        gateway.deny()
+    from clinic_ui.runtime.production_linked import billing_appointment
+    try:
+        ref = _ref(appointment_ref)
+        if ref != ref.strip() or billing_appointment(gateway, ref, production[1].user) != ref:
+            raise LinkedEncounterError("invalid appointment")
+    except LinkedEncounterError:
+        gateway.deny()
+    from clinic_ui.runtime.doctor_charge_review import preview
+    return preview(gateway, ref)
+
+
 def save_linked(gateway, payload):
     production = production_read.authorize_if_selected(gateway, frozenset({"DOC"}))
     if production is not None and gateway.setting("clinic_ui_production_linked_draft_enabled") is not True:

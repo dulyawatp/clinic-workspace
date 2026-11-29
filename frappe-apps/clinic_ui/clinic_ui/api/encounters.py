@@ -45,6 +45,11 @@ def open_billing_for_appointment(appointment_ref=None):
     return _linked_call(linked_encounter.open_billing_for_appointment, appointment_ref)
 
 
+@frappe.whitelist(methods=["GET"])
+def billing_preview_for_appointment(appointment_ref=None):
+    return _linked_call(linked_encounter.billing_preview_for_appointment, appointment_ref)
+
+
 @frappe.whitelist(methods=["POST"])
 def save_linked(**form):
     return _linked_call(linked_encounter.save_linked, _body(form))

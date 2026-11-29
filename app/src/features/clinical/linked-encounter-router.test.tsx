@@ -15,6 +15,8 @@ import type { LinkedMedication } from "../../transport/native/linked-encounter";
 import { LinkedVisitWorkspace } from "./LinkedVisitWorkspace";
 
 const METHOD = "/api/method/clinic_ui.api.encounters.";
+const BILLING_PREVIEW = `${METHOD}billing_preview_for_appointment`;
+const CHARGE_TITLE = "Appointment charge";
 const APPOINTMENT_VIEW = "/api/method/clinic_ui.api.appointments.view";
 const NOTES_LIST = "/api/method/frappe.client.get_list";
 const NOTE_READ = "/api/method/frappe.client.get";
@@ -25,8 +27,12 @@ const ENC = "ENC-REAL";
 const VERSION = "2026-11-20 09:00:00.000001";
 const canonical = `${ROUTES.visit(ENC)}?appointment_ref=${REF}`;
 const reply = (message: unknown) => HttpResponse.json({ message });
-const enrolledSession = (role: "DOC" | "REC") => HttpResponse.json({ message: {
-  mode: "live", sessionEpoch: "native-epoch",
+const charge = {
+  appointment: APT, date: "2026-11-20", status: "Checked In", state: "billable",
+  service: "UAT-1129-CONSULT", amount: 100, currency: "THB",
+};
+const enrolledSession = (role: "DOC" | "REC", sessionEpoch = "native-epoch") => HttpResponse.json({ message: {
+  mode: "live", sessionEpoch,
   user: { id: `native|${role.toLowerCase()}`, displayName: `Native ${role}`, roles: [role] },
   eligibleWorkspaces: [role], capabilities: { "read.patient": "enabled", "read.appointment": "read_only" },
   csrfToken: "native-csrf",
@@ -81,6 +87,9 @@ afterEach(() => {
 
 it("opens independently authorized billing when enrolled doctor clinical access is refused", async () => {
   const refs: string[] = [];
+  const calls: Request[] = [];
+  const observe = ({ request }: { request: Request }) => calls.push(request);
+  server.events.on("request:start", observe);
   server.use(
     http.get(NATIVE_BOOTSTRAP, () => enrolledSession("DOC")),
     http.get(`${METHOD}open_for_appointment`, () => new HttpResponse(null, { status: 417 })),
@@ -88,17 +97,103 @@ it("opens independently authorized billing when enrolled doctor clinical access 
       refs.push(new URL(request.url).searchParams.get("appointment_ref") ?? "");
       return reply({ appointment: APT });
     }),
+    http.get(BILLING_PREVIEW, () => reply(charge)),
   );
-  // Avoid setup's legacy DOC bootstrap override.
+  try {
+    // Avoid setup's legacy DOC bootstrap override.
+    renderWithDataRouter(appRoutes, { initialEntries: [ROUTES.linkedVisit(APT)], role: "DOC", sessionMode: "live" });
+    const review = within(await screen.findByRole("region", { name: CHARGE_TITLE }));
+    expect(await review.findByText(/THB\s+100\.00/)).toBeVisible();
+    expect(review.getByText("Configured consultation fee")).toBeVisible();
+    for (const value of [APT, "20/11/2026", "Checked in", charge.service])
+      expect(review.getByText(value)).toBeVisible();
+    expect(review.queryByRole("button")).not.toBeInTheDocument();
+    expect(review.queryByRole("link")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Visit invoice" })).not.toBeInTheDocument();
+    expect(await screen.findByText("This encounter is unavailable.")).toBeVisible();
+    expect(screen.queryByText(note.text)).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Save draft" })).not.toBeInTheDocument();
+    expect(refs).toEqual([APT]);
+    const previews = calls.filter(({ url }) => new URL(url).pathname === BILLING_PREVIEW);
+    expect(previews).toHaveLength(1);
+    const [preview] = previews;
+    if (!preview) throw new Error("Expected an appointment charge preview request");
+    expect([...new URL(preview.url).searchParams]).toEqual([["appointment_ref", APT]]);
+    expect(preview.headers.get("X-Clinic-Workspace")).toBe("DOC");
+    expect(preview.headers.get("X-Clinic-Session-Epoch")).toBe("native-epoch");
+    expect(calls.filter(({ method }) => method !== "GET")).toEqual([]);
+    expect(calls.filter(({ url }) => /healthcare_services_to_invoice|Sales(?:%20|\+)Invoice|Patient/i.test(
+      decodeURIComponent(url),
+    ))).toEqual([]);
+  } finally {
+    server.events.removeListener("request:start", observe);
+  }
+});
+
+it.each([
+  ["unavailable", () => new HttpResponse(null, { status: 417 }), "Appointment charge is unavailable."],
+  ["denied", () => new HttpResponse(null, { status: 403 }), "You do not have access to this appointment charge."],
+  ["already invoiced", () => reply({ ...charge, state: "not_billable", service: null, amount: null, currency: null }),
+    "Already invoiced"],
+  ["unexpected private field", () => reply({ ...charge, patient: PAT }), "Appointment charge is unavailable."],
+  ["unexpected envelope field", () => HttpResponse.json({ message: charge, patient: PAT }), "Appointment charge is unavailable."],
+  ["wrong reference", () => reply({ ...charge, appointment: "OTHER" }), "Appointment charge is unavailable."],
+  ["invalid date", () => reply({ ...charge, date: "2026-02-30" }), "Appointment charge is unavailable."],
+  ["noncanonical status", () => reply({ ...charge, status: "Open" }), "Appointment charge is unavailable."],
+  ["noncanonical currency", () => reply({ ...charge, currency: "thb" }), "Appointment charge is unavailable."],
+  ["empty service", () => reply({ ...charge, service: " " }), "Appointment charge is unavailable."],
+  ["nonpositive amount", () => reply({ ...charge, amount: 0 }), "Appointment charge is unavailable."],
+  ["non-finite amount", () => new HttpResponse(JSON.stringify({ message: charge }).replace('"amount":100', '"amount":1e999')),
+    "Appointment charge is unavailable."],
+  ["string amount", () => reply({ ...charge, amount: "100" }), "Appointment charge is unavailable."],
+  ["non-chargeable with price", () => reply({ ...charge, state: "not_billable" }), "Appointment charge is unavailable."],
+] as const)("renders appointment charge %s without disclosing charge details", async (_name, response, message) => {
+  server.use(
+    http.get(NATIVE_BOOTSTRAP, () => enrolledSession("DOC")),
+    http.get(`${METHOD}open_for_appointment`, () => new HttpResponse(null, { status: 417 })),
+    http.get(`${METHOD}open_billing_for_appointment`, () => reply({ appointment: APT })),
+    http.get(BILLING_PREVIEW, response),
+  );
   renderWithDataRouter(appRoutes, { initialEntries: [ROUTES.linkedVisit(APT)], role: "DOC", sessionMode: "live" });
-  expect(await screen.findByRole("button", { name: "Visit invoice" })).toBeVisible();
-  expect(refs).toEqual([APT]);
-  expect(screen.queryByText(note.text)).not.toBeInTheDocument();
-  expect(screen.queryByRole("button", { name: "Save draft" })).not.toBeInTheDocument();
+  const review = within(await screen.findByRole("region", { name: CHARGE_TITLE }));
+  expect(await review.findByText(message)).toBeVisible();
+  expect(review.queryByText(/THB|UAT-1129-CONSULT|PAT-REAL/)).not.toBeInTheDocument();
+  expect(review.queryByRole("button")).not.toBeInTheDocument();
+});
+
+it("uses the returned currency and Thai copy for a closed appointment charge", async () => {
+  localStorage.setItem(LOCALE_KEY, "th");
+  server.use(
+    http.get(NATIVE_BOOTSTRAP, () => enrolledSession("DOC")),
+    http.get(`${METHOD}open_for_appointment`, () => new HttpResponse(null, { status: 417 })),
+    http.get(`${METHOD}open_billing_for_appointment`, () => reply({ appointment: APT })),
+    http.get(BILLING_PREVIEW, () => reply({ ...charge, status: "Closed", currency: "EUR", amount: 125.125 })),
+  );
+  renderWithDataRouter(appRoutes, { initialEntries: [ROUTES.linkedVisit(APT)], role: "DOC", sessionMode: "live" });
+  const review = within(await screen.findByRole("region", { name: "ค่าบริการสำหรับนัดหมาย" }));
+  expect(await review.findByText(/EUR\s+125\.125/)).toBeVisible();
+  expect(review.getByText("ค่าตรวจแพทย์ที่กำหนดไว้")).toBeVisible();
+  expect(review.getByText("ปิดแล้ว")).toBeVisible();
+  expect(review.queryByText(/THB|฿/)).not.toBeInTheDocument();
+});
+
+it("shows already invoiced without a fee in Thai", async () => {
+  localStorage.setItem(LOCALE_KEY, "th");
+  server.use(
+    http.get(NATIVE_BOOTSTRAP, () => enrolledSession("DOC")),
+    http.get(`${METHOD}open_for_appointment`, () => new HttpResponse(null, { status: 417 })),
+    http.get(`${METHOD}open_billing_for_appointment`, () => reply({ appointment: APT })),
+    http.get(BILLING_PREVIEW, () => reply({ ...charge, state: "not_billable", service: null, amount: null, currency: null })),
+  );
+  renderWithDataRouter(appRoutes, { initialEntries: [ROUTES.linkedVisit(APT)], role: "DOC", sessionMode: "live" });
+  const review = within(await screen.findByRole("region", { name: "ค่าบริการสำหรับนัดหมาย" }));
+  expect(await review.findByText("ออกใบแจ้งหนี้แล้ว")).toBeVisible();
+  expect(review.queryByText(/ค่าตรวจแพทย์ที่กำหนดไว้|THB|฿/)).not.toBeInTheDocument();
 });
 
 it("does not show billing when an alias response names another appointment", async () => {
   const reads = vi.fn();
+  const previews = vi.fn();
   server.use(
     http.get(NATIVE_BOOTSTRAP, () => enrolledSession("DOC")),
     http.get(`${METHOD}open_for_appointment`, () => new HttpResponse(null, { status: 417 })),
@@ -106,11 +201,13 @@ it("does not show billing when an alias response names another appointment", asy
       reads();
       return reply({ appointment: APT });
     }),
+    http.get(BILLING_PREVIEW, previews),
   );
   renderWithDataRouter(appRoutes, { initialEntries: [ROUTES.linkedVisit(REF)], role: "DOC", sessionMode: "live" });
   await waitFor(() => expect(reads).toHaveBeenCalledTimes(1));
   expect(await screen.findByText("This encounter is unavailable.")).toBeVisible();
-  await expect(screen.findByRole("button", { name: "Visit invoice" }, { timeout: 300 })).rejects.toThrow();
+  await expect(screen.findByRole("region", { name: CHARGE_TITLE }, { timeout: 300 })).rejects.toThrow();
+  expect(previews).not.toHaveBeenCalled();
 });
 
 function CachedClinicalWorkspace({ generation }: { generation: number }) {
@@ -128,22 +225,26 @@ it("waits for fresh clinical identity before showing billing on an explicit enco
   let release!: () => void;
   const delayed = new Promise<void>((resolve) => { release = resolve; });
   const billingReads = vi.fn();
+  const previews = vi.fn(() => reply(charge));
   server.use(
     http.get(NATIVE_BOOTSTRAP, () => enrolledSession("DOC")),
     http.get(`${METHOD}open_for_appointment`, async () => { await delayed; return reply(draft); }),
     http.get(`${METHOD}open_billing_for_appointment`, () => { billingReads(); return reply({ appointment: APT }); }),
+    http.get(BILLING_PREVIEW, previews),
   );
   renderWithDataRouter([{ path: "/test", element: <WaitForEnrolledSession /> }],
     { initialEntries: ["/test"], role: "DOC", sessionMode: "live" });
   await waitFor(() => expect(billingReads).toHaveBeenCalledTimes(1));
-  await expect(screen.findByRole("button", { name: "Visit invoice" }, { timeout: 300 })).rejects.toThrow();
+  await expect(screen.findByRole("region", { name: CHARGE_TITLE }, { timeout: 300 })).rejects.toThrow();
+  expect(previews).not.toHaveBeenCalled();
   await act(async () => { release(); await delayed; });
-  expect(await screen.findByRole("button", { name: "Visit invoice" })).toBeVisible();
+  expect(await screen.findByText(/THB\s+100\.00/)).toBeVisible();
 });
 
 it.each(["denied", "malformed", "mismatched encounter", "non-doctor"] as const)(
   "does not expose billing for %s", async (scenario) => {
     const reads = vi.fn();
+    const previews = vi.fn();
     const role = scenario === "non-doctor" ? "REC" : "DOC";
     server.use(
       http.get(NATIVE_BOOTSTRAP, () => enrolledSession(role)),
@@ -153,6 +254,7 @@ it.each(["denied", "malformed", "mismatched encounter", "non-doctor"] as const)(
         return scenario === "denied" ? new HttpResponse(null, { status: 417 }) :
           reply(scenario === "malformed" ? { appointment: APT, notes: [note] } : { appointment: APT });
       }),
+      http.get(BILLING_PREVIEW, previews),
     );
     const route = `${ROUTES.visit(scenario === "mismatched encounter" ? "OTHER" : ENC)}?appointment_ref=${APT}`;
     renderWithDataRouter(appRoutes, { initialEntries: [route], role, sessionMode: "live" });
@@ -163,23 +265,29 @@ it.each(["denied", "malformed", "mismatched encounter", "non-doctor"] as const)(
       await waitFor(() => expect(reads).toHaveBeenCalledTimes(1));
       await screen.findByText(scenario === "mismatched encounter" ? "Encounter could not be loaded." : PAT);
     }
-    expect(screen.queryByRole("button", { name: "Visit invoice" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: CHARGE_TITLE })).not.toBeInTheDocument();
+    expect(previews).not.toHaveBeenCalled();
   },
 );
 
-it("discards delayed billing after navigating to another appointment", async () => {
+it("aborts a delayed charge preview when navigating to another appointment", async () => {
   let release!: () => void;
   const delayed = new Promise<void>((resolve) => { release = resolve; });
   const reads = vi.fn();
+  let signal: AbortSignal | undefined;
   server.use(
     http.get(NATIVE_BOOTSTRAP, () => enrolledSession("DOC")),
     http.get(`${METHOD}open_for_appointment`, () => new HttpResponse(null, { status: 417 })),
-    http.get(`${METHOD}open_billing_for_appointment`, async ({ request }) => {
+    http.get(`${METHOD}open_billing_for_appointment`, ({ request }) => {
+      return reply({ appointment: new URL(request.url).searchParams.get("appointment_ref") });
+    }),
+    http.get(BILLING_PREVIEW, async ({ request }) => {
       const ref = new URL(request.url).searchParams.get("appointment_ref");
       reads(ref);
       if (ref === APT) {
+        signal = request.signal;
         await delayed;
-        return reply({ appointment: APT });
+        return reply(charge);
       }
       return new HttpResponse(null, { status: 417 });
     }),
@@ -188,8 +296,51 @@ it("discards delayed billing after navigating to another appointment", async () 
   await waitFor(() => expect(reads).toHaveBeenCalledWith(APT));
   await act(async () => { await page.router.navigate(ROUTES.linkedVisit("OTHER-APT")); });
   await waitFor(() => expect(reads).toHaveBeenCalledWith("OTHER-APT"));
+  expect(signal?.aborted).toBe(true);
   await act(async () => { release(); await delayed; });
-  expect(screen.queryByRole("button", { name: "Visit invoice" })).not.toBeInTheDocument();
+  expect(await screen.findByText("Appointment charge is unavailable.")).toBeVisible();
+  expect(screen.queryByText(charge.service)).not.toBeInTheDocument();
+});
+
+function ChargeEpochWorkspace() {
+  const { status, refresh } = useSession();
+  if (status !== "authenticated") return null;
+  return <>
+    <button type="button" onClick={() => void refresh()}>Refresh session</button>
+    <LinkedVisitWorkspace appointmentRef={APT} encounterId={null} />
+  </>;
+}
+
+it("aborts the charge preview and reads again under a new session epoch", async () => {
+  let epoch = "native-epoch";
+  let release!: () => void;
+  const delayed = new Promise<void>((resolve) => { release = resolve; });
+  let oldSignal: AbortSignal | undefined;
+  server.use(
+    http.get(NATIVE_BOOTSTRAP, () => enrolledSession("DOC", epoch)),
+    http.get(`${METHOD}open_for_appointment`, () => new HttpResponse(null, { status: 417 })),
+    http.get(`${METHOD}open_billing_for_appointment`, () => reply({ appointment: APT })),
+    http.get(BILLING_PREVIEW, async ({ request }) => {
+      if (request.headers.get("X-Clinic-Session-Epoch") === "native-epoch") {
+        oldSignal = request.signal;
+        await delayed;
+        return reply(charge);
+      }
+      return reply({ ...charge, service: "CURRENT-SERVICE", amount: 200 });
+    }),
+  );
+  renderWithDataRouter([{ path: "/test", element: <ChargeEpochWorkspace /> }],
+    { initialEntries: ["/test"], role: "DOC", sessionMode: "live" });
+  try {
+    await waitFor(() => expect(oldSignal).toBeDefined());
+    epoch = "new-epoch";
+    fireEvent.click(screen.getByRole("button", { name: "Refresh session" }));
+    expect(await screen.findByText("CURRENT-SERVICE")).toBeVisible();
+    expect(oldSignal?.aborted).toBe(true);
+  } finally {
+    await act(async () => { release(); await delayed; });
+  }
+  expect(screen.queryByText(charge.service)).not.toBeInTheDocument();
 });
 
 it("preserves legacy reception encounter launch for an Open nonfixture appointment", async () => {
@@ -695,9 +846,11 @@ it.each([["DOC", true], ["REC", false], ["PHA", false]] as const)(
   "gates visit billing on the Doctor workspace for %s on a native linked visit",
   async (role, billing) => {
     const billingReads = vi.fn();
+    const previews = vi.fn();
     server.use(
       http.get(NATIVE_BOOTSTRAP, () => nativeSession(role, { "read.patient": "enabled", "read.appointment": "read_only" })),
       http.get(`${METHOD}open_for_appointment`, () => reply(draft)),
+      http.get(BILLING_PREVIEW, previews),
       http.get(NOTE_READ, ({ request }) => {
         const doctype = new URL(request.url).searchParams.get("doctype");
         if (doctype === "Patient Appointment" || doctype === "Patient") billingReads(doctype);
@@ -709,6 +862,7 @@ it.each([["DOC", true], ["REC", false], ["PHA", false]] as const)(
     if (billing) expect(screen.getByRole("button", { name: "Visit invoice" })).toBeVisible();
     else expect(screen.queryByRole("button", { name: "Visit invoice" })).not.toBeInTheDocument();
     expect(billingReads).not.toHaveBeenCalled();
+    expect(previews).not.toHaveBeenCalled();
   },
 );
 

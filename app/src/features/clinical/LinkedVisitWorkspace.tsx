@@ -25,6 +25,7 @@ import { nativeVisitAnnotationCallbacks } from "../../transport/native/visit-ann
 import { StatePanel } from "../../ui/StatePanel";
 import { useLiveAppointment } from "../appointments/live-appointment";
 import { EncounterLayout, EncounterReadFailure, EncounterStatus, SavedTerms } from "./ApprovedVisitWorkspace";
+import { AppointmentChargeReview } from "./AppointmentChargeReview";
 import { LinkedVisitInvoice } from "./LinkedVisitInvoice";
 import { FormattedNoteEditor, FormattedNotePreview } from "./LinkedFormattedNote";
 import { LinkedPrescriptions, prescriptionChange, type PrescriptionDraft, PrescriptionRecovery } from "./LinkedPrescriptions";
@@ -171,19 +172,22 @@ export function LinkedVisitWorkspace({ appointmentRef, encounterId, annotationCa
   const billingAppointment = enrolledDoctor && billing.isFetchedAfterMount && billing.isSuccess &&
     (encounterId === null || (query.isSuccess && query.isFetchedAfterMount)) &&
     (!query.isSuccess || query.data.context.appointment === billing.data) ? billing.data : null;
-  const invoice = billingAppointment ? <LinkedVisitInvoice appointment={billingAppointment} /> : null;
+  const chargeScope = JSON.stringify([authGeneration, session?.sessionEpoch, appointmentRef, encounterId]);
+  const charge = billingAppointment
+    ? <AppointmentChargeReview key={chargeScope} scope={chargeScope} appointment={billingAppointment} />
+    : null;
   if (query.isError) {
     // A native validation refusal does not identify which linked prerequisite
     // failed. Do not infer status or access, or issue another read to guess.
     if (query.error.code === "VALIDATION")
-      return <><StatePanel kind="error" title={t("workspace.linkedEncounterUnavailable")} />{invoice}</>;
-    return <><EncounterReadFailure error={query.error} onRetry={() => void query.refetch()} />{invoice}</>;
+      return <><StatePanel kind="error" title={t("workspace.linkedEncounterUnavailable")} />{charge}</>;
+    return <><EncounterReadFailure error={query.error} onRetry={() => void query.refetch()} />{charge}</>;
   }
-  if (!query.data || !query.isFetchedAfterMount) return <><StatePanel kind="loading" title={t("common.loading")} />{invoice}</>;
+  if (!query.data || !query.isFetchedAfterMount) return <><StatePanel kind="loading" title={t("common.loading")} />{charge}</>;
   if (encounterId === null && query.data.encounter) {
     return <Navigate replace to={ROUTES.linkedVisit(appointmentRef, query.data.encounter.id)} />;
   }
-  return <><LinkedVisit initial={query.data} appointmentRef={appointmentRef} annotationCallbacks={annotationCallbacks} />{invoice}</>;
+  return <><LinkedVisit initial={query.data} appointmentRef={appointmentRef} annotationCallbacks={annotationCallbacks} />{charge}</>;
 }
 
 type NoteEdit = {
