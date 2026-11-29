@@ -19,6 +19,12 @@ const METHOD = "/api/method/clinic_ui.api.encounters.";
 const BILLING_PREVIEW = `${METHOD}billing_preview_for_appointment`;
 const CHARGE_DETAIL = `${METHOD}charge_detail_for_appointment`;
 const CHARGE_TITLE = "Consultation fee estimate";
+const RX_REVIEW_REQUIRED = "All saved prescriptions must be available for review before this encounter can be submitted in Clinic.";
+const PROCEDURE_REVIEW_REQUIRED = "All procedure records must be available for review before submitting in Clinic.";
+const SUBMIT_UNAVAILABLE = "This encounter can’t be submitted in Clinic right now.";
+function expectNoDeskLink() {
+  expect(screen.getAllByRole("link").some((link) => /(?:^|\/)desk(?:\/|$)/i.test(link.getAttribute("href") ?? ""))).toBe(false);
+}
 const APPOINTMENT_VIEW = "/api/method/clinic_ui.api.appointments.view";
 const NOTES_LIST = "/api/method/frappe.client.get_list";
 const NOTE_READ = "/api/method/frappe.client.get";
@@ -202,7 +208,7 @@ it("shows restricted prescription identities without controls, dosage or issuanc
     "This encounter can’t be submitted here because some saved prescription details are restricted. A clinician with access must review them first.");
   await userEvent.setup().click(submit);
   expect(screen.queryByRole("button", { name: "Confirm submission" })).not.toBeInTheDocument();
-  expect(screen.queryByRole("link", { name: "Open encounter in Marley" })).not.toBeInTheDocument();
+  expectNoDeskLink();
   expect(writes).not.toHaveBeenCalled();
 });
 
@@ -213,8 +219,10 @@ it("denies submit when the server explicitly refuses in a legacy Doctor session"
     http.post(`${METHOD}complete_linked`, write),
   );
   setup(canonical, "DOC");
-  expect(await screen.findByText("This encounter can’t be submitted in Clinic right now.")).toBeVisible();
-  expect(screen.queryByRole("button", { name: "Review & submit" })).not.toBeInTheDocument();
+  const submit = await screen.findByRole("button", { name: "Review & submit" });
+  expect(submit).toBeDisabled();
+  expect(submit).toHaveAccessibleDescription(SUBMIT_UNAVAILABLE);
+  expectNoDeskLink();
   expect(write).not.toHaveBeenCalled();
 });
 
@@ -784,7 +792,10 @@ it("fails closed when an older linked response omits procedures", async () => {
   setup(canonical, "DOC");
   expect(await screen.findByText("Procedure records are unavailable here.")).toBeVisible();
   expect(screen.getByText(note.text)).toBeVisible();
-  expect(screen.queryByRole("button", { name: /add procedure|review & submit/i })).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Add procedure" })).not.toBeInTheDocument();
+  const submit = screen.getByRole("button", { name: "Review & submit" });
+  expect(submit).toBeDisabled();
+  expect(submit).toHaveAccessibleDescription(PROCEDURE_REVIEW_REQUIRED);
   expect(lookup).not.toHaveBeenCalled();
 });
 
@@ -809,8 +820,10 @@ it("allows an enrolled Doctor to save procedure rows but not submit", async () =
   await user.click(await screen.findByRole("button", { name: choiceText(pearlFacial) }));
   await user.click(screen.getByRole("button", { name: "Save draft" }));
   expect(await screen.findByText("No linked service request.")).toBeVisible();
-  expect(screen.getByText("This encounter can’t be submitted in Clinic right now.")).toBeVisible();
-  expect(screen.queryByRole("button", { name: "Review & submit" })).not.toBeInTheDocument();
+  const action = screen.getByRole("button", { name: "Review & submit" });
+  expect(action).toBeDisabled();
+  expect(action).toHaveAccessibleDescription(SUBMIT_UNAVAILABLE);
+  expectNoDeskLink();
   expect(save).toHaveBeenCalledWith({
     appointment_ref: REF, expected_version: VERSION, clinical: { procedures: [pearlFacial.id] },
   });
@@ -880,6 +893,7 @@ it("enrolled issuance requires saving dirty edits and explicitly confirming mixe
   try {
     const submit = await screen.findByRole("button", { name: "Review & submit" });
     expect(submit).toBeEnabled();
+    expectNoDeskLink();
     await user.click(screen.getByRole("button", { name: "Add procedure" }));
     await user.click(await screen.findByRole("button", { name: choiceText(velvetMask) }));
     expect(submit).toBeDisabled();
@@ -899,8 +913,9 @@ it("enrolled issuance requires saving dirty edits and explicitly confirming mixe
     expect(review.getByText(enrolledDraft.medications.items[0]!.drug_code!)).toBeVisible();
     expect(review.getByText(enrolledProcedure.procedure)).toBeVisible();
     expect(review.getByText(addedProcedure.procedure)).toBeVisible();
-    expect(screen.getByText("Marley can issue prescription orders when you submit this encounter.")).toBeVisible();
-    expect(screen.getByText("Marley can issue procedure requests when you submit. This does not mark procedures as performed.")).toBeVisible();
+    expect(screen.getByText("Submitting can issue prescription orders.")).toBeVisible();
+    expect(screen.getByText("Submitting can issue procedure requests. It does not mark procedures as performed.")).toBeVisible();
+    expectNoDeskLink();
     expect(submitted).not.toHaveBeenCalled();
 
     const confirm = screen.getByRole("button", { name: "Confirm submission" });
@@ -922,12 +937,15 @@ it("enrolled issuance requires saving dirty edits and explicitly confirming mixe
 });
 
 it.each([
-  ["absent capability", { ...enrolledDraft, can_issue: undefined }],
-  ["false capability", { ...enrolledDraft, can_issue: false }],
-  ["incomplete medications", { ...enrolledDraft, medications: { ...enrolledDraft.medications, complete: false } }],
-  ["incomplete procedures", { ...enrolledDraft, procedures: { ...enrolledDraft.procedures, complete: false } }],
-  ["missing procedures", { ...enrolledDraft, procedures: undefined }],
-])("blocks enrolled issuance with %s", async (_name, record) => {
+  ["absent capability", { ...enrolledDraft, can_issue: undefined }, SUBMIT_UNAVAILABLE],
+  ["false capability", { ...enrolledDraft, can_issue: false }, SUBMIT_UNAVAILABLE],
+  ["incomplete medications", { ...enrolledDraft, medications: { ...enrolledDraft.medications, complete: false } }, RX_REVIEW_REQUIRED],
+  ["unsupported medications", { ...enrolledDraft, can_issue: false, medications: {
+    ...enrolledDraft.medications, items: [{ ...enrolledRx, supported: false }],
+  } }, "Some saved prescriptions use details Clinic cannot submit for this encounter."],
+  ["incomplete procedures", { ...enrolledDraft, procedures: { ...enrolledDraft.procedures, complete: false } }, PROCEDURE_REVIEW_REQUIRED],
+  ["missing procedures", { ...enrolledDraft, procedures: undefined }, PROCEDURE_REVIEW_REQUIRED],
+] as const)("blocks enrolled issuance with %s and explains why in Clinic", async (_name, record, reason) => {
   const submit = vi.fn();
   server.use(
     http.get(`${METHOD}open_for_appointment`, () => reply(record)),
@@ -935,7 +953,11 @@ it.each([
   );
   setupEnrolledIssuance();
   expect(await screen.findByRole("button", { name: "Save draft" })).toBeVisible();
-  expect(screen.queryByRole("button", { name: "Review & submit" })).not.toBeInTheDocument();
+  const blocked = screen.getByRole("button", { name: "Review & submit" });
+  expect(blocked).toBeDisabled();
+  expect(blocked).toHaveAccessibleDescription(reason);
+  expectNoDeskLink();
+  await userEvent.setup().click(blocked);
   expect(screen.queryByRole("button", { name: "Confirm submission" })).not.toBeInTheDocument();
   expect(submit).not.toHaveBeenCalled();
 });
@@ -994,7 +1016,7 @@ it("renders procedure issuance only from the legacy submit response", async () =
   const procedures = within(await screen.findByRole("region", { name: "Procedures" }));
   expect(procedures.queryByText("Issued")).not.toBeInTheDocument();
   await user.click(screen.getByRole("button", { name: "Review & submit" }));
-  expect(screen.getByText("Marley can issue procedure requests when you submit. This does not mark procedures as performed.")).toBeVisible();
+  expect(screen.getByText("Submitting can issue procedure requests. It does not mark procedures as performed.")).toBeVisible();
   expect(procedures.getByRole("button", { name: "Add procedure" })).toBeDisabled();
   await user.click(screen.getByRole("button", { name: "Confirm submission" }));
   expect(await procedures.findByText("Issued")).toBeVisible();
@@ -1246,7 +1268,7 @@ it("selects native prescription masters, adds to the draft, and submits once wit
   }]]);
   expect(screen.queryByText("MR-NATIVE-1")).not.toBeInTheDocument();
   await user.click(screen.getByRole("button", { name: "Review & submit" }));
-  expect(screen.getByText("Marley can issue prescription orders when you submit this encounter.")).toBeVisible();
+  expect(screen.getByText("Submitting can issue prescription orders.")).toBeVisible();
   const confirm = screen.getByRole("button", { name: "Confirm submission" });
   act(() => { fireEvent.click(confirm); fireEvent.click(confirm); });
   expect(await screen.findByText("MR-NATIVE-1")).toBeVisible();
@@ -1304,10 +1326,11 @@ it.each(["unavailable", "truncated"] as const)("does not present %s prescription
     expect(screen.queryByText("No prescriptions recorded.")).not.toBeInTheDocument();
     if (state === "unavailable") expect(screen.queryByRole("button", { name: "Add prescription" })).not.toBeInTheDocument();
     else expect(screen.getByText("ITEM-1")).toBeVisible();
-    expect(screen.queryByRole("button", { name: "Review & submit" })).not.toBeInTheDocument();
+    const submit = screen.getByRole("button", { name: "Review & submit" });
+    expect(submit).toBeDisabled();
+    expect(submit).toHaveAccessibleDescription(RX_REVIEW_REQUIRED);
     expect(screen.queryByRole("button", { name: "Confirm submission" })).not.toBeInTheDocument();
-    expect(screen.getByRole("link", { name: "Open encounter in Marley" })).toHaveAttribute("href", `/desk/patient-encounter/${ENC}`);
-    expect(screen.getByText("Review all prescriptions and complete this encounter in Marley.")).toBeVisible();
+    expectNoDeskLink();
     expect(posts.posts).toEqual([]);
   } finally {
     posts.stop();
@@ -1342,15 +1365,18 @@ it("blocks prescription save when replacement text has not been selected and res
   }
 });
 
-it("routes the native prescription review link to the encoded authoritative encounter", async () => {
+it("keeps blocked prescription review in Clinic when an encounter id contains route delimiters", async () => {
   const id = "ENC?native#exact";
   server.use(http.get(`${METHOD}open_for_appointment`, () => reply({
     ...draft, encounter: { ...encounter, id },
     medications: { state: "unavailable", complete: false, items: [] },
   })));
-  setup(ROUTES.linkedVisit(REF, id));
-  expect(await screen.findByRole("link", { name: "Open encounter in Marley" }))
-    .toHaveAttribute("href", "/desk/patient-encounter/ENC%3Fnative%23exact");
+  const { router } = setup(ROUTES.linkedVisit(REF, id), "DOC");
+  const submit = await screen.findByRole("button", { name: "Review & submit" });
+  expect(submit).toBeDisabled();
+  expect(submit).toHaveAccessibleDescription(RX_REVIEW_REQUIRED);
+  expectNoDeskLink();
+  expect(router.state.location.pathname).toBe(ROUTES.visit(id));
 });
 
 it("shows denied prescription lookup honestly without a fallback catalog or free-text selection", async () => {
@@ -2048,7 +2074,7 @@ it("does not treat an indistinguishable new note as proof of an ambiguous save",
   expect(screen.queryByText("Draft saved.")).not.toBeInTheDocument();
   page.unmount();
   setup(canonical);
-  expect(await screen.findByText("The save is not confirmed. Verify the encounter in Marley before making further changes.")).toBeVisible();
+  expect(await screen.findByText("The save is not confirmed. Check the encounter status in Clinic before making further changes.")).toBeVisible();
   expect(get).toHaveBeenCalledTimes(4);
   expect(screen.queryByRole("button", { name: /save draft|review & submit/i })).not.toBeInTheDocument();
   expect(screen.queryByRole("textbox", { name: "Visit narrative" })).not.toBeInTheDocument();
@@ -2174,7 +2200,7 @@ it.each(["unchanged", "unsupported"] as const)("does not send a note update for 
     expect(screen.getByRole("textbox", { name: "Visit narrative" })).toHaveTextContent("Review");
     expect(screen.getByRole("button", { name: "Save draft" })).toBeDisabled();
   } else {
-    expect(screen.getByText("Formatted note shown as text. Edit it in Marley to preserve formatting.")).toBeVisible();
+    expect(screen.getByText("This formatted note is shown as text. Editing is unavailable in Clinic so the original formatting is preserved.")).toBeVisible();
     expect(screen.queryByRole("button", { name: "Edit note NOTE-1" })).not.toBeInTheDocument();
     expect(screen.queryByRole("link", { name: "link" })).not.toBeInTheDocument();
     expect(screen.queryByText("HIDDEN")).not.toBeInTheDocument();

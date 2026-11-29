@@ -210,17 +210,6 @@ function clearPending(key: string) {
   catch { /* Leave a conservative lock if storage becomes unavailable. */ }
 }
 
-function deskEncounterHref(id: string): string | null {
-  if (id === "." || id === "..") return null;
-  try {
-    // Desk reserves the slug route's "view" segment; its explicit Form route
-    // uses the same native doctype without the list-view ambiguity.
-    return id === "view" ? "/desk/Form/Patient%20Encounter/view" : `/desk/patient-encounter/${encodeURIComponent(id)}`;
-  } catch {
-    return null;
-  }
-}
-
 function LinkedVisit({ initial, appointmentRef, enrolledDoctor, annotationCallbacks }: {
   initial: LinkedEncounter; appointmentRef: string; enrolledDoctor: boolean; annotationCallbacks?: VisitAnnotationCallbacks;
 }) {
@@ -288,14 +277,17 @@ function LinkedVisit({ initial, appointmentRef, enrolledDoctor, annotationCallba
     ? identity.data : null;
   const completed = encounter?.docstatus === 1;
   const canReviewPrescriptions = medications.state === "available" && medications.complete;
-  const restrictedPrescriptions = medications.state === "unavailable" && Boolean(medications.display_items);
   const canReviewProcedures = procedures.state === "available" && procedures.complete;
   const legacySubmit = status === "authenticated" && session?.mode === "live" && session.eligibleWorkspaces === undefined;
   const issueAllowed = record.can_issue !== false && (legacySubmit || (enrolledDoctor && record.can_issue === true));
-  const canSubmit = encounter?.docstatus === 0 && issueAllowed && canReviewPrescriptions && canReviewProcedures;
-  const reviewRestricted = encounter?.docstatus === 0 && restrictedPrescriptions;
-  const showDeskFallback = !canReviewPrescriptions && !restrictedPrescriptions;
-  const deskHref = encounter && showDeskFallback ? deskEncounterHref(encounter.id) : null;
+  const savedDraft = encounter?.docstatus === 0;
+  const canSubmit = savedDraft && issueAllowed && canReviewPrescriptions && canReviewProcedures;
+  const unsupportedPrescriptions = record.can_issue === false &&
+    medications.items.some((row) => !row.supported && !row.medication_request);
+  const submitBlockReason = !savedDraft || canSubmit ? null :
+    !canReviewPrescriptions ? medications.display_items ? "linkedRx.restrictedSubmit" : "linkedRx.reviewBeforeSubmit" :
+      !canReviewProcedures ? "linkedProcedure.reviewBeforeSubmit" :
+        unsupportedPrescriptions ? "linkedRx.unsupportedSubmit" : "linkedProcedure.submitUnavailable";
   useEffect(() => {
     if (confirm) confirmation.current?.focus();
     else if (completed && initial.encounter?.docstatus === 0) patientHeading.current?.focus();
@@ -691,17 +683,17 @@ function LinkedVisit({ initial, appointmentRef, enrolledDoctor, annotationCallba
               <div className="linked-visit-actionstatus">
                 <p>{t(dirty ? "linkedWorkspace.unsavedChanges" : encounter ? "linkedWorkspace.upToDate" : "linkedWorkspace.notSaved")}</p>
                 {encounter && canSubmit && dirty && <p className="pc-note" id={`${confirmLabel}-dirty`}>{t("linkedEncounter.saveBeforeSubmit")}</p>}
-                {reviewRestricted && <p className="pc-note linked-treatment-submit-reason" id={`${confirmLabel}-restricted`}>
-                  {t("linkedRx.restrictedSubmit")}
+                {submitBlockReason && <p className="pc-note linked-treatment-submit-reason" id={`${confirmLabel}-blocked`}>
+                  {t(submitBlockReason)}
                 </p>}
               </div>
               <div className="pc-row">
                 <Button variant={canSubmit && !dirty ? "secondary" : "primary"} disabled={locked || cannotSave || attachmentBlocked}
                   aria-describedby={attachmentBlocked ? `${confirmLabel}-attachment` : undefined}
                   onClick={() => persist("save")}>{t(busy === "save" ? "linkedEncounter.saving" : "linkedEncounter.save")}</Button>
-                {(canSubmit || reviewRestricted) && <Button id={`${confirmLabel}-trigger`} variant={dirty || !canSubmit ? "secondary" : "primary"}
+                {savedDraft && <Button id={`${confirmLabel}-trigger`} variant={dirty || !canSubmit ? "secondary" : "primary"}
                   aria-describedby={[canSubmit && dirty && `${confirmLabel}-dirty`, attachmentBlocked && `${confirmLabel}-attachment`,
-                    reviewRestricted && `${confirmLabel}-restricted`]
+                    submitBlockReason && `${confirmLabel}-blocked`]
                     .filter(Boolean).join(" ") || undefined}
                   disabled={!canSubmit || locked || dirty || attachmentBlocked} onClick={() => setConfirm(true)}>
                   {t("linkedEncounter.submit")}
@@ -709,13 +701,6 @@ function LinkedVisit({ initial, appointmentRef, enrolledDoctor, annotationCallba
               </div>
             </div>
           </>}
-          {!completed && encounter && showDeskFallback && <div className="visit-preview-stack">
-            <p className="pc-note">{t("linkedRx.completeInMarley")}</p>
-            {deskHref && <div><a className="pc-button pc-button--secondary" href={deskHref}>{t("linkedRx.openInMarley")}</a></div>}
-          </div>}
-          {!completed && encounter && (!issueAllowed || !canReviewProcedures) && <p className="pc-note">
-            {t(!issueAllowed ? "linkedProcedure.submitUnavailable" : "linkedProcedure.reviewBeforeSubmit")}
-          </p>}
         </div>
       )}
     </div>
