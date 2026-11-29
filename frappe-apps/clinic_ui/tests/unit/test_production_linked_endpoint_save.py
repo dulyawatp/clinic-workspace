@@ -1,11 +1,11 @@
 import unittest
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 from clinic_ui.endpoints import linked_encounter
 
 
-class ProductionLinkedEndpointSaveTest(unittest.TestCase):
+class ProductionLinkedEndpointSaveBase(unittest.TestCase):
     def setUp(self):
         self.gateway = Mock()
         self.gateway.setting.return_value = True
@@ -27,6 +27,8 @@ class ProductionLinkedEndpointSaveTest(unittest.TestCase):
         self.addCleanup(lambda: [p.stop() for p in reversed(self.patches)])
         self.gateway.frappe.get_doc.return_value = self.appointment
 
+
+class ProductionLinkedEndpointSaveTest(ProductionLinkedEndpointSaveBase):
     def test_saves_once_and_projects_actual_saved_document_after_revalidation(self):
         self.assertIs(linked_encounter.save_linked(self.gateway, self.payload), self.projected)
         self.auth.assert_called_once_with(self.gateway, frozenset({"DOC"}))
@@ -35,6 +37,35 @@ class ProductionLinkedEndpointSaveTest(unittest.TestCase):
         self.assertEqual(self.read.call_count, 2)
         self.gateway.frappe.get_doc.assert_called_once_with("Patient Appointment", "APT-1", for_update=True)
         self.project.assert_called_once_with(self.gateway, self.context, "opaque", self.saved)
+
+    def test_valid_medications_reach_the_enrolled_locked_save(self):
+        medications = {"add": [{
+            "medication": "FICTIONAL-SKINCARE", "drug_code": "FACIAL-SERUM",
+            "dosage": "FICTIONAL-DOSE", "period": "FICTIONAL-PERIOD",
+            "dosage_form": "FICTIONAL-FORM",
+        }], "edit": []}
+        clinical = {"medications": medications}
+        self.assertIs(linked_encounter.save_linked(
+            self.gateway, {**self.payload, "clinical": clinical}
+        ), self.projected)
+        self.save.assert_called_once_with(
+            self.gateway, self.appointment, None, self.context, None, clinical
+        )
+
+    def test_enrolled_prescription_choices_use_authenticated_visit_context(self):
+        self.gateway.prescription_choices.return_value = {
+            "items": [{"id": "FACIAL-SERUM", "label": "Fictional facial serum"}],
+            "complete": True,
+        }
+        result = linked_encounter.prescription_choices(
+            self.gateway, "APT-1", "serum", "FICTIONAL-SKINCARE"
+        )
+        self.assertEqual(result, self.gateway.prescription_choices.return_value)
+        self.auth.assert_called_with(self.gateway, frozenset({"DOC"}))
+        self.read.assert_called_once_with(self.gateway, "APT-1", "doctor")
+        self.gateway.prescription_choices.assert_called_once_with(
+            self.context, "serum", "FICTIONAL-SKINCARE"
+        )
 
     def test_unsupported_payload_never_mutates(self):
         for clinical in ({"note": {}}, {"medications": {}}, {"symptoms": [1]}):
@@ -64,6 +95,142 @@ class ProductionLinkedEndpointSaveTest(unittest.TestCase):
                     linked_encounter.save_linked(self.gateway, self.payload)
         self.assertEqual(self.save.call_count, len(cases))
         self.project.assert_not_called()
+
+
+class ProductionLinkedIssueEndpointTest(unittest.TestCase):
+    def setUp(self):
+        self.gateway = Mock()
+        self.actor = SimpleNamespace(user="doctor")
+        self.appointment = SimpleNamespace(name="APT-1")
+        self.encounter = SimpleNamespace(
+            name="ENC-1", modified="enc-v1", docstatus=0
+        )
+        self.context = {
+            "appointment": "APT-1", "patient": "PAT-1",
+            "practitioner": "DOC-1", "status": "Checked In",
+            "_alternative": False,
+        }
+        self.payload = {
+            "appointment_ref": "APT-1", "encounter_id": "ENC-1",
+            "expected_version": "enc-v1",
+        }
+        self.gateway.setting.return_value = True
+        self.gateway.frappe.db.sql.return_value = [
+            {"isolation": "REPEATABLE-READ", "snapshot": 0}
+        ]
+        self.gateway.frappe.get_doc.return_value = self.appointment
+        self.gateway._linked_project_doc.return_value = {
+            "context": {"patient": "PAT-1"}
+        }
+        self.patches = [
+            patch(
+                "clinic_ui.endpoints.linked_encounter.production_read.authorize_if_selected",
+                return_value=(None, self.actor, "DOC"),
+            ),
+            patch(
+                "clinic_ui.runtime.production_linked.lock_current_linked",
+                return_value=(self.appointment, self.encounter),
+            ),
+            patch(
+                "clinic_ui.runtime.production_linked.read_context",
+                return_value=(self.context, "opaque"),
+            ),
+            patch(
+                "clinic_ui.runtime.production_linked_issue.submit_locked_encounter",
+                side_effect=self.submit_native,
+            ),
+        ]
+        self.auth, self.lock, self.read, self.submit = [
+            patcher.start() for patcher in self.patches
+        ]
+        self.addCleanup(lambda: [patcher.stop() for patcher in reversed(self.patches)])
+
+    def submit_native(self, gateway, appointment, encounter, context,
+                      encounter_id, expected_version):
+        encounter.docstatus = 1
+        encounter.modified = "enc-v2"
+        return encounter
+
+    def test_production_issue_gate_denies_before_locks_when_off(self):
+        self.gateway.setting.return_value = False
+        self.gateway.deny.side_effect = PermissionError()
+        with self.assertRaises(PermissionError):
+            linked_encounter.complete_linked(self.gateway, self.payload)
+        self.lock.assert_not_called()
+        self.submit.assert_not_called()
+
+    def test_production_issue_uses_locked_witnessed_encounter_and_projects(self):
+        result = linked_encounter.complete_linked(self.gateway, self.payload)
+        self.auth.assert_called_once_with(
+            self.gateway, frozenset({"DOC"}), strict_selection=True
+        )
+        self.lock.assert_called_once_with(self.gateway, "APT-1")
+        self.assertEqual(self.read.call_count, 2)
+        self.submit.assert_called_once_with(
+            self.gateway, self.appointment, self.encounter,
+            self.context, "ENC-1", "enc-v1",
+        )
+        self.assertEqual(result["context"]["patient"], "opaque")
+
+    def test_stale_encounter_denies_before_native_writer(self):
+        self.encounter.modified = "old-version"
+        with self.assertRaises(linked_encounter.LinkedEncounterError):
+            linked_encounter.complete_linked(self.gateway, self.payload)
+        self.submit.assert_not_called()
+
+    def test_open_enrolled_projection_advertises_issue_only_for_ready_native_draft(self):
+        self.encounter.appointment = "APT-1"
+        self.encounter.patient = "PAT-1"
+        self.encounter.practitioner = "DOC-1"
+        self.encounter.creation = "created"
+        self.encounter.check_permission = Mock()
+        self.gateway.linked_find.return_value = {
+            "id": "ENC-1", "modified": "enc-v1", "docstatus": 0,
+        }
+        self.gateway.frappe.get_doc.return_value = self.encounter
+        self.gateway.linked_project.return_value = {
+            "context": {"patient": "PAT-1"},
+            "encounter": {"id": "ENC-1", "modified": "enc-v1", "docstatus": 0},
+            "medications": {
+                "state": "available", "complete": True,
+                "items": [{"supported": True, "medication_request": None}],
+            },
+            "procedures": {
+                "state": "available", "complete": True, "items": [],
+            },
+        }
+        result = linked_encounter.open_for_appointment(self.gateway, "APT-1")
+        self.assertTrue(result["can_issue"])
+        self.assertEqual(result["context"]["patient"], "opaque")
+        self.assertEqual(
+            self.encounter.check_permission.call_args_list,
+            [call("read"), call("submit")],
+        )
+
+
+class ProductionLinkedEndpointSaveRemainingTests(ProductionLinkedEndpointSaveBase):
+    def test_saved_enrolled_projection_advertises_issue_capability_when_ready(self):
+        saved = SimpleNamespace(
+            name="ENC-1", modified="v2", docstatus=0, creation="created",
+            appointment="APT-1", patient="PAT-1", practitioner="DOC-1",
+            check_permission=Mock(),
+        )
+        self.gateway.setting.return_value = True
+        self.save.return_value = saved
+        self.project.return_value = {
+            "context": {"patient": "opaque"},
+            "encounter": {"id": "ENC-1", "modified": "v2", "docstatus": 0},
+            "medications": {
+                "state": "available", "complete": True,
+                "items": [{"supported": True, "medication_request": None}],
+            },
+            "procedures": {
+                "state": "available", "complete": True, "items": [],
+            },
+        }
+        result = linked_encounter.save_linked(self.gateway, self.payload)
+        self.assertTrue(result["can_issue"])
+        saved.check_permission.assert_called_once_with("submit")
 
     def test_disabled_flag_or_bad_isolation_never_saves(self):
         for flag, profile in [(1, {"isolation": "REPEATABLE-READ", "snapshot": 0}), (True, {"isolation": "READ-COMMITTED", "snapshot": 0}), (True, {"isolation": "REPEATABLE-READ", "snapshot": 1})]:

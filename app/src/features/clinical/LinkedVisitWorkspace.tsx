@@ -29,6 +29,7 @@ import { AppointmentChargeReview } from "./AppointmentChargeReview";
 import { LinkedVisitInvoice } from "./LinkedVisitInvoice";
 import { FormattedNoteEditor, FormattedNotePreview } from "./LinkedFormattedNote";
 import { LinkedPrescriptions, prescriptionChange, type PrescriptionDraft, PrescriptionRecovery } from "./LinkedPrescriptions";
+import { LinkedProcedures, procedureChange, type ProcedureDraft, ProcedureRecovery } from "./LinkedProcedures";
 import { NativeLabReportPanel } from "./NativeLabReports";
 import { NativeVisitPhotos } from "./NativeVisitPhotos";
 import { encodeNoteText, noteContent, notePlainText, type NoteLine, parseFormattedNote, serializeFormattedNote } from "./linked-note-format";
@@ -177,7 +178,8 @@ export function LinkedVisitWorkspace({ appointmentRef, encounterId, annotationCa
   if (encounterId === null && query.data.encounter) {
     return <Navigate replace to={ROUTES.linkedVisit(appointmentRef, query.data.encounter.id)} />;
   }
-  return <><LinkedVisit initial={query.data} appointmentRef={appointmentRef} annotationCallbacks={annotationCallbacks} />{charge}</>;
+  return <><LinkedVisit initial={query.data} appointmentRef={appointmentRef} enrolledDoctor={enrolledDoctor}
+    annotationCallbacks={annotationCallbacks} />{charge}</>;
 }
 
 type NoteEdit = {
@@ -234,8 +236,8 @@ function deskEncounterHref(id: string): string | null {
   }
 }
 
-function LinkedVisit({ initial, appointmentRef, annotationCallbacks }: {
-  initial: LinkedEncounter; appointmentRef: string; annotationCallbacks?: VisitAnnotationCallbacks;
+function LinkedVisit({ initial, appointmentRef, enrolledDoctor, annotationCallbacks }: {
+  initial: LinkedEncounter; appointmentRef: string; enrolledDoctor: boolean; annotationCallbacks?: VisitAnnotationCallbacks;
 }) {
   const { t } = useTranslation();
   const { locale } = useLocale();
@@ -248,6 +250,7 @@ function LinkedVisit({ initial, appointmentRef, annotationCallbacks }: {
   const [clinical, setClinical] = useState<LinkedClinical>({});
   const [edit, setEdit] = useState<NoteEdit | null>(null);
   const [prescriptions, setPrescriptions] = useState<PrescriptionDraft[]>([]);
+  const [procedureDrafts, setProcedureDrafts] = useState<ProcedureDraft[]>([]);
   const [confirm, setConfirm] = useState(false);
   const [busy, setBusy] = useState<Operation | null>(null);
   const saveKey = pendingKey("save", initial.context.appointment);
@@ -271,8 +274,9 @@ function LinkedVisit({ initial, appointmentRef, annotationCallbacks }: {
     if (submitKey && initial.encounter?.docstatus === 1) clearPending(submitKey);
   }, [submitKey, initial.encounter?.docstatus]);
 
-  const { context, encounter, notes, medications } = record;
+  const { context, encounter, notes, medications, procedures } = record;
   const encounterId = encounter?.id;
+  const visitScope = JSON.stringify([authGeneration, session?.sessionEpoch, appointmentRef, encounterId]);
   const appointment = useLiveAppointment(appointmentRef);
   // Confirm the original ref resolves to the same non-fixture native appointment.
   const confirmedNativeAppointment = appointment.isFetchedAfterMount && !appointment.isError &&
@@ -289,6 +293,10 @@ function LinkedVisit({ initial, appointmentRef, annotationCallbacks }: {
     ? identity.data : null;
   const completed = encounter?.docstatus === 1;
   const canReviewPrescriptions = medications.state === "available" && medications.complete;
+  const canReviewProcedures = procedures.state === "available" && procedures.complete;
+  const legacySubmit = status === "authenticated" && session?.mode === "live" && session.eligibleWorkspaces === undefined;
+  const issueAllowed = legacySubmit || (enrolledDoctor && record.can_issue === true);
+  const canSubmit = encounter?.docstatus === 0 && issueAllowed && canReviewPrescriptions && canReviewProcedures;
   const deskHref = encounter && !canReviewPrescriptions ? deskEncounterHref(encounter.id) : null;
   useEffect(() => {
     if (confirm) confirmation.current?.focus();
@@ -300,19 +308,22 @@ function LinkedVisit({ initial, appointmentRef, annotationCallbacks }: {
   const readOnly = completed || recoveryUnavailable;
   const showEmptyComposer = !readOnly && notes.state === "available" && !notes.items.length && notes.next_offset === null;
   const hasClinicalChanges = Object.keys(clinical).length > 0;
-  const dirty = hasClinicalChanges || edit !== null || prescriptions.length > 0;
+  const dirty = hasClinicalChanges || edit !== null || prescriptions.length > 0 || procedureDrafts.length > 0;
   const medication = prescriptions.length ? prescriptionChange(prescriptions, medications) : null;
+  const procedureAdditions = procedureDrafts.length ? procedureChange(procedureDrafts, procedures) : undefined;
   const noteChanged = edit && (edit.rich ? edit.rich.html !== null && edit.rich.html !== edit.rich.baseline :
     edit.text !== (edit.original ? noteContent(edit.original.text).text : ""));
   const saveInput: LinkedClinical = {
     ...clinical,
     ...(medication?.changes && { medications: medication.changes }),
+    ...(procedureAdditions && { procedures: procedureAdditions }),
     ...(noteChanged && { note: {
       id: edit.original?.id ?? null, modified: edit.original?.modified ?? null,
       text: edit.rich?.html ?? encodeNoteText(edit.text),
     } }),
   };
-  const cannotSave = medication?.invalid || (encounter !== null && !hasClinicalChanges && !noteChanged && !medication?.changes) ||
+  const cannotSave = medication?.invalid || procedureAdditions === null ||
+    (encounter !== null && !hasClinicalChanges && !noteChanged && !medication?.changes && !procedureAdditions) ||
     Boolean(edit && ((!edit.rich && !edit.text.trim()) || edit.rich?.html === null || (noteChanged && !edit.text.trim())));
   useBeforeUnload((event) => {
     if ((uncertain?.kind === "save" || busy === "save") && dirty) {
@@ -340,6 +351,7 @@ function LinkedVisit({ initial, appointmentRef, annotationCallbacks }: {
     setClinical({});
     setEdit(null);
     setPrescriptions([]);
+    setProcedureDrafts([]);
     setPageError(false);
     setRecord(next);
     if (next.encounter && (!encounter || next.encounter.docstatus === 1)) {
@@ -372,7 +384,7 @@ function LinkedVisit({ initial, appointmentRef, annotationCallbacks }: {
   }
 
   function persist(kind: Write) {
-    if (readOnly || uncertain || (kind === "submit" && (!encounter || !canReviewPrescriptions || dirty || !confirm))) return;
+    if (readOnly || uncertain || (kind === "submit" && (!encounter || !canSubmit || dirty || !confirm))) return;
     if (kind === "save" && (confirm || cannotSave || (noteChanged && notes.state !== "available"))) return;
     const key = kind === "save" ? saveKey : submitKey;
     if (!key) return;
@@ -436,7 +448,7 @@ function LinkedVisit({ initial, appointmentRef, annotationCallbacks }: {
         if (signal.aborted) return;
         const newer = next.notes;
         const seen = new Set(notes.items.map(({ id }) => id));
-        setRecord({ ...record, notes: newer.state === "unavailable" ? newer : {
+        setRecord({ ...record, can_issue: next.can_issue, notes: newer.state === "unavailable" ? newer : {
           ...newer, items: [...notes.items, ...newer.items.filter(({ id }) => !seen.has(id))],
         } });
         if (newer.state === "unavailable") setEdit(null);
@@ -463,6 +475,7 @@ function LinkedVisit({ initial, appointmentRef, annotationCallbacks }: {
               <label>{t("workspace.narrative")}<textarea readOnly value={edit.text} /></label>
             </div>}
             {prescriptions.length > 0 && <PrescriptionRecovery drafts={prescriptions} />}
+            {procedureDrafts.length > 0 && <ProcedureRecovery drafts={procedureDrafts} />}
           </div>
         )}
       </div>
@@ -566,7 +579,9 @@ function LinkedVisit({ initial, appointmentRef, annotationCallbacks }: {
             </Button></div>)}
           </div>}
         medications={<LinkedPrescriptions medications={medications} drafts={prescriptions} editable={!readOnly}
-          locked={locked} onChange={setPrescriptions} />}
+          appointmentRef={appointmentRef} visitScope={visitScope} locked={locked} onChange={setPrescriptions} />}
+        procedures={<LinkedProcedures procedures={procedures} drafts={procedureDrafts} editable={!readOnly}
+          appointmentRef={appointmentRef} visitScope={visitScope} locked={locked} onChange={setProcedureDrafts} />}
         photos={confirmedNativeAppointment
            ? <NativeVisitPhotos source={{ appointment: context.appointment }} comparison
             drawing={encounter?.docstatus === 0
@@ -581,11 +596,14 @@ function LinkedVisit({ initial, appointmentRef, annotationCallbacks }: {
         <div className="visit-preview-card visit-preview-actions visit-preview-stack">
           {recoveryUnavailable && <p role="alert">{t("linkedEncounter.recoveryUnavailable")}</p>}
           {feedback && <p role={feedback === "linkedEncounter.saved" ? "status" : "alert"}>{t(feedback)}</p>}
-          {confirm && canReviewPrescriptions ? (
+          {confirm && canSubmit ? (
             <div role="group" aria-labelledby={confirmLabel} aria-describedby={`${confirmLabel}-orders`}
               className="visit-preview-stack" ref={confirmation} tabIndex={-1}>
               <p id={confirmLabel}>{t("linkedEncounter.confirmHint")}</p>
-              <p id={`${confirmLabel}-orders`} className="pc-note">{t("linkedRx.submitWarning")}</p>
+              <div id={`${confirmLabel}-orders`} className="visit-preview-stack">
+                <p className="pc-note">{t("linkedRx.submitWarning")}</p>
+                {procedures.items.length > 0 && <p className="pc-note">{t("linkedProcedure.submitWarning")}</p>}
+              </div>
               <div className="pc-row">
                 <Button variant="primary" disabled={Boolean(busy)} onClick={() => persist("submit")}>{t("linkedEncounter.confirm")}</Button>
                 <Button variant="secondary" disabled={Boolean(busy)} onClick={() => setConfirm(false)}>{t("linkedEncounter.back")}</Button>
@@ -596,7 +614,7 @@ function LinkedVisit({ initial, appointmentRef, annotationCallbacks }: {
             <div className="pc-row">
               <Button variant="primary" disabled={locked || cannotSave}
                 onClick={() => persist("save")}>{t(busy === "save" ? "linkedEncounter.saving" : "linkedEncounter.save")}</Button>
-              {encounter && canReviewPrescriptions && <Button variant="secondary" disabled={locked || dirty} onClick={() => setConfirm(true)}>
+              {encounter && canSubmit && <Button variant="secondary" disabled={locked || dirty} onClick={() => setConfirm(true)}>
                 {t("linkedEncounter.submit")}
               </Button>}
             </div>
@@ -605,6 +623,9 @@ function LinkedVisit({ initial, appointmentRef, annotationCallbacks }: {
             <p className="pc-note">{t("linkedRx.completeInMarley")}</p>
             {deskHref && <div><a className="pc-button pc-button--secondary" href={deskHref}>{t("linkedRx.openInMarley")}</a></div>}
           </div>}
+          {!completed && encounter && (!issueAllowed || !canReviewProcedures) && <p className="pc-note">
+            {t(!issueAllowed ? "linkedProcedure.submitUnavailable" : "linkedProcedure.reviewBeforeSubmit")}
+          </p>}
         </div>
       )}
     </div>

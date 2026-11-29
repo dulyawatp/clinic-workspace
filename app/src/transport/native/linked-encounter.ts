@@ -17,6 +17,7 @@ const reference = z.union([id, z.literal(""), z.null()]);
 const check = z.union([z.literal(0), z.literal(1), z.boolean(), z.null()]);
 const medication = z.object({
   id,
+  medication: reference.optional(),
   drug_code: reference,
   dosage: reference,
   period: reference,
@@ -45,6 +46,11 @@ const medications = z.discriminatedUnion("state", [
   z.object({ state: z.literal("available"), complete: z.boolean(), items: z.array(medication).max(100) }),
   z.object({ state: z.literal("unavailable"), complete: z.literal(false), items: z.tuple([]) }),
 ]);
+const procedure = z.object({ id, procedure: id, issued: z.boolean() }).strict();
+const procedures = z.discriminatedUnion("state", [
+  z.object({ state: z.literal("available"), complete: z.boolean(), items: z.array(procedure).max(100) }),
+  z.object({ state: z.literal("unavailable"), complete: z.literal(false), items: z.tuple([]) }),
+]);
 const projection = z.object({
   context: z.object({ appointment: id, patient: patientId, practitioner: id, status: z.string().min(1) }),
   encounter: z.object({
@@ -56,15 +62,18 @@ const projection = z.object({
     z.object({ state: z.literal("unavailable"), items: z.tuple([]), next_offset: z.null() }),
   ]),
   medications,
+  procedures: procedures.default({ state: "unavailable", complete: false, items: [] }),
+  can_issue: z.boolean().optional(),
 });
 
 export type LinkedEncounter = z.infer<typeof projection>;
 export type LinkedNote = z.infer<typeof note>;
 export type LinkedMedication = z.infer<typeof medication>;
 export type LinkedMedications = z.infer<typeof medications>;
+export type LinkedProcedures = z.infer<typeof procedures>;
 export type PrescriptionDosage = { dosage: string; period: string; dosage_form: string };
 export type MedicationChanges = {
-  add: (PrescriptionDosage & { drug_code: string })[];
+  add: (PrescriptionDosage & { medication: string; drug_code: string })[];
   edit: (PrescriptionDosage & { id: string })[];
 };
 export type LinkedClinical = {
@@ -72,6 +81,7 @@ export type LinkedClinical = {
   diagnoses?: string[];
   note?: { id: string | null; modified: string | null; text: string };
   medications?: MedicationChanges;
+  procedures?: string[];
 };
 export const invalidLinkedEncounter = { code: "MALFORMED", retryable: false } as const;
 const method = "clinic_ui.api.encounters.";
@@ -94,12 +104,14 @@ async function linkedProjection(
   const parsed = z.object({ message: projection }).safeParse(await json(response, signal));
   if (!parsed.success) throw invalidLinkedEncounter;
   const result = parsed.data.message;
-  const { notes, encounter, context, medications: prescriptions } = result;
+  const { notes, encounter, context, medications: prescriptions, procedures: orders } = result;
   if ((!alias.test(ref) && context.appointment !== ref) ||
       (!encounter && (notes.state !== "available" || notes.items.length || notes.next_offset !== null)) ||
       (!encounter && (!prescriptions.complete || prescriptions.items.length)) ||
+      (!encounter && orders.state === "available" && (!orders.complete || orders.items.length)) ||
       (notes.next_offset !== null && notes.next_offset <= offset) ||
       new Set(prescriptions.items.map((item) => item.id)).size !== prescriptions.items.length ||
+      new Set(orders.items.map((item) => item.id)).size !== orders.items.length ||
       new Set(notes.items.map((item) => item.id)).size !== notes.items.length) throw invalidLinkedEncounter;
   return result;
 }
@@ -175,42 +187,55 @@ export async function createComplaint(complaints: string): Promise<string> {
   return receipt.data.data.name;
 }
 
-export type PrescriptionMaster = "Item" | "Prescription Dosage" | "Prescription Duration" | "Dosage Form";
-export type PrescriptionChoice = { id: string; label: string };
+export type PrescriptionMaster = "Prescription Dosage" | "Prescription Duration" | "Dosage Form";
+const prescriptionChoice = z.object({ id, label: z.string().refine((label) => Boolean(label.trim())) });
+const prescriptionChoices = z.object({ items: z.array(prescriptionChoice).max(20), complete: z.boolean() });
+export type PrescriptionChoice = z.infer<typeof prescriptionChoice>;
+export type PrescriptionChoices = z.infer<typeof prescriptionChoices>;
 
-/** Ordinary Frappe list permissions. Never query Medication or its linked-item tables. */
+export async function searchProcedureChoices(ref: string, search: string, signal: AbortSignal): Promise<PrescriptionChoices> {
+  const params = new URLSearchParams({ appointment_ref: ref, search });
+  const response = await frappeRequest(`${method}procedure_choices?${params}`, { signal, redirect: "error" });
+  const parsed = z.object({ message: prescriptionChoices }).safeParse(await json(response, signal));
+  if (!parsed.success) throw invalidLinkedEncounter;
+  const result = parsed.data.message;
+  if (new Set(result.items.map((item) => item.id)).size !== result.items.length) throw invalidLinkedEncounter;
+  return result;
+}
+
+export async function searchPrescriptionChoices(
+  ref: string, search: string, medication: string | null, signal: AbortSignal,
+): Promise<PrescriptionChoices> {
+  const params = new URLSearchParams({ appointment_ref: ref, search });
+  if (medication !== null) params.set("medication", medication);
+  const response = await frappeRequest(`${method}prescription_choices?${params}`, { signal, redirect: "error" });
+  const parsed = z.object({ message: prescriptionChoices }).safeParse(await json(response, signal));
+  if (!parsed.success) throw invalidLinkedEncounter;
+  const result = parsed.data.message;
+  if (new Set(result.items.map((item) => item.id)).size !== result.items.length) throw invalidLinkedEncounter;
+  return result;
+}
+
+/** Dosage masters use ordinary Frappe list permissions. */
 export async function searchPrescriptionMaster(
   doctype: PrescriptionMaster, text: string, signal: AbortSignal,
 ): Promise<PrescriptionChoice[]> {
   if (text && (text.length > 100 || !id.safeParse(text).success)) {
     throw { code: "VALIDATION", retryable: false } satisfies AppError;
   }
-  const item = doctype === "Item";
   const exact = /[%_\\]/.test(text);
-  const match = (field: string) => [field, exact ? "=" : "like", exact ? text : `%${text}%`];
   const params = new URLSearchParams({
-    fields: JSON.stringify(item ? ["name", "item_name"] : ["name"]),
-    // These two Item filters are used by pinned Marley's prescription query.
-    // Its separate Medication Linked Item join is not an authorized client catalog.
+    fields: JSON.stringify(["name"]),
     order_by: "name asc",
     limit_page_length: "20",
   });
-  if (item) {
-    params.set("filters", JSON.stringify([["disabled", "=", 0], ["is_stock_item", "=", 1]]));
-    if (text) params.set("or_filters", JSON.stringify([match("name"), match("item_name")]));
-  } else if (text) {
-    params.set("filters", JSON.stringify([match("name")]));
-  }
+  if (text) params.set("filters", JSON.stringify([["name", exact ? "=" : "like", exact ? text : `%${text}%`]]));
   const response = await fetch(`/api/resource/${encodeURIComponent(doctype)}?${params}`, {
     signal, credentials: "same-origin", cache: "no-store", headers: { accept: "application/json" },
   });
-  const entry = item ? z.object({ name: id, item_name: z.string().nullable() }) : z.object({ name: id });
-  const parsed = z.object({ data: z.array(entry).max(20) }).safeParse(await json(response, signal));
+  const parsed = z.object({ data: z.array(z.object({ name: id })).max(20) }).safeParse(await json(response, signal));
   if (!parsed.success || new Set(parsed.data.data.map(({ name }) => name)).size !== parsed.data.data.length) {
     throw invalidLinkedEncounter;
   }
-  return parsed.data.data.map((row) => ({
-    id: row.name,
-    label: "item_name" in row && typeof row.item_name === "string" && row.item_name.trim() ? row.item_name : row.name,
-  }));
+  return parsed.data.data.map(({ name }) => ({ id: name, label: name }));
 }

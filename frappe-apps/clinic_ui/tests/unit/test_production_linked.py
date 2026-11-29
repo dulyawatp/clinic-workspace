@@ -2,6 +2,7 @@ import sys
 import types
 import unittest
 from datetime import datetime
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 
@@ -314,8 +315,32 @@ class LinkedContextProjectionTest(unittest.TestCase):
         from clinic_ui.runtime.production_linked import project_saved_draft
 
         frappe = Mock()
+        frappe.PermissionError = PermissionError
+        frappe.DoesNotExistError = KeyError
         gateway = Gateway(frappe)
-        gateway._linked_fields = Mock()
+        procedure_fields = {
+            "procedure": SimpleNamespace(
+                permlevel=0, fieldtype="Link", options="Clinical Procedure Template", reqd=1
+            ),
+            "no_of_sessions": SimpleNamespace(permlevel=0, fieldtype="Int", options=None),
+            "service_request": SimpleNamespace(permlevel=0, fieldtype="Data", options=None),
+        }
+        parent_meta = SimpleNamespace(
+            get_field=lambda field: (
+                SimpleNamespace(permlevel=0, fieldtype="Table", options="Procedure Prescription")
+                if field == "procedure_prescription"
+                else SimpleNamespace(permlevel=0, fieldtype="Data", options=None)
+            ),
+            get_permlevel_access=lambda *args, **kwargs: [0],
+            get_masked_fields=lambda: [],
+        )
+        child_meta = SimpleNamespace(
+            get_field=lambda field: procedure_fields[field],
+            get_permlevel_access=lambda *args, **kwargs: [0],
+            get_masked_fields=lambda: [],
+        )
+        gateway._linked_fields = Mock(side_effect=lambda doctype, *args, **kwargs:
+                                      parent_meta if doctype == "Patient Encounter" else child_meta)
         gateway._encounter_read_children = Mock(return_value=[])
         gateway._linked_medications = Mock(return_value={"state": "unavailable"})
         gateway._linked_notes = Mock(return_value={"state": "unavailable"})
@@ -323,10 +348,14 @@ class LinkedContextProjectionTest(unittest.TestCase):
         doc = Mock()
         doc.name, doc.appointment, doc.patient, doc.practitioner = "ENC-1", "APT-1", "PAT-1", "HP-1"
         doc.docstatus, doc.modified = 0, "v1"
+        doc.procedure_prescription = []
         result = project_saved_draft(gateway, context, "opaque", doc)
         self.assertEqual(result["encounter"]["modified"], "v1")
         self.assertEqual(result["context"]["patient"], "opaque")
         self.assertEqual(result["notes"]["state"], "unavailable")
+        self.assertEqual(result["procedures"], {
+            "state": "available", "items": [], "complete": True,
+        })
         doc.check_permission.assert_called_once_with("read")
         frappe.get_doc.assert_not_called()
 

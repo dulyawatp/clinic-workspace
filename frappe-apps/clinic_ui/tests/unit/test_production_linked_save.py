@@ -91,6 +91,28 @@ class LinkedSaveTests(unittest.TestCase):
         self.assertEqual(doc.permissions, ["read", "write"])
         self.assertEqual(doc.operation, "save")
 
+    def test_enrolled_draft_applies_medications_under_locked_mapping(self):
+        additions = [
+            {"medication": "FICTIONAL-SKINCARE", "drug_code": "FACIAL-SERUM",
+             "dosage": "FICTIONAL-DOSE", "period": "FICTIONAL-PERIOD",
+             "dosage_form": "FICTIONAL-FORM"},
+            {"medication": "FICTIONAL-SKINCARE", "drug_code": "FACIAL-MASK",
+             "dosage": "FICTIONAL-DOSE", "period": "FICTIONAL-PERIOD",
+             "dosage_form": "FICTIONAL-FORM"},
+        ]
+        self.mapped.drug_prescription = []
+        applied = []
+        self.gateway._apply_linked_medications = (
+            lambda doc, operations, is_new: applied.append((doc, operations, is_new))
+        )
+        result = save_locked_draft(
+            self.gateway, self.appointment, None, self.context, None,
+            {"medications": {"add": additions, "edit": []}},
+        )
+        self.assertIs(result, self.mapped)
+        self.assertEqual(applied, [(self.mapped, {"add": additions, "edit": []}, True)])
+        self.assertEqual(self.mapped.operation, "insert")
+
     def test_mapped_binding_mismatch_and_field_permission_fail_closed(self):
         self.mapped.company = "wrong"
         with self.assertRaises(LinkedEncounterError):

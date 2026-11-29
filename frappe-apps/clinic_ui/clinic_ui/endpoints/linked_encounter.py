@@ -8,6 +8,25 @@ class LinkedEncounterError(ValueError):
     """Invalid input or an invalid native linked-workflow state."""
 
 
+def _set_issue_capability(gateway, projection, context, encounter_doc):
+    projection["can_issue"] = False
+    try:
+        if (
+            encounter_doc is None
+            or encounter_doc.appointment != context.get("appointment")
+            or encounter_doc.patient != context.get("patient")
+            or encounter_doc.practitioner != context.get("practitioner")
+            or encounter_doc.docstatus != 0
+        ):
+            return
+        from clinic_ui.runtime.production_linked_issue import issue_capability
+        projection["can_issue"] = issue_capability(
+            gateway, encounter_doc, projection
+        )
+    except Exception:
+        projection["can_issue"] = False
+
+
 def _ref(value):
     if not isinstance(value, str) or not is_valid_identifier(value):
         raise LinkedEncounterError("invalid appointment reference")
@@ -21,6 +40,55 @@ def _context(gateway, ref):
 def _deny_production_until_linked_read_is_ready(gateway):
     if production_read.authorize_if_selected(gateway, frozenset({"DOC"})) is not None:
         gateway.deny()
+
+
+def _validate_medication_operations(clinical):
+    if "medications" not in clinical:
+        return
+    operations = clinical["medications"]
+    if not isinstance(operations, dict) or set(operations) != {"add", "edit"}:
+        raise LinkedEncounterError("invalid medication operations")
+    for action, keys in (
+        ("add", {"medication", "drug_code", "dosage", "period", "dosage_form"}),
+        ("edit", {"id", "dosage", "period", "dosage_form"}),
+    ):
+        rows = operations[action]
+        if not isinstance(rows, list) or len(rows) > 100:
+            raise LinkedEncounterError("invalid medication operations")
+        for row in rows:
+            if not isinstance(row, dict) or set(row) != keys or any(
+                not is_valid_identifier(value) or value != value.strip()
+                for value in row.values()
+            ):
+                raise LinkedEncounterError("invalid medication row")
+    ids = [row["id"] for row in operations["edit"]]
+    if len(ids) != len(set(ids)):
+        raise LinkedEncounterError("repeated medication edit")
+
+
+def _validate_procedures(clinical):
+    if "procedures" not in clinical:
+        return
+    values = clinical["procedures"]
+    if (not isinstance(values, list) or len(values) > 100
+            or any(not isinstance(value, str) or not is_valid_identifier(value)
+                   or value != value.strip() for value in values)):
+        raise LinkedEncounterError("invalid procedures")
+
+
+def procedure_choices(gateway, appointment_ref, search=""):
+    if not isinstance(search, str) or len(search) > 100 or search != search.strip():
+        raise LinkedEncounterError("invalid procedure search")
+    production = production_read.authorize_if_selected(gateway, frozenset({"DOC"}))
+    if production is None:
+        context = _context(gateway, appointment_ref)
+    else:
+        from clinic_ui.runtime.production_linked import read_context
+        appointment_ref = _ref(appointment_ref)
+        if appointment_ref != appointment_ref.strip():
+            raise LinkedEncounterError("invalid appointment reference")
+        context, _patient_ref = read_context(gateway, appointment_ref, production[1].user)
+    return gateway.procedure_choices(context, search)
 
 
 def open_for_appointment(gateway, appointment_ref, note_offset=0):
@@ -51,8 +119,40 @@ def open_for_appointment(gateway, appointment_ref, note_offset=0):
         or result["context"].get("patient") != context["patient"]
     ):
         raise LinkedEncounterError("linked visit unavailable")
+    current_doc = None
+    if isinstance(encounter, dict) and encounter.get("docstatus") == 0:
+        try:
+            current_doc = gateway.frappe.get_doc(
+                "Patient Encounter", encounter["id"]
+            )
+            current_doc.check_permission("read")
+        except Exception:
+            current_doc = None
+    _set_issue_capability(gateway, result, context, current_doc)
     result["context"]["patient"] = patient_ref
     return result
+
+
+def prescription_choices(gateway, appointment_ref, search="", medication=None):
+    if not isinstance(search, str) or len(search) > 100 or search != search.strip():
+        raise LinkedEncounterError("invalid prescription search")
+    if medication is not None and (
+        not isinstance(medication, str) or not is_valid_identifier(medication)
+        or medication != medication.strip()
+    ):
+        raise LinkedEncounterError("invalid medication reference")
+    production = production_read.authorize_if_selected(gateway, frozenset({"DOC"}))
+    if production is None:
+        context = _context(gateway, appointment_ref)
+    else:
+        from clinic_ui.runtime.production_linked import read_context
+        appointment_ref = _ref(appointment_ref)
+        if appointment_ref != appointment_ref.strip():
+            raise LinkedEncounterError("invalid appointment reference")
+        context, _patient_ref = read_context(
+            gateway, appointment_ref, production[1].user
+        )
+    return gateway.prescription_choices(context, search, medication)
 
 
 def open_billing_for_appointment(gateway, appointment_ref):
@@ -102,9 +202,13 @@ def save_linked(gateway, payload):
         appointment_ref = _ref(payload["appointment_ref"])
         if appointment_ref != appointment_ref.strip():
             raise LinkedEncounterError("invalid appointment reference")
-        if not isinstance(clinical, dict) or not set(clinical) <= {"symptoms", "diagnoses"}:
+        if not isinstance(clinical, dict) or not set(clinical) <= {"symptoms", "diagnoses", "medications", "procedures"}:
             raise LinkedEncounterError("invalid clinical payload")
-        for values in clinical.values():
+        _validate_medication_operations(clinical)
+        _validate_procedures(clinical)
+        for key, values in clinical.items():
+            if key in ("medications", "procedures"):
+                continue
             if not isinstance(values, list) or any(
                 not isinstance(value, str) or not is_valid_identifier(value) for value in values
             ):
@@ -145,29 +249,15 @@ def save_linked(gateway, payload):
             or current_patient_ref != patient_ref
         ):
             raise LinkedEncounterError("linked visit unavailable")
-        return project_saved_draft(gateway, current_context, current_patient_ref, saved)
-    if not isinstance(clinical, dict) or not set(clinical) <= {"symptoms", "diagnoses", "note", "medications"}:
+        result = project_saved_draft(
+            gateway, current_context, current_patient_ref, saved
+        )
+        _set_issue_capability(gateway, result, current_context, saved)
+        return result
+    if not isinstance(clinical, dict) or not set(clinical) <= {"symptoms", "diagnoses", "note", "medications", "procedures"}:
         raise LinkedEncounterError("invalid clinical payload")
-    if "medications" in clinical:
-        operations = clinical["medications"]
-        if not isinstance(operations, dict) or set(operations) != {"add", "edit"}:
-            raise LinkedEncounterError("invalid medication operations")
-        for action, keys in (
-            ("add", {"drug_code", "dosage", "period", "dosage_form"}),
-            ("edit", {"id", "dosage", "period", "dosage_form"}),
-        ):
-            rows = operations[action]
-            if not isinstance(rows, list) or len(rows) > 100:
-                raise LinkedEncounterError("invalid medication operations")
-            for row in rows:
-                if not isinstance(row, dict) or set(row) != keys or any(
-                    not is_valid_identifier(value) or value != value.strip()
-                    for value in row.values()
-                ):
-                    raise LinkedEncounterError("invalid medication row")
-        ids = [row["id"] for row in operations["edit"]]
-        if len(ids) != len(set(ids)):
-            raise LinkedEncounterError("repeated medication edit")
+    _validate_medication_operations(clinical)
+    _validate_procedures(clinical)
     for field in ("symptoms", "diagnoses"):
         if field in clinical and (not isinstance(clinical[field], list) or any(not isinstance(v, str) or not is_valid_identifier(v) for v in clinical[field])):
             raise LinkedEncounterError("invalid clinical rows")
@@ -192,11 +282,84 @@ def save_linked(gateway, payload):
 
 
 def complete_linked(gateway, payload):
-    _deny_production_until_linked_read_is_ready(gateway)
+    production = production_read.authorize_if_selected(
+        gateway, frozenset({"DOC"}), strict_selection=True
+    )
+    if production is not None:
+        from clinic_ui.runtime.production_linked_issue import ISSUE_ENABLED_KEY
+        if gateway.setting(ISSUE_ENABLED_KEY) is not True:
+            gateway.deny()
     if not isinstance(payload, dict) or set(payload) != {"appointment_ref", "encounter_id", "expected_version"}:
         raise LinkedEncounterError("invalid request")
-    if not isinstance(payload["encounter_id"], str) or not is_valid_identifier(payload["encounter_id"]) or not isinstance(payload["expected_version"], str) or not payload["expected_version"].strip():
+    if (not isinstance(payload["encounter_id"], str)
+            or not is_valid_identifier(payload["encounter_id"])
+            or not isinstance(payload["expected_version"], str)
+            or not payload["expected_version"].strip()):
         raise LinkedEncounterError("invalid encounter identity")
+    if production is not None:
+        appointment_ref = _ref(payload["appointment_ref"])
+        if appointment_ref != appointment_ref.strip():
+            raise LinkedEncounterError("invalid appointment reference")
+        profile = gateway.frappe.db.sql(
+            "SELECT @@session.tx_isolation AS isolation, "
+            "@@innodb_snapshot_isolation AS snapshot",
+            as_dict=True,
+        )
+        if (
+            not isinstance(profile, (list, tuple)) or len(profile) != 1
+            or not isinstance(profile[0], dict)
+            or profile[0].get("isolation") != "REPEATABLE-READ"
+            or type(profile[0].get("snapshot")) not in (int, float)
+            or profile[0]["snapshot"] != 0
+        ):
+            raise LinkedEncounterError("unsupported transaction profile")
+        from clinic_ui.runtime.production_linked import lock_current_linked, read_context
+        from clinic_ui.runtime.production_linked_issue import submit_locked_encounter
+
+        appointment, encounter = lock_current_linked(gateway, appointment_ref)
+        context, patient_ref = read_context(
+            gateway, appointment_ref, production[1].user,
+            locked_appointment=appointment,
+        )
+        if (
+            encounter is None or encounter.name != payload["encounter_id"]
+            or encounter.docstatus != 0
+            or str(encounter.modified) != payload["expected_version"]
+        ):
+            raise LinkedEncounterError("stale encounter")
+        submitted = submit_locked_encounter(
+            gateway, appointment, encounter, context,
+            payload["encounter_id"], payload["expected_version"],
+        )
+        current = gateway.frappe.get_doc(
+            "Patient Appointment", appointment_ref, for_update=True
+        )
+        current_context, current_patient_ref = read_context(
+            gateway, appointment_ref, production[1].user,
+            locked_appointment=current,
+        )
+        if (
+            current_patient_ref != patient_ref
+            or {key: value for key, value in current_context.items() if key != "status"}
+            != {key: value for key, value in context.items() if key != "status"}
+            or current_context.get("status") not in ("Checked In", "Closed")
+        ):
+            raise LinkedEncounterError("linked visit unavailable")
+        result = gateway._linked_project_doc(
+            current_context,
+            {"id": submitted.name, "modified": str(submitted.modified),
+             "docstatus": int(submitted.docstatus)},
+            submitted,
+        )
+        if (
+            not isinstance(result, dict) or not isinstance(result.get("context"), dict)
+            or result["context"].get("patient") != current_context["patient"]
+        ):
+            raise LinkedEncounterError("linked visit unavailable")
+        result["context"]["patient"] = current_patient_ref
+        result["can_issue"] = False
+        return result
+
     context = _context(gateway, payload["appointment_ref"])
     encounter = gateway.linked_find(context)
     if encounter is None or encounter["docstatus"] != 0 or encounter["id"] != payload["encounter_id"] or encounter["modified"] != payload["expected_version"]:

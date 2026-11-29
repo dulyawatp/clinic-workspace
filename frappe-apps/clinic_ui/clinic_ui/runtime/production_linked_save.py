@@ -25,9 +25,29 @@ _SOURCE_FIELDS = tuple(source for source, _ in _MAPPING) + (
 def save_locked_draft(gateway, appointment_doc, encounter_doc, context,
                       expected_version, clinical):
     if (not isinstance(clinical, dict)
-            or not set(clinical) <= {"symptoms", "diagnoses"}):
+            or not set(clinical) <= {"symptoms", "diagnoses", "medications", "procedures"}):
         raise LinkedEncounterError("invalid clinical payload")
-    for values in clinical.values():
+    if "medications" in clinical:
+        operations = clinical["medications"]
+        if not isinstance(operations, dict) or set(operations) != {"add", "edit"}:
+            raise LinkedEncounterError("invalid medication operations")
+        for action, fields in (
+            ("add", {"medication", "drug_code", "dosage", "period", "dosage_form"}),
+            ("edit", {"id", "dosage", "period", "dosage_form"}),
+        ):
+            rows = operations[action]
+            if (not isinstance(rows, list) or len(rows) > 100
+                    or any(not isinstance(row, dict) or set(row) != fields
+                           or any(not isinstance(value, str) or not is_valid_identifier(value)
+                                  or value != value.strip() for value in row.values())
+                           for row in rows)):
+                raise LinkedEncounterError("invalid medication operations")
+        ids = [row["id"] for row in operations["edit"]]
+        if len(ids) != len(set(ids)):
+            raise LinkedEncounterError("repeated medication edit")
+    for key, values in clinical.items():
+        if key in ("medications", "procedures"):
+            continue
         if (not isinstance(values, list)
                 or any(not isinstance(value, str) or not is_valid_identifier(value)
                        for value in values)):
@@ -97,6 +117,12 @@ def save_locked_draft(gateway, appointment_doc, encounter_doc, context,
             doc.set(table, [])
             for value in clinical[key]:
                 doc.append(table, {field: value})
+    if "medications" in clinical:
+        gateway._apply_linked_medications(
+            doc, clinical["medications"], is_new=encounter_doc is None
+        )
+    if "procedures" in clinical:
+        gateway._apply_linked_procedures(doc, clinical["procedures"])
     gateway._linked_fields("Patient Encounter", ("submit_orders_on_save",), "write")
     doc.submit_orders_on_save = 0
     old_name = doc.name

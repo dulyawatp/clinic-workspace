@@ -72,12 +72,13 @@ function TermPicker({ kind, selected, onChange, locked }: {
   );
 }
 
-export function EncounterLayout({ status, details, detailsLabel, note, medications, photos, lab }: {
+export function EncounterLayout({ status, details, detailsLabel, note, medications, procedures, photos, lab }: {
   status: ReactNode;
   details: ReactNode;
   detailsLabel?: string;
   note?: ReactNode;
   medications?: ReactNode;
+  procedures?: ReactNode;
   photos?: ReactNode;
   lab?: ReactNode;
 }) {
@@ -86,7 +87,8 @@ export function EncounterLayout({ status, details, detailsLabel, note, medicatio
     ["encounter-details", "workspace.details", details],
     ["clinical-note", "workspace.note", note ?? <p className="pc-note">{t("workspace.nativeNoteUnavailable")}</p>],
     ["medications", "workspace.medications", medications ?? <p className="pc-note">{t("encounterWrite.medicationsUnavailable")}</p>],
-  ] as const;
+  ] satisfies [string, string, ReactNode][];
+  if (procedures !== undefined) sections.push(["procedures", "workspace.procedures", procedures]);
   return (
     <div className="visit-preview-layout">
       <article className="visit-preview-card visit-preview-main" aria-labelledby="patient-encounter">

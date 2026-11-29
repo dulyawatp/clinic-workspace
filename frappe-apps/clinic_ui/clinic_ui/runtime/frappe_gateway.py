@@ -46,7 +46,7 @@ from clinic_ui.core import (
     stock_contract,
     write_fence,
 )
-from clinic_ui.core.text import is_valid_text, normalize_identifier
+from clinic_ui.core.text import is_valid_identifier, is_valid_text, normalize_identifier
 from clinic_ui.runtime.traceback import UNSAFE_V1_KEYS, WRITE_ERROR_CODES
 
 
@@ -794,6 +794,7 @@ class Gateway:
         fields = [field.fieldname for field in definitions
                   if getattr(field, "fieldname", None) and getattr(field, "fieldtype", None) not in layout]
         expected = {
+            "medication": ("Link", "Medication"),
             "drug_code": ("Link", "Item"),
             "dosage": ("Link", "Prescription Dosage"),
             "period": ("Link", "Prescription Duration"),
@@ -819,8 +820,263 @@ class Gateway:
             raise LinkedFieldAccessError("medication link schema unavailable")
         self._linked_fields("Drug Prescription", fields, "read", parent)
         if ptype == "write":
-            self._linked_fields("Drug Prescription", ("drug_code", "dosage", "period", "dosage_form"), "write", parent)
+            self._linked_fields("Drug Prescription", ("medication", "drug_code", "dosage", "period", "dosage_form"), "write", parent)
         return fields
+
+    def _linked_medication_pair(self, medication_name, item_name):
+        medication_meta = self._linked_fields(
+            "Medication", ("generic_name", "disabled", "is_orderable", "linked_items")
+        )
+        table = medication_meta.get_field("linked_items")
+        if (table is None or getattr(table, "fieldtype", None) != "Table"
+                or table.options != "Medication Linked Item"):
+            raise LinkedFieldAccessError("medication links unavailable")
+        child_meta = self._linked_fields(
+            "Medication Linked Item", ("parent", "parenttype", "parentfield", "item"),
+            parent_meta=medication_meta,
+        )
+        if child_meta.get_field("item").options != "Item":
+            raise LinkedFieldAccessError("medication item link unavailable")
+        medication = self.frappe.get_doc("Medication", medication_name)
+        medication.check_permission("read")
+        if medication.disabled or not medication.is_orderable:
+            raise LinkedEncounterError("medication unavailable")
+        matches = [
+            row for row in (getattr(medication, "linked_items", None) or [])
+            if self._row_value(row, "parent") == medication_name
+            and self._row_value(row, "parenttype") == "Medication"
+            and self._row_value(row, "parentfield") == "linked_items"
+            and self._row_value(row, "item") == item_name
+        ]
+        if not matches:
+            raise LinkedEncounterError("medication item pair unavailable")
+        item_meta = self._linked_fields("Item", ("item_name", "disabled", "is_stock_item"))
+        item = self.frappe.get_doc("Item", item_name)
+        item.check_permission("read")
+        if item.disabled or not item.is_stock_item:
+            raise LinkedEncounterError("medication item unavailable")
+        return item, item_meta
+
+    def prescription_choices(self, context, search="", medication=None):
+        # `context` is built from the permission-checked linked appointment.
+        if not isinstance(context.get("appointment"), str):
+            raise LinkedEncounterError("linked visit unavailable")
+        if medication is None:
+            medication_meta = self._linked_fields(
+                "Medication", ("generic_name", "disabled", "is_orderable")
+            )
+            rows = self.frappe.get_list(
+                "Medication",
+                filters={"disabled": 0, "is_orderable": 1},
+                or_filters=(
+                    [["Medication", "name", "like", f"%{search}%"],
+                     ["Medication", "generic_name", "like", f"%{search}%"]]
+                    if search else None
+                ),
+                fields=["name", "generic_name"],
+                order_by="name asc",
+                page_length=21,
+            )
+            items = []
+            for row in rows[:20]:
+                name = row.get("name")
+                if not isinstance(name, str) or not name:
+                    raise LinkedFieldAccessError("medication choice unavailable")
+                document = self.frappe.get_doc("Medication", name)
+                document.check_permission("read")
+                if document.disabled or not document.is_orderable:
+                    continue
+                label = row.get("generic_name")
+                items.append({
+                    "id": name,
+                    "label": label.strip() if isinstance(label, str) and label.strip() else name,
+                })
+            return {"items": items, "complete": len(rows) <= 20}
+
+        medication_meta = self._linked_fields(
+            "Medication", ("generic_name", "disabled", "is_orderable", "linked_items")
+        )
+        medication_doc = self.frappe.get_doc("Medication", medication)
+        medication_doc.check_permission("read")
+        if medication_doc.disabled or not medication_doc.is_orderable:
+            return {"items": [], "complete": True}
+        child_meta = self._linked_fields(
+            "Medication Linked Item", ("parent", "parenttype", "parentfield", "item"),
+            parent_meta=medication_meta,
+        )
+        table = medication_meta.get_field("linked_items")
+        if (table.options != "Medication Linked Item"
+                or child_meta.get_field("item").options != "Item"):
+            raise LinkedFieldAccessError("medication links unavailable")
+        self._linked_fields("Item", ("item_name", "disabled", "is_stock_item"))
+        linked_ids = set()
+        for row in (getattr(medication_doc, "linked_items", None) or []):
+            if (self._row_value(row, "parent") != medication
+                    or self._row_value(row, "parenttype") != "Medication"
+                    or self._row_value(row, "parentfield") != "linked_items"):
+                continue
+            item_name = self._row_value(row, "item")
+            if not isinstance(item_name, str) or not item_name:
+                continue
+            linked_ids.add(item_name)
+        choices = []
+        for item_name in sorted(linked_ids):
+            item = self.frappe.get_doc("Item", item_name)
+            item.check_permission("read")
+            if item.disabled or not item.is_stock_item:
+                continue
+            label = getattr(item, "item_name", None)
+            label = label.strip() if isinstance(label, str) and label.strip() else item_name
+            if search and search.casefold() not in (item_name + " " + label).casefold():
+                continue
+            choices.append({"id": item_name, "label": label})
+            if len(choices) == 21:
+                return {"items": choices[:20], "complete": False}
+        return {"items": choices, "complete": True}
+
+    def _linked_procedure_schema(self, permission="read"):
+        meta = self._linked_fields("Patient Encounter", ("procedure_prescription",), permission)
+        table = meta.get_field("procedure_prescription")
+        if table.fieldtype != "Table" or table.options != "Procedure Prescription":
+            raise LinkedFieldAccessError("procedure prescriptions unavailable")
+        if permission == "write":
+            child = self._linked_fields(
+                "Procedure Prescription", ("procedure", "no_of_sessions"),
+                "write", parent_meta=meta,
+            )
+            read_child = self._linked_fields(
+                "Procedure Prescription", ("service_request",),
+                "read", parent_meta=meta,
+            )
+        else:
+            child = self._linked_fields(
+                "Procedure Prescription", ("procedure", "no_of_sessions", "service_request"),
+                "read", parent_meta=meta,
+            )
+            read_child = child
+        expected = {
+            "procedure": ("Link", "Clinical Procedure Template"),
+            "no_of_sessions": ("Int", None),
+            "service_request": ("Data", None),
+        }
+        if any(
+            (read_child if field == "service_request" else child).get_field(field).fieldtype != fieldtype
+            or (options is not None and
+                (read_child if field == "service_request" else child).get_field(field).options != options)
+            for field, (fieldtype, options) in expected.items()
+        ) or not child.get_field("procedure").reqd:
+            raise LinkedFieldAccessError("procedure prescription schema unavailable")
+        return child
+
+    def procedure_choices(self, context, search=""):
+        if not isinstance(context.get("appointment"), str):
+            raise LinkedEncounterError("linked visit unavailable")
+        template_meta = self._linked_fields(
+            "Clinical Procedure Template", ("template", "disabled"), "read"
+        )
+        if (template_meta.get_field("template").fieldtype != "Data"
+                or template_meta.get_field("disabled").fieldtype != "Check"):
+            raise LinkedFieldAccessError("procedure templates unavailable")
+        rows = self.frappe.get_list(
+            "Clinical Procedure Template",
+            filters={"disabled": 0},
+            or_filters=(
+                [["Clinical Procedure Template", "name", "like", f"%{search}%"],
+                 ["Clinical Procedure Template", "template", "like", f"%{search}%"]]
+                if search else None
+            ),
+            fields=["name", "template"],
+            order_by="name asc",
+            page_length=21,
+        )
+        items = []
+        for row in rows[:20]:
+            name = row.get("name")
+            if not isinstance(name, str) or not name:
+                raise LinkedFieldAccessError("procedure choice unavailable")
+            template = self.frappe.get_doc("Clinical Procedure Template", name)
+            template.check_permission("read")
+            if template.disabled:
+                continue
+            label = template.template
+            items.append({
+                "id": name,
+                "label": label.strip() if isinstance(label, str) and label.strip() else name,
+            })
+        return {"items": items, "complete": len(rows) <= 20}
+
+    def _apply_linked_procedures(self, doc, additions):
+        child_meta = self._linked_procedure_schema("write")
+        # Validate all additions before appending any child row.
+        templates = []
+        for name in additions:
+            template = self.frappe.get_doc("Clinical Procedure Template", name)
+            template.check_permission("read")
+            if template.disabled:
+                raise LinkedEncounterError("procedure template unavailable")
+            templates.append(name)
+        for name in templates:
+            doc.append("procedure_prescription", {
+                "procedure": name,
+                "no_of_sessions": 1,
+            })
+
+    def _linked_procedures(self, doc):
+        unavailable = {"state": "unavailable", "items": [], "complete": False}
+        try:
+            self._linked_procedure_schema("read")
+            rows = getattr(doc, "procedure_prescription", None)
+            if not isinstance(rows, (list, tuple)):
+                raise LinkedFieldAccessError("procedure rows unavailable")
+            items = []
+            seen_ids = set()
+            for row in rows[:100]:
+                row_id = self._row_value(row, "name")
+                if (not isinstance(row_id, str) or not is_valid_identifier(row_id)
+                        or row_id in seen_ids):
+                    raise LinkedFieldAccessError("procedure row identity unavailable")
+                seen_ids.add(row_id)
+                name = self._row_value(row, "procedure")
+                if not isinstance(name, str) or not name:
+                    raise LinkedFieldAccessError("procedure reference unavailable")
+                self.frappe.get_doc("Clinical Procedure Template", name).check_permission("read")
+                items.append({
+                    "id": row_id,
+                    "procedure": name,
+                    "issued": bool(self._row_value(row, "service_request")),
+                })
+            return {"state": "available", "items": items, "complete": len(rows) <= 100}
+        except (
+            self.frappe.PermissionError, self.frappe.DoesNotExistError,
+            LinkedFieldAccessError, AttributeError, TypeError,
+        ):
+            return unavailable
+
+    def _apply_linked_medications(self, doc, operations, is_new=False):
+        self._linked_medication_schema("write")
+        if is_new and operations["edit"]:
+            raise LinkedEncounterError("medication edit requires a persisted draft")
+        if operations["edit"]:
+            projected = self._linked_medications(doc)
+            visible = {row["id"] for row in projected["items"] if row["supported"]}
+            if projected["state"] != "available" or any(row["id"] not in visible for row in operations["edit"]):
+                raise LinkedEncounterError("medication row unavailable or unsupported")
+        for edit in operations["edit"]:
+            rows = [row for row in doc.drug_prescription if self._row_value(row, "name") == edit["id"]]
+            if len(rows) != 1 or not self._linked_medication_supported(rows[0], self._linked_medication_schema()):
+                raise LinkedEncounterError("medication row unavailable or unsupported")
+            row = rows[0]
+            for key, doctype in (("dosage", "Prescription Dosage"), ("period", "Prescription Duration"), ("dosage_form", "Dosage Form")):
+                self.frappe.get_doc(doctype, edit[key]).check_permission("read")
+                if isinstance(row, dict):
+                    row[key] = edit[key]
+                else:
+                    row.set(key, edit[key])
+        for add in operations["add"]:
+            self._linked_medication_pair(add["medication"], add["drug_code"])
+            for key, doctype in (("dosage", "Prescription Dosage"), ("period", "Prescription Duration"), ("dosage_form", "Dosage Form")):
+                self.frappe.get_doc(doctype, add[key]).check_permission("read")
+            doc.append("drug_prescription", add)
 
     def _linked_medication_supported(self, row, fields):
         allowed = {"drug_code", "drug_name", "dosage", "period", "dosage_form",
@@ -842,6 +1098,7 @@ class Gateway:
             items = []
             checked = set()
             references = {
+                "medication": "Medication",
                 "drug_code": "Item", "dosage": "Prescription Dosage",
                 "period": "Prescription Duration", "dosage_form": "Dosage Form",
                 "medication_request": "Medication Request", "strength_uom": "UOM",
@@ -861,7 +1118,7 @@ class Gateway:
                 items.append({
                     "id": self._row_value(row, "name"),
                     **{key: self._row_value(row, key) for key in
-                       ("drug_code", "dosage", "period", "dosage_form", "medication_request")},
+                       ("medication", "drug_code", "dosage", "period", "dosage_form", "medication_request")},
                     "details": {key: self._row_value(row, key) for key in (
                         "comment", "interval", "interval_uom", "strength",
                         "strength_uom", "dosage_by_interval", "number_of_repeats_allowed",
@@ -878,6 +1135,7 @@ class Gateway:
         if encounter is None:
             return {"context": public_context, "encounter": None,
                     "medications": {"state": "available", "items": [], "complete": True},
+                    "procedures": {"state": "available", "items": [], "complete": True},
                     "notes": {"state": "available", "items": [], "next_offset": None}}
         doc = self.frappe.get_doc("Patient Encounter", encounter["id"])
         return self._linked_project_doc(context, encounter, doc, note_offset)
@@ -896,6 +1154,7 @@ class Gateway:
             "context": public_context,
             "encounter": {**encounter, "symptoms": symptoms, "diagnoses": diagnoses},
             "medications": self._linked_medications(doc),
+            "procedures": self._linked_procedures(doc),
             "notes": self._linked_notes(context, doc.name, note_offset),
         }
 
@@ -904,6 +1163,9 @@ class Gateway:
             doc.insert()
         else:
             doc.save()
+
+    def _submit_linked_encounter_native(self, doc):
+        doc.submit()
 
     def linked_save(self, context, encounter, clinical):
         if encounter is None:
@@ -924,33 +1186,11 @@ class Gateway:
                 for value in clinical[key]:
                     doc.append(table, {field: value})
         if "medications" in clinical:
-            fields = self._linked_medication_schema("write")
-            operations = clinical["medications"]
-            if encounter is None and operations["edit"]:
-                raise LinkedEncounterError("medication edit requires a persisted draft")
-            if operations["edit"]:
-                projected = self._linked_medications(doc)
-                if projected["state"] != "available":
-                    raise LinkedEncounterError("medication row unavailable or unsupported")
-                visible = {row["id"] for row in projected["items"] if row["supported"]}
-                if any(edit["id"] not in visible for edit in operations["edit"]):
-                    raise LinkedEncounterError("medication row unavailable or unsupported")
-            for edit in operations["edit"]:
-                matches = [row for row in doc.drug_prescription if self._row_value(row, "name") == edit["id"]]
-                if len(matches) != 1 or not self._linked_medication_supported(matches[0], fields):
-                    raise LinkedEncounterError("medication row unavailable or unsupported")
-                row = matches[0]
-                self.frappe.get_doc("Item", self._row_value(row, "drug_code")).check_permission("read")
-                for key, doctype in (("dosage", "Prescription Dosage"), ("period", "Prescription Duration"), ("dosage_form", "Dosage Form")):
-                    self.frappe.get_doc(doctype, edit[key]).check_permission("read")
-                    if isinstance(row, dict):
-                        row[key] = edit[key]
-                    else:
-                        row.set(key, edit[key])
-            for add in operations["add"]:
-                for key, doctype in (("drug_code", "Item"), ("dosage", "Prescription Dosage"), ("period", "Prescription Duration"), ("dosage_form", "Dosage Form")):
-                    self.frappe.get_doc(doctype, add[key]).check_permission("read")
-                doc.append("drug_prescription", add)
+            self._apply_linked_medications(
+                doc, clinical["medications"], is_new=encounter is None
+            )
+        if "procedures" in clinical:
+            self._apply_linked_procedures(doc, clinical["procedures"])
         self._linked_fields("Patient Encounter", ("submit_orders_on_save",), "write")
         doc.submit_orders_on_save = 0
         if encounter is None:
@@ -982,6 +1222,15 @@ class Gateway:
         doc = self._linked_doc(context, encounter["id"])
         if str(doc.modified) != encounter["modified"] or int(doc.docstatus) != 0:
             raise LinkedEncounterError("stale encounter")
+        prescription_rows = getattr(doc, "drug_prescription", []) or []
+        if any(self._row_value(row, "medication") for row in prescription_rows):
+            self._linked_medication_schema("read")
+            for row in prescription_rows:
+                medication = self._row_value(row, "medication")
+                if medication:
+                    self._linked_medication_pair(
+                        medication, self._row_value(row, "drug_code")
+                    )
         self._linked_fields("Patient Encounter", ("submit_orders_on_save",), "write")
         doc.submit_orders_on_save = 0
         doc.submit()

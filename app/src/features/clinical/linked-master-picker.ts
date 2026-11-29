@@ -1,12 +1,13 @@
-import { useQuery } from "@tanstack/react-query";
+import { type UseQueryResult, useQuery } from "@tanstack/react-query";
 import { type FocusEvent, type KeyboardEvent, useEffect, useId, useRef, useState } from "react";
 import { useSession } from "../../app/SessionProvider";
 import type { EncounterReadError } from "../../transport/native/encounter-read";
 import "./linked-master-picker.css";
 
 export function useLinkedMasterPicker<T>(
-  doctype: string, locked: boolean, lookup: (text: string, signal: AbortSignal) => Promise<T[]>,
+  doctype: string, locked: boolean, lookup: (text: string, signal: AbortSignal) => Promise<T>,
   keepOpenWhileLocked = false,
+  { scope, browse }: { scope?: readonly unknown[]; browse?: UseQueryResult<T, EncounterReadError> } = {},
 ) {
   const { authGeneration } = useSession();
   const id = useId();
@@ -30,14 +31,15 @@ export function useLinkedMasterPicker<T>(
 
   // Move off the old query as soon as it stops being relevant, so its signal can abort.
   const term = visible && (!text || settled === text) ? text : null;
-  const query = useQuery<T[], EncounterReadError>({
-    queryKey: ["linked-master", authGeneration, doctype, term],
+  const searchQuery = useQuery<T, EncounterReadError>({
+    queryKey: ["linked-master", authGeneration, doctype, term, ...(scope ?? [])],
     queryFn: ({ signal }) => lookup(term ?? "", signal),
-    enabled: term !== null,
+    enabled: term !== null && !(term === "" && browse),
     retry: false,
     gcTime: 0,
     refetchOnWindowFocus: false,
   });
+  const query = term === "" && browse ? browse : searchQuery;
 
   function dismiss() {
     input.current?.focus();

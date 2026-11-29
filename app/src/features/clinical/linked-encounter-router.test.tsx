@@ -42,7 +42,8 @@ const encounter = { id: ENC, modified: VERSION, docstatus: 0, symptoms: ["Pain"]
 const note = { id: "NOTE-1", modified: VERSION, text: "Follow up next month." };
 const notes = { state: "available", items: [note], next_offset: null };
 const emptyMedications = { state: "available" as const, complete: true, items: [] };
-const draft = { context: { ...context, status: "Closed" }, encounter, notes, medications: emptyMedications };
+const emptyProcedures = { state: "available" as const, complete: true, items: [] };
+const draft = { context: { ...context, status: "Closed" }, encounter, notes, medications: emptyMedications, procedures: emptyProcedures };
 const completed = { ...draft, encounter: { ...encounter, docstatus: 1 } };
 const detail = {
   workspace_patient_id: "WS-PAT", appointment_id: REF, appointment_date: "2026-11-20",
@@ -420,19 +421,372 @@ it("browses and refines native clinical pickers only while open", async () => {
   expect(screen.queryByRole("button", { name: "Browse symptom" })).not.toBeInTheDocument();
 });
 
-it("stages independent prescription rows and saves all complete additions together", async () => {
+const glow = { id: "FICTIONAL-GLOW-MED", label: "Fictional Glow Aftercare" };
+const veil = { id: "FICTIONAL-VEIL-MED", label: "Fictional Veil Aftercare" };
+const mist = { id: "FICTIONAL-MIST-MED", label: "Fictional Mist Aftercare" };
+const glowGel = { id: "FICTIONAL-GLOW-GEL", label: "Fictional Glow Recovery Gel" };
+const veilGel = { id: "FICTIONAL-VEIL-GEL", label: "Fictional Veil Recovery Gel" };
+const veilCream = { id: "FICTIONAL-VEIL-CREAM", label: "Fictional Veil Recovery Cream" };
+const choiceText = ({ id, label }: { id: string; label: string }) => `${label} · ${id}`;
+const choices = (items: { id: string; label: string }[], complete = true) => reply({ items, complete });
+
+const pearlFacial = { id: "FICTIONAL-PEARL-FACIAL", label: "Fictional Pearl Facial" };
+const velvetMask = { id: "FICTIONAL-VELVET-MASK", label: "Fictional Velvet Mask" };
+const withProcedures = (...items: { id: string; procedure: string; issued: boolean }[]) => ({
+  ...draft, procedures: { ...emptyProcedures, items },
+});
+
+it("browses procedure templates on open, stages independent rows, and saves only complete rows together", async () => {
+  const lookup = vi.fn();
+  const save = vi.fn();
+  const issued = { id: "FICTIONAL-DEWDROP-ROW", procedure: "Fictional Dewdrop Facial", issued: true };
+  let finishSave!: () => void;
+  const saving = new Promise<void>((resolve) => { finishSave = resolve; });
+  server.use(
+    http.get(`${METHOD}open_for_appointment`, () => reply(withProcedures(issued))),
+    http.get(`${METHOD}procedure_choices`, ({ request }) => {
+      const params = new URL(request.url).searchParams;
+      expect(params.get("appointment_ref")).toBe(REF);
+      lookup(params.get("search"));
+      return params.get("search") === "Velvet" ? choices([velvetMask]) : choices([pearlFacial], false);
+    }),
+    http.post(`${METHOD}save_linked`, async ({ request }) => {
+      save(await request.json());
+      await saving;
+      return reply(withProcedures(issued,
+        { id: "FICTIONAL-PEARL-ROW", procedure: pearlFacial.id, issued: false },
+        { id: "FICTIONAL-VELVET-ROW", procedure: velvetMask.id, issued: false }));
+    }),
+  );
+  setup(canonical, "DOC");
+  const user = userEvent.setup();
+  const procedures = within(await screen.findByRole("region", { name: "Procedures" }));
+  const add = procedures.getByRole("button", { name: "Add procedure" });
+  expect(procedures.getByText(issued.procedure)).toBeVisible();
+  expect(procedures.getByText("Issued")).toBeVisible();
+  expect(lookup).not.toHaveBeenCalled();
+  await user.click(add);
+  const first = within(procedures.getByRole("group", { name: "New procedure 1" }));
+  const input = first.getByRole("searchbox", { name: "Procedure template" });
+  expect(input).toHaveFocus();
+  const option = await first.findByRole("button", { name: choiceText(pearlFacial) });
+  expect(lookup).toHaveBeenCalledWith("");
+  expect(first.getByText("Search to narrow the list.")).toBeVisible();
+  await user.keyboard("{ArrowDown}");
+  expect(option).toHaveFocus();
+  await user.keyboard("{Enter}");
+  expect(input).toHaveFocus();
+  expect(first.queryByRole("button", { name: choiceText(pearlFacial) })).not.toBeInTheDocument();
+  await user.click(add);
+  const second = within(procedures.getByRole("group", { name: "New procedure 2" }));
+  await user.type(second.getByRole("searchbox", { name: "Procedure template" }), "Velvet");
+  await user.click(await second.findByRole("button", { name: choiceText(velvetMask) }));
+  expect(lookup).toHaveBeenCalledWith("Velvet");
+  expect(screen.getByRole("button", { name: "Submit encounter" })).toBeDisabled();
+  await user.click(add);
+  const third = within(procedures.getByRole("group", { name: "New procedure 3" }));
+  const saveButton = screen.getByRole("button", { name: "Save draft" });
+  expect(procedures.getByText("Choose a procedure for each new row or remove the empty rows before saving.")).toBeVisible();
+  expect(saveButton).toBeDisabled();
+  await user.click(saveButton);
+  expect(save).not.toHaveBeenCalled();
+  await user.click(third.getByRole("button", { name: "Remove procedure" }));
+  expect(add).toHaveFocus();
+  expect(first.getByText(pearlFacial.label)).toBeVisible();
+  expect(second.getByText(velvetMask.label)).toBeVisible();
+  await user.click(saveButton);
+  expect(add).toBeDisabled();
+  expect(first.getByRole("button", { name: "Remove procedure" })).toBeDisabled();
+  expect(input).toBeDisabled();
+  await waitFor(() => expect(save).toHaveBeenCalledWith({
+    appointment_ref: REF, expected_version: VERSION, clinical: { procedures: [pearlFacial.id, velvetMask.id] },
+  }));
+  finishSave();
+  expect(await procedures.findByText(pearlFacial.id)).toBeVisible();
+  expect(procedures.getByText(velvetMask.id)).toBeVisible();
+  expect(procedures.getAllByText("No linked service request.")).toHaveLength(2);
+  expect(procedures.getByText(issued.procedure)).toBeVisible();
+  expect(procedures.queryByRole("button", { name: "Remove procedure" })).not.toBeInTheDocument();
+});
+
+it("retains staged procedure details without retrying an ambiguous save", async () => {
+  const save = vi.fn(() => HttpResponse.error());
+  server.use(
+    http.get(`${METHOD}open_for_appointment`, () => reply(draft)),
+    http.get(`${METHOD}procedure_choices`, () => choices([pearlFacial])),
+    http.post(`${METHOD}save_linked`, save),
+  );
+  setup(canonical, "DOC");
+  const user = userEvent.setup();
+  await user.click(await screen.findByRole("button", { name: "Add procedure" }));
+  await user.click(await screen.findByRole("button", { name: choiceText(pearlFacial) }));
+  await user.click(screen.getByRole("button", { name: "Save draft" }));
+  expect(await screen.findByRole("heading", { name: "Your procedure changes" })).toBeVisible();
+  expect(screen.getByText(pearlFacial.label)).toBeVisible();
+  expect(screen.queryByRole("button", { name: /add procedure|remove procedure|save draft|submit encounter/i })).not.toBeInTheDocument();
+  await user.click(await screen.findByRole("button", { name: "Check encounter status" }));
+  expect(save).toHaveBeenCalledTimes(1);
+});
+
+it("fails closed when an older linked response omits procedures", async () => {
+  const lookup = vi.fn(() => choices([pearlFacial]));
+  server.use(
+    http.get(`${METHOD}open_for_appointment`, () => reply({ ...draft, procedures: undefined })),
+    http.get(`${METHOD}procedure_choices`, lookup),
+  );
+  setup(canonical, "DOC");
+  expect(await screen.findByText("Procedure records are unavailable here.")).toBeVisible();
+  expect(screen.getByText(note.text)).toBeVisible();
+  expect(screen.queryByRole("button", { name: /add procedure|submit encounter/i })).not.toBeInTheDocument();
+  expect(lookup).not.toHaveBeenCalled();
+});
+
+it("allows an enrolled Doctor to save procedure rows but not submit", async () => {
+  const save = vi.fn();
+  const submit = vi.fn();
+  const saved = withProcedures({ id: "FICTIONAL-PEARL-ROW", procedure: pearlFacial.id, issued: false });
+  server.use(
+    http.get(NATIVE_BOOTSTRAP, () => enrolledSession("DOC")),
+    http.get(`${METHOD}open_for_appointment`, () => reply(draft)),
+    http.get(`${METHOD}open_billing_for_appointment`, () => new HttpResponse(null, { status: 417 })),
+    http.get(`${METHOD}procedure_choices`, () => choices([pearlFacial])),
+    http.post(`${METHOD}save_linked`, async ({ request }) => {
+      save(await request.json());
+      return reply(saved);
+    }),
+    http.post(`${METHOD}complete_linked`, submit),
+  );
+  renderWithDataRouter(appRoutes, { initialEntries: [canonical], role: "DOC", sessionMode: "live" });
+  const user = userEvent.setup();
+  await user.click(await screen.findByRole("button", { name: "Add procedure" }));
+  await user.click(await screen.findByRole("button", { name: choiceText(pearlFacial) }));
+  await user.click(screen.getByRole("button", { name: "Save draft" }));
+  expect(await screen.findByText("No linked service request.")).toBeVisible();
+  expect(screen.getByText("This encounter can’t be submitted in Clinic right now.")).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Submit encounter" })).not.toBeInTheDocument();
+  expect(save).toHaveBeenCalledWith({
+    appointment_ref: REF, expected_version: VERSION, clinical: { procedures: [pearlFacial.id] },
+  });
+  expect(submit).not.toHaveBeenCalled();
+});
+
+const enrolledRx = {
+  ...prescription, id: "FICTIONAL-GLOW-AFTERCARE-RX", medication: glow.id, drug_code: glowGel.id,
+  dosage: "Fictional nightly gel regimen", period: "Fictional aftercare course", dosage_form: "Gel",
+};
+const enrolledProcedure = { id: "FICTIONAL-PEARL-ORDER-ROW", procedure: pearlFacial.label, issued: false };
+const addedProcedure = { id: "FICTIONAL-VELVET-ORDER-ROW", procedure: velvetMask.label, issued: false };
+const enrolledDraft = {
+  ...withPrescriptions(enrolledRx),
+  procedures: { ...emptyProcedures, items: [enrolledProcedure] },
+  can_issue: true,
+};
+const issuedAftercare = (record: typeof enrolledDraft) => ({
+  ...record,
+  encounter: { ...encounter, modified: "FICTIONAL-AFTERCARE-ISSUED", docstatus: 1 },
+  medications: {
+    ...emptyMedications,
+    items: [{ ...enrolledRx, supported: false, medication_request: "FICTIONAL-GLOW-MEDICATION-REQUEST" }],
+  },
+  procedures: {
+    ...emptyProcedures,
+    items: record.procedures.items.map((row) => ({ ...row, issued: true })),
+  },
+  can_issue: false,
+});
+
+function setupEnrolledIssuance() {
+  server.use(
+    http.get(NATIVE_BOOTSTRAP, () => enrolledSession("DOC")),
+    http.get(`${METHOD}open_billing_for_appointment`, () => new HttpResponse(null, { status: 417 })),
+  );
+  return renderWithDataRouter(appRoutes, { initialEntries: [canonical], role: "DOC", sessionMode: "live" });
+}
+
+it("enrolled issuance requires saving dirty edits and explicitly confirming mixed orders", async () => {
+  let current = enrolledDraft;
+  const saved = vi.fn();
+  const submitted = vi.fn();
+  const savedVersion = "FICTIONAL-AFTERCARE-SAVED";
+  let release!: () => void;
+  const pending = new Promise<void>((resolve) => { release = resolve; });
+  server.use(
+    http.get(`${METHOD}open_for_appointment`, () => reply(current)),
+    http.get(`${METHOD}procedure_choices`, () => choices([velvetMask])),
+    http.post(`${METHOD}save_linked`, async ({ request }) => {
+      saved(await request.json());
+      current = {
+        ...enrolledDraft, encounter: { ...encounter, modified: savedVersion },
+        procedures: { ...emptyProcedures, items: [...enrolledDraft.procedures.items, addedProcedure] },
+      };
+      return reply(current);
+    }),
+    http.post(`${METHOD}complete_linked`, async ({ request }) => {
+      submitted(await request.json());
+      await pending;
+      current = issuedAftercare(current);
+      return reply(current);
+    }),
+  );
+  setupEnrolledIssuance();
+  const user = userEvent.setup();
+  try {
+    const submit = await screen.findByRole("button", { name: "Submit encounter" });
+    expect(submit).toBeEnabled();
+    await user.click(screen.getByRole("button", { name: "Add procedure" }));
+    await user.click(await screen.findByRole("button", { name: choiceText(velvetMask) }));
+    expect(submit).toBeDisabled();
+    await user.click(submit);
+    expect(screen.queryByRole("button", { name: "Confirm submission" })).not.toBeInTheDocument();
+    expect(submitted).not.toHaveBeenCalled();
+
+    await user.click(screen.getByRole("button", { name: "Save draft" }));
+    expect(await screen.findByText("Draft saved.")).toBeVisible();
+    expect(submit).toBeEnabled();
+    expect(saved.mock.calls).toEqual([[{
+      appointment_ref: REF, expected_version: VERSION, clinical: { procedures: [velvetMask.id] },
+    }]]);
+    expect(submitted).not.toHaveBeenCalled();
+    await user.click(submit);
+    expect(screen.getByText("Marley can issue prescription orders when you submit this encounter.")).toBeVisible();
+    expect(screen.getByText("Marley can issue procedure requests when you submit. This does not mark procedures as performed.")).toBeVisible();
+    expect(submitted).not.toHaveBeenCalled();
+
+    const confirm = screen.getByRole("button", { name: "Confirm submission" });
+    act(() => { fireEvent.click(confirm); fireEvent.click(confirm); });
+    await waitFor(() => expect(submitted).toHaveBeenCalledTimes(1));
+    expect(confirm).toBeDisabled();
+    expect(screen.queryByText("Submitted")).not.toBeInTheDocument();
+    expect(screen.queryByText("Issued")).not.toBeInTheDocument();
+    release();
+    expect(await screen.findByText("Submitted")).toBeVisible();
+    expect(screen.getAllByText("Issued")).toHaveLength(3);
+    expect(screen.getByText("FICTIONAL-GLOW-MEDICATION-REQUEST")).toBeVisible();
+    expect(submitted.mock.calls).toEqual([[{
+      appointment_ref: REF, encounter_id: ENC, expected_version: savedVersion,
+    }]]);
+  } finally {
+    release();
+  }
+});
+
+it.each([
+  ["absent capability", { ...enrolledDraft, can_issue: undefined }],
+  ["false capability", { ...enrolledDraft, can_issue: false }],
+  ["incomplete medications", { ...enrolledDraft, medications: { ...enrolledDraft.medications, complete: false } }],
+  ["incomplete procedures", { ...enrolledDraft, procedures: { ...enrolledDraft.procedures, complete: false } }],
+  ["missing procedures", { ...enrolledDraft, procedures: undefined }],
+])("blocks enrolled issuance with %s", async (_name, record) => {
+  const submit = vi.fn();
+  server.use(
+    http.get(`${METHOD}open_for_appointment`, () => reply(record)),
+    http.post(`${METHOD}complete_linked`, submit),
+  );
+  setupEnrolledIssuance();
+  expect(await screen.findByRole("button", { name: "Save draft" })).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Submit encounter" })).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Confirm submission" })).not.toBeInTheDocument();
+  expect(submit).not.toHaveBeenCalled();
+});
+
+it("keeps uncertain enrolled issuance locked across remount and never replays it", async () => {
+  let current = enrolledDraft;
+  const read = vi.fn();
+  const submit = vi.fn();
+  server.use(
+    http.get(`${METHOD}open_for_appointment`, () => {
+      read();
+      return reply(current);
+    }),
+    http.post(`${METHOD}complete_linked`, async ({ request }) => {
+      submit(await request.json());
+      return HttpResponse.error();
+    }),
+  );
+  const page = setupEnrolledIssuance();
+  const user = userEvent.setup();
+  await user.click(await screen.findByRole("button", { name: "Submit encounter" }));
+  await user.click(screen.getByRole("button", { name: "Confirm submission" }));
+  await user.click(await screen.findByRole("button", { name: "Check encounter status" }));
+  await waitFor(() => expect(read).toHaveBeenCalledTimes(3));
+  expect(await screen.findByText("The encounter still appears as a draft. Submission is not confirmed.")).toBeVisible();
+  expect(screen.queryByText("Issued")).not.toBeInTheDocument();
+  page.unmount();
+  setupEnrolledIssuance();
+  const check = await screen.findByRole("button", { name: "Check encounter status" });
+  expect(screen.queryByRole("button", { name: /submit encounter|confirm submission|save draft/i })).not.toBeInTheDocument();
+  current = issuedAftercare(current);
+  await user.click(check);
+  expect(await screen.findByText("Submitted")).toBeVisible();
+  expect(screen.getByText("FICTIONAL-GLOW-MEDICATION-REQUEST")).toBeVisible();
+  expect(read).toHaveBeenCalledTimes(5);
+  expect(submit.mock.calls).toEqual([[{ appointment_ref: REF, encounter_id: ENC, expected_version: VERSION }]]);
+});
+
+it("renders procedure issuance only from the legacy submit response", async () => {
+  const row = { id: "FICTIONAL-PEARL-ROW", procedure: pearlFacial.label, issued: false };
+  const saved = withProcedures(row);
+  const submitted = {
+    ...withProcedures({ ...row, issued: true }),
+    encounter: { ...encounter, docstatus: 1 },
+  };
+  const submit = vi.fn();
+  server.use(
+    http.get(`${METHOD}open_for_appointment`, () => reply(submit.mock.calls.length ? submitted : saved)),
+    http.post(`${METHOD}complete_linked`, async ({ request }) => {
+      submit(await request.json());
+      return reply(submitted);
+    }),
+  );
+  setup(canonical, "DOC");
+  const user = userEvent.setup();
+  const procedures = within(await screen.findByRole("region", { name: "Procedures" }));
+  expect(procedures.queryByText("Issued")).not.toBeInTheDocument();
+  await user.click(screen.getByRole("button", { name: "Submit encounter" }));
+  expect(screen.getByText("Marley can issue procedure requests when you submit. This does not mark procedures as performed.")).toBeVisible();
+  expect(procedures.getByRole("button", { name: "Add procedure" })).toBeDisabled();
+  await user.click(screen.getByRole("button", { name: "Confirm submission" }));
+  expect(await procedures.findByText("Issued")).toBeVisible();
+  expect(procedures.queryByRole("button", { name: "Add procedure" })).not.toBeInTheDocument();
+  expect(submit).toHaveBeenCalledWith({ appointment_ref: REF, expected_version: VERSION, encounter_id: ENC });
+});
+
+it("does not turn a denied procedure lookup into a free-text draft", async () => {
+  const fallback = vi.fn();
+  server.use(
+    http.get(`${METHOD}open_for_appointment`, () => reply(draft)),
+    http.get(`${METHOD}procedure_choices`, () => new HttpResponse(null, { status: 403 })),
+    http.get("/api/resource/Clinical%20Procedure%20Template", fallback),
+  );
+  setup(canonical, "DOC");
+  const user = userEvent.setup();
+  await user.click(await screen.findByRole("button", { name: "Add procedure" }));
+  const input = screen.getByRole("searchbox", { name: "Procedure template" });
+  await user.type(input, "Fictional Pearl");
+  expect(await screen.findByText("Marley did not allow this lookup.")).toBeVisible();
+  await user.keyboard("{Escape}");
+  expect(input).toHaveFocus();
+  expect(screen.queryByText("Marley did not allow this lookup.")).not.toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Save draft" })).toBeDisabled();
+  expect(fallback).not.toHaveBeenCalled();
+});
+
+it("browses Medication, fills a sole linked Item, and saves two distinct pairs together", async () => {
   const saved = vi.fn();
   const itemLookups = vi.fn();
   let finishSave!: () => void;
   const saving = new Promise<void>((resolve) => { finishSave = resolve; });
-  const first = { drug_code: "ITEM-1", dosage: "Daily", period: "5 Days", dosage_form: "Capsule" };
-  const second = { drug_code: "ITEM-2", dosage: "Twice daily", period: "7 Days", dosage_form: "Tablet" };
+  const first = { medication: glow.id, drug_code: glowGel.id, dosage: "Daily", period: "5 Days", dosage_form: "Capsule" };
+  const second = { medication: veil.id, drug_code: veilCream.id, dosage: "Twice daily", period: "7 Days", dosage_form: "Tablet" };
   server.use(
     http.get(`${METHOD}open_for_appointment`, () => reply(withPrescriptions())),
-    http.get("/api/resource/Item", ({ request }) => {
+    http.get(`${METHOD}prescription_choices`, ({ request }) => {
       const params = new URL(request.url).searchParams;
-      itemLookups(params.get("filters"), params.get("or_filters"), params.get("limit_page_length"));
-      return HttpResponse.json({ data: [{ name: "ITEM-1", item_name: "Brand One" }, { name: "ITEM-2", item_name: "Brand Two" }] });
+      const medication = params.get("medication");
+      expect(params.get("appointment_ref")).toBe(REF);
+      itemLookups(medication, params.get("search"));
+      return choices(medication === null ? [glow, veil, mist]
+        : medication === glow.id ? [glowGel] : medication === veil.id ? [veilGel, veilCream] : []);
     }),
     http.get("/api/resource/Prescription%20Dosage", () => HttpResponse.json({ data: [{ name: "Daily" }, { name: "Twice daily" }] })),
     http.get("/api/resource/Prescription%20Duration", () => HttpResponse.json({ data: [{ name: "5 Days" }, { name: "7 Days" }] })),
@@ -440,7 +794,8 @@ it("stages independent prescription rows and saves all complete additions togeth
     http.post(`${METHOD}save_linked`, async ({ request }) => {
       saved(await request.json());
       await saving;
-      return reply(withPrescriptions({ ...prescription, ...first }, { ...prescription, ...second, id: "RX-SECOND" }));
+      return reply(withPrescriptions({ ...prescription, ...first, id: "FICTIONAL-GLOW-RX" },
+        { ...prescription, ...second, id: "FICTIONAL-VEIL-RX" }));
     }),
   );
   setup(canonical);
@@ -453,42 +808,133 @@ it("stages independent prescription rows and saves all complete additions togeth
   const secondRow = within(secondGroup);
   expect(secondGroup).toHaveFocus();
   expect(itemLookups).not.toHaveBeenCalled();
+  expect(firstRow.getByRole("searchbox", { name: "Stock item" })).toBeDisabled();
+  const medication = firstRow.getByRole("searchbox", { name: "Medication" });
+  await user.click(medication);
+  const glowOption = await firstRow.findByRole("button", { name: choiceText(glow) });
+  expect(medication).toHaveValue("");
+  await user.keyboard("{ArrowDown}");
+  expect(glowOption).toHaveFocus();
+  await user.keyboard("{Enter}");
+  expect(await firstRow.findByText(choiceText(glowGel))).toBeVisible();
+  await user.click(secondRow.getByRole("searchbox", { name: "Medication" }));
+  await user.click(await secondRow.findByRole("button", { name: choiceText(veil) }));
+  await user.click(secondRow.getByRole("searchbox", { name: "Stock item" }));
+  expect(await secondRow.findByRole("button", { name: choiceText(veilGel) })).toBeVisible();
+  expect(secondRow.queryByRole("button", { name: choiceText(glowGel) })).not.toBeInTheDocument();
+  await user.click(secondRow.getByRole("button", { name: choiceText(veilCream) }));
   for (const [row, fields] of [
-    [firstRow, { "Stock item": "Brand One · ITEM-1", Dosage: "Daily", Duration: "5 Days", "Dosage form": "Capsule" }],
-    [secondRow, { "Stock item": "Brand Two · ITEM-2", Dosage: "Twice daily", Duration: "7 Days", "Dosage form": "Tablet" }],
+    [firstRow, { Dosage: "Daily", Duration: "5 Days", "Dosage form": "Capsule" }],
+    [secondRow, { Dosage: "Twice daily", Duration: "7 Days", "Dosage form": "Tablet" }],
   ] as const) {
     for (const [label, option] of Object.entries(fields)) {
       await user.click(row.getByRole("searchbox", { name: label }));
       await user.click(await row.findByRole("button", { name: option }));
     }
   }
-  expect(itemLookups.mock.calls).toEqual(Array.from({ length: 2 }, () =>
-    ['[["disabled","=",0],["is_stock_item","=",1]]', null, "20"]));
+  expect(itemLookups).toHaveBeenCalledWith(null, "");
+  expect(itemLookups).toHaveBeenCalledWith(glow.id, "");
+  expect(itemLookups).toHaveBeenCalledWith(veil.id, "");
   expect(screen.getByRole("button", { name: "Save draft" })).toBeEnabled();
   await user.click(add);
   const extra = within(screen.getByRole("group", { name: "New prescription 3" }));
-  await user.click(extra.getByRole("searchbox", { name: "Stock item" }));
-  await user.click(await extra.findByRole("button", { name: "Brand Two · ITEM-2" }));
+  await user.click(extra.getByRole("searchbox", { name: "Medication" }));
+  await user.click(await extra.findByRole("button", { name: choiceText(mist) }));
+  expect(await extra.findByText("No eligible stock items are linked to this medication.")).toBeVisible();
   expect(screen.getByRole("button", { name: "Save draft" })).toBeDisabled();
   await user.click(screen.getByRole("button", { name: "Save draft" }));
   expect(saved).not.toHaveBeenCalled();
   await user.click(extra.getByRole("button", { name: "Remove prescription" }));
-  expect(firstRow.getByText("Brand One · ITEM-1")).toBeVisible();
-  expect(secondRow.getByText("Brand Two · ITEM-2")).toBeVisible();
+  expect(firstRow.getByText(choiceText(glowGel))).toBeVisible();
+  expect(secondRow.getByText(choiceText(veilCream))).toBeVisible();
   await user.click(screen.getByRole("button", { name: "Save draft" }));
   expect(add).toBeDisabled();
   const lockedItem = firstRow.getByRole("searchbox", { name: "Stock item" });
   expect(lockedItem).toBeDisabled();
+  const lookupCount = itemLookups.mock.calls.length;
   await user.click(lockedItem);
-  expect(itemLookups).toHaveBeenCalledTimes(3);
+  expect(itemLookups).toHaveBeenCalledTimes(lookupCount);
   expect(firstRow.getByRole("button", { name: "Remove prescription" })).toBeDisabled();
   await waitFor(() => expect(saved).toHaveBeenCalledTimes(1));
   finishSave();
   expect(await screen.findByText("Draft saved.")).toBeVisible();
+  expect(screen.getByText(glow.id)).toBeVisible();
+  expect(screen.getByText(veil.id)).toBeVisible();
   expect(saved.mock.calls).toEqual([[{
     appointment_ref: REF, expected_version: VERSION,
     clinical: { medications: { add: [first, second], edit: [] } },
   }]]);
+});
+
+it("ignores a stale linked result and never fills from a filtered or incomplete singleton", async () => {
+  let releaseGlow!: () => void;
+  const pending = new Promise<void>((resolve) => { releaseGlow = resolve; });
+  const started = vi.fn();
+  server.use(
+    http.get(`${METHOD}open_for_appointment`, () => reply(withPrescriptions())),
+    http.get(`${METHOD}prescription_choices`, async ({ request }) => {
+      const { searchParams } = new URL(request.url);
+      const medication = searchParams.get("medication");
+      if (medication === glow.id) {
+        started();
+        await pending;
+        return choices([glowGel]);
+      }
+      if (medication === veil.id) return choices([veilGel], Boolean(searchParams.get("search")));
+      return choices([glow, veil]);
+    }),
+  );
+  setup(canonical);
+  const user = userEvent.setup();
+  await user.click(await screen.findByRole("button", { name: "Add prescription" }));
+  const medication = screen.getByRole("searchbox", { name: "Medication" });
+  await user.click(medication);
+  await user.click(await screen.findByRole("button", { name: choiceText(glow) }));
+  await waitFor(() => expect(started).toHaveBeenCalled());
+  await user.click(medication);
+  await user.click(await screen.findByRole("button", { name: choiceText(veil) }));
+  const item = screen.getByRole("searchbox", { name: "Stock item" });
+  await user.click(item);
+  expect(await screen.findByRole("button", { name: choiceText(veilGel) })).toBeVisible();
+  expect(screen.queryByText(choiceText(veilGel), { selector: "p" })).not.toBeInTheDocument();
+  await user.type(item, "Recovery");
+  const filtered = await screen.findByRole("button", { name: choiceText(veilGel) });
+  expect(screen.queryByText(choiceText(veilGel), { selector: "p" })).not.toBeInTheDocument();
+  await user.click(filtered);
+  await act(async () => { releaseGlow(); await pending; });
+  expect(screen.getByText(choiceText(veilGel), { selector: "p" })).toBeVisible();
+  expect(screen.queryByText(choiceText(glowGel))).not.toBeInTheDocument();
+});
+
+it("keeps an explicit Item selection when the unfiltered singleton arrives late", async () => {
+  let releaseBrowse!: () => void;
+  const pending = new Promise<void>((resolve) => { releaseBrowse = resolve; });
+  server.use(
+    http.get(`${METHOD}open_for_appointment`, () => reply(withPrescriptions())),
+    http.get(`${METHOD}prescription_choices`, async ({ request }) => {
+      const { searchParams } = new URL(request.url);
+      if (searchParams.get("medication") !== veil.id) return choices([veil]);
+      if (searchParams.get("search")) return choices([veilCream]);
+      await pending;
+      return choices([veilGel]);
+    }),
+  );
+  setup(canonical);
+  const user = userEvent.setup();
+  try {
+    await user.click(await screen.findByRole("button", { name: "Add prescription" }));
+    await user.click(screen.getByRole("searchbox", { name: "Medication" }));
+    await user.click(await screen.findByRole("button", { name: choiceText(veil) }));
+    const item = screen.getByRole("searchbox", { name: "Stock item" });
+    await user.type(item, "Cream");
+    await user.click(await screen.findByRole("button", { name: choiceText(veilCream) }));
+    releaseBrowse();
+    await user.click(item);
+    expect(await screen.findByRole("button", { name: choiceText(veilGel) })).toBeVisible();
+    expect(screen.getByText(choiceText(veilCream), { selector: "p" })).toBeVisible();
+  } finally {
+    releaseBrowse();
+  }
 });
 
 it("selects native prescription masters, adds to the draft, and submits once with native request readback", async () => {
@@ -498,28 +944,26 @@ it("selects native prescription masters, adds to the draft, and submits once wit
   server.use(
     http.get(`${METHOD}open_for_appointment`, () => reply(saved.mock.calls.length ? record : {
       context: { ...context, status: "Checked In" }, encounter: null, notes: { ...notes, items: [] }, medications: emptyMedications,
+      procedures: emptyProcedures,
     })),
-    http.get("/api/resource/Item", ({ request }) => {
+    http.get(`${METHOD}prescription_choices`, ({ request }) => {
       const params = new URL(request.url).searchParams;
-      expect(JSON.parse(params.get("filters") ?? "")).toEqual([["disabled", "=", 0], ["is_stock_item", "=", 1]]);
-      const search = params.get("or_filters");
-      if (!search) return HttpResponse.json({ data: [] });
-      expect(JSON.parse(search)).toEqual([["name", "like", "%Brand%"], ["item_name", "like", "%Brand%"]]);
-      expect(params.get("limit_page_length")).toBe("20");
-      return HttpResponse.json({ data: [{ name: "ITEM-1", item_name: "Example Brand" }] });
+      if (params.get("medication") === glow.id) return choices([glowGel]);
+      return choices(params.get("search") === "Glow" ? [glow] : []);
     }),
     http.get("/api/resource/Prescription%20Dosage", () => HttpResponse.json({ data: [{ name: "Daily" }] })),
     http.get("/api/resource/Prescription%20Duration", () => HttpResponse.json({ data: [{ name: "5 Days" }] })),
     http.get("/api/resource/Dosage%20Form", () => HttpResponse.json({ data: [{ name: "Capsule" }] })),
     http.post(`${METHOD}save_linked`, async ({ request }) => {
       saved(await request.json());
-      record = { ...withPrescriptions(prescription), encounter: { ...encounter, modified: "NEW-VERSION" } };
+      record = { ...withPrescriptions({ ...prescription, medication: glow.id, drug_code: glowGel.id }),
+        encounter: { ...encounter, modified: "NEW-VERSION" } };
       return reply(record);
     }),
     http.post(`${METHOD}complete_linked`, async ({ request }) => {
       submitted(await request.json());
       record = {
-        ...withPrescriptions({ ...prescription, supported: false, medication_request: "MR-NATIVE-1" }),
+        ...withPrescriptions({ ...prescription, medication: glow.id, drug_code: glowGel.id, supported: false, medication_request: "MR-NATIVE-1" }),
         encounter: { ...encounter, modified: "SUBMITTED-VERSION", docstatus: 1 },
       };
       return reply(record);
@@ -532,7 +976,7 @@ it("selects native prescription masters, adds to the draft, and submits once wit
   await user.click(await screen.findByRole("button", { name: "Add prescription" }));
   expect(screen.getByRole("button", { name: "Save draft" })).toBeDisabled();
   for (const [label, query, result] of [
-    ["Stock item", "Brand", "Example Brand · ITEM-1"], ["Dosage", "Dai", "Daily"],
+    ["Medication", "Glow", choiceText(glow)], ["Dosage", "Dai", "Daily"],
     ["Duration", "Days", "5 Days"], ["Dosage form", "Cap", "Capsule"],
   ] as const) {
     await user.type(screen.getByRole("searchbox", { name: label }), query);
@@ -544,7 +988,7 @@ it("selects native prescription masters, adds to the draft, and submits once wit
   expect(page.router.state.location.pathname + page.router.state.location.search).toBe(canonical);
   expect(saved.mock.calls).toEqual([[{
     appointment_ref: REF, expected_version: null, clinical: {
-      medications: { add: [{ drug_code: "ITEM-1", dosage: "Daily", period: "5 Days", dosage_form: "Capsule" }], edit: [] },
+      medications: { add: [{ medication: glow.id, drug_code: glowGel.id, dosage: "Daily", period: "5 Days", dosage_form: "Capsule" }], edit: [] },
     },
   }]]);
   expect(screen.queryByText("MR-NATIVE-1")).not.toBeInTheDocument();
@@ -658,11 +1102,16 @@ it("routes the native prescription review link to the encoded authoritative enco
 
 it("shows denied prescription lookup honestly without a fallback catalog or free-text selection", async () => {
   const posts = postSpy();
-  const item = vi.fn();
+  const lookup = vi.fn();
+  const fallback = vi.fn();
   server.use(
     http.get(`${METHOD}open_for_appointment`, () => reply(withPrescriptions())),
+    http.get(`${METHOD}prescription_choices`, () => {
+      lookup();
+      return new HttpResponse(null, { status: 403 });
+    }),
     http.get("/api/resource/Item", () => {
-      item();
+      fallback();
       return new HttpResponse(null, { status: 403 });
     }),
   );
@@ -670,11 +1119,12 @@ it("shows denied prescription lookup honestly without a fallback catalog or free
     setup(canonical);
     const user = userEvent.setup();
     await user.click(await screen.findByRole("button", { name: "Add prescription" }));
-    const picker = screen.getByRole("searchbox", { name: "Stock item" });
-    expect(item).not.toHaveBeenCalled();
+    const picker = screen.getByRole("searchbox", { name: "Medication" });
+    expect(lookup).not.toHaveBeenCalled();
     await user.click(picker);
     expect(await screen.findByText("Marley did not allow this lookup.")).toBeVisible();
-    expect(item).toHaveBeenCalledTimes(1);
+    expect(lookup).toHaveBeenCalledTimes(1);
+    expect(fallback).not.toHaveBeenCalled();
     expect(screen.queryByRole("button", { name: /ITEM-/ })).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Save draft" })).toBeDisabled();
     expect(posts.posts).toEqual([]);

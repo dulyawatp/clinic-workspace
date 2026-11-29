@@ -1,7 +1,7 @@
 import { HttpResponse, http } from "msw";
 import { expect, it } from "vitest";
 import { server } from "../../test/msw/server";
-import { openLinkedBilling, openLinkedEncounter } from "./linked-encounter";
+import { openLinkedBilling, openLinkedEncounter, searchPrescriptionChoices, searchProcedureChoices } from "./linked-encounter";
 
 const METHOD = "/api/method/clinic_ui.api.encounters.open_for_appointment";
 
@@ -50,4 +50,75 @@ it("rejects a native appointment returned for a different opaque alias", async (
     () => HttpResponse.json({ message: { appointment: "APPT-1" } })));
   await expect(openLinkedBilling("wsa1_0123456789abcdef0123456789abcdef_0123456789abcdef_abcdefghijklmnop",
     new AbortController().signal)).rejects.toEqual({ code: "MALFORMED", retryable: false });
+});
+
+const CHOICES = "/api/method/clinic_ui.api.encounters.prescription_choices";
+const beautyItem = { id: "FICTIONAL-GLASS-GEL", label: "Fictional Glass Skin Recovery Gel" };
+
+it("requests stock choices through the linked appointment and preserves completeness", async () => {
+  const ref = "wsa1_0123456789abcdef0123456789abcdef_0123456789abcdef_abcdefghijklmnop";
+  server.use(http.get(CHOICES, ({ request }) => {
+    expect(Object.fromEntries(new URL(request.url).searchParams)).toEqual({
+      appointment_ref: ref, search: "Glass & glow", medication: "FICTIONAL-GLASS-MED",
+    });
+    return HttpResponse.json({ message: { items: [beautyItem], complete: false } });
+  }));
+  await expect(searchPrescriptionChoices(ref, "Glass & glow", "FICTIONAL-GLASS-MED", new AbortController().signal))
+    .resolves.toEqual({ items: [beautyItem], complete: false });
+});
+
+it.each([{ items: [beautyItem] }, { items: [beautyItem, beautyItem], complete: true }])(
+  "rejects an unsafe choice response %o", async (message) => {
+    server.use(http.get(CHOICES, () => HttpResponse.json({ message })));
+    await expect(searchPrescriptionChoices("APPT-1", "", null, new AbortController().signal))
+      .rejects.toEqual({ code: "MALFORMED", retryable: false });
+  },
+);
+
+const procedureLookup = "/api/method/clinic_ui.api.encounters.procedure_choices";
+const pearlTemplate = { id: "FICTIONAL-PEARL-FACIAL", label: "Fictional Pearl Facial" };
+const pearlRow = { id: "FICTIONAL-PEARL-ROW", procedure: pearlTemplate.id, issued: false };
+const silkRow = { id: "FICTIONAL-SILK-ROW", procedure: "FICTIONAL-SILK-FACIAL", issued: true };
+const beautyVisit = {
+  ...response("FICTIONAL-PEARL-PATIENT"),
+  encounter: { id: "FICTIONAL-PEARL-VISIT", docstatus: 0, modified: "FICTIONAL-PEARL-VERSION", symptoms: [], diagnoses: [] },
+};
+
+it("scopes procedure choices to the appointment and preserves bounded-result status", async () => {
+  const ref = "wsa1_0123456789abcdef0123456789abcdef_0123456789abcdef_abcdefghijklmnop";
+  server.use(http.get(procedureLookup, ({ request }) => {
+    expect(Object.fromEntries(new URL(request.url).searchParams)).toEqual({
+      appointment_ref: ref, search: "Pearl & Glow",
+    });
+    return HttpResponse.json({ message: { items: [pearlTemplate], complete: false } });
+  }));
+  await expect(searchProcedureChoices(ref, "Pearl & Glow", new AbortController().signal))
+    .resolves.toEqual({ items: [pearlTemplate], complete: false });
+});
+
+it.each([
+  { items: [pearlTemplate] },
+  { items: [pearlTemplate, pearlTemplate], complete: true },
+  { items: Array.from({ length: 21 }, (_, index) => ({ ...pearlTemplate, id: `${pearlTemplate.id}-${index}` })), complete: false },
+])("rejects malformed or unbounded procedure choices", async (message) => {
+  server.use(http.get(procedureLookup, () => HttpResponse.json({ message })));
+  await expect(searchProcedureChoices("APPT-1", "", new AbortController().signal))
+    .rejects.toEqual({ code: "MALFORMED", retryable: false });
+});
+
+it("decodes saved procedure rows without inferring issuance", async () => {
+  const procedures = { state: "available", items: [pearlRow, silkRow], complete: true };
+  server.use(http.get(METHOD, () => HttpResponse.json({ message: { ...beautyVisit, procedures } })));
+  await expect(openLinkedEncounter("APPT-1", new AbortController().signal)).resolves.toMatchObject({ procedures });
+});
+
+it.each([
+  { state: "available", complete: true, items: [pearlRow, pearlRow] },
+  { state: "available", complete: true, items: [{ ...pearlRow, issued: "false" }] },
+  { state: "available", complete: true, items: [{ ...pearlRow, procedure: null }] },
+  { state: "unavailable", complete: false, items: [pearlRow] },
+])("rejects unsafe saved procedure projections", async (procedures) => {
+  server.use(http.get(METHOD, () => HttpResponse.json({ message: { ...beautyVisit, procedures } })));
+  await expect(openLinkedEncounter("APPT-1", new AbortController().signal))
+    .rejects.toEqual({ code: "MALFORMED", retryable: false });
 });
