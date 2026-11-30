@@ -7,12 +7,17 @@ interactive and blockers remain open. No production parity is claimed.
 ## Default for every site: Physician clinical notes
 
 For existing and new sites in every environment, including UAT and production,
-the `Physician` role must be able to create, read, and edit `Clinical Note`
-records for assigned visits. Do not grant unrestricted access to all notes.
-Before signing off each site, verify with an ordinary Doctor that an assigned
-visit note can be added, reopened, and edited in Clinic, and that unrelated
-visit notes cannot be listed, opened, created, or edited through native access.
-Record the result per site; this checklist does not apply permissions.
+grant `Physician` standard Frappe `Clinical Note` Read, Create and Write at
+permission level 0. Add no other privileges (explicitly disable Export on a
+new rule) and preserve existing rules and native user restrictions. Do not
+add a custom encounter-assignment permission hook or claim the native grant
+restricts all access to assigned visits.
+
+Gate rollout beyond UAT on an ordinary Doctor adding, reopening and editing
+a fictional note in Clinic on UAT. For each subsequent site, review existing
+rules before applying the grant and verify the effective permissions for an
+ordinary Doctor. Record results separately; this checklist does not apply
+permissions or create clinical records.
 
 ## Reference identity and provenance
 
