@@ -1,18 +1,23 @@
-"""Ordinary native Item, Medication and selling Item Price creation."""
+"""Ordinary native Item, Medication and selling Item Price setup and edit."""
 
 import re
 
 from clinic_ui.endpoints import common, production_read
+from clinic_ui.runtime import inventory_catalog
 
 _PRODUCT_FIELDS = {"code", "name", "group", "uom", "price_list", "rate", "is_medication"}
 _MEDICATION_FIELDS = {"medication_class", "strength", "strength_uom", "dosage_form"}
 
 
-def _authorize(gateway):
+def _authorize_pharmacy(gateway):
     common.begin(gateway)
     if production_read.authorize_if_selected(gateway, ("PHA",), begun=True, strict_selection=True) is None:
         gateway.deny()
-    frappe = gateway.frappe
+    return gateway.frappe
+
+
+def _authorize(gateway):
+    frappe = _authorize_pharmacy(gateway)
     if not all(frappe.has_permission(doctype, ptype="create") for doctype in ("Item", "Item Price")):
         gateway.deny()
     return frappe
@@ -96,3 +101,37 @@ def create_product(gateway, payload, csrf_token):
         frappe.throw("Choose product setup values from the available options.", frappe.ValidationError)
 
     return gateway.create_inventory_product(payload, options["currency"])
+
+
+def product_detail(gateway, payload, csrf_token):
+    frappe = _authorize_pharmacy(gateway)
+    if not gateway.csrf_token_valid(csrf_token):
+        gateway.deny()
+    if (payload.keys() - {"code", "price_cursor"} or not _text(payload.get("code"))
+            or ("price_cursor" in payload and not _text(payload["price_cursor"]))):
+        frappe.throw("Invalid product detail fields.", frappe.ValidationError)
+    return inventory_catalog.Catalog(gateway, csrf_token).detail(payload["code"], payload.get("price_cursor"))
+
+
+def update_product(gateway, payload, csrf_token):
+    frappe = _authorize_pharmacy(gateway)
+    if not gateway.csrf_token_valid(csrf_token):
+        gateway.deny()
+    changes = payload.get("changes")
+    version = payload.get("version")
+    price_edit = "price_id" in payload
+    expected = {"code", "version", "changes", "price_id"} if price_edit else {"code", "version", "changes"}
+    if (payload.keys() != expected or not _text(payload.get("code"))
+            or not isinstance(version, str) or not re.fullmatch(r"[0-9a-f]{64}", version)
+            or not isinstance(changes, dict) or not changes):
+        frappe.throw("Invalid catalog update fields.", frappe.ValidationError)
+    if price_edit:
+        rate = changes.get("rate")
+        if (not _text(payload["price_id"]) or changes.keys() != {"rate"}
+                or type(rate) not in (int, float) or not -(10**12) < rate < 10**12):
+            frappe.throw("Invalid selling price update fields.", frappe.ValidationError)
+    elif changes.keys() - {"name", "group"} or not all(_text(value) for value in changes.values()):
+        frappe.throw("Invalid item update fields.", frappe.ValidationError)
+    return inventory_catalog.Catalog(gateway, csrf_token).update(
+        payload["code"], version, changes, payload.get("price_id"),
+    )

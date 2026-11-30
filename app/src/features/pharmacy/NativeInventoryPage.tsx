@@ -12,6 +12,7 @@ import {
   readNativeInventory,
 } from "../../transport/native/inventory-read";
 import { ProductSetup } from "./ProductSetup";
+import { ProductEditor } from "./ProductEditor";
 
 const SURFACE = { items: "PHA-02", batches: "PHA-03", balances: "PHA-04", movements: "PHA-06" };
 const PAGE_SIZE = 25; // Visible page size of the native read adapter.
@@ -59,6 +60,7 @@ function InventoryView({ kind }: { kind: InventoryKind }) {
   const { session } = useSession();
   const canOpenSetup = session?.mode === "live" && session.user.roles.includes("PHA");
   const [setup, setSetup] = useState(false);
+  const [editCode, setEditCode] = useState<string>();
   const [catalogRevision, setCatalogRevision] = useState(0);
   const col = (key: string, align?: "end"): TableColumn => ({
     key, label: t(`inventoryRead.column.${key}`), align,
@@ -87,11 +89,17 @@ function InventoryView({ kind }: { kind: InventoryKind }) {
               </span>,
               row.stock_uom,
               t(row.has_batch_no ? "inventoryRead.yes" : "inventoryRead.no"),
-              recordStatus(row.disabled),
+              <div className="pc-stack">{recordStatus(row.disabled)}
+                {canOpenSetup && <div><Button size="sm" aria-label={t("productEdit.rowAction", { code: row.item_code })}
+                  onClick={() => setEditCode(row.item_code)}>{t("productEdit.action")}</Button></div>}
+              </div>,
             ]}
           />
           {canOpenSetup && setup && <ProductSetup close={() => setSetup(false)}
-            onCreated={() => setCatalogRevision((revision) => revision + 1)} />}
+            onCreated={() => setCatalogRevision((revision) => revision + 1)}
+            onEdit={(code) => { setSetup(false); setEditCode(code); }} />}
+          {canOpenSetup && editCode && <ProductEditor key={editCode} code={editCode} close={() => setEditCode(undefined)}
+            onSaved={() => setCatalogRevision((revision) => revision + 1)} />}
         </>
       );
     case "batches":

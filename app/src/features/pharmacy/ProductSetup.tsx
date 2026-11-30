@@ -17,7 +17,7 @@ function writeKey(code: string) {
 
 type Outcome = "denied" | "rejected" | "conflict" | "unknown" | "locked";
 
-export function ProductSetup({ close, onCreated }: { close: () => void; onCreated: () => void }) {
+export function ProductSetup({ close, onCreated, onEdit }: { close: () => void; onCreated: () => void; onEdit: (code: string) => void }) {
   const { t } = useTranslation();
   const id = useId();
   const [options, setOptions] = useState<ProductSetupOptions>();
@@ -135,7 +135,9 @@ export function ProductSetup({ close, onCreated }: { close: () => void; onCreate
       </select>
     </label>;
   }
-  return <Drawer title={t("productSetup.action")} onClose={() => { if (!busy) close(); }} footer={!receipt && options && !unavailable && <>
+  return <Drawer title={t("productSetup.action")} onClose={() => { if (!busy) close(); }} footer={receipt
+    ? <Button variant="primary" onClick={() => onEdit(receipt.item_code)}>{t("productEdit.action")}</Button>
+    : options && !unavailable && <>
     <Button disabled={busy} onClick={close}>{t("action.cancel")}</Button>
     <Button form={id} type="submit" variant="primary" disabled={frozen || outcome === "denied" || outcome === "conflict"}>
       {t(busy ? "productSetup.creating" : "productSetup.create")}

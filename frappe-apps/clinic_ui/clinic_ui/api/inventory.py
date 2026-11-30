@@ -1,4 +1,4 @@
-"""Native create-only product setup for enrolled pharmacy staff."""
+"""Native product setup and saved catalog edits for enrolled pharmacy staff."""
 
 import frappe
 
@@ -15,3 +15,13 @@ def product_setup_options():
 @frappe.whitelist(methods=["POST"])
 def create_product(**form):
     return inventory.create_product(Gateway(), _body(form), _csrf_token(form))
+
+
+@frappe.whitelist(methods=["POST"])
+def product_detail(**form):
+    return inventory.product_detail(Gateway(), _body(form), _csrf_token(form))
+
+
+@frappe.whitelist(methods=["POST"])
+def update_product(**form):
+    return inventory.update_product(Gateway(), _body(form), _csrf_token(form))

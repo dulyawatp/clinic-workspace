@@ -603,6 +603,15 @@ class Gateway:
         return {"item_code": code, "medication": medication.name if medication is not None else None,
                 "item_price": price.name}
 
+    def save_inventory_item(self, item, fields):
+        for field, value in fields.items():
+            setattr(item, field, value)
+        item.save()
+
+    def save_inventory_price(self, price, rate):
+        price.price_list_rate = rate
+        price.save()
+
     def _require_inventory_precision(self, doc, field, label):
         precision = min(doc.precision(field), 9)
         number = Decimal(str(doc.get(field)))
