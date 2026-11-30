@@ -165,6 +165,7 @@ class PurchaseReceiptTest(unittest.TestCase):
             "warehouses": [{"name": "Stores", "company": "Clinic"}],
             "items": [{"name": "SKU", "stock_uom": "Box"}],
             "can_create": False,
+            "supplier_creation": None,
         })
         self.auth.assert_called_once_with(self.gateway, ("PHA",), begun=True, strict_selection=True)
         self.gateway.mark_no_store.assert_called_once()

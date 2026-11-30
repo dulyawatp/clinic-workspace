@@ -6,10 +6,22 @@ const text = z.string().min(1).refine((value) => value.trim() === value && !/[\p
 const named = z.object({ name: text });
 const positive = z.number().finite().positive();
 const totals = z.number().finite().nonnegative();
+const supplierCreation = z.object({
+  supplier_types: z.array(text),
+  default_supplier_type: text,
+}).refine(({ supplier_types, default_supplier_type }) => supplier_types.includes(default_supplier_type));
+const supplierConfirmation = z.object({
+  status: z.enum(["created", "existing"]),
+  supplier: named.extend({ supplier_name: text }),
+});
+// A legacy Supplier name that can't be represented here must not block other choices.
+const supplierChoices = z.array(named.nullable().catch(null)).transform((rows) => rows.filter((row) => row !== null));
 const options = z.object({
-  companies: z.array(named.extend({ currency: text })), suppliers: z.array(named),
+  companies: z.array(named.extend({ currency: text })), suppliers: supplierChoices,
+  suppliers_has_more: z.boolean().default(false),
   items: z.array(named.extend({ stock_uom: text })), warehouses: z.array(named.extend({ company: text })),
   can_create: z.boolean(),
+  supplier_creation: supplierCreation.nullish().catch(null),
 });
 export const receiptReview = z.object({
   name: text, version: text, docstatus: z.union([z.literal(0), z.literal(1)]),
@@ -18,6 +30,7 @@ export const receiptReview = z.object({
   net_total: totals, grand_total: totals, can_submit: z.boolean(),
 });
 export type ReceiptOptions = z.infer<typeof options>;
+export type SupplierConfirmation = z.infer<typeof supplierConfirmation>;
 export type Receipt = z.infer<typeof receiptReview>;
 export type Delivery = Pick<Receipt, "company" | "supplier" | "supplier_delivery_note">;
 export type DraftInput = Delivery & Pick<Receipt, "item_code" | "stock_uom" | "warehouse" | "qty" | "rate">;
@@ -43,7 +56,19 @@ export async function requestReceipt<T>(action: string, body: object, schema: z.
 }
 
 export function readReceiptOptions(company: string, signal: AbortSignal) {
-  return requestReceipt("options", company ? { company } : {}, options, signal);
+  return requestReceipt("options", { ...(company && { company }), supplier_limit: 25 }, options, signal);
+}
+
+export function searchReceiptSuppliers(query: string, exact: boolean, signal: AbortSignal) {
+  return requestReceipt("search_suppliers", { query, exact },
+    z.object({ suppliers: exact ? z.array(named) : supplierChoices, has_more: z.boolean().default(false) }), signal);
+}
+
+export async function createReceiptSupplier(supplier_name: string, supplier_type: string, signal: AbortSignal) {
+  const confirmation = await requestReceipt("create_supplier", { supplier_name, supplier_type }, supplierConfirmation, signal);
+  if (confirmation.supplier.name !== supplier_name || confirmation.supplier.supplier_name !== supplier_name)
+    throw new ReceiptRequestError("unavailable");
+  return confirmation;
 }
 
 export function sameDelivery(a: Delivery, b: Delivery) {

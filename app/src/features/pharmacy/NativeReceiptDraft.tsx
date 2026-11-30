@@ -1,13 +1,22 @@
-import { type ReactNode, useEffect, useRef, useState } from "react";
+import { type ReactNode, useEffect, useId, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Button, Card } from "../../design/components";
+import { captureClinicRequestContext } from "../../transport/native/frappe";
 import { type InventoryRows } from "../../transport/native/inventory-read";
 import {
-  createReceiptDraft, type Delivery, type DraftInput, postReceipt, type Receipt, type ReceiptOptions,
-  readReceiptOptions, readReceiptStatus, ReceiptRequestError, sameReceipt,
+  createReceiptDraft, createReceiptSupplier, type Delivery, type DraftInput, postReceipt, type Receipt, type ReceiptOptions,
+  readReceiptOptions, readReceiptStatus, ReceiptRequestError, sameReceipt, searchReceiptSuppliers, type SupplierConfirmation,
 } from "../../transport/native/receipt-draft";
 
 type Feedback = "unavailable" | "denied" | "rejected" | "conflict" | "draftUnknown" | "postUnknown" | "notFound" | "storage";
+type SupplierFeedback = "created" | "existing" | "unknown" | "refreshFailed" | "searchFailed" | "notListed" | "denied" | "rejected";
+type SupplierResults = Awaited<ReturnType<typeof searchReceiptSuppliers>>;
+const matchSupplier = (value: string) => value.trim().normalize("NFC").toLowerCase();
+const MAX_SUPPLIER_MATCHES = 8;
+
+function exactSupplier(result: SupplierResults, expected: string) {
+  return !result.has_more && result.suppliers.length === 1 && result.suppliers[0]?.name === expected;
+}
 
 function guardKey(kind: "draft" | "post", ...parts: string[]) {
   let hash = 0xcbf29ce484222325n;
@@ -65,12 +74,15 @@ type DirectReview = {
 };
 type Props = {
   item?: InventoryRows["items"]; lockItem: (locked: boolean) => void; showReview: (reviewing: boolean) => void;
+  itemEntry?: ReactNode;
   directReview?: never;
-} | { directReview: DirectReview; item?: never; lockItem?: never; showReview?: never };
+} | { directReview: DirectReview; item?: never; lockItem?: never; showReview?: never; itemEntry?: never };
 
-export function NativeReceiptDraft({ item, lockItem, showReview, directReview }: Props) {
+export function NativeReceiptDraft({ item, lockItem, showReview, itemEntry, directReview }: Props) {
   const { t } = useTranslation();
   const label = (key: string, values?: Record<string, string>) => t(`receiptDraft.${key}`, values);
+  const supplierLabel = (key: string) => t(`receiptSupplier.${key}`);
+  const receiptFormId = useId();
   const [company, setCompany] = useState("");
   const [supplier, setSupplier] = useState("");
   const [reference, setReference] = useState("");
@@ -94,20 +106,42 @@ export function NativeReceiptDraft({ item, lockItem, showReview, directReview }:
   const life = useRef<AbortController>();
   const heading = useRef<HTMLHeadingElement>(null);
   const feedbackRef = useRef<HTMLParagraphElement>(null);
+  const [supplierMode, setSupplierMode] = useState<"find" | "add" | "check">();
+  const [supplierResults, setSupplierResults] = useState<SupplierResults>();
+  const [retainedSupplier, setRetainedSupplier] = useState<{ name: string; current: () => boolean }>();
+  const [supplierName, setSupplierName] = useState("");
+  const [supplierType, setSupplierType] = useState("");
+  const [supplierFeedback, setSupplierFeedback] = useState<SupplierFeedback>();
+  const [supplierDenied, setSupplierDenied] = useState(false);
+  const [supplierFollowUp, setSupplierFollowUp] = useState<SupplierConfirmation | "unknown">();
+  const [supplierBusy, setSupplierBusy] = useState(false);
+  const supplierWork = useRef<AbortController>();
+  const attemptedSupplier = useRef("");
+  const optionsCurrent = useRef<() => boolean>();
+  const supplierInput = useRef<HTMLInputElement>(null);
+  const supplierSelect = useRef<HTMLSelectElement>(null);
+  const supplierTrigger = useRef<HTMLButtonElement>(null);
+  const supplierFind = useRef<HTMLButtonElement>(null);
+  const supplierFocus = useRef<"input" | "trigger" | "find" | "select">();
 
   useEffect(() => {
     const controller = new AbortController();
     life.current = controller;
-    return () => controller.abort();
+    return () => { controller.abort(); supplierWork.current?.abort(); };
   }, []);
   useEffect(() => {
     if (directReview) return;
     const controller = new AbortController();
+    const contextCurrent = captureClinicRequestContext();
     void readReceiptOptions(company, controller.signal).then((next) => {
       if (controller.signal.aborted) return;
       if (!company && next.companies.length === 1) {
         setCompany(next.companies[0]!.name);
-      } else setOptions(next);
+      } else {
+        optionsCurrent.current = contextCurrent;
+        setOptions(next);
+        setOptionError(undefined);
+      }
     }).catch((error: unknown) => {
       if (!controller.signal.aborted) {
         setOptions(undefined);
@@ -129,16 +163,116 @@ export function NativeReceiptDraft({ item, lockItem, showReview, directReview }:
   useEffect(() => { setQty(""); setRate(""); setWarehouse(""); }, [item?.item_code]);
   useEffect(() => { lockItem?.(busy || draftUnknown || Boolean(receipt)); }, [busy, draftUnknown, receipt, lockItem]);
   useEffect(() => { showReview?.(Boolean(receipt)); }, [receipt, showReview]);
+  useEffect(() => {
+    if (supplierBusy) return;
+    if (supplierFocus.current === "input") supplierInput.current?.focus();
+    if (supplierFocus.current === "trigger") (supplierTrigger.current ?? supplierSelect.current)?.focus();
+    if (supplierFocus.current === "find") (supplierFind.current ?? supplierSelect.current)?.focus();
+    if (supplierFocus.current === "select") supplierSelect.current?.focus();
+    supplierFocus.current = undefined;
+  }, [supplierMode, supplierBusy]);
 
   const currency = options?.companies.find(({ name }) => name === company)?.currency;
   const warehouses = options?.warehouses.filter((entry) => entry.company === company) ?? [];
   const eligibleItem = item && item.has_batch_no === 0 &&
     options?.items.some(({ name, stock_uom }) => name === item.item_code && stock_uom === item.stock_uom);
   const delivery = { company, supplier, supplier_delivery_note: reference.trim() };
-  const canFind = Boolean(currency && options?.suppliers.some(({ name }) => name === supplier) && delivery.supplier_delivery_note);
+  const supplierNames = options?.suppliers.map(({ name }) => name) ?? [];
+  if (retainedSupplier?.current() && retainedSupplier.name === supplier && !supplierNames.includes(supplier))
+    supplierNames.unshift(supplier);
+  const canFind = Boolean(currency && supplierNames.includes(supplier) && delivery.supplier_delivery_note);
   const canCreate = canFind && options?.can_create === true && eligibleItem &&
     warehouses.some(({ name }) => name === warehouse) &&
     Number.isFinite(Number(qty)) && Number(qty) > 0 && Number.isFinite(Number(rate)) && Number(rate) > 0;
+
+  const canCheckSuppliers = Boolean(currency && options && !optionError && optionsCurrent.current?.() &&
+    !busy && !draftUnknown && !receipt);
+  const supplierCreation = canCheckSuppliers ? options?.supplier_creation : null;
+  const canAddSupplier = Boolean(supplierCreation && !supplierDenied && !supplierFollowUp);
+  const typedSupplier = matchSupplier(supplierName);
+  const matches = supplierResults?.suppliers ?? (typedSupplier && supplierMode === "add"
+    ? options?.suppliers.filter(({ name }) => matchSupplier(name).startsWith(typedSupplier)) ?? [] : []);
+  const exactMatch = matches.find(({ name }) => matchSupplier(name) === typedSupplier);
+  const suggestions = (exactMatch ? [exactMatch, ...matches.filter((match) => match !== exactMatch)] : matches)
+    .slice(0, MAX_SUPPLIER_MATCHES);
+  const canSaveSupplier = Boolean(canAddSupplier && typedSupplier && !exactMatch &&
+    supplierCreation?.supplier_types.includes(supplierType));
+
+  function chooseSupplier(name: string, outcome: "created" | "existing") {
+    setSupplier(name);
+    setRetainedSupplier({ name, current: captureClinicRequestContext() });
+    setSupplierFeedback(outcome);
+    if (supplierMode !== "find") setSupplierFollowUp(undefined);
+    supplierFocus.current = "select";
+    setSupplierMode(undefined);
+    setSupplierResults(undefined);
+  }
+
+  async function runSupplier(action: "save" | "check" | "search") {
+    if (supplierWork.current || inFlight.current || !canCheckSuppliers || !optionsCurrent.current?.() ||
+        (action === "save" ? !canSaveSupplier : action === "check" ? !supplierFollowUp : !typedSupplier)) return;
+    const contextCurrent = captureClinicRequestContext();
+    const controller = new AbortController();
+    supplierWork.current = controller;
+    supplierFocus.current = "input";
+    setSupplierBusy(true);
+    const current = () => !controller.signal.aborted && contextCurrent();
+    let followUp = supplierFollowUp;
+    try {
+      setSupplierResults(undefined);
+      if (action === "search") {
+        const query = supplierName.trim();
+        const exact = /[%_\\]/.test(query);
+        const searched = await searchReceiptSuppliers(query, exact, controller.signal);
+        if (current()) {
+          setSupplierResults(!exact || exactSupplier(searched, query) ? searched : { suppliers: [], has_more: false });
+          if (supplierFeedback === "searchFailed") setSupplierFeedback(undefined);
+        }
+        return;
+      }
+      if (action === "save") {
+        attemptedSupplier.current = supplierName.trim();
+        setSupplierFeedback(undefined);
+        setSupplierFollowUp("unknown");
+        try {
+          followUp = await createReceiptSupplier(supplierName.trim(), supplierType, controller.signal);
+        } catch (error) {
+          if (current()) {
+            const kind = error instanceof ReceiptRequestError ? error.kind : undefined;
+            if (kind === "denied" || kind === "rejected") {
+              if (kind === "denied") setSupplierDenied(true);
+              setSupplierFollowUp(undefined);
+              setSupplierFeedback(kind);
+            } else {
+              setSupplierMode("check");
+              setSupplierFeedback("unknown");
+            }
+          }
+          return;
+        }
+        if (!current()) return;
+        setSupplierMode("check");
+        setSupplierFollowUp(followUp);
+      }
+      const confirmed = followUp === "unknown" ? undefined : followUp;
+      const expected = confirmed?.supplier.name ?? attemptedSupplier.current;
+      const next = await searchReceiptSuppliers(expected, true, controller.signal);
+      if (!current()) return;
+      if (!exactSupplier(next, expected)) {
+        setSupplierFeedback("notListed");
+      } else if (!confirmed) {
+        setSupplierResults(next);
+        setSupplierFeedback("unknown");
+      } else chooseSupplier(expected, confirmed.status);
+    } catch {
+      if (current()) setSupplierFeedback(action === "search" ? "searchFailed" : "refreshFailed");
+    } finally {
+      if (supplierWork.current === controller) {
+        supplierWork.current = undefined;
+        if (!life.current?.signal.aborted) setSupplierBusy(false);
+      }
+    }
+  }
 
   async function run(action: (signal: AbortSignal) => Promise<void>) {
     const signal = life.current?.signal;
@@ -302,7 +436,7 @@ export function NativeReceiptDraft({ item, lockItem, showReview, directReview }:
       ["receiptDraft.net", `${receipt.currency} ${receipt.net_total}`],
       ...(directReview ? [["receiptList.postingDate", directReview.postingDate ?? t("receiptList.hidden")] as [string, ReactNode]] : []),
     ];
-    return <section className="pc-card" aria-label={label(posted ? "posted" : "review")}>
+    return <section className="pc-card receipt-review" aria-label={label(posted ? "posted" : "review")}>
       <div className="pc-card__body pc-stack">
         <h2 ref={heading} tabIndex={-1} aria-live="polite">{disposition}</h2>
         {unchanged && !directReview && <p className="pc-note">{label("noStock")}</p>}
@@ -335,51 +469,164 @@ export function NativeReceiptDraft({ item, lockItem, showReview, directReview }:
   function select(key: string, value: string, names: string[], onChange: (value: string) => void) {
     return <label className="pc-field">
       <span className="pc-field__label">{label(key)}</span>
-      <select aria-label={label(key)} value={value} onChange={(event) => onChange(event.target.value)}>
+      <select form={receiptFormId} ref={key === "supplier" ? supplierSelect : undefined}
+        disabled={key === "supplier" && supplierBusy}
+        aria-label={label(key)} value={value} onChange={(event) => onChange(event.target.value)}>
         <option value="">{label("choose")}</option>
-        {[...new Set(names)].map((name) => <option key={name}>{name}</option>)}
+        {[...new Set(names)].map((name) => <option key={name} value={name}>{name}</option>)}
       </select>
     </label>;
   }
 
-  return <Card title={label("title")}>
-    <div className="pc-stack">
-      <p className="pc-note">{label("scope")}</p>
+  return <Card className="receipt-entry" title={label("title")}>
+    <div className="receipt-entry__content">
+      <p className="pc-note receipt-entry__scope">{label("scope")}</p>
+      <div className="receipt-entry__item-context">
+        {itemEntry}
+        {options && (item?.has_batch_no ? <p role="status" className="pc-note">{label("batch")}</p> :
+          item && currency && !eligibleItem && <p role="status" className="pc-note">{label("itemUnavailable")}</p>)}
+      </div>
       {!options ? optionError ? <><p role="status">{label(optionError)}</p>
         {optionError === "unavailable" && <div><Button onClick={() => {
           setOptionError(undefined); setRevision((value) => value + 1);
         }}>{t("action.retry")}</Button></div>}</> : <p role="status">{t("common.loading")}</p> : <>
         {(!options.can_create || !options.companies.length ||
-          (currency && (!options.suppliers.length || !warehouses.length))) &&
+          (currency && ((!supplierNames.length && !options.suppliers_has_more) || !warehouses.length))) &&
           <p role="status" className="pc-note">{label("cannotCreate")}</p>}
-        {item?.has_batch_no ? <p role="status" className="pc-note">{label("batch")}</p> :
-          item && currency && !eligibleItem && <p role="status" className="pc-note">{label("itemUnavailable")}</p>}
-        {options.companies.length > 0 && <form className="pc-stack" onSubmit={(event) => { event.preventDefault(); save(); }}>
-          <fieldset className="receipt-draft-fields" disabled={busy || draftUnknown}>
-            {select("company", company, options.companies.map(({ name }) => name), (value) => {
-              if (value === company) return;
-              setCompany(value); setSupplier(""); setWarehouse(""); setRate(""); setFeedback(undefined);
-              if (value) setOptions((current) => current && { ...current, can_create: false, suppliers: [], warehouses: [], items: [] });
-            })}
-            {select("supplier", supplier, options.suppliers.map(({ name }) => name), setSupplier)}
-            <label className="pc-field"><span className="pc-field__label">{label("reference")}</span>
-              <input value={reference} maxLength={140} onChange={(event) => setReference(event.target.value)} /></label>
-            {item && eligibleItem && options.can_create && <>
+        {options.companies.length > 0 && <div className="receipt-entry__form">
+          <form id={receiptFormId} hidden onSubmit={(event) => {
+            event.preventDefault();
+            if (!supplierWork.current) save();
+          }} />
+          <fieldset className="receipt-entry__group" disabled={busy || draftUnknown}>
+            <legend>{label("delivery")}</legend>
+            <div className="receipt-draft-fields">
+              {select("company", company, options.companies.map(({ name }) => name), (value) => {
+                if (value === company) return;
+                supplierWork.current?.abort();
+                supplierWork.current = undefined;
+                supplierFocus.current = undefined;
+                setSupplierBusy(false);
+                setSupplierMode(undefined);
+                setSupplierResults(undefined);
+                setRetainedSupplier(undefined);
+                setSupplierDenied(false);
+                setSupplierFeedback(supplierFollowUp ? "unknown" : undefined);
+                if (supplierFollowUp) setSupplierFollowUp("unknown");
+                setCompany(value); setSupplier(""); setWarehouse(""); setRate(""); setFeedback(undefined);
+                if (value) setOptions((current) => current && {
+                  ...current, can_create: false, suppliers: [], warehouses: [], items: [], supplier_creation: null,
+                });
+              })}
+              {select("supplier", supplier, supplierNames, (name) => {
+                setSupplier(name);
+                setRetainedSupplier(undefined);
+              })}
+              <div className="receipt-entry__supplier-tools">
+                {!supplierMode && canCheckSuppliers && <>
+                  {options.suppliers_has_more && <p className="pc-note">{supplierLabel("initialLimited")}</p>}
+                  <div className="pc-row">
+                    <button ref={supplierFind} type="button" className="pc-button pc-button--ghost" onClick={() => {
+                      setSupplierName("");
+                      setSupplierResults(undefined);
+                      supplierFocus.current = "input";
+                      setSupplierMode("find");
+                    }}>{supplierLabel("find")}</button>
+                    {(canAddSupplier || supplierFollowUp) &&
+                      <button ref={supplierTrigger} type="button" className="pc-button pc-button--ghost" onClick={() => {
+                        setSupplierName(supplierFollowUp ? attemptedSupplier.current : "");
+                        setSupplierResults(undefined);
+                        if (!supplierFollowUp) {
+                          setSupplierType(supplierCreation?.default_supplier_type ?? "");
+                          setSupplierFeedback(undefined);
+                        } else if (supplierFollowUp === "unknown") setSupplierFeedback("unknown");
+                        supplierFocus.current = "input";
+                        setSupplierMode(supplierFollowUp ? "check" : "add");
+                      }}>{supplierFollowUp ? supplierLabel("check") : supplierLabel("add")}</button>}
+                  </div>
+                </>}
+                {supplierMode && <form className="receipt-entry__supplier" aria-label={supplierLabel(supplierMode)}
+                  onSubmit={(event) => {
+                    event.preventDefault();
+                    void runSupplier(supplierMode === "check" ? "check" : "search");
+                  }}>
+                  <label className="pc-field">
+                    <span className="pc-field__label">{supplierLabel(supplierMode === "add" ? "name" : "id")}</span>
+                    <input ref={supplierInput} maxLength={140} value={supplierName} disabled={supplierBusy} readOnly={supplierMode === "check"}
+                      aria-describedby={[
+                        supplierMode !== "check" && `${receiptFormId}-supplier-search-hint`,
+                        supplierFeedback && !supplierBusy && `${receiptFormId}-supplier-feedback`,
+                      ].filter(Boolean).join(" ") || undefined}
+                      onChange={(event) => {
+                        setSupplierName(event.target.value);
+                        setSupplierResults(undefined);
+                      }} />
+                  </label>
+                  {supplierMode !== "check" && <div className="pc-stack">
+                    <p className="pc-note" id={`${receiptFormId}-supplier-search-hint`}>{supplierLabel("searchHint")}</p>
+                    <div><Button type="submit" disabled={!canCheckSuppliers || supplierBusy || !typedSupplier}>{supplierLabel("search")}</Button></div>
+                  </div>}
+                  {matches.length > 0 && <div className="receipt-entry__supplier-matches">
+                    <p className="pc-note">{supplierLabel("matches")}</p>
+                    <ul className="receipt-item-results" aria-label={supplierLabel("matches")}>
+                      {suggestions.map(({ name }) => <li key={name}>
+                        <Button disabled={!canCheckSuppliers || supplierBusy} onClick={() => {
+                          if (optionsCurrent.current?.()) chooseSupplier(name, "existing");
+                        }}><bdi>{name}</bdi></Button>
+                      </li>)}
+                    </ul>
+                  </div>}
+                  {(supplierResults?.has_more || matches.length > MAX_SUPPLIER_MATCHES) &&
+                    <p role="status" className="pc-note">{supplierLabel("narrow")}</p>}
+                  {supplierMode === "add" && supplierCreation && !supplierFollowUp && <label className="pc-field">
+                    <span className="pc-field__label">{supplierLabel("type")}</span>
+                    <select value={supplierType} onChange={(event) => setSupplierType(event.target.value)}>
+                      {supplierCreation.supplier_types.map((type) => <option key={type} value={type}>
+                        {type === "Company" || type === "Individual" ? supplierLabel(type) : type}
+                      </option>)}
+                    </select>
+                  </label>}
+                  {supplierBusy ? <p role="status" className="pc-note">{supplierLabel("working")}</p> :
+                    supplierFeedback && <p role="status" id={`${receiptFormId}-supplier-feedback`} className="pc-note">{supplierLabel(supplierFeedback)}</p>}
+                  {supplierMode !== "check" && supplierResults && matches.length === 0 && !supplierResults.has_more &&
+                    <p role="status" className="pc-note">{supplierLabel("noMatches")}</p>}
+                  <div className="pc-row">
+                    {supplierMode === "check" && <Button type="submit" disabled={!canCheckSuppliers || supplierBusy}>{supplierLabel("refresh")}</Button>}
+                    {supplierMode === "add" && canAddSupplier && <Button disabled={!canSaveSupplier || supplierBusy}
+                      onClick={() => { void runSupplier("save"); }}>{supplierLabel("save")}</Button>}
+                    <Button variant="ghost" disabled={supplierBusy} onClick={() => {
+                      supplierFocus.current = supplierMode === "find" ? "find" : "trigger";
+                      setSupplierMode(undefined);
+                      setSupplierResults(undefined);
+                    }}>{t("action.cancel")}</Button>
+                  </div>
+                </form>}
+                {!supplierMode && supplierFeedback && <p role="status" className="pc-note">{supplierLabel(supplierFeedback)}</p>}
+              </div>
+              <label className="pc-field"><span className="pc-field__label">{label("reference")}</span>
+                <input form={receiptFormId} value={reference} maxLength={140} onChange={(event) => setReference(event.target.value)} /></label>
+            </div>
+          </fieldset>
+          {item && eligibleItem && options.can_create && <fieldset className="receipt-entry__group" disabled={busy || draftUnknown}>
+            <legend>{label("stockLine")}</legend>
+            <div className="receipt-draft-fields receipt-draft-fields--stock">
               {select("warehouse", warehouse, warehouses.map(({ name }) => name), setWarehouse)}
               <label className="pc-field"><span className="pc-field__label">{label("qty", { unit: item.stock_uom })}</span>
-                <input type="number" step="any" min="0" value={qty} onChange={(event) => setQty(event.target.value)} /></label>
+                <input form={receiptFormId} type="number" step="any" min="0" value={qty} onChange={(event) => setQty(event.target.value)} /></label>
               <label className="pc-field"><span className="pc-field__label">{label("rate", { unit: item.stock_uom, currency: currency ?? "" })}</span>
-                <input type="number" step="any" min="0" value={rate} onChange={(event) => setRate(event.target.value)} /></label>
-            </>}
-          </fieldset>
-          {notice}
-          {draftUnknown && feedback !== "draftUnknown" && <p className="pc-note">{label("draftUnknown")}</p>}
-          <div className="pc-row">
-            {!draftUnknown && item && eligibleItem && options.can_create &&
-              <Button type="submit" variant="primary" disabled={!canCreate || busy}>{label("save")}</Button>}
-            <Button disabled={busy || !canFind} onClick={find}>{label("find")}</Button>
+                <input form={receiptFormId} type="number" step="any" min="0" value={rate} onChange={(event) => setRate(event.target.value)} /></label>
+            </div>
+          </fieldset>}
+          <div className="receipt-entry__actions">
+            {notice}
+            {draftUnknown && feedback !== "draftUnknown" && <p className="pc-note">{label("draftUnknown")}</p>}
+            <div className="pc-row">
+              {!draftUnknown && item && eligibleItem && options.can_create &&
+                <Button form={receiptFormId} type="submit" variant="primary" disabled={!canCreate || busy || supplierBusy}>{label("save")}</Button>}
+              <Button variant={draftUnknown ? "primary" : "secondary"} disabled={busy || !canFind || supplierBusy} onClick={find}>{label("find")}</Button>
+            </div>
           </div>
-        </form>}
+        </div>}
       </>}
     </div>
   </Card>;

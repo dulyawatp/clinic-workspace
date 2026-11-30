@@ -39,9 +39,23 @@ for (const [width, language] of [[390, "th"], [834, "en"], [1440, "en"]] as cons
     const item = page.getByRole("button", { name: /Fictional clinic gauze.*GAUZE-10CM/ });
     await item.focus();
     await page.keyboard.press("Enter");
+    const change = page.getByRole("button", { name: language === "th" ? "เปลี่ยนสินค้า" : "Change item" });
+    const summary = page.getByRole("status", { name: language === "th" ? "สินค้าที่เลือก" : "Selected item" });
+    await expect(change).toBeFocused();
+    await expect(summary).toContainText(/Fictional clinic gauze.*GAUZE-10CM.*Box/);
+    await expect(item).toHaveCount(0);
+    await expect(search).toHaveCount(0);
+
+    await page.keyboard.press("Enter");
+    await expect(search).toBeFocused();
+    await search.press("Enter");
+    await expect(item).toBeVisible();
+    await page.keyboard.press("Tab");
+    await page.keyboard.press("Tab");
     await expect(item).toBeFocused();
-    await expect(item).toHaveAttribute("aria-pressed", "true");
-    await expect(page.getByRole("status", { name: language === "th" ? "สินค้าที่เลือก" : "Selected item" })).toContainText("GAUZE-10CM");
+    await page.keyboard.press("Enter");
+    await expect(change).toBeFocused();
+    await expect(summary).toContainText("GAUZE-10CM");
     await expect(page.getByText(language === "th" ? /โหลดรายละเอียดใบรับสินค้าไม่ได้/ : /Receipt details couldn’t be loaded/)).toBeVisible();
     await expect(page.getByTestId("stock-write-form")).toHaveCount(0);
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);

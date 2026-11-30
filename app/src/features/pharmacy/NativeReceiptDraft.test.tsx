@@ -5,6 +5,7 @@ import { http, HttpResponse } from "msw";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { ROUTES } from "../../app/routes";
 import { LOCALE_KEY } from "../../i18n/locale-storage";
+import { setClinicRequestContext } from "../../transport/native/frappe";
 import { server } from "../../test/msw/server";
 import { NATIVE_BOOTSTRAP } from "../../test/network-spy";
 import { renderWithFixtures } from "../../test/render";
@@ -51,17 +52,26 @@ const receipt = {
 const submitted = { ...receipt, version: "posted-v2", docstatus: 1, can_submit: false };
 const reply = (message: unknown) => HttpResponse.json({ message });
 
-function options({ batch = 0, allowed = true } = {}) {
+function options({ batch = 0, allowed = true, supplierCreation = false, suppliers = () => [input.supplier], findSuppliers = suppliers }: {
+  batch?: number; allowed?: boolean; supplierCreation?: boolean | null | object; suppliers?: () => string[]; findSuppliers?: () => string[];
+} = {}) {
   server.use(
     http.get("/api/resource/Item", () => HttpResponse.json({ data: [{
       name: input.item_code, item_code: input.item_code, item_name: "Fictional gauze",
       stock_uom: "Box", has_batch_no: batch, disabled: 0, is_stock_item: 1,
     }] })),
     http.post(`${method}options`, () => reply({
-      companies: [{ name: input.company, currency: "THB" }], suppliers: [{ name: input.supplier }],
+      companies: [{ name: input.company, currency: "THB" }], suppliers: suppliers().map((name) => ({ name })),
+      ...(supplierCreation !== false && { supplier_creation: supplierCreation === true
+        ? { supplier_types: ["Company", "Individual"], default_supplier_type: "Company" } : supplierCreation }),
       items: [{ name: input.item_code, stock_uom: input.stock_uom }], can_create: allowed,
       warehouses: [{ name: input.warehouse, company: input.company }, { name: "Other company stores", company: "Other" }],
     })),
+    http.post(`${method}search_suppliers`, async ({ request }) => {
+      const { query, exact } = await request.json() as { query: string; exact: boolean };
+      return reply({ suppliers: findSuppliers().filter((name) => exact ? name === query : name.startsWith(query)).map((name) => ({ name })),
+        has_more: false });
+    }),
   );
 }
 
@@ -87,8 +97,394 @@ async function fillDraft(user: ReturnType<typeof userEvent.setup>) {
   await user.type(rate, String(input.rate));
 }
 
-it.each(["normal", "lost draft", "lost post"] as const)("uses persisted receipt review and read-only recovery (%s)", async (scenario) => {
+it.each([false, null, { supplier_types: ["Company"], default_supplier_type: "Other" }])(
+  "leaves the authorized supplier selector usable without valid supplier setup (%j)", async (supplierCreation) => {
+    options({ supplierCreation });
+    open();
+    await enterDelivery(userEvent.setup());
+    expect(screen.queryByRole("button", { name: "Add supplier" })).not.toBeInTheDocument();
+    expect(screen.getByLabelText("Supplier", { exact: true })).toHaveValue(input.supplier);
+  },
+);
+
+it.each(["created", "existing"] as const)("selects only the exact %s supplier after options refresh", async (status) => {
+  const supplierName = "Clinic Supplies";
+  let authorized = false;
+  let release!: () => void;
+  const pending = new Promise<void>((resolve) => { release = resolve; });
+  const writes = vi.fn();
+  const draft = vi.fn();
+  options({ supplierCreation: true, findSuppliers: () => [input.supplier, ...(authorized ? [supplierName] : [])] });
+  server.use(
+    http.post(`${method}create_supplier`, async ({ request }) => {
+      writes(await request.json());
+      await pending;
+      authorized = true;
+      return reply({ status, supplier: { name: supplierName, supplier_name: supplierName } });
+    }),
+    http.post(`${method}create_draft`, () => { draft(); return reply(receipt); }),
+  );
+  open();
+  const user = userEvent.setup();
+  await fillDraft(user);
+  await user.click(screen.getByRole("button", { name: "Add supplier" }));
+  const name = screen.getByRole("textbox", { name: "Supplier name" });
+  expect(name).toHaveFocus();
+  await user.type(name, "Clinic Suppl");
+  expect(screen.getByRole("button", { name: input.supplier })).toBeVisible();
+  expect(screen.getByLabelText("Supplier", { exact: true })).toHaveValue(input.supplier);
+  await user.type(name, "ies");
+  await user.keyboard("{Enter}");
+  expect(writes).not.toHaveBeenCalled();
+  const saveSupplier = screen.getByRole("button", { name: "Save supplier" });
+  await vi.waitFor(() => expect(saveSupplier).toBeEnabled());
+  saveSupplier.focus();
+  await user.keyboard("{Enter}{Enter}");
+  await vi.waitFor(() => expect(writes).toHaveBeenCalledExactlyOnceWith({ supplier_name: supplierName, supplier_type: "Company" }));
+  expect(draft).not.toHaveBeenCalled();
+  release();
+  expect(await screen.findByText(status === "created" ? "Supplier added and selected." : "Existing supplier selected.")).toBeVisible();
+  expect(screen.getByLabelText("Supplier", { exact: true })).toHaveFocus();
+  expect(screen.getByLabelText("Supplier", { exact: true })).toHaveValue(supplierName);
+  expect(screen.getByLabelText("Delivery reference")).toHaveValue(input.supplier_delivery_note);
+  expect(screen.getByLabelText("Warehouse", { exact: true })).toHaveValue(input.warehouse);
+  expect(screen.getByLabelText("Quantity (Box)")).toHaveValue(input.qty);
+  expect(screen.getByLabelText("Purchase cost per Box (THB)")).toHaveValue(input.rate);
+});
+
+it("limits matching buttons without hiding choices in the existing selector", async () => {
+  const suppliers = Array.from({ length: 14 }, (_, number) => `Sample Supply ${number + 1}`);
+  options({ supplierCreation: true, suppliers: () => suppliers });
+  open();
+  const user = userEvent.setup();
+  await user.click(await screen.findByRole("button", { name: "Add supplier" }));
+  await user.type(screen.getByRole("textbox", { name: "Supplier name" }), "Sample Supply");
+  const matches = within(screen.getByRole("list", { name: "Matching suppliers" }));
+  expect(matches.getAllByRole("button")).toHaveLength(8);
+  expect(screen.getByText(/type more.*narrow/i)).toBeVisible();
+  expect(within(screen.getByLabelText("Supplier", { exact: true })).getByRole("option", { name: suppliers[13] })).toBeInTheDocument();
+});
+
+it("finds and retains an authorized supplier beyond the initial window without create rights", async () => {
+  const lookup = vi.fn();
+  const choices = vi.fn();
+  const writes = vi.fn();
+  const draft = vi.fn();
+  const name = "Remote  Supply 91";
   options();
+  server.use(
+    http.post(`${method}options`, async ({ request }) => {
+      choices(await request.json());
+      return reply({
+        companies: [{ name: input.company, currency: "THB" }], suppliers: [{ name: input.supplier }],
+        suppliers_has_more: true, supplier_creation: null, can_create: true,
+        items: [{ name: input.item_code, stock_uom: input.stock_uom }],
+        warehouses: [{ name: input.warehouse, company: input.company }],
+      });
+    }),
+    http.post(`${method}search_suppliers`, async ({ request }) => {
+      lookup(await request.json());
+      return reply({ suppliers: [{ name }], has_more: true });
+    }),
+    http.post(`${method}create_supplier`, () => { writes(); return HttpResponse.error(); }),
+    http.post(`${method}create_draft`, async ({ request }) => {
+      draft(await request.json());
+      return reply({ ...receipt, supplier: name });
+    }),
+  );
+  open();
+  const user = userEvent.setup();
+  await fillDraft(user);
+  expect(choices).toHaveBeenCalledWith({ company: input.company, supplier_limit: 25 });
+  expect(screen.queryByRole("button", { name: "Add supplier" })).not.toBeInTheDocument();
+  expect(screen.queryByRole("option", { name: "Remote Supply 91" })).not.toBeInTheDocument();
+  await user.click(screen.getByRole("button", { name: "Find supplier" }));
+  const search = screen.getByRole("textbox", { name: "Supplier ID" });
+  expect(search).toHaveFocus();
+  await user.type(search, "Remote");
+  await user.keyboard("{Enter}");
+  expect(await screen.findByText(/type more.*narrow/i)).toBeVisible();
+  expect(lookup).toHaveBeenCalledExactlyOnceWith({ query: "Remote", exact: false });
+  expect(writes).not.toHaveBeenCalled();
+  await user.click(screen.getByRole("button", { name: "Remote Supply 91" }));
+  const select = screen.getByRole("combobox", { name: "Supplier" });
+  expect(select).toHaveFocus();
+  expect(select).toHaveValue(name);
+  expect(within(select).getByRole("option", { name: "Remote Supply 91" }).textContent).toBe(name);
+  expect(screen.getByLabelText("Delivery reference")).toHaveValue(input.supplier_delivery_note);
+  await user.click(screen.getByRole("button", { name: "Save draft for review" }));
+  expect(await screen.findByRole("heading", { name: "Draft · Stock unchanged" })).toBeVisible();
+  expect(draft).toHaveBeenCalledExactlyOnceWith({ ...input, supplier: name });
+});
+
+it.each([
+  { names: [] }, { names: ["Wrong ID"] }, { names: ["New Supply", "New Supply"] }, { names: ["New Supply"], more: true },
+])(
+  "does not select a confirmed supplier after an exact miss or collision (%j)", async ({ names, more = false }) => {
+    const writes = vi.fn();
+    const reads = vi.fn();
+    options({ supplierCreation: true });
+    server.use(
+      http.post(`${method}create_supplier`, () => {
+        writes();
+        return reply({ status: "created", supplier: { name: "New Supply", supplier_name: "New Supply" } });
+      }),
+      http.post(`${method}search_suppliers`, async ({ request }) => {
+        reads(await request.json());
+        return reply({ suppliers: names.map((name) => ({ name })), has_more: more });
+      }),
+    );
+    open();
+    const user = userEvent.setup();
+    await enterDelivery(user);
+    await user.click(screen.getByRole("button", { name: "Add supplier" }));
+    await user.type(screen.getByRole("textbox", { name: "Supplier name" }), "New Supply");
+    await user.click(screen.getByRole("button", { name: "Save supplier" }));
+    expect(await screen.findByText(/isn’t available in your choices/i)).toBeVisible();
+    expect(reads).toHaveBeenCalledExactlyOnceWith({ query: "New Supply", exact: true });
+    expect(screen.getByRole("combobox", { name: "Supplier" })).toHaveValue(input.supplier);
+    expect(screen.queryByRole("button", { name: "Save supplier" })).not.toBeInTheDocument();
+    expect(writes).toHaveBeenCalledTimes(1);
+  },
+);
+
+it("uses an exact read for a complete supplier ID containing wildcard punctuation", async () => {
+  const lookup = vi.fn();
+  const id = "Remote_Supply%91";
+  options();
+  server.use(http.post(`${method}search_suppliers`, async ({ request }) => {
+    lookup(await request.json());
+    return reply({ suppliers: [{ name: "Wrong ID" }], has_more: false });
+  }));
+  open();
+  const user = userEvent.setup();
+  await user.click(await screen.findByRole("button", { name: "Find supplier" }));
+  await user.type(screen.getByRole("textbox", { name: "Supplier ID" }), id);
+  await user.keyboard("{Enter}");
+  expect(await screen.findByText(/no available suppliers match/i)).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Wrong ID" })).not.toBeInTheDocument();
+  expect(lookup).toHaveBeenCalledExactlyOnceWith({ query: id, exact: true });
+});
+
+it("returns focus to the existing selector when a denied add is canceled", async () => {
+  options({ supplierCreation: true });
+  server.use(http.post(`${method}create_supplier`, () => new HttpResponse(null, { status: 403 })));
+  open();
+  const user = userEvent.setup();
+  await enterDelivery(user);
+  await user.click(screen.getByRole("button", { name: "Add supplier" }));
+  await user.type(screen.getByRole("textbox", { name: "Supplier name" }), "Denied Supply");
+  await user.click(screen.getByRole("button", { name: "Save supplier" }));
+  expect(await screen.findByText(/don’t have permission to add/i)).toBeVisible();
+  await user.click(screen.getByRole("button", { name: "Cancel" }));
+  expect(screen.queryByRole("button", { name: "Add supplier" })).not.toBeInTheDocument();
+  expect(screen.getByLabelText("Supplier", { exact: true })).toHaveFocus();
+  expect(screen.getByLabelText("Supplier", { exact: true })).toHaveValue(input.supplier);
+});
+
+it.each([{ name: "Wrong Supply" }, { supplier_name: "Wrong Supply" }, { supplier_name: null }])(
+  "treats a mismatched supplier confirmation as unknown (%j)", async (mismatch) => {
+    const supplierName = "New Supply";
+    const writes = vi.fn();
+    const reads = vi.fn();
+    options({ supplierCreation: true, suppliers: () => {
+      reads();
+      return [input.supplier, "Wrong Supply"];
+    } });
+    server.use(http.post(`${method}create_supplier`, () => {
+      writes();
+      return reply({ status: "created", supplier: { name: supplierName, supplier_name: supplierName, ...mismatch } });
+    }));
+    open();
+    const user = userEvent.setup();
+    await enterDelivery(user);
+    reads.mockClear();
+    await user.click(screen.getByRole("button", { name: "Add supplier" }));
+    await user.type(screen.getByRole("textbox", { name: "Supplier name" }), supplierName);
+    await user.click(screen.getByRole("button", { name: "Save supplier" }));
+    expect(await screen.findByText(/couldn’t confirm.*supplier/i)).toBeVisible();
+    expect(screen.getByLabelText("Supplier", { exact: true })).toHaveValue(input.supplier);
+    expect(screen.queryByRole("button", { name: "Save supplier" })).not.toBeInTheDocument();
+    expect(reads).not.toHaveBeenCalled();
+    expect(writes).toHaveBeenCalledTimes(1);
+  },
+);
+
+it("skips only the unrepresentable legacy supplier row and keeps valid Thai marks", async () => {
+  const thai = "น้ำใส ซัพพลาย";
+  const unrepresentable = "Legacy\u200BSupply";
+  options({ supplierCreation: true, suppliers: () => [unrepresentable, thai] });
+  open();
+  const select = await screen.findByRole("combobox", { name: "Supplier" });
+  expect(within(select).getByRole("option", { name: thai })).toBeInTheDocument();
+  expect(within(select).queryByRole("option", { name: unrepresentable })).not.toBeInTheDocument();
+  expect(select).toHaveValue("");
+  expect(screen.getByRole("button", { name: "Add supplier" })).toBeVisible();
+});
+
+it("keeps an uncertain supplier save read-only when reopened and requires intentional selection", async () => {
+  const supplierName = "Fictional New Supply";
+  let authorized = false;
+  const writes = vi.fn();
+  const reads = vi.fn();
+  const alternate = `${supplierName} Archive`;
+  options({ supplierCreation: true });
+  server.use(
+    http.post(`${method}create_supplier`, () => {
+      writes();
+      authorized = true;
+      return HttpResponse.error();
+    }),
+    http.post(`${method}search_suppliers`, async ({ request }) => {
+      const body = await request.json() as { query: string; exact: boolean };
+      reads(body);
+      const found = authorized ? [supplierName, alternate] : [];
+      return reply({ suppliers: found.filter((name) => body.exact ? name === body.query : name.startsWith(body.query))
+        .map((name) => ({ name })), has_more: false });
+    }),
+  );
+  open();
+  const user = userEvent.setup();
+  await fillDraft(user);
+  await user.click(screen.getByRole("button", { name: "Add supplier" }));
+  await user.type(screen.getByRole("textbox", { name: "Supplier name" }), supplierName);
+  await user.click(screen.getByRole("button", { name: "Save supplier" }));
+  expect(await screen.findByText(/couldn’t confirm.*supplier/i)).toBeVisible();
+  await user.click(screen.getByRole("button", { name: "Cancel" }));
+  await user.click(screen.getByRole("button", { name: "Check suppliers" }));
+  expect(screen.queryByRole("button", { name: "Save supplier" })).not.toBeInTheDocument();
+  expect(writes).toHaveBeenCalledTimes(1);
+  await user.click(screen.getByRole("button", { name: "Cancel" }));
+  await user.click(screen.getByRole("button", { name: "Find supplier" }));
+  await user.type(screen.getByRole("textbox", { name: "Supplier ID" }), alternate);
+  await user.keyboard("{Enter}");
+  await user.click(await screen.findByRole("button", { name: alternate }));
+  expect(screen.getByLabelText("Supplier", { exact: true })).toHaveValue(alternate);
+  await user.click(screen.getByRole("button", { name: "Check suppliers" }));
+  await user.click(screen.getByRole("button", { name: "Refresh suppliers" }));
+  expect(screen.getByLabelText("Supplier", { exact: true })).toHaveValue(alternate);
+  await user.click(await screen.findByRole("button", { name: supplierName }));
+  expect(screen.getByLabelText("Supplier", { exact: true })).toHaveValue(supplierName);
+  expect(screen.queryByText("Supplier added and selected.")).not.toBeInTheDocument();
+  expect(writes).toHaveBeenCalledTimes(1);
+  expect(reads.mock.calls).toEqual([[{ query: alternate, exact: false }], [{ query: supplierName, exact: true }]]);
+});
+
+it("retries only the exact read after a confirmed supplier cannot be refreshed", async () => {
+  const supplierName = "New Supply";
+  const writes = vi.fn();
+  let refreshAvailable = false;
+  options({ supplierCreation: true });
+  server.use(http.post(`${method}create_supplier`, () => {
+    writes();
+    server.use(http.post(`${method}search_suppliers`, () => refreshAvailable
+      ? reply({ suppliers: [{ name: supplierName }], has_more: false }) : new HttpResponse(null, { status: 503 })));
+    return reply({ status: "created", supplier: { name: supplierName, supplier_name: supplierName } });
+  }));
+  open();
+  const user = userEvent.setup();
+  await fillDraft(user);
+  await user.click(screen.getByRole("button", { name: "Add supplier" }));
+  await user.type(screen.getByRole("textbox", { name: "Supplier name" }), supplierName);
+  await user.click(screen.getByRole("button", { name: "Save supplier" }));
+  expect(await screen.findByText(/couldn’t refresh suppliers/i)).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Save supplier" })).not.toBeInTheDocument();
+  expect(screen.getByLabelText("Supplier", { exact: true })).toHaveValue(input.supplier);
+  refreshAvailable = true;
+  await user.click(screen.getByRole("button", { name: "Refresh suppliers" }));
+  expect(await screen.findByText("Supplier added and selected.")).toBeVisible();
+  expect(screen.getByLabelText("Supplier", { exact: true })).toHaveValue(supplierName);
+  expect(writes).toHaveBeenCalledTimes(1);
+});
+
+it.each(["company", "actor"] as const)("never selects a late supplier into a changed %s", async (scope) => {
+  let release!: () => void;
+  let started!: () => void;
+  const pending = new Promise<void>((resolve) => { release = resolve; });
+  const entered = new Promise<void>((resolve) => { started = resolve; });
+  const reads = vi.fn();
+  options();
+  server.use(
+    http.post(`${method}options`, async ({ request }) => {
+      const company = await request.json();
+      reads(company);
+      return reply({
+        companies: [{ name: input.company, currency: "THB" }, { name: "Other", currency: "THB" }],
+        suppliers: [{ name: input.supplier }, ...("Other" === (company as { company?: string }).company ? [{ name: "Late Supply" }] : [])],
+        items: [], warehouses: [], can_create: true,
+        supplier_creation: { supplier_types: ["Company"], default_supplier_type: "Company" },
+      });
+    }),
+    http.post(`${method}create_supplier`, async () => {
+      started();
+      await pending;
+      return reply({ status: "created", supplier: { name: "Late Supply", supplier_name: "Late Supply" } });
+    }),
+  );
+  open();
+  const user = userEvent.setup();
+  await user.selectOptions(await screen.findByLabelText("Company", { exact: true }), input.company);
+  await user.click(await screen.findByRole("button", { name: "Add supplier" }));
+  await user.type(screen.getByRole("textbox", { name: "Supplier name" }), "Late Supply");
+  await user.click(screen.getByRole("button", { name: "Save supplier" }));
+  await entered;
+  if (scope === "company") {
+    await user.selectOptions(screen.getByLabelText("Company", { exact: true }), "Other");
+    await vi.waitFor(() => expect(reads).toHaveBeenCalledWith({ company: "Other", supplier_limit: 25 }));
+  } else setClinicRequestContext({ workspace: "PHA", sessionEpoch: "different-actor" });
+  release();
+  const available = scope === "company" ? "Check suppliers" : "Cancel";
+  expect(await screen.findByRole("button", { name: available })).toBeEnabled();
+  expect(screen.getByLabelText("Supplier", { exact: true })).not.toHaveValue("Late Supply");
+  expect(screen.queryByText("Supplier added and selected.")).not.toBeInTheDocument();
+  expect(reads.mock.calls.filter(([body]) => body.company === input.company)).toHaveLength(1);
+});
+
+it("keeps item search out of the receipt tab path until staff choose to change it", async () => {
+  options();
+  open();
+  const user = userEvent.setup();
+  await fillDraft(user);
+
+  expect(screen.queryByRole("searchbox")).not.toBeInTheDocument();
+  expect(screen.queryByRole("list", { name: "Matching stock items" })).not.toBeInTheDocument();
+  const change = screen.getByRole("button", { name: "Change item" });
+  change.focus();
+  await user.tab();
+  expect(screen.getByRole("combobox", { name: "Company" })).toHaveFocus();
+  await user.tab({ shift: true });
+  await user.keyboard("{Enter}");
+  const search = screen.getByRole("searchbox", { name: "Item code or name" });
+  expect(search).toHaveFocus();
+  await user.keyboard("{Enter}");
+  await user.click(await screen.findByRole("button", { name: /Fictional gauze/ }));
+
+  expect(screen.getByRole("button", { name: "Change item" })).toHaveFocus();
+  expect(screen.getByLabelText("Supplier", { exact: true })).toHaveValue(input.supplier);
+  expect(screen.getByLabelText("Delivery reference")).toHaveValue(input.supplier_delivery_note);
+  expect(screen.getByLabelText("Warehouse", { exact: true })).toHaveValue(input.warehouse);
+  expect(screen.getByLabelText("Quantity (Box)")).toHaveValue(input.qty);
+  expect(screen.getByLabelText("Purchase cost per Box (THB)")).toHaveValue(input.rate);
+});
+
+it("groups delivery paperwork separately from stock fields and gives draft save priority", async () => {
+  options();
+  open();
+  await fillDraft(userEvent.setup());
+  const delivery = within(screen.getByRole("group", { name: "Delivery" }));
+  expect(delivery.getByLabelText("Company", { exact: true })).toHaveValue(input.company);
+  expect(delivery.getByLabelText("Supplier", { exact: true })).toHaveValue(input.supplier);
+  expect(delivery.getByLabelText("Delivery reference")).toHaveValue(input.supplier_delivery_note);
+  const line = within(screen.getByRole("group", { name: "Stock line" }));
+  expect(line.getByLabelText("Warehouse", { exact: true })).toHaveValue(input.warehouse);
+  expect(line.getByLabelText("Quantity (Box)")).toHaveValue(input.qty);
+  expect(line.getByLabelText("Purchase cost per Box (THB)")).toHaveValue(input.rate);
+  expect(screen.getByRole("button", { name: "Save draft for review" })).toHaveClass("pc-button--primary");
+  expect(screen.getByRole("button", { name: "Find receipt by delivery reference" })).not.toHaveClass("pc-button--primary");
+});
+
+it.each(["normal", "lost draft", "lost post"] as const)("uses persisted receipt review and read-only recovery (%s)", async (scenario) => {
+  options({ supplierCreation: true });
   const create = vi.fn();
   const post = vi.fn();
   const status = vi.fn();
@@ -117,7 +513,12 @@ it.each(["normal", "lost draft", "lost post"] as const)("uses persisted receipt 
   if (scenario === "lost draft") {
     expect(await screen.findByText(/draft save couldn’t be confirmed/i)).toBeVisible();
     expect(screen.queryByRole("button", { name: "Save draft for review" })).not.toBeInTheDocument();
-    await user.click(screen.getByRole("button", { name: "Find receipt by delivery reference" }));
+    expect(screen.queryByRole("button", { name: "Add supplier" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Change item" })).toBeDisabled();
+    expect(screen.queryByRole("searchbox")).not.toBeInTheDocument();
+    const recovery = screen.getByRole("button", { name: "Find receipt by delivery reference" });
+    expect(recovery).toHaveClass("pc-button--primary");
+    await user.click(recovery);
     expect(status).toHaveBeenCalledExactlyOnceWith({
       company: input.company, supplier: input.supplier, supplier_delivery_note: input.supplier_delivery_note,
     });

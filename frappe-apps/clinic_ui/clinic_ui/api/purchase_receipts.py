@@ -3,7 +3,7 @@
 import frappe
 
 from clinic_ui.api.patients import _body, _csrf_token
-from clinic_ui.endpoints import purchase_receipt_browse, purchase_receipts
+from clinic_ui.endpoints import purchase_receipt_browse, purchase_receipts, receipt_supplier
 from clinic_ui.runtime.frappe_gateway import Gateway
 
 
@@ -25,6 +25,16 @@ def receipt_detail(**form):
 @frappe.whitelist(methods=["POST"])
 def create_draft(**form):
     return purchase_receipts.create_draft(Gateway(), _body(form), _csrf_token(form))
+
+
+@frappe.whitelist(methods=["POST"])
+def create_supplier(**form):
+    return receipt_supplier.create_supplier(Gateway(), _body(form), _csrf_token(form))
+
+
+@frappe.whitelist(methods=["POST"])
+def search_suppliers(**form):
+    return receipt_supplier.search_suppliers(Gateway(), _body(form), _csrf_token(form))
 
 
 @frappe.whitelist(methods=["POST"])

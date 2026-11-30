@@ -119,8 +119,16 @@ def _purchase_settings_supported(frappe):
 
 
 def options(gateway, payload, csrf_token):
+    from clinic_ui.endpoints import receipt_supplier
+
     frappe = _authorize(gateway, csrf_token)
-    if payload and (set(payload) != {"company"} or not _text(payload["company"])):
+    company = payload.get("company")
+    supplier_limit = payload.get("supplier_limit")
+    if (set(payload) - {"company", "supplier_limit"}
+            or ("company" in payload and not _text(company))
+            or ("supplier_limit" in payload and (
+                type(supplier_limit) is not int or not 1 <= supplier_limit <= receipt_supplier.MAX_PAGE_SIZE
+            ))):
         _invalid(frappe)
     meta = frappe.get_meta(RECEIPT)
     if ("currency" not in meta.get_permitted_fieldnames(permission_type="read")
@@ -132,7 +140,6 @@ def options(gateway, payload, csrf_token):
         if _currency(currency):
             companies.append({"name": row["name"], "currency": currency})
     allowed_companies = {row["name"] for row in companies}
-    company = payload.get("company")
     if company is not None and company not in allowed_companies:
         gateway.deny()
     filters = {"is_group": 0, "disabled": 0}
@@ -140,13 +147,21 @@ def options(gateway, payload, csrf_token):
         filters["company"] = company
     warehouses = _choice_rows(frappe, "Warehouse", filters, ["name", "company"])
     items = _choice_rows(frappe, "Item", ITEM_FILTERS, ["name", "stock_uom"])
+    if supplier_limit is None:
+        suppliers = _choice_rows(frappe, "Supplier", SUPPLIER_FILTERS, ["name"])
+        supplier_page = {}
+    else:
+        suppliers, has_more = receipt_supplier.bounded_suppliers(frappe, supplier_limit)
+        supplier_page = {"suppliers_has_more": has_more}
     return {
         "companies": companies,
-        "suppliers": _choice_rows(frappe, "Supplier", SUPPLIER_FILTERS, ["name"]),
+        "suppliers": suppliers,
+        **supplier_page,
         "items": [row for row in items if _text(row.get("stock_uom"))],
         "warehouses": [row for row in warehouses if row.get("company") in allowed_companies],
         "can_create": bool(frappe.has_permission(RECEIPT, ptype="create")
                            and _purchase_settings_supported(frappe)),
+        "supplier_creation": receipt_supplier.creation_options(gateway),
     }
 
 

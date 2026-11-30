@@ -5,6 +5,8 @@ characters, DEL or surrounding-only whitespace and within the caller's length
 limit. Callers decide whether an unusable value is denied or omitted.
 """
 
+from unicodedata import category
+
 MAX_TEXT_LENGTH = 256
 
 
@@ -28,3 +30,9 @@ def is_valid_identifier(value):
 
 def normalize_identifier(value):
     return value.strip() if isinstance(value, str) else value
+
+
+def is_wire_safe_text(value, max_length=MAX_TEXT_LENGTH):
+    """Opt-in text rule compatible with JS trim and Unicode ``\\p{C}`` rejection."""
+    return (isinstance(value, str) and 0 < len(value) <= max_length and value == value.strip()
+            and not any(category(char).startswith("C") for char in value))

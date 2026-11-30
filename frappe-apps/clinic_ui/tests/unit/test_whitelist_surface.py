@@ -23,6 +23,8 @@ EXPECTED_ENDPOINTS = {
     "clinic_ui.api.purchase_receipts.list_receipts",
     "clinic_ui.api.purchase_receipts.receipt_detail",
     "clinic_ui.api.purchase_receipts.create_draft",
+    "clinic_ui.api.purchase_receipts.create_supplier",
+    "clinic_ui.api.purchase_receipts.search_suppliers",
     "clinic_ui.api.purchase_receipts.status",
     "clinic_ui.api.purchase_receipts.submit",
     "clinic_ui.api.session.bootstrap",
@@ -115,6 +117,8 @@ EXPECTED_METHODS = {
     "clinic_ui.api.purchase_receipts.list_receipts": ["POST"],
     "clinic_ui.api.purchase_receipts.receipt_detail": ["POST"],
     "clinic_ui.api.purchase_receipts.create_draft": ["POST"],
+    "clinic_ui.api.purchase_receipts.create_supplier": ["POST"],
+    "clinic_ui.api.purchase_receipts.search_suppliers": ["POST"],
     "clinic_ui.api.purchase_receipts.status": ["POST"],
     "clinic_ui.api.purchase_receipts.submit": ["POST"],
     "clinic_ui.api.session.bootstrap": ["GET"],
@@ -331,6 +335,9 @@ class WhitelistSurfaceTests(unittest.TestCase):
                     and isinstance(func.value, ast.Name)
                     and func.value.id == "frappe"
                 ):
+                    if (path == receipt_adapter and len(node.args) == 1 and not node.keywords
+                            and isinstance(node.args[0], ast.Constant) and node.args[0].value == "Supplier"):
+                        continue
                     self.fail(f"{path}: forbidden frappe.new_doc")
 
     def test_adapter_never_bypasses_permissions_or_csrf(self):
