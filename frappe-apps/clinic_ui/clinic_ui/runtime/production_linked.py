@@ -13,7 +13,7 @@ def lock_current_linked(gateway, native_appointment_id):
     """Lock current linked encounter before its exact appointment.
 
     Locks remain owned by the surrounding native request transaction.
-    Callers must revalidate authority and witness using these locked documents.
+    Callers revalidate authority and any workflow-specific witness under these locks.
     """
     if not _identity(native_appointment_id):
         raise LinkedEncounterError("linked visit unavailable")
@@ -90,8 +90,6 @@ def _appointment_identity(gateway, native_appointment_id, actor, *, locked_appoi
     Raises ValueError on any failure; public callers convert it to the linked failure.
     """
     frappe = gateway.frappe
-    if not need_patient_ref and locked_appointment is not None:
-        raise ValueError()
     if (
         not _identity(native_appointment_id)
         or not _identity(actor)
@@ -120,19 +118,20 @@ def _appointment_identity(gateway, native_appointment_id, actor, *, locked_appoi
         if not isinstance(patient_ref, str) or not patient_ref:
             raise ValueError()
     if locked_appointment is not None:
-        from clinic_ui.core import production_patient_ref
-        from clinic_ui.endpoints import production_read
-
         patient = frappe.get_doc("Patient", context["patient"], for_update=True)
         patient.check_permission("read")
         if patient.name != context["patient"] or not patient.creation:
             raise ValueError()
-        current_ref = production_patient_ref.encode(
-            production_read.patient_ref_key(gateway), gateway.site,
-            patient.name, patient.creation,
-        )
-        if current_ref != patient_ref:
-            raise ValueError()
+        if need_patient_ref:
+            from clinic_ui.core import production_patient_ref
+            from clinic_ui.endpoints import production_read
+
+            current_ref = production_patient_ref.encode(
+                production_read.patient_ref_key(gateway), gateway.site,
+                patient.name, patient.creation,
+            )
+            if current_ref != patient_ref:
+                raise ValueError()
     if not _projected_fields_readable(
         gateway, "Healthcare Practitioner", ("user_id", "status")
     ):

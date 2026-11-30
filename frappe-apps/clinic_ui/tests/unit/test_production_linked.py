@@ -93,6 +93,31 @@ class ProductionLinkedTest(unittest.TestCase):
                 with self.assertRaises(LinkedEncounterError):
                     read_context(self.gateway, "APT-1", "doctor@example.com", locked_appointment=locked)
 
+    def test_submit_identity_checks_locked_assignment_without_photo_or_patient_reference(self):
+        from clinic_ui.runtime.production_linked import _appointment_identity
+
+        actor = "doctor@example.com"
+        locked = SimpleNamespace(name="APT-1")
+        patient = SimpleNamespace(name="PAT-1", creation="created", check_permission=Mock())
+        practitioner = SimpleNamespace(
+            name="HP-1", user_id=actor, status="Active", check_permission=Mock(),
+        )
+        self.gateway._linked_context_from_doc.return_value = self.gateway.linked_context.return_value
+        self.gateway.frappe.get_doc.side_effect = [patient, practitioner, patient, practitioner]
+        self.witness.return_value = False
+        context, ref = _appointment_identity(
+            self.gateway, "APT-1", actor, locked_appointment=locked, need_patient_ref=False,
+        )
+        self.assertEqual(context, self.gateway.linked_context.return_value)
+        self.assertIsNone(ref)
+        practitioner.user_id = "different@example.com"
+        with self.assertRaises(ValueError):
+            _appointment_identity(
+                self.gateway, "APT-1", actor, locked_appointment=locked, need_patient_ref=False,
+            )
+        self.witness.assert_not_called()
+        self.gateway._production_encounter_patient_ref.assert_not_called()
+
     def test_locked_context_rejects_mismatched_appointment(self):
         from clinic_ui.endpoints.linked_encounter import LinkedEncounterError
         from clinic_ui.runtime.production_linked import read_context

@@ -35,6 +35,7 @@ EXPECTED_ENDPOINTS = {
     "clinic_ui.api.encounters.charge_detail_for_appointment",
     "clinic_ui.api.encounters.save_linked",
     "clinic_ui.api.encounters.complete_linked",
+    "clinic_ui.api.encounters.linked_status",
     "clinic_ui.api.lab_reports.list_for_appointment",
     "clinic_ui.api.lab_reports.list_for_encounter",
     "clinic_ui.api.lab_reports.upload",
@@ -115,6 +116,7 @@ EXPECTED_METHODS = {
     "clinic_ui.api.encounters.charge_detail_for_appointment": ["GET"],
     "clinic_ui.api.encounters.save_linked": ["POST"],
     "clinic_ui.api.encounters.complete_linked": ["POST"],
+    "clinic_ui.api.encounters.linked_status": ["GET"],
     "clinic_ui.api.lab_reports.list_for_appointment": ["GET"],
     "clinic_ui.api.lab_reports.list_for_encounter": ["GET"],
     "clinic_ui.api.lab_reports.upload": ["POST"],
@@ -239,6 +241,23 @@ class WhitelistSurfaceTests(unittest.TestCase):
             if entry["allow_guest"] is True
         }
         self.assertEqual(guests, EXPECTED_GUEST_ENDPOINTS)
+
+    def test_linked_status_uses_authenticated_frappe_get_signature(self):
+        path = PACKAGE_ROOT / "api" / "encounters.py"
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        routes = [node for node in tree.body
+                  if isinstance(node, ast.FunctionDef) and node.name == "linked_status"]
+        self.assertEqual(len(routes), 1)
+        route = routes[0]
+        expected = ast.parse("def linked_status(appointment_ref=None, encounter_id=None): pass").body[0]
+        self.assertEqual(ast.dump(route.args), ast.dump(expected.args))
+        self.assertTrue(any(
+            isinstance(decorator, ast.Call) and ast.unparse(decorator.func) == "frappe.whitelist"
+            for decorator in route.decorator_list
+        ))
+        entry = next(entry for entry in whitelisted_functions(tree, path)
+                     if entry["name"] == "clinic_ui.api.encounters.linked_status")
+        self.assertTrue(entry["allow_guest"] is None or entry["allow_guest"] is False)
 
     def test_directory_stays_non_guest(self):
         for entry in app_whitelists():

@@ -213,7 +213,7 @@ it("does not reveal denied Lab/Before content or a carried After upload", async 
     const open = screen.getByRole("button", { name: "Open appointment with carried marker" });
     await waitFor(() => expect(open).toBeEnabled());
     await userEvent.setup().click(open);
-    expect(await screen.findByText("Marley denied access to these lab reports.")).toBeVisible();
+    expect(await screen.findByText("You don’t have access to these lab reports.")).toBeVisible();
     expect(await screen.findByText("Same-visit photo status is not available here.")).toBeVisible();
     expect(await screen.findByRole("button", { name: "Revoke consent" })).toBeVisible();
     expect(screen.queryByRole("button", { name: "Check upload status" })).not.toBeInTheDocument();

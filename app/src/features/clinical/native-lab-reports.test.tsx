@@ -149,7 +149,7 @@ it("opens the exact authorized file only on View, keeps a native download, and r
 });
 
 it.each([
-  ["denied", () => new Response(null, { status: 403 }), "Marley denied access to this file."],
+  ["denied", () => new Response(null, { status: 403 }), "You don’t have access to this file."],
   ["HTML", () => new Response("<html>Sign in</html>", { headers: { "Content-Type": "text/html" } }), "This file can’t be previewed."],
   ["SVG", () => new Response("<svg/>", { headers: { "Content-Type": "image/svg+xml" } }), "This file can’t be previewed."],
   ["mismatched bytes", () => new Response("<html>Sign in</html>", { headers: { "Content-Type": "application/pdf" } }), "This file can’t be previewed."],
@@ -395,7 +395,7 @@ it.each(["unsaved", "submitted"] as const)("does not tie appointment lab upload 
 });
 
 it.each([
-  [403, "Marley denied access to these lab reports."],
+  [403, "You don’t have access to these lab reports."],
   [503, "Lab reports are unavailable here."],
   [200, "No lab reports attached."],
 ])("distinguishes lab list HTTP %s from other file states", async (status, message) => {
@@ -433,7 +433,7 @@ it("locks a lost linked encounter upload across encounter and appointment, even 
   interceptUpload(() => { saved(); throw new TypeError("request lost"); });
   const page = renderPage(linked, "DOC");
   await userEvent.setup().click(await chooseReport());
-  expect(await screen.findByText("The upload could not be confirmed. Refresh reports to check Marley; do not upload again here.")).toBeVisible();
+  expect(await screen.findByText("Clinic couldn’t confirm the upload. Refresh reports to check whether it was saved. Do not upload it again.")).toBeVisible();
   await verifyReport();
   expect(screen.queryByText("Lab report uploaded.")).not.toBeInTheDocument();
   expect(screen.queryByRole("button", { name: "Upload lab report" })).not.toBeInTheDocument();
@@ -442,7 +442,7 @@ it("locks a lost linked encounter upload across encounter and appointment, even 
   page.unmount();
   renderPage();
   await verifyReport();
-  expect(screen.getByText("The upload could not be confirmed. Refresh reports to check Marley; do not upload again here.")).toBeVisible();
+  expect(screen.getByText("Clinic couldn’t confirm the upload. Refresh reports to check whether it was saved. Do not upload it again.")).toBeVisible();
   expect(saved).toHaveBeenCalledTimes(1);
 });
 
@@ -452,7 +452,7 @@ it("does not confirm an upload with a malformed receipt or expose its URL", asyn
   interceptUpload(upload);
   renderPage();
   await userEvent.setup().click(await chooseReport());
-  expect(await screen.findByText("The upload could not be confirmed. Refresh reports to check Marley; do not upload again here.")).toBeVisible();
+  expect(await screen.findByText("Clinic couldn’t confirm the upload. Refresh reports to check whether it was saved. Do not upload it again.")).toBeVisible();
   expect(screen.queryByText("Lab report uploaded.")).not.toBeInTheDocument();
   expect(screen.queryByRole("button", { name: /^View / })).not.toBeInTheDocument();
   expect(upload).toHaveBeenCalledTimes(1);
@@ -491,9 +491,9 @@ it("continues a report list with the server's bounded offset", async () => {
 });
 
 it.each([
-  [403, "Marley did not allow this upload."],
+  [403, "You don’t have access to upload a lab report for this visit."],
   [413, "The report exceeds the site’s upload limit."],
-  [417, "Marley rejected the file. Check its format and the site’s upload limit."],
+  [417, "Clinic couldn’t accept this file. Check its format and the upload limit."],
 ])("shows a deterministic native upload refusal (HTTP %s)", async (status, message) => {
   server.use(
     http.get(`${METHODS}list_for_appointment`, () => list()),

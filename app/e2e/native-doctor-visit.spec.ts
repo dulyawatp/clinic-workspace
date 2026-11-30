@@ -120,12 +120,17 @@ for (const [width, height, restricted] of [[1440, 900, false], [1024, 900, false
     if (restricted) {
       await page.getByRole("link", { name: "Treatment Plan" }).click();
       const submit = page.getByRole("button", { name: "Review & submit" });
-      await expect(submit).toBeDisabled();
-      await expect(submit).toHaveAccessibleDescription(/saved prescription details are restricted/);
+      await expect(submit).toBeEnabled();
       await expect(page.getByRole("region", { name: "Saved medications" }).getByText(savedMedication)).toBeVisible();
       await expect(page.getByRole("button", { name: "Add prescription" })).toHaveCount(0);
       expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
       await page.screenshot({ path: info.outputPath("restricted-treatment.png"), fullPage: true });
+      await submit.click();
+      const review = page.getByRole("group", { name: "Review & submit" });
+      await expect(review).toBeFocused();
+      await expect(review.getByText("Some saved orders or details are not shown here. This list is not a complete review.")).toBeVisible();
+      await expect(review.getByRole("button", { name: "Confirm submission" })).toBeEnabled();
+      await page.screenshot({ path: info.outputPath("restricted-submit-review.png") });
       expect(calls.every((call) => call.startsWith("GET "))).toBe(true);
       return;
     }

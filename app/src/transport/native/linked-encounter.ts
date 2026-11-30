@@ -141,24 +141,44 @@ export async function openLinkedBilling(ref: string, signal: AbortSignal) {
   return parsed.data.message.appointment;
 }
 
-async function write(action: "save_linked" | "complete_linked", ref: string, body: object) {
+function write(action: "save_linked" | "complete_linked", ref: string, body: object) {
   const token = nativeCsrfToken();
   if (!token) throw { code: "FORBIDDEN", retryable: false } satisfies EncounterReadError;
-  const response = await frappeRequest(`${method}${action}`, {
+  return frappeRequest(`${method}${action}`, {
     method: "POST",
     redirect: "error",
     headers: { "Content-Type": "application/json", [FRAPPE_CSRF_HEADER]: token },
     body: JSON.stringify({ appointment_ref: ref, ...body }),
   });
-  return linkedProjection(response, ref, 0);
 }
 
-export function saveLinkedEncounter(ref: string, expectedVersion: string | null, clinical: LinkedClinical) {
-  return write("save_linked", ref, { expected_version: expectedVersion, clinical });
+export async function saveLinkedEncounter(ref: string, expectedVersion: string | null, clinical: LinkedClinical) {
+  return linkedProjection(await write("save_linked", ref, { expected_version: expectedVersion, clinical }), ref, 0);
 }
 
-export function completeLinkedEncounter(ref: string, encounterId: string, expectedVersion: string) {
-  return write("complete_linked", ref, { encounter_id: encounterId, expected_version: expectedVersion });
+const submitIdentity = { appointment: id, encounter: id };
+const submitAcknowledgement = z.strictObject({ message: z.strictObject({ ...submitIdentity, docstatus: z.literal(1) }) });
+const submitStatus = z.strictObject({ message: z.strictObject({
+  ...submitIdentity, docstatus: z.union([z.literal(0), z.literal(1)]), modified: version, can_issue: z.boolean(),
+}) });
+
+export async function completeLinkedEncounter(ref: string, encounterId: string, expectedVersion: string, nativeAppointment?: string) {
+  const response = await write("complete_linked", ref, { encounter_id: encounterId, expected_version: expectedVersion });
+  if (nativeAppointment === undefined) return { state: "legacy" as const, visit: await linkedProjection(response, ref, 0) };
+  const parsed = submitAcknowledgement.safeParse(await json(response));
+  if (!parsed.success || parsed.data.message.appointment !== nativeAppointment || parsed.data.message.encounter !== encounterId)
+    throw invalidLinkedEncounter;
+  return { state: "acknowledged" as const };
+}
+
+export async function readLinkedSubmitStatus(ref: string, nativeAppointment: string, encounterId: string, signal: AbortSignal) {
+  const params = new URLSearchParams({ appointment_ref: ref, encounter_id: encounterId });
+  const response = await frappeRequest(`${method}linked_status?${params}`, { signal, redirect: "error" });
+  const parsed = submitStatus.safeParse(await json(response, signal));
+  if (!parsed.success || parsed.data.message.appointment !== nativeAppointment || parsed.data.message.encounter !== encounterId ||
+      (parsed.data.message.docstatus === 1 && parsed.data.message.can_issue))
+    throw invalidLinkedEncounter;
+  return parsed.data.message;
 }
 
 /** Stock Frappe resource reads enforce master permissions. Search selects docnames only. */

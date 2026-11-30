@@ -79,6 +79,11 @@ def complete_linked(**form):
     return _linked_call(linked_encounter.complete_linked, _body(form))
 
 
+@frappe.whitelist(methods=["GET"])
+def linked_status(appointment_ref=None, encounter_id=None):
+    return _linked_call(linked_encounter.linked_status, appointment_ref, encounter_id)
+
+
 @frappe.whitelist(methods=["POST"])
 def create_draft(**form):
     return Gateway().create_unlinked_encounter_draft(_body(form))

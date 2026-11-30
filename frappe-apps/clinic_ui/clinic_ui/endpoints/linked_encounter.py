@@ -9,22 +9,10 @@ class LinkedEncounterError(ValueError):
 
 
 def _set_issue_capability(gateway, projection, context, encounter_doc):
-    projection["can_issue"] = False
-    try:
-        if (
-            encounter_doc is None
-            or encounter_doc.appointment != context.get("appointment")
-            or encounter_doc.patient != context.get("patient")
-            or encounter_doc.practitioner != context.get("practitioner")
-            or encounter_doc.docstatus != 0
-        ):
-            return
-        from clinic_ui.runtime.production_linked_issue import issue_capability
-        projection["can_issue"] = issue_capability(
-            gateway, encounter_doc, projection
-        )
-    except Exception:
-        projection["can_issue"] = False
+    from clinic_ui.runtime.production_linked_issue import issue_capability
+    projection["can_issue"] = issue_capability(
+        gateway, encounter_doc, context, projection.get("encounter"),
+    )
 
 
 def _ref(value):
@@ -344,6 +332,41 @@ def save_linked(gateway, payload):
     return gateway.linked_project(gateway.linked_context(context["appointment"]), encounter)
 
 
+def linked_status(gateway, appointment_ref, encounter_id):
+    production = production_read.authorize_if_selected(
+        gateway, frozenset({"DOC"}), strict_selection=True
+    )
+    if production is None:
+        gateway.deny()
+    appointment_ref = _ref(appointment_ref)
+    encounter_id = _ref(encounter_id)
+    if appointment_ref != appointment_ref.strip() or encounter_id != encounter_id.strip():
+        raise LinkedEncounterError("invalid encounter identity")
+    from clinic_ui.runtime.production_linked import _appointment_identity
+    from clinic_ui.runtime.production_linked_issue import issue_capability
+
+    try:
+        context, _ = _appointment_identity(
+            gateway, appointment_ref, production[1].user, need_patient_ref=False,
+        )
+    except ValueError:
+        raise LinkedEncounterError("linked visit unavailable") from None
+    summary = gateway.linked_find(context)
+    if not isinstance(summary, dict) or summary.get("id") != encounter_id:
+        raise LinkedEncounterError("linked visit unavailable")
+    encounter = gateway._linked_doc(context, encounter_id)
+    if (
+        encounter.name != encounter_id or not encounter.creation
+        or encounter.docstatus not in (0, 1) or not encounter.modified
+    ):
+        raise LinkedEncounterError("linked visit unavailable")
+    return {
+        "appointment": appointment_ref, "encounter": encounter_id,
+        "docstatus": int(encounter.docstatus), "modified": str(encounter.modified),
+        "can_issue": issue_capability(gateway, encounter, context, summary),
+    }
+
+
 def complete_linked(gateway, payload):
     production = production_read.authorize_if_selected(
         gateway, frozenset({"DOC"}), strict_selection=True
@@ -363,65 +386,27 @@ def complete_linked(gateway, payload):
         appointment_ref = _ref(payload["appointment_ref"])
         if appointment_ref != appointment_ref.strip():
             raise LinkedEncounterError("invalid appointment reference")
-        profile = gateway.frappe.db.sql(
-            "SELECT @@session.tx_isolation AS isolation, "
-            "@@innodb_snapshot_isolation AS snapshot",
-            as_dict=True,
-        )
-        if (
-            not isinstance(profile, (list, tuple)) or len(profile) != 1
-            or not isinstance(profile[0], dict)
-            or profile[0].get("isolation") != "REPEATABLE-READ"
-            or type(profile[0].get("snapshot")) not in (int, float)
-            or profile[0]["snapshot"] != 0
-        ):
-            raise LinkedEncounterError("unsupported transaction profile")
-        from clinic_ui.runtime.production_linked import lock_current_linked, read_context
+        from clinic_ui.runtime.production_linked import lock_current_linked, _appointment_identity
         from clinic_ui.runtime.production_linked_issue import submit_locked_encounter
 
-        appointment, encounter = lock_current_linked(gateway, appointment_ref)
-        context, patient_ref = read_context(
-            gateway, appointment_ref, production[1].user,
-            locked_appointment=appointment,
-        )
-        if (
-            encounter is None or encounter.name != payload["encounter_id"]
-            or encounter.docstatus != 0
-            or str(encounter.modified) != payload["expected_version"]
-        ):
-            raise LinkedEncounterError("stale encounter")
-        submitted = submit_locked_encounter(
+        try:
+            # Check assignment before looking up any linked encounter.
+            _appointment_identity(
+                gateway, appointment_ref, production[1].user, need_patient_ref=False,
+            )
+            appointment, encounter = lock_current_linked(gateway, appointment_ref)
+            context, _ = _appointment_identity(
+                gateway, appointment_ref, production[1].user,
+                locked_appointment=appointment, need_patient_ref=False,
+            )
+        except ValueError:
+            raise LinkedEncounterError("linked visit unavailable") from None
+        encounter_id = payload["encounter_id"]
+        submit_locked_encounter(
             gateway, appointment, encounter, context,
-            payload["encounter_id"], payload["expected_version"],
+            encounter_id, payload["expected_version"],
         )
-        current = gateway.frappe.get_doc(
-            "Patient Appointment", appointment_ref, for_update=True
-        )
-        current_context, current_patient_ref = read_context(
-            gateway, appointment_ref, production[1].user,
-            locked_appointment=current,
-        )
-        if (
-            current_patient_ref != patient_ref
-            or {key: value for key, value in current_context.items() if key != "status"}
-            != {key: value for key, value in context.items() if key != "status"}
-            or current_context.get("status") not in ("Checked In", "Closed")
-        ):
-            raise LinkedEncounterError("linked visit unavailable")
-        result = gateway._linked_project_doc(
-            current_context,
-            {"id": submitted.name, "modified": str(submitted.modified),
-             "docstatus": int(submitted.docstatus)},
-            submitted,
-        )
-        if (
-            not isinstance(result, dict) or not isinstance(result.get("context"), dict)
-            or result["context"].get("patient") != current_context["patient"]
-        ):
-            raise LinkedEncounterError("linked visit unavailable")
-        result["context"]["patient"] = current_patient_ref
-        result["can_issue"] = False
-        return result
+        return {"appointment": appointment_ref, "encounter": encounter_id, "docstatus": 1}
 
     context = _context(gateway, payload["appointment_ref"])
     encounter = gateway.linked_find(context)

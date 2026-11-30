@@ -17,6 +17,7 @@ import {
   type LinkedEncounter,
   type LinkedNote,
   openLinkedEncounter,
+  readLinkedSubmitStatus,
   saveLinkedEncounter,
   searchClinicalMaster,
 } from "../../transport/native/linked-encounter";
@@ -153,11 +154,13 @@ export function LinkedVisitWorkspace({ appointmentRef, encounterId, annotationCa
     session.user.roles.length === 1 && session.user.roles[0] === "DOC" &&
     session.eligibleWorkspaces?.includes("DOC") === true;
   if (query.isError) {
-    // A native validation refusal does not identify which linked prerequisite
-    // failed. Do not infer status or access, or issue another read to guess.
-    if (query.error.code === "VALIDATION")
-      return <StatePanel kind="error" title={t("workspace.linkedEncounterUnavailable")} />;
-    return <EncounterReadFailure error={query.error} onRetry={() => void query.refetch()} />;
+    const failure = query.error.code === "VALIDATION"
+      ? <StatePanel kind="error" title={t("workspace.linkedEncounterUnavailable")} />
+      : <EncounterReadFailure error={query.error} onRetry={() => void query.refetch()} />;
+    if (enrolledDoctor && encounterId && (query.error.code === "VALIDATION" || query.error.code === "FORBIDDEN"))
+      return <UnavailableLinkedVisitStatus appointmentRef={appointmentRef} encounterId={encounterId}
+        failure={failure} refreshing={query.isFetching} refresh={() => void query.refetch()} />;
+    return failure;
   }
   if (!query.data || !query.isFetchedAfterMount) return <StatePanel kind="loading" title={t("common.loading")} />;
   if (encounterId === null && query.data.encounter) {
@@ -167,6 +170,37 @@ export function LinkedVisitWorkspace({ appointmentRef, encounterId, annotationCa
     annotationCallbacks={annotationCallbacks} />;
 }
 
+function UnavailableLinkedVisitStatus({ appointmentRef, encounterId, failure, refreshing, refresh }: {
+  appointmentRef: string; encounterId: string; failure: React.ReactNode; refreshing: boolean; refresh: () => void;
+}) {
+  const { t } = useTranslation();
+  const { authGeneration, session } = useSession();
+  const appointment = useLiveAppointment(appointmentRef);
+  const nativeAppointment = appointment.isFetchedAfterMount && appointment.isSuccess &&
+    appointment.data.is_fixture === false ? appointment.data.native_appointment_id ?? null : null;
+  const status = useQuery({
+    queryKey: ["linked-submit-status", authGeneration, session?.sessionEpoch, appointmentRef, nativeAppointment, encounterId],
+    queryFn: ({ signal }) => {
+      if (!nativeAppointment) throw invalidLinkedEncounter;
+      return readLinkedSubmitStatus(appointmentRef, nativeAppointment, encounterId, signal);
+    },
+    enabled: nativeAppointment !== null,
+    retry: false, gcTime: 0, refetchOnWindowFocus: false, refetchOnReconnect: false,
+  });
+  if (appointment.isFetching || (nativeAppointment && status.isFetching && !status.isFetchedAfterMount))
+    return <StatePanel kind="loading" title={t("common.loading")} />;
+  if (!status.isFetchedAfterMount || status.data?.docstatus !== 1 || status.isError) return failure;
+  return <SubmittedDetails refreshing={refreshing} refresh={refresh} />;
+}
+
+function SubmittedDetails({ refreshing, refresh }: { refreshing: boolean; refresh: () => void }) {
+  const { t } = useTranslation();
+  return <div className="visit-preview-card visit-preview-actions visit-preview-stack">
+    <p role="status">{t(refreshing ? "linkedEncounter.submittedRefreshing" : "linkedEncounter.submittedRefreshFailed")}</p>
+    <div><Button disabled={refreshing} onClick={refresh}>{t("linkedEncounter.refreshSubmitted")}</Button></div>
+  </div>;
+}
+
 type NoteEdit = {
   original: LinkedNote | null;
   text: string;
@@ -174,7 +208,7 @@ type NoteEdit = {
 };
 type Write = "save" | "submit";
 type Operation = Write | "check" | "notes" | "symptom";
-type Uncertain = { kind: Write; rejected?: true };
+type Uncertain = { kind: "save" } | { kind: "submit"; outcome?: "rejected" | "acknowledged" };
 type Recovery = { unavailable: boolean; uncertain: Uncertain | null };
 
 // Same-tab recovery marker only. Do not persist record identifiers or any
@@ -281,7 +315,8 @@ function LinkedVisit({ initial, appointmentRef, enrolledDoctor, annotationCallba
   const legacySubmit = status === "authenticated" && session?.mode === "live" && session.eligibleWorkspaces === undefined;
   const issueAllowed = record.can_issue !== false && (legacySubmit || (enrolledDoctor && record.can_issue === true));
   const savedDraft = encounter?.docstatus === 0;
-  const canSubmit = savedDraft && issueAllowed && canReviewPrescriptions && canReviewProcedures;
+  const canSubmit = savedDraft && issueAllowed &&
+    (record.can_issue === true || (canReviewPrescriptions && canReviewProcedures));
   const unsupportedPrescriptions = record.can_issue === false &&
     medications.items.some((row) => !row.supported && !row.medication_request);
   const submitBlockReason = !savedDraft || canSubmit ? null :
@@ -387,13 +422,58 @@ function LinkedVisit({ initial, appointmentRef, enrolledDoctor, annotationCallba
     if (!sameContext(record, next) || (encounter && next.encounter?.id !== encounter.id)) throw invalidLinkedEncounter;
   }
 
-  async function reconcile({ kind, rejected }: Uncertain, signal: AbortSignal) {
+  async function refreshSubmitted(signal: AbortSignal, statusAlreadyChecked = false) {
+    if (!encounter) return;
+    try {
+      const next = await openLinkedEncounter(appointmentRef, signal);
+      verifyIdentity(next);
+      if (next.encounter?.docstatus !== 1) throw invalidLinkedEncounter;
+      if (signal.aborted) return;
+      if (submitKey) clearPending(submitKey);
+      accept(next);
+    } catch {
+      // The write is already confirmed. A separate read cannot undo it.
+      if (!statusAlreadyChecked && !signal.aborted)
+        await readLinkedSubmitStatus(appointmentRef, context.appointment, encounter.id, signal).catch(() => null);
+    }
+  }
+
+  async function reconcile(recovery: Uncertain, signal: AbortSignal) {
     setFeedback(null);
+    const { kind } = recovery;
+    const outcome = recovery.kind === "submit" ? recovery.outcome : undefined;
+    if (kind === "submit" && enrolledDoctor && encounter) {
+      try {
+        if (outcome === "acknowledged") {
+          await refreshSubmitted(signal);
+          return;
+        }
+        const status = await readLinkedSubmitStatus(appointmentRef, context.appointment, encounter.id, signal);
+        if (signal.aborted) return;
+        if (status.docstatus === 1) {
+          setRecovery({ unavailable: false, uncertain: { kind, outcome: "acknowledged" } });
+          await refreshSubmitted(signal, true);
+        } else if (outcome === "rejected") {
+          const next = await openLinkedEncounter(appointmentRef, signal);
+          verifyIdentity(next);
+          if (signal.aborted) return;
+          if (next.encounter?.docstatus !== status.docstatus || next.encounter.modified !== status.modified) throw invalidLinkedEncounter;
+          accept({ ...next, can_issue: status.can_issue });
+        } else {
+          // A draft read can race a submitted request. Never unlock or replay it.
+          setFeedback("linkedEncounter.stillDraft");
+        }
+      } catch {
+        if (!signal.aborted && outcome !== "acknowledged") setFeedback(outcome === "rejected"
+          ? "linkedEncounter.rejectedRefreshFailed" : "linkedEncounter.statusUnconfirmed");
+      }
+      return;
+    }
     try {
       const next = await openLinkedEncounter(appointmentRef, signal);
       verifyIdentity(next);
       if (signal.aborted) return;
-      if (kind === "submit" && (next.encounter?.docstatus === 1 || rejected)) {
+      if (kind === "submit" && (next.encounter?.docstatus === 1 || outcome === "rejected")) {
         if (submitKey) clearPending(submitKey);
         accept(next);
       } else {
@@ -430,9 +510,21 @@ function LinkedVisit({ initial, appointmentRef, enrolledDoctor, annotationCallba
         return;
       }
       try {
-        const next = kind === "submit" && encounter
-          ? await completeLinkedEncounter(appointmentRef, encounter.id, encounter.modified)
-          : await saveLinkedEncounter(appointmentRef, encounter?.modified ?? null, saveInput);
+        let next: LinkedEncounter;
+        if (kind === "submit" && encounter) {
+          const result = await completeLinkedEncounter(appointmentRef, encounter.id, encounter.modified,
+            enrolledDoctor ? context.appointment : undefined);
+          if (signal.aborted) return;
+          if (result.state === "acknowledged") {
+            setConfirm(false);
+            setRecovery({ unavailable: false, uncertain: { kind, outcome: "acknowledged" } });
+            await refreshSubmitted(signal);
+            return;
+          }
+          next = result.visit;
+        } else {
+          next = await saveLinkedEncounter(appointmentRef, encounter?.modified ?? null, saveInput);
+        }
         verifyIdentity(next);
         if (next.encounter?.docstatus !== (kind === "submit" ? 1 : 0)) throw invalidLinkedEncounter;
         clearPending(key);
@@ -448,9 +540,11 @@ function LinkedVisit({ initial, appointmentRef, enrolledDoctor, annotationCallba
         setConfirm(false);
         if (denied) {
           setFeedback("linkedEncounter.writeDenied");
+          if (kind === "submit" && enrolledDoctor)
+            setRecovery({ unavailable: false, uncertain: { kind, outcome: "rejected" } });
         } else if (rejected) {
           setFeedback("linkedEncounter.writeRejected");
-          if (kind === "submit") setRecovery({ unavailable: false, uncertain: { kind, rejected: true } });
+          if (kind === "submit") setRecovery({ unavailable: false, uncertain: { kind, outcome: "rejected" } });
         } else {
           setRecovery({ unavailable: false, uncertain: { kind } });
           await reconcile({ kind }, signal);
@@ -496,6 +590,9 @@ function LinkedVisit({ initial, appointmentRef, enrolledDoctor, annotationCallba
     </div>;
 
   if (uncertain) {
+    const submitted = uncertain.kind === "submit" && uncertain.outcome === "acknowledged";
+    if (submitted) return <>{leavePrompt}<SubmittedDetails refreshing={Boolean(busy)}
+      refresh={() => void run("check", (signal) => reconcile(uncertain, signal))} /></>;
     const notice = feedback ?? (busy ? "linkedEncounter.checking" :
       uncertain.kind === "submit" ? "linkedEncounter.stillDraft" : "linkedEncounter.saveUnverified");
     return (
@@ -523,6 +620,7 @@ function LinkedVisit({ initial, appointmentRef, enrolledDoctor, annotationCallba
 
   const pendingMedications = confirm && canSubmit ? medications.items.filter((row) => !row.medication_request) : [];
   const pendingProcedures = confirm && canSubmit ? procedures.items.filter((row) => !row.issued) : [];
+  const completeOrderDisplay = canReviewPrescriptions && canReviewProcedures;
   return (
     <VisitAttachmentNavigation.Provider value={recordAttachment}>
     <div className="visit-workspace visit-preview linked-visit">
@@ -653,7 +751,8 @@ function LinkedVisit({ initial, appointmentRef, enrolledDoctor, annotationCallba
               <p id={`${confirmLabel}-warning`}>{t("linkedEncounter.confirmHint")}</p>
               <div id={`${confirmLabel}-orders`} className="visit-preview-stack">
                 <p className="pc-note">{t("linkedRx.submitWarning")}</p>
-                {procedures.items.length > 0 && <p className="pc-note">{t("linkedProcedure.submitWarning")}</p>}
+                {(procedures.items.length > 0 || !canReviewProcedures) && <p className="pc-note">{t("linkedProcedure.submitWarning")}</p>}
+                {!completeOrderDisplay && <p className="pc-note">{t("linkedEncounter.incompleteOrderDisplay")}</p>}
               </div>
               {pendingMedications.length + pendingProcedures.length > 0
                 ? <div className="linked-visit-review-orders">
@@ -667,7 +766,7 @@ function LinkedVisit({ initial, appointmentRef, enrolledDoctor, annotationCallba
                     <ul>{pendingProcedures.map((row) => <li key={row.id}><bdi>{row.procedure}</bdi></li>)}</ul>
                   </div>}
                 </div>
-                : <p className="pc-note">{t("linkedWorkspace.noPendingOrders")}</p>}
+                : completeOrderDisplay && <p className="pc-note">{t("linkedWorkspace.noPendingOrders")}</p>}
               <div className="pc-row">
                 <Button variant="primary" disabled={Boolean(busy) || attachmentBlocked}
                   aria-describedby={attachmentBlocked ? `${confirmLabel}-attachment` : undefined}

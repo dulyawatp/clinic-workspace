@@ -185,7 +185,7 @@ it("shows restricted prescription identities without controls, dosage or issuanc
   server.use(
     http.get(NATIVE_BOOTSTRAP, () => enrolledSession("DOC")),
     http.get(`${METHOD}open_for_appointment`, () => reply({
-      ...draft, can_issue: true, medications: {
+      ...draft, can_issue: false, medications: {
         state: "unavailable", complete: false, items: [], display_items: restrictedMedications,
       },
     })),
@@ -885,7 +885,7 @@ it("enrolled issuance requires saving dirty edits and explicitly confirming mixe
       submitted(await request.json());
       await pending;
       current = issuedAftercare(current);
-      return reply(current);
+      return reply({ appointment: APT, encounter: ENC, docstatus: 1 });
     }),
   );
   setupEnrolledIssuance();
@@ -939,12 +939,12 @@ it("enrolled issuance requires saving dirty edits and explicitly confirming mixe
 it.each([
   ["absent capability", { ...enrolledDraft, can_issue: undefined }, SUBMIT_UNAVAILABLE],
   ["false capability", { ...enrolledDraft, can_issue: false }, SUBMIT_UNAVAILABLE],
-  ["incomplete medications", { ...enrolledDraft, medications: { ...enrolledDraft.medications, complete: false } }, RX_REVIEW_REQUIRED],
+  ["incomplete medications", { ...enrolledDraft, can_issue: false, medications: { ...enrolledDraft.medications, complete: false } }, RX_REVIEW_REQUIRED],
   ["unsupported medications", { ...enrolledDraft, can_issue: false, medications: {
     ...enrolledDraft.medications, items: [{ ...enrolledRx, supported: false }],
   } }, "Some saved prescriptions use details Clinic cannot submit for this encounter."],
-  ["incomplete procedures", { ...enrolledDraft, procedures: { ...enrolledDraft.procedures, complete: false } }, PROCEDURE_REVIEW_REQUIRED],
-  ["missing procedures", { ...enrolledDraft, procedures: undefined }, PROCEDURE_REVIEW_REQUIRED],
+  ["incomplete procedures", { ...enrolledDraft, can_issue: false, procedures: { ...enrolledDraft.procedures, complete: false } }, PROCEDURE_REVIEW_REQUIRED],
+  ["missing procedures", { ...enrolledDraft, can_issue: false, procedures: undefined }, PROCEDURE_REVIEW_REQUIRED],
 ] as const)("blocks enrolled issuance with %s and explains why in Clinic", async (_name, record, reason) => {
   const submit = vi.fn();
   server.use(
@@ -962,6 +962,60 @@ it.each([
   expect(submit).not.toHaveBeenCalled();
 });
 
+it("defers to native submit with restricted display and preserves verified success when details cannot refresh", async () => {
+  const post = vi.fn();
+  const status = vi.fn(() => reply({ appointment: APT, encounter: ENC, docstatus: 1, modified: VERSION, can_issue: false }));
+  server.use(
+    http.get(`${METHOD}open_for_appointment`, () => post.mock.calls.length ? new HttpResponse(null, { status: 403 }) : reply({
+      ...enrolledDraft, medications: { state: "unavailable", complete: false, items: [], display_items: restrictedMedications },
+      procedures: { state: "unavailable", complete: false, items: [] },
+    })),
+    http.get(`${METHOD}linked_status`, status),
+    http.post(`${METHOD}complete_linked`, () => { post(); return reply({ appointment: APT, encounter: ENC, docstatus: 1 }); }),
+  );
+  setupEnrolledIssuance();
+  const user = userEvent.setup();
+  const action = await screen.findByRole("button", { name: "Review & submit" });
+  expect(action).toBeEnabled();
+  await user.click(action);
+  const review = within(screen.getByRole("group", { name: "Review & submit" }));
+  expect(review.getByText("Some saved orders or details are not shown here. This list is not a complete review.")).toBeVisible();
+  expect(review.queryByText("No saved orders are pending.")).not.toBeInTheDocument();
+  await user.click(review.getByRole("button", { name: "Confirm submission" }));
+  expect(await screen.findByText("Encounter submitted. Visit details couldn’t be refreshed.")).toBeVisible();
+  expect(screen.queryByText(note.text)).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Review & submit" })).not.toBeInTheDocument();
+  expect(status).toHaveBeenCalledTimes(1);
+  await user.click(screen.getByRole("button", { name: "Refresh visit details" }));
+  await waitFor(() => expect(status).toHaveBeenCalledTimes(2));
+  expect(post).toHaveBeenCalledTimes(1);
+});
+
+it.each(["submitted", "draft", "wrong encounter", "missing native appointment", "wrong native appointment"] as const)(
+  "renders only exact, independently bound submitted status after direct detail denial (%s)", async (result) => {
+    const statusRead = vi.fn(() => reply({ appointment: APT, encounter: result === "wrong encounter" ? "OTHER" : ENC,
+      docstatus: result === "draft" ? 0 : 1, modified: VERSION, can_issue: false }));
+    const post = vi.fn();
+    server.use(
+      http.get(`${METHOD}open_for_appointment`, () => new HttpResponse(null, { status: 417 })),
+      http.get(APPOINTMENT_VIEW, () => reply({
+        ...detail, native_appointment_id: result === "missing native appointment" ? undefined :
+          result === "wrong native appointment" ? "OTHER" : APT,
+      })),
+      http.get(`${METHOD}linked_status`, statusRead),
+      http.post(`${METHOD}complete_linked`, post),
+    );
+    setupEnrolledIssuance();
+    expect(await screen.findByText(result === "submitted" ? "Encounter submitted. Visit details couldn’t be refreshed." :
+      "This encounter is unavailable.")).toBeVisible();
+    expect(statusRead).toHaveBeenCalledTimes(result === "missing native appointment" ? 0 : 1);
+    expect(screen.queryByRole("button", { name: "Review & submit" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: "Treatment Plan" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: "Lab Results" })).not.toBeInTheDocument();
+    expect(post).not.toHaveBeenCalled();
+  },
+);
+
 it("keeps uncertain enrolled issuance locked across remount and never replays it", async () => {
   let current = enrolledDraft;
   const read = vi.fn();
@@ -970,6 +1024,11 @@ it("keeps uncertain enrolled issuance locked across remount and never replays it
     http.get(`${METHOD}open_for_appointment`, () => {
       read();
       return reply(current);
+    }),
+    http.get(`${METHOD}linked_status`, () => {
+      read();
+      return reply({ appointment: APT, encounter: ENC, docstatus: current.encounter.docstatus,
+        modified: current.encounter.modified, can_issue: current.can_issue });
     }),
     http.post(`${METHOD}complete_linked`, async ({ request }) => {
       submit(await request.json());
@@ -992,8 +1051,59 @@ it("keeps uncertain enrolled issuance locked across remount and never replays it
   await user.click(check);
   expect(await screen.findByText("Submitted")).toBeVisible();
   expect(screen.getByText("FICTIONAL-GLOW-MEDICATION-REQUEST")).toBeVisible();
-  expect(read).toHaveBeenCalledTimes(5);
+  expect(read).toHaveBeenCalledTimes(6);
   expect(submit.mock.calls).toEqual([[{ appointment_ref: REF, encounter_id: ENC, expected_version: VERSION }]]);
+});
+
+it.each([
+  { appointment: "OTHER-APPOINTMENT", encounter: ENC, docstatus: 1 },
+  { appointment: APT, encounter: "OTHER-ENCOUNTER", docstatus: 1 },
+  { appointment: APT, encounter: ENC, docstatus: 0 },
+  { appointment: APT, encounter: ENC, docstatus: 1, notes: "unexpected details" },
+])("does not report success for an invalid native receipt %j", async (acknowledgement) => {
+  const post = vi.fn(() => reply(acknowledgement));
+  const status = vi.fn(({ request }: { request: Request }) => {
+    expect([...new URL(request.url).searchParams]).toEqual([["appointment_ref", REF], ["encounter_id", ENC]]);
+    return reply({ appointment: APT, encounter: ENC, docstatus: 0, modified: VERSION, can_issue: true });
+  });
+  server.use(
+    http.get(`${METHOD}open_for_appointment`, () => reply(enrolledDraft)),
+    http.get(`${METHOD}linked_status`, status),
+    http.post(`${METHOD}complete_linked`, post),
+  );
+  setupEnrolledIssuance();
+  const user = userEvent.setup();
+  await user.click(await screen.findByRole("button", { name: "Review & submit" }));
+  await user.click(screen.getByRole("button", { name: "Confirm submission" }));
+  expect(await screen.findByText("The encounter still appears as a draft. Submission is not confirmed.")).toBeVisible();
+  expect(screen.queryByText(/Encounter submitted/)).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Review & submit" })).not.toBeInTheDocument();
+  expect(post).toHaveBeenCalledTimes(1);
+  expect(status).toHaveBeenCalledTimes(1);
+});
+
+it("keeps an explicit native rejection separate and requires a fresh review before retry", async () => {
+  const post = vi.fn(() => new HttpResponse(null, { status: 417 }));
+  const status = vi.fn(() => reply({ appointment: APT, encounter: ENC, docstatus: 0, modified: VERSION, can_issue: true }))
+    .mockImplementationOnce(() => new HttpResponse(null, { status: 503 }));
+  server.use(
+    http.get(`${METHOD}open_for_appointment`, () => reply(enrolledDraft)),
+    http.get(`${METHOD}linked_status`, status),
+    http.post(`${METHOD}complete_linked`, post),
+  );
+  setupEnrolledIssuance();
+  const user = userEvent.setup();
+  await user.click(await screen.findByRole("button", { name: "Review & submit" }));
+  await user.click(screen.getByRole("button", { name: "Confirm submission" }));
+  expect(await screen.findByText("Marley rejected this change. Check the current record before trying again.")).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Review & submit" })).not.toBeInTheDocument();
+  await user.click(screen.getByRole("button", { name: "Check encounter status" }));
+  expect(await screen.findByText("Submission was rejected. The encounter couldn’t be refreshed for another review.")).toBeVisible();
+  await user.click(screen.getByRole("button", { name: "Check encounter status" }));
+  expect(await screen.findByRole("button", { name: "Review & submit" })).toBeEnabled();
+  expect(screen.queryByRole("button", { name: "Confirm submission" })).not.toBeInTheDocument();
+  expect(status).toHaveBeenCalledTimes(2);
+  expect(post).toHaveBeenCalledTimes(1);
 });
 
 it("renders procedure issuance only from the legacy submit response", async () => {

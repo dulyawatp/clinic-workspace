@@ -101,9 +101,13 @@ class ProductionLinkedIssueEndpointTest(unittest.TestCase):
     def setUp(self):
         self.gateway = Mock()
         self.actor = SimpleNamespace(user="doctor")
-        self.appointment = SimpleNamespace(name="APT-1")
+        self.appointment = SimpleNamespace(
+            name="APT-1", patient="PAT-1", practitioner="DOC-1", company="CO-1",
+        )
         self.encounter = SimpleNamespace(
-            name="ENC-1", modified="enc-v1", docstatus=0
+            name="ENC-1", appointment="APT-1", patient="PAT-1", practitioner="DOC-1",
+            company="CO-1", modified="enc-v1", docstatus=0, creation="created",
+            check_permission=Mock(),
         )
         self.context = {
             "appointment": "APT-1", "patient": "PAT-1",
@@ -115,13 +119,8 @@ class ProductionLinkedIssueEndpointTest(unittest.TestCase):
             "expected_version": "enc-v1",
         }
         self.gateway.setting.return_value = True
-        self.gateway.frappe.db.sql.return_value = [
-            {"isolation": "REPEATABLE-READ", "snapshot": 0}
-        ]
-        self.gateway.frappe.get_doc.return_value = self.appointment
-        self.gateway._linked_project_doc.return_value = {
-            "context": {"patient": "PAT-1"}
-        }
+        self.submit = self.gateway._submit_linked_encounter_native
+        self.submit.side_effect = self.submit_native
         self.patches = [
             patch(
                 "clinic_ui.endpoints.linked_encounter.production_read.authorize_if_selected",
@@ -136,17 +135,16 @@ class ProductionLinkedIssueEndpointTest(unittest.TestCase):
                 return_value=(self.context, "opaque"),
             ),
             patch(
-                "clinic_ui.runtime.production_linked_issue.submit_locked_encounter",
-                side_effect=self.submit_native,
+                "clinic_ui.runtime.production_linked._appointment_identity",
+                return_value=(self.context, None),
             ),
         ]
-        self.auth, self.lock, self.read, self.submit = [
+        self.auth, self.lock, self.read, self.identity = [
             patcher.start() for patcher in self.patches
         ]
         self.addCleanup(lambda: [patcher.stop() for patcher in reversed(self.patches)])
 
-    def submit_native(self, gateway, appointment, encounter, context,
-                      encounter_id, expected_version):
+    def submit_native(self, encounter):
         encounter.docstatus = 1
         encounter.modified = "enc-v2"
         return encounter
@@ -159,24 +157,88 @@ class ProductionLinkedIssueEndpointTest(unittest.TestCase):
         self.lock.assert_not_called()
         self.submit.assert_not_called()
 
-    def test_production_issue_uses_locked_witnessed_encounter_and_projects(self):
+    def test_production_issue_returns_only_native_acknowledgment(self):
         result = linked_encounter.complete_linked(self.gateway, self.payload)
         self.auth.assert_called_once_with(
             self.gateway, frozenset({"DOC"}), strict_selection=True
         )
         self.lock.assert_called_once_with(self.gateway, "APT-1")
-        self.assertEqual(self.read.call_count, 2)
-        self.submit.assert_called_once_with(
-            self.gateway, self.appointment, self.encounter,
-            self.context, "ENC-1", "enc-v1",
-        )
-        self.assertEqual(result["context"]["patient"], "opaque")
+        self.assertEqual(self.identity.call_args_list, [
+            call(self.gateway, "APT-1", "doctor", need_patient_ref=False),
+            call(self.gateway, "APT-1", "doctor", locked_appointment=self.appointment,
+                 need_patient_ref=False),
+        ])
+        self.read.assert_not_called()
+        self.gateway.frappe.db.sql.assert_not_called()
+        self.gateway.frappe.get_doc.assert_not_called()
+        self.gateway._linked_project_doc.assert_not_called()
+        self.gateway.frappe.db.commit.assert_not_called()
+        self.submit.assert_called_once_with(self.encounter)
+        self.assertEqual(result, {"appointment": "APT-1", "encounter": "ENC-1", "docstatus": 1})
 
     def test_stale_encounter_denies_before_native_writer(self):
         self.encounter.modified = "old-version"
         with self.assertRaises(linked_encounter.LinkedEncounterError):
             linked_encounter.complete_linked(self.gateway, self.payload)
         self.submit.assert_not_called()
+
+    def test_unassigned_appointment_never_submits(self):
+        self.identity.side_effect = ValueError()
+        with self.assertRaises(linked_encounter.LinkedEncounterError):
+            linked_encounter.complete_linked(self.gateway, self.payload)
+        self.lock.assert_not_called()
+        self.submit.assert_not_called()
+
+    def test_wrong_target_or_replay_never_submits(self):
+        for name, status in (("ENC-OTHER", 0), ("ENC-1", 1)):
+            with self.subTest(name=name, status=status):
+                self.encounter.name, self.encounter.docstatus = name, status
+                with self.assertRaises(linked_encounter.LinkedEncounterError):
+                    linked_encounter.complete_linked(self.gateway, self.payload)
+                self.submit.assert_not_called()
+
+    def test_successful_attempt_cannot_be_replayed(self):
+        linked_encounter.complete_linked(self.gateway, self.payload)
+        with self.assertRaisesRegex(linked_encounter.LinkedEncounterError, "stale encounter"):
+            linked_encounter.complete_linked(self.gateway, self.payload)
+        self.submit.assert_called_once_with(self.encounter)
+
+    def test_native_submit_error_is_not_swallowed(self):
+        failure = PermissionError("native submit denied")
+        self.submit.side_effect = failure
+        with self.assertRaises(PermissionError) as raised:
+            linked_encounter.complete_linked(self.gateway, self.payload)
+        self.assertIs(raised.exception, failure)
+        self.gateway.frappe.db.commit.assert_not_called()
+
+    def test_status_reconciles_submitted_identity_without_private_projection(self):
+        self.context["status"] = "Closed"
+        self.encounter.docstatus = 1
+        self.encounter.modified = "enc-v2"
+        self.gateway.linked_find.return_value = {"id": "ENC-1", "docstatus": 1, "modified": "enc-v2"}
+        self.gateway._linked_doc.return_value = self.encounter
+        result = linked_encounter.linked_status(self.gateway, "APT-1", "ENC-1")
+        self.assertEqual(result, {
+            "appointment": "APT-1", "encounter": "ENC-1", "docstatus": 1,
+            "modified": "enc-v2", "can_issue": False,
+        })
+        self.identity.assert_called_once_with(self.gateway, "APT-1", "doctor", need_patient_ref=False)
+        self.read.assert_not_called()
+        self.lock.assert_not_called()
+        self.gateway.linked_project.assert_not_called()
+        self.gateway._linked_project_doc.assert_not_called()
+        with self.assertRaises(linked_encounter.LinkedEncounterError):
+            linked_encounter.linked_status(self.gateway, "APT-1", "ENC-OTHER")
+
+    def test_status_rejects_unassigned_or_non_enrolled_actor_before_encounter_lookup(self):
+        self.identity.side_effect = ValueError()
+        with self.assertRaises(linked_encounter.LinkedEncounterError):
+            linked_encounter.linked_status(self.gateway, "APT-1", "ENC-1")
+        self.auth.return_value = None
+        self.gateway.deny.side_effect = PermissionError()
+        with self.assertRaises(PermissionError):
+            linked_encounter.linked_status(self.gateway, "APT-1", "ENC-1")
+        self.gateway.linked_find.assert_not_called()
 
     def test_open_enrolled_projection_advertises_issue_only_for_ready_native_draft(self):
         self.encounter.appointment = "APT-1"
@@ -192,11 +254,10 @@ class ProductionLinkedIssueEndpointTest(unittest.TestCase):
             "context": {"patient": "PAT-1"},
             "encounter": {"id": "ENC-1", "modified": "enc-v1", "docstatus": 0},
             "medications": {
-                "state": "available", "complete": True,
-                "items": [{"supported": True, "medication_request": None}],
+                "state": "unavailable", "complete": False,
             },
             "procedures": {
-                "state": "available", "complete": True, "items": [],
+                "state": "unavailable", "complete": False,
             },
         }
         result = linked_encounter.open_for_appointment(self.gateway, "APT-1")
