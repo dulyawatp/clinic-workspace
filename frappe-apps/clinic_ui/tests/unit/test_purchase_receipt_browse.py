@@ -1,0 +1,300 @@
+"""Socket-free tests of native receipt browse authorization and projection."""
+
+import unittest
+
+from clinic_ui.endpoints import purchase_receipt_browse
+from tests.unit import test_native_purchase_receipts as fixtures
+
+
+class PurchaseReceiptBrowseTest(unittest.TestCase):
+    def setUp(self):
+        native = fixtures.PurchaseReceiptTest()
+        native.setUp()
+        self.addCleanup(native.doCleanups)
+        self.native = native
+        self.frappe = native.frappe
+        self.docs = {}
+        self.list_denied = set()
+        self.doc_denied = set()
+        self.user_denied = set()
+        self.frappe.get_list.side_effect = self.get_list
+        self.frappe.get_doc.side_effect = self.get_doc
+        self.frappe.has_permission.side_effect = (
+            lambda _, ptype, doc=None, **kw: doc is None or doc.get("name") not in self.doc_denied
+        )
+        self.frappe.permissions.has_user_permission.side_effect = (
+            lambda doc, **kw: doc.get("name") not in self.user_denied
+        )
+        self.add_receipt("PR-1", native.doc)
+
+    def add_receipt(self, name, doc=None, **fields):
+        doc = doc if doc is not None else self.native.make_doc()
+        doc.data.update(name=name, **fields)
+        for line in doc.data["items"]:
+            line.update(parent=name, parenttype="Purchase Receipt", parentfield="items")
+        self.docs[name] = doc
+        return doc
+
+    def get_list(self, doctype, *, filters, fields, or_filters=None, **kwargs):
+        if doctype == "Warehouse" and filters.get("name") == "Annex":
+            return [] if "Annex" in self.native.denied_choices else [fixtures.Row(name="Annex")]
+        if doctype != "Purchase Receipt":
+            return self.native.list_rows(doctype, filters=filters, fields=fields, **kwargs)
+        docs = [
+            doc.data for doc in self.docs.values()
+            if doc.data.name not in self.list_denied
+            and doc.data.name.casefold() == filters.get("name", doc.data.name).casefold()
+            and doc.data.docstatus in filters["docstatus"][1]
+            # Model a native LIKE that doesn't expand Unicode case folds.
+            and (not or_filters or any(
+                pattern[1:-1].lower() in (doc.data.get(field) or "").lower()
+                for field, (operator, pattern) in or_filters.items() if operator == "like"
+            ))
+        ]
+        self.assertEqual(kwargs["order_by"], "modified desc, name desc")
+        docs.sort(key=lambda row: (row.modified, row.name), reverse=True)
+        start = kwargs.get("limit_start", 0)
+        limit = kwargs["limit_page_length"]
+        return [fixtures.Row({field: row.get(field) for field in fields}) for row in docs[start:start + limit]]
+
+    def get_doc(self, doctype, name=None, **kwargs):
+        self.assertFalse(kwargs.get("for_update"))
+        if doctype != "Purchase Receipt":
+            return self.native.get_doc(doctype, name, **kwargs)
+        if name not in self.docs:
+            raise fixtures.Missing()
+        return self.docs[name]
+
+    def list(self, *, status="all", query="", offset=0, token="token"):
+        return purchase_receipt_browse.list_receipts(
+            self.native.gateway, {"status": status, "query": query, "offset": offset}, token,
+        )
+
+    def detail(self, name):
+        return purchase_receipt_browse.receipt_detail(self.native.gateway, {"name": name}, "token")
+
+    def assert_no_writes(self):
+        for doc in self.docs.values():
+            doc.insert.assert_not_called()
+            doc.submit.assert_not_called()
+        self.frappe.db.commit.assert_not_called()
+        self.assertFalse(any(event[0] in {"new", "insert", "post", "supplier_lock"} for event in self.native.events))
+
+    def test_list_search_scope_fields_and_page(self):
+        for suffix in range(26):
+            self.add_receipt(f"PR-{suffix:02d}", docstatus=suffix % 2,
+                             posting_date="2010-02-01", supplier="Plain")
+        self.docs["PR-24"].data.supplier_delivery_note = "Delta%_7"
+        self.docs["PR-23"].data.supplier_delivery_note = "DeltaXY7"
+        self.docs["PR-22"].data.supplier = "Sensitive Supplier"
+        self.docs["PR-22"].meta.get_masked_fields.return_value = [fixtures.Row(fieldname="supplier")]
+        self.docs["PR-21"].meta.get_field.side_effect = (
+            lambda field: fixtures.Row(permlevel=1 if field == "supplier_delivery_note" else 0)
+        )
+        self.docs["PR-21"].data.supplier_delivery_note = "Restricted ref"
+        self.add_receipt("PR-CANCELLED", docstatus=2)
+        for name, blocked in [("PR-LIST", self.list_denied), ("PR-DOC", self.doc_denied), ("PR-USER", self.user_denied)]:
+            self.add_receipt(name, supplier="Hidden")
+            blocked.add(name)
+        self.docs["PR-24"].data["items"][0].warehouse = "Annex"
+        self.frappe.permissions.get_user_permissions.return_value = {
+            "Warehouse": [fixtures.Row(doc="Stores", applicable_for="Purchase Receipt")],
+        }
+        self.frappe.permissions.get_allowed_docs_for_doctype.return_value = ["Stores"]
+        self.docs["PR-25"].data["items"][0].name = "BLOCKED-LINE"
+        self.doc_denied.add("BLOCKED-LINE")
+
+        all_rows = self.list()
+        self.assertEqual([row["name"] for row in all_rows["rows"]],
+                         [f"PR-{suffix:02d}" for suffix in range(25, 9, -1)]
+                         + ["PR-1"] + [f"PR-{suffix:02d}" for suffix in range(9, 3, -1)])
+        self.assertEqual(all_rows["next_offset"], 25)
+        self.assertEqual([row["name"] for row in self.list(offset=25)["rows"]],
+                         ["PR-03", "PR-02", "PR-01", "PR-00"])
+        self.assertIsNone(self.list(offset=25)["next_offset"])
+        self.assertEqual({row["docstatus"] for row in self.list(status="draft")["rows"]}, {0})
+        self.assertEqual({row["docstatus"] for row in self.list(status="posted")["rows"]}, {1})
+        self.assertEqual(all_rows["rows"][0], {
+            "name": "PR-25", "docstatus": 1, "supplier": "Plain", "supplier_delivery_note": "DN-1",
+            "posting_date": "2010-02-01", "currency": "THB", "grand_total": 25, "warehouse": None,
+        })
+        self.assertIsNone(all_rows["rows"][1]["warehouse"])
+        for query, names in (
+            ("  PR-24  ", ["PR-24"]), ("PR-2", []), ("pliEr", ["PR-1"]),
+            ("delta", ["PR-24", "PR-23"]), ("%_", ["PR-24"]), ("Sensitive", []),
+            ("Restricted ref", []), ("Hidden", []),
+        ):
+            with self.subTest(query=query):
+                self.assertEqual([row["name"] for row in self.list(query=query)["rows"]], names)
+        self.frappe.get_meta.return_value.get_masked_fields.return_value = [fixtures.Row(fieldname="warehouse")]
+        self.assertIsNone(self.list(query="PR-1")["rows"][0]["warehouse"])
+        self.assert_no_writes()
+
+    def test_sparse_search_uses_bounded_candidate_windows_at_deep_offsets(self):
+        self.docs.clear()
+        for suffix in range(140):
+            self.add_receipt(f"PR-{suffix:03d}", supplier="Other")
+        self.docs["PR-000"].data.supplier = "Find me"
+        self.assertEqual(len(self.list()["rows"]), 25)
+        for offset, expected_next in ((0, 25), (100, 125)):
+            self.frappe.get_doc.reset_mock()
+            self.assertEqual(self.list(query="find me", offset=offset), {
+                "rows": [], "next_offset": expected_next,
+            })
+            self.assertLessEqual(self.frappe.get_doc.call_count, 25)
+            window = self.frappe.get_list.call_args.kwargs
+            self.assertEqual((window["limit_start"], window["limit_page_length"]), (offset, 26))
+            self.assertEqual(window["filters"], {"docstatus": ["in", (0, 1)]})
+        page = self.list(query="find me", offset=125)
+        self.assertEqual([row["name"] for row in page["rows"]], ["PR-000"])
+        self.assertIsNone(page["next_offset"])
+
+        self.docs["PR-139"].data.supplier = "Uses PR-000"
+        self.frappe.get_list.reset_mock()
+        self.frappe.get_doc.reset_mock()
+        exact = self.list(query="PR-000")
+        self.assertEqual([row["name"] for row in exact["rows"]], ["PR-000"])
+        self.assertIsNone(exact["next_offset"])
+        self.assertEqual(self.frappe.get_list.call_args_list[0].kwargs["filters"]["name"], "PR-000")
+        self.frappe.get_doc.assert_called_once_with("Purchase Receipt", "PR-000")
+
+        self.doc_denied.add("PR-000")
+        self.assertEqual([row["name"] for row in self.list(query="PR-000")["rows"]], ["PR-139"])
+        self.assert_no_writes()
+
+    def test_ascii_query_matches_unicode_text_after_projection(self):
+        self.frappe.db.db_type = "mariadb"
+        self.frappe.get_meta.return_value.get_permitted_fieldnames.return_value = [
+            "supplier", "supplier_delivery_note",
+        ]
+        self.docs["PR-1"].data.supplier = "Straße Pharmacy"
+        self.add_receipt("PR-2", supplier_delivery_note="Straße Delivery")
+        page = self.list(query="STRASSE")
+        self.assertEqual([row["name"] for row in page["rows"]], ["PR-2", "PR-1"])
+        self.assertIsNone(page["next_offset"])
+
+    def test_hidden_text_cannot_change_continuation(self):
+        self.frappe.db.db_type = "mariadb"
+        self.frappe.get_meta.return_value.get_permitted_fieldnames.return_value = [
+            "supplier", "supplier_delivery_note",
+        ]
+        self.docs.clear()
+        for suffix in range(25):
+            self.add_receipt(f"PR-{suffix:03d}", supplier="Find me")
+        hidden = self.add_receipt("PR-025")
+        self.user_denied.add("PR-025")
+        for supplier, delivery in (("Other", "Other"), ("Find me", "Other"), ("Other", "Find me")):
+            with self.subTest(supplier=supplier, delivery=delivery):
+                hidden.data.update(supplier=supplier, supplier_delivery_note=delivery)
+                self.frappe.get_list.reset_mock()
+                page = self.list(query="find me")
+                self.assertEqual(page["next_offset"], 25)
+                self.assertEqual([row["name"] for row in page["rows"]],
+                                 [f"PR-{suffix:03d}" for suffix in range(24, 0, -1)])
+                window = [call.kwargs for call in self.frappe.get_list.call_args_list
+                          if call.args == ("Purchase Receipt",)][-1]
+                self.assertEqual(window["filters"], {"docstatus": ["in", (0, 1)]})
+                self.assertNotIn("or_filters", window)
+
+    def test_detail_permission_and_disposition(self):
+        doc = self.docs["PR-1"]
+        for denied in (self.list_denied, self.doc_denied, self.user_denied):
+            denied.add("PR-1")
+            with self.assertRaises(fixtures.Denied):
+                self.detail("PR-1")
+            denied.clear()
+        for guess in ("pr-1", "missing"):
+            with self.assertRaises(fixtures.Denied):
+                self.detail(guess)
+
+        fresh = self.detail("PR-1")
+        self.assertEqual((fresh["summary"]["name"], fresh["review_state"]), ("PR-1", "available"))
+        self.assertTrue(fresh["review"]["can_submit"])
+        settings_read = self.frappe.db.get_single_value.side_effect
+        for doctype, field, value in (
+            ("Buying Settings", "po_required", "Yes"),
+            ("Stock Settings", "auto_insert_price_list_rate_if_missing", 1),
+        ):
+            with self.subTest(setting=field):
+                self.frappe.db.get_single_value.side_effect = (
+                    lambda dt, name, cache: value if (dt, name) == (doctype, field)
+                    else settings_read(dt, name, cache)
+                )
+                blocked = self.detail("PR-1")
+                self.assertEqual((blocked["review_state"], blocked["review"]), ("unsupported", None))
+                doc.data.docstatus = 1
+                self.assertEqual(self.detail("PR-1")["review_state"], "available")
+                doc.data.docstatus = 0
+        self.frappe.db.get_single_value.side_effect = settings_read
+        native_permissions = self.frappe.has_permission.side_effect
+        self.frappe.has_permission.side_effect = (
+            lambda doctype, ptype, **kw: ptype == "read" and native_permissions(doctype, ptype, **kw)
+        )
+        blocked = self.detail("PR-1")
+        self.assertEqual(blocked["review_state"], "available")
+        self.assertFalse(blocked["review"]["can_submit"])
+        self.frappe.has_permission.side_effect = native_permissions
+        self.native.denied_choices.add("Supplier")
+        denied = self.detail("PR-1")
+        self.assertEqual((denied["review_state"], denied["review"]), ("unavailable", None))
+        self.native.denied_choices.clear()
+        self.native.default_tax = "Native default tax"
+        unsupported = self.detail("PR-1")
+        self.assertEqual((unsupported["review_state"], unsupported["review"]), ("unsupported", None))
+        self.native.default_tax = None
+        doc.data.posting_date = "2026-11-29"
+        stale = self.detail("PR-1")
+        self.assertEqual(stale["review_state"], "stale")
+        self.assertFalse(stale["review"]["can_submit"])
+        doc.data.posting_date = "2026-11-30"
+
+        self.native.ledger_result = [fixtures.Row(name="unexpected")]
+        unverified = self.detail("PR-1")
+        self.assertEqual((unverified["review_state"], unverified["review"]), ("unavailable", None))
+        ledger_read = self.frappe.db.get_values.side_effect
+        self.frappe.db.get_values.side_effect = RuntimeError("ledger read failed")
+        unavailable = self.detail("PR-1")
+        self.assertEqual((unavailable["review_state"], unavailable["review"]), ("unavailable", None))
+        self.frappe.db.get_values.side_effect = ledger_read
+        doc.data.docstatus = 1
+        self.native.ledger_result = []
+        unverified = self.detail("PR-1")
+        self.assertEqual((unverified["summary"]["docstatus"], unverified["review"], unverified["review_state"]),
+                         (1, None, "unavailable"))
+        self.native.ledger_result = None
+        verified = self.detail("PR-1")
+        self.assertEqual(verified["review_state"], "available")
+        self.assertFalse(verified["review"]["can_submit"])
+
+        doc.data.docstatus = 0
+        line = doc.data["items"][0]
+        line.purchase_order = "PO-PRIVATE"
+        for lines, warehouse in (
+            ([line], {"kind": "single", "name": "Stores"}),
+            ([line, fixtures.Row(line, name="LINE2", warehouse="Annex")], {"kind": "multiple"}),
+        ):
+            doc.data["items"] = lines
+            detail = self.detail("PR-1")
+            self.assertEqual((detail["summary"]["warehouse"], detail["review"], detail["review_state"]),
+                             (warehouse, None, "unsupported"))
+        self.native.denied_choices.add("Annex")
+        self.assertIsNone(self.detail("PR-1")["summary"]["warehouse"])
+        doc.meta.get_masked_fields.return_value = [fixtures.Row(fieldname="supplier"), fixtures.Row(fieldname="items")]
+        masked = self.detail("PR-1")
+        self.assertIsNone(masked["summary"]["supplier"])
+        self.assertIsNone(masked["summary"]["warehouse"])
+        self.assertIsNone(masked["review"])
+        self.assert_no_writes()
+
+    def test_bad_inputs_and_missing_enrollment_cannot_browse(self):
+        with self.assertRaises(fixtures.Denied):
+            self.list(token="wrong")
+        self.native.auth.return_value = None
+        with self.assertRaises(fixtures.Denied):
+            self.detail("PR-1")
+        self.native.auth.return_value = (None, fixtures.Row(user="pha"), "PHA")
+        for fields in ({"status": "cancelled"}, {"status": []}, {"offset": -25}, {"offset": 1},
+                       {"offset": True}, {"offset": "25"}, {"query": "x" * 141}, {"query": None}):
+            with self.subTest(fields=fields), self.assertRaises(fixtures.Invalid):
+                self.list(**fields)
+        self.frappe.get_list.assert_not_called()

@@ -2,7 +2,7 @@
 
 import importlib
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, create_autospec, patch
 
 from clinic_ui.endpoints import production_read
 from clinic_ui.runtime.frappe_gateway import Gateway
@@ -25,6 +25,11 @@ class Row(dict):
     __setattr__ = dict.__setitem__
 
 
+def _has_permission(doctype=None, ptype="read", doc=None, user=None, throw=False, *,
+                    parent_doctype=None, debug=False, ignore_share_permissions=False):
+    """Signature of the public Frappe v16.54.0 API."""
+
+
 PAYLOAD = {
     "company": "Clinic", "supplier": "Supplier", "supplier_delivery_note": "DN-1",
     "item_code": "SKU", "stock_uom": "Box", "warehouse": "Stores",
@@ -40,7 +45,7 @@ class PurchaseReceiptTest(unittest.TestCase):
         self.frappe = Mock(PermissionError=Denied, ValidationError=Invalid, DoesNotExistError=Missing)
         self.frappe.local.response = {}
         self.frappe.local.flags = Row()
-        self.frappe.has_permission.return_value = True
+        self.frappe.has_permission = create_autospec(_has_permission, return_value=True)
         self.frappe.permissions.has_user_permission.return_value = True
         self.frappe.permissions.get_user_permissions.return_value = {}
         self.frappe.get_meta.return_value.get_permitted_fieldnames.return_value = ["currency"]

@@ -186,13 +186,13 @@ def _delivery_matches(gateway, key, *, lock=False):
     return docs, exact
 
 
-def _require_receivable(frappe, company, item_code, stock_uom):
+def _require_receivable(frappe, company, item_code, stock_uom, *, invalid=_invalid):
     item = frappe.get_doc("Item", item_code)
     if (item.get("stock_uom") != stock_uom or item.get("taxes")
             or any((item.get(field) or 0) != value for field, value in ITEM_FILTERS.items())
             or not _purchase_settings_supported(frappe)
             or frappe.db.get_value("Purchase Taxes and Charges Template", {"company": company, "is_default": 1})):
-        _invalid(frappe)
+        invalid(frappe)
 
 
 def _require_visible_review(gateway, doc):
@@ -207,7 +207,7 @@ def _require_visible_review(gateway, doc):
             gateway.deny()
 
 
-def _review(gateway, doc):
+def _review_fields(gateway, doc, *, invalid=_invalid):
     frappe = gateway.frappe
     _require_visible_review(gateway, doc)
     items = doc.get("items")
@@ -215,14 +215,14 @@ def _review(gateway, doc):
             or not all(_text(doc.get(field)) for field in DELIVERY_KEY)
             or not _currency(doc.get("currency")) or doc.get("conversion_rate") != 1
             or any(doc.get(field) for field in HEADER_EXCLUDED)):
-        _invalid(frappe)
+        invalid(frappe)
     line = items[0]
     if (not all(_text(line.get(field)) for field in ("item_code", "stock_uom", "warehouse"))
             or line.get("uom") != line.get("stock_uom") or line.get("conversion_factor") != 1
             or any(line.get(field) for field in LINE_EXCLUDED)
             or line.get("item_tax_rate") not in (None, "", "{}")
             or doc.get("set_warehouse") not in (None, "", line.get("warehouse"))):
-        _invalid(frappe)
+        invalid(frappe)
     qty, rate = line.get("qty"), line.get("rate")
     total = doc.get("net_total")
     if (not _positive(qty) or not _positive(rate) or not _positive(total)
@@ -235,7 +235,7 @@ def _review(gateway, doc):
             or not all(_matches(total, line.get(field)) for field in
                        ("amount", "base_amount", "net_amount", "base_net_amount"))
             or not _matches(line.get("valuation_rate"), total / qty)):
-        _invalid(frappe)
+        invalid(frappe)
 
     _require_choice(gateway, "Company", doc.get("company"))
     _require_choice(gateway, "Warehouse", line.get("warehouse"), company=doc.get("company"))
@@ -245,7 +245,7 @@ def _review(gateway, doc):
                   net_total=float(total), grand_total=float(doc.get("grand_total")))
     posting_date = str(doc.get("posting_date") or "")
     if not _text(result["name"]) or not doc.get("modified") or not posting_date:
-        _invalid(frappe)
+        invalid(frappe)
     version = hashlib.sha256(json.dumps(
         [str(doc.get("modified")), posting_date, result], sort_keys=True, separators=(",", ":"),
     ).encode()).hexdigest()
@@ -259,12 +259,17 @@ def _review(gateway, doc):
             )
         ),
     )
-    if result["docstatus"] == 1:
-        _check_ledger(frappe, doc, posted=True)
     return result
 
 
-def _check_ledger(frappe, doc, *, posted):
+def _review(gateway, doc):
+    result = _review_fields(gateway, doc)
+    if result["docstatus"] == 1:
+        _check_ledger(gateway.frappe, doc, posted=True)
+    return result
+
+
+def _ledger_matches(frappe, doc, *, posted):
     line = doc.get("items")[0]
     rows = frappe.db.get_values(
         "Stock Ledger Entry",
@@ -273,15 +278,19 @@ def _check_ledger(frappe, doc, *, posted):
          "actual_qty", "incoming_rate"],
         as_dict=True, limit=2,
     )
-    if not posted and not rows:
-        return
-    if (not posted or len(rows) != 1 or rows[0]["voucher_type"] != RECEIPT
-            or rows[0]["voucher_no"] != doc.get("name") or not line.get("name")
-            or rows[0]["voucher_detail_no"] != line.get("name")
-            or any(rows[0][field] != line.get(field) for field in ("item_code", "warehouse"))
-            or (rows[0]["actual_qty"] or 0) <= 0 or (rows[0]["incoming_rate"] or 0) <= 0
-            or not _matches(rows[0]["actual_qty"], line.get("stock_qty"))
-            or not _matches(rows[0]["incoming_rate"], line.get("valuation_rate"))):
+    if not posted:
+        return not rows
+    return (len(rows) == 1 and rows[0]["voucher_type"] == RECEIPT
+            and rows[0]["voucher_no"] == doc.get("name") and bool(line.get("name"))
+            and rows[0]["voucher_detail_no"] == line.get("name")
+            and all(rows[0][field] == line.get(field) for field in ("item_code", "warehouse"))
+            and (rows[0]["actual_qty"] or 0) > 0 and (rows[0]["incoming_rate"] or 0) > 0
+            and _matches(rows[0]["actual_qty"], line.get("stock_qty"))
+            and _matches(rows[0]["incoming_rate"], line.get("valuation_rate")))
+
+
+def _check_ledger(frappe, doc, *, posted):
+    if not _ledger_matches(frappe, doc, posted=posted):
         _invalid(frappe)
 
 
@@ -340,6 +349,17 @@ def status(gateway, payload, csrf_token):
     return _review(gateway, docs[0]) if docs else None
 
 
+def _require_post_inputs(gateway, reviewed, *, invalid=_invalid):
+    frappe = gateway.frappe
+    company = reviewed["company"]
+    _require_choice(gateway, "Supplier", reviewed["supplier"], **SUPPLIER_FILTERS)
+    _require_choice(gateway, "Warehouse", reviewed["warehouse"], company=company, is_group=0, disabled=0)
+    _require_choice(gateway, "Item", reviewed["item_code"])
+    _require_receivable(frappe, company, reviewed["item_code"], reviewed["stock_uom"], invalid=invalid)
+    if reviewed["currency"] != _company_currency(frappe, company):
+        invalid(frappe)
+
+
 def submit_receipt(gateway, payload, csrf_token):
     frappe = _authorize(gateway, csrf_token)
     if set(payload) != {"name", "version"} or not all(_text(value) for value in payload.values()):
@@ -355,13 +375,7 @@ def submit_receipt(gateway, payload, csrf_token):
     # silently posting on a date different from the reviewed draft.
     if payload["version"] != reviewed["version"] or posting_date != frappe.utils.nowdate():
         return gateway.respond_write(409, {"code": "STALE_VERSION"})
-    company = reviewed["company"]
-    _require_choice(gateway, "Supplier", reviewed["supplier"], **SUPPLIER_FILTERS)
-    _require_choice(gateway, "Warehouse", reviewed["warehouse"], company=company, is_group=0, disabled=0)
-    _require_choice(gateway, "Item", reviewed["item_code"])
-    _require_receivable(frappe, company, reviewed["item_code"], reviewed["stock_uom"])
-    if reviewed["currency"] != _company_currency(frappe, company):
-        _invalid(frappe)
+    _require_post_inputs(gateway, reviewed)
     _check_ledger(frappe, doc, posted=False)
     native.post_receipt(doc)
     doc = _named(gateway, reviewed["name"], lock=True)
