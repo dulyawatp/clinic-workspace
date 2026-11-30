@@ -1,6 +1,8 @@
 """Socket-free tests of native receipt browse authorization and projection."""
 
+import json
 import unittest
+from unittest.mock import Mock
 
 from clinic_ui.endpoints import purchase_receipt_browse
 from tests.unit import test_native_purchase_receipts as fixtures
@@ -13,7 +15,9 @@ class PurchaseReceiptBrowseTest(unittest.TestCase):
         self.addCleanup(native.doCleanups)
         self.native = native
         self.frappe = native.frappe
+        self.frappe.local.message_log = []
         self.docs = {}
+        self.links = {"Item": {}, "Supplier": {}}
         self.list_denied = set()
         self.doc_denied = set()
         self.user_denied = set()
@@ -27,6 +31,18 @@ class PurchaseReceiptBrowseTest(unittest.TestCase):
             lambda doc, **kw: doc.get("name") not in self.user_denied
         )
         self.add_receipt("PR-1", native.doc)
+        self.add_link("Item", "SKU", **native.item)
+        self.add_link("Supplier", "Supplier")
+
+    def add_link(self, doctype, name, **fields):
+        data = fixtures.Row(name=name, **fields)
+        doc = Mock()
+        doc.get.side_effect = data.get
+        doc.get_permlevel_access.return_value = [0]
+        doc.meta.get_field.return_value = fixtures.Row(permlevel=0)
+        doc.meta.get_masked_fields.return_value = []
+        self.links[doctype][name] = doc
+        return doc
 
     def add_receipt(self, name, doc=None, **fields):
         doc = doc if doc is not None else self.native.make_doc()
@@ -39,6 +55,11 @@ class PurchaseReceiptBrowseTest(unittest.TestCase):
     def get_list(self, doctype, *, filters, fields, or_filters=None, **kwargs):
         if doctype == "Warehouse" and filters.get("name") == "Annex":
             return [] if "Annex" in self.native.denied_choices else [fixtures.Row(name="Annex")]
+        if doctype in self.links and (name := filters.get("name")) in self.links[doctype]:
+            doc = self.links[doctype][name]
+            return [] if name in self.list_denied | self.native.denied_choices else [
+                fixtures.Row({field: doc.get(field) for field in fields}),
+            ]
         if doctype != "Purchase Receipt":
             return self.native.list_rows(doctype, filters=filters, fields=fields, **kwargs)
         docs = [
@@ -60,19 +81,30 @@ class PurchaseReceiptBrowseTest(unittest.TestCase):
 
     def get_doc(self, doctype, name=None, **kwargs):
         self.assertFalse(kwargs.get("for_update"))
+        if doctype in self.links:
+            if name not in self.links[doctype]:
+                raise fixtures.Missing()
+            return self.links[doctype][name]
         if doctype != "Purchase Receipt":
             return self.native.get_doc(doctype, name, **kwargs)
         if name not in self.docs:
             raise fixtures.Missing()
         return self.docs[name]
 
-    def list(self, *, status="all", query="", offset=0, token="token"):
+    def list(self, *, status="all", query="", offset=0, token="token", **fields):
         return purchase_receipt_browse.list_receipts(
-            self.native.gateway, {"status": status, "query": query, "offset": offset}, token,
+            self.native.gateway, {"status": status, "query": query, "offset": offset, **fields}, token,
         )
 
-    def detail(self, name):
-        return purchase_receipt_browse.receipt_detail(self.native.gateway, {"name": name}, "token")
+    def detail(self, name, **fields):
+        return purchase_receipt_browse.receipt_detail(self.native.gateway, {"name": name, **fields}, "token")
+
+    def v1_response(self, message):
+        # Mirror pinned Frappe's success handler and _make_logs_v1 serialization.
+        response = {**self.frappe.local.response, "message": message}
+        if self.frappe.local.message_log:
+            response["_server_messages"] = json.dumps([json.dumps(row) for row in self.frappe.local.message_log])
+        return json.loads(json.dumps(response))
 
     def assert_no_writes(self, *, allow_supplier_lock=False):
         for doc in self.docs.values():
@@ -120,7 +152,8 @@ class PurchaseReceiptBrowseTest(unittest.TestCase):
         self.assertEqual({row["docstatus"] for row in self.list(status="posted")["rows"]}, {1})
         self.assertEqual(all_rows["rows"][0], {
             "name": "PR-25", "docstatus": 1, "supplier": "Plain", "supplier_delivery_note": "DN-1",
-            "posting_date": "2010-02-01", "currency": "THB", "grand_total": 25, "warehouse": None,
+            "posting_date": "2010-02-01", "currency": "THB", "grand_total": 25, "warehouse": None, "items": [],
+            "supplier_name": None,
         })
         self.assertIsNone(all_rows["rows"][1]["warehouse"])
         for query, names in (
@@ -145,8 +178,10 @@ class PurchaseReceiptBrowseTest(unittest.TestCase):
             self.assertEqual(self.list(query="find me", offset=offset), {
                 "rows": [], "next_offset": expected_next,
             })
-            self.assertLessEqual(self.frappe.get_doc.call_count, 25)
-            window = self.frappe.get_list.call_args.kwargs
+            self.assertLessEqual(sum(call.args[0] == "Purchase Receipt"
+                                     for call in self.frappe.get_doc.call_args_list), 25)
+            window = [call.kwargs for call in self.frappe.get_list.call_args_list
+                      if call.args == ("Purchase Receipt",)][-1]
             self.assertEqual((window["limit_start"], window["limit_page_length"]), (offset, 26))
             self.assertEqual(window["filters"], {"docstatus": ["in", (0, 1)]})
         page = self.list(query="find me", offset=125)
@@ -160,7 +195,8 @@ class PurchaseReceiptBrowseTest(unittest.TestCase):
         self.assertEqual([row["name"] for row in exact["rows"]], ["PR-000"])
         self.assertIsNone(exact["next_offset"])
         self.assertEqual(self.frappe.get_list.call_args_list[0].kwargs["filters"]["name"], "PR-000")
-        self.frappe.get_doc.assert_called_once_with("Purchase Receipt", "PR-000")
+        self.assertEqual([call.args for call in self.frappe.get_doc.call_args_list
+                          if call.args[0] == "Purchase Receipt"], [("Purchase Receipt", "PR-000")])
 
         self.doc_denied.add("PR-000")
         self.assertEqual([row["name"] for row in self.list(query="PR-000")["rows"]], ["PR-139"])
@@ -199,6 +235,205 @@ class PurchaseReceiptBrowseTest(unittest.TestCase):
                           if call.args == ("Purchase Receipt",)][-1]
                 self.assertEqual(window["filters"], {"docstatus": ["in", (0, 1)]})
                 self.assertNotIn("or_filters", window)
+
+    def test_item_and_supplier_match_authorized_lines(self):
+        self.docs.clear()
+        for suffix in range(25):
+            self.add_receipt(f"PR-{suffix + 10}", supplier="Supplier")
+        alpha = self.add_link("Supplier", "SUP-A", supplier_name="Alpha Medical %_")
+        self.add_link("Supplier", "SUP-B", supplier_name="Beta Medical")
+        self.add_link("Item", "SKU-2")
+        first = self.add_receipt("PR-01", supplier="SUP-A")
+        second = self.add_receipt("PR-02", supplier="SUP-B")
+        for doc in (first, second):
+            doc.data["items"][0].item_name = "Wound Dressing"
+        first.data["items"].extend([
+            fixtures.Row(first.data["items"][0], name="SECOND", uom="Each", qty=18),
+            fixtures.Row(first.data["items"][0], name="THIRD", item_code="SKU-2", item_name="Tape"),
+        ])
+
+        self.assertEqual(self.list(query=" dressing "), {"rows": [], "next_offset": 25})
+        self.assertEqual([row["name"] for row in self.list(query="DRESSING", offset=25)["rows"]],
+                         ["PR-02", "PR-01"])
+        for supplier in ("suP-a", "alpha", "%_"):
+            with self.subTest(supplier=supplier):
+                page = self.list(query="dress", supplier=supplier, offset=25)
+                self.assertIsNone(page["next_offset"])
+                self.assertEqual([row["name"] for row in page["rows"]], ["PR-01"])
+                self.assertEqual(page["rows"][0].get("supplier_name"), "Alpha Medical %_")
+                self.assertEqual(page["rows"][0]["items"], [
+                    {"item_code": "SKU", "item_name": "Wound Dressing", "qty": 2, "uom": "Box"},
+                    {"item_code": "SKU", "item_name": "Wound Dressing", "qty": 18, "uom": "Each"},
+                ])
+        self.assertEqual([row["name"] for row in self.list(query="sku-2", offset=25)["rows"]], ["PR-01"])
+
+        first.data.modified = "2026-11-30 11:00:00"
+        self.assertEqual([row["name"] for row in self.list(supplier="alpha")["rows"]], ["PR-01"])
+        self.assertEqual(self.detail("PR-01")["summary"].get("supplier_name"), "Alpha Medical %_")
+        for deny in (self.doc_denied, self.list_denied, self.user_denied):
+            with self.subTest(deny=deny):
+                deny.add("SUP-A")
+                self.assertEqual(self.list(supplier="alpha"), {"rows": [], "next_offset": 25})
+                identity_page = self.list(supplier="sup-a")
+                self.assertEqual([row["supplier"] for row in identity_page["rows"]], ["SUP-A"])
+                self.assertIn("supplier_name", identity_page["rows"][0])
+                self.assertIsNone(identity_page["rows"][0]["supplier_name"])
+                self.assertEqual(identity_page["next_offset"], 25)
+                deny.clear()
+        alpha.meta.get_masked_fields.return_value = [fixtures.Row(fieldname="supplier_name")]
+        self.assertEqual(self.list(supplier="alpha"), {"rows": [], "next_offset": 25})
+        self.assertEqual([row["name"] for row in self.list(supplier="sup-a")["rows"]], ["PR-01"])
+        self.assertIsNone(self.detail("PR-01")["summary"]["supplier_name"])
+        alpha.meta.get_masked_fields.return_value = []
+        alpha.meta.get_field.return_value = fixtures.Row(permlevel=1)
+        self.assertEqual(self.list(supplier="alpha"), {"rows": [], "next_offset": 25})
+        self.assertIsNone(self.detail("PR-01")["summary"]["supplier_name"])
+        alpha.meta.get_field.return_value = fixtures.Row(permlevel=0)
+        first.meta.get_masked_fields.return_value = [fixtures.Row(fieldname="supplier")]
+        self.assertEqual(self.list(supplier="sup-a"), {"rows": [], "next_offset": 25})
+        self.assertEqual(self.list(supplier="alpha"), {"rows": [], "next_offset": 25})
+        self.assertIsNone(self.detail("PR-01")["summary"]["supplier_name"])
+        self.assert_no_writes()
+
+    def test_hidden_line_does_not_change_search_or_continuation(self):
+        self.docs.clear()
+        for suffix in range(26):
+            self.add_receipt(f"PR-{suffix:02d}")
+        doc = self.docs["PR-25"]
+        line = doc.data["items"][0]
+        line.item_name = "Distinctive"
+        self.assertEqual([row["name"] for row in self.list(query="distinctive")["rows"]], ["PR-25"])
+        for denied, key in (
+            (self.doc_denied, "LINE"), (self.user_denied, "SKU"),
+            (self.doc_denied, "SKU"), (self.list_denied, "SKU"),
+        ):
+            with self.subTest(denied=denied, key=key):
+                denied.add(key)
+                self.assertEqual(self.list(query="distinctive"), {"rows": [], "next_offset": 25})
+                self.assertEqual(self.list(query="PR-25")["rows"][0]["items"], [])
+                self.assertEqual(self.detail("PR-25", query="distinctive")["items"], [])
+                denied.clear()
+        self.frappe.permissions.get_user_permissions.return_value = {
+            "Item": [fixtures.Row(doc="OTHER", applicable_for="Purchase Receipt")],
+        }
+        self.frappe.permissions.get_allowed_docs_for_doctype.return_value = ["OTHER"]
+        self.assertEqual(self.list(query="distinctive"), {"rows": [], "next_offset": 25})
+        self.frappe.permissions.get_user_permissions.return_value = {}
+
+        meta = self.frappe.get_meta.return_value
+        self.add_link("Item", "SKU", item_name="Distinctive", **self.native.item)
+        meta.get_masked_fields.return_value = [fixtures.Row(fieldname="item_name")]
+        meta.get_field.side_effect = lambda field: fixtures.Row(permlevel=int(field == "qty"))
+        self.assertEqual(self.list(query="distinctive"), {"rows": [], "next_offset": 25})
+        self.assertEqual(self.detail("PR-25", query="sku")["items"], [
+            {"item_code": "SKU", "item_name": None, "qty": None, "uom": "Box", "matches_query": True},
+        ])
+        meta.get_masked_fields.return_value = [fixtures.Row(fieldname="item_code")]
+        self.assertEqual(self.list(query="distinctive"), {"rows": [], "next_offset": 25})
+        doc.meta.get_masked_fields.return_value = [fixtures.Row(fieldname="items")]
+        self.assertEqual(self.detail("PR-25")["items"], [])
+        self.assert_no_writes()
+
+    def test_exact_receipt_keeps_all_visible_lines(self):
+        doc = self.docs["PR-1"]
+        self.add_link("Item", "LATE")
+        line = doc.data["items"][0]
+        doc.data["items"].extend(fixtures.Row(line, name=f"LINE-{i}") for i in range(30))
+        doc.data["items"].append(fixtures.Row(line, name="TAIL", item_code="LATE", item_name="Late Match"))
+        self.add_link("Supplier", "SUP-B", supplier_name="Beta Medical")
+        self.add_receipt("PR-2", supplier="SUP-B", supplier_delivery_note="Ref PR-1", docstatus=1)
+
+        self.assertTrue(self.list(query="PR-1")["rows"][0].get("items"))
+        exact = self.list(query="PR-1", supplier="supplier")
+        self.assertEqual([row["name"] for row in exact["rows"]], ["PR-1"])
+        self.assertIsNone(exact["next_offset"])
+        self.assertEqual(len(exact["rows"][0]["items"]), 5)
+        self.assertEqual(len(self.list(query="sku", supplier="supplier")["rows"][0]["items"]), 5)
+        for status in ("all", "posted"):
+            fallback = self.list(query="PR-1", supplier="beta", status=status)
+            self.assertEqual([row["name"] for row in fallback["rows"]], ["PR-2"])
+        self.assertEqual(self.list(query="LATE")["rows"][0]["items"], [
+            {"item_code": "LATE", "item_name": "Late Match", "qty": 2, "uom": "Box"},
+        ])
+        detail = self.detail("PR-1", query="late")
+        self.assertNotIn("query", detail)
+        self.assertEqual(len(detail["items"]), 32)
+        self.assertEqual([item["matches_query"] for item in detail["items"]], [False] * 31 + [True])
+        self.assertFalse(any(item["matches_query"] for item in self.detail("PR-1")["items"]))
+        self.assert_no_writes()
+
+    def test_denied_linked_item_is_not_disclosed_in_browse_review(self):
+        doc = self.docs["PR-1"]
+        permission = self.frappe.has_permission.side_effect
+        for disposition, docstatus, date, can_write in (
+            ("posted", 1, "2026-11-30", True),
+            ("stale", 0, "2026-11-29", True),
+            ("non-submittable", 0, "2026-11-30", False),
+        ):
+            with self.subTest(disposition=disposition):
+                doc.data.update(docstatus=docstatus, posting_date=date)
+                self.frappe.has_permission.side_effect = (
+                    lambda doctype, ptype, **kw:
+                    (can_write or ptype == "read") and permission(doctype, ptype, **kw)
+                )
+                permitted = self.detail("PR-1")["review"]
+                self.assertEqual(permitted["item_code"], "SKU")
+                self.list_denied.add("SKU")
+                try:
+                    response = self.v1_response(self.detail("PR-1"))
+                    self.assertEqual(response, {"message": {
+                        "summary": {
+                            "name": "PR-1", "docstatus": docstatus, "supplier": "Supplier",
+                            "supplier_name": None, "supplier_delivery_note": "DN-1", "posting_date": date,
+                            "currency": "THB", "grand_total": 25,
+                            "warehouse": {"kind": "single", "name": "Stores"},
+                        },
+                        "items": [], "review": None, "review_state": "unavailable",
+                    }})
+                finally:
+                    self.list_denied.remove("SKU")
+        self.assert_no_writes()
+
+    def test_optional_link_lookup_messages_do_not_change_response_envelope(self):
+        native_list, native_doc = self.get_list, self.get_doc
+        self.add_link("Supplier", "Supplier", supplier_name="Private label")
+        before, after = {"message": "Earlier notice"}, {"message": "Warehouse notice"}
+
+        for before_messages in ([], [before]):
+            for failure in ("list-denied", "document-disappeared"):
+                with self.subTest(before_messages=before_messages, failure=failure):
+                    self.frappe.local.message_log.clear()
+
+                    def lookup_list(doctype, *, filters, **kw):
+                        if doctype == "Purchase Receipt":
+                            self.frappe.local.message_log.extend(before_messages)
+                        if doctype in ("Item", "Supplier") and failure == "list-denied":
+                            self.frappe.local.message_log.append({"message": f"Denied list {doctype}"})
+                            raise fixtures.Denied()
+                        if doctype == "Warehouse" and before_messages:
+                            self.frappe.local.message_log.append(after)
+                        return native_list(doctype, filters=filters, **kw)
+
+                    def lookup_doc(doctype, name=None, **kw):
+                        if doctype in ("Item", "Supplier") and failure == "document-disappeared":
+                            self.frappe.local.message_log.extend([
+                                {"message": f"Missing {doctype}"}, {"message": f"Missing {name}"},
+                            ])
+                            raise fixtures.Missing()
+                        return native_doc(doctype, name, **kw)
+
+                    self.frappe.get_list.side_effect = lookup_list
+                    self.frappe.get_doc.side_effect = lookup_doc
+                    expected = {"message": {"rows": [{
+                        "name": "PR-1", "docstatus": 0, "supplier": "Supplier", "supplier_name": None,
+                        "supplier_delivery_note": "DN-1", "posting_date": "2026-11-30",
+                        "currency": "THB", "grand_total": 25, "items": [],
+                        "warehouse": {"kind": "single", "name": "Stores"},
+                    }], "next_offset": None}}
+                    if before_messages:
+                        expected["_server_messages"] = json.dumps([json.dumps(before), json.dumps(after)])
+                    self.assertEqual(self.v1_response(self.list(query="PR-1")), expected)
+        self.assert_no_writes()
 
     def test_detail_permission_and_disposition(self):
         doc = self.docs["PR-1"]
@@ -307,10 +542,13 @@ class PurchaseReceiptBrowseTest(unittest.TestCase):
                 self.assertEqual(detail, {
                     "summary": {
                         "name": "PR-1", "docstatus": 0, "supplier": "Supplier",
+                        "supplier_name": None,
                         "supplier_delivery_note": "DN-1", "posting_date": "2026-11-30",
                         "currency": "THB", "grand_total": 25,
                         "warehouse": {"kind": "single", "name": "Stores"},
                     },
+                    "items": [{"item_code": "SKU", "item_name": None, "qty": 2,
+                               "uom": "Box", "matches_query": False}],
                     "review": None, "review_state": "unavailable",
                 })
                 receipts = [call.args for call in self.frappe.get_doc.call_args_list
@@ -335,7 +573,11 @@ class PurchaseReceiptBrowseTest(unittest.TestCase):
             self.detail("PR-1")
         self.native.auth.return_value = (None, fixtures.Row(user="pha"), "PHA")
         for fields in ({"status": "cancelled"}, {"status": []}, {"offset": -25}, {"offset": 1},
-                       {"offset": True}, {"offset": "25"}, {"query": "x" * 141}, {"query": None}):
+                       {"offset": True}, {"offset": "25"}, {"query": "x" * 141}, {"query": None},
+                       {"supplier": None}, {"supplier": "x" * 141}):
             with self.subTest(fields=fields), self.assertRaises(fixtures.Invalid):
                 self.list(**fields)
+        for query in (None, "x" * 141):
+            with self.assertRaises(fixtures.Invalid):
+                self.detail("PR-1", query=query)
         self.frappe.get_list.assert_not_called()

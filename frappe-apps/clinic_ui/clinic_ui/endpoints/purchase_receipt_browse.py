@@ -1,12 +1,16 @@
 """Read-only, native-permission-scoped Purchase Receipt browsing."""
 
 import math
+from itertools import islice
 
 from clinic_ui.endpoints import purchase_receipts as native
 
 PAGE_SIZE = 25
+ITEM_SNIPPET_SIZE = 5
 TEXT_FIELDS = ("supplier", "supplier_delivery_note")
 SUMMARY_FIELDS = (*TEXT_FIELDS, "posting_date", "currency", "grand_total")
+ITEM_TEXT_FIELDS = ("item_code", "item_name")
+ITEM_FIELDS = (*ITEM_TEXT_FIELDS, "qty", "uom")
 
 
 def _receipt_names(frappe, statuses, *, name=None, start=0, length=1):
@@ -86,32 +90,115 @@ def _warehouse(frappe, doc, visible, access):
     return {"kind": "single", "name": next(iter(warehouses))}
 
 
-def _headers(doc):
+def _headers(frappe, doc, cache):
     access = doc.get_permlevel_access("read")
     visible = _visible_fields(doc.meta, (*SUMMARY_FIELDS, "items"), access)
-    return _header(doc, visible), visible, access
+    summary = _header(doc, visible)
+    summary["supplier_name"] = _supplier_name(frappe, summary["supplier"], cache)
+    return summary, visible, access
+
+
+def _linked_read(frappe, doctype, name, cache):
+    key = (doctype, name)
+    if key not in cache:
+        cache[key] = None
+        messages = frappe.local.message_log
+        message_count = len(messages)
+        try:
+            rows = native._choice_rows(frappe, doctype, {"name": name}, ["name"])
+            if any(row["name"] == name for row in rows):
+                try:
+                    doc = frappe.get_doc(doctype, name)
+                except (frappe.DoesNotExistError, frappe.PermissionError):
+                    return None
+                if (doc.get("name") == name and frappe.has_permission(doctype, ptype="read", doc=doc)
+                        and frappe.permissions.has_user_permission(doc, user=frappe.session.user, ptype="read")):
+                    cache[key] = doc
+        finally:
+            # Optional lookups can emit messages even when the native helper catches the error.
+            del messages[message_count:]
+    return cache[key]
+
+
+def _items(frappe, doc, visible, access, cache):
+    if "items" not in visible or not doc.get("items"):
+        return
+    fields = _visible_fields(frappe.get_meta(native.LINE), ITEM_FIELDS, access, parenttype=native.RECEIPT)
+    # Without a readable link, even the denormalized line name cannot be safely used.
+    if "item_code" not in fields:
+        return
+    for line in doc.get("items"):
+        if (line.get("parent") != doc.get("name") or line.get("parenttype") != native.RECEIPT
+                or line.get("parentfield") != "items"
+                or not frappe.has_permission(native.LINE, ptype="read", doc=line)):
+            continue
+        code = line.get("item_code")
+        if not code or _linked_read(frappe, "Item", code, cache) is None:
+            continue
+        item = {}
+        for field in ITEM_FIELDS:
+            value = line.get(field) if field in fields else None
+            if field == "qty" and value is not None:
+                value = float(value)
+                item[field] = value if math.isfinite(value) else None
+            else:
+                item[field] = str(value) if value else None
+        yield item
+
+
+def _matches_text(search, values):
+    return bool(search) and any(search in (value or "").casefold() for value in values)
+
+
+def _item_matches(item, search):
+    return _matches_text(search, (item[field] for field in ITEM_TEXT_FIELDS))
+
+
+def _supplier_name(frappe, name, cache):
+    if not name or (doc := _linked_read(frappe, "Supplier", name, cache)) is None:
+        return None
+    fields = _visible_fields(doc.meta, ("supplier_name",), doc.get_permlevel_access("read"))
+    if "supplier_name" in fields and (value := doc.get("supplier_name")):
+        return str(value)
+    return None
+
+
+def _supplier_matches(summary, search):
+    return not search or _matches_text(search, (summary["supplier"], summary["supplier_name"]))
+
+
+def _search_text(frappe, value):
+    if not isinstance(value, str):
+        native._invalid(frappe)
+    stripped = value.strip()
+    if len(stripped) > 140:
+        native._invalid(frappe)
+    return stripped
 
 
 def list_receipts(gateway, payload, csrf_token):
     frappe = native._authorize(gateway, csrf_token)
     status, query, offset = payload.get("status"), payload.get("query"), payload.get("offset")
-    if (set(payload) != {"status", "query", "offset"} or status not in ("all", "draft", "posted")
-            or not isinstance(query, str) or type(offset) is not int or offset < 0 or offset % PAGE_SIZE):
+    if (set(payload) - {"supplier"} != {"status", "query", "offset"}
+            or status not in ("all", "draft", "posted")
+            or type(offset) is not int or offset < 0 or offset % PAGE_SIZE):
         native._invalid(frappe)
-    query = query.strip()
-    if len(query) > 140:
-        native._invalid(frappe)
+    query = _search_text(frappe, query)
     search = query.casefold()
+    supplier = _search_text(frappe, payload.get("supplier", "")).casefold()
     statuses = {"all": (0, 1), "draft": (0,), "posted": (1,)}[status]
+    cache = {}
 
-    # A readable exact receipt ID takes precedence over text matches.
+    # A readable exact receipt ID satisfying the supplier filter takes precedence.
     if search and (doc := _exact_doc(frappe, query, statuses)) is not None:
-        rows = []
-        if offset == 0:
-            summary, visible, access = _headers(doc)
-            summary["warehouse"] = _warehouse(frappe, doc, visible, access)
-            rows.append(summary)
-        return {"rows": rows, "next_offset": None}
+        summary, visible, access = _headers(frappe, doc, cache)
+        if _supplier_matches(summary, supplier):
+            rows = []
+            if offset == 0:
+                summary["items"] = list(islice(_items(frappe, doc, visible, access, cache), ITEM_SNIPPET_SIZE))
+                summary["warehouse"] = _warehouse(frappe, doc, visible, access)
+                rows.append(summary)
+            return {"rows": rows, "next_offset": None}
 
     # One query-independent window: hidden text cannot influence continuation.
     candidates = _receipt_names(frappe, statuses, start=offset, length=PAGE_SIZE + 1)
@@ -120,9 +207,24 @@ def list_receipts(gateway, payload, csrf_token):
         doc = _read_doc(frappe, candidate["name"], statuses)
         if doc is None:
             continue
-        summary, visible, access = _headers(doc)
-        if search and not any(search in (summary[field] or "").casefold() for field in TEXT_FIELDS):
+        summary, visible, access = _headers(frappe, doc, cache)
+        if not _supplier_matches(summary, supplier):
             continue
+        items = _items(frappe, doc, visible, access, cache)
+        if search:
+            snippets, matches = [], []
+            for item in items:
+                if len(snippets) < ITEM_SNIPPET_SIZE:
+                    snippets.append(item)
+                if _item_matches(item, search):
+                    matches.append(item)
+                    if len(matches) == ITEM_SNIPPET_SIZE:
+                        break
+            if not matches and not _matches_text(search, (summary[field] for field in TEXT_FIELDS)):
+                continue
+            summary["items"] = matches or snippets
+        else:
+            summary["items"] = list(islice(items, ITEM_SNIPPET_SIZE))
         summary["warehouse"] = _warehouse(frappe, doc, visible, access)
         rows.append(summary)
     return {"rows": rows, "next_offset": offset + PAGE_SIZE if len(candidates) > PAGE_SIZE else None}
@@ -136,9 +238,12 @@ def _unsupported(_frappe):
     raise _UnsupportedReview
 
 
-def _optional_review(gateway, doc, summary):
+def _optional_review(gateway, doc, summary, items):
     frappe = gateway.frappe
     if summary["warehouse"] is None or summary["posting_date"] is None:
+        return None, "unavailable"
+    # Native review can only project a single line; it must not bypass browse visibility.
+    if len(doc.get("items") or ()) == 1 and not items:
         return None, "unavailable"
     try:
         review = native._review_fields(gateway, doc, invalid=_unsupported)
@@ -171,13 +276,19 @@ def _optional_review(gateway, doc, summary):
 def receipt_detail(gateway, payload, csrf_token):
     frappe = native._authorize(gateway, csrf_token)
     name = payload.get("name")
-    if set(payload) != {"name"} or not native._text(name):
+    if set(payload) - {"query"} != {"name"} or not native._text(name):
         native._invalid(frappe)
+    search = _search_text(frappe, payload.get("query", "")).casefold()
     statuses = (0, 1)
     doc = _exact_doc(frappe, name, statuses)
     if doc is None:
         gateway.deny()
-    summary, visible, access = _headers(doc)
+    cache = {}
+    summary, visible, access = _headers(frappe, doc, cache)
     summary["warehouse"] = _warehouse(frappe, doc, visible, access)
-    review, state = _optional_review(gateway, doc, summary)
-    return {"summary": summary, "review": review, "review_state": state}
+    items = [
+        dict(item, matches_query=_item_matches(item, search))
+        for item in _items(frappe, doc, visible, access, cache)
+    ]
+    review, state = _optional_review(gateway, doc, summary, items)
+    return {"summary": summary, "items": items, "review": review, "review_state": state}
