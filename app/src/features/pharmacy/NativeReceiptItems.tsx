@@ -1,9 +1,11 @@
 import { useEffect, useId, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { useSession } from "../../app/SessionProvider";
 import { Button, Card } from "../../design/components";
 import { InventoryReadError, type InventoryRows, searchReceivableItems } from "../../transport/native/inventory-read";
 import { useCapabilities } from "../shell/CapabilityProvider";
 import { ReceiveStockForm } from "./stock-write";
+import { NativeReceiptDraft } from "./NativeReceiptDraft";
 import "./receipt-items.css";
 
 type Item = InventoryRows["items"];
@@ -12,6 +14,8 @@ type Results = Awaited<ReturnType<typeof searchReceivableItems>> | "denied" | "u
 export function NativeReceiptItems() {
   const { t } = useTranslation();
   const { get } = useCapabilities();
+  const { session } = useSession();
+  const enrolled = session?.eligibleWorkspaces !== undefined;
   const posting = get("write.stock.receive");
   const id = useId();
   const [input, setInput] = useState("");
@@ -19,6 +23,7 @@ export function NativeReceiptItems() {
   const [results, setResults] = useState<Results>(null);
   const [selected, setSelected] = useState<Item>();
   const [saving, setSaving] = useState(false);
+  const [reviewing, setReviewing] = useState(false);
 
   useEffect(() => {
     if (!request) return;
@@ -33,9 +38,9 @@ export function NativeReceiptItems() {
   }, [request]);
 
   return <>
-    <Card title={t("receiptItems.title")}>
+    {!reviewing && <Card title={t("receiptItems.title")}>
       <div className="pc-stack">
-        {posting !== "enabled" && <p role="status" className="pc-note">{t(posting === "denied"
+        {!enrolled && posting !== "enabled" && <p role="status" className="pc-note">{t(posting === "denied"
           ? "receiptItems.postDenied" : "receiptItems.postUnavailable")}</p>}
         <form role="search" aria-label={t("receiptItems.title")} className="receipt-item-search" onSubmit={(event) => {
           event.preventDefault();
@@ -69,7 +74,8 @@ export function NativeReceiptItems() {
             {results.hasMore && <p className="pc-note">{t("receiptItems.narrow")}</p>}
           </>)}
       </div>
-    </Card>
-    <ReceiveStockForm key={selected?.item_code ?? ""} selectedItemCode={selected?.item_code ?? ""} onSaving={setSaving} />
+    </Card>}
+    {enrolled ? <NativeReceiptDraft item={selected} lockItem={setSaving} showReview={setReviewing} /> :
+      <ReceiveStockForm key={selected?.item_code ?? ""} selectedItemCode={selected?.item_code ?? ""} onSaving={setSaving} />}
   </>;
 }

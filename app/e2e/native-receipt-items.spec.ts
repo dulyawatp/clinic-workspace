@@ -11,6 +11,8 @@ for (const [width, language] of [[390, "th"], [834, "en"], [1440, "en"]] as cons
     await context.route("**/api/**", (route) => {
       const request = route.request();
       const path = new URL(request.url()).pathname;
+      if (path.endsWith("purchase_receipts.options") && request.method() === "POST")
+        return route.fulfill({ status: 503 });
       if (request.method() !== "GET") {
         writes.push(path);
         return route.fulfill({ status: 405 });
@@ -37,7 +39,7 @@ for (const [width, language] of [[390, "th"], [834, "en"], [1440, "en"]] as cons
     await expect(item).toBeFocused();
     await expect(item).toHaveAttribute("aria-pressed", "true");
     await expect(page.getByRole("status", { name: language === "th" ? "สินค้าที่เลือก" : "Selected item" })).toContainText("GAUZE-10CM");
-    await expect(page.getByText(language === "th" ? /ยังบันทึกการรับสินค้าไม่ได้/ : /Stock receipts can’t be posted/)).toBeVisible();
+    await expect(page.getByText(language === "th" ? /โหลดรายละเอียดใบรับสินค้าไม่ได้/ : /Receipt details couldn’t be loaded/)).toBeVisible();
     await expect(page.getByTestId("stock-write-form")).toHaveCount(0);
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
     expect(writes).toEqual([]);

@@ -19,6 +19,42 @@
   text-align: start;
 }
 
+.receipt-draft-fields,
+.receipt-draft-facts {
+  display: grid;
+  gap: var(--pc-sp-3);
+  min-inline-size: 0;
+  border: 0;
+  margin: 0;
+  padding: 0;
+}
+
+.receipt-draft-fields .pc-field {
+  min-inline-size: 0;
+}
+
+.receipt-draft-facts dt {
+  color: var(--pc-ink-2);
+}
+
+.receipt-draft-facts dd,
+.receipt-draft-facts dt {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+@media (min-width: 23rem) {
+  .receipt-draft-facts {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (min-width: 40rem) {
+  .receipt-draft-fields {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
 @media (min-width: 40rem) {
   .receipt-item-search {
     grid-template-columns: minmax(0, 1fr) auto;

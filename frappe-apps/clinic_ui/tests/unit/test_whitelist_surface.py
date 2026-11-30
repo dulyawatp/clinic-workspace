@@ -19,6 +19,10 @@ EXPECTED_ENDPOINTS = {
     "clinic_ui.api.inventory.create_product",
     "clinic_ui.api.inventory.product_detail",
     "clinic_ui.api.inventory.update_product",
+    "clinic_ui.api.purchase_receipts.options",
+    "clinic_ui.api.purchase_receipts.create_draft",
+    "clinic_ui.api.purchase_receipts.status",
+    "clinic_ui.api.purchase_receipts.submit",
     "clinic_ui.api.session.bootstrap",
     "clinic_ui.api.directory.synthetic_patients",
     "clinic_ui.api.directory.search_patients",
@@ -105,6 +109,10 @@ EXPECTED_METHODS = {
     "clinic_ui.api.inventory.create_product": ["POST"],
     "clinic_ui.api.inventory.product_detail": ["POST"],
     "clinic_ui.api.inventory.update_product": ["POST"],
+    "clinic_ui.api.purchase_receipts.options": ["POST"],
+    "clinic_ui.api.purchase_receipts.create_draft": ["POST"],
+    "clinic_ui.api.purchase_receipts.status": ["POST"],
+    "clinic_ui.api.purchase_receipts.submit": ["POST"],
     "clinic_ui.api.session.bootstrap": ["GET"],
     "clinic_ui.api.directory.synthetic_patients": ["GET"],
     "clinic_ui.api.directory.search_patients": ["POST"],
@@ -289,6 +297,7 @@ class WhitelistSurfaceTests(unittest.TestCase):
 
     def test_mutation_helpers_are_confined_to_the_runtime_adapter(self):
         adapter = PACKAGE_ROOT / "runtime" / "frappe_gateway.py"
+        receipt_adapter = PACKAGE_ROOT / "runtime" / "purchase_receipts.py"
         for path in sorted(PACKAGE_ROOT.rglob("*.py")):
             tree = _tree_without_docstrings(path)
             for node in ast.walk(tree):
@@ -302,6 +311,9 @@ class WhitelistSurfaceTests(unittest.TestCase):
                 func = node.func
                 if isinstance(func, ast.Attribute):
                     if func.attr in ("insert", "save", "submit", "cancel"):
+                        if (path == receipt_adapter and ast.unparse(func) in ("doc.insert", "doc.submit")
+                                and not node.args and not node.keywords):
+                            continue
                         self.fail(f"{path}: forbidden mutation call .{func.attr}")
                     if (
                         func.attr in ("set_value", "delete")
