@@ -1,5 +1,5 @@
 import { createHash, webcrypto } from "node:crypto";
-import { act, screen, waitFor } from "@testing-library/react";
+import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { http, HttpResponse } from "msw";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
@@ -14,10 +14,11 @@ const method = "/api/method/clinic_ui.api.purchase_receipts.";
 const path = ROUTES.pharmacyReceive;
 const name = "PR-FICTIONAL";
 const postedName = "MAT-PRE-2026-00001";
+const gauze = { item_code: "GAUZE-BOX", item_name: "Sterile gauze", qty: 3, uom: "Box" };
 const summary = {
-  name, docstatus: 0, supplier: "Clinic Supply", supplier_delivery_note: "DELIVERY-4",
+  name, docstatus: 0, supplier: "Clinic Supply", supplier_name: null, supplier_delivery_note: "DELIVERY-4",
   warehouse: { kind: "single", name: "Main stores" }, posting_date: "2026-11-30",
-  currency: "THB", grand_total: 87.39,
+  currency: "THB", grand_total: 87.39, items: [gauze],
 };
 const review = {
   name, docstatus: 0, version: "draft-v1", company: "Clinic Co", supplier: summary.supplier,
@@ -30,9 +31,11 @@ const reply = (message: unknown) => HttpResponse.json({ message });
 const open = (search = "") => renderWithDataRouter(
   [{ path, element: <PharmacyReceivePage /> }], { initialEntries: [path + search], role: "PHA", sessionMode: "live" },
 );
-const detail = (value = review, state = "available") => reply({
+const detail = (value = review, state = "available", matches = false) => reply({
   summary: { ...summary, name: value.name, docstatus: value.docstatus }, review: value, review_state: state,
+  items: [{ ...gauze, matches_query: matches }],
 });
+const rowName = (id: string) => new RegExp(` ${id}$`);
 
 beforeEach(() => {
   vi.stubEnv("VITE_CLINIC_NATIVE", "1");
@@ -70,9 +73,9 @@ it("opens_all_and_refines", async () => {
   expect(await screen.findByRole("button", { name: "All receipts" })).toHaveAttribute("aria-pressed", "true");
   expect(screen.getByRole("status")).toHaveTextContent("Loading receipts");
   expect(screen.getByRole("link", { name: "New receipt" })).toHaveAttribute("href", `${path}?view=new`);
-  const search = screen.getByRole("searchbox", { name: "Receipt ID, supplier or delivery reference" });
   allowFirstPage();
-  await screen.findByRole("link", { name });
+  const search = screen.getByRole("searchbox", { name: "Search item name or code" });
+  await screen.findByRole("link", { name: rowName(name) });
   await user.type(search, "Clinic Supply");
   expect(requests).toEqual([{ status: "all", query: "", offset: 0 }]);
   await user.click(screen.getByRole("button", { name: "Search" }));
@@ -94,6 +97,7 @@ it("opens_all_and_refines", async () => {
 
 it("opens_and_returns_without_writing", async () => {
   const writes = vi.fn();
+  const reads: unknown[] = [];
   server.use(
     http.post(`${method}list_receipts`, async ({ request }) => {
       const { offset } = await request.json() as { offset: number };
@@ -102,7 +106,8 @@ it("opens_and_returns_without_writing", async () => {
     }),
     http.post(`${method}receipt_detail`, async ({ request }) => {
       const body = await request.json() as { name: string };
-      return detail(body.name === postedName ? { ...posted, name: postedName } : review);
+      reads.push(body);
+      return detail(body.name === postedName ? { ...posted, name: postedName } : review, "available", true);
     }),
     http.post(`${method}create_draft`, writes),
     http.post(`${method}submit`, writes),
@@ -110,23 +115,126 @@ it("opens_and_returns_without_writing", async () => {
   const { router } = open();
   const user = userEvent.setup();
   await user.click(await screen.findByRole("button", { name: "Posted" }));
-  await user.type(screen.getByRole("searchbox"), "Clinic Supply");
+  await user.type(screen.getByRole("searchbox"), "gauze");
+  await user.type(screen.getByRole("textbox", { name: "Supplier" }), "Clinic");
   await user.click(screen.getByRole("button", { name: "Search" }));
   await user.click(await screen.findByRole("button", { name: "Next" }));
-  const row = await screen.findByRole("link", { name: postedName });
+  const row = await screen.findByRole("link", { name: rowName(postedName) });
   await user.click(row);
   expect(await screen.findByRole("heading", { name: "Posted · Read-only" })).toBeVisible();
   expect(router.state.location.search).toBe(`?receipt=${postedName}`);
   expect(screen.queryByRole("button", { name: "Post receipt" })).not.toBeInTheDocument();
   await user.click(screen.getByRole("link", { name: "Back to receipts" }));
-  expect(await screen.findByRole("link", { name: postedName })).toHaveFocus();
-  expect(screen.getByRole("searchbox")).toHaveValue("Clinic Supply");
+  expect(await screen.findByRole("link", { name: rowName(postedName) })).toHaveFocus();
+  expect(screen.getByRole("searchbox")).toHaveValue("gauze");
+  expect(screen.getByRole("textbox", { name: "Supplier" })).toHaveValue("Clinic");
   expect(screen.getByRole("button", { name: "Posted" })).toHaveAttribute("aria-pressed", "true");
-  await user.click(screen.getByRole("link", { name: postedName }));
+  expect(screen.getByRole("button", { name: "Previous" })).toBeEnabled();
+  await user.click(screen.getByRole("link", { name: rowName(postedName) }));
   await screen.findByRole("heading", { name: "Posted · Read-only" });
   await act(() => router.navigate(-1));
-  expect(await screen.findByRole("link", { name: postedName })).toHaveFocus();
+  expect(await screen.findByRole("link", { name: rowName(postedName) })).toHaveFocus();
+  expect(reads).toEqual([{ name: postedName, query: "gauze" }, { name: postedName, query: "gauze" }]);
   expect(writes).not.toHaveBeenCalled();
+});
+
+it("finds the exact delivery among duplicate-looking results by item and supplier", async () => {
+  const searches: unknown[] = [];
+  const second = "PR-FICTIONAL-2";
+  server.use(http.post(`${method}list_receipts`, async ({ request }) => {
+    const body = await request.json();
+    searches.push(body);
+    return reply({ rows: searches.length === 1 ? [] : [
+      { ...summary, supplier_name: "Clinic Supply North" },
+      { ...summary, name: second, supplier_name: "Clinic Supply North", supplier_delivery_note: "DELIVERY-9",
+        posting_date: "2026-11-29", items: [{ ...gauze, qty: 9 }] },
+    ], next_offset: null });
+  }));
+  const { router } = open();
+  const user = userEvent.setup();
+  await screen.findByText("No receipts in this view yet.");
+  await user.type(screen.getByRole("searchbox"), " sterile ");
+  await user.type(screen.getByRole("textbox", { name: "Supplier" }), " North ");
+  await user.click(screen.getByRole("button", { name: "Search" }));
+  const results = await screen.findAllByRole("link", { name: /^Clinic Supply North PR-FICTIONAL/ });
+  expect(searches.at(-1)).toEqual({ status: "all", query: "sterile", supplier: "North", offset: 0 });
+  expect(router.state.location.search).toBe("");
+  expect(results[1]).toHaveAttribute("href", `${path}?receipt=${second}`);
+  const firstRow = within(screen.getByText("DELIVERY-4").closest("li")!);
+  const secondRow = within(screen.getByText("DELIVERY-9").closest("li")!);
+  expect(firstRow.getByText("Sterile gauze")).toBeVisible();
+  expect(firstRow.getByText("3 Box")).toBeVisible();
+  expect(secondRow.getByText("Sterile gauze")).toBeVisible();
+  expect(secondRow.getByText("9 Box")).toBeVisible();
+  expect(secondRow.getByText("29/11/2026")).toBeVisible();
+});
+
+it("keeps supplier-only empty windows navigable without claiming no final matches", async () => {
+  server.use(http.post(`${method}list_receipts`, async ({ request }) => {
+    const { supplier, offset } = await request.json() as { supplier?: string; offset: number };
+    return reply({ rows: [], next_offset: supplier && offset === 0 ? 25 : null });
+  }));
+  open();
+  const user = userEvent.setup();
+  await screen.findByText("No receipts in this view yet.");
+  await user.type(screen.getByRole("textbox", { name: "Supplier" }), "North");
+  await user.click(screen.getByRole("button", { name: "Search" }));
+  expect(await screen.findByText("No matches on this page.")).toBeVisible();
+  expect(screen.getByRole("button", { name: "Next" })).toBeEnabled();
+  expect(screen.queryByText("No receipts match this search.")).not.toBeInTheDocument();
+});
+
+it("keeps every permitted unsupported detail line and highlights only server-selected matches", async () => {
+  server.use(http.post(`${method}receipt_detail`, () => reply({
+    summary, review: null, review_state: "unsupported", items: [
+      { ...gauze, matches_query: true },
+      { item_code: "GAUZE-ROLL", item_name: "Rolled gauze", qty: 1.25, uom: "Roll", matches_query: false },
+      { item_code: "TAPE", item_name: null, qty: null, uom: null, matches_query: false },
+    ],
+  })));
+  open(`?receipt=${name}`);
+  expect(await screen.findByRole("heading", { name: "Draft · Read-only" })).toBeVisible();
+  const items = within(screen.getByRole("list", { name: "Receipt items" }));
+  expect(within(items.getByRole("mark")).getByText("Sterile gauze")).toBeVisible();
+  expect(items.getByRole("mark")).toHaveTextContent("GAUZE-BOX");
+  expect(items.getByText("Rolled gauze").closest("mark")).toBeNull();
+  expect(items.getByText("1.25 Roll")).toBeVisible();
+  expect(items.getByText("TAPE")).toBeVisible();
+  expect(items.getAllByRole("listitem")).toHaveLength(3);
+  expect(screen.queryByRole("button", { name: "Post receipt" })).not.toBeInTheDocument();
+});
+
+it("highlights the permitted identity once in a reopened draft, before its guarded action", async () => {
+  server.use(
+    http.post(`${method}list_receipts`, () => reply({ rows: [summary], next_offset: null })),
+    http.post(`${method}receipt_detail`, () => detail(review, "available", true)),
+  );
+  open();
+  const user = userEvent.setup();
+  await user.type(await screen.findByRole("searchbox"), "sterile");
+  await user.click(screen.getByRole("button", { name: "Search" }));
+  await user.click(await screen.findByRole("link", { name: rowName(name) }));
+  const action = await screen.findByRole("button", { name: "Post receipt" });
+  const match = screen.getByRole("mark");
+  expect(match).toHaveTextContent("Sterile gauze");
+  expect(match).toHaveTextContent("GAUZE-BOX");
+  expect(screen.getAllByText("GAUZE-BOX")).toHaveLength(1);
+  expect(match.compareDocumentPosition(action) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+});
+
+it("rejects malformed list item and detail-match projections", async () => {
+  server.use(
+    http.post(`${method}list_receipts`, () => reply({
+      rows: [{ ...summary, items: [{ ...gauze, qty: "3" }] }], next_offset: null,
+    })),
+    http.post(`${method}receipt_detail`, () => reply({
+      summary, review: null, review_state: "unsupported", items: [{ ...gauze, matches_query: "yes" }],
+    })),
+  );
+  const { router } = open();
+  expect(await screen.findByRole("alert")).toHaveTextContent("Receipts are unavailable.");
+  await act(() => router.navigate(`${path}?receipt=${name}`));
+  expect(await screen.findByRole("alert")).toHaveTextContent("This receipt is unavailable.");
 });
 
 it("does not substitute another receipt for a mismatched exact link", async () => {
@@ -254,7 +362,7 @@ it("posts the same reopened ID and refreshes Drafts and Posted on return", async
   open();
   const user = userEvent.setup();
   await user.click(await screen.findByRole("button", { name: "Drafts" }));
-  await user.click(await screen.findByRole("link", { name }));
+  await user.click(await screen.findByRole("link", { name: rowName(name) }));
   await user.click(await screen.findByRole("button", { name: "Post receipt" }));
   expect(await screen.findByRole("heading", { name: "Posted · Read-only" })).toBeVisible();
   expect(submissions).toEqual([{ name, version: review.version }]);
@@ -262,7 +370,7 @@ it("posts the same reopened ID and refreshes Drafts and Posted on return", async
   expect(await screen.findByText("No receipts in this view yet.")).toBeVisible();
   expect(screen.getByRole("heading", { name: "Receipts" })).toHaveFocus();
   await user.click(screen.getByRole("button", { name: "Posted" }));
-  expect(await screen.findByRole("link", { name })).toBeVisible();
+  expect(await screen.findByRole("link", { name: rowName(name) })).toBeVisible();
 });
 
 it.each([
@@ -270,7 +378,7 @@ it.each([
   ["unavailable", /Full review isn’t available here/],
 ] as const)("keeps %s summary-only drafts visible without a post action", async (state, explanation) => {
   server.use(http.post(`${method}receipt_detail`, () => reply({
-    summary: { ...summary, warehouse: { kind: "multiple" } }, review: null, review_state: state,
+    summary: { ...summary, warehouse: { kind: "multiple" } }, review: null, review_state: state, items: [],
   })));
   open(`?receipt=${name}`);
   expect(await screen.findByRole("heading", { name: "Draft · Read-only" })).toBeVisible();
@@ -285,13 +393,13 @@ it("preserves native fractional precision in list and summary-only detail totals
   server.use(
     http.post(`${method}list_receipts`, () => reply({ rows: [fractional], next_offset: null })),
     http.post(`${method}receipt_detail`, () => reply({
-      summary: fractional, review: null, review_state: "unsupported",
+      summary: fractional, review: null, review_state: "unsupported", items: [],
     })),
   );
   open();
   const user = userEvent.setup();
   expect(await screen.findByText("KWD 87.395")).toBeVisible();
-  await user.click(screen.getByRole("link", { name }));
+  await user.click(screen.getByRole("link", { name: rowName(name) }));
   expect(await screen.findByRole("heading", { name: "Draft · Read-only" })).toBeVisible();
   expect(screen.getByText("KWD 87.395")).toBeVisible();
 });

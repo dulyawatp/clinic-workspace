@@ -12,6 +12,9 @@ const delivery = {
 };
 const draft = { ...delivery, name: "PR-FICTIONAL-101", version: "draft-v1", docstatus: 0 as 0 | 1,
   currency: "THB", net_total: 87.39, grand_total: 87.39, can_submit: true };
+// Readable supplier display, distinct from the native supplier ID the draft posts.
+const supplierName = "Fictional Supply Co., Ltd.";
+const rowItem = { item_code: delivery.item_code, item_name: "Fictional gauze", qty: delivery.qty, uom: delivery.stock_uom };
 
 for (const [width, locale] of [[390, "th"], [834, "en"], [1440, "en"]] as const) {
   test(`persisted receipt workflow ${width}px (${locale})`, async ({ browser, page, context, baseURL }, info) => {
@@ -42,8 +45,10 @@ for (const [width, locale] of [[390, "th"], [834, "en"], [1440, "en"]] as const)
         });
         const summary = () => record && ({
           name: record.name, docstatus: record.docstatus, supplier: record.supplier,
+          supplier_name: supplierName,
           supplier_delivery_note: record.supplier_delivery_note, posting_date: "2026-11-30",
           currency: record.currency, grand_total: record.grand_total, warehouse: { kind: "single", name: record.warehouse },
+          items: [rowItem],
         });
         if (path.endsWith("purchase_receipts.list_receipts")) {
           const { status, query } = req.postDataJSON();
@@ -53,7 +58,11 @@ for (const [width, locale] of [[390, "th"], [834, "en"], [1440, "en"]] as const)
         }
         if (path.endsWith("purchase_receipts.receipt_detail")) {
           if (!record || req.postDataJSON().name !== record.name) return route.fulfill({ status: 404 });
-          return message({ summary: summary(), review: record, review_state: "available" });
+          return message({
+            summary: summary(), review: record, review_state: "available",
+            // The applied query here is the receipt ID, so no line is an item match.
+            items: [{ ...rowItem, matches_query: false }],
+          });
         }
         if (path.endsWith("purchase_receipts.status")) return message(record);
         if (path.endsWith("purchase_receipts.create_draft")) {
@@ -97,7 +106,7 @@ for (const [width, locale] of [[390, "th"], [834, "en"], [1440, "en"]] as const)
     const listSearch = page.getByRole("searchbox", { name: copy("receiptList.search") });
     await listSearch.fill(draft.name);
     await listSearch.press("Enter");
-    const row = page.getByRole("link", { name: draft.name });
+    const row = page.getByRole("link", { name: `${supplierName} ${draft.name}`, exact: true });
     await expect(row).toBeVisible();
     await page.screenshot({ path: info.outputPath("list-draft.png"), animations: "disabled", fullPage: true });
     await row.focus();
@@ -125,7 +134,7 @@ for (const [width, locale] of [[390, "th"], [834, "en"], [1440, "en"]] as const)
       const search = other.getByRole("searchbox", { name: copy("receiptList.search") });
       await search.fill(draft.name);
       await search.press("Enter");
-      await other.getByRole("link", { name: draft.name }).click();
+      await other.getByRole("link", { name: `${supplierName} ${draft.name}`, exact: true }).click();
       await expect(other.getByRole("heading", { name: copy("receiptList.postedReview") })).toBeVisible();
       await other.reload();
       await expect(other.getByRole("heading", { name: copy("receiptList.postedReview") })).toBeVisible();

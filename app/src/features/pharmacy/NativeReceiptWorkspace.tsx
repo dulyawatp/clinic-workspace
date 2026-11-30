@@ -4,7 +4,7 @@ import { Link, useLocation, useNavigate, useSearchParams } from "react-router-do
 import { Badge, Button, Card } from "../../design/components";
 import { ROUTES } from "../../app/routes";
 import {
-  readReceiptDetail, readReceipts, type ReceiptDetail, type ReceiptFilter, type ReceiptPage, type ReceiptSummary,
+  readReceiptDetail, readReceipts, type ReceiptDetail, type ReceiptFilter, type ReceiptItem, type ReceiptPage, type ReceiptSummary,
 } from "../../transport/native/receipt-browse";
 import { NativeReceiptDraft } from "./NativeReceiptDraft";
 import { NativeReceiptItems } from "./NativeReceiptItems";
@@ -12,7 +12,7 @@ import "./receipt-items.css";
 
 const receipts = ROUTES.pharmacyReceive;
 const filters = ["all", "draft", "posted"] as const;
-type ListSelection = { status: ReceiptFilter; query: string; offsets: number[] };
+type ListSelection = { status: ReceiptFilter; query: string; supplier: string; offsets: number[] };
 type Read<T> = "loading" | "unavailable" | T;
 
 function warehouseLabel(warehouse: ReceiptSummary["warehouse"], multiple: string) {
@@ -29,6 +29,27 @@ function amountValue(row: ReceiptSummary, locale: string) {
     : null;
 }
 
+function ItemIdentity({ item, matches = false }: { item: ReceiptItem; matches?: boolean }) {
+  const { t } = useTranslation();
+  const label = <>
+    <bdi>{item.item_name || item.item_code}</bdi>
+    {item.item_name && item.item_name !== item.item_code && <>{" "}<bdi className="receipt-line__code">{item.item_code}</bdi></>}
+  </>;
+  return matches ? <mark className="receipt-line__match">
+    {label}{" "}<span className="receipt-line__match-label">{t("receiptList.itemMatch")}</span>
+  </mark> : <span className="receipt-line__label">{label}</span>;
+}
+
+function ItemLine({ item, matches }: { item: ReceiptItem; matches?: boolean }) {
+  const { i18n } = useTranslation();
+  const qty = item.qty?.toLocaleString(i18n.language, { maximumSignificantDigits: 21 });
+  const quantity = [qty, item.uom].filter(Boolean).join(" ");
+  return <li className="receipt-line">
+    <ItemIdentity item={item} matches={matches} />
+    {quantity && <bdi className="receipt-line__qty">{quantity}</bdi>}
+  </li>;
+}
+
 export function NativeReceiptWorkspace() {
   const { t } = useTranslation();
   const [params] = useSearchParams();
@@ -36,9 +57,9 @@ export function NativeReceiptWorkspace() {
   const entering = params.get("view") === "new";
   const { key, state } = useLocation();
   const navigate = useNavigate();
-  const [input, setInput] = useState("");
-  const [selection, setSelection] = useState<ListSelection>({ status: "all", query: "", offsets: [0] });
-  const returnFocus = useRef<{ origin: string; row?: string }>();
+  const [input, setInput] = useState({ query: "", supplier: "" });
+  const [selection, setSelection] = useState<ListSelection>({ status: "all", query: "", supplier: "", offsets: [0] });
+  const returnFocus = useRef<{ origin: string; row?: string; query: string }>();
 
   function goBack(event: MouseEvent<HTMLAnchorElement>) {
     if (state?.receiptsOrigin !== returnFocus.current?.origin || !returnFocus.current ||
@@ -48,9 +69,11 @@ export function NativeReceiptWorkspace() {
   }
 
   const back = <div><Link to={receipts} replace onClick={goBack}>{t("receiptList.back")}</Link></div>;
+  const source = returnFocus.current;
+  const detailQuery = source && source.origin === state?.receiptsOrigin && source.row === receiptName ? source.query : "";
   if (receiptName !== null) return <>
     {back}
-    <ReceiptDetailView key={receiptName} name={receiptName} />
+    <ReceiptDetailView key={key} name={receiptName} query={detailQuery} />
   </>;
   if (entering) return <>
     {back}
@@ -58,7 +81,7 @@ export function NativeReceiptWorkspace() {
   </>;
 
   function remember(row?: string) {
-    returnFocus.current = { origin: key, row };
+    returnFocus.current = { origin: key, row, query: selection.query };
   }
 
   return <ReceiptList
@@ -68,7 +91,7 @@ export function NativeReceiptWorkspace() {
 }
 
 function ReceiptList({ input, setInput, selection, setSelection, origin, remember, focusRow }: {
-  input: string; setInput: (value: string) => void;
+  input: { query: string; supplier: string }; setInput: (value: { query: string; supplier: string }) => void;
   selection: ListSelection; setSelection: (value: ListSelection) => void;
   origin: string; remember: (row?: string) => void;
   focusRow?: { row?: string };
@@ -80,21 +103,22 @@ function ReceiptList({ input, setInput, selection, setSelection, origin, remembe
   const newReceipt = useRef<HTMLAnchorElement>(null);
   const rowLinks = useRef(new Map<string, HTMLAnchorElement>());
   const restoredFocus = useRef(false);
-  const { status, query, offsets } = selection;
+  const { status, query, supplier, offsets } = selection;
   const offset = offsets[offsets.length - 1] ?? 0;
+  const searching = Boolean(query || supplier);
   const result = response?.selection === selection ? response.result : "loading";
   const rows = typeof result === "object" ? result.rows : [];
   const next = typeof result === "object" ? result.next_offset : null;
 
   useEffect(() => {
     const controller = new AbortController();
-    void readReceipts({ status, query, offset }, controller.signal).then((result) => {
+    void readReceipts({ status, query, offset, ...(supplier ? { supplier } : {}) }, controller.signal).then((result) => {
       if (!controller.signal.aborted) setResponse({ selection, result });
     }).catch(() => {
       if (!controller.signal.aborted) setResponse({ selection, result: "unavailable" });
     });
     return () => controller.abort();
-  }, [selection, status, query, offset]);
+  }, [selection, status, query, supplier, offset]);
 
   useEffect(() => {
     if (!focusRow || restoredFocus.current || result === "loading") return;
@@ -111,22 +135,29 @@ function ReceiptList({ input, setInput, selection, setSelection, origin, remembe
           state={{ receiptsOrigin: origin }} onClick={() => remember()}>{copy("new")}</Link>
       </div>
       <div className="receipt-list__tools">
+        <form role="search" aria-label={copy("title")} className="receipt-list__search" onSubmit={(event) => {
+          event.preventDefault();
+          setSelection({ status, query: input.query.trim(), supplier: input.supplier.trim(), offsets: [0] });
+        }}>
+          <label className="pc-field">
+            <span className="pc-field__label">{copy("search")}</span>
+            <input type="search" value={input.query} maxLength={140} aria-describedby="receipt-list-shortcuts"
+              onChange={(event) => setInput({ ...input, query: event.target.value })} />
+          </label>
+          <label className="pc-field">
+            <span className="pc-field__label">{t("receiptDraft.supplier")}</span>
+            <input type="text" value={input.supplier} maxLength={140}
+              onChange={(event) => setInput({ ...input, supplier: event.target.value })} />
+          </label>
+          <div><Button type="submit">{t("action.search")}</Button></div>
+          <p id="receipt-list-shortcuts">{copy("searchShortcuts")}</p>
+        </form>
         <div className="receipt-list__filters" role="group" aria-label={copy("filter")}>
           {filters.map((filter) => <Button key={filter} aria-pressed={filter === status}
             onClick={() => { if (filter !== status) setSelection({ ...selection, status: filter, offsets: [0] }); }}>
             {copy(filter)}
           </Button>)}
         </div>
-        <form role="search" aria-label={copy("title")} className="receipt-item-search" onSubmit={(event) => {
-          event.preventDefault();
-          setSelection({ status, query: input.trim(), offsets: [0] });
-        }}>
-          <label className="pc-field">
-            <span className="pc-field__label">{copy("search")}</span>
-            <input type="search" value={input} maxLength={140} onChange={(event) => setInput(event.target.value)} />
-          </label>
-          <div><Button type="submit">{t("action.search")}</Button></div>
-        </form>
       </div>
 
       {result === "loading" ? <p role="status" className="receipt-list__message">{copy("loading")}</p> :
@@ -134,7 +165,7 @@ function ReceiptList({ input, setInput, selection, setSelection, origin, remembe
           <p role="alert">{copy("unavailable")}</p>
           <div><Button onClick={() => setSelection({ ...selection })}>{t("action.retry")}</Button></div>
         </div> : rows.length === 0 ? <p role="status" className="receipt-list__message">
-          {copy(next !== null || (query && offset > 0) ? "emptyPage" : query ? "noMatch" : offset ? "endEmpty" : "empty")}
+          {copy(next !== null || (searching && offset > 0) ? "emptyPage" : searching ? "noMatch" : offset ? "endEmpty" : "empty")}
         </p> : <ul className="receipt-list__rows" aria-label={copy("title")}>
           {rows.map((row) => <li className="receipt-list__row" key={row.name}>
             <div className="receipt-list__identity">
@@ -142,18 +173,24 @@ function ReceiptList({ input, setInput, selection, setSelection, origin, remembe
                 if (element) rowLinks.current.set(row.name, element);
                 else rowLinks.current.delete(row.name);
               }} to={`${receipts}?${new URLSearchParams({ receipt: row.name })}`} state={{ receiptsOrigin: origin }}
-                onClick={() => remember(row.name)}><bdi>{row.name}</bdi></Link>
-              <span>{row.supplier ? <bdi>{row.supplier}</bdi> : copy("hidden")}</span>
+                 onClick={() => remember(row.name)}>
+                <bdi>{row.supplier_name || row.supplier || copy("supplierUnavailable")}</bdi>{" "}
+                <bdi className="receipt-list__id">{row.name}</bdi>
+              </Link>
+              {row.items.length > 0 && <ul className="receipt-lines" aria-label={copy("items")}>
+                {row.items.map((item, index) => <ItemLine key={`${item.item_code}-${index}`} item={item} />)}
+              </ul>}
             </div>
             <div className="receipt-list__status">
               <Badge tone={row.docstatus === 1 ? "success" : "neutral"}>{copy(row.docstatus === 1 ? "posted" : "draftRow")}</Badge>
             </div>
             <dl className="receipt-list__metadata">
+              <div><dt>{t("receiptDraft.reference")}</dt><dd><bdi>{row.supplier_delivery_note ?? copy("hidden")}</bdi></dd></div>
+              <div><dt>{copy("postingDate")}</dt><dd>{dateValue(row.posting_date) ?? copy("hidden")}</dd></div>
               <div>
                 <dt>{t("receiptDraft.warehouse")}</dt>
                 <dd><bdi>{warehouseLabel(row.warehouse, copy("multiple")) ?? copy("hidden")}</bdi></dd>
               </div>
-              <div><dt>{copy("postingDate")}</dt><dd>{dateValue(row.posting_date) ?? copy("hidden")}</dd></div>
             </dl>
             <dl className="receipt-list__amount"><div>
               <dt>{copy("total")}</dt><dd><bdi>{amountValue(row, i18n.language) ?? copy("hidden")}</bdi></dd>
@@ -172,20 +209,20 @@ function ReceiptList({ input, setInput, selection, setSelection, origin, remembe
   </Card>;
 }
 
-function ReceiptDetailView({ name }: { name: string }) {
+function ReceiptDetailView({ name, query }: { name: string; query: string }) {
   const { t, i18n } = useTranslation();
   const [result, setResult] = useState<Read<ReceiptDetail>>("loading");
   const [revision, setRevision] = useState(0);
   const heading = useRef<HTMLHeadingElement>(null);
   useEffect(() => {
     const controller = new AbortController();
-    void readReceiptDetail(name, controller.signal).then((detail) => {
+    void readReceiptDetail(name, query, controller.signal).then((detail) => {
       if (!controller.signal.aborted) setResult(detail);
     }).catch(() => {
       if (!controller.signal.aborted) setResult("unavailable");
     });
     return () => controller.abort();
-  }, [name, revision]);
+  }, [name, query, revision]);
   useEffect(() => {
     if (result === "unavailable" || (typeof result === "object" && !result.review)) heading.current?.focus();
   }, [result]);
@@ -202,17 +239,19 @@ function ReceiptDetailView({ name }: { name: string }) {
     <div><Button onClick={retry}>{t("action.retry")}</Button></div>
   </div></Card>;
 
-  const { summary, review, review_state: state } = result;
+  const { summary, items, review, review_state: state } = result;
   const explanation = state !== "available" ? t(`receiptList.${state}Review`) : undefined;
+  const reviewItem = items.length === 1 && items[0]?.item_code === review?.item_code ? items[0] : undefined;
   if (review) return <NativeReceiptDraft directReview={{
     receipt: review, canPost: state === "available", stockVerified: state === "available" || state === "stale",
     explanation, postingDate: dateValue(summary.posting_date),
+    itemIdentity: reviewItem && <ItemIdentity item={reviewItem} matches={reviewItem.matches_query} />,
   }} />;
 
   const headings: Array<[string, ReactNode]> = [
     ["receiptList.total", amountValue(summary, i18n.language)],
     ["receiptDraft.warehouse", warehouseLabel(summary.warehouse, t("receiptList.multiple"))],
-    ["receiptDraft.receiptId", summary.name], ["receiptDraft.supplier", summary.supplier],
+    ["receiptDraft.receiptId", summary.name], ["receiptDraft.supplier", summary.supplier_name || summary.supplier],
     ["receiptDraft.reference", summary.supplier_delivery_note], ["receiptList.postingDate", dateValue(summary.posting_date)],
   ];
   return <Card><div className="pc-stack">
@@ -220,6 +259,12 @@ function ReceiptDetailView({ name }: { name: string }) {
     <dl className="receipt-draft-facts">
       {headings.map(([label, value]) => <div key={label}><dt>{t(label)}</dt><dd><bdi>{value ?? t("receiptList.hidden")}</bdi></dd></div>)}
     </dl>
+    {items.length > 0 && <div className="receipt-detail__items">
+      <h3>{t("receiptList.items")}</h3>
+      <ul className="receipt-lines" aria-label={t("receiptList.items")}>
+        {items.map((item, index) => <ItemLine key={`${item.item_code}-${index}`} item={item} matches={item.matches_query} />)}
+      </ul>
+    </div>}
     <p className="pc-note">{explanation ?? t("receiptList.unavailableReview")}</p>
   </div></Card>;
 }

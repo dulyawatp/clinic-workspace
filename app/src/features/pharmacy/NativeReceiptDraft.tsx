@@ -59,7 +59,10 @@ function hasPendingPost(receipt: Receipt) {
   catch { return true; }
 }
 
-type DirectReview = { receipt: Receipt; canPost: boolean; stockVerified: boolean; explanation?: string; postingDate: ReactNode };
+type DirectReview = {
+  receipt: Receipt; canPost: boolean; stockVerified: boolean; explanation?: string; postingDate: ReactNode;
+  itemIdentity?: ReactNode;
+};
 type Props = {
   item?: InventoryRows["items"]; lockItem: (locked: boolean) => void; showReview: (reviewing: boolean) => void;
   directReview?: never;
@@ -288,7 +291,7 @@ export function NativeReceiptDraft({ item, lockItem, showReview, directReview }:
         unchanged ? "receiptList.draftReview" : directReview?.canPost === false ? "receiptList.draftReadOnly" :
           "receiptList.draftUnverified");
     const facts = [
-      ["receiptDraft.item", receipt.item_code],
+      ["receiptDraft.item", directReview?.itemIdentity ?? receipt.item_code],
       ["receiptDraft.warehouse", receipt.warehouse], ["receiptDraft.quantity", `${receipt.qty} ${receipt.stock_uom}`],
       ["receiptList.unitCost", `${receipt.currency} ${receipt.rate}`],
       ["receiptList.total", `${receipt.currency} ${receipt.grand_total}`],
