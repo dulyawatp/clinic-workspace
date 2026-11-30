@@ -28,7 +28,7 @@ const resources = {
 };
 
 export async function readNativeInventory<K extends InventoryResourceKind>(
-  kind: K, offset: number, signal?: AbortSignal,
+  kind: K, offset: number, signal?: AbortSignal, itemSearch?: string,
 ): Promise<{ rows: InventoryRows[K][]; hasMore: boolean }> {
   const resource = resources[kind];
   if (!resource || !Number.isSafeInteger(offset) || offset < 0) throw new InventoryReadError("unavailable");
@@ -39,6 +39,11 @@ export async function readNativeInventory<K extends InventoryResourceKind>(
     limit_page_length: "26",
     order_by: "name asc",
   });
+  if (kind === "items" && itemSearch !== undefined) {
+    query.set("filters", JSON.stringify({ is_stock_item: 1, disabled: 0 }));
+    const pattern = `%${itemSearch}%`;
+    query.set("or_filters", JSON.stringify([["item_code", "like", pattern], ["item_name", "like", pattern]]));
+  }
   let response: Response;
   try {
     response = await fetch(`/api/resource/${encodeURIComponent(resource.doctype)}?${query}`, {
@@ -68,4 +73,11 @@ export async function readNativeInventory<K extends InventoryResourceKind>(
     }
   }
   return { rows: body.data.slice(0, 25) as InventoryRows[K][], hasMore: body.data.length > 25 };
+}
+
+export async function searchReceivableItems(term: string, signal: AbortSignal) {
+  const page = await readNativeInventory("items", 0, signal, term);
+  const rows = page.rows.filter((row) => row.disabled === 0 && row.is_stock_item === 1 &&
+    row.item_code.trim() && row.item_code === row.item_code.trim() && row.item_name.trim() && row.stock_uom.trim());
+  return { ...page, rows };
 }

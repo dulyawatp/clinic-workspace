@@ -75,7 +75,8 @@ it.each([false, true])(
     } else {
       expect(stock).not.toBeInTheDocument();
       expect(receipt).not.toBeInTheDocument();
-      expect(screen.queryByRole("button")).not.toBeInTheDocument();
+      expect(screen.getByRole("searchbox", { name: "Item code or name" })).toBeVisible();
+      expect(screen.queryByRole("button", { name: "Confirm receipt" })).not.toBeInTheDocument();
     }
     expectNoRequests();
   },

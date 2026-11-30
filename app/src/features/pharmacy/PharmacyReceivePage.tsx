@@ -2,6 +2,7 @@ import { useMemo, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { useTranslation } from "react-i18next";
 import { ROUTES } from "../../app/routes";
+import { useSession } from "../../app/SessionProvider";
 import {
   Badge,
   Card,
@@ -27,6 +28,7 @@ import {
 } from "../operations/ops-ui";
 import { ReceiveStockForm } from "./stock-write";
 import { PurchaseReceiptForm } from "./purchase-write";
+import { NativeReceiptItems } from "./NativeReceiptItems";
 
 export function PharmacyReceivePage() {
   return nativeTransportEnabled() ? (
@@ -39,6 +41,7 @@ export function PharmacyReceivePage() {
 function NativePharmacyReceivePage() {
   const { t } = useTranslation();
   const copy = useOpsCopy();
+  const { authGeneration, session, status } = useSession();
 
   return (
     <div data-surface="PHA-05" data-testid="pharmacy-receive">
@@ -47,10 +50,11 @@ function NativePharmacyReceivePage() {
         title={t("nav.receive")}
       />
       <div className="pc-page__body">
+        {status === "authenticated" && session?.mode === "live" && session.user.roles.includes("PHA") &&
+          <NativeReceiptItems key={authGeneration} />}
         <Card title={copy("ใบสั่งซื้อและใบรับ", "PO & receipt sources")}>
           <p className="pc-note">{t("common.unavailable")}</p>
         </Card>
-        <ReceiveStockForm />
         <PurchaseReceiptForm />
       </div>
     </div>

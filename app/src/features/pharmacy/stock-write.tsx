@@ -5,6 +5,7 @@ import { useCapabilities } from "../shell/CapabilityProvider";
 import {
   adjustNativeStock,
   receiveNativeStock,
+  stockWriteLocked,
   StockAdjustRejectedError,
   StockAdjustOutcomeUnknownError,
   transferNativeStock,
@@ -140,11 +141,14 @@ function FormShell({
   );
 }
 
-export function ReceiveStockForm() {
+export function ReceiveStockForm({ selectedItemCode, onSaving }: {
+  selectedItemCode?: string; onSaving?: (saving: boolean) => void;
+} = {}) {
   const { t } = useTranslation();
   const { get } = useCapabilities();
   const id = useId();
-  const [item, setItem] = useState("");
+  const [typedItem, setItem] = useState("");
+  const item = selectedItemCode ?? typedItem;
   const [qty, setQty] = useState("");
   const [warehouse, setWarehouse] = useState("");
   const [supplier, setSupplier] = useState("");
@@ -156,9 +160,10 @@ export function ReceiveStockForm() {
   const [error, setError] = useState<string | null>(null);
 
   if (get("write.stock.receive") !== "enabled") return null;
+  const locked = selectedItemCode !== undefined && stockWriteLocked("stock_receive");
 
   async function submit() {
-    if (saving) return;
+    if (saving || locked || get("write.stock.receive") !== "enabled") return;
     const amount = Number(qty);
     if (
       !item.trim() ||
@@ -173,10 +178,11 @@ export function ReceiveStockForm() {
     setError(null);
     setDone(false);
     setSaving(true);
+    onSaving?.(true);
     try {
       await receiveNativeStock({
         operation_key: newOperationKey(),
-        item_code: item.trim(),
+        item_code: selectedItemCode ?? item.trim(),
         qty: amount,
         warehouse: warehouse.trim(),
         supplier: supplier.trim(),
@@ -190,6 +196,7 @@ export function ReceiveStockForm() {
       setError(t(failureKey(failure)));
     } finally {
       setSaving(false);
+      onSaving?.(false);
     }
   }
 
@@ -201,14 +208,16 @@ export function ReceiveStockForm() {
       doneKey="stockWrite.receiveDone"
       onSubmit={submit}
       done={done}
-      error={error}
+      error={error ?? (locked ? t("stockWrite.uncertain") : null)}
       saving={saving}
+      disabled={selectedItemCode !== undefined && (!item || locked)}
     >
       <Field
         id={`${id}-item`}
         label={t("stockWrite.item")}
         value={item}
         required
+        disabled={selectedItemCode !== undefined}
         onChange={setItem}
       />
       <Field
