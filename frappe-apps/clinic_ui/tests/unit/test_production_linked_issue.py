@@ -1,9 +1,11 @@
 import copy
+import sqlite3
 import unittest
+from contextlib import closing
 from datetime import date, time, timedelta
 from decimal import Decimal
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 from clinic_ui.endpoints.linked_encounter import LinkedEncounterError
 from clinic_ui.runtime.production_linked_issue import (
@@ -38,6 +40,10 @@ class ProductionLinkedIssueTests(unittest.TestCase):
         )
         self.procedure = child(
             name="PROC-1", procedure="FICTIONAL-FACIAL-PEEL",
+            doctype="Procedure Prescription", parent="ENC-1",
+            parenttype="Patient Encounter", parentfield="procedure_prescription",
+            procedure_name="Fictional facial peel",
+            practitioner="DOC-1",
             no_of_sessions=1, service_request=None,
             patient_care_type="FICTIONAL-CARE-TYPE",
             intent="FICTIONAL-PROCEDURE-INTENT",
@@ -78,14 +84,12 @@ class ProductionLinkedIssueTests(unittest.TestCase):
             },
             "procedures": {
                 "state": "available", "complete": True,
-                "items": [{"issued": False}],
+                "items": [{"id": "PROC-1", "procedure": self.procedure.procedure,
+                           "issued": False}],
             },
         }
         self.gateway.setting.return_value = True
-        doc = child(
-            name="ENC-1", modified="enc-v1", docstatus=0,
-            creation="created", check_permission=Mock(),
-        )
+        doc = self.encounter
         self.assertTrue(issue_capability(self.gateway, doc, projection))
         doc.check_permission.assert_called_once_with("submit")
 
@@ -118,7 +122,14 @@ class ProductionLinkedIssueTests(unittest.TestCase):
         if doctype == "Medication":
             return child(name=name, disabled=0, is_orderable=1, check_permission=Mock())
         if doctype == "Clinical Procedure Template":
-            return child(name=name, disabled=0, check_permission=Mock())
+            labels = {
+                "FICTIONAL-FACIAL-PEEL": "Fictional facial peel",
+                "FICTIONAL-LASER": "Fictional laser",
+            }
+            return child(name=name, template=labels.get(name, name),
+                         disabled=0, modified="template-v1", check_permission=Mock())
+        if doctype == "Healthcare Practitioner":
+            return child(name=name, check_permission=Mock())
         if doctype in ("Prescription Dosage", "Prescription Duration", "Dosage Form"):
             return child(name=name, check_permission=Mock())
         if doctype in ("Code Value", "Patient Care Type"):
@@ -132,12 +143,18 @@ class ProductionLinkedIssueTests(unittest.TestCase):
         options = {
             "intent": "Code Value", "priority": "Code Value",
             "patient_care_type": "Patient Care Type",
+            "practitioner": "Healthcare Practitioner",
+            "referred_to_practitioner": "Healthcare Practitioner",
         }
-        fieldtypes = {"encounter_date": "Date", "encounter_time": "Time"}
+        fieldtypes = {
+            "encounter_date": "Date", "encounter_time": "Time",
+            "procedure_name": "Data", "template": "Data", "disabled": "Check",
+        }
         return child(
             get_field=lambda name: child(
                 fieldtype=fieldtypes.get(name, "Link"),
                 options=options.get(name),
+                fetch_from="procedure.template" if name == "procedure_name" else None,
             )
         )
 
@@ -147,7 +164,10 @@ class ProductionLinkedIssueTests(unittest.TestCase):
                 name=name, docstatus=1, status="active-Medication Request Status",
                 order_group="ENC-1", source_doc="Patient Encounter",
                 patient="PAT-1", practitioner="DOC-1", company="CO-1",
-                medication="FICTIONAL-SKINCARE", medication_item="FICTIONAL-SERUM",
+                medication="FICTIONAL-SKINCARE",
+                medication_item={"MR-1": "FICTIONAL-SERUM",
+                                 "MR-2": "FICTIONAL-CREAM"}.get(
+                                     name, "FICTIONAL-SERUM"),
                 dosage="FICTIONAL-DOSE", dosage_form="FICTIONAL-FORM",
                 period="FICTIONAL-PERIOD", order_date="2026-11-29",
                 order_time=time(14, 5),
@@ -161,7 +181,10 @@ class ProductionLinkedIssueTests(unittest.TestCase):
                 quantity=1, order_date=date(2026, 11, 29),
                 order_time="14:05:00",
                 template_dt="Clinical Procedure Template",
-                template_dn="FICTIONAL-FACIAL-PEEL",
+                template_dn={"SR-1": "FICTIONAL-FACIAL-PEEL",
+                             "SR-2": "FICTIONAL-LASER"}.get(
+                                 name, "FICTIONAL-FACIAL-PEEL"),
+                referred_to_practitioner="DOC-1",
                 patient_care_type="FICTIONAL-CARE-TYPE",
                 intent="FICTIONAL-PROCEDURE-INTENT",
                 priority="FICTIONAL-PROCEDURE-PRIORITY",
@@ -178,15 +201,17 @@ class ProductionLinkedIssueTests(unittest.TestCase):
         self.encounter.modified = "enc-v2"
         self.encounter.docstatus = 1
         self.encounter.status = "Completed"
-        self.medication.medication_request = "MR-1"
-        self.procedure.service_request = "SR-1"
+        for index, row in enumerate(self.encounter.drug_prescription, 1):
+            row.medication_request = f"MR-{index}"
+        for index, row in enumerate(self.encounter.procedure_prescription, 1):
+            row.service_request = f"SR-{index}"
 
     def sql_group_requests(self, query, params):
         if "Medication Request" in query:
-            names = ["MR-1"] if self.medication.medication_request else []
-        else:
-            names = ["SR-1"] if self.procedure.service_request else []
-        return [(name,) for name in names]
+            return [(f"MR-{index}",) for index, row in enumerate(
+                self.encounter.drug_prescription, 1) if row.medication_request]
+        return [(f"SR-{index}",) for index, row in enumerate(
+            self.encounter.procedure_prescription, 1) if row.service_request]
 
     def test_mixed_orders_submit_and_verify_exactly_once(self):
         self.successful_submit()
@@ -207,6 +232,7 @@ class ProductionLinkedIssueTests(unittest.TestCase):
         self.gateway._linked_medication_strength.return_value = (Decimal("0.1"), "MG")
         second = copy.deepcopy(self.medication)
         second.name = "MED-2"
+        second.drug_code = "FICTIONAL-CREAM"
         self.encounter.drug_prescription.append(second)
         def submit_both():
             self.native_submit()
@@ -517,3 +543,275 @@ class ProductionLinkedIssueTests(unittest.TestCase):
         self.gateway._submit_linked_encounter_native.assert_called_once_with(
             self.encounter
         )
+
+    def add_second_orders(self):
+        second_medication = copy.deepcopy(self.medication)
+        second_medication.name = "MED-2"
+        second_medication.drug_code = "FICTIONAL-CREAM"
+        self.encounter.drug_prescription.append(second_medication)
+        second_procedure = copy.deepcopy(self.procedure)
+        second_procedure.name = "PROC-2"
+        second_procedure.procedure = "FICTIONAL-LASER"
+        second_procedure.procedure_name = "Fictional laser"
+        self.encounter.procedure_prescription.append(second_procedure)
+        return second_medication, second_procedure
+
+    def persisted_with(self, mutate):
+        original = self.get_doc
+        def get_doc(doctype, name, **kwargs):
+            if doctype == "Patient Encounter":
+                persisted = copy.copy(self.encounter)
+                persisted.drug_prescription = [
+                    copy.copy(row) for row in self.encounter.drug_prescription
+                ]
+                persisted.procedure_prescription = [
+                    copy.copy(row) for row in self.encounter.procedure_prescription
+                ]
+                mutate(persisted)
+                return persisted
+            return original(doctype, name, **kwargs)
+        self.gateway.frappe.get_doc.side_effect = get_doc
+
+    def test_native_shaped_two_medications_and_two_procedures_submit_once(self):
+        self.medication.strength = 0.1
+        self.medication.strength_uom = "MG"
+        self.medication.drug_name = "Fictional serum"
+        self.medication.interval_uom = "Day"
+        self.gateway._linked_medication_strength.return_value = (Decimal("0.1"), "MG")
+        second_medication, _ = self.add_second_orders()
+        second_medication.drug_name = "Fictional cream"
+        self.successful_submit()
+        self.persisted_with(lambda doc: None)
+        self.assertIs(
+            submit_locked_encounter(
+                self.gateway, self.appointment, self.encounter,
+                self.context, "ENC-1", "enc-v1",
+            ),
+            self.encounter,
+        )
+        self.gateway._submit_linked_encounter_native.assert_called_once_with(
+            self.encounter
+        )
+        self.assertEqual(
+            [item for item in self.gateway.frappe.get_doc.call_args_list
+             if item.args[0] == "Clinical Procedure Template" and item.kwargs],
+            [call("Clinical Procedure Template", self.procedure.procedure, for_update=True),
+             call("Clinical Procedure Template", "FICTIONAL-LASER", for_update=True)],
+        )
+        with self.assertRaisesRegex(LinkedEncounterError, "stale encounter"):
+            submit_locked_encounter(self.gateway, self.appointment, self.encounter,
+                                    self.context, "ENC-1", "enc-v1")
+        self.gateway._submit_linked_encounter_native.assert_called_once()
+
+    def test_procedure_template_name_or_referral_mismatch_denies_before_submit(self):
+        for field, value in (
+            ("procedure_name", "Other facial peel"),
+            ("procedure_name", " Fictional facial peel"),
+            ("practitioner", "DOC-2"),
+            ("practitioner", " DOC-1"),
+            ("procedure", "FICTIONAL-LASER"),
+        ):
+            with self.subTest(field=field, value=value):
+                self.setUp()
+                setattr(self.procedure, field, value)
+                with self.assertRaises(LinkedEncounterError):
+                    submit_locked_encounter(
+                        self.gateway, self.appointment, self.encounter,
+                        self.context, "ENC-1", "enc-v1",
+                    )
+                self.gateway._submit_linked_encounter_native.assert_not_called()
+
+    def test_unsupported_procedure_row_extras_still_deny_before_submit(self):
+        self.procedure.department = "FICTIONAL-DEPARTMENT"
+        with self.assertRaises(LinkedEncounterError):
+            submit_locked_encounter(
+                self.gateway, self.appointment, self.encounter,
+                self.context, "ENC-1", "enc-v1",
+            )
+        self.gateway._submit_linked_encounter_native.assert_not_called()
+
+    def test_procedure_schema_drift_denies_before_submit(self):
+        for field, attribute, value in (
+            ("procedure_name", "fetch_from", "procedure.description"),
+            ("practitioner", "options", "User"),
+            ("referred_to_practitioner", "options", "User"),
+            ("template", "fieldtype", "Text"),
+        ):
+            with self.subTest(field=field):
+                self.setUp()
+                def drifted(doctype, fields, *args, **kwargs):
+                    meta = self.linked_fields(doctype, fields, *args, **kwargs)
+                    def definition(name):
+                        result = meta.get_field(name)
+                        if name == field:
+                            setattr(result, attribute, value)
+                        return result
+                    return child(get_field=definition)
+                self.gateway._linked_fields.side_effect = drifted
+                with self.assertRaisesRegex(LinkedEncounterError, "procedure order schema"):
+                    submit_locked_encounter(self.gateway, self.appointment, self.encounter,
+                                            self.context, "ENC-1", "enc-v1")
+                self.gateway._submit_linked_encounter_native.assert_not_called()
+
+    def test_procedure_unreadable_reference_or_disabled_template_denies_before_submit(self):
+        for blocked in ("Clinical Procedure Template", "Healthcare Practitioner", "disabled"):
+            with self.subTest(blocked=blocked):
+                self.setUp()
+                def blocked_doc(doctype, name, **kwargs):
+                    doc = self.get_doc(doctype, name, **kwargs)
+                    if doctype == blocked:
+                        doc.check_permission.side_effect = PermissionError("read denied")
+                    if doctype == "Clinical Procedure Template" and blocked == "disabled":
+                        doc.disabled = 1
+                    return doc
+                self.gateway.frappe.get_doc.side_effect = blocked_doc
+                with self.assertRaises((LinkedEncounterError, PermissionError)):
+                    submit_locked_encounter(self.gateway, self.appointment, self.encounter,
+                                            self.context, "ENC-1", "enc-v1")
+                self.gateway._submit_linked_encounter_native.assert_not_called()
+
+    def test_locked_template_must_match_native_transaction_snapshot(self):
+        def stale_doc(doctype, name, **kwargs):
+            doc = self.get_doc(doctype, name, **kwargs)
+            if doctype == "Clinical Procedure Template" and not kwargs.get("for_update"):
+                doc.modified = "template-older"
+            return doc
+        self.gateway.frappe.get_doc.side_effect = stale_doc
+        with self.assertRaisesRegex(LinkedEncounterError, "procedure template changed"):
+            submit_locked_encounter(self.gateway, self.appointment, self.encounter,
+                                    self.context, "ENC-1", "enc-v1")
+        self.gateway._submit_linked_encounter_native.assert_not_called()
+
+    def test_persisted_service_request_referral_must_match_row(self):
+        self.add_second_orders()
+        self.successful_submit()
+        self.order_overrides["Service Request"] = {
+            "referred_to_practitioner": "DOC-2",
+        }
+        # Simulate request-owned commit/rollback with an offline transaction.
+        with closing(sqlite3.connect(":memory:")) as db:
+            db.execute("CREATE TABLE encounter (docstatus INTEGER)")
+            db.execute("CREATE TABLE orders (name TEXT)")
+            db.execute("INSERT INTO encounter VALUES (0)")
+            db.commit()
+
+            def stage_native_changes():
+                self.native_submit()
+                db.execute("UPDATE encounter SET docstatus = 1")
+                db.executemany("INSERT INTO orders VALUES (?)",
+                               [("MR-1",), ("MR-2",), ("SR-1",), ("SR-2",)])
+            self.encounter.submit.side_effect = stage_native_changes
+            with self.assertRaisesRegex(LinkedEncounterError, "issued order readback mismatch"):
+                with db:
+                    submit_locked_encounter(
+                        self.gateway, self.appointment, self.encounter,
+                        self.context, "ENC-1", "enc-v1",
+                    )
+            self.assertEqual(db.execute("SELECT docstatus FROM encounter").fetchone(), (0,))
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM orders").fetchone(), (0,))
+        self.gateway._submit_linked_encounter_native.assert_called_once_with(
+            self.encounter
+        )
+        self.gateway.frappe.db.commit.assert_not_called()
+
+    def test_empty_procedure_referral_persists_and_reads_back_empty(self):
+        self.procedure.practitioner = None
+        self.successful_submit()
+        self.order_overrides["Service Request"] = {
+            "referred_to_practitioner": None,
+        }
+        self.assertIs(
+            submit_locked_encounter(
+                self.gateway, self.appointment, self.encounter,
+                self.context, "ENC-1", "enc-v1",
+            ),
+            self.encounter,
+        )
+        self.encounter.docstatus = 0
+        self.encounter.status = "In Progress"
+        self.encounter.modified = "enc-v1"
+        self.medication.medication_request = None
+        self.procedure.service_request = None
+        self.gateway._submit_linked_encounter_native.reset_mock()
+        self.successful_submit()
+        self.order_overrides["Service Request"] = {
+            "referred_to_practitioner": "DOC-1",
+        }
+        with self.assertRaises(LinkedEncounterError):
+            submit_locked_encounter(
+                self.gateway, self.appointment, self.encounter,
+                self.context, "ENC-1", "enc-v1",
+            )
+
+    def test_persisted_procedure_membership_and_metadata_are_verified(self):
+        def change_parent(doc):
+            doc.procedure_prescription[0].parent = "ENC-OTHER"
+        def change_parentfield(doc):
+            doc.procedure_prescription[0].parentfield = "drug_prescription"
+        def change_name(doc):
+            doc.procedure_prescription[0].procedure_name = "Other peel"
+        def change_referral(doc):
+            doc.procedure_prescription[0].practitioner = "DOC-2"
+        def change_care_type(doc):
+            doc.procedure_prescription[0].patient_care_type = "OTHER-CARE"
+        def drop_link(doc):
+            doc.procedure_prescription[0].service_request = None
+        def duplicate_row(doc):
+            duplicate = copy.deepcopy(doc.procedure_prescription[0])
+            duplicate.name = "PROC-1"
+            doc.procedure_prescription.append(duplicate)
+        for mutate in (
+            change_parent, change_parentfield, change_name, change_referral,
+            change_care_type, drop_link, duplicate_row,
+        ):
+            with self.subTest(mutation=mutate.__name__):
+                self.setUp()
+                self.successful_submit()
+                self.persisted_with(mutate)
+                with self.assertRaises(LinkedEncounterError):
+                    submit_locked_encounter(
+                        self.gateway, self.appointment, self.encounter,
+                        self.context, "ENC-1", "enc-v1",
+                    )
+                self.gateway._submit_linked_encounter_native.assert_called_once_with(
+                    self.encounter
+                )
+
+    def test_persisted_duplicate_procedure_order_links_deny(self):
+        self.add_second_orders()
+        self.successful_submit()
+        def duplicate_links(doc):
+            doc.procedure_prescription[1].service_request = "SR-1"
+        self.persisted_with(duplicate_links)
+        with self.assertRaises(LinkedEncounterError):
+            submit_locked_encounter(
+                self.gateway, self.appointment, self.encounter,
+                self.context, "ENC-1", "enc-v1",
+            )
+        self.gateway._submit_linked_encounter_native.assert_called_once_with(
+            self.encounter
+        )
+
+    def test_issue_capability_checks_native_procedure_rows_without_exposing_extras(self):
+        self.gateway.setting.return_value = True
+        projection = {
+            "encounter": {"id": "ENC-1", "modified": "enc-v1", "docstatus": 0},
+            "medications": {
+                "state": "available", "complete": True,
+                "items": [{"supported": True, "medication_request": None}],
+            },
+            "procedures": {
+                "state": "available", "complete": True,
+                "items": [{"id": "PROC-1", "procedure": self.procedure.procedure,
+                           "issued": False}],
+            },
+        }
+        self.assertTrue(issue_capability(self.gateway, self.encounter, projection))
+        for field, value in (("department", "D1"), ("date", date(2026, 11, 29)),
+                             ("procedure_name", "Other"), ("practitioner", "DOC-2")):
+            with self.subTest(field=field):
+                original = getattr(self.procedure, field, None)
+                setattr(self.procedure, field, value)
+                self.assertFalse(issue_capability(self.gateway, self.encounter, projection))
+                setattr(self.procedure, field, original)
+        self.assertFalse(any(call.kwargs for call in self.gateway.frappe.get_doc.call_args_list))

@@ -14,6 +14,12 @@ _FRAMEWORK_FIELDS = {
 }
 _EMPTY = (None, "", 0, 0.0, False)
 
+_PROCEDURE_ROW_FIELDS = frozenset({
+    "name", "procedure", "procedure_name", "no_of_sessions",
+    "service_request", "patient_care_type", "intent", "priority",
+    "practitioner",
+})
+
 
 def _value(row, key):
     if isinstance(row, dict):
@@ -123,6 +129,100 @@ def _reject_extra_values(row, allowed):
             raise LinkedEncounterError("unsupported order row")
 
 
+def _procedure_plan(gateway, encounter, rows, *, lock=False):
+    if not isinstance(rows, (list, tuple)):
+        raise LinkedEncounterError("procedure rows unavailable")
+    if rows or lock:
+        gateway._linked_procedure_schema("read")
+    if not rows:
+        return {}
+    parent = gateway._linked_fields("Patient Encounter", ("procedure_prescription",), "read")
+    child = gateway._linked_fields(
+        "Procedure Prescription", ("procedure_name", "practitioner"), "read",
+        parent_meta=parent,
+    )
+    source = gateway._linked_fields("Clinical Procedure Template", ("template", "disabled"), "read")
+    target = gateway._linked_fields("Service Request", ("referred_to_practitioner",), "read")
+    name_field = child.get_field("procedure_name")
+    if (
+        name_field.fieldtype != "Data" or name_field.fetch_from != "procedure.template"
+        or source.get_field("template").fieldtype != "Data"
+        or source.get_field("disabled").fieldtype != "Check"
+        or any(field.fieldtype != "Link" or field.options != "Healthcare Practitioner"
+               for field in (child.get_field("practitioner"),
+                             target.get_field("referred_to_practitioner")))
+    ):
+        raise LinkedEncounterError("procedure order schema unavailable")
+
+    procedures = {}
+    for row in rows:
+        row_id = _value(row, "name")
+        template_name = _value(row, "procedure")
+        sessions = _value(row, "no_of_sessions")
+        referral = _value(row, "practitioner")
+        procedure_name = _value(row, "procedure_name")
+        if (
+            not isinstance(row_id, str) or not row_id or row_id in procedures
+            or not isinstance(template_name, str) or not template_name
+            or type(sessions) is not int or sessions != 1
+            or not _empty(_value(row, "service_request"))
+            or (procedure_name is not None and not isinstance(procedure_name, str))
+            or (referral not in (None, "") and (
+                not isinstance(referral, str) or referral != encounter.practitioner
+            ))
+        ):
+            raise LinkedEncounterError("unsupported procedure row")
+        _reject_extra_values(row, _PROCEDURE_ROW_FIELDS)
+        metadata = _requested_metadata(
+            gateway, row,
+            (("patient_care_type", "patient_care_type", "Patient Care Type"),
+             ("intent", "intent", "Code Value"), ("priority", "priority", "Code Value")),
+            "Procedure Prescription", "procedure_prescription",
+            {"patient_care_type": "Patient Care Type", "intent": "Code Value", "priority": "Code Value"},
+        )
+        procedures[row_id] = {
+            "template": template_name, "referral": referral or None, "metadata": metadata,
+            "snapshot": {field: _value(row, field) for field in _PROCEDURE_ROW_FIELDS
+                         if field not in ("name", "service_request")},
+        }
+
+    if any(plan["referral"] for plan in procedures.values()):
+        gateway.frappe.get_doc("Healthcare Practitioner", encounter.practitioner).check_permission("read")
+
+    labels = {}
+    for name in sorted({plan["template"] for plan in procedures.values()}):
+        template = gateway.frappe.get_doc(
+            "Clinical Procedure Template", name, **({"for_update": True} if lock else {}),
+        )
+        template.check_permission("read")
+        if (template.name != name or template.disabled
+                or not isinstance(template.template, str) or not template.template):
+            raise LinkedEncounterError("procedure template unavailable")
+        if lock:
+            # Native order creation uses a non-locking read under repeatable read.
+            native_view = gateway.frappe.get_doc("Clinical Procedure Template", name)
+            if any(getattr(native_view, field) != getattr(template, field)
+                   for field in ("name", "modified", "template", "disabled")):
+                raise LinkedEncounterError("procedure template changed")
+        labels[name] = template.template
+    for plan in procedures.values():
+        procedure_name = plan["snapshot"]["procedure_name"]
+        if procedure_name not in (None, "", labels[plan["template"]]):
+            raise LinkedEncounterError("procedure name mismatch")
+    return procedures
+
+
+
+def _order_value_matches(actual, expected, field):
+    if field == "order_date":
+        return _native_date(actual) == expected
+    if field == "order_time":
+        return _native_time(actual) == expected
+    if field == "referred_to_practitioner" and expected is None:
+        return actual in (None, "")
+    return actual == expected
+
+
 def _check_order(gateway, doctype, name, expected):
     order = gateway.frappe.get_doc(doctype, name)
     order.check_permission("read")
@@ -130,14 +230,11 @@ def _check_order(gateway, doctype, name, expected):
         order.name != name or order.docstatus != 1
         or order.status != expected["status"]
         or any(
-            (
-                _native_date(getattr(order, field, None)) != value
-                if field == "order_date"
-                else _native_time(getattr(order, field, None)) != value
-                if field == "order_time"
-                else getattr(order, field, None) != value
+            not _order_value_matches(
+                getattr(order, field, None), value, field,
             )
-               for field, value in expected.items() if field != "status")
+            for field, value in expected.items() if field != "status"
+        )
     ):
         raise LinkedEncounterError("issued order readback mismatch")
     return order
@@ -181,6 +278,16 @@ def issue_capability(gateway, encounter, projection):
         ):
             return False
         encounter.check_permission("submit")
+        plan = _procedure_plan(
+            gateway, encounter, getattr(encounter, "procedure_prescription", ()),
+        )
+        if len(plan) != len(procedure_rows) or set(plan) != {
+            row.get("id") for row in procedure_rows
+        } or any(
+            row.get("procedure") != plan[row["id"]]["template"]
+            for row in procedure_rows
+        ):
+            return False
         return True
     except Exception:
         return False
@@ -238,7 +345,6 @@ def submit_locked_encounter(gateway, appointment, encounter, context,
         if definition is None or definition.fieldtype != fieldtype:
             raise LinkedEncounterError("encounter order time schema unavailable")
     gateway._linked_medication_schema("read")
-    gateway._linked_procedure_schema("read")
 
     for field in (
         "lab_test_prescription", "therapies", "observations",
@@ -323,43 +429,7 @@ def submit_locked_encounter(gateway, appointment, encounter, context,
              "intent", "priority", "update_schedule")
         }
 
-    procedures = {}
-    for row in procedure_rows:
-        row_id = _value(row, "name")
-        template_name = _value(row, "procedure")
-        sessions = _value(row, "no_of_sessions")
-        if (
-            not isinstance(row_id, str) or not row_id
-            or row_id in procedures
-            or not isinstance(template_name, str) or not template_name
-            or type(sessions) is not int or sessions != 1
-            or not _empty(_value(row, "service_request"))
-        ):
-            raise LinkedEncounterError("unsupported procedure row")
-        _reject_extra_values(
-            row, {
-                "name", "procedure", "no_of_sessions", "service_request",
-                "patient_care_type", "intent", "priority",
-            }
-        )
-        template = gateway.frappe.get_doc(
-            "Clinical Procedure Template", template_name
-        )
-        template.check_permission("read")
-        if template.disabled:
-            raise LinkedEncounterError("procedure template unavailable")
-        metadata = _requested_metadata(
-            gateway, row,
-            (("patient_care_type", "patient_care_type", "Patient Care Type"),
-             ("intent", "intent", "Code Value"),
-             ("priority", "priority", "Code Value")),
-            "Procedure Prescription", "procedure_prescription",
-            {
-                "patient_care_type": "Patient Care Type",
-                "intent": "Code Value", "priority": "Code Value",
-            },
-        )
-        procedures[row_id] = {"template": template_name, "metadata": metadata}
+    procedures = _procedure_plan(gateway, encounter, procedure_rows, lock=True)
 
     if not medications and not procedures:
         raise LinkedEncounterError("no supported orders to issue")
@@ -385,22 +455,29 @@ def submit_locked_encounter(gateway, appointment, encounter, context,
     ):
         raise LinkedEncounterError("submitted encounter readback mismatch")
 
-    readback_medication_rows = encounter.drug_prescription
+    persisted = gateway.frappe.get_doc("Patient Encounter", encounter_id)
+    persisted.check_permission("read")
+    if (persisted.name != encounter_id or persisted.docstatus != 1
+            or persisted.status != "Completed"
+            or persisted.appointment != appointment.name
+            or persisted.patient != appointment.patient
+            or persisted.practitioner != appointment.practitioner
+            or persisted.company != appointment.company):
+        raise LinkedEncounterError("submitted encounter readback mismatch")
+    persisted_medication_rows = getattr(persisted, "drug_prescription", None)
+    persisted_procedure_rows = getattr(
+        persisted, "procedure_prescription", None
+    )
+    if (
+        not isinstance(persisted_medication_rows, (list, tuple))
+        or not isinstance(persisted_procedure_rows, (list, tuple))
+    ):
+        raise LinkedEncounterError("order link mismatch")
     if medications:
-        persisted = gateway.frappe.get_doc("Patient Encounter", encounter_id)
-        persisted.check_permission("read")
-        if (persisted.name != encounter_id or persisted.docstatus != 1
-                or persisted.status != "Completed"
-                or persisted.appointment != appointment.name
-                or persisted.patient != appointment.patient
-                or persisted.practitioner != appointment.practitioner
-                or persisted.company != appointment.company):
-            raise LinkedEncounterError("submitted encounter readback mismatch")
-        persisted_rows = getattr(persisted, "drug_prescription", None)
-        if not isinstance(persisted_rows, (list, tuple)) or len(persisted_rows) != len(medications):
+        if len(persisted_medication_rows) != len(medications):
             raise LinkedEncounterError("medication order link mismatch")
         seen = set()
-        for row in persisted_rows:
+        for row in persisted_medication_rows:
             row_id = _value(row, "name")
             if (row_id not in medications
                     or row_id in seen
@@ -428,22 +505,41 @@ def submit_locked_encounter(gateway, appointment, encounter, context,
                     raise LinkedEncounterError("medication strength readback mismatch")
             elif not _empty(_value(row, "strength")):
                 raise LinkedEncounterError("medication strength readback mismatch")
-        readback_medication_rows = persisted_rows
+    elif persisted_medication_rows:
+        raise LinkedEncounterError("medication order link mismatch")
+
+    if len(persisted_procedure_rows) != len(procedures):
+        raise LinkedEncounterError("procedure order link mismatch")
+    procedure_links = {}
+    for row in persisted_procedure_rows:
+        row_id = _value(row, "name")
+        plan = procedures.get(row_id)
+        request = _value(row, "service_request")
+        if (plan is None or row_id in procedure_links
+                or _value(row, "doctype") != "Procedure Prescription"
+                or _value(row, "parent") != encounter_id
+                or _value(row, "parenttype") != "Patient Encounter"
+                or _value(row, "parentfield") != "procedure_prescription"
+                or not isinstance(request, str) or not request
+                or any(_value(row, field) != value for field, value
+                       in plan["snapshot"].items())):
+            raise LinkedEncounterError("procedure order link mismatch")
+        _reject_extra_values(row, _PROCEDURE_ROW_FIELDS)
+        procedure_links[row_id] = request
+    native_procedure_rows = getattr(encounter, "procedure_prescription", None)
+    if (not isinstance(native_procedure_rows, (list, tuple))
+            or len(native_procedure_rows) != len(procedure_links)
+            or {_value(row, "name"): _value(row, "service_request")
+                for row in native_procedure_rows} != procedure_links):
+        raise LinkedEncounterError("procedure order link mismatch")
 
     medication_links = {}
-    for row in readback_medication_rows:
+    for row in persisted_medication_rows:
         row_id = _value(row, "name")
         request = _value(row, "medication_request")
         if row_id not in medications or not isinstance(request, str) or not request:
             raise LinkedEncounterError("medication order link mismatch")
         medication_links[row_id] = request
-    procedure_links = {}
-    for row in encounter.procedure_prescription:
-        row_id = _value(row, "name")
-        request = _value(row, "service_request")
-        if row_id not in procedures or not isinstance(request, str) or not request:
-            raise LinkedEncounterError("procedure order link mismatch")
-        procedure_links[row_id] = request
     if (
         len(medication_links) != expected_medication_orders
         or len(set(medication_links.values())) != expected_medication_orders
@@ -463,7 +559,7 @@ def submit_locked_encounter(gateway, appointment, encounter, context,
         raise LinkedEncounterError("unexpected issued orders")
     for row_id, request_name in medication_links.items():
         medication, item, metadata = medications[row_id]
-        row = next(row for row in readback_medication_rows
+        row = next(row for row in persisted_medication_rows
                    if _value(row, "name") == row_id)
         _check_order(gateway, "Medication Request", request_name, {
             "status": "active-Medication Request Status",
@@ -489,6 +585,7 @@ def submit_locked_encounter(gateway, appointment, encounter, context,
             "order_time": expected_order_time,
             "template_dt": "Clinical Procedure Template",
             "template_dn": procedures[row_id]["template"],
+            "referred_to_practitioner": procedures[row_id]["referral"],
             **procedures[row_id]["metadata"],
         })
     return encounter
