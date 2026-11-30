@@ -64,6 +64,22 @@ def _validate_procedures(clinical):
         raise LinkedEncounterError("invalid procedures")
 
 
+def _validate_note_operation(clinical):
+    if "note" not in clinical:
+        return
+    note = clinical["note"]
+    if (not isinstance(note, dict) or set(note) != {"id", "modified", "text"}
+            or not isinstance(note["text"], str) or not note["text"].strip()):
+        raise LinkedEncounterError("invalid note")
+    if (note["id"] is None) != (note["modified"] is None):
+        raise LinkedEncounterError("invalid note version")
+    if note["id"] is not None and (
+        not is_valid_identifier(note["id"])
+        or not isinstance(note["modified"], str) or not note["modified"].strip()
+    ):
+        raise LinkedEncounterError("invalid note version")
+
+
 def procedure_choices(gateway, appointment_ref, search=""):
     if not isinstance(search, str) or len(search) > 100 or search != search.strip():
         raise LinkedEncounterError("invalid procedure search")
@@ -253,12 +269,13 @@ def save_linked(gateway, payload):
         appointment_ref = _ref(payload["appointment_ref"])
         if appointment_ref != appointment_ref.strip():
             raise LinkedEncounterError("invalid appointment reference")
-        if not isinstance(clinical, dict) or not set(clinical) <= {"symptoms", "diagnoses", "medications", "procedures"}:
+        if not isinstance(clinical, dict) or not set(clinical) <= {"symptoms", "diagnoses", "note", "medications", "procedures"}:
             raise LinkedEncounterError("invalid clinical payload")
         _validate_medication_operations(clinical)
         _validate_procedures(clinical)
+        _validate_note_operation(clinical)
         for key, values in clinical.items():
-            if key in ("medications", "procedures"):
+            if key in ("medications", "procedures", "note"):
                 continue
             if not isinstance(values, list) or any(
                 not isinstance(value, str) or not is_valid_identifier(value) for value in values
@@ -312,14 +329,7 @@ def save_linked(gateway, payload):
     for field in ("symptoms", "diagnoses"):
         if field in clinical and (not isinstance(clinical[field], list) or any(not isinstance(v, str) or not is_valid_identifier(v) for v in clinical[field])):
             raise LinkedEncounterError("invalid clinical rows")
-    if "note" in clinical:
-        note = clinical["note"]
-        if not isinstance(note, dict) or set(note) != {"id", "modified", "text"} or not isinstance(note["text"], str) or not note["text"].strip():
-            raise LinkedEncounterError("invalid note")
-        if (note["id"] is None) != (note["modified"] is None):
-            raise LinkedEncounterError("invalid note version")
-        if note["id"] is not None and (not is_valid_identifier(note["id"]) or not isinstance(note["modified"], str) or not note["modified"].strip()):
-            raise LinkedEncounterError("invalid note version")
+    _validate_note_operation(clinical)
     context = _context(gateway, payload["appointment_ref"])
     encounter = gateway.linked_find(context)
     version = payload["expected_version"]

@@ -1,7 +1,7 @@
 """Save a narrowly scoped clinical draft using already locked native documents."""
 
 from clinic_ui.core.text import is_valid_identifier
-from clinic_ui.endpoints.linked_encounter import LinkedEncounterError
+from clinic_ui.endpoints.linked_encounter import LinkedEncounterError, _validate_note_operation
 
 
 _MAPPING = (
@@ -25,8 +25,12 @@ _SOURCE_FIELDS = tuple(source for source, _ in _MAPPING) + (
 def save_locked_draft(gateway, appointment_doc, encounter_doc, context,
                       expected_version, clinical):
     if (not isinstance(clinical, dict)
-            or not set(clinical) <= {"symptoms", "diagnoses", "medications", "procedures"}):
+            or not set(clinical) <= {"symptoms", "diagnoses", "note", "medications", "procedures"}):
         raise LinkedEncounterError("invalid clinical payload")
+    _validate_note_operation(clinical)
+    incoming_note = clinical.get("note")
+    if incoming_note is not None and incoming_note["id"] is not None and encounter_doc is None:
+        raise LinkedEncounterError("stale note")
     if "medications" in clinical:
         operations = clinical["medications"]
         if not isinstance(operations, dict) or set(operations) != {"add", "edit"}:
@@ -46,7 +50,7 @@ def save_locked_draft(gateway, appointment_doc, encounter_doc, context,
         if len(ids) != len(set(ids)):
             raise LinkedEncounterError("repeated medication edit")
     for key, values in clinical.items():
-        if key in ("medications", "procedures"):
+        if key in ("medications", "procedures", "note"):
             continue
         if (not isinstance(values, list)
                 or any(not isinstance(value, str) or not is_valid_identifier(value)
@@ -134,4 +138,6 @@ def save_locked_draft(gateway, appointment_doc, encounter_doc, context,
                    for field, key in (("appointment", "appointment"), ("patient", "patient"),
                                       ("practitioner", "practitioner")))):
         raise LinkedEncounterError("invalid saved encounter")
+    if incoming_note is not None:
+        gateway._save_locked_linked_note(context, doc.name, incoming_note)
     return doc

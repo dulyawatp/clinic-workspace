@@ -742,14 +742,47 @@ class Gateway:
         doc = self._linked_doc(context, rows[0]["name"])
         return {"id": doc.name, "modified": str(doc.modified), "docstatus": int(doc.docstatus)}
 
-    def _linked_note(self, context, encounter_id, note_id):
-        note = self.frappe.get_doc("Clinical Note", note_id)
+    def _linked_note(self, context, encounter_id, note_id, *, for_update=False):
+        if for_update:
+            note = self.frappe.get_doc("Clinical Note", note_id, for_update=True)
+        else:
+            note = self.frappe.get_doc("Clinical Note", note_id)
         note.check_permission("read")
         self._linked_fields("Clinical Note", ("patient", "practitioner", "reference_doc", "reference_name", "note"))
+        self._validate_linked_note_identity(context, encounter_id, note)
+        return note
+
+    def _validate_linked_note_identity(self, context, encounter_id, note):
         if (note.patient != context["patient"] or note.practitioner != context["practitioner"]
                 or note.reference_doc != "Patient Encounter" or note.reference_name != encounter_id):
             raise LinkedNoteMismatch("note identity mismatch")
-        return note
+
+    def _save_locked_linked_note(self, context, encounter_id, incoming):
+        note_id = incoming["id"]
+        if note_id is None:
+            fields = ("patient", "practitioner", "reference_doc", "reference_name", "note")
+            self._linked_fields("Clinical Note", fields, "read")
+            self._linked_fields("Clinical Note", fields, "write")
+            note = self.frappe.new_doc("Clinical Note")
+            note.patient = context["patient"]
+            note.practitioner = context["practitioner"]
+            note.reference_doc = "Patient Encounter"
+            note.reference_name = encounter_id
+            note.note = incoming["text"]
+            note.check_permission("create")
+            note.insert()
+            note.check_permission("read")
+        else:
+            note = self._linked_note(context, encounter_id, note_id, for_update=True)
+            if note.name != note_id or not note.modified or str(note.modified) != incoming["modified"]:
+                raise LinkedEncounterError("stale note")
+            note.check_permission("write")
+            self._linked_fields("Clinical Note", ("note",), "write")
+            note.note = incoming["text"]
+            note.save()
+        self._validate_linked_note_identity(context, encounter_id, note)
+        if not note.name or not note.modified or (note_id is not None and note.name != note_id):
+            raise LinkedEncounterError("invalid saved note")
 
     def _linked_notes(self, context, encounter_id, offset):
         unavailable = {"state": "unavailable", "items": [], "next_offset": None}
