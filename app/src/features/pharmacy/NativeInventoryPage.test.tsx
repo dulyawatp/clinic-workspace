@@ -6,6 +6,7 @@ import { ROUTES } from "../../app/routes";
 import { useSession } from "../../app/SessionProvider";
 import { SURFACE_ROUTES } from "../../app/surface-routes";
 import { LOCALE_KEY } from "../../i18n/locale-storage";
+import { installDialogMethods } from "../../test/dialog";
 import { server } from "../../test/msw/server";
 import { NATIVE_BOOTSTRAP, nativeSession } from "../../test/network-spy";
 import { renderWithDataRouter } from "../../test/render";
@@ -65,8 +66,156 @@ it.each([
   open(path);
   expect(await screen.findByRole("table", { name: caption })).toBeVisible();
   expect(screen.getByText("Demo data", { exact: true })).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Set up product" })).not.toBeInTheDocument();
   expect(fetchSpy.mock.calls.map(([url, options]) => [String(url), options?.method ?? "GET"]))
     .toEqual([["/api/session", "GET"]]);
+});
+
+const productAPI = "/api/method/clinic_ui.api.inventory.";
+const productOptions = {
+  price_list: "Clinic selling", currency: "THB", item_groups: ["Supplies"], uoms: ["Box", "mg"],
+  medication_classes: ["Pain relief"], dosage_forms: ["Tablet"],
+};
+const product = { code: "TEST-SUPPLY", name: "Fictional supply", group: "Supplies", uom: "Box",
+  price_list: "Clinic selling", rate: 19.125 };
+async function productForm(user: ReturnType<typeof userEvent.setup>) {
+  await user.click(await screen.findByRole("button", { name: "Set up product" }));
+  const dialog = within(screen.getByRole("dialog", { name: "Set up product" }));
+  await user.type(await dialog.findByLabelText("Product code"), product.code);
+  await user.type(dialog.getByLabelText("Product name"), product.name);
+  await user.selectOptions(dialog.getByLabelText("Product group"), product.group);
+  await user.selectOptions(dialog.getByLabelText("Stock unit"), product.uom);
+  await user.type(dialog.getByLabelText("Selling price per stock unit"), String(product.rate));
+  expect(dialog.getByText("THB per Box")).toBeVisible();
+  return dialog;
+}
+
+it.each([false, true])("creates a product without sending stock (%s medication)", async (isMedication) => {
+  const restore = installDialogMethods();
+  const reads = vi.fn();
+  const post = vi.fn();
+  try {
+    server.use(
+      http.get("/api/resource/Item", () => { reads(); return HttpResponse.json({ data: [] }); }),
+      http.get(`${productAPI}product_setup_options`, ({ request }) => {
+        expect(new URL(request.url).search).toBe("");
+        return HttpResponse.json({ message: isMedication ? productOptions :
+          { ...productOptions, medication_classes: [], dosage_forms: [] } });
+      }),
+      http.post(`${productAPI}create_product`, async ({ request }) => {
+        expect(request.headers.get("X-Frappe-CSRF-Token")).toBe("native-csrf");
+        post(await request.json());
+        return HttpResponse.json({ message: {
+          item_code: product.code, medication: isMedication ? "MED-1" : null, item_price: "PRICE-1",
+        } });
+      }),
+    );
+    open(ROUTES.pharmacyItems);
+    const user = userEvent.setup();
+    const dialog = await productForm(user);
+    const toggle = dialog.getByRole("checkbox", { name: /orderable as a medication/ });
+    if (isMedication) {
+      await user.click(toggle);
+      await user.selectOptions(dialog.getByLabelText("Medication class"), "Pain relief");
+      await user.type(dialog.getByLabelText("Strength"), "250");
+      await user.selectOptions(dialog.getByLabelText("Strength unit"), "mg");
+      await user.selectOptions(dialog.getByLabelText("Dosage form"), "Tablet");
+    } else expect(toggle).toBeDisabled();
+    expect(dialog.queryByLabelText(/opening stock|quantity|warehouse/i)).not.toBeInTheDocument();
+    await user.click(dialog.getByRole("button", { name: "Create product" }));
+    expect(await dialog.findByText("Product TEST-SUPPLY created.")).toBeVisible();
+    expect(post).toHaveBeenCalledExactlyOnceWith({
+      ...product, is_medication: isMedication,
+      ...(isMedication && { medication_class: "Pain relief", strength: 250, strength_uom: "mg", dosage_form: "Tablet" }),
+    });
+    await waitFor(() => expect(reads).toHaveBeenCalledTimes(2));
+  } finally { restore(); }
+});
+
+it.each(["conflict", "unknown", "wrong receipt"] as const)("does not overwrite or replay after %s", async (outcome) => {
+  const restore = installDialogMethods();
+  const post = vi.fn(() => outcome === "conflict" ? new HttpResponse(null, { status: 409 }) :
+    outcome === "unknown" ? HttpResponse.error() :
+      HttpResponse.json({ message: { item_code: "OTHER", medication: null, item_price: "PRICE-1" } }));
+  try {
+    server.use(
+      http.get("/api/resource/Item", ({ request }) => HttpResponse.json({ data:
+        new URL(request.url).searchParams.get("filters") === JSON.stringify({ item_code: product.code })
+          ? [{ item_code: product.code, item_name: "Existing product", stock_uom: "Box" }] : [],
+      })),
+      http.get(`${productAPI}product_setup_options`, () => HttpResponse.json({ message: productOptions })),
+      http.post(`${productAPI}create_product`, post),
+    );
+    const page = open(ROUTES.pharmacyItems);
+    const user = userEvent.setup();
+    const dialog = await productForm(user);
+    await user.click(dialog.getByRole("button", { name: "Create product" }));
+    const message = outcome === "conflict" ? /already exists/ : /couldn’t be confirmed/;
+    expect(await dialog.findByText(message)).toBeVisible();
+    await user.click(dialog.getByRole("button", { name: "Check catalog" }));
+    expect(await dialog.findByText("Catalog match: TEST-SUPPLY · Existing product (Box).")).toBeVisible();
+    expect(dialog.getByRole("button", { name: "Create product" })).toBeDisabled();
+    expect(dialog.queryByText("Product TEST-SUPPLY created.")).not.toBeInTheDocument();
+    if (outcome !== "conflict") {
+      page.unmount();
+      open(ROUTES.pharmacyItems);
+      const again = await productForm(user);
+      await user.click(again.getByRole("button", { name: "Create product" }));
+      expect(await again.findByText(message)).toBeVisible();
+    }
+    expect(post).toHaveBeenCalledTimes(1);
+  } finally {
+    restore();
+    for (const key of Object.keys(localStorage).filter((key) => key.startsWith("clinic.product-setup.pending."))) {
+      localStorage.removeItem(key);
+    }
+  }
+});
+
+it("never enables the form when live setup options deny access", async () => {
+  const restore = installDialogMethods();
+  const post = vi.fn();
+  try {
+    rows("Item", []);
+    server.use(
+      http.get(`${productAPI}product_setup_options`, () => new HttpResponse(null, { status: 403 })),
+      http.post(`${productAPI}create_product`, post),
+    );
+    open(ROUTES.pharmacyItems);
+    await userEvent.setup().click(await screen.findByRole("button", { name: "Set up product" }));
+    expect(await screen.findByText("You don’t have access to set up products here.")).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Create product" })).not.toBeInTheDocument();
+    expect(post).not.toHaveBeenCalled();
+  } finally { restore(); }
+});
+
+it("blocks a zero price and retains the form when native create denies access", async () => {
+  const restore = installDialogMethods();
+  const post = vi.fn(() => new HttpResponse(null, { status: 403 }));
+  try {
+    rows("Item", []);
+    server.use(
+      http.get(`${productAPI}product_setup_options`, () => HttpResponse.json({ message: productOptions })),
+      http.post(`${productAPI}create_product`, post),
+    );
+    open(ROUTES.pharmacyItems);
+    const user = userEvent.setup();
+    const dialog = await productForm(user);
+    const rate = dialog.getByLabelText("Selling price per stock unit");
+    const create = dialog.getByRole("button", { name: "Create product" });
+    await user.clear(rate);
+    await user.type(rate, "0");
+    await user.click(create);
+    expect(dialog.getByRole("alert")).toHaveTextContent(/price and strength greater than zero/);
+    expect(post).not.toHaveBeenCalled();
+    await user.clear(rate);
+    await user.type(rate, String(product.rate));
+    await user.click(create);
+    expect(await dialog.findByText("You don’t have access to set up products here.")).toBeVisible();
+    expect(dialog.getByLabelText("Product code")).toHaveValue(product.code);
+    expect(create).toBeDisabled();
+    expect(post).toHaveBeenCalledTimes(1);
+  } finally { restore(); }
 });
 
 it.each([

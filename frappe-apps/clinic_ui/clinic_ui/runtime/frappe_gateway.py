@@ -395,6 +395,10 @@ class LinkedNoteMismatch(LinkedEncounterError):
     """A note no longer matches the encounter context."""
 
 
+class ItemCodeConflict(Exception):
+    http_status_code = 409
+
+
 class Gateway:
     """Adapter used by the whitelisted entry points."""
 
@@ -549,6 +553,61 @@ class Gateway:
         self._frappe = frappe_module
         self._site_config = None
         self._write_ledger = None
+
+    def create_inventory_product(self, payload, currency):
+        frappe = self.frappe
+        code = payload["code"]
+        price = frappe.get_doc({
+            "doctype": "Item Price", "item_code": code, "uom": payload["uom"],
+            "price_list": payload["price_list"], "currency": currency,
+            "price_list_rate": payload["rate"],
+        })
+        self._require_inventory_precision(price, "price_list_rate", "Selling rate")
+        medication = None
+        if payload["is_medication"]:
+            medication = frappe.get_doc({
+                "doctype": "Medication", "generic_name": payload["name"],
+                "medication_class": payload["medication_class"], "dosage_form": payload["dosage_form"],
+                "strength": payload["strength"], "strength_uom": payload["strength_uom"],
+                "is_orderable": 1, "price_list": payload["price_list"],
+            })
+            self._require_inventory_precision(medication, "strength", "Strength")
+        item = frappe.get_doc({
+            "doctype": "Item", "item_code": code, "item_name": payload["name"],
+            "item_group": payload["group"], "stock_uom": payload["uom"],
+            "is_stock_item": 1, "is_sales_item": 1, "opening_stock": 0, "standard_rate": 0,
+        })
+        # The unique insert is the first write. An escaping exception leaves
+        # Frappe's request transaction to roll back every write on failure.
+        try:
+            item.insert()
+        except (frappe.DuplicateEntryError, frappe.UniqueValidationError):
+            self.suppress_traceback()
+            frappe.throw("Item code already exists.", ItemCodeConflict)
+        if item.name != code or item.item_code != code:
+            frappe.throw("Native item naming must preserve the submitted item code.", frappe.ValidationError)
+
+        if medication is not None:
+            # Marley creates or updates Items from rows present at insert.
+            # Saving one prelinked billable row with change_in_item=0 skips that path.
+            medication.insert()
+            medication.append("linked_items", {
+                "item": code, "item_code": code, "item_group": payload["group"], "stock_uom": payload["uom"],
+                "is_billable": 1, "change_in_item": 0, "rate": payload["rate"],
+            })
+            medication.save()
+
+        price.insert()
+        if price.currency != currency or price.selling != 1:
+            frappe.throw("The selling price list changed. Reload product setup options.", frappe.ValidationError)
+        return {"item_code": code, "medication": medication.name if medication is not None else None,
+                "item_price": price.name}
+
+    def _require_inventory_precision(self, doc, field, label):
+        precision = min(doc.precision(field), 9)
+        number = Decimal(str(doc.get(field)))
+        if number != number.quantize(Decimal(1).scaleb(-precision)):
+            self.frappe.throw(f"{label} supports at most {precision} decimal places.", self.frappe.ValidationError)
 
     def preview_native_invoice(self, data):
         if isinstance(data, str):
