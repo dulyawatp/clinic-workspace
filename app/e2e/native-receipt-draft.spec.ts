@@ -33,6 +33,7 @@ for (const [width, locale] of [[390, "th"], [834, "en"], [1440, "en"]] as const)
         items: [{ name: delivery.item_code, stock_uom: "Box" }], can_create: true,
         warehouses: [{ name: delivery.warehouse, company: delivery.company }],
       });
+      if (path.endsWith("purchase_receipts.list_receipts")) return message({ rows: [], next_offset: null });
       if (request.method() === "POST") writes.push(path);
       if (path.endsWith("purchase_receipts.create_draft")) {
         expect(request.postDataJSON()).toEqual(delivery);
@@ -46,6 +47,7 @@ for (const [width, locale] of [[390, "th"], [834, "en"], [1440, "en"]] as const)
     });
     await page.setViewportSize({ width, height: 900 });
     await page.goto(ROUTES.pharmacyReceive);
+    await page.getByRole("link", { name: copy("New receipt", "สร้างใบรับสินค้า") }).click();
     const search = page.getByRole("searchbox", { name: copy("Item code or name", "รหัสหรือชื่อสินค้า") });
     await search.fill("GAUZE");
     await search.press("Enter");
@@ -60,7 +62,7 @@ for (const [width, locale] of [[390, "th"], [834, "en"], [1440, "en"]] as const)
     expect(writes).toEqual([]);
     await page.screenshot({ path: info.outputPath("receipt-entry.png"), animations: "disabled" });
     await page.getByRole("button", { name: copy("Save draft for review", "บันทึกฉบับร่างเพื่อตรวจทาน") }).click();
-    const review = copy("Review saved receipt", "ตรวจทานใบรับที่บันทึกแล้ว");
+    const review = copy("Draft · Stock unchanged", "ร่าง · สต็อกยังไม่เปลี่ยน");
     await expect(page.getByRole("heading", { name: review })).toBeFocused();
     await expect(page.getByText("THB 29.13")).toBeVisible();
     await expect(page.getByText(copy("This draft hasn’t added stock.", "ฉบับร่างนี้ยังไม่ได้เพิ่มสินค้าเข้าคลัง"))).toBeVisible();

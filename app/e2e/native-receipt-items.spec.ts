@@ -11,6 +11,8 @@ for (const [width, language] of [[390, "th"], [834, "en"], [1440, "en"]] as cons
     await context.route("**/api/**", (route) => {
       const request = route.request();
       const path = new URL(request.url()).pathname;
+      if (path.endsWith("purchase_receipts.list_receipts"))
+        return route.fulfill({ json: { message: { rows: [], next_offset: null } } });
       if (path.endsWith("purchase_receipts.options") && request.method() === "POST")
         return route.fulfill({ status: 503 });
       if (request.method() !== "GET") {
@@ -30,6 +32,7 @@ for (const [width, language] of [[390, "th"], [834, "en"], [1440, "en"]] as cons
     });
     await page.setViewportSize({ width, height: 900 });
     await page.goto(ROUTES.pharmacyReceive);
+    await page.getByRole("link", { name: language === "th" ? "สร้างใบรับสินค้า" : "New receipt" }).click();
     const search = page.getByRole("searchbox", { name: language === "th" ? "รหัสหรือชื่อสินค้า" : "Item code or name" });
     await search.fill("GAUZE-10");
     await search.press("Enter");
