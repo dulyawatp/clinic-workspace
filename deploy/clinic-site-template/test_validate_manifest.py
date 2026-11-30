@@ -58,6 +58,35 @@ class ManifestTests(unittest.TestCase):
         data["role_mappings"]["REC"]["assignment"] = "generic"
         self.reject(data)
 
+    def test_pharmacy_requires_both_native_roles(self):
+        primary = "Stock Manager"
+        additional = "Purchase Master Manager"
+        required = "required_additional_native_roles"
+        status = "observed_uat_assumption_only"
+        pharmacy = {"native_role": primary, required: [additional], "status": status}
+        data = copy.deepcopy(self.manifest)
+        data["role_mappings"]["PHA"] = pharmacy
+        validate_manifest.validate(data)
+        self.assertEqual(self.manifest["role_mappings"]["PHA"], pharmacy)
+
+    def test_pharmacy_rejects_incomplete_or_incorrect_native_roles(self):
+        primary = "Stock Manager"
+        additional = "Purchase Master Manager"
+        required = "required_additional_native_roles"
+        for case, mapping in (
+            ("missing primary", {required: [additional]}),
+            ("missing additional", {"native_role": primary}),
+            ("empty additional", {"native_role": primary, required: []}),
+            ("swapped", {"native_role": additional, required: [primary]}),
+            ("duplicate primary", {"native_role": primary, required: [primary]}),
+            ("duplicate additional", {"native_role": primary, required: [additional, additional]}),
+            ("optional only", {"native_role": primary, "optional_additional_native_roles": [additional]}),
+        ):
+            with self.subTest(case=case):
+                data = copy.deepcopy(self.manifest)
+                data["role_mappings"]["PHA"] = {"status": "observed_uat_assumption_only", **mapping}
+                self.reject(data)
+
     def test_required_symbolic_selectors_and_settings(self):
         self.assertEqual(set(self.manifest["selectors"]), {"company", "warehouse", "practitioner"})
         for section in ("selectors", "settings"):

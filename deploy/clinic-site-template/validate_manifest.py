@@ -29,12 +29,16 @@ EXPECTED = {
         },
     },
     "role_mappings": {
-        role: {"native_role": native, "status": "observed_uat_assumption_only"}
-        for role, native in (
-            ("REC", "Healthcare Administrator"), ("DOC", "Physician"),
-            ("PHA", "Stock Manager"), ("CAS", "Accounts User"),
-            ("MGR", "Purchase User"), ("ADM", "Item Manager"),
-        )
+        "REC": {"native_role": "Healthcare Administrator", "status": "observed_uat_assumption_only"},
+        "DOC": {"native_role": "Physician", "status": "observed_uat_assumption_only"},
+        "PHA": {
+            "native_role": "Stock Manager",
+            "required_additional_native_roles": ["Purchase Master Manager"],
+            "status": "observed_uat_assumption_only",
+        },
+        "CAS": {"native_role": "Accounts User", "status": "observed_uat_assumption_only"},
+        "MGR": {"native_role": "Purchase User", "status": "observed_uat_assumption_only"},
+        "ADM": {"native_role": "Item Manager", "status": "observed_uat_assumption_only"},
     },
     "selectors": {
         name: {"type": doctype, "source": "operator_supplied", "required": True}

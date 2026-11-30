@@ -66,6 +66,11 @@ the template.
   DOC `Physician`, PHA `Stock Manager`, CAS `Accounts User`, MGR `Purchase
   User`, ADM `Item Manager`. No Role Profiles or copied per-permission rows.
   Existing `Healthcare Administrator` provisioning fences still apply.
+- For future explicit Pharmacy (PHA) enrollments, the manifest requires
+  `Stock Manager` as the primary native role and `Purchase Master Manager`
+  as an additional native role. Neither role, alone or together, establishes
+  enrollment or workspace access. The manifest and offline validator do not
+  provision users or grant roles.
 - Owner is not provisioned. Do not conflate Owner with Manager or built-in
   Administrator.
 
