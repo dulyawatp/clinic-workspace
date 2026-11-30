@@ -38,9 +38,17 @@ const medication = z.object({
   }),
 }).refine((row) => {
   if (!row.supported) return true;
-  const { update_schedule, ...nonstandard } = row.details;
+  // Native rows may carry a master strength pair and an inert Day/Hour interval
+  // unit. Whether that pair matches an authorized Medication and UOM stays a
+  // server decision; this shape only rejects pairs native cannot support.
+  const { update_schedule, strength, strength_uom, interval_uom, ...unsafe } = row.details;
+  const strengthAbsent = (strength === null || strength === 0) && (strength_uom === null || strength_uom === "");
+  const strengthPresent = strength !== null && Number.isFinite(strength) && strength > 0 &&
+    strength_uom !== null && strength_uom !== "";
   return Boolean(row.drug_code && row.dosage && row.period && row.dosage_form && !row.medication_request) &&
-    update_schedule !== false && update_schedule !== 0 && !Object.values(nonstandard).some(Boolean);
+    update_schedule !== false && update_schedule !== 0 && !Object.values(unsafe).some(Boolean) &&
+    (strengthAbsent || strengthPresent) &&
+    (interval_uom === null || interval_uom === "" || interval_uom === "Day" || interval_uom === "Hour");
 });
 const unavailableMedications = { state: z.literal("unavailable"), complete: z.literal(false), items: z.tuple([]) };
 const displayMedication = z.strictObject({ id, medication: id, drug_code: id });

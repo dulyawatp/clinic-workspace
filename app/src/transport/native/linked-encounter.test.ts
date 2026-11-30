@@ -107,6 +107,71 @@ it.each([
     .rejects.toEqual({ code: "MALFORMED", retryable: false });
 });
 
+const supportedMedication = {
+  id: "FICTIONAL-STRENGTH-ROW",
+  medication: "FICTIONAL-STRENGTH-MED",
+  drug_code: "FICTIONAL-STRENGTH-ITEM",
+  dosage: "Once daily",
+  period: "5 Days",
+  dosage_form: "Capsule",
+  medication_request: null,
+  supported: true,
+  details: {
+    comment: null, interval: 0, interval_uom: "Day", strength: 10, strength_uom: "MG",
+    dosage_by_interval: 0, number_of_repeats_allowed: 0, intent: null, priority: null, update_schedule: 1,
+  },
+};
+const savedMedications = (items: object[]) => ({ state: "available", complete: true, items });
+
+it.each([
+  supportedMedication,
+  { ...supportedMedication, details: { ...supportedMedication.details, interval_uom: "Hour" } },
+  { ...supportedMedication, details: { ...supportedMedication.details, interval_uom: null } },
+  { ...supportedMedication, details: { ...supportedMedication.details, interval_uom: "" } },
+  { ...supportedMedication, details: { ...supportedMedication.details, strength: 7.5, strength_uom: "ML" } },
+  // Native rows without a strength pair keep the absent-pair shape.
+  { ...supportedMedication, details: { ...supportedMedication.details, strength: 0, strength_uom: null } },
+  { ...supportedMedication, details: { ...supportedMedication.details, strength: null, strength_uom: null } },
+  { ...supportedMedication, details: { ...supportedMedication.details, interval: null } },
+])("accepts a supported native medication row with canonical details", async (row) => {
+  const medications = savedMedications([row]);
+  server.use(http.get(METHOD, () => HttpResponse.json({ message: { ...beautyVisit, medications } })));
+  await expect(openLinkedEncounter("APPT-1", new AbortController().signal)).resolves.toMatchObject({ medications });
+});
+
+it.each([
+  { strength: 10, strength_uom: null },
+  { strength: null, strength_uom: "MG" },
+  { strength: 0, strength_uom: "MG" },
+  { strength: -10, strength_uom: "MG" },
+  { strength: 10, strength_uom: "" },
+  { interval_uom: "Week" },
+  { interval: 1 },
+  { interval: 1, interval_uom: "Hour" },
+  { comment: "Take with food" },
+  { dosage_by_interval: 1 },
+  { number_of_repeats_allowed: 1 },
+  { intent: "FICTIONAL-INTENT" },
+  { priority: "FICTIONAL-PRIORITY" },
+  { update_schedule: 0 },
+  { update_schedule: false },
+])("rejects an unsafe supported medication detail override %o", async (details) => {
+  const medications = savedMedications([
+    { ...supportedMedication, details: { ...supportedMedication.details, ...details } },
+  ]);
+  server.use(http.get(METHOD, () => HttpResponse.json({ message: { ...beautyVisit, medications } })));
+  await expect(openLinkedEncounter("APPT-1", new AbortController().signal))
+    .rejects.toEqual({ code: "MALFORMED", retryable: false });
+});
+
+it("keeps unsupported nonstandard medication rows readable without qualifying them", async () => {
+  const medications = savedMedications([
+    { ...supportedMedication, supported: false, details: { ...supportedMedication.details, interval: 8, interval_uom: "Week" } },
+  ]);
+  server.use(http.get(METHOD, () => HttpResponse.json({ message: { ...beautyVisit, medications } })));
+  await expect(openLinkedEncounter("APPT-1", new AbortController().signal)).resolves.toMatchObject({ medications });
+});
+
 it("scopes procedure choices to the appointment and preserves bounded-result status", async () => {
   const ref = "wsa1_0123456789abcdef0123456789abcdef_0123456789abcdef_abcdefghijklmnop";
   server.use(http.get(procedureLookup, ({ request }) => {
