@@ -312,12 +312,16 @@ class ProductionOpenTest(unittest.TestCase):
         self.assertEqual(result["medications"]["items"][0]["id"], "ROW-1")
         self.gateway._linked_doc.assert_called_once_with(self.context, "ENC-1")
 
-    def test_closed_requires_existing_draft(self):
+    def test_closed_allows_existing_draft_or_read_only_submitted_encounter(self):
         from clinic_ui.endpoints.linked_encounter import LinkedEncounterError, open_for_appointment
         self.context["status"] = "Closed"
         result = open_for_appointment(self.gateway, "APT-1")
         self.assertEqual(result["context"]["patient"], self.ref)
-        for encounter in (None, {"id": "ENC-1", "modified": "v1", "docstatus": 1}):
+        self.gateway.linked_find.return_value = {"id": "ENC-1", "modified": "v2", "docstatus": 1}
+        submitted = open_for_appointment(self.gateway, "APT-1")
+        self.assertEqual(submitted["context"]["patient"], self.ref)
+        self.assertIs(submitted["can_issue"], False)
+        for encounter in (None, {"id": "ENC-1", "modified": "v1", "docstatus": 2}):
             self.gateway.linked_find.return_value = encounter
             with self.assertRaises(LinkedEncounterError):
                 open_for_appointment(self.gateway, "APT-1")

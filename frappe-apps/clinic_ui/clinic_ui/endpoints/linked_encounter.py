@@ -97,7 +97,7 @@ def open_for_appointment(gateway, appointment_ref, note_offset=0):
     context, patient_ref = read_context(gateway, appointment_ref, production[1].user)
     encounter = gateway.linked_find(context)
     if context["status"] == "Closed" and (
-        not isinstance(encounter, dict) or encounter.get("docstatus") != 0
+        not isinstance(encounter, dict) or encounter.get("docstatus") not in (0, 1)
     ):
         raise LinkedEncounterError("linked visit unavailable")
     result = gateway.linked_project(context, encounter, note_offset)
