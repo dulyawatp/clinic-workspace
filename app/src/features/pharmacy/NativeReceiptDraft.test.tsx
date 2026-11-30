@@ -27,7 +27,7 @@ afterEach(() => {
 });
 
 function open() {
-  return renderWithFixtures(<PharmacyReceivePage />, { role: "PHA", sessionMode: "live", path: ROUTES.pharmacyReceive });
+  return renderWithFixtures(<PharmacyReceivePage />, { role: "PHA", sessionMode: "live", path: `${ROUTES.pharmacyReceive}?view=new` });
 }
 
 it("never exposes legacy direct stock posting in an enrolled workspace", async () => {
@@ -126,12 +126,20 @@ it.each(["normal", "lost draft", "lost post"] as const)("uses persisted receipt 
   expect(review.getByText("PR-FICTIONAL")).toBeVisible();
   expect(review.getByText(/29\.13/)).toBeVisible();
   expect(review.getAllByText(/87\.39/)).toHaveLength(2);
-  expect(review.getByText("This draft hasn’t added stock.")).toBeVisible();
+  if (scenario === "lost draft") {
+    expect(review.getByRole("heading", { name: "Draft · Stock not verified" })).toBeVisible();
+    expect(review.queryByText("This draft hasn’t added stock.")).not.toBeInTheDocument();
+  } else {
+    expect(review.getByRole("heading", { name: "Draft · Stock unchanged" })).toBeVisible();
+    expect(review.getByText("This draft hasn’t added stock.")).toBeVisible();
+  }
   expect(post).not.toHaveBeenCalled();
   const postButton = review.getByRole("button", { name: "Post receipt" });
   await user.dblClick(postButton);
   if (scenario === "lost post") {
     const check = await screen.findByRole("button", { name: "Check receipt status" });
+    expect(review.getByRole("heading", { name: "Posting unconfirmed" })).toBeVisible();
+    expect(review.queryByText(/stock unchanged|hasn’t added stock/i)).not.toBeInTheDocument();
     await user.click(check);
     expect(await screen.findByText(/posting couldn’t be confirmed/i)).toBeVisible();
     expect(screen.queryByRole("button", { name: "Post receipt" })).not.toBeInTheDocument();

@@ -29,6 +29,7 @@ import {
 import { ReceiveStockForm } from "./stock-write";
 import { PurchaseReceiptForm } from "./purchase-write";
 import { NativeReceiptItems } from "./NativeReceiptItems";
+import { NativeReceiptWorkspace } from "./NativeReceiptWorkspace";
 
 export function PharmacyReceivePage() {
   return nativeTransportEnabled() ? (
@@ -42,6 +43,9 @@ function NativePharmacyReceivePage() {
   const { t } = useTranslation();
   const copy = useOpsCopy();
   const { authGeneration, session, status } = useSession();
+  const [params] = useSearchParams();
+  const pharmacy = status === "authenticated" && session?.mode === "live" && session.user.roles.includes("PHA");
+  const enrolled = pharmacy && session.eligibleWorkspaces?.includes("PHA");
 
   return (
     <div data-surface="PHA-05" data-testid="pharmacy-receive">
@@ -50,12 +54,13 @@ function NativePharmacyReceivePage() {
         title={t("nav.receive")}
       />
       <div className="pc-page__body">
-        {status === "authenticated" && session?.mode === "live" && session.user.roles.includes("PHA") &&
-          <NativeReceiptItems key={authGeneration} />}
-        <Card title={copy("ใบสั่งซื้อและใบรับ", "PO & receipt sources")}>
-          <p className="pc-note">{t("common.unavailable")}</p>
-        </Card>
-        <PurchaseReceiptForm />
+        {enrolled && !params.has("po") ? <NativeReceiptWorkspace key={authGeneration} /> : <>
+          {pharmacy && session.eligibleWorkspaces === undefined && <NativeReceiptItems key={authGeneration} />}
+          <Card title={copy("ใบสั่งซื้อและใบรับ", "PO & receipt sources")}>
+            <p className="pc-note">{t("common.unavailable")}</p>
+          </Card>
+          <PurchaseReceiptForm />
+        </>}
       </div>
     </div>
   );

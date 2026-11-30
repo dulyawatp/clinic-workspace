@@ -1,0 +1,47 @@
+import { z } from "zod";
+import { ReceiptRequestError, receiptReview, requestReceipt } from "./receipt-draft";
+
+const name = receiptReview.shape.name;
+const summary = z.object({
+  name,
+  docstatus: receiptReview.shape.docstatus,
+  supplier: z.string().nullable(),
+  supplier_delivery_note: z.string().nullable(),
+  posting_date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).nullable(),
+  currency: z.string().nullable(),
+  grand_total: z.number().finite().nullable(),
+  warehouse: z.discriminatedUnion("kind", [
+    z.object({ kind: z.literal("single"), name }),
+    z.object({ kind: z.literal("multiple") }),
+  ]).nullable(),
+});
+const page = z.object({ rows: z.array(summary).max(25), next_offset: z.number().int().positive().nullable() });
+const detail = z.object({
+  summary,
+  review: receiptReview.nullable(),
+  review_state: z.enum(["available", "stale", "unsupported", "unavailable"]),
+});
+
+export type ReceiptFilter = "all" | "draft" | "posted";
+export type ReceiptSummary = z.infer<typeof summary>;
+export type ReceiptPage = z.infer<typeof page>;
+export type ReceiptDetail = z.infer<typeof detail>;
+
+export async function readReceipts(input: { status: ReceiptFilter; query: string; offset: number }, signal: AbortSignal): Promise<ReceiptPage> {
+  const result = await requestReceipt("list_receipts", input, page, signal);
+  if ((result.next_offset !== null && result.next_offset !== input.offset + 25) ||
+      (input.status !== "all" && result.rows.some((row) => row.docstatus !== (input.status === "draft" ? 0 : 1)))) {
+    throw new ReceiptRequestError("unavailable");
+  }
+  return result;
+}
+
+export async function readReceiptDetail(receiptName: string, signal: AbortSignal): Promise<ReceiptDetail> {
+  if (!name.safeParse(receiptName).success || receiptName.length > 140) throw new ReceiptRequestError("unavailable");
+  const result = await requestReceipt("receipt_detail", { name: receiptName }, detail, signal);
+  if (result.summary.name !== receiptName ||
+      (result.review && (result.review.name !== receiptName || result.review.docstatus !== result.summary.docstatus))) {
+    throw new ReceiptRequestError("unavailable");
+  }
+  return result;
+}

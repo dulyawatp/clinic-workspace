@@ -11,14 +11,14 @@ const options = z.object({
   items: z.array(named.extend({ stock_uom: text })), warehouses: z.array(named.extend({ company: text })),
   can_create: z.boolean(),
 });
-const receipt = z.object({
+export const receiptReview = z.object({
   name: text, version: text, docstatus: z.union([z.literal(0), z.literal(1)]),
   company: text, currency: text, supplier: text, supplier_delivery_note: text,
   item_code: text, stock_uom: text, warehouse: text, qty: positive, rate: positive,
   net_total: totals, grand_total: totals, can_submit: z.boolean(),
 });
 export type ReceiptOptions = z.infer<typeof options>;
-export type Receipt = z.infer<typeof receipt>;
+export type Receipt = z.infer<typeof receiptReview>;
 export type Delivery = Pick<Receipt, "company" | "supplier" | "supplier_delivery_note">;
 export type DraftInput = Delivery & Pick<Receipt, "item_code" | "stock_uom" | "warehouse" | "qty" | "rate">;
 
@@ -26,7 +26,7 @@ export class ReceiptRequestError extends Error {
   constructor(readonly kind: "unavailable" | "denied" | "rejected" | "conflict") { super(kind); }
 }
 
-async function request<T>(action: string, body: object, schema: z.ZodType<T>, signal?: AbortSignal) {
+export async function requestReceipt<T>(action: string, body: object, schema: z.ZodType<T>, signal?: AbortSignal) {
   const token = nativeCsrfToken();
   if (!token) throw new ReceiptRequestError("denied");
   const response = await frappeRequest(`clinic_ui.api.purchase_receipts.${action}`, {
@@ -43,7 +43,7 @@ async function request<T>(action: string, body: object, schema: z.ZodType<T>, si
 }
 
 export function readReceiptOptions(company: string, signal: AbortSignal) {
-  return request("options", company ? { company } : {}, options, signal);
+  return requestReceipt("options", company ? { company } : {}, options, signal);
 }
 
 export function sameDelivery(a: Delivery, b: Delivery) {
@@ -51,7 +51,7 @@ export function sameDelivery(a: Delivery, b: Delivery) {
 }
 
 export async function createReceiptDraft(input: DraftInput, currency: string) {
-  const result = await request("create_draft", input, receipt);
+  const result = await requestReceipt("create_draft", input, receiptReview);
   if (result.docstatus !== 0 || !sameDelivery(result, input) || result.currency !== currency ||
       result.item_code !== input.item_code || result.stock_uom !== input.stock_uom || result.warehouse !== input.warehouse)
     throw new ReceiptRequestError("unavailable");
@@ -59,7 +59,7 @@ export async function createReceiptDraft(input: DraftInput, currency: string) {
 }
 
 export async function readReceiptStatus(target: Delivery | { name: string }, signal: AbortSignal) {
-  const result = await request("status", target, receipt.nullable(), signal);
+  const result = await requestReceipt("status", target, receiptReview.nullable(), signal);
   if (result && ("name" in target ? result.name !== target.name : !sameDelivery(result, target)))
     throw new ReceiptRequestError("unavailable");
   return result;
@@ -72,7 +72,7 @@ export function sameReceipt(a: Receipt, b: Receipt) {
 }
 
 export async function postReceipt(draft: Receipt) {
-  const result = await request("submit", { name: draft.name, version: draft.version }, receipt);
+  const result = await requestReceipt("submit", { name: draft.name, version: draft.version }, receiptReview);
   if (result.docstatus !== 1 || !sameReceipt(result, draft)) throw new ReceiptRequestError("unavailable");
   return result;
 }

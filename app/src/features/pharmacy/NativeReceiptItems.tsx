@@ -1,4 +1,4 @@
-import { useEffect, useId, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useSession } from "../../app/SessionProvider";
 import { Button, Card } from "../../design/components";
@@ -11,19 +11,21 @@ import "./receipt-items.css";
 type Item = InventoryRows["items"];
 type Results = Awaited<ReturnType<typeof searchReceivableItems>> | "denied" | "unavailable" | null;
 
-export function NativeReceiptItems() {
+export function NativeReceiptItems({ focusEntry = false }: { focusEntry?: boolean }) {
   const { t } = useTranslation();
   const { get } = useCapabilities();
   const { session } = useSession();
   const enrolled = session?.eligibleWorkspaces !== undefined;
   const posting = get("write.stock.receive");
   const id = useId();
+  const search = useRef<HTMLInputElement>(null);
   const [input, setInput] = useState("");
   const [request, setRequest] = useState<{ term: string }>();
   const [results, setResults] = useState<Results>(null);
   const [selected, setSelected] = useState<Item>();
   const [saving, setSaving] = useState(false);
   const [reviewing, setReviewing] = useState(false);
+  useEffect(() => { if (focusEntry) search.current?.focus(); }, [focusEntry]);
 
   useEffect(() => {
     if (!request) return;
@@ -52,7 +54,7 @@ export function NativeReceiptItems() {
         }}>
           <label className="pc-field" htmlFor={id}>
             <span className="pc-field__label">{t("receiptItems.search")}</span>
-            <input type="search" id={id} value={input} maxLength={140} onChange={(event) => setInput(event.target.value)} />
+            <input ref={search} type="search" id={id} value={input} maxLength={140} onChange={(event) => setInput(event.target.value)} />
           </label>
           <div><Button type="submit" disabled={!input.trim() || saving}>{t("action.search")}</Button></div>
         </form>

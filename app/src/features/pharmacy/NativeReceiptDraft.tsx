@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { type ReactNode, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Button, Card } from "../../design/components";
 import { type InventoryRows } from "../../transport/native/inventory-read";
@@ -32,9 +32,40 @@ function clear(key: string) {
   try { localStorage.removeItem(key); } catch { /* Leave conservative marker. */ }
 }
 
-export function NativeReceiptDraft({ item, lockItem, showReview }: {
+async function matchesPendingDraft(key: string, marker: string | null, result: Receipt | null, signal: AbortSignal) {
+  return Boolean(result && marker?.startsWith("intent-v1:") && await draftFingerprint(result) === marker &&
+    !signal.aborted && localStorage.getItem(key) === marker);
+}
+
+async function confirmDirectDraft(receipt: Receipt, signal: AbortSignal) {
+  const { company, supplier, supplier_delivery_note } = receipt;
+  const delivery = { company, supplier, supplier_delivery_note };
+  const key = draftKey(delivery);
+  try {
+    const marker = localStorage.getItem(key);
+    if (marker === null) return true;
+    if (!marker.startsWith("intent-v1:")) return false;
+    const result = await readReceiptStatus(delivery, signal);
+    if (!result || !sameReceipt(result, receipt) || result.docstatus !== receipt.docstatus ||
+        result.version !== receipt.version || !(await matchesPendingDraft(key, marker, result, signal))) return false;
+    if (signal.aborted || localStorage.getItem(key) !== marker) return false;
+    clear(key);
+    return localStorage.getItem(key) === null;
+  } catch { return false; }
+}
+
+function hasPendingPost(receipt: Receipt) {
+  try { return localStorage.getItem(guardKey("post", receipt.name)) !== null; }
+  catch { return true; }
+}
+
+type DirectReview = { receipt: Receipt; canPost: boolean; stockVerified: boolean; explanation?: string; postingDate: ReactNode };
+type Props = {
   item?: InventoryRows["items"]; lockItem: (locked: boolean) => void; showReview: (reviewing: boolean) => void;
-}) {
+  directReview?: never;
+} | { directReview: DirectReview; item?: never; lockItem?: never; showReview?: never };
+
+export function NativeReceiptDraft({ item, lockItem, showReview, directReview }: Props) {
   const { t } = useTranslation();
   const label = (key: string, values?: Record<string, string>) => t(`receiptDraft.${key}`, values);
   const [company, setCompany] = useState("");
@@ -49,8 +80,13 @@ export function NativeReceiptDraft({ item, lockItem, showReview }: {
   const [busy, setBusy] = useState(false);
   const [feedback, setFeedback] = useState<Feedback>();
   const [draftUnknown, setDraftUnknown] = useState(false);
-  const [postBlocked, setPostBlocked] = useState<"unknown" | "rejected">();
-  const [receipt, setReceipt] = useState<Receipt>();
+  const [postBlocked, setPostBlocked] = useState<"unknown" | "rejected" | undefined>(() =>
+    directReview?.receipt.docstatus === 0 && hasPendingPost(directReview.receipt) ? "unknown" : undefined);
+  const [posting, setPosting] = useState(false);
+  const [stockVerified, setStockVerified] = useState(directReview?.stockVerified ?? false);
+  const [receipt, setReceipt] = useState<Receipt | undefined>(directReview?.receipt);
+  const [directDraftGuard, setDirectDraftGuard] = useState<"checking" | "blocked" | "clear">(
+    directReview?.receipt.docstatus === 0 && directReview.canPost ? "checking" : "clear");
   const inFlight = useRef(false);
   const life = useRef<AbortController>();
   const heading = useRef<HTMLHeadingElement>(null);
@@ -62,6 +98,7 @@ export function NativeReceiptDraft({ item, lockItem, showReview }: {
     return () => controller.abort();
   }, []);
   useEffect(() => {
+    if (directReview) return;
     const controller = new AbortController();
     void readReceiptOptions(company, controller.signal).then((next) => {
       if (controller.signal.aborted) return;
@@ -75,12 +112,20 @@ export function NativeReceiptDraft({ item, lockItem, showReview }: {
       }
     });
     return () => controller.abort();
-  }, [company, revision]);
+  }, [company, revision, directReview]);
+  useEffect(() => {
+    if (!directReview?.canPost || directReview.receipt.docstatus !== 0) return;
+    const controller = new AbortController();
+    void confirmDirectDraft(directReview.receipt, controller.signal).then((confirmed) => {
+      if (!controller.signal.aborted) setDirectDraftGuard(confirmed ? "clear" : "blocked");
+    });
+    return () => controller.abort();
+  }, [directReview]);
   useEffect(() => { if (receipt) heading.current?.focus(); }, [receipt?.name, receipt?.docstatus]); // focus only on step changes
   useEffect(() => { if (feedback) feedbackRef.current?.focus(); }, [feedback]);
   useEffect(() => { setQty(""); setRate(""); setWarehouse(""); }, [item?.item_code]);
-  useEffect(() => { lockItem(busy || draftUnknown || Boolean(receipt)); }, [busy, draftUnknown, receipt, lockItem]);
-  useEffect(() => { showReview(Boolean(receipt)); }, [receipt, showReview]);
+  useEffect(() => { lockItem?.(busy || draftUnknown || Boolean(receipt)); }, [busy, draftUnknown, receipt, lockItem]);
+  useEffect(() => { showReview?.(Boolean(receipt)); }, [receipt, showReview]);
 
   const currency = options?.companies.find(({ name }) => name === company)?.currency;
   const warehouses = options?.warehouses.filter((entry) => entry.company === company) ?? [];
@@ -140,6 +185,8 @@ export function NativeReceiptDraft({ item, lockItem, showReview }: {
         if (signal.aborted) return;
         if (persisted !== marker || localStorage.getItem(key) !== marker) { unknown(); return; }
         clear(key);
+        setStockVerified(true); // Successful create checks that there are no stock ledger entries.
+        setPostBlocked(hasPendingPost(result) ? "unknown" : undefined);
         setReceipt(result);
       } catch (error) { if (!signal.aborted) writeFailure(error, key, unknown); }
     });
@@ -155,10 +202,9 @@ export function NativeReceiptDraft({ item, lockItem, showReview }: {
         const marker = localStorage.getItem(key);
         if (draftUnknown || marker !== null) {
           setDraftUnknown(true);
-          if (!result || !marker?.startsWith("intent-v1:")) { setFeedback("draftUnknown"); return; }
-          const persisted = await draftFingerprint(result);
+          const verified = await matchesPendingDraft(key, marker, result, signal);
           if (signal.aborted) return;
-          if (persisted !== marker || localStorage.getItem(key) !== marker) { setFeedback("draftUnknown"); return; }
+          if (!verified || localStorage.getItem(key) !== marker) { setFeedback("draftUnknown"); return; }
         }
         if (!result) { setFeedback("notFound"); return; }
         if (result.currency !== currency) {
@@ -166,9 +212,8 @@ export function NativeReceiptDraft({ item, lockItem, showReview }: {
           return;
         }
         if (marker !== null) clear(key);
-        try { setPostBlocked(result.docstatus === 0 && localStorage.getItem(guardKey("post", result.name)) !== null
-          ? "unknown" : undefined); }
-        catch { setPostBlocked("unknown"); }
+        setPostBlocked(result.docstatus === 0 && hasPendingPost(result) ? "unknown" : undefined);
+        setStockVerified(false); // Exact-reference status does not verify an empty ledger for a draft.
         setDraftUnknown(false);
         setReceipt(result);
       } catch { if (!signal.aborted) setFeedback("unavailable"); }
@@ -176,11 +221,20 @@ export function NativeReceiptDraft({ item, lockItem, showReview }: {
   }
 
   function post() {
-    if (!receipt || receipt.docstatus !== 0 || !receipt.can_submit || postBlocked) return;
+    if (!receipt || receipt.docstatus !== 0 || !receipt.can_submit || postBlocked ||
+        directReview?.canPost === false || directDraftGuard !== "clear") return;
     void run(async (signal) => {
       const key = guardKey("post", receipt.name);
       const unknown = () => { setPostBlocked("unknown"); setFeedback("postUnknown"); };
+      try {
+        if (localStorage.getItem(draftKey(receipt)) !== null) { setDirectDraftGuard("blocked"); return; }
+      } catch {
+        setDirectDraftGuard("blocked");
+        setFeedback("storage");
+        return;
+      }
       if (!begin(key, unknown)) return;
+      setPosting(true);
       try {
         const result = await postReceipt(receipt);
         clear(key);
@@ -189,6 +243,8 @@ export function NativeReceiptDraft({ item, lockItem, showReview }: {
         if (signal.aborted) return;
         setPostBlocked("rejected");
         writeFailure(error, key, unknown);
+      } finally {
+        if (!signal.aborted) setPosting(false);
       }
     });
   }
@@ -210,33 +266,65 @@ export function NativeReceiptDraft({ item, lockItem, showReview }: {
     });
   }
 
-  const notice = feedback && <p ref={feedbackRef} tabIndex={-1} role="alert" className="pc-error">{label(feedback)}</p>;
+  function checkDraft() {
+    if (!receipt || receipt.docstatus !== 0) return;
+    void run(async (signal) => {
+      const confirmed = await confirmDirectDraft(receipt, signal);
+      if (signal.aborted) return;
+      setDirectDraftGuard(confirmed ? "clear" : "blocked");
+      if (!confirmed) setFeedback("draftUnknown");
+      if (hasPendingPost(receipt)) setPostBlocked("unknown");
+    });
+  }
+
+  const notice = feedback && <p ref={feedbackRef} tabIndex={-1} role="alert" className="pc-error">
+    {directReview && feedback === "draftUnknown" ? t("receiptList.draftUnconfirmed") : label(feedback)}
+  </p>;
   if (receipt) {
     const posted = receipt.docstatus === 1;
+    const unchanged = !posted && stockVerified && !posting && !postBlocked;
+    const disposition = t(posted ? "receiptList.postedReview" :
+      posting ? "receiptList.posting" : postBlocked === "unknown" ? "receiptList.postUnconfirmed" :
+        unchanged ? "receiptList.draftReview" : directReview?.canPost === false ? "receiptList.draftReadOnly" :
+          "receiptList.draftUnverified");
     const facts = [
-      ["receiptId", receipt.name], ["company", receipt.company], ["supplier", receipt.supplier],
-      ["reference", receipt.supplier_delivery_note], ["item", `${receipt.item_code} · ${receipt.stock_uom}`],
-      ["warehouse", receipt.warehouse], ["quantity", `${receipt.qty} ${receipt.stock_uom}`],
-      ["unitCost", `${receipt.currency} ${receipt.rate}`], ["net", `${receipt.currency} ${receipt.net_total}`],
-      ["total", `${receipt.currency} ${receipt.grand_total}`],
+      ["receiptDraft.item", receipt.item_code],
+      ["receiptDraft.warehouse", receipt.warehouse], ["receiptDraft.quantity", `${receipt.qty} ${receipt.stock_uom}`],
+      ["receiptList.unitCost", `${receipt.currency} ${receipt.rate}`],
+      ["receiptList.total", `${receipt.currency} ${receipt.grand_total}`],
     ] as const;
+    const metadata: Array<[string, ReactNode]> = [
+      ["receiptDraft.receiptId", receipt.name], ["receiptDraft.supplier", receipt.supplier],
+      ["receiptDraft.reference", receipt.supplier_delivery_note], ["receiptDraft.company", receipt.company],
+      ["receiptDraft.net", `${receipt.currency} ${receipt.net_total}`],
+      ...(directReview ? [["receiptList.postingDate", directReview.postingDate ?? t("receiptList.hidden")] as [string, ReactNode]] : []),
+    ];
     return <section className="pc-card" aria-label={label(posted ? "posted" : "review")}>
       <div className="pc-card__body pc-stack">
-        <h2 ref={heading} tabIndex={-1}>{label(posted ? "posted" : "review")}</h2>
-        {!posted && <p className="pc-note">{label("noStock")}</p>}
-        <dl className="receipt-draft-facts">
-          {facts.map(([key, value]) => <div key={key}><dt>{label(key)}</dt><dd><bdi>{value}</bdi></dd></div>)}
+        <h2 ref={heading} tabIndex={-1} aria-live="polite">{disposition}</h2>
+        {unchanged && !directReview && <p className="pc-note">{label("noStock")}</p>}
+        <dl className="receipt-draft-facts receipt-review-facts">
+          {facts.map(([key, value]) => <div key={key}><dt>{t(key)}</dt><dd><bdi>{value}</bdi></dd></div>)}
+        </dl>
+        <dl className="receipt-draft-facts receipt-review-meta">
+          {metadata.map(([key, value]) => <div key={key}><dt>{t(key)}</dt><dd><bdi>{value}</bdi></dd></div>)}
         </dl>
         {notice}
-        {!posted && !receipt.can_submit && <p className="pc-note">{label("cannotPost")}</p>}
+        {directReview?.explanation ? <p className="pc-note">{directReview.explanation}</p> :
+          !posted && !receipt.can_submit && <p className="pc-note">{label("cannotPost")}</p>}
+        {!posted && directDraftGuard === "checking" && <p role="status" className="pc-note">{t("receiptList.checkingDraft")}</p>}
+        {!posted && directDraftGuard === "blocked" && feedback !== "draftUnknown" && <p role="status" className="pc-note">
+          {t("receiptList.draftUnconfirmed")}
+        </p>}
         {!posted && postBlocked === "unknown" && !feedback && <p role="status" className="pc-note">{label("postUnknown")}</p>}
-        <div className="pc-row">
-          {posted ? <Button key="another" onClick={() => {
-            setReceipt(undefined); setPostBlocked(undefined); setReference(""); setQty(""); setRate("");
-          }}>{label("another")}</Button> :
-            postBlocked === "unknown" ? <Button key="check" disabled={busy} onClick={check}>{label("check")}</Button> :
-              !postBlocked && receipt.can_submit && <Button key="post" variant="primary" disabled={busy} onClick={post}>{label("post")}</Button>}
-        </div>
+        {posted ? !directReview && <div className="pc-row" key="done"><Button onClick={() => {
+          setReceipt(undefined); setPostBlocked(undefined); setDirectDraftGuard("clear"); setReference(""); setQty(""); setRate("");
+        }}>{label("another")}</Button></div> : <div className="pc-row" key="review-actions">
+          {directDraftGuard === "blocked" && <Button key="draft-check" disabled={busy} onClick={checkDraft}>{t("receiptList.checkDraft")}</Button>}
+          {postBlocked === "unknown" && <Button key="post-check" disabled={busy} onClick={check}>{label("check")}</Button>}
+          {!postBlocked && directDraftGuard === "clear" && directReview?.canPost !== false && receipt.can_submit &&
+            <Button key="post" variant="primary" disabled={busy} onClick={post}>{label("post")}</Button>}
+        </div>}
       </div>
     </section>;
   }
