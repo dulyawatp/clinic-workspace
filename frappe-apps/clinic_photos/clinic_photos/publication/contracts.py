@@ -156,6 +156,7 @@ class VisitBinding:
     encounter_creation: str | None
     grant_audit: str
     before_scope: BeforeScope | None = None
+    doctor_practitioner: str | None = None
 
     def __post_init__(self) -> None:
         for value in (self.appointment, self.patient, self.body_area, self.viewpoint,
@@ -165,7 +166,13 @@ class VisitBinding:
                 raise PublicationValidationError(SAFE_VALIDATION)
         if self.slot == "After":
             _forbid(self.before_scope)
-            for value in (self.encounter, self.encounter_creation):
+            if self.doctor_practitioner is not None:
+                _forbid(self.encounter)
+                _forbid(self.encounter_creation)
+                references = (self.doctor_practitioner,)
+            else:
+                references = (self.encounter, self.encounter_creation)
+            for value in references:
                 require_reference(value)
                 if not value.isprintable():
                     raise PublicationValidationError(SAFE_VALIDATION)
@@ -174,6 +181,7 @@ class VisitBinding:
                 raise PublicationValidationError(SAFE_VALIDATION)
             _forbid(self.encounter)
             _forbid(self.encounter_creation)
+            _forbid(self.doctor_practitioner)
         else:
             raise PublicationValidationError(SAFE_VALIDATION)
 

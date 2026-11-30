@@ -333,12 +333,15 @@ def test_contract_rejects_invalid_published_visit_reservation():
         )
 
 
-def test_pair_returns_both_and_rejects_mismatched_after(env):
+@pytest.mark.parametrize("save_encounter", [True, False])
+def test_pair_returns_both_to_same_visit_reader_and_rejects_mismatched_after(env, save_encounter):
     assert env.pair is not None
     before_key = env.pair.slot_key("A", "Before")
     after_key = env.pair.slot_key("A", "After")
     env.slot.name = env.slot.slot_key = before_key
-    after_binding = replace(env.binding, slot="After", encounter="E", encounter_creation="ec")
+    after_binding = replace(env.binding, slot="After", **(
+        {"encounter": "E", "encounter_creation": "ec"} if save_encounter else {"doctor_practitioner": "DR"}
+    ))
     after_slot = types.SimpleNamespace(**vars(env.slot))
     after_slot.name = after_slot.slot_key = after_key
     after_slot.slot, after_slot.operation, after_slot.photo = "After", "op2", "photo2"
@@ -359,9 +362,18 @@ def test_pair_returns_both_and_rejects_mismatched_after(env):
         after_slot if name == after_key else after_photo if name == "photo2"
         else after_file if name == "file2" else get_doc(dt, name, **kw))
     env.load.side_effect = lambda name: after_op if name == "op2" else env.operation
-    result = env.pair.read_pair("A")
+    # The later saved encounter's Same-visit reader passes its linked appointment.
+    later_encounter = types.SimpleNamespace(name="E", appointment="A", patient="P", practitioner="DR")
+    result = env.pair.read_pair(later_encounter.appointment)
+    assert result["before"]["photo"] == env.photo.name
+    assert result["before"]["file"] == env.file.name
     assert result["after"] == {"photo": "photo2", "file": "file2",
                                "body_area": "Arm", "viewpoint": "Front"}
+    assert all(call.args[0] != "Patient Encounter" for call in env.frappe.get_doc.call_args_list)
+    env.frappe.has_permission.side_effect = lambda dt, ptype, **kw: dt != "File"
+    with pytest.raises(PermissionError):
+        env.pair.read_pair(later_encounter.appointment)
+    env.frappe.has_permission.side_effect = None
     after_slot.viewpoint = "Side"
     after_op.request.visit_binding = replace(after_binding, viewpoint="Side")
     with pytest.raises(PermissionError):

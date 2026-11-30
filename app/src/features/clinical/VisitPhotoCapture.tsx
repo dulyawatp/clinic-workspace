@@ -67,11 +67,12 @@ export function ReceptionPhotoSteps({ consent, before }: { consent?: ReactNode; 
   );
 }
 
-export function VisitPhotoCapture({ target, activity, pair, intakeBefore }: {
+export function VisitPhotoCapture({ target, activity, pair, intakeBefore, allowAfter = false }: {
   target: VisitPhotoTarget;
   activity: ReturnType<typeof useVisitPhotoActivity>;
   pair?: Pair | null;
   intakeBefore?: ReactNode;
+  allowAfter?: boolean;
 }) {
   const { t } = useTranslation();
   const { authGeneration } = useSession();
@@ -170,8 +171,14 @@ export function VisitPhotoCapture({ target, activity, pair, intakeBefore }: {
   // Intake uses server capture eligibility; it does not need generic pair access.
   const slot = consentWritable && flags.has_active_consent && !upload
     ? intakeBefore !== undefined ? (flags.can_capture_before ? "Before" : null)
-      : pair && flags.can_capture_before && !pair.Before && !pair.After ? "Before"
-        : pair && flags.can_capture_after && target.encounter && pair.framing && !pair.After ? "After" : null
+      : pair && (!allowAfter || target.encounter) && flags.can_capture_before && !pair.Before && !pair.After ? "Before"
+        : allowAfter && flags.can_capture_after && pair?.Before && pair.framing && !pair.After ? "After" : null
+    : null;
+  const afterHint = allowAfter && consentWritable && pair && !pair.After && !upload && !slot
+    ? !flags.has_active_consent ? "workspace.visitPhotos.afterNeedsConsent"
+      : !pair.Before ? "workspace.visitPhotos.afterNeedsBefore"
+      : !pair.framing ? "workspace.visitPhotos.afterNeedsFraming"
+      : "workspace.visitPhotos.afterUnavailable"
     : null;
   const notice = data.notice && <p className="pc-note" role="status">{t(`workspace.visitPhotos.${data.notice}`)}</p>;
   const consentNotice = data.notice === "consentRecorded" || data.notice === "consentRevoked" || data.notice === "consentUnknown";
@@ -218,6 +225,7 @@ export function VisitPhotoCapture({ target, activity, pair, intakeBefore }: {
       {consent}
       {capture}
       {consentControls}
+      {afterHint && <p className="pc-note">{t(afterHint)}</p>}
       {captureForm}
     </div>
   );
@@ -299,7 +307,8 @@ function CaptureForm({ slot, framing, onCapture }: {
       </label>
       <small id={hint} className="pc-note">{t("workspace.visitPhotos.fileHint")}</small>
       {invalid && <p className="pc-note" role="alert">{t("workspace.visitPhotos.invalidForm")}</p>}
-      <div><Button size="sm" variant="primary" type="submit">{t("workspace.visitPhotos.save", { photo: label })}</Button></div>
+      <div><Button size="sm" variant="primary" type="submit">{slot === "After"
+        ? t("workspace.visitPhotos.uploadAfter") : t("workspace.visitPhotos.save", { photo: label })}</Button></div>
     </form>
   );
 }

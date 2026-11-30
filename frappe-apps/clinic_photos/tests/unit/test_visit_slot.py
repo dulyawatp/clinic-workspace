@@ -99,14 +99,17 @@ def install_before(env):
     )
 
 
-def test_after_matching_before_and_mismatches(env):
+@pytest.mark.parametrize("save_encounter", [True, False])
+def test_after_matching_before_and_mismatches(env, save_encounter):
     record, photo, file, operation, op_patch = install_before(env)
-    after = replace(env.binding, slot="After", encounter="E", encounter_creation="ec")
+    after = replace(env.binding, slot="After", **(
+        {"encounter": "E", "encounter_creation": "ec"} if save_encounter else {"doctor_practitioner": "DR"}
+    ))
     with op_patch:
         env.capture.check_slot_availability(after)
         for obj, field, value in (
             (record, "body_area", "Leg"), (record, "viewpoint", "Side"),
-            (record, "patient", "OTHER"), (photo, "patient_reference", "OTHER"),
+            (record, "appointment", "OTHER"), (record, "patient", "OTHER"), (photo, "patient_reference", "OTHER"),
             (file, "attached_to_name", "OTHER"), (operation, "state", "SUBMITTED"),
         ):
             old = getattr(obj, field)

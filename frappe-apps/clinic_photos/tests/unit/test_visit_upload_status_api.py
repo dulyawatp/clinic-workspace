@@ -68,6 +68,16 @@ def test_capture_passes_only_server_selected_role_to_intake(env):
         with pytest.raises(ValueError):
             env.api.capture({**payload, "production_role": "REC"})
 
+
+def test_capture_forwards_after_without_encounter(env):
+    payload = {"appointment": "APT", "slot": "After", "body_area": "Arm",
+               "viewpoint": "Front", "request_key": "visit-request-key-01", "image_base64": "encoded"}
+    with patch.object(env.api.photo_save, "require_production_workspace", return_value="DOC") as workspace, \
+         patch.object(env.api, "_stage_visit_upload") as stage:
+        assert env.api.capture(payload) == {"state": "pending"}
+        workspace.assert_called_once_with(frozenset({"DOC"}))
+        assert stage.call_args.args == (payload,)
+
 def test_reception_before_intake_denial_is_safe(env):
     payload = {"appointment": "APT", "slot": "Before", "body_area": "Arm",
                "viewpoint": "Front", "request_key": "visit-request-key-01", "image_base64": "encoded"}

@@ -91,14 +91,16 @@ def capture_options(payload=None, **extra):
                 selected_encounter.name if selected_encounter else None,
                 str(selected_encounter.creation) if selected_encounter else None,
                 str(appointment.creation), str(patient.creation), visit.active_grant_audit,
+                doctor_practitioner=getattr(appointment, "practitioner", None)
+                if slot == "After" and selected_encounter is None else None,
             )
             return True
         except Exception:
             return False
 
-    # After first preserves the native actor -> encounter -> visit lock order.
+    # After first preserves the native actor -> optional encounter -> visit lock order.
     after = False
-    if (workspace is None or workspace == "DOC") and active and encounter and before_slot and not after_slot:
+    if (workspace == "DOC" or (workspace is None and encounter)) and active and before_slot and not after_slot:
         try:
             projection = _read_pair(appointment.name)
             after = bool(projection["appointment"] == appointment.name and

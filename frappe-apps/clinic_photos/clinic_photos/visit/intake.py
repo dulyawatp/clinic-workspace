@@ -38,7 +38,7 @@ def stage_visit_upload(payload, *, on_created=None, production_role=None):
         raise PublicationValidationError("Invalid visit photo request")
     if production_role not in (None, "REC", "DOC", "ADM"):
         raise PublicationValidationError("Invalid visit photo request")
-    fields = _FIELDS | ({"encounter"} if payload["slot"] == "After" else set())
+    fields = _FIELDS | ({"encounter"} if payload["slot"] == "After" and "encounter" in payload else set())
     if set(payload) != fields:
         raise PublicationValidationError("Invalid visit photo request")
     for field in ("appointment", "body_area", "viewpoint"):
@@ -46,7 +46,7 @@ def stage_visit_upload(payload, *, on_created=None, production_role=None):
         if not value.isprintable():
             raise PublicationValidationError("Invalid visit photo request")
     validation.require_request_key(payload["request_key"])
-    if payload["slot"] == "After":
+    if "encounter" in payload:
         encounter_name = validation.require_reference(payload["encounter"])
         if not encounter_name.isprintable():
             raise PublicationValidationError("Invalid visit photo request")
@@ -74,6 +74,11 @@ def stage_visit_upload(payload, *, on_created=None, production_role=None):
         not visit.patient_creation or not visit.active_grant_audit):
         raise frappe.PermissionError("Visit photo capture is not permitted")
 
+    doctor_practitioner = None
+    if payload["slot"] == "After" and encounter is None:
+        doctor_practitioner = getattr(appointment, "practitioner", None)
+        if not doctor_practitioner:
+            raise frappe.PermissionError("Visit photo capture is not permitted")
     scope = None
     if payload["slot"] == "Before":
         if production_role == "REC":
@@ -89,6 +94,7 @@ def stage_visit_upload(payload, *, on_created=None, production_role=None):
         patient_creation=visit.patient_creation,
         encounter_creation=str(encounter.creation) if encounter else None,
         grant_audit=visit.active_grant_audit, before_scope=scope,
+        doctor_practitioner=doctor_practitioner,
     )
     request = SaveRequest(
         kind=VISIT_ORIGINAL_CREATE, request_key=payload["request_key"],

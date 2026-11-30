@@ -241,6 +241,8 @@ def _visit_json(binding: VisitBinding) -> str:
     value = asdict(binding)
     if binding.before_scope is None:
         del value["before_scope"]
+    if binding.doctor_practitioner is None:
+        del value["doctor_practitioner"]
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
 
 

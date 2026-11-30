@@ -540,6 +540,8 @@ class SubmittedDurabilityTests(unittest.TestCase):
                     changed = replace(binding, slot="Before", encounter=None, encounter_creation=None)
                 elif field == "encounter":
                     changed = replace(binding, encounter="ENC-2")
+                elif field == "doctor_practitioner":
+                    changed = replace(binding, encounter=None, encounter_creation=None, doctor_practitioner="DR")
                 elif field == "before_scope":
                     scope = contracts.BeforeScope(version=1, kind="REC",
                                                   clinic_date="2026-11-25", company="Clinic")

@@ -208,3 +208,72 @@ def test_current_db_role_revocation_overrides_cached_roles(visit):
     sql_call = visit.frappe.db.sql.call_args
     assert "for update" in sql_call.args[0].lower()
     assert sql_call.args[1] == ("doctor@example.test",)
+
+
+@pytest.fixture
+def appointment_after(visit):
+    from clinic_ui.runtime import production_site
+    from clinic_ui.runtime.frappe_gateway import Gateway
+
+    f = visit.frappe
+    f.local = types.SimpleNamespace(site="site")
+    f.conf = {"clinic_ui_production_read_enabled": True,
+              "clinic_ui_production_role_map": {"DOC": ["Clinic Doctor"]}}
+    site_config = dict(f.conf)
+    f.db.get_value.side_effect = lambda dt, user, fields, **kw: {
+        "name": user, "enabled": 1, "user_type": "System User",
+    } if isinstance(fields, (tuple, list)) else 1
+    f.get_roles.return_value = ["Physician", "Clinic Doctor"]
+    practitioner = types.SimpleNamespace(name="DR", user_id=f.session.user, status="Active")
+    get_doc = f.get_doc.side_effect
+    f.get_doc.side_effect = lambda dt, name, **kw: (
+        practitioner if dt == "Healthcare Practitioner" else get_doc(dt, name, **kw)
+    )
+    with patch.object(production_site, "enrolled", return_value=True) as enrolled, \
+         patch.object(Gateway, "setting", side_effect=site_config.get), \
+         patch.object(Gateway, "native_appointment_doctor_practitioner", return_value="DR") as resolve:
+        yield visit, practitioner, enrolled, resolve, site_config
+
+
+def test_appointment_only_after_checks_witness_and_locks_exact_practitioner(appointment_after):
+    visit, _, _, _, _ = appointment_after
+    after = replace(visit.binding, encounter=None, encounter_creation=None, doctor_practitioner="DR")
+    visit.capture.check_visit_authority(after)
+    visit.capture.state.has_checkin_witness.assert_called_once_with("A", "P")
+    assert [call.args for call in visit.frappe.get_doc.call_args_list] == [
+        ("Healthcare Practitioner", "DR"), ("Clinic Visit Photo Consent Audit", "G1"),
+    ]
+    assert visit.frappe.get_doc.call_args_list[0].kwargs["for_update"] is True
+
+
+@pytest.mark.parametrize("change", ["other_appointment", "other_practitioner", "other_user", "inactive",
+                                   "revoked_doc", "remapped_doc", "unenrolled", "missing_witness", "wrong_consent",
+                                   "reassigned_appointment_and_user"])
+def test_appointment_only_worker_revalidates_current_visit_and_actor(appointment_after, change):
+    visit, practitioner, enrolled, resolve, site_config = appointment_after
+    after = replace(visit.binding, encounter=None, encounter_creation=None, doctor_practitioner="DR")
+    visit.capture.check_visit_authority(after, publication=True)
+    if change == "other_appointment":
+        visit.appointment.name = "OTHER"
+    elif change == "other_practitioner":
+        resolve.return_value = "OTHER"
+    elif change == "other_user":
+        practitioner.user_id = "other@example.test"
+    elif change == "inactive":
+        practitioner.status = "Inactive"
+    elif change == "revoked_doc":
+        visit.frappe.get_roles.return_value = ["Physician"]
+    elif change == "remapped_doc":
+        site_config["clinic_ui_production_role_map"] = {"DOC": ["Other Doctor"]}
+    elif change == "unenrolled":
+        enrolled.return_value = False
+    elif change == "missing_witness":
+        visit.capture.state.has_checkin_witness.return_value = False
+    elif change == "wrong_consent":
+        visit.audit.appointment = "OTHER"
+    else:
+        visit.appointment.practitioner = resolve.return_value = practitioner.name = "OTHER"
+    visit.frappe.db.get_value.reset_mock()
+    with pytest.raises(PermissionError):
+        visit.capture.check_slot_availability(after, publication=True)
+    assert all(call.args[0] != visit.capture.SLOT for call in visit.frappe.db.get_value.call_args_list)

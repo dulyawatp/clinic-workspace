@@ -727,10 +727,11 @@ function LinkedVisit({ initial, appointmentRef, enrolledDoctor, annotationCallba
         procedures={<LinkedProcedures procedures={procedures} drafts={procedureDrafts} editable={!readOnly}
           appointmentRef={appointmentRef} visitScope={visitScope} locked={locked} onChange={setProcedureDrafts} />}
         photos={confirmedNativeAppointment
-           ? <NativeVisitPhotos source={{ appointment: context.appointment }} comparison
+           ? <NativeVisitPhotos source={{ appointment: context.appointment }} comparison allowAfter
             drawing={encounter?.docstatus === 0
               ? { callbacks: annotationCallbacks ?? nativeVisitAnnotationCallbacks, writesBlocked: locked } : undefined}
-            staffTarget={encounter?.docstatus === 0 ? { appointment: context.appointment, encounter: encounter.id } : undefined} />
+            staffTarget={(encounter === null && session?.user.roles.includes("DOC")) || encounter?.docstatus === 0
+              ? { appointment: context.appointment, ...(encounter && { encounter: encounter.id }) } : undefined} />
           : undefined}
         lab={<NativeLabReportPanel context={encounter
           ? { kind: "encounter", id: encounter.id }

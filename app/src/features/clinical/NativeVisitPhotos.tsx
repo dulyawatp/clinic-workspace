@@ -24,8 +24,9 @@ type Selection = { slot: VisitPhotoSlot; trigger: HTMLButtonElement };
 type Drawing = { callbacks: VisitAnnotationCallbacks; writesBlocked: boolean };
 type DrawingEntry = Drawing & { encounter: string };
 
-export function NativeVisitPhotos({ source, staffTarget, drawing, receptionIntake = false, comparison = false }: {
+export function NativeVisitPhotos({ source, staffTarget, drawing, receptionIntake = false, comparison = false, allowAfter = false }: {
   source: Source; staffTarget?: VisitPhotoTarget; drawing?: Drawing; receptionIntake?: boolean; comparison?: boolean;
+  allowAfter?: boolean;
 }) {
   const { t } = useTranslation();
   const { authGeneration, status, session } = useSession();
@@ -43,15 +44,16 @@ export function NativeVisitPhotos({ source, staffTarget, drawing, receptionIntak
   }
   return <VisitPhotoDisclosure key={JSON.stringify([authGeneration, source, target])} source={source}
     target={target} drawing={target?.encounter ? drawing : undefined} title={t("workspace.visitPhotos.open")}
+    allowAfter={allowAfter && doctor}
     comparison={comparison && doctor && session.mode === "live"} />;
 }
 
-function VisitPhotoDisclosure({ source, title, target, drawing, comparison }: {
-  source: Source; title: string; target?: VisitPhotoTarget; drawing?: Drawing; comparison: boolean;
+function VisitPhotoDisclosure({ source, title, target, drawing, comparison, allowAfter }: {
+  source: Source; title: string; target?: VisitPhotoTarget; drawing?: Drawing; comparison: boolean; allowAfter: boolean;
 }) {
   const [open, setOpen] = useState(false);
   return target
-    ? <StaffPhotoDisclosure target={target} drawing={drawing} comparison={comparison} title={title} />
+    ? <StaffPhotoDisclosure target={target} drawing={drawing} comparison={comparison} title={title} allowAfter={allowAfter} />
     : (
     <details className="visit-photo-disclosure" onToggle={(event) => setOpen(event.currentTarget.open)}>
       <summary>{title}</summary>
@@ -60,8 +62,8 @@ function VisitPhotoDisclosure({ source, title, target, drawing, comparison }: {
   );
 }
 
-function StaffPhotoDisclosure({ target, drawing, comparison, title }: {
-  target: VisitPhotoTarget; drawing?: Drawing; comparison: boolean; title: string;
+function StaffPhotoDisclosure({ target, drawing, comparison, title, allowAfter }: {
+  target: VisitPhotoTarget; drawing?: Drawing; comparison: boolean; title: string; allowAfter: boolean;
 }) {
   const [open, setOpen] = useState(false);
   // Activity contains only the existing session-scoped markers. Observe its
@@ -71,7 +73,7 @@ function StaffPhotoDisclosure({ target, drawing, comparison, title }: {
   useVisitAttachmentNavigation(false, Boolean(consent || upload?.state === "sending" || upload?.state === "checking"));
   return <details className="visit-photo-disclosure" onToggle={(event) => setOpen(event.currentTarget.open)}>
     <summary>{title}</summary>
-    {open && <StaffVisitPhotoPair target={target} drawing={drawing} comparison={comparison} activity={activity} />}
+    {open && <StaffVisitPhotoPair target={target} drawing={drawing} comparison={comparison} activity={activity} allowAfter={allowAfter} />}
   </details>;
 }
 
@@ -114,8 +116,9 @@ function ReceptionBeforePhoto({ appointment }: { appointment: string }) {
   </div>;
 }
 
-function StaffVisitPhotoPair({ target, drawing, comparison, activity }: {
+function StaffVisitPhotoPair({ target, drawing, comparison, activity, allowAfter }: {
   target: VisitPhotoTarget; drawing?: Drawing; comparison?: boolean; activity: ReturnType<typeof useVisitPhotoActivity>;
+  allowAfter: boolean;
 }) {
   const consentUncertain = Boolean(activity.data.consent) || activity.data.notice === "consentUnknown";
   return <VisitPhotoPair source={target} revision={activity.data.revision} includeFraming={Boolean(target.encounter) || comparison}
@@ -125,7 +128,7 @@ function StaffVisitPhotoPair({ target, drawing, comparison, activity }: {
     } : undefined}
     comparison={comparison}
     comparisonPaused={Boolean(activity.data.consent)} comparisonBlocked={activity.data.notice === "consentUnknown"}
-    actions={(pair) => <VisitPhotoCapture target={target} activity={activity} pair={pair} />} />;
+    actions={(pair) => <VisitPhotoCapture target={target} activity={activity} pair={pair} allowAfter={allowAfter} />} />;
 }
 
 function VisitPhotoPair({ source, revision = 0, includeFraming = false, actions, drawing,

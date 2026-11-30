@@ -38,7 +38,7 @@ def capture(payload=None, **extra):
         payload.get("slot") not in ("Before", "After")):
         raise frappe.ValidationError(SAFE_VALIDATION)
     fields = {"appointment", "slot", "body_area", "viewpoint", "request_key", "image_base64"}
-    if payload["slot"] == "After":
+    if payload["slot"] == "After" and "encounter" in payload:
         fields.add("encounter")
     if set(payload) != fields:
         raise frappe.ValidationError(SAFE_VALIDATION)

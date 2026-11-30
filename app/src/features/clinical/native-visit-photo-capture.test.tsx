@@ -418,13 +418,80 @@ it.each(["DOC", "REC"] as const)("offers After only to a doctor on the linked sa
   expect(screen.getByText("Left cheek")).toBeVisible();
   expect(screen.queryByRole("textbox", { name: "Body area" })).toBeNull();
   expect(screen.queryByRole("textbox", { name: "Viewpoint" })).toBeNull();
-  await user.click(screen.getByRole("button", { name: "Save After photo" }));
+  await user.click(screen.getByRole("button", { name: "Upload After photo" }));
   expect(await screen.findByText("Upload queued. Check status to confirm it was saved.")).toBeVisible();
   expect(captured).toHaveBeenCalledExactlyOnceWith({
     appointment, encounter, slot: "After", body_area: "Left cheek", viewpoint: "Front",
     request_key: expect.any(String), image_base64: "iVBORw0KGgoA",
   });
 });
+
+it.each(["eligible", "blocked", "no consent", "no Before", "no framing", "pair denied"] as const)(
+  "uses appointment-only After eligibility and same-visit metadata (%s)", async (scenario) => {
+    const checkedIn = "Checked In";
+    const lookedUp = vi.fn();
+    const pairRead = vi.fn();
+    const captured = vi.fn();
+    const clinicalWrite = vi.fn(() => new HttpResponse(null, { status: 403 }));
+    server.use(
+      http.get(`${rpc}clinic_ui.api.appointments.view`, () => reply({
+        workspace_patient_id: patientId, appointment_id: ref, appointment_date: "2026-11-20",
+        appointment_time: "09:30:00", status: checkedIn, modified: version,
+        can_reschedule: false, can_checkin: false, is_fixture: false, native_appointment_id: appointment,
+      })),
+      http.get(`${rpc}clinic_ui.api.encounters.open_for_appointment`, () => reply({
+        context: { appointment, patient: patientId, practitioner: "PRA", status: checkedIn },
+        encounter: null, notes: { state: "available", items: [], next_offset: null },
+        medications: { state: "available", complete: true, items: [] },
+      })),
+      http.post(`${rpc}clinic_ui.api.encounters.save_linked`, clinicalWrite),
+      http.post(`${rpc}clinic_ui.api.encounters.complete_linked`, clinicalWrite),
+      http.post(options, async ({ request }) => {
+        lookedUp(await payload(request));
+        return reply(flags(scenario !== "no consent", false, scenario !== "blocked"));
+      }),
+      http.post(`${photos}read_pair`, async ({ request }) => {
+        pairRead(await payload(request));
+        if (scenario === "pair denied") return new HttpResponse(null, { status: 403 });
+        return reply({ appointment, before: scenario === "no Before" ? null :
+          scenario === "no framing" ? { ...snapshot, viewpoint: "" } : snapshot, after: null });
+      }),
+      http.post(`${photos}read_image`, () => new HttpResponse(null, { status: 403 })),
+      http.post(`${upload}capture`, async ({ request }) => { captured(await payload(request)); return reply({ state: "pending" }); }),
+    );
+    setup("DOC", ROUTES.linkedVisit(ref));
+    await open();
+    const panel = within(screen.getByRole("region", { name: "Same-visit photos" }));
+    if (scenario === "eligible") {
+      const user = userEvent.setup();
+      await user.upload(await panel.findByLabelText("After photo file"), file());
+      expect(panel.getByText("Left cheek")).toBeVisible();
+      expect(panel.queryByRole("textbox", { name: "Body area" })).toBeNull();
+      await user.click(panel.getByRole("button", { name: "Upload After photo" }));
+      expect(await panel.findByText("Upload queued. Check status to confirm it was saved.")).toBeVisible();
+      expect(captured).toHaveBeenCalledExactlyOnceWith({
+        appointment, slot: "After", body_area: "Left cheek", viewpoint: "Front",
+        request_key: expect.any(String), image_base64: "iVBORw0KGgoA",
+      });
+    } else {
+      await panel.findByText({
+        blocked: "After photo upload is unavailable for this visit.",
+        "no consent": "Patient consent is required to upload an After photo.",
+        "no Before": "Add a Before photo for this visit before uploading an After photo.",
+        "no framing": "The Before photo needs a body area and viewpoint before you can upload an After photo.",
+        "pair denied": "Same-visit photo status is not available here.",
+      }[scenario]);
+      expect(panel.queryByLabelText("After photo file")).toBeNull();
+      if (scenario === "pair denied") {
+        expect(panel.queryByText(/add a before photo|body area and viewpoint/i)).toBeNull();
+      }
+      expect(captured).not.toHaveBeenCalled();
+    }
+    expect(pairRead).toHaveBeenCalledExactlyOnceWith({ appointment });
+    expect(lookedUp).toHaveBeenCalledExactlyOnceWith({ appointment });
+    expect(clinicalWrite).not.toHaveBeenCalled();
+  },
+);
 
 it("falls back to read-only photos when capture options are off", async () => {
   server.use(
@@ -471,7 +538,7 @@ it.each(["history", "other staff role"] as const)("makes no Reception-only read,
     setup("PHA");
     expect(await screen.findByRole("heading", { name: "Permission denied" })).toBeVisible();
   }
-  expect(screen.queryByRole("button", { name: /record consent|revoke consent|save (before|after)|check upload/i })).toBeNull();
+  expect(screen.queryByRole("button", { name: /record consent|revoke consent|save before|upload after|check upload/i })).toBeNull();
   expect(prohibited).not.toHaveBeenCalled();
 });
 

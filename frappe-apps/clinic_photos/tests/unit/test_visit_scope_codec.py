@@ -44,6 +44,35 @@ def test_legacy_bytes_digest_and_roundtrip_unchanged():
     assert decode(LEGACY).visit_binding == original
 
 
+def test_appointment_after_roundtrip_preserves_legacy_encounter_bytes_and_target():
+    old = binding(slot="After", encounter="E", encounter_creation="ec")
+    expected = LEGACY.replace('"slot":"Before"', '"slot":"After"').replace(
+        '"encounter":null,"encounter_creation":null', '"encounter":"E","encounter_creation":"ec"')
+    assert journal._visit_json(old) == expected
+    assert decode(expected).visit_binding == old
+    new = binding(slot="After", doctor_practitioner="DR")
+    assert decode(journal._visit_json(new)).visit_binding == new
+    assert contracts.visit_target_identity(old) == contracts.visit_target_identity(new)
+    assert journal.payload_digest(request(old)) != journal.payload_digest(request(new))
+    assert journal.payload_digest(request(new)) != journal.payload_digest(
+        request(replace(new, doctor_practitioner="OTHER")))
+
+
+@pytest.mark.parametrize("changes", [
+    {"slot": "After"},
+    {"slot": "After", "encounter": "E", "doctor_practitioner": "DR"},
+    {"slot": "After", "encounter_creation": "ec", "doctor_practitioner": "DR"},
+    {"slot": "After", "encounter": "E", "encounter_creation": "ec", "doctor_practitioner": "DR"},
+    {"slot": "After", "doctor_practitioner": None},
+    {"slot": "After", "doctor_practitioner": ""},
+    {"doctor_practitioner": "DR"},
+])
+def test_malformed_or_ambiguous_doctor_binding_fails_decode(changes):
+    row = json.loads(LEGACY)
+    row.update(changes)
+    with pytest.raises(journal.JournalIntegrityError):
+        decode(json.dumps(row, sort_keys=True, separators=(",", ":")))
+
 @pytest.mark.parametrize("kind,day,company", [
     ("REC", "2026-11-25", "Clinic"),
     ("non_REC", None, None),

@@ -23,7 +23,7 @@ def env():
     frappe.session = types.SimpleNamespace(user="doctor")
     frappe.local = types.SimpleNamespace(site="site.test")
     frappe.conf = {"clinic_visit_photos_enabled": True, "clinic_visit_photos_site": "site.test"}
-    appointment = types.SimpleNamespace(name="A", patient="P", creation="ac")
+    appointment = types.SimpleNamespace(name="A", patient="P", creation="ac", practitioner="DR")
     visit = types.SimpleNamespace(appointment_creation="ac", patient_creation="pc",
                                   active_grant_audit="grant", consent_granted=1)
     encounter = types.SimpleNamespace(name="E", creation="ec")
@@ -161,10 +161,20 @@ def test_after_locks_encounter_before_visit_and_uses_native_creation(env):
     env.actor.assert_called_once_with(doctor=True)
 
 
+def test_appointment_only_after_stamps_native_practitioner_without_loading_encounter(env):
+    assert env.intake.stage_visit_upload(payload(slot="After"), production_role="DOC") == "submitted"
+    binding = env.stage.call_args.args[0].visit_binding
+    assert (binding.appointment, binding.patient, binding.doctor_practitioner) == ("A", "P", "DR")
+    assert binding.encounter is binding.encounter_creation is None
+    env.frappe.get_doc.assert_not_called()
+    env.check.assert_called_once_with(binding)
+
+
 @pytest.mark.parametrize("change", [
     {"patient": "attacker"}, {"grant_audit": "attacker"}, {"storage_key": "bad"},
     {"filename": "patient.jpg"}, {"slot": "Before", "encounter": "E"},
-    {"slot": "After"}, {"appointment": " A"}, {"image_base64": "!!!"},
+    {"slot": "After", "encounter": None}, {"slot": "After", "encounter": ""},
+    {"slot": "After", "doctor_practitioner": "DR"}, {"appointment": " A"}, {"image_base64": "!!!"},
 ])
 def test_rejects_untrusted_shape_without_staging(env, change):
     with pytest.raises(PublicationValidationError):

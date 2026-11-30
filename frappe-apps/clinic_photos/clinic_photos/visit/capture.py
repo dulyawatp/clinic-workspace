@@ -38,6 +38,20 @@ def _require_publication_scope(binding, appointment):
         except Exception:
             _deny()
 
+
+def _require_appointment_doctor(appointment, practitioner_name, user):
+    """Verify locked assignment and a current native practitioner/user mapping."""
+    from clinic_ui.runtime.frappe_gateway import Gateway
+
+    if not practitioner_name or getattr(appointment, "practitioner", None) != practitioner_name:
+        _deny()
+    practitioner = frappe.get_doc("Healthcare Practitioner", practitioner_name, for_update=True)
+    if (practitioner.name != practitioner_name or practitioner.user_id != user or
+        practitioner.status != "Active" or
+        Gateway(frappe).native_appointment_doctor_practitioner(user) != practitioner_name):
+        _deny()
+
+
 def check_visit_authority(binding, *, publication=False):
     """Check visit, encounter and grant under locks in caller's transaction.
 
@@ -52,18 +66,25 @@ def check_visit_authority(binding, *, publication=False):
         binding.appointment, binding.patient, binding.slot, binding.encounter,
         binding.encounter_creation, binding.appointment_creation,
         binding.patient_creation, binding.grant_audit,
+        doctor_practitioner=binding.doctor_practitioner,
         publication_binding=binding if publication and binding.slot == "Before" else None,
     )
 
 
 def _check_visit_authority(appointment_name, patient, slot, encounter_name,
                            encounter_creation, appointment_creation, patient_creation,
-                           grant_audit, *, publication_binding=None):
+                           grant_audit, *, doctor_practitioner=None, publication_binding=None):
     """Shared authority checks using identities derived from native visit records."""
-    actor.require_visit_actor(doctor=slot == "After")
+    appointment_only = slot == "After" and encounter_name is None
+    if appointment_only:
+        if encounter_creation is not None or not doctor_practitioner:
+            _deny()
+        user = actor.require_visit_actor(doctor=True, enrolled_doctor=True)
+    else:
+        actor.require_visit_actor(doctor=slot == "After")
 
     encounter = None
-    if slot == "After":
+    if slot == "After" and not appointment_only:
         encounter = frappe.get_doc("Patient Encounter", encounter_name, for_update=True)
         if (encounter.name != encounter_name or
             str(encounter.creation) != encounter_creation or
@@ -81,12 +102,14 @@ def _check_visit_authority(appointment_name, patient, slot, encounter_name,
         _deny()
     if publication_binding is not None:
         _require_publication_scope(publication_binding, appointment)
+    if appointment_only:
+        _require_appointment_doctor(appointment, doctor_practitioner, user)
     if encounter and (
         not appointment.practitioner or not encounter.practitioner or
         encounter.practitioner != appointment.practitioner
     ):
         _deny()
-    if encounter and not state.has_checkin_witness(appointment_name, patient):
+    if slot == "After" and not state.has_checkin_witness(appointment_name, patient):
         _deny()
 
     audit = frappe.get_doc("Clinic Visit Photo Consent Audit", grant_audit, for_update=True)
