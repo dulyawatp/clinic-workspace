@@ -104,3 +104,10 @@ def history_photo_appointment(encounter_id=None, patient_ref=None):
     from clinic_ui.runtime.production_read_gateway import history_photo_appointment as project
 
     return project(Gateway(), encounter_id, patient_ref)
+
+
+@frappe.whitelist(methods=["POST"])
+def history_notes(encounter_id=None, patient_ref=None, offset=0):
+    from clinic_ui.runtime.production_read_gateway import history_notes as project
+
+    return project(Gateway(), encounter_id, patient_ref, offset)
