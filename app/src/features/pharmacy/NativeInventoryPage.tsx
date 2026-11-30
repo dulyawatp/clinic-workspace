@@ -89,7 +89,8 @@ function InventoryView({ kind }: { kind: InventoryKind }) {
               </span>,
               row.stock_uom,
               t(row.has_batch_no ? "inventoryRead.yes" : "inventoryRead.no"),
-              <div className="pc-stack">{recordStatus(row.disabled)}
+              <div className="pc-stack">
+                <div>{recordStatus(row.disabled)}</div>
                 {canOpenSetup && <div><Button size="sm" aria-label={t("productEdit.rowAction", { code: row.item_code })}
                   onClick={() => setEditCode(row.item_code)}>{t("productEdit.action")}</Button></div>}
               </div>,

@@ -50,6 +50,19 @@ for (const [width, locale] of [[390, "th"], [834, "en"], [1440, "en"]] as const)
     await page.goto(ROUTES.pharmacyItems);
     const action = words("Edit item", "แก้ไขสินค้า");
     const trigger = page.getByRole("button", { name: `${action} ${code}` });
+    const badge = page.getByText(words("Enabled", "เปิดใช้งาน"), { exact: true });
+    await expect(badge).toBeVisible();
+    await badge.scrollIntoViewIfNeeded();
+    await page.screenshot({ path: info.outputPath("stock-items-status.png"), animations: "disabled" });
+    const extraWidth = await badge.evaluate((element) => {
+      const label = document.createRange();
+      label.selectNodeContents(element);
+      const style = getComputedStyle(element);
+      const horizontalChrome = [style.paddingLeft, style.paddingRight, style.borderLeftWidth, style.borderRightWidth]
+        .reduce((total, value) => total + parseFloat(value), 0);
+      return element.getBoundingClientRect().width - label.getBoundingClientRect().width - horizontalChrome;
+    });
+    expect(extraWidth, "Status pill width should fit its label and padding").toBeLessThanOrEqual(1);
     await trigger.focus();
     await page.keyboard.press("Enter");
     const dialog = page.getByRole("dialog", { name: action });
