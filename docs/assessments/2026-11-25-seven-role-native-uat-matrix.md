@@ -269,3 +269,24 @@ These are applicability dispositions, not failed tests, implementation defects, 
 | Site owner | | | |
 | Clinical safety | | | |
 | UAT lead | | | |
+
+## Dated current-status addendum (2026-11-30; synthetic site `18093`)
+
+This addendum records current status only. It does not rewrite, supersede, or reclassify the historical evidence above, and it is not role, six-role, or clinical sign-off. Private evidence stays outside the repository; no credentials, patient details, or live identifiers are reproduced here.
+
+**Verified on `18093` (installed native Frappe/Marley, synthetic data only):**
+
+- **Doctor native submit, order/detail `00009`:** native submit of two medication orders and two service orders was verified, with a detail read of the submitted record. This is the Doctor order path only; it is not inventory, pharmacy dispensing, or billing acceptance.
+- **Doctor Clinical Note `00008` (ordinary Doctor, standard native Clinical Note permissions):** Read, Create, Write, reopen, and edit were verified for one fictional note. The encounter was unchanged. Git history for this path is `61dbd2e` (`fix(history): load readable notes for protected patient visits`). On the installed read, the two notes matched exactly. The disclosure was rendered locally only, so this does not evidence persisted disclosure state.
+- **Appointment `00008`:** the appointment is Closed, but the linked encounter remains draft. The After photo workflow was not live-verified end to end. Commit `a9b3463` (After upload without saving an encounter) is related source history only; it is not live evidence.
+
+**Still open (not passes):**
+
+- Wider sites: no inventory or site-by-site evidence has been collected beyond `18093`; the inventory of sites remains pending.
+- Inventory/pharmacy (PHA): batch/expiry, receipt, transfer, procurement, and dispense workflows remain unverified.
+- Exact invoice and receipt (CAS and Doctor billing): exact invoice totals and receipt output are not accepted on `18093`; the `18092` THB settlement remains disposable-only.
+- Manager and Administrator owner workflows: MGR reporting drilldowns and ADM setup/master-data workflows remain unverified; empty or unavailable screens are not passes.
+- Template bootstrap: site template bootstrap is not verified.
+- After photo full workflow on the `00008` appointment: not live-verified.
+
+**Acceptance boundary:** the items above are individually scoped to `18093` and the stated records. They do not establish installed-site acceptance on `18089`, parity across sites, or six-role UAT sign-off. Parity is not claimed between native and any prior proxy/fixture behavior.
