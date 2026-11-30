@@ -5,7 +5,7 @@ import { Link, Navigate, useBeforeUnload, useBlocker, useNavigate } from "react-
 import { ROUTES } from "../../app/routes";
 import { useSession } from "../../app/SessionProvider";
 import { VisitAttachmentNavigation, type VisitAttachmentState } from "../../app/visit-attachment-navigation";
-import { Badge, Button } from "../../design/components";
+import { Badge, Button, Drawer } from "../../design/components";
 import { formatDate } from "../../i18n/format";
 import { useLocale } from "../../i18n/LocaleProvider";
 import { type EncounterReadError, viewNativeEncounter } from "../../transport/native/encounter-read";
@@ -207,7 +207,7 @@ type NoteEdit = {
   rich?: { lines: NoteLine[]; baseline: string; html: string | null };
 };
 type Write = "save" | "submit";
-type Operation = Write | "check" | "notes" | "symptom";
+type Operation = Write | "note" | "check" | "notes" | "symptom";
 type Uncertain = { kind: "save" } | { kind: "submit"; outcome?: "rejected" | "acknowledged" };
 type Recovery = { unavailable: boolean; uncertain: Uncertain | null };
 
@@ -254,6 +254,7 @@ function LinkedVisit({ initial, appointmentRef, enrolledDoctor, annotationCallba
   const [record, setRecord] = useState(initial);
   const [clinical, setClinical] = useState<LinkedClinical>({});
   const [edit, setEdit] = useState<NoteEdit | null>(null);
+  const [noteError, setNoteError] = useState<"noteDenied" | "noteRejected" | null>(null);
   const [prescriptions, setPrescriptions] = useState<PrescriptionDraft[]>([]);
   const [procedureDrafts, setProcedureDrafts] = useState<ProcedureDraft[]>([]);
   const [attachments, setAttachments] = useState(() => new Map<string, VisitAttachmentState>());
@@ -278,6 +279,8 @@ function LinkedVisit({ initial, appointmentRef, enrolledDoctor, annotationCallba
   const readLifetime = useRef<AbortController | null>(null);
   const confirmLabel = useId();
   const notePrompts = useId();
+  const noteTrigger = useRef<HTMLButtonElement | null>(null);
+  const addNote = useRef<HTMLDivElement>(null);
   const confirmation = useRef<HTMLDivElement>(null);
   const patientHeading = useRef<HTMLHeadingElement>(null);
   const allowCanonicalReplace = useRef(false);
@@ -331,7 +334,16 @@ function LinkedVisit({ initial, appointmentRef, enrolledDoctor, annotationCallba
   const readLocked = Boolean(busy || uncertain || confirm);
   const locked = readLocked || recoveryUnavailable;
   const readOnly = completed || recoveryUnavailable;
-  const showEmptyComposer = !readOnly && notes.state === "available" && !notes.items.length && notes.next_offset === null;
+  const showEmptyComposer = !enrolledDoctor && !readOnly && notes.state === "available" && !notes.items.length && notes.next_offset === null;
+  const noteDialog = enrolledDoctor && edit !== null;
+  useEffect(() => {
+    if (noteDialog || busy || !noteTrigger.current) return;
+    const trigger = noteTrigger.current;
+    noteTrigger.current = null;
+    const fallback = addNote.current?.querySelector("button");
+    (trigger.isConnected && !trigger.disabled ? trigger :
+      fallback && !fallback.disabled ? fallback : patientHeading.current)?.focus();
+  }, [noteDialog, busy]);
   const hasClinicalChanges = Object.keys(clinical).length > 0;
   const dirty = hasClinicalChanges || edit !== null || prescriptions.length > 0 || procedureDrafts.length > 0;
   const attachmentStates = [...attachments.values()];
@@ -339,7 +351,7 @@ function LinkedVisit({ initial, appointmentRef, enrolledDoctor, annotationCallba
   const attachmentBusy = attachmentStates.some((state) => state.busy);
   const attachmentModal = attachmentStates.some((state) => state.modal);
   const attachmentBlocked = attachmentDirty || attachmentBusy;
-  const writeBusy = attachmentBusy || busy === "save" || busy === "submit" || busy === "symptom" || busy === "check";
+  const writeBusy = attachmentBusy || busy === "save" || busy === "submit" || busy === "note" || busy === "symptom" || busy === "check";
   const leavingUnsafe = dirty || attachmentDirty || writeBusy;
   const blocker = useBlocker(({ currentLocation, nextLocation }) =>
     leavingUnsafe && !allowCanonicalReplace.current &&
@@ -348,7 +360,7 @@ function LinkedVisit({ initial, appointmentRef, enrolledDoctor, annotationCallba
   useEffect(() => {
     if (blocker.state !== "blocked") return;
     // Drawing uses a modal dialog, so the inline encounter prompt would be inert.
-    if (attachmentModal) {
+    if (attachmentModal || noteDialog) {
       if (writeBusy) {
         window.alert(t("linkedWorkspace.leaveBusy"));
         blocker.reset();
@@ -361,19 +373,22 @@ function LinkedVisit({ initial, appointmentRef, enrolledDoctor, annotationCallba
       exitTrigger.current = focused instanceof HTMLElement ? focused : null;
       exitPrompt.current?.focus();
     }
-  }, [blocker, attachmentModal, writeBusy, t]);
+  }, [blocker, attachmentModal, noteDialog, writeBusy, t]);
   const medication = prescriptions.length ? prescriptionChange(prescriptions, medications) : null;
   const procedureAdditions = procedureDrafts.length ? procedureChange(procedureDrafts, procedures) : undefined;
   const noteChanged = edit && (edit.rich ? edit.rich.html !== null && edit.rich.html !== edit.rich.baseline :
     edit.text !== (edit.original ? noteContent(edit.original.text).text : ""));
+  const noteInput = noteChanged ? {
+    id: edit.original?.id ?? null, modified: edit.original?.modified ?? null,
+    text: edit.rich?.html ?? encodeNoteText(edit.text),
+  } : null;
+  const canSaveNote = noteDialog && savedDraft && notes.state === "available" &&
+    !locked && !attachmentBlocked && Boolean(noteInput && edit.text.trim());
   const saveInput: LinkedClinical = {
     ...clinical,
     ...(medication?.changes && { medications: medication.changes }),
     ...(procedureAdditions && { procedures: procedureAdditions }),
-    ...(noteChanged && { note: {
-      id: edit.original?.id ?? null, modified: edit.original?.modified ?? null,
-      text: edit.rich?.html ?? encodeNoteText(edit.text),
-    } }),
+    ...(!enrolledDoctor && noteInput && { note: noteInput }),
   };
   const cannotSave = medication?.invalid || procedureAdditions === null ||
     (encounter !== null && !hasClinicalChanges && !noteChanged && !medication?.changes && !procedureAdditions) ||
@@ -487,13 +502,15 @@ function LinkedVisit({ initial, appointmentRef, enrolledDoctor, annotationCallba
     }
   }
 
-  function persist(kind: Write) {
+  function persist(kind: Write | "note") {
     if (readOnly || uncertain || attachmentBlocked || (kind === "submit" && (!encounter || !canSubmit || dirty || !confirm))) return;
-    if (kind === "save" && (confirm || cannotSave || (noteChanged && notes.state !== "available"))) return;
-    const key = kind === "save" ? saveKey : submitKey;
+    if (kind === "save" && (noteDialog || confirm || cannotSave || (noteChanged && notes.state !== "available"))) return;
+    if (kind === "note" && (!canSaveNote || !noteInput || !encounter)) return;
+    const key = kind === "submit" ? submitKey : saveKey;
     if (!key) return;
     void run(kind, async (signal) => {
       setFeedback(null);
+      if (kind === "note") setNoteError(null);
       const currentRecovery = readRecovery(saveKey, submitKey);
       if (currentRecovery.unavailable || currentRecovery.uncertain) {
         setConfirm(false);
@@ -523,12 +540,23 @@ function LinkedVisit({ initial, appointmentRef, enrolledDoctor, annotationCallba
           }
           next = result.visit;
         } else {
-          next = await saveLinkedEncounter(appointmentRef, encounter?.modified ?? null, saveInput);
+          next = await saveLinkedEncounter(appointmentRef, encounter?.modified ?? null,
+            kind === "note" && noteInput ? { note: noteInput } : saveInput);
         }
         verifyIdentity(next);
         if (next.encounter?.docstatus !== (kind === "submit" ? 1 : 0)) throw invalidLinkedEncounter;
+        if (kind === "note" && next.encounter?.modified !== encounter?.modified) throw invalidLinkedEncounter;
         clearPending(key);
         if (signal.aborted) return;
+        if (kind === "note") {
+          // Note-only receipt refreshes the note list, never the encounter or
+          // the baseline of any other pending changes.
+          setRecord((current) => ({ ...current, notes: next.notes }));
+          setEdit(null);
+          setPageError(false);
+          setFeedback(next.notes.state === "available" ? "linkedEncounter.noteSaved" : "linkedEncounter.noteSavedWithoutList");
+          return;
+        }
         accept(next);
         if (kind === "save" && encounter) setFeedback("linkedEncounter.saved");
       } catch (error) {
@@ -538,6 +566,10 @@ function LinkedVisit({ initial, appointmentRef, enrolledDoctor, annotationCallba
         if (denied || rejected) clearPending(key);
         if (signal.aborted) return;
         setConfirm(false);
+        if (kind === "note" && (denied || rejected)) {
+          setNoteError(denied ? "noteDenied" : "noteRejected");
+          return;
+        }
         if (denied) {
           setFeedback("linkedEncounter.writeDenied");
           if (kind === "submit" && enrolledDoctor)
@@ -546,8 +578,9 @@ function LinkedVisit({ initial, appointmentRef, enrolledDoctor, annotationCallba
           setFeedback("linkedEncounter.writeRejected");
           if (kind === "submit") setRecovery({ unavailable: false, uncertain: { kind, outcome: "rejected" } });
         } else {
-          setRecovery({ unavailable: false, uncertain: { kind } });
-          await reconcile({ kind }, signal);
+          const pending: Uncertain = { kind: kind === "submit" ? "submit" : "save" };
+          setRecovery({ unavailable: false, uncertain: pending });
+          await reconcile(pending, signal);
         }
       }
     });
@@ -576,7 +609,7 @@ function LinkedVisit({ initial, appointmentRef, enrolledDoctor, annotationCallba
     });
   }
 
-  const leavePrompt = blocker.state === "blocked" && !attachmentModal &&
+  const leavePrompt = blocker.state === "blocked" && !attachmentModal && !noteDialog &&
     <div className="linked-visit-leave" role="group" aria-label={t("linkedWorkspace.leaveTitle")} ref={exitPrompt} tabIndex={-1}>
       <p>{t(writeBusy ? "linkedWorkspace.leaveBusy" : "linkedWorkspace.leaveHint")}</p>
       <div className="pc-row">
@@ -589,7 +622,7 @@ function LinkedVisit({ initial, appointmentRef, enrolledDoctor, annotationCallba
       </div>
     </div>;
 
-  if (uncertain) {
+  if (uncertain && !noteDialog) {
     const submitted = uncertain.kind === "submit" && uncertain.outcome === "acknowledged";
     if (submitted) return <>{leavePrompt}<SubmittedDetails refreshing={Boolean(busy)}
       refresh={() => void run("check", (signal) => reconcile(uncertain, signal))} /></>;
@@ -621,6 +654,24 @@ function LinkedVisit({ initial, appointmentRef, enrolledDoctor, annotationCallba
   const pendingMedications = confirm && canSubmit ? medications.items.filter((row) => !row.medication_request) : [];
   const pendingProcedures = confirm && canSubmit ? procedures.items.filter((row) => !row.issued) : [];
   const completeOrderDisplay = canReviewPrescriptions && canReviewProcedures;
+  const noteEditor = edit?.rich ? <FormattedNoteEditor lines={edit.rich.lines} disabled={locked} onChange={(value) => {
+    setEdit((previous) => previous?.rich ? {
+      ...previous, text: value?.text ?? previous.text, rich: { ...previous.rich, html: value?.html ?? null },
+    } : previous);
+  }} /> : <label className="pc-field">{t("workspace.narrative")}
+    <textarea rows={6} aria-describedby={noteDialog || !readOnly ? notePrompts : undefined}
+      value={edit?.text ?? ""} readOnly={recoveryUnavailable || (noteDialog && Boolean(uncertain))}
+      disabled={noteDialog ? Boolean(busy) : readLocked}
+      onChange={(event) => {
+        const text = event.target.value;
+        setEdit(showEmptyComposer && text === "" ? null : edit ? { ...edit, text } : { original: null, text });
+      }} />
+  </label>;
+  function closeNote() {
+    if (busy) return;
+    setEdit(null);
+    setNoteError(null);
+  }
   return (
     <VisitAttachmentNavigation.Provider value={recordAttachment}>
     <div className="visit-workspace visit-preview linked-visit">
@@ -669,7 +720,7 @@ function LinkedVisit({ initial, appointmentRef, enrolledDoctor, annotationCallba
         </div>}
         note={notes.state === "unavailable" ? <p className="pc-note">{t("workspace.savedNoteUnavailable")}</p> :
           <div className="visit-preview-stack">
-            {!readOnly && <>
+            {!enrolledDoctor && !readOnly && <>
               <p className="pc-note">{t("linkedEncounter.noteSaveHint")}</p>
               <p id={notePrompts} className="visit-preview-prompts">{t("workspace.notePrompts")}</p>
             </>}
@@ -682,10 +733,12 @@ function LinkedVisit({ initial, appointmentRef, enrolledDoctor, annotationCallba
                 {lines ? <FormattedNotePreview lines={lines} /> :
                   <p className="visit-linked-note-text">{content.text || t("linkedEncounter.noNoteText")}</p>}
                 {content.rich && !lines && <p className="pc-note">{t("linkedEncounter.formattedNote")}</p>}
-                {(!content.rich || lines) && !readOnly && <div>
-                  <Button variant="secondary" disabled={locked || edit !== null}
-                    onClick={() => {
+                {(!content.rich || lines) && !readOnly && (!enrolledDoctor || savedDraft) && <div>
+                  <Button variant="secondary" disabled={locked || (!enrolledDoctor && edit !== null)}
+                    onClick={(event) => {
                       const html = lines && serializeFormattedNote(lines);
+                      if (enrolledDoctor) noteTrigger.current = event.currentTarget;
+                      setNoteError(null);
                       setEdit(lines && html
                         ? { original: item, text: notePlainText(lines), rich: { lines, baseline: html, html } }
                         : { original: item, text: content.text });
@@ -699,20 +752,16 @@ function LinkedVisit({ initial, appointmentRef, enrolledDoctor, annotationCallba
             {notes.next_offset !== null && <div><Button variant="secondary" disabled={readLocked || edit !== null} onClick={loadNotes}>
               {t(busy === "notes" ? "common.loading" : "linkedEncounter.moreNotes")}
             </Button></div>}
-            {!completed && (edit || showEmptyComposer ? (
+            {enrolledDoctor ? !readOnly && (savedDraft
+              ? <div ref={addNote}><Button variant="secondary" disabled={locked} onClick={(event) => {
+                noteTrigger.current = event.currentTarget;
+                setNoteError(null);
+                setEdit({ original: null, text: "" });
+              }}>{t("linkedEncounter.addNote")}</Button></div>
+              : <p className="pc-note">{t("linkedEncounter.noteNeedsDraft")}</p>)
+              : !completed && (edit || showEmptyComposer ? (
               <div className="pc-field">
-                {edit?.rich ? <FormattedNoteEditor lines={edit.rich.lines} disabled={locked} onChange={(value) => {
-                  setEdit((previous) => previous?.rich ? {
-                    ...previous, text: value?.text ?? previous.text, rich: { ...previous.rich, html: value?.html ?? null },
-                  } : previous);
-                }} /> : <label>{t("workspace.narrative")}
-                  <textarea rows={6} aria-describedby={!readOnly ? notePrompts : undefined}
-                    value={edit?.text ?? ""} readOnly={recoveryUnavailable} disabled={readLocked}
-                    onChange={(event) => {
-                      const text = event.target.value;
-                      setEdit(showEmptyComposer && text === "" ? null : edit ? { ...edit, text } : { original: null, text });
-                    }} />
-                </label>}
+                {noteEditor}
                 {edit && !recoveryUnavailable &&
                   <div><Button variant="secondary" disabled={locked} onClick={() => setEdit(null)}>
                     {t("linkedEncounter.discardNote")}
@@ -741,7 +790,8 @@ function LinkedVisit({ initial, appointmentRef, enrolledDoctor, annotationCallba
         <div className={`linked-visit-actionbar${confirm || exitBlocked ? " linked-visit-actionbar--expanded" : ""}`}>
           {leavePrompt}
           {recoveryUnavailable && <p role="alert">{t("linkedEncounter.recoveryUnavailable")}</p>}
-          {feedback && <p role={feedback === "linkedEncounter.saved" ? "status" : "alert"}>{t(feedback)}</p>}
+          {feedback && <p role={feedback === "linkedEncounter.saved" || feedback === "linkedEncounter.noteSaved" ||
+            feedback === "linkedEncounter.noteSavedWithoutList" ? "status" : "alert"}>{t(feedback)}</p>}
           {!completed && attachmentBlocked && <p className="pc-note" id={`${confirmLabel}-attachment`}>
             {t("linkedWorkspace.finishAttachment")}
           </p>}
@@ -788,7 +838,7 @@ function LinkedVisit({ initial, appointmentRef, enrolledDoctor, annotationCallba
                 </p>}
               </div>
               <div className="pc-row">
-                <Button variant={canSubmit && !dirty ? "secondary" : "primary"} disabled={locked || cannotSave || attachmentBlocked}
+                <Button variant={canSubmit && !dirty ? "secondary" : "primary"} disabled={locked || noteDialog || cannotSave || attachmentBlocked}
                   aria-describedby={attachmentBlocked ? `${confirmLabel}-attachment` : undefined}
                   onClick={() => persist("save")}>{t(busy === "save" ? "linkedEncounter.saving" : "linkedEncounter.save")}</Button>
                 {savedDraft && <Button id={`${confirmLabel}-trigger`} variant={dirty || !canSubmit ? "secondary" : "primary"}
@@ -803,6 +853,36 @@ function LinkedVisit({ initial, appointmentRef, enrolledDoctor, annotationCallba
           </>}
         </div>
       )}
+      {noteDialog && encounter && <Drawer
+        title={t(edit.original ? "linkedEncounter.noteEditTitle" : "linkedEncounter.addNote")}
+        onClose={closeNote}
+        footer={<>
+          <Button variant="secondary" disabled={Boolean(busy)} onClick={closeNote}>{t("action.cancel")}</Button>
+          <Button variant="primary" type="submit" form={`${notePrompts}-form`} disabled={!canSaveNote}>
+            {t(busy === "note" ? "linkedEncounter.saving" : "linkedEncounter.saveNote")}
+          </Button>
+        </>}
+      >
+        <form id={`${notePrompts}-form`} className="visit-preview-stack" onSubmit={(event) => {
+          event.preventDefault();
+          persist("note");
+        }}>
+          <dl className="native-lab-facts">
+            <div><dt>{t("clinical.patient")}</dt><dd><bdi>{detail?.patientName ?? context.patient}</bdi></dd></div>
+            <div><dt>{t("clinical.encounterId")}</dt><dd><bdi>{encounter.id}</bdi></dd></div>
+          </dl>
+          <p id={notePrompts} className="visit-preview-prompts">{t("workspace.notePrompts")}</p>
+          {noteEditor}
+          {uncertain ? <>
+            <p className="pc-note" role="alert">{t("linkedEncounter.noteUnconfirmed")}</p>
+            <div><Button variant="secondary" disabled={Boolean(busy)}
+              onClick={() => void run("check", (signal) => reconcile(uncertain, signal))}>
+              {t(busy === "check" ? "common.loading" : "linkedEncounter.check")}
+            </Button></div>
+          </> : recoveryUnavailable ? <p className="pc-note" role="alert">{t("linkedEncounter.recoveryUnavailable")}</p>
+            : noteError && <p className="pc-note" role="alert">{t(`linkedEncounter.${noteError}`)}</p>}
+        </form>
+      </Drawer>}
     </div>
     </VisitAttachmentNavigation.Provider>
   );

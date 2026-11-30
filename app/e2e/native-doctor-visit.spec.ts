@@ -32,12 +32,31 @@ test.skip(process.env.VITE_CLINIC_NATIVE !== "1", "Requires native transport in 
 for (const [width, height, restricted] of [[1440, 900, false], [1024, 900, false], [390, 844, false], [390, 844, true]] as const) {
   test(`fictional Doctor ${restricted ? "restricted Treatment Plan" : "encounter and charges"} at ${width}px`, async ({ page, context, baseURL }, info) => {
     const calls: string[] = [];
+    const noteText = "Fictional note: reviewed gentle aftercare after the skin consultation.";
+    const noteRequest = "/api/method/clinic_ui.api.encounters.save_linked";
+    const projection = {
+      context: { appointment, patient: "FICTIONAL-SKIN-PATIENT", practitioner: "FICTIONAL-DOCTOR", status: "Closed" },
+      encounter: { id: encounter, modified: changedAt, docstatus: 0, symptoms: [], diagnoses: [] },
+      notes: { state: "available", items: [], next_offset: null },
+      medications: restricted ? { state: "unavailable", complete: false, items: [], display_items: [
+        { id: "FICTIONAL-PEARL-RX", medication: savedMedication, drug_code: savedStock },
+      ] } : { ...empty, items: rows },
+      procedures: { ...empty, items: [{ id: "FICTIONAL-PEARL-ROW", procedure: "Fictional Pearl Facial", issued: false }] },
+      can_issue: true,
+    };
     await context.addInitScript(() => localStorage.setItem("clinic.locale", "en"));
     await context.route((url) => /^https?:/.test(url.protocol) && url.origin !== baseURL, (route) => route.abort());
     await context.route("**/api/**", (route) => {
       const request = route.request();
       const url = new URL(request.url());
       calls.push(`${request.method()} ${url.pathname}`);
+      if (!restricted && request.method() === "POST" && url.pathname === noteRequest) {
+        expect(request.postDataJSON()).toEqual({ appointment_ref: appointment, expected_version: changedAt,
+          clinical: { note: { id: null, modified: null, text: noteText } } });
+        return route.fulfill({ json: { message: { ...projection, notes: { ...projection.notes,
+          items: [{ id: "FICTIONAL-NOTE", modified: changedAt, text: noteText }],
+        } } } });
+      }
       if (request.method() === "POST" && photoReads.includes(url.pathname)) {
         if (url.pathname === photoReads[0]) {
           return route.fulfill({ json: { message: { appointment, drawings_enabled: true,
@@ -66,16 +85,7 @@ for (const [width, height, restricted] of [[1440, 900, false], [1024, 900, false
             can_reschedule: false, can_checkin: false, is_fixture: false,
           } } });
         case "encounters.open_for_appointment":
-          return route.fulfill({ json: { message: {
-            context: { appointment, patient: "FICTIONAL-SKIN-PATIENT", practitioner: "FICTIONAL-DOCTOR", status: "Closed" },
-            encounter: { id: encounter, modified: changedAt, docstatus: 0, symptoms: [], diagnoses: [] },
-            notes: { state: "available", items: [], next_offset: null },
-            medications: restricted ? { state: "unavailable", complete: false, items: [], display_items: [
-              { id: "FICTIONAL-PEARL-RX", medication: savedMedication, drug_code: savedStock },
-            ] } : { ...empty, items: rows },
-            procedures: { ...empty, items: [{ id: "FICTIONAL-PEARL-ROW", procedure: "Fictional Pearl Facial", issued: false }] },
-            can_issue: true,
-          } } });
+          return route.fulfill({ json: { message: projection } });
         case "encounters.prescription_choices":
           return route.fulfill({ json: { message: { complete: true,
             items: url.searchParams.has("medication") ? [selectedStock] : [selectedMedication],
@@ -183,13 +193,26 @@ for (const [width, height, restricted] of [[1440, 900, false], [1024, 900, false
     await expect(review).toBeFocused();
 
     await page.getByRole("link", { name: "Assessment" }).click();
-    const note = page.getByRole("textbox", { name: "Visit narrative" });
-    await note.fill("Fictional note: reviewed gentle aftercare after the skin consultation.");
-    await page.getByRole("link", { name: "Treatment Plan" }).click();
-    await expect(page.getByRole("heading", { name: "Treatment Plan" })).toBeFocused();
-    await page.getByRole("link", { name: "Assessment" }).click();
-    await expect(note).toHaveValue(/reviewed gentle aftercare/);
-    await expect(review).toBeDisabled();
+    const addNote = page.getByRole("button", { name: "Add clinical note" });
+    await addNote.click();
+    const dialog = page.getByRole("dialog", { name: "Add clinical note" });
+    await expect(dialog.getByRole("button", { name: "Close" })).toBeFocused();
+    await page.keyboard.press("Escape");
+    await expect(addNote).toBeFocused();
+    await addNote.click();
+    await dialog.getByRole("textbox", { name: "Visit narrative" }).fill(noteText);
+    await expect(dialog.getByText(encounter, { exact: true })).toBeVisible();
+    const saveNote = dialog.getByRole("button", { name: "Save note" });
+    await expect(saveNote).toBeInViewport();
+    await expect(saveNote).toBeEnabled();
+    await page.screenshot({ path: info.outputPath("note-dialog.png"), animations: "disabled" });
+    await saveNote.click();
+    await expect(dialog).toHaveCount(0);
+    await expect(addNote).toBeFocused();
+    await expect(page.getByText("Note saved.", { exact: true })).toBeVisible();
+    await expect(page.getByText(noteText, { exact: true })).toBeVisible();
+    await expect(page).toHaveURL(new URL(visit, baseURL).href);
+    await expect(review).toBeEnabled();
     expect(calls.filter((call) => /billing|charge_detail/.test(call))).toEqual([]);
     await page.evaluate(() => scrollTo(0, 0));
     expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
@@ -224,8 +247,9 @@ for (const [width, height, restricted] of [[1440, 900, false], [1024, 900, false
     await expect(charges.getByText("Posted invoice details are unavailable from this page.")).toBeVisible();
     expect(await charges.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
     await charges.screenshot({ path: info.outputPath("visit-charges.png"), fullPage: true });
-    await expect(note).toHaveValue(/reviewed gentle aftercare/);
+    await expect(page.getByText(noteText, { exact: true })).toBeVisible();
+    expect(calls.filter((call) => call === `POST ${noteRequest}`)).toHaveLength(1);
     expect(calls.filter((call) => !call.startsWith("GET ")).every((call) =>
-      photoReads.some((path) => call === `POST ${path}`))).toBe(true);
+      [...photoReads, noteRequest].some((path) => call === `POST ${path}`))).toBe(true);
   });
 }

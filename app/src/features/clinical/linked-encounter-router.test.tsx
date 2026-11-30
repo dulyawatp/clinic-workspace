@@ -8,6 +8,7 @@ import { appRoutes } from "../../app/router";
 import { ROUTES } from "../../app/routes";
 import { useSession } from "../../app/SessionProvider";
 import { LOCALE_KEY } from "../../i18n/locale-storage";
+import { installDialogMethods } from "../../test/dialog";
 import { server } from "../../test/msw/server";
 import { NATIVE_BOOTSTRAP, nativeSession, postSpy } from "../../test/network-spy";
 import { renderWithDataRouter } from "../../test/render";
@@ -95,6 +96,7 @@ beforeEach(() => {
     http.get(APPOINTMENT_VIEW, () => reply(detail)),
     http.get(CHARGE_DETAIL, () => new HttpResponse(null, { status: 403 })),
   );
+  return installDialogMethods();
 });
 afterEach(() => {
   vi.unstubAllEnvs();
@@ -116,9 +118,7 @@ it("keeps a dirty fictional skin consultation draft open while charges use a sep
   });
   const user = userEvent.setup();
   const assessment = within(await screen.findByRole("region", { name: "Assessment" }));
-  await user.click(assessment.getByRole("button", { name: "Add clinical note" }));
-  const input = assessment.getByRole("textbox", { name: "Visit narrative" });
-  fireEvent.change(input, { target: { value: "Discussed gentle aftercare for a fictional skin consultation." } });
+  await user.click(assessment.getByRole("button", { name: "Remove Pain" }));
   await user.click(screen.getByRole("link", { name: "Treatment Plan" }));
   expect(screen.getByRole("heading", { name: "Treatment Plan" })).toHaveFocus();
   await user.click(screen.getByRole("link", { name: "Photos" }));
@@ -126,14 +126,14 @@ it("keeps a dirty fictional skin consultation draft open while charges use a sep
   await user.click(screen.getByRole("link", { name: "Labs" }));
   expect(screen.getByRole("heading", { name: "Lab Results" })).toHaveFocus();
   await user.click(screen.getByRole("link", { name: "Assessment" }));
-  expect(input).toHaveValue("Discussed gentle aftercare for a fictional skin consultation.");
+  expect(assessment.queryByRole("button", { name: "Remove Pain" })).not.toBeInTheDocument();
   const charges = screen.getByRole("link", { name: "Visit Charges (opens in a new tab)" });
   expect(charges).toHaveAttribute("href", ROUTES.visitCharges(APT));
   expect(charges).toHaveAttribute("target", "_blank");
   expect(charges).toHaveAttribute("rel", "noopener noreferrer");
   await user.click(charges);
   expect(router.state.location.pathname).toBe(ROUTES.visit(ENC));
-  expect(input).toHaveValue("Discussed gentle aftercare for a fictional skin consultation.");
+  expect(assessment.queryByRole("button", { name: "Remove Pain" })).not.toBeInTheDocument();
   expect(screen.queryByRole("region", { name: CHARGE_TITLE })).not.toBeInTheDocument();
   expect(billingReads).not.toHaveBeenCalled();
   expect(preview).not.toHaveBeenCalled();
@@ -142,7 +142,7 @@ it("keeps a dirty fictional skin consultation draft open while charges use a sep
   expect(screen.getByRole("group", { name: "Leave encounter?" })).toHaveFocus();
   await user.click(screen.getByRole("button", { name: "Stay on encounter" }));
   expect(history).toHaveFocus();
-  expect(input).toHaveValue("Discussed gentle aftercare for a fictional skin consultation.");
+  expect(assessment.queryByRole("button", { name: "Remove Pain" })).not.toBeInTheDocument();
 });
 
 it("links to distinct photo and lab headings in Thai", async () => {
@@ -2269,6 +2269,106 @@ const formattedNote = {
   ...note,
   text: '<div class="ql-editor read-mode"><h2>Plan</h2><p><strong>Return</strong> &nbsp;<em>soon</em>.</p><ul><li data-list="bullet"><span class="ql-ui" contenteditable="false"></span><u>Review</u></li></ul></div>',
 };
+it.each(["saved", "denied", "stale", "unknown"] as const)("keeps enrolled Save note isolated from dirty assessment and medication (%s)", async (outcome) => {
+  const write = vi.fn();
+  const updated = { ...note, modified: "2026-11-20 09:31:00.000001", text: "Updated note &lt; 3." };
+  const projected = { ...enrolledDraft, notes: { ...notes, items: [updated] } };
+  server.use(
+    http.get(`${METHOD}open_for_appointment`, () => reply(outcome === "unknown" && write.mock.calls.length ? projected : enrolledDraft)),
+    http.get(`${METHOD}prescription_choices`, () => choices([glow])),
+    http.post(`${METHOD}save_linked`, async ({ request }) => {
+      write(await request.json());
+      if (outcome === "unknown") return HttpResponse.error();
+      if (outcome !== "saved") return new HttpResponse(null, { status: outcome === "denied" ? 403 : 409 });
+      // Deliberately different unrelated projection; note-only receipt cannot rebase local edits.
+      return reply({ ...projected, medications: emptyMedications, encounter: { ...encounter, symptoms: ["Other"] } });
+    }),
+  );
+  const page = setupEnrolledIssuance();
+  const user = userEvent.setup();
+  await user.click(await screen.findByRole("button", { name: "Remove Pain" }));
+  await user.click(screen.getByRole("button", { name: "Add prescription" }));
+  const medication = within(screen.getByRole("group", { name: "New prescription 1" })).getByRole("searchbox", { name: "Medication" });
+  await user.click(medication);
+  await user.click(await screen.findByRole("button", { name: choiceText(glow) }));
+  const trigger = screen.getByRole("button", { name: "Edit note NOTE-1" });
+  await user.click(trigger);
+  const dialog = within(screen.getByRole("dialog", { name: "Edit note" }));
+  expect(dialog.getByText(PAT)).toBeVisible();
+  expect(dialog.getByText(ENC)).toBeVisible();
+  const input = dialog.getByRole("textbox", { name: "Visit narrative" });
+  expect(input).toHaveValue(note.text);
+  await user.clear(input);
+  await user.type(input, "Updated note < 3.");
+  await user.click(dialog.getByRole("button", { name: "Save note" }));
+  expect(write).toHaveBeenCalledExactlyOnceWith({
+    appointment_ref: REF, expected_version: VERSION,
+    clinical: { note: { id: note.id, modified: note.modified, text: updated.text } },
+  });
+  if (outcome === "saved") {
+    expect(await screen.findByText("Note saved.")).toBeVisible();
+    expect(screen.getByText("Updated note < 3.")).toBeVisible();
+    expect(trigger).toHaveFocus();
+  } else {
+    const message = {
+      denied: "You don’t have access to save this note.",
+      stale: "This note couldn’t be saved. Your text is still here.",
+      unknown: "Note save is not confirmed. Do not submit it again.",
+    }[outcome];
+    expect(await dialog.findByText(message)).toBeVisible();
+    expect(dialog.getByRole("textbox", { name: "Visit narrative" })).toHaveValue("Updated note < 3.");
+    if (outcome === "unknown") {
+      expect(dialog.getByRole("button", { name: "Save note" })).toBeDisabled();
+      await user.click(dialog.getByRole("button", { name: "Check encounter status" }));
+      expect(await dialog.findByText(message)).toBeVisible();
+      expect(write).toHaveBeenCalledTimes(1);
+    }
+    expect(screen.queryByText("Note saved.")).not.toBeInTheDocument();
+  }
+  expect(page.router.state.location.pathname + page.router.state.location.search).toBe(canonical);
+  expect(medication).toHaveAccessibleDescription(/Selected.*Fictional Glow Aftercare/);
+  expect(screen.queryByRole("button", { name: "Remove Pain" })).not.toBeInTheDocument();
+});
+
+it("does not start a note or create an encounter from an enrolled appointment-only visit", async () => {
+  const post = vi.fn();
+  server.use(
+    http.get(NATIVE_BOOTSTRAP, () => enrolledSession("DOC")),
+    http.get(`${METHOD}open_for_appointment`, () => reply({
+      ...draft, encounter: null, notes: { ...notes, items: [] },
+    })),
+    http.post(`${METHOD}save_linked`, post),
+  );
+  renderWithDataRouter(appRoutes, { initialEntries: [ROUTES.linkedVisit(REF)], role: "DOC", sessionMode: "live" });
+  expect(await screen.findByText("Save the draft before adding a note.")).toBeVisible();
+  expect(screen.queryByRole("button", { name: /add clinical note|save note/i })).not.toBeInTheDocument();
+  expect(post).not.toHaveBeenCalled();
+});
+
+it("does not treat identical note text as an enrolled create receipt or replay the request", async () => {
+  const text = "A note with an unknown outcome.";
+  const post = vi.fn(() => HttpResponse.error());
+  server.use(
+    http.get(`${METHOD}open_for_appointment`, () => reply(post.mock.calls.length ? {
+      ...enrolledDraft, notes: { ...notes, items: [note, { ...note, id: "NOTE-OTHER", text }] },
+    } : enrolledDraft)),
+    http.post(`${METHOD}save_linked`, post),
+  );
+  const { unmount } = setupEnrolledIssuance();
+  const user = userEvent.setup();
+  await user.click(await screen.findByRole("button", { name: "Add clinical note" }));
+  const dialog = within(screen.getByRole("dialog", { name: "Add clinical note" }));
+  await user.type(dialog.getByRole("textbox", { name: "Visit narrative" }), text);
+  await user.click(dialog.getByRole("button", { name: "Save note" }));
+  await dialog.findByText("Note save is not confirmed. Do not submit it again.");
+  expect(dialog.getByRole("textbox", { name: "Visit narrative" })).toHaveValue(text);
+  expect(screen.queryByText("Note saved.")).not.toBeInTheDocument();
+  unmount();
+  setupEnrolledIssuance();
+  expect(await screen.findByText("The save is not confirmed. Check the encounter status in Clinic before making further changes.")).toBeVisible();
+  expect(screen.queryByRole("button", { name: /save draft|save note/i })).not.toBeInTheDocument();
+  expect(post).toHaveBeenCalledTimes(1);
+});
 
 it.each([200, 403, 417])("edits a formatted note with its version and preserves unrelated marks (HTTP %s)", async (status) => {
   const save = vi.fn();
