@@ -180,20 +180,22 @@ class LinkedNoteSaveTests(unittest.TestCase):
         self.gateway._linked_map = draft.gateway._linked_map
         self.gateway._linked_fields = Mock()
 
-    def save(self, note_id="N1", version="n1", *, new_encounter=False):
+    def save(self, note_id="N1", version="n1", *, new_encounter=False,
+             clinical_fields=None, encounter_version="v1"):
         if not new_encounter:
             self.encounter.name, self.encounter.modified, self.encounter.creation = "ENC-1", "v1", "created"
         return save_locked_draft(
             self.gateway, self.appointment,
             None if new_encounter else self.encounter, self.context,
-            None if new_encounter else "v1",
-            {"note": {"id": note_id, "modified": version, "text": self.text}},
+            None if new_encounter else encounter_version,
+            {**(clinical_fields or {}),
+             "note": {"id": note_id, "modified": version, "text": self.text}},
         )
 
     def test_creates_note_with_mapped_native_links_and_preserves_formatted_text(self):
         self.note.patient, self.note.practitioner = "OTHER-PAT", "OTHER-DOC"
         self.note.reference_doc, self.note.reference_name = "Other DocType", "OTHER-ENC"
-        self.save(None, None, new_encounter=True)
+        self.save(None, None, new_encounter=True, clinical_fields={"symptoms": ["Pain"]})
         self.assertEqual((self.note.patient, self.note.practitioner,
                           self.note.reference_doc, self.note.reference_name, self.note.note),
                          ("PAT-1", "DOC-1", "Patient Encounter", "ENC-1", self.text))
@@ -201,9 +203,26 @@ class LinkedNoteSaveTests(unittest.TestCase):
         self.assertEqual(self.note.check_permission.call_args_list, [call("create"), call("read")])
         self.assertIn(call("Clinical Note", self.fields, "write"), self.gateway._linked_fields.call_args_list)
         self.assertIn(call("Clinical Note", self.fields, "read"), self.gateway._linked_fields.call_args_list)
+        self.assertEqual(self.encounter.operation, "insert")
+
+    def test_note_only_create_writes_no_encounter_fields_or_version(self):
+        self.encounter.submit_orders_on_save = 1
+        self.note.reference_name = "OTHER-ENC"
+        result = self.save(None, None)
+        self.assertIs(result, self.encounter)
+        self.assertEqual(result.modified, "v1")
+        self.assertEqual(result.submit_orders_on_save, 1)
+        self.assertFalse(hasattr(result, "operation"))
+        self.assertNotIn(call("Patient Encounter", ("submit_orders_on_save",), "write"),
+                         self.gateway._linked_fields.call_args_list)
+        self.assertEqual(self.note.reference_name, "ENC-1")
+        self.note.insert.assert_called_once_with()
 
     def test_updates_only_text_on_exact_locked_note(self):
-        self.save()
+        result = self.save()
+        self.assertIs(result, self.encounter)
+        self.assertEqual(result.modified, "v1")
+        self.assertFalse(hasattr(result, "operation"))
         self.frappe.get_doc.assert_called_once_with("Clinical Note", "N1", for_update=True)
         self.assertEqual((self.note.patient, self.note.practitioner,
                           self.note.reference_doc, self.note.reference_name, self.note.note),
@@ -212,6 +231,13 @@ class LinkedNoteSaveTests(unittest.TestCase):
         self.assertEqual(self.note.check_permission.call_args_list, [call("read"), call("write")])
         self.assertIn(call("Clinical Note", ("note",), "write"), self.gateway._linked_fields.call_args_list)
         self.frappe.new_doc.assert_not_called()
+
+    def test_mixed_save_persists_encounter_and_note(self):
+        result = self.save(clinical_fields={"symptoms": ["Pain"]})
+        self.assertEqual(result.modified, "v2")
+        self.assertEqual(result.symptoms, [{"complaint": "Pain"}])
+        self.assertEqual(result.operation, "save")
+        self.note.save.assert_called_once_with()
 
     def test_stale_or_mismatched_note_never_updates(self):
         for field, changed in (("modified", "stale"), ("name", "OTHER-NOTE"),
@@ -231,6 +257,22 @@ class LinkedNoteSaveTests(unittest.TestCase):
             self.save(new_encounter=True)
         self.assertFalse(hasattr(self.encounter, "operation"))
         self.frappe.new_doc.assert_not_called()
+
+    def test_note_only_create_without_existing_encounter_is_rejected(self):
+        with self.assertRaisesRegex(LinkedEncounterError, "stale encounter"):
+            self.save(None, None, new_encounter=True)
+        self.assertFalse(hasattr(self.encounter, "operation"))
+        self.frappe.new_doc.assert_not_called()
+
+    def test_stale_or_missing_encounter_version_blocks_note_only_writes(self):
+        for encounter_version in (None, "stale"):
+            for operation in ((None, None), ("N1", "n1")):
+                with self.subTest(encounter_version=encounter_version, operation=operation):
+                    with self.assertRaisesRegex(LinkedEncounterError, "stale encounter"):
+                        self.save(*operation, encounter_version=encounter_version)
+        self.assertFalse(hasattr(self.encounter, "operation"))
+        self.frappe.new_doc.assert_not_called()
+        self.frappe.get_doc.assert_not_called()
 
     def test_native_permission_denial_blocks_explicit_note_write(self):
         for action, permission in (("create", "create"), ("edit", "read"), ("edit", "write")):

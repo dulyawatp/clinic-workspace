@@ -29,8 +29,11 @@ def save_locked_draft(gateway, appointment_doc, encounter_doc, context,
         raise LinkedEncounterError("invalid clinical payload")
     _validate_note_operation(clinical)
     incoming_note = clinical.get("note")
+    note_only = set(clinical) == {"note"}
     if incoming_note is not None and incoming_note["id"] is not None and encounter_doc is None:
         raise LinkedEncounterError("stale note")
+    if note_only and encounter_doc is None:
+        raise LinkedEncounterError("stale encounter")
     if "medications" in clinical:
         operations = clinical["medications"]
         if not isinstance(operations, dict) or set(operations) != {"add", "edit"}:
@@ -109,6 +112,9 @@ def save_locked_draft(gateway, appointment_doc, encounter_doc, context,
             raise LinkedEncounterError("stale encounter")
         doc.check_permission("read")
         doc.check_permission("write")
+        if note_only:
+            gateway._save_locked_linked_note(context, doc.name, incoming_note)
+            return doc
     for key, table, child, field in (
         ("symptoms", "symptoms", "Patient Encounter Symptom", "complaint"),
         ("diagnoses", "diagnosis", "Patient Encounter Diagnosis", "diagnosis"),

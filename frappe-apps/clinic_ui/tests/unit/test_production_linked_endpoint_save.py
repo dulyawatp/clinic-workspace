@@ -53,16 +53,24 @@ class ProductionLinkedEndpointSaveTest(ProductionLinkedEndpointSaveBase):
         )
 
     def test_note_operations_reach_the_enrolled_locked_save_unchanged(self):
+        encounter = SimpleNamespace(name="ENC-1", modified="enc-v1", docstatus=0)
+        self.lock.return_value = (self.appointment, encounter)
+        self.save.return_value = encounter
+        self.projected["encounter"] = {"id": "ENC-1", "modified": "enc-v1", "docstatus": 0}
         for note_id, version in ((None, None), ("N1", "note-v1")):
             with self.subTest(note_id=note_id):
                 self.save.reset_mock()
+                self.project.reset_mock()
                 clinical = {"note": {"id": note_id, "modified": version,
                                      "text": '<div class="ql-editor read-mode"><p>One &amp; two</p></div>'}}
                 self.assertIs(linked_encounter.save_linked(
-                    self.gateway, {**self.payload, "clinical": clinical}
+                    self.gateway, {**self.payload, "expected_version": "enc-v1", "clinical": clinical}
                 ), self.projected)
                 self.save.assert_called_once_with(
-                    self.gateway, self.appointment, None, self.context, None, clinical
+                    self.gateway, self.appointment, encounter, self.context, "enc-v1", clinical
+                )
+                self.project.assert_called_once_with(
+                    self.gateway, self.context, "opaque", encounter
                 )
 
     def test_enrolled_prescription_choices_use_authenticated_visit_context(self):
