@@ -4,6 +4,16 @@
 configuration, a deployment, or a sign-off. The reference site remains
 interactive and blockers remain open. No production parity is claimed.
 
+## Default for every site: Physician clinical notes
+
+For existing and new sites in every environment, including UAT and production,
+the `Physician` role must be able to create, read, and edit `Clinical Note`
+records for assigned visits. Do not grant unrestricted access to all notes.
+Before signing off each site, verify with an ordinary Doctor that an assigned
+visit note can be added, reopened, and edited in Clinic, and that unrelated
+visit notes cannot be listed, opened, created, or edited through native access.
+Record the result per site; this checklist does not apply permissions.
+
 ## Reference identity and provenance
 
 The existing isolated SIT instructions pin the base image
