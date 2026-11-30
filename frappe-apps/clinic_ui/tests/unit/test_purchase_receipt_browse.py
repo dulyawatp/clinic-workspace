@@ -17,6 +17,7 @@ class PurchaseReceiptBrowseTest(unittest.TestCase):
         self.list_denied = set()
         self.doc_denied = set()
         self.user_denied = set()
+        native.matching = ["PR-1"]
         self.frappe.get_list.side_effect = self.get_list
         self.frappe.get_doc.side_effect = self.get_doc
         self.frappe.has_permission.side_effect = (
@@ -73,12 +74,15 @@ class PurchaseReceiptBrowseTest(unittest.TestCase):
     def detail(self, name):
         return purchase_receipt_browse.receipt_detail(self.native.gateway, {"name": name}, "token")
 
-    def assert_no_writes(self):
+    def assert_no_writes(self, *, allow_supplier_lock=False):
         for doc in self.docs.values():
             doc.insert.assert_not_called()
             doc.submit.assert_not_called()
         self.frappe.db.commit.assert_not_called()
-        self.assertFalse(any(event[0] in {"new", "insert", "post", "supplier_lock"} for event in self.native.events))
+        forbidden = {"new", "insert", "post"}
+        if not allow_supplier_lock:
+            forbidden.add("supplier_lock")
+        self.assertFalse(any(event[0] in forbidden for event in self.native.events))
 
     def test_list_search_scope_fields_and_page(self):
         for suffix in range(26):
@@ -285,6 +289,43 @@ class PurchaseReceiptBrowseTest(unittest.TestCase):
         self.assertIsNone(masked["summary"]["warehouse"])
         self.assertIsNone(masked["review"])
         self.assert_no_writes()
+
+    def test_delivery_conflict_preserves_selected_summary_and_blocks_submit(self):
+        initial = self.detail("PR-1")["review"]
+        self.assertTrue(initial["can_submit"])
+        sibling = self.add_receipt("PRIVATE-PR-2")
+        sibling.data["items"][0].warehouse = "PRIVATE-STORES"
+        self.native.matching = ["PR-1", "PRIVATE-PR-2"]
+        for status, hidden in ((0, False), (1, False), (1, True)):
+            with self.subTest(status=status, hidden=hidden):
+                sibling.data.docstatus = status
+                if hidden:
+                    self.doc_denied.add("PRIVATE-PR-2")
+                self.frappe.get_doc.reset_mock()
+                self.native.events.clear()
+                detail = self.detail("PR-1")
+                self.assertEqual(detail, {
+                    "summary": {
+                        "name": "PR-1", "docstatus": 0, "supplier": "Supplier",
+                        "supplier_delivery_note": "DN-1", "posting_date": "2026-11-30",
+                        "currency": "THB", "grand_total": 25,
+                        "warehouse": {"kind": "single", "name": "Stores"},
+                    },
+                    "review": None, "review_state": "unavailable",
+                })
+                receipts = [call.args for call in self.frappe.get_doc.call_args_list
+                            if call.args[0] == "Purchase Receipt"]
+                self.assertEqual(receipts, [("Purchase Receipt", "PR-1")])
+                self.assertNotIn("supplier_lock", [event[0] for event in self.native.events])
+                self.assertIn(("delivery_key", {
+                    "company": "Clinic", "supplier": "Supplier", "supplier_delivery_note": "DN-1",
+                }, False), self.native.events)
+        self.assert_no_writes()
+        self.frappe.get_doc.side_effect = self.native.get_doc
+        self.assertEqual(self.native.api.submit_receipt(
+            self.native.gateway, {"name": "PR-1", "version": initial["version"]}, "token",
+        ), {"code": "OPERATION_CONFLICT"})
+        self.assert_no_writes(allow_supplier_lock=True)
 
     def test_bad_inputs_and_missing_enrollment_cannot_browse(self):
         with self.assertRaises(fixtures.Denied):

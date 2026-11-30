@@ -169,16 +169,32 @@ def _named(gateway, name, *, lock=False):
     return doc
 
 
+def _lock_supplier(gateway, supplier):
+    # Supplier Delivery Note is not unique. Cooperating Clinic writers lock
+    # Supplier before taking any receipt locks.
+    if not gateway.frappe.db.get_value("Supplier", supplier, "name", for_update=True):
+        gateway.deny()
+
+
+def _delivery_names(frappe, key, *, lock=False):
+    return frappe.db.get_values(RECEIPT, key, "name", pluck=True, limit=2, for_update=lock)
+
+
+def _unique_delivery(frappe, reviewed, *, lock=False):
+    key = {field: reviewed[field] for field in DELIVERY_KEY}
+    # Include unreadable siblings in the uniqueness check; never load or
+    # disclose them. Only the selected exact receipt may satisfy it.
+    names = _delivery_names(frappe, key, lock=lock)
+    return len(names) == 1 and names[0] == reviewed["name"]
+
+
 def _delivery_matches(gateway, key, *, lock=False):
     frappe = gateway.frappe
     _require_choice(gateway, "Company", key["company"])
     _require_choice(gateway, "Supplier", key["supplier"])
     if lock:
-        # Supplier Delivery Note is not unique. Cooperating creates lock this
-        # Supplier before a current (not snapshot) read of the delivery key.
-        if not frappe.db.get_value("Supplier", key["supplier"], "name", for_update=True):
-            gateway.deny()
-    names = frappe.db.get_values(RECEIPT, key, "name", pluck=True, limit=2, for_update=lock)
+        _lock_supplier(gateway, key["supplier"])
+    names = _delivery_names(frappe, key, lock=lock)
     docs = [_named(gateway, name, lock=lock) for name in names]
     # The database collation may equate case variants. Never return a
     # different exact key; treat it as a conflict rather than authorizing a retry.
@@ -364,6 +380,17 @@ def submit_receipt(gateway, payload, csrf_token):
     frappe = _authorize(gateway, csrf_token)
     if set(payload) != {"name", "version"} or not all(_text(value) for value in payload.values()):
         _invalid(frappe)
+    # Only discover the lock key here. Re-read the receipt under lock before
+    # trusting its current key, state, permissions or review version.
+    initial = _named(gateway, payload["name"])
+    key = None
+    if initial.get("docstatus") == 0:
+        _require_visible_review(gateway, initial)
+        key = {field: initial.get(field) for field in DELIVERY_KEY}
+        if not all(_text(value) for value in key.values()):
+            _invalid(frappe)
+        _require_choice(gateway, "Supplier", key["supplier"])
+        _lock_supplier(gateway, key["supplier"])
     doc = _named(gateway, payload["name"], lock=True)
     reviewed = _review(gateway, doc)
     if reviewed["docstatus"] == 1:
@@ -373,9 +400,12 @@ def submit_receipt(gateway, payload, csrf_token):
     posting_date = str(doc.get("posting_date"))
     # ERPNext resets posting date/time to "now" during validation. Avoid
     # silently posting on a date different from the reviewed draft.
-    if payload["version"] != reviewed["version"] or posting_date != frappe.utils.nowdate():
+    if (key != {field: reviewed[field] for field in DELIVERY_KEY}
+            or payload["version"] != reviewed["version"] or posting_date != frappe.utils.nowdate()):
         return gateway.respond_write(409, {"code": "STALE_VERSION"})
     _require_post_inputs(gateway, reviewed)
+    if not _unique_delivery(frappe, reviewed, lock=True):
+        return gateway.respond_write(409, {"code": "OPERATION_CONFLICT"})
     _check_ledger(frappe, doc, posted=False)
     native.post_receipt(doc)
     doc = _named(gateway, reviewed["name"], lock=True)

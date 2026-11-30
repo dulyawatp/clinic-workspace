@@ -301,12 +301,60 @@ class PurchaseReceiptTest(unittest.TestCase):
         self.doc.submit.assert_not_called()
         version = self.api.status(self.gateway, {"name": "PR-1"}, "token")["version"]
         request = {"name": "PR-1", "version": version}
+        self.matching = ["PR-1"]
         result = self.api.submit_receipt(self.gateway, request, "token")
         self.assertEqual((result["docstatus"], result["can_submit"]), (1, False))
+        self.matching = ["PR-1", "PR-2"]
+        self.events.clear()
         self.assertEqual(result, self.api.submit_receipt(self.gateway, request, "token"))
         self.assertIn(("receipt", "PR-1", True), self.events)
+        self.assertNotIn("supplier_lock", [event[0] for event in self.events])
+        self.assertNotIn("delivery_key", [event[0] for event in self.events])
         self.doc.submit.assert_called_once_with()
         self.frappe.db.commit.assert_not_called()
+
+    def test_submit_locks_supplier_first_and_never_loads_conflicting_sibling(self):
+        self.other_doc = self.make_doc()
+        self.other_doc.data.name = "PR-2"
+        self.frappe.has_permission.side_effect = lambda _, ptype, **kw: kw.get("doc") is not self.other_doc
+        version = self.api.status(self.gateway, {"name": "PR-1"}, "token")["version"]
+        request = {"name": "PR-1", "version": version}
+        self.matching = ["PR-1", "PR-2"]
+        for status in (0, 1):
+            with self.subTest(status=status):
+                self.other_doc.data.docstatus = status
+                self.events.clear()
+                self.assertEqual(self.api.submit_receipt(self.gateway, request, "token"),
+                                 {"code": "OPERATION_CONFLICT"})
+                self.assertEqual(self.frappe.local.response["http_status_code"], 409)
+                self.assertEqual(self.events, [
+                    ("receipt", "PR-1", False), ("supplier_lock", "Supplier", True),
+                    ("receipt", "PR-1", True),
+                    ("delivery_key", {"company": "Clinic", "supplier": "Supplier",
+                                      "supplier_delivery_note": "DN-1"}, True),
+                ])
+                self.doc.submit.assert_not_called()
+                self.other_doc.submit.assert_not_called()
+        self.frappe.db.commit.assert_not_called()
+
+    def test_submit_rechecks_changed_delivery_identity_on_locked_reread(self):
+        self.doc.data.supplier = "Changed Supplier"
+        version = self.api.status(self.gateway, {"name": "PR-1"}, "token")["version"]
+        self.doc.data.supplier = "Supplier"
+        original_read = self.get_doc
+
+        def change_on_lock(doctype, name=None, **kwargs):
+            doc = original_read(doctype, name, **kwargs)
+            if doctype == "Purchase Receipt" and kwargs.get("for_update"):
+                doc.data.supplier = "Changed Supplier"
+            return doc
+
+        self.frappe.get_doc.side_effect = change_on_lock
+        self.assertEqual(self.api.submit_receipt(self.gateway, {"name": "PR-1", "version": version}, "token"),
+                         {"code": "STALE_VERSION"})
+        self.assertIn(("supplier_lock", "Supplier", True), self.events)
+        self.assertNotIn("delivery_key", [event[0] for event in self.events])
+        self.doc.submit.assert_not_called()
 
     def test_read_only_user_cannot_post_but_can_recover_submitted_by_name(self):
         self.frappe.has_permission.side_effect = lambda _, ptype, **kw: ptype == "read"
@@ -358,6 +406,7 @@ class PurchaseReceiptTest(unittest.TestCase):
         self.doc.insert.assert_not_called()
 
     def test_post_valuation_mismatch_raises_into_framework_rollback(self):
+        self.matching = ["PR-1"]
         original = self.get_values
 
         def broken_ledger(doctype, *args, **kwargs):
@@ -405,6 +454,7 @@ class PurchaseReceiptTest(unittest.TestCase):
         self.doc.submit.assert_not_called()
 
     def test_native_mid_submit_date_drift_raises_into_framework_rollback(self):
+        self.matching = ["PR-1"]
         review = self.api.status(self.gateway, {"name": "PR-1"}, "token")
         native_post = self.doc.submit.side_effect
 

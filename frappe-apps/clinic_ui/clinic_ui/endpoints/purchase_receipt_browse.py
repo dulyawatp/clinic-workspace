@@ -157,6 +157,8 @@ def _optional_review(gateway, doc, summary):
             )
         if review["can_submit"]:
             native._require_post_inputs(gateway, review, invalid=_unsupported)
+            if not native._unique_delivery(frappe, review):
+                return None, "unavailable"
         return review, "available"
     except _UnsupportedReview:
         return None, "unsupported"

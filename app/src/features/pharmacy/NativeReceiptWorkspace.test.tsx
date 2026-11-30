@@ -265,14 +265,18 @@ it("posts the same reopened ID and refreshes Drafts and Posted on return", async
   expect(await screen.findByRole("link", { name })).toBeVisible();
 });
 
-it("shows readable summary without review and never invents a post action", async () => {
+it.each([
+  ["unsupported", /outside Clinic’s posting workflow/],
+  ["unavailable", /Full review isn’t available here/],
+] as const)("keeps %s summary-only drafts visible without a post action", async (state, explanation) => {
   server.use(http.post(`${method}receipt_detail`, () => reply({
-    summary: { ...summary, warehouse: { kind: "multiple" } }, review: null, review_state: "unsupported",
+    summary: { ...summary, warehouse: { kind: "multiple" } }, review: null, review_state: state,
   })));
   open(`?receipt=${name}`);
   expect(await screen.findByRole("heading", { name: "Draft · Read-only" })).toBeVisible();
+  expect(screen.getByText(name)).toBeVisible();
   expect(screen.getByText("Multiple warehouses")).toBeVisible();
-  expect(screen.getByText(/outside Clinic’s posting workflow/)).toBeVisible();
+  expect(screen.getByText(explanation)).toBeVisible();
   expect(screen.queryByRole("button", { name: "Post receipt" })).not.toBeInTheDocument();
 });
 
