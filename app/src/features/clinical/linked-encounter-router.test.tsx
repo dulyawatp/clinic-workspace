@@ -867,11 +867,18 @@ it("enrolled issuance requires saving dirty edits and explicitly confirming mixe
   let current = enrolledDraft;
   const saved = vi.fn();
   const submitted = vi.fn();
+  const appointmentView = vi.fn(() => reply({ ...detail, status: "Closed", native_appointment_id: APT }));
+  const statusOnly = vi.fn(() => new HttpResponse(null, { status: 403 }));
+  const photoPair = vi.fn(() => new HttpResponse(null, { status: 403 }));
   const savedVersion = "FICTIONAL-AFTERCARE-SAVED";
   let release!: () => void;
   const pending = new Promise<void>((resolve) => { release = resolve; });
   server.use(
+    http.get(APPOINTMENT_VIEW, appointmentView),
     http.get(`${METHOD}open_for_appointment`, () => reply(current)),
+    http.get(`${METHOD}linked_status`, statusOnly),
+    http.get("/api/method/clinic_ui.api.lab_reports.list_for_encounter", () => new HttpResponse(null, { status: 403 })),
+    http.post("/api/method/clinic_photos.api.visit_photos.read_pair", photoPair),
     http.get(`${METHOD}procedure_choices`, () => choices([velvetMask])),
     http.post(`${METHOD}save_linked`, async ({ request }) => {
       saved(await request.json());
@@ -888,8 +895,17 @@ it("enrolled issuance requires saving dirty edits and explicitly confirming mixe
       return reply({ appointment: APT, encounter: ENC, docstatus: 1 });
     }),
   );
-  setupEnrolledIssuance();
+  const page = setupEnrolledIssuance();
   const user = userEvent.setup();
+  async function expectSubmittedDetails() {
+    expect(await screen.findByText("Submitted")).toBeVisible();
+    expect(screen.getAllByText("Issued")).toHaveLength(3);
+    expect(screen.getByText("FICTIONAL-GLOW-MEDICATION-REQUEST")).toBeVisible();
+    expect(screen.getByText(note.text)).toBeVisible();
+    expect(screen.queryByRole("button", { name: /save draft|review & submit|confirm submission|edit note|add clinical note|add prescription|add procedure/i })).not.toBeInTheDocument();
+    expect(await screen.findByText("You don’t have access to these lab reports.")).toBeVisible();
+    expect(await screen.findByText("View visit photos")).toBeVisible();
+  }
   try {
     const submit = await screen.findByRole("button", { name: "Review & submit" });
     expect(submit).toBeEnabled();
@@ -925,9 +941,18 @@ it("enrolled issuance requires saving dirty edits and explicitly confirming mixe
     expect(screen.queryByText("Submitted")).not.toBeInTheDocument();
     expect(screen.queryByText("Issued")).not.toBeInTheDocument();
     release();
-    expect(await screen.findByText("Submitted")).toBeVisible();
-    expect(screen.getAllByText("Issued")).toHaveLength(3);
-    expect(screen.getByText("FICTIONAL-GLOW-MEDICATION-REQUEST")).toBeVisible();
+    await expectSubmittedDetails();
+    page.unmount();
+    appointmentView.mockClear();
+    setupEnrolledIssuance();
+    await expectSubmittedDetails();
+    expect(appointmentView).toHaveBeenCalled();
+    expect(photoPair).not.toHaveBeenCalled();
+    await user.click(screen.getByText("View visit photos"));
+    expect(await screen.findByText("Same-visit photo status is not available here.")).toBeVisible();
+    expect(photoPair).toHaveBeenCalledTimes(1);
+    expect(statusOnly).not.toHaveBeenCalled();
+    expect(saved).toHaveBeenCalledTimes(1);
     expect(submitted.mock.calls).toEqual([[{
       appointment_ref: REF, encounter_id: ENC, expected_version: savedVersion,
     }]]);
