@@ -6,6 +6,7 @@ import { ROUTES } from "../../app/routes";
 import {
   readReceiptDetail, readReceipts, type ReceiptDetail, type ReceiptFilter, type ReceiptItem, type ReceiptPage, type ReceiptSummary,
 } from "../../transport/native/receipt-browse";
+import { type LotReceipt, readReceiptLotStatus, standaloneLotReceipt } from "../../transport/native/receipt-lots";
 import { NativeReceiptDraft } from "./NativeReceiptDraft";
 import { NativeReceiptItems } from "./NativeReceiptItems";
 import "./receipt-items.css";
@@ -211,12 +212,28 @@ function ReceiptList({ input, setInput, selection, setSelection, origin, remembe
 
 function ReceiptDetailView({ name, query }: { name: string; query: string }) {
   const { t, i18n } = useTranslation();
-  const [result, setResult] = useState<Read<ReceiptDetail>>("loading");
+  const [result, setResult] = useState<Read<ReceiptDetail & { lotReview?: LotReceipt; lotUnavailable?: boolean }>>("loading");
   const [revision, setRevision] = useState(0);
   const heading = useRef<HTMLHeadingElement>(null);
   useEffect(() => {
     const controller = new AbortController();
-    void readReceiptDetail(name, query, controller.signal).then((detail) => {
+    void readReceiptDetail(name, query, controller.signal).then(async (detail) => {
+      if (detail.lot_review_available === true && !controller.signal.aborted) {
+        try {
+          const lotReview = await readReceiptLotStatus({ name }, controller.signal);
+          if (!controller.signal.aborted) {
+            const item = detail.items.length === 1 ? detail.items[0] : undefined;
+            const matches = lotReview && standaloneLotReceipt(lotReview) &&
+              lotReview.docstatus === detail.summary.docstatus && item?.item_code === lotReview.item_code &&
+              item.qty === lotReview.qty && item.uom === lotReview.stock_uom &&
+              (detail.summary.posting_date === null || detail.summary.posting_date === lotReview.posting_date);
+            setResult(matches ? { ...detail, lotReview } : { ...detail, lotUnavailable: true });
+          }
+        } catch {
+          if (!controller.signal.aborted) setResult({ ...detail, lotUnavailable: true });
+        }
+        return;
+      }
       if (!controller.signal.aborted) setResult(detail);
     }).catch(() => {
       if (!controller.signal.aborted) setResult("unavailable");
@@ -224,7 +241,7 @@ function ReceiptDetailView({ name, query }: { name: string; query: string }) {
     return () => controller.abort();
   }, [name, query, revision]);
   useEffect(() => {
-    if (result === "unavailable" || (typeof result === "object" && !result.review)) heading.current?.focus();
+    if (result === "unavailable" || (typeof result === "object" && !result.review && !result.lotReview)) heading.current?.focus();
   }, [result]);
 
   function retry() {
@@ -240,9 +257,15 @@ function ReceiptDetailView({ name, query }: { name: string; query: string }) {
   </div></Card>;
 
   const { summary, items, review, review_state: state } = result;
+  if (result.lotReview) return <NativeReceiptDraft directReview={{
+    receipt: result.lotReview, canPost: result.lotReview.can_submit, stockVerified: false,
+    postingDate: dateValue(summary.posting_date),
+    itemIdentity: items[0] && <ItemIdentity item={items[0]} matches={items[0].matches_query} />,
+    onReload: retry,
+  }} />;
   const explanation = state !== "available" ? t(`receiptList.${state}Review`) : undefined;
   const reviewItem = items.length === 1 && items[0]?.item_code === review?.item_code ? items[0] : undefined;
-  if (review) return <NativeReceiptDraft directReview={{
+  if (review && !result.lotUnavailable) return <NativeReceiptDraft directReview={{
     receipt: review, canPost: state === "available", stockVerified: state === "available" || state === "stale",
     explanation, postingDate: dateValue(summary.posting_date),
     itemIdentity: reviewItem && <ItemIdentity item={reviewItem} matches={reviewItem.matches_query} />,
@@ -265,6 +288,9 @@ function ReceiptDetailView({ name, query }: { name: string; query: string }) {
         {items.map((item, index) => <ItemLine key={`${item.item_code}-${index}`} item={item} matches={item.matches_query} />)}
       </ul>
     </div>}
-    <p className="pc-note">{explanation ?? t("receiptList.unavailableReview")}</p>
+    {result.lotUnavailable ? <div className="pc-stack">
+      <p role="alert" className="pc-note">{t("receiptLots.unavailable")}</p>
+      <div><Button onClick={retry}>{t("action.retry")}</Button></div>
+    </div> : <p className="pc-note">{explanation ?? t("receiptList.unavailableReview")}</p>}
   </div></Card>;
 }

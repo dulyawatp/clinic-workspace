@@ -29,6 +29,7 @@ const detail = z.object({
   items: z.array(item.extend({ matches_query: z.boolean() })),
   review: receiptReview.nullable(),
   review_state: z.enum(["available", "stale", "unsupported", "unavailable"]),
+  lot_review_available: z.boolean().optional().catch(undefined),
 });
 
 export type ReceiptFilter = "all" | "draft" | "posted";

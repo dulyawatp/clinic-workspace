@@ -52,8 +52,11 @@ const receipt = {
 const submitted = { ...receipt, version: "posted-v2", docstatus: 1, can_submit: false };
 const reply = (message: unknown) => HttpResponse.json({ message });
 
-function options({ batch = 0, allowed = true, supplierCreation = false, suppliers = () => [input.supplier], findSuppliers = suppliers }: {
-  batch?: number; allowed?: boolean; supplierCreation?: boolean | null | object; suppliers?: () => string[]; findSuppliers?: () => string[];
+function options({ batch = 0, allowed = true, lotCapability, companies = [{ name: input.company, currency: "THB" }],
+  supplierCreation = false, suppliers = () => [input.supplier], findSuppliers = suppliers }: {
+  batch?: number; allowed?: boolean; lotCapability?: unknown;
+  companies?: Array<{ name: string; currency: string }>;
+  supplierCreation?: boolean | null | object; suppliers?: () => string[]; findSuppliers?: () => string[];
 } = {}) {
   server.use(
     http.get("/api/resource/Item", () => HttpResponse.json({ data: [{
@@ -61,10 +64,11 @@ function options({ batch = 0, allowed = true, supplierCreation = false, supplier
       stock_uom: "Box", has_batch_no: batch, disabled: 0, is_stock_item: 1,
     }] })),
     http.post(`${method}options`, () => reply({
-      companies: [{ name: input.company, currency: "THB" }], suppliers: suppliers().map((name) => ({ name })),
+      companies, suppliers: suppliers().map((name) => ({ name })),
       ...(supplierCreation !== false && { supplier_creation: supplierCreation === true
         ? { supplier_types: ["Company", "Individual"], default_supplier_type: "Company" } : supplierCreation }),
       items: [{ name: input.item_code, stock_uom: input.stock_uom }], can_create: allowed,
+      ...(lotCapability !== undefined && { can_assign_receipt_lots: lotCapability }),
       warehouses: [{ name: input.warehouse, company: input.company }, { name: "Other company stores", company: "Other" }],
     })),
     http.post(`${method}search_suppliers`, async ({ request }) => {
@@ -555,12 +559,130 @@ it.each(["normal", "lost draft", "lost post"] as const)("uses persisted receipt 
   expect(post).toHaveBeenCalledExactlyOnceWith({ name: receipt.name, version: receipt.version });
 });
 
-it("explains that the form does not support batch-tracked items", async () => {
-  options({ batch: 1 });
+it.each([undefined, false, "true"])("leaves the legacy batch-tracked item UX on an unverified gate (%s)", async (lotCapability) => {
+  options({ batch: 1, lotCapability });
+  const lookup = vi.fn();
+  server.use(http.post(`${method}lot_options`, () => { lookup(); return reply(null); }));
   open();
   await selectItem(userEvent.setup());
   expect(await screen.findByText(/batch-tracked items aren’t supported/i)).toBeVisible();
   expect(screen.queryByRole("button", { name: "Save draft for review" })).not.toBeInTheDocument();
+  expect(lookup).not.toHaveBeenCalled();
+});
+
+it("creates a standalone split only after explicit receipt save, with no implicit Batch writes", async () => {
+  options({ batch: 1, lotCapability: true });
+  const create = vi.fn();
+  const masterWrite = vi.fn();
+  const lot = { name: "LOT-A", expiry_date: "2030-03-01" };
+  server.use(
+    http.post(`${method}lot_options`, () => reply({ item_code: input.item_code, stock_uom: input.stock_uom,
+      has_more: false, lots: [lot] })),
+    http.post("/api/method/clinic_ui.api.receipt_batch_master.lots", () => HttpResponse.json({ code: "FORBIDDEN" }, { status: 403 })),
+    http.post("/api/method/clinic_ui.api.receipt_batch_master.create_lot", () => { masterWrite(); return reply(null); }),
+    http.post("/api/method/clinic_ui.api.receipt_batch_master.delete_lot", () => { masterWrite(); return reply(null); }),
+    http.post(`${method}save_lot_draft`, async ({ request }) => {
+      create(await request.json());
+      return reply({ ...receipt, posting_date: "2026-12-01", purchase_order: null, purchase_order_item: null, can_save: true,
+        lots: [{ batch_no: lot.name, qty: input.qty, expiry_date: lot.expiry_date }] });
+    }),
+  );
+  const user = userEvent.setup();
+  open();
+  await fillDraft(user);
+  expect(screen.getByRole("button", { name: "Save draft for review" })).toBeDisabled();
+  await user.click(screen.getByRole("button", { name: "Add lot" }));
+  expect(screen.queryByRole("button", { name: "Create lot" })).not.toBeInTheDocument();
+  await user.click(await screen.findByRole("button", { name: /LOT-A.*2030-03-01/ }));
+  expect(create).not.toHaveBeenCalled();
+  expect(screen.queryByRole("button", { name: "Create lot" })).not.toBeInTheDocument();
+  await user.click(screen.getByRole("button", { name: "Save draft for review" }));
+  expect(await screen.findByText("3 of 3 Box assigned")).toBeVisible();
+  expect(screen.getByText("01/12/2026")).toHaveAttribute("datetime", "2026-12-01");
+  expect(screen.getByText(receipt.name, { selector: "bdi" })).toBeVisible();
+  expect(create).toHaveBeenCalledExactlyOnceWith({ ...input, lots: [{ batch_no: lot.name, qty: 3 }] });
+  expect(masterWrite).not.toHaveBeenCalled();
+});
+
+function mockExistingLot() {
+  const lot = { name: "LOT-A", expiry_date: "2030-03-01" };
+  server.use(
+    http.post(`${method}lot_options`, () => reply({ item_code: input.item_code, stock_uom: input.stock_uom,
+      has_more: false, lots: [lot] })),
+    http.post("/api/method/clinic_ui.api.receipt_batch_master.lots", () => HttpResponse.json({ code: "FORBIDDEN" }, { status: 403 })),
+  );
+  return lot;
+}
+
+it("discards the old quantity, lot rows and delivery reference when switching companies", async () => {
+  options({ batch: 1, lotCapability: true, companies: [
+    { name: input.company, currency: "THB" }, { name: "Other", currency: "THB" },
+  ] });
+  mockExistingLot();
+  const saves = vi.fn();
+  server.use(http.post(`${method}save_lot_draft`, () => { saves(); return reply(null); }));
+  const user = userEvent.setup();
+  open();
+  const company = await screen.findByLabelText("Company", { exact: true });
+  await user.selectOptions(company, input.company);
+  await selectItem(user);
+  await enterDelivery(user);
+  await user.type(await screen.findByLabelText("Quantity (Box)"), "3");
+  await user.click(screen.getByRole("button", { name: "Add lot" }));
+  await user.click(await screen.findByRole("button", { name: /LOT-A.*2030-03-01/ }));
+  expect(screen.getByText("3 of 3 Box assigned")).toBeVisible();
+  await user.selectOptions(company, "Other");
+  expect(await screen.findByLabelText("Quantity (Box)")).toHaveValue(null);
+  expect(screen.getByLabelText("Delivery reference")).toHaveValue("");
+  expect(screen.getByText("0 of 0 Box assigned")).toBeVisible();
+  expect(screen.queryByText("LOT-A")).not.toBeInTheDocument();
+  expect(saves).not.toHaveBeenCalled();
+});
+
+it("shows delivery-key discovery read-only until an intentional exact open gets fresh authority", async () => {
+  options({ batch: 1, lotCapability: true });
+  const lot = mockExistingLot();
+  const writes = vi.fn();
+  const reads = vi.fn();
+  const discovered = { ...receipt, posting_date: "2026-12-01", purchase_order: null, purchase_order_item: null, can_save: true,
+    lots: [{ batch_no: lot.name, qty: input.qty, expiry_date: lot.expiry_date }] };
+  server.use(
+    http.get(NATIVE_BOOTSTRAP, () => reply({
+      mode: "live", sessionEpoch: "fictional-receive-epoch", csrfToken: "native-csrf",
+      user: { id: "fictional-staff", displayName: "Fictional Pharmacy", roles: ["PHA"] },
+      eligibleWorkspaces: ["PHA"], capabilities: {},
+    })),
+    http.post(`${method}save_lot_draft`, () => { writes(); return HttpResponse.error(); }),
+    http.post(`${method}lot_status`, async ({ request }) => {
+      const body = await request.json() as { name?: string };
+      reads(body);
+      return reply(body.name ? { ...discovered, version: "new-exact-version", can_save: false, can_submit: false } : discovered);
+    }),
+  );
+  const user = userEvent.setup();
+  open();
+  await fillDraft(user);
+  await user.click(screen.getByRole("button", { name: "Add lot" }));
+  await user.click(await screen.findByRole("button", { name: /LOT-A.*2030-03-01/ }));
+  await user.click(screen.getByRole("button", { name: "Save draft for review" }));
+  await screen.findByText(/draft save couldn’t be confirmed/i);
+  await user.click(screen.getByRole("button", { name: "Find receipt by delivery reference" }));
+  const openReceipt = await screen.findByRole("button", { name: "Open receipt" });
+  expect(screen.getByText(/Found receipt PR-FICTIONAL/)).toBeVisible();
+  expect(screen.getByText("01/12/2026")).toBeVisible();
+  expect(reads).toHaveBeenCalledExactlyOnceWith({
+    company: input.company, supplier: input.supplier, supplier_delivery_note: input.supplier_delivery_note,
+  });
+  expect(screen.queryByRole("button", { name: "Post receipt" })).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Edit lots" })).not.toBeInTheDocument();
+  await user.click(openReceipt);
+  expect(await screen.findByText("3 of 3 Box assigned")).toBeVisible();
+  expect(screen.getByText("01/12/2026")).toBeVisible();
+  expect(reads).toHaveBeenCalledTimes(2);
+  expect(reads).toHaveBeenLastCalledWith({ name: receipt.name });
+  expect(screen.queryByRole("button", { name: "Post receipt" })).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Edit lots" })).not.toBeInTheDocument();
+  expect(writes).toHaveBeenCalledTimes(1);
 });
 
 it("keeps a lost draft locked across remount and rejects a different delivery identity", async () => {

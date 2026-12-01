@@ -21,6 +21,7 @@ const options = z.object({
   suppliers_has_more: z.boolean().default(false),
   items: z.array(named.extend({ stock_uom: text })), warehouses: z.array(named.extend({ company: text })),
   can_create: z.boolean(),
+  can_assign_receipt_lots: z.boolean().optional().catch(undefined),
   supplier_creation: supplierCreation.nullish().catch(null),
 });
 export const receiptReview = z.object({
@@ -36,18 +37,26 @@ export type Delivery = Pick<Receipt, "company" | "supplier" | "supplier_delivery
 export type DraftInput = Delivery & Pick<Receipt, "item_code" | "stock_uom" | "warehouse" | "qty" | "rate">;
 
 export class ReceiptRequestError extends Error {
-  constructor(readonly kind: "unavailable" | "denied" | "rejected" | "conflict") { super(kind); }
+  constructor(readonly kind: "unavailable" | "denied" | "rejected" | "conflict",
+    readonly conflictCode?: "STALE_VERSION" | "OPERATION_CONFLICT") { super(kind); }
 }
 
-export async function requestReceipt<T>(action: string, body: object, schema: z.ZodType<T>, signal?: AbortSignal) {
+export async function requestReceipt<T>(action: string, body: object, schema: z.ZodType<T>, signal?: AbortSignal,
+  namespace: "purchase_receipts" | "receipt_batch_master" = "purchase_receipts") {
   const token = nativeCsrfToken();
   if (!token) throw new ReceiptRequestError("denied");
-  const response = await frappeRequest(`clinic_ui.api.purchase_receipts.${action}`, {
+  const response = await frappeRequest(`clinic_ui.api.${namespace}.${action}`, {
     method: "POST", headers: { "Content-Type": "application/json", [FRAPPE_CSRF_HEADER]: token },
     body: JSON.stringify(body), signal,
   });
   if (response.status === 401 || response.status === 403) throw new ReceiptRequestError("denied");
-  if (response.status === 409) throw new ReceiptRequestError("conflict");
+  if (response.status === 409) {
+    const body: unknown = await response.json().catch(() => null);
+    const issue = z.object({ code: z.enum(["STALE_VERSION", "OPERATION_CONFLICT"]) });
+    const code = issue.safeParse(body).data?.code ??
+      z.object({ message: issue }).safeParse(body).data?.message.code;
+    throw new ReceiptRequestError("conflict", code);
+  }
   if ([400, 417, 422].includes(response.status)) throw new ReceiptRequestError("rejected");
   if (!response.ok) throw new ReceiptRequestError("unavailable");
   const result = z.object({ message: schema }).safeParse(await response.json());

@@ -1,0 +1,93 @@
+.receipt-lots {
+  display: grid;
+  gap: var(--pc-sp-3);
+  padding-block: var(--pc-sp-3);
+  min-inline-size: 0;
+}
+
+.receipt-lots__heading,
+.receipt-lots__summary,
+.receipt-lots__actions {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: var(--pc-sp-2) var(--pc-sp-4);
+}
+
+.receipt-lots__heading {
+  justify-content: space-between;
+}
+
+.receipt-lots__heading h3,
+.receipt-lots__picker h4,
+.receipt-lots > h4 {
+  margin: 0;
+}
+
+.receipt-lots__summary {
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+.receipt-lots__rows {
+  display: grid;
+  list-style: none;
+  padding: 0;
+  margin: 0;
+}
+
+.receipt-lots__row {
+  display: grid;
+  gap: var(--pc-sp-2);
+  border-block-start: 1px solid var(--pc-border);
+  padding-block: var(--pc-sp-3);
+  min-inline-size: 0;
+}
+
+.receipt-lots__identity {
+  display: grid;
+  gap: var(--pc-sp-1);
+  overflow-wrap: anywhere;
+}
+
+.receipt-lots__fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 11rem), 1fr));
+  gap: var(--pc-sp-3);
+  align-items: start;
+}
+
+.receipt-lots .pc-field,
+.receipt-lots .pc-field input {
+  min-inline-size: 0;
+  max-inline-size: 100%;
+}
+
+@media (min-width: 48rem) {
+  .receipt-lots__fields .pc-field {
+    max-inline-size: 16rem;
+  }
+}
+
+.receipt-lots .pc-button {
+  max-inline-size: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-align: start;
+}
+
+.receipt-lots__picker {
+  display: grid;
+  gap: var(--pc-sp-3);
+  max-inline-size: 34rem;
+  min-inline-size: 0;
+  margin: 0;
+  padding: var(--pc-sp-3);
+  border: 1px solid var(--pc-border);
+  border-radius: var(--pc-radius-s);
+}
+
+.receipt-lots__picker legend {
+  font-weight: 700;
+  padding-inline: var(--pc-sp-1);
+}

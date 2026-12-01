@@ -1,0 +1,248 @@
+import { type ReactNode, useEffect, useId, useRef, useState } from "react";
+import { useTranslation } from "react-i18next";
+import { Button } from "../../design/components";
+import type { ReceiptBatchCreationPolicy } from "../../transport/native/receipt-batch-master";
+import { MAX_RECEIPT_LOTS } from "../../transport/native/receipt-lots";
+import "./receipt-lots.css";
+
+export type ReceiptLotChoice = { lot: string; expiry: string | null };
+export type LotAllocation = ReceiptLotChoice & { key: number; qty: string };
+export type LotWorkingCopy = { received: number; rows: LotAllocation[] };
+type LotSearchPage = { choices: ReceiptLotChoice[]; hasMore: boolean; mayHaveMore?: boolean };
+type LotLookup = (query: string, signal: AbortSignal) => Promise<LotSearchPage>;
+type Props = {
+  value: LotWorkingCopy; onChange: (value: LotWorkingCopy) => void;
+  stockUnit: string; receiveUnit: string; factor: number;
+  search: LotLookup; readOnly?: boolean; disabled?: boolean; onPicking?: (open: boolean) => void;
+  master?: {
+    readPolicy: (signal: AbortSignal) => Promise<ReceiptBatchCreationPolicy | undefined>;
+    create: (policy: ReceiptBatchCreationPolicy, choose: (lot: ReceiptLotChoice) => boolean, close: () => void) => ReactNode;
+    details: (lot: ReceiptLotChoice, close: () => void) => ReactNode;
+  };
+};
+
+function positive(n: number) { return Number.isFinite(n) && n > 0; }
+function equal(a: number, b: number) {
+  return Number.isFinite(a) && Number.isFinite(b) && Math.abs(a - b) <= Number.EPSILON * 16 * Math.max(Math.abs(a), Math.abs(b));
+}
+function assigned(rows: LotAllocation[]) {
+  return rows.reduce((sum, row) => sum + (positive(Number(row.qty)) ? Number(row.qty) : 0), 0);
+}
+export function canSaveReceiptLots(value: LotWorkingCopy, factor: number) {
+  return positive(factor) && positive(value.received) && value.rows.length > 0 && value.rows.length <= MAX_RECEIPT_LOTS &&
+    new Set(value.rows.map((row) => row.lot.trim())).size === value.rows.length &&
+    value.rows.every((row) => row.lot.trim() && positive(Number(row.qty))) &&
+    equal(assigned(value.rows), value.received * factor);
+}
+
+export function NativeReceiptLots({ value, onChange, stockUnit, receiveUnit, factor, search, readOnly, disabled,
+  master, onPicking }: Props) {
+  const { t, i18n } = useTranslation();
+  const copy = (key: string, data?: Record<string, string>) => t(`receiptLots.${key}`, data);
+  const id = useId();
+  const add = useRef<HTMLSpanElement>(null);
+  const focusAdd = () => add.current?.querySelector("button")?.focus();
+  const searchField = useRef<HTMLInputElement>(null);
+  const section = useRef<HTMLElement>(null);
+  const pendingFocus = useRef<string>();
+  const request = useRef<AbortController>();
+  const policyRequest = useRef<AbortController>();
+  const [adding, setAdding] = useState(false);
+  const [masterView, setMasterView] = useState<"create" | ReceiptLotChoice>();
+  const [query, setQuery] = useState("");
+  const [results, setResults] = useState<LotSearchPage>();
+  const [creationPolicy, setCreationPolicy] = useState<ReceiptBatchCreationPolicy>();
+  const [lookup, setLookup] = useState<"loading" | "failed">();
+  const [replacing, setReplacing] = useState<number>();
+  const [removed, setRemoved] = useState<{ row: LotAllocation; index: number }>();
+  const [reduce, setReduce] = useState(false);
+  useEffect(() => () => { request.current?.abort(); policyRequest.current?.abort(); }, []);
+  useEffect(() => {
+    if (adding && !masterView) searchField.current?.focus();
+  }, [adding, masterView]);
+  useEffect(() => {
+    if (!adding) return;
+    onPicking?.(true);
+    return () => onPicking?.(false);
+  }, [adding, onPicking]);
+  useEffect(() => {
+    if (pendingFocus.current) {
+      const fieldId = pendingFocus.current;
+      pendingFocus.current = undefined;
+      const field = document.getElementById(fieldId);
+      if (section.current?.contains(field)) field?.focus();
+    }
+  }, [value.rows]);
+
+  const canChange = !readOnly && positive(factor) && !disabled;
+  const editable = canChange && !masterView;
+  const limit = value.rows.length >= MAX_RECEIPT_LOTS;
+  const required = value.received * factor;
+  const total = assigned(value.rows);
+  const remaining = equal(total, required) ? 0 : required - total;
+  const format = new Intl.NumberFormat(i18n.language, { maximumSignificantDigits: 14 });
+  const qty = (n: number) => format.format(n);
+  const shown = (n: number) => String(Number(n.toPrecision(16)));
+  const units = { unit: stockUnit };
+  const expiryText = (expiry: string | null) => expiry ? copy("expiryValue", { expiry }) : copy("expiryUnavailable");
+  const canReduce = remaining > 0 && positive(total) &&
+    canSaveReceiptLots({ ...value, received: total / factor }, factor);
+
+  function update(rows: LotAllocation[], received = value.received) {
+    setReduce(false);
+    onChange({ rows, received });
+  }
+  function replace(key: number, next: LotAllocation) {
+    update(value.rows.map((row) => row.key === key ? next : row));
+  }
+  function nextKey() { return Math.max(0, removed?.row.key ?? 0, ...value.rows.map((row) => row.key)) + 1; }
+  function resetSearch() {
+    request.current?.abort();
+    setQuery(""); setResults(undefined); setLookup(undefined);
+  }
+  function open(key?: number) {
+    resetSearch(); setReplacing(key); setMasterView(undefined); setAdding(true); setCreationPolicy(undefined);
+    policyRequest.current?.abort();
+    if (master) {
+      const controller = new AbortController();
+      policyRequest.current = controller;
+      void master.readPolicy(controller.signal).then((policy) => {
+        if (!controller.signal.aborted) setCreationPolicy(policy);
+      }).catch(() => { /* Batch create is unavailable; lot selection is independent. */ });
+    }
+    void find("");
+    if (adding) searchField.current?.focus();
+  }
+  function choose(choice: ReceiptLotChoice) {
+    if (value.rows.some((row) => row.key !== replacing && row.lot === choice.lot)) return false;
+    const previous = value.rows.find((row) => row.key === replacing);
+    const key = previous?.key ?? nextKey();
+    const quantity = previous?.qty ?? (remaining > 0 ? shown(remaining) : "");
+    const row: LotAllocation = { ...choice, key, qty: quantity };
+    pendingFocus.current = `${id}-${key}-qty`;
+    if (previous) replace(key, row);
+    else update([...value.rows, row]);
+    if (choice.lot === removed?.row.lot) setRemoved(undefined);
+    policyRequest.current?.abort();
+    setAdding(false); setMasterView(undefined); resetSearch();
+    return true;
+  }
+  async function find(term: string) {
+    if (!canChange) return;
+    request.current?.abort();
+    const controller = new AbortController();
+    request.current = controller;
+    setLookup("loading"); setResults(undefined);
+    try {
+      const choices = await search(term.trim(), controller.signal);
+      if (!controller.signal.aborted) { setResults(choices); setLookup(undefined); }
+    } catch {
+      if (!controller.signal.aborted) setLookup("failed");
+    }
+  }
+  return <section ref={section} className="receipt-lots" aria-labelledby={`${id}-title`}>
+    <div className="receipt-lots__heading">
+      <h3 id={`${id}-title`}>{copy("title")}</h3>
+      {!readOnly && <span ref={add}><Button disabled={!editable || limit} onClick={() => open()}>{copy("add")}</Button></span>}
+    </div>
+    {!readOnly && limit && <p className="pc-note">{copy("allocationLimit", { count: String(MAX_RECEIPT_LOTS) })}</p>}
+    {positive(factor) ? <div className="receipt-lots__summary" role="status">
+      <strong>{copy("assigned", { ...units, assigned: qty(total), required: qty(required) })}</strong>
+      {remaining !== 0 && !readOnly && <span>{copy(remaining > 0 ? "remaining" : "over",
+        { ...units, qty: qty(Math.abs(remaining)) })}</span>}
+      {(factor !== 1 || receiveUnit !== stockUnit) &&
+        <span>{copy("conversion", { ...units, receiveUnit, factor: qty(factor) })}</span>}
+    </div> : <p className="pc-note">{copy("conversionUnknown")}</p>}
+    {value.rows.length > 0 && <ul className="receipt-lots__rows" aria-label={copy("title")}>
+      {value.rows.map((row, index) => {
+        const itemId = `${id}-${row.key}`;
+        const invalidQty = !positive(Number(row.qty));
+        return <li className="receipt-lots__row" key={row.key}>
+          <div className="receipt-lots__fields">
+            <div className="receipt-lots__identity" id={`${itemId}-lot`}>
+              <strong><bdi>{row.lot}</bdi></strong>
+              <span>{expiryText(row.expiry)}</span>
+            </div>
+            {readOnly ? <bdi>{qty(Number(row.qty))} {stockUnit}</bdi> :
+              <label className="pc-field">
+                <span className="pc-field__label">{copy("quantity", units)}</span>
+                <input id={`${itemId}-qty`} type="number" inputMode="decimal" min="0" step="any" value={row.qty}
+                  disabled={!editable}
+                  aria-invalid={invalidQty || undefined}
+                  aria-describedby={`${itemId}-lot${invalidQty ? ` ${itemId}-qty-error` : ""}`}
+                  onChange={(event) => replace(row.key, { ...row, qty: event.target.value })} />
+              </label>}
+          </div>
+          {!readOnly && <>
+            {invalidQty && <p id={`${itemId}-qty-error`} className="pc-note">{copy("positive")}</p>}
+            <div className="pc-row">
+              <Button variant="ghost" disabled={!editable} onClick={() => open(row.key)}>{copy("changeLot")}</Button>
+              <Button variant="ghost" disabled={!editable} onClick={() => {
+                setRemoved({ row, index });
+                update(value.rows.filter((other) => other.key !== row.key));
+                focusAdd();
+              }}>{copy("remove")}</Button>
+            </div>
+          </>}
+        </li>;
+      })}
+    </ul>}
+    {!readOnly && removed && <div className="receipt-lots__actions">
+      <span>{copy("removed", { lot: removed.row.lot || copy("newLot") })}</span>
+      <Button disabled={!editable} onClick={() => {
+        const rows = value.rows.slice();
+        rows.splice(removed.index, 0, removed.row);
+        update(rows);
+        setRemoved(undefined);
+        focusAdd();
+      }}>{copy("undo")}</Button>
+    </div>}
+    {!readOnly && canReduce && (reduce ?
+      <div className="receipt-lots__actions">
+        <span>{copy("reduceCheck", { qty: qty(total / factor), unit: receiveUnit })}</span>
+        <Button disabled={!editable} onClick={() => { update(value.rows, total / factor); focusAdd(); }}>{copy("reduceConfirm")}</Button>
+        <Button variant="ghost" onClick={() => setReduce(false)}>{t("action.cancel")}</Button>
+      </div> :
+      <div><Button variant="ghost" disabled={!editable} onClick={() => setReduce(true)}>
+        {copy("reduce", { qty: qty(total / factor), unit: receiveUnit })}
+      </Button></div>)}
+    {!readOnly && adding && master && masterView === "create" && creationPolicy?.current() &&
+      master.create(creationPolicy, choose, () => setMasterView(undefined))}
+    {!readOnly && adding && master && masterView && masterView !== "create" && master.details(masterView, () => {
+      setMasterView(undefined); void find(query);
+    })}
+    {!readOnly && adding && !masterView && <fieldset className="receipt-lots__picker" disabled={!editable}>
+      <legend>{copy(replacing === undefined ? "add" : "changeLot")}</legend>
+        <label className="pc-field">
+          <span className="pc-field__label">{copy("find")}</span>
+          <input type="search" ref={searchField} maxLength={140} value={query}
+            onKeyDown={(event) => { if (event.key === "Enter") { event.preventDefault(); if (query.trim()) void find(query); } }}
+            onChange={(event) => {
+              request.current?.abort(); setLookup(undefined); setResults(undefined); setQuery(event.target.value);
+            }} />
+        </label>
+        <div className="pc-row">
+          <Button disabled={!query.trim() || lookup === "loading"} onClick={() => { void find(query); }}>{copy("search")}</Button>
+          {master && creationPolicy?.current() &&
+            <Button variant="ghost" onClick={() => setMasterView("create")}>{copy("newLot")}</Button>}
+        </div>
+        {lookup && <p role={lookup === "failed" ? "alert" : "status"} className="pc-note">{copy(lookup)}</p>}
+        {results && results.choices.length > 0 && <ul className="receipt-item-results" aria-label={copy("results")}>
+          {results.choices.map((choice) => <li className="pc-row" key={choice.lot}>
+            <Button disabled={value.rows.some((row) => row.key !== replacing && row.lot === choice.lot)} onClick={() => choose(choice)}>
+              <bdi>{choice.lot}</bdi>{" · "}{expiryText(choice.expiry)}
+            </Button>
+            {master && <Button variant="ghost" aria-label={copy("detailsFor", { lot: choice.lot })}
+              onClick={() => setMasterView(choice)}>{copy("details")}</Button>}
+          </li>)}
+        </ul>}
+        {results && (results.hasMore || results.mayHaveMore) &&
+          <p role="status" className="pc-note">{copy(results.hasMore ? "narrow" : "partial")}</p>}
+        {results && !results.hasMore && !results.mayHaveMore && !results.choices.length &&
+          <p role="status" className="pc-note">{copy("noResults")}</p>}
+      <div><Button variant="ghost" onClick={() => {
+        policyRequest.current?.abort(); setAdding(false); resetSearch(); focusAdd();
+      }}>{copy("closePicker")}</Button></div>
+    </fieldset>}
+  </section>;
+}
