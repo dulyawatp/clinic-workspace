@@ -1,7 +1,7 @@
 import { http, HttpResponse } from "msw";
 import { expect, it, vi } from "vitest";
 import { server } from "../../test/msw/server";
-import { readNativeInventory } from "./inventory-read";
+import { readNativeInventory, searchReceivableItems } from "./inventory-read";
 
 const samples = {
   items: { name: "MED-1", item_code: "MED-1", item_name: "Paracetamol", stock_uom: "Tablet", disabled: 0, is_stock_item: 1, has_batch_no: 1 },
@@ -70,6 +70,32 @@ it("handles empty and sentinel pages", async () => {
   await expect(readNativeInventory("items", 0)).resolves.toEqual({ rows: [], hasMore: false });
   rows = Array.from({ length: 26 }, (_, i) => ({ ...samples.items, name: `MED-${i}`, item_code: `MED-${i}` }));
   await expect(readNativeInventory("items", 0)).resolves.toEqual({ rows: rows.slice(0, 25), hasMore: true });
+});
+
+it("queries item code equality for a setup handoff without broad LIKE", async () => {
+  const code = "BOX_%1";
+  const row = { ...samples.items, name: code, item_code: code };
+  let query: URLSearchParams | undefined;
+  server.use(http.get("http://localhost:5173/api/resource/Item", ({ request }) => {
+    query = new URL(request.url).searchParams;
+    return HttpResponse.json({ data: [row] });
+  }));
+  await expect(searchReceivableItems(code, new AbortController().signal, { exactCode: true }))
+    .resolves.toEqual({ rows: [row], hasMore: false });
+  expect(JSON.parse(query!.get("filters")!)).toEqual({ is_stock_item: 1, disabled: 0, item_code: code });
+  expect(query!.has("or_filters")).toBe(false);
+});
+
+it("keeps normal receipt search on item code or name LIKE", async () => {
+  let query: URLSearchParams | undefined;
+  server.use(http.get("http://localhost:5173/api/resource/Item", ({ request }) => {
+    query = new URL(request.url).searchParams;
+    return HttpResponse.json({ data: [samples.items, { ...samples.items, disabled: 1 }] });
+  }));
+  await expect(searchReceivableItems("Para", new AbortController().signal))
+    .resolves.toEqual({ rows: [samples.items], hasMore: false });
+  expect(JSON.parse(query!.get("filters")!)).toEqual({ is_stock_item: 1, disabled: 0 });
+  expect(JSON.parse(query!.get("or_filters")!)).toEqual([["item_code", "like", "%Para%"], ["item_name", "like", "%Para%"]]);
 });
 
 it.each([401, 403])("maps HTTP %i to permission", async (status) => {

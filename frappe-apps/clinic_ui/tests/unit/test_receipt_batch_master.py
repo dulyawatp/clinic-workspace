@@ -56,6 +56,7 @@ class Linked(Exception):
 TOKEN = "token"
 ITEM = "SKU"
 WRITE_KEY = "clinic_ui_receipt_batch_master_write_enabled"
+CREATE_KEY = "clinic_ui_receipt_batch_create_enabled"
 MANUAL_ITEM = Row(name="SKU", has_batch_no=1, create_new_batch=0, batch_number_series="",
                   has_expiry_date=1, shelf_life_in_days=30)
 
@@ -346,15 +347,81 @@ class ReceiptBatchMasterTest(unittest.TestCase):
         with self.assertRaises(Denied):
             receipt_batch_master.lot_detail(self.gateway, {"name": "LOT-1"}, TOKEN)
 
-    def test_create_requires_write_gate_and_native_create_permission(self):
+    def test_create_only_flag_requires_native_create_permission(self):
+        self.settings.pop(WRITE_KEY)
+        self.settings[CREATE_KEY] = True
         self.frappe.has_permission.side_effect = lambda doctype, ptype="read", **kw: doctype != "Batch" or (
             ptype != "create")
+        self.assertFalse(receipt_batch_master.lots(self.gateway, {"item": ITEM}, TOKEN)["item"]["can_create"])
+        self.read_auth.assert_called_once_with(self.gateway, ("PHA",), begun=True, strict_selection=True)
+        self.read_auth.reset_mock()
         with self.assertRaises(Denied):
             receipt_batch_master.create_lot(
                 self.gateway, {"item": ITEM, "batch_id": "LOT-9"}, TOKEN,
             )
         self.read_auth.assert_called_once_with(self.gateway, ("PHA",), begun=True, strict_selection=True)
         self.assertEqual(self.inserted, [])
+
+    def test_create_only_flag_denies_creation_with_batch_permission_query(self):
+        self.settings.pop(WRITE_KEY)
+        self.settings[CREATE_KEY] = True
+        self.frappe.get_hooks.side_effect = lambda hook, **kw: (
+            {"Batch": ["restricted_batch_query"]} if hook == "permission_query_conditions" else {}
+        )
+        lots = receipt_batch_master.lots(self.gateway, {"item": ITEM}, TOKEN)
+        self.assertFalse(lots["item"]["can_create"])
+        with self.assertRaises(Denied):
+            receipt_batch_master.create_lot(self.gateway, {"item": ITEM, "batch_id": "LOT-9"}, TOKEN)
+        self.assertFalse(any(call.args[0] == "Batch" for call in self.frappe.db.exists.call_args_list))
+        self.assertEqual(self.inserted, [])
+
+    def test_create_only_flag_with_broader_flag_absent_or_false_supports_exact_recovery(self):
+        # Ordinary Pharmacy staff may have Batch read/create without write/delete.
+        self.frappe.has_permission.side_effect = lambda dt, ptype, **kw: dt != "Batch" or (
+            ptype in ("read", "create"))
+        self.settings.pop(WRITE_KEY)
+        self.settings[CREATE_KEY] = True
+        for batch_id, broader in (("LOT-9", None), ("LOT-10", False)):
+            with self.subTest(broader=broader):
+                if broader is not None:
+                    self.settings[WRITE_KEY] = broader
+                lots = receipt_batch_master.lots(self.gateway, {"item": ITEM}, TOKEN)
+                self.assertTrue(lots["item"]["can_create"])
+                self.assertIn("LOT-1", [row["name"] for row in lots["rows"]])
+                payload = {
+                    "item": ITEM, "batch_id": batch_id,
+                    "expiry_date": "2027-05-01", "manufacturing_date": "2026-05-01",
+                }
+                inserts_before = len(self.inserted)
+                # Simulate losing the create response, then recover by exact name.
+                receipt_batch_master.create_lot(self.gateway, payload, TOKEN)
+                recovered = receipt_batch_master.lot_detail(self.gateway, {"name": batch_id}, TOKEN)
+                row = recovered["batch"]
+                self.assertEqual(row["name"], batch_id)
+                self.assertEqual({key: row[key] for key in payload}, payload)
+                self.assertFalse(row["disabled"])
+                self.assertFalse(recovered["can_delete"])
+                self.assertEqual(len(self.inserted), inserts_before + 1)
+
+    def test_create_only_flag_cannot_enable_delete_or_overwrite_existing_expiry(self):
+        self.settings.pop(WRITE_KEY)
+        self.settings[CREATE_KEY] = True
+        # Even with native delete permission in this fixture, the app gate stays off.
+        detail = receipt_batch_master.lot_detail(self.gateway, {"name": "LOT-1"}, TOKEN)
+        self.assertFalse(detail["can_delete"])
+        with self.assertRaises(Denied):
+            receipt_batch_master.delete_lot(self.gateway, {
+                "name": "LOT-1", "item": ITEM, "version": detail["version"],
+            }, TOKEN)
+        conflict = receipt_batch_master.create_lot(self.gateway, {
+            "item": ITEM, "batch_id": "LOT-1", "expiry_date": "2027-06-01",
+        }, TOKEN)
+        self.assertEqual(conflict, {"code": "OPERATION_CONFLICT"})
+        recovered = receipt_batch_master.lot_detail(self.gateway, {"name": "LOT-1"}, TOKEN)
+        self.assertEqual(recovered["batch"]["expiry_date"], "2027-01-01")
+        self.assertEqual(recovered["version"], detail["version"])
+        self.assertEqual(self.inserted, [])
+        self.frappe.delete_doc.assert_not_called()
 
     def test_writes_require_explicit_enrolled_browser_context_before_discovery(self):
         site = "enrolled.example"
@@ -364,7 +431,6 @@ class ReceiptBatchMasterTest(unittest.TestCase):
             "X-Clinic-Session-Epoch": session_epoch(SECRET.encode(), site, view.sid),
         }
         settings = {
-            WRITE_KEY: True,
             production_read.ENABLED: True,
             "clinic_ui_production_site": site,
             "clinic_ui_production_epoch_secret": SECRET,
@@ -388,30 +454,38 @@ class ReceiptBatchMasterTest(unittest.TestCase):
             ("wrong csrf", good_headers, {"sid": view.sid}, "wrong"),
         )
         operations = (
-            (receipt_batch_master.create_lot, {"item": ITEM, "batch_id": "LOT-9"}),
-            (receipt_batch_master.delete_lot, {"item": ITEM, "name": "LOT-1", "version": self.version(self.batches["LOT-1"])}),
+            (CREATE_KEY, receipt_batch_master.create_lot, {"item": ITEM, "batch_id": "LOT-9"}),
+            (WRITE_KEY, receipt_batch_master.delete_lot,
+             {"item": ITEM, "name": "LOT-1", "version": self.version(self.batches["LOT-1"])}),
         )
         with patch.object(production_read, "authorize_if_selected", self.real_production_auth), \
                 patch.object(production_enrollment, "verify_production_enrollment", return_value=True):
-            for operation, payload in operations:
+            for key, operation, payload in operations:
+                settings[key] = True
                 for reason, headers, cookies, csrf in cases:
                     with self.subTest(operation=operation.__name__, reason=reason):
                         self.frappe.local.request = SimpleNamespace(headers=headers, cookies=cookies)
                         with self.assertRaises(Denied):
                             operation(gateway, payload, csrf)
+                settings.pop(key)
             self.frappe.local.request = SimpleNamespace(headers=good_headers, cookies={"sid": view.sid})
-            settings.pop(WRITE_KEY)
-            for operation, payload in operations:
+            for _, operation, payload in operations:
                 with self.assertRaises(Denied):
                     operation(gateway, payload, TOKEN)
             self.frappe.get_list.assert_not_called()
             self.frappe.get_doc.assert_not_called()
             self.frappe.delete_doc.assert_not_called()
             # An opted-in enrolled site does not need the legacy stock site or flag.
-            settings[WRITE_KEY] = True
-            created = receipt_batch_master.create_lot(gateway, operations[0][1], TOKEN)
+            settings[CREATE_KEY] = True
+            created = receipt_batch_master.create_lot(gateway, operations[0][2], TOKEN)
             self.assertEqual(created["batch"]["name"], "LOT-9")
-            deleted = receipt_batch_master.delete_lot(gateway, operations[1][1], TOKEN)
+            self.assertFalse(created["can_delete"])
+            settings.pop(CREATE_KEY)
+            settings[WRITE_KEY] = True
+            created = receipt_batch_master.create_lot(gateway, {"item": ITEM, "batch_id": "LOT-10"}, TOKEN)
+            self.assertEqual(created["batch"]["name"], "LOT-10")
+            self.assertTrue(created["can_delete"])
+            deleted = receipt_batch_master.delete_lot(gateway, operations[1][2], TOKEN)
             self.assertEqual(deleted, {"deleted": True, "name": "LOT-1"})
 
     def test_advertised_capabilities_require_literal_opt_in_and_enrollment(self):
@@ -422,6 +496,34 @@ class ReceiptBatchMasterTest(unittest.TestCase):
                 detail = receipt_batch_master.lot_detail(self.gateway, {"name": "LOT-1"}, TOKEN)
                 self.assertIs(lots["item"]["can_create"], raw is True)
                 self.assertIs(detail["can_delete"], raw is True)
+
+    def test_create_only_flag_requires_literal_opt_in(self):
+        self.settings.pop(WRITE_KEY)
+        for raw in (None, False, "true", 1):
+            with self.subTest(raw=raw):
+                self.settings[CREATE_KEY] = raw
+                lots = receipt_batch_master.lots(self.gateway, {"item": ITEM}, TOKEN)
+                self.assertFalse(lots["item"]["can_create"])
+                with self.assertRaises(Denied):
+                    receipt_batch_master.create_lot(self.gateway, {"item": ITEM, "batch_id": "LOT-9"}, TOKEN)
+        self.assertEqual(self.inserted, [])
+
+    def test_create_only_flag_keeps_native_field_and_naming_restrictions(self):
+        self.settings.pop(WRITE_KEY)
+        self.settings[CREATE_KEY] = True
+        self.masked = {"expiry_date"}
+        lots = receipt_batch_master.lots(self.gateway, {"item": ITEM}, TOKEN)
+        self.assertFalse(lots["item"]["can_create"])
+        with self.assertRaises(Denied):
+            receipt_batch_master.create_lot(self.gateway, {"item": ITEM, "batch_id": "LOT-9"}, TOKEN)
+
+        self.masked.clear()
+        lots = receipt_batch_master.lots(self.gateway, {"item": "AUTO"}, TOKEN)
+        self.assertEqual(lots["item"]["naming"], "automatic")
+        self.assertFalse(lots["item"]["can_create"])
+        with self.assertRaises(Invalid):
+            receipt_batch_master.create_lot(self.gateway, {"item": "AUTO", "batch_id": "LOT-9"}, TOKEN)
+        self.assertEqual(self.inserted, [])
 
     def test_candidate_item_is_rechecked_after_list_selection(self):
         source = self.list_rows

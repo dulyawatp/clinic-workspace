@@ -15,6 +15,7 @@ import {
   readReceiptOptions, type ReceiptOptions, ReceiptRequestError, searchReceiptSuppliers,
 } from "../../transport/native/receipt-draft";
 import { readReceiptLotOptions } from "../../transport/native/receipt-lots";
+import type { StockItemSnapshot } from "../../transport/native/stock-item-setup";
 import {
   NativeDeliveryEntry, type NativeDeliveryHeader, type NativeDeliveryReview, type NativeDeliveryReviewActions,
   type NativeDeliverySnapshot,
@@ -22,6 +23,7 @@ import {
 import type { NativeDeliveryItemRow } from "./NativeDeliveryItems";
 import { NativeDeliveryLotEditor } from "./NativeDeliveryLotEditor";
 import { NativeReceiptItems } from "./NativeReceiptItems";
+import { NativeStockItemSetup, useStockItemSetupAuthority } from "./NativeStockItemSetup";
 import {
   type ReceiptActor, clearOwnedReceiptDraftGuard, existingReceiptDraftGuard, ownsReceiptDraftGuard,
   receiptActor, receiptDraftGuardKeys, receiptIntentHash, receiptPostGuardKey, withReceiptDraftLock,
@@ -162,11 +164,15 @@ function DeliveryVisit({ receiptName }: { receiptName?: string }) {
   if (!visit) return <p role="status">{t("common.loading")}</p>;
   if (!visit.scope || admission === "legacy") return receiptName === undefined
     ? <NativeReceiptItems focusEntry /> : <p role="alert">{t("receiptDraft.unavailable")}</p>;
-  if (scope !== visit.scope || (admission && !admission.current())) {
+  const stale = scope !== visit.scope || (!!admission && !admission.current());
+  if (stale && (!admission || actor?.[1] !== visit.actor?.[1])) {
     return <p role="alert">{t("deliveryWorkspace.changed")}</p>;
   }
   if (!admission) return <p role="status">{t("common.loading")}</p>;
-  return <DeliveryEditor {...admission} receiptName={receiptName} />;
+  return <>
+    <DeliveryEditor {...admission} receiptName={receiptName} stale={stale} />
+    {stale && <p role="alert">{t("deliveryWorkspace.changed")}</p>}
+  </>;
 }
 
 function DirtyNavigation({ dirty, warning }: { dirty: boolean; warning: string }) {
@@ -175,7 +181,7 @@ function DirtyNavigation({ dirty, warning }: { dirty: boolean; warning: string }
   return null;
 }
 
-function DeliveryEditor({ options, actor, current, receiptName }: Admission & { receiptName?: string }) {
+function DeliveryEditor({ options, actor, current, receiptName, stale }: Admission & { receiptName?: string; stale: boolean }) {
   const { t } = useTranslation();
   const copy = (key: string) => t(`deliveryWorkspace.${key}`);
   const [header, setHeader] = useState(emptyHeader);
@@ -185,6 +191,8 @@ function DeliveryEditor({ options, actor, current, receiptName }: Admission & { 
   const [removed, setRemoved] = useState<{ row: NativeDeliveryItemRow; index: number }>();
   const nextRow = useRef(0);
   const [picking, setPicking] = useState(false);
+  const stockAuthority = useStockItemSetupAuthority(receiptName === undefined && !stale);
+  const [stockSetup, setStockSetup] = useState<typeof stockAuthority>();
   const [query, setQuery] = useState("");
   const [results, setResults] = useState<Awaited<ReturnType<typeof searchReceivableItems>> | "denied" | "unavailable">();
   const search = useRef<AbortController>();
@@ -235,6 +243,7 @@ function DeliveryEditor({ options, actor, current, receiptName }: Admission & { 
   const supplierNames = [...new Set([...options.suppliers.map(({ name }) => name), ...retainedSuppliers])];
   const keyReady = options.companies.some((row) => row.name === key.company) &&
     supplierNames.includes(key.supplier) && validText(key.supplier_delivery_note);
+  const receiptReady = keyReady && options.warehouses.some((row) => row.name === header.warehouse && row.company === header.company);
   let blocked = false;
   if (keyReady) {
     try { blocked = existingReceiptDraftGuard(receiptDraftGuardKeys(key)) !== undefined; }
@@ -259,17 +268,19 @@ function DeliveryEditor({ options, actor, current, receiptName }: Admission & { 
     setFeedback(undefined);
   }
 
-  async function searchItems() {
-    const term = query.trim();
+  async function searchItems(term = query.trim(), exact?: StockItemSnapshot) {
     if (!validText(term) || !canChange()) return;
     search.current?.abort();
     const controller = new AbortController();
     search.current = controller;
     setResults(undefined);
     try {
-      const page = await searchReceivableItems(term, controller.signal);
+      const page = await searchReceivableItems(term, controller.signal, exact && { exactCode: true });
       if (current() && !controller.signal.aborted) setResults({
-        ...page, rows: page.rows.filter((row) => row.has_batch_no === 0 || row.has_batch_no === 1),
+        hasMore: !exact && page.hasMore, rows: page.rows.filter((row) => exact
+          ? row.item_code === exact.code && row.item_name === exact.name && row.stock_uom === exact.uom &&
+            row.has_batch_no === (exact.tracking === "batch" ? 1 : 0)
+          : row.has_batch_no === 0 || row.has_batch_no === 1),
       });
     } catch (error) {
       if (current() && !controller.signal.aborted) setResults(
@@ -594,7 +605,7 @@ function DeliveryEditor({ options, actor, current, receiptName }: Admission & { 
     try { guarded = (!!createGuard.current && sameKey(createGuard.current.key, review)) || reviewGuarded(review); }
     catch { guarded = true; }
   }
-  const reviewActions: NativeDeliveryReviewActions | undefined = review?.docstatus === 0 &&
+  const reviewActions: NativeDeliveryReviewActions | undefined = !stale && review?.docstatus === 0 &&
     (!guarded || (busy && mode?.kind === "post")) && !needsExact && !pending
     ? mode?.kind === "post" ? {
       mode: "confirmPost",
@@ -623,7 +634,7 @@ function DeliveryEditor({ options, actor, current, receiptName }: Admission & { 
   if (directLoading) return <p role="status">{t("common.loading")}</p>;
   if (receiptName !== undefined && !review) return <>
     {message && <p role="status">{t(message)}</p>}
-    {validText(receiptName) && <Button disabled={busy} onClick={() => { void checkExact(receiptName); }}>
+    {validText(receiptName) && <Button disabled={busy || stale} onClick={() => { void checkExact(receiptName); }}>
       {t("receiptDraft.check")}
     </Button>}
   </>;
@@ -631,7 +642,7 @@ function DeliveryEditor({ options, actor, current, receiptName }: Admission & { 
     const { snapshot } = mode;
     return <>
       {dataRouter && <DirtyNavigation dirty={dirty} warning={warning} />}
-      <NativeDeliveryLotEditor snapshot={snapshot} busy={busy} onDirtyChange={setEditDirty}
+      <NativeDeliveryLotEditor snapshot={snapshot} busy={busy || stale} onDirtyChange={setEditDirty}
         onCancel={() => {
           if (!current() || inFlight.current || modeRef.current !== mode || (editDirty && !window.confirm(warning))) return;
           changeMode();
@@ -647,7 +658,12 @@ function DeliveryEditor({ options, actor, current, receiptName }: Admission & { 
     </>;
   }
 
-  const itemPicker = picking && <>
+  const showStockTrigger = !!stockAuthority && !review && !frozen && current();
+  const itemPicker = (picking || showStockTrigger) && <>
+    {showStockTrigger && <Button disabled={busy} onClick={() => {
+      if (canChange() && stockAuthority.current()) setStockSetup(stockAuthority);
+    }}>{t("stockItemSetup.action")}</Button>}
+    {picking && <>
     <form role="search" aria-label={t("receiptItems.title")} onSubmit={(event) => {
       event.preventDefault(); void searchItems();
     }}>
@@ -659,8 +675,8 @@ function DeliveryEditor({ options, actor, current, receiptName }: Admission & { 
       (results.rows.length === 0 ? <p role="status">{t("receiptItems.empty")}</p> :
         <>
           <ul aria-label={t("receiptItems.results")}>{results.rows.map((item) => <li key={item.name}>
-          <Button disabled={rows.length >= 50} onClick={() => {
-            if (!canChange()) return;
+          <Button disabled={rows.length >= 50 || !receiptReady} onClick={() => {
+            if (!canChange() || !receiptReady) return;
             const key = String(++nextRow.current);
             setRows((prior) => prior.length >= 50 ? prior : [...prior, {
               key, itemCode: item.item_code, itemName: item.item_name, stockUnit: item.stock_uom,
@@ -671,11 +687,12 @@ function DeliveryEditor({ options, actor, current, receiptName }: Admission & { 
           </li>)}</ul>
           {results.hasMore && <p className="pc-note">{t("receiptItems.narrow")}</p>}
         </>)}
+    </>}
   </>;
 
   return <>
     {dataRouter && <DirtyNavigation dirty={dirty} warning={warning} />}
-    <fieldset disabled={frozen && !review} style={{ border: 0, margin: 0, minWidth: 0, padding: 0 }}>
+    <fieldset disabled={stale || (frozen && !review)} style={{ border: 0, margin: 0, minWidth: 0, padding: 0 }}>
       <NativeDeliveryEntry value={header} onChange={changeHeader}
       suppliers={supplierNames.map((name) => ({ id: name, label: name }))}
       companies={options.companies.map(({ name }) => ({ id: name, label: name }))}
@@ -700,7 +717,7 @@ function DeliveryEditor({ options, actor, current, receiptName }: Admission & { 
         searchLots: (row, query, signal) => searchLots(row.itemCode, row.stockUnit, query, signal),
       }} onAddItem={() => {
         if (!canChange()) return;
-        if (!keyReady || !options.warehouses.some((row) => row.name === header.warehouse && row.company === header.company)) {
+        if (!receiptReady) {
           setFeedback("headerFirst");
           return;
         }
@@ -709,12 +726,20 @@ function DeliveryEditor({ options, actor, current, receiptName }: Admission & { 
       canRecord={!blocked && !frozen && current()} busy={busy} onRecord={(snapshot) => { void record(snapshot); }}
       review={review && panelReview(review)} reviewActions={reviewActions} />
     </fieldset>
+    {stockSetup && <NativeStockItemSetup authority={stockSetup} close={() => setStockSetup(undefined)}
+      onFindInReceipt={(item) => {
+        if (!canChange()) return;
+        setStockSetup(undefined);
+        setPicking(true);
+        setQuery(item.code);
+        void searchItems(item.code, item);
+      }} />}
     {review && message && <p role="status">{t(message)}</p>}
-    {exactTarget && review?.docstatus === 0 && (needsExact || pending || guarded) &&
+    {!stale && exactTarget && review?.docstatus === 0 && (needsExact || pending || guarded) &&
       <Button disabled={busy} onClick={() => { void checkExact(exactTarget); }}>
         {needsExact && !pending ? t("deliveryWorkspace.reviewExact", { name: exactTarget }) : t("receiptDraft.check")}
       </Button>}
-    {!review && <>
+    {!stale && !review && <>
       {options.suppliers_has_more && !frozen && <DeliverySupplierSearch current={current} disabled={busy} onChoose={(name) => {
         if (!canChange()) return;
         setRetainedSuppliers((prior) => prior.includes(name) ? prior : [...prior, name]);

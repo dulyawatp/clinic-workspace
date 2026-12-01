@@ -123,6 +123,43 @@ def committed_master(fake, key=MASTER_KEY):
 class CreateUserTests(unittest.TestCase):
     """The converted user lane: native authority, no fence/budget/ack."""
 
+    def test_only_opted_in_vetted_pharmacy_payload_gets_validated_batch_creator(self):
+        for code, native, expected in (
+            ("PHA", "Stock Manager", ["Stock Manager", "Clinic Pharmacy Batch Creator"]),
+            ("CAS", "Accounts User", ["Accounts User"]),
+        ):
+            with self.subTest(code=code):
+                fake = gateway(settings=write_settings(
+                    clinic_ui_receipt_batch_create_enabled=True,
+                    clinic_ui_role_map={**ROLE_MAP, code: [native]},
+                ))
+                fake.native_admin_pharmacy_batch_creator_valid = mock.Mock(return_value=True)
+                payload = admin_write.create_user(fake, user_body(clinic_role_code=code), CSRF)
+                self.assertEqual(payload["status"], "created")
+                self.assertEqual(fake.admin_user_create_calls[0]["roles"], expected)
+                self.assertEqual(fake.native_admin_pharmacy_batch_creator_valid.call_count, int(code == "PHA"))
+
+    def test_opted_in_pharmacy_refuses_invalid_native_role_without_mutation(self):
+        for valid in (False, None, 1):
+            with self.subTest(valid=valid):
+                fake = gateway(settings=write_settings(clinic_ui_receipt_batch_create_enabled=True))
+                fake.native_admin_pharmacy_batch_creator_valid = mock.Mock(return_value=valid)
+                admin_write.create_user(fake, user_body(), CSRF)
+                self.assertEqual(fake.write_responses, [(417, {"code": "VALIDATION"})])
+                self.assertEqual(fake.admin_user_create_calls, [])
+                self.assertEqual(fake.commit_calls, 0)
+
+    def test_opted_in_pharmacy_does_not_expand_generic_role_allowlist(self):
+        fake = gateway(settings=write_settings(
+            clinic_ui_receipt_batch_create_enabled=True,
+            clinic_ui_role_map={**ROLE_MAP, "PHA": ["Stock Manager", "Purchase Master Manager"]},
+        ))
+        fake.native_admin_pharmacy_batch_creator_valid = mock.Mock(return_value=True)
+        admin_write.create_user(fake, user_body(), CSRF)
+        self.assertEqual(fake.write_responses, [(417, {"code": "VALIDATION"})])
+        self.assertEqual(fake.admin_user_create_calls, [])
+        fake.native_admin_pharmacy_batch_creator_valid.assert_not_called()
+
     def test_creates_one_native_user_without_a_fence_receipt_or_ack(self):
         fake = gateway()
 

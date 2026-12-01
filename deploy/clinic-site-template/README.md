@@ -1,8 +1,71 @@
 # Clinic site-template evidence inventory
 
-**Status: evidence inventory only.** This is not a runnable template, a site
-configuration, a deployment, or a sign-off. The reference site remains
+**Status: evidence inventory and reviewed defaults.** This is not a complete
+site configuration, a deployment, or a sign-off. The reference site remains
 interactive and blockers remain open. No production parity is claimed.
+
+## Default Pharmacy stock setup
+
+For a clean reviewed site, use literal JSON `true` for
+`clinic_ui_purchase_stock_item_create_enabled` and
+`clinic_ui_receipt_batch_create_enabled`. These are independent. Leave
+`clinic_ui_receipt_batch_master_write_enabled` absent or false; the Batch
+create setting does not grant expiry edits or deletion. Flags do not confer
+native access: before rollout, verify existing reviewed native **Item Create**
+and **Batch Read** for the intended Pharmacy actor, plus the required field
+and link access. Vanilla pinned ERPNext is not sufficient: `Stock Manager`
+does not get Item Create by default, and `Purchase Master Manager` has Batch
+Select, not Read. This template grants neither of those missing permissions.
+
+Provision `Clinic Pharmacy Batch Creator` as a dedicated enabled Role with
+`desk_access=0` and one unconditional level-zero **Batch Create** permission.
+It grants no Read, Select, Write, Delete, other DocType, or workspace access.
+Never map it in `clinic_ui_production_role_map` or use it as a primary native
+role. Do not change any user's other roles or Desk state.
+
+The existing generic admin User-create contract can append this role only
+for an opted-in PHA enrollment mapped exactly to `Stock Manager`, after
+checking the installed native Role and permissions. It does not install
+metadata, and still refuses `Purchase Master Manager` and other unapproved
+native roles. Where that contract does not apply (including sites requiring
+the additional `Purchase Master Manager` role), the approved native
+operator enrolls the exact staff member with the site's existing vetted
+native roles, then adds only the validated supplemental Role. The Owner
+editor remains restricted to REC/CAS.
+
+### Operator status, apply and exact UAT reconciliation
+
+Run only with separate change approval, in the pinned bench environment
+(Frappe 16.54.0 / ERPNext 16.52.1), with the Clinic app installed. From the
+bench root, invoke `env/bin/python /absolute/path/to/provision_pharmacy_batch_create.py
+--site EXACT_SITE`. Status is a dry run by default: `pending` means the role
+or permission is not installed; `ready` means validated native metadata, not
+that any user is assigned or can use the feature.
+
+- For approved metadata provisioning, append `--apply` during a maintenance
+  window with no concurrent role, permission, or enrollment edits. This
+  creates the Role and Batch rule only; no user assignments or configuration
+  changes. It refuses conflicting role metadata or grants and verifies that
+  all effective prior Batch rules are unchanged before committing. On Frappe
+  16.54.0 a nonempty `Custom DocPerm` overlay replaces all standard `DocPerm`
+  rows for the DocType. The procedure uses Frappe's native first-overlay copy
+  and preserves any existing overlay as-is. After committing a changed
+  overlay, it clears the Batch permission cache to evict stale pre-commit
+  metadata. Dry runs and unchanged applies do not schedule this
+  cache clear. Recheck after upstream upgrades.
+- For existing enrolled UAT, append `--target EXACT_ENROLLED_PHA_USER`, save
+  the private `proposal` report, and review the exact site, user, roles, and
+  native DocType-level Batch permissions (including existing Batch Read).
+  Re-run the proposal immediately before the approved native assignment;
+  stop on drift. Role-profile targets are refused because a native User save
+  can replace direct roles. Do not use this for a cohort or role sync.
+- Once metadata is `ready`, apply the one approved native User-role addition
+  separately, without changing anything else. Re-run `--target ... --before
+  /private/path/to/approved-proposal.json` to compare native readback to the
+  proposal. Both target modes are read-only. Stop if verification fails;
+  investigate through the approved operator access path. Reports include an
+  account identifier and roles; keep them private. DocType checks do not
+  replace React acceptance or native document and field-permission checks.
 
 ## Default for every site: Physician clinical notes
 
@@ -64,7 +127,7 @@ the template.
 - Six observed native role mappings are evidence-backed **UAT assumptions
   only**, not assignments or entitlements: REC `Healthcare Administrator`,
   DOC `Physician`, PHA `Stock Manager`, CAS `Accounts User`, MGR `Purchase
-  User`, ADM `Item Manager`. No Role Profiles or copied per-permission rows.
+  User`, ADM `Item Manager`. No Role Profiles or reference-site permission rows.
   Existing `Healthcare Administrator` provisioning fences still apply.
 - For future explicit Pharmacy (PHA) enrollments, the manifest requires
   `Stock Manager` as the primary native role and `Purchase Master Manager`

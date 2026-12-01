@@ -25,3 +25,22 @@ def product_detail(**form):
 @frappe.whitelist(methods=["POST"])
 def update_product(**form):
     return inventory.update_product(Gateway(), _body(form), _csrf_token(form))
+
+
+@frappe.whitelist(methods=["POST"])
+def stock_item_setup_options(**form):
+    return inventory.stock_item_setup_options(Gateway(), _body(form), _csrf_token(form))
+
+
+@frappe.whitelist(methods=["POST"])
+def create_stock_item(**form):
+    return inventory.create_stock_item(Gateway(), _body(form), _csrf_token(form))
+
+
+@frappe.whitelist(methods=["POST"])
+def stock_item_setup_status(**form):
+    result = inventory.stock_item_setup_status(Gateway(), _body(form), _csrf_token(form))
+    if result is None:
+        # Frappe's RPC dispatcher skips writing message when a method returns None.
+        frappe.local.response["message"] = None
+    return result

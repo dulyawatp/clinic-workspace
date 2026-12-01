@@ -69,6 +69,22 @@ class ManifestTests(unittest.TestCase):
         validate_manifest.validate(data)
         self.assertEqual(self.manifest["role_mappings"]["PHA"], pharmacy)
 
+    def test_stock_setup_defaults_are_independent_and_create_only(self):
+        supplement = self.manifest.get("supplemental_native_roles")
+        self.assertEqual(supplement, {
+            "PHA": {"role": "Clinic Pharmacy Batch Creator", "doctype": "Batch",
+                    "permission": "create", "desk_access": 0},
+        })
+        self.assertNotIn("Clinic Pharmacy Batch Creator", repr(self.manifest["role_mappings"]))
+        settings = self.manifest["settings"]
+        for flag in ("clinic_ui_receipt_batch_create_enabled",
+                     "clinic_ui_purchase_stock_item_create_enabled"):
+            self.assertIs(settings[flag]["intended"], True)
+            data = copy.deepcopy(self.manifest)
+            data["settings"][flag]["intended"] = 1
+            self.reject(data)
+        self.assertNotIn("clinic_ui_receipt_batch_master_write_enabled", settings)
+
     def test_pharmacy_rejects_incomplete_or_incorrect_native_roles(self):
         primary = "Stock Manager"
         additional = "Purchase Master Manager"
@@ -108,6 +124,16 @@ class ManifestTests(unittest.TestCase):
                 "intended": {"type": "Company", "selector": "company"},
                 "source": "reference_18093",
             },
+            "clinic_ui_receipt_batch_create_enabled": {
+                "expected_current": {"state": "absent"},
+                "intended": True,
+                "source": "reviewed_stock_item_setup_default",
+            },
+            "clinic_ui_purchase_stock_item_create_enabled": {
+                "expected_current": {"state": "absent"},
+                "intended": True,
+                "source": "reviewed_stock_item_setup_default",
+            },
         }
         self.assertEqual(settings, expected)
         self.assertIn("reference_18093", self.manifest)
@@ -137,6 +163,7 @@ class ManifestTests(unittest.TestCase):
         additions = [
             (), ("sit_components",), ("reference_18093",), ("reference_18093", "observed_versions"),
             ("reference_18093", "lineage"), ("role_mappings",), ("role_mappings", "REC"),
+            ("supplemental_native_roles",), ("supplemental_native_roles", "PHA"),
             ("selectors",), ("selectors", "company"), ("settings",),
             ("settings", "clinic_ui_manager_appointments_company"),
         ]

@@ -19,6 +19,11 @@ from clinic_ui.core.text import is_valid_text
 # configuration. The write families are gated by the frozensets below; the code
 # itself never grants native authority.
 SUPPORTED_ROLE_CODES = frozenset({"DOC", "REC", "NUR", "PHA", "CAS", "MGR", "ADM"})
+PHARMACY_BATCH_CREATOR_ROLE = "Clinic Pharmacy Batch Creator"
+
+
+def is_pharmacy_batch_creator_role(role):
+    return isinstance(role, str) and role.strip().casefold() == PHARMACY_BATCH_CREATOR_ROLE.casefold()
 
 # The synthetic directory slice is readable by these roles only.
 DIRECTORY_ROLE_CODES = frozenset({"DOC", "REC", "NUR"})
@@ -146,7 +151,9 @@ def _matching_codes(native_roles, role_map):
     return [
         code
         for code, mapped in role_map.items()
-        if code in SUPPORTED_ROLE_CODES and native_roles.intersection(mapped)
+        if code in SUPPORTED_ROLE_CODES
+        and not any(is_pharmacy_batch_creator_role(role) for role in mapped)
+        and native_roles.intersection(mapped)
     ]
 
 

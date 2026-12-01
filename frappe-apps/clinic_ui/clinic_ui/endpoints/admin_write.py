@@ -178,19 +178,9 @@ def _user_native_payload(payload, roles):
     }
 
 
-def _user_problems(gateway, settings, payload):
+def _user_problems(gateway, payload, roles):
     """Every pre-mutation user decision, in operator order."""
 
-    problem = admin_contract.role_problem(
-        settings.as_role_map(), payload["clinic_role_code"]
-    )
-    if problem:
-        return problem
-    roles = admin_contract.assignable_roles(
-        settings.as_role_map(), payload["clinic_role_code"]
-    )
-    if not roles:
-        return "no native role for the clinic code"
     if gateway.native_admin_missing_roles(roles):
         return "an assignable role is not installed"
     identifier = admin_contract.user_identifier(payload)
@@ -358,8 +348,18 @@ def create_user(gateway, body, csrf_token=None):
     if gateway.native_admin_email_problem(payload["email"]) is not None:
         return _respond_error(gateway, HTTP_UNPROCESSABLE, VALIDATION_CODE)
 
+    code = payload["clinic_role_code"]
+    role_map = settings.as_role_map()
+    problem = admin_contract.role_problem(role_map, code)
+    if problem:
+        return _refusal(gateway, problem)
+    roles = admin_contract.assignable_roles(role_map, code)
+    if code == "PHA" and gateway.setting(admin_contract.PHARMACY_BATCH_CREATOR_ENABLED_KEY) is True:
+        if roles != ("Stock Manager",) or gateway.native_admin_pharmacy_batch_creator_valid() is not True:
+            return _refusal(gateway, "Pharmacy Batch Creator entitlement is not validated")
+        roles += (admin_contract.PHARMACY_BATCH_CREATOR_ROLE,)
     practitioner = payload["practitioner"]
-    refused = _refusal(gateway, _user_problems(gateway, settings, payload))
+    refused = _refusal(gateway, _user_problems(gateway, payload, roles))
     if refused is not None:
         return refused
 
@@ -375,12 +375,6 @@ def create_user(gateway, body, csrf_token=None):
         # The practitioner update hook creates a User Permission; without that
         # authority the save would fail after the User insert.
         gateway.deny()
-
-    roles = admin_contract.assignable_roles(
-        settings.as_role_map(), payload["clinic_role_code"]
-    )
-    if not roles:
-        return _respond_error(gateway, HTTP_REFUSED, VALIDATION_CODE)
 
     try:
         user = gateway.create_native_admin_user(

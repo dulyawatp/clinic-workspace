@@ -102,9 +102,10 @@ export function ReceiptBatchDetails({ item, lot, actor, onClose }: {
     } : undefined} />;
 }
 
-export function ReceiptBatchCreate({ item, unit, actor, policy, onCreated, onClose }: {
+export function ReceiptBatchCreate({ item, unit, actor, policy, onCreated, onClose, standalone, onBusyChange }: {
   item: string; unit: string; actor: ReceiptActor; policy: ReceiptBatchCreationPolicy;
   onCreated: (choice: ReceiptLotChoice) => boolean; onClose: () => void;
+  standalone?: boolean; onBusyChange?: (busy: boolean) => void;
 }) {
   const { t } = useTranslation();
   const copy = (key: string) => t(`receiptLots.${key}`);
@@ -149,6 +150,7 @@ export function ReceiptBatchCreate({ item, unit, actor, policy, onCreated, onClo
       return;
     }
     submitting.current = true;
+    onBusyChange?.(true);
     setFeedback("busy");
     try {
       const itemCurrent = () => policy.current() && !signal.aborted;
@@ -173,13 +175,14 @@ export function ReceiptBatchCreate({ item, unit, actor, policy, onCreated, onClo
       else setFeedback(result === "linked" ? "alreadyExists" : result === "stale" ? "conflict" : result);
     } catch {
       if (!signal.aborted) setFeedback("failed");
-    } finally { submitting.current = false; }
+    } finally { submitting.current = false; onBusyChange?.(false); }
   }
 
   async function checkExact() {
     const signal = life.current?.signal;
     if (!needsCheck || !signal || signal.aborted || !policy.current() || submitting.current) return;
     submitting.current = true;
+    onBusyChange?.(true);
     setChecking(true);
     setFound(undefined);
     try {
@@ -200,13 +203,15 @@ export function ReceiptBatchCreate({ item, unit, actor, policy, onCreated, onClo
       if (!signal.aborted) setFeedback("checkFailed");
     } finally {
       submitting.current = false;
+      onBusyChange?.(false);
       if (!signal.aborted) setChecking(false);
     }
   }
 
   return <div className="receipt-lots__picker">
-    <h4 ref={formTitle} tabIndex={-1}>{copy("newLot")}</h4>
-        <p className="pc-note">{copy("createScope")}</p>
+    {standalone ? <h3 ref={formTitle} tabIndex={-1}>{t("stockItemSetup.addBatch")}</h3>
+      : <h4 ref={formTitle} tabIndex={-1}>{copy("newLot")}</h4>}
+         <p className="pc-note">{standalone ? t("stockItemSetup.scope") : copy("createScope")}</p>
         <label className="pc-field"><span className="pc-field__label">{copy("identifier")}</span>
           <input value={batchId} onChange={(event) => setBatchId(event.target.value)} maxLength={140} required disabled={frozen} />
         </label>
@@ -217,7 +222,9 @@ export function ReceiptBatchCreate({ item, unit, actor, policy, onCreated, onClo
           <input type="date" value={expiry} onChange={(event) => setExpiry(event.target.value)} required={policy.expiryRequired} disabled={frozen} />
         </label>}
         {feedback && <p tabIndex={-1} ref={notice} role={feedback === "busy" ? "status" : "alert"}>
-          {copy(feedback === "expiryMismatch" ? feedback : `create_${feedback}`)}
+           {standalone && feedback === "checkFailed" ? t("stockItemSetup.batchNotVerified") :
+             standalone && feedback === "createdUnavailable" ? t("stockItemSetup.batchUnavailable") :
+             copy(feedback === "expiryMismatch" ? feedback : `create_${feedback}`)}
         </p>}
         {checking && <p role="status">{t("common.loading")}</p>}
         {found ? <div className="pc-stack">
@@ -226,10 +233,12 @@ export function ReceiptBatchCreate({ item, unit, actor, policy, onCreated, onClo
           <div><Button onClick={() => {
             if (!policy.current()) return;
             if (!onCreated(found)) { setFound(undefined); setFeedback("assigned"); }
-          }}>{copy("useFound")}</Button></div>
+           }}>{standalone ? t("stockItemSetup.confirmBatch") : copy("useFound")}</Button></div>
         </div> : needsCheck ?
           <div><Button disabled={checking} onClick={() => { void checkExact(); }}>{copy("checkExact")}</Button></div> :
-          <div><Button disabled={!ready} onClick={() => { void add(); }}>{copy("createAndUse")}</Button></div>}
-    <div><Button variant="ghost" disabled={feedback === "busy"} onClick={onClose}>{t("action.cancel")}</Button></div>
+           <div><Button variant={standalone ? "primary" : undefined} disabled={!ready} onClick={() => { void add(); }}>
+             {standalone ? t("stockItemSetup.createBatch") : copy("createAndUse")}
+           </Button></div>}
+    <div><Button variant="ghost" disabled={feedback === "busy" || (standalone && checking)} onClick={onClose}>{t("action.cancel")}</Button></div>
   </div>;
 }

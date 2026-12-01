@@ -25,9 +25,10 @@ Nothing is forced, no link or permission is ignored, and no Batch is deleted as
 a side effect of removing a receipt allocation. A missing master and an
 unreadable master both deny; a readable master with a changed version is stale.
 
-Master writes are off by default. The enrolled site's private site config
-must explicitly set ``clinic_ui_receipt_batch_master_write_enabled`` to JSON
-``true``. This does not enable legacy stock writes or grant any permission.
+Master writes are off by default. The enrolled site's private site config may
+set ``clinic_ui_receipt_batch_create_enabled`` to JSON ``true`` for create only.
+``clinic_ui_receipt_batch_master_write_enabled`` set to JSON ``true`` still
+enables both create and delete. Neither flag grants native permission.
 """
 
 import datetime
@@ -46,6 +47,7 @@ HTTP_CONFLICT = 409
 STALE_CODE = "STALE_VERSION"
 CONFLICT_CODE = "OPERATION_CONFLICT"
 WRITE_ENABLED_KEY = "clinic_ui_receipt_batch_master_write_enabled"
+CREATE_ENABLED_KEY = "clinic_ui_receipt_batch_create_enabled"
 MAX_IDENTIFIER_LENGTH = 140
 
 LIST_KEYS = frozenset({"item", "query", "offset"})
@@ -71,11 +73,12 @@ def _authorize(gateway, csrf_token, *, write=False):
     _, view, _ = result
     if not frappe.has_permission(BATCH, ptype="read", ignore_share_permissions=True):
         gateway.deny()
-    write_enabled = (view.user != write_fence.LATCH_ACTOR
-                     and gateway.setting(WRITE_ENABLED_KEY) is True)
+    writable_actor = view.user != write_fence.LATCH_ACTOR
+    write_enabled = writable_actor and gateway.setting(WRITE_ENABLED_KEY) is True
     if write and not write_enabled:
         gateway.deny()
-    return frappe, write_enabled
+    create_enabled = write_enabled or (writable_actor and gateway.setting(CREATE_ENABLED_KEY) is True)
+    return frappe, write_enabled, create_enabled
 
 
 def _text(value):
@@ -288,7 +291,7 @@ def _can_create(frappe, facts, draft, *, manufacturing=False):
 
 
 def lots(gateway, payload, csrf_token):
-    frappe, write_enabled = _authorize(gateway, csrf_token)
+    frappe, _, create_enabled = _authorize(gateway, csrf_token)
     offset, query = payload.get("offset", 0), payload.get("query", "")
     if (set(payload) - LIST_KEYS or type(offset) is not int or offset < 0 or offset % PAGE_SIZE
             or not isinstance(query, str) or len(query.strip()) > 140):
@@ -296,7 +299,7 @@ def lots(gateway, payload, csrf_token):
     query = query.strip()
     facts = _item_facts(gateway, payload.get("item"))
     facts["can_create"] = bool(
-        write_enabled and _creation_policy_available(facts)
+        create_enabled and _creation_policy_available(facts)
         and _can_create(frappe, facts, frappe.get_doc({"doctype": BATCH, "item": facts["name"]}))
     )
     if not facts["has_batch_no"]:
@@ -328,7 +331,7 @@ def lots(gateway, payload, csrf_token):
 
 
 def lot_detail(gateway, payload, csrf_token):
-    frappe, write_enabled = _authorize(gateway, csrf_token)
+    frappe, write_enabled, _ = _authorize(gateway, csrf_token)
     name = payload.get("name")
     if set(payload) != {"name"} or not _text(name):
         frappe.throw("Invalid lot identity.", frappe.ValidationError)
@@ -365,7 +368,9 @@ def _collision(gateway, batch_id):
 
 
 def create_lot(gateway, payload, csrf_token):
-    frappe, write_enabled = _authorize(gateway, csrf_token, write=True)
+    frappe, write_enabled, create_enabled = _authorize(gateway, csrf_token)
+    if not create_enabled:
+        gateway.deny()
     if set(payload) - CREATE_KEYS:
         frappe.throw("Invalid lot create fields.", frappe.ValidationError)
     item, batch_id = payload.get("item"), payload.get("batch_id")
@@ -419,7 +424,7 @@ def create_lot(gateway, payload, csrf_token):
 
 
 def delete_lot(gateway, payload, csrf_token):
-    frappe, _ = _authorize(gateway, csrf_token, write=True)
+    frappe, _, _ = _authorize(gateway, csrf_token, write=True)
     name, item, version = payload.get("name"), payload.get("item"), payload.get("version")
     if (set(payload) != DELETE_KEYS or not _text(name) or not _text(item)
             or not isinstance(version, str) or not VERSION_PATTERN.fullmatch(version)):

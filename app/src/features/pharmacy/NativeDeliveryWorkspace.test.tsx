@@ -1,10 +1,11 @@
 import { webcrypto } from "node:crypto";
-import { act, fireEvent, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { http, HttpResponse } from "msw";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { ROUTES } from "../../app/routes";
 import { LOCALE_KEY } from "../../i18n/locale-storage";
+import { installDialogMethods } from "../../test/dialog";
 import { server } from "../../test/msw/server";
 import { NATIVE_BOOTSTRAP } from "../../test/network-spy";
 import { renderWithDataRouter } from "../../test/render";
@@ -16,6 +17,7 @@ import { PharmacyReceivePage } from "./PharmacyReceivePage";
 import { receiptDraftGuardKeys, receiptPostGuardKey } from "./receipt-write-intent";
 
 const method = "/api/method/clinic_ui.api.purchase_receipts.";
+const inventoryMethod = "/api/method/clinic_ui.api.inventory.";
 const path = ROUTES.pharmacyReceive;
 const key = { company: "Clinic Co", supplier: "Supply Co", supplier_delivery_note: "DN-7" };
 const options = {
@@ -106,6 +108,7 @@ beforeEach(() => {
   held.clear();
   localStorage.setItem(LOCALE_KEY, "en");
   server.use(
+    http.post(`${inventoryMethod}stock_item_setup_options`, () => reply({ item_groups: [], uoms: [], can_create: false })),
     http.get(NATIVE_BOOTSTRAP, () => reply({
       mode: "live", sessionEpoch: "delivery-epoch", csrfToken: "native-csrf",
       user: { id: "delivery-pharmacy", displayName: "Pharmacy", roles: ["PHA"] },
@@ -118,6 +121,57 @@ beforeEach(() => {
         is_stock_item: 1, has_batch_no: 1 },
     ] })),
   );
+});
+
+it("keeps receipt fields and rows mounted; exact setup item needs explicit receipt selection", async () => {
+  const restore = installDialogMethods();
+  try {
+    setOptions(true);
+    const item = { code: "NEW", name: "New supply", group: "Supplies", uom: "Box", tracking: "ordinary", track_expiry: false };
+    const create = vi.fn();
+    const receiptWrite = vi.fn();
+    server.use(
+      http.post(`${method}save_delivery_draft`, () => { receiptWrite(); return new HttpResponse(null, { status: 500 }); }),
+      http.post(`${method}submit_delivery_draft`, () => { receiptWrite(); return new HttpResponse(null, { status: 500 }); }),
+      http.post(`${inventoryMethod}stock_item_setup_options`, () => reply({ item_groups: ["Supplies"], uoms: ["Box"], can_create: true })),
+      http.post(`${inventoryMethod}create_stock_item`, async ({ request }) => {
+        create(await request.json());
+        return reply(item);
+      }),
+    );
+    open();
+    const user = await mixed();
+    await user.click(await screen.findByRole("button", { name: "New stock item" }));
+    const dialog = within(screen.getByRole("dialog", { name: "New stock item" }));
+    await user.type(dialog.getByLabelText("Item code"), item.code);
+    await user.type(dialog.getByLabelText("Item name"), item.name);
+    await user.selectOptions(dialog.getByLabelText("Item group"), item.group);
+    await user.selectOptions(dialog.getByLabelText("Stock unit"), item.uom);
+    await user.click(dialog.getByRole("button", { name: "Create stock item" }));
+    expect(await dialog.findByText("Stock item NEW verified.")).toBeVisible();
+    expect(dialog.queryByRole("button", { name: "Add batch" })).not.toBeInTheDocument();
+    server.use(http.get("/api/resource/Item", ({ request }) => {
+      const query = new URL(request.url).searchParams;
+      const filters = JSON.parse(query.get("filters")!);
+      const row = { name: "NEW", item_code: "NEW", item_name: "New supply", stock_uom: "Box",
+        disabled: 0, is_stock_item: 1, has_batch_no: 0 };
+      return HttpResponse.json({ data: filters.item_code === item.code && !query.has("or_filters")
+        ? [row, { ...row, name: "new", item_code: "new" }, { ...row, name: "wrong-unit", stock_uom: "Each" }]
+        : Array.from({ length: 26 }, (_, n) => ({ ...row, name: `A-NEW-${n}`, item_code: `A-NEW-${n}` })) });
+    }));
+    await user.click(dialog.getByRole("button", { name: "Find item in receipt" }));
+    const result = await screen.findByRole("button", { name: /New supply · NEW/ });
+    expect(screen.getAllByRole("button", { name: /New supply · NEW/i })).toHaveLength(1);
+    expect(screen.getAllByRole("spinbutton", { name: "Received quantity (Box)" })).toHaveLength(2);
+    await user.click(result);
+    const qtys = screen.getAllByRole("spinbutton", { name: "Received quantity (Box)" });
+    expect(qtys).toHaveLength(3);
+    expect(qtys[0]).toHaveValue(5);
+    expect(qtys[1]).toHaveValue(10);
+    expect(screen.getByLabelText("Supplier’s delivery reference")).toHaveValue("DN-7");
+    expect(create).toHaveBeenCalledExactlyOnceWith(item);
+    expect(receiptWrite).not.toHaveBeenCalled();
+  } finally { restore(); }
 });
 
 afterEach(() => {

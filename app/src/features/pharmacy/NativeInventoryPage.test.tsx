@@ -44,7 +44,10 @@ function SessionChange() {
 beforeEach(() => {
   localStorage.setItem(LOCALE_KEY, "en");
   vi.stubEnv("VITE_CLINIC_NATIVE", "1");
-  server.use(http.get(NATIVE_BOOTSTRAP, () => nativeSession("PHA")));
+  server.use(http.get(NATIVE_BOOTSTRAP, () => nativeSession("PHA")),
+    http.post("/api/method/clinic_ui.api.inventory.stock_item_setup_options", () => HttpResponse.json({
+      message: { item_groups: [], uoms: [], can_create: false },
+    })));
 });
 
 afterEach(() => {
@@ -72,6 +75,46 @@ it.each([
 });
 
 const productAPI = "/api/method/clinic_ui.api.inventory.";
+function enrolledPharmacy() {
+  server.use(http.get(NATIVE_BOOTSTRAP, async () => {
+    const { message } = await nativeSession("PHA").json();
+    return HttpResponse.json({ message: { ...message, eligibleWorkspaces: ["PHA"] } });
+  }));
+}
+
+it("opens stock setup only after authorized options and restores focus when closed", async () => {
+  const restore = installDialogMethods();
+  try {
+    enrolledPharmacy();
+    rows("Item", []);
+    server.use(http.post(`${productAPI}stock_item_setup_options`, () => HttpResponse.json({
+      message: { item_groups: ["Supplies"], uoms: ["Box"], can_create: true },
+    })));
+    open(ROUTES.pharmacyItems);
+    const trigger = await screen.findByRole("button", { name: "New stock item" });
+    const user = userEvent.setup();
+    await user.click(trigger);
+    const dialog = within(screen.getByRole("dialog", { name: "New stock item" }));
+    expect(dialog.getByLabelText("Ordinary")).toBeChecked();
+    expect(dialog.queryByLabelText(/selling price/i)).not.toBeInTheDocument();
+    await user.click(dialog.getByRole("button", { name: "Close" }));
+    expect(trigger).toHaveFocus();
+  } finally { restore(); }
+});
+
+it("does not expose stock setup when native create is denied", async () => {
+  enrolledPharmacy();
+  rows("Item", []);
+  const checked = vi.fn();
+  server.use(http.post(`${productAPI}stock_item_setup_options`, () => {
+    checked();
+    return HttpResponse.json({ message: { item_groups: ["Supplies"], uoms: ["Box"], can_create: false } });
+  }));
+  open(ROUTES.pharmacyItems);
+  await waitFor(() => expect(checked).toHaveBeenCalledOnce());
+  expect(screen.queryByRole("button", { name: "New stock item" })).not.toBeInTheDocument();
+});
+
 const productOptions = {
   price_list: "Clinic selling", currency: "THB", item_groups: ["Supplies"], uoms: ["Box", "mg"],
   medication_classes: ["Pain relief"], dosage_forms: ["Tablet"],

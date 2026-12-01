@@ -41,6 +41,9 @@ async function mock(context: BrowserContext, baseURL: string | undefined, gate: 
       warehouses: [{ name: "Main stores", company: key.company }],
     });
     if (path.endsWith("purchase_receipts.list_receipts")) return message({ rows: [], next_offset: null });
+    if (path.endsWith("inventory.stock_item_setup_options")) {
+      return message({ can_create: false, item_groups: [], uoms: [] });
+    }
     if (path.endsWith("purchase_receipts.search_suppliers")) {
       expect(request.postDataJSON()).toEqual({ query: "Long-tail", exact: false });
       return message({ suppliers: [{ name: key.supplier }], has_more: false });
@@ -58,7 +61,7 @@ async function mock(context: BrowserContext, baseURL: string | undefined, gate: 
   return { writes, unexpected };
 }
 
-async function fillMixed(page: Page, locale: "en" | "th") {
+async function fillMixed(page: Page, locale: "en" | "th", setup?: () => Promise<void>) {
   const t = locale === "en" ? en : th;
   const reference = page.getByLabel(t["deliveryEntry.reference"]);
   await expect(reference).toBeVisible();
@@ -73,15 +76,22 @@ async function fillMixed(page: Page, locale: "en" | "th") {
   await expect(page.getByLabel(t["receiptDraft.supplier"], { exact: true })).toHaveValue(key.supplier);
   await page.getByLabel(t["receiptDraft.company"], { exact: true }).selectOption(key.company);
   await page.getByLabel(t["deliveryEntry.warehouse"], { exact: true }).selectOption("Main stores");
-  await page.getByRole("button", { name: t["deliveryEntry.addItem"] }).click();
-  const search = page.getByRole("searchbox", { name: locale === "en" ? "Item code or name" : "รหัสหรือชื่อสินค้า" });
-  await search.fill("box");
-  await search.press("Enter");
-  await page.getByRole("button", { name: /Plain gauze/ }).click();
-  if (!await page.getByRole("button", { name: /Tracked gauze/ }).isVisible()) {
+  if (setup) {
+    await setup();
+    await expect(reference).toHaveValue(key.supplier_delivery_note);
+    await expect(page.getByLabel(t["receiptDraft.supplier"], { exact: true })).toHaveValue(key.supplier);
+    await expect(page.getByLabel(t["deliveryEntry.warehouse"], { exact: true })).toHaveValue("Main stores");
+  } else {
     await page.getByRole("button", { name: t["deliveryEntry.addItem"] }).click();
+    const search = page.getByRole("searchbox", { name: locale === "en" ? "Item code or name" : "รหัสหรือชื่อสินค้า" });
+    await search.fill("box");
+    await search.press("Enter");
+    await page.getByRole("button", { name: /Plain gauze/ }).click();
+    if (!await page.getByRole("button", { name: /Tracked gauze/ }).isVisible()) {
+      await page.getByRole("button", { name: t["deliveryEntry.addItem"] }).click();
+    }
+    await page.getByRole("button", { name: /Tracked gauze/ }).click();
   }
-  await page.getByRole("button", { name: /Tracked gauze/ }).click();
   const qty = page.getByRole("spinbutton", { name: t["deliveryItems.received"].replace("{{unit}}", "Box") });
   const rate = page.getByRole("spinbutton", { name: new RegExp(t["deliveryItems.cost"]) });
   await qty.nth(0).fill("5");
@@ -217,8 +227,104 @@ test("default-off retains legacy entry without writes", async ({ context, page, 
   expect(observed.unexpected).toEqual([]);
 });
 
-test("mixed delivery lifecycle uses exact authority before edit and post", async ({ context, page, baseURL }) => {
+const stockItems = [
+  { code: "PLAIN", name: "Plain gauze", group: "Supplies", uom: "Box", tracking: "ordinary", track_expiry: false },
+  { code: "TRACKED", name: "Tracked gauze", group: "Supplies", uom: "Box", tracking: "batch", track_expiry: true },
+] as const;
+const newBatches = [
+  { item: "TRACKED", batch_id: "LOT-A", expiry_date: "2027-01-01" },
+  { item: "TRACKED", batch_id: "LOT-B", expiry_date: "2027-02-01" },
+] as const;
+
+async function mockStockSetup(page: Page) {
+  const items: (typeof stockItems)[number][] = [];
+  const batches: (typeof newBatches)[number][] = [];
+  const itemReads: string[] = [];
+  await page.route("**/api/resource/Item?**", (route) => {
+    const query = new URL(route.request().url()).searchParams;
+    const filters = JSON.parse(query.get("filters") ?? "{}");
+    expect(filters).toEqual({ item_code: stockItems[itemReads.length].code, is_stock_item: 1, disabled: 0 });
+    expect(query.has("or_filters")).toBe(false);
+    itemReads.push(filters.item_code);
+    return route.fulfill({ json: { data: items.filter(({ code }) => code === filters.item_code).map((item) => ({
+      name: item.code, item_code: item.code, item_name: item.name, stock_uom: item.uom,
+      disabled: 0, is_stock_item: 1, has_batch_no: Number(item.tracking === "batch"),
+    })) } });
+  });
+  await page.route("**/api/method/clinic_ui.api.{inventory.*,receipt_batch_master.*}", async (route) => {
+    const request = route.request();
+    const operation = new URL(request.url()).pathname.split(".").pop();
+    const body = request.postDataJSON();
+    const message = (value: unknown) => route.fulfill({ json: { message: value } });
+    expect(request.method()).toBe("POST");
+    expect(request.headers()["x-clinic-workspace"]).toBe("PHA");
+    expect(request.headers()["x-clinic-session-epoch"]).toBe("delivery-epoch");
+    if (operation === "stock_item_setup_options") {
+      expect(body).toEqual({});
+      return message({ can_create: true, item_groups: ["Supplies"], uoms: ["Box"] });
+    }
+    if (operation === "create_stock_item") {
+      const item = stockItems[items.length];
+      expect(body).toEqual(item);
+      items.push(item);
+      return message(item);
+    }
+    if (operation === "lots") {
+      expect(body).toEqual({ item: "TRACKED" });
+      expect(items).toEqual(stockItems);
+      return message({
+        item: { name: "TRACKED", has_batch_no: true, has_expiry_date: true, shelf_life_in_days: 0,
+          naming: "manual", can_create: true },
+        rows: [], next_offset: null,
+      });
+    }
+    expect(operation).toBe("create_lot");
+    const batch = newBatches[batches.length];
+    expect(body).toEqual(batch);
+    batches.push(batch);
+    const version = "1".repeat(64);
+    return message({ batch: { ...batch, name: batch.batch_id, disabled: 0, manufacturing_date: null, version },
+      version, can_delete: false });
+  });
+  return { items, batches, itemReads };
+}
+
+async function createStockItemsAndBatches(page: Page) {
+  const open = page.getByRole("button", { name: "New stock item" });
+  const form = page.getByRole("dialog", { name: "New stock item" });
+  for (const item of stockItems) {
+    await open.click();
+    await form.getByLabel("Item code", { exact: true }).fill(item.code);
+    await form.getByLabel("Item name", { exact: true }).fill(item.name);
+    await form.getByRole("combobox", { name: "Item group", exact: true }).selectOption(item.group);
+    await form.getByRole("combobox", { name: "Stock unit", exact: true }).selectOption(item.uom);
+    if (item.tracking === "batch") {
+      await form.getByRole("radio", { name: "Batch-tracked" }).check();
+      await form.getByRole("checkbox", { name: "Track expiry" }).check();
+    }
+    await form.getByRole("button", { name: "Create stock item" }).click();
+    await expect(form.getByText(`Stock item ${item.code} verified.`)).toBeVisible();
+    if (item.tracking === "batch") {
+      for (const batch of newBatches) {
+        await form.getByRole("button", { name: "Add batch", exact: true }).click();
+        await form.getByLabel("Lot ID", { exact: true }).fill(batch.batch_id);
+        await form.getByLabel(/expiry/i).fill(batch.expiry_date);
+        await form.getByRole("button", { name: "Create batch", exact: true }).click();
+        await expect(form.getByLabel("Lot ID", { exact: true })).toHaveCount(0);
+      }
+    }
+    await form.getByRole("button", { name: "Find item in receipt" }).click();
+    await expect(form).toHaveCount(0);
+    await page.getByRole("button", { name: `${item.name} · ${item.code}` }).click();
+    await expect(page.getByRole("group", { name: /Plain gauze/ })).toHaveCount(1);
+  }
+}
+
+for (const setup of [false, true]) test(
+  `mixed delivery lifecycle ${setup ? "from new stock items and batches" : "uses exact authority before edit and post"}`,
+  async ({ context, page, baseURL }) => {
   const observed = await mock(context, baseURL, true, "en");
+  const stock = setup ? await mockStockSetup(page) : undefined;
   const traffic: { method: string; operation: string; body: unknown }[] = [];
   const split = (a: number, b: number) => [
     { batch_no: "LOT-A", qty: a, expiry_date: "2027-01-01" },
@@ -241,10 +347,15 @@ test("mixed delivery lifecycle uses exact authority before edit and post", async
     expect(request.method()).toBe("POST");
     expect(request.headers()["x-clinic-workspace"]).toBe("PHA");
     expect(request.headers()["x-clinic-session-epoch"]).toBe("delivery-epoch");
-    if (operation === "lot_options") return route.fulfill({ json: { message: {
-      item_code: "TRACKED", stock_uom: "Box", has_more: false,
-      lots: [{ name: "LOT-A", expiry_date: "2027-01-01" }, { name: "LOT-B", expiry_date: "2027-02-01" }],
-    } } });
+    if (operation === "lot_options") {
+      expect(body.item_code).toBe("TRACKED");
+      const requestedLots = (stock?.batches ?? newBatches)
+        .filter((batch) => !body.query || batch.batch_id === body.query)
+        .map((batch) => ({ name: batch.batch_id, expiry_date: batch.expiry_date }));
+      return route.fulfill({ json: { message: {
+        item_code: "TRACKED", stock_uom: "Box", has_more: false, lots: requestedLots,
+      } } });
+    }
     if (operation === "delivery_status") return route.fulfill({ json: { message: status } });
     if (operation === "save_delivery_draft") {
       const isEdit = traffic.filter((entry) => entry.operation === operation).length === 2;
@@ -255,7 +366,14 @@ test("mixed delivery lifecycle uses exact authority before edit and post", async
     return route.fulfill({ json: { message: posted } });
   });
   await page.goto(`${ROUTES.pharmacyReceive}?view=new`);
-  await fillMixed(page, "en");
+  await fillMixed(page, "en", stock ? async () => {
+    await createStockItemsAndBatches(page);
+    expect(stock.items).toEqual(stockItems);
+    expect(stock.batches).toEqual(newBatches);
+    expect(stock.itemReads).toEqual(stockItems.map(({ code }) => code));
+    expect(traffic.filter(({ operation }) => operation !== "lot_options")).toEqual([]);
+    expect(observed.writes).toEqual([]);
+  } : undefined);
   const tracked = page.getByRole("group", { name: /Tracked gauze/ });
   await tracked.getByRole("button", { name: "Assign lots" }).click();
   await tracked.getByRole("button", { name: "Add lot" }).click();
@@ -297,7 +415,8 @@ test("mixed delivery lifecycle uses exact authority before edit and post", async
     .toEqual([{ name: "PR-7" }, { name: "PR-7" }, { name: "PR-7" }]);
   expect(traffic.filter((entry) => entry.operation === "submit_delivery_draft").map((entry) => entry.body))
     .toEqual([{ name: "PR-7", version: "d".repeat(64) }]);
-  expect(traffic.filter((entry) => entry.operation === "lot_options").map((entry) => entry.body))
+  expect(traffic.filter((entry) => entry.operation === "lot_options" &&
+    !(entry.body as { exact?: boolean }).exact).map((entry) => entry.body))
     .toEqual([{ item_code: "TRACKED" }, { item_code: "TRACKED" }]);
   expect(observed.writes).toEqual([]);
   expect(observed.unexpected).toEqual([]);

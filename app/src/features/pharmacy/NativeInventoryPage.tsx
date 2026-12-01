@@ -13,6 +13,7 @@ import {
 } from "../../transport/native/inventory-read";
 import { ProductSetup } from "./ProductSetup";
 import { ProductEditor } from "./ProductEditor";
+import { NativeStockItemSetup, useStockItemSetupAuthority } from "./NativeStockItemSetup";
 
 const SURFACE = { items: "PHA-02", batches: "PHA-03", balances: "PHA-04", movements: "PHA-06" };
 const PAGE_SIZE = 25; // Visible page size of the native read adapter.
@@ -21,7 +22,13 @@ export function NativeInventoryPage({
   kind, children,
 }: { kind: InventoryKind; children?: ReactNode }) {
   const { t } = useTranslation();
-  const { status, authGeneration } = useSession();
+  const { session, status, authGeneration } = useSession();
+  const stockAuthority = useStockItemSetupAuthority(kind === "items");
+  const [stockSetup, setStockSetup] = useState<typeof stockAuthority>();
+  const [stockRevision, setStockRevision] = useState(0);
+  const stockTrigger = stockAuthority && <Button onClick={() => {
+    if (stockAuthority.current()) setStockSetup(stockAuthority);
+  }}>{t("stockItemSetup.action")}</Button>;
   return (
     <div data-surface={SURFACE[kind]} data-testid={`pharmacy-${kind}`}>
       <PageHeader
@@ -37,7 +44,7 @@ export function NativeInventoryPage({
       />
       <div className="pc-page__body">
         {status === "authenticated" ? (
-          <InventoryView key={`${kind}:${authGeneration}`} kind={kind} />
+          <InventoryView key={`${kind}:${authGeneration}`} kind={kind} stockRevision={stockRevision} stockTrigger={stockTrigger} />
         ) : (
           <Card title={t(`inventoryRead.${kind}.section`)}>
             {status === "loading" ? (
@@ -50,12 +57,18 @@ export function NativeInventoryPage({
           </Card>
         )}
         {status === "authenticated" && children}
+        {kind === "items" && stockSetup && status === "authenticated" && session?.mode === "live" &&
+          session.user.id === stockSetup.actor[1] && session.user.roles.length === 1 && session.user.roles[0] === "PHA" &&
+          <NativeStockItemSetup authority={stockSetup} close={() => setStockSetup(undefined)}
+            onVerified={() => setStockRevision((revision) => revision + 1)} />}
       </div>
     </div>
   );
 }
 
-function InventoryView({ kind }: { kind: InventoryKind }) {
+function InventoryView({ kind, stockRevision, stockTrigger }: {
+  kind: InventoryKind; stockRevision: number; stockTrigger: ReactNode;
+}) {
   const { t } = useTranslation();
   const { session } = useSession();
   const canOpenSetup = session?.mode === "live" && session.user.roles.includes("PHA");
@@ -77,10 +90,11 @@ function InventoryView({ kind }: { kind: InventoryKind }) {
         <>
           <InventoryCard
             kind="items"
-            revision={catalogRevision}
-            actions={canOpenSetup && (
-              <Button variant="primary" onClick={() => setSetup(true)}>{t("productSetup.action")}</Button>
-            )}
+            revision={catalogRevision + stockRevision}
+            actions={<>
+              {stockTrigger}
+              {canOpenSetup && <Button variant="primary" onClick={() => setSetup(true)}>{t("productSetup.action")}</Button>}
+            </>}
             columns={[col("item"), col("unit"), col("batchTracked"), col("status")]}
             cells={(row) => [
               <span key="item">

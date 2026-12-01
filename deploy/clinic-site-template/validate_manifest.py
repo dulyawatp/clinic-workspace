@@ -40,6 +40,10 @@ EXPECTED = {
         "MGR": {"native_role": "Purchase User", "status": "observed_uat_assumption_only"},
         "ADM": {"native_role": "Item Manager", "status": "observed_uat_assumption_only"},
     },
+    "supplemental_native_roles": {
+        "PHA": {"role": "Clinic Pharmacy Batch Creator", "doctype": "Batch",
+                "permission": "create", "desk_access": 0},
+    },
     "selectors": {
         name: {"type": doctype, "source": "operator_supplied", "required": True}
         for name, doctype in (
@@ -58,6 +62,16 @@ EXPECTED = {
             "expected_current": {"state": "absent"},
             "intended": {"type": "Company", "selector": "company"},
             "source": "reference_18093",
+        },
+        "clinic_ui_receipt_batch_create_enabled": {
+            "expected_current": {"state": "absent"},
+            "intended": True,
+            "source": "reviewed_stock_item_setup_default",
+        },
+        "clinic_ui_purchase_stock_item_create_enabled": {
+            "expected_current": {"state": "absent"},
+            "intended": True,
+            "source": "reviewed_stock_item_setup_default",
         },
     },
 }
