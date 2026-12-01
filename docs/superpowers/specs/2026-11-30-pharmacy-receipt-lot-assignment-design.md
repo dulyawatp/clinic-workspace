@@ -36,6 +36,13 @@ Only batch-tracked lines show **Add lot** and the assigned quantity, e.g. **6 of
 - Posted receipts stay read-only. Editing an existing lot's expiry is a **separate authorized Batch action**, not part of receipt editing; it affects that lot in every warehouse.
 - React presents the workflow; Frappe/ERPNext own Purchase Receipt, Purchase Receipt Item, native Batch and Serial and Batch Bundle records, permissions, validations and stock effects. Use the bundle for multiple allocations on one eligible item line; keep ERPNext technical names out of ordinary entry copy. Verify the controller and permissions on the pinned release before promising support for creates, edits or posting.
 
+## Removing an assignment vs deleting a Batch (approved 2026-12-01)
+
+- All staff actions take place in React. On a draft, **Remove from receipt** removes an allocation from the working copy, not the Batch. Offer Undo before saving. For a 10-unit line split 6 + 4, removing 4 leaves **6 of 10 assigned · 4 remaining**. Keep the received quantity at 10 unless staff explicitly confirm **Change received quantity to 6**. Otherwise reassign the remaining 4 before saving the split.
+- Do not save an empty split. If the last allocation is removed locally, offer Undo or selection of a replacement; retain the previously saved assignment until a valid edit is saved. Posted splits are read-only.
+- Keep **Delete lot record** separate in React lot details. Require native Batch Delete permission, identify the exact item and Batch before confirmation, and honor ERPNext's linked-record checks at execution. Never delete a Batch as a side effect of removing an assignment. Inline **Create lot** likewise requires native Batch Create permission; correcting shared expiry is not a receipt-line edit.
+- Acceptance: reopen a fresh draft and change 6 + 4 to 7 + 3 on the same line; verify removal, Undo, explicit quantity reduction, and rejection of an empty or invalid save without altering the persisted draft or leaving orphan allocations. The standalone 6 + 4 native posting on UAT proved neither these edits nor the React workflow.
+
 ## Acceptance before release
 
 - Find a receipt by item and supplier without its ID; distinguish two similar deliveries; reopen the exact draft with all items; verify restoration and inaccessible-item search behavior.
