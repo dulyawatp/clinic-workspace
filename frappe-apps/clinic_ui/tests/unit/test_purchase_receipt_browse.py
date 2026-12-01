@@ -4,7 +4,7 @@ import json
 import unittest
 from unittest.mock import Mock, patch
 
-from clinic_ui.endpoints import purchase_receipt_browse
+from clinic_ui.endpoints import delivery_receipts, purchase_receipt_browse
 from tests.unit import test_native_purchase_receipts as fixtures
 
 
@@ -612,3 +612,59 @@ class PurchaseReceiptBrowseTest(unittest.TestCase):
             with self.assertRaises(fixtures.Invalid):
                 self.detail("PR-1", query=query)
         self.frappe.get_list.assert_not_called()
+
+    def test_delivery_hint_only_exposes_exact_supported_read_only_detail(self):
+        for status in (0, 1):
+            with self.subTest(status=status):
+                self.docs["PR-1"].data.docstatus = status
+                with patch.object(self.native.gateway, "setting", return_value=None):
+                    baseline = self.detail("PR-1", query="sku")
+                delivery = dict(name="PR-1", docstatus=status, can_save=False, can_submit=False,
+                                version="private delivery version", items=[{"lots": ["private batch"]}])
+                with (patch.object(self.native.gateway, "setting", return_value=True),
+                      patch.object(delivery_receipts, "_delivery_status", return_value=delivery) as probe):
+                    self.assertNotIn("delivery_review_available", self.list(query="PR-1")["rows"][0])
+                    probe.assert_not_called()
+                    detail = self.detail("PR-1", query="sku")
+                    self.assertIs(detail.pop("delivery_review_available", None), True)
+                    probe.assert_called_once_with(self.native.gateway, {"name": "PR-1"}, "token")
+                    self.assertEqual(detail, baseline)
+                    for invalid in (None, dict(delivery, name="PR-2"), dict(delivery, docstatus=1 - status)):
+                        probe.return_value = invalid
+                        self.assertNotIn("delivery_review_available", self.detail("PR-1"))
+        self.assert_no_writes()
+
+    def test_delivery_hint_requires_both_literal_flags_and_authorized_exact_detail(self):
+        with patch.object(delivery_receipts, "_delivery_status") as probe:
+            for draft, workflow in ((None, True), (False, True), (1, True),
+                                    (True, None), (True, False), (True, "true")):
+                with self.subTest(draft=draft, workflow=workflow):
+                    flags = {delivery_receipts.DRAFT_ENABLED_KEY: draft,
+                             delivery_receipts.WORKFLOW_ENABLED_KEY: workflow}
+                    with patch.object(self.native.gateway, "setting", side_effect=flags.get):
+                        self.assertNotIn("delivery_review_available", self.detail("PR-1"))
+            with patch.object(self.native.gateway, "setting", return_value=True):
+                with self.assertRaises(fixtures.Denied):
+                    purchase_receipt_browse.receipt_detail(self.native.gateway, {"name": "PR-1"}, "wrong")
+                self.user_denied.add("PR-1")
+                with self.assertRaises(fixtures.Denied):
+                    self.detail("PR-1")
+            probe.assert_not_called()
+
+    def test_delivery_hint_suppresses_optional_denials_but_not_unexpected_errors(self):
+        def denied(error):
+            def probe(*args):
+                self.frappe.local.message_log.append({"message": "private delivery denial"})
+                raise error
+            return probe
+
+        with patch.object(self.native.gateway, "setting", return_value=True):
+            for error in (fixtures.Denied(), fixtures.Invalid()):
+                with (self.subTest(error=type(error)),
+                      patch.object(delivery_receipts, "_delivery_status", side_effect=denied(error))):
+                    self.assertNotIn("delivery_review_available", self.detail("PR-1"))
+                    self.assertEqual(self.frappe.local.message_log, [])
+                    self.assertNotIn("http_status_code", self.frappe.local.response)
+            with patch.object(delivery_receipts, "_delivery_status", side_effect=RuntimeError("bogus")):
+                with self.assertRaisesRegex(RuntimeError, "bogus"):
+                    self.detail("PR-1")

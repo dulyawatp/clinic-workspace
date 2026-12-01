@@ -4,11 +4,19 @@ type ReceiptActor = readonly [origin: string, user: string, workspace: "PHA"];
 type DraftIdentity = { company: string; supplier: string; supplier_delivery_note: string };
 
 function draftKey(parts: string[]) {
+  return `clinic.receipt.draft.${guardHash(parts)}`;
+}
+
+function guardHash(parts: string[]) {
   let hash = 0xcbf29ce484222325n;
   for (const char of JSON.stringify(parts)) {
     hash = BigInt.asUintN(64, (hash ^ BigInt(char.codePointAt(0)!)) * 0x100000001b3n);
   }
-  return `clinic.receipt.draft.${hash.toString(16)}`;
+  return hash.toString(16);
+}
+
+export function receiptPostGuardKey(name: string) {
+  return `clinic.receipt.post.${guardHash([name.toUpperCase()])}`;
 }
 
 export function receiptDraftGuardKeys(delivery: DraftIdentity): [string, ...string[]] {

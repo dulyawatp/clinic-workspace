@@ -9,8 +9,11 @@ import { server } from "../../test/msw/server";
 import { NATIVE_BOOTSTRAP } from "../../test/network-spy";
 import { renderWithDataRouter } from "../../test/render";
 import { setClinicRequestContext } from "../../transport/native/frappe";
+import * as deliveryTransport from "../../transport/native/delivery-receipts";
+import type { DeliveryEditInput, DeliveryEditReview } from "../../transport/native/delivery-receipts";
+import { NativeDeliveryWorkspace } from "./NativeDeliveryWorkspace";
 import { PharmacyReceivePage } from "./PharmacyReceivePage";
-import { receiptDraftGuardKeys } from "./receipt-write-intent";
+import { receiptDraftGuardKeys, receiptPostGuardKey } from "./receipt-write-intent";
 
 const method = "/api/method/clinic_ui.api.purchase_receipts.";
 const path = ROUTES.pharmacyReceive;
@@ -29,9 +32,26 @@ const review = {
   net_total: 40, grand_total: 40, items: lines, docstatus: 0, can_save: false, can_submit: false,
   version: "a".repeat(64),
 };
+const allocated = [{ ...lines[0] }, { ...lines[1], allocation_state: "allocated",
+  lots: [{ batch_no: "LOT-X", qty: 10, expiry_date: "2027-01-01" }] }];
+const editReview = { ...review, can_save: true };
+const postReview = { ...editReview, items: allocated, can_submit: true, submit_version: "b".repeat(64) };
+const posted = { ...review, items: allocated, version: "c".repeat(64), docstatus: 1 };
+
+vi.mock("./NativeDeliveryLotEditor", () => ({
+  NativeDeliveryLotEditor: ({ snapshot, busy, onSave }: {
+    snapshot: DeliveryEditReview; busy: boolean; onSave: (input: DeliveryEditInput) => void;
+  }) => <button disabled={busy} onClick={() => onSave({ items: snapshot.items.map((row) => ({
+    line_id: row.line_id, item_code: row.item_code, qty: row.qty, rate: row.rate,
+    lots: row.line_id === "ROW-B" ? [{ batch_no: "LOT-X", qty: 10 }] : [],
+  })) })}>Save test lot assignments</button>,
+}));
+
 const reply = (message: unknown) => HttpResponse.json({ message });
 const open = () => renderWithDataRouter([{ path, element: <PharmacyReceivePage /> }],
   { initialEntries: [`${path}?view=new`], role: "PHA", sessionMode: "live" });
+const openExact = () => renderWithDataRouter([{ path, element: <NativeDeliveryWorkspace receiptName="PR-7" /> }],
+  { initialEntries: [path], role: "PHA", sessionMode: "live" });
 const held = new Set<string>();
 let locksAvailable = true;
 const locks = {
@@ -106,6 +126,259 @@ afterEach(() => {
   vi.restoreAllMocks();
   localStorage.clear();
 });
+
+it("reopens the created name before saving lot assignments to the same immutable lines", async () => {
+  setOptions(true);
+  const reads: unknown[] = [];
+  const saves: unknown[] = [];
+  server.use(http.post(`${method}delivery_status`, async ({ request }) => {
+    reads.push(await request.json());
+    return reply(editReview);
+  }), http.post(`${method}save_delivery_draft`, async ({ request }) => {
+    saves.push(await request.json());
+    return reply(saves.length === 1 ? review : { ...postReview, version: "d".repeat(64) });
+  }));
+  open();
+  const user = await mixed();
+  await user.click(screen.getByRole("button", { name: "Record delivery" }));
+  await screen.findByRole("heading", { name: "Receipt PR-7" });
+  expect(reads).toEqual([]);
+  expect(screen.queryByRole("button", { name: "Edit draft" })).not.toBeInTheDocument();
+  await user.click(screen.getByRole("button", { name: "Review exact receipt PR-7" }));
+  await user.click(await screen.findByRole("button", { name: "Edit draft" }));
+  await user.click(screen.getByRole("button", { name: "Save test lot assignments" }));
+  await screen.findByRole("button", { name: "Review receipt" });
+  expect(reads).toEqual([{ name: "PR-7" }]);
+  expect(saves[1]).toEqual({ ...key, warehouse: "Main stores", name: "PR-7", version: review.version,
+    items: [
+      { line_id: "ROW-A", item_code: "PLAIN", qty: 5, rate: 2, lots: [] },
+      { line_id: "ROW-B", item_code: "TRACKED", qty: 10, rate: 3, lots: [{ batch_no: "LOT-X", qty: 10 }] },
+    ] });
+});
+
+it("keeps exact review read-only without explicit server grants", async () => {
+  setOptions(true);
+  server.use(http.post(`${method}delivery_status`, () => reply(review)));
+  openExact();
+  await screen.findByRole("heading", { name: "Receipt PR-7" });
+  expect(screen.queryByRole("button", { name: "Edit draft" })).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Review receipt" })).not.toBeInTheDocument();
+});
+
+it("posts once after deliberate exact recheck and recovers uncertainty without replay", async () => {
+  setOptions(true);
+  const reads: unknown[] = [];
+  const submits: unknown[] = [];
+  let status: unknown = { ...postReview, can_save: false };
+  const postKey = receiptPostGuardKey(review.name);
+  server.use(http.post(`${method}delivery_status`, async ({ request }) => {
+    reads.push(await request.json());
+    return reply(status);
+  }), http.post(`${method}submit_delivery_draft`, async ({ request }) => {
+    submits.push(await request.json());
+    expect(held.has(receiptDraftGuardKeys(key)[0])).toBe(true);
+    expect(held.has(postKey)).toBe(true);
+    expect(localStorage.getItem(postKey)).toMatch(/^delivery-post-v1:[\da-f]{64}:[\da-f-]{36}$/);
+    return new HttpResponse(null, { status: 503 });
+  }));
+  openExact();
+  const user = userEvent.setup();
+  await screen.findByRole("heading", { name: "Receipt PR-7" });
+  expect(screen.queryByRole("button", { name: "Edit draft" })).not.toBeInTheDocument();
+  await user.click(await screen.findByRole("button", { name: "Review receipt" }));
+  const post = await screen.findByRole("button", { name: "Post receipt" });
+  expect(reads).toEqual([{ name: "PR-7" }, { name: "PR-7" }]);
+  expect(submits).toEqual([]);
+  fireEvent.click(post);
+  fireEvent.click(post);
+  await screen.findByText(/Posting couldn’t be confirmed/);
+  const check = screen.getByRole("button", { name: "Check receipt status" });
+  await user.click(check);
+  await waitFor(() => expect(check).toBeEnabled());
+  expect(reads).toHaveLength(3);
+  expect(screen.queryByRole("button", { name: "Review receipt" })).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Post receipt" })).not.toBeInTheDocument();
+  expect(localStorage.getItem(postKey)).not.toBeNull();
+  status = posted;
+  await user.click(check);
+  await screen.findByText("Posted · Read-only", { exact: true });
+  expect(submits).toEqual([{ name: "PR-7", version: postReview.submit_version }]);
+  expect(reads).toEqual(Array.from({ length: 4 }, () => ({ name: "PR-7" })));
+  expect(screen.queryByRole("button", { name: "Edit draft" })).not.toBeInTheDocument();
+  expect(localStorage.getItem(postKey)).toBeNull();
+});
+
+it("does not enter confirmation when the fresh exact post snapshot changed", async () => {
+  setOptions(true);
+  let status = postReview;
+  const post = vi.fn();
+  server.use(http.post(`${method}delivery_status`, () => reply(status)),
+    http.post(`${method}submit_delivery_draft`, post));
+  openExact();
+  const user = userEvent.setup();
+  const reviewButton = await screen.findByRole("button", { name: "Review receipt" });
+  status = { ...postReview, posting_date: "2026-12-02", submit_version: "e".repeat(64) };
+  await user.click(reviewButton);
+  await screen.findByText(/The delivery or receipt has changed/);
+  expect(screen.getByText("2026-12-02")).toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Post receipt" })).not.toBeInTheDocument();
+  expect(post).not.toHaveBeenCalled();
+});
+
+it("refreshes changed receipt facts from exact status and requires a new Review step", async () => {
+  setOptions(true);
+  let status: unknown = postReview;
+  const post = vi.fn();
+  server.use(http.post(`${method}delivery_status`, () => reply(status)),
+    http.post(`${method}submit_delivery_draft`, post));
+  openExact();
+  const user = userEvent.setup();
+  const reviewButton = await screen.findByRole("button", { name: "Review receipt" });
+  status = null;
+  await user.click(reviewButton);
+  const check = await screen.findByRole("button", { name: "Review exact receipt PR-7" });
+  status = { ...postReview, posting_date: "2026-12-02", submit_version: "e".repeat(64) };
+  await user.click(check);
+  const freshReview = await screen.findByRole("button", { name: "Review receipt" });
+  expect(screen.getByText("2026-12-02")).toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Post receipt" })).not.toBeInTheDocument();
+  expect(post).not.toHaveBeenCalled();
+  await user.click(freshReview);
+  await screen.findByRole("button", { name: "Post receipt" });
+  expect(post).not.toHaveBeenCalled();
+});
+
+it.each([
+  { action: "save_delivery_draft", opener: "Edit draft", final: "Save test lot assignments",
+    code: "STALE_VERSION", markerKey: receiptDraftGuardKeys(key)[0] },
+  { action: "submit_delivery_draft", opener: "Review receipt", final: "Post receipt",
+    code: "OPERATION_CONFLICT", markerKey: receiptPostGuardKey(review.name) },
+])("refreshes after definitive $code from $action without a repeat write", async ({
+  action, opener, final, code, markerKey,
+}) => {
+  setOptions(true);
+  const reads: unknown[] = [];
+  let status = action === "submit_delivery_draft" ? postReview : editReview;
+  const write = vi.fn(() => {
+    expect(localStorage.getItem(markerKey)).not.toBeNull();
+    status = { ...postReview, posting_date: "2026-12-02", submit_version: "e".repeat(64) };
+    return HttpResponse.json({ message: { code } }, { status: 409 });
+  });
+  server.use(http.post(`${method}${action}`, write), http.post(`${method}delivery_status`, async ({ request }) => {
+    reads.push(await request.json());
+    return reply(status);
+  }));
+  openExact();
+  const user = userEvent.setup();
+  await user.click(await screen.findByRole("button", { name: opener }));
+  await user.click(await screen.findByRole("button", { name: final }));
+  await screen.findByText("2026-12-02");
+  expect(screen.queryByRole("button", { name: final })).not.toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Review receipt" })).toBeEnabled();
+  expect(localStorage.getItem(markerKey)).toBeNull();
+  expect(write).toHaveBeenCalledTimes(1);
+  expect(reads).toEqual(Array.from({ length: action === "submit_delivery_draft" ? 3 : 2 }, () => ({ name: "PR-7" })));
+});
+
+it("does not unlock an unstructured post conflict on a changed exact draft", async () => {
+  setOptions(true);
+  const markerKey = receiptPostGuardKey(review.name);
+  let status = postReview;
+  const post = vi.fn(() => new HttpResponse(null, { status: 409 }));
+  server.use(http.post(`${method}delivery_status`, () => reply(status)),
+    http.post(`${method}submit_delivery_draft`, post));
+  openExact();
+  const user = userEvent.setup();
+  await user.click(await screen.findByRole("button", { name: "Review receipt" }));
+  await user.click(await screen.findByRole("button", { name: "Post receipt" }));
+  const check = await screen.findByRole("button", { name: "Check receipt status" });
+  const marker = localStorage.getItem(markerKey);
+  expect(marker).not.toBeNull();
+  status = { ...postReview, posting_date: "2026-12-02", submit_version: "e".repeat(64) };
+  await user.click(check);
+  await waitFor(() => expect(check).toBeEnabled());
+  expect(localStorage.getItem(markerKey)).toBe(marker);
+  expect(screen.queryByRole("button", { name: "Review receipt" })).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Post receipt" })).not.toBeInTheDocument();
+  expect(post).toHaveBeenCalledTimes(1);
+});
+
+it.each([
+  { opener: "Edit draft", final: "Save test lot assignments", markerKey: receiptDraftGuardKeys(key)[0] },
+  { opener: "Review receipt", final: "Post receipt", markerKey: receiptPostGuardKey(review.name) },
+])("keeps a mismatched $final success guarded at the workspace seam", async ({ opener, final, markerKey }) => {
+  setOptions(true);
+  const mismatchedPosted = deliveryTransport.deliveryReview.parse({ ...posted, posting_date: "2026-12-02" });
+  if (mismatchedPosted.docstatus !== 1) throw new Error("Expected a posted fixture");
+  // Bypass the transport's own success matching to exercise workspace's guard-clear boundary.
+  const write = opener === "Edit draft"
+    ? vi.spyOn(deliveryTransport, "saveDeliveryDraft").mockResolvedValueOnce(deliveryTransport.deliveryEditResponse.parse(editReview))
+    : vi.spyOn(deliveryTransport, "submitDeliveryDraft").mockResolvedValueOnce(mismatchedPosted);
+  server.use(http.post(`${method}delivery_status`, () => reply(opener === "Edit draft" ? editReview : postReview)));
+  openExact();
+  const user = userEvent.setup();
+  await user.click(await screen.findByRole("button", { name: opener }));
+  await user.click(await screen.findByRole("button", { name: final }));
+  const check = await screen.findByRole("button", { name: "Check receipt status" });
+  const marker = localStorage.getItem(markerKey);
+  expect(marker).not.toBeNull();
+  await user.click(check);
+  await waitFor(() => expect(check).toBeEnabled());
+  expect(localStorage.getItem(markerKey)).toBe(marker);
+  expect(screen.queryByRole("button", { name: "Edit draft" })).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Review receipt" })).not.toBeInTheDocument();
+  expect(write).toHaveBeenCalledTimes(1);
+});
+
+it("keeps uncertain edits read-only until exact lot assignments match", async () => {
+  setOptions(true);
+  const canonical = receiptDraftGuardKeys(key)[0];
+  const save = vi.fn(() => {
+    expect(held.has(canonical)).toBe(true);
+    expect(localStorage.getItem(canonical)).toMatch(/^delivery-edit-v1:[\da-f]{64}:[\da-f-]{36}$/);
+    return new HttpResponse(null, { status: 503 });
+  });
+  const reads: unknown[] = [];
+  let status: unknown = editReview;
+  server.use(http.post(`${method}save_delivery_draft`, save), http.post(`${method}delivery_status`, async ({ request }) => {
+    reads.push(await request.json());
+    return reply(status);
+  }));
+  openExact();
+  const user = userEvent.setup();
+  await user.click(await screen.findByRole("button", { name: "Edit draft" }));
+  const saveButton = screen.getByRole("button", { name: "Save test lot assignments" });
+  fireEvent.click(saveButton);
+  fireEvent.click(saveButton);
+  const check = await screen.findByRole("button", { name: "Check receipt status" });
+  await user.click(check);
+  await waitFor(() => expect(check).toBeEnabled());
+  expect(localStorage.getItem(canonical)).not.toBeNull();
+  expect(screen.queryByRole("button", { name: "Edit draft" })).not.toBeInTheDocument();
+  status = { ...postReview, version: "d".repeat(64) };
+  await user.click(check);
+  await screen.findByRole("button", { name: "Review receipt" });
+  expect(localStorage.getItem(canonical)).toBeNull();
+  expect(save).toHaveBeenCalledTimes(1);
+  expect(reads).toEqual(Array.from({ length: 3 }, () => ({ name: "PR-7" })));
+});
+
+it.each([receiptDraftGuardKeys(key)[0], receiptPostGuardKey(review.name)])(
+  "does not start writes or clear a foreign intent at %s", async (markerKey) => {
+    setOptions(true);
+    localStorage.setItem(markerKey, "foreign-write-marker");
+    const status = vi.fn(() => reply(postReview));
+    server.use(http.post(`${method}delivery_status`, status));
+    openExact();
+    const user = userEvent.setup();
+    const check = await screen.findByRole("button", { name: "Check receipt status" });
+    await user.click(check);
+    await waitFor(() => expect(status).toHaveBeenCalledTimes(2));
+    expect(screen.queryByRole("button", { name: "Edit draft" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Review receipt" })).not.toBeInTheDocument();
+    expect(localStorage.getItem(markerKey)).toBe("foreign-write-marker");
+  },
+);
 
 it.each([undefined, false, "true"])("retains legacy entry for capability %s", async (capability) => {
   setOptions(capability);

@@ -17,7 +17,7 @@ import { ReceiptBatchCreate, ReceiptBatchDetails } from "./NativeReceiptLotMaste
 import { type ReceiptBatchCreationPolicy, readReceiptBatchPolicy } from "../../transport/native/receipt-batch-master";
 import {
   type ReceiptActor, clearOwnedReceiptDraftGuard, existingReceiptDraftGuard, ownsReceiptDraftGuard,
-  receiptActor, receiptDraftGuardKeys, receiptIntentHash, withReceiptDraftLock,
+  receiptActor, receiptDraftGuardKeys, receiptIntentHash, receiptPostGuardKey, withReceiptDraftLock,
 } from "./receipt-write-intent";
 
 type Feedback = "unavailable" | "denied" | "rejected" | "conflict" | "lotStale" | "draftUnknown" | "postUnknown" | "notFound" | "storage";
@@ -30,13 +30,6 @@ function exactSupplier(result: SupplierResults, expected: string) {
   return !result.has_more && result.suppliers.length === 1 && result.suppliers[0]?.name === expected;
 }
 
-function guardKey(kind: "post", ...parts: string[]) {
-  let hash = 0xcbf29ce484222325n;
-  for (const char of JSON.stringify(parts.map((part) => part.toUpperCase()))) {
-    hash = BigInt.asUintN(64, (hash ^ BigInt(char.codePointAt(0)!)) * 0x100000001b3n);
-  }
-  return `clinic.receipt.${kind}.${hash.toString(16)}`;
-}
 function draftKey(delivery: Delivery) {
   const keys = receiptDraftGuardKeys(delivery);
   return existingReceiptDraftGuard(keys) ?? keys[0];
@@ -113,7 +106,7 @@ async function confirmDirectDraft(receipt: ReceiptRecord, signal: AbortSignal, a
 }
 
 function hasPendingPost(receipt: ReceiptRecord) {
-  try { return localStorage.getItem(guardKey("post", receipt.name)) !== null; }
+  try { return localStorage.getItem(receiptPostGuardKey(receipt.name)) !== null; }
   catch { return true; }
 }
 
@@ -549,7 +542,7 @@ export function NativeReceiptDraft({ item, lockItem, showReview, itemEntry, dire
     if (!receipt || receipt.docstatus !== 0 || !receipt.can_submit || postBlocked || lotEdit || lotStale ||
         (isLotReceipt(receipt) ? !lotWriteAllowed : directReview?.canPost === false) || directDraftGuard !== "clear") return;
     void run(async (signal) => {
-      const key = guardKey("post", receipt.name);
+      const key = receiptPostGuardKey(receipt.name);
       const unknown = () => { setPostBlocked("unknown"); setFeedback("postUnknown"); };
       const currentContext = captureClinicRequestContext();
       let marker = "1";
@@ -601,7 +594,7 @@ export function NativeReceiptDraft({ item, lockItem, showReview, itemEntry, dire
     void run(async (signal) => {
       setPostRecovery(undefined);
       try {
-        const key = guardKey("post", receipt.name);
+        const key = receiptPostGuardKey(receipt.name);
         const marker = isLotReceipt(receipt) ? localStorage.getItem(key) : null;
         const currentContext = captureClinicRequestContext();
         const result = isLotReceipt(receipt) ? await readReceiptLotStatus({ name: receipt.name }, signal)
@@ -638,7 +631,7 @@ export function NativeReceiptDraft({ item, lockItem, showReview, itemEntry, dire
   function reviewAfterPostConflict() {
     if (!receipt || !postRecovery?.current() || !actor || postBlocked !== "unknown" || busy) return;
     try {
-      const key = guardKey("post", receipt.name);
+      const key = receiptPostGuardKey(receipt.name);
       if (localStorage.getItem(key) !== postRecovery.marker) { setPostRecovery(undefined); return; }
       clear(key);
       if (localStorage.getItem(key) !== null) { setFeedback("storage"); return; }

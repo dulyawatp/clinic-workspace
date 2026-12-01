@@ -56,6 +56,7 @@
 
 .delivery-entry__add,
 .delivery-entry__record,
+.delivery-entry__review-actions,
 .delivery-entry__title {
   display: flex;
   align-items: center;
@@ -67,6 +68,11 @@
   justify-content: space-between;
   border-block-start: 1px solid var(--pc-border);
   padding-block-start: var(--pc-sp-3);
+}
+
+.delivery-entry__review-actions {
+  margin-inline-start: auto;
+  justify-content: end;
 }
 
 .delivery-entry__record p {

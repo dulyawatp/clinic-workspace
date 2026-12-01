@@ -214,6 +214,7 @@ function ReceiptDetailView({ name, query }: { name: string; query: string }) {
   const { t, i18n } = useTranslation();
   const [result, setResult] = useState<Read<ReceiptDetail & { lotReview?: LotReceipt; lotUnavailable?: boolean }>>("loading");
   const [revision, setRevision] = useState(0);
+  const [openedDelivery, setOpenedDelivery] = useState<string>();
   const heading = useRef<HTMLHeadingElement>(null);
   useEffect(() => {
     const controller = new AbortController();
@@ -257,19 +258,31 @@ function ReceiptDetailView({ name, query }: { name: string; query: string }) {
   </div></Card>;
 
   const { summary, items, review, review_state: state } = result;
-  if (result.lotReview) return <NativeReceiptDraft directReview={{
-    receipt: result.lotReview, canPost: result.lotReview.can_submit, stockVerified: false,
-    postingDate: dateValue(summary.posting_date),
-    itemIdentity: items[0] && <ItemIdentity item={items[0]} matches={items[0].matches_query} />,
-    onReload: retry,
-  }} />;
+  const deliveryAvailable = summary.name === name &&
+    "delivery_review_available" in result && result.delivery_review_available === true;
+  if (deliveryAvailable && openedDelivery === name) return <NativeDeliveryWorkspace receiptName={name} />;
+  const openDelivery = deliveryAvailable && <div>
+    <Button onClick={() => setOpenedDelivery(name)}>{t("receiptList.openDelivery")}</Button>
+  </div>;
+  if (result.lotReview) return <>
+    <NativeReceiptDraft directReview={{
+      receipt: result.lotReview, canPost: result.lotReview.can_submit, stockVerified: false,
+      postingDate: dateValue(summary.posting_date),
+      itemIdentity: items[0] && <ItemIdentity item={items[0]} matches={items[0].matches_query} />,
+      onReload: retry,
+    }} />
+    {openDelivery}
+  </>;
   const explanation = state !== "available" ? t(`receiptList.${state}Review`) : undefined;
   const reviewItem = items.length === 1 && items[0]?.item_code === review?.item_code ? items[0] : undefined;
-  if (review && !result.lotUnavailable) return <NativeReceiptDraft directReview={{
-    receipt: review, canPost: state === "available", stockVerified: state === "available" || state === "stale",
-    explanation, postingDate: dateValue(summary.posting_date),
-    itemIdentity: reviewItem && <ItemIdentity item={reviewItem} matches={reviewItem.matches_query} />,
-  }} />;
+  if (review && !result.lotUnavailable) return <>
+    <NativeReceiptDraft directReview={{
+      receipt: review, canPost: state === "available", stockVerified: state === "available" || state === "stale",
+      explanation, postingDate: dateValue(summary.posting_date),
+      itemIdentity: reviewItem && <ItemIdentity item={reviewItem} matches={reviewItem.matches_query} />,
+    }} />
+    {openDelivery}
+  </>;
 
   const headings: Array<[string, ReactNode]> = [
     ["receiptList.total", amountValue(summary, i18n.language)],
@@ -279,6 +292,7 @@ function ReceiptDetailView({ name, query }: { name: string; query: string }) {
   ];
   return <Card><div className="pc-stack">
     <h2 tabIndex={-1} ref={heading}>{t(summary.docstatus === 1 ? "receiptList.postedReview" : "receiptList.draftReadOnly")}</h2>
+    {openDelivery}
     <dl className="receipt-draft-facts">
       {headings.map(([label, value]) => <div key={label}><dt>{t(label)}</dt><dd><bdi>{value ?? t("receiptList.hidden")}</bdi></dd></div>)}
     </dl>

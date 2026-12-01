@@ -3,6 +3,7 @@
 import math
 from itertools import islice
 
+from clinic_ui.endpoints import delivery_receipts
 from clinic_ui.endpoints import purchase_receipts as native
 
 PAGE_SIZE = 25
@@ -305,6 +306,25 @@ def _lot_review_available(gateway, doc, items):
         frappe.local.message_log = prior_messages
 
 
+def _delivery_review_available(gateway, name, docstatus, csrf_token):
+    if not (delivery_receipts._draft_enabled(gateway) and delivery_receipts._workflow_enabled(gateway)):
+        return False
+    frappe = gateway.frappe
+    prior_messages = list(frappe.local.message_log)
+    try:
+        status = delivery_receipts._delivery_status(gateway, {"name": name}, csrf_token)
+    except (frappe.PermissionError, frappe.ValidationError) as error:
+        if type(error) not in (frappe.PermissionError, frappe.ValidationError):
+            raise
+        return False
+    finally:
+        frappe.local.message_log = prior_messages
+    # The exact status guard owns profile and field authorization. Do not
+    # expose the projection, version, or any write capability here.
+    return (isinstance(status, dict) and status.get("name") == name
+            and type(status.get("docstatus")) is int and status["docstatus"] == docstatus)
+
+
 def receipt_detail(gateway, payload, csrf_token):
     frappe = native._authorize(gateway, csrf_token)
     name = payload.get("name")
@@ -323,7 +343,10 @@ def receipt_detail(gateway, payload, csrf_token):
         for item in _items(frappe, doc, visible, access, cache)
     ]
     review, state = _optional_review(gateway, doc, summary, items)
-    return {
+    detail = {
         "summary": summary, "items": items, "review": review, "review_state": state,
         "lot_review_available": _lot_review_available(gateway, doc, items),
     }
+    if _delivery_review_available(gateway, name, summary["docstatus"], csrf_token):
+        detail["delivery_review_available"] = True
+    return detail

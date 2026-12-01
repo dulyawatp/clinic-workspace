@@ -14,6 +14,7 @@ type Props = {
   value: LotWorkingCopy; onChange: (value: LotWorkingCopy) => void;
   stockUnit: string; receiveUnit: string; factor: number;
   search: LotLookup; readOnly?: boolean; disabled?: boolean; onPicking?: (open: boolean) => void;
+  editMode?: "fixedReceived" | "quantitiesOnly";
   master?: {
     readPolicy: (signal: AbortSignal) => Promise<ReceiptBatchCreationPolicy | undefined>;
     create: (policy: ReceiptBatchCreationPolicy, choose: (lot: ReceiptLotChoice) => boolean, close: () => void) => ReactNode;
@@ -36,7 +37,7 @@ export function canSaveReceiptLots(value: LotWorkingCopy, factor: number) {
 }
 
 export function NativeReceiptLots({ value, onChange, stockUnit, receiveUnit, factor, search, readOnly, disabled,
-  master, onPicking }: Props) {
+  master, onPicking, editMode }: Props) {
   const { t, i18n } = useTranslation();
   const copy = (key: string, data?: Record<string, string>) => t(`receiptLots.${key}`, data);
   const id = useId();
@@ -76,6 +77,7 @@ export function NativeReceiptLots({ value, onChange, stockUnit, receiveUnit, fac
 
   const canChange = !readOnly && positive(factor) && !disabled;
   const editable = canChange && !masterView;
+  const canChoose = !readOnly && editMode !== "quantitiesOnly";
   const limit = value.rows.length >= MAX_RECEIPT_LOTS;
   const required = value.received * factor;
   const total = assigned(value.rows);
@@ -85,7 +87,7 @@ export function NativeReceiptLots({ value, onChange, stockUnit, receiveUnit, fac
   const shown = (n: number) => String(Number(n.toPrecision(16)));
   const units = { unit: stockUnit };
   const expiryText = (expiry: string | null) => expiry ? copy("expiryValue", { expiry }) : copy("expiryUnavailable");
-  const canReduce = remaining > 0 && positive(total) &&
+  const canReduce = editMode === undefined && remaining > 0 && positive(total) &&
     canSaveReceiptLots({ ...value, received: total / factor }, factor);
 
   function update(rows: LotAllocation[], received = value.received) {
@@ -143,9 +145,9 @@ export function NativeReceiptLots({ value, onChange, stockUnit, receiveUnit, fac
   return <section ref={section} className="receipt-lots" aria-labelledby={`${id}-title`}>
     <div className="receipt-lots__heading">
       <h3 id={`${id}-title`}>{copy("title")}</h3>
-      {!readOnly && <span ref={add}><Button disabled={!editable || limit} onClick={() => open()}>{copy("add")}</Button></span>}
+      {canChoose && <span ref={add}><Button disabled={!editable || limit} onClick={() => open()}>{copy("add")}</Button></span>}
     </div>
-    {!readOnly && limit && <p className="pc-note">{copy("allocationLimit", { count: String(MAX_RECEIPT_LOTS) })}</p>}
+    {canChoose && limit && <p className="pc-note">{copy("allocationLimit", { count: String(MAX_RECEIPT_LOTS) })}</p>}
     {positive(factor) ? <div className="receipt-lots__summary" role="status">
       <strong>{copy("assigned", { ...units, assigned: qty(total), required: qty(required) })}</strong>
       {remaining !== 0 && !readOnly && <span>{copy(remaining > 0 ? "remaining" : "over",
@@ -175,19 +177,19 @@ export function NativeReceiptLots({ value, onChange, stockUnit, receiveUnit, fac
           </div>
           {!readOnly && <>
             {invalidQty && <p id={`${itemId}-qty-error`} className="pc-note">{copy("positive")}</p>}
-            <div className="pc-row">
+            {canChoose && <div className="pc-row">
               <Button variant="ghost" disabled={!editable} onClick={() => open(row.key)}>{copy("changeLot")}</Button>
               <Button variant="ghost" disabled={!editable} onClick={() => {
                 setRemoved({ row, index });
                 update(value.rows.filter((other) => other.key !== row.key));
                 focusAdd();
               }}>{copy("remove")}</Button>
-            </div>
+            </div>}
           </>}
         </li>;
       })}
     </ul>}
-    {!readOnly && removed && <div className="receipt-lots__actions">
+    {canChoose && removed && <div className="receipt-lots__actions">
       <span>{copy("removed", { lot: removed.row.lot || copy("newLot") })}</span>
       <Button disabled={!editable} onClick={() => {
         const rows = value.rows.slice();
@@ -206,12 +208,12 @@ export function NativeReceiptLots({ value, onChange, stockUnit, receiveUnit, fac
       <div><Button variant="ghost" disabled={!editable} onClick={() => setReduce(true)}>
         {copy("reduce", { qty: qty(total / factor), unit: receiveUnit })}
       </Button></div>)}
-    {!readOnly && adding && master && masterView === "create" && creationPolicy?.current() &&
+    {canChoose && adding && master && masterView === "create" && creationPolicy?.current() &&
       master.create(creationPolicy, choose, () => setMasterView(undefined))}
-    {!readOnly && adding && master && masterView && masterView !== "create" && master.details(masterView, () => {
+    {canChoose && adding && master && masterView && masterView !== "create" && master.details(masterView, () => {
       setMasterView(undefined); void find(query);
     })}
-    {!readOnly && adding && !masterView && <fieldset className="receipt-lots__picker" disabled={!editable}>
+    {canChoose && adding && !masterView && <fieldset className="receipt-lots__picker" disabled={!editable}>
       <legend>{copy(replacing === undefined ? "add" : "changeLot")}</legend>
         <label className="pc-field">
           <span className="pc-field__label">{copy("find")}</span>

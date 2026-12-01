@@ -21,7 +21,8 @@
 
 ## Rollout checkpoint
 
-- This checkpoint only implements **Record delivery** and read-only recovery. Exact first allocation remains private. The per-site `clinic_ui_delivery_receipt_draft_enabled` setting defaults off; literal JSON `true` replaces the legacy New receipt form with the draft-only path. No site setting has been applied.
+- Checkpoint `5aa3fed` implemented **Record delivery** and read-only recovery. The per-site `clinic_ui_delivery_receipt_draft_enabled` setting defaults off; literal JSON `true` exposes the new create form. Do not activate that checkpoint as a draft-only rollout.
+- The full-workflow candidate requires both `clinic_ui_delivery_receipt_draft_enabled` and `clinic_ui_delivery_receipt_workflow_enabled` to be literal JSON `true`. Leave both off until reviewing the candidate build and the controlled test delivery on existing UAT. Keep `clinic_ui_receipt_batch_master_write_enabled` off. The initial post capability is limited to independently verifiable first-inward FIFO Item/Warehouse pairs, one warehouse and a single native accounting group; earlier stock activity or an unverified accounting shape does not grant Post.
 - Promote the same tested image digest and the reviewed non-secret setting changes to UAT. Record the source commit, tested digest and rollback image/settings before rollout. Do not copy disposable credentials, seed data, or a full `site_config.json` to UAT.
 - A disposable or mocked pass is not target-site acceptance. Compare the target's installed build, flags, and native permissions with an ordinary Pharmacy actor first, then smoke-test the intended workflow on that site. Diagnose any mismatch before rebuilding.
 
@@ -29,7 +30,7 @@
 
 - A new, never-allocated tracked row is not an emptied saved split. Persist the former only if native proof passes; reject the latter and preserve the saved allocation.
 - Repeated item codes on distinct receipt rows must not share bundles or accept another row's identity. Validate native child IDs under the locked parent and use stable UI keys.
-- Rejected or lost responses must not permit duplicate creation or posting. Recovery reads never authorize writes, and an authoritative draft conflict requires a fresh intentional review.
+- Rejected or lost responses must not permit duplicate creation or posting. Delivery-key or uncertain-outcome recovery must not enable a retry. A definite no-write conflict requires a fresh, intentional exact review before another write.
 - Removal or rollback must not delete a shared Batch, leave an orphan, or move stock. A stale commit must not overwrite a newer split.
 - Denied setup, inaccessible expiry, unavailable PO and feature-off cases must leave the rest of the working delivery intact. Never present hidden expiry as absent.
 

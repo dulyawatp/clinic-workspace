@@ -165,7 +165,7 @@ def _has_doc_override(frappe, doctype, *extra_hooks):
     return False
 
 
-def _delivery_scope(frappe):
+def _delivery_scope(frappe, *, strict=False):
     """Only unrestricted receipt readers can learn a delivery-key collision.
 
     A hidden existing receipt must still block another insert. A restricted
@@ -187,6 +187,8 @@ def _delivery_scope(frappe):
             "reference_doctype": RECEIPT, "script_type": "Permission Query", "disabled": 0,
         })
     except Exception:
+        if strict:
+            raise
         return False
 
 
@@ -298,9 +300,9 @@ def _unique_delivery(frappe, reviewed, *, lock=False):
     return len(names) == 1 and names[0] == reviewed["name"]
 
 
-def _delivery_matches(gateway, key, *, lock=False):
+def _delivery_matches(gateway, key, *, lock=False, strict=False):
     frappe = gateway.frappe
-    if not _delivery_scope(frappe):
+    if not _delivery_scope(frappe, strict=strict):
         gateway.deny()
     _require_choice(gateway, "Company", key["company"])
     _require_choice(gateway, "Supplier", key["supplier"])

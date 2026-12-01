@@ -17,12 +17,17 @@ const tracked: NativeDeliveryItemRow = {
 };
 const lot = { key: 1, lot: "LOT-A", expiry: null, qty: "6" };
 const full = { ...tracked, lots: [lot, { key: 2, lot: "LOT-B", expiry: null, qty: "4" }] };
+const draft: NonNullable<NativeDeliveryEntryProps["review"]> = {
+  status: "draft", receiptId: "PR-2030-00007", header,
+  rows: [{ ...full, nativeLineId: "native-b" }],
+  postingDate: "2030-02-13", currency: "THB", netTotal: "112.125", grandTotal: "119.875",
+};
 
 function Entry({ initial = header, initialRows = [ordinary, tracked], locale = "en",
   searchLots = async () => ({ choices: [], hasMore: false }), ...props }: {
   initial?: typeof header; initialRows?: NativeDeliveryItemRow[]; locale?: Locale;
   searchLots?: NativeDeliveryEntryProps["items"]["searchLots"];
-} & Partial<Pick<NativeDeliveryEntryProps, "canRecord" | "busy" | "onRecord" | "review">>) {
+} & Partial<Pick<NativeDeliveryEntryProps, "canRecord" | "busy" | "onRecord" | "review" | "reviewActions">>) {
   const [value, setValue] = useState(initial);
   const [rows, setRows] = useState(initialRows);
   const [activeKey, setActive] = useState<string>();
@@ -169,5 +174,91 @@ describe("delivery entry", () => {
     expect(screen.getByRole("textbox", { name: "เลขที่ใบส่งของจากผู้จำหน่าย" })).toHaveFocus();
     await user.tab();
     expect(screen.getByRole("combobox", { name: "ผู้จำหน่าย" })).toHaveFocus();
+  });
+
+  it("keeps a draft without supplied capabilities read-only, including missing-lot status", () => {
+    render(<Entry review={{ ...draft, rows: [tracked] }} />);
+    expect(screen.getByText("Lots not assigned")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /edit|review|post|save/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole("spinbutton")).not.toBeInTheDocument();
+  });
+
+  it("does not infer authorization from callbacks when the native status is absent", () => {
+    render(<Entry review={{ ...draft, status: undefined }}
+      reviewActions={{ mode: "overview", onEditDraft: vi.fn(), onReviewPost: vi.fn() }} />);
+    expect(screen.queryByRole("button", { name: /edit|review|post|save/i })).not.toBeInTheDocument();
+  });
+
+  it("exposes Edit draft and Review receipt separately, without exposing Post receipt", async () => {
+    const user = userEvent.setup();
+    const onEditDraft = vi.fn();
+    const onReviewPost = vi.fn();
+    render(<Entry review={draft} reviewActions={{ mode: "overview", onEditDraft, onReviewPost }} />);
+    expect(screen.queryByRole("button", { name: "Post receipt" })).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Edit draft" }));
+    expect(onEditDraft).toHaveBeenCalledTimes(1);
+    expect(onReviewPost).not.toHaveBeenCalled();
+    await user.click(screen.getByRole("button", { name: "Review receipt" }));
+    expect(onReviewPost).toHaveBeenCalledTimes(1);
+    expect(onEditDraft).toHaveBeenCalledTimes(1);
+  });
+
+  it("never shows unsupported overview actions", () => {
+    const { rerender } = render(<Entry review={draft} reviewActions={{ mode: "overview", onEditDraft: vi.fn() }} />);
+    expect(screen.getByRole("button", { name: "Edit draft" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Review receipt" })).not.toBeInTheDocument();
+    rerender(<Entry review={draft} reviewActions={{ mode: "overview", onReviewPost: vi.fn() }} />);
+    expect(screen.getByRole("button", { name: "Review receipt" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Edit draft" })).not.toBeInTheDocument();
+  });
+
+  it("focuses confirmation for the same receipt and posts only after explicit keyboard activation", async () => {
+    const user = userEvent.setup();
+    const onPostReceipt = vi.fn();
+    const onCancel = vi.fn();
+    const overview = { mode: "overview", onReviewPost: vi.fn() } as const;
+    const { rerender } = render(<Entry review={draft} reviewActions={overview} />);
+    await user.click(screen.getByRole("button", { name: "Review receipt" }));
+    expect(onPostReceipt).not.toHaveBeenCalled();
+    const actions = { mode: "confirmPost", onPostReceipt, onCancel } as const;
+    rerender(<Entry review={draft} reviewActions={actions} />);
+    const title = screen.getByRole("heading", { name: /PR-2030-00007/ });
+    expect(title).toHaveFocus();
+    expect(screen.getByText("2030-02-13")).toBeInTheDocument();
+    expect(screen.getByText("w1")).toBeInTheDocument();
+    expect(screen.getByText("119.875 THB")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Edit draft" })).not.toBeInTheDocument();
+    const post = screen.getByRole("button", { name: "Post receipt" });
+    expect(post).toHaveAccessibleDescription("Posting adds the received quantities to stock in the destination warehouse.");
+    await user.click(screen.getByRole("button", { name: "Back to draft" }));
+    expect(onCancel).toHaveBeenCalledTimes(1);
+    expect(onPostReceipt).not.toHaveBeenCalled();
+    post.focus();
+    await user.keyboard("{Enter}");
+    expect(onPostReceipt).toHaveBeenCalledTimes(1);
+    rerender(<Entry review={draft} reviewActions={actions} busy />);
+    expect(post).toBeDisabled();
+    await user.click(post);
+    expect(onPostReceipt).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    { mode: "overview", onEditDraft: vi.fn(), onReviewPost: vi.fn() },
+    { mode: "confirmPost", onPostReceipt: vi.fn(), onCancel: vi.fn() },
+  ] satisfies NonNullable<NativeDeliveryEntryProps["reviewActions"]>[])(
+    "makes posted receipts read-only even with supplied $mode callbacks", (reviewActions) => {
+      render(<Entry review={{ ...draft, status: "posted" }} reviewActions={reviewActions} />);
+      expect(screen.getByText("Posted · Read-only")).toBeInTheDocument();
+      expect(screen.queryByText(/No stock was added/)).not.toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: /edit|review|post|save|back to draft/i })).not.toBeInTheDocument();
+      expect(screen.queryByRole("spinbutton")).not.toBeInTheDocument();
+    },
+  );
+
+  it("labels the final posting action and inventory effect in Thai", () => {
+    render(<Entry locale="th" review={draft}
+      reviewActions={{ mode: "confirmPost", onPostReceipt: vi.fn(), onCancel: vi.fn() }} />);
+    const post = screen.getByRole("button", { name: "ยืนยันใบรับสินค้า" });
+    expect(post).toHaveAccessibleDescription("เมื่อยืนยันแล้ว จำนวนที่รับจะถูกเพิ่มเข้าในสต็อกของคลังปลายทาง");
   });
 });

@@ -11,6 +11,21 @@ import { renderWithDataRouter } from "../../test/render";
 import { PharmacyReceivePage } from "./PharmacyReceivePage";
 import { receiptDraftGuardKeys } from "./receipt-write-intent";
 
+vi.mock("./NativeDeliveryWorkspace", async (importOriginal) => {
+  const { NativeDeliveryWorkspace } = await importOriginal<typeof import("./NativeDeliveryWorkspace")>();
+  const { useLayoutEffect, useRef } = await import("react");
+  function ExactReceipt({ name }: { name: string }) {
+    const heading = useRef<HTMLHeadingElement>(null);
+    useLayoutEffect(() => { heading.current?.focus(); }, []);
+    return <h2 ref={heading} tabIndex={-1}>Delivery receipt {name}</h2>;
+  }
+  return {
+    NativeDeliveryWorkspace: ({ receiptName }: { receiptName?: string }) => receiptName === undefined
+      ? <NativeDeliveryWorkspace /> : <ExactReceipt name={receiptName} />,
+  };
+});
+
+
 const method = "/api/method/clinic_ui.api.purchase_receipts.";
 const path = ROUTES.pharmacyReceive;
 const name = "PR-FICTIONAL";
@@ -230,6 +245,40 @@ it("keeps every permitted unsupported detail line and highlights only server-sel
   expect(items.getByText("TAPE")).toBeVisible();
   expect(items.getAllByRole("listitem")).toHaveLength(3);
   expect(screen.queryByRole("button", { name: "Post receipt" })).not.toBeInTheDocument();
+});
+
+it("opens the exact hinted delivery receipt by keyboard and preserves Back to receipts focus", async () => {
+  const user = userEvent.setup();
+  server.use(
+    http.post(`${method}list_receipts`, () => reply({ rows: [summary], next_offset: null })),
+    http.post(`${method}receipt_detail`, () => reply({
+      summary, review: null, review_state: "unsupported", items: [{ ...gauze, matches_query: false }],
+      delivery_review_available: true,
+    })),
+  );
+  open();
+  const row = await screen.findByRole("link", { name: rowName(name) });
+  await user.click(row);
+  const heading = await screen.findByRole("heading", { name: "Draft · Read-only" });
+  expect(heading).toHaveFocus();
+  expect(screen.queryByRole("heading", { name: `Delivery receipt ${name}` })).not.toBeInTheDocument();
+  await user.tab();
+  expect(screen.getByRole("button", { name: "Open delivery receipt" })).toHaveFocus();
+  await user.keyboard("{Enter}");
+  expect(await screen.findByRole("heading", { name: `Delivery receipt ${name}` })).toHaveFocus();
+  await user.click(screen.getByRole("link", { name: "Back to receipts" }));
+  expect(await screen.findByRole("link", { name: rowName(name) })).toHaveFocus();
+});
+
+it.each([undefined, false, "true", 1])("does not offer the delivery handoff for hint %s", async (hint) => {
+  server.use(http.post(`${method}receipt_detail`, () => reply({
+    summary, review: null, review_state: "unsupported", items: [{ ...gauze, matches_query: false }],
+    ...(hint === undefined ? {} : { delivery_review_available: hint }),
+  })));
+  open(`?receipt=${name}`);
+  expect(await screen.findByRole("heading", { name: "Draft · Read-only" })).toHaveFocus();
+  expect(screen.getByText("Sterile gauze")).toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Open delivery receipt" })).not.toBeInTheDocument();
 });
 
 it("highlights the permitted identity once in a reopened draft, before its guarded action", async () => {

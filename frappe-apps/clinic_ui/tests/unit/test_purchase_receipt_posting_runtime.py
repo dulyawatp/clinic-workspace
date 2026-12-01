@@ -1,0 +1,449 @@
+from datetime import datetime
+from decimal import Decimal
+from hashlib import sha256
+from sys import modules
+from types import SimpleNamespace
+from unittest import TestCase
+from unittest.mock import Mock, mock_open, patch
+
+from clinic_ui.core import purchase_contract
+from clinic_ui.endpoints.delivery_receipt_posting import _posting_matches
+from clinic_ui.runtime.frappe_gateway import Gateway
+from clinic_ui.runtime import purchase_receipts
+
+
+class PostingReadbackTests(TestCase):
+    def test_keeps_extra_and_cancelled_voucher_rows_for_rejection(self):
+        queries = []
+        stock_rows = [{"name": f"SLE-{i}", "is_cancelled": i == 3} for i in range(1, 4)]
+        accounting_rows = [{"name": f"GL-{i}", "is_cancelled": i == 3} for i in range(1, 4)]
+
+        def get_values(doctype, filters, fields, *, as_dict, limit, for_update):
+            queries.append((doctype, filters, set(fields), as_dict, limit, for_update))
+            return (stock_rows if doctype == "Stock Ledger Entry" else accounting_rows)[:limit]
+
+        frappe = SimpleNamespace(db=SimpleNamespace(get_values=get_values))
+        self.assertEqual(purchase_receipts.read_posting_ledger(frappe, "PR-1", 2, for_update=True),
+                         (stock_rows, accounting_rows))
+        self.assertEqual([q[0] for q in queries], ["Stock Ledger Entry", "GL Entry"])
+        for _, filters, _, as_dict, limit, for_update in queries:
+            self.assertEqual(filters, {"voucher_type": "Purchase Receipt", "voucher_no": "PR-1"})
+            self.assertEqual((as_dict, limit, for_update), (True, 3, True))
+        scope = {"name", "voucher_type", "voucher_no", "voucher_detail_no", "company",
+                 "is_cancelled", "posting_date"}
+        self.assertEqual(queries[0][2], scope | {
+            "posting_datetime", "item_code", "warehouse", "stock_uom", "actual_qty", "incoming_rate",
+            "serial_and_batch_bundle", "batch_no", "serial_no", "stock_value_difference",
+        })
+        self.assertEqual(queries[1][2], scope | {"account", "cost_center", "debit", "credit"})
+
+    def test_read_only_recovery_uses_voucher_bounds_not_current_inventory(self):
+        queries = []
+
+        def get_values(doctype, filters, fields, **kwargs):
+            queries.append((doctype, filters, kwargs["limit"], kwargs["for_update"]))
+            return []
+
+        frappe = SimpleNamespace(db=SimpleNamespace(get_values=get_values))
+        self.assertEqual(purchase_receipts.read_posting_ledger(frappe, "PR-2", 4), ([], []))
+        voucher = {"voucher_type": "Purchase Receipt", "voucher_no": "PR-2"}
+        self.assertEqual(queries, [("Stock Ledger Entry", voucher, 5, False), ("GL Entry", voucher, 3, False)])
+
+
+class PostingProfileTests(TestCase):
+    def setUp(self):
+        self.doc = Mock()
+        self.doc.doctype = "Purchase Receipt"
+        self.rows = [Mock(), Mock()]
+        self.header = dict(name="PR-1", company="Clinic", currency="THB", docstatus=0,
+                           conversion_rate=1, posting_date="2026-12-01", set_warehouse="Main",
+                           cost_center="CC", posting_time="09:30:00", items=self.rows)
+        self.line_values = [
+            dict(name=f"line-{n}", parent="PR-1", parenttype="Purchase Receipt", parentfield="items",
+                 item_code="ITEM", stock_uom="Each", uom="Each", warehouse="Main", cost_center="CC",
+                 conversion_factor=1, stock_qty=n, qty=n, received_qty=n, valuation_rate="2.25",
+                 base_net_amount=n * 2.25)
+            for n in (1, 2)
+        ]
+        self.doc.get.side_effect = self.header.get
+        for row, values in zip(self.rows, self.line_values):
+            row.get.side_effect = values.get
+            row.precision.return_value = 2
+        self.inventory = {"Main": {"account": "Stock", "account_currency": "THB"}}
+        self.doc.get_inventory_account_map.return_value = self.inventory
+        self.doc.get_inventory_account_dict.side_effect = lambda row, accounts, **kw: accounts["Main"]
+        defaults = {
+            "default_inventory_account": "Stock", "stock_received_but_not_billed": "SRBNB",
+        }
+        self.doc.get_company_default.side_effect = lambda field, **kwargs: defaults.get(field)
+        self.records = {
+            ("Company", "Clinic"): dict(default_currency="THB", enable_perpetual_inventory=1,
+                                         enable_item_wise_inventory_account=0, valuation_method="FIFO"),
+            ("Warehouse", "Main"): dict(company="Clinic", is_group=0, disabled=0),
+            ("Cost Center", "CC"): dict(company="Clinic", is_group=0, disabled=0),
+            ("Account", "Stock"): dict(company="Clinic", account_currency="THB", disabled=0, is_group=0,
+                                        account_type="Stock"),
+            ("Account", "SRBNB"): dict(company="Clinic", account_currency="THB", disabled=0, is_group=0,
+                                        account_type="Stock Received But Not Billed"),
+            ("Item", "ITEM"): dict(stock_uom="Each", is_stock_item=1, has_batch_no=0, has_serial_no=0,
+                                   disabled=0, valuation_method=None, is_fixed_asset=0),
+        }
+        self.frappe = Mock()
+        self.frappe.utils.nowdate.return_value = self.header["posting_date"]
+        self.frappe.utils.get_datetime.side_effect = datetime.fromisoformat
+        self.frappe.db.get_default.return_value = "3"
+        self.frappe.db.get_value.side_effect = self.get_value
+        self.frappe.db.get_values.return_value = []
+        self.frappe.db.exists.return_value = None
+        self.frappe.db.get_single_value.return_value = 0
+        self.frappe.get_precision.return_value = 3
+        self.frappe.get_hooks.return_value = []
+        self.policy = patch.object(purchase_receipts, "_posting_precision",
+                                   side_effect=lambda frappe, currency: (2, 2, 4, self.round_exact),
+                                   create=True).start()
+        self.boundary = patch.object(purchase_receipts, "_posting_boundary",
+                                     return_value=(("erpnext", "16.52.1"),), create=True).start()
+        self.addCleanup(patch.stopall)
+
+    def get_value(self, doctype, name, fields, *, as_dict):
+        values = self.records.get((doctype, name)) if isinstance(name, str) else None
+        return {key: values[key] for key in fields if key in values} if values is not None else None
+
+    @staticmethod
+    def round_exact(value, precision):
+        return value.quantize(Decimal(f"1e-{precision}"))
+
+    def derive(self, **overrides):
+        return purchase_receipts.delivery_posting_expectations(self.frappe, self.doc, **({"for_update": True} | overrides))
+
+    def test_reads_exact_native_profile_for_repeated_first_inward_stock(self):
+        expected, context = self.derive()
+        self.assertEqual(expected["stock_debits"], {"Stock": (Decimal("6.75"),)})
+        self.assertEqual(expected["received_account"], "SRBNB")
+        self.assertEqual(expected["received_credits"], (Decimal("6.75"),))
+        self.assertEqual(expected["lines"]["line-2"], ("ITEM", "Main", "Each", 2, Decimal("2.25"), None, 4.5))
+        self.assertEqual(expected["cost_center"], "CC")
+        self.assertIn(("valuation_method", "FIFO"), context)
+        self.policy.assert_called_once_with(self.frappe, "THB")
+        self.doc.get_inventory_account_dict.assert_any_call(self.rows[1], self.inventory, raise_error=False)
+        self.frappe.db.get_values.assert_called_once_with(
+            "Stock Ledger Entry", {"item_code": "ITEM", "warehouse": "Main", "is_cancelled": 0},
+            ("name",), as_dict=True, limit=1, for_update=True,
+        )
+        for row in self.rows:
+            row.precision.assert_called_once_with("base_net_amount")
+
+    def test_missing_hook_evidence_never_queries(self):
+        self.boundary.return_value = None
+        self.assertIsNone(self.derive())
+        self.frappe.db.get_values.assert_not_called()
+        self.frappe.db.get_value.assert_not_called()
+
+    def test_read_only_draft_observation_matches_locked_recheck_until_native_drift(self):
+        self.mixed()
+        observed = self.derive(for_update=False)
+        self.assertIsNotNone(observed)
+        self.assertTrue(all(not call.kwargs["for_update"] for call in self.frappe.db.get_values.call_args_list))
+        self.assertFalse(self.frappe.get_doc.call_args.kwargs["for_update"])
+        self.assertEqual(observed, self.derive())
+        self.line_values[0].update(valuation_rate="2.50", base_net_amount="2.50")
+        self.assertNotEqual(observed, self.derive())
+
+    def test_uses_native_child_cost_center_without_filling_blank_header(self):
+        explicit = self.derive()
+        for header in (None, ""):
+            with self.subTest(header=header):
+                self.header["cost_center"] = header
+                self.assertEqual(self.derive(for_update=False), explicit)
+                self.assertEqual(purchase_receipts.posting_cost_center(self.doc), "CC")
+                self.assertEqual(self.header["cost_center"], header)
+        self.doc.set.assert_not_called()
+        for row in self.rows:
+            row.set.assert_not_called()
+
+    def test_rejects_invalid_or_differing_child_center_and_conflicting_header(self):
+        self.header["cost_center"] = None
+        for center in (None, "", " ", " CC", "Other"):
+            with self.subTest(center=center):
+                self.line_values[1]["cost_center"] = center
+                self.assertIsNone(purchase_receipts.posting_cost_center(self.doc))
+                self.assertIsNone(self.derive())
+        self.line_values[1]["cost_center"] = "CC"
+        self.header["cost_center"] = "Other"
+        self.assertIsNone(purchase_receipts.posting_cost_center(self.doc))
+        self.assertIsNone(self.derive())
+
+    def test_prior_active_stock_even_if_not_for_this_company_fails_closed(self):
+        self.frappe.db.get_values.return_value = [{"name": "prior"}]
+        self.assertIsNone(self.derive())
+
+    def test_nonzero_bin_without_prior_stock_fails_closed(self):
+        original = self.get_value
+        self.frappe.db.get_value.side_effect = lambda *args, **kw: (
+            {"actual_qty": -1} if args[0] == "Bin" else original(*args, **kw)
+        )
+        self.assertIsNone(self.derive())
+
+    def test_rejects_invalid_cost_center_dimensions_and_repost(self):
+        self.line_values[1]["cost_center"] = "Other"
+        self.assertIsNone(self.derive())
+        self.line_values[1]["cost_center"] = "CC"
+        for doctype in ("Accounting Dimension", "Inventory Dimension", "Cost Center Allocation",
+                        "Repost Item Valuation"):
+            with self.subTest(doctype=doctype):
+                self.frappe.db.exists.side_effect = lambda kind, filters: kind == doctype
+                self.assertIsNone(self.derive())
+
+    def test_rejects_unsupported_settings_or_accounts(self):
+        for record, field, value in (
+            (("Company", "Clinic"), "enable_perpetual_inventory", 0),
+            (("Company", "Clinic"), "enable_item_wise_inventory_account", 1),
+            (("Company", "Clinic"), "valuation_method", "Moving Average"),
+            (("Account", "Stock"), "account_currency", "USD"),
+            (("Account", "SRBNB"), "company", "Other"),
+            (("Item", "ITEM"), "has_batch_no", 1),
+        ):
+            with self.subTest(record=record, field=field):
+                state = self.records[record]
+                old = state[field]
+                state[field] = value
+                self.assertIsNone(self.derive())
+                state[field] = old
+
+    def test_rejects_nonexact_native_valuation_and_backdating(self):
+        self.line_values[0]["valuation_rate"] = "2.125"
+        self.line_values[0]["base_net_amount"] = "2.125"
+        self.assertIsNone(self.derive())
+        self.line_values[0].update(valuation_rate="2.25", base_net_amount="2.25")
+        self.header["posting_date"] = "2026-11-30"
+        self.assertIsNone(self.derive())
+
+    def test_derived_matcher_requires_exact_gl_cost_center(self):
+        expected, _ = self.derive()
+        common = dict(voucher_type="Purchase Receipt", voucher_no="PR-1", company="Clinic", is_cancelled=0)
+        stock = [dict(common, voucher_detail_no=f"line-{n}", item_code="ITEM", warehouse="Main",
+                      stock_uom="Each", actual_qty=n, incoming_rate=2.25, serial_and_batch_bundle=None,
+                      batch_no=None, serial_no=None, stock_value_difference=n * 2.25) for n in (1, 2)]
+        gl = [dict(common, name="GL-1", account="Stock", voucher_detail_no=None, cost_center="CC",
+                   debit=6.75, credit=0),
+              dict(common, name="GL-2", account="SRBNB", voucher_detail_no=None, cost_center="CC",
+                   debit=0, credit=6.75)]
+        self.assertTrue(_posting_matches(stock, gl, **expected))
+        self.assertFalse(_posting_matches(stock, [gl[0], dict(gl[1], cost_center="Other")], **expected))
+
+    def mixed(self):
+        self.line_values[1].update(item_code="LOT", serial_and_batch_bundle="BUNDLE-1")
+        self.records["Item", "LOT"] = dict(self.records["Item", "ITEM"], has_batch_no=1)
+        bundle = dict(name="BUNDLE-1", docstatus=self.header["docstatus"], is_cancelled=0,
+                      voucher_type="Purchase Receipt", voucher_no="PR-1", voucher_detail_no="line-2",
+                      item_code="LOT", warehouse="Main", company="Clinic", type_of_transaction="Inward",
+                      entries=[dict(name=f"alloc-{n}", idx=n, is_cancelled=0, batch_no=f"BATCH-{n}",
+                                    qty=1, warehouse="Main",
+                                    parent="BUNDLE-1", parentfield="entries",
+                                    parenttype="Serial and Batch Bundle", incoming_rate=2.25) for n in (1, 2)])
+        self.frappe.get_doc.return_value = bundle
+        for n in (1, 2):
+            self.records["Batch", f"BATCH-{n}"] = dict(item="LOT", disabled=0, use_batchwise_valuation=1,
+                                                     expiry_date="2027-01-01")
+        return bundle
+
+    def post_bundle(self, bundle):
+        self.header["docstatus"] = 1
+        bundle.update(docstatus=1, total_qty=2, total_amount=4.5, avg_rate=2.25)
+        for entry in bundle["entries"]:
+            entry.update(stock_value_difference=2.25, stock_queue=None)
+
+    def test_derives_mixed_tracked_receipt_from_exact_legal_split(self):
+        bundle = self.mixed()
+        expected, _ = self.derive()
+        self.assertEqual(expected["lines"]["line-2"][-2:], ("BUNDLE-1", Decimal("4.50")))
+        self.frappe.get_doc.assert_called_once_with("Serial and Batch Bundle", "BUNDLE-1", for_update=True)
+        bundle["entries"][0]["qty"] = 0.5
+        self.assertIsNone(self.derive())
+        bundle["entries"][0]["qty"] = 1
+        bundle["entries"][0]["incoming_rate"] = "2.250001"
+        self.assertIsNone(self.derive())
+
+    def test_posted_recomputes_same_context_without_current_bin_or_posted_voucher_values(self):
+        bundle = self.mixed()
+        before, context = self.derive()
+        self.post_bundle(bundle)
+        self.frappe.utils.nowdate.return_value = "2026-12-19"
+        self.frappe.db.reset_mock()
+        after, recovered = self.derive(posted=True, for_update=False)
+        self.assertEqual((before, context), (after, recovered))
+        self.assertFalse(any(call.args[0] == "Bin" for call in self.frappe.db.get_value.call_args_list))
+        for call in self.frappe.db.get_values.call_args_list:
+            self.assertEqual(call.args[2], ("name",))
+            self.assertEqual(call.args[1]["posting_datetime"], ("<=", datetime(2026, 12, 1, 9, 30)))
+        self.frappe.db.get_values.return_value = [{"name": "earlier other voucher"}]
+        self.assertIsNone(self.derive(posted=True))
+
+    def test_posted_bundle_values_and_ordered_fifo_queues_are_independent_of_matching_ledgers(self):
+        bundle = self.mixed()
+        self.line_values[1].update(valuation_rate=4, base_net_amount=8)
+        for n in (1, 2):
+            self.records["Batch", f"BATCH-{n}"]["use_batchwise_valuation"] = 0
+        first, second = bundle["entries"]
+        first.update(qty=0.5, incoming_rate=4)
+        second.update(qty=1.5, incoming_rate=4)
+        draft = self.derive()
+        self.post_bundle(bundle)
+        bundle.update(total_amount=8, avg_rate=4)
+        first.update(stock_value_difference=2, stock_queue="[[0.5, 4.0]]")
+        second.update(stock_value_difference=6, stock_queue="[[0.5,4],[1.5,4]]")
+        self.assertEqual(draft, self.derive(posted=True))
+
+        expected, _ = draft
+        common = dict(voucher_type="Purchase Receipt", voucher_no="PR-1", company="Clinic", is_cancelled=0)
+        stock = [
+            dict(common, voucher_detail_no=detail, item_code=item, warehouse="Main", stock_uom="Each",
+                 actual_qty=qty, incoming_rate=rate, serial_and_batch_bundle=ref, batch_no=None, serial_no=None,
+                 stock_value_difference=value)
+            for detail, item, qty, rate, ref, value in (
+                ("line-1", "ITEM", 1, 2.25, None, 2.25), ("line-2", "LOT", 2, 4, "BUNDLE-1", 8),
+            )
+        ]
+        gl = [
+            dict(common, name=f"GL-{n}", account=account, voucher_detail_no=None, cost_center="CC",
+                 debit=dr, credit=cr)
+            for n, account, dr, cr in ((1, "Stock", 10.25, 0), (2, "SRBNB", 0, 10.25))
+        ]
+        for row, field, stale in (
+            (bundle, "total_qty", 1), (bundle, "total_amount", 7), (bundle, "avg_rate", 3),
+            (first, "stock_value_difference", 0), (second, "stock_value_difference", "6.0001"),
+            (second, "stock_queue", "[[1.5,4],[0.5,4]]"),
+            (second, "stock_queue", "[[0.5,4],[1.5,4.001]]"),
+            (second, "stock_queue", "[[1.5,4]]"),
+            (second, "stock_queue", '[["0.5",4],[1.5,4]]'),
+            (second, "idx", 1), (second, "is_cancelled", 1), (second, "is_cancelled", None),
+        ):
+            with self.subTest(field=field, stale=stale):
+                self.assertTrue(_posting_matches(stock, gl, **expected))
+                current = row[field]
+                row[field] = stale
+                self.assertIsNone(self.derive(posted=True))
+                row[field] = current
+
+    def test_rejects_populated_batchwise_queue_and_missing_native_precision(self):
+        bundle = self.mixed()
+        self.post_bundle(bundle)
+        bundle["entries"][0]["stock_queue"] = "[]"
+        self.assertIsNone(self.derive(posted=True))
+        bundle["entries"][0]["stock_queue"] = None
+        self.frappe.get_precision.return_value = None
+        self.assertIsNone(self.derive(posted=True))
+
+    def test_rejects_repeated_tracked_item_without_proven_cross_bundle_order(self):
+        second = self.mixed()
+        self.line_values[0].update(item_code="LOT", serial_and_batch_bundle="BUNDLE-0")
+        first = dict(second, name="BUNDLE-0", voucher_detail_no="line-1",
+                     entries=[dict(second["entries"][0], name="alloc-0", parent="BUNDLE-0")])
+        self.frappe.get_doc.side_effect = lambda doctype, name, **kw: {"BUNDLE-0": first, "BUNDLE-1": second}[name]
+        self.assertIsNone(self.derive())
+
+
+class NativePostingBoundaryTests(TestCase):
+    medical_record = (
+        "healthcare.healthcare.doctype.patient_history_settings.patient_history_settings.create_medical_record"
+    )
+
+    def active_hooks(self):
+        frappe = Mock()
+        wildcard = {
+            "after_delete": ["frappe.core.doctype.permission_log.permission_log.make_perm_log"],
+            "after_rename": ["frappe.desk.notifications.clear_doctype_notifications"],
+            "on_trash": ["frappe.files", "healthcare.cleanup"],
+            "on_cancel": ["frappe.workflow", "healthcare.cancel"],
+            "on_update_after_submit": ["frappe.workflow", "healthcare.update"],
+            "on_submit": [self.medical_record],
+        }
+        frappe.get_hooks.return_value = {"doc_events": {"*": wildcard}}
+        frappe.get_installed_apps.return_value = ("frappe", "erpnext", "healthcare", "clinic_ui")
+        frappe.get_app_path.return_value = "/native/healthcare/healthcare/doctype/patient_history_settings/patient_history_settings.py"
+        frappe.get_meta.side_effect = lambda doctype: SimpleNamespace(module="Accounts" if doctype == "GL Entry" else "Stock")
+        return frappe, wildcard
+
+    def reviewed_medical_source(self, frappe, *, source=b"reviewed"):
+        with (patch.object(Gateway, "native_purchase_boundary_problem", return_value=None),
+              patch("builtins.open", mock_open(read_data=source)),
+              patch("importlib.util.find_spec", return_value=SimpleNamespace(origin=frappe.get_app_path.return_value)),
+              patch.object(purchase_receipts, "_MEDICAL_RECORD_SOURCE_SHA256",
+                           sha256(b"reviewed").hexdigest(), create=True)):
+            return purchase_receipts._posting_boundary(frappe)
+
+    def test_accepts_standard_wildcard_shape_with_pinned_non_healthcare_submit_callback(self):
+        frappe, _ = self.active_hooks()
+        result = self.reviewed_medical_source(frappe)
+        self.assertIsNotNone(result)
+        self.assertIn(sha256(b"reviewed").hexdigest(), repr(result))
+        for doctype in ("Purchase Receipt", "Serial and Batch Bundle", "Stock Ledger Entry", "GL Entry"):
+            frappe.get_meta.assert_any_call(doctype)
+
+    def test_rejects_unknown_submit_handler_changed_source_and_healthcare_document(self):
+        frappe, wildcard = self.active_hooks()
+        wildcard["on_submit"].append("custom.on_submit")
+        self.assertIsNone(self.reviewed_medical_source(frappe))
+        wildcard["on_submit"].pop()
+        self.assertIsNone(self.reviewed_medical_source(frappe, source=b"changed"))
+        frappe.get_meta.side_effect = lambda dt: SimpleNamespace(module="Healthcare" if dt == "GL Entry" else "Stock")
+        self.assertIsNone(self.reviewed_medical_source(frappe))
+
+    def test_rejects_participating_before_submit_and_direct_hooks(self):
+        frappe, wildcard = self.active_hooks()
+        wildcard["before_submit"] = ["custom.before_submit"]
+        self.assertIsNone(self.reviewed_medical_source(frappe))
+        del wildcard["before_submit"]
+        frappe.get_hooks.return_value["doc_events"]["GL Entry"] = {"on_submit": ["custom.gl"]}
+        self.assertIsNone(self.reviewed_medical_source(frappe))
+
+    def test_accepts_erpnext_only_empty_submit_hook_without_waiving_other_baseline_checks(self):
+        frappe, wildcard = self.active_hooks()
+        wildcard["on_submit"] = []
+        frappe.get_installed_apps.return_value = ("frappe", "erpnext", "clinic_ui")
+        snapshot = {
+            "versions": dict(purchase_contract.REVIEWED_VERSIONS, healthcare=None),
+            "source_sha256": purchase_contract.REVIEWED_SOURCE_SHA256,
+            "controller_mro": purchase_contract.REVIEWED_MRO,
+            "submittable": {"Purchase Order": 1, "Purchase Receipt": 1},
+            "enabled_server_scripts": 0, "doc_events": {},
+            "wildcard_doc_events": purchase_contract.REVIEWED_WILDCARD_EVENTS,
+            "scheduler_purchase_jobs": (), "class_overrides": {},
+            "fence_kinds": purchase_contract.PURCHASE_KINDS,
+        }
+        with (patch.object(Gateway, "native_purchase_boundary_problem", return_value="versions drift for healthcare"),
+              patch.object(Gateway, "_collect_purchase_boundary_snapshot", return_value=snapshot)):
+            result = purchase_receipts._posting_boundary(frappe)
+            self.assertIsNotNone(result)
+            self.assertNotIn("16.6.1", repr(result))
+            snapshot["enabled_server_scripts"] = 1
+            self.assertIsNone(purchase_receipts._posting_boundary(frappe))
+        frappe.get_app_path.assert_not_called()
+
+    def test_uses_stock_value_and_company_currency_debit_precisions(self):
+        frappe = Mock()
+        fields = {"stock_value": object(), "stock_value_difference": object(),
+                  "incoming_rate": object(), "debit": object()}
+        frappe.get_meta.return_value.get_field.side_effect = fields.get
+        precisions = {fields["stock_value"]: 4, fields["stock_value_difference"]: 4,
+                      fields["incoming_rate"]: 5, fields["debit"]: 2}
+        precision = Mock(side_effect=lambda field, **kwargs: precisions[field])
+        rounded = Mock(return_value=1.25)
+        with patch.dict(modules, {
+            "frappe.model.meta": SimpleNamespace(get_field_precision=precision),
+            "frappe.utils": SimpleNamespace(rounded=rounded),
+        }):
+            svd, gl, rate, adapter = purchase_receipts._posting_precision(frappe, "THB")
+            self.assertEqual((svd, gl, rate), (4, 2, 5))
+            self.assertEqual(adapter(Decimal("1.25"), 2), 1.25)
+        precision.assert_any_call(fields["stock_value"])
+        precision.assert_any_call(fields["debit"], currency="THB")
+        rounded.assert_called_once_with(1.25, 2)
+
+    def test_rejects_extra_regional_receipt_gl_hook(self):
+        frappe = Mock()
+        frappe.get_hooks.return_value = {"regional_overrides": {"Country": {
+            "erpnext.stock.doctype.purchase_receipt.purchase_receipt.update_regional_gl_entries": "custom.hook",
+        }}}
+        with patch.object(Gateway, "native_purchase_boundary_problem", return_value=None):
+            self.assertIsNone(purchase_receipts._posting_boundary(frappe))

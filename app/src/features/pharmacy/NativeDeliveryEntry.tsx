@@ -18,12 +18,16 @@ export type NativeDeliverySnapshot = {
   rows: readonly NativeDeliveryItemRow[];
 };
 export type NativeDeliveryReview = NativeDeliverySnapshot & {
+  status?: "draft" | "posted";
   receiptId: string;
   postingDate: string;
   currency: string;
   netTotal: number | string;
   grandTotal: number | string;
 };
+export type NativeDeliveryReviewActions =
+  | { mode: "overview"; onEditDraft?: () => void; onReviewPost?: () => void }
+  | { mode: "confirmPost"; onCancel: () => void; onPostReceipt: () => void };
 export type NativeDeliveryEntryProps = {
   value: NativeDeliveryHeader;
   onChange: (value: NativeDeliveryHeader) => void;
@@ -37,6 +41,7 @@ export type NativeDeliveryEntryProps = {
   busy: boolean;
   onRecord: (snapshot: NativeDeliverySnapshot) => void;
   review?: NativeDeliveryReview;
+  reviewActions?: NativeDeliveryReviewActions;
 };
 
 const MAX_ITEMS = 50;
@@ -62,16 +67,19 @@ function rowProblem(row: NativeDeliveryItemRow) {
 }
 
 export function NativeDeliveryEntry({ value, onChange, suppliers, companies, warehouses, items, onAddItem,
-  itemPicker, canRecord, busy, onRecord, review }: NativeDeliveryEntryProps) {
+  itemPicker, canRecord, busy, onRecord, review, reviewActions }: NativeDeliveryEntryProps) {
   const { t } = useTranslation();
   const copy = (key: string) => t(`deliveryEntry.${key}`);
   const id = useId();
   const heading = useRef<HTMLHeadingElement>(null);
   const receiptId = review?.receiptId;
+  const posted = review?.status === "posted";
+  const actions = review?.status === "draft" ? reviewActions : undefined;
+  const confirming = actions?.mode === "confirmPost";
 
   useLayoutEffect(() => {
     if (receiptId !== undefined) heading.current?.focus();
-  }, [receiptId]);
+  }, [receiptId, posted, confirming]);
 
   if (review) {
     const { header } = review;
@@ -81,9 +89,9 @@ export function NativeDeliveryEntry({ value, onChange, suppliers, companies, war
           <h1 id={`${id}-title`} ref={heading} tabIndex={-1}>
             {copy("receipt")}{" "}<bdi>{review.receiptId}</bdi>
           </h1>
-          <Badge tone="info">{copy("draft")}</Badge>
+          <Badge tone={posted ? "success" : "info"}>{copy(posted ? "posted" : "draft")}</Badge>
         </div>
-        <p className="pc-note">{copy("recordedNoStock")}</p>
+        {!posted && <p className="pc-note">{copy(confirming ? "confirmHint" : "recordedNoStock")}</p>}
       </header>
       <dl className="delivery-entry__facts">
         {[
@@ -98,6 +106,23 @@ export function NativeDeliveryEntry({ value, onChange, suppliers, companies, war
       </dl>
       <NativeDeliveryItems {...items} rows={review.rows} removedRow={undefined} searchLots={noSearch}
         lotMasterForRow={undefined} readOnly />
+      {actions?.mode === "overview" && (actions.onEditDraft || actions.onReviewPost) &&
+        <footer className="delivery-entry__record">
+          <div className="delivery-entry__review-actions">
+            {actions.onEditDraft && <Button disabled={busy} onClick={actions.onEditDraft}>{copy("editDraft")}</Button>}
+            {actions.onReviewPost && <Button variant="primary" disabled={busy} onClick={actions.onReviewPost}>
+              {copy("reviewReceipt")}
+            </Button>}
+          </div>
+        </footer>}
+      {actions?.mode === "confirmPost" && <footer className="delivery-entry__record">
+        <p id={`${id}-post-effect`}>{copy("postEffect")}</p>
+        <div className="delivery-entry__review-actions">
+          <Button variant="ghost" disabled={busy} onClick={actions.onCancel}>{copy("backToDraft")}</Button>
+          <Button variant="primary" disabled={busy} aria-describedby={`${id}-post-effect`}
+            onClick={actions.onPostReceipt}>{copy("postReceipt")}</Button>
+        </div>
+      </footer>}
     </section>;
   }
 

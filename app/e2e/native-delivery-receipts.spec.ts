@@ -216,3 +216,89 @@ test("default-off retains legacy entry without writes", async ({ context, page, 
   expect(observed.writes).toEqual([]);
   expect(observed.unexpected).toEqual([]);
 });
+
+test("mixed delivery lifecycle uses exact authority before edit and post", async ({ context, page, baseURL }) => {
+  const observed = await mock(context, baseURL, true, "en");
+  const traffic: { method: string; operation: string; body: unknown }[] = [];
+  const split = (a: number, b: number) => [
+    { batch_no: "LOT-A", qty: a, expiry_date: "2027-01-01" },
+    { batch_no: "LOT-B", qty: b, expiry_date: "2027-02-01" },
+  ];
+  const allocated = (a: number, b: number) => [
+    lines[0], { ...lines[1], allocation_state: "allocated", lots: split(a, b) },
+  ];
+  const created = { ...review, items: allocated(6, 4) };
+  const exact = { ...created, can_save: true, can_submit: true, submit_version: "b".repeat(64) };
+  const saved = { ...review, version: "c".repeat(64), items: allocated(7, 3) };
+  const refreshed = { ...saved, can_save: true, can_submit: true, submit_version: "d".repeat(64) };
+  const posted = { ...saved, version: "e".repeat(64), docstatus: 1 };
+  let status = exact;
+  await page.route("**/api/method/clinic_ui.api.purchase_receipts.{save_delivery_draft,delivery_status,submit_delivery_draft,lot_options}", async (route) => {
+    const request = route.request();
+    const operation = new URL(request.url()).pathname.split(".").pop()!;
+    const body = request.postDataJSON();
+    traffic.push({ method: request.method(), operation, body });
+    expect(request.method()).toBe("POST");
+    expect(request.headers()["x-clinic-workspace"]).toBe("PHA");
+    expect(request.headers()["x-clinic-session-epoch"]).toBe("delivery-epoch");
+    if (operation === "lot_options") return route.fulfill({ json: { message: {
+      item_code: "TRACKED", stock_uom: "Box", has_more: false,
+      lots: [{ name: "LOT-A", expiry_date: "2027-01-01" }, { name: "LOT-B", expiry_date: "2027-02-01" }],
+    } } });
+    if (operation === "delivery_status") return route.fulfill({ json: { message: status } });
+    if (operation === "save_delivery_draft") {
+      const isEdit = traffic.filter((entry) => entry.operation === operation).length === 2;
+      if (isEdit) status = refreshed;
+      return route.fulfill({ json: { message: isEdit ? saved : created } });
+    }
+    status = posted as typeof status;
+    return route.fulfill({ json: { message: posted } });
+  });
+  await page.goto(`${ROUTES.pharmacyReceive}?view=new`);
+  await fillMixed(page, "en");
+  const tracked = page.getByRole("group", { name: /Tracked gauze/ });
+  await tracked.getByRole("button", { name: "Assign lots" }).click();
+  await tracked.getByRole("button", { name: "Add lot" }).click();
+  await tracked.getByRole("button", { name: /LOT-A/ }).click();
+  await tracked.getByRole("spinbutton", { name: "Assigned quantity (Box)" }).fill("6");
+  await tracked.getByRole("button", { name: "Add lot" }).click();
+  await tracked.getByRole("button", { name: /LOT-B/ }).click();
+  await tracked.getByRole("spinbutton", { name: "Assigned quantity (Box)" }).nth(1).fill("4");
+  await page.getByRole("button", { name: "Record delivery" }).click();
+  await expect(page.getByRole("heading", { name: "Receipt PR-7" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Post receipt" })).toHaveCount(0);
+  await page.getByRole("button", { name: "Review exact receipt PR-7" }).click();
+  await page.getByRole("button", { name: "Edit draft" }).click();
+  await page.getByText("Edit lot quantities").click();
+  const quantities = page.getByRole("spinbutton", { name: "Assigned quantity (Box)" });
+  await quantities.nth(0).fill("7");
+  await quantities.nth(1).fill("3");
+  await page.getByRole("button", { name: "Save draft", exact: true }).click();
+  await expect(page.getByRole("heading", { name: "Receipt PR-7" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Post receipt" })).toHaveCount(0);
+  await page.getByRole("button", { name: "Review exact receipt PR-7" }).click();
+  await page.getByRole("button", { name: "Review receipt" }).click();
+  await expect(page.getByRole("button", { name: "Post receipt" })).toBeVisible();
+  expect(traffic.filter((entry) => entry.operation === "submit_delivery_draft")).toHaveLength(0);
+  await page.getByRole("button", { name: "Post receipt" }).click();
+  await expect(page.getByText("Posted · Read-only")).toBeVisible();
+  await expect(page.getByRole("button", { name: /Edit draft|Post receipt/ })).toHaveCount(0);
+  const writes = traffic.filter((entry) => entry.operation === "save_delivery_draft");
+  const payload = (a: number, b: number, ids: boolean) => [
+    { line_id: ids ? "ROW-A" : null, item_code: "PLAIN", qty: 5, rate: 2, lots: [] },
+    { line_id: ids ? "ROW-B" : null, item_code: "TRACKED", qty: 10, rate: 3,
+      lots: [{ batch_no: "LOT-A", qty: a }, { batch_no: "LOT-B", qty: b }] },
+  ];
+  expect(writes.map((entry) => entry.body)).toEqual([
+    { ...key, warehouse: "Main stores", items: payload(6, 4, false) },
+    { ...key, warehouse: "Main stores", name: "PR-7", version: review.version, items: payload(7, 3, true) },
+  ]);
+  expect(traffic.filter((entry) => entry.operation === "delivery_status").map((entry) => entry.body))
+    .toEqual([{ name: "PR-7" }, { name: "PR-7" }, { name: "PR-7" }]);
+  expect(traffic.filter((entry) => entry.operation === "submit_delivery_draft").map((entry) => entry.body))
+    .toEqual([{ name: "PR-7", version: "d".repeat(64) }]);
+  expect(traffic.filter((entry) => entry.operation === "lot_options").map((entry) => entry.body))
+    .toEqual([{ item_code: "TRACKED" }, { item_code: "TRACKED" }]);
+  expect(observed.writes).toEqual([]);
+  expect(observed.unexpected).toEqual([]);
+});

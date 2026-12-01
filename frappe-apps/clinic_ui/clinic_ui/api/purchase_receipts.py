@@ -85,3 +85,6 @@ def delivery_status(**form):
     if result is None:
         frappe.local.response["message"] = None
     return result
+@frappe.whitelist(methods=["POST"])
+def submit_delivery_draft(**form):
+    return delivery_receipts._submit_delivery_draft(Gateway(), _body(form), _csrf_token(form))

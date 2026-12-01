@@ -1,12 +1,13 @@
-import { useContext, useEffect, useRef, useState } from "react";
+import { useContext, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { UNSAFE_DataRouterContext, useBlocker } from "react-router-dom";
 import { useSession } from "../../app/SessionProvider";
 import { useDirtyBeforeUnload } from "../../app/useDirtyBeforeUnload";
 import { Button } from "../../design/components";
 import {
-  createDeliveryDraft, type DeliveryDraftInput, type DeliveryKey, type DeliveryReview,
-  deliveryDraftInput, readDeliveryStatus,
+  createDeliveryDraft, type DeliveryDraftInput, type DeliveryEditInput, type DeliveryEditReview,
+  type DeliveryKey, type DeliveryReview, type DeliverySubmitReview,
+  deliveryDraftInput, matchesPostedDelivery, readDeliveryStatus, saveDeliveryDraft, submitDeliveryDraft,
 } from "../../transport/native/delivery-receipts";
 import { captureClinicRequestContext } from "../../transport/native/frappe";
 import { InventoryReadError, searchReceivableItems } from "../../transport/native/inventory-read";
@@ -15,17 +16,25 @@ import {
 } from "../../transport/native/receipt-draft";
 import { readReceiptLotOptions } from "../../transport/native/receipt-lots";
 import {
-  NativeDeliveryEntry, type NativeDeliveryHeader, type NativeDeliveryReview, type NativeDeliverySnapshot,
+  NativeDeliveryEntry, type NativeDeliveryHeader, type NativeDeliveryReview, type NativeDeliveryReviewActions,
+  type NativeDeliverySnapshot,
 } from "./NativeDeliveryEntry";
 import type { NativeDeliveryItemRow } from "./NativeDeliveryItems";
+import { NativeDeliveryLotEditor } from "./NativeDeliveryLotEditor";
 import { NativeReceiptItems } from "./NativeReceiptItems";
 import {
   type ReceiptActor, clearOwnedReceiptDraftGuard, existingReceiptDraftGuard, ownsReceiptDraftGuard,
-  receiptActor, receiptDraftGuardKeys, receiptIntentHash, withReceiptDraftLock,
+  receiptActor, receiptDraftGuardKeys, receiptIntentHash, receiptPostGuardKey, withReceiptDraftLock,
 } from "./receipt-write-intent";
 
 type Admission = { options: ReceiptOptions; actor: ReceiptActor; current: () => boolean };
 type Feedback = "companyLocked" | "headerFirst" | "missing" | "protection" | "readFailed" | "rejected" | "storage" | "unknown";
+type ReviewMode =
+  | { kind: "edit"; snapshot: DeliveryEditReview }
+  | { kind: "post"; snapshot: DeliverySubmitReview };
+type ReviewWrite = { kind: "edit"; snapshot: DeliveryEditReview; input: DeliveryEditInput }
+  | { kind: "post"; snapshot: DeliverySubmitReview };
+type PendingReviewWrite = { attempt: ReviewWrite; marker: string };
 const emptyHeader: NativeDeliveryHeader = { company: "", supplier: "", warehouse: "", deliveryReference: "" };
 const validText = (value: string) => value.length > 0 && value.length <= 140 &&
   value === value.trim() && !/\p{C}/u.test(value);
@@ -41,6 +50,7 @@ function sameKey(left: DeliveryKey, right: DeliveryKey) {
 
 function panelReview(review: DeliveryReview): NativeDeliveryReview {
   return {
+    status: review.docstatus === 1 ? "posted" : "draft",
     header: { company: review.company, supplier: review.supplier, deliveryReference: review.supplier_delivery_note,
       warehouse: review.warehouse },
     receiptId: review.name, postingDate: review.posting_date, currency: review.currency,
@@ -54,18 +64,91 @@ function panelReview(review: DeliveryReview): NativeDeliveryReview {
   };
 }
 
-export function NativeDeliveryWorkspace() {
+const orderedLots = <T extends { batch_no: string }>(lots: readonly T[]) =>
+  [...lots].sort((left, right) => left.batch_no < right.batch_no ? -1 : left.batch_no > right.batch_no ? 1 : 0);
+
+function reviewFacts(review: DeliveryReview) {
+  return [review.name, review.company, review.supplier, review.supplier_delivery_note, review.warehouse,
+    review.currency, review.posting_date, review.net_total, review.grand_total,
+    review.items.map((row) => [row.line_id, row.item_code, row.stock_uom, row.qty, row.rate])];
+}
+
+const equals = (left: unknown, right: unknown) => JSON.stringify(left) === JSON.stringify(right);
+
+function createDigest(actor: ReceiptActor, input: DeliveryDraftInput, currency: string,
+  stockUoms: readonly string[], tracked: readonly boolean[]) {
+  return receiptIntentHash([actor, input.company, input.supplier, input.supplier_delivery_note, input.warehouse,
+    input.items.map((row) => [row.item_code, row.qty, row.rate, orderedLots(row.lots)]), currency, stockUoms, tracked]);
+}
+
+function samePostReview(before: DeliverySubmitReview, after: DeliverySubmitReview) {
+  const lots = (review: DeliverySubmitReview) => review.items.map((row) =>
+    [row.allocation_state, orderedLots(row.lots)]);
+  return before.version === after.version && before.submit_version === after.submit_version &&
+    equals(reviewFacts(before), reviewFacts(after)) && equals(lots(before), lots(after));
+}
+
+function matchesEditedDelivery(snapshot: DeliveryEditReview, input: DeliveryEditInput, result: DeliveryReview | null) {
+  return result?.docstatus === 0 && input.items.length === result.items.length &&
+    equals(reviewFacts(snapshot), reviewFacts(result)) &&
+    result.items.every((row, i) => {
+      const wanted = input.items[i];
+      const allocation = snapshot.items[i]?.allocation_state === "not_required" ? "not_required"
+        : wanted?.lots.length ? "allocated" : "unallocated";
+      return !!wanted && row.line_id === wanted.line_id && row.item_code === wanted.item_code &&
+        row.qty === wanted.qty && row.rate === wanted.rate && row.allocation_state === allocation &&
+        equals(orderedLots(row.lots).map(({ batch_no, qty }) => ({ batch_no, qty })), orderedLots(wanted.lots));
+    });
+}
+
+function matchesReviewWrite(attempt: ReviewWrite, result: DeliveryReview | null) {
+  return attempt.kind === "post" ? matchesPostedDelivery(attempt.snapshot, result)
+    : matchesEditedDelivery(attempt.snapshot, attempt.input, result);
+}
+
+function freezeReview<T extends DeliveryReview>(snapshot: T): T {
+  for (const row of snapshot.items) {
+    row.lots.forEach((lot) => Object.freeze(lot));
+    Object.freeze(row.lots);
+    Object.freeze(row);
+  }
+  Object.freeze(snapshot.items);
+  Object.freeze(snapshot);
+  return snapshot;
+}
+
+function reviewGuarded(review: DeliveryReview) {
+  return !!existingReceiptDraftGuard(receiptDraftGuardKeys(review)) ||
+    localStorage.getItem(receiptPostGuardKey(review.name)) !== null;
+}
+
+async function withReviewLocks(review: DeliveryReview, work: () => Promise<void>) {
+  let postLock = false;
+  const draftLock = await withReceiptDraftLock(receiptDraftGuardKeys(review)[0], false, async () => {
+    postLock = await withReceiptDraftLock(receiptPostGuardKey(review.name), false, work);
+  });
+  return draftLock && postLock;
+}
+
+export function NativeDeliveryWorkspace({ receiptName }: { receiptName?: string } = {}) {
+  return <DeliveryVisit key={receiptName} receiptName={receiptName} />;
+}
+
+function DeliveryVisit({ receiptName }: { receiptName?: string }) {
   const { t } = useTranslation();
   const { session, status, authGeneration } = useSession();
   const actor = status === "authenticated" && session?.user.roles.length === 1 && session.user.roles[0] === "PHA"
     ? receiptActor(session) : undefined;
   const scope = actor && session?.sessionEpoch ? JSON.stringify([actor, session.sessionEpoch, authGeneration]) : undefined;
-  const [visit] = useState(() => ({ actor, scope }));
+  const visitRef = useRef<{ actor: ReceiptActor | undefined; scope: string | undefined }>();
+  if (!visitRef.current && (receiptName === undefined || status !== "loading")) visitRef.current = { actor, scope };
+  const visit = visitRef.current;
   const latestScope = useRef(scope);
   latestScope.current = scope;
   const [admission, setAdmission] = useState<Admission | "legacy">();
-  useEffect(() => {
+  useLayoutEffect(() => {
     // One capability check per visit. Never swap an already mounted legacy form.
+    if (!visit) return;
     const { actor, scope } = visit;
     if (!actor || !scope) return;
     const controller = new AbortController();
@@ -76,12 +159,14 @@ export function NativeDeliveryWorkspace() {
     }, () => { if (current()) setAdmission("legacy"); });
     return () => controller.abort();
   }, [visit]);
-  if (!visit.scope || admission === "legacy") return <NativeReceiptItems focusEntry />;
+  if (!visit) return <p role="status">{t("common.loading")}</p>;
+  if (!visit.scope || admission === "legacy") return receiptName === undefined
+    ? <NativeReceiptItems focusEntry /> : <p role="alert">{t("receiptDraft.unavailable")}</p>;
   if (scope !== visit.scope || (admission && !admission.current())) {
     return <p role="alert">{t("deliveryWorkspace.changed")}</p>;
   }
   if (!admission) return <p role="status">{t("common.loading")}</p>;
-  return <DeliveryEditor {...admission} />;
+  return <DeliveryEditor {...admission} receiptName={receiptName} />;
 }
 
 function DirtyNavigation({ dirty, warning }: { dirty: boolean; warning: string }) {
@@ -90,7 +175,7 @@ function DirtyNavigation({ dirty, warning }: { dirty: boolean; warning: string }
   return null;
 }
 
-function DeliveryEditor({ options, actor, current }: Admission) {
+function DeliveryEditor({ options, actor, current, receiptName }: Admission & { receiptName?: string }) {
   const { t } = useTranslation();
   const copy = (key: string) => t(`deliveryWorkspace.${key}`);
   const [header, setHeader] = useState(emptyHeader);
@@ -108,12 +193,43 @@ function DeliveryEditor({ options, actor, current }: Admission) {
   const inFlight = useRef(false);
   const [frozen, setFrozen] = useState(false);
   const frozenRef = useRef(false);
-  const [review, setReview] = useState<NativeDeliveryReview>();
+  const [review, setReview] = useState<DeliveryReview>();
+  const [needsExact, setNeedsExact] = useState(false);
+  const [mode, setMode] = useState<ReviewMode>();
+  const modeRef = useRef<ReviewMode>();
+  const [pending, setPending] = useState<PendingReviewWrite>();
+  const [reviewMessage, setReviewMessage] = useState<string>();
+  const [editDirty, setEditDirty] = useState(false);
+  const [directLoading, setDirectLoading] = useState(receiptName !== undefined);
+  const createGuard = useRef<{ key: DeliveryKey; marker: string }>();
   const [candidate, setCandidate] = useState<{ key: DeliveryKey; name: string }>();
   useEffect(() => () => search.current?.abort(), []);
   const dataRouter = useContext(UNSAFE_DataRouterContext);
-  const dirty = !review && Boolean(rows.length || removed || Object.values(header).some(Boolean));
+  const dirty = mode?.kind === "edit" ? editDirty :
+    !review && Boolean(rows.length || removed || Object.values(header).some(Boolean));
   useDirtyBeforeUnload(dirty);
+
+  useEffect(() => {
+    if (receiptName === undefined || !current()) return;
+    const controller = new AbortController();
+    const active = () => !controller.signal.aborted && current();
+    if (!validText(receiptName)) {
+      setDirectLoading(false);
+      setReviewMessage("receiptDraft.unavailable");
+      return;
+    }
+    void readDeliveryStatus({ name: receiptName }, controller.signal).then((result) => {
+      if (!active()) return;
+      if (result) setReview(result);
+      else setReviewMessage("receiptDraft.unavailable");
+      setDirectLoading(false);
+    }, () => {
+      if (!active()) return;
+      setReviewMessage("receiptDraft.unavailable");
+      setDirectLoading(false);
+    });
+    return () => controller.abort();
+  }, [receiptName, current]);
 
   const key = deliveryKey(header);
   const supplierNames = [...new Set([...options.suppliers.map(({ name }) => name), ...retainedSuppliers])];
@@ -167,6 +283,7 @@ function DeliveryEditor({ options, actor, current }: Admission) {
     inFlight.current = true;
     setBusy(true);
     setFeedback(undefined);
+    setReviewMessage(undefined);
     return true;
   }
 
@@ -192,6 +309,7 @@ function DeliveryEditor({ options, actor, current }: Admission) {
     setQuery("");
     setResults(undefined);
     setCandidate(undefined);
+    createGuard.current = undefined;
     setFeedback(undefined);
     frozenRef.current = false;
     setFrozen(false);
@@ -221,7 +339,7 @@ function DeliveryEditor({ options, actor, current }: Admission) {
       if (!locks || typeof crypto?.randomUUID !== "function") { setFeedback("protection"); return; }
       let marker: string;
       try {
-        marker = `delivery-v2:${crypto.randomUUID()}:${await receiptIntentHash([actor, parsed.data, currency, stockUoms, tracked])}`;
+        marker = `delivery-v2:${crypto.randomUUID()}:${await createDigest(actor, parsed.data, currency, stockUoms, tracked)}`;
       } catch {
         if (current()) setFeedback("protection");
         return;
@@ -240,15 +358,23 @@ function DeliveryEditor({ options, actor, current }: Admission) {
         }
         if (!current()) return;
         try {
+          createGuard.current = { key: attempted, marker };
           sent = true;
           const saved = await createDeliveryDraft(parsed.data, { currency, stockUoms, tracked });
-          if (current() && ownsGuard()) setReview(panelReview(saved));
-          else if (current()) unknown();
+          if (!current()) return;
+          if (!clearOwnedReceiptDraftGuard(keys, primary, marker)) { unknown(); return; }
+          createGuard.current = undefined;
+          setReview(saved);
+          setNeedsExact(true);
         } catch (error) {
           if (!current()) return;
           if (error instanceof ReceiptRequestError && (error.kind === "rejected" || error.kind === "denied")) {
             try {
-              if (clearOwnedReceiptDraftGuard(keys, primary, marker)) { setFeedback("rejected"); return; }
+              if (clearOwnedReceiptDraftGuard(keys, primary, marker)) {
+                createGuard.current = undefined;
+                setFeedback("rejected");
+                return;
+              }
             } catch { /* Keep uncertainty if ownership or cleanup cannot be verified. */ }
           }
           unknown();
@@ -273,13 +399,252 @@ function DeliveryEditor({ options, actor, current }: Admission) {
       if (!current()) return;
       if (result === null) { setFeedback("missing"); return; }
       if (!sameKey(result, key)) { setFeedback("readFailed"); return; }
-      if (name) setReview(panelReview(result));
+      if (name) {
+        try { await recoverCreateGuard(result); }
+        catch { /* An exact read is still useful while the write stays guarded. */ }
+        if (current()) setReview(result);
+      }
       else setCandidate({ key, name: result.name });
     } catch {
       if (current()) setFeedback("readFailed");
     } finally {
       finish();
     }
+  }
+
+  async function recoverCreateGuard(result: DeliveryReview) {
+    const owned = createGuard.current;
+    if (!owned || !sameKey(owned.key, result)) return;
+    const items = result.items.map(({ item_code, qty, rate, lots }) =>
+      ({ item_code, qty, rate, lots: lots.map(({ batch_no, qty }) => ({ batch_no, qty })) }));
+    const digest = await createDigest(actor, { ...result, items }, result.currency,
+      result.items.map((row) => row.stock_uom), result.items.map((row) => row.allocation_state !== "not_required"));
+    if (!current() || !owned.marker.endsWith(`:${digest}`)) return;
+    const keys = receiptDraftGuardKeys(result);
+    await withReceiptDraftLock(keys[0], false, async () => {
+      if (current() && clearOwnedReceiptDraftGuard(keys, keys[0], owned.marker)) createGuard.current = undefined;
+    });
+  }
+
+  function changeMode(next?: ReviewMode) {
+    modeRef.current = next;
+    setMode(next);
+    setEditDirty(false);
+  }
+
+  async function checkExact(name: string) {
+    if (!validText(name) || !begin()) return;
+    if (modeRef.current) changeMode();
+    try {
+      const result = await readDeliveryStatus({ name });
+      if (!current()) return;
+      if (pending) {
+        const { attempt, marker } = pending;
+        if (result && matchesReviewWrite(attempt, result)) {
+          await withReviewLocks(attempt.snapshot, async () => {
+            if (!current() || !clearReviewGuard(attempt, marker)) return;
+            setPending(undefined);
+            setReview(result);
+          });
+        }
+      } else if (!result) {
+        setReviewMessage("receiptDraft.unavailable");
+      } else {
+        try { await recoverCreateGuard(result); }
+        catch { /* Display the fresh read without releasing the guard. */ }
+        if (!current()) return;
+        setNeedsExact(false);
+        setReview(result);
+      }
+    } catch {
+      if (current() && !pending) setReviewMessage("receiptDraft.unavailable");
+    } finally {
+      finish();
+    }
+  }
+
+  async function reviewForPost(snapshot: DeliverySubmitReview) {
+    if (modeRef.current || !begin()) return;
+    try {
+      if (reviewGuarded(snapshot)) { setReviewMessage("receiptDraft.conflict"); return; }
+      const result = await readDeliveryStatus({ name: snapshot.name });
+      if (!current()) return;
+      if (!result) {
+        setNeedsExact(true);
+        setReviewMessage("receiptDraft.conflict");
+        return;
+      }
+      setReview(result);
+      if (result.can_submit === true && samePostReview(snapshot, result) && !reviewGuarded(result)) {
+        changeMode({ kind: "post", snapshot: freezeReview(result) });
+      } else if (result.docstatus === 0) {
+        setReviewMessage("receiptDraft.conflict");
+      }
+    } catch {
+      if (current()) setReviewMessage("receiptDraft.unavailable");
+    } finally {
+      finish();
+    }
+  }
+
+  function clearReviewGuard({ kind, snapshot }: ReviewWrite, marker: string) {
+    const draftKeys = receiptDraftGuardKeys(snapshot);
+    const postKey = receiptPostGuardKey(snapshot.name);
+    if (kind === "edit") {
+      return localStorage.getItem(postKey) === null && clearOwnedReceiptDraftGuard(draftKeys, draftKeys[0], marker);
+    }
+    if (existingReceiptDraftGuard(draftKeys) || localStorage.getItem(postKey) !== marker) return false;
+    localStorage.removeItem(postKey);
+    return localStorage.getItem(postKey) === null;
+  }
+
+  async function writeReview(selected: ReviewMode, input?: DeliveryEditInput) {
+    if (modeRef.current !== selected || (selected.kind === "edit" && !input) || !begin()) return;
+    const { snapshot } = selected;
+    let owned: PendingReviewWrite | undefined;
+    let refresh = false;
+    const uncertain = () => {
+      changeMode();
+      if (owned) setPending(owned);
+    };
+    try {
+      if (!navigator.locks || typeof crypto?.randomUUID !== "function") {
+        setReviewMessage("deliveryWorkspace.protection");
+        return;
+      }
+      const attempt: ReviewWrite = selected.kind === "edit" ? { ...selected, input: structuredClone(input!) } : selected;
+      const marker = `delivery-${attempt.kind}-v1:${await receiptIntentHash([actor, attempt])}:${crypto.randomUUID()}`;
+      if (!current() || modeRef.current !== selected) return;
+      const locked = await withReviewLocks(snapshot, async () => {
+        if (!current() || modeRef.current !== selected) return;
+        if (reviewGuarded(snapshot)) { changeMode(); return; }
+        const key = attempt.kind === "edit" ? receiptDraftGuardKeys(snapshot)[0] : receiptPostGuardKey(snapshot.name);
+        localStorage.setItem(key, marker);
+        if (localStorage.getItem(key) !== marker) { changeMode(); return; }
+        owned = { attempt, marker };
+        try {
+          const saved = attempt.kind === "edit"
+            ? await saveDeliveryDraft(attempt.snapshot, attempt.input, {
+              currency: snapshot.currency, stockUoms: snapshot.items.map((row) => row.stock_uom),
+              tracked: snapshot.items.map((row) => row.allocation_state !== "not_required"),
+            })
+            : await submitDeliveryDraft(attempt.snapshot);
+          if (!current()) return;
+          if (!matchesReviewWrite(attempt, saved) || !clearReviewGuard(attempt, marker)) { uncertain(); return; }
+          changeMode();
+          setReview(saved);
+          setNeedsExact(saved.docstatus === 0 && !saved.can_save && !saved.can_submit);
+        } catch (error) {
+          if (!current()) return;
+          if (error instanceof ReceiptRequestError && error.kind === "conflict" &&
+              (error.conflictCode === "STALE_VERSION" || error.conflictCode === "OPERATION_CONFLICT")) {
+            // These codes guarantee no write. Keep any foreign or unverifiable marker untouched.
+            try { if (localStorage.getItem(key) === marker) localStorage.removeItem(key); }
+            catch { /* The exact overview remains guarded if storage cannot be verified. */ }
+            owned = undefined;
+            changeMode();
+            setNeedsExact(true);
+            setReviewMessage("receiptDraft.conflict");
+            refresh = true;
+          } else if (error instanceof ReceiptRequestError && (error.kind === "rejected" || error.kind === "denied") &&
+              clearReviewGuard(attempt, marker)) {
+            if (attempt.kind === "post") changeMode();
+            setReviewMessage("receiptDraft.rejected");
+          } else {
+            uncertain();
+            if (error instanceof ReceiptRequestError && error.kind === "conflict") {
+              setReviewMessage("receiptDraft.conflict");
+            }
+          }
+        }
+      });
+      if (!locked && current()) {
+        if (selected.kind === "post") changeMode();
+        setReviewMessage("deliveryWorkspace.protection");
+      }
+      if (refresh && current()) {
+        const fresh = await readDeliveryStatus({ name: snapshot.name }).catch(() => null);
+        if (!current()) return;
+        if (fresh) {
+          setReview(fresh);
+          setNeedsExact(false);
+        } else {
+          setReviewMessage("receiptDraft.unavailable");
+        }
+      }
+    } catch {
+      if (!current()) return;
+      if (owned) uncertain();
+      else setReviewMessage("deliveryWorkspace.storage");
+    } finally {
+      finish();
+    }
+  }
+
+  async function searchLots(itemCode: string, unit: string, query: string, signal: AbortSignal) {
+    if (!current() || signal.aborted) throw new ReceiptRequestError("unavailable");
+    const page = await readReceiptLotOptions(itemCode, unit, query, signal);
+    if (!current() || signal.aborted) throw new ReceiptRequestError("unavailable");
+    return { choices: page.lots.map((lot) => ({ lot: lot.name, expiry: lot.expiry_date })),
+      hasMore: page.has_more, mayHaveMore: page.may_have_more };
+  }
+
+  let guarded = false;
+  if (review?.docstatus === 0) {
+    try { guarded = (!!createGuard.current && sameKey(createGuard.current.key, review)) || reviewGuarded(review); }
+    catch { guarded = true; }
+  }
+  const reviewActions: NativeDeliveryReviewActions | undefined = review?.docstatus === 0 &&
+    (!guarded || (busy && mode?.kind === "post")) && !needsExact && !pending
+    ? mode?.kind === "post" ? {
+      mode: "confirmPost",
+      onCancel: () => {
+        if (current() && !inFlight.current && modeRef.current === mode) changeMode();
+      },
+      onPostReceipt: () => { void writeReview(mode); },
+    } : {
+      mode: "overview",
+      onEditDraft: review.can_save === true ? () => {
+        if (!current() || inFlight.current || modeRef.current) return;
+        try {
+          if (reviewGuarded(review)) { setReviewMessage("receiptDraft.conflict"); return; }
+          setReviewMessage(undefined);
+          changeMode({ kind: "edit", snapshot: freezeReview(review) });
+        } catch { setReviewMessage("deliveryWorkspace.storage"); }
+      } : undefined,
+      onReviewPost: review.can_submit === true ? () => { void reviewForPost(review); } : undefined,
+    } : undefined;
+  const warning = mode?.kind === "edit" ? t("linkedWorkspace.leaveHint") : copy("discard");
+  const pendingMessage = pending?.attempt.kind === "post" ? "receiptDraft.postUnknown" :
+    pending ? "receiptLots.stale" : undefined;
+  const message = reviewMessage ?? pendingMessage ?? (guarded && !needsExact ? "receiptDraft.conflict" : undefined);
+  const exactTarget = review?.name ?? receiptName;
+
+  if (directLoading) return <p role="status">{t("common.loading")}</p>;
+  if (receiptName !== undefined && !review) return <>
+    {message && <p role="status">{t(message)}</p>}
+    {validText(receiptName) && <Button disabled={busy} onClick={() => { void checkExact(receiptName); }}>
+      {t("receiptDraft.check")}
+    </Button>}
+  </>;
+  if (mode?.kind === "edit") {
+    const { snapshot } = mode;
+    return <>
+      {dataRouter && <DirtyNavigation dirty={dirty} warning={warning} />}
+      <NativeDeliveryLotEditor snapshot={snapshot} busy={busy} onDirtyChange={setEditDirty}
+        onCancel={() => {
+          if (!current() || inFlight.current || modeRef.current !== mode || (editDirty && !window.confirm(warning))) return;
+          changeMode();
+          setReviewMessage(undefined);
+        }}
+        onSave={(input) => { void writeReview(mode, input); }}
+        searchLots={async (itemCode, query, signal) => {
+          const row = snapshot.items.find((row) => row.item_code === itemCode && row.allocation_state !== "not_required");
+          if (!row || modeRef.current !== mode) throw new ReceiptRequestError("unavailable");
+          return searchLots(itemCode, row.stock_uom, query, signal);
+        }} />
+      {message && <p role="status">{t(message)}</p>}
+    </>;
   }
 
   const itemPicker = picking && <>
@@ -309,7 +674,7 @@ function DeliveryEditor({ options, actor, current }: Admission) {
   </>;
 
   return <>
-    {dataRouter && <DirtyNavigation dirty={dirty} warning={copy("discard")} />}
+    {dataRouter && <DirtyNavigation dirty={dirty} warning={warning} />}
     <fieldset disabled={frozen && !review} style={{ border: 0, margin: 0, minWidth: 0, padding: 0 }}>
       <NativeDeliveryEntry value={header} onChange={changeHeader}
       suppliers={supplierNames.map((name) => ({ id: name, label: name }))}
@@ -332,13 +697,7 @@ function DeliveryEditor({ options, actor, current }: Admission) {
           setRows([...rows.slice(0, removed.index), removed.row, ...rows.slice(removed.index)]);
           setRemoved(undefined);
         },
-        searchLots: async (row, query, signal) => {
-          if (!current()) throw new ReceiptRequestError("unavailable");
-          const page = await readReceiptLotOptions(row.itemCode, row.stockUnit, query, signal);
-          if (!current() || signal.aborted) throw new ReceiptRequestError("unavailable");
-          return { choices: page.lots.map((lot) => ({ lot: lot.name, expiry: lot.expiry_date })),
-            hasMore: page.has_more, mayHaveMore: page.may_have_more };
-        },
+        searchLots: (row, query, signal) => searchLots(row.itemCode, row.stockUnit, query, signal),
       }} onAddItem={() => {
         if (!canChange()) return;
         if (!keyReady || !options.warehouses.some((row) => row.name === header.warehouse && row.company === header.company)) {
@@ -347,8 +706,14 @@ function DeliveryEditor({ options, actor, current }: Admission) {
         }
         setPicking(true);
       }} itemPicker={itemPicker}
-      canRecord={!blocked && !frozen && current()} busy={busy} onRecord={(snapshot) => { void record(snapshot); }} review={review} />
+      canRecord={!blocked && !frozen && current()} busy={busy} onRecord={(snapshot) => { void record(snapshot); }}
+      review={review && panelReview(review)} reviewActions={reviewActions} />
     </fieldset>
+    {review && message && <p role="status">{t(message)}</p>}
+    {exactTarget && review?.docstatus === 0 && (needsExact || pending || guarded) &&
+      <Button disabled={busy} onClick={() => { void checkExact(exactTarget); }}>
+        {needsExact && !pending ? t("deliveryWorkspace.reviewExact", { name: exactTarget }) : t("receiptDraft.check")}
+      </Button>}
     {!review && <>
       {options.suppliers_has_more && !frozen && <DeliverySupplierSearch current={current} disabled={busy} onChoose={(name) => {
         if (!canChange()) return;

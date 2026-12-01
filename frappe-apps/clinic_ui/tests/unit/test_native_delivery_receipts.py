@@ -1,21 +1,24 @@
 """Socket-free tests for native delivery receipt payload validation."""
 
 import importlib.util
+import json
 import sys
 import unittest
 from contextlib import contextmanager
 from datetime import datetime, timedelta
-from decimal import localcontext
+from decimal import Decimal, localcontext
 from pathlib import Path
 from types import ModuleType
 from unittest.mock import Mock, patch
 
+from clinic_ui.core.epoch import session_epoch
 from clinic_ui.endpoints import delivery_receipts
 from clinic_ui.endpoints.delivery_receipts import _delivery_payload
 from tests.unit import test_native_purchase_receipt_lots as legacy
 
 
 FLAG = "clinic_ui_delivery_receipt_draft_enabled"
+WORKFLOW_FLAG = "clinic_ui_delivery_receipt_workflow_enabled"
 
 
 class Frappe:
@@ -172,8 +175,14 @@ class DeliveryFixture:
         fixture = self.fixture = legacy.LotReceiptTest()
         self.addCleanup(fixture.doCleanups)
         fixture.setUp()
+        fixture.frappe.local.site = "clinic.test"
+        fixture.frappe.local.request = legacy.Row(headers={"X-Clinic-Workspace": "PHA"}, cookies={})
+        self.set_epoch("native-session-1")
         self.flag = True
-        fixture.gateway.setting = Mock(side_effect=lambda key: self.flag if key == FLAG else None)
+        self.workflow_flag = None
+        fixture.gateway.setting = Mock(side_effect=lambda key: {
+            FLAG: self.flag, WORKFLOW_FLAG: self.workflow_flag,
+        }.get(key))
         data = fixture.doc.data
         tracked = data["items"][0]
         ordinary = legacy.Row(
@@ -212,10 +221,35 @@ class DeliveryFixture:
         fixture.frappe.get_doc.side_effect = get_document
         fixture.frappe.db.get_values.side_effect = read_values
 
+    def set_epoch(self, sid):
+        f = self.fixture
+        settings, view, _ = f.auth.return_value
+        view["sid"] = sid
+        request = f.frappe.local.request
+        request.cookies["sid"] = sid
+        request.headers["X-Clinic-Session-Epoch"] = session_epoch(settings.epoch_secret, f.gateway.site, sid)
+
     def status(self, payload=None, csrf="token"):
         return delivery_receipts._delivery_status(
             self.fixture.gateway, {"name": "PR-1"} if payload is None else payload, csrf,
         )
+
+    @contextmanager
+    def api_module(self):
+        f = self.fixture
+        frappe = ModuleType("frappe")
+        frappe.whitelist = lambda **kw: lambda fn: fn
+        frappe.local = f.frappe.local
+        patients = ModuleType("clinic_ui.api.patients")
+        patients._body = lambda form: {key: value for key, value in form.items() if key != "csrf_token"}
+        patients._csrf_token = lambda form: form.get("csrf_token")
+        path = Path(__file__).resolve().parents[2] / "clinic_ui" / "api" / "purchase_receipts.py"
+        spec = importlib.util.spec_from_file_location("_delivery_api_wire_test", path)
+        module = importlib.util.module_from_spec(spec)
+        with patch.dict(sys.modules, {"frappe": frappe, patients.__name__: patients}):
+            spec.loader.exec_module(module)
+            with patch.object(module, "Gateway", return_value=f.gateway):
+                yield module
 
 
 class DeliveryStatusTests(DeliveryFixture, unittest.TestCase):
@@ -260,7 +294,18 @@ class DeliveryStatusTests(DeliveryFixture, unittest.TestCase):
         other_actor = self.status()["version"]
         self.assertNotEqual(other_actor, bundle)
         f.auth.return_value[0]["epoch_secret"] = b"next-session-epoch"
+        self.set_epoch("native-session-1")
         self.assertNotEqual(self.status()["version"], other_actor)
+
+    def test_exact_and_key_recovery_sign_same_snapshot_differently_in_each_session(self):
+        self.fixture.matching = ["PR-1"]
+        key = {"company": "Clinic", "supplier": "Supplier", "supplier_delivery_note": "DN-1"}
+        first = (self.status(), self.status(key))
+        self.set_epoch("native-session-2")
+        second = (self.status(), self.status(key))
+        self.assertEqual(len({review["version"] for review in (*first, *second)}), 4)
+        for old, new in zip(first, second, strict=True):
+            self.assertEqual({**old, "version": new["version"]}, new)
 
     def test_recovery_is_null_when_absent_and_rejects_a_mixed_lookup(self):
         key = {"company": "Clinic", "supplier": "Supplier", "supplier_delivery_note": "DN-1"}
@@ -434,6 +479,7 @@ class DeliveryWriterFixture(DeliveryFixture):
         super().setUp()
         f = self.fixture
         self.account = "Default Expense - C"
+        self.company_valuation_method = "FIFO"
         self.events = []
         self.changed_readback = None
         self.bundle_owners = lambda receipt, line: (receipt, line)
@@ -460,7 +506,8 @@ class DeliveryWriterFixture(DeliveryFixture):
                 doc.insert.side_effect = lambda: self.insert(doc)
                 return doc
             if doctype == "Company" and name == "Clinic":
-                return f.make_doc(doctype, legacy.Row(name=name, default_expense_account=self.account))
+                return f.make_doc(doctype, legacy.Row(name=name, default_expense_account=self.account,
+                                                      valuation_method=self.company_valuation_method))
             if doctype == "Account" and name == self.account:
                 return f.make_doc(doctype, legacy.Row(name=name))
             return get_document(doctype, name, **kwargs)
@@ -473,8 +520,9 @@ class DeliveryWriterFixture(DeliveryFixture):
         self.events.append(("insert", doc.doctype))
         if doc.doctype == "Serial and Batch Bundle":
             doc.data.update(name=self.bundle_name(), modified="2026-11-30 10:20:30", docstatus=0)
-            for row in doc.data["entries"]:
-                row["parent"] = doc.get("name")
+            for idx, row in enumerate(doc.data["entries"], 1):
+                row.update(parent=doc.get("name"), name=f"{doc.get('name')}-{idx}", idx=idx,
+                           posting_datetime=doc.get("posting_datetime"))
             f.bundle_docs[doc.get("name")] = doc
             return
         doc.data.update(name="PR-1", modified="2026-11-30 10:20:30", docstatus=0)
@@ -519,6 +567,38 @@ class DeliveryCreateTests(DeliveryWriterFixture, unittest.TestCase):
         self.assertFalse(result["can_save"])
         self.assertFalse(result["can_submit"])
         f.frappe.db.commit.assert_not_called()
+
+    def test_create_stays_read_only_with_workflow_enabled(self):
+        self.workflow_flag = True
+        with self.api_module() as api:
+            created = api.save_delivery_draft(**self.mixed(), csrf_token="token")
+            self.assertFalse(created["can_save"])
+            exact = api.delivery_status(name="PR-1", csrf_token="token")
+            self.assertTrue(exact["can_save"])
+            self.assertNotEqual(created["version"], exact["version"])
+
+    def test_workflow_create_rejects_partial_allocation_and_bound_permission_overrides(self):
+        self.workflow_flag = True
+        f = self.fixture
+        lots = [{"batch_no": "LOT-A", "qty": 10}]
+        with self.assertRaises(legacy.Invalid):
+            self.save(_payload(_row(), _row(lots=lots)))
+        f.frappe.get_hooks.side_effect = lambda hook, default=None: (
+            {"Serial and Batch Bundle": ["owner_sensitive_hook"]} if hook == "has_permission" else {}
+        )
+        with self.assertRaises(legacy.Denied):
+            self.save(self.mixed(lots))
+        self.assertEqual(self.events, [])
+
+    def test_workflow_create_strict_scope_storage_failure_does_not_change_legacy_error(self):
+        f = self.fixture
+        f.frappe.db.exists.side_effect = RuntimeError("scope storage failure")
+        with self.assertRaises(legacy.Denied):
+            self.save(self.mixed())
+        self.workflow_flag = True
+        with self.assertRaisesRegex(RuntimeError, "^scope storage failure$"):
+            self.save(self.mixed())
+        self.assertEqual(self.events, [])
 
     def test_create_mixed_split_persists_native_bundle_and_exact_lots(self):
         f = self.fixture
@@ -704,6 +784,10 @@ class DeliveryEditTests(DeliveryWriterFixture, unittest.TestCase):
         self.events.clear()
         self.fixture.events.clear()
         self.fail_save = False
+        self.valuation_rate = 2.5
+        self.queue_rate = 2.5
+        self.fixture.frappe.get_precision.return_value = 6
+        self.fixture.item["valuation_method"] = "Moving Average"
         self.fixture.doc.save.side_effect = self.persist_edit
         saver = patch.object(delivery_receipts.receipts.native, "save_draft", side_effect=lambda doc: doc.save())
         saver.start()
@@ -726,9 +810,12 @@ class DeliveryEditTests(DeliveryWriterFixture, unittest.TestCase):
         f.doc.data["posting_time"] = timedelta(hours=11, minutes=22, seconds=33, microseconds=123456)
         for row in f.doc.get("items"):
             if name := row.get("serial_and_batch_bundle"):
-                f.bundle_docs[name].data.update(voucher_no="PR-1", voucher_detail_no=row["name"],
+                bundle = f.bundle_docs[name]
+                bundle.data.update(voucher_no="PR-1", voucher_detail_no=row["name"],
                                                 posting_datetime=datetime(2026, 11, 30, 11, 22, 33, 123456),
                                                 modified="2026-11-30 11:22:33.123456", is_cancelled=0)
+                if name == "SBB-1":
+                    self.bundle_amounts(bundle)
         f.doc.data["modified"] = "2026-11-30 10:20:31"
         if self.changed_readback:
             self.changed_readback(f.doc)
@@ -754,7 +841,257 @@ class DeliveryEditTests(DeliveryWriterFixture, unittest.TestCase):
         f = self.fixture
         f.doc.get("items")[2]["serial_and_batch_bundle"] = "SBB-1"
         f.bundle.data.update(voucher_no="PR-1", voucher_detail_no="NEW-3",
-                             posting_datetime=datetime(2026, 11, 30, 10, 20, 30))
+                             posting_datetime=datetime(2026, 11, 30, 10, 20, 30), is_cancelled=0)
+        for idx, entry in enumerate(f.bundle.get("entries"), 1):
+            entry.update(name=f"ENTRY-{idx}", idx=idx, posting_datetime=datetime(2026, 11, 30, 10, 20, 29))
+        f.doc.get("items")[2]["valuation_rate"] = self.valuation_rate
+        self.bundle_amounts(f.bundle)
+        f.bundle.save.side_effect = self.persist_bundle
+
+    def bundle_amounts(self, bundle):
+        entries = bundle.get("entries")
+        queue = []
+        method = self.fixture.item["valuation_method"] or self.company_valuation_method
+        for entry in entries:
+            entry.update(incoming_rate=self.valuation_rate, stock_value_difference=entry["qty"] * self.valuation_rate)
+            if method in ("FIFO", "LIFO") and entry.get("batch_no") in {
+                batch.name for batch in self.fixture.batch_rows if batch.use_batchwise_valuation == 0
+            }:
+                queue.append([entry["qty"], self.queue_rate])
+                entry["stock_queue"] = json.dumps(queue)
+        bundle.data.update(avg_rate=self.valuation_rate, total_qty=sum(entry["qty"] for entry in entries),
+                           total_amount=sum(entry["stock_value_difference"] for entry in entries))
+
+    def persist_bundle(self):
+        bundle = self.fixture.bundle
+        self.events.append(("save", "Serial and Batch Bundle"))
+        for entry in bundle.get("entries"):
+            for field in ("warehouse", "posting_datetime", "voucher_type", "voucher_no",
+                          "voucher_detail_no", "type_of_transaction", "item_code"):
+                entry[field] = bundle.get(field)
+            entry["is_outward"] = 0
+        self.bundle_amounts(bundle)
+        bundle.data["modified"] = "2026-11-30 11:22:32"
+
+    def attached_edit_payload(self):
+        payload = self.edit_payload()
+        for idx in (1, 3):
+            payload["items"][idx]["lots"] = []
+        payload["items"][2]["lots"] = [{"batch_no": "LOT-A", "qty": 7}, {"batch_no": "LOT-B", "qty": 3}]
+        return payload
+
+    def test_edits_attached_split_in_place_then_saves_and_reopens_receipt(self):
+        self.attach_sibling()
+        f = self.fixture
+        payload = self.attached_edit_payload()
+        result = self.edit(payload)
+        self.assertEqual(self.events, [("save", "Serial and Batch Bundle"), ("save", "Purchase Receipt")])
+        self.assertEqual([row["line_id"] for row in result["items"]], ["NEW-1", "NEW-2", "NEW-3", "NEW-4"])
+        self.assertEqual([row["allocation_state"] for row in result["items"]],
+                         ["not_required", "unallocated", "allocated", "unallocated"])
+        self.assertEqual(f.doc.get("items")[2]["serial_and_batch_bundle"], "SBB-1")
+        self.assertEqual([(entry["name"], entry["qty"]) for entry in f.bundle.get("entries")],
+                         [("ENTRY-1", 7), ("ENTRY-2", 3)])
+        self.assertEqual(f.bundle.get("posting_datetime"), datetime(2026, 11, 30, 11, 22, 33, 123456))
+        self.assertEqual([lot["qty"] for lot in result["items"][2]["lots"]], [7, 3])
+        self.assertEqual(result["posting_date"], "2026-11-30")
+        self.assertEqual(self.review(), result)
+        self.events.clear()
+        self.edit(payload)
+        self.assertEqual(f.frappe.local.response["http_status_code"], 409)
+        self.assertEqual(self.events, [])
+        f.frappe.db.commit.assert_not_called()
+
+    def test_attached_split_preflights_native_bundle_entry_and_fields_before_save(self):
+        self.attach_sibling()
+        f = self.fixture
+        payload = self.attached_edit_payload()
+        for blocked in ("Serial and Batch Bundle", "Serial and Batch Entry", "Purchase Receipt Item"):
+            f.frappe.has_permission.side_effect = lambda doctype, ptype="read", doc=None, **kw: (
+                doctype != blocked or ptype != "write"
+            )
+            with self.subTest(doctype=blocked), self.assertRaises(legacy.Denied):
+                self.edit(payload)
+            self.assertEqual(self.events, [])
+        f.frappe.has_permission.side_effect = None
+        for meta, field in ((f.bundle.meta, "is_cancelled"),
+                            (f.frappe.get_meta("Serial and Batch Entry"), "stock_value_difference")):
+            meta.get_field.side_effect = lambda name: legacy.Row(permlevel=7 if name == field else 0)
+            f.bundle.get_permlevel_access.side_effect = lambda ptype: [7] if ptype == "read" else []
+            with self.subTest(field=field), self.assertRaises(legacy.Denied):
+                self.edit(payload)
+            self.assertEqual(self.events, [])
+            meta.get_field.side_effect = None
+
+    def test_attached_split_rejects_wrong_row_and_incomplete_or_replaced_batches(self):
+        self.attach_sibling()
+        payload = self.attached_edit_payload()
+        item = payload["items"][2]
+        for changes in ({"line_id": "OTHER"}, {"lots": []},
+                        {"lots": [{"batch_no": "LOT-A", "qty": 7}]},
+                        {"lots": [{"batch_no": "LOT-A", "qty": 10}]}):
+            items = [*payload["items"][:2], {**item, **changes}, payload["items"][3]]
+            with self.subTest(changes=changes), self.assertRaises(legacy.Invalid):
+                self.edit({**payload, "items": items})
+            self.assertEqual(self.events, [])
+
+    def test_attached_split_rejects_changed_entry_identity_after_native_save(self):
+        self.attach_sibling()
+        self.changed_readback = lambda doc: self.fixture.bundle.get("entries")[0].update(name="REPLACED")
+        with self.assertRaises(legacy.Invalid):
+            self.edit(self.attached_edit_payload())
+        self.assertEqual(self.events, [("save", "Serial and Batch Bundle"), ("save", "Purchase Receipt")])
+
+    def test_attached_split_rejects_inconsistent_derived_amount_after_native_save(self):
+        self.attach_sibling()
+        self.changed_readback = lambda doc: self.fixture.bundle.get("entries")[0].update(stock_value_difference=75)
+        with self.assertRaises(legacy.Invalid):
+            self.edit(self.attached_edit_payload())
+        self.assertEqual(self.events, [("save", "Serial and Batch Bundle"), ("save", "Purchase Receipt")])
+
+    def test_attached_split_rejects_stale_entry_revision_before_save(self):
+        self.attach_sibling()
+        payload = self.attached_edit_payload()
+        self.fixture.bundle.get("entries")[0]["modified"] = "2026-11-30 11:00:00"
+        self.edit(payload)
+        self.assertEqual(self.fixture.frappe.local.response["http_status_code"], 409)
+        self.assertEqual(self.events, [])
+
+    def test_attached_split_rejects_stale_bundle_posting_time_after_native_save(self):
+        self.attach_sibling()
+        self.changed_readback = lambda doc: self.fixture.bundle.data.update(
+            posting_datetime=datetime(2026, 11, 30, 10, 20, 30),
+        )
+        with self.assertRaises(legacy.Invalid):
+            self.edit(self.attached_edit_payload())
+        self.assertEqual(self.events, [("save", "Serial and Batch Bundle"), ("save", "Purchase Receipt")])
+
+    def test_wrong_day_bundle_cannot_copy_yesterdays_timestamp_to_entries(self):
+        self.attach_sibling()
+        self.fixture.bundle.data["posting_datetime"] = datetime(2026, 11, 29, 10, 20, 30)
+        payload = self.attached_edit_payload()
+        with self.assertRaises(legacy.Invalid):
+            self.edit(payload)
+        self.assertEqual(self.events, [])
+
+    def test_bundle_and_entry_timestamp_only_drift_stales_version_before_writes(self):
+        self.attach_sibling()
+        f = self.fixture
+        entry = f.bundle.get("entries")[0]
+        for data in (f.bundle.data, entry):
+            with self.subTest(data=data.get("name")):
+                payload = self.attached_edit_payload()
+                prior = data["posting_datetime"]
+                data["posting_datetime"] = prior + timedelta(microseconds=1)
+                self.assertEqual(self.edit(payload), {"code": "STALE_VERSION"})
+                self.assertEqual(self.events, [])
+                data["posting_datetime"] = prior
+
+    def attach_queue_bundle(self, method="FIFO", *, batchwise=0):
+        f = self.fixture
+        f.item["valuation_method"] = method
+        for batch in f.batch_rows:
+            batch["use_batchwise_valuation"] = batchwise
+        self.attach_sibling()
+
+    def test_fifo_readback_accepts_cumulative_queues_in_preserved_entry_order(self):
+        self.attach_queue_bundle()
+        payload = self.attached_edit_payload()
+        payload["items"][2]["lots"].reverse()
+        self.edit(payload)
+        entries = self.fixture.bundle.get("entries")
+        self.assertEqual([json.loads(entry["stock_queue"]) for entry in entries],
+                         [[[7, 2.5]], [[7, 2.5], [3, 2.5]]])
+        self.assertEqual([entry["posting_datetime"] for entry in entries],
+                         [datetime(2026, 11, 30, 10, 20, 30)] * 2)
+
+    def test_incorrect_queue_on_readback_fails_even_when_numeric_values_match(self):
+        self.attach_queue_bundle()
+        entry = self.fixture.bundle.get("entries")[-1]
+        self.changed_readback = lambda doc: entry.update(stock_queue="[[6, 2.5], [4, 2.5]]")
+        with self.assertRaises(legacy.Invalid):
+            self.edit(self.attached_edit_payload())
+        self.assertEqual(self.events, [("save", "Serial and Batch Bundle"), ("save", "Purchase Receipt")])
+
+    def test_fractional_queue_rate_matches_persisted_rate_at_native_precision(self):
+        self.valuation_rate = 0.70
+        self.queue_rate = 2.10 / 3
+        self.assertNotEqual(self.valuation_rate, self.queue_rate)
+        self.attach_queue_bundle()
+        entry = self.fixture.bundle.get("entries")[-1]
+        self.assertEqual(json.loads(entry["stock_queue"]), [[6, self.queue_rate], [4, self.queue_rate]])
+        self.edit(self.attached_edit_payload())
+        self.assertEqual(json.loads(entry["stock_queue"]), [[7, self.queue_rate], [3, self.queue_rate]])
+        self.assertEqual(self.events, [("save", "Serial and Batch Bundle"), ("save", "Purchase Receipt")])
+
+    def test_queue_rejects_rate_beyond_native_precision_nonfinite_and_inexact_quantity(self):
+        self.valuation_rate = self.queue_rate = 0.70
+        self.attach_queue_bundle()
+        entry = self.fixture.bundle.get("entries")[-1]
+        for invalid in (
+            [[6, 0.700002], [4, 0.70]],
+            [[6, float("inf")], [4, 0.70]],
+            [[6.0000001, 0.70], [4, 0.70]],
+        ):
+            with self.subTest(queue=invalid), self.assertRaises(legacy.Invalid):
+                entry["stock_queue"] = json.dumps(invalid)
+                self.edit(self.attached_edit_payload())
+            self.assertEqual(self.events, [])
+        entry["stock_queue"] = "[[6, 0.70], [4, 0.70]]"
+        self.changed_readback = lambda doc: entry.update(stock_queue="[[7, 0.700002], [3, 0.70]]")
+        with self.assertRaises(legacy.Invalid):
+            self.edit(self.attached_edit_payload())
+        self.assertEqual(self.events, [("save", "Serial and Batch Bundle"), ("save", "Purchase Receipt")])
+
+    def test_fifo_company_fallback_works_for_native_select_only_company_and_batch_roles(self):
+        self.attach_queue_bundle(None)
+        f = self.fixture
+        f.frappe.has_permission.side_effect = lambda doctype, ptype="read", **kwargs: not (
+            doctype in ("Batch", "Company") and ptype == "read"
+        )
+        self.edit(self.attached_edit_payload())
+        entry = f.bundle.get("entries")[-1]
+        self.assertEqual(json.loads(entry["stock_queue"]), [[7, 2.5], [3, 2.5]])
+
+    def test_corrupt_persisted_queue_and_invisible_valuation_field_fail_before_writes(self):
+        self.attach_queue_bundle("LIFO")
+        f = self.fixture
+        entry = f.bundle.get("entries")[0]
+        entry["stock_queue"] = "[[true, 2.5]]"
+        with self.assertRaises(legacy.Invalid):
+            self.edit(self.attached_edit_payload())
+        self.assertEqual(self.events, [])
+        entry["stock_queue"] = "[[6, 2.5]]"
+        payload = self.attached_edit_payload()
+        meta = f.frappe.get_meta("Batch")
+        meta.get_masked_fields.return_value = [legacy.Row(fieldname="use_batchwise_valuation")]
+        with self.assertRaises(legacy.Denied):
+            self.edit(payload)
+        self.assertEqual(self.events, [])
+
+    def test_second_attached_bundle_blocks_edit_before_either_save(self):
+        self.attach_sibling()
+        f = self.fixture
+        other = f.make_bundle()
+        other.data.update(name="SBB-2", voucher_no="PR-1", voucher_detail_no="NEW-2",
+                          posting_datetime=datetime(2026, 11, 30, 10, 20, 30))
+        for idx, entry in enumerate(other.get("entries"), 1):
+            entry.update(parent="SBB-2", name=f"OTHER-{idx}", idx=idx, posting_datetime=other.get("posting_datetime"))
+        f.bundle_docs["SBB-2"] = other
+        f.doc.get("items")[1]["serial_and_batch_bundle"] = "SBB-2"
+        payload = self.attached_edit_payload()
+        payload["items"][1]["lots"] = self.lots
+        with self.assertRaises(legacy.Invalid):
+            self.edit(payload)
+        self.assertEqual(self.events, [])
+
+    def test_alternate_attachment_slot_cannot_be_indirectly_saved(self):
+        self.attach_sibling()
+        payload = self.attached_edit_payload()
+        self.fixture.doc.get("items")[0]["current_serial_and_batch_bundle"] = "OTHER"
+        with self.assertRaises(legacy.Invalid):
+            self.edit(payload)
+        self.assertEqual(self.events, [])
 
     def test_allocates_repeated_rows_after_native_time_refresh(self):
         f = self.fixture
@@ -808,6 +1145,170 @@ class DeliveryEditTests(DeliveryWriterFixture, unittest.TestCase):
                 self.assertEqual(f.frappe.local.response["http_status_code"], 409)
                 self.assertEqual(self.events, [])
 
+    def test_previous_session_token_rejected_before_controller_mutation(self):
+        f = self.fixture
+        payload = self.edit_payload()
+        self.set_epoch("native-session-2")
+        self.assertNotEqual(self.review()["version"], payload["version"])
+        result = self.edit(payload)
+        self.assertEqual(result, {"code": "STALE_VERSION"})
+        self.assertEqual(f.frappe.local.response["http_status_code"], 409)
+        self.assertEqual(self.events, [])
+
+    def test_workflow_exact_version_authorizes_first_allocation_but_readback_requires_refresh(self):
+        self.workflow_flag = True
+        f = self.fixture
+        with self.api_module() as api:
+            review = api.delivery_status(name="PR-1", csrf_token="token")
+            self.assertTrue(review["can_save"])
+            self.assertFalse(review["can_submit"])
+            self.assertEqual(self.events, [])
+            payload = self.edit_payload(review)
+            payload["items"][2]["lots"] = self.lots
+            result = api.save_delivery_draft(**payload, csrf_token="token")
+            self.assertFalse(result["can_save"])
+            self.assertEqual([row["allocation_state"] for row in result["items"]],
+                             ["not_required", "allocated", "allocated", "allocated"])
+            self.assertEqual(self.events[-1], ("save", "Purchase Receipt"))
+            self.events.clear()
+            self.assertEqual(api.save_delivery_draft(
+                **{**payload, "version": result["version"]}, csrf_token="token",
+            ), {"code": "STALE_VERSION"})
+            self.assertEqual(self.events, [])
+            f.frappe.db.commit.assert_not_called()
+
+    def test_workflow_rejects_noop_and_partial_first_allocation_before_insert(self):
+        self.workflow_flag = True
+        payload = self.edit_payload(self.status())
+        with self.assertRaises(legacy.Invalid):
+            self.save(payload)
+        for item in payload["items"]:
+            item["lots"] = []
+        with self.assertRaises(legacy.Invalid):
+            self.save(payload)
+        self.assertEqual(self.events, [])
+
+    def test_workflow_first_allocation_rejects_owner_sensitive_bundle_policy(self):
+        self.workflow_flag = True
+        f = self.fixture
+        payload = self.edit_payload(self.status())
+        payload["items"][2]["lots"] = self.lots
+        exists = f.frappe.db.exists.side_effect
+        f.frappe.db.exists.side_effect = lambda doctype, filters: (
+            filters.get("reference_doctype") == "Serial and Batch Bundle"
+            if doctype == "Server Script" else (exists(doctype, filters) if exists else False)
+        )
+        self.assertFalse(self.status()["can_save"])
+        with self.assertRaises(legacy.Denied):
+            self.save(payload)
+        self.assertEqual(self.events, [])
+
+    def test_workflow_scope_lookup_failures_propagate_for_exact_review_and_edit(self):
+        self.workflow_flag = True
+        f = self.fixture
+        payload = self.edit_payload(self.status())
+        f.frappe.db.exists.side_effect = RuntimeError("scope storage failure")
+        with self.assertRaisesRegex(RuntimeError, "^scope storage failure$"):
+            self.status()
+        with self.assertRaisesRegex(RuntimeError, "^scope storage failure$"):
+            self.save(payload)
+        self.assertEqual(self.events, [])
+
+    def test_workflow_edit_dispatch_rejects_missing_half_and_nonliteral_gate(self):
+        payload = self.edit_payload()
+        with self.api_module() as api:
+            for flag in (None, False, 1, "true"):
+                self.workflow_flag = flag
+                self.assertFalse(api.delivery_status(name="PR-1", csrf_token="token")["can_save"])
+                with self.assertRaises(legacy.Invalid):
+                    api.save_delivery_draft(**payload, csrf_token="token")
+            self.workflow_flag = True
+            for field in ("name", "version"):
+                with self.assertRaises(legacy.Invalid):
+                    api.save_delivery_draft(**{k: v for k, v in payload.items() if k != field}, csrf_token="token")
+        self.assertEqual(self.events, [])
+
+    def test_workflow_only_exact_edit_version_survives_action_and_epoch_checks(self):
+        key = {"company": "Clinic", "supplier": "Supplier", "supplier_delivery_note": "DN-1"}
+        read_only = self.status()
+        self.workflow_flag = True
+        recovery = self.status(key)
+        self.assertFalse(recovery["can_save"])
+        edit = self.status()
+        self.assertTrue(edit["can_save"])
+        for version in (read_only["version"], recovery["version"], self.review()["version"]):
+            self.assertEqual(self.save({**self.edit_payload(edit), "version": version}), {"code": "STALE_VERSION"})
+        self.set_epoch("new-workflow-session")
+        self.assertEqual(self.save(self.edit_payload(edit)), {"code": "STALE_VERSION"})
+        self.assertEqual(self.events, [])
+
+    def test_workflow_rechecks_child_authority_before_public_edit(self):
+        self.workflow_flag = True
+        f = self.fixture
+        payload = self.edit_payload(self.status())
+        self.assertTrue(self.status()["can_save"])
+        f.frappe.has_permission.side_effect = lambda doctype, ptype="read", **kw: not (
+            doctype == "Purchase Receipt Item" and ptype == "write"
+        )
+        self.assertFalse(self.status()["can_save"])
+        with self.assertRaises(legacy.Denied):
+            self.save(payload)
+        self.assertEqual(self.events, [])
+
+    def test_workflow_first_allocation_checks_indirect_native_entry_field_writes(self):
+        self.workflow_flag = True
+        f = self.fixture
+        meta = f.frappe.get_meta("Serial and Batch Entry")
+        meta.get_field.side_effect = lambda field: legacy.Row(
+            permlevel=7 if field == "stock_queue" else 0,
+        )
+        self.assertFalse(self.status()["can_save"])
+        self.assertEqual(self.events, [])
+
+    def test_workflow_exact_does_not_offer_authority_for_ambiguous_or_unallocated_ineligible_draft(self):
+        self.workflow_flag = True
+        f = self.fixture
+        f.matching = ["PR-1", "OTHER"]
+        self.assertFalse(self.status()["can_save"])
+        f.matching = ["PR-1"]
+        f.batch_rows = []
+        self.assertFalse(self.status()["can_save"])
+        self.assertEqual(self.events, [])
+
+    def test_workflow_exact_offers_attached_split_only_for_supported_mixed_shape(self):
+        self.workflow_flag = True
+        self.attach_sibling()
+        self.assertFalse(self.status()["can_save"])  # Cannot add beside existing.
+        f = self.fixture
+        lines = f.doc.get("items")
+        f.doc.data["items"] = [lines[0], lines[2]]
+        self.insert(f.doc)  # Model saved native mixed draft with no unallocated siblings.
+        self.events.clear()
+        review = self.status()
+        self.assertTrue(review["can_save"])
+        result = self.save(_payload(
+            _row(line_id="NEW-1", item_code="PLAIN", qty=5),
+            _row(line_id="NEW-2", lots=[{"batch_no": "LOT-A", "qty": 7}, {"batch_no": "LOT-B", "qty": 3}]),
+            name="PR-1", version=review["version"],
+        ))
+        self.assertFalse(result["can_save"])
+        self.assertEqual(self.events, [("save", "Serial and Batch Bundle"), ("save", "Purchase Receipt")])
+
+    def test_workflow_exact_propagates_storage_failure_during_eligibility_check(self):
+        self.workflow_flag = True
+        f = self.fixture
+        read = f.frappe.db.get_values.side_effect
+
+        def unexpected_error(doctype, *args, **kwargs):
+            if doctype == "Purchase Receipt":
+                raise RuntimeError("storage failure")
+            return read(doctype, *args, **kwargs)
+
+        f.frappe.db.get_values.side_effect = unexpected_error
+        with self.assertRaisesRegex(RuntimeError, "^storage failure$"):
+            self.status()
+        self.assertEqual(self.events, [])
+
     def test_version_is_recomputed_from_locked_state(self):
         f = self.fixture
         payload = self.edit_payload()
@@ -834,9 +1335,6 @@ class DeliveryEditTests(DeliveryWriterFixture, unittest.TestCase):
             {"items": [{**rows[0], "qty": 6}, *rows[1:]]},
             {"items": [{**rows[0], "rate": 1}, *rows[1:]]},
             {"items": [*rows[:2], {**rows[2], "lots": []}, rows[3]]},
-            {"items": [*rows[:2], {**rows[2], "lots": list(reversed([
-                {"batch_no": "LOT-A", "qty": 7}, {"batch_no": "LOT-B", "qty": 3},
-            ]))}, rows[3]]},
         ):
             with self.subTest(changes=changes), self.assertRaises(legacy.Invalid):
                 self.edit({**payload, **changes})
@@ -950,24 +1448,277 @@ class DeliveryEditTests(DeliveryWriterFixture, unittest.TestCase):
         self.assertEqual(self.events[-1], ("save", "Purchase Receipt"))
 
 
-class DeliveryIntegrationTests(DeliveryFixture, unittest.TestCase):
-    @contextmanager
-    def api_module(self):
+class DeliveryPostingTests(DeliveryWriterFixture, unittest.TestCase):
+    def setUp(self):
+        super().setUp()
+        self.workflow_flag = True
+        self.profile_ready = True
+        self.cost_center = "Main - C"
+        self.account_revision = "revision-1"
+        self.calls = []
+        self.ledger_changes = None
+        self.created = self.save(self.mixed([{"batch_no": "LOT-A", "qty": 10}]))
         f = self.fixture
-        frappe = ModuleType("frappe")
-        frappe.whitelist = lambda **kw: lambda fn: fn
-        frappe.local = f.frappe.local
-        patients = ModuleType("clinic_ui.api.patients")
-        patients._body = lambda form: {key: value for key, value in form.items() if key != "csrf_token"}
-        patients._csrf_token = lambda form: form.get("csrf_token")
-        path = Path(__file__).resolve().parents[2] / "clinic_ui" / "api" / "purchase_receipts.py"
-        spec = importlib.util.spec_from_file_location("_delivery_api_wire_test", path)
-        module = importlib.util.module_from_spec(spec)
-        with patch.dict(sys.modules, {"frappe": frappe, patients.__name__: patients}):
-            spec.loader.exec_module(module)
-            with patch.object(module, "Gateway", return_value=f.gateway):
-                yield module
+        f.doc.data["cost_center"] = self.cost_center
+        f.doc.submit.side_effect = self.persist_submission
+        f.bundle_docs["SBB-NEW"].data.update(is_cancelled=0, avg_rate=2.5, total_amount=25, total_qty=10)
+        for row in f.doc.get("items"):
+            row.update(docstatus=0, valuation_rate=2.5, modified="2026-11-30 10:20:30",
+                       cost_center=self.cost_center)
+        f.bundle_docs["SBB-NEW"].get("entries")[0].update(
+            docstatus=0, is_cancelled=0, incoming_rate=2.5, stock_value_difference=25,
+        )
+        self.events.clear()
+        expectations = patch.object(delivery_receipts.receipts.native, "delivery_posting_expectations",
+                                    side_effect=self.posting_expectations, create=True)
+        expectations.start()
+        self.addCleanup(expectations.stop)
+        center = patch.object(delivery_receipts.receipts.native, "posting_cost_center",
+                              side_effect=self.posting_cost_center, create=True)
+        center.start()
+        self.addCleanup(center.stop)
 
+    @staticmethod
+    def posting_cost_center(doc):
+        centers = {row.get("cost_center") for row in doc.get("items")}
+        if len(centers) != 1:
+            return None
+        center = next(iter(centers))
+        return center if center and doc.get("cost_center") in (None, "", center) else None
+
+    def posting_expectations(self, frappe, doc, *, for_update=False, posted=False):
+        self.calls.append(("profile", for_update, posted))
+        if not self.profile_ready:
+            return None
+        return ({
+            "voucher_no": "PR-1", "company": "Clinic", "gl_precision": 2, "cost_center": self.cost_center,
+            "lines": {
+                "NEW-1": ("PLAIN", "Stores", "Box", Decimal(5), Decimal("2.5"), None, Decimal("12.5")),
+                "NEW-2": ("SKU", "Stores", "Box", Decimal(10), Decimal("2.5"), "SBB-NEW", Decimal(25)),
+            },
+            "stock_debits": {"Stock - C": (Decimal("37.5"),)},
+            "received_account": "Nothing Billed - C", "received_credits": (Decimal("37.5"),),
+        }, {"cost_center": self.cost_center, "valuation": ("Moving Average",),
+            "account_revision": self.account_revision})
+
+    def persist_submission(self):
+        f = self.fixture
+        self.events.append(("submit", "PR-1"))
+        posted_stamp = datetime(2026, 11, 30, 10, 22, 33, 123456)
+        f.doc.data.update(docstatus=1, modified="2026-11-30 10:22:33", posting_time="10:22:33.123456")
+        bundle = f.bundle_docs["SBB-NEW"]
+        bundle.data.update(docstatus=1, modified="2026-11-30 10:22:33", posting_datetime=posted_stamp)
+        for row in (*f.doc.get("items"), *bundle.get("entries")):
+            row["docstatus"] = 1
+        for entry in bundle.get("entries"):
+            for field in ("warehouse", "voucher_type", "voucher_no", "voucher_detail_no",
+                          "type_of_transaction", "item_code"):
+                entry[field] = bundle.get(field)
+        voucher = dict(voucher_no="PR-1", voucher_type="Purchase Receipt", company="Clinic", is_cancelled=0,
+                       posting_date=posted_stamp.date())
+        f.ledger = [
+            {**voucher, "name": "SLE-1", "voucher_detail_no": "NEW-1", "item_code": "PLAIN",
+             "warehouse": "Stores", "stock_uom": "Box", "actual_qty": 5, "incoming_rate": 2.5,
+             "serial_and_batch_bundle": None, "stock_value_difference": 12.5, "batch_no": None, "serial_no": None,
+             "posting_datetime": posted_stamp},
+            {**voucher, "name": "SLE-2", "voucher_detail_no": "NEW-2", "item_code": "SKU",
+             "warehouse": "Stores", "stock_uom": "Box", "actual_qty": 10, "incoming_rate": 2.5,
+             "serial_and_batch_bundle": "SBB-NEW", "stock_value_difference": 25, "batch_no": None, "serial_no": None,
+             "posting_datetime": posted_stamp.isoformat(sep=" ")},
+        ]
+        self.gl = [
+            dict(voucher, name="GL-1", voucher_detail_no=None, cost_center=self.cost_center,
+                 account="Stock - C", debit=37.5, credit=0),
+            dict(voucher, name="GL-2", voucher_detail_no=None, cost_center=self.cost_center,
+                 account="Nothing Billed - C", debit=0, credit=37.5),
+        ]
+        if self.ledger_changes:
+            self.ledger_changes()
+
+    def submit(self, version, **changes):
+        return delivery_receipts._submit_delivery_draft(
+            self.fixture.gateway, {"name": "PR-1", "version": version, **changes}, "token",
+        )
+
+    def test_posts_exact_once_and_recovers_verified_same_id_without_create_authority(self):
+        f = self.fixture
+        review = self.status()
+        self.assertFalse(review["can_save"])  # Single batch cannot be redistributed.
+        self.assertTrue(review["can_submit"])
+        self.assertNotEqual(review["version"], review["submit_version"])
+        self.assertEqual(self.events, [])
+        self.assertEqual(f.doc.get("posting_time"), "10:20:30")
+        result = self.submit(review["submit_version"])
+        self.assertEqual((result["name"], result["docstatus"]), ("PR-1", 1))
+        self.assertEqual((result["posting_date"], f.doc.get("posting_time")), ("2026-11-30", "10:22:33.123456"))
+        self.assertEqual(result["items"], review["items"])
+        self.assertFalse(result["can_submit"])
+        self.assertFalse(result["can_save"])
+        self.assertNotIn("submit_version", result)
+        self.assertEqual(self.events, [("submit", "PR-1")])
+        self.assertIn(("profile", True, False), self.calls)
+        self.assertIn(("profile", True, True), self.calls)
+        self.assertEqual(self.submit(review["submit_version"]), {"code": "STALE_VERSION"})
+        self.assertEqual(self.events, [("submit", "PR-1")])
+        f.frappe.has_permission.side_effect = lambda doctype, ptype="read", **kw: not (
+            doctype == "Purchase Receipt" and ptype == "create"
+        )
+        self.assertEqual(self.status(), result)
+        f.frappe.db.commit.assert_not_called()
+
+    def test_blank_header_uses_shared_child_cost_center_for_submit_and_verified_recovery(self):
+        f = self.fixture
+        f.doc.data["cost_center"] = ""
+        version = self.status()["submit_version"]
+        posted = self.submit(version)
+        self.assertEqual((posted["name"], posted["docstatus"]), ("PR-1", 1))
+        self.assertEqual(self.status(), posted)
+        self.assertEqual(f.doc.get("cost_center"), "")
+        self.assertEqual(self.events, [("submit", "PR-1")])
+
+    def test_conflicting_or_missing_native_cost_center_denies_before_submit(self):
+        f = self.fixture
+        version = self.status()["submit_version"]
+        for header, child in (("Other - C", self.cost_center), ("", "Other - C"), ("", None)):
+            with self.subTest(header=header, child=child):
+                f.doc.data["cost_center"] = header
+                f.doc.get("items")[0]["cost_center"] = child
+                self.assertFalse(self.status()["can_submit"])
+                with self.assertRaises(legacy.Invalid):
+                    self.submit(version)
+        self.assertEqual(self.events, [])
+
+    def test_wrong_actor_epoch_and_read_only_tokens_never_submit(self):
+        f = self.fixture
+        review = self.status()
+        key = {"company": "Clinic", "supplier": "Supplier", "supplier_delivery_note": "DN-1"}
+        recovery = self.status(key)
+        self.assertNotIn("submit_version", self.created)
+        self.assertNotIn("submit_version", recovery)
+        for wrong in (review["version"], self.created["version"], recovery["version"]):
+            self.assertEqual(self.submit(wrong), {"code": "STALE_VERSION"})
+        f.frappe.session.user = "other@example.com"
+        self.assertEqual(self.submit(review["submit_version"]), {"code": "STALE_VERSION"})
+        f.frappe.session.user = "pha@example.com"
+        self.set_epoch("native-submit-new-epoch")
+        self.assertEqual(self.submit(review["submit_version"]), {"code": "STALE_VERSION"})
+        with self.assertRaises(legacy.Invalid):
+            self.submit(review["submit_version"], company="Clinic")
+        self.assertEqual(self.events, [])
+
+    def test_stale_posting_profile_and_duplicate_key_stop_before_submit_without_sibling_load(self):
+        f = self.fixture
+        version = self.status()["submit_version"]
+        self.account_revision = "revision-2"
+        self.assertEqual(self.submit(version), {"code": "STALE_VERSION"})
+        f.matching = ["PR-1", "HIDDEN"]
+        self.assertEqual(self.submit(version), {"code": "OPERATION_CONFLICT"})
+        self.assertFalse(any(call.args[:2] == ("Purchase Receipt", "HIDDEN")
+                             for call in f.frappe.get_doc.call_args_list))
+        self.assertEqual(self.events, [])
+
+    def test_submit_strict_scope_storage_error_is_not_translated_to_denial(self):
+        f = self.fixture
+        version = self.status()["submit_version"]
+        f.frappe.db.exists.side_effect = RuntimeError("submit scope storage")
+        with self.assertRaisesRegex(RuntimeError, "^submit scope storage$"):
+            self.submit(version)
+        self.assertEqual(self.events, [])
+
+    def test_exact_draft_offer_and_posted_recovery_do_not_lock_or_write(self):
+        f = self.fixture
+
+        def review_without_locks():
+            for lookup in (f.frappe.db.get_value, f.frappe.db.get_values, f.frappe.get_doc):
+                lookup.reset_mock()
+            self.calls.clear()
+            result = self.status()
+            for lookup in (f.frappe.db.get_value, f.frappe.db.get_values, f.frappe.get_doc):
+                self.assertFalse(any(call.kwargs.get("for_update") for call in lookup.call_args_list))
+            self.assertEqual(self.calls, [("profile", False, result["docstatus"] == 1)])
+            self.assertNotIn("http_status_code", f.frappe.local.response)
+            return result
+
+        self.submit(review_without_locks()["submit_version"])
+        self.assertEqual(review_without_locks()["docstatus"], 1)
+        self.assertEqual(self.events, [("submit", "PR-1")])
+
+    def test_unallocated_profile_absence_and_native_bundle_submit_denial_do_not_offer(self):
+        f = self.fixture
+        version = self.status()["submit_version"]
+        f.frappe.has_permission.side_effect = lambda doctype, ptype="read", **kw: not (
+            doctype == "Serial and Batch Bundle" and ptype == "submit"
+        )
+        self.assertFalse(self.status()["can_submit"])
+        with self.assertRaises(legacy.Denied):
+            self.submit(version)
+        f.frappe.has_permission.side_effect = None
+        self.profile_ready = False
+        self.assertFalse(self.status()["can_submit"])
+        with self.assertRaises(legacy.Invalid):
+            self.submit(version)
+        self.profile_ready = True
+        f.bundle_docs.pop("SBB-NEW")
+        f.doc.get("items")[1]["serial_and_batch_bundle"] = None
+        self.assertFalse(self.status()["can_submit"])
+        with self.assertRaises(legacy.Invalid):
+            self.submit(version)
+        self.assertEqual(self.events, [])
+
+    def test_incomplete_native_ledger_after_submit_raises_for_rollback(self):
+        f = self.fixture
+        version = self.status()["submit_version"]
+        self.ledger_changes = lambda: f.ledger.pop()
+        with self.assertRaises(legacy.Invalid):
+            self.submit(version)
+        self.assertEqual(self.events, [("submit", "PR-1")])
+        with self.assertRaises(legacy.Invalid):
+            self.status()
+        f.frappe.db.commit.assert_not_called()
+
+    def test_posted_recovery_rejects_wrong_or_missing_ledger_dates_and_timestamps(self):
+        self.submit(self.status()["submit_version"])
+        sle = self.fixture.ledger[0]
+        gl = self.gl[0]
+        for row, field, bad in (
+            (sle, "posting_date", "2026-11-29"),
+            (sle, "posting_datetime", "2026-11-30 10:20:30"),
+            (sle, "posting_datetime", "2026-11-30 10:22:33.123455"),
+            (sle, "posting_datetime", "2026-11-30 10:22:33.123456+00:00"),
+            (sle, "posting_datetime", None),
+            (gl, "posting_date", "2026-12-01"),
+            (gl, "posting_date", None),
+        ):
+            with self.subTest(row=row["name"], field=field, bad=bad):
+                original = row.pop(field)
+                if bad is not None:
+                    row[field] = bad
+                with self.assertRaises(legacy.Invalid):
+                    self.status()
+                row[field] = original
+        self.assertEqual(self.events, [("submit", "PR-1")])
+
+    def test_wrong_gl_posting_date_after_native_submit_raises_for_rollback(self):
+        version = self.status()["submit_version"]
+        self.ledger_changes = lambda: self.gl[0].update(posting_date="2026-12-01")
+        with self.assertRaises(legacy.Invalid):
+            self.submit(version)
+        self.assertEqual(self.events, [("submit", "PR-1")])
+        self.fixture.frappe.db.commit.assert_not_called()
+
+    def test_posted_recovery_rejects_missing_profile_and_scoped_collision(self):
+        self.submit(self.status()["submit_version"])
+        self.profile_ready = False
+        with self.assertRaises(legacy.Invalid):
+            self.status()
+        self.profile_ready = True
+        self.fixture.matching = ["PR-1", "HIDDEN"]
+        with self.assertRaises(legacy.Invalid):
+            self.status()
+        self.assertEqual(self.events, [("submit", "PR-1")])
+
+
+class DeliveryIntegrationTests(DeliveryFixture, unittest.TestCase):
     def options(self, csrf="token"):
         return self.fixture.api.options(self.fixture.gateway, {}, csrf)
 
@@ -1055,5 +1806,23 @@ class DeliveryIntegrationTests(DeliveryFixture, unittest.TestCase):
             }):
                 with self.subTest(target=target), self.assertRaisesRegex(legacy.Denied, "^Not permitted$"):
                     api.delivery_status(**target, csrf_token="token")
+        f.frappe.get_doc.assert_not_called()
+        f.frappe.db.get_values.assert_not_called()
+
+    def test_missing_or_noncanonical_verified_epoch_denies_without_native_lookup(self):
+        f = self.fixture
+        headers = f.frappe.local.request.headers
+        key = {"company": "Clinic", "supplier": "Supplier", "supplier_delivery_note": "DN-1"}
+        with self.api_module() as api:
+            for epoch in (None, "", "1" * 63, "A" * 64, "g" * 64, 12):
+                if epoch is None:
+                    headers.pop("X-Clinic-Session-Epoch", None)
+                else:
+                    headers["X-Clinic-Session-Epoch"] = epoch
+                for method, payload in ((api.delivery_status, {"name": "PR-1"}),
+                                        (api.delivery_status, key),
+                                        (api.save_delivery_draft, _payload(_row()))):
+                    with self.subTest(epoch=epoch, method=method.__name__), self.assertRaises(legacy.Denied):
+                        method(**payload, csrf_token="token")
         f.frappe.get_doc.assert_not_called()
         f.frappe.db.get_values.assert_not_called()
