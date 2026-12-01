@@ -3,7 +3,7 @@
 import frappe
 
 from clinic_ui.api.patients import _body, _csrf_token
-from clinic_ui.endpoints import purchase_receipt_browse, purchase_receipts, receipt_supplier
+from clinic_ui.endpoints import delivery_receipts, purchase_receipt_browse, purchase_receipts, receipt_supplier
 from clinic_ui.runtime.frappe_gateway import Gateway
 
 
@@ -72,3 +72,16 @@ def lot_status(**form):
 @frappe.whitelist(methods=["POST"])
 def submit_lot_draft(**form):
     return purchase_receipts.submit_lot_draft(Gateway(), _body(form), _csrf_token(form))
+
+
+@frappe.whitelist(methods=["POST"])
+def save_delivery_draft(**form):
+    return delivery_receipts._save_delivery_draft(Gateway(), _body(form), _csrf_token(form))
+
+
+@frappe.whitelist(methods=["POST"])
+def delivery_status(**form):
+    result = delivery_receipts._delivery_status(Gateway(), _body(form), _csrf_token(form))
+    if result is None:
+        frappe.local.response["message"] = None
+    return result

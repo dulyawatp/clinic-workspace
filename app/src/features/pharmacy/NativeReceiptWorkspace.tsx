@@ -8,7 +8,7 @@ import {
 } from "../../transport/native/receipt-browse";
 import { type LotReceipt, readReceiptLotStatus, standaloneLotReceipt } from "../../transport/native/receipt-lots";
 import { NativeReceiptDraft } from "./NativeReceiptDraft";
-import { NativeReceiptItems } from "./NativeReceiptItems";
+import { NativeDeliveryWorkspace } from "./NativeDeliveryWorkspace";
 import "./receipt-items.css";
 
 const receipts = ROUTES.pharmacyReceive;
@@ -78,7 +78,7 @@ export function NativeReceiptWorkspace() {
   </>;
   if (entering) return <>
     {back}
-    <NativeReceiptItems focusEntry />
+    <NativeDeliveryWorkspace key={key} />
   </>;
 
   function remember(row?: string) {

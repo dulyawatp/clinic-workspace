@@ -15,7 +15,10 @@ import {
 import { canSaveReceiptLots, type LotWorkingCopy, NativeReceiptLots, type ReceiptLotChoice } from "./NativeReceiptLots";
 import { ReceiptBatchCreate, ReceiptBatchDetails } from "./NativeReceiptLotMaster";
 import { type ReceiptBatchCreationPolicy, readReceiptBatchPolicy } from "../../transport/native/receipt-batch-master";
-import { type ReceiptActor, receiptActor, receiptIntentHash } from "./receipt-write-intent";
+import {
+  type ReceiptActor, clearOwnedReceiptDraftGuard, existingReceiptDraftGuard, ownsReceiptDraftGuard,
+  receiptActor, receiptDraftGuardKeys, receiptIntentHash, withReceiptDraftLock,
+} from "./receipt-write-intent";
 
 type Feedback = "unavailable" | "denied" | "rejected" | "conflict" | "lotStale" | "draftUnknown" | "postUnknown" | "notFound" | "storage";
 type SupplierFeedback = "created" | "existing" | "unknown" | "refreshFailed" | "searchFailed" | "notListed" | "denied" | "rejected";
@@ -27,7 +30,7 @@ function exactSupplier(result: SupplierResults, expected: string) {
   return !result.has_more && result.suppliers.length === 1 && result.suppliers[0]?.name === expected;
 }
 
-function guardKey(kind: "draft" | "post", ...parts: string[]) {
+function guardKey(kind: "post", ...parts: string[]) {
   let hash = 0xcbf29ce484222325n;
   for (const char of JSON.stringify(parts.map((part) => part.toUpperCase()))) {
     hash = BigInt.asUintN(64, (hash ^ BigInt(char.codePointAt(0)!)) * 0x100000001b3n);
@@ -35,7 +38,8 @@ function guardKey(kind: "draft" | "post", ...parts: string[]) {
   return `clinic.receipt.${kind}.${hash.toString(16)}`;
 }
 function draftKey(delivery: Delivery) {
-  return guardKey("draft", delivery.company, delivery.supplier, delivery.supplier_delivery_note);
+  const keys = receiptDraftGuardKeys(delivery);
+  return existingReceiptDraftGuard(keys) ?? keys[0];
 }
 async function draftFingerprint(intent: DraftInput & { currency: string; lots?: LotDraftInput["lots"] }, editName?: string) {
   // Canonical wire values in fixed order. Store only the hash, never the form values.
@@ -67,24 +71,44 @@ function clear(key: string) {
   try { localStorage.removeItem(key); } catch { /* Leave conservative marker. */ }
 }
 
-async function matchesPendingDraft(key: string, marker: string | null, result: ReceiptRecord | null, signal: AbortSignal) {
-  return Boolean(result && marker && await draftFingerprint(result, marker.startsWith("lot-edit-v1:") ? result.name : undefined) === marker &&
-    !signal.aborted && localStorage.getItem(key) === marker);
+const draftFingerprintPattern = /^(?:intent-v1|lot-intent-v1|lot-edit-v1):[0-9a-f]{64}$/;
+const wrappedDraftPattern = /^legacy-draft-v2:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}:([0-9a-f]{64}):((?:intent-v1|lot-intent-v1|lot-edit-v1):[0-9a-f]{64})$/;
+
+async function recoverableFingerprint(marker: string | null, actor: ReceiptActor | undefined) {
+  if (!marker) return undefined;
+  if (draftFingerprintPattern.test(marker)) return marker;
+  const match = wrappedDraftPattern.exec(marker);
+  if (match && actor && match[1] === await receiptIntentHash(actor)) return match[2];
 }
 
-async function confirmDirectDraft(receipt: ReceiptRecord, signal: AbortSignal) {
+async function clearRecoveredDraft(key: string, marker: string | null, result: ReceiptRecord | null,
+  actor: ReceiptActor | undefined, current: () => boolean) {
+  if (!result || !marker) return false;
+  const fingerprint = await recoverableFingerprint(marker, actor);
+  if (!fingerprint || await draftFingerprint(result, fingerprint.startsWith("lot-edit-v1:") ? result.name : undefined)
+      !== fingerprint || !current()) return false;
+  const keys = receiptDraftGuardKeys(result);
+  let cleared = false;
+  await withReceiptDraftLock(keys[0], true, async (locked) => {
+    if (current() && (locked || fingerprint === marker)) cleared = clearOwnedReceiptDraftGuard(keys, key, marker);
+  });
+  return cleared;
+}
+
+async function confirmDirectDraft(receipt: ReceiptRecord, signal: AbortSignal, actor: ReceiptActor | undefined) {
   const { company, supplier, supplier_delivery_note } = receipt;
   const delivery = { company, supplier, supplier_delivery_note };
-  const key = draftKey(delivery);
+  const contextCurrent = captureClinicRequestContext();
+  const current = () => !signal.aborted && contextCurrent();
   try {
+    const key = draftKey(delivery);
     const marker = localStorage.getItem(key);
-    if (marker === null) return true;
+    if (marker === null) return current();
     const result = isLotReceipt(receipt) ? await readReceiptLotStatus({ name: receipt.name }, signal) : await readReceiptStatus(delivery, signal);
     if (!result || !sameReceiptRecord(result, receipt) || result.docstatus !== receipt.docstatus ||
-        result.version !== receipt.version || !(await matchesPendingDraft(key, marker, result, signal))) return false;
-    if (signal.aborted || localStorage.getItem(key) !== marker) return false;
-    clear(key);
-    return localStorage.getItem(key) === null;
+        result.version !== receipt.version) return false;
+    const cleared = await clearRecoveredDraft(key, marker, result, actor, current);
+    return cleared && current();
   } catch { return false; }
 }
 
@@ -225,7 +249,7 @@ export function NativeReceiptDraft({ item, lockItem, showReview, itemEntry, dire
   useEffect(() => {
     if (!directReview || !reviewGuardRequired(directReview)) return;
     const controller = new AbortController();
-    void confirmDirectDraft(directReview.receipt, controller.signal).then((confirmed) => {
+    void confirmDirectDraft(directReview.receipt, controller.signal, actor).then((confirmed) => {
       if (!controller.signal.aborted) setDirectDraftGuard(confirmed ? "clear" : "blocked");
     });
     return () => controller.abort();
@@ -391,53 +415,86 @@ export function NativeReceiptDraft({ item, lockItem, showReview, itemEntry, dire
     } else onUnknown();
   }
 
-  function lotWriteConflict(error: unknown, key: string) {
-    if (!(error instanceof ReceiptRequestError) || error.kind !== "conflict") return false;
-    clear(key);
-    setLotStale(true);
-    setFeedback(error.conflictCode === "STALE_VERSION" ? "lotStale" : "conflict");
-    return true;
+  async function guardedDraftWrite(delivery: Delivery, fingerprintFor: () => Promise<string>,
+    current: () => boolean, unknown: () => void,
+    write: (fingerprint: string, release: () => boolean) => Promise<void>) {
+    const keys = receiptDraftGuardKeys(delivery);
+    const primary = keys[0];
+    let claimed = false;
+    try {
+      const fingerprint = await fingerprintFor();
+      if (!current()) return;
+      const acquired = await withReceiptDraftLock(primary, true, async (locked) => {
+        if (!current()) return;
+        if (locked && !actor) { setFeedback("storage"); return; }
+        const marker = locked
+          ? `legacy-draft-v2:${crypto.randomUUID()}:${await receiptIntentHash(actor)}:${fingerprint}`
+          : fingerprint;
+        if (!current()) return;
+        if (existingReceiptDraftGuard(keys)) { unknown(); return; }
+        localStorage.setItem(primary, marker);
+        claimed = true;
+        if (!current()) return;
+        if (!ownsReceiptDraftGuard(keys, primary, marker)) { unknown(); return; }
+        await write(fingerprint, () => current() && clearOwnedReceiptDraftGuard(keys, primary, marker));
+      });
+      if (!acquired && current()) unknown();
+    } catch {
+      if (current()) {
+        if (claimed) unknown();
+        else setFeedback("storage");
+      }
+    }
+  }
+
+  function draftWriteFailure(error: unknown, release: () => boolean, unknown: () => void, edit = false) {
+    if (!(error instanceof ReceiptRequestError) || error.kind === "unavailable" || !release()) {
+      unknown();
+    } else if (edit && error.kind === "conflict") {
+      setLotStale(true);
+      setFeedback(error.conflictCode === "STALE_VERSION" ? "lotStale" : "conflict");
+    } else setFeedback(error.kind);
   }
 
   function save() {
     if (!canCreate || !item || !currency || draftUnknown || receipt || !optionsCurrent.current?.()) return;
     void run(async (signal) => {
-      const key = draftKey(delivery);
+      const contextCurrent = captureClinicRequestContext();
+      const current = () => !signal.aborted && contextCurrent() && optionsCurrent.current?.() === true;
       const unknown = () => { setDraftUnknown(true); setFeedback("draftUnknown"); };
       const input = { ...delivery, item_code: item.item_code, stock_uom: item.stock_uom,
         warehouse, qty: Number(qty), rate: Number(rate), ...(eligibleLot && { lots: split(newLotCopy) }) };
-      let marker: string;
-      try {
-        marker = await draftFingerprint({ ...input, currency });
-      } catch {
-        if (!signal.aborted) setFeedback("storage");
-        return;
-      }
-      if (signal.aborted || !optionsCurrent.current?.() || !begin(key, unknown, marker)) return;
-      try {
-        const result = input.lots ? await saveReceiptLotDraft({ ...input, lots: input.lots }, currency) : await createReceiptDraft(input, currency);
-        const persisted = await draftFingerprint(result);
-        if (signal.aborted) return;
-        if (persisted !== marker || localStorage.getItem(key) !== marker) { unknown(); return; }
-        clear(key);
-        setStockVerified(true); // Successful create checks that there are no stock ledger entries.
-        setPostBlocked(hasPendingPost(result) ? "unknown" : undefined);
-        setReceipt(result);
-      } catch (error) { if (!signal.aborted) writeFailure(error, key, unknown); }
+      await guardedDraftWrite(delivery, () => draftFingerprint({ ...input, currency }), current, unknown,
+        async (fingerprint, release) => {
+          try {
+            const result = input.lots ? await saveReceiptLotDraft({ ...input, lots: input.lots }, currency) : await createReceiptDraft(input, currency);
+            if (!current()) return;
+            const persisted = await draftFingerprint(result);
+            if (!current()) return;
+            if (persisted !== fingerprint || !release()) { unknown(); return; }
+            setStockVerified(true); // Successful create checks that there are no stock ledger entries.
+            setPostBlocked(hasPendingPost(result) ? "unknown" : undefined);
+            setReceipt(result);
+          } catch (error) { if (current()) draftWriteFailure(error, release, unknown); }
+        });
     });
   }
 
   function find() {
     if (!canFind || !currency) return;
     void run(async (signal) => {
+      const contextCurrent = captureClinicRequestContext();
+      const current = () => !signal.aborted && contextCurrent();
       setLotDiscovery(undefined);
       try {
         const key = draftKey(delivery);
         const marker = localStorage.getItem(key);
-        const lotMarker = marker?.startsWith("lot-intent-v1:") || marker?.startsWith("lot-edit-v1:");
+        const fingerprint = await recoverableFingerprint(marker, actor);
+        if (!current()) return;
+        const lotMarker = fingerprint?.startsWith("lot-intent-v1:") || fingerprint?.startsWith("lot-edit-v1:");
         const result = lotMarker || (marker === null && eligibleLot)
           ? await readReceiptLotStatus(delivery, signal) : await readReceiptStatus(delivery, signal);
-        if (signal.aborted) return;
+        if (!current()) return;
         if (result && isLotReceipt(result)) {
           if (!standaloneLotReceipt(result) || result.currency !== currency) { setFeedback("unavailable"); return; }
           // A delivery key can identify an existing receipt, but cannot prove
@@ -447,21 +504,20 @@ export function NativeReceiptDraft({ item, lockItem, showReview, itemEntry, dire
         }
         if (draftUnknown || marker !== null) {
           setDraftUnknown(true);
-          const verified = await matchesPendingDraft(key, marker, result, signal);
-          if (signal.aborted) return;
-          if (!verified || localStorage.getItem(key) !== marker) { setFeedback("draftUnknown"); return; }
+          const verified = result?.currency === currency && await clearRecoveredDraft(key, marker, result, actor, current);
+          if (!current()) return;
+          if (!verified) { setFeedback("draftUnknown"); return; }
         }
         if (!result) { setFeedback("notFound"); return; }
         if (result.currency !== currency) {
           setFeedback("unavailable");
           return;
         }
-        if (marker !== null) clear(key);
         setPostBlocked(result.docstatus === 0 && hasPendingPost(result) ? "unknown" : undefined);
         setStockVerified(false); // Exact-reference status does not verify an empty ledger for a draft.
         setDraftUnknown(false);
         setReceipt(result);
-      } catch { if (!signal.aborted) setFeedback("unavailable"); }
+      } catch { if (current()) setFeedback("unavailable"); }
     });
   }
 
@@ -477,9 +533,9 @@ export function NativeReceiptDraft({ item, lockItem, showReview, itemEntry, dire
         }
         const key = draftKey(result);
         const marker = localStorage.getItem(key);
-        if (marker && await matchesPendingDraft(key, marker, result, signal) && currentContext()) clear(key);
+        if (marker) await clearRecoveredDraft(key, marker, result, actor, () => !signal.aborted && currentContext());
         if (signal.aborted || !currentContext()) return;
-        const blocked = localStorage.getItem(key) !== null;
+        const blocked = existingReceiptDraftGuard(receiptDraftGuardKeys(result)) !== undefined;
         setDirectDraftGuard(blocked ? "blocked" : "clear");
         setFeedback(blocked ? "draftUnknown" : undefined);
         setPostBlocked(hasPendingPost(result) ? "unknown" : undefined);
@@ -596,27 +652,30 @@ export function NativeReceiptDraft({ item, lockItem, showReview, itemEntry, dire
     if (!receipt || receipt.docstatus !== 0) return;
     void run(async (signal) => {
       if (isLotReceipt(receipt)) {
+        const contextCurrent = captureClinicRequestContext();
+        const stillCurrent = () => !signal.aborted && contextCurrent();
         try {
           const key = draftKey(receipt);
           const marker = localStorage.getItem(key);
           const current = await readReceiptLotStatus({ name: receipt.name }, signal);
-          if (signal.aborted) return;
+          if (!stillCurrent()) return;
+          const keys = receiptDraftGuardKeys(receipt);
           if (!current || !standaloneLotReceipt(current) || !sameDelivery(current, receipt) ||
               current.item_code !== receipt.item_code || current.stock_uom !== receipt.stock_uom ||
-              !((marker === null && localStorage.getItem(key) === null) ||
-                (await matchesPendingDraft(key, marker, current, signal) && localStorage.getItem(key) === marker))) {
-            setFeedback("draftUnknown"); return;
+              !(marker === null ? existingReceiptDraftGuard(keys) === undefined
+                : await clearRecoveredDraft(key, marker, current, actor, stillCurrent))) {
+            if (stillCurrent()) setFeedback("draftUnknown");
+            return;
           }
-          if (signal.aborted) return;
-          if (marker !== null) clear(key);
-          if (localStorage.getItem(key) !== null) { setFeedback("draftUnknown"); return; }
+          if (!stillCurrent()) return;
+          if (existingReceiptDraftGuard(keys)) { setFeedback("draftUnknown"); return; }
           setReceipt(current); setLotEdit(undefined); setLotStale(false); setStockVerified(false);
           setDirectDraftGuard("clear");
           setPostBlocked(hasPendingPost(current) ? "unknown" : undefined);
-        } catch { if (!signal.aborted) setFeedback("draftUnknown"); }
+        } catch { if (stillCurrent()) setFeedback("draftUnknown"); }
         return;
       }
-      const confirmed = await confirmDirectDraft(receipt, signal);
+      const confirmed = await confirmDirectDraft(receipt, signal, actor);
       if (signal.aborted) return;
       setDirectDraftGuard(confirmed ? "clear" : "blocked");
       if (!confirmed) setFeedback("draftUnknown");
@@ -629,33 +688,30 @@ export function NativeReceiptDraft({ item, lockItem, showReview, itemEntry, dire
         postBlocked || lotStale || directDraftGuard !== "clear" || !canSaveReceiptLots(lotEdit, 1)) return;
     void run(async (signal) => {
       const contextCurrent = captureClinicRequestContext();
+      const current = () => !signal.aborted && contextCurrent();
       const { company, supplier, supplier_delivery_note, item_code, stock_uom, warehouse, rate, currency } = receipt;
       const input: LotDraftInput = { company, supplier, supplier_delivery_note, item_code, stock_uom,
         warehouse, rate, qty: lotEdit.received, lots: split(lotEdit) };
-      const key = draftKey(receipt);
       const unknown = () => { setDirectDraftGuard("blocked"); setFeedback("draftUnknown"); };
-      let marker: string;
-      try {
-        marker = await draftFingerprint({ ...input, currency }, receipt.name);
-      } catch {
-        if (!signal.aborted) setFeedback("storage");
-        return;
-      }
-      if (signal.aborted || !contextCurrent()) return;
       if (hasPendingPost(receipt)) { setPostBlocked("unknown"); return; }
-      if (!begin(key, unknown, marker)) return;
-      try {
-        const result = await saveReceiptLotDraft(input, currency, receipt);
-        const verified = await matchesPendingDraft(key, marker, result, signal);
-        if (signal.aborted || !contextCurrent()) return;
-        if (!verified || localStorage.getItem(key) !== marker) { unknown(); return; }
-        clear(key);
-        setReceipt(result); setStockVerified(true); setLotEdit(undefined);
-        setPostBlocked(hasPendingPost(result) ? "unknown" : undefined);
-        heading.current?.focus();
-      } catch (error) {
-        if (!signal.aborted && !lotWriteConflict(error, key)) writeFailure(error, key, unknown);
-      }
+      await guardedDraftWrite(receipt, () => draftFingerprint({ ...input, currency }, receipt.name), current, unknown,
+        async (fingerprint, release) => {
+          if (hasPendingPost(receipt)) {
+            if (release()) setPostBlocked("unknown");
+            else unknown();
+            return;
+          }
+          try {
+            const result = await saveReceiptLotDraft(input, currency, receipt);
+            if (!current()) return;
+            const persisted = await draftFingerprint(result, receipt.name);
+            if (!current()) return;
+            if (persisted !== fingerprint || !release()) { unknown(); return; }
+            setReceipt(result); setStockVerified(true); setLotEdit(undefined);
+            setPostBlocked(hasPendingPost(result) ? "unknown" : undefined);
+            heading.current?.focus();
+          } catch (error) { if (current()) draftWriteFailure(error, release, unknown, true); }
+        });
     });
   }
 

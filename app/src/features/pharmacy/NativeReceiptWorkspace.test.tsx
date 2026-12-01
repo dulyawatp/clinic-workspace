@@ -9,6 +9,7 @@ import { server } from "../../test/msw/server";
 import { NATIVE_BOOTSTRAP } from "../../test/network-spy";
 import { renderWithDataRouter } from "../../test/render";
 import { PharmacyReceivePage } from "./PharmacyReceivePage";
+import { receiptDraftGuardKeys } from "./receipt-write-intent";
 
 const method = "/api/method/clinic_ui.api.purchase_receipts.";
 const path = ROUTES.pharmacyReceive;
@@ -304,6 +305,30 @@ it("changes 6 + 4 to 7 + 3 and reopens the same native draft without posting", a
   expect(await screen.findByText("7 Box")).toBeVisible();
   expect(screen.getByText("3 Box")).toBeVisible();
   expect(screen.getByText(name, { selector: "bdi" })).toBeVisible();
+});
+
+it("does not edit a legacy lot draft while a competing delivery writer holds the canonical lock", async () => {
+  const request = vi.fn(async (_name: string, _options: LockOptions, callback: (lock: null) => Promise<unknown>) =>
+    callback(null));
+  vi.stubGlobal("navigator", new Proxy(navigator, {
+    get: (target, key) => key === "locks" ? { request } : Reflect.get(target, key, target),
+  }));
+  splitHandlers(() => splitReview);
+  const saves = vi.fn(() => reply(splitReview));
+  server.use(http.post(`${method}save_lot_draft`, saves));
+  open(`?receipt=${name}`);
+  const user = userEvent.setup();
+  await user.click(await screen.findByRole("button", { name: "Edit lots" }));
+  const quantities = screen.getAllByRole("spinbutton");
+  await user.clear(quantities[0]!);
+  await user.type(quantities[0]!, "7");
+  await user.clear(quantities[1]!);
+  await user.type(quantities[1]!, "3");
+  await user.click(screen.getByRole("button", { name: "Save draft" }));
+  await screen.findByText(/saved draft couldn’t be confirmed/i);
+  expect(request).toHaveBeenCalledWith(receiptDraftGuardKeys(splitReview)[0],
+    expect.objectContaining({ mode: "exclusive" }), expect.any(Function));
+  expect(saves).not.toHaveBeenCalled();
 });
 
 it("blocks empty and partial working copies, then checks exact receipt after a lost edit response", async () => {

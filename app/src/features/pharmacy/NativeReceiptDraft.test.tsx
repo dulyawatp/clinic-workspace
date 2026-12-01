@@ -10,6 +10,7 @@ import { server } from "../../test/msw/server";
 import { NATIVE_BOOTSTRAP } from "../../test/network-spy";
 import { renderWithFixtures } from "../../test/render";
 import { PharmacyReceivePage } from "./PharmacyReceivePage";
+import { receiptDraftGuardKeys } from "./receipt-write-intent";
 
 beforeEach(() => {
   vi.stubEnv("VITE_CLINIC_NATIVE", "1");
@@ -100,6 +101,86 @@ async function fillDraft(user: ReturnType<typeof userEvent.setup>) {
   expect(rate).toHaveValue(null);
   await user.type(rate, String(input.rate));
 }
+
+it("does not create through legacy fallback while another writer holds the canonical draft lock", async () => {
+  const request = vi.fn(async (_name: string, _options: LockOptions, callback: (lock: null) => Promise<unknown>) =>
+    callback(null));
+  vi.stubGlobal("navigator", new Proxy(navigator, {
+    get: (target, key) => key === "locks" ? { request } : Reflect.get(target, key, target),
+  }));
+  options();
+  const creates = vi.fn(() => reply(receipt));
+  server.use(http.post(`${method}create_draft`, creates));
+  const user = userEvent.setup();
+  open();
+  await fillDraft(user);
+  await user.click(screen.getByRole("button", { name: "Save draft for review" }));
+  await screen.findByText(/draft save couldn’t be confirmed/i);
+  expect(request).toHaveBeenCalledWith(receiptDraftGuardKeys(input)[0], expect.objectContaining({ mode: "exclusive" }),
+    expect.any(Function));
+  expect(creates).not.toHaveBeenCalled();
+});
+
+it("does not clear another writer's draft guard after a rejected legacy create", async () => {
+  const request = vi.fn(async (name: string, _options: LockOptions, callback: (lock: Lock) => Promise<unknown>) =>
+    callback({ name, mode: "exclusive" }));
+  vi.stubGlobal("navigator", new Proxy(navigator, {
+    get: (target, key) => key === "locks" ? { request } : Reflect.get(target, key, target),
+  }));
+  options();
+  const [key] = receiptDraftGuardKeys(input);
+  let original: string | null = null;
+  server.use(http.post(`${method}create_draft`, () => {
+    original = localStorage.getItem(key);
+    localStorage.setItem(key, "delivery-v2:other-writer");
+    return new HttpResponse(null, { status: 417 });
+  }));
+  const user = userEvent.setup();
+  open();
+  await fillDraft(user);
+  await user.click(screen.getByRole("button", { name: "Save draft for review" }));
+  await screen.findByText(/draft save couldn’t be confirmed/i);
+  expect(original).toMatch(/^legacy-draft-v2:[0-9a-f-]{36}:[0-9a-f]{64}:intent-v1:[0-9a-f]{64}$/);
+  expect(localStorage.getItem(key)).toBe("delivery-v2:other-writer");
+});
+
+it.each(["own", "other actor", "anonymous", "delivery", "contended"] as const)(
+  "recovers wrapped legacy fingerprint only for the matching actor with an available lock (%s)", async (mode) => {
+    let contended = false;
+    const request = vi.fn(async (name: string, _options: LockOptions, callback: (lock: Lock | null) => Promise<unknown>) =>
+      callback(contended ? null : { name, mode: "exclusive" }));
+    vi.stubGlobal("navigator", new Proxy(navigator, {
+      get: (target, key) => key === "locks" ? { request } : Reflect.get(target, key, target),
+    }));
+    options();
+    const create = vi.fn(() => HttpResponse.error());
+    server.use(http.post(`${method}create_draft`, create), http.post(`${method}status`, () => reply(receipt)));
+    const user = userEvent.setup();
+    const { unmount } = open();
+    await fillDraft(user);
+    await user.click(screen.getByRole("button", { name: "Save draft for review" }));
+    await screen.findByText(/draft save couldn’t be confirmed/i);
+    const [key] = receiptDraftGuardKeys(input);
+    const original = localStorage.getItem(key)!;
+    expect(original).toMatch(/^legacy-draft-v2:/);
+    const marker = mode === "other actor" ? original.replace(/:[0-9a-f]{64}:/, `:${"0".repeat(64)}:`)
+      : mode === "anonymous" ? "1" : mode === "delivery" ? "delivery-v2:other-writer" : original;
+    localStorage.setItem(key, marker);
+    contended = mode === "contended";
+    unmount();
+    open();
+    await fillDraft(user);
+    await user.click(screen.getByRole("button", { name: "Find receipt by delivery reference" }));
+    if (mode === "own") {
+      await screen.findByRole("region", { name: "Review saved receipt" });
+      expect(localStorage.getItem(key)).toBeNull();
+    } else {
+      await screen.findByText(/draft save couldn’t be confirmed/i);
+      expect(localStorage.getItem(key)).toBe(marker);
+    }
+    expect(create).toHaveBeenCalledTimes(1);
+  },
+);
 
 it.each([false, null, { supplier_types: ["Company"], default_supplier_type: "Other" }])(
   "leaves the authorized supplier selector usable without valid supplier setup (%j)", async (supplierCreation) => {

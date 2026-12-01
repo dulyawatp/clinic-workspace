@@ -210,7 +210,7 @@ def _can_assign_receipt_lots(frappe):
 
 
 def options(gateway, payload, csrf_token):
-    from clinic_ui.endpoints import receipt_supplier
+    from clinic_ui.endpoints import delivery_receipts, receipt_supplier
 
     frappe = _authorize(gateway, csrf_token)
     company = payload.get("company")
@@ -244,7 +244,7 @@ def options(gateway, payload, csrf_token):
     else:
         suppliers, has_more = receipt_supplier.bounded_suppliers(frappe, supplier_limit)
         supplier_page = {"suppliers_has_more": has_more}
-    return {
+    result = {
         "companies": companies,
         "suppliers": suppliers,
         **supplier_page,
@@ -255,6 +255,9 @@ def options(gateway, payload, csrf_token):
         "can_assign_receipt_lots": _can_assign_receipt_lots(frappe),
         "supplier_creation": receipt_supplier.creation_options(gateway),
     }
+    if delivery_receipts._draft_enabled(gateway) and result["can_create"] and _lot_settings_supported(frappe):
+        result["can_record_delivery"] = True
+    return result
 
 
 def _require_permission(gateway, doc, ptype):

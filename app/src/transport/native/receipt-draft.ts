@@ -22,6 +22,7 @@ const options = z.object({
   items: z.array(named.extend({ stock_uom: text })), warehouses: z.array(named.extend({ company: text })),
   can_create: z.boolean(),
   can_assign_receipt_lots: z.boolean().optional().catch(undefined),
+  can_record_delivery: z.boolean().optional().catch(undefined),
   supplier_creation: supplierCreation.nullish().catch(null),
 });
 export const receiptReview = z.object({
