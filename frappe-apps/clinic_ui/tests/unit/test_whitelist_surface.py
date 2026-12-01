@@ -27,6 +27,14 @@ EXPECTED_ENDPOINTS = {
     "clinic_ui.api.purchase_receipts.search_suppliers",
     "clinic_ui.api.purchase_receipts.status",
     "clinic_ui.api.purchase_receipts.submit",
+    "clinic_ui.api.purchase_receipts.lot_options",
+    "clinic_ui.api.purchase_receipts.save_lot_draft",
+    "clinic_ui.api.purchase_receipts.lot_status",
+    "clinic_ui.api.purchase_receipts.submit_lot_draft",
+    "clinic_ui.api.receipt_batch_master.lots",
+    "clinic_ui.api.receipt_batch_master.lot_detail",
+    "clinic_ui.api.receipt_batch_master.create_lot",
+    "clinic_ui.api.receipt_batch_master.delete_lot",
     "clinic_ui.api.session.bootstrap",
     "clinic_ui.api.directory.synthetic_patients",
     "clinic_ui.api.directory.search_patients",
@@ -121,6 +129,14 @@ EXPECTED_METHODS = {
     "clinic_ui.api.purchase_receipts.search_suppliers": ["POST"],
     "clinic_ui.api.purchase_receipts.status": ["POST"],
     "clinic_ui.api.purchase_receipts.submit": ["POST"],
+    "clinic_ui.api.purchase_receipts.lot_options": ["POST"],
+    "clinic_ui.api.purchase_receipts.save_lot_draft": ["POST"],
+    "clinic_ui.api.purchase_receipts.lot_status": ["POST"],
+    "clinic_ui.api.purchase_receipts.submit_lot_draft": ["POST"],
+    "clinic_ui.api.receipt_batch_master.lots": ["POST"],
+    "clinic_ui.api.receipt_batch_master.lot_detail": ["POST"],
+    "clinic_ui.api.receipt_batch_master.create_lot": ["POST"],
+    "clinic_ui.api.receipt_batch_master.delete_lot": ["POST"],
     "clinic_ui.api.session.bootstrap": ["GET"],
     "clinic_ui.api.directory.synthetic_patients": ["GET"],
     "clinic_ui.api.directory.search_patients": ["POST"],
@@ -319,7 +335,8 @@ class WhitelistSurfaceTests(unittest.TestCase):
                 func = node.func
                 if isinstance(func, ast.Attribute):
                     if func.attr in ("insert", "save", "submit", "cancel"):
-                        if (path == receipt_adapter and ast.unparse(func) in ("doc.insert", "doc.submit")
+                        if (path == receipt_adapter and ast.unparse(func) in (
+                                "doc.insert", "doc.save", "doc.submit", "bundle.save")
                                 and not node.args and not node.keywords):
                             continue
                         self.fail(f"{path}: forbidden mutation call .{func.attr}")

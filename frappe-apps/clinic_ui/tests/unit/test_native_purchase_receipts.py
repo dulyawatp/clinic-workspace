@@ -48,12 +48,18 @@ class PurchaseReceiptTest(unittest.TestCase):
         self.frappe.has_permission = create_autospec(_has_permission, return_value=True)
         self.frappe.permissions.has_user_permission.return_value = True
         self.frappe.permissions.get_user_permissions.return_value = {}
+        self.frappe.permissions.get_role_permissions.return_value = {"read": 1}
+        self.frappe.get_hooks.return_value = {}
+        self.frappe.db.exists.return_value = False
         self.frappe.get_meta.return_value.get_permitted_fieldnames.return_value = ["currency"]
         self.frappe.get_meta.return_value.get_masked_fields.return_value = []
         self.frappe.get_meta.return_value.get_field.return_value = Row(permlevel=0)
         self.auto_price = False
+        self.batch_setting = 1
         self.frappe.db.get_single_value.side_effect = lambda doctype, field, cache: (
             self.auto_price if (doctype, field) == ("Stock Settings", "auto_insert_price_list_rate_if_missing")
+            else self.batch_setting if (doctype, field) == (
+                "Stock Settings", "enable_serial_and_batch_no_for_item")
             else None
         )
         self.frappe.utils.nowdate.return_value = "2026-11-30"
@@ -165,6 +171,7 @@ class PurchaseReceiptTest(unittest.TestCase):
             "warehouses": [{"name": "Stores", "company": "Clinic"}],
             "items": [{"name": "SKU", "stock_uom": "Box"}],
             "can_create": False,
+            "can_assign_receipt_lots": False,
             "supplier_creation": None,
         })
         self.auth.assert_called_once_with(self.gateway, ("PHA",), begun=True, strict_selection=True)
@@ -177,6 +184,19 @@ class PurchaseReceiptTest(unittest.TestCase):
         with self.assertRaises(Denied):
             self.api.options(self.gateway, {}, "token")
         self.frappe.db.get_value.assert_not_called()
+
+    def test_lot_capability_requires_verified_configuration_and_native_permissions(self):
+        self.assertTrue(self.api.options(self.gateway, {}, "token")["can_assign_receipt_lots"])
+        self.batch_setting = 0
+        self.assertFalse(self.api.options(self.gateway, {}, "token")["can_assign_receipt_lots"])
+        self.batch_setting = 1
+        self.frappe.has_permission.side_effect = lambda doctype, ptype, **kw: not (
+            doctype == "Serial and Batch Bundle" and ptype == "create")
+        self.assertFalse(self.api.options(self.gateway, {}, "token")["can_assign_receipt_lots"])
+        self.frappe.has_permission.side_effect = None
+        self.frappe.has_permission.return_value = True
+        self.auto_price = True
+        self.assertFalse(self.api.options(self.gateway, {}, "token")["can_assign_receipt_lots"])
 
     def test_wrong_scope_csrf_or_native_create_no_lookup_or_write(self):
         self.auth.return_value = None
@@ -215,6 +235,27 @@ class PurchaseReceiptTest(unittest.TestCase):
             self.api.create_draft(self.gateway, PAYLOAD, "token")
         self.frappe.has_permission.side_effect = None
         self.assertEqual(self.api.create_draft(self.gateway, PAYLOAD, "token"), {"code": "OPERATION_CONFLICT"})
+        self.doc.insert.assert_not_called()
+
+    def test_delivery_key_guard_refuses_owner_restricted_or_hooked_roles_but_exact_read_stays_safe(self):
+        key = {field: PAYLOAD[field] for field in ("company", "supplier", "supplier_delivery_note")}
+        for hooked in (False, True):
+            with self.subTest(hooked=hooked):
+                self.frappe.permissions.get_role_permissions.return_value = {
+                    "read": 1, "if_owner": {} if hooked else {"read": 1},
+                }
+                self.frappe.get_hooks.side_effect = lambda hook, **kw: (
+                    {"Purchase Receipt": ["restricted_hook"]}
+                    if hooked and hook == "has_permission" else {})
+                for candidates in ([], ["PR-1"]):
+                    self.events.clear()
+                    self.matching = candidates
+                    with self.assertRaises(Denied):
+                        self.api.create_draft(self.gateway, PAYLOAD, "token")
+                    with self.assertRaises(Denied):
+                        self.api.status(self.gateway, key, "token")
+                    self.assertNotIn("delivery_key", [event[0] for event in self.events])
+                self.assertEqual(self.api.status(self.gateway, {"name": "PR-1"}, "token")["name"], "PR-1")
         self.doc.insert.assert_not_called()
 
     def test_waiting_create_reads_competing_commit_not_old_snapshot(self):

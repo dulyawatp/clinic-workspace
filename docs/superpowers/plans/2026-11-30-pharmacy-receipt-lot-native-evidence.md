@@ -1,6 +1,6 @@
 # Receipt lot assignment — native source evidence
 
-**Gate: not cleared.** Source inspected for ERPNext `v16.52.1`; no installed lifecycle test, grant change, or UAT operation. The read-only receipt discovery slice does not depend on this gate.
+**Initial assessment (2026-11-30):** Source inspection alone did not establish the native write lifecycle. The table below records that assessment; subsequent installed checks are distinguished below.
 
 | Question | What the pinned source establishes |
 | --- | --- |
@@ -11,4 +11,9 @@
 | Expiry and printed lot | [Batch metadata](https://github.com/frappe/erpnext/blob/v16.52.1/erpnext/stock/doctype/batch/batch.json) has one `expiry_date`, a global `batch_id`, and no dedicated manufacturer-lot field. The [Batch controller](https://github.com/frappe/erpnext/blob/v16.52.1/erpnext/stock/doctype/batch/batch.py#L211-L241) applies item shelf-life/expiry rules. No site custom reference field has been verified. |
 | PO linkage | Receipt lines link native `purchase_order` and `purchase_order_item`; standalone lines leave those unset. The [pinned PO child schema](https://github.com/frappe/erpnext/blob/v16.52.1/erpnext/buying/doctype/purchase_order_item/purchase_order_item.json) has no `purchase_order` field; Clinic's existing strict PO preflight references it. Establish the supported native parent/child mapping before planning PO writes; do not assume that lane is ready. |
 
-**Remaining gate:** On a separately authorized isolated synthetic site, prove draft save, reopen, edit and submit with `6 + 4 = 10` on one item line for both receipt modes. Check that conflicts, stale versions, failed writes, permissions and uncertain responses do not duplicate or orphan native records. Verify supported units, stock effects, date behavior and ordinary-role permissions. Freeze the actual write contract only after those checks; no stock or release action is implied by this note.
+### Installed checks (2026-12-01)
+
+- Standalone UAT proof: ordinary Pharmacy (Stock Manager + Purchase Master Manager) saved and reopened one stock-unit line split 6+4 across existing batches. One native submit added 10 units and THB 500 stock value, with balanced GL. A separate setup identity created the batches. This was server-side native execution, not Clinic UI acceptance.
+- Disposable site: editing 6+4 to 7+3 preserved the same receipt and bundle. A rejected parent save rolled the allocation change back; reallocation and removal leaving 10 on one batch succeeded. Two draft receipts, two draft bundles, no orphans, no stock or GL entries. The ordinary actor had Batch **select** without full Batch **read** or create on this site.
+- PO-linked draft/edit/rollback established the native line mapping, not PO discovery rights: the test fixture resolved the PO and row before switching to the ordinary actor. Neither a caller-authorized PO selection nor a PO-linked submit was proven.
+- Still to verify through Clinic: endpoint/workspace authorization, stale and uncertain write recovery, explicit quantity reduction, actual React transport, and supported conversion rules. No wider permissions or release authorization follow from these tests.

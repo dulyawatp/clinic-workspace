@@ -68,7 +68,9 @@ class ReceiptSupplierTest(unittest.TestCase):
         self.meta.get_permitted_fieldnames.return_value = list(self.fields)
         self.meta.get_masked_fields.return_value = []
         self.frappe.get_meta.side_effect = lambda dt: self.meta if dt == "Supplier" else Mock(
-            **{"get_permitted_fieldnames.return_value": ["currency"], "get_masked_fields.return_value": []},
+            **{"get_permitted_fieldnames.return_value": ["currency"],
+               "get_masked_fields.return_value": [],
+               "get_field.return_value": Row(permlevel=0)},
         )
         self.defaults = Row(supplier_type="Company", naming_series="SUP-.YYYY.-", hold_type="All")
         self.frappe.new_doc.side_effect = self.new_doc

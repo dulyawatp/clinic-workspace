@@ -273,6 +273,38 @@ def _optional_review(gateway, doc, summary, items):
         return None, "unavailable"
 
 
+def _lot_review_available(gateway, doc, items):
+    """True only for a positively supported, authorized single-line lot receipt.
+
+    Legacy receipts pay one field check: without a visible bundle on the single
+    line nothing further is read. Hidden, masked, unsupported or failed review
+    paths return False and never change the general review state.
+    """
+    frappe = gateway.frappe
+    messages = frappe.local.message_log
+    prior_messages = list(messages)
+    try:
+        if not items:
+            return False
+        lines = doc.get("items") or ()
+        if len(lines) != 1:
+            return False
+        access = doc.get_permlevel_access("read")
+        meta = frappe.get_meta(native.LINE)
+        fields = _visible_fields(meta, ("serial_and_batch_bundle",), access,
+                                 parenttype=native.RECEIPT)
+        if "serial_and_batch_bundle" not in fields or not lines[0].get("serial_and_batch_bundle"):
+            return False
+        native._lot_review(gateway, doc, invalid=_unsupported)
+        return True
+    except Exception:
+        return False
+    finally:
+        # Suppress only optional lot review messages, including on a caught
+        # native PermissionError; never serialize internal bundle facts.
+        frappe.local.message_log = prior_messages
+
+
 def receipt_detail(gateway, payload, csrf_token):
     frappe = native._authorize(gateway, csrf_token)
     name = payload.get("name")
@@ -291,4 +323,7 @@ def receipt_detail(gateway, payload, csrf_token):
         for item in _items(frappe, doc, visible, access, cache)
     ]
     review, state = _optional_review(gateway, doc, summary, items)
-    return {"summary": summary, "items": items, "review": review, "review_state": state}
+    return {
+        "summary": summary, "items": items, "review": review, "review_state": state,
+        "lot_review_available": _lot_review_available(gateway, doc, items),
+    }

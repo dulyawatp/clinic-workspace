@@ -2,7 +2,7 @@
 
 import json
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from clinic_ui.endpoints import purchase_receipt_browse
 from tests.unit import test_native_purchase_receipts as fixtures
@@ -389,6 +389,7 @@ class PurchaseReceiptBrowseTest(unittest.TestCase):
                             "warehouse": {"kind": "single", "name": "Stores"},
                         },
                         "items": [], "review": None, "review_state": "unavailable",
+                        "lot_review_available": False,
                     }})
                 finally:
                     self.list_denied.remove("SKU")
@@ -550,6 +551,7 @@ class PurchaseReceiptBrowseTest(unittest.TestCase):
                     "items": [{"item_code": "SKU", "item_name": None, "qty": 2,
                                "uom": "Box", "matches_query": False}],
                     "review": None, "review_state": "unavailable",
+                    "lot_review_available": False,
                 })
                 receipts = [call.args for call in self.frappe.get_doc.call_args_list
                             if call.args[0] == "Purchase Receipt"]
@@ -564,6 +566,35 @@ class PurchaseReceiptBrowseTest(unittest.TestCase):
             self.native.gateway, {"name": "PR-1", "version": initial["version"]}, "token",
         ), {"code": "OPERATION_CONFLICT"})
         self.assert_no_writes(allow_supplier_lock=True)
+
+    def test_lot_review_available_is_additive_read_only_and_independent(self):
+        line = self.docs["PR-1"].data["items"][0]
+        self.assertFalse(self.detail("PR-1")["lot_review_available"])
+        line["serial_and_batch_bundle"] = "SBB-1"
+        baseline = self.detail("PR-1")["review_state"]
+        with patch.object(purchase_receipt_browse.native, "_lot_review",
+                          return_value={"name": "PR-1"}):
+            detail = self.detail("PR-1")
+            self.assertTrue(detail["lot_review_available"])
+            self.assertEqual(detail["review_state"], baseline)
+            purchase_receipt_browse.native._lot_review.side_effect = fixtures.Invalid("no")
+            self.assertFalse(self.detail("PR-1")["lot_review_available"])
+            purchase_receipt_browse.native._lot_review.side_effect = fixtures.Denied("no")
+            self.assertFalse(self.detail("PR-1")["lot_review_available"])
+        def hidden_message(*args, **kw):
+            self.frappe.local.message_log.append({"message": "hidden bundle"})
+            raise fixtures.Denied()
+
+        with patch.object(purchase_receipt_browse.native, "_lot_review", side_effect=hidden_message):
+            response = self.v1_response(self.detail("PR-1"))
+            self.assertFalse(response["message"]["lot_review_available"])
+            self.assertNotIn("hidden bundle", json.dumps(response))
+        self.frappe.get_meta("Purchase Receipt Item").get_masked_fields.return_value = [
+            fixtures.Row(fieldname="serial_and_batch_bundle"),
+        ]
+        with patch.object(purchase_receipt_browse.native, "_lot_review", return_value={}):
+            self.assertFalse(self.detail("PR-1")["lot_review_available"])
+        self.assert_no_writes()
 
     def test_bad_inputs_and_missing_enrollment_cannot_browse(self):
         with self.assertRaises(fixtures.Denied):

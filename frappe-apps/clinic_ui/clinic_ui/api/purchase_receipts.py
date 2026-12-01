@@ -49,3 +49,26 @@ def status(**form):
 @frappe.whitelist(methods=["POST"])
 def submit(**form):
     return purchase_receipts.submit_receipt(Gateway(), _body(form), _csrf_token(form))
+
+
+@frappe.whitelist(methods=["POST"])
+def lot_options(**form):
+    return purchase_receipts.lot_options(Gateway(), _body(form), _csrf_token(form))
+
+
+@frappe.whitelist(methods=["POST"])
+def save_lot_draft(**form):
+    return purchase_receipts.save_lot_draft(Gateway(), _body(form), _csrf_token(form))
+
+
+@frappe.whitelist(methods=["POST"])
+def lot_status(**form):
+    result = purchase_receipts.lot_status(Gateway(), _body(form), _csrf_token(form))
+    if result is None:
+        frappe.local.response["message"] = None
+    return result
+
+
+@frappe.whitelist(methods=["POST"])
+def submit_lot_draft(**form):
+    return purchase_receipts.submit_lot_draft(Gateway(), _body(form), _csrf_token(form))

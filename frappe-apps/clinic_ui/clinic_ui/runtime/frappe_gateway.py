@@ -740,6 +740,21 @@ class Gateway:
         doc.insert()
         return doc
 
+    def insert_batch_master(self, doc):
+        """Insert one caller-authorized new Batch through the native controller.
+
+        The endpoint has already checked the item, native naming mode, field
+        visibility and the caller's own Batch create authority. This seam is
+        Batch-specific, inserts with the installed controller and returns the
+        persisted document; it never passes a permission bypass and is not a
+        general-purpose insertion helper.
+        """
+
+        if getattr(doc, "doctype", None) != "Batch" or getattr(doc, "name", None):
+            raise ValueError("batch master insert requires a new Batch document")
+        doc.insert()
+        return doc
+
     def _linked_fields(self, doctype, fields, ptype="read", parent_meta=None):
         meta = self.frappe.get_meta(doctype)
         authority = parent_meta or meta
