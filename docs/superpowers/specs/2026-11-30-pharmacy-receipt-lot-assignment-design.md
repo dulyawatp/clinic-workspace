@@ -20,7 +20,7 @@ Ordinary Pharmacy staff match delivery paperwork to a receipt and record the lot
 | Without a purchase order | Select the item and enter quantity and unit purchase cost where supported. Do not substitute a selling price. Keep native company, currency and buying validations. |
 | Item line | Item name/code, received quantity and unit, destination warehouse if different, purchase cost and currency. When purchase and stock units differ, show the conversion and express the lot allocation total in the native stock unit. Do not pretend an unverified conversion works. |
 
-## Assign lots under the item
+## Assign lots under the item (approved 2026-12-01)
 
 Only batch-tracked lines show **Add lot** and the assigned quantity, e.g. **6 of 10 boxes assigned** and **4 boxes still to assign**. Stack the same fields on phones. Keep Thai and English labels and keyboard entry; associate errors with the affected lot.
 
@@ -30,6 +30,8 @@ Only batch-tracked lines show **Add lot** and the assigned quantity, e.g. **6 of
 - **Before posting:** Lot quantities must be positive, in the native allocation unit, and add up to the quantity accepted for the item. Let the native controller decide whether a given batch and date are valid; make errors actionable without inventing a new clinic rule. Serial-tracked, rejected quantities, quality inspection and other exceptional flows must not silently pass as ordinary receipts if not supported.
 
 ## Save, edit and review
+
+The React **Edit lots** workflow on an existing draft was approved on 2026-12-01: reopen the saved split for the same receipt line, change the selected batches or their quantities, then **Save draft** without posting. Reopen the same receipt to verify the saved result. This approval covers the design, not live test writes.
 
 - **Save draft** adds no stock. Keep the same receipt ID on **Edit draft**; authorized staff can correct the current receipt's quantities and lot assignments. Verify what can be safely persisted on an ERPNext draft before promising that an incomplete allocation can be saved and resumed.
 - Review supplier, delivery reference, PO if linked, date, destination, items, quantities, purchase totals and all lot allocations before **Post receipt**. Preserve native version, duplicate-delivery and uncertain-response recovery safeguards; do not offer a blind retry.
