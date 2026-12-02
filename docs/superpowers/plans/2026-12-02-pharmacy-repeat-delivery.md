@@ -1,5 +1,7 @@
 # Pharmacy Repeat Deliveries Implementation Plan
 
+Superseded by [Native Pharmacy Repeat Posting](2026-12-02-pharmacy-native-repeat-posting.md). This plan is retained as the record of the earlier stock-history proof candidate.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Let Pharmacy review and explicitly post native repeat FIFO deliveries without hiding the action solely because an item has stock history in the destination warehouse.
