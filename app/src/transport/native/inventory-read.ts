@@ -1,10 +1,12 @@
 export type InventoryKind = "items" | "batches" | "balances" | "movements";
+type InventoryResourceKind = InventoryKind | "warehouses";
 
 export interface InventoryRows {
   items: { name: string; item_code: string; item_name: string; stock_uom: string; disabled: number; is_stock_item: number; has_batch_no: number };
   batches: { name: string; batch_id: string; item: string; expiry_date: string | null; disabled: number };
   balances: { name: string; item_code: string; warehouse: string; stock_uom: string; actual_qty: number };
   movements: { name: string; item_code: string; warehouse: string; posting_date: string; posting_time: string; actual_qty: number; qty_after_transaction: number; voucher_type: string; voucher_no: string; is_cancelled: number };
+  warehouses: { name: string; company: string; disabled: number };
 }
 
 export class InventoryReadError extends Error {
@@ -22,10 +24,11 @@ const resources = {
   batches: { doctype: "Batch", fields: ["name", "batch_id", "item", "expiry_date", "disabled"], numbers: ["disabled"], filters: {} },
   balances: { doctype: "Bin", fields: ["name", "item_code", "warehouse", "stock_uom", "actual_qty"], numbers: ["actual_qty"], filters: {} },
   movements: { doctype: "Stock Ledger Entry", fields: ["name", "item_code", "warehouse", "posting_date", "posting_time", "actual_qty", "qty_after_transaction", "voucher_type", "voucher_no", "is_cancelled"], numbers: ["actual_qty", "qty_after_transaction", "is_cancelled"], filters: { is_cancelled: 0 } },
+  warehouses: { doctype: "Warehouse", fields: ["name", "company", "disabled"], numbers: ["disabled"], filters: { is_group: 0 } },
 };
 
-export async function readNativeInventory<K extends InventoryKind>(
-  kind: K, offset: number, signal?: AbortSignal,
+export async function readNativeInventory<K extends InventoryResourceKind>(
+  kind: K, offset: number, signal?: AbortSignal, itemSearch?: { term: string; exactCode?: boolean },
 ): Promise<{ rows: InventoryRows[K][]; hasMore: boolean }> {
   const resource = resources[kind];
   if (!resource || !Number.isSafeInteger(offset) || offset < 0) throw new InventoryReadError("unavailable");
@@ -36,6 +39,14 @@ export async function readNativeInventory<K extends InventoryKind>(
     limit_page_length: "26",
     order_by: "name asc",
   });
+  if (kind === "items" && itemSearch !== undefined) {
+    const { term, exactCode } = itemSearch;
+    query.set("filters", JSON.stringify({ is_stock_item: 1, disabled: 0, ...(exactCode && { item_code: term }) }));
+    if (!exactCode) {
+      const pattern = `%${term}%`;
+      query.set("or_filters", JSON.stringify([["item_code", "like", pattern], ["item_name", "like", pattern]]));
+    }
+  }
   let response: Response;
   try {
     response = await fetch(`/api/resource/${encodeURIComponent(resource.doctype)}?${query}`, {
@@ -65,4 +76,11 @@ export async function readNativeInventory<K extends InventoryKind>(
     }
   }
   return { rows: body.data.slice(0, 25) as InventoryRows[K][], hasMore: body.data.length > 25 };
+}
+
+export async function searchReceivableItems(term: string, signal: AbortSignal, options?: { exactCode?: boolean }) {
+  const page = await readNativeInventory("items", 0, signal, { term, exactCode: options?.exactCode });
+  const rows = page.rows.filter((row) => row.disabled === 0 && row.is_stock_item === 1 &&
+    row.item_code.trim() && row.item_code === row.item_code.trim() && row.item_name.trim() && row.stock_uom.trim());
+  return { ...page, rows };
 }

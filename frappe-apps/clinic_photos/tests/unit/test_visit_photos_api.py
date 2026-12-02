@@ -57,13 +57,111 @@ def test_own_before_response_and_safe_denial(env):
         assert response.data == b"image" and response.content_type == "image/png"
         assert response.headers["Cache-Control"] == "no-store"
         assert response.headers["X-Content-Type-Options"] == "nosniff"
-        read.assert_called_once_with("A")
+        read.assert_called_once_with("A", enrolled_reception=False, current_authority=None)
         protected.assert_called_once()
         read.side_effect = RuntimeError("secret")
         with pytest.raises(PermissionError, match="^Visit photo request unavailable$"):
             env.api.read_own_before({"appointment": "A"})
         with pytest.raises(ValueError):
             env.api.read_own_before({"appointment": "A", "key": "x"})
+
+def test_own_before_uses_only_server_workspace_decision(env):
+    from clinic_photos.visit import reception_read
+
+    env.frappe.conf.update(clinic_visit_photos_enabled=True, clinic_visit_photos_site="site.test")
+    result = (None, types.SimpleNamespace(user=env.frappe.session.user), "REC", ("Reception",))
+    with patch.object(env.api.photo_save, "require_production_workspace", return_value=result) as workspace, \
+         patch.object(reception_read, "read_own_before", return_value=(b"image", "image/png")) as read:
+        env.api.read_own_before({"appointment": "A"})
+        workspace.assert_called_once_with(frozenset({"REC"}), include_roles=True)
+        assert read.call_args.args == ("A",)
+        assert read.call_args.kwargs["enrolled_reception"] is True
+        assert callable(read.call_args.kwargs["current_authority"])
+        for payload, extra in (({"appointment": "A", "enrolled_reception": True}, {}),
+                               ({"appointment": "A"}, {"enrolled_reception": True})):
+            with pytest.raises(ValueError):
+                env.api.read_own_before(payload, **extra)
+        assert read.call_count == 1
+
+
+def test_own_before_denies_unauthorized_workspace(env):
+    from clinic_photos.visit import reception_read
+
+    env.frappe.conf.update(clinic_visit_photos_enabled=True, clinic_visit_photos_site="site.test")
+    with patch.object(env.api.photo_save, "require_production_workspace", side_effect=PermissionError), \
+         patch.object(reception_read, "read_own_before") as read:
+        with pytest.raises(PermissionError):
+            env.api.read_own_before({"appointment": "A"})
+        read.assert_not_called()
+
+
+def test_enrolled_final_authority_rechecks_rec_and_fails_closed(env):
+    from clinic_photos.visit import reception_read
+
+    env.frappe.conf.update(clinic_visit_photos_enabled=True, clinic_visit_photos_site="site.test")
+    production = types.ModuleType("clinic_ui.endpoints.production_read")
+    actor = types.SimpleNamespace(user=env.frappe.session.user)
+    result = (None, actor, "REC", ("Reception",))
+    production.authorize_if_selected = Mock(return_value=result)
+    endpoints = types.ModuleType("clinic_ui.endpoints")
+    endpoints.production_read = production
+    gateway_module = types.ModuleType("clinic_ui.runtime.frappe_gateway")
+    gateway_module.Gateway = Mock(return_value="gateway")
+    modules = {"clinic_ui": types.ModuleType("clinic_ui"), "clinic_ui.endpoints": endpoints,
+               "clinic_ui.runtime": types.ModuleType("clinic_ui.runtime"),
+               "clinic_ui.runtime.frappe_gateway": gateway_module}
+    with patch.dict(sys.modules, modules), \
+         patch.object(env.api.photo_save, "require_production_workspace", return_value=result), \
+         patch.object(reception_read, "read_own_before", return_value=(b"image", "image/png")) as read:
+        env.api.read_own_before({"appointment": "A"})
+        check = read.call_args.kwargs["current_authority"]
+        check()
+        production.authorize_if_selected.assert_called_once_with("gateway", frozenset({"REC"}), current_actor=True, include_roles=True)
+        for invalid in (None, (None, actor, "DOC", ("Reception",)),
+                        (None, types.SimpleNamespace(user="other"), "REC", ("Reception",)),
+                        (None, actor, "REC", ("Reception", None))):
+            production.authorize_if_selected.return_value = invalid
+            with pytest.raises(ValueError):
+                check()
+
+
+@pytest.mark.parametrize("final_roles,expected", [
+    (("Reception",), False),
+    (("Patient Reader", "Reception"), True),
+])
+def test_enrolled_role_changes_during_io_deny_but_order_does_not(env, final_roles, expected):
+    from clinic_photos.visit import reception_read
+
+    env.frappe.conf.update(clinic_visit_photos_enabled=True, clinic_visit_photos_site="site.test",
+                           clinic_ui_production_read_enabled=True)
+    actor = types.SimpleNamespace(user=env.frappe.session.user)
+    production = types.ModuleType("clinic_ui.endpoints.production_read")
+    production.authorize_if_selected = Mock(side_effect=[
+        (None, actor, "REC", ("Reception", "Patient Reader")),
+        (None, actor, "REC", final_roles),
+    ])
+    endpoints = types.ModuleType("clinic_ui.endpoints")
+    endpoints.production_read = production
+    gateway_module = types.ModuleType("clinic_ui.runtime.frappe_gateway")
+    gateway_module.Gateway = Mock(return_value="gateway")
+    modules = {"clinic_ui": types.ModuleType("clinic_ui"), "clinic_ui.endpoints": endpoints,
+               "clinic_ui.runtime": types.ModuleType("clinic_ui.runtime"),
+               "clinic_ui.runtime.frappe_gateway": gateway_module}
+    def read(appointment, *, enrolled_reception, current_authority):
+        assert enrolled_reception
+        current_authority()
+        return b"image", "image/png"
+    with patch.dict(sys.modules, modules), patch.object(env.api, "enabled_for_site", return_value=True), \
+         patch.object(reception_read, "read_own_before", side_effect=read):
+        if expected:
+            assert env.api.read_own_before({"appointment": "A"}).data == b"image"
+        else:
+            with pytest.raises(PermissionError, match="^Visit photo request unavailable$"):
+                env.api.read_own_before({"appointment": "A"})
+    assert production.authorize_if_selected.call_args_list == [
+        ((("gateway", frozenset({"REC"}))), {"include_roles": True}),
+        ((("gateway", frozenset({"REC"}))), {"include_roles": True, "current_actor": True}),
+    ]
 
 
 def test_read_pair_filters_sensitive_private_projection(env):

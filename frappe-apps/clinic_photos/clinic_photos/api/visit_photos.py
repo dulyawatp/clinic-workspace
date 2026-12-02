@@ -11,17 +11,19 @@ SAFE_DENIAL = "Visit photo request unavailable"
 SAFE_VALIDATION = "Invalid visit photo request"
 
 
-def require_visit_request(allowed_codes=frozenset({"DOC"})):
+def require_visit_request(allowed_codes=frozenset({"DOC"}), *, include_roles=False):
     """Require the independent site gate and authenticated native POST session."""
     frappe = photo_save._frappe()
     photo_save.require_post()
     photo_save.require_native_session()
-    photo_save.require_production_workspace(allowed_codes)
+    workspace = (photo_save.require_production_workspace(allowed_codes, include_roles=True)
+                 if include_roles else photo_save.require_production_workspace(allowed_codes))
     user = getattr(getattr(frappe, "session", None), "user", None)
     conf = getattr(frappe, "conf", None)
     if (not isinstance(user, str) or not user or user == "Guest" or
         not enabled_for_site(getattr(frappe.local, "site", None), conf)):
         raise frappe.PermissionError(SAFE_DENIAL)
+    return workspace
 
 
 def _valid_dispatch_extra(extra, method):
@@ -152,14 +154,38 @@ def read_own_before(payload=None, **extra):
     from clinic_photos.access.entrypoints import mark_protected_request
 
     mark_protected_request()
-    require_visit_request(frozenset({"REC"}))
+    authorization = require_visit_request(frozenset({"REC"}), include_roles=True)
     appointment = _payload(payload, {"appointment"}, extra, "visit_photos.read_own_before")
     frappe = photo_save._frappe()
     try:
         from werkzeug.wrappers import Response
         from clinic_photos.visit import reception_read
 
-        data, mime = reception_read.read_own_before(appointment)
+        user = frappe.session.user
+
+        def role_set(result):
+            if (not isinstance(result, tuple) or len(result) != 4 or result[2] != "REC" or
+                getattr(result[1], "user", None) != user or frappe.session.user != user or
+                not isinstance(result[3], tuple) or
+                any(not isinstance(role, str) or not role for role in result[3])):
+                raise ValueError(SAFE_DENIAL)
+            return frozenset(result[3])
+
+        initial_roles = role_set(authorization) if authorization is not None else None
+
+        def current_authority():
+            from clinic_ui.endpoints import production_read
+            from clinic_ui.runtime.frappe_gateway import Gateway
+            result = production_read.authorize_if_selected(
+                Gateway(frappe), frozenset({"REC"}), current_actor=True, include_roles=True,
+            )
+            if role_set(result) != initial_roles:
+                raise ValueError(SAFE_DENIAL)
+
+        data, mime = reception_read.read_own_before(
+            appointment, enrolled_reception=(authorization is not None),
+            current_authority=current_authority if authorization is not None else None,
+        )
         response = Response(data, content_type=mime)
         response.headers["Cache-Control"] = "no-store"
         response.headers["Pragma"] = "no-cache"

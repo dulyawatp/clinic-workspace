@@ -177,6 +177,28 @@ def committed(fake, kind="payment_receive", key=KEY):
 
 
 class PreviewTests(unittest.TestCase):
+    def test_cashier_discount_is_refused_even_with_legacy_support(self):
+        for method in (finance_write.save_invoice_draft, finance_write.submit_invoice):
+            with self.subTest(method=method.__name__):
+                fake = gateway(settings=write_settings(clinic_ui_invoice_discount_enabled=1))
+                original = fake.native_finance_invoice_detail
+                def supported(*args):
+                    return {**original(*args), "discount_available": True}
+                fake.native_finance_invoice_detail = supported
+                payload = method(fake, invoice_body(discount=10), CSRF)
+                self.assertEqual(payload.get("code"), "VALIDATION")
+                self.assertEqual(payload["problem"], "discount")
+                self.assertEqual(fake.finance_invoice_calls, [])
+                self.assertEqual(fake.commit_calls, 0)
+
+    def test_cashier_absent_and_zero_discount_remain_supported(self):
+        for method, status in ((finance_write.save_invoice_draft, "preview"),
+                               (finance_write.submit_invoice, "submitted")):
+            for overrides in ({}, {"discount": 0}):
+                with self.subTest(method=method.__name__, overrides=overrides):
+                    fake = gateway()
+                    self.assertEqual(method(fake, invoice_body(**overrides), CSRF)["status"], status)
+
     def test_the_preview_returns_server_totals_and_writes_nothing(self):
         fake = gateway()
 
@@ -247,6 +269,32 @@ class PreviewTests(unittest.TestCase):
         payload = finance_write.save_invoice_draft(fake, invoice_body(), CSRF)
 
         self.assertEqual(payload["status"], "preview")
+
+    def test_invoice_lane_ignores_site_flag_and_controller_pin(self):
+        fake = gateway(
+            site="another-synthetic-site.local",
+            settings=write_settings(
+                clinic_ui_synthetic_site="another-synthetic-site.local",
+                clinic_ui_native_finance_write_enabled=0,
+            ),
+        )
+        fake.native_finance_boundary_problem = mock.Mock(
+            side_effect=AssertionError("controller pin must not be consulted")
+        )
+
+        payload = finance_write.save_invoice_draft(fake, invoice_body(), CSRF)
+
+        self.assertEqual(payload["status"], "preview")
+        fake.native_finance_boundary_problem.assert_not_called()
+
+    def test_session_and_csrf_still_gate_invoice_writes(self):
+        for fake in (
+            gateway(current_session=None),
+            gateway(csrf_token="different-token"),
+        ):
+            with self.subTest(fake=fake):
+                with self.assertRaises(Denied):
+                    finance_write.save_invoice_draft(fake, invoice_body(), CSRF)
 
     def test_the_preview_refuses_unreadable_masters_as_permission(self):
         for detail in (
@@ -745,51 +793,208 @@ class InvoiceReadTests(unittest.TestCase):
 
 
 class PaymentReceiveTests(unittest.TestCase):
-    def test_payment_route_selects_shared_or_legacy_once(self):
-        fake = gateway()
-        for lane, target in (
-            ("shared_slot_v1", "_receive_shared_sit_payment"),
-            ("legacy", "_perform"),
-        ):
-            with self.subTest(lane=lane), \
-                 mock.patch.object(finance_write.sit_payment_slot, "payment_lane", return_value=lane) as select, \
-                 mock.patch.object(finance_write, "_receive_shared_sit_payment", return_value="slot") as shared, \
-                 mock.patch.object(finance_write, "_perform", return_value="old") as legacy:
-                result = finance_write.receive_payment(fake, payment_body(), CSRF)
-                self.assertEqual(result, "slot" if target == "_receive_shared_sit_payment" else "old")
-                select.assert_called_once_with(fake)
-                (shared if lane == "legacy" else legacy).assert_not_called()
+    def test_new_receive_is_independent_of_payment_test_controls(self):
+        fake = gateway(
+            site="another-synthetic-site.local",
+            settings=write_settings(
+                clinic_ui_synthetic_site="another-synthetic-site.local",
+                clinic_ui_native_finance_write_enabled=0,
+                clinic_ui_payment_deployment_profile=None,
+            ),
+        )
+        committed(fake)
+        fake.finance_settlement_verified = False
+        with mock.patch.object(finance_write.sit_payment_slot, "payment_lane") as lane, \
+             mock.patch.object(finance_write, "_budget_remaining") as budget, \
+             mock.patch.object(fake, "finance_payment_lock_profile", wraps=fake.finance_payment_lock_profile) as lock_profile, \
+             mock.patch.object(fake, "finance_payment_lease") as lease:
+            result = finance_write.receive_payment(fake, payment_body(), CSRF)
 
-    def test_blocked_or_missing_proof_never_uses_either_writer(self):
+        self.assertEqual(
+            result,
+            {"status": "received", "payment": "PE-1", "invoice": "SINV-1", "outstanding": 0.0},
+        )
+        self.assertNotIn("ackToken", result)
+        lane.assert_not_called()
+        budget.assert_not_called()
+        lease.assert_not_called()
+        lock_profile.assert_called_once_with()
+        self.assertEqual(fake.finance_receipt_list_calls, [])
+        self.assertEqual(fake.finance_ack_calls, [])
+        self.assertEqual(fake.finance_fence_calls, [])
+
+    def test_two_independent_invoice_receives_need_no_shared_operation_key(self):
+        results = []
+        for invoice in ("SINV-1", "SINV-2"):
+            fake = gateway()
+            results.append(
+                finance_write.receive_payment(
+                    fake,
+                    payment_body(
+                        invoice=invoice,
+                        allocations=[{"invoice": invoice, "amount": 20.0}],
+                    ),
+                    CSRF,
+                )
+            )
+            self.assertEqual(fake.finance_fence_calls, [])
+        self.assertEqual([result["status"] for result in results], ["received", "received"])
+        self.assertEqual([result["invoice"] for result in results], ["SINV-1", "SINV-2"])
+
+    def test_already_settled_invoice_is_refused_before_dispatch(self):
+        fake = gateway()
+        settled = payment_detail()
+        settled["invoice"]["outstanding_amount"] = 0.0
+        settled["invoice"]["status"] = "Paid"
+        fake.finance_detail_sequence = [payment_detail(), settled]
+        result = finance_write.receive_payment(fake, payment_body(), CSRF)
+        self.assertEqual(result["code"], finance_write.VALIDATION_CODE)
+        self.assertEqual(fake.write_responses[-1][0], 422)
+        self.assertEqual(fake.finance_payment_calls, [])
+        self.assertEqual(fake.commit_calls, 0)
+        self.assertEqual(fake.rollback_calls, 1)
+
+    def test_native_payment_permissions_and_csrf_remain_required(self):
+        no_create = gateway()
+        no_create.finance_create_authority = {"Payment Entry": False}
+        no_submit = gateway()
+        no_submit.finance_submit_authority = {"Payment Entry": False}
+        no_invoice_read = gateway()
+        no_invoice_read.native_finance_can_read_invoice = mock.Mock(return_value=False)
+        for fake in (
+            gateway(csrf_token="different-token"),
+            no_create,
+            no_submit,
+            no_invoice_read,
+        ):
+            with self.subTest(fake=fake):
+                with self.assertRaises(Denied):
+                    finance_write.receive_payment(fake, payment_body(), CSRF)
+
+    def test_actor_change_during_locked_reauthorization_prevents_dispatch(self):
+        fake = gateway()
+        with mock.patch.object(
+            finance_write.common,
+            "authorize_invoice_write",
+            side_effect=(
+                (None, fake.current_session, "CAS"),
+                (
+                    None,
+                    session_view(user="different@example.test", roles=ROLES["CAS"]),
+                    "CAS",
+                ),
+            ),
+        ):
+            result = finance_write.receive_payment(fake, payment_body(), CSRF)
+        self.assertEqual(result["code"], finance_write.DENIED_CODE)
+        self.assertEqual(fake.write_responses[-1][0], 403)
+        self.assertIn("finance_invoice_lock", fake.call_order)
+        self.assertNotIn("finance_dispatch", fake.call_order)
+        self.assertEqual(fake.rollback_calls, 1)
+
+    def test_gl_or_ledger_read_denied_before_detail_is_native_denial(self):
+        for doctype in ("GL Entry", "Payment Ledger Entry"):
+            with self.subTest(doctype=doctype):
+                fake = gateway()
+                fake.doctype_reads = {doctype: False}
+                with mock.patch.object(
+                    fake, "shared_sit_finance_payment_detail",
+                    wraps=fake.shared_sit_finance_payment_detail,
+                ) as detail:
+                    with self.assertRaises(Denied):
+                        finance_write.receive_payment(fake, payment_body(), CSRF)
+                detail.assert_not_called()
+                self.assertNotIn("finance_dispatch", fake.call_order)
+
+    def test_gl_or_ledger_revoked_under_lock_refuses_without_dispatch(self):
+        for doctype in ("GL Entry", "Payment Ledger Entry"):
+            with self.subTest(doctype=doctype):
+                fake = gateway()
+                reads = {"count": 0}
+
+                def revoked_under_lock(name, doc=None, target=doctype):
+                    if name == target:
+                        reads["count"] += 1
+                        return reads["count"] == 1
+                    return True
+
+                fake.native_doctype_can_read = revoked_under_lock
+                result = finance_write.receive_payment(fake, payment_body(), CSRF)
+                self.assertEqual(result["code"], finance_write.DENIED_CODE)
+                self.assertEqual(fake.write_responses[-1][0], 403)
+                self.assertIn("finance_invoice_lock", fake.call_order)
+                self.assertNotIn("finance_dispatch", fake.call_order)
+                self.assertEqual(fake.rollback_calls, 1)
+                self.assertEqual(fake.commit_calls, 0)
+
+    def test_stale_locked_balance_refuses_with_no_mutation_and_rolls_back(self):
+        fake = gateway()
+        changed = payment_detail()
+        changed["invoice"]["outstanding_amount"] = 19.0
+        fake.finance_detail_sequence = [payment_detail(), changed]
+        result = finance_write.receive_payment(fake, payment_body(), CSRF)
+        self.assertEqual(result["code"], finance_write.VALIDATION_CODE)
+        self.assertEqual(fake.write_responses[-1][0], 422)
+        self.assertNotIn("finance_dispatch", fake.call_order)
+        self.assertEqual(fake.finance_payment_calls, [])
+        self.assertEqual(fake.rollback_calls, 1)
+        self.assertEqual(fake.commit_calls, 0)
+
+    def test_commit_exception_after_dispatch_is_uncertain_after_rollback(self):
+        for error in (RuntimeError("ambiguous"), finance_contract.FinanceTargetNotEligible()):
+            with self.subTest(error=type(error)):
+                fake = gateway()
+                with mock.patch.object(fake, "commit", side_effect=error):
+                    result = finance_write.receive_payment(fake, payment_body(), CSRF)
+                self.assertEqual(result, {"code": finance_write.UNCERTAIN_CODE})
+                self.assertIn("finance_dispatch", fake.call_order)
+                self.assertEqual(fake.rollback_calls, 1)
+
+    def test_typed_locked_error_after_dispatch_is_uncertain_not_locked(self):
+        fake = gateway()
+        with mock.patch.object(
+            fake, "create_native_payment_entry",
+            side_effect=patient_write.WriteLocked(),
+        ):
+            result = finance_write.receive_payment(fake, payment_body(), CSRF)
+        self.assertEqual(result, {"code": finance_write.UNCERTAIN_CODE})
+        self.assertEqual(fake.rollback_calls, 1)
+
+    def test_payment_route_does_not_select_a_test_or_legacy_lane(self):
+        fake = gateway()
+        with mock.patch.object(finance_write.sit_payment_slot, "payment_lane") as lane:
+            result = finance_write.receive_payment(fake, payment_body(), CSRF)
+        self.assertEqual(result["status"], "received")
+        lane.assert_not_called()
+
+    def test_profile_values_do_not_select_or_block_native_writer(self):
         for profile in (None, "shared_slot_v1", "invalid"):
             with self.subTest(profile=profile):
                 fake = gateway()
                 fake._settings["clinic_ui_payment_deployment_profile"] = profile
-                with mock.patch.object(finance_write, "_perform") as legacy, \
-                     mock.patch.object(finance_write, "_receive_shared_sit_payment") as shared:
-                    with self.assertRaises(Denied):
-                        finance_write.receive_payment(fake, payment_body(), CSRF)
-                    legacy.assert_not_called()
-                    shared.assert_not_called()
+                result = finance_write.receive_payment(fake, payment_body(), CSRF)
+                self.assertEqual(result["status"], "received")
 
-    def test_shared_route_still_refuses_with_release_closed(self):
+    def test_native_route_ignores_false_release_predicate(self):
         fake = gateway()
         fake._settings["clinic_ui_payment_deployment_profile"] = "shared_slot_v1"
         fake.finance_settlement_verified = False
-        with mock.patch.object(
-            finance_write.sit_payment_slot, "shared_sit_payment_identity",
-            return_value=finance_write.sit_payment_slot.DEPLOYMENT_ID,
-        ), mock.patch.object(finance_write, "_perform") as legacy, \
-             mock.patch.object(finance_write, "_post_shared_sit_payment") as post:
-            self.assertEqual(finance_write.receive_payment(fake, payment_body(), CSRF)["code"], finance_write.LOCKED_CODE)
-            legacy.assert_not_called()
-            post.assert_not_called()
+        with mock.patch.object(fake, "native_finance_settlement_verified") as release:
+            result = finance_write.receive_payment(fake, payment_body(), CSRF)
+        self.assertEqual(result["status"], "received")
+        release.assert_not_called()
 
-    def test_other_site_selects_legacy_writer(self):
-        fake = gateway(site="other.local")
-        with mock.patch.object(finance_write, "_perform", return_value="legacy") as legacy:
-            self.assertEqual(finance_write.receive_payment(fake, payment_body(), CSRF), "legacy")
-            legacy.assert_called_once()
+    def test_other_configured_site_uses_native_writer(self):
+        site = "another-synthetic-site.local"
+        fake = gateway(site=site, settings=write_settings(
+            clinic_ui_synthetic_site=site,
+            clinic_ui_native_finance_write_enabled=0,
+            clinic_ui_payment_deployment_profile=None,
+        ))
+        self.assertEqual(
+            finance_write.receive_payment(fake, payment_body(), CSRF)["status"],
+            "received",
+        )
 
     def test_ledger_ranges_are_locked_before_gate_recheck_and_dispatch(self):
         fake = gateway()
@@ -816,8 +1021,12 @@ class PaymentReceiveTests(unittest.TestCase):
                 fake = gateway()
                 create = mock.Mock(side_effect=[True, denied != "create"])
                 fake.native_finance_can_write = create
-                fake.native_finance_can_submit = mock.Mock(return_value=denied != "submit")
-                fake.native_finance_can_read_invoice = mock.Mock(return_value=denied != "target")
+                fake.native_finance_can_submit = mock.Mock(
+                    side_effect=[True, denied != "submit"]
+                )
+                fake.native_finance_can_read_invoice = mock.Mock(
+                    side_effect=[True, denied != "target"]
+                )
                 try:
                     finance_write.receive_payment(fake, payment_body(), CSRF)
                 except Denied:
@@ -876,12 +1085,12 @@ class PaymentReceiveTests(unittest.TestCase):
         self.assertEqual(fake.commit_calls, 0)
         self.assertEqual(fake.finance_fence_claim.committed, [])
 
-    def test_unverified_native_settlement_refuses_before_dispatch(self):
+    def test_false_release_flag_does_not_refuse_locked_settlement(self):
         fake = gateway()
         fake.finance_settlement_verified = False
-        finance_write.receive_payment(fake, payment_body(), CSRF)
-        self.assertNotIn("finance_dispatch", fake.call_order)
-        self.assertEqual(fake.finance_payment_calls, [])
+        result = finance_write.receive_payment(fake, payment_body(), CSRF)
+        self.assertEqual(result["status"], "received")
+        self.assertIn("finance_dispatch", fake.call_order)
 
     def test_payment_locks_invoice_before_dispatch(self):
         fake = gateway()
@@ -902,8 +1111,8 @@ class PaymentReceiveTests(unittest.TestCase):
         self.assertEqual(payload["payment"], "PE-1")
         self.assertEqual(payload["invoice"], "SINV-1")
         self.assertEqual(payload["outstanding"], 0.0)
-        self.assertRegex(payload["ackToken"], r"^[0-9a-f]{64}$")
-        self.assertEqual(fake.finance_fence_calls[0][1], "payment_receive")
+        self.assertNotIn("ackToken", payload)
+        self.assertEqual(fake.finance_fence_calls, [])
         prepared = fake.finance_payment_calls[0]
         self.assertEqual(prepared["payment_type"], "Receive")
         self.assertEqual(prepared["party_type"], "Customer")
@@ -1126,16 +1335,22 @@ class GateTests(unittest.TestCase):
         with self.assertRaises(Denied):
             finance_write.submit_invoice(fake, invoice_body(), CSRF)
 
-    def test_the_finance_flag_is_required(self):
+    def test_the_finance_flag_is_not_required_for_invoice_or_payment(self):
         fake = gateway(
             settings=write_settings(clinic_ui_native_finance_write_enabled=0)
         )
 
-        with self.assertRaises(Denied):
-            finance_write.submit_invoice(fake, invoice_body(), CSRF)
+        self.assertEqual(
+            finance_write.submit_invoice(fake, invoice_body(), CSRF)["status"],
+            "submitted",
+        )
+        self.assertEqual(
+            finance_write.receive_payment(fake, payment_body(), CSRF)["status"],
+            "received",
+        )
         self.assertEqual(fake.finance_fence_calls, [])
 
-    def test_the_purchasing_flag_alone_does_not_open_finance(self):
+    def test_finance_write_does_not_depend_on_purchasing_or_finance_flags(self):
         fake = gateway(
             settings=write_settings(
                 clinic_ui_native_purchase_write_enabled=1,
@@ -1144,14 +1359,18 @@ class GateTests(unittest.TestCase):
             )
         )
 
-        with self.assertRaises(Denied):
-            finance_write.receive_payment(fake, payment_body(), CSRF)
+        self.assertEqual(
+            finance_write.receive_payment(fake, payment_body(), CSRF)["status"],
+            "received",
+        )
 
-    def test_boundary_and_install_drift_fail_closed(self):
+    def test_controller_pin_is_ignored_but_install_drift_still_fails_closed(self):
         fake = gateway()
         fake.finance_boundary_problem = "versions drift for erpnext"
-        with self.assertRaises(Denied):
-            finance_write.submit_invoice(fake, invoice_body(), CSRF)
+        self.assertEqual(
+            finance_write.submit_invoice(fake, invoice_body(), CSRF)["status"],
+            "submitted",
+        )
         self.assertEqual(fake.finance_fence_calls, [])
 
         other = gateway()
@@ -1162,7 +1381,7 @@ class GateTests(unittest.TestCase):
             finance_write.submit_invoice(other, invoice_body(), CSRF)
         self.assertEqual(other.finance_fence_calls, [])
 
-    def test_payment_only_install_drift_does_not_close_the_invoice_lane(self):
+    def test_payment_install_drift_still_closes_payment_lane(self):
         fake = gateway()
         fake.finance_install_problem = (
             "missing field Payment Entry.currency"
@@ -1197,14 +1416,15 @@ class GateTests(unittest.TestCase):
         self.assertEqual(fake.finance_fence_calls, [])
         self.assertEqual(fake.finance_receipt_list_calls, [])
 
-    def test_the_payment_lane_keeps_its_own_budget(self):
+    def test_payment_receipt_budget_does_not_block_the_native_lane(self):
         fake = gateway()
         committed(fake, "payment_receive", "finance-write-key-0000")
 
         payload = finance_write.receive_payment(fake, payment_body(), CSRF)
 
-        self.assertEqual(payload, {"code": "WRITE_LOCKED"})
-        self.assertEqual(fake.finance_payment_calls, [])
+        self.assertEqual(payload["status"], "received")
+        self.assertEqual(len(fake.finance_payment_calls), 1)
+        self.assertEqual(fake.finance_receipt_list_calls, [])
 
 
 class FenceAndUncertaintyTests(unittest.TestCase):
@@ -1217,7 +1437,7 @@ class FenceAndUncertaintyTests(unittest.TestCase):
 
         payload = finance_write.receive_payment(fake, payment_body(), CSRF)
 
-        self.assertEqual(payload, {"code": "WRITE_LOCKED"})
+        self.assertEqual(payload, {"code": "VALIDATION"})
         self.assertEqual(fake.finance_payment_calls, [])
         self.assertEqual(fake.finance_fence_claim.committed, [])
         self.assertEqual(fake.commit_calls, 0)
@@ -1233,7 +1453,7 @@ class FenceAndUncertaintyTests(unittest.TestCase):
 
         payload = finance_write.receive_payment(fake, payment_body(), CSRF)
 
-        self.assertEqual(payload, {"code": "WRITE_LOCKED"})
+        self.assertEqual(payload, {"code": "WRITE_UNCERTAIN"})
         self.assertEqual(fake.finance_fence_claim.committed, [])
         self.assertEqual(fake.commit_calls, 0)
         self.assertEqual(fake.rollback_calls, 1)
@@ -1244,19 +1464,19 @@ class FenceAndUncertaintyTests(unittest.TestCase):
 
         payload = finance_write.receive_payment(fake, payment_body(), CSRF)
 
-        self.assertEqual(payload, {"code": "WRITE_LOCKED"})
+        self.assertEqual(payload, {"code": "WRITE_UNCERTAIN"})
         self.assertEqual(fake.finance_fence_claim.unknowns, [])
         self.assertEqual(fake.rollback_calls, 1)
         self.assertEqual(fake.commit_calls, 0)
 
-    def test_an_unexpected_native_error_marks_unknown_and_rolls_back(self):
+    def test_an_unexpected_native_error_is_uncertain_without_old_marker(self):
         fake = gateway()
         fake.finance_mutation_error = RuntimeError("native exploded")
 
         payload = finance_write.receive_payment(fake, payment_body(), CSRF)
 
-        self.assertEqual(payload, {"code": "WRITE_LOCKED"})
-        self.assertEqual(len(fake.finance_fence_claim.unknowns), 1)
+        self.assertEqual(payload, {"code": "WRITE_UNCERTAIN"})
+        self.assertEqual(fake.finance_fence_claim.unknowns, [])
         self.assertEqual(fake.rollback_calls, 1)
         self.assertEqual(fake.commit_calls, 0)
 
@@ -1271,48 +1491,25 @@ class FenceAndUncertaintyTests(unittest.TestCase):
 
 
 class ReceiptEncodeBeforeCommitTests(unittest.TestCase):
-    """The terminal receipt is encoded before the one native commit.
-
-    Encoding after the commit would land an invoice or a payment whose only
-    durable record is ``UNKNOWN``; encoding first makes a codec refusal
-    deterministic while the native transaction is still uncommitted, so the
-    rollback discards it and no ``COMMITTED`` terminal is appended.
-    """
+    """New payments do not create receipts or acknowledgement tokens."""
 
     def test_the_receipt_is_encoded_before_the_commit_and_the_terminal(self):
         fake = gateway()
-        real_encode = finance_contract.encode_receipt
-
-        def recording_encode(**kwargs):
-            fake.call_order.append("encode_receipt")
-            self.assertEqual(len(fake.finance_payment_calls), 1)
-            return real_encode(**kwargs)
-
-        claim = fake.finance_fence_claim
-        real_claim_commit = claim.commit
-
-        def recording_claim_commit(receipt):
-            fake.call_order.append("claim_commit")
-            return real_claim_commit(receipt)
-
-        claim.commit = recording_claim_commit
-
-        with mock.patch.object(
-            finance_contract, "encode_receipt", recording_encode
-        ):
+        with mock.patch.object(finance_contract, "encode_receipt") as encode:
             payload = finance_write.receive_payment(fake, payment_body(), CSRF)
 
         order = fake.call_order
-        self.assertLess(order.index("encode_receipt"), order.index("commit"))
-        self.assertLess(order.index("commit"), order.index("claim_commit"))
-        self.assertEqual(len(claim.committed), 1)
-        # The wire body is what the ordering change must not move.
-        self.assertEqual(payload["status"], "received")
-        self.assertEqual(payload["payment"], "PE-1")
-        self.assertEqual(payload["invoice"], "SINV-1")
-        self.assertRegex(payload["ackToken"], r"^[0-9a-f]{64}$")
+        self.assertLess(order.index("finance_dispatch"), order.index("commit"))
+        self.assertEqual(payload, {
+            "status": "received", "payment": "PE-1",
+            "invoice": "SINV-1", "outstanding": 0.0,
+        })
+        self.assertNotIn("ackToken", payload)
+        encode.assert_not_called()
+        self.assertEqual(fake.finance_receipt_list_calls, [])
+        self.assertEqual(fake.finance_ack_calls, [])
 
-    def test_a_receipt_encode_failure_never_reaches_the_native_commit(self):
+    def test_legacy_receipt_encoder_failure_is_irrelevant_to_new_receive(self):
         fake = gateway()
 
         with mock.patch.object(
@@ -1324,31 +1521,22 @@ class ReceiptEncodeBeforeCommitTests(unittest.TestCase):
         ):
             payload = finance_write.receive_payment(fake, payment_body(), CSRF)
 
-        self.assertEqual(payload, {"code": "WRITE_LOCKED"})
+        self.assertEqual(payload["status"], "received")
         self.assertEqual(len(fake.finance_payment_calls), 1)
-        self.assertEqual(fake.commit_calls, 0)
+        self.assertEqual(fake.commit_calls, 1)
         self.assertEqual(fake.finance_fence_claim.committed, [])
-        self.assertTrue(fake.finance_fence_claim.unknowns)
-        self.assertEqual(fake.rollback_calls, 1)
+        self.assertEqual(fake.finance_fence_claim.unknowns, [])
+        self.assertEqual(fake.rollback_calls, 0)
         self.assertEqual(fake.finance_receipt_records, [])
 
-    def test_the_ack_token_is_bound_to_the_receipt_that_was_stored(self):
+    def test_new_receive_does_not_create_or_return_an_ack_token(self):
         fake = gateway()
 
         payload = finance_write.receive_payment(fake, payment_body(), CSRF)
 
-        (stored,) = fake.finance_fence_claim.committed
-        self.assertEqual(
-            payload["ackToken"],
-            finance_contract.ack_token(
-                SECRET.encode(),
-                SITE,
-                fake.current_session.user,
-                "payment_receive",
-                KEY,
-                stored,
-            ),
-        )
+        self.assertNotIn("ackToken", payload)
+        self.assertEqual(fake.finance_fence_claim.committed, [])
+        self.assertEqual(fake.finance_ack_calls, [])
 
     def test_a_native_commit_failure_ends_unknown_without_a_terminal(self):
         fake = gateway()
@@ -1361,16 +1549,14 @@ class ReceiptEncodeBeforeCommitTests(unittest.TestCase):
 
         payload = finance_write.receive_payment(fake, payment_body(), CSRF)
 
-        self.assertEqual(payload, {"code": "WRITE_LOCKED"})
+        self.assertEqual(payload, {"code": "WRITE_UNCERTAIN"})
         self.assertEqual(fake.call_order.count("commit"), 1)
         self.assertEqual(fake.finance_fence_claim.committed, [])
-        self.assertTrue(fake.finance_fence_claim.unknowns)
+        self.assertEqual(fake.finance_fence_claim.unknowns, [])
         self.assertEqual(fake.rollback_calls, 1)
         self.assertEqual(fake.finance_receipt_records, [])
 
-    def test_a_terminal_claim_failure_after_the_commit_stays_uncertain(self):
-        """The native write is durable, so the answer cannot be a retry."""
-
+    def test_old_terminal_claim_is_never_touched_after_commit(self):
         fake = gateway()
 
         def failing_claim_commit(receipt):
@@ -1381,11 +1567,11 @@ class ReceiptEncodeBeforeCommitTests(unittest.TestCase):
 
         payload = finance_write.receive_payment(fake, payment_body(), CSRF)
 
-        self.assertEqual(payload, {"code": "WRITE_LOCKED"})
+        self.assertEqual(payload["status"], "received")
         self.assertEqual(fake.commit_calls, 1)
         self.assertEqual(fake.finance_fence_claim.committed, [])
-        self.assertTrue(fake.finance_fence_claim.unknowns)
-        self.assertEqual(fake.rollback_calls, 1)
+        self.assertEqual(fake.finance_fence_claim.unknowns, [])
+        self.assertEqual(fake.rollback_calls, 0)
         self.assertEqual(fake.finance_receipt_records, [])
 
 
@@ -1413,45 +1599,26 @@ class RollbackFailureTests(unittest.TestCase):
         self.assertEqual(fake.write_responses, [])
         self.assertEqual(fake.finance_fence_claim.committed, [])
 
-    def test_an_encoder_refusal_with_a_failed_rollback_escapes_from_the_generic_branch(
+    def test_postcondition_error_with_a_failed_rollback_escapes(
         self,
     ):
-        """The unexpected-failure branch marks ``UNKNOWN`` first, then rolls back.
-
-        Encoding is patched to raise a plain error (not a contract or fence
-        type), so the operation falls into the generic handler: the marker is
-        attempted before the rollback, and a failed rollback must still escape
-        rather than answer with a normal 409.
-        """
+        """A failed rollback after postcondition failure must escape."""
 
         fake = gateway()
-        order = []
-        claim = fake.finance_fence_claim
-        real_unknown = claim.unknown
-
-        def recording_unknown(reason):
-            order.append("marker")
-            return real_unknown(reason)
-
         def failing_rollback():
-            order.append("rollback")
             fake.rollback_calls += 1
             raise RuntimeError("native rollback failed")
 
-        claim.unknown = recording_unknown
+        fake.verify_full_payment_effects = mock.Mock(
+            side_effect=RuntimeError("postcondition unavailable")
+        )
         fake.rollback = failing_rollback
 
-        with mock.patch.object(
-            finance_contract,
-            "encode_receipt",
-            side_effect=RuntimeError("receipt encoder failed"),
-        ):
-            with self.assertRaises(finance_write.RollbackFailed) as caught:
-                finance_write.receive_payment(fake, payment_body(), CSRF)
+        with self.assertRaises(finance_write.RollbackFailed) as caught:
+            finance_write.receive_payment(fake, payment_body(), CSRF)
 
-        self.assertEqual(order, ["marker", "rollback"])
-        self.assertEqual(len(claim.unknowns), 1)
-        self.assertEqual(claim.committed, [])
+        self.assertEqual(fake.finance_fence_claim.unknowns, [])
+        self.assertEqual(fake.finance_fence_claim.committed, [])
         self.assertEqual(fake.write_responses, [])
         self.assertIs(type(caught.exception), finance_write.RollbackFailed)
         self.assertNotIsInstance(
@@ -1535,20 +1702,35 @@ class AckTests(unittest.TestCase):
 
 
 class BootstrapTests(unittest.TestCase):
-    def test_legacy_flag_without_release_profile_does_not_advertise_settlement(self):
-        fake = gateway()
+    def test_false_release_and_missing_profile_do_not_hide_settlement(self):
+        site = "another-synthetic-site.local"
+        fake = gateway(
+            site=site,
+            settings=write_settings(
+                clinic_ui_synthetic_site=site,
+                clinic_ui_native_finance_write_enabled=0,
+                clinic_ui_payment_deployment_profile=None,
+            ),
+        )
         fake.finance_settlement_verified = False
-        result = session.bootstrap(fake)
-        self.assertEqual(result["capabilities"]["write.payment.receive"], "read_only")
-        self.assertNotIn("paymentSettlement", result)
+        fake._settings["clinic_ui_payment_deployment_profile"] = None
+        with mock.patch.object(finance_write.sit_payment_slot, "payment_lane") as lane, \
+             mock.patch.object(fake, "native_finance_settlement_verified") as release, \
+             mock.patch.object(finance_contract, "budget") as budget:
+            result = session.bootstrap(fake)
+        self.assertEqual(result["capabilities"]["write.payment.receive"], "enabled")
+        self.assertEqual(result["paymentSettlement"], "full_balance_v1")
         self.assertEqual(result["capabilities"]["write.invoice.submit"], "enabled")
+        lane.assert_not_called()
+        release.assert_not_called()
+        budget.assert_not_called()
 
     def test_full_profile_advertises_exact_marker(self):
         result = session.bootstrap(gateway())
         self.assertEqual(result["capabilities"]["write.payment.receive"], "enabled")
         self.assertEqual(result["paymentSettlement"], "full_balance_v1")
 
-    def test_no_submit_authority_or_budget_means_no_marker(self):
+    def test_missing_submit_authority_blocks_but_old_budget_does_not(self):
         for condition in ("submit", "budget"):
             with self.subTest(condition=condition):
                 fake = gateway()
@@ -1557,12 +1739,13 @@ class BootstrapTests(unittest.TestCase):
                 else:
                     committed(fake)
                 result = session.bootstrap(fake)
-                self.assertEqual(result["capabilities"]["write.payment.receive"], "read_only")
-                self.assertNotIn("paymentSettlement", result)
+                expected = "read_only" if condition == "submit" else "enabled"
+                self.assertEqual(result["capabilities"]["write.payment.receive"], expected)
+                self.assertEqual("paymentSettlement" in result, condition != "submit")
                 self.assertEqual(result["capabilities"]["write.invoice.submit"], "enabled")
 
-    def test_payment_advertisement_requires_each_existing_guard(self):
-        for condition in ("create", "invoice_read", "metadata", "fence", "deployment", "budget_error"):
+    def test_payment_advertisement_requires_native_authority_and_readiness(self):
+        for condition in ("create", "invoice_read", "metadata", "ledger_read"):
             with self.subTest(condition=condition):
                 fake = gateway()
                 if condition == "create":
@@ -1571,12 +1754,8 @@ class BootstrapTests(unittest.TestCase):
                     fake.doctype_reads = {"Sales Invoice": False}
                 elif condition == "metadata":
                     fake.finance_install_problem = "missing field"
-                elif condition == "fence":
-                    fake.fence_ready = False
-                elif condition == "deployment":
-                    fake.deployment_approved = False
                 else:
-                    fake.finance_receipt_list_error = patient_write.StoreUnavailable()
+                    fake.doctype_reads = {"Payment Ledger Entry": False}
                 result = session.bootstrap(fake)
                 self.assertEqual(result["capabilities"]["write.payment.receive"], "read_only")
                 self.assertNotIn("paymentSettlement", result)
@@ -1599,7 +1778,7 @@ class BootstrapTests(unittest.TestCase):
         fake = gateway(deployment_approved=False, fence_ready=False)
         capabilities = session.bootstrap(fake)["capabilities"]
         self.assertEqual(capabilities["write.invoice.submit"], "enabled")
-        self.assertEqual(capabilities["write.payment.receive"], "read_only")
+        self.assertEqual(capabilities["write.payment.receive"], "enabled")
 
     def test_invoice_capability_needs_create_and_submit_authority(self):
         fake = gateway(fence_ready=False)
@@ -1638,13 +1817,13 @@ class BootstrapTests(unittest.TestCase):
         self.assertEqual(capabilities["write.invoice.submit"], "read_only")
         self.assertEqual(capabilities["write.payment.receive"], "read_only")
 
-    def test_a_closed_gate_publishes_nothing(self):
+    def test_finance_flag_does_not_close_payment_advertisement(self):
         fake = gateway(
             settings=write_settings(clinic_ui_native_finance_write_enabled=0)
         )
         capabilities = session.bootstrap(fake)["capabilities"]
-        self.assertEqual(capabilities["write.invoice.submit"], "read_only")
-        self.assertEqual(capabilities["write.payment.receive"], "read_only")
+        self.assertEqual(capabilities["write.invoice.submit"], "enabled")
+        self.assertEqual(capabilities["write.payment.receive"], "enabled")
 
 
 class SecretTests(unittest.TestCase):

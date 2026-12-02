@@ -12,6 +12,7 @@ import {
 } from "../../design/components";
 import { opsData } from "../../fixtures/data-ops";
 import { useLocale } from "../../i18n/LocaleProvider";
+import { nativeTransportEnabled } from "../../transport/native/flag";
 import { useOpsCopy } from "../operations/ops-copy";
 import {
   type PoStatusFilter,
@@ -56,13 +57,42 @@ const PO_TONES = {
   cancelled: "danger",
 } as const;
 
+export function PharmacyPurchasingPage() {
+  return nativeTransportEnabled() ? (
+    <NativePharmacyPurchasingPage />
+  ) : (
+    <FixturePharmacyPurchasingPage />
+  );
+}
+
+function NativePharmacyPurchasingPage() {
+  const { t } = useTranslation();
+  const copy = useOpsCopy();
+
+  return (
+    <div data-surface="PHA-07" data-testid="pharmacy-purchasing">
+      <PageHeader
+        breadcrumb={<Link to={ROUTES.home}>{t("action.goHome")}</Link>}
+        title={t("nav.purchasing")}
+      />
+      <div className="pc-page__body">
+        <Card title={copy("ใบสั่งซื้อและใบรับ", "PO & receipt sources")}>
+          <p className="pc-note">{t("common.unavailable")}</p>
+        </Card>
+        <PurchaseOrderDraftForm />
+        <PurchaseOrderSubmitForm />
+      </div>
+    </div>
+  );
+}
+
 /**
  * PHA-07 purchasing. Receipt progress is the computed `poProgress` view over
  * submitted receipt sources; the PO's requested date is explicitly not a
  * supplier-confirmed ETA. Creating a draft PO has no contract in this build, so
  * the designed control is rendered disabled with that reason.
  */
-export function PharmacyPurchasingPage() {
+function FixturePharmacyPurchasingPage() {
   const { t } = useTranslation();
   const copy = useOpsCopy();
   const { locale } = useLocale();

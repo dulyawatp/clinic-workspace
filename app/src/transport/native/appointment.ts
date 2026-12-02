@@ -20,15 +20,17 @@ function isRecord(value: unknown): value is Record<string, unknown> {
  * `workspace_patient_id` or `appointment_id`, never a raw alternate field such
  * as `patient` or `name`.
  */
-const ITEM_KEYS = [
-  "workspace_patient_id",
+const COMMON_ITEM_KEYS = [
   "appointment_id",
   "appointment_date",
   "appointment_time",
   "status",
 ] as const;
+const ITEM_KEYS = [...COMMON_ITEM_KEYS, "workspace_patient_id"] as const;
+const LIMITED_ITEM_KEYS = [...COMMON_ITEM_KEYS, "patient_number", "patient_display_name"] as const;
 const DETAIL_KEYS = [...ITEM_KEYS, "modified"] as const;
 const READ_KEYS = [...DETAIL_KEYS, "can_reschedule", "can_checkin"] as const;
+const LIMITED_READ_KEYS = [...LIMITED_ITEM_KEYS, "modified", "can_reschedule", "can_checkin"] as const;
 
 const ISO_DATE = /^(\d{4})-(\d{2})-(\d{2})$/;
 const TIME = /^([01]\d|2[0-3]):[0-5]\d(?::[0-5]\d)?$/;
@@ -64,6 +66,13 @@ function isSafePatientDisplayName(value: unknown): value is string {
     [...value].length <= 140 && !/[<>\p{Cc}\p{Cf}\p{Cs}]/u.test(value);
 }
 
+/** Transport grammar only; site-specific Patient number qualification is server-owned. */
+function isPatientNumber(value: unknown): value is string {
+  return typeof value === "string" && value.length <= 140 &&
+    /[0-9]/.test(value) && !/[^A-Za-z0-9-]/.test(value) &&
+    !value.startsWith("-") && !value.endsWith("-");
+}
+
 function isCalendarDate(value: unknown): value is string {
   if (typeof value !== "string") return false;
   const match = ISO_DATE.exec(value);
@@ -96,9 +105,8 @@ function hasExactKeys(
   );
 }
 
-function readItemFields(value: Record<string, unknown>): NativeAppointmentItem {
+function readCommonItemFields(value: Record<string, unknown>): NativeAppointmentFields {
   if (
-    !isPatientReference(value.workspace_patient_id) ||
     !isSafeId(value.appointment_id) ||
     !isCalendarDate(value.appointment_date) ||
     typeof value.appointment_time !== "string" ||
@@ -108,11 +116,25 @@ function readItemFields(value: Record<string, unknown>): NativeAppointmentItem {
   )
     throw unavailable();
   return {
-    workspace_patient_id: value.workspace_patient_id,
     appointment_id: value.appointment_id,
     appointment_date: value.appointment_date,
     appointment_time: value.appointment_time,
     status: value.status,
+  };
+}
+
+function readItemFields(value: Record<string, unknown>): NativeAppointmentItem {
+  if (!isPatientReference(value.workspace_patient_id)) throw unavailable();
+  return { ...readCommonItemFields(value), workspace_patient_id: value.workspace_patient_id };
+}
+
+function readLimitedItemFields(value: Record<string, unknown>): NativeLimitedAppointmentItem {
+  if (!isPatientNumber(value.patient_number) || !isSafePatientDisplayName(value.patient_display_name))
+    throw unavailable();
+  return {
+    ...readCommonItemFields(value),
+    patient_number: value.patient_number,
+    patient_display_name: value.patient_display_name,
   };
 }
 
@@ -126,12 +148,27 @@ export function readNativeAppointmentItem(value: unknown): NativeAppointmentItem
   return readItemFields(value);
 }
 
-export interface NativeAppointmentItem {
-  workspace_patient_id: string;
+/** Only the native list can return the limited read projection. */
+export function readNativeAppointmentListItem(value: unknown): NativeAppointmentItem | NativeLimitedAppointmentItem {
+  if (isRecord(value) && hasExactKeys(value, LIMITED_ITEM_KEYS))
+    return readLimitedItemFields(value);
+  return readNativeAppointmentItem(value);
+}
+
+interface NativeAppointmentFields {
   appointment_id: string;
   appointment_date: string;
   appointment_time: string;
   status: string;
+}
+
+export interface NativeAppointmentItem extends NativeAppointmentFields {
+  workspace_patient_id: string;
+}
+
+export interface NativeLimitedAppointmentItem extends NativeAppointmentFields {
+  patient_number: string;
+  patient_display_name: string;
 }
 
 /** The six-field detail contract: the list fields plus the version token. */
@@ -140,14 +177,29 @@ export interface NativeAppointmentDetail extends NativeAppointmentItem {
 }
 
 /** Authorized read detail; only non-fixtures can expose a native docname. */
-export interface NativeAppointmentRead extends NativeAppointmentDetail {
+interface NativeLegacyAppointmentRead extends NativeAppointmentDetail {
   can_reschedule: boolean;
   can_checkin: boolean;
   is_fixture?: boolean;
   native_appointment_id?: string;
   native_checkin_enabled?: boolean;
+  encounter_launch_policy?: "production" | "legacy";
   patient_display_name?: string;
 }
+
+export interface NativeLimitedAppointmentRead extends NativeLimitedAppointmentItem {
+  modified: string;
+  can_reschedule: false;
+  can_checkin: false;
+  /** Server-confirmed current queue; appointment_id is the native target. */
+  reception_intake_eligible?: true;
+  is_fixture?: never;
+  native_appointment_id?: never;
+  native_checkin_enabled?: never;
+  encounter_launch_policy?: never;
+}
+
+export type NativeAppointmentRead = NativeLegacyAppointmentRead | NativeLimitedAppointmentRead;
 
 /**
  * Parser for the write-result appointment. Only the canonical detail fields are
@@ -169,14 +221,18 @@ function readDetailFields(
   expectedId?: string,
 ): NativeAppointmentDetail {
   const item = readItemFields(value);
+  return { ...item, modified: readVersion(value.modified, item.appointment_id, expectedId) };
+}
+
+function readVersion(modified: unknown, appointmentId: string, expectedId?: string): string {
   if (
-    typeof value.modified !== "string" ||
-    value.modified.length > 64 ||
-    !VERSION.test(value.modified) ||
-    (expectedId !== undefined && item.appointment_id !== expectedId)
+    typeof modified !== "string" ||
+    modified.length > 64 ||
+    !VERSION.test(modified) ||
+    (expectedId !== undefined && appointmentId !== expectedId)
   )
     throw unavailable();
-  return { ...item, modified: value.modified };
+  return modified;
 }
 
 /**
@@ -188,16 +244,33 @@ export function parseNativeAppointmentRead(
   expectedId?: string,
 ): NativeAppointmentRead {
   if (!isRecord(value)) throw unavailable();
+  if (Object.hasOwn(value, "patient_number")) {
+    const hasIntake = Object.hasOwn(value, "reception_intake_eligible");
+    if (!hasExactKeys(value, hasIntake ? [...LIMITED_READ_KEYS, "reception_intake_eligible"] : LIMITED_READ_KEYS) ||
+      (hasIntake && value.reception_intake_eligible !== true) ||
+      value.can_reschedule !== false || value.can_checkin !== false)
+      throw unavailable();
+    const item = readLimitedItemFields(value);
+    return {
+      ...item,
+      modified: readVersion(value.modified, item.appointment_id, expectedId),
+      can_reschedule: false,
+      can_checkin: false,
+      ...(hasIntake ? { reception_intake_eligible: true } : {}),
+    };
+  }
   const hasFixture = Object.hasOwn(value, "is_fixture");
   const hasNativeId = Object.hasOwn(value, "native_appointment_id");
   const hasNativeCheckin = Object.hasOwn(value, "native_checkin_enabled");
   const hasPatientName = Object.hasOwn(value, "patient_display_name");
+  const hasPolicy = Object.hasOwn(value, "encounter_launch_policy");
   if (!hasExactKeys(value, [
     ...READ_KEYS,
     ...(hasFixture ? ["is_fixture"] : []),
     ...(hasNativeId ? ["native_appointment_id"] : []),
     ...(hasNativeCheckin ? ["native_checkin_enabled"] : []),
     ...(hasPatientName ? ["patient_display_name"] : []),
+    ...(hasPolicy ? ["encounter_launch_policy"] : []),
   ]))
     throw unavailable();
   const detail = readDetailFields(value, expectedId);
@@ -206,6 +279,8 @@ export function parseNativeAppointmentRead(
     typeof value.can_checkin !== "boolean" ||
     (hasFixture && typeof value.is_fixture !== "boolean") ||
     (hasNativeCheckin && typeof value.native_checkin_enabled !== "boolean") ||
+    (hasPolicy && (value.is_fixture !== false ||
+      (value.encounter_launch_policy !== "production" && value.encounter_launch_policy !== "legacy"))) ||
     (hasNativeId && (value.is_fixture !== false || !isSafeId(value.native_appointment_id)))
   )
     throw unavailable();
@@ -213,6 +288,8 @@ export function parseNativeAppointmentRead(
     ...detail,
     can_reschedule: value.can_reschedule,
     can_checkin: value.can_checkin,
+    ...(value.encounter_launch_policy === "production" || value.encounter_launch_policy === "legacy"
+      ? { encounter_launch_policy: value.encounter_launch_policy } : {}),
     ...(typeof value.is_fixture === "boolean" ? { is_fixture: value.is_fixture } : {}),
     ...(typeof value.native_checkin_enabled === "boolean"
       ? { native_checkin_enabled: value.native_checkin_enabled }
@@ -229,8 +306,64 @@ export function parseNativeAppointmentRead(
   };
 }
 
+export type NativeAppointmentProjection = "doctor_assigned";
+
+const RECEPTION_QUEUE = "reception_queue";
+const MAX_RECEPTION_QUEUE_ITEMS = 200;
+const MAX_QUEUE_APPOINTMENT_ID_LENGTH = 140;
+
+interface NativeReceptionQueue {
+  clinic_date: string;
+  items: (NativeAppointmentFields | NativeLimitedAppointmentItem)[];
+}
+
+export async function fetchNativeReceptionQueue(
+  signal: AbortSignal,
+): Promise<NativeReceptionQueue> {
+  const body = await fetchNativeAppointmentsBody(signal, RECEPTION_QUEUE);
+  if (
+    !isRecord(body) ||
+    !hasExactKeys(body, ["projection", "clinic_date", "items"]) ||
+    body.projection !== RECEPTION_QUEUE ||
+    !isCalendarDate(body.clinic_date) ||
+    body.clinic_date.length !== 10 ||
+    !Array.isArray(body.items) ||
+    body.items.length > MAX_RECEPTION_QUEUE_ITEMS
+  )
+    throw unavailable();
+
+  const clinicDate = body.clinic_date;
+  const seen = new Set<string>();
+  let limitedCohort: boolean | undefined;
+  const items = body.items.map((value: unknown) => {
+    if (!isRecord(value)) throw unavailable();
+    const limited = hasExactKeys(value, LIMITED_ITEM_KEYS);
+    if (
+      (!limited && !hasExactKeys(value, COMMON_ITEM_KEYS)) ||
+      (limitedCohort !== undefined && limited !== limitedCohort)
+    )
+      throw unavailable();
+    limitedCohort = limited;
+
+    const row = limited
+      ? readLimitedItemFields(value)
+      : readCommonItemFields(value);
+    if (
+      row.appointment_date !== clinicDate ||
+      [...row.appointment_id].length > MAX_QUEUE_APPOINTMENT_ID_LENGTH ||
+      row.appointment_time !== row.appointment_time.trim() ||
+      row.status.match(STATUS)?.[0] !== row.status ||
+      seen.has(row.appointment_id)
+    )
+      throw unavailable();
+    seen.add(row.appointment_id);
+    return row;
+  });
+  return { clinic_date: clinicDate, items };
+}
+
 /**
- * Reads the native synthetic appointment allowlist.
+ * Reads the native appointment list, optionally with an explicit projection.
  *
  * Only the Frappe envelope is unwrapped; the returned `message` is validated by
  * the feature's appointment parser. 401 is an expired session with
@@ -241,8 +374,12 @@ export function parseNativeAppointmentRead(
  */
 export async function fetchNativeAppointmentsBody(
   signal: AbortSignal,
+  projection?: NativeAppointmentProjection | typeof RECEPTION_QUEUE,
 ): Promise<unknown> {
-  const response = await frappeRequest(APPOINTMENTS_METHOD, {
+  const method = projection
+    ? `${APPOINTMENTS_METHOD}?${new URLSearchParams({ projection })}`
+    : APPOINTMENTS_METHOD;
+  const response = await frappeRequest(method, {
     method: "GET",
     signal,
   });
@@ -267,6 +404,7 @@ export async function fetchNativeAppointmentsBody(
 export async function fetchNativeAppointmentDetailBody(
   workspaceAppointmentId: string,
   signal: AbortSignal,
+  includeEncounterPolicy = false,
 ): Promise<unknown> {
   if (
     typeof workspaceAppointmentId !== "string" ||
@@ -277,6 +415,7 @@ export async function fetchNativeAppointmentDetailBody(
   const query = new URLSearchParams({
     workspace_appointment_id: workspaceAppointmentId,
   });
+  if (includeEncounterPolicy) query.set("include_encounter_policy", "1");
   const response = await frappeRequest(`${VIEW_METHOD}?${query.toString()}`, {
     method: "GET",
     signal,

@@ -12,6 +12,7 @@ import {
 import { cashierShift } from "../../fixtures/data-authored";
 import { opsData } from "../../fixtures/data-ops";
 import { useLocale } from "../../i18n/LocaleProvider";
+import { nativeTransportEnabled } from "../../transport/native/flag";
 import { useOpsCopy } from "../operations/ops-copy";
 import {
   companyDisplayKey,
@@ -37,6 +38,56 @@ const INVOICE_TONES = {
   cancelled: "danger",
 } as const;
 
+export function CashierPage() {
+  return nativeTransportEnabled() ? <NativeCashierPage /> : <FixtureCashierPage />;
+}
+
+function NativeCashierPage() {
+  const { t } = useTranslation();
+  const { locale } = useLocale();
+
+  return (
+    <div data-surface="CAS-01" data-testid="cashier-page">
+      <PageHeader
+        breadcrumb={
+          <>
+            <Link to={ROUTES.home}>{t("action.goHome")}</Link>
+            <span aria-hidden="true">/</span>
+            <span>CAS-01</span>
+          </>
+        }
+        title={t("nav.pending")}
+      />
+      <div className="pc-page__body">
+        <Card
+          title={t("nav.group.billing")}
+          footer={
+            <>
+              <Link className="pc-button pc-button--primary" to={ROUTES.invoices}>
+                {t("nativePayment.invoices")}
+              </Link>
+              <Link className="pc-button pc-button--secondary" to={ROUTES.payments}>
+                {t("nav.payments")}
+              </Link>
+            </>
+          }
+        >
+          <dl className="pc-dl">
+            <div>
+              <dt>{locale === "th" ? "ยอดรวมประจำกะและรายการรับเงิน" : "Shift totals and collections"}</dt>
+              <dd>{t("common.unavailable")}</dd>
+            </div>
+            <div>
+              <dt>{t("ops.v3.ec26bd57d9")}</dt>
+              <dd>{t("common.unavailable")}</dd>
+            </div>
+          </dl>
+        </Card>
+      </div>
+    </div>
+  );
+}
+
 /**
  * CAS-01 pending bills and the shift. Due balances come from the helper's
  * positive-due rows (all dates, including partial invoices); the date and mode
@@ -45,7 +96,7 @@ const INVOICE_TONES = {
  * a fabricated figure. Company filtering is unavailable in the sample data and
  * says so instead of guessing.
  */
-export function CashierPage() {
+function FixtureCashierPage() {
   const { t } = useTranslation();
   const copy = useOpsCopy();
   const { locale } = useLocale();

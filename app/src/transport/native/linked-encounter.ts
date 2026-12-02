@@ -17,6 +17,7 @@ const reference = z.union([id, z.literal(""), z.null()]);
 const check = z.union([z.literal(0), z.literal(1), z.boolean(), z.null()]);
 const medication = z.object({
   id,
+  medication: reference.optional(),
   drug_code: reference,
   dosage: reference,
   period: reference,
@@ -37,12 +38,28 @@ const medication = z.object({
   }),
 }).refine((row) => {
   if (!row.supported) return true;
-  const { update_schedule, ...nonstandard } = row.details;
+  // Native rows may carry a master strength pair and an inert Day/Hour interval
+  // unit. Whether that pair matches an authorized Medication and UOM stays a
+  // server decision; this shape only rejects pairs native cannot support.
+  const { update_schedule, strength, strength_uom, interval_uom, ...unsafe } = row.details;
+  const strengthAbsent = (strength === null || strength === 0) && (strength_uom === null || strength_uom === "");
+  const strengthPresent = strength !== null && Number.isFinite(strength) && strength > 0 &&
+    strength_uom !== null && strength_uom !== "";
   return Boolean(row.drug_code && row.dosage && row.period && row.dosage_form && !row.medication_request) &&
-    update_schedule !== false && update_schedule !== 0 && !Object.values(nonstandard).some(Boolean);
+    update_schedule !== false && update_schedule !== 0 && !Object.values(unsafe).some(Boolean) &&
+    (strengthAbsent || strengthPresent) &&
+    (interval_uom === null || interval_uom === "" || interval_uom === "Day" || interval_uom === "Hour");
 });
-const medications = z.discriminatedUnion("state", [
-  z.object({ state: z.literal("available"), complete: z.boolean(), items: z.array(medication).max(100) }),
+const unavailableMedications = { state: z.literal("unavailable"), complete: z.literal(false), items: z.tuple([]) };
+const displayMedication = z.strictObject({ id, medication: id, drug_code: id });
+const medications = z.union([
+  z.object({ state: z.literal("available"), complete: z.boolean(), items: z.array(medication).max(100), display_items: z.never().optional() }),
+  z.object({ ...unavailableMedications, display_items: z.never().optional() }),
+  z.strictObject({ ...unavailableMedications, display_items: z.array(displayMedication).min(1).max(100) }),
+]);
+const procedure = z.object({ id, procedure: id, issued: z.boolean() }).strict();
+const procedures = z.discriminatedUnion("state", [
+  z.object({ state: z.literal("available"), complete: z.boolean(), items: z.array(procedure).max(100) }),
   z.object({ state: z.literal("unavailable"), complete: z.literal(false), items: z.tuple([]) }),
 ]);
 const projection = z.object({
@@ -56,15 +73,18 @@ const projection = z.object({
     z.object({ state: z.literal("unavailable"), items: z.tuple([]), next_offset: z.null() }),
   ]),
   medications,
+  procedures: procedures.default({ state: "unavailable", complete: false, items: [] }),
+  can_issue: z.boolean().optional(),
 });
 
 export type LinkedEncounter = z.infer<typeof projection>;
 export type LinkedNote = z.infer<typeof note>;
 export type LinkedMedication = z.infer<typeof medication>;
 export type LinkedMedications = z.infer<typeof medications>;
+export type LinkedProcedures = z.infer<typeof procedures>;
 export type PrescriptionDosage = { dosage: string; period: string; dosage_form: string };
 export type MedicationChanges = {
-  add: (PrescriptionDosage & { drug_code: string })[];
+  add: (PrescriptionDosage & { medication: string; drug_code: string })[];
   edit: (PrescriptionDosage & { id: string })[];
 };
 export type LinkedClinical = {
@@ -72,6 +92,7 @@ export type LinkedClinical = {
   diagnoses?: string[];
   note?: { id: string | null; modified: string | null; text: string };
   medications?: MedicationChanges;
+  procedures?: string[];
 };
 export const invalidLinkedEncounter = { code: "MALFORMED", retryable: false } as const;
 const method = "clinic_ui.api.encounters.";
@@ -94,12 +115,15 @@ async function linkedProjection(
   const parsed = z.object({ message: projection }).safeParse(await json(response, signal));
   if (!parsed.success) throw invalidLinkedEncounter;
   const result = parsed.data.message;
-  const { notes, encounter, context, medications: prescriptions } = result;
+  const { notes, encounter, context, medications: prescriptions, procedures: orders } = result;
+  const prescriptionRows = prescriptions.state === "available" ? prescriptions.items : prescriptions.display_items ?? [];
   if ((!alias.test(ref) && context.appointment !== ref) ||
       (!encounter && (notes.state !== "available" || notes.items.length || notes.next_offset !== null)) ||
       (!encounter && (!prescriptions.complete || prescriptions.items.length)) ||
+      (!encounter && orders.state === "available" && (!orders.complete || orders.items.length)) ||
       (notes.next_offset !== null && notes.next_offset <= offset) ||
-      new Set(prescriptions.items.map((item) => item.id)).size !== prescriptions.items.length ||
+      new Set(prescriptionRows.map((item) => item.id)).size !== prescriptionRows.length ||
+      new Set(orders.items.map((item) => item.id)).size !== orders.items.length ||
       new Set(notes.items.map((item) => item.id)).size !== notes.items.length) throw invalidLinkedEncounter;
   return result;
 }
@@ -109,25 +133,52 @@ export async function openLinkedEncounter(ref: string, signal: AbortSignal, note
   const response = await frappeRequest(`${method}open_for_appointment?${params}`, { signal });
   return linkedProjection(response, ref, noteOffset, signal);
 }
+export async function openLinkedBilling(ref: string, signal: AbortSignal) {
+  const params = new URLSearchParams({ appointment_ref: ref });
+  const response = await frappeRequest(`${method}open_billing_for_appointment?${params}`, { signal, redirect: "error" });
+  const parsed = z.object({ message: z.object({ appointment: id }).strict() }).safeParse(await json(response, signal));
+  if (!parsed.success || parsed.data.message.appointment !== ref) throw invalidLinkedEncounter;
+  return parsed.data.message.appointment;
+}
 
-async function write(action: "save_linked" | "complete_linked", ref: string, body: object) {
+function write(action: "save_linked" | "complete_linked", ref: string, body: object) {
   const token = nativeCsrfToken();
   if (!token) throw { code: "FORBIDDEN", retryable: false } satisfies EncounterReadError;
-  const response = await frappeRequest(`${method}${action}`, {
+  return frappeRequest(`${method}${action}`, {
     method: "POST",
     redirect: "error",
     headers: { "Content-Type": "application/json", [FRAPPE_CSRF_HEADER]: token },
     body: JSON.stringify({ appointment_ref: ref, ...body }),
   });
-  return linkedProjection(response, ref, 0);
 }
 
-export function saveLinkedEncounter(ref: string, expectedVersion: string | null, clinical: LinkedClinical) {
-  return write("save_linked", ref, { expected_version: expectedVersion, clinical });
+export async function saveLinkedEncounter(ref: string, expectedVersion: string | null, clinical: LinkedClinical) {
+  return linkedProjection(await write("save_linked", ref, { expected_version: expectedVersion, clinical }), ref, 0);
 }
 
-export function completeLinkedEncounter(ref: string, encounterId: string, expectedVersion: string) {
-  return write("complete_linked", ref, { encounter_id: encounterId, expected_version: expectedVersion });
+const submitIdentity = { appointment: id, encounter: id };
+const submitAcknowledgement = z.strictObject({ message: z.strictObject({ ...submitIdentity, docstatus: z.literal(1) }) });
+const submitStatus = z.strictObject({ message: z.strictObject({
+  ...submitIdentity, docstatus: z.union([z.literal(0), z.literal(1)]), modified: version, can_issue: z.boolean(),
+}) });
+
+export async function completeLinkedEncounter(ref: string, encounterId: string, expectedVersion: string, nativeAppointment?: string) {
+  const response = await write("complete_linked", ref, { encounter_id: encounterId, expected_version: expectedVersion });
+  if (nativeAppointment === undefined) return { state: "legacy" as const, visit: await linkedProjection(response, ref, 0) };
+  const parsed = submitAcknowledgement.safeParse(await json(response));
+  if (!parsed.success || parsed.data.message.appointment !== nativeAppointment || parsed.data.message.encounter !== encounterId)
+    throw invalidLinkedEncounter;
+  return { state: "acknowledged" as const };
+}
+
+export async function readLinkedSubmitStatus(ref: string, nativeAppointment: string, encounterId: string, signal: AbortSignal) {
+  const params = new URLSearchParams({ appointment_ref: ref, encounter_id: encounterId });
+  const response = await frappeRequest(`${method}linked_status?${params}`, { signal, redirect: "error" });
+  const parsed = submitStatus.safeParse(await json(response, signal));
+  if (!parsed.success || parsed.data.message.appointment !== nativeAppointment || parsed.data.message.encounter !== encounterId ||
+      (parsed.data.message.docstatus === 1 && parsed.data.message.can_issue))
+    throw invalidLinkedEncounter;
+  return parsed.data.message;
 }
 
 /** Stock Frappe resource reads enforce master permissions. Search selects docnames only. */
@@ -137,10 +188,10 @@ export async function searchClinicalMaster(
   if (/[%_\\]/.test(search)) throw { code: "VALIDATION", retryable: false } satisfies AppError;
   const params = new URLSearchParams({
     fields: JSON.stringify(["name"]),
-    filters: JSON.stringify([["name", "like", `%${search}%`]]),
     order_by: "name asc",
     limit_page_length: "20",
   });
+  if (search) params.set("filters", JSON.stringify([["name", "like", `%${search}%`]]));
   const response = await fetch(`/api/resource/${doctype}?${params}`, {
     signal, credentials: "same-origin", cache: "no-store", headers: { accept: "application/json" },
   });
@@ -168,36 +219,55 @@ export async function createComplaint(complaints: string): Promise<string> {
   return receipt.data.data.name;
 }
 
-export type PrescriptionMaster = "Item" | "Prescription Dosage" | "Prescription Duration" | "Dosage Form";
-export type PrescriptionChoice = { id: string; label: string };
+export type PrescriptionMaster = "Prescription Dosage" | "Prescription Duration" | "Dosage Form";
+const prescriptionChoice = z.object({ id, label: z.string().refine((label) => Boolean(label.trim())) });
+const prescriptionChoices = z.object({ items: z.array(prescriptionChoice).max(20), complete: z.boolean() });
+export type PrescriptionChoice = z.infer<typeof prescriptionChoice>;
+export type PrescriptionChoices = z.infer<typeof prescriptionChoices>;
 
-/** Ordinary Frappe list permissions. Never query Medication or its linked-item tables. */
+export async function searchProcedureChoices(ref: string, search: string, signal: AbortSignal): Promise<PrescriptionChoices> {
+  const params = new URLSearchParams({ appointment_ref: ref, search });
+  const response = await frappeRequest(`${method}procedure_choices?${params}`, { signal, redirect: "error" });
+  const parsed = z.object({ message: prescriptionChoices }).safeParse(await json(response, signal));
+  if (!parsed.success) throw invalidLinkedEncounter;
+  const result = parsed.data.message;
+  if (new Set(result.items.map((item) => item.id)).size !== result.items.length) throw invalidLinkedEncounter;
+  return result;
+}
+
+export async function searchPrescriptionChoices(
+  ref: string, search: string, medication: string | null, signal: AbortSignal,
+): Promise<PrescriptionChoices> {
+  const params = new URLSearchParams({ appointment_ref: ref, search });
+  if (medication !== null) params.set("medication", medication);
+  const response = await frappeRequest(`${method}prescription_choices?${params}`, { signal, redirect: "error" });
+  const parsed = z.object({ message: prescriptionChoices }).safeParse(await json(response, signal));
+  if (!parsed.success) throw invalidLinkedEncounter;
+  const result = parsed.data.message;
+  if (new Set(result.items.map((item) => item.id)).size !== result.items.length) throw invalidLinkedEncounter;
+  return result;
+}
+
+/** Dosage masters use ordinary Frappe list permissions. */
 export async function searchPrescriptionMaster(
   doctype: PrescriptionMaster, text: string, signal: AbortSignal,
 ): Promise<PrescriptionChoice[]> {
-  if (text.length > 100 || !id.safeParse(text).success) throw { code: "VALIDATION", retryable: false } satisfies AppError;
-  const item = doctype === "Item";
+  if (text && (text.length > 100 || !id.safeParse(text).success)) {
+    throw { code: "VALIDATION", retryable: false } satisfies AppError;
+  }
   const exact = /[%_\\]/.test(text);
-  const match = (field: string) => [field, exact ? "=" : "like", exact ? text : `%${text}%`];
   const params = new URLSearchParams({
-    fields: JSON.stringify(item ? ["name", "item_name"] : ["name"]),
-    // These two Item filters are used by pinned Marley's prescription query.
-    // Its separate Medication Linked Item join is not an authorized client catalog.
-    filters: JSON.stringify(item ? [["disabled", "=", 0], ["is_stock_item", "=", 1]] : [match("name")]),
+    fields: JSON.stringify(["name"]),
     order_by: "name asc",
     limit_page_length: "20",
   });
-  if (item) params.set("or_filters", JSON.stringify([match("name"), match("item_name")]));
+  if (text) params.set("filters", JSON.stringify([["name", exact ? "=" : "like", exact ? text : `%${text}%`]]));
   const response = await fetch(`/api/resource/${encodeURIComponent(doctype)}?${params}`, {
     signal, credentials: "same-origin", cache: "no-store", headers: { accept: "application/json" },
   });
-  const entry = item ? z.object({ name: id, item_name: z.string().nullable() }) : z.object({ name: id });
-  const parsed = z.object({ data: z.array(entry).max(20) }).safeParse(await json(response, signal));
+  const parsed = z.object({ data: z.array(z.object({ name: id })).max(20) }).safeParse(await json(response, signal));
   if (!parsed.success || new Set(parsed.data.data.map(({ name }) => name)).size !== parsed.data.data.length) {
     throw invalidLinkedEncounter;
   }
-  return parsed.data.data.map((row) => ({
-    id: row.name,
-    label: "item_name" in row && typeof row.item_name === "string" && row.item_name.trim() ? row.item_name : row.name,
-  }));
+  return parsed.data.data.map(({ name }) => ({ id: name, label: name }));
 }

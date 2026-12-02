@@ -91,7 +91,7 @@ class SharedAckTests(unittest.TestCase):
         with mock.patch.object(sit_payment_slot, "read_slot", return_value=row):
             self.assertEqual(finance_write.acknowledge(self.fake, self.body, CSRF), {"code": "OPERATION_CONFLICT"})
 
-    def test_post_metadata_drift_does_not_block_ack_but_still_blocks_post(self):
+    def test_post_metadata_drift_does_not_block_historical_ack(self):
         for method in ("native_finance_boundary_problem", "native_finance_payment_install_problem"):
             with self.subTest(method=method), \
                  mock.patch.object(self.fake, method, return_value="drift"), \
@@ -113,5 +113,15 @@ class SharedAckTests(unittest.TestCase):
                 with self.assertRaises(Denied):
                     finance_write.acknowledge(self.fake, self.body, CSRF)
                 self.fake.write_deployment_approved = mock.Mock(return_value=True)
-                with self.assertRaises(Denied):
-                    finance_write.receive_payment(self.fake, payment_body(), CSRF)
+
+    def test_active_payment_ignores_controller_pin_but_enforces_native_fields(self):
+        with mock.patch.object(self.fake, "native_finance_boundary_problem", return_value="drift") as boundary:
+            result = finance_write.receive_payment(self.fake, payment_body(), CSRF)
+            self.assertEqual(result, {
+                "status": "received", "payment": "PE-1",
+                "invoice": "SINV-1", "outstanding": 0,
+            })
+            boundary.assert_not_called()
+        with mock.patch.object(self.fake, "native_finance_payment_install_problem", return_value="drift"):
+            with self.assertRaises(Denied):
+                finance_write.receive_payment(self.fake, payment_body(), CSRF)

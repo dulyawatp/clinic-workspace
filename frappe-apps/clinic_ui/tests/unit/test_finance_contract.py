@@ -552,13 +552,12 @@ class InvoiceProblemTests(unittest.TestCase):
     def test_a_discount_larger_than_the_subtotal_is_refused(self):
         detail = invoice_detail(discount_available=True)
         problems = self.problems(detail=detail, body=invoice_body(discount=21.0))
-        self.assertIn("exceeds the subtotal", problems[0][2])
+        self.assertIn("not enabled", problems[0][2])
 
-    def test_a_discount_on_an_available_path_passes(self):
+    def test_a_discount_on_an_available_path_is_refused(self):
         detail = invoice_detail(discount_available=True)
-        self.assertEqual(
-            self.problems(detail=detail, body=invoice_body(discount=2.0)), ()
-        )
+        problems = self.problems(detail=detail, body=invoice_body(discount=2.0))
+        self.assertEqual(problems[0][1], "discount")
 
     def test_a_missing_company_or_currency_is_named(self):
         problems = self.problems(invoice_detail(currency=""))

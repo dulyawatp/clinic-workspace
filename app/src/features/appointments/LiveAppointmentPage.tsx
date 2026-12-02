@@ -3,12 +3,13 @@ import { useTranslation } from "react-i18next";
 import { Link } from "react-router-dom";
 import { useQueryClient } from "@tanstack/react-query";
 import { ROUTES } from "../../app/routes";
-import { useSession } from "../../app/SessionProvider";
+import { nativeWriteMarkerOwner, useSession } from "../../app/SessionProvider";
 import { toI18nKey } from "../../domain/errors";
 import { Button } from "../../ui/Button";
 import { PageHeader } from "../../ui/PageHeader";
 import { StatePanel } from "../../ui/StatePanel";
 import { WriteGate } from "../../ui/WriteGate";
+import type { NativeLimitedAppointmentRead } from "../../transport/native/appointment";
 import {
   cancelNativeAppointment,
   NativeAppointmentWriteError,
@@ -21,6 +22,8 @@ import { ReturnVisitLink } from "./ReturnVisitLink";
 import { NativeLabReportPanel } from "../clinical/NativeLabReports";
 import { NativeVisitPhotos } from "../clinical/NativeVisitPhotos";
 import { ReceptionPhotoSteps } from "../clinical/VisitPhotoCapture";
+import { nativeTransportEnabled } from "../../transport/native/flag";
+import { ReceptionCheckInController } from "./ReceptionCheckInController";
 
 const TERMINAL_STATUSES = new Set(["Closed", "Cancelled", "No Show", "Checked Out"]);
 
@@ -40,11 +43,60 @@ function failureKey(code: string): string {
   }
 }
 
+function LimitedAppointmentDetail({ appointment, checkIn, receptionIntake }: {
+  appointment: NativeLimitedAppointmentRead; checkIn?: React.ReactNode; receptionIntake: boolean;
+}) {
+  const { t } = useTranslation();
+  const appointmentId = appointment.appointment_id;
+  const fields = [
+    ["liveAppointments.patientName", appointment.patient_display_name],
+    ["liveAppointments.patientNumber", appointment.patient_number],
+    ["liveAppointments.reference", appointmentId],
+    ["appointment.date", appointment.appointment_date],
+    ["appointment.time", appointment.appointment_time],
+    ["appointment.status", appointment.status],
+  ] as const;
+  return (
+    <>
+      <PageHeader
+        title={t("appointment.detail")}
+        breadcrumb={<Link to={ROUTES.appointments}>{t("appointment.calendar")}</Link>}
+      />
+      <div className="shell-page-body">
+        <section className="appointment-card" aria-labelledby="live-detail-title"
+          style={receptionIntake ? { maxWidth: 1200, margin: "0 auto 14px" } : undefined}>
+          <h2 id="live-detail-title">{t("appointment.detail")}</h2>
+          <dl className="appointment-detail-list">
+            {fields.map(([label, value]) => (
+              <div key={label}><dt>{t(label)}</dt><dd>{value}</dd></div>
+            ))}
+          </dl>
+          {checkIn}
+        </section>
+        {receptionIntake && (
+          <div className="visit-workspace visit-preview appointment-intake">
+            <section className="visit-preview-card appointment-intake-card" aria-labelledby="reception-intake-heading">
+              <h2 id="reception-intake-heading">{t("appointmentIntake.confirm")}</h2>
+              <NativeVisitPhotos source={{ appointment: appointmentId }}
+                staffTarget={{ appointment: appointmentId }} receptionIntake />
+            </section>
+            <section className="visit-preview-card appointment-intake-lab" aria-labelledby="appointment-lab-reports">
+              <h2 id="appointment-lab-reports">{t("labReports.title")}</h2>
+              <NativeLabReportPanel context={{ kind: "appointment", id: appointmentId }}
+                uploadAppointmentRef={appointmentId} />
+            </section>
+          </div>
+        )}
+      </div>
+    </>
+  );
+}
+
 export function LiveAppointmentPage({ id }: { id: string }) {
   const { t } = useTranslation();
-  const { session } = useSession();
+  const { session, status, authGeneration } = useSession();
   const queryClient = useQueryClient();
-  const detail = useLiveAppointment(id);
+  const detail = useLiveAppointment(id, true);
   const [open, setOpen] = useState(false);
   const [date, setDate] = useState("");
   const [time, setTime] = useState("");
@@ -76,6 +128,18 @@ export function LiveAppointmentPage({ id }: { id: string }) {
       </div>
     );
 
+  if ("patient_number" in detail.data) {
+    const owner = nativeWriteMarkerOwner(session);
+    const freshReceptionDetail = nativeTransportEnabled() && status === "authenticated" &&
+      session?.mode === "live" && session.user.roles.length === 1 &&
+      session.user.roles[0] === "REC" && detail.isFetchedAfterMount;
+    const receptionIntake = freshReceptionDetail && detail.fetchStatus === "idle" &&
+      detail.data.reception_intake_eligible === true;
+    return <LimitedAppointmentDetail appointment={detail.data} receptionIntake={receptionIntake}
+      checkIn={freshReceptionDetail && !detail.isFetching && owner ?
+      <ReceptionCheckInController key={`${authGeneration}:${detail.data.appointment_id}:${detail.data.modified}`}
+        appointmentId={detail.data.appointment_id} modified={detail.data.modified} owner={owner} /> : undefined} />;
+  }
   const appointment = detail.data;
   const canReschedule = appointment.can_reschedule;
   // Display only: a terminal row has no designed source transition left. The
@@ -195,6 +259,15 @@ export function LiveAppointmentPage({ id }: { id: string }) {
   }
 
   const receptionIntake = session?.user.roles.includes("REC") && appointment.is_fixture === false;
+  const productionPolicy = appointment.encounter_launch_policy === "production" ||
+    (appointment.encounter_launch_policy === undefined && appointment.native_checkin_enabled !== undefined);
+  const legacyEncounterAction = appointment.encounter_launch_policy === "legacy";
+  const doctorEncounterAction = session?.mode === "live" &&
+    session.user.roles.length === 1 && session.user.roles[0] === "DOC" &&
+    appointment.is_fixture === false;
+  // Lifecycle is only a prerequisite. The linked GET verifies access and the
+  // check-in witness, and requires an existing draft for a Closed appointment.
+  const encounterCandidate = appointment.status === "Checked In" || appointment.status === "Closed";
   const nativeId = appointment.native_appointment_id;
   const labReports = appointment.is_fixture === false && (
     <section className={receptionIntake ? "visit-preview-card appointment-intake-lab" : "appointment-card"}
@@ -280,11 +353,17 @@ export function LiveAppointmentPage({ id }: { id: string }) {
           </dl>
 
           <div className="appointment-actions">
-            {appointment.is_fixture === false && <Link
-              className={`pc-button pc-button--${receptionIntake ? "secondary" : "primary"}`}
-              to={ROUTES.linkedVisit(appointment.appointment_id)}>
-              {t("workspace.openEncounter")}
-            </Link>}
+            {(legacyEncounterAction || (productionPolicy && doctorEncounterAction)) && (legacyEncounterAction || encounterCandidate ? (
+              <Link className={`pc-button pc-button--${receptionIntake ? "secondary" : "primary"}`} to={ROUTES.linkedVisit(appointment.appointment_id)}>
+                {t("workspace.openEncounter")}
+              </Link>
+            ) : (
+              <p className="appointment-write-note" role="status">
+                {t(appointment.status === "Scheduled"
+                  ? "workspace.encounterCheckInRequired"
+                  : "workspace.encounterUnavailableForStatus")}
+              </p>
+            ))}
             {!canReschedule ? (
               <p className="appointment-write-note" role="status">
                 {t("appointmentWrite.rescheduleUnavailable")}

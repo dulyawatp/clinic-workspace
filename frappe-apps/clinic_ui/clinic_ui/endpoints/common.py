@@ -302,16 +302,15 @@ def authorize_finance_write(gateway, allowed_codes, csrf_token=None):
 
 
 def authorize_invoice_write(gateway, allowed_codes, csrf_token=None):
-    """Read gate, explicit CSRF, and the converted invoice-write gate.
+    """Read gate, explicit CSRF, and clinic role for native invoice writes.
 
     The converted invoice lane relies on Frappe/Marley permissions, controller
     validation and native transactions instead of the historical operation
-    fence, write budget, receipt, acknowledgement barrier and deployment
-    marker. It still requires the authenticated session, a valid same-session
-    CSRF token, the exact approved site configuration, the finance flag and the
-    clinic role code. Native Sales Invoice create/submit authority and every
-    Customer/Item/Price List/Item Price read are checked per request; no
-    configuration value is authority on its own.
+    fence, write budget, receipt, acknowledgement barrier, deployment marker,
+    site switch or controller-version pin. It still requires the authenticated
+    session, a valid same-session CSRF token and clinic role. Native Sales
+    Invoice create/submit authority and every relevant read are checked per
+    request; no configuration value is authority on its own.
 
     The fenced payment/receipt lane deliberately keeps ``authorize_finance_write``
     above, including the deployment marker and the fence store.
@@ -321,8 +320,6 @@ def authorize_invoice_write(gateway, allowed_codes, csrf_token=None):
     if view.user == write_fence.LATCH_ACTOR:
         gateway.deny()
     if not gateway.csrf_token_valid(csrf_token):
-        gateway.deny()
-    if not settings.finance_write_enabled:
         gateway.deny()
     return settings, view, role
 

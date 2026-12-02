@@ -2,6 +2,7 @@ import { useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { useTranslation } from "react-i18next";
 import { ROUTES } from "../../app/routes";
+import { useSession } from "../../app/SessionProvider";
 import {
   Badge,
   Card,
@@ -17,6 +18,7 @@ import {
 import { opsData } from "../../fixtures/data-ops";
 import { formatMoney } from "../../i18n/format";
 import { useLocale } from "../../i18n/LocaleProvider";
+import { nativeTransportEnabled } from "../../transport/native/flag";
 import { useOpsCopy } from "../operations/ops-copy";
 import {
   itemName,
@@ -29,6 +31,8 @@ import {
   useOpsFormat,
 } from "../operations/ops-ui";
 import { AdminMasterWriteForm } from "./admin-write";
+import { AdminWarehouseList } from "./AdminWarehouseList";
+import { NativeAdminPage } from "./NativeAdminPage";
 
 const TABS = [
   { id: "thresholds", th: "จุดสั่งซื้อ", en: "Reorder threshold" },
@@ -40,13 +44,45 @@ const TABS = [
 
 type TabId = (typeof TABS)[number]["id"];
 
+export function AdminSettingsPage() {
+  return nativeTransportEnabled() ? <NativeAdminSettings /> : <FixtureAdminSettings />;
+}
+
+function NativeAdminSettings() {
+  const { status, session, authGeneration } = useSession();
+  const { locale } = useLocale();
+  const { t } = useTranslation();
+  const isAdmin = status === "authenticated" && session?.mode === "live" &&
+    session.user.roles.length === 1 && session.user.roles[0] === "ADM";
+
+  return (
+    <NativeAdminPage surface="ADM-04" testId="admin-settings" showUnavailable={!isAdmin}>
+      {isAdmin && (
+        <>
+          <AdminWarehouseList key={authGeneration} />
+          <Card title={locale === "th" ? "การตั้งค่าอื่น ๆ" : "Other setup sections"}>
+            <p className="pc-note">{t("common.unavailable")}</p>
+          </Card>
+        </>
+      )}
+      <AdminMasterWriteForm masterType="uom" />
+      <AdminMasterWriteForm masterType="supplier_group" />
+      <AdminMasterWriteForm masterType="warehouse" />
+      <AdminMasterWriteForm masterType="supplier" />
+      <AdminMasterWriteForm masterType="price_list" />
+      <AdminMasterWriteForm masterType="item" />
+      <AdminMasterWriteForm masterType="mode_of_payment" />
+    </NativeAdminPage>
+  );
+}
+
 /**
  * ADM-04 inventory, pricing and settings. Read-only: the sample thresholds are
  * per item–location (the retail shelf is intentionally unconfigured), and the
  * cash/card account codes are sample values that do not verify a chart of
  * accounts. No settings write is offered because no contract exists.
  */
-export function AdminSettingsPage() {
+function FixtureAdminSettings() {
   const { t } = useTranslation();
   const copy = useOpsCopy();
   const { locale } = useLocale();

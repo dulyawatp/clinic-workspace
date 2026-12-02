@@ -3,7 +3,7 @@ import { useTranslation } from "react-i18next";
 import { Link } from "react-router-dom";
 import { ROUTES } from "../../app/routes";
 import { useSession } from "../../app/SessionProvider";
-import { Badge, Card, DataTable, PageHeader } from "../../design/components";
+import { Badge, Button, Card, DataTable, PageHeader } from "../../design/components";
 import type { TableColumn } from "../../design/components/DataTable";
 import {
   type InventoryKind,
@@ -11,6 +11,8 @@ import {
   type InventoryRows,
   readNativeInventory,
 } from "../../transport/native/inventory-read";
+import { ProductEditor } from "./ProductEditor";
+import { NativeStockItemSetup, useStockItemSetupAuthority } from "./NativeStockItemSetup";
 
 const SURFACE = { items: "PHA-02", batches: "PHA-03", balances: "PHA-04", movements: "PHA-06" };
 const PAGE_SIZE = 25; // Visible page size of the native read adapter.
@@ -19,7 +21,13 @@ export function NativeInventoryPage({
   kind, children,
 }: { kind: InventoryKind; children?: ReactNode }) {
   const { t } = useTranslation();
-  const { status, authGeneration } = useSession();
+  const { session, status, authGeneration } = useSession();
+  const stockAuthority = useStockItemSetupAuthority(kind === "items");
+  const [stockSetup, setStockSetup] = useState<typeof stockAuthority>();
+  const [stockRevision, setStockRevision] = useState(0);
+  const stockTrigger = stockAuthority && <Button variant="primary" onClick={() => {
+    if (stockAuthority.current()) setStockSetup(stockAuthority);
+  }}>{t("stockItemSetup.action")}</Button>;
   return (
     <div data-surface={SURFACE[kind]} data-testid={`pharmacy-${kind}`}>
       <PageHeader
@@ -35,7 +43,7 @@ export function NativeInventoryPage({
       />
       <div className="pc-page__body">
         {status === "authenticated" ? (
-          <InventoryView key={`${kind}:${authGeneration}`} kind={kind} />
+          <InventoryView key={`${kind}:${authGeneration}`} kind={kind} stockRevision={stockRevision} stockTrigger={stockTrigger} />
         ) : (
           <Card title={t(`inventoryRead.${kind}.section`)}>
             {status === "loading" ? (
@@ -48,13 +56,23 @@ export function NativeInventoryPage({
           </Card>
         )}
         {status === "authenticated" && children}
+        {kind === "items" && stockSetup && status === "authenticated" && session?.mode === "live" &&
+          session.user.id === stockSetup.actor[1] && session.user.roles.length === 1 && session.user.roles[0] === "PHA" &&
+          <NativeStockItemSetup authority={stockSetup} close={() => setStockSetup(undefined)}
+            onVerified={() => setStockRevision((revision) => revision + 1)} />}
       </div>
     </div>
   );
 }
 
-function InventoryView({ kind }: { kind: InventoryKind }) {
+function InventoryView({ kind, stockRevision, stockTrigger }: {
+  kind: InventoryKind; stockRevision: number; stockTrigger: ReactNode;
+}) {
   const { t } = useTranslation();
+  const { session } = useSession();
+  const canEdit = session?.mode === "live" && session.user.roles.includes("PHA");
+  const [editCode, setEditCode] = useState<string>();
+  const [catalogRevision, setCatalogRevision] = useState(0);
   const col = (key: string, align?: "end"): TableColumn => ({
     key, label: t(`inventoryRead.column.${key}`), align,
   });
@@ -67,19 +85,29 @@ function InventoryView({ kind }: { kind: InventoryKind }) {
   switch (kind) {
     case "items":
       return (
-        <InventoryCard
-          kind="items"
-          columns={[col("item"), col("unit"), col("batchTracked"), col("status")]}
-          cells={(row) => [
-            <span key="item">
-              <strong>{row.item_name}</strong><br />
-              <span className="pc-note ops-mono">{row.item_code}</span>
-            </span>,
-            row.stock_uom,
-            t(row.has_batch_no ? "inventoryRead.yes" : "inventoryRead.no"),
-            recordStatus(row.disabled),
-          ]}
-        />
+        <>
+          <InventoryCard
+            kind="items"
+            revision={catalogRevision + stockRevision}
+            actions={stockTrigger}
+            columns={[col("item"), col("unit"), col("batchTracked"), col("status")]}
+            cells={(row) => [
+              <span key="item">
+                <strong>{row.item_name}</strong><br />
+                <span className="pc-note ops-mono">{row.item_code}</span>
+              </span>,
+              row.stock_uom,
+              t(row.has_batch_no ? "inventoryRead.yes" : "inventoryRead.no"),
+              <div className="pc-stack">
+                <div>{recordStatus(row.disabled)}</div>
+                {canEdit && <div><Button size="sm" aria-label={t("productEdit.rowAction", { code: row.item_code })}
+                  onClick={() => setEditCode(row.item_code)}>{t("productEdit.action")}</Button></div>}
+              </div>,
+            ]}
+          />
+          {canEdit && editCode && <ProductEditor key={editCode} code={editCode} close={() => setEditCode(undefined)}
+            onSaved={() => setCatalogRevision((revision) => revision + 1)} />}
+        </>
       );
     case "batches":
       return (
@@ -125,12 +153,13 @@ function InventoryView({ kind }: { kind: InventoryKind }) {
 }
 
 function InventoryCard<K extends InventoryKind>({
-  kind, columns, cells, actions,
+  kind, columns, cells, actions, revision = 0,
 }: {
   kind: K;
   columns: TableColumn[];
   cells: (row: InventoryRows[K]) => ReactNode[];
   actions?: ReactNode;
+  revision?: number;
 }) {
   const { t } = useTranslation();
   const [request, setRequest] = useState({ offset: 0 });
@@ -152,7 +181,7 @@ function InventoryCard<K extends InventoryKind>({
       },
     );
     return () => controller.abort();
-  }, [kind, request]);
+  }, [kind, request, revision]);
 
   const outcome = result?.request === request ? result.outcome : null;
   const page = outcome && typeof outcome === "object" ? outcome : null;

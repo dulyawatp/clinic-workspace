@@ -78,14 +78,14 @@ async function fillInvoice(
   await user.type(within(form).getByLabelText("จำนวน"), "2");
 }
 
-it("hides both finance forms while the capabilities are read_only", async () => {
+it("hides the invoice write form without write capability", async () => {
   serve({ "read.patient": "enabled" });
-  renderWithFixtures(<InvoicesPage />, {
+  renderWithFixtures(<InvoiceSubmitForm />, {
     role: "CAS",
     sessionMode: "live",
     path: ROUTES.invoices,
   });
-  await screen.findByTestId("invoices-page");
+  await screen.findByRole("region", { name: "ค้นหาใบแจ้งหนี้บนเซิร์ฟเวอร์" });
   expect(screen.queryByTestId("invoice-write-form")).toBeNull();
 });
 
@@ -104,7 +104,7 @@ it("offers native invoice lookup without write capability and handles list, deta
         : new HttpResponse(null, { status: 403 });
     }),
   );
-  renderWithFixtures(<InvoicesPage />, { role: "CAS", sessionMode: "live", path: ROUTES.invoices });
+  renderWithFixtures(<InvoiceSubmitForm />, { role: "CAS", sessionMode: "live", path: ROUTES.invoices });
   const lookup = await screen.findByRole("region", { name: "ค้นหาใบแจ้งหนี้บนเซิร์ฟเวอร์" });
   await user.type(within(lookup).getByLabelText("ลูกค้าสำหรับค้นหา"), "CUST & 1");
   await user.click(within(lookup).getByRole("button", { name: "ค้นหาใบแจ้งหนี้ของลูกค้า" }));
@@ -220,13 +220,18 @@ it.each(["doctor", "guest", "fixture"] as const)("keeps posted invoice details o
   expect(requested).not.toHaveBeenCalled();
 });
 
-it("previews the server totals and then submits once without acknowledging", async () => {
+it("on native CAS-02, reads on load and previews and submits only after explicit form actions", async () => {
   const user = userEvent.setup();
+  const fetchSpy = vi.spyOn(globalThis, "fetch");
+  const writes = () => fetchSpy.mock.calls
+    .filter(([, init]) => init?.method && init.method !== "GET")
+    .map(([url]) => url);
   const previews: Record<string, unknown>[] = [];
   const bodies: Record<string, unknown>[] = [];
   let acknowledgements = 0;
   serve(ENABLED);
   server.use(
+    http.get(POSTED, () => HttpResponse.json({ data: [] })),
     http.post(PREVIEW, async ({ request }) => {
       previews.push((await request.json()) as Record<string, unknown>);
       return HttpResponse.json({ message: previewMessage() });
@@ -248,12 +253,17 @@ it("previews the server totals and then submits once without acknowledging", asy
     path: ROUTES.invoices,
   });
   const form = await screen.findByTestId("invoice-write-form");
+  const table = await screen.findByRole("table");
+  expect(within(table).queryByRole("button")).not.toBeInTheDocument();
+  expect(writes()).toEqual([]);
   await fillInvoice(user, form);
+  expect(writes()).toEqual([]);
 
   await user.click(
     within(form).getByRole("button", { name: "ตรวจทานยอดจากเซิร์ฟเวอร์" }),
   );
   const preview = await screen.findByTestId("invoice-preview");
+  expect(writes()).toEqual([PREVIEW]);
   expect(within(preview).getAllByText("20.00").length).toBeGreaterThan(0);
   expect(previews[0]).toMatchObject({
     customer: "CUST-1",
@@ -275,6 +285,7 @@ it("previews the server totals and then submits once without acknowledging", asy
   expect(bodies[0]).not.toHaveProperty("rate");
   expect(bodies[0]).not.toHaveProperty("grand_total");
   expect(await screen.findByText(/ยอดที่โพสต์ 20\.00/)).toBeTruthy();
+  expect(writes()).toEqual([PREVIEW, SUBMIT]);
   expect(acknowledgements).toBe(0);
 });
 
@@ -286,7 +297,7 @@ it("offers the discount only when the server advertises the path", async () => {
       HttpResponse.json({ message: previewMessage(false) }),
     ),
   );
-  renderWithFixtures(<InvoicesPage />, {
+  renderWithFixtures(<InvoiceSubmitForm />, {
     role: "CAS",
     sessionMode: "live",
     path: ROUTES.invoices,
@@ -300,7 +311,7 @@ it("offers the discount only when the server advertises the path", async () => {
   expect(within(form).queryByLabelText("ส่วนลด (จำนวนเงิน)")).toBeNull();
 });
 
-it("shows the discount field and sends an absolute amount when available", async () => {
+it("never offers or sends a discount even when a stale preview advertises it", async () => {
   const user = userEvent.setup();
   const bodies: Record<string, unknown>[] = [];
   serve(ENABLED);
@@ -315,7 +326,7 @@ it("shows the discount field and sends an absolute amount when available", async
       });
     }),
   );
-  renderWithFixtures(<InvoicesPage />, {
+  renderWithFixtures(<InvoiceSubmitForm />, {
     role: "CAS",
     sessionMode: "live",
     path: ROUTES.invoices,
@@ -325,14 +336,14 @@ it("shows the discount field and sends an absolute amount when available", async
   await user.click(
     within(form).getByRole("button", { name: "ตรวจทานยอดจากเซิร์ฟเวอร์" }),
   );
-  const discount = await within(form).findByLabelText("ส่วนลด (จำนวนเงิน)");
-  await user.type(discount, "2");
+  await screen.findByTestId("invoice-preview");
+  expect(within(form).queryByLabelText("ส่วนลด (จำนวนเงิน)")).toBeNull();
   await user.click(
     within(form).getByRole("button", { name: "ยืนยันออกใบแจ้งหนี้" }),
   );
 
   await waitFor(() => expect(bodies).toHaveLength(1));
-  expect(bodies[0]?.discount).toBe(2);
+  expect(bodies[0]).not.toHaveProperty("discount");
   expect(bodies[0]).not.toHaveProperty("discount_percentage");
 });
 
@@ -349,7 +360,7 @@ it("surfaces a server refusal without posting twice", async () => {
       );
     }),
   );
-  renderWithFixtures(<InvoicesPage />, {
+  renderWithFixtures(<InvoiceSubmitForm />, {
     role: "CAS",
     sessionMode: "live",
     path: ROUTES.invoices,
@@ -377,7 +388,7 @@ it("stops the mounted form after an uncertain submit", async () => {
       return new HttpResponse(null, { status: 500 });
     }),
   );
-  renderWithFixtures(<InvoicesPage />, {
+  renderWithFixtures(<InvoiceSubmitForm />, {
     role: "CAS",
     sessionMode: "live",
     path: ROUTES.invoices,
@@ -420,7 +431,7 @@ it("rejects a legacy ackToken envelope and stops the form", async () => {
       return ack();
     }),
   );
-  renderWithFixtures(<InvoicesPage />, {
+  renderWithFixtures(<InvoiceSubmitForm />, {
     role: "CAS",
     sessionMode: "live",
     path: ROUTES.invoices,
@@ -438,12 +449,12 @@ it("rejects a legacy ackToken envelope and stops the form", async () => {
 
 it("keeps the void/amend control not available", async () => {
   serve(ENABLED);
-  renderWithFixtures(<InvoicesPage />, {
+  renderWithFixtures(<InvoiceSubmitForm />, {
     role: "CAS",
     sessionMode: "live",
     path: ROUTES.invoices,
   });
-  await screen.findByTestId("invoices-page");
+  await screen.findByTestId("invoice-write-form");
   expect(
     screen.queryByRole("button", { name: /ยกเลิกใบแจ้งหนี้|Void invoice/ }),
   ).toBeNull();
@@ -453,6 +464,7 @@ it("keeps the void/amend control not available", async () => {
 it("receives a payment with one allocation equal to the paid amount", async () => {
   const user = userEvent.setup();
   const bodies: Record<string, unknown>[] = [];
+  const acknowledge = vi.fn(ack);
   serve(ENABLED);
   server.use(
     http.post(RECEIVE, async ({ request }) => {
@@ -463,11 +475,10 @@ it("receives a payment with one allocation equal to the paid amount", async () =
           payment: "PE-1",
           invoice: "SINV-1",
           outstanding: 0,
-          ackToken: TOKEN,
         },
       });
     }),
-    http.post(ACK, ack),
+    http.post(ACK, acknowledge),
   );
   renderWithFixtures(<PaymentReceiveForm />, {
     role: "CAS",
@@ -488,11 +499,13 @@ it("receives a payment with one allocation equal to the paid amount", async () =
   });
   expect(JSON.stringify(bodies[0])).not.toMatch(/card_number|cvv|pan/i);
   expect(await within(form).findByRole("status")).toHaveTextContent(/PE-1.*ยอดค้างคงเหลือ 0\.00/);
+  expect(acknowledge).not.toHaveBeenCalled();
 });
 
 it("requires a terminal reference for a card payment and sends it", async () => {
   const user = userEvent.setup();
   const bodies: Record<string, unknown>[] = [];
+  const acknowledge = vi.fn(ack);
   serve(ENABLED);
   server.use(
     http.post(RECEIVE, async ({ request }) => {
@@ -502,12 +515,11 @@ it("requires a terminal reference for a card payment and sends it", async () => 
           status: "received",
           payment: "PE-1",
           invoice: "SINV-1",
-          outstanding: 15,
-          ackToken: TOKEN,
+          outstanding: 0,
         },
       });
     }),
-    http.post(ACK, ack),
+    http.post(ACK, acknowledge),
   );
   renderWithFixtures(<PaymentReceiveForm />, {
     role: "CAS",
@@ -541,8 +553,9 @@ it("requires a terminal reference for a card payment and sends it", async () => 
     allocations: [{ invoice: "SINV-1", amount: 5 }],
   });
   const confirmation = await within(form).findByRole("status");
-  expect(confirmation).toHaveTextContent(/PE-1.*ยอดค้างคงเหลือ 15\.00/);
+  expect(confirmation).toHaveTextContent(/PE-1.*ยอดค้างคงเหลือ 0\.00/);
   expect(confirmation).not.toHaveTextContent(/receipt|paid in full|ใบเสร็จ|ชำระครบ/i);
+  expect(acknowledge).not.toHaveBeenCalled();
 });
 
 it("keeps an unacknowledged payment uncertain without showing a payment ID or balance", async () => {

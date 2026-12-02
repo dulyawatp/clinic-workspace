@@ -24,7 +24,6 @@ const { list, ReadError } = vi.hoisted(() => ({
 const SALES_INVOICE = "/api/resource/Sales%20Invoice";
 const RECEIVE = "/api/method/clinic_ui.api.finance_write.receive_payment";
 const ACK = "/api/method/clinic_ui.api.finance_write.ack";
-const ACK_TOKEN = "a".repeat(64);
 const PAYMENT_LOCK = "clinic.finance-write.pending.payment_receive";
 const PAYMENT_ID = "PE-TEST-1";
 const PAYMENT_ENTRY = `/api/resource/Payment%20Entry/${PAYMENT_ID}`;
@@ -110,7 +109,7 @@ function detail(overrides: Record<string, unknown> = {}) {
 
 function received() {
   return HttpResponse.json({
-    message: { payment: PAYMENT_ID, invoice: thb.id, status: "received", outstanding: 0, ackToken: ACK_TOKEN },
+    message: { payment: PAYMENT_ID, invoice: thb.id, status: "received", outstanding: 0 },
   });
 }
 
@@ -137,7 +136,6 @@ function setupReceiptFlow() {
   server.use(
     http.get(`${SALES_INVOICE}/${thb.id}`, () => detail()),
     http.post(RECEIVE, received),
-    http.post(ACK, () => HttpResponse.json({ message: { acknowledged: true } })),
   );
 }
 
@@ -215,15 +213,13 @@ it.each([
   expect(fetchSpy.mock.calls.map(([url]) => url)).toEqual([NATIVE_BOOTSTRAP]);
 });
 
-it.each(["Cash", "Credit Card"])("rechecks and posts exactly one acknowledged full %s settlement", async (mode) => {
+it.each(["Cash", "Credit Card"])("rechecks and posts exactly one confirmed full %s settlement", async (mode) => {
   optIn();
   list.mockResolvedValue({ rows: [thb], hasMore: false });
   const calls: string[] = [];
   const writes: Record<string, unknown>[] = [];
   let release!: () => void;
   const delayed = new Promise<void>((resolve) => { release = resolve; });
-  let releaseAck!: () => void;
-  const delayedAck = new Promise<void>((resolve) => { releaseAck = resolve; });
   server.use(
     http.get(`${SALES_INVOICE}/${thb.id}`, async () => {
       calls.push("detail");
@@ -234,12 +230,6 @@ it.each(["Cash", "Credit Card"])("rechecks and posts exactly one acknowledged fu
       calls.push("receive");
       writes.push(await request.json() as Record<string, unknown>);
       return received();
-    }),
-    http.post(ACK, async ({ request }) => {
-      calls.push("ack");
-      writes.push(await request.json() as Record<string, unknown>);
-      await delayedAck;
-      return HttpResponse.json({ message: { acknowledged: true } });
     }),
     http.get(PAYMENT_ENTRY, () => {
       calls.push("receipt");
@@ -262,15 +252,12 @@ it.each(["Cash", "Credit Card"])("rechecks and posts exactly one acknowledged fu
   });
   await waitFor(() => expect(calls).toEqual(["detail"]));
   await act(async () => release());
-  await waitFor(() => expect(calls).toEqual(["detail", "receive", "ack"]));
-  expect(review().queryByRole("link", { name: RECEIPT_NAME })).not.toBeInTheDocument();
-  await act(async () => releaseAck());
   expect(await review().findByText("Payment received. Payment ID: PE-TEST-1.")).toHaveAttribute("role", "status");
   const print = await review().findByRole("link", { name: RECEIPT_NAME });
-  expect(print).toHaveAttribute("href", `/printview?doctype=Payment+Entry&name=${PAYMENT_ID}&format=Standard&no_letterhead=1`);
+  expect(print).toHaveAttribute("href", `/api/method/clinic_ui.api.payment_receipt.print_receipt?payment=${PAYMENT_ID}`);
   expect(print).toHaveAttribute("target", "_blank");
   expect(print).toHaveAttribute("rel", "noopener noreferrer");
-  expect(calls).toEqual(["detail", "receive", "ack", "receipt"]);
+  expect(calls).toEqual(["detail", "receive", "receipt"]);
   expect(writes).toEqual([
     {
       operation_key: expect.any(String),
@@ -280,7 +267,6 @@ it.each(["Cash", "Credit Card"])("rechecks and posts exactly one acknowledged fu
       allocations: [{ invoice: thb.id, amount: thb.outstanding }],
       ...(mode === "Credit Card" ? { reference_no: "TERM-492218" } : {}),
     },
-    { operation_key: writes[0]?.operation_key, kind: "payment_receive", ack_token: ACK_TOKEN },
   ]);
   expect(confirm()).toBeDisabled();
 });
@@ -331,16 +317,15 @@ it("keeps a denied receipt distinct from confirmed payment and does not read it 
     [NATIVE_BOOTSTRAP, "GET"],
     [`${SALES_INVOICE}/${thb.id}`, "GET"],
     [RECEIVE, "POST"],
-    [ACK, "POST"],
     [PAYMENT_ENTRY, "GET"],
   ]);
 });
 
-it("does not read the receipt or show confirmation when acknowledgment fails", async () => {
+it("does not read the receipt or show confirmation when payment response is malformed", async () => {
   setupReceiptFlow();
   const read = vi.fn(() => receipt());
   server.use(
-    http.post(ACK, () => new HttpResponse(null, { status: 503 })),
+    http.post(RECEIVE, () => HttpResponse.json({ message: { status: "received" } })),
     http.get(PAYMENT_ENTRY, read),
   );
   const user = userEvent.setup();
@@ -484,7 +469,7 @@ it("cancels an old balance check when another invoice is selected", async () => 
   expect(post).not.toHaveBeenCalled();
 });
 
-it("suppresses an acknowledged result from a previous invoice", async () => {
+it("suppresses a confirmed result from a previous invoice", async () => {
   optIn();
   list.mockResolvedValue({ rows: [thb, anotherThb], hasMore: false });
   let release!: () => void;
@@ -509,7 +494,7 @@ it("suppresses an acknowledged result from a previous invoice", async () => {
   await user.click(await selectInvoice(anotherThb.id));
   await act(async () => release());
   await waitFor(() => {
-    expect(ack).toHaveBeenCalledTimes(1);
+    expect(ack).not.toHaveBeenCalled();
     expect(localStorage.getItem(PAYMENT_LOCK)).toBeNull();
   });
   expect(review().getByText(anotherThb.customer)).toBeVisible();

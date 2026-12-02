@@ -640,7 +640,7 @@ class FakeGateway:
             raise self.patient_view_error
         return self.patient_view_detail.get(native_patient_id)
 
-    def native_appointment_view(self, native_appointment_id):
+    def native_appointment_view(self, native_appointment_id, *, strict=False):
         self.appointment_views.append(native_appointment_id)
         if self.appointment_view_error is not None:
             raise self.appointment_view_error
@@ -2119,6 +2119,9 @@ class FakeGateway:
     def native_finance_payment_detail(self, payload):
         return self._finance_detail(self.finance_payment_detail, payload)
 
+    def shared_sit_finance_payment_detail(self, payload):
+        return self._finance_detail(self.finance_payment_detail, payload)
+
     def lock_finance_invoice(self, invoice):
         self.call_order.append("finance_invoice_lock")
 
@@ -2185,6 +2188,7 @@ class FakeGateway:
         )
 
     def create_native_payment_entry(self, prepared):
+        self.call_order.append("finance_dispatch")
         return self._finance_mutation(
             "payment_receive",
             self.finance_payment_calls,

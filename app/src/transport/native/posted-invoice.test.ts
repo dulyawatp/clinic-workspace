@@ -78,6 +78,11 @@ describe("getNativePostedInvoiceDetail", () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
+  it.each([["masked", "XXXXXXXX"], ["absent", undefined]])("reports a %s posted discount as unavailable rather than zero", async (_label, discount) => {
+    respond({ data: { ...doc(), discount_amount: discount } });
+    await expect(getNativePostedInvoiceDetail("SINV-001")).rejects.toMatchObject({ reason: "unavailable" });
+  });
+
   it.each([401, 403])("rejects denied HTTP %i", async (status) => {
     respond({}, status);
     await expect(getNativePostedInvoiceDetail("SINV-001")).rejects.toMatchObject({ reason: "denied" });

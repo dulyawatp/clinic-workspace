@@ -5,7 +5,26 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from clinic_ui.core import config, policy
 from clinic_ui.core.production_enrollment import verify_production_enrollment
+from .fake_gateway import session_view
+
+
+class ProductionWorkspaceMappingTest(unittest.TestCase):
+    def test_batch_creator_never_grants_a_workspace(self):
+        role = "Clinic Pharmacy Batch Creator"
+        view = session_view(roles=(role,))
+        for code in policy.SUPPORTED_ROLE_CODES:
+            with self.subTest(code=code):
+                mapping = {code: ["Stock Manager", role]}
+                self.assertIsNone(config._role_map(mapping))
+                self.assertIsNone(policy.resolve_role(view, mapping))
+                self.assertIsNotNone(policy.fresh_role_problem((role,), mapping, code))
+        self.assertIsNone(config._role_map({"PHA": [role.lower()]}))
+        self.assertEqual(
+            policy.resolve_role(session_view(roles=("Stock Manager", role)), {"PHA": ["Stock Manager"]}),
+            "PHA",
+        )
 
 
 class ProductionEnrollmentTest(unittest.TestCase):

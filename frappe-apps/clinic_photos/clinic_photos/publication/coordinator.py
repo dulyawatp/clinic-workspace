@@ -633,7 +633,7 @@ def _publish_prepared_visit(owner, prepared, data: bytes):
             bound = None
             try:
                 writer._require_persisted_prepared(prepared)
-                capture.check_slot_availability(prepared.visit_binding)
+                capture.check_slot_availability(prepared.visit_binding, publication=True)
                 file_doc = _exact_file_document(prepared, data)
                 bound = writer.write_first_object(prepared, file_doc)
                 width, height = validation.image_dimensions(data)
@@ -760,7 +760,7 @@ def _execute_private_visit(submission):
                 if fresh != submission:
                     raise CoordinatorUnknown(SAFE_COORDINATOR_UNKNOWN)
                 try:
-                    capture.check_slot_availability(fresh.request.visit_binding)
+                    capture.check_slot_availability(fresh.request.visit_binding, publication=True)
                 except capture.VisitEligibilityRejected:
                     if (getattr(frappe.local, "db", None) is not db or
                         type(getattr(frappe.db, "transaction_writes", None)) is not int or

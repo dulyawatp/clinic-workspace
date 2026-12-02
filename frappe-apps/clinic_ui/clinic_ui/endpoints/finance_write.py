@@ -1,4 +1,4 @@
-"""Designed finance writes: a converted invoice lane and a fenced payment lane.
+"""Designed invoice writes and a native full-balance payment lane.
 
 The family now spans two lanes:
 
@@ -11,11 +11,11 @@ The family now spans two lanes:
   one ``Sales Invoice`` and reads it back under the caller's own native read
   authority. ``view`` and ``invoices`` are its bounded, permission-aware
   read/discovery surface for an unknown outcome;
-- the **fenced payment lane** (``receive_payment``) is unchanged and stays
-  behind the pinned boundary, deployment marker, ready fence store, durable
-  budget, shared fence, closed-world re-read, receipt and one-shot
-  acknowledgement. ``ack`` remains for that lane and for historical invoice
-  receipts already in the ledger.
+- the **native payment lane** (``receive_payment``) requires authenticated
+  payment-role session/CSRF and current native Payment Entry permissions. It
+  locks the invoice and both Payment Ledger Entry ranges, reauthorizes the
+  caller, and uses locked settlement facts plus native effects verification.
+  The historical ``ack`` route remains only for already-posted legacy keys.
 
 The client sends at most a customer, a selling price list, an explicit due date
 and itemized ``(item, quantity)`` lines — never a rate, a total, a currency, a
@@ -28,21 +28,25 @@ allocation is server-built and must sum to the paid amount. No PAN/CVV is ever
 accepted, prepared, logged or echoed.
 """
 
-from clinic_ui.core import finance_contract, patient_write
+from clinic_ui.core import config, finance_contract, patient_write, write_fence
 from clinic_ui.core.policy import INVOICE_ROLE_CODES, PAYMENT_ROLE_CODES
 from clinic_ui.core.text import is_valid_text
-from clinic_ui.endpoints import aliases, common
+from clinic_ui.endpoints import aliases, common, production_read
 from clinic_ui.runtime import sit_payment_slot
 
 HTTP_OK = 200
 HTTP_REFUSED = finance_contract.HTTP_REFUSED
 HTTP_UNPROCESSABLE = 422
 HTTP_CONFLICT = 409
+HTTP_FORBIDDEN = 403
 
 VALIDATION_CODE = "VALIDATION"
 LOCKED_CODE = "WRITE_LOCKED"
 CONFLICT_CODE = "OPERATION_CONFLICT"
 UNCERTAIN_CODE = "WRITE_UNCERTAIN"
+DENIED_CODE = "DENIED"
+GL_ENTRY_DOCTYPE = "GL Entry"
+PAYMENT_LEDGER_DOCTYPE = "Payment Ledger Entry"
 
 PREVIEW_RESULT = "preview"
 SUBMITTED_RESULT = "submitted"
@@ -212,21 +216,43 @@ def _shared_sit_payment_gate(gateway, csrf_token):
     return settings, view, role
 
 
-def _invoice_gate(gateway, csrf_token):
-    """Converted invoice gate: session, CSRF, exact site, flag, role, preflight.
+def _write_authority(gateway, allowed_codes, csrf_token):
+    """Enrolled production authority when selected; otherwise the legacy native gate.
 
-    No operation fence, write budget, receipt, acknowledgement token or
-    deployment marker is read. The pinned boundary and installed-field
-    preflight stay, and the caller's own native create/submit authority is
-    checked per request. The payment lane keeps ``_shared_gate`` unchanged.
+    Selection, the fresh workspace role, and the session epoch are decided by
+    ``production_read.authorize_if_selected``. The enrolled case additionally
+    requires the browser session cookie, the same-session CSRF token, and the
+    reserved actor boundary. Native permissions are still checked per request
+    by the caller; no role is widened here.
     """
 
-    settings, view, role = common.authorize_invoice_write(
+    production = production_read.authorize_if_selected(
+        gateway, allowed_codes, include_roles=True
+    )
+    if production is None:
+        return common.authorize_invoice_write(gateway, allowed_codes, csrf_token)
+    settings, view, role = production[0], production[1], production[2]
+    production_read.require_browser_session(gateway, view)
+    if role not in allowed_codes or view.user == write_fence.LATCH_ACTOR:
+        gateway.deny()
+    if not gateway.csrf_token_valid(csrf_token):
+        gateway.deny()
+    return settings, view, role
+
+
+def _invoice_gate(gateway, csrf_token):
+    """Converted invoice gate: authenticated role, CSRF and installed fields.
+
+    No operation fence, write budget, receipt, acknowledgement token,
+    deployment marker, site switch or controller-version pin is read. The
+    installed-field preflight and native create/submit authority stay. Payment
+    keeps ``_shared_gate`` unchanged.
+    """
+
+    settings, view, role = _write_authority(
         gateway, INVOICE_ROLE_CODES, csrf_token
     )
     if role not in INVOICE_ROLE_CODES:
-        gateway.deny()
-    if gateway.native_finance_boundary_problem() is not None:
         gateway.deny()
     if gateway.native_finance_invoice_install_problem() is not None:
         gateway.deny()
@@ -426,8 +452,6 @@ def _success(gateway, payload, reference, ack_token, expected):
 
 
 def _prepare_locked_payment_settlement(gateway, current, payload, prepared, kind):
-    if gateway.native_finance_settlement_verified() is not True:
-        raise finance_contract.FinanceTargetNotEligible()
     settlement = gateway.payment_settlement_facts(
         payload["invoice"], (current.get("mode") or {}).get("account"),
         payload["amount"], payload["allocations"][0]["amount"],
@@ -706,7 +730,7 @@ def save_invoice_draft(gateway, body, csrf_token=None):
 
     try:
         detail = gateway.native_finance_invoice_detail(
-            payload, settings.invoice_discount_enabled
+            payload, config.invoice_discount_policy(gateway.setting)
         )
     except Exception:
         # Nothing has been dispatched yet; an unreadable target is a refusal.
@@ -767,7 +791,7 @@ def submit_invoice(gateway, body, csrf_token=None):
 
     try:
         detail = gateway.native_finance_invoice_detail(
-            payload, settings.invoice_discount_enabled
+            payload, config.invoice_discount_policy(gateway.setting)
         )
     except Exception:
         # Nothing has been dispatched yet; an unreadable target is a refusal.
@@ -865,33 +889,141 @@ def _receive_shared_sit_payment(gateway, body, csrf_token=None):
         return _respond_error(gateway, HTTP_CONFLICT, UNCERTAIN_CODE)
 
 
-def receive_payment(gateway, body, csrf_token=None):
-    """Receive one payment against one submitted invoice."""
+class _Refused(Exception):
+    """A deterministic pre-dispatch refusal: roll back, then return this safe code."""
 
-    lane = sit_payment_slot.payment_lane(gateway)
-    if lane == "shared_slot_v1":
-        return _receive_shared_sit_payment(gateway, body, csrf_token)
-    if lane != "legacy":
+    def __init__(self, status, code):
+        super().__init__(code)
+        self.status = status
+        self.code = code
+
+
+def _receive_native_payment(gateway, body, csrf_token=None):
+    """Receive one full-balance payment using native auth and transaction locks.
+
+    Deterministic refusals before dispatch roll back and return a safe 422/403.
+    Any exception at or after dispatch rolls back and returns the generic
+    uncertain envelope, so the browser-wide pending marker is never left behind
+    for a write that may have landed.
+    """
+    _settings, view, _role = _write_authority(
+        gateway, PAYMENT_ROLE_CODES, csrf_token
+    )
+    try:
+        payload = finance_contract.validate_payment(body)
+    except finance_contract.FinanceContractError:
+        return _respond_error(gateway, HTTP_UNPROCESSABLE, VALIDATION_CODE)
+
+    if (
+        gateway.native_finance_payment_install_problem() is not None
+        or gateway.native_finance_can_write(finance_contract.PAYMENT_DOCTYPE) is not True
+        or gateway.native_finance_can_submit(finance_contract.PAYMENT_DOCTYPE) is not True
+        or gateway.native_finance_can_read_invoice(payload["invoice"]) is not True
+        or gateway.native_doctype_can_read(GL_ENTRY_DOCTYPE) is not True
+        or gateway.native_doctype_can_read(PAYMENT_LEDGER_DOCTYPE) is not True
+    ):
         gateway.deny()
 
-    return _perform(
-        gateway,
-        body,
-        csrf_token,
-        kind=finance_contract.PAYMENT_KIND,
-        allowed_codes=PAYMENT_ROLE_CODES,
-        validate=finance_contract.validate_payment,
-        read_detail=lambda gw, payload, settings: (
-            gw.native_finance_payment_detail(payload)
-        ),
-        problems=finance_contract.payment_problems,
-        expected=finance_contract.expected_payment,
-        prepare=_prepare_payment,
-        mutate=lambda gw, prepared: gw.create_native_payment_entry(prepared),
-        read_facts=lambda gw, reference, exp, baseline: (
-            gw.native_finance_payment_facts(reference, exp, baseline)
-        ),
-    )
+    actor = view.user
+    dispatched = False
+
+    def native_authority_holds():
+        return (
+            gateway.native_finance_can_write(finance_contract.PAYMENT_DOCTYPE) is True
+            and gateway.native_finance_can_submit(finance_contract.PAYMENT_DOCTYPE) is True
+            and gateway.native_finance_can_read_invoice(payload["invoice"]) is True
+            and gateway.native_doctype_can_read(GL_ENTRY_DOCTYPE) is True
+            and gateway.native_doctype_can_read(PAYMENT_LEDGER_DOCTYPE) is True
+        )
+
+    def reauthorize():
+        _settings, current_view, current_role = _write_authority(
+            gateway, PAYMENT_ROLE_CODES, csrf_token
+        )
+        if current_role not in PAYMENT_ROLE_CODES:
+            raise _Refused(HTTP_FORBIDDEN, DENIED_CODE)
+        return current_view.user
+
+    try:
+        # This preflight is read-only. The locked re-read and settlement facts
+        # below are authoritative; the preflight only gives a named refusal.
+        detail = gateway.shared_sit_finance_payment_detail(payload)
+        if detail is None:
+            return _locked_response(gateway)
+        refused = _refusal(
+            gateway, finance_contract.payment_problems(detail, payload)
+        )
+        if refused is not None:
+            return refused
+        prepared = _prepare_payment(detail, payload)
+        if finance_contract.prepared_problem(
+            finance_contract.PAYMENT_KIND, prepared
+        ) is not None:
+            return _respond_error(gateway, HTTP_REFUSED, VALIDATION_CODE)
+
+        lock_profile = gateway.finance_payment_lock_profile()
+        gateway.reset_native_read_snapshot()
+        gateway.lock_finance_invoice(payload["invoice"])
+        gateway.lock_finance_payment_ledger_ranges(
+            payload["invoice"], lock_profile
+        )
+        if reauthorize() != actor:
+            raise _Refused(HTTP_FORBIDDEN, DENIED_CODE)
+        if not native_authority_holds():
+            raise _Refused(HTTP_FORBIDDEN, DENIED_CODE)
+
+        current = gateway.shared_sit_finance_payment_detail(payload)
+        if current is None:
+            raise _Refused(HTTP_UNPROCESSABLE, VALIDATION_CODE)
+        if finance_contract.payment_problems(current, payload):
+            raise _Refused(HTTP_UNPROCESSABLE, VALIDATION_CODE)
+        expected = finance_contract.expected_payment(current, payload)
+        prepared = _prepare_payment(current, payload)
+        settlement = _prepare_locked_payment_settlement(
+            gateway, current, payload, prepared, finance_contract.PAYMENT_KIND
+        )
+        dispatched = True
+        reference = gateway.create_native_payment_entry(prepared)
+        if gateway.verify_full_payment_effects(reference, settlement) is not True:
+            raise patient_write.WriteUncertain()
+        gateway.commit()
+    except Exception as exc:
+        _rollback_or_raise(gateway)
+        if dispatched:
+            return _respond_error(gateway, HTTP_CONFLICT, UNCERTAIN_CODE)
+        if isinstance(exc, _Refused):
+            return _respond_error(gateway, exc.status, exc.code)
+        if isinstance(exc, finance_contract.FinanceTargetNotEligible):
+            return _respond_error(gateway, HTTP_UNPROCESSABLE, VALIDATION_CODE)
+        if gateway.is_native_permission_denial(exc):
+            raise
+        if isinstance(exc, (
+            patient_write.WriteLocked,
+            patient_write.WriteConflict,
+            patient_write.StoreUnavailable,
+            patient_write.WriteUncertain,
+        )):
+            return _locked_response(gateway)
+        return _respond_error(gateway, HTTP_CONFLICT, UNCERTAIN_CODE)
+
+    try:
+        gateway.strip_message_channels()
+        return gateway.respond_write(
+            HTTP_OK,
+            {
+                "status": RECEIVED_RESULT,
+                "payment": reference,
+                "invoice": payload["invoice"],
+                "outstanding": expected["outstanding_after"],
+            },
+        )
+    except Exception:
+        return _respond_error(gateway, HTTP_CONFLICT, UNCERTAIN_CODE)
+
+
+def receive_payment(gateway, body, csrf_token=None):
+    """Receive one payment against one submitted invoice."""
+    return _receive_native_payment(gateway, body, csrf_token)
 
 
 def acknowledge(gateway, body, csrf_token=None):

@@ -21,6 +21,8 @@ class Gateway:
         self.encounter = Doc(name="E1", appointment="A1", patient="P1")
         self.files = []
         self.frappe = self
+    def setting(self, key):
+        return None
 
     def linked_resolve(self, ref):
         if ref != "A1":
@@ -133,6 +135,14 @@ class LabReportsTests(unittest.TestCase):
         with self.assertRaises(PermissionError):
             lab_reports.upload(gateway, "A1", "report.pdf", b"%PDF-1.7")
         self.assertEqual(len(gateway.files), 1)
+
+    def test_queue_denial_does_not_insert_lab_attachment(self):
+        with patch("clinic_ui.endpoints.appointments.require_reception_mutation_scope",
+                   side_effect=PermissionError) as scope:
+            with self.assertRaises(PermissionError):
+                lab_reports.upload(self.g, "A1", "report.pdf", b"%PDF-1.7")
+        scope.assert_called_once_with(self.g, "A1", authorized_patient="P1")
+        self.assertEqual(self.g.files, [])
 
     def test_native_gateway_inserts_file_with_native_permissions(self):
         calls = []

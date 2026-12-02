@@ -20,6 +20,7 @@ import json
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
+from datetime import date
 
 from . import validation
 from .validation import (
@@ -114,6 +115,33 @@ def _require_canonical_annotation(value) -> str:
 
 
 @dataclass(frozen=True)
+class BeforeScope:
+    """Server-produced provenance; publication must independently reauthorize it."""
+    version: int
+    kind: str
+    clinic_date: str | None
+    company: str | None
+    def __post_init__(self) -> None:
+        if type(self.version) is not int or self.version != 1:
+            raise PublicationValidationError(SAFE_VALIDATION)
+        if self.kind == "REC":
+            if not isinstance(self.clinic_date, str):
+                raise PublicationValidationError(SAFE_VALIDATION)
+            try:
+                if date.fromisoformat(self.clinic_date).isoformat() != self.clinic_date:
+                    raise PublicationValidationError(SAFE_VALIDATION)
+            except ValueError:
+                raise PublicationValidationError(SAFE_VALIDATION) from None
+            require_reference(self.company)
+            if not self.company.isprintable():
+                raise PublicationValidationError(SAFE_VALIDATION)
+        elif self.kind == "non_REC":
+            _forbid(self.clinic_date)
+            _forbid(self.company)
+        else:
+            raise PublicationValidationError(SAFE_VALIDATION)
+
+@dataclass(frozen=True)
 class VisitBinding:
     """Server-derived ordinary-workflow snapshots, not authorization evidence."""
 
@@ -127,6 +155,8 @@ class VisitBinding:
     patient_creation: str
     encounter_creation: str | None
     grant_audit: str
+    before_scope: BeforeScope | None = None
+    doctor_practitioner: str | None = None
 
     def __post_init__(self) -> None:
         for value in (self.appointment, self.patient, self.body_area, self.viewpoint,
@@ -135,13 +165,23 @@ class VisitBinding:
             if not value.isprintable():
                 raise PublicationValidationError(SAFE_VALIDATION)
         if self.slot == "After":
-            for value in (self.encounter, self.encounter_creation):
+            _forbid(self.before_scope)
+            if self.doctor_practitioner is not None:
+                _forbid(self.encounter)
+                _forbid(self.encounter_creation)
+                references = (self.doctor_practitioner,)
+            else:
+                references = (self.encounter, self.encounter_creation)
+            for value in references:
                 require_reference(value)
                 if not value.isprintable():
                     raise PublicationValidationError(SAFE_VALIDATION)
         elif self.slot == "Before":
+            if self.before_scope is not None and type(self.before_scope) is not BeforeScope:
+                raise PublicationValidationError(SAFE_VALIDATION)
             _forbid(self.encounter)
             _forbid(self.encounter_creation)
+            _forbid(self.doctor_practitioner)
         else:
             raise PublicationValidationError(SAFE_VALIDATION)
 

@@ -21,7 +21,38 @@ def _deny():
     frappe.throw("Visit photo capture is not permitted", frappe.PermissionError)
 
 
-def check_visit_authority(binding):
+def _require_publication_scope(binding, appointment):
+    import os
+    scope = binding.before_scope
+    if scope is None:
+        conf = getattr(frappe, "conf", None)
+        enabled = conf.get("clinic_ui_production_read_enabled") if conf is not None else None
+        if (enabled is not None and enabled is not False) or "CLINIC_UI_PRODUCTION_MARKER_PATH" in os.environ:
+            _deny()
+        return
+    if scope.kind == "REC":
+        try:
+            from clinic_ui.endpoints.appointments import require_reception_worker_scope
+            from clinic_ui.runtime.frappe_gateway import Gateway
+            require_reception_worker_scope(Gateway(frappe), appointment, scope)
+        except Exception:
+            _deny()
+
+
+def _require_appointment_doctor(appointment, practitioner_name, user):
+    """Verify locked assignment and a current native practitioner/user mapping."""
+    from clinic_ui.runtime.frappe_gateway import Gateway
+
+    if not practitioner_name or getattr(appointment, "practitioner", None) != practitioner_name:
+        _deny()
+    practitioner = frappe.get_doc("Healthcare Practitioner", practitioner_name, for_update=True)
+    if (practitioner.name != practitioner_name or practitioner.user_id != user or
+        practitioner.status != "Active" or
+        Gateway(frappe).native_appointment_doctor_practitioner(user) != practitioner_name):
+        _deny()
+
+
+def check_visit_authority(binding, *, publication=False):
     """Check visit, encounter and grant under locks in caller's transaction.
 
     This is deliberately incomplete: caller must also lock and validate both
@@ -35,17 +66,25 @@ def check_visit_authority(binding):
         binding.appointment, binding.patient, binding.slot, binding.encounter,
         binding.encounter_creation, binding.appointment_creation,
         binding.patient_creation, binding.grant_audit,
+        doctor_practitioner=binding.doctor_practitioner,
+        publication_binding=binding if publication and binding.slot == "Before" else None,
     )
 
 
 def _check_visit_authority(appointment_name, patient, slot, encounter_name,
                            encounter_creation, appointment_creation, patient_creation,
-                           grant_audit):
+                           grant_audit, *, doctor_practitioner=None, publication_binding=None):
     """Shared authority checks using identities derived from native visit records."""
-    actor.require_visit_actor(doctor=slot == "After")
+    appointment_only = slot == "After" and encounter_name is None
+    if appointment_only:
+        if encounter_creation is not None or not doctor_practitioner:
+            _deny()
+        user = actor.require_visit_actor(doctor=True, enrolled_doctor=True)
+    else:
+        actor.require_visit_actor(doctor=slot == "After")
 
     encounter = None
-    if slot == "After":
+    if slot == "After" and not appointment_only:
         encounter = frappe.get_doc("Patient Encounter", encounter_name, for_update=True)
         if (encounter.name != encounter_name or
             str(encounter.creation) != encounter_creation or
@@ -61,12 +100,16 @@ def _check_visit_authority(appointment_name, patient, slot, encounter_name,
         not visit or visit.appointment_creation != appointment_creation or
         visit.patient_creation != patient_creation):
         _deny()
+    if publication_binding is not None:
+        _require_publication_scope(publication_binding, appointment)
+    if appointment_only:
+        _require_appointment_doctor(appointment, doctor_practitioner, user)
     if encounter and (
         not appointment.practitioner or not encounter.practitioner or
         encounter.practitioner != appointment.practitioner
     ):
         _deny()
-    if encounter and not state.has_checkin_witness(appointment_name, patient):
+    if slot == "After" and not state.has_checkin_witness(appointment_name, patient):
         _deny()
 
     audit = frappe.get_doc("Clinic Visit Photo Consent Audit", grant_audit, for_update=True)
@@ -130,9 +173,12 @@ def _verified_photo(operation_id, photo_name, binding):
     _require_native_read_for_verified_slot(binding.patient, photo, file, actor, site)
 
 
-def check_slot_availability(binding):
+def check_slot_availability(binding, *, publication=False):
     """Lock visit then slot rows; reject occupied or inconsistent pair metadata."""
-    check_visit_authority(binding)
+    if publication:
+        check_visit_authority(binding, publication=True)
+    else:
+        check_visit_authority(binding)
     current = frappe.db.get_value(
         SLOT, {"slot_key": slot_key(binding.appointment, binding.slot)},
         "name", for_update=True,

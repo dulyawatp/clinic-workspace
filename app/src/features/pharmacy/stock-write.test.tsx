@@ -44,15 +44,51 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-it("hides every stock form while the capabilities are read_only", async () => {
+const item = { name: "ITEM-1", item_code: "ITEM-1", item_name: "Fictional gauze", stock_uom: "Box",
+  is_stock_item: 1, has_batch_no: 0, disabled: 0 };
+
+async function searchItem(user: ReturnType<typeof userEvent.setup>) {
+  await user.type(await screen.findByRole("searchbox"), "ITEM-1");
+  await user.click(screen.getByRole("button", { name: "ค้นหา" }));
+}
+
+it("lets staff select an exact stock item when receipt posting is unavailable without posting", async () => {
   serve({ "read.patient": "enabled" });
+  const write = vi.fn();
+  server.use(
+    http.get("/api/resource/Item", ({ request }) => {
+      const params = new URL(request.url).searchParams;
+      expect(JSON.parse(params.get("filters")!)).toEqual({ is_stock_item: 1, disabled: 0 });
+      expect(JSON.parse(params.get("or_filters")!)).toEqual([
+        ["item_code", "like", "%ITEM-1%"], ["item_name", "like", "%ITEM-1%"],
+      ]);
+      return HttpResponse.json({ data: [item] });
+    }),
+    http.post(RECEIVE, write), http.post(ACK, write),
+  );
   renderWithFixtures(<PharmacyReceivePage />, {
     role: "PHA",
     sessionMode: "live",
     path: ROUTES.pharmacyReceive,
   });
-  await screen.findByTestId("pharmacy-receive");
+  const user = userEvent.setup();
+  await searchItem(user);
+  await user.click(await screen.findByRole("button", { name: /Fictional gauze.*ITEM-1/ }));
+  expect(screen.getByRole("status", { name: "สินค้าที่เลือก" })).toHaveTextContent(/Fictional gauze.*ITEM-1/);
+  expect(screen.getByText(/ยังบันทึกการรับสินค้าไม่ได้/)).toBeVisible();
   expect(screen.queryByTestId("stock-write-form")).toBeNull();
+  expect(write).not.toHaveBeenCalled();
+});
+
+it.each([200, 503])("separates an empty item search from unavailable results (HTTP %s)", async (status) => {
+  serve({});
+  server.use(http.get("/api/resource/Item", () => HttpResponse.json({ data: [] }, { status })));
+  renderWithFixtures(<PharmacyReceivePage />, { role: "PHA", sessionMode: "live", path: ROUTES.pharmacyReceive });
+  await searchItem(userEvent.setup());
+  const empty = "ไม่พบสินค้าที่ตรงกับการค้นหา";
+  const unavailable = "ค้นหาสินค้าไม่ได้ในขณะนี้";
+  expect(await screen.findByText(status === 200 ? empty : unavailable)).toBeVisible();
+  expect(screen.queryByText(status === 200 ? unavailable : empty)).not.toBeInTheDocument();
 });
 
 it("receives one line, acks once, and hides the native reference", async () => {
@@ -60,6 +96,7 @@ it("receives one line, acks once, and hides the native reference", async () => {
   const bodies: Record<string, unknown>[] = [];
   serve(ENABLED_STOCK);
   server.use(
+    http.get("/api/resource/Item", () => HttpResponse.json({ data: [item] })),
     http.post(RECEIVE, async ({ request }) => {
       bodies.push((await request.json()) as Record<string, unknown>);
       return HttpResponse.json({
@@ -83,8 +120,13 @@ it("receives one line, acks once, and hides the native reference", async () => {
     sessionMode: "live",
     path: ROUTES.pharmacyReceive,
   });
-  const form = await screen.findByTestId("stock-write-form");
-  await user.type(within(form).getByLabelText("รหัสสินค้า"), "ITEM-1");
+  expect(within(await screen.findByTestId("stock-write-form"))
+    .getByRole("button", { name: "ยืนยันรับสินค้า" })).toBeDisabled();
+  await searchItem(user);
+  await user.click(await screen.findByRole("button", { name: /Fictional gauze.*ITEM-1/ }));
+  expect(bodies).toHaveLength(0);
+  const form = screen.getByTestId("stock-write-form");
+  expect(within(form).getByLabelText("รหัสสินค้า")).toHaveValue("ITEM-1");
   await user.type(within(form).getByLabelText("จำนวน"), "4");
   await user.type(within(form).getByLabelText("คลัง"), "WH-1");
   await user.type(within(form).getByLabelText("ผู้จำหน่าย"), "SUP-1");
@@ -297,6 +339,7 @@ it("keeps the lock on an uncertain outcome and never retries", async () => {
   let calls = 0;
   serve(ENABLED_STOCK);
   server.use(
+    http.get("/api/resource/Item", () => HttpResponse.json({ data: [item] })),
     http.post(RECEIVE, () => {
       calls += 1;
       return HttpResponse.json(
@@ -311,8 +354,9 @@ it("keeps the lock on an uncertain outcome and never retries", async () => {
     sessionMode: "live",
     path: ROUTES.pharmacyReceive,
   });
-  const form = await screen.findByTestId("stock-write-form");
-  await user.type(within(form).getByLabelText("รหัสสินค้า"), "ITEM-1");
+  await searchItem(user);
+  await user.click(await screen.findByRole("button", { name: /Fictional gauze.*ITEM-1/ }));
+  const form = screen.getByTestId("stock-write-form");
   await user.type(within(form).getByLabelText("จำนวน"), "4");
   await user.type(within(form).getByLabelText("คลัง"), "WH-1");
   await user.type(within(form).getByLabelText("ผู้จำหน่าย"), "SUP-1");
@@ -325,6 +369,7 @@ it("keeps the lock on an uncertain outcome and never retries", async () => {
       /ผลลัพธ์ไม่แน่นอน ห้ามลองซ้ำ ให้ผู้ปฏิบัติงานตรวจสอบก่อน/,
     ),
   ).toBeTruthy();
+  expect(within(form).getByRole("button", { name: "ยืนยันรับสินค้า" })).toBeDisabled();
   await user.click(
     within(form).getByRole("button", { name: "ยืนยันรับสินค้า" }),
   );

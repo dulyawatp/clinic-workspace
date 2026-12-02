@@ -1,3 +1,4 @@
+import { webcrypto } from "node:crypto";
 import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { http, HttpResponse } from "msw";
@@ -6,6 +7,7 @@ import { ROUTES } from "../../app/routes";
 import { useSession } from "../../app/SessionProvider";
 import { SURFACE_ROUTES } from "../../app/surface-routes";
 import { LOCALE_KEY } from "../../i18n/locale-storage";
+import { installDialogMethods } from "../../test/dialog";
 import { server } from "../../test/msw/server";
 import { NATIVE_BOOTSTRAP, nativeSession } from "../../test/network-spy";
 import { renderWithDataRouter } from "../../test/render";
@@ -43,7 +45,10 @@ function SessionChange() {
 beforeEach(() => {
   localStorage.setItem(LOCALE_KEY, "en");
   vi.stubEnv("VITE_CLINIC_NATIVE", "1");
-  server.use(http.get(NATIVE_BOOTSTRAP, () => nativeSession("PHA")));
+  server.use(http.get(NATIVE_BOOTSTRAP, () => nativeSession("PHA")),
+    http.post("/api/method/clinic_ui.api.inventory.stock_item_setup_options", () => HttpResponse.json({
+      message: { item_groups: [], uoms: [], can_create: false, item_defaults: null, batch_tracking_available: false },
+    })));
 });
 
 afterEach(() => {
@@ -65,8 +70,261 @@ it.each([
   open(path);
   expect(await screen.findByRole("table", { name: caption })).toBeVisible();
   expect(screen.getByText("Demo data", { exact: true })).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Set up product" })).not.toBeInTheDocument();
   expect(fetchSpy.mock.calls.map(([url, options]) => [String(url), options?.method ?? "GET"]))
     .toEqual([["/api/session", "GET"]]);
+});
+
+const productAPI = "/api/method/clinic_ui.api.inventory.";
+function enrolledPharmacy() {
+  server.use(http.get(NATIVE_BOOTSTRAP, async () => {
+    const { message } = await nativeSession("PHA").json();
+    return HttpResponse.json({ message: { ...message, eligibleWorkspaces: ["PHA"] } });
+  }));
+}
+
+it("shows only one product setup after authorized options resolve, and restores focus when closed", async () => {
+  const restore = installDialogMethods();
+  try {
+    enrolledPharmacy();
+    rows("Item", []);
+    let release!: () => void;
+    const delayed = new Promise<void>((resolve) => { release = resolve; });
+    const requested = vi.fn();
+    server.use(http.post(`${productAPI}stock_item_setup_options`, async ({ request }) => {
+      requested(await request.json());
+      await delayed;
+      return HttpResponse.json({ message: { item_groups: ["Supplies"], uoms: ["Box"], can_create: true,
+        item_defaults: { is_stock_item: true, is_purchase_item: false, is_sales_item: true, has_batch_no: false,
+          has_expiry_date: false, shelf_life_in_days: 0 }, batch_tracking_available: true } });
+    }));
+    open(ROUTES.pharmacyItems);
+    await waitFor(() => expect(requested).toHaveBeenCalledOnce());
+    expect(screen.queryByRole("button", { name: "Set up product" })).not.toBeInTheDocument();
+    release();
+    const trigger = await screen.findByRole("button", { name: "Set up product" });
+    expect(requested).toHaveBeenCalledExactlyOnceWith({ unified: true });
+    expect(screen.getAllByRole("button", { name: "Set up product" })).toHaveLength(1);
+    expect(screen.queryByRole("button", { name: "New stock item" })).not.toBeInTheDocument();
+    const user = userEvent.setup();
+    await user.click(trigger);
+    const dialog = within(screen.getByRole("dialog", { name: "Set up product" }));
+    expect(dialog.queryByLabelText("Product use")).not.toBeInTheDocument();
+    expect(dialog.getByLabelText("Maintain Stock")).toBeChecked();
+    expect(dialog.getByLabelText("Allow Purchase")).not.toBeChecked();
+    expect(dialog.getByLabelText("Allow Sales")).toBeChecked();
+    expect(dialog.queryByLabelText(/selling price/i)).not.toBeInTheDocument();
+    await user.click(dialog.getByRole("button", { name: "Close" }));
+    expect(trigger).toHaveFocus();
+  } finally { restore(); }
+});
+
+it("exposes no setup action when unified create is denied", async () => {
+  enrolledPharmacy();
+  rows("Item", []);
+  const checked = vi.fn();
+  server.use(http.post(`${productAPI}stock_item_setup_options`, () => {
+    checked();
+    return HttpResponse.json({ message: { item_groups: ["Supplies"], uoms: ["Box"], can_create: false,
+      item_defaults: null, batch_tracking_available: false } });
+  }));
+  open(ROUTES.pharmacyItems);
+  await waitFor(() => expect(checked).toHaveBeenCalledOnce());
+  expect(screen.queryByRole("button", { name: "Set up product" })).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "New stock item" })).not.toBeInTheDocument();
+});
+
+const product = { code: "TEST-SUPPLY", name: "Fictional supply", group: "Supplies", uom: "Box" };
+const persistedItem = {
+  code: product.code, name: "Saved fictional supply", group: "Supplies", uom: "Box",
+  version: "saved-v1", can_edit_item: true, item_groups: ["Supplies", "Dressings"],
+  prices_available: true, prices_has_more: false, next_price_cursor: null as string | null,
+  prices: [{ id: "PRICE-SELL", version: "price-v1", price_list: "Clinic selling", currency: "THB", uom: "Box",
+    rate: 20, can_edit: true, selling: true, buying: false, valid_from: "2026-11-01", valid_upto: "2026-11-30" }],
+};
+
+it("adds a selling price later from the existing linked prices view", async () => {
+  const restore = installDialogMethods();
+  try {
+    vi.stubGlobal("crypto", webcrypto);
+    enrolledPharmacy();
+    let added = false;
+    const price = { item_code: product.code, price_list: "Clinic selling", price_list_rate: -2 };
+    const write = vi.fn();
+    rows("Item", [{ name: product.code, item_code: product.code, item_name: product.name, stock_uom: product.uom,
+      is_stock_item: 1, disabled: 0, has_batch_no: 0 }]);
+    server.use(
+      http.post(`${productAPI}product_detail`, () => HttpResponse.json({
+        message: { ...persistedItem, prices: added ? persistedItem.prices : [] },
+      })),
+      http.post(`${productAPI}stock_item_price_options`, async ({ request }) => {
+        expect(await request.json()).toEqual({ item_code: product.code });
+        return HttpResponse.json({ message: { price_lists: [{ name: price.price_list, currency: "THB" }], default_price_list: null } });
+      }),
+      http.post(`${productAPI}create_stock_item_price`, async ({ request }) => {
+        write(await request.json());
+        added = true;
+        return HttpResponse.json({ message: { ...price, item_price: "PRICE-SELL", currency: "THB" } });
+      }),
+    );
+    open(ROUTES.pharmacyItems);
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole("button", { name: "Edit item TEST-SUPPLY" }));
+    const editor = within(screen.getByRole("dialog", { name: "Edit item" }));
+    const name = await editor.findByLabelText("Product name");
+    await user.clear(name);
+    await user.type(name, "Unsaved item edit");
+    await user.click(await editor.findByRole("button", { name: "Add selling price" }));
+    expect(editor.getByLabelText("Price List")).toHaveValue("");
+    expect(editor.getByLabelText("Price List")).toHaveFocus();
+    await user.selectOptions(editor.getByLabelText("Price List"), price.price_list);
+    await user.type(editor.getByLabelText("Rate"), "-2");
+    await user.click(editor.getByRole("button", { name: "Save selling price" }));
+    expect(await editor.findByRole("button", { name: "Open price PRICE-SELL" })).toBeVisible();
+    expect(name).toHaveValue("Unsaved item edit");
+    expect(write).toHaveBeenCalledExactlyOnceWith(price);
+  } finally { restore(); vi.unstubAllGlobals(); }
+});
+
+it.each(["saved", "stale", "unknown", "rejected"] as const)("edits the same existing SKU without a price projection (%s)", async (outcome) => {
+  const restore = installDialogMethods();
+  const read = vi.fn();
+  const write = vi.fn();
+  const create = vi.fn();
+  const saved = { ...persistedItem, prices_available: false, prices: [] };
+  const next = { ...saved, name: "New item name", version: "saved-v2" };
+  let current = saved;
+  rows("Item", [{ name: "NATIVE-ID", item_code: product.code, item_name: saved.name, stock_uom: "Box",
+    is_stock_item: 1, disabled: 0, has_batch_no: 0 }]);
+  server.use(
+    http.post(`${productAPI}product_detail`, async ({ request }) => {
+      read(await request.json());
+      return HttpResponse.json({ message: current });
+    }),
+    http.post(`${productAPI}create_product`, create),
+    http.post(`${productAPI}update_product`, async ({ request }) => {
+      write(await request.json());
+      if (outcome === "unknown") { current = { ...saved, name: next.name }; return HttpResponse.error(); }
+      if (outcome === "stale") { current = next; return new HttpResponse(null, { status: 409 }); }
+      if (outcome === "rejected") return new HttpResponse(null, { status: 417 });
+      current = next;
+      return HttpResponse.json({ message: next });
+    }),
+  );
+  try {
+    open(ROUTES.pharmacyItems);
+    const user = userEvent.setup();
+    const edit = await screen.findByRole("button", { name: "Edit item TEST-SUPPLY" });
+    await user.click(edit);
+    const editor = within(screen.getByRole("dialog", { name: "Edit item" }));
+    const name = await editor.findByLabelText("Product name");
+    expect(name).toHaveValue(saved.name);
+    expect(editor.getByText("Linked prices couldn’t be loaded.")).toBeVisible();
+    expect(editor.queryByLabelText("Rate")).not.toBeInTheDocument();
+    expect(editor.queryByLabelText(/stock unit|quantity/i)).not.toBeInTheDocument();
+    await user.clear(name);
+    await user.type(name, next.name);
+    await user.click(editor.getByRole("button", { name: "Save item details" }));
+    if (outcome === "saved") {
+      expect(await editor.findByText("Item changes saved.")).toBeVisible();
+      await user.click(editor.getByRole("button", { name: "Close" }));
+      expect(edit).toHaveFocus();
+      await user.click(edit);
+      expect(await within(screen.getByRole("dialog", { name: "Edit item" })).findByLabelText("Product name")).toHaveValue(next.name);
+    } else {
+      const message = outcome === "stale" ? /changed since you opened it/i : outcome === "unknown"
+        ? /save couldn’t be confirmed/i : /changes weren’t saved/i;
+      expect(await editor.findByText(message)).toBeVisible();
+      expect(name).toHaveValue(next.name);
+      expect(editor.queryByText("Item changes saved.")).not.toBeInTheDocument();
+      if (outcome !== "rejected") {
+        expect(editor.getByRole("button", { name: "Save item details" })).toBeDisabled();
+        await user.click(editor.getByRole("button", { name: "Check saved item" }));
+        expect(await editor.findByText(outcome === "stale" ? /newer saved version/i : message)).toBeVisible();
+        expect(name).toHaveValue(next.name);
+        expect(editor.queryByText("Item changes saved.")).not.toBeInTheDocument();
+      }
+    }
+    expect(write).toHaveBeenCalledExactlyOnceWith({ code: product.code, version: saved.version, changes: { name: next.name } });
+    expect(read).toHaveBeenCalledWith({ code: product.code });
+    expect(create).not.toHaveBeenCalled();
+  } finally {
+    restore();
+    for (const key of Object.keys(localStorage).filter((key) => key.startsWith("clinic.product-edit.pending."))) localStorage.removeItem(key);
+  }
+});
+
+it.each(["saved", "stale", "unknown"] as const)("saves only the selected linked price on a later page (%s)", async (mode) => {
+  const restore = installDialogMethods();
+  const selected = { ...persistedItem.prices[0]!, id: "PRICE-SPECIAL", customer: "Example Customer", uom: null };
+  const other = { ...selected, id: "PRICE-READONLY", can_edit: false };
+  const initial = { ...persistedItem, prices_has_more: true, next_price_cursor: "page-2" };
+  let prices = [selected, other];
+  const update = vi.fn();
+  rows("Item", [{ name: "NATIVE-ID", item_code: product.code, item_name: initial.name, stock_uom: "Box",
+    is_stock_item: 1, disabled: 0, has_batch_no: 0 }]);
+  server.use(
+    http.post(`${productAPI}product_detail`, async ({ request }) => {
+      const body: unknown = await request.json();
+      if (typeof body === "object" && body !== null && "price_cursor" in body) {
+        expect(body).toEqual({ code: product.code, price_cursor: "page-2" });
+        return HttpResponse.json({ message: { ...persistedItem, prices } });
+      }
+      expect(body).toEqual({ code: product.code });
+      return HttpResponse.json({ message: initial });
+    }),
+    http.post(`${productAPI}update_product`, async ({ request }) => {
+      update(await request.json());
+      if (mode === "unknown") { prices = [other]; return HttpResponse.error(); }
+      prices = [other, { ...selected, rate: 24.125, version: "price-v2" }];
+      return mode === "stale" ? new HttpResponse(null, { status: 409 }) : HttpResponse.json({ message: initial });
+    }),
+  );
+  try {
+    open(ROUTES.pharmacyItems);
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole("button", { name: "Edit item TEST-SUPPLY" }));
+    const editor = within(screen.getByRole("dialog", { name: "Edit item" }));
+    const name = await editor.findByLabelText("Product name");
+    await user.clear(name);
+    await user.type(name, "Unsaved item name");
+    expect(editor.queryByLabelText("Rate")).not.toBeInTheDocument();
+    await user.click(editor.getByRole("button", { name: "Load more selling prices" }));
+    await user.click(await editor.findByRole("button", { name: "Open price PRICE-READONLY" }));
+    expect(editor.queryByRole("button", { name: "Save price" })).not.toBeInTheDocument();
+    await user.click(editor.getByRole("button", { name: "Back to item" }));
+    await user.click(editor.getByRole("button", { name: "Open price PRICE-SPECIAL" }));
+    const rate = editor.getByLabelText("Rate");
+    expect(editor.getByText("Example Customer")).toBeVisible();
+    expect(rate).toHaveValue(20);
+    await user.clear(rate);
+    await user.type(rate, "24.125");
+    await user.click(editor.getByRole("button", { name: "Save price" }));
+    if (mode === "saved") {
+      expect(await editor.findByText("Price saved.")).toBeVisible();
+      await user.click(editor.getByRole("button", { name: "Back to item" }));
+      expect(editor.getByLabelText("Product name")).toHaveValue("Unsaved item name");
+    } else {
+      await user.click(await editor.findByRole("button", { name: "Check saved price" }));
+      if (mode === "stale") expect(await editor.findByText(/newer saved version/)).toBeVisible();
+      else {
+        expect(await editor.findByText(/This price is not in the linked list/)).toBeVisible();
+        prices = [other, { ...selected, rate: 24.125 }];
+        await user.click(editor.getByRole("button", { name: "Check saved price" }));
+        expect(await editor.findByText(/No newer version of this price/)).toBeVisible();
+        prices = [other, { ...selected, rate: 24.125, version: "price-v2" }];
+        await user.click(editor.getByRole("button", { name: "Check saved price" }));
+        expect(await editor.findByText(/newer saved version/)).toBeVisible();
+      }
+      expect(rate).toHaveValue(24.125);
+      expect(editor.getByRole("button", { name: "Save price" })).toBeDisabled();
+      expect(editor.queryByText("Price saved.")).not.toBeInTheDocument();
+    }
+    expect(update).toHaveBeenCalledExactlyOnceWith({ code: product.code, price_id: selected.id, version: selected.version, changes: { rate: 24.125 } });
+  } finally {
+    restore();
+    for (const key of Object.keys(localStorage).filter((key) => key.startsWith("clinic.product-edit.pending."))) localStorage.removeItem(key);
+  }
 });
 
 it.each([
@@ -93,6 +351,7 @@ it("shows stock item master fields and never a fixture balance", async () => {
   for (const value of ["Normal saline 100 mL", "Bag", "Yes", "Enabled"]) {
     expect(row.getByText(value)).toBeVisible();
   }
+  expect(row.getByRole("button", { name: "Edit item NS-100ML" })).toBeVisible();
   expect(screen.queryByRole("columnheader", { name: "On hand" })).not.toBeInTheDocument();
   expect(screen.queryByText("Demo data", { exact: true })).not.toBeInTheDocument();
 });

@@ -2,6 +2,7 @@ import sys
 import types
 import unittest
 from datetime import datetime
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 
@@ -91,6 +92,31 @@ class ProductionLinkedTest(unittest.TestCase):
                  patch("clinic_ui.endpoints.production_read.patient_ref_key", return_value=b"key"):
                 with self.assertRaises(LinkedEncounterError):
                     read_context(self.gateway, "APT-1", "doctor@example.com", locked_appointment=locked)
+
+    def test_submit_identity_checks_locked_assignment_without_photo_or_patient_reference(self):
+        from clinic_ui.runtime.production_linked import _appointment_identity
+
+        actor = "doctor@example.com"
+        locked = SimpleNamespace(name="APT-1")
+        patient = SimpleNamespace(name="PAT-1", creation="created", check_permission=Mock())
+        practitioner = SimpleNamespace(
+            name="HP-1", user_id=actor, status="Active", check_permission=Mock(),
+        )
+        self.gateway._linked_context_from_doc.return_value = self.gateway.linked_context.return_value
+        self.gateway.frappe.get_doc.side_effect = [patient, practitioner, patient, practitioner]
+        self.witness.return_value = False
+        context, ref = _appointment_identity(
+            self.gateway, "APT-1", actor, locked_appointment=locked, need_patient_ref=False,
+        )
+        self.assertEqual(context, self.gateway.linked_context.return_value)
+        self.assertIsNone(ref)
+        practitioner.user_id = "different@example.com"
+        with self.assertRaises(ValueError):
+            _appointment_identity(
+                self.gateway, "APT-1", actor, locked_appointment=locked, need_patient_ref=False,
+            )
+        self.witness.assert_not_called()
+        self.gateway._production_encounter_patient_ref.assert_not_called()
 
     def test_locked_context_rejects_mismatched_appointment(self):
         from clinic_ui.endpoints.linked_encounter import LinkedEncounterError
@@ -237,13 +263,65 @@ class ProductionOpenTest(unittest.TestCase):
         self.assertEqual(result["medications"]["state"], "unavailable")
         self.gateway.linked_resolve.assert_not_called()
         self.witness.assert_called_once_with("APT-1", "PAT-1")
+    def test_charge_detail_uses_same_witness_and_exact_linked_projection(self):
+        from clinic_ui.endpoints import production_read
+        from clinic_ui.endpoints.linked_encounter import charge_detail_for_appointment
+        doc = types.SimpleNamespace(name="ENC-1", docstatus=0)
+        self.gateway._linked_doc = Mock(return_value=doc)
+        self.gateway._linked_medications = Mock(return_value={"state": "available", "complete": True, "items": [
+            {"id": "ROW-1", "medication": "MED-1", "drug_code": "ITEM-1", "supported": True},
+        ]})
+        self.gateway._linked_procedures = Mock(return_value={"state": "available", "complete": True, "items": []})
+        authorize = production_read.authorize_if_selected
+        with patch.object(production_read, "authorize_if_selected", side_effect=lambda *args, **kwargs:
+                          (None, self.gateway.current_session, "DOC") if kwargs.get("strict_selection")
+                          else authorize(*args, **kwargs)):
+            result = charge_detail_for_appointment(self.gateway, "APT-1")
+        self.assertEqual(result["encounter"], "ENC-1")
+        self.assertEqual(result["medications"]["items"][0]["id"], "ROW-1")
+        self.gateway.linked_find.assert_called_once_with(self.context)
+        self.witness.assert_called_once_with("APT-1", "PAT-1")
+    def test_charge_detail_denies_unwitnessed_visit_before_projection(self):
+        from clinic_ui.endpoints import production_read
+        from clinic_ui.endpoints.linked_encounter import LinkedEncounterError, charge_detail_for_appointment
+        self.witness.return_value = False
+        authorize = production_read.authorize_if_selected
+        with patch.object(production_read, "authorize_if_selected", side_effect=lambda *args, **kwargs:
+                          (None, self.gateway.current_session, "DOC") if kwargs.get("strict_selection")
+                          else authorize(*args, **kwargs)):
+            with self.assertRaises(LinkedEncounterError):
+                charge_detail_for_appointment(self.gateway, "APT-1")
+        self.gateway.linked_find.assert_not_called()
+        self.gateway.linked_project.assert_not_called()
+    def test_charge_detail_reads_closed_submitted_encounter(self):
+        from clinic_ui.endpoints import production_read
+        from clinic_ui.endpoints.linked_encounter import charge_detail_for_appointment
+        self.context["status"] = "Closed"
+        self.gateway.linked_find.return_value = {"id": "ENC-1", "modified": "v2", "docstatus": 1}
+        self.gateway._linked_doc = Mock(return_value=types.SimpleNamespace(name="ENC-1", docstatus=1))
+        self.gateway._linked_medications = Mock(return_value={"state": "available", "complete": True, "items": [
+            {"id": "ROW-1", "medication": "MED-1", "drug_code": "ITEM-1", "supported": True},
+        ]})
+        self.gateway._linked_procedures = Mock(return_value={"state": "available", "complete": True, "items": []})
+        authorize = production_read.authorize_if_selected
+        with patch.object(production_read, "authorize_if_selected", side_effect=lambda *args, **kwargs:
+                          (None, self.gateway.current_session, "DOC") if kwargs.get("strict_selection")
+                          else authorize(*args, **kwargs)):
+            result = charge_detail_for_appointment(self.gateway, "APT-1")
+        self.assertEqual(result["encounter"], "ENC-1")
+        self.assertEqual(result["medications"]["items"][0]["id"], "ROW-1")
+        self.gateway._linked_doc.assert_called_once_with(self.context, "ENC-1")
 
-    def test_closed_requires_existing_draft(self):
+    def test_closed_allows_existing_draft_or_read_only_submitted_encounter(self):
         from clinic_ui.endpoints.linked_encounter import LinkedEncounterError, open_for_appointment
         self.context["status"] = "Closed"
         result = open_for_appointment(self.gateway, "APT-1")
         self.assertEqual(result["context"]["patient"], self.ref)
-        for encounter in (None, {"id": "ENC-1", "modified": "v1", "docstatus": 1}):
+        self.gateway.linked_find.return_value = {"id": "ENC-1", "modified": "v2", "docstatus": 1}
+        submitted = open_for_appointment(self.gateway, "APT-1")
+        self.assertEqual(submitted["context"]["patient"], self.ref)
+        self.assertIs(submitted["can_issue"], False)
+        for encounter in (None, {"id": "ENC-1", "modified": "v1", "docstatus": 2}):
             self.gateway.linked_find.return_value = encounter
             with self.assertRaises(LinkedEncounterError):
                 open_for_appointment(self.gateway, "APT-1")
@@ -314,8 +392,32 @@ class LinkedContextProjectionTest(unittest.TestCase):
         from clinic_ui.runtime.production_linked import project_saved_draft
 
         frappe = Mock()
+        frappe.PermissionError = PermissionError
+        frappe.DoesNotExistError = KeyError
         gateway = Gateway(frappe)
-        gateway._linked_fields = Mock()
+        procedure_fields = {
+            "procedure": SimpleNamespace(
+                permlevel=0, fieldtype="Link", options="Clinical Procedure Template", reqd=1
+            ),
+            "no_of_sessions": SimpleNamespace(permlevel=0, fieldtype="Int", options=None),
+            "service_request": SimpleNamespace(permlevel=0, fieldtype="Data", options=None),
+        }
+        parent_meta = SimpleNamespace(
+            get_field=lambda field: (
+                SimpleNamespace(permlevel=0, fieldtype="Table", options="Procedure Prescription")
+                if field == "procedure_prescription"
+                else SimpleNamespace(permlevel=0, fieldtype="Data", options=None)
+            ),
+            get_permlevel_access=lambda *args, **kwargs: [0],
+            get_masked_fields=lambda: [],
+        )
+        child_meta = SimpleNamespace(
+            get_field=lambda field: procedure_fields[field],
+            get_permlevel_access=lambda *args, **kwargs: [0],
+            get_masked_fields=lambda: [],
+        )
+        gateway._linked_fields = Mock(side_effect=lambda doctype, *args, **kwargs:
+                                      parent_meta if doctype == "Patient Encounter" else child_meta)
         gateway._encounter_read_children = Mock(return_value=[])
         gateway._linked_medications = Mock(return_value={"state": "unavailable"})
         gateway._linked_notes = Mock(return_value={"state": "unavailable"})
@@ -323,10 +425,14 @@ class LinkedContextProjectionTest(unittest.TestCase):
         doc = Mock()
         doc.name, doc.appointment, doc.patient, doc.practitioner = "ENC-1", "APT-1", "PAT-1", "HP-1"
         doc.docstatus, doc.modified = 0, "v1"
+        doc.procedure_prescription = []
         result = project_saved_draft(gateway, context, "opaque", doc)
         self.assertEqual(result["encounter"]["modified"], "v1")
         self.assertEqual(result["context"]["patient"], "opaque")
         self.assertEqual(result["notes"]["state"], "unavailable")
+        self.assertEqual(result["procedures"], {
+            "state": "available", "items": [], "complete": True,
+        })
         doc.check_permission.assert_called_once_with("read")
         frappe.get_doc.assert_not_called()
 

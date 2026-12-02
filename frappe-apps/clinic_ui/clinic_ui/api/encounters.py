@@ -40,6 +40,35 @@ def open_for_appointment(appointment_ref=None, note_offset=0):
     return _linked_call(linked_encounter.open_for_appointment, appointment_ref, note_offset)
 
 
+@frappe.whitelist(methods=["GET"])
+def prescription_choices(appointment_ref=None, search="", medication=None):
+    return _linked_call(
+        linked_encounter.prescription_choices, appointment_ref, search, medication
+    )
+
+
+@frappe.whitelist(methods=["GET"])
+def procedure_choices(appointment_ref=None, search=""):
+    return _linked_call(
+        linked_encounter.procedure_choices, appointment_ref, search
+    )
+
+
+@frappe.whitelist(methods=["GET"])
+def open_billing_for_appointment(appointment_ref=None):
+    return _linked_call(linked_encounter.open_billing_for_appointment, appointment_ref)
+
+
+@frappe.whitelist(methods=["GET"])
+def billing_preview_for_appointment(appointment_ref=None):
+    return _linked_call(linked_encounter.billing_preview_for_appointment, appointment_ref)
+
+
+@frappe.whitelist(methods=["GET"])
+def charge_detail_for_appointment(appointment_ref=None):
+    return _linked_call(linked_encounter.charge_detail_for_appointment, appointment_ref)
+
+
 @frappe.whitelist(methods=["POST"])
 def save_linked(**form):
     return _linked_call(linked_encounter.save_linked, _body(form))
@@ -48,6 +77,11 @@ def save_linked(**form):
 @frappe.whitelist(methods=["POST"])
 def complete_linked(**form):
     return _linked_call(linked_encounter.complete_linked, _body(form))
+
+
+@frappe.whitelist(methods=["GET"])
+def linked_status(appointment_ref=None, encounter_id=None):
+    return _linked_call(linked_encounter.linked_status, appointment_ref, encounter_id)
 
 
 @frappe.whitelist(methods=["POST"])
@@ -70,3 +104,10 @@ def history_photo_appointment(encounter_id=None, patient_ref=None):
     from clinic_ui.runtime.production_read_gateway import history_photo_appointment as project
 
     return project(Gateway(), encounter_id, patient_ref)
+
+
+@frappe.whitelist(methods=["POST"])
+def history_notes(encounter_id=None, patient_ref=None, offset=0):
+    from clinic_ui.runtime.production_read_gateway import history_notes as project
+
+    return project(Gateway(), encounter_id, patient_ref, offset)

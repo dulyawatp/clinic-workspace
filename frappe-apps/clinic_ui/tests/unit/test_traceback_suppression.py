@@ -16,10 +16,12 @@ database or HTTP layer is claimed.
 import sys
 import types
 import unittest
+from unittest import mock
 
 from clinic_ui.runtime import traceback as traceback_module
 
 CLINIC_PATH = "/api/method/clinic_ui.api.patients.view"
+DIRECTORY_SEARCH_PATH = "/api/method/clinic_ui.api.directory.search_patients"
 
 
 class FakeFlags(types.SimpleNamespace):
@@ -46,9 +48,9 @@ class FakeResponse:
         self._body = value
 
 
-def install_fake_frappe(path=CLINIC_PATH, flags=None, cmd=None):
+def install_fake_frappe(path=CLINIC_PATH, flags=None, cmd=None, method="POST"):
     local = types.SimpleNamespace(
-        request=types.SimpleNamespace(path=path),
+        request=types.SimpleNamespace(path=path, method=method),
         flags=FakeFlags() if flags is None else flags,
     )
     module = types.SimpleNamespace(local=local)
@@ -297,6 +299,167 @@ class ErrorEnvelopeSanitizerTests(unittest.TestCase):
         self.response = FakeResponse(body, status=200)
         traceback_module.sanitize_api_error_response(response=self.response)
         self.assertEqual(self.response.get_data(as_text=True), body)
+
+    def test_directory_search_success_has_canonical_metadata_only(self):
+        self.local.request.path = DIRECTORY_SEARCH_PATH
+        self.local.flags.clinic_ui_directory_search_success = True
+        items = [
+            {"workspace_patient_id": "cpr1_opaque", "display_name": "Patient One"}
+        ]
+        self.response = FakeResponse(
+            self.json.dumps(
+                {
+                    "message": {"items": items, "has_more": True},
+                    "_server_messages": '["denied row"]',
+                    "_error_message": "denied row",
+                    "message_log": ["denied row"],
+                    "unknown": {"detail": "denied row"},
+                }
+            ),
+            status=200,
+        )
+        self.response.headers = {"Cache-Control": "no-store"}
+        traceback_module.sanitize_api_error_response(response=self.response)
+        self.assertEqual(
+            self.body(), {"message": {"items": items, "has_more": True}}
+        )
+        self.assertEqual(self.response.status_code, 200)
+        self.assertEqual(self.response.headers, {"Cache-Control": "no-store"})
+
+    def test_directory_search_success_does_not_scrub_unrelated_endpoint(self):
+        body = self.json.dumps(
+            {
+                "message": {"items": [], "has_more": False},
+                "_server_messages": '["unrelated"]',
+            }
+        )
+        self.response = FakeResponse(body, status=200)
+        self.local.request.path = DIRECTORY_SEARCH_PATH
+        self.local.request.path += "/"
+        traceback_module.sanitize_api_error_response(response=self.response)
+        self.assertEqual(self.response.get_data(as_text=True), body)
+
+    def test_marked_trailing_alias_uses_native_v2_data_envelope(self):
+        self.local.request.path = DIRECTORY_SEARCH_PATH.replace(
+            "/api/method/", "/api/v2/method/"
+        ) + "/"
+        self.local.flags.clinic_ui_directory_search_success = True
+        self.local.request.method = "POST"
+        self.response = FakeResponse(
+            self.json.dumps(
+                {
+                    "data": {"items": [], "has_more": False},
+                    "_server_messages": '["metadata"]',
+                    "messages": ["denied row"],
+                    "errors": [{"message": "denied row"}],
+                }
+            ),
+            status=200,
+        )
+        traceback_module.sanitize_api_error_response(response=self.response)
+        self.assertEqual(self.body(), {"data": {"items": [], "has_more": False}})
+
+    def test_mixed_native_envelopes_are_rejected_without_messages(self):
+        self.local.flags.clinic_ui_directory_search_success = True
+        self.response = FakeResponse(
+            self.json.dumps(
+                {
+                    "message": {"items": [], "has_more": False},
+                    "data": {"items": [], "has_more": False},
+                    "_server_messages": '["secret"]',
+                }
+            ),
+            status=200,
+        )
+        traceback_module.sanitize_api_error_response(response=self.response)
+        self.assertEqual(self.body(), {"code": "UPSTREAM_UNAVAILABLE"})
+        self.assertNotIn("secret", self.response.get_data(as_text=True))
+
+    def test_unmarked_search_looking_requests_are_untouched(self):
+        for path in (
+            DIRECTORY_SEARCH_PATH,
+            DIRECTORY_SEARCH_PATH + "/",
+            "/api/v2/method/clinic_ui.api.directory.search_patients/",
+        ):
+            with self.subTest(path=path):
+                self.local.request.path = path
+                self.local.flags.clinic_ui_directory_search_success = False
+                body = self.json.dumps(
+                    {
+                        "data": {"items": [], "has_more": False},
+                        "_server_messages": '["untouched"]',
+                    }
+                )
+                self.response = FakeResponse(body, status=200)
+                traceback_module.sanitize_api_error_response(response=self.response)
+                self.assertEqual(self.response.get_data(as_text=True), body)
+
+    def test_directory_search_errors_still_use_existing_error_sanitizer(self):
+        self.local.request.path = DIRECTORY_SEARCH_PATH
+        self.local.flags.clinic_ui_directory_search_success = True
+        self.response = FakeResponse(self.v1_body(), status=403)
+        traceback_module.sanitize_api_error_response(response=self.response)
+        self.assertEqual(self.body(), {"code": "FORBIDDEN"})
+
+    def test_actual_api_wrapper_sets_request_local_marker_only_after_success(self):
+        import importlib
+
+        flags = types.SimpleNamespace()
+        fake_frappe = types.SimpleNamespace(
+            whitelist=lambda **_kwargs: lambda function: function,
+            request=types.SimpleNamespace(
+                get_json=lambda silent: {"query": "name", "page": 0}
+            ),
+            local=types.SimpleNamespace(flags=flags),
+        )
+        module_name = "clinic_ui.api.directory"
+        previous_frappe = sys.modules.get("frappe")
+        previous_module = sys.modules.pop(module_name, None)
+        sys.modules["frappe"] = fake_frappe
+        try:
+            api = importlib.import_module(module_name)
+            with mock.patch.object(api, "Gateway", return_value=object()), mock.patch.object(
+                api.directory_endpoint,
+                "search_patients",
+                return_value={"items": [], "has_more": False},
+            ):
+                result = api.search_patients()
+            self.assertEqual(result, {"items": [], "has_more": False})
+            self.assertIs(flags.clinic_ui_directory_search_success, True)
+
+            flags.clinic_ui_directory_search_success = True
+            with mock.patch.object(api, "Gateway", return_value=object()), mock.patch.object(
+                api.directory_endpoint,
+                "search_patients",
+                side_effect=RuntimeError("projection failed"),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "projection failed"):
+                    api.search_patients()
+            self.assertIs(flags.clinic_ui_directory_search_success, False)
+        finally:
+            sys.modules.pop(module_name, None)
+            if previous_module is not None:
+                sys.modules[module_name] = previous_module
+            if previous_frappe is None:
+                sys.modules.pop("frappe", None)
+            else:
+                sys.modules["frappe"] = previous_frappe
+
+    def test_malformed_directory_search_success_is_non_sensitive_and_not_fabricated(self):
+        self.local.request.path = DIRECTORY_SEARCH_PATH
+        self.local.flags.clinic_ui_directory_search_success = True
+        self.response = FakeResponse(
+            self.json.dumps(
+                {
+                    "message": {"items": [{"unexpected": "secret"}], "has_more": True},
+                    "_server_messages": '["secret"]',
+                }
+            ),
+            status=200,
+        )
+        traceback_module.sanitize_api_error_response(response=self.response)
+        self.assertEqual(self.body(), {"code": "UPSTREAM_UNAVAILABLE"})
+        self.assertNotIn("secret", self.response.get_data(as_text=True))
 
     def test_uninitialised_request_is_not_claimed(self):
         body = self.v1_body()

@@ -301,6 +301,24 @@ def seed_hidden_winner(fake, request, *, state="SUBMITTED", reservation_key=None
 
 
 class SubmittedDurabilityTests(unittest.TestCase):
+    def test_visit_scope_roundtrip_and_canonical_tamper_rejected(self):
+        binding = contracts.VisitBinding(
+            appointment="APT", patient="PAT", slot="Before", encounter=None,
+            body_area="Arm", viewpoint="Front", appointment_creation="ac",
+            patient_creation="pc", encounter_creation=None, grant_audit="GRANT",
+            before_scope=contracts.BeforeScope(version=1, kind="REC",
+                                               clinic_date="2026-11-25", company="Clinic"),
+        )
+        request = contracts.SaveRequest(kind=contracts.VISIT_ORIGINAL_CREATE,
+            request_key="visit-scope-key-001", visit_binding=binding, image_bytes=PNG_1X1_BYTES)
+        with fake_frappe() as fake:
+            submitted = journal.stage_submission(request, actor=ACTOR, site=SITE)
+            self.assertEqual(journal.load_submission(submitted.id).request, request)
+            row = operation_rows(fake)[submitted.id]
+            row["visit_binding_json"] = row["visit_binding_json"].replace('"Clinic"', '"Other"')
+            with self.assertRaises(journal.JournalIntegrityError):
+                journal.load_submission(submitted.id)
+
     def test_visit_new_submission_callback_once_replay_never_notifies(self):
         binding = contracts.VisitBinding(
             appointment="APT", patient="PAT", slot="Before", encounter=None,
@@ -522,6 +540,14 @@ class SubmittedDurabilityTests(unittest.TestCase):
                     changed = replace(binding, slot="Before", encounter=None, encounter_creation=None)
                 elif field == "encounter":
                     changed = replace(binding, encounter="ENC-2")
+                elif field == "doctor_practitioner":
+                    changed = replace(binding, encounter=None, encounter_creation=None, doctor_practitioner="DR")
+                elif field == "before_scope":
+                    scope = contracts.BeforeScope(version=1, kind="REC",
+                                                  clinic_date="2026-11-25", company="Clinic")
+                    with self.subTest(field=field), self.assertRaises(contracts.PublicationValidationError):
+                        replace(binding, before_scope=scope)
+                    continue
                 else:
                     changed = replace(binding, **{field: getattr(binding, field) + "2"})
                 with self.subTest(field=field), self.assertRaises(journal.JournalConflict):
@@ -537,6 +563,27 @@ class SubmittedDurabilityTests(unittest.TestCase):
                 journal.load_submission(first.id)
             self.assertEqual(fake.db.commit_calls, 0)
             self.assertNotIn("File", fake.db.docs)
+    def test_visit_before_scope_change_conflicts_without_other_binding_changes(self):
+        from dataclasses import replace
+        binding = contracts.VisitBinding(
+            appointment="APT-1", patient="PAT-1", slot="Before", encounter=None,
+            body_area="Arm", viewpoint="Front", appointment_creation="ac",
+            patient_creation="pc", encounter_creation=None, grant_audit="AUDIT-1",
+        )
+        request = contracts.SaveRequest(
+            kind=contracts.VISIT_ORIGINAL_CREATE, request_key="visit-scope-key-002",
+            visit_binding=binding, image_bytes=PNG_1X1_BYTES,
+        )
+        scopes = (
+            contracts.BeforeScope(version=1, kind="REC", clinic_date="2026-11-25", company="Clinic"),
+            contracts.BeforeScope(version=1, kind="non_REC", clinic_date=None, company=None),
+        )
+        with fake_frappe():
+            journal.stage_submission(request, actor=ACTOR, site=SITE)
+            for scope in scopes:
+                changed = replace(request, visit_binding=replace(binding, before_scope=scope))
+                with self.subTest(scope=scope.kind), self.assertRaises(journal.JournalConflict):
+                    journal.stage_submission(changed, actor=ACTOR, site=SITE)
 
     def test_visit_rejects_mixed_and_noncanonical_stored_metadata(self):
         binding = contracts.VisitBinding(

@@ -17,6 +17,7 @@ import { coreData } from "../../fixtures/data";
 import { opsData } from "../../fixtures/data-ops";
 import { formatMoney } from "../../i18n/format";
 import { useLocale } from "../../i18n/LocaleProvider";
+import { nativeTransportEnabled } from "../../transport/native/flag";
 import { useOpsCopy } from "../operations/ops-copy";
 import {
   OpsNote,
@@ -25,6 +26,7 @@ import {
   useOpsFormat,
 } from "../operations/ops-ui";
 import { AdminMasterWriteForm } from "./admin-write";
+import { NativeAdminPage } from "./NativeAdminPage";
 
 const TABS = [
   { id: "types", th: "ประเภทนัด", en: "Appointment type" },
@@ -39,12 +41,23 @@ const TABS = [
 
 type TabId = (typeof TABS)[number]["id"];
 
+export function AdminClinicalPage() {
+  return nativeTransportEnabled() ? (
+    <NativeAdminPage surface="ADM-03" testId="admin-clinical">
+      <AdminMasterWriteForm masterType="procedure_template" />
+      <AdminMasterWriteForm masterType="practitioner" />
+    </NativeAdminPage>
+  ) : (
+    <FixtureAdminClinical />
+  );
+}
+
 /**
  * ADM-03 clinical masters. Every tab is a read-only sample master; the working
  * hours tab shows the same `hours()` source the availability helper validates
  * against, without an editor — schedule and hours writes have no contract here.
  */
-export function AdminClinicalPage() {
+function FixtureAdminClinical() {
   const { t } = useTranslation();
   const copy = useOpsCopy();
   const { locale } = useLocale();

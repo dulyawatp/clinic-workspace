@@ -34,7 +34,9 @@ import re
 from dataclasses import dataclass
 
 from clinic_ui.core import write_budgets
-from clinic_ui.core.policy import SUPPORTED_ROLE_CODES
+from clinic_ui.core.policy import (
+    PHARMACY_BATCH_CREATOR_ROLE, SUPPORTED_ROLE_CODES, is_pharmacy_batch_creator_role,
+)
 from clinic_ui.core.text import is_valid_text
 
 ADMIN_USER_KIND = "admin_user"
@@ -43,6 +45,16 @@ ADMIN_KINDS = (ADMIN_USER_KIND, ADMIN_MASTER_KIND)
 
 USER_DOCTYPE = "User"
 ROLE_DOCTYPE = "Role"
+PHARMACY_BATCH_CREATOR_ENABLED_KEY = "clinic_ui_receipt_batch_create_enabled"
+PHARMACY_BATCH_CREATOR_METADATA = {
+    "role_name": PHARMACY_BATCH_CREATOR_ROLE,
+    "is_custom": 1,
+    "disabled": 0,
+    "desk_access": 0,
+    "two_factor_auth": 0,
+    "home_page": None,
+    "restrict_to_domain": None,
+}
 # Review round 4: the installed User-roles child table is ``Has Role`` — the
 # ``User.roles`` field is a Table whose options are ``Has Role``, and every
 # installed User role row carries parenttype ``User`` / parentfield ``roles``.
@@ -331,7 +343,7 @@ def _mapped_roles(role_map, clinic_role_code):
         if not isinstance(role, str):
             return None
         name = role.strip()
-        if not name or name in roles:
+        if not name or name in roles or is_pharmacy_batch_creator_role(name):
             return None
         roles.append(name)
     return tuple(roles)
@@ -368,6 +380,83 @@ def role_problem(role_map, clinic_role_code):
         if role not in ASSIGNABLE_ROLES:
             return f"role {role} for {clinic_role_code} is not assignable"
     return None
+
+
+def batch_permission_rights(frappe):
+    checks = [
+        {field.get("fieldname") for field in frappe.get_meta(doctype, cached=False).fields
+         if field.get("fieldtype") == "Check"}
+        for doctype in ("DocPerm", "Custom DocPerm")
+    ]
+    if not checks[0].issubset(checks[1]):
+        raise ValueError("Custom DocPerm cannot preserve all stock permission flags")
+    return tuple(sorted((checks[1] | set(frappe.permissions.get_rights("Batch"))) - {"if_owner"}))
+
+
+def batch_permission_signature(row, rights):
+    """Role, permission level, owner scope, and all enabled native rights."""
+    return (
+        row.get("role"), row.get("permlevel"), row.get("if_owner"),
+        tuple(key for key in rights if row.get(key)),
+    )
+
+
+def _has_foreign_role_references(frappe, role):
+    for meta, parent_key in (("DocField", "parent"), ("Custom Field", "dt")):
+        links = frappe.get_all(
+            meta, filters={"fieldtype": "Link", "options": "Role"}, fields=[parent_key, "fieldname"],
+        )
+        for field in links:
+            doctype, key = field[parent_key], field["fieldname"]
+            if (doctype, key) in {("DocPerm", "role"), ("Custom DocPerm", "role"), ("Has Role", "role")}:
+                continue  # Checked against the closed set below.
+            if frappe.db.table_exists(doctype) and frappe.get_all(doctype, filters={key: role}, fields=["name"]):
+                return True
+    return False
+
+
+def pharmacy_batch_creator_ready(frappe):
+    """Validate reserved native metadata; raise on conflict, false if pending."""
+    role = PHARMACY_BATCH_CREATOR_ROLE
+    rights = batch_permission_rights(frappe)
+    role_rows = frappe.get_all("Role", filters={"name": role}, fields=["*"])
+    custom = frappe.get_all("Custom DocPerm", filters={"role": role}, fields=["*"])
+    assignments = frappe.get_all("Has Role", filters={"role": role}, fields=["parenttype", "parentfield"])
+    if (
+        len(role_rows) > 1 or len(custom) > 1
+        or frappe.get_all("DocPerm", filters={"role": role}, fields=["name"])
+        or any(row.get("parenttype") != "User" or row.get("parentfield") != "roles"
+               for row in assignments)
+        or (not custom and assignments)
+        or _has_foreign_role_references(frappe, role)
+    ):
+        raise ValueError("Conflicting Pharmacy Batch Creator privileges")
+    if role_rows:
+        row = role_rows[0]
+        if (
+            row.get("name") != role
+            or any((row.get(key) if value is not None else row.get(key) or None) != value
+                   for key, value in PHARMACY_BATCH_CREATOR_METADATA.items())
+            or any(row.get(field.get("fieldname")) for field in frappe.get_meta("Role", cached=False).fields
+                   if field.get("is_custom_field"))
+        ):
+            raise ValueError("Conflicting Pharmacy Batch Creator Role metadata")
+    if not custom:
+        return False
+    expected = (role, 0, 0, ("create",))
+    if (
+        not role_rows or custom[0].get("parent") != "Batch"
+        or batch_permission_signature(custom[0], rights) != expected
+        or any(custom[0].get(field.get("fieldname"))
+               for field in frappe.get_meta("Custom DocPerm", cached=False).fields
+               if field.get("is_custom_field"))
+    ):
+        raise ValueError("Conflicting Pharmacy Batch Creator permissions")
+    native_rows = frappe.get_meta("Batch", cached=False).permissions
+    if [batch_permission_signature(row, rights) for row in native_rows
+            if row.get("role") == role] != [expected]:
+        raise ValueError("Pharmacy Batch Creator is not effective as configured")
+    return True
 
 
 # -- strict request bodies -------------------------------------------------

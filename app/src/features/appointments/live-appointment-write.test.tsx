@@ -15,6 +15,7 @@ const VIEW = "/api/method/clinic_ui.api.appointments.view";
 const DIRECTORY = "/api/method/clinic_ui.api.directory.synthetic_patients";
 const BOOK = "/api/resource/Patient%20Appointment";
 const LINK = "/api/method/frappe.desk.search.search_link";
+const AVAILABILITY = "/api/method/healthcare.healthcare.doctype.patient_appointment.patient_appointment.get_availability_data";
 const RESCHEDULE = "/api/method/clinic_ui.api.appointments.reschedule";
 const CHECKIN = "/api/method/clinic_ui.api.appointments.checkin";
 const CANCEL = "/api/method/clinic_ui.api.appointments_cancel_write.cancel";
@@ -37,17 +38,23 @@ const DETAIL = {
 const bookingFields = [
   ["patient", "Patient", "ผู้ป่วย", "PAT-NATIVE", { status: "Active" }],
   ["company", "Company", "บริษัท", "Hospital Co", null],
-  ["department", "Medical Department", "แผนก", "General Medicine", null],
-  ["appointment_type", "Appointment Type", "ประเภทนัดหมาย", "Department Visit", { allow_booking_for: "Department" }],
+  ["department", "Medical Department", "แผนก (ไม่บังคับ)", "General Medicine", null],
+  ["practitioner", "Healthcare Practitioner", "แพทย์", "PRAC-NATIVE", { department: "General Medicine" }],
+  ["appointment_type", "Appointment Type", "ประเภทนัดหมาย", "Doctor Visit", { allow_booking_for: "Practitioner" }],
 ] as const;
 const nativeBooking = {
   patient: "PAT-NATIVE",
   company: "Hospital Co",
   department: "General Medicine",
-  appointment_type: "Department Visit",
-  appointment_for: "Department",
+  practitioner: "PRAC-NATIVE",
+  appointment_type: "Doctor Visit",
+  appointment_for: "Practitioner",
   appointment_date: "2026-11-25",
-  appointment_time: "10:15",
+  appointment_time: "10:15:00",
+  duration: 20,
+  service_unit: "Exam Room One",
+  appointment_based_on_check_in: 0,
+  add_video_conferencing: 0,
 };
 const nativeDoc = { ...nativeBooking, doctype: "Patient Appointment", name: "HLC-APP-0042", status: "Scheduled" };
 
@@ -63,6 +70,13 @@ function serveBooking() {
   server.use(
     http.get(LINK, ({ request }) => reply(Object.fromEntries(new URL(request.url).searchParams))),
     http.post(LINK, async ({ request }) => reply(await request.json() as Record<string, unknown>)),
+    http.post(AVAILABILITY, () => HttpResponse.json({
+      message: { slot_details: [{
+        avail_slot: [{ from_time: "10:15:00", to_time: "10:35:00" }],
+        appointments: [],
+        service_unit: "Exam Room One",
+      }] },
+    })),
   );
   return lookups;
 }
@@ -74,7 +88,8 @@ async function fillBooking(user: ReturnType<typeof userEvent.setup>) {
     await user.selectOptions(screen.getByRole("combobox", { name: label }), id);
   }
   await user.type(screen.getByLabelText("วันที่"), nativeBooking.appointment_date);
-  await user.type(screen.getByLabelText("เวลา"), nativeBooking.appointment_time);
+  const slot = await screen.findByRole("option", { name: "10:15–10:35 · Exam Room One" });
+  await user.selectOptions(screen.getByRole("combobox", { name: "เวลา" }), slot);
   return screen.getByRole("button", { name: "ยืนยันการจอง" });
 }
 

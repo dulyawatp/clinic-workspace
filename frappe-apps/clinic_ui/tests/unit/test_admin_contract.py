@@ -156,6 +156,15 @@ class InstallPreflightTests(unittest.TestCase):
 
 
 class RoleAllowlistTests(unittest.TestCase):
+    def test_pharmacy_batch_creator_is_not_a_mapping_or_generically_assignable(self):
+        role = "Clinic Pharmacy Batch Creator"
+        self.assertNotIn(role, contract.ASSIGNABLE_ROLES)
+        self.assertIsNone(contract.assignable_roles({"PHA": ("Stock Manager", role)}, "PHA"))
+        self.assertIsNotNone(contract.role_problem({"PHA": ("Stock Manager", role)}, "PHA"))
+        self.assertIsNotNone(contract.role_problem(
+            {"PHA": ("Stock Manager", "Purchase Master Manager")}, "PHA"
+        ))
+
     def test_a_mapped_assignable_role_is_accepted(self):
         self.assertIsNone(contract.role_problem(ROLE_MAP, "PHA"))
         self.assertEqual(

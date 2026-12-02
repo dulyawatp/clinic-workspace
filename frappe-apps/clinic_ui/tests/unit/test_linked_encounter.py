@@ -126,6 +126,61 @@ class LinkedEncounterTests(unittest.TestCase):
             with self.subTest(clinical=clinical), self.assertRaises(ValueError):
                 linked_encounter.save_linked(self.gateway, {"appointment_ref": "A1", "expected_version": None, "clinical": clinical})
 
+    def test_prescription_choices_are_bounded_and_use_linked_authority(self):
+        self.gateway.prescription_choices = Mock(return_value={
+            "items": [{"id": "FACIAL-SERUM", "label": "Fictional serum"}], "complete": True,
+        })
+        result = linked_encounter.prescription_choices(
+            self.gateway, "A1", "serum", "FICTIONAL-SKINCARE"
+        )
+        self.assertEqual(result, {
+            "items": [{"id": "FACIAL-SERUM", "label": "Fictional serum"}],
+            "complete": True,
+        })
+        self.gateway.prescription_choices.assert_called_once_with(
+            {"appointment": "A1", "patient": "P1", "practitioner": "DR1", "status": "Open"},
+            "serum", "FICTIONAL-SKINCARE",
+        )
+
+    def test_procedure_choices_are_bounded_and_appointment_scoped(self):
+        self.gateway.procedure_choices = Mock(return_value={
+            "items": [{"id": "FACIAL-PEEL", "label": "Fictional facial peel"}],
+            "complete": True,
+        })
+        result = linked_encounter.procedure_choices(self.gateway, "A1", "peel")
+        self.assertEqual(result["items"][0]["id"], "FACIAL-PEEL")
+        self.gateway.procedure_choices.assert_called_once_with(
+            {"appointment": "A1", "patient": "P1", "practitioner": "DR1", "status": "Open"},
+            "peel",
+        )
+
+    def test_procedure_payload_accepts_multiple_ids_and_rejects_invalid_rows(self):
+        self.gateway.save_enabled = True
+        procedures = ["FACIAL-PEEL", "LED-THERAPY"]
+        result = linked_encounter.save_linked(self.gateway, {
+            "appointment_ref": "A1", "expected_version": None,
+            "clinical": {"procedures": procedures},
+        })
+        self.assertEqual(self.gateway.calls[0][1]["procedures"], procedures)
+        for invalid in ("FACIAL-PEEL", ["", "LED-THERAPY"], ["x"] * 101):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                linked_encounter.save_linked(self.gateway, {
+                    "appointment_ref": "A1", "expected_version": None,
+                    "clinical": {"procedures": invalid},
+                })
+
+    def test_new_medication_rows_require_both_native_references(self):
+        for add in (
+            {"drug_code": "FACIAL-SERUM", "dosage": "DOS-1", "period": "PER-1", "dosage_form": "FORM-1"},
+            {"medication": "FICTIONAL-SKINCARE", "dosage": "DOS-1", "period": "PER-1", "dosage_form": "FORM-1"},
+        ):
+            with self.subTest(add=add), self.assertRaises(ValueError):
+                linked_encounter.save_linked(self.gateway, {
+                    "appointment_ref": "A1", "expected_version": None,
+                    "clinical": {"medications": {"add": [add], "edit": []}},
+                })
+        self.assertEqual(self.gateway.calls, [])
+
     def test_missing_ambiguous_and_failure_never_report_success(self):
         for error in (ValueError("missing"), ValueError("ambiguous"), RuntimeError("native failure")):
             gateway = Gateway()
@@ -143,6 +198,141 @@ class LinkedEncounterTests(unittest.TestCase):
 
 
 class NativeAdapterTests(unittest.TestCase):
+    def test_procedure_template_lookup_uses_installed_template_field_only(self):
+        template = SimpleNamespace(
+            template="Fictional facial peel", disabled=0, check_permission=Mock()
+        )
+        frappe = SimpleNamespace(
+            get_list=Mock(return_value=[{
+                "name": "FICTIONAL-PEEL", "template": "Fictional facial peel",
+            }]),
+            get_doc=Mock(return_value=template),
+            PermissionError=PermissionError,
+            DoesNotExistError=KeyError,
+        )
+        gateway = NativeGateway(frappe)
+        checked = []
+        template_fields = {
+            "template": SimpleNamespace(fieldtype="Data"),
+            "disabled": SimpleNamespace(fieldtype="Check"),
+        }
+        template_meta = SimpleNamespace(get_field=lambda name: template_fields.get(name))
+        gateway._linked_fields = Mock(side_effect=lambda doctype, fields, *args, **kwargs:
+                                      (checked.append((doctype, fields)), template_meta)[1])
+        result = gateway.procedure_choices({"appointment": "A1"}, "peel")
+        self.assertEqual(result["items"], [{
+            "id": "FICTIONAL-PEEL", "label": "Fictional facial peel",
+        }])
+        self.assertIn(("Clinical Procedure Template", ("template", "disabled")), checked)
+        self.assertEqual(frappe.get_list.call_args.kwargs["fields"], ["name", "template"])
+        self.assertIn("template", str(frappe.get_list.call_args.kwargs["or_filters"]))
+        self.assertNotIn("procedure_name", str(frappe.get_list.call_args))
+        template.check_permission.assert_called_once_with("read")
+
+    def test_procedure_schema_checks_writable_fields_separately_from_readonly_link(self):
+        gateway = NativeGateway(ModelFrappe())
+        calls = []
+        original = gateway._linked_fields
+        gateway._linked_fields = lambda *args, **kwargs: (
+            calls.append((args, kwargs)), original(*args, **kwargs)
+        )[1]
+        child = gateway._linked_procedure_schema("write")
+        self.assertEqual(child.get_field("procedure").options, "Clinical Procedure Template")
+        self.assertEqual(calls[1][0][1:3], (("procedure", "no_of_sessions"), "write"))
+        self.assertEqual(calls[2][0][1:3], (("service_request",), "read"))
+
+    def test_procedure_schema_drift_fails_closed(self):
+        frappe = ModelFrappe()
+        original_get_meta = frappe.get_meta
+
+        def drifted_meta(doctype):
+            meta = original_get_meta(doctype)
+            if doctype == "Procedure Prescription":
+                original_get_field = meta.get_field
+                meta.get_field = lambda name: (
+                    SimpleNamespace(permlevel=0, fieldtype="Link",
+                                    options="Clinical Procedure Template")
+                    if name == "service_request" else original_get_field(name)
+                )
+            return meta
+
+        frappe.get_meta = drifted_meta
+        gateway = NativeGateway(frappe)
+        with self.assertRaises(LinkedFieldAccessError):
+            gateway._linked_procedure_schema("write")
+
+    def test_procedure_projection_exposes_issued_boolean_not_service_request_name(self):
+        row = {"name": "PROC-ROW-1", "procedure": "FICTIONAL-PEEL",
+               "service_request": "SERVICE-REQUEST-PRIVATE"}
+        template = SimpleNamespace(check_permission=Mock())
+        gateway = NativeGateway(SimpleNamespace(
+            get_doc=Mock(return_value=template),
+            PermissionError=PermissionError,
+            DoesNotExistError=KeyError,
+        ))
+        gateway._linked_procedure_schema = Mock()
+        result = gateway._linked_procedures(SimpleNamespace(procedure_prescription=[row]))
+        self.assertEqual(result, {
+            "state": "available", "complete": True,
+            "items": [{"id": "PROC-ROW-1", "procedure": "FICTIONAL-PEEL", "issued": True}],
+        })
+
+    def test_procedure_projection_fails_closed_for_missing_or_duplicate_child_ids(self):
+        template = SimpleNamespace(check_permission=Mock())
+        gateway = NativeGateway(SimpleNamespace(
+            get_doc=Mock(return_value=template),
+            PermissionError=PermissionError,
+            DoesNotExistError=KeyError,
+        ))
+        gateway._linked_procedure_schema = Mock()
+        for rows in (
+            [{"name": "", "procedure": "FICTIONAL-PEEL", "service_request": None}],
+            [{"name": "P" * 257, "procedure": "FICTIONAL-PEEL", "service_request": None}],
+            [
+                {"name": "PROC-ROW-1", "procedure": "FICTIONAL-PEEL", "service_request": None},
+                {"name": "PROC-ROW-1", "procedure": "FICTIONAL-PEEL", "service_request": None},
+            ],
+        ):
+            with self.subTest(rows=rows):
+                result = gateway._linked_procedures(SimpleNamespace(procedure_prescription=rows))
+                self.assertEqual(result, {"state": "unavailable", "items": [], "complete": False})
+
+    def test_procedure_projection_fails_closed_for_invalid_native_metadata(self):
+        gateway = NativeGateway(SimpleNamespace(
+            PermissionError=PermissionError,
+            DoesNotExistError=KeyError,
+        ))
+        gateway._linked_procedure_schema = Mock(side_effect=AttributeError("schema drift"))
+        result = gateway._linked_procedures(SimpleNamespace(procedure_prescription=[]))
+        self.assertEqual(result, {"state": "unavailable", "items": [], "complete": False})
+
+    def test_procedure_append_revalidates_every_template_before_mutating(self):
+        templates = {
+            "FICTIONAL-PEEL": SimpleNamespace(disabled=0, check_permission=Mock()),
+            "FICTIONAL-LASER": SimpleNamespace(disabled=1, check_permission=Mock()),
+        }
+        gateway = NativeGateway(SimpleNamespace(
+            get_doc=lambda doctype, name: templates[name],
+            PermissionError=PermissionError,
+            DoesNotExistError=KeyError,
+        ))
+        gateway._linked_procedure_schema = Mock()
+        doc = SimpleNamespace(procedure_prescription=[])
+        doc.append = Mock(side_effect=lambda field, row: doc.procedure_prescription.append(row))
+        with self.assertRaises(ValueError):
+            gateway._apply_linked_procedures(
+                doc, ["FICTIONAL-PEEL", "FICTIONAL-LASER"]
+            )
+        self.assertEqual(doc.procedure_prescription, [])
+        templates["FICTIONAL-LASER"].disabled = 0
+        gateway._apply_linked_procedures(
+            doc, ["FICTIONAL-PEEL", "FICTIONAL-LASER"]
+        )
+        self.assertEqual(doc.procedure_prescription, [
+            {"procedure": "FICTIONAL-PEEL", "no_of_sessions": 1},
+            {"procedure": "FICTIONAL-LASER", "no_of_sessions": 1},
+        ])
+
     def test_existing_draft_preserves_orders_and_uses_native_save(self):
         doc = SimpleNamespace(name="E1", modified="v1", docstatus=0,
                               drug_prescription=[{"drug_code": "RX"}],
@@ -248,7 +438,24 @@ class ModelFrappe:
                                                 status="Open", procedure_template=None, therapy_type=None,
                                                 template_dt=None),
             ("Patient", "P1"): dict(name="P1"),
-            ("Item", "ITEM-1"): dict(name="ITEM-1"),
+            ("Item", "ITEM-1"): dict(name="ITEM-1", item_name="Fictional facial-care serum", disabled=0, is_stock_item=1),
+            ("Item", "FACIAL-SERUM"): dict(name="FACIAL-SERUM", item_name="Fictional facial serum", disabled=0, is_stock_item=1),
+            ("Item", "FICTIONAL-FACIAL-MASK"): dict(name="FICTIONAL-FACIAL-MASK", item_name="Fictional facial mask", disabled=0, is_stock_item=0),
+            ("Item", "FICTIONAL-DISABLED-CREAM"): dict(name="FICTIONAL-DISABLED-CREAM", item_name="Fictional disabled cream", disabled=1, is_stock_item=1),
+            ("Medication", "FICTIONAL-SKINCARE"): dict(
+                name="FICTIONAL-SKINCARE", generic_name="Fictional skincare serum",
+                disabled=0, is_orderable=1,
+                linked_items=[
+                    dict(parent="FICTIONAL-SKINCARE", parenttype="Medication",
+                         parentfield="linked_items", item="FACIAL-SERUM"),
+                    dict(parent="FICTIONAL-SKINCARE", parenttype="Medication",
+                         parentfield="linked_items", item="ITEM-1"),
+                    dict(parent="FICTIONAL-SKINCARE", parenttype="Medication",
+                         parentfield="linked_items", item="FICTIONAL-FACIAL-MASK"),
+                    dict(parent="FICTIONAL-SKINCARE", parenttype="Medication",
+                         parentfield="linked_items", item="FICTIONAL-DISABLED-CREAM"),
+                ],
+            ),
             ("Prescription Dosage", "DOS-1"): dict(name="DOS-1"),
             ("Prescription Dosage", "DOS-2"): dict(name="DOS-2"),
             ("Prescription Duration", "PER-1"): dict(name="PER-1"),
@@ -265,29 +472,63 @@ class ModelFrappe:
         return ModelDoc(self, doctype)
 
     def get_meta(self, doctype):
+        names = {
+            "Medication": ("generic_name", "disabled", "is_orderable", "linked_items"),
+            # Native child ownership columns are not configurable DocFields.
+            "Medication Linked Item": ("item",),
+            "Item": ("item_name", "disabled", "is_stock_item"),
+            "Patient Encounter": ("symptoms", "diagnosis", "drug_prescription",
+                                  "procedure_prescription", "submit_orders_on_save"),
+            "Procedure Prescription": ("procedure", "no_of_sessions", "service_request"),
+            "Clinical Procedure Template": ("template", "disabled"),
+        }.get(doctype, (
+            "drug_code", "drug_name", "dosage", "period", "dosage_form",
+            "medication", "medication_request", "update_schedule",
+            "comment", "interval", "interval_uom", "strength", "strength_uom",
+            "dosage_by_interval", "number_of_repeats_allowed", "intent", "priority",
+        ))
+        fieldtypes = {
+            "linked_items": "Table", "disabled": "Check", "is_orderable": "Check",
+            "generic_name": "Data", "item_name": "Data", "is_stock_item": "Check",
+            "template": "Data",
+            "parent": "Link", "parenttype": "Link", "parentfield": "Data", "item": "Link",
+            "drug_code": "Link", "medication": "Link", "dosage": "Link",
+            "period": "Link", "dosage_form": "Link",
+            "procedure": "Link", "no_of_sessions": "Int", "service_request": "Data",
+        }
+        options = {
+            "linked_items": "Medication Linked Item", "parent": "Medication",
+            "parenttype": "DocType", "item": "Item", "drug_code": "Item",
+            "medication": "Medication", "dosage": "Prescription Dosage",
+            "period": "Prescription Duration", "dosage_form": "Dosage Form",
+            "procedure": "Clinical Procedure Template",
+        }
         return SimpleNamespace(
-            fields=[SimpleNamespace(fieldname=name, fieldtype={
-                "drug_code": "Link", "dosage": "Link", "period": "Link", "dosage_form": "Link",
+            fields=[SimpleNamespace(fieldname=name, fieldtype=fieldtypes.get(name, {
                 "strength_uom": "Link", "intent": "Link", "priority": "Link",
                 "comment": "Small Text", "interval": "Int", "interval_uom": "Select",
                 "strength": "Float", "dosage_by_interval": "Check", "number_of_repeats_allowed": "Float",
                 "update_schedule": "Check",
-                }.get(name, "Data"), options={
-                    "drug_code": "Item", "dosage": "Prescription Dosage",
-                    "period": "Prescription Duration", "dosage_form": "Dosage Form",
+                }.get(name, "Data")), reqd=1 if name == "procedure" else 0,
+                options=options.get(name, {
                     "strength_uom": "UOM", "intent": "Code Value", "priority": "Code Value",
-                }.get(name)) for name in (
-                "drug_code", "drug_name", "dosage", "period", "dosage_form",
-                "medication", "medication_request", "update_schedule",
-                "comment", "interval", "interval_uom", "strength", "strength_uom",
-                "dosage_by_interval", "number_of_repeats_allowed", "intent", "priority",
-            )],
+                }.get(name))) for name in names],
             get_permlevel_access=lambda *a, **kw: [0],
             get_masked_fields=lambda: [],
-            get_field=lambda field: SimpleNamespace(permlevel=0, options={
+            get_field=lambda field: None if doctype == "Medication Linked Item" and field not in names else SimpleNamespace(permlevel=0, reqd=1 if field == "procedure" else 0,
+                fieldtype=fieldtypes.get(field, {
+                "symptoms": "Table", "diagnosis": "Table", "drug_prescription": "Table",
+                "procedure_prescription": "Table",
+            }.get(field)), options={
                 "symptoms": "Patient Encounter Symptom",
                 "diagnosis": "Patient Encounter Diagnosis",
                 "drug_prescription": "Drug Prescription",
+                "procedure_prescription": "Procedure Prescription",
+                "procedure": "Clinical Procedure Template",
+                "no_of_sessions": "Int",
+                "service_request": "Data",
+                "linked_items": "Medication Linked Item",
+                "item": "Item", "parent": "Medication", "parenttype": "DocType",
             }.get(field)),
         )
 
@@ -301,10 +542,22 @@ class ModelFrappe:
                 result.append({"name": name})
         return result[:limit_page_length]
 
-    def get_list(self, doctype, filters, fields, page_length, start=0, order_by=None):
+    def get_list(self, doctype, filters, fields, page_length, start=0, order_by=None, or_filters=None):
         if (doctype, "read") in self.denied:
             raise PermissionError("native denial")
-        return self.get_all(doctype, filters, fields, start + page_length)[start:]
+        rows = self.get_all(doctype, filters, fields, len(self.docs))
+        projected = []
+        for row in rows:
+            values = self.docs[(doctype, row["name"])]
+            if or_filters and not any(
+                values.get(condition[1]) == condition[3]
+                if len(condition) == 4 and condition[2] == "="
+                else condition[3].strip("%").casefold() in str(values.get(condition[1], "")).casefold()
+                for condition in or_filters
+            ):
+                continue
+            projected.append({field: values.get(field) for field in fields})
+        return projected[start:start + page_length]
 
     def request(self, function, *args):
         before = copy.deepcopy(self.docs)
@@ -316,6 +569,41 @@ class ModelFrappe:
 
 
 class NativeModelFlowTests(unittest.TestCase):
+    def test_uom_denial_exposes_only_authorized_read_only_identity(self):
+        self.request(linked_encounter.save_linked, {"appointment_ref": "A1", "expected_version": None,
+            "clinical": {"medications": {"add": [{"medication": "FICTIONAL-SKINCARE", "drug_code": "ITEM-1", "dosage": "DOS-1", "period": "PER-1", "dosage_form": "FORM-1"}], "edit": []}}})
+        row = self.frappe.docs[("Patient Encounter", "E1")]["drug_prescription"][0]
+        row.update(doctype="Drug Prescription", parent="E1", parenttype="Patient Encounter", parentfield="drug_prescription", strength_uom="UOM-1")
+        self.frappe.denied.add(("UOM", "read", "UOM-1"))
+        before = copy.deepcopy(self.frappe.docs)
+        result = self.request(linked_encounter.open_for_appointment, "A1")
+        self.assertEqual(result["medications"], {"state": "unavailable", "items": [], "complete": False,
+            "display_items": [{"id": "DRUG-1", "medication": "FICTIONAL-SKINCARE", "drug_code": "ITEM-1"}]})
+        self.assertEqual(before, self.frappe.docs)
+        rows = self.frappe.docs[("Patient Encounter", "E1")]["drug_prescription"]
+        rows.insert(0, dict(row, name="DRUG-2", strength_uom=None, comment="SECRET DETAIL"))
+        two = self.request(linked_encounter.open_for_appointment, "A1")["medications"]
+        self.assertEqual(two["display_items"], [
+            {"id": "DRUG-2", "medication": "FICTIONAL-SKINCARE", "drug_code": "ITEM-1"},
+            {"id": "DRUG-1", "medication": "FICTIONAL-SKINCARE", "drug_code": "ITEM-1"}])
+        self.assertNotIn("SECRET DETAIL", repr(two))
+        rows.pop(0)
+        strict = self.gateway._linked_medications(self.frappe.get_doc("Patient Encounter", "E1"))
+        self.assertEqual(strict, {"state": "unavailable", "items": [], "complete": False})
+        self.frappe.denied.add(("Prescription Dosage", "read", "DOS-1"))
+        self.assertEqual(self.request(linked_encounter.open_for_appointment, "A1")["medications"],
+                         {"state": "unavailable", "items": [], "complete": False})
+        self.frappe.denied.remove(("Prescription Dosage", "read", "DOS-1"))
+        row["drug_code"] = "FACIAL-SERUM"
+        links = self.frappe.docs[("Medication", "FICTIONAL-SKINCARE")]["linked_items"]
+        self.frappe.docs[("Medication", "FICTIONAL-SKINCARE")]["linked_items"] = []
+        self.assertEqual(self.request(linked_encounter.open_for_appointment, "A1")["medications"],
+                         {"state": "unavailable", "items": [], "complete": False})
+        row["drug_code"] = "ITEM-1"
+        self.frappe.docs[("Medication", "FICTIONAL-SKINCARE")]["linked_items"] = links
+        row["parent"] = "OTHER"
+        self.assertEqual(self.request(linked_encounter.open_for_appointment, "A1")["medications"],
+                         {"state": "unavailable", "items": [], "complete": False})
     def setUp(self):
         self.frappe = ModelFrappe()
         self.gateway = NativeGateway(self.frappe)
@@ -334,7 +622,7 @@ class NativeModelFlowTests(unittest.TestCase):
         return self.frappe.request(method, self.gateway, *args)
 
     def test_medications_add_edit_and_preserve_native_context(self):
-        medication = {"drug_code": "ITEM-1", "dosage": "DOS-1", "period": "PER-1", "dosage_form": "FORM-1"}
+        medication = {"medication": "FICTIONAL-SKINCARE", "drug_code": "ITEM-1", "dosage": "DOS-1", "period": "PER-1", "dosage_form": "FORM-1"}
         result = self.request(linked_encounter.save_linked, {
             "appointment_ref": "A1", "expected_version": None,
             "clinical": {"medications": {"add": [medication], "edit": []}}})
@@ -343,7 +631,7 @@ class NativeModelFlowTests(unittest.TestCase):
         self.assertEqual(row["drug_code"], "ITEM-1")
         self.assertTrue(row["supported"])
         self.assertEqual(self.frappe.docs[("Patient Encounter", "E1")]["submit_orders_on_save"], 0)
-        self.frappe.docs[("Patient Encounter", "E1")]["drug_prescription"][0]["medication"] = "HIDDEN-MED"
+        self.frappe.docs[("Patient Encounter", "E1")]["drug_prescription"][0]["medication"] = "FICTIONAL-SKINCARE"
         edit = {"id": "DRUG-1", "dosage": "DOS-2", "period": "PER-1", "dosage_form": "FORM-1"}
         with self.assertRaises(ValueError):
             self.request(linked_encounter.save_linked, {
@@ -353,15 +641,160 @@ class NativeModelFlowTests(unittest.TestCase):
             "appointment_ref": "A1", "expected_version": "1",
             "clinical": {"medications": {"add": [], "edit": [edit]}}})
         self.assertEqual(updated["medications"]["items"][0]["dosage"], "DOS-2")
-        self.assertEqual(self.frappe.docs[("Patient Encounter", "E1")]["drug_prescription"][0]["medication"], "HIDDEN-MED")
-        self.assertNotIn("HIDDEN-MED", repr(updated))
+        self.assertEqual(self.frappe.docs[("Patient Encounter", "E1")]["drug_prescription"][0]["medication"], "FICTIONAL-SKINCARE")
+        self.assertEqual(updated["medications"]["items"][0]["medication"], "FICTIONAL-SKINCARE")
         self.request(linked_encounter.save_linked, {
             "appointment_ref": "A1", "expected_version": "2", "clinical": {}})
         self.assertEqual(len(self.frappe.docs[("Patient Encounter", "E1")]["drug_prescription"]), 1)
 
+    def test_medication_choices_are_orderable_and_linked_stock_only(self):
+        choices = self.gateway.prescription_choices(
+            {"appointment": "A1", "patient": "P1", "practitioner": "DR1"},
+            "", None,
+        )
+        self.assertEqual(choices, {
+            "items": [{"id": "FICTIONAL-SKINCARE", "label": "Fictional skincare serum"}],
+            "complete": True,
+        })
+        linked = self.gateway.prescription_choices(
+            {"appointment": "A1", "patient": "P1", "practitioner": "DR1"},
+            "", "FICTIONAL-SKINCARE",
+        )
+        self.assertEqual({item["id"] for item in linked["items"]}, {"FACIAL-SERUM", "ITEM-1"})
+        self.frappe.docs[("Medication", "FICTIONAL-SKINCARE")]["linked_items"].append(
+            dict(parent="OTHER-MEDICATION", parenttype="Medication",
+                 parentfield="linked_items", item="FACIAL-SERUM")
+        )
+        self.assertEqual(len(linked["items"]), 2)
+
+    def test_prescription_choice_pages_are_bounded_and_report_completeness(self):
+        for index in range(21):
+            name = f"FICTIONAL-FACE-CARE-{index:02d}"
+            self.frappe.docs[("Medication", name)] = {
+                "name": name, "generic_name": f"Fictional aesthetic treatment {index:02d}",
+                "disabled": 0, "is_orderable": 1, "linked_items": [],
+            }
+        choices = self.gateway.prescription_choices(
+            {"appointment": "A1", "patient": "P1", "practitioner": "DR1"},
+            "Fictional aesthetic treatment", None,
+        )
+        self.assertEqual(len(choices["items"]), 20)
+        self.assertFalse(choices["complete"])
+
+    def test_duplicate_link_rows_produce_one_choice_and_one_valid_pair(self):
+        medication = self.frappe.docs[("Medication", "FICTIONAL-SKINCARE")]
+        medication["linked_items"].append(dict(
+            parent="FICTIONAL-SKINCARE", parenttype="Medication",
+            parentfield="linked_items", item="ITEM-1",
+        ))
+        choices = self.gateway.prescription_choices(
+            {"appointment": "A1", "patient": "P1", "practitioner": "DR1"},
+            "", "FICTIONAL-SKINCARE",
+        )
+        self.assertEqual(
+            [row["id"] for row in choices["items"]].count("ITEM-1"), 1
+        )
+        saved = self.request(linked_encounter.save_linked, {
+            "appointment_ref": "A1", "expected_version": None,
+            "clinical": {"medications": {"add": [{
+                "medication": "FICTIONAL-SKINCARE", "drug_code": "ITEM-1",
+                "dosage": "DOS-1", "period": "PER-1", "dosage_form": "FORM-1",
+            }], "edit": []}},
+        })
+        self.assertEqual(saved["medications"]["items"][0]["medication"], "FICTIONAL-SKINCARE")
+
+    def test_linked_item_lookup_stops_after_21_distinct_eligible_matches(self):
+        rows = []
+        for index in range(24):
+            name = f"FICTIONAL-SKIN-ITEM-{index:02d}"
+            self.frappe.docs[("Item", name)] = {
+                "name": name, "item_name": f"Fictional skincare item {index:02d}",
+                "disabled": 0, "is_stock_item": 1,
+            }
+            rows.append(dict(parent="FICTIONAL-SKINCARE", parenttype="Medication",
+                             parentfield="linked_items", item=name))
+        rows.extend(rows[:3])
+        self.frappe.docs[("Medication", "FICTIONAL-SKINCARE")]["linked_items"] = rows
+        original_get_doc = self.frappe.get_doc
+        item_reads = []
+
+        def counted_get_doc(doctype, name):
+            if doctype == "Item" and name.startswith("FICTIONAL-SKIN-ITEM-"):
+                item_reads.append(name)
+            return original_get_doc(doctype, name)
+
+        self.frappe.get_doc = counted_get_doc
+        choices = self.gateway.prescription_choices(
+            {"appointment": "A1", "patient": "P1", "practitioner": "DR1"},
+            "", "FICTIONAL-SKINCARE",
+        )
+        self.assertEqual(len(choices["items"]), 20)
+        self.assertFalse(choices["complete"])
+        self.assertEqual(len(item_reads), 21)
+        self.assertEqual(len(set(item_reads)), 21)
+
+    def test_two_additions_save_together_and_invalid_pair_rolls_back(self):
+        operations = {"add": [
+            {"medication": "FICTIONAL-SKINCARE", "drug_code": "FACIAL-SERUM",
+             "dosage": "DOS-1", "period": "PER-1", "dosage_form": "FORM-1"},
+            {"medication": "FICTIONAL-SKINCARE", "drug_code": "ITEM-1",
+             "dosage": "DOS-2", "period": "PER-1", "dosage_form": "FORM-1"},
+        ], "edit": []}
+        result = self.request(linked_encounter.save_linked, {
+            "appointment_ref": "A1", "expected_version": None,
+            "clinical": {"medications": operations},
+        })
+        self.assertEqual(len(result["medications"]["items"]), 2)
+        before = copy.deepcopy(self.frappe.docs)
+        operations["add"][0]["drug_code"] = "FICTIONAL-UNLINKED-CREAM"
+        with self.assertRaises(ValueError):
+            self.request(linked_encounter.save_linked, {
+                "appointment_ref": "A1", "expected_version": "1",
+                "clinical": {"medications": operations},
+            })
+        self.assertEqual(self.frappe.docs, before)
+
+    def test_legacy_drug_code_only_rows_are_not_rewritten(self):
+        self.frappe.docs[("Patient Encounter", "E-LEGACY")] = {
+            "name": "E-LEGACY", "modified": "v1", "docstatus": 0,
+            "appointment": "A1", "patient": "P1", "practitioner": "DR1",
+            "symptoms": [], "diagnosis": [],
+            "drug_prescription": [{"name": "LEGACY-RX", "drug_code": "ITEM-1",
+                                   "dosage": "DOS-1", "period": "PER-1",
+                                   "dosage_form": "FORM-1"}],
+            "submit_orders_on_save": 0,
+        }
+        encounter = {"id": "E-LEGACY", "modified": "v1", "docstatus": 0}
+        projected = self.gateway.linked_project(
+            self.gateway.linked_context("A1"), encounter
+        )
+        self.assertIsNone(projected["medications"]["items"][0]["medication"])
+        self.assertEqual(
+            self.frappe.docs[("Patient Encounter", "E-LEGACY")]["drug_prescription"][0]["drug_code"],
+            "ITEM-1",
+        )
+
+    def test_removed_medication_item_link_blocks_issue(self):
+        saved = self.request(linked_encounter.save_linked, {
+            "appointment_ref": "A1", "expected_version": None,
+            "clinical": {"medications": {"add": [{
+                "medication": "FICTIONAL-SKINCARE", "drug_code": "ITEM-1",
+                "dosage": "DOS-1", "period": "PER-1", "dosage_form": "FORM-1",
+            }], "edit": []}},
+        })
+        self.frappe.docs[("Medication", "FICTIONAL-SKINCARE")]["linked_items"] = []
+        before = copy.deepcopy(self.frappe.docs)
+        with self.assertRaises(ValueError):
+            self.request(linked_encounter.complete_linked, {
+                "appointment_ref": "A1", "encounter_id": saved["encounter"]["id"],
+                "expected_version": saved["encounter"]["modified"],
+            })
+        self.assertEqual(self.frappe.docs, before)
+        self.assertEqual(self.frappe.docs[("Patient Encounter", "E1")]["docstatus"], 0)
+
     def test_medication_edit_refuses_issued_or_forged_or_item_override(self):
         self.request(linked_encounter.save_linked, {"appointment_ref": "A1", "expected_version": None,
-            "clinical": {"medications": {"add": [{"drug_code": "ITEM-1", "dosage": "DOS-1", "period": "PER-1", "dosage_form": "FORM-1"}], "edit": []}}})
+            "clinical": {"medications": {"add": [{"medication": "FICTIONAL-SKINCARE", "drug_code": "ITEM-1", "dosage": "DOS-1", "period": "PER-1", "dosage_form": "FORM-1"}], "edit": []}}})
         before = copy.deepcopy(self.frappe.docs)
         for edit in (
             {"id": "OTHER", "dosage": "DOS-2", "period": "PER-1", "dosage_form": "FORM-1"},
@@ -390,11 +823,11 @@ class NativeModelFlowTests(unittest.TestCase):
         self.frappe.get_meta = meta
         with self.assertRaises(ValueError):
             self.request(linked_encounter.save_linked, {"appointment_ref": "A1", "expected_version": None,
-                "clinical": {"medications": {"add": [{"drug_code": "ITEM-1", "dosage": "DOS-1", "period": "PER-1", "dosage_form": "FORM-1"}], "edit": []}}})
+                "clinical": {"medications": {"add": [{"medication": "FICTIONAL-SKINCARE", "drug_code": "ITEM-1", "dosage": "DOS-1", "period": "PER-1", "dosage_form": "FORM-1"}], "edit": []}}})
 
     def test_medication_preserves_unsupported_desk_rows_and_rejects_edits(self):
         self.request(linked_encounter.save_linked, {"appointment_ref": "A1", "expected_version": None,
-            "clinical": {"medications": {"add": [{"drug_code": "ITEM-1", "dosage": "DOS-1", "period": "PER-1", "dosage_form": "FORM-1"}], "edit": []}}})
+            "clinical": {"medications": {"add": [{"medication": "FICTIONAL-SKINCARE", "drug_code": "ITEM-1", "dosage": "DOS-1", "period": "PER-1", "dosage_form": "FORM-1"}], "edit": []}}})
         row = self.frappe.docs[("Patient Encounter", "E1")]["drug_prescription"][0]
         row["interval"] = 6
         result = self.request(linked_encounter.open_for_appointment, "A1")
@@ -413,11 +846,11 @@ class NativeModelFlowTests(unittest.TestCase):
         before = copy.deepcopy(self.frappe.docs)
         with self.assertRaises(PermissionError):
             self.request(linked_encounter.save_linked, {"appointment_ref": "A1", "expected_version": None,
-                "clinical": {"medications": {"add": [{"drug_code": "ITEM-1", "dosage": "DOS-1", "period": "PER-1", "dosage_form": "FORM-1"}], "edit": []}}})
+                "clinical": {"medications": {"add": [{"medication": "FICTIONAL-SKINCARE", "drug_code": "ITEM-1", "dosage": "DOS-1", "period": "PER-1", "dosage_form": "FORM-1"}], "edit": []}}})
         self.assertEqual(self.frappe.docs, before)
         with self.assertRaises(ValueError):
             self.request(linked_encounter.save_linked, {"appointment_ref": "A1", "expected_version": None,
-                "clinical": {"medications": {"add": [{"drug_code": "ITEM-1", "dosage": "DOS-1", "period": "PER-1", "dosage_form": "FORM-1", "medication": "HIDDEN"}], "edit": []}}})
+                "clinical": {"medications": {"add": [{"medication": "FICTIONAL-SKINCARE", "drug_code": "ITEM-1", "dosage": "DOS-1", "period": "PER-1", "dosage_form": "FORM-1", "extra": "HIDDEN"}], "edit": []}}})
 
     def test_medication_edit_requires_persisted_draft(self):
         with self.assertRaises(ValueError):
@@ -427,7 +860,7 @@ class NativeModelFlowTests(unittest.TestCase):
 
     def test_medication_hidden_field_returns_unavailable_without_values(self):
         self.request(linked_encounter.save_linked, {"appointment_ref": "A1", "expected_version": None,
-            "clinical": {"medications": {"add": [{"drug_code": "ITEM-1", "dosage": "DOS-1", "period": "PER-1", "dosage_form": "FORM-1"}], "edit": []}}})
+            "clinical": {"medications": {"add": [{"medication": "FICTIONAL-SKINCARE", "drug_code": "ITEM-1", "dosage": "DOS-1", "period": "PER-1", "dosage_form": "FORM-1"}], "edit": []}}})
         original = self.gateway._linked_fields
         def fields(doctype, *args, **kwargs):
             if doctype == "Drug Prescription":
@@ -441,7 +874,7 @@ class NativeModelFlowTests(unittest.TestCase):
     def test_denied_medication_master_hides_section_and_blocks_edit(self):
         self.request(linked_encounter.save_linked, {"appointment_ref": "A1", "expected_version": None,
             "clinical": {"symptoms": ["Pain"], "note": {"id": None, "modified": None, "text": "note"},
-                         "medications": {"add": [{"drug_code": "ITEM-1", "dosage": "DOS-1", "period": "PER-1", "dosage_form": "FORM-1"}], "edit": []}}})
+                         "medications": {"add": [{"medication": "FICTIONAL-SKINCARE", "drug_code": "ITEM-1", "dosage": "DOS-1", "period": "PER-1", "dosage_form": "FORM-1"}], "edit": []}}})
         self.frappe.denied.add(("Item", "read", "ITEM-1"))
         result = self.request(linked_encounter.open_for_appointment, "A1")
         self.assertEqual(result["medications"], {"state": "unavailable", "items": [], "complete": False})
@@ -455,7 +888,7 @@ class NativeModelFlowTests(unittest.TestCase):
 
     def test_denied_request_and_detail_links_hide_medications(self):
         self.request(linked_encounter.save_linked, {"appointment_ref": "A1", "expected_version": None,
-            "clinical": {"medications": {"add": [{"drug_code": "ITEM-1", "dosage": "DOS-1", "period": "PER-1", "dosage_form": "FORM-1"}], "edit": []}}})
+            "clinical": {"medications": {"add": [{"medication": "FICTIONAL-SKINCARE", "drug_code": "ITEM-1", "dosage": "DOS-1", "period": "PER-1", "dosage_form": "FORM-1"}], "edit": []}}})
         row = self.frappe.docs[("Patient Encounter", "E1")]["drug_prescription"][0]
         for field, value, doctype in (("medication_request", "REQ-1", "Medication Request"),
                                       ("strength_uom", "UOM-1", "UOM"),
@@ -472,7 +905,7 @@ class NativeModelFlowTests(unittest.TestCase):
 
     def test_denied_standard_links_hide_medications(self):
         self.request(linked_encounter.save_linked, {"appointment_ref": "A1", "expected_version": None,
-            "clinical": {"medications": {"add": [{"drug_code": "ITEM-1", "dosage": "DOS-1", "period": "PER-1", "dosage_form": "FORM-1"}], "edit": []}}})
+            "clinical": {"medications": {"add": [{"medication": "FICTIONAL-SKINCARE", "drug_code": "ITEM-1", "dosage": "DOS-1", "period": "PER-1", "dosage_form": "FORM-1"}], "edit": []}}})
         for doctype, name in (("Prescription Dosage", "DOS-1"), ("Prescription Duration", "PER-1"), ("Dosage Form", "FORM-1")):
             self.frappe.denied.add((doctype, "read", name))
             with self.subTest(doctype=doctype):
@@ -483,7 +916,7 @@ class NativeModelFlowTests(unittest.TestCase):
 
     def test_derived_drug_name_is_not_projected(self):
         self.request(linked_encounter.save_linked, {"appointment_ref": "A1", "expected_version": None,
-            "clinical": {"medications": {"add": [{"drug_code": "ITEM-1", "dosage": "DOS-1", "period": "PER-1", "dosage_form": "FORM-1"}], "edit": []}}})
+            "clinical": {"medications": {"add": [{"medication": "FICTIONAL-SKINCARE", "drug_code": "ITEM-1", "dosage": "DOS-1", "period": "PER-1", "dosage_form": "FORM-1"}], "edit": []}}})
         self.frappe.docs[("Patient Encounter", "E1")]["drug_prescription"][0]["drug_name"] = "SECRET NAME"
         result = self.request(linked_encounter.open_for_appointment, "A1")
         self.assertNotIn("SECRET NAME", repr(result))
@@ -491,7 +924,7 @@ class NativeModelFlowTests(unittest.TestCase):
 
     def test_stale_detail_link_schema_makes_medications_unavailable(self):
         self.request(linked_encounter.save_linked, {"appointment_ref": "A1", "expected_version": None,
-            "clinical": {"medications": {"add": [{"drug_code": "ITEM-1", "dosage": "DOS-1", "period": "PER-1", "dosage_form": "FORM-1"}], "edit": []}}})
+            "clinical": {"medications": {"add": [{"medication": "FICTIONAL-SKINCARE", "drug_code": "ITEM-1", "dosage": "DOS-1", "period": "PER-1", "dosage_form": "FORM-1"}], "edit": []}}})
         original = self.frappe.get_meta
         def meta(doctype):
             result = original(doctype)
@@ -505,7 +938,7 @@ class NativeModelFlowTests(unittest.TestCase):
 
     def test_malformed_prescription_metadata_is_unavailable(self):
         self.request(linked_encounter.save_linked, {"appointment_ref": "A1", "expected_version": None,
-            "clinical": {"medications": {"add": [{"drug_code": "ITEM-1", "dosage": "DOS-1", "period": "PER-1", "dosage_form": "FORM-1"}], "edit": []}}})
+            "clinical": {"medications": {"add": [{"medication": "FICTIONAL-SKINCARE", "drug_code": "ITEM-1", "dosage": "DOS-1", "period": "PER-1", "dosage_form": "FORM-1"}], "edit": []}}})
         original = self.frappe.get_meta
         def meta(doctype):
             result = original(doctype)
@@ -517,7 +950,7 @@ class NativeModelFlowTests(unittest.TestCase):
 
     def test_unexpected_reference_failure_propagates(self):
         self.request(linked_encounter.save_linked, {"appointment_ref": "A1", "expected_version": None,
-            "clinical": {"medications": {"add": [{"drug_code": "ITEM-1", "dosage": "DOS-1", "period": "PER-1", "dosage_form": "FORM-1"}], "edit": []}}})
+            "clinical": {"medications": {"add": [{"medication": "FICTIONAL-SKINCARE", "drug_code": "ITEM-1", "dosage": "DOS-1", "period": "PER-1", "dosage_form": "FORM-1"}], "edit": []}}})
         original = self.frappe.get_doc
         def get_doc(doctype, name):
             if doctype == "Item":
@@ -529,7 +962,7 @@ class NativeModelFlowTests(unittest.TestCase):
 
     def test_duplicate_references_checked_once_per_projection(self):
         self.request(linked_encounter.save_linked, {"appointment_ref": "A1", "expected_version": None,
-            "clinical": {"medications": {"add": [{"drug_code": "ITEM-1", "dosage": "DOS-1", "period": "PER-1", "dosage_form": "FORM-1"}], "edit": []}}})
+            "clinical": {"medications": {"add": [{"medication": "FICTIONAL-SKINCARE", "drug_code": "ITEM-1", "dosage": "DOS-1", "period": "PER-1", "dosage_form": "FORM-1"}], "edit": []}}})
         rows = self.frappe.docs[("Patient Encounter", "E1")]["drug_prescription"]
         rows.append(dict(rows[0], name="DRUG-2"))
         self.frappe.get_doc = Mock(wraps=self.frappe.get_doc)
@@ -539,14 +972,14 @@ class NativeModelFlowTests(unittest.TestCase):
 
     def test_missing_request_is_unavailable_not_unissued(self):
         self.request(linked_encounter.save_linked, {"appointment_ref": "A1", "expected_version": None,
-            "clinical": {"medications": {"add": [{"drug_code": "ITEM-1", "dosage": "DOS-1", "period": "PER-1", "dosage_form": "FORM-1"}], "edit": []}}})
+            "clinical": {"medications": {"add": [{"medication": "FICTIONAL-SKINCARE", "drug_code": "ITEM-1", "dosage": "DOS-1", "period": "PER-1", "dosage_form": "FORM-1"}], "edit": []}}})
         self.frappe.docs[("Patient Encounter", "E1")]["drug_prescription"][0]["medication_request"] = "MISSING"
         self.assertEqual(self.request(linked_encounter.open_for_appointment, "A1")["medications"],
                          {"state": "unavailable", "items": [], "complete": False})
 
     def test_medication_projection_signals_incomplete_at_limit(self):
         self.request(linked_encounter.save_linked, {"appointment_ref": "A1", "expected_version": None,
-            "clinical": {"medications": {"add": [{"drug_code": "ITEM-1", "dosage": "DOS-1", "period": "PER-1", "dosage_form": "FORM-1"}], "edit": []}}})
+            "clinical": {"medications": {"add": [{"medication": "FICTIONAL-SKINCARE", "drug_code": "ITEM-1", "dosage": "DOS-1", "period": "PER-1", "dosage_form": "FORM-1"}], "edit": []}}})
         rows = self.frappe.docs[("Patient Encounter", "E1")]["drug_prescription"]
         rows.extend(dict(rows[0], name=f"DRUG-{index}") for index in range(2, 102))
         result = self.request(linked_encounter.open_for_appointment, "A1")

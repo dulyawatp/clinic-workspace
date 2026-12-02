@@ -345,7 +345,7 @@ def appointment_item(
     }
 
 
-def build_appointments(items):
+def build_appointments(items, *, reception=False):
     """Build the appointment list payload or raise ``ValueError``."""
 
     if not isinstance(items, (list, tuple)):
@@ -356,7 +356,9 @@ def build_appointments(items):
     seen = set()
     normalized = []
     for item in items:
-        if not isinstance(item, dict) or set(item) != APPOINTMENT_ITEM_KEYS:
+        keys = ((APPOINTMENT_ITEM_KEYS - {"workspace_patient_id"}) | {"patient_number", "patient_display_name"}
+                if reception else APPOINTMENT_ITEM_KEYS)
+        if not isinstance(item, dict) or set(item) != keys:
             raise ValueError("invalid appointment item")
         appointment_id = item["appointment_id"]
         if appointment_id in seen:

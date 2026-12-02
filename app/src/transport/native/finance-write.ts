@@ -1,7 +1,6 @@
 import { captureClinicRequestContext, FRAPPE_CSRF_HEADER, frappeRequest } from "./frappe";
 import { nativeCsrfToken } from "./session";
 
-/** Invoice submission is the converted lane in `invoice-write.ts`; the payment lane keeps its fence. */
 export type FinanceWriteKind = "payment_receive";
 
 export type FinanceWriteFailure =
@@ -13,12 +12,10 @@ export type FinanceWriteFailure =
   | "forbidden"
   | "unavailable";
 
-/** One pending-write lock for the fenced payment lane. */
+/** Preserve unresolved payment writes across reloads, including legacy writes. */
 const LOCKS: Record<FinanceWriteKind, string> = {
   payment_receive: "clinic.finance-write.pending.payment_receive",
 };
-
-const ACK_TOKEN = /^[0-9a-f]{64}$/;
 
 export class NativeFinanceWriteError extends Error {
   readonly code: FinanceWriteFailure;
@@ -83,10 +80,6 @@ function isText(value: unknown): value is string {
   return typeof value === "string" && value.trim() !== "";
 }
 
-function isAmount(value: unknown): value is number {
-  return typeof value === "number" && Number.isFinite(value);
-}
-
 /** The browser lock is the only persisted write state: no data is stored. */
 export function financeWriteLocked(kind: FinanceWriteKind): boolean {
   try {
@@ -144,12 +137,10 @@ function failure(status: number, body: unknown): NativeFinanceWriteError {
 function parseWriteResult(
   kind: FinanceWriteKind,
   body: unknown,
-): { result: FinancePaymentResult; ackToken: string } {
+): FinancePaymentResult {
   if (!isRecord(body) || !isRecord(body.message))
     throw new NativeFinanceWriteError("uncertain");
   const message = body.message;
-  if (typeof message.ackToken !== "string" || !ACK_TOKEN.test(message.ackToken))
-    throw new NativeFinanceWriteError("uncertain");
   if (message.status !== STATUSES[kind])
     throw new NativeFinanceWriteError("uncertain");
 
@@ -159,56 +150,23 @@ function parseWriteResult(
       "payment",
       "invoice",
       "outstanding",
-      "ackToken",
     ]) ||
     !isText(message.payment) ||
     !isText(message.invoice) ||
-    !isAmount(message.outstanding)
+    message.outstanding !== 0
   )
     throw new NativeFinanceWriteError("uncertain");
   return {
-    result: {
-      status: "received",
-      payment: message.payment,
-      invoice: message.invoice,
-      outstanding: message.outstanding,
-    },
-    ackToken: message.ackToken,
+    status: "received",
+    payment: message.payment,
+    invoice: message.invoice,
+    outstanding: 0,
   };
 }
 
-async function acknowledge(
-  token: string,
-  kind: FinanceWriteKind,
-  operationKey: string,
-  ackToken: string,
-): Promise<void> {
-  const response = await frappeRequest("clinic_ui.api.finance_write.ack", {
-    method: "POST",
-    headers: {
-      "content-type": "application/json",
-      [FRAPPE_CSRF_HEADER]: token,
-    },
-    body: JSON.stringify({
-      operation_key: operationKey,
-      kind,
-      ack_token: ackToken,
-    }),
-  });
-  const body: unknown = await response.json().catch(() => null);
-  if (
-    response.status !== 200 ||
-    !isRecord(body) ||
-    !isRecord(body.message) ||
-    !hasExactKeys(body.message, ["acknowledged"]) ||
-    body.message.acknowledged !== true
-  )
-    throw new NativeFinanceWriteError("uncertain");
-}
-
 /**
- * One guarded POST with one explicit acknowledgement and no retry anywhere.
- * The lock is persisted before dispatch and only cleared after a confirmed ack;
+ * One guarded POST and no retry anywhere.
+ * The lock is persisted before dispatch and cleared after confirmed success;
  * any uncertain outcome keeps it, so a reload shows the stop state again.
  */
 async function submit(
@@ -244,10 +202,8 @@ async function submit(
   const body: unknown = await response.json().catch(() => null);
   if (!response.ok) {
     const error = failure(response.status, body);
-    // A 417/422 is always a pre-fence refusal (the contract refuses before the
-    // claim), so nothing was written and the kind is free again. Every other
-    // outcome keeps the lock: 409 may hide an unresolved key.
-    if (error.code === "validation") {
+    // These responses explicitly refuse this request; unknown outcomes remain locked.
+    if (["validation", "auth", "forbidden", "conflict"].includes(error.code)) {
       try {
         clearLock(kind);
       } catch {
@@ -259,11 +215,11 @@ async function submit(
     throw error;
   }
 
-  let parsed: { result: FinancePaymentResult; ackToken: string };
+  let parsed: FinancePaymentResult;
   try {
     parsed = parseWriteResult(kind, body);
     if (fullSettlementInvoice !== undefined &&
-      (parsed.result.invoice !== fullSettlementInvoice || parsed.result.outstanding !== 0)) {
+      (parsed.invoice !== fullSettlementInvoice || parsed.outstanding !== 0)) {
       throw new NativeFinanceWriteError("uncertain");
     }
   } catch {
@@ -273,15 +229,13 @@ async function submit(
 
   try {
     if (!isCurrent()) throw new NativeFinanceWriteError("uncertain");
-    await acknowledge(token, kind, operationKey, parsed.ackToken);
-    if (!isCurrent()) throw new NativeFinanceWriteError("uncertain");
   } catch {
     notifyLock();
     throw new NativeFinanceWriteError("uncertain");
   }
 
   clearLock(kind);
-  return parsed.result;
+  return parsed;
 }
 
 export async function receivePayment(

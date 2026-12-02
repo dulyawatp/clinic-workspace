@@ -108,6 +108,8 @@ def upload(gateway, appointment_ref, filename, content):
     validate_upload(filename, content)
     appointment = _appointment(gateway, appointment_ref)
     appointment.check_permission("write")
+    from clinic_ui.endpoints.appointments import require_reception_mutation_scope
+    require_reception_mutation_scope(gateway, appointment.name, authorized_patient=appointment.patient)
     gateway._linked_fields("File", ("file_name", "file_size", "is_private", "is_folder",
                                     "folder", "attached_to_doctype", "attached_to_name", "file_url"))
     folder = gateway.frappe.get_doc("File", FOLDER)

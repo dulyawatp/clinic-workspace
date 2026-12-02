@@ -124,7 +124,7 @@ def require_native_session() -> None:
         raise frappe.PermissionError(SAFE_DENIAL)
 
 
-def require_production_workspace(allowed_codes):
+def require_production_workspace(allowed_codes, *, include_roles=False):
     """Narrow browser RPCs only when the clinic production lane is configured."""
     import os
 
@@ -138,10 +138,13 @@ def require_production_workspace(allowed_codes):
         from clinic_ui.runtime.frappe_gateway import Gateway
     except ImportError:
         raise frappe.PermissionError(SAFE_DENIAL) from None
-    result = production_read.authorize_if_selected(Gateway(frappe), allowed_codes)
+    if include_roles:
+        result = production_read.authorize_if_selected(Gateway(frappe), allowed_codes, include_roles=True)
+    else:
+        result = production_read.authorize_if_selected(Gateway(frappe), allowed_codes)
     if result is None:
         raise frappe.PermissionError(SAFE_DENIAL)
-    return result[2]
+    return result if include_roles else result[2]
 
 
 def require_current_clinician():

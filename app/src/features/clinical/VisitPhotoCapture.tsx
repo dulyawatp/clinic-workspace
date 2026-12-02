@@ -2,6 +2,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { type FormEvent, type ReactNode, useId, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { nativeWriteMarkerOwner, useSession } from "../../app/SessionProvider";
+import { useVisitAttachmentNavigation } from "../../app/visit-attachment-navigation";
 import { Button } from "../../design/components";
 import { captureClinicRequestContext } from "../../transport/native/frappe";
 import {
@@ -66,11 +67,12 @@ export function ReceptionPhotoSteps({ consent, before }: { consent?: ReactNode; 
   );
 }
 
-export function VisitPhotoCapture({ target, activity, pair, intakeBefore }: {
+export function VisitPhotoCapture({ target, activity, pair, intakeBefore, allowAfter = false }: {
   target: VisitPhotoTarget;
   activity: ReturnType<typeof useVisitPhotoActivity>;
   pair?: Pair | null;
   intakeBefore?: ReactNode;
+  allowAfter?: boolean;
 }) {
   const { t } = useTranslation();
   const { authGeneration } = useSession();
@@ -169,8 +171,14 @@ export function VisitPhotoCapture({ target, activity, pair, intakeBefore }: {
   // Intake uses server capture eligibility; it does not need generic pair access.
   const slot = consentWritable && flags.has_active_consent && !upload
     ? intakeBefore !== undefined ? (flags.can_capture_before ? "Before" : null)
-      : pair && flags.can_capture_before && !pair.Before && !pair.After ? "Before"
-        : pair && flags.can_capture_after && target.encounter && pair.framing && !pair.After ? "After" : null
+      : pair && (!allowAfter || target.encounter) && flags.can_capture_before && !pair.Before && !pair.After ? "Before"
+        : allowAfter && flags.can_capture_after && pair?.Before && pair.framing && !pair.After ? "After" : null
+    : null;
+  const afterHint = allowAfter && consentWritable && pair && !pair.After && !upload && !slot
+    ? !flags.has_active_consent ? "workspace.visitPhotos.afterNeedsConsent"
+      : !pair.Before ? "workspace.visitPhotos.afterNeedsBefore"
+      : !pair.framing ? "workspace.visitPhotos.afterNeedsFraming"
+      : "workspace.visitPhotos.afterUnavailable"
     : null;
   const notice = data.notice && <p className="pc-note" role="status">{t(`workspace.visitPhotos.${data.notice}`)}</p>;
   const consentNotice = data.notice === "consentRecorded" || data.notice === "consentRevoked" || data.notice === "consentUnknown";
@@ -194,7 +202,8 @@ export function VisitPhotoCapture({ target, activity, pair, intakeBefore }: {
     </div>}
   </>;
   const capture = <>
-    {upload && <>
+    {/* A workspace switch can preserve an unresolved After lock. Reception may not inspect it. */}
+    {upload && (intakeBefore === undefined || upload.slot === "Before") && <>
       <p className="pc-note" role="status">{t(`workspace.visitPhotos.upload.${upload.state}`)}</p>
       {upload.key && upload.state !== "sending" && upload.state !== "checking" && <div>
         <Button size="sm" variant="secondary" onClick={() => void checkUpload()}>{t("workspace.visitPhotos.check")}</Button>
@@ -216,6 +225,7 @@ export function VisitPhotoCapture({ target, activity, pair, intakeBefore }: {
       {consent}
       {capture}
       {consentControls}
+      {afterHint && <p className="pc-note">{t(afterHint)}</p>}
       {captureForm}
     </div>
   );
@@ -226,6 +236,7 @@ function ConsentForm({ onGrant }: { onGrant: (evidence: string) => Promise<void>
   const hint = useId();
   const [attested, setAttested] = useState(false);
   const [source, setSource] = useState("");
+  useVisitAttachmentNavigation(attested || source.length > 0);
   const evidence = source.trim();
   const valid = attested && visitPhotoText(evidence, 3);
   return (
@@ -254,6 +265,8 @@ function CaptureForm({ slot, framing, onCapture }: {
   const { t } = useTranslation();
   const hint = useId();
   const [invalid, setInvalid] = useState(false);
+  const [dirty, setDirty] = useState(false);
+  useVisitAttachmentNavigation(dirty);
   const label = t(slot === "Before" ? "workspace.visitPhotos.before" : "workspace.visitPhotos.after");
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -268,10 +281,14 @@ function CaptureForm({ slot, framing, onCapture }: {
       return;
     }
     form.reset();
+    setDirty(false);
     void onCapture(slot, file, frame);
   }
   return (
-    <form noValidate className="visit-preview-stack visit-photo-capture" onSubmit={submit}>
+    <form noValidate className="visit-preview-stack visit-photo-capture" onSubmit={submit} onChange={(event) => {
+      const input = (name: string) => event.currentTarget.elements.namedItem(name) as HTMLInputElement | null;
+      setDirty(Boolean(input("file")?.files?.length || input("body_area")?.value || input("viewpoint")?.value));
+    }}>
       {slot === "Before" ? <>
         <label className="pc-field"><span className="pc-field__label">{t("workspace.visitPhotos.bodyArea")}</span>
           <input name="body_area" required maxLength={140} /></label>
@@ -290,7 +307,8 @@ function CaptureForm({ slot, framing, onCapture }: {
       </label>
       <small id={hint} className="pc-note">{t("workspace.visitPhotos.fileHint")}</small>
       {invalid && <p className="pc-note" role="alert">{t("workspace.visitPhotos.invalidForm")}</p>}
-      <div><Button size="sm" variant="primary" type="submit">{t("workspace.visitPhotos.save", { photo: label })}</Button></div>
+      <div><Button size="sm" variant="primary" type="submit">{slot === "After"
+        ? t("workspace.visitPhotos.uploadAfter") : t("workspace.visitPhotos.save", { photo: label })}</Button></div>
     </form>
   );
 }

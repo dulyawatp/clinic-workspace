@@ -34,34 +34,38 @@ class SharedBootstrapTests(unittest.TestCase):
         self.assertNotIn("paymentSettlement", result)
         self.assertEqual(result["capabilities"]["write.invoice.submit"], invoice)
 
-    def test_available_slot_advertises_without_fence(self):
+    def assert_enabled(self):
         result = self.result()
         self.assertEqual(result["capabilities"]["write.payment.receive"], "enabled")
         self.assertEqual(result["paymentSettlement"], "full_balance_v1")
-        self.read.assert_called_once_with(self.fake, sit_payment_slot.DEPLOYMENT_ID)
+
+    def test_available_slot_advertises_without_fence(self):
+        self.assert_enabled()
+        self.read.assert_not_called()
+        self.proof.assert_not_called()
         self.fake.write_deployment_approved.assert_not_called()
         self.fake.write_fence_ready.assert_not_called()
         self.fake.list_committed_finance_receipts.assert_not_called()
 
-    def test_spent_missing_unreadable_slot_and_release_closed(self):
+    def test_spent_missing_unreadable_slot_and_release_do_not_gate_capability(self):
         self.read.return_value = {"state": "spent"}
-        self.assert_closed()
+        self.assert_enabled()
         self.read.side_effect = sit_payment_slot.SlotUnavailable()
-        self.assert_closed()
+        self.assert_enabled()
         self.read.side_effect = RuntimeError("database unavailable")
-        self.assert_closed()
+        self.assert_enabled()
         self.read.side_effect = None
         self.fake.finance_settlement_verified = False
-        self.read.reset_mock()
-        self.assert_closed()
+        self.assert_enabled()
         self.read.assert_not_called()
 
-    def test_bad_profile_or_proof_never_falls_back(self):
+    def test_profile_and_proof_do_not_gate_capability(self):
         self.proof.return_value = None
-        self.assert_closed()
+        self.assert_enabled()
         self.fake._settings["clinic_ui_payment_deployment_profile"] = None
-        self.assert_closed()
+        self.assert_enabled()
         self.read.assert_not_called()
+        self.proof.assert_not_called()
 
     def test_wrong_role_reserved_actor_and_install_drift_are_closed(self):
         self.fake.current_session = session_view(user="user@example.test", roles=ROLES["MGR"])
@@ -72,7 +76,7 @@ class SharedBootstrapTests(unittest.TestCase):
         with mock.patch.object(self.fake, "native_finance_payment_install_problem", return_value="invalid"):
             self.assert_closed()
         with mock.patch.object(sit_payment_slot, "payment_lane", side_effect=RuntimeError("unreadable")):
-            self.assert_closed()
+            self.assert_enabled()
         self.read.assert_not_called()
 
     def test_required_native_authority_is_not_bypassed(self):

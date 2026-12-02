@@ -76,6 +76,28 @@
 .search-results-table time {
   font-variant-numeric: tabular-nums;
 }
+.native-search-results {
+  margin-block-start: 20px;
+}
+.native-search-results-list {
+  margin: 0;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  list-style: none;
+}
+.native-search-results-list li + li {
+  border-block-start: 1px solid var(--border);
+}
+.native-search-results-list a {
+  display: block;
+  padding: 12px 16px;
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+.native-search-results-list a:focus-visible {
+  outline-offset: -3px;
+}
 .search-pagination {
   display: flex;
   flex-wrap: wrap;

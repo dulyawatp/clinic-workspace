@@ -508,27 +508,305 @@ def _item_for(settings, gateway, workspace_appointment_id, native_appointment_id
         gateway.deny()
 
 
-def _production_appointment(gateway, appointment_id, *, detail=False, reception=False):
+def _production_doctor_practitioner(gateway, production):
+    """Resolve active Doctor identity once per request; other roles are unchanged."""
+    if production[2] != "DOC":
+        return None
+    practitioner = gateway.native_appointment_doctor_practitioner(production[1].user)
+    if not practitioner:
+        gateway.deny()
+    return practitioner
+
+
+_INDETERMINATE_RECEPTION = object()
+
+
+def _reception_membership(gateway, role, roles):
+    profile = gateway.setting("clinic_ui_production_reception_appointment_read")
+    if profile is None or profile is False or role != "REC":
+        return None
+    def valid_id(value):
+        return is_valid_text(value, 140) and value == value.strip()
+    if not isinstance(profile, dict) or not isinstance(roles, tuple) or any(not valid_id(role) for role in roles):
+        return _INDETERMINATE_RECEPTION
+    bundles = profile.get("role_bundles")
+    if (
+        not isinstance(bundles, list) or not bundles or len(bundles) > 100
+        or any(not isinstance(bundle, list) or not bundle or len(bundle) > 100
+               or any(not valid_id(role) for role in bundle)
+               or len(set(bundle)) != len(bundle) for bundle in bundles)
+    ):
+        return _INDETERMINATE_RECEPTION
+    if not any(set(roles) == set(bundle) for bundle in bundles):
+        return None
+    return profile
+
+
+def _reception_profile(gateway, production):
+    profile = _reception_profile_for_roles(gateway, production[2], production[3])
+    if profile is None:
+        return None
+    from clinic_ui.endpoints import production_read
+    request = gateway.frappe.local.request
+    if request.headers.get("X-Clinic-Workspace") != "REC" or not request.headers.get("X-Clinic-Session-Epoch"):
+        gateway.deny()
+    production_read.require_browser_session(gateway, production[1])
+    return profile
+
+def _reception_profile_for_roles(gateway, role, roles):
+    profile = _reception_membership(gateway, role, roles)
+    if profile is None:
+        return None
+    if not isinstance(profile, dict) or set(profile) != {
+        "site", "company", "service_units", "role_bundles", "patient_naming_series"
+    }:
+        gateway.deny()
+    units = profile["service_units"]
+    def valid_id(value):
+        return is_valid_text(value, 140) and value == value.strip()
+    if (
+        profile["site"] != gateway.site or not valid_id(profile["company"])
+        or profile["patient_naming_series"] != "HLC-PAT-.YYYY.-"
+        or not isinstance(units, list) or not units or len(units) > 100
+        or any(not valid_id(unit) for unit in units) or len(set(units)) != len(units)
+    ):
+        gateway.deny()
+    if gateway.native_reception_appointment_profile_valid(profile) is not True:
+        gateway.deny()
+    return profile
+
+def _require_current_reception_unit(gateway, locked, profile):
+    unit = getattr(locked, "service_unit", None)
+    row = gateway.frappe.db.get_value(
+        "Healthcare Service Unit", unit, ["name", "company", "is_group", "allow_appointments"],
+        as_dict=True, for_update=True,
+    )
+    if (not row or row.get("name") != unit or row.get("company") != profile["company"]
+        or row.get("is_group") != 0 or row.get("allow_appointments") != 1):
+        gateway.deny()
+
+def require_reception_worker_scope(gateway, locked, scope):
+    """Reauthorize one already-locked REC appointment without browser context."""
+    from clinic_ui.core import config, policy
+    from clinic_ui.runtime import production_site
+    from clinic_ui.runtime.frappe_gateway import APPOINTMENT_DOCFIELD_FIELDS
+    try:
+        frappe = gateway.frappe
+        actor = frappe.session.user
+        if (not isinstance(actor, str) or not actor or actor in ("Guest", "Administrator")
+            or gateway.setting("clinic_ui_production_read_enabled") is not True
+            or production_site.enrolled(frappe, gateway.site, frappe.conf) is not True):
+            gateway.deny()
+        rows = frappe.db.sql(
+            """select role from `tabHas Role`
+               where parent = %s and parenttype = 'User'
+               order by name for update""",
+            (actor,),
+        )
+        if (not isinstance(rows, (list, tuple))
+            or any(not isinstance(row, (tuple, list)) or len(row) != 1
+                   or not isinstance(row[0], str) or not row[0] for row in rows)):
+            gateway.deny()
+        roles = tuple(row[0] for row in rows if row[0] not in policy.AUTOMATIC_FRAMEWORK_ROLES)
+        role_map = config._role_map(gateway.setting("clinic_ui_production_role_map"))
+        if (not isinstance(roles, tuple) or role_map is None
+            or any(name.casefold() in {"all", "guest", "desk user", "administrator"}
+                   for _, names in role_map for name in names)
+            or "REC" not in policy._matching_codes(set(roles), dict(role_map))):
+            gateway.deny()
+        profile = _reception_profile_for_roles(gateway, "REC", roles)
+        if (profile is None or scope.company != profile["company"]
+            or gateway.site_today() != scope.clinic_date
+            or gateway._text_value(getattr(locked, "appointment_date", None)) != scope.clinic_date
+            or getattr(locked, "company", None) != scope.company
+            or getattr(locked, "service_unit", None) not in profile["service_units"]
+            or not frappe.has_permission("Patient Appointment", ptype="read", doc=locked, user=actor)):
+            gateway.deny()
+        _require_current_reception_unit(gateway, locked, profile)
+        fields = APPOINTMENT_DOCFIELD_FIELDS + ("patient_name", "company", "service_unit")
+        if not gateway._queue_fields_readable(fields):
+            gateway.deny()
+        row = {}
+        for field in fields:
+            value = getattr(locked, field, None)
+            value = gateway._time_value(value) if field == "appointment_time" else gateway._text_value(value)
+            if not isinstance(value, str) or not value.strip():
+                gateway.deny()
+            if field in ("company", "service_unit") and value != value.strip():
+                gateway.deny()
+            row[field] = value if field in ("patient", "patient_name") else value.strip()
+        item = _production_appointment(gateway, locked.name, profile=profile, strict=True, reception_row=row)
+        if not item or item.get("appointment_id") != locked.name:
+            gateway.deny()
+    except Exception:
+        gateway.deny()
+
+
+def require_current_production_role(gateway, expected=None):
+    """Bind selected production workspace to current locked native roles."""
+    from clinic_ui.core import policy
+    from clinic_ui.endpoints import production_read
+    production = production_read.authorize_if_selected(gateway, policy.SUPPORTED_ROLE_CODES, include_roles=True)
+    if production is None:
+        if expected is not None:
+            gateway.deny()
+        return None
+    try:
+        settings, view, role, _ = production
+        if (expected is not None and role != expected) or gateway.frappe.session.user != view.user:
+            gateway.deny()
+        if gateway.frappe.db.get_value("User", view.user, "enabled", for_update=True) != 1:
+            gateway.deny()
+        rows = gateway.frappe.db.sql(
+            """select role from `tabHas Role`
+               where parent = %s and parenttype = 'User'
+               order by name for update""",
+            (view.user,),
+        )
+        if (not isinstance(rows, (list, tuple))
+            or any(not isinstance(row, (tuple, list)) or len(row) != 1
+                   or not isinstance(row[0], str) or not row[0] for row in rows)
+            or role not in policy._matching_codes({row[0] for row in rows}, settings.as_role_map())):
+            gateway.deny()
+    except Exception:
+        gateway.deny()
+    roles = tuple(row[0] for row in rows if row[0] not in policy.AUTOMATIC_FRAMEWORK_ROLES)
+    return production[:3] + (roles,)
+
+def require_reception_mutation_scope(gateway, appointment_id, *, authorized_patient=None,
+                                     locked=None, require_rec=False):
+    """Narrow production REC mutations to one locked current queue row."""
+    from datetime import date
+    from clinic_ui.runtime.frappe_gateway import APPOINTMENT_DOCFIELD_FIELDS
+    production = require_current_production_role(gateway)
+    if production is None or production[2] != "REC":
+        if require_rec:
+            gateway.deny()
+        return
+    profile = _reception_profile(gateway, production)
+    if profile is None:
+        gateway.deny()
+    try:
+        clinic_date = gateway.site_today()
+        if not isinstance(clinic_date, str) or date.fromisoformat(clinic_date).isoformat() != clinic_date:
+            gateway.deny()
+        if locked is None:
+            locked = gateway.frappe.get_doc("Patient Appointment", appointment_id, for_update=True)
+        locked_date = gateway._text_value(getattr(locked, "appointment_date", None))
+        patient = getattr(locked, "patient", None)
+        if (locked.name != appointment_id or locked_date != clinic_date
+            or getattr(locked, "company", None) != profile["company"]
+            or getattr(locked, "service_unit", None) not in profile["service_units"]
+            or (authorized_patient is not None and patient != authorized_patient)
+            or not gateway.frappe.has_permission("Patient Appointment", ptype="read",
+                                                 doc=locked, user=gateway.frappe.session.user)):
+            gateway.deny()
+        if authorized_patient is not None:
+            locked.check_permission("write")
+            patient_doc = gateway.frappe.get_doc("Patient", patient, for_update=True)
+            if patient_doc.name != patient:
+                gateway.deny()
+            patient_doc.check_permission("read")
+        _require_current_reception_unit(gateway, locked, profile)
+        fields = APPOINTMENT_DOCFIELD_FIELDS + ("patient_name", "company", "service_unit")
+        if not gateway._queue_fields_readable(fields):
+            gateway.deny()
+        row = {}
+        for field in fields:
+            value = getattr(locked, field, None)
+            value = gateway._time_value(value) if field == "appointment_time" else gateway._text_value(value)
+            if not isinstance(value, str) or not value.strip():
+                gateway.deny()
+            if field in ("company", "service_unit") and value != value.strip():
+                gateway.deny()
+            row[field] = value if field in ("patient", "patient_name") else value.strip()
+        item = _production_appointment(gateway, appointment_id, profile=profile, strict=True,
+                                       reception_row=row)
+        if (not item or item.get("appointment_id") != appointment_id
+            or item.get("appointment_date") != locked_date or item.get("patient_number") != patient):
+            gateway.deny()
+        return clinic_date, profile["company"]
+    except Exception:
+        gateway.deny()
+
+def _production_appointment(gateway, appointment_id, *, detail=False, reception=False, practitioner=None, profile=None, strict=False, reception_row=None):
     from clinic_ui.core import production_patient_ref
     from clinic_ui.endpoints import production_read
     from clinic_ui.runtime.production_read_gateway import exact_readable, patient_creation
 
-    row = (
-        gateway.native_appointment_detail(appointment_id)
-        if detail
-        else gateway.native_appointment_view(appointment_id)
-    )
+    if profile is not None:
+        import re
+        import unicodedata
+        try:
+            row = (reception_row if reception_row is not None else
+                   gateway.native_reception_appointment(appointment_id, detail=detail, strict=True)
+                   if strict else gateway.native_reception_appointment(appointment_id, detail=detail))
+        except Exception:
+            gateway.deny()
+        if not isinstance(row, dict) or row.get("company") != profile["company"] or row.get("service_unit") not in profile["service_units"]:
+            return None
+        patient, display = row.get("patient"), row.get("patient_name")
+        if strict:
+            if display == "XXXXXXXX":
+                return None
+            if (not is_valid_text(patient, 140) or patient != patient.strip()
+                or "<" in patient or ">" in patient
+                or any(unicodedata.category(char) in ("Cc", "Cf", "Cs") for char in patient)):
+                gateway.deny()
+            if not re.fullmatch(r"HLC-PAT-[0-9]{4}-[0-9]{5,}", patient, re.ASCII):
+                return None
+            if (not is_valid_text(display, 140) or display != display.strip()
+                or "<" in display or ">" in display
+                or any(unicodedata.category(char) in ("Cc", "Cf", "Cs") for char in display)):
+                gateway.deny()
+        if (not isinstance(patient, str) or len(patient) > 140
+            or not re.fullmatch(r"HLC-PAT-[0-9]{4}-[0-9]{5,}", patient, re.ASCII)
+            or not is_valid_text(display, 140) or display != display.strip()
+            or display == "XXXXXXXX" or "<" in display or ">" in display
+            or any(unicodedata.category(char) in ("Cc", "Cf", "Cs") for char in display)):
+            return None
+        try:
+            fields = dict(appointment_id=appointment_id, appointment_date=row["appointment_date"],
+                          appointment_time=row["appointment_time"], status=row["status"])
+            item = dto.appointment_item(workspace_patient_id="patient", **fields)
+            del item["workspace_patient_id"]
+            item.update(patient_number=patient, patient_display_name=display)
+            if detail:
+                dto.appointment_detail(workspace_patient_id="patient", modified=row["modified"], **fields)
+                item.update(modified=row["modified"], can_reschedule=False, can_checkin=False)
+            return item
+        except (KeyError, TypeError, ValueError):
+            if strict:
+                gateway.deny()
+            return None
+    try:
+        row = (
+            gateway.native_doctor_appointment(appointment_id, practitioner, detail=detail)
+            if practitioner is not None
+            else gateway.native_appointment_detail(appointment_id)
+            if detail else gateway.native_appointment_view(appointment_id, strict=True)
+            if strict else gateway.native_appointment_view(appointment_id)
+        )
+    except Exception:
+        if strict:
+            gateway.deny()
+        raise
     if not isinstance(row, dict):
         return None
     patient = row.get("patient")
-    if (
-        not is_valid_text(patient, 256)
-        or patient.startswith(patient_alias.PREFIX)
-        or not exact_readable(gateway, "Patient", patient)
-        or gateway.native_patient_can_read(patient) is not True
-    ):
+    if not is_valid_text(patient, 256) or patient.startswith(patient_alias.PREFIX):
+        if strict:
+            gateway.deny()
         return None
-    creation = patient_creation(gateway, patient)
+    if strict:
+        try:
+            creation = gateway.queue_patient_creation(patient)
+        except Exception:
+            gateway.deny()
+    else:
+        if not exact_readable(gateway, "Patient", patient) or gateway.native_patient_can_read(patient) is not True:
+            return None
+        creation = patient_creation(gateway, patient)
     if creation is None:
         return None
     try:
@@ -556,15 +834,50 @@ def _production_appointment(gateway, appointment_id, *, detail=False, reception=
                 result["patient_display_name"] = display_name.strip()
         return result
     except (KeyError, TypeError, ValueError):
+        if strict:
+            gateway.deny()
         return None
 
 
-def synthetic_appointments(gateway):
+def synthetic_appointments(gateway, projection=None):
     from clinic_ui.endpoints import production_read
 
-    production = production_read.authorize_if_selected(gateway, APPOINTMENT_ROLE_CODES)
+    if projection is not None:
+        common.begin(gateway)
+        if projection not in ("doctor_assigned", "reception_queue"):
+            gateway.deny()
+    production = production_read.authorize_if_selected(
+        gateway, APPOINTMENT_ROLE_CODES, begun=projection is not None, include_roles=True
+    )
+    if projection is not None:
+        expected_role = "REC" if projection == "reception_queue" else "DOC"
+        if production is None or production[2] != expected_role:
+            gateway.deny()
+        if projection == "reception_queue":
+            headers = gateway.frappe.local.request.headers
+            if headers.get("X-Clinic-Workspace") != "REC" or not headers.get("X-Clinic-Session-Epoch"):
+                gateway.deny()
+            production_read.require_browser_session(gateway, production[1])
     if production is not None:
-        names = gateway.list_readable_appointments(MAX_NATIVE_APPOINTMENTS)
+        profile = _reception_profile(gateway, production)
+        practitioner = _production_doctor_practitioner(gateway, production)
+        clinic_date = gateway.site_today() if projection == "reception_queue" else None
+        if projection == "reception_queue":
+            from datetime import date
+            try:
+                if not isinstance(clinic_date, str) or date.fromisoformat(clinic_date).isoformat() != clinic_date:
+                    gateway.deny()
+            except ValueError:
+                gateway.deny()
+            if profile is None:
+                names = gateway.list_readable_appointments_for_date(clinic_date, MAX_NATIVE_APPOINTMENTS + 1)
+            else:
+                names = gateway.list_readable_appointments_for_date(
+                    clinic_date, MAX_NATIVE_APPOINTMENTS + 1,
+                    company=profile["company"], service_units=profile["service_units"],
+                )
+        else:
+            names = gateway.list_readable_appointments(MAX_NATIVE_APPOINTMENTS + 1)
         if not isinstance(names, (list, tuple)) or len(names) > MAX_NATIVE_APPOINTMENTS:
             gateway.deny()
         items = []
@@ -577,11 +890,24 @@ def synthetic_appointments(gateway):
             ):
                 gateway.deny()
             seen.add(name)
-            item = _production_appointment(gateway, name)
+            item = _production_appointment(gateway, name, practitioner=practitioner, profile=profile,
+                                           strict=projection == "reception_queue")
             if item is not None:
+                if projection == "reception_queue":
+                    if item["appointment_date"] != clinic_date:
+                        gateway.deny()
+                    item.pop("workspace_patient_id", None)
                 items.append(item)
+        if projection == "reception_queue":
+            items.sort(key=lambda item: (item["appointment_time"] + (":00" if len(item["appointment_time"]) == 5 else ""), item["appointment_id"]))
+            return {"projection": "reception_queue", "clinic_date": clinic_date, "items": items}
         try:
-            return dto.build_appointments(items)
+            result = dto.build_appointments(items, reception=profile is not None)
+            if profile is not None:
+                result["projection"] = "reception_read_only"
+            elif projection is not None:
+                result["projection"] = "doctor_assigned"
+            return result
         except ValueError:
             gateway.deny()
     settings, _session, _role = common.authorize(gateway, APPOINTMENT_ROLE_CODES)
@@ -666,14 +992,19 @@ def synthetic_appointments(gateway):
         gateway.deny()
 
 
-def appointment_detail(gateway, workspace_appointment_id=None):
+def appointment_detail(gateway, workspace_appointment_id=None, include_encounter_policy=None):
     """Return one versioned appointment with explicit action eligibility."""
+
+    if include_encounter_policy not in (None, "1"):
+        common.begin(gateway)
+        gateway.deny()
 
     from clinic_ui.endpoints import production_read
     from clinic_ui.runtime.production_read_gateway import exact_readable
 
-    production = production_read.authorize_if_selected(gateway, APPOINTMENT_ROLE_CODES)
+    production = production_read.authorize_if_selected(gateway, APPOINTMENT_ROLE_CODES, include_roles=True)
     if production is not None:
+        profile = _reception_profile(gateway, production)
         appointment_id = workspace_appointment_id
         if (
             not is_valid_text(appointment_id, appointment_write.MAX_APPOINTMENT_ID_LENGTH)
@@ -682,18 +1013,38 @@ def appointment_detail(gateway, workspace_appointment_id=None):
             gateway.deny()
         if not exact_readable(gateway, "Patient Appointment", appointment_id):
             gateway.deny()
+        practitioner = _production_doctor_practitioner(gateway, production)
         result = _production_appointment(
-            gateway, appointment_id, detail=True, reception=production[2] == "REC"
+            gateway, appointment_id, detail=True, reception=production[2] == "REC",
+            practitioner=practitioner, profile=profile,
         )
         if result is None:
             gateway.deny()
-        from clinic_ui.runtime.production_read_gateway import production_checkin_ready
-
-        result["native_checkin_enabled"] = (
-            production[2] == "REC"
-            and gateway.setting("clinic_ui_production_checkin_enabled") is True
-            and production_checkin_ready(gateway, appointment_id) is True
-        )
+        if profile is not None:
+            # Queue checks are advisory here: failure must not hide an otherwise
+            # readable detail. Compare the strict snapshot to the detail shown.
+            try:
+                from datetime import date
+                clinic_date = gateway.site_today()
+                if not isinstance(clinic_date, str) or date.fromisoformat(clinic_date).isoformat() != clinic_date:
+                    raise ValueError("invalid clinic date")
+                names = gateway.list_readable_appointments_for_date(clinic_date, MAX_NATIVE_APPOINTMENTS + 1)
+                if (not isinstance(names, (list, tuple)) or len(names) > MAX_NATIVE_APPOINTMENTS
+                    or any(not is_valid_text(name, appointment_write.MAX_APPOINTMENT_ID_LENGTH)
+                           or name.startswith(appointment_write.ALIAS_PREFIX) for name in names)
+                    or len(set(names)) != len(names)):
+                    raise ValueError("invalid queue")
+                if appointment_id in names:
+                    queue_item = _production_appointment(gateway, appointment_id, profile=profile, strict=True)
+                    if (queue_item is not None and queue_item["appointment_date"] == clinic_date
+                        and all(result.get(key) == value for key, value in queue_item.items())):
+                        result["reception_intake_eligible"] = True
+            except Exception:
+                pass
+            return result
+        if include_encounter_policy == "1":
+            result["encounter_launch_policy"] = "production"
+        result["native_checkin_enabled"] = False
         return result
 
     settings, view, role = common.authorize(gateway, APPOINTMENT_ROLE_CODES)
@@ -760,6 +1111,8 @@ def appointment_detail(gateway, workspace_appointment_id=None):
         result["is_fixture"] = resolved.source == SOURCE_STATIC
         if not result["is_fixture"]:
             result["native_appointment_id"] = resolved.native_appointment_id
+            if include_encounter_policy == "1":
+                result["encounter_launch_policy"] = "legacy"
         return result
     except ValueError:
         gateway.deny()

@@ -7,11 +7,13 @@ gateway only.
 
 import inspect
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 
 from clinic_ui.core import config, dto, patient_alias, patient_write
 from clinic_ui.endpoints import aliases as aliases_endpoint
 from clinic_ui.endpoints import directory as directory_endpoint
+from clinic_ui.endpoints import production_read
 
 from .fake_gateway import (
     Denied,
@@ -586,6 +588,197 @@ class NativeDiscoveryTests(unittest.TestCase):
             ["WS-1", "WS-2", "WS-3", alias],
         )
         self.assertEqual(fake.readable_list_calls, [])
+
+
+class PatientSearchTests(unittest.TestCase):
+    class SearchGateway:
+        site = "marley.test"
+
+        def __init__(self, rows=None):
+            self.no_store_calls = 0
+            self.denials = []
+            self.search_calls = []
+            self.patient_reads = []
+            self.reference_reads = []
+            self.denied_detail_reads = set()
+            self.reference_errors = {}
+            self.rows = ["PAT-1", "PAT-2"] if rows is None else rows
+            self.frappe = SimpleNamespace(
+                local=SimpleNamespace(response={"message_log": []})
+            )
+
+        def mark_no_store(self):
+            self.no_store_calls += 1
+
+        def suppress_traceback(self):
+            pass
+
+        def deny(self):
+            self.denials.append(True)
+            raise Denied()
+
+        def search_readable_patients(self, query, limit, offset):
+            self.search_calls.append((query, limit, offset))
+            return self.rows[offset : offset + limit]
+
+        def native_patient_display_name(self, name):
+            self.patient_reads.append(name)
+            if name.startswith("DENIED-"):
+                return None
+            return name.replace("-", " ").title()
+
+        def _production_patient_ref_optional(self, name):
+            self.reference_reads.append(name)
+            if name in self.reference_errors:
+                raise self.reference_errors[name]
+            if name in self.denied_detail_reads:
+                return None
+            return f"cpr1_opaque_{name}"
+
+    def run_search(self, fake, query="Patient", page=0, projection=True):
+        with mock.patch.object(
+            production_read, "authorize_if_selected", return_value=(object(),)
+        ), mock.patch(
+            "clinic_ui.runtime.production_read_gateway._projected_fields_readable",
+            return_value=projection,
+        ):
+            return directory_endpoint.search_patients(fake, query, page)
+
+    def test_bounded_search_returns_opaque_refs_and_no_native_data(self):
+        fake = self.SearchGateway(rows=[f"PAT-{n}" for n in range(21)])
+        payload = self.run_search(fake)
+        self.assertEqual(fake.search_calls, [("Patient", 100, 0)])
+        self.assertEqual(len(payload["items"]), 20)
+        self.assertTrue(payload["has_more"])
+        self.assertEqual(
+            set(payload["items"][0]), {"workspace_patient_id", "display_name"}
+        )
+        self.assertTrue(payload["items"][0]["workspace_patient_id"].startswith("cpr1_"))
+        self.assertEqual(fake.patient_reads, [f"PAT-{n}" for n in range(21)])
+        self.assertEqual(fake.no_store_calls, 1)
+
+    def test_unauthorized_lookahead_does_not_set_has_more(self):
+        fake = self.SearchGateway(
+            rows=[f"PAT-{n}" for n in range(20)] + ["DETAIL-DENIED"]
+        )
+        fake.denied_detail_reads.add("DETAIL-DENIED")
+        payload = self.run_search(fake)
+        self.assertFalse(payload["has_more"])
+        self.assertIn("DETAIL-DENIED", fake.reference_reads)
+
+    def test_excluded_detail_row_does_not_change_visible_payload_or_messages(self):
+        baseline = self.SearchGateway(rows=["PAT-1", "PAT-2"])
+        with_excluded = self.SearchGateway(
+            rows=["PAT-1", "DETAIL-DENIED", "PAT-2"]
+        )
+        with_excluded.denied_detail_reads.add("DETAIL-DENIED")
+        baseline_payload = self.run_search(baseline)
+        excluded_payload = self.run_search(with_excluded)
+        self.assertEqual(excluded_payload, baseline_payload)
+        self.assertEqual(
+            with_excluded.frappe.local.response, {"message_log": []}
+        )
+
+    def test_permission_denied_detail_lookahead_is_skipped_without_losing_next(self):
+        fake = self.SearchGateway(
+            rows=[f"PAT-{n}" for n in range(20)]
+            + ["DETAIL-DENIED", "PAT-20"]
+        )
+        fake.denied_detail_reads.add("DETAIL-DENIED")
+        first = self.run_search(fake)
+        second = self.run_search(fake, page=1)
+        self.assertTrue(first["has_more"])
+        self.assertEqual(len(first["items"]), 20)
+        self.assertEqual(
+            [item["workspace_patient_id"] for item in second["items"]],
+            ["cpr1_opaque_PAT-20"],
+        )
+        self.assertFalse(second["has_more"])
+
+    def test_unexpected_reference_error_is_not_swallowed(self):
+        fake = self.SearchGateway(rows=["PAT-1"])
+        fake.reference_errors["PAT-1"] = RuntimeError("unexpected")
+        with self.assertRaisesRegex(RuntimeError, "unexpected"):
+            self.run_search(fake)
+
+    def test_skipped_rows_do_not_break_result_page_continuity(self):
+        fake = self.SearchGateway(
+            rows=[
+                "DENIED-0",
+                "PAT-1",
+                "DENIED-2",
+                "PAT-3",
+                "PAT-4",
+                "DENIED-5",
+                "PAT-6",
+            ]
+        )
+        first = self.run_search(fake)
+        second = self.run_search(fake, page=1)
+        self.assertEqual(
+            [row["workspace_patient_id"] for row in first["items"]],
+            [f"cpr1_opaque_{name}" for name in ("PAT-1", "PAT-3", "PAT-4", "PAT-6")],
+        )
+        self.assertEqual(second["items"], [])
+        self.assertFalse(first["has_more"])
+        self.assertFalse(second["has_more"])
+
+    def test_authorized_results_cross_native_chunk_boundary_continuously(self):
+        fake = self.SearchGateway(
+            rows=[f"DENIED-{n}" for n in range(99)]
+            + [f"PAT-{n}" for n in range(21)]
+        )
+        first = self.run_search(fake)
+        second = self.run_search(fake, page=1)
+        self.assertEqual(len(fake.search_calls), 4)
+        self.assertEqual(fake.search_calls[0], ("Patient", 100, 0))
+        self.assertEqual(fake.search_calls[1], ("Patient", 100, 100))
+        self.assertEqual(len(first["items"]), 20)
+        self.assertTrue(first["has_more"])
+        self.assertEqual(
+            [row["workspace_patient_id"] for row in first["items"]],
+            [f"cpr1_opaque_PAT-{n}" for n in range(20)],
+        )
+        self.assertEqual(
+            [row["workspace_patient_id"] for row in second["items"]],
+            ["cpr1_opaque_PAT-20"],
+        )
+        self.assertFalse(second["has_more"])
+
+    def test_page_above_bound_is_rejected_even_for_empty_search(self):
+        fake = self.SearchGateway(rows=[])
+        with self.assertRaises(Denied):
+            self.run_search(fake, page=directory_endpoint.SEARCH_MAX_PAGE + 1)
+        self.assertEqual(fake.search_calls, [])
+
+    def test_scan_bound_is_fixed_and_exhaustion_is_not_claimed(self):
+        fake = self.SearchGateway(rows=[f"DENIED-{n}" for n in range(1000)])
+        payload = self.run_search(fake, page=directory_endpoint.SEARCH_MAX_PAGE)
+        self.assertFalse(payload["has_more"])
+        self.assertEqual(len(fake.search_calls), 10)
+        self.assertEqual(fake.search_calls[-1], ("Patient", 100, 900))
+
+    def test_masked_name_is_rejected_before_any_search_query(self):
+        fake = self.SearchGateway()
+        with self.assertRaises(Denied):
+            self.run_search(fake, projection=False)
+        self.assertEqual(fake.search_calls, [])
+
+    def test_legacy_or_stale_production_context_is_denied_before_search(self):
+        fake = self.SearchGateway()
+        with mock.patch.object(production_read, "authorize_if_selected", return_value=None):
+            with self.assertRaises(Denied):
+                directory_endpoint.search_patients(fake, "Patient", 0)
+        self.assertEqual(fake.search_calls, [])
+        self.assertEqual(fake.no_store_calls, 1)
+
+    def test_invalid_query_or_page_is_rejected_before_search(self):
+        for query, page in ((None, 0), (" ", 0), ("x" * 81, 0), ("x", True), ("x", 50)):
+            with self.subTest(query=query, page=page):
+                fake = self.SearchGateway()
+                with self.assertRaises(Denied):
+                    self.run_search(fake, query, page)
+                self.assertEqual(fake.search_calls, [])
 
 
 if __name__ == "__main__":

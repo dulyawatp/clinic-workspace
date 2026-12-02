@@ -1,6 +1,7 @@
 import { useTranslation } from "react-i18next";
 import { Link } from "react-router-dom";
 import { ROUTES } from "../../app/routes";
+import { useSession } from "../../app/SessionProvider";
 import {
   Badge,
   type BadgeTone,
@@ -14,6 +15,10 @@ import { recentEncountersFor } from "../../fixtures/data-clinical";
 import { translateClinicalText } from "../../i18n";
 import { formatDateTime, formatTime } from "../../i18n/format";
 import { useLocale } from "../../i18n/LocaleProvider";
+import { nativeTransportEnabled } from "../../transport/native/flag";
+import { StatePanel } from "../../ui/StatePanel";
+import { LiveAppointments } from "../appointments/LiveAppointments";
+import { useCapabilities } from "../shell/CapabilityProvider";
 import { DoctorHoursCard } from "./DoctorHoursCard";
 import {
   draftVisitsFor,
@@ -38,13 +43,53 @@ const APPOINTMENT_TONES: Record<AppointmentStatus, BadgeTone> = {
   noShow: "danger",
 };
 
+export function DoctorHomePage() {
+  return nativeTransportEnabled() ? <NativeDoctorHome /> : <SampleDoctorHome />;
+}
+
+function NativeDoctorHome() {
+  const { t } = useTranslation();
+  const { status, session } = useSession();
+  const { caps } = useCapabilities();
+  const showAppointments =
+    status === "authenticated" &&
+    session?.mode === "live" &&
+    session.user.roles.length === 1 &&
+    session.user.roles[0] === "DOC" &&
+    Object.hasOwn(caps, "read.appointment");
+
+  return (
+    <div data-surface="DOC-01" data-testid="doctor-home">
+      <PageHeader
+        breadcrumb={<Link to={ROUTES.home}>{t("action.goHome")}</Link>}
+        title={t("doctor.nativeOverview")}
+      />
+      <div className="pc-page__body">
+        {showAppointments ? (
+          <LiveAppointments projection="doctor_assigned" />
+        ) : (
+          <Card title={t("doctor.assignedAppointments")}>
+            {status === "loading" ? (
+              <StatePanel kind="loading" title={t("common.loading")} />
+            ) : (
+              <p className="pc-note">{t("doctor.assignedUnavailable")}</p>
+            )}
+          </Card>
+        )}
+        <DoctorHoursCard />
+        <p className="pc-note">{t("doctor.draftsAndLabsUnavailable")}</p>
+      </div>
+    </div>
+  );
+}
+
 /**
  * DOC-01 My Day. The prototype reads one practitioner's day from the demo
  * store; this surface recomputes the four work counts from the same sample
  * rows instead of copying a stored total, and says out loud which sample
  * clinician the role-only demo account maps to.
  */
-export function DoctorHomePage() {
+function SampleDoctorHome() {
   const { t } = useTranslation();
   const { locale } = useLocale();
   const practitioner = SAMPLE_DOCTOR_PRACTITIONER;

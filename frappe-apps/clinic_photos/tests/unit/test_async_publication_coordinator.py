@@ -1178,8 +1178,8 @@ class PrivateVisitCoordinatorTests(unittest.TestCase):
             with patch.object(exclusion, "target_identity_for_operation", return_value=prepared.target_identity), \
                  patch.object(exclusion, "hold_exclusion", side_effect=hold), \
                  patch.object(journal, "load_submission", return_value=fresh), \
-                 patch.object(capture, "check_slot_availability", side_effect=lambda b: events.append("auth")), \
-                 patch.object(journal, "prepare", side_effect=lambda f: events.append("prepare") or prepared), \
+                 patch.object(capture, "check_slot_availability", side_effect=lambda b, **kw: events.append("auth")) as availability, \
+                 patch.object(journal, "prepare", side_effect=lambda f: events.append("prepare") or prepared) as prepare, \
                  patch.object(coordinator, "_commit", side_effect=lambda: events.append("prepare-commit")) as commit, \
                  patch.object(coordinator, "_publish_prepared_visit",
                               side_effect=lambda *args: events.append("publish") or published) as publish_visit, \
@@ -1188,6 +1188,15 @@ class PrivateVisitCoordinatorTests(unittest.TestCase):
                 self.assertEqual(coordinator._execute_private_visit(fresh), "verified")
                 self.assertEqual(events, ["hold", "auth", "prepare", "prepare-commit", "continue",
                                           "publish", "readback"])
+                availability.assert_called_with(binding, publication=True)
+                prepare.reset_mock()
+                publish_visit.reset_mock()
+                availability.side_effect = PermissionError("scope changed")
+                with self.assertRaises(coordinator.CoordinatorUnknown):
+                    coordinator._execute_private_visit(fresh)
+                prepare.assert_not_called()
+                publish_visit.assert_not_called()
+                availability.side_effect = lambda b, **kw: events.append("auth")
                 readback.side_effect = coordinator.CoordinatorUnknown("unverified")
                 with self.assertRaises(coordinator.CoordinatorUnknown):
                     coordinator._execute_private_visit(fresh)
@@ -1238,7 +1247,7 @@ class PrivateVisitCoordinatorTests(unittest.TestCase):
                      patch.object(writer, "_live_owner", return_value=owner), \
                      patch.object(writer, "_require_persisted_prepared"), \
                      patch.object(capture, "check_slot_availability",
-                                  side_effect=RuntimeError() if failure == "eligibility" else None), \
+                                  side_effect=RuntimeError() if failure == "eligibility" else None) as availability, \
                      patch.object(writer, "rollback_visit_transaction") as rollback, \
                      patch.object(coordinator, "_exact_file_document", return_value=file_doc), \
                      patch.object(fake, "get_doc", return_value=photo), \
@@ -1254,6 +1263,7 @@ class PrivateVisitCoordinatorTests(unittest.TestCase):
                         coordinator._publish_prepared_visit(owner, prepared, JPEG_BYTES)
                     owner.poison.assert_called()
                     if failure == "eligibility":
+                        availability.assert_called_once_with(binding, publication=True)
                         rollback.assert_called_once_with(prepared, owner, fake.db)
                         write.assert_not_called()
                         ended.assert_not_called()
@@ -1310,7 +1320,7 @@ class PrivateVisitCoordinatorTests(unittest.TestCase):
                  patch.object(coordinator.frappe_context, "visit_file_attachment",
                               side_effect=lambda *args: scope("attachment")), \
                  patch.object(capture, "check_slot_availability",
-                              side_effect=lambda arg: events.append("availability")), \
+                              side_effect=lambda arg, **kw: events.append("availability")), \
                  patch.object(writer, "_live_owner", return_value=owner), \
                  patch.object(writer, "_require_persisted_prepared"), \
                  patch.object(coordinator, "_exact_file_document", return_value=file_doc), \

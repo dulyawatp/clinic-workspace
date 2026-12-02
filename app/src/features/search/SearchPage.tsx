@@ -1,13 +1,16 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { RequireSession } from "../../app/guards";
+import { useSession } from "../../app/SessionProvider";
 import { getCapability } from "../../domain/capability";
 import { toI18nKey } from "../../domain/errors";
+import { nativeTransportEnabled } from "../../transport/native/flag";
 import { Button } from "../../ui/Button";
 import { PageHeader } from "../../ui/PageHeader";
 import { StatePanel } from "../../ui/StatePanel";
 import { useCapabilities } from "../shell/CapabilityProvider";
 import { PermissionDenied } from "../system/PermissionDenied";
+import { NativeSearchContent } from "./NativeSearchContent";
 import { SearchResultList } from "./SearchResultList";
 import { SEARCH_PAGE_SIZE, usePatientSearch } from "./usePatientSearch";
 
@@ -87,7 +90,6 @@ function SearchResults({
 
 function SearchContent() {
   const { t } = useTranslation();
-  const { caps } = useCapabilities();
   const [text, setText] = useState("");
   const [settledText, setSettledText] = useState<string | null>("");
   const [page, setPage] = useState(1);
@@ -109,12 +111,6 @@ function SearchContent() {
     setPage(1);
     setFocusResults(false);
   }
-
-  const capability = getCapability(caps, "read.patient");
-  if (capability === "denied" || capability === "blocked_unverified")
-    return <PermissionDenied resource="search" />;
-  if (capability === "error_upstream")
-    return <StatePanel kind="error" title={t("errors.UPSTREAM_UNAVAILABLE")} />;
 
   return (
     <>
@@ -187,10 +183,47 @@ function SearchContent() {
   );
 }
 
+function SearchRouteContent() {
+  const { t } = useTranslation();
+  const { caps } = useCapabilities();
+  const { session } = useSession();
+  const capability = getCapability(caps, "read.patient");
+  if (capability === "denied" || capability === "blocked_unverified")
+    return <PermissionDenied resource="search" />;
+  if (capability === "error_upstream")
+    return <StatePanel kind="error" title={t("errors.UPSTREAM_UNAVAILABLE")} />;
+  if (!nativeTransportEnabled()) return <SearchContent />;
+
+  if (session?.mode === "live" && session.eligibleWorkspaces) {
+    const canSearch =
+      (caps["read.patient"] === "enabled" ||
+        caps["read.patient"] === "read_only") &&
+      session.user.roles.some(
+        (role) => role === "DOC" || role === "REC" || role === "NUR",
+      );
+    return canSearch ? (
+      <NativeSearchContent />
+    ) : (
+      <PermissionDenied resource="search" />
+    );
+  }
+
+  return (
+    <>
+      <PageHeader title={t("surface.APP-03")} />
+      <div className="shell-page-body">
+        <section className="search-card" aria-labelledby="native-search-title">
+          <h2 id="native-search-title">{t("search.liveUnavailable")}</h2>
+        </section>
+      </div>
+    </>
+  );
+}
+
 export function SearchPage() {
   return (
     <RequireSession>
-      <SearchContent />
+      <SearchRouteContent />
     </RequireSession>
   );
 }

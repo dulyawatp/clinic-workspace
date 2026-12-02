@@ -107,6 +107,18 @@ def test_options_after_requires_visible_before_and_exact_draft_encounter(env):
     assert not env.api.capture_options({"appointment": "APT", "encounter": "ENC"})["can_capture_after"]
 
 
+def test_appointment_only_after_capability_requires_assigned_doctor_and_verified_before(env):
+    env.projection["before"] = {"photo": "PHOTO", "file": "FILE",
+                                "body_area": "Arm", "viewpoint": "Front"}
+    with patch.object(env.api.photo_save, "require_production_workspace", return_value="DOC"), \
+         patch.object(env.api.capture, "_require_appointment_doctor", create=True) as assigned:
+        assert env.api.capture_options({"appointment": "APT"})["can_capture_after"]
+        assert assigned.call_args.args[0].practitioner == "DR"
+        assigned.side_effect = PermissionError
+        assert not env.api.capture_options({"appointment": "APT"})["can_capture_after"]
+    assert all(call.args[0] != "Patient Encounter" for call in env.frappe.get_doc.call_args_list)
+
+
 def test_options_no_grant_and_missing_read_fail_closed(env):
     env.visit.consent_granted = 0
     env.visit.active_grant_audit = None

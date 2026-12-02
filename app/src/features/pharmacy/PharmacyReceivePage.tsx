@@ -2,6 +2,7 @@ import { useMemo, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { useTranslation } from "react-i18next";
 import { ROUTES } from "../../app/routes";
+import { useSession } from "../../app/SessionProvider";
 import {
   Badge,
   Card,
@@ -11,6 +12,7 @@ import {
 } from "../../design/components";
 import { opsData } from "../../fixtures/data-ops";
 import { useLocale } from "../../i18n/LocaleProvider";
+import { nativeTransportEnabled } from "../../transport/native/flag";
 import { useOpsCopy } from "../operations/ops-copy";
 import {
   itemName,
@@ -26,6 +28,43 @@ import {
 } from "../operations/ops-ui";
 import { ReceiveStockForm } from "./stock-write";
 import { PurchaseReceiptForm } from "./purchase-write";
+import { NativeReceiptItems } from "./NativeReceiptItems";
+import { NativeReceiptWorkspace } from "./NativeReceiptWorkspace";
+
+export function PharmacyReceivePage() {
+  return nativeTransportEnabled() ? (
+    <NativePharmacyReceivePage />
+  ) : (
+    <FixturePharmacyReceivePage />
+  );
+}
+
+function NativePharmacyReceivePage() {
+  const { t } = useTranslation();
+  const copy = useOpsCopy();
+  const { authGeneration, session, status } = useSession();
+  const [params] = useSearchParams();
+  const pharmacy = status === "authenticated" && session?.mode === "live" && session.user.roles.includes("PHA");
+  const enrolled = pharmacy && session.eligibleWorkspaces?.includes("PHA");
+
+  return (
+    <div data-surface="PHA-05" data-testid="pharmacy-receive">
+      <PageHeader
+        breadcrumb={<Link to={ROUTES.home}>{t("action.goHome")}</Link>}
+        title={t("nav.receive")}
+      />
+      <div className="pc-page__body">
+        {enrolled && !params.has("po") ? <NativeReceiptWorkspace key={authGeneration} /> : <>
+          {pharmacy && session.eligibleWorkspaces === undefined && <NativeReceiptItems key={authGeneration} />}
+          <Card title={copy("ใบสั่งซื้อและใบรับ", "PO & receipt sources")}>
+            <p className="pc-note">{t("common.unavailable")}</p>
+          </Card>
+          <PurchaseReceiptForm />
+        </>}
+      </div>
+    </div>
+  );
+}
 
 /**
  * PHA-05 purchase-order receipt. Progress comes from the submitted-receipt
@@ -36,7 +75,7 @@ import { PurchaseReceiptForm } from "./purchase-write";
  * disabled with that reason: the form demonstrates the designed fields, but
  * nothing is posted and no batch or ledger row is invented.
  */
-export function PharmacyReceivePage() {
+function FixturePharmacyReceivePage() {
   const { t } = useTranslation();
   const copy = useOpsCopy();
   const { locale } = useLocale();

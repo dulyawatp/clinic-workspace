@@ -25,7 +25,7 @@ from collections.abc import Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date as _date, datetime as _datetime
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from clinic_ui.endpoints.linked_encounter import LinkedEncounterError
 
 from clinic_ui.core import (
@@ -46,7 +46,7 @@ from clinic_ui.core import (
     stock_contract,
     write_fence,
 )
-from clinic_ui.core.text import is_valid_text, normalize_identifier
+from clinic_ui.core.text import is_valid_identifier, is_valid_text, normalize_identifier
 from clinic_ui.runtime.traceback import UNSAFE_V1_KEYS, WRITE_ERROR_CODES
 
 
@@ -395,6 +395,48 @@ class LinkedNoteMismatch(LinkedEncounterError):
     """A note no longer matches the encounter context."""
 
 
+class ItemCodeConflict(Exception):
+    http_status_code = 409
+
+
+# Item.after_insert uses these rates/stock flags, and Item.on_update can
+# update variants. Keep purchase setup on the narrow, non-variant path.
+_SETUP_ITEM_FIXED = {
+    "is_stock_item": 1, "is_purchase_item": 1, "is_sales_item": 0, "disabled": 0,
+    "opening_stock": 0, "standard_rate": 0, "valuation_rate": 0, "has_serial_no": 0,
+    "create_new_batch": 0, "has_variants": 0, "is_fixed_asset": 0, "is_customer_provided_item": 0,
+}
+_SETUP_ITEM_INPUTS = ("item_code", "item_name", "item_group", "stock_uom", "has_batch_no", "has_expiry_date")
+_SETUP_ITEM_EMPTY = ("variant_of", "serial_no_series", "batch_number_series")
+_SETUP_NATIVE_CHECKS = ("is_stock_item", "is_purchase_item", "is_sales_item", "has_batch_no", "has_expiry_date")
+_SETUP_NATIVE_FIELDS = (*_SETUP_NATIVE_CHECKS, "shelf_life_in_days")
+_SETUP_ITEM_FIELDS = {*_SETUP_ITEM_INPUTS, *_SETUP_ITEM_FIXED, *_SETUP_ITEM_EMPTY, *_SETUP_NATIVE_FIELDS}
+_SETUP_ITEM_LINKS = {"item_group": "Item Group", "stock_uom": "UOM", "variant_of": "Item"}
+_SETUP_ITEM_TABLES = {"uoms": "UOM Conversion Detail", "item_defaults": "Item Default", "taxes": "Item Tax"}
+_SETUP_ITEM_TARGETS = {**_SETUP_ITEM_LINKS, **_SETUP_ITEM_TABLES}
+_SETUP_ITEM_TYPES = {
+    **dict.fromkeys(_SETUP_ITEM_FIXED, "Check"),
+    **dict.fromkeys(("item_code", "item_name", "serial_no_series", "batch_number_series"), "Data"),
+    **dict.fromkeys(("has_batch_no", "has_expiry_date"), "Check"),
+    **dict.fromkeys(("standard_rate", "valuation_rate"), "Currency"),
+    **dict.fromkeys(_SETUP_ITEM_LINKS, "Link"),
+    **dict.fromkeys(_SETUP_ITEM_TABLES, "Table"),
+    "opening_stock": "Float",
+    "shelf_life_in_days": "Int",
+}
+_SETUP_TABLE_TYPES = ("Table", "Table MultiSelect")
+_SETUP_ITEM_EMPTY_TYPES = (*_SETUP_TABLE_TYPES, "Attach", "Attach Image", "Text Editor")
+_SETUP_ITEM_CHILD_FETCHES = {
+    "Item Default": {("inventory_account_currency", "Link", "Currency", "default_inventory_account.account_currency")},
+    "Item Variant Attribute": {("disabled", "Check", None, "attribute.disabled")},
+}
+_SETUP_ITEM_EVENTS = (*procedure_contract.REVIEWED_WILDCARD_EVENTS, "before_naming", "autoname")
+_SETUP_ITEM_REINDEX = ("erpnext.stock.doctype.item.item_search.reindex_item",)
+_SETUP_PRICE_FIELDS = ("item_code", "uom", "price_list", "currency", "price_list_rate",
+                       "selling", "customer", "supplier", "batch_no", "packing_unit", "valid_from", "valid_upto")
+_SETUP_PRICE_GENERIC_EMPTY = ("customer", "supplier", "batch_no", "packing_unit", "valid_upto")
+
+
 class Gateway:
     """Adapter used by the whitelisted entry points."""
 
@@ -550,11 +592,457 @@ class Gateway:
         self._site_config = None
         self._write_ledger = None
 
+    def stock_item_native_supported(self):
+        import hashlib
+        import inspect
+
+        import erpnext
+        from erpnext.stock.doctype.item.item import Item
+        from erpnext.stock.doctype.item.item_search import reindex_item
+        from frappe.model.document import Document, get_controller
+
+        if (erpnext.__version__ != stock_contract.REVIEWED_VERSIONS["erpnext"]
+                or self.frappe.__version__ != stock_contract.REVIEWED_VERSIONS["frappe"]
+                or get_controller("Item") is not Item):
+            return False
+        for obj, digest in (
+            (Item, "2ce212c30fde67a266a914740dafdb8701a8b0737f8b877c5c1cd8c76a5d1f89"),
+            (Document, "4c1bf95413517c7deed5ae2edd24a38cadf0e21869e0710c80ad62aaada459b3"),
+            (reindex_item, "ef7b31fc79f19f805c3294958b28b6c89952364d5b0a128d5ad85c4012388240"),
+        ):
+            with open(inspect.getfile(obj), "rb") as source:
+                if hashlib.sha256(source.read()).hexdigest() != digest:
+                    return False
+        return True
+
+    def stock_item_setup_supported(self):
+        frappe = self.frappe
+        try:
+            meta = frappe.get_meta("Item")
+            if (not self.stock_item_native_supported()
+                    or frappe.db.get_default("item_naming_by") != "Item Code"
+                    or meta.autoname != "field:item_code" or meta.issingle or meta.is_submittable
+                    or meta.title_field != "item_name"
+                    or not self._stock_item_setup_schema_supported(meta)
+                    or frappe.get_cached_value("User", frappe.session.user, "follow_created_documents")):
+                return False
+            return self._stock_setup_site_safe("Item", {"on_update": _SETUP_ITEM_REINDEX})
+        except Exception:
+            self.suppress_traceback()
+            return False
+
+    def _stock_setup_site_safe(self, doctype, allowed):
+        frappe = self.frappe
+        events = frappe.get_hooks("doc_events", default={})
+        for target, handlers in ((doctype, allowed), ("*", procedure_contract.REVIEWED_WILDCARD_EVENTS)):
+            configured = events.get(target, {})
+            if any(tuple(configured.get(event, ())) not in ((), handlers.get(event, ()))
+                   for event in _SETUP_ITEM_EVENTS):
+                return False
+        return not any(frappe.db.exists(target, {field: doctype, active: value, **extra})
+                       for target, field, active, value, extra in (
+            ("Document Naming Rule", "document_type", "disabled", 0, {}),
+            ("Server Script", "reference_doctype", "disabled", 0, {"script_type": "DocType Event"}),
+            ("Webhook", "webhook_doctype", "enabled", 1, {}),
+            ("Notification", "document_type", "enabled", 1, {}),
+            ("Workflow", "document_type", "is_active", 1, {}),
+            ("Assignment Rule", "document_type", "disabled", 0, {}),
+            ("Automation Flow", "document_type", "enabled", 1, {}),
+            ("Milestone Tracker", "document_type", "disabled", 0, {}),
+        ))
+
+    def _stock_item_setup_schema_supported(self, meta):
+        for field, fieldtype in _SETUP_ITEM_TYPES.items():
+            df = meta.get_field(field)
+            if (df is None or df.fieldtype != fieldtype or getattr(df, "is_virtual", None)
+                    or (field in _SETUP_ITEM_TARGETS and df.options != _SETUP_ITEM_TARGETS[field])):
+                return False
+
+        # Link validation runs before Item.validate/after_insert and may
+        # overwrite even an explicit zero or fill an attachment from a link.
+        if any(getattr(df, "fetch_from", None) for df in meta.fields):
+            return False
+        for field in meta.fields:
+            if field.fieldtype not in _SETUP_TABLE_TYPES:
+                continue
+            child = self.frappe.get_meta(field.options)
+            allowed = _SETUP_ITEM_CHILD_FETCHES.get(field.options, ())
+            if not child.istable or any(
+                df.fieldtype in _SETUP_TABLE_TYPES or (
+                    getattr(df, "fetch_from", None)
+                    and (df.fieldname, df.fieldtype, df.options or None, df.fetch_from) not in allowed
+                ) for df in child.fields
+            ):
+                return False
+        return True
+
+    def stock_item_doc_permitted(self, doctype, doc, ptype):
+        frappe = self.frappe
+        return (frappe.has_permission(doctype, doc=doc, ptype=ptype, ignore_share_permissions=True)
+                and frappe.permissions.has_user_permission(doc, user=frappe.session.user, ptype=ptype))
+
+    def _stock_item_fields_readable(self, doc):
+        masked = {field.fieldname for field in doc.meta.get_masked_fields(parenttype=None)}
+        read_levels = doc.get_permlevel_access("read")
+        return all((df := doc.meta.get_field(field)) is not None and field not in masked
+                   and (df.permlevel == 0 or df.permlevel in read_levels) for field in _SETUP_ITEM_FIELDS)
+
+    def _stock_item_setup_fields_permitted(self, draft, *, native=False):
+        # Frappe insert checks Create, not Write. It uses Write levels only
+        # for permlevel > 0 fields and can reset prohibited values silently.
+        if not self._stock_item_fields_readable(draft):
+            return False
+        write_levels = draft.get_permlevel_access("write")
+        fields = (*_SETUP_ITEM_INPUTS, *_SETUP_ITEM_FIXED)
+        if native:
+            fields += ("shelf_life_in_days",)
+        return all((df := draft.meta.get_field(field)).permlevel == 0 or df.permlevel in write_levels
+                   for field in fields)
+
+    def _stock_item_setup_draft_permitted(self, draft, *, native=False):
+        empty = _SETUP_ITEM_EMPTY if native else (*_SETUP_ITEM_EMPTY, "shelf_life_in_days")
+        return (self._stock_item_setup_fields_permitted(draft, native=native)
+                and all(draft.get(field) in (None, "", 0) for field in empty)
+                # Native insert owns child generation. Refuse preloaded rows
+                # and defaults that can attach files or extract inline images.
+                and not draft.get("__temporary_name")
+                and not any(draft.get(df.fieldname) for df in draft.meta.fields
+                            if df.fieldtype in _SETUP_ITEM_EMPTY_TYPES))
+
+    def stock_item_setup_defaults_permitted(self):
+        return self._stock_item_setup_draft_permitted(self.frappe.new_doc("Item"))
+
+    @staticmethod
+    def _stock_item_native_values(doc):
+        checks = {key: doc.get(key) for key in _SETUP_NATIVE_CHECKS}
+        days = doc.get("shelf_life_in_days")
+        if days is None or days == "":
+            days = 0
+        if type(days) is not int or any(value not in (0, 1) for value in checks.values()):
+            return None
+        return {**{key: bool(value) for key, value in checks.items()}, "shelf_life_in_days": days}
+
+    @staticmethod
+    def _stock_item_native_unexposed_defaults_safe(draft):
+        # This lane cannot configure automatic batch numbering, serials, or
+        # other excluded behaviors. Refuse conflicting site defaults, not silently erase them.
+        return all(draft.get(field) in (None, "", value) for field, value in _SETUP_ITEM_FIXED.items()
+                   if field not in _SETUP_NATIVE_CHECKS)
+
+    def stock_item_native_defaults(self):
+        draft = self.frappe.new_doc("Item")
+        if not self._stock_item_fields_readable(draft):
+            return None, False
+        defaults = self._stock_item_native_values(draft)
+        return defaults, (self._stock_item_setup_draft_permitted(draft, native=True)
+                          and self._stock_item_native_unexposed_defaults_safe(draft))
+
+    def prepare_setup_stock_item(self, payload, *, native=False):
+        draft = self.frappe.new_doc("Item")
+        if native and not self._stock_item_native_unexposed_defaults_safe(draft):
+            self.deny()
+        tracking = ({
+            **{field: int(payload[field]) for field in _SETUP_NATIVE_CHECKS},
+            "shelf_life_in_days": payload["shelf_life_in_days"],
+        } if native else {
+            "has_batch_no": int(payload["tracking"] == "batch"), "has_expiry_date": int(payload["track_expiry"]),
+        })
+        draft.update({
+            **_SETUP_ITEM_FIXED,
+            "item_code": payload["code"], "item_name": payload["name"],
+            "item_group": payload["group"], "stock_uom": payload["uom"],
+            **tracking,
+        })
+        if (not self._stock_item_setup_draft_permitted(draft, native=native)
+                or not self.stock_item_doc_permitted("Item", draft, "create")
+                or not self.stock_item_doc_permitted("Item", draft, "read")):
+            self.deny()
+        return draft
+
+    def insert_setup_stock_item(self, draft):
+        draft.insert()
+
+    def find_setup_stock_item(self, code, *, for_update=False, require_authoritative_miss=True):
+        frappe = self.frappe
+        if not frappe.has_permission("Item", ptype="read", ignore_share_permissions=True):
+            self.deny()
+        rows = frappe.get_list("Item", or_filters={"name": code, "item_code": code},
+                               pluck="name", limit_page_length=2)
+        if not rows:
+            if not require_authoritative_miss or self._stock_item_unrestricted_read():
+                return None
+            self.deny()
+        if rows != [code]:
+            self.deny()
+        try:
+            doc = frappe.get_doc("Item", code, for_update=for_update)
+        except (frappe.DoesNotExistError, frappe.PermissionError):
+            self.deny()
+        if not self.stock_item_doc_permitted("Item", doc, "read"):
+            self.deny()
+        return doc
+
+    def _stock_item_unrestricted_read(self, doctype="Item"):
+        frappe = self.frappe
+        user = frappe.session.user
+        role = frappe.permissions.get_role_permissions(frappe.get_meta(doctype), user=user, is_owner=False)
+        if not role.get("read") or "read" in role.get("if_owner", {}):
+            return False
+        # The document (including its children) can link to any User Permission target;
+        # a filtered empty list is not an authoritative miss in that case.
+        if (rules := frappe.permissions.get_user_permissions(user)) and any(
+            frappe.permissions.get_allowed_docs_for_doctype(entries, doctype) for entries in rules.values()
+        ):
+            return False
+        for hook in ("has_permission", "permission_query_conditions", "override_doctype_class", "extend_doctype_class"):
+            entries = frappe.get_hooks(hook, default={})
+            if not isinstance(entries, dict) or entries.get(doctype) or entries.get("*"):
+                return False
+        return not frappe.db.exists("Server Script", {
+            "reference_doctype": doctype, "script_type": "Permission Query", "disabled": 0,
+        })
+
+    def project_setup_stock_item(self, doc, code, *, native=False):
+        if not self._stock_item_fields_readable(doc):
+            return None
+        if (doc.get("name") != code or doc.get("item_code") != code or doc.get("docstatus") != 0
+                or any(doc.get(field) != value for field, value in _SETUP_ITEM_FIXED.items()
+                       if not native or field not in _SETUP_NATIVE_CHECKS)
+                or any(doc.get(field) not in (None, "", 0) for field in _SETUP_ITEM_EMPTY)):
+            return None
+        basic = {"code": code, "name": doc.get("item_name"), "group": doc.get("item_group"),
+                 "uom": doc.get("stock_uom")}
+        if native:
+            values = self._stock_item_native_values(doc)
+            return {**basic, **values} if values is not None else None
+        if doc.get("shelf_life_in_days") not in (None, "", 0):
+            return None
+        batch, expiry = doc.get("has_batch_no"), doc.get("has_expiry_date")
+        if batch not in (0, 1) or expiry not in (0, 1) or (expiry and not batch):
+            return None
+        return {**basic, "tracking": "batch" if batch else "ordinary", "track_expiry": bool(expiry)}
+
+    def stock_item_price_native_supported(self):
+        import hashlib
+        import inspect
+
+        import erpnext
+        from erpnext.stock.doctype.item_price.item_price import ItemPrice
+        from frappe.model.document import Document, get_controller
+
+        if (erpnext.__version__ != stock_contract.REVIEWED_VERSIONS["erpnext"]
+                or self.frappe.__version__ != stock_contract.REVIEWED_VERSIONS["frappe"]
+                or get_controller("Item Price") is not ItemPrice):
+            return False
+        for native, digest in (
+            (ItemPrice, "b33fa49088649a5d87959286aaf15f95e4c82d1194925c6dca830bc61f05023a"),
+            (Document, "4c1bf95413517c7deed5ae2edd24a38cadf0e21869e0710c80ad62aaada459b3"),
+        ):
+            with open(inspect.getfile(native), "rb") as source:
+                if hashlib.sha256(source.read()).hexdigest() != digest:
+                    return False
+        return True
+
+    def stock_item_price_write_supported(self):
+        frappe = self.frappe
+        try:
+            if (not all(frappe.has_permission("Item Price", ptype=ptype, ignore_share_permissions=True)
+                        for ptype in ("create", "read"))
+                    or not self.stock_item_price_native_supported()
+                    or frappe.get_cached_value("User", frappe.session.user, "follow_created_documents")
+                    or not self._stock_setup_site_safe("Item Price", {})):
+                return False
+            meta = self._linked_fields("Item Price", _SETUP_PRICE_FIELDS)
+            allowed_fetches = {"uom": "item_code.stock_uom", "brand": "item_code.brand",
+                               "currency": "price_list.currency"}
+            return not meta.issingle and not meta.is_submittable and all(
+                getattr(df, "fetch_from", None) in (None, "", allowed_fetches.get(df.fieldname))
+                for df in meta.fields
+            )
+        except Exception:
+            self.suppress_traceback()
+            return False
+
+    def stock_item_price_uom(self, code, *, for_update=False):
+        try:
+            self._linked_fields("Item", ("item_code", "stock_uom"))
+        except LinkedFieldAccessError:
+            self.deny()
+        item = self.find_setup_stock_item(code, for_update=for_update, require_authoritative_miss=False)
+        if (item is None or item.get("name") != code or item.get("item_code") != code
+                or item.get("docstatus") != 0 or not item.get("stock_uom")):
+            self.deny()
+        return item.get("stock_uom")
+
+    def stock_item_price_lists(self, price_list=None):
+        frappe = self.frappe
+        eligible = []
+        try:
+            self._linked_fields("Price List", ("enabled", "selling", "currency"))
+            filters = {"enabled": 1, "selling": 1}
+            if price_list is not None:
+                filters["name"] = price_list
+            rows = frappe.get_list("Price List", filters=filters, fields=["name", "currency"],
+                                   order_by="name asc", limit_page_length=0)
+            for row in rows:
+                name = row.get("name")
+                if not name or (price_list is not None and name != price_list):
+                    continue
+                doc = frappe.get_doc("Price List", name)
+                if (doc.get("name") == name and doc.get("enabled") == doc.get("selling") == 1
+                        and row.get("currency") and row.get("currency") == doc.get("currency")
+                        and self.stock_item_doc_permitted("Price List", doc, "read")):
+                    eligible.append({"name": name, "currency": doc.get("currency")})
+        except (LinkedFieldAccessError, frappe.DoesNotExistError, frappe.PermissionError):
+            self.suppress_traceback()
+        return eligible
+
+    def stock_item_price_currency(self, price_list):
+        rows = self.stock_item_price_lists(price_list)
+        return rows[0]["currency"] if len(rows) == 1 else None
+
+    def prepare_stock_item_price(self, payload, uom, currency):
+        frappe = self.frappe
+        price = frappe.new_doc("Item Price", **payload, uom=uom, currency=currency)
+        levels = price.get_permlevel_access("write")
+        if (not all(self.stock_item_doc_permitted("Item Price", price, ptype) for ptype in ("create", "read"))
+                or any((df := price.meta.get_field(field)).permlevel != 0 and df.permlevel not in levels
+                       for field in (*payload, "uom", "currency"))
+                or price.get("__temporary_name")
+                or any(price.get(df.fieldname) for df in price.meta.fields
+                       if df.fieldtype in (*_SETUP_ITEM_EMPTY_TYPES, "HTML Editor"))
+                or any(price.get(field) not in (None, "", 0) for field in _SETUP_PRICE_GENERIC_EMPTY)
+                or (price.get("valid_from") and str(price.get("valid_from")) != frappe.utils.today())):
+            self.deny()
+        # The Item lock orders this lane's writers. A current read of the
+        # exact native duplicate predicate also sees the previous writer under
+        # REPEATABLE READ even if authorization already took a snapshot.
+        original_name = price.get("name")
+        price.name = original_name or ""
+        try:
+            duplicates = price.get_duplicate_price_query().for_update().run()
+        finally:
+            price.name = original_name
+        if duplicates:
+            self.suppress_traceback()
+            frappe.throw("An Item Price already exists for this scope.", frappe.ValidationError)
+        return price
+
+    @staticmethod
+    def insert_stock_item_price(price):
+        price.insert()
+
+    def read_stock_item_price(self, payload, uom, currency, *, inserted_name=None):
+        frappe = self.frappe
+        try:
+            self._linked_fields("Item Price", _SETUP_PRICE_FIELDS)
+            name = inserted_name
+            if name is None:
+                if (not frappe.has_permission("Item Price", ptype="read", ignore_share_permissions=True)
+                        or not self._stock_item_unrestricted_read("Item Price")):
+                    return None
+                names = frappe.get_list("Item Price", filters={
+                    "item_code": payload["item_code"], "price_list": payload["price_list"],
+                    "uom": uom, "selling": 1, "price_list_rate": payload["price_list_rate"],
+                }, pluck="name", limit_page_length=2)
+                if len(names) != 1:
+                    return None
+                name = names[0]
+            elif frappe.get_list("Item Price", filters={"name": name}, pluck="name", limit_page_length=1) != [name]:
+                return None
+            doc = frappe.get_doc("Item Price", name, for_update=inserted_name is not None)
+            if (not self.stock_item_doc_permitted("Item Price", doc, "read")
+                    or any(doc.get(field) != value for field, value in {
+                        "name": name, "docstatus": 0, "item_code": payload["item_code"],
+                        "price_list": payload["price_list"], "uom": uom, "currency": currency, "selling": 1,
+                    }.items())
+                    or any(doc.get(field) not in (None, "", 0) for field in _SETUP_PRICE_GENERIC_EMPTY)
+                    or (doc.get("valid_from") and (str(doc.get("valid_from")) != str(doc.get("creation"))[:10]
+                                                  or str(doc.get("valid_from")) > frappe.utils.today()))
+                    or Decimal(str(doc.get("price_list_rate"))) != Decimal(str(payload["price_list_rate"]))):
+                return None
+            return {**payload, "currency": currency, "item_price": name}
+        except (InvalidOperation, LinkedFieldAccessError, frappe.DoesNotExistError, frappe.PermissionError):
+            self.suppress_traceback()
+            return None
+
+    def create_inventory_product(self, payload, currency):
+        frappe = self.frappe
+        code = payload["code"]
+        price = frappe.get_doc({
+            "doctype": "Item Price", "item_code": code, "uom": payload["uom"],
+            "price_list": payload["price_list"], "currency": currency,
+            "price_list_rate": payload["rate"],
+        })
+        self._require_inventory_precision(price, "price_list_rate", "Selling rate")
+        medication = None
+        if payload["is_medication"]:
+            medication = frappe.get_doc({
+                "doctype": "Medication", "generic_name": payload["name"],
+                "medication_class": payload["medication_class"], "dosage_form": payload["dosage_form"],
+                "strength": payload["strength"], "strength_uom": payload["strength_uom"],
+                "is_orderable": 1, "price_list": payload["price_list"],
+            })
+            self._require_inventory_precision(medication, "strength", "Strength")
+        item = frappe.get_doc({
+            "doctype": "Item", "item_code": code, "item_name": payload["name"],
+            "item_group": payload["group"], "stock_uom": payload["uom"],
+            "is_stock_item": 1, "is_sales_item": 1, "opening_stock": 0, "standard_rate": 0,
+        })
+        # The unique insert is the first write. An escaping exception leaves
+        # Frappe's request transaction to roll back every write on failure.
+        try:
+            item.insert()
+        except (frappe.DuplicateEntryError, frappe.UniqueValidationError):
+            self.suppress_traceback()
+            frappe.throw("Item code already exists.", ItemCodeConflict)
+        if item.name != code or item.item_code != code:
+            frappe.throw("Native item naming must preserve the submitted item code.", frappe.ValidationError)
+
+        if medication is not None:
+            # Marley creates or updates Items from rows present at insert.
+            # Saving one prelinked billable row with change_in_item=0 skips that path.
+            medication.insert()
+            medication.append("linked_items", {
+                "item": code, "item_code": code, "item_group": payload["group"], "stock_uom": payload["uom"],
+                "is_billable": 1, "change_in_item": 0, "rate": payload["rate"],
+            })
+            medication.save()
+
+        price.insert()
+        if price.currency != currency or price.selling != 1:
+            frappe.throw("The selling price list changed. Reload product setup options.", frappe.ValidationError)
+        return {"item_code": code, "medication": medication.name if medication is not None else None,
+                "item_price": price.name}
+
+    def save_inventory_item(self, item, fields):
+        for field, value in fields.items():
+            setattr(item, field, value)
+        item.save()
+
+    def save_inventory_price(self, price, rate):
+        price.price_list_rate = rate
+        price.save()
+
+    def _require_inventory_precision(self, doc, field, label):
+        precision = min(doc.precision(field), 9)
+        number = Decimal(str(doc.get(field)))
+        if number != number.quantize(Decimal(1).scaleb(-precision)):
+            self.frappe.throw(f"{label} supports at most {precision} decimal places.", self.frappe.ValidationError)
+
     def preview_native_invoice(self, data):
         if isinstance(data, str):
             data = json.loads(data)
         if not isinstance(data, dict) or data.get("doctype", "Sales Invoice") != "Sales Invoice":
             raise ValueError("Expected a Sales Invoice draft")
+        # Company scopes the native User Permission checks and must not come from controller defaults.
+        company = data.get("company")
+        if not isinstance(company, str) or not company.strip():
+            raise ValueError("Expected an explicit invoice company")
+
+        def bound(invoice):
+            if invoice.company != company:
+                raise ValueError("Invoice company changed during preview")
 
         invoice = self.frappe.new_doc("Sales Invoice")
         invoice.check_permission("create")
@@ -585,11 +1073,15 @@ class Gateway:
 
         for key, value in fields(invoice.meta, data).items():
             invoice.set(key, value)
+        bound(invoice)
         invoice.check_permission("create")
         invoice.validate_higher_perm_levels()
+        bound(invoice)
         invoice.check_permission("read")
         invoice.set_missing_values()
+        bound(invoice)
         invoice.calculate_taxes_and_totals()
+        bound(invoice)
         invoice.check_permission("read")
         invoice.apply_fieldlevel_read_permissions()
         return {"doctype": "Sales Invoice", "docstatus": 0,
@@ -657,6 +1149,21 @@ class Gateway:
 
     def insert_lab_report(self, values):
         doc = self.frappe.get_doc(values)
+        doc.insert()
+        return doc
+
+    def insert_batch_master(self, doc):
+        """Insert one caller-authorized new Batch through the native controller.
+
+        The endpoint has already checked the item, native naming mode, field
+        visibility and the caller's own Batch create authority. This seam is
+        Batch-specific, inserts with the installed controller and returns the
+        persisted document; it never passes a permission bypass and is not a
+        general-purpose insertion helper.
+        """
+
+        if getattr(doc, "doctype", None) != "Batch" or getattr(doc, "name", None):
+            raise ValueError("batch master insert requires a new Batch document")
         doc.insert()
         return doc
 
@@ -730,14 +1237,47 @@ class Gateway:
         doc = self._linked_doc(context, rows[0]["name"])
         return {"id": doc.name, "modified": str(doc.modified), "docstatus": int(doc.docstatus)}
 
-    def _linked_note(self, context, encounter_id, note_id):
-        note = self.frappe.get_doc("Clinical Note", note_id)
+    def _linked_note(self, context, encounter_id, note_id, *, for_update=False):
+        if for_update:
+            note = self.frappe.get_doc("Clinical Note", note_id, for_update=True)
+        else:
+            note = self.frappe.get_doc("Clinical Note", note_id)
         note.check_permission("read")
         self._linked_fields("Clinical Note", ("patient", "practitioner", "reference_doc", "reference_name", "note"))
+        self._validate_linked_note_identity(context, encounter_id, note)
+        return note
+
+    def _validate_linked_note_identity(self, context, encounter_id, note):
         if (note.patient != context["patient"] or note.practitioner != context["practitioner"]
                 or note.reference_doc != "Patient Encounter" or note.reference_name != encounter_id):
             raise LinkedNoteMismatch("note identity mismatch")
-        return note
+
+    def _save_locked_linked_note(self, context, encounter_id, incoming):
+        note_id = incoming["id"]
+        if note_id is None:
+            fields = ("patient", "practitioner", "reference_doc", "reference_name", "note")
+            self._linked_fields("Clinical Note", fields, "read")
+            self._linked_fields("Clinical Note", fields, "write")
+            note = self.frappe.new_doc("Clinical Note")
+            note.patient = context["patient"]
+            note.practitioner = context["practitioner"]
+            note.reference_doc = "Patient Encounter"
+            note.reference_name = encounter_id
+            note.note = incoming["text"]
+            note.check_permission("create")
+            note.insert()
+            note.check_permission("read")
+        else:
+            note = self._linked_note(context, encounter_id, note_id, for_update=True)
+            if note.name != note_id or not note.modified or str(note.modified) != incoming["modified"]:
+                raise LinkedEncounterError("stale note")
+            note.check_permission("write")
+            self._linked_fields("Clinical Note", ("note",), "write")
+            note.note = incoming["text"]
+            note.save()
+        self._validate_linked_note_identity(context, encounter_id, note)
+        if not note.name or not note.modified or (note_id is not None and note.name != note_id):
+            raise LinkedEncounterError("invalid saved note")
 
     def _linked_notes(self, context, encounter_id, offset):
         unavailable = {"state": "unavailable", "items": [], "next_offset": None}
@@ -782,6 +1322,7 @@ class Gateway:
         fields = [field.fieldname for field in definitions
                   if getattr(field, "fieldname", None) and getattr(field, "fieldtype", None) not in layout]
         expected = {
+            "medication": ("Link", "Medication"),
             "drug_code": ("Link", "Item"),
             "dosage": ("Link", "Prescription Dosage"),
             "period": ("Link", "Prescription Duration"),
@@ -807,12 +1348,359 @@ class Gateway:
             raise LinkedFieldAccessError("medication link schema unavailable")
         self._linked_fields("Drug Prescription", fields, "read", parent)
         if ptype == "write":
-            self._linked_fields("Drug Prescription", ("drug_code", "dosage", "period", "dosage_form"), "write", parent)
+            self._linked_fields("Drug Prescription", ("medication", "drug_code", "dosage", "period", "dosage_form"), "write", parent)
         return fields
+
+    def _linked_medication_pair(self, medication_name, item_name):
+        medication_meta = self._linked_fields(
+            "Medication", ("generic_name", "disabled", "is_orderable", "linked_items")
+        )
+        table = medication_meta.get_field("linked_items")
+        if (table is None or getattr(table, "fieldtype", None) != "Table"
+                or table.options != "Medication Linked Item"):
+            raise LinkedFieldAccessError("medication links unavailable")
+        child_meta = self._linked_fields(
+            "Medication Linked Item", ("item",),
+            parent_meta=medication_meta,
+        )
+        if child_meta.get_field("item").options != "Item":
+            raise LinkedFieldAccessError("medication item link unavailable")
+        medication = self.frappe.get_doc("Medication", medication_name)
+        medication.check_permission("read")
+        if medication.disabled or not medication.is_orderable:
+            raise LinkedEncounterError("medication unavailable")
+        matches = [
+            row for row in (getattr(medication, "linked_items", None) or [])
+            if self._row_value(row, "parent") == medication_name
+            and self._row_value(row, "parenttype") == "Medication"
+            and self._row_value(row, "parentfield") == "linked_items"
+            and self._row_value(row, "item") == item_name
+        ]
+        if not matches:
+            raise LinkedEncounterError("medication item pair unavailable")
+        item_meta = self._linked_fields("Item", ("item_name", "disabled", "is_stock_item"))
+        item = self.frappe.get_doc("Item", item_name)
+        item.check_permission("read")
+        if item.disabled or not item.is_stock_item:
+            raise LinkedEncounterError("medication item unavailable")
+        return item, item_meta
+
+    def _linked_medication_strength(self, row, lock=False):
+        strength = self._row_value(row, "strength")
+        uom = self._row_value(row, "strength_uom")
+        if strength in (None, "", 0, 0.0, False) and uom in (None, ""):
+            return None
+        if isinstance(strength, bool) or not isinstance(strength, (int, float, Decimal)):
+            raise LinkedEncounterError("invalid medication strength")
+        value = Decimal(str(strength))
+        if (not value.is_finite() or value <= 0 or not isinstance(uom, str)
+                or not uom or uom != uom.strip()):
+            raise LinkedEncounterError("invalid medication strength")
+        parent = self._linked_fields("Patient Encounter", ("drug_prescription",))
+        child = self._linked_fields(
+            "Drug Prescription", ("strength", "strength_uom"), parent_meta=parent,
+        )
+        source = self._linked_fields("Medication", ("strength", "strength_uom"))
+        for meta in (child, source):
+            strength_field = meta.get_field("strength")
+            uom_field = meta.get_field("strength_uom")
+            if (strength_field is None or strength_field.fieldtype != "Float"
+                    or uom_field is None or uom_field.fieldtype != "Link"
+                    or uom_field.options != "UOM"):
+                raise LinkedFieldAccessError("medication strength schema unavailable")
+        name = self._row_value(row, "medication")
+        medication = (
+            self.frappe.get_doc("Medication", name, for_update=True)
+            if lock else self.frappe.get_doc("Medication", name)
+        )
+        medication.check_permission("read")
+        self.frappe.get_doc("UOM", uom).check_permission("read")
+        master_strength = getattr(medication, "strength", None)
+        if (medication.disabled or not medication.is_orderable
+                or isinstance(master_strength, bool)
+                or not isinstance(master_strength, (int, float, Decimal))
+                or not Decimal(str(master_strength)).is_finite()
+                or Decimal(str(master_strength)) != value
+                or getattr(medication, "strength_uom", None) != uom):
+            raise LinkedEncounterError("medication strength mismatch")
+        return (value, uom)
+
+    def _linked_medication_derived(self, row, lock=False, lock_item=False):
+        name = self._row_value(row, "drug_name")
+        interval = self._row_value(row, "interval")
+        unit = self._row_value(row, "interval_uom")
+        if interval not in (None, "", 0, 0.0, False):
+            raise LinkedEncounterError("unsupported medication interval")
+        if name in (None, "") and unit in (None, ""):
+            return
+        parent = self._linked_fields("Patient Encounter", ("drug_prescription",))
+        child = self._linked_fields(
+            "Drug Prescription", ("drug_name", "interval", "interval_uom"),
+            parent_meta=parent,
+        )
+        if any(child.get_field(field).fieldtype != kind for field, kind in (
+            ("drug_name", "Data"), ("interval", "Int"), ("interval_uom", "Select"),
+        )):
+            raise LinkedFieldAccessError("medication defaults schema unavailable")
+        if name not in (None, ""):
+            item, _ = self._linked_medication_pair(
+                self._row_value(row, "medication"), self._row_value(row, "drug_code"),
+            )
+            if lock_item:
+                item = self.frappe.get_doc(
+                    "Item", self._row_value(row, "drug_code"), for_update=True,
+                )
+                item.check_permission("read")
+                if item.disabled or not item.is_stock_item:
+                    raise LinkedEncounterError("medication item unavailable")
+            if not isinstance(name, str) or name != item.item_name:
+                raise LinkedEncounterError("medication name mismatch")
+        if unit not in (None, ""):
+            meta = self._linked_fields("Medication", ("default_interval_uom",))
+            if meta.get_field("default_interval_uom").fieldtype != "Select":
+                raise LinkedFieldAccessError("medication defaults schema unavailable")
+            medication_name = self._row_value(row, "medication")
+            medication = (
+                self.frappe.get_doc("Medication", medication_name, for_update=True)
+                if lock else self.frappe.get_doc("Medication", medication_name)
+            )
+            medication.check_permission("read")
+            if (medication.disabled or not medication.is_orderable
+                    or unit not in ("Day", "Hour")
+                    or unit != getattr(medication, "default_interval_uom", None)):
+                raise LinkedEncounterError("medication interval unit mismatch")
+
+    def prescription_choices(self, context, search="", medication=None):
+        # `context` is built from the permission-checked linked appointment.
+        if not isinstance(context.get("appointment"), str):
+            raise LinkedEncounterError("linked visit unavailable")
+        if medication is None:
+            medication_meta = self._linked_fields(
+                "Medication", ("generic_name", "disabled", "is_orderable")
+            )
+            rows = self.frappe.get_list(
+                "Medication",
+                filters={"disabled": 0, "is_orderable": 1},
+                or_filters=(
+                    [["Medication", "name", "like", f"%{search}%"],
+                     ["Medication", "generic_name", "like", f"%{search}%"]]
+                    if search else None
+                ),
+                fields=["name", "generic_name"],
+                order_by="name asc",
+                page_length=21,
+            )
+            items = []
+            for row in rows[:20]:
+                name = row.get("name")
+                if not isinstance(name, str) or not name:
+                    raise LinkedFieldAccessError("medication choice unavailable")
+                document = self.frappe.get_doc("Medication", name)
+                document.check_permission("read")
+                if document.disabled or not document.is_orderable:
+                    continue
+                label = row.get("generic_name")
+                items.append({
+                    "id": name,
+                    "label": label.strip() if isinstance(label, str) and label.strip() else name,
+                })
+            return {"items": items, "complete": len(rows) <= 20}
+
+        medication_meta = self._linked_fields(
+            "Medication", ("generic_name", "disabled", "is_orderable", "linked_items")
+        )
+        medication_doc = self.frappe.get_doc("Medication", medication)
+        medication_doc.check_permission("read")
+        if medication_doc.disabled or not medication_doc.is_orderable:
+            return {"items": [], "complete": True}
+        child_meta = self._linked_fields(
+            "Medication Linked Item", ("item",),
+            parent_meta=medication_meta,
+        )
+        table = medication_meta.get_field("linked_items")
+        if (table.options != "Medication Linked Item"
+                or child_meta.get_field("item").options != "Item"):
+            raise LinkedFieldAccessError("medication links unavailable")
+        self._linked_fields("Item", ("item_name", "disabled", "is_stock_item"))
+        linked_ids = set()
+        for row in (getattr(medication_doc, "linked_items", None) or []):
+            if (self._row_value(row, "parent") != medication
+                    or self._row_value(row, "parenttype") != "Medication"
+                    or self._row_value(row, "parentfield") != "linked_items"):
+                continue
+            item_name = self._row_value(row, "item")
+            if not isinstance(item_name, str) or not item_name:
+                continue
+            linked_ids.add(item_name)
+        choices = []
+        for item_name in sorted(linked_ids):
+            item = self.frappe.get_doc("Item", item_name)
+            item.check_permission("read")
+            if item.disabled or not item.is_stock_item:
+                continue
+            label = getattr(item, "item_name", None)
+            label = label.strip() if isinstance(label, str) and label.strip() else item_name
+            if search and search.casefold() not in (item_name + " " + label).casefold():
+                continue
+            choices.append({"id": item_name, "label": label})
+            if len(choices) == 21:
+                return {"items": choices[:20], "complete": False}
+        return {"items": choices, "complete": True}
+
+    def _linked_procedure_schema(self, permission="read"):
+        meta = self._linked_fields("Patient Encounter", ("procedure_prescription",), permission)
+        table = meta.get_field("procedure_prescription")
+        if table.fieldtype != "Table" or table.options != "Procedure Prescription":
+            raise LinkedFieldAccessError("procedure prescriptions unavailable")
+        if permission == "write":
+            child = self._linked_fields(
+                "Procedure Prescription", ("procedure", "no_of_sessions"),
+                "write", parent_meta=meta,
+            )
+            read_child = self._linked_fields(
+                "Procedure Prescription", ("service_request",),
+                "read", parent_meta=meta,
+            )
+        else:
+            child = self._linked_fields(
+                "Procedure Prescription", ("procedure", "no_of_sessions", "service_request"),
+                "read", parent_meta=meta,
+            )
+            read_child = child
+        expected = {
+            "procedure": ("Link", "Clinical Procedure Template"),
+            "no_of_sessions": ("Int", None),
+            "service_request": ("Data", None),
+        }
+        if any(
+            (read_child if field == "service_request" else child).get_field(field).fieldtype != fieldtype
+            or (options is not None and
+                (read_child if field == "service_request" else child).get_field(field).options != options)
+            for field, (fieldtype, options) in expected.items()
+        ) or not child.get_field("procedure").reqd:
+            raise LinkedFieldAccessError("procedure prescription schema unavailable")
+        return child
+
+    def procedure_choices(self, context, search=""):
+        if not isinstance(context.get("appointment"), str):
+            raise LinkedEncounterError("linked visit unavailable")
+        template_meta = self._linked_fields(
+            "Clinical Procedure Template", ("template", "disabled"), "read"
+        )
+        if (template_meta.get_field("template").fieldtype != "Data"
+                or template_meta.get_field("disabled").fieldtype != "Check"):
+            raise LinkedFieldAccessError("procedure templates unavailable")
+        rows = self.frappe.get_list(
+            "Clinical Procedure Template",
+            filters={"disabled": 0},
+            or_filters=(
+                [["Clinical Procedure Template", "name", "like", f"%{search}%"],
+                 ["Clinical Procedure Template", "template", "like", f"%{search}%"]]
+                if search else None
+            ),
+            fields=["name", "template"],
+            order_by="name asc",
+            page_length=21,
+        )
+        items = []
+        for row in rows[:20]:
+            name = row.get("name")
+            if not isinstance(name, str) or not name:
+                raise LinkedFieldAccessError("procedure choice unavailable")
+            template = self.frappe.get_doc("Clinical Procedure Template", name)
+            template.check_permission("read")
+            if template.disabled:
+                continue
+            label = template.template
+            items.append({
+                "id": name,
+                "label": label.strip() if isinstance(label, str) and label.strip() else name,
+            })
+        return {"items": items, "complete": len(rows) <= 20}
+
+    def _apply_linked_procedures(self, doc, additions):
+        child_meta = self._linked_procedure_schema("write")
+        # Validate all additions before appending any child row.
+        templates = []
+        for name in additions:
+            template = self.frappe.get_doc("Clinical Procedure Template", name)
+            template.check_permission("read")
+            if template.disabled:
+                raise LinkedEncounterError("procedure template unavailable")
+            templates.append(name)
+        for name in templates:
+            doc.append("procedure_prescription", {
+                "procedure": name,
+                "no_of_sessions": 1,
+            })
+
+    def _linked_procedures(self, doc):
+        unavailable = {"state": "unavailable", "items": [], "complete": False}
+        try:
+            self._linked_procedure_schema("read")
+            rows = getattr(doc, "procedure_prescription", None)
+            if not isinstance(rows, (list, tuple)):
+                raise LinkedFieldAccessError("procedure rows unavailable")
+            items = []
+            seen_ids = set()
+            for row in rows[:100]:
+                row_id = self._row_value(row, "name")
+                if (not isinstance(row_id, str) or not is_valid_identifier(row_id)
+                        or row_id in seen_ids):
+                    raise LinkedFieldAccessError("procedure row identity unavailable")
+                seen_ids.add(row_id)
+                name = self._row_value(row, "procedure")
+                if not isinstance(name, str) or not name:
+                    raise LinkedFieldAccessError("procedure reference unavailable")
+                self.frappe.get_doc("Clinical Procedure Template", name).check_permission("read")
+                items.append({
+                    "id": row_id,
+                    "procedure": name,
+                    "issued": bool(self._row_value(row, "service_request")),
+                })
+            return {"state": "available", "items": items, "complete": len(rows) <= 100}
+        except (
+            self.frappe.PermissionError, self.frappe.DoesNotExistError,
+            LinkedFieldAccessError, AttributeError, TypeError,
+        ):
+            return unavailable
+
+    def _apply_linked_medications(self, doc, operations, is_new=False):
+        self._linked_medication_schema("write")
+        if is_new and operations["edit"]:
+            raise LinkedEncounterError("medication edit requires a persisted draft")
+        if operations["edit"]:
+            projected = self._linked_medications(doc)
+            visible = {row["id"] for row in projected["items"] if row["supported"]}
+            if projected["state"] != "available" or any(row["id"] not in visible for row in operations["edit"]):
+                raise LinkedEncounterError("medication row unavailable or unsupported")
+        for edit in operations["edit"]:
+            rows = [row for row in doc.drug_prescription if self._row_value(row, "name") == edit["id"]]
+            if len(rows) != 1 or not self._linked_medication_supported(rows[0], self._linked_medication_schema()):
+                raise LinkedEncounterError("medication row unavailable or unsupported")
+            row = rows[0]
+            for key, doctype in (("dosage", "Prescription Dosage"), ("period", "Prescription Duration"), ("dosage_form", "Dosage Form")):
+                self.frappe.get_doc(doctype, edit[key]).check_permission("read")
+                if isinstance(row, dict):
+                    row[key] = edit[key]
+                else:
+                    row.set(key, edit[key])
+        for add in operations["add"]:
+            self._linked_medication_pair(add["medication"], add["drug_code"])
+            for key, doctype in (("dosage", "Prescription Dosage"), ("period", "Prescription Duration"), ("dosage_form", "Dosage Form")):
+                self.frappe.get_doc(doctype, add[key]).check_permission("read")
+            doc.append("drug_prescription", add)
 
     def _linked_medication_supported(self, row, fields):
         allowed = {"drug_code", "drug_name", "dosage", "period", "dosage_form",
-                   "medication", "medication_request", "update_schedule"}
+                   "medication", "medication_request", "update_schedule", "strength", "strength_uom",
+                   "interval_uom"}
+        try:
+            self._linked_medication_strength(row)
+            self._linked_medication_derived(row)
+        except (self.frappe.PermissionError, self.frappe.DoesNotExistError,
+                LinkedFieldAccessError, LinkedEncounterError):
+            return False
         return (
             all(isinstance(self._row_value(row, key), str) and self._row_value(row, key).strip()
                 for key in ("drug_code", "dosage", "period", "dosage_form"))
@@ -822,14 +1710,16 @@ class Gateway:
             and self._row_value(row, "update_schedule") in (None, 1, True)
         )
 
-    def _linked_medications(self, doc):
+    def _linked_medications(self, doc, display_identity=False):
         unavailable = {"state": "unavailable", "items": [], "complete": False}
         try:
             fields = self._linked_medication_schema()
             rows = doc.drug_prescription
             items = []
             checked = set()
+            restricted_uom = False
             references = {
+                "medication": "Medication",
                 "drug_code": "Item", "dosage": "Prescription Dosage",
                 "period": "Prescription Duration", "dosage_form": "Dosage Form",
                 "medication_request": "Medication Request", "strength_uom": "UOM",
@@ -844,12 +1734,17 @@ class Gateway:
                         raise LinkedFieldAccessError("medication reference unavailable")
                     ref = (doctype, value)
                     if ref not in checked:
-                        self.frappe.get_doc(doctype, value).check_permission("read")
+                        try:
+                            self.frappe.get_doc(doctype, value).check_permission("read")
+                        except self.frappe.PermissionError:
+                            if not display_identity or field != "strength_uom":
+                                raise
+                            restricted_uom = True
                         checked.add(ref)
                 items.append({
                     "id": self._row_value(row, "name"),
                     **{key: self._row_value(row, key) for key in
-                       ("drug_code", "dosage", "period", "dosage_form", "medication_request")},
+                       ("medication", "drug_code", "dosage", "period", "dosage_form", "medication_request")},
                     "details": {key: self._row_value(row, key) for key in (
                         "comment", "interval", "interval_uom", "strength",
                         "strength_uom", "dosage_by_interval", "number_of_repeats_allowed",
@@ -857,6 +1752,31 @@ class Gateway:
                     )},
                     "supported": self._linked_medication_supported(row, fields),
                 })
+            if restricted_uom:
+                display_items = []
+                seen = set()
+                for row in rows[:100]:
+                    row_id = self._row_value(row, "name")
+                    medication = self._row_value(row, "medication")
+                    item = self._row_value(row, "drug_code")
+                    if (self._row_value(row, "doctype") != "Drug Prescription"
+                            or self._row_value(row, "parent") != doc.name
+                            or self._row_value(row, "parenttype") != "Patient Encounter"
+                            or self._row_value(row, "parentfield") != "drug_prescription"
+                            or any(not isinstance(value, str) or not is_valid_identifier(value)
+                                   for value in (row_id, medication, item))
+                            or row_id in seen):
+                        continue
+                    seen.add(row_id)
+                    try:
+                        self._linked_medication_pair(medication, item)
+                    except (self.frappe.PermissionError, self.frappe.DoesNotExistError,
+                            LinkedFieldAccessError, LinkedEncounterError):
+                        continue
+                    display_items.append({"id": row_id, "medication": medication, "drug_code": item})
+                if display_items:
+                    unavailable["display_items"] = display_items
+                return unavailable
             return {"state": "available", "items": items, "complete": len(rows) <= 100}
         except (self.frappe.PermissionError, self.frappe.DoesNotExistError, LinkedFieldAccessError):
             return unavailable
@@ -866,11 +1786,12 @@ class Gateway:
         if encounter is None:
             return {"context": public_context, "encounter": None,
                     "medications": {"state": "available", "items": [], "complete": True},
+                    "procedures": {"state": "available", "items": [], "complete": True},
                     "notes": {"state": "available", "items": [], "next_offset": None}}
         doc = self.frappe.get_doc("Patient Encounter", encounter["id"])
-        return self._linked_project_doc(context, encounter, doc, note_offset)
+        return self._linked_project_doc(context, encounter, doc, note_offset, display_identity=True)
 
-    def _linked_project_doc(self, context, encounter, doc, note_offset=0):
+    def _linked_project_doc(self, context, encounter, doc, note_offset=0, display_identity=False):
         self._linked_validate_doc(context, doc)
         if doc.name != encounter["id"]:
             raise LinkedEncounterError("encounter identity mismatch")
@@ -883,7 +1804,8 @@ class Gateway:
         return {
             "context": public_context,
             "encounter": {**encounter, "symptoms": symptoms, "diagnoses": diagnoses},
-            "medications": self._linked_medications(doc),
+            "medications": self._linked_medications(doc, display_identity=display_identity),
+            "procedures": self._linked_procedures(doc),
             "notes": self._linked_notes(context, doc.name, note_offset),
         }
 
@@ -892,6 +1814,9 @@ class Gateway:
             doc.insert()
         else:
             doc.save()
+
+    def _submit_linked_encounter_native(self, doc):
+        doc.submit()
 
     def linked_save(self, context, encounter, clinical):
         if encounter is None:
@@ -912,33 +1837,11 @@ class Gateway:
                 for value in clinical[key]:
                     doc.append(table, {field: value})
         if "medications" in clinical:
-            fields = self._linked_medication_schema("write")
-            operations = clinical["medications"]
-            if encounter is None and operations["edit"]:
-                raise LinkedEncounterError("medication edit requires a persisted draft")
-            if operations["edit"]:
-                projected = self._linked_medications(doc)
-                if projected["state"] != "available":
-                    raise LinkedEncounterError("medication row unavailable or unsupported")
-                visible = {row["id"] for row in projected["items"] if row["supported"]}
-                if any(edit["id"] not in visible for edit in operations["edit"]):
-                    raise LinkedEncounterError("medication row unavailable or unsupported")
-            for edit in operations["edit"]:
-                matches = [row for row in doc.drug_prescription if self._row_value(row, "name") == edit["id"]]
-                if len(matches) != 1 or not self._linked_medication_supported(matches[0], fields):
-                    raise LinkedEncounterError("medication row unavailable or unsupported")
-                row = matches[0]
-                self.frappe.get_doc("Item", self._row_value(row, "drug_code")).check_permission("read")
-                for key, doctype in (("dosage", "Prescription Dosage"), ("period", "Prescription Duration"), ("dosage_form", "Dosage Form")):
-                    self.frappe.get_doc(doctype, edit[key]).check_permission("read")
-                    if isinstance(row, dict):
-                        row[key] = edit[key]
-                    else:
-                        row.set(key, edit[key])
-            for add in operations["add"]:
-                for key, doctype in (("drug_code", "Item"), ("dosage", "Prescription Dosage"), ("period", "Prescription Duration"), ("dosage_form", "Dosage Form")):
-                    self.frappe.get_doc(doctype, add[key]).check_permission("read")
-                doc.append("drug_prescription", add)
+            self._apply_linked_medications(
+                doc, clinical["medications"], is_new=encounter is None
+            )
+        if "procedures" in clinical:
+            self._apply_linked_procedures(doc, clinical["procedures"])
         self._linked_fields("Patient Encounter", ("submit_orders_on_save",), "write")
         doc.submit_orders_on_save = 0
         if encounter is None:
@@ -970,6 +1873,15 @@ class Gateway:
         doc = self._linked_doc(context, encounter["id"])
         if str(doc.modified) != encounter["modified"] or int(doc.docstatus) != 0:
             raise LinkedEncounterError("stale encounter")
+        prescription_rows = getattr(doc, "drug_prescription", []) or []
+        if any(self._row_value(row, "medication") for row in prescription_rows):
+            self._linked_medication_schema("read")
+            for row in prescription_rows:
+                medication = self._row_value(row, "medication")
+                if medication:
+                    self._linked_medication_pair(
+                        medication, self._row_value(row, "drug_code")
+                    )
         self._linked_fields("Patient Encounter", ("submit_orders_on_save",), "write")
         doc.submit_orders_on_save = 0
         doc.submit()
@@ -1264,6 +2176,231 @@ class Gateway:
                 names.append(name.strip())
         return names
 
+    def search_readable_patients(self, query, limit, offset):
+        """Permission-filtered bounded Patient search; never use raw SQL."""
+        if (
+            not isinstance(query, str)
+            or not isinstance(limit, int)
+            or isinstance(limit, bool)
+            or not 1 <= limit <= 100
+            or not isinstance(offset, int)
+            or isinstance(offset, bool)
+            or not 0 <= offset < 1000
+        ):
+            return None
+        # Escape SQL LIKE metacharacters so user input remains a literal term.
+        literal = query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        try:
+            rows = self.frappe.get_list(
+                PATIENT_DOCTYPE,
+                filters={"patient_name": ["like", f"%{literal}%"]},
+                fields=["name"],
+                order_by="name asc",
+                limit_start=offset,
+                limit_page_length=limit,
+            )
+        except Exception:
+            return None
+        if not isinstance(rows, (list, tuple)):
+            return None
+        names = []
+        for row in rows:
+            name = row.get("name") if hasattr(row, "get") else getattr(row, "name", None)
+            if not isinstance(name, str) or not name.strip():
+                return None
+            names.append(name.strip())
+        return names
+
+    def native_appointment_doctor_practitioner(self, actor):
+        """Resolve exactly one currently readable active practitioner for actor."""
+        from clinic_ui.runtime.production_read_gateway import _projected_fields_readable
+
+        try:
+            if (
+                not is_valid_text(actor, 140)
+                or actor != actor.strip()
+                or actor != self.frappe.session.user
+                or not _projected_fields_readable(
+                    self, "Healthcare Practitioner", ("user_id", "status")
+                )
+            ):
+                return None
+            rows = self.frappe.get_list(
+                "Healthcare Practitioner",
+                filters={"user_id": actor, "status": "Active"},
+                fields=["name", "user_id", "status"],
+                limit_page_length=2,
+            )
+            if not isinstance(rows, (list, tuple)) or len(rows) != 1 or not isinstance(rows[0], dict):
+                return None
+            row = rows[0]
+            name = row.get("name")
+            if (
+                not is_valid_text(name, 140)
+                or name != name.strip()
+                or row.get("user_id") != actor
+                or row.get("status") != "Active"
+            ):
+                return None
+            count = self.frappe.db.count(
+                "Healthcare Practitioner", filters={"user_id": actor, "status": "Active"}
+            )
+            if type(count) is not int or count != 1:
+                return None
+            doc = self.frappe.get_doc("Healthcare Practitioner", name)
+            if (
+                not self.frappe.has_permission(
+                    "Healthcare Practitioner", ptype="read", doc=doc, user=actor
+                )
+                or getattr(doc, "name", None) != name
+                or getattr(doc, "user_id", None) != actor
+                or getattr(doc, "status", None) != "Active"
+            ):
+                return None
+            return name
+        except Exception:
+            return None
+
+    def native_reception_appointment_profile_valid(self, profile):
+        """Verify pilot naming policy and configured leaf-to-company relationships."""
+        try:
+            if self.frappe.db.get_single_value("Healthcare Settings", "patient_name_by") != "Naming Series":
+                return False
+            patient_meta = self.frappe.get_meta("Patient")
+            if getattr(patient_meta, "autoname", None) != "naming_series:":
+                return False
+            field = patient_meta.get_field("naming_series")
+            options = getattr(field, "options", None)
+            if (getattr(field, "fieldtype", None) != "Select"
+                or not isinstance(options, str) or profile["patient_naming_series"] not in options.splitlines()):
+                return False
+            appt_meta = self.frappe.get_meta(APPOINTMENT_DOCTYPE)
+            patient_link = appt_meta.get_field("patient")
+            patient_name = appt_meta.get_field("patient_name")
+            if (getattr(patient_link, "fieldtype", None) != "Link"
+                or getattr(patient_link, "options", None) != "Patient"
+                or getattr(patient_name, "fieldtype", None) != "Data"
+                or getattr(patient_name, "fetch_from", None) != "patient.patient_name"):
+                return False
+            rules = self.frappe.get_all(
+                "Document Naming Rule", filters={"document_type": "Patient", "disabled": 0},
+                fields=["name"], limit_page_length=1,
+            )
+            if not isinstance(rules, (list, tuple)) or rules:
+                return False
+            for unit in profile["service_units"]:
+                row = self.frappe.db.get_value(
+                    "Healthcare Service Unit", unit, ["name", "company", "is_group", "allow_appointments"], as_dict=True
+                )
+                if not row or row.get("name") != unit or row.get("company") != profile["company"] or row.get("is_group") != 0 or row.get("allow_appointments") != 1:
+                    return False
+            return True
+        except Exception:
+            return False
+
+    def _queue_fields_readable(self, fields):
+        """Distinguish known field restrictions from metadata failures."""
+        meta = self.frappe.get_meta(APPOINTMENT_DOCTYPE)
+        levels = meta.get_permlevel_access("read", user=self.frappe.session.user)
+        masked = meta.get_masked_fields()
+        if not isinstance(levels, (list, tuple, set)) or not isinstance(masked, (list, tuple)):
+            raise ValueError("appointment metadata unavailable")
+        if any(not isinstance(getattr(field, "fieldname", None), str) or not field.fieldname.strip() for field in masked):
+            raise ValueError("appointment metadata unavailable")
+        masked_names = {field.fieldname for field in masked}
+        for field in fields:
+            definition = meta.get_field(field)
+            if definition is None or not isinstance(getattr(definition, "permlevel", None), int):
+                raise ValueError("appointment metadata unavailable")
+            if field in masked_names or definition.permlevel not in levels:
+                return False
+        return True
+
+    def native_reception_appointment(self, appointment, *, detail=False, strict=False):
+        """Read only checked Appointment fields from one authorized snapshot."""
+        from clinic_ui.runtime.production_read_gateway import _projected_fields_readable
+
+        fields = APPOINTMENT_DOCFIELD_FIELDS + ("patient_name", "company", "service_unit")
+        try:
+            if not is_valid_text(appointment, 140) or appointment != appointment.strip():
+                return None
+            doc = self.frappe.get_doc(APPOINTMENT_DOCTYPE, appointment)
+            permission = self.frappe.has_permission(APPOINTMENT_DOCTYPE, ptype="read", doc=doc, user=self.frappe.session.user)
+            if strict and type(permission) not in (bool, int):
+                raise ValueError("appointment permission unavailable")
+            if not permission:
+                return None
+            if getattr(doc, "name", None) != appointment:
+                if strict:
+                    raise ValueError("appointment identity unavailable")
+                return None
+            if not (self._queue_fields_readable(fields) if strict else _projected_fields_readable(self, APPOINTMENT_DOCTYPE, fields)):
+                return None
+            result = {}
+            for field in fields:
+                value = getattr(doc, field, None)
+                value = self._time_value(value) if field == "appointment_time" else self._text_value(value)
+                if not isinstance(value, str) or not value.strip():
+                    if strict:
+                        raise ValueError("appointment field unavailable")
+                    return None
+                if field in ("company", "service_unit") and value != value.strip():
+                    if strict:
+                        raise ValueError("appointment field unavailable")
+                    return None
+                result[field] = value if strict and field in ("patient", "patient_name") else value.strip()
+            if detail:
+                modified = self._text_value(getattr(doc, "modified", None))
+                if not isinstance(modified, str) or not modified.strip():
+                    return None
+                result["modified"] = modified.strip()
+            return result
+        except Exception:
+            if strict:
+                raise ValueError("appointment unavailable") from None
+            return None
+
+    def native_doctor_appointment(self, appointment, practitioner, *, detail=False):
+        """Authorize and project one native appointment document snapshot."""
+        from clinic_ui.runtime.production_read_gateway import _projected_fields_readable
+
+        try:
+            if (
+                not is_valid_text(appointment, 140)
+                or appointment != appointment.strip()
+                or not is_valid_text(practitioner, 140)
+                or practitioner != practitioner.strip()
+            ):
+                return None
+            doc = self.frappe.get_doc(APPOINTMENT_DOCTYPE, appointment)
+            if (
+                not self.frappe.has_permission(
+                    APPOINTMENT_DOCTYPE, ptype="read", doc=doc,
+                    user=self.frappe.session.user,
+                )
+                or getattr(doc, "name", None) != appointment
+                or not _projected_fields_readable(
+                    self, APPOINTMENT_DOCTYPE, APPOINTMENT_DOCFIELD_FIELDS + ("practitioner",)
+                )
+                or getattr(doc, "practitioner", None) != practitioner
+            ):
+                return None
+            result = {}
+            for field in APPOINTMENT_DOCFIELD_FIELDS:
+                value = getattr(doc, field, None)
+                value = self._time_value(value) if field == "appointment_time" else self._text_value(value)
+                if not isinstance(value, str) or not value.strip():
+                    return None
+                result[field] = value.strip()
+            if detail:
+                modified = self._text_value(getattr(doc, "modified", None))
+                if not isinstance(modified, str) or not modified.strip():
+                    return None
+                result["modified"] = modified.strip()
+            return result
+        except Exception:
+            return None
+
     def list_readable_appointments(self, limit):
         """Bounded, permission-aware Patient Appointment names for the user.
 
@@ -1302,6 +2439,43 @@ class Gateway:
             )
             if isinstance(name, str) and name.strip():
                 names.append(name.strip())
+        return names
+
+    def list_readable_appointments_for_date(self, clinic_date, limit, *, company=None, service_units=None):
+        """Discover a complete bounded site-day slice with native permissions."""
+        if (
+            not isinstance(clinic_date, str)
+            or not isinstance(limit, int) or isinstance(limit, bool)
+            or not 1 <= limit <= 1000
+        ):
+            return None
+        filters = {"appointment_date": clinic_date}
+        if company is not None or service_units is not None:
+            if (
+                not isinstance(company, str) or not company.strip() or company != company.strip()
+                or not isinstance(service_units, list) or not service_units
+                or any(not isinstance(unit, str) or not unit.strip() or unit != unit.strip() for unit in service_units)
+            ):
+                return None
+            filters.update({"company": company, "service_unit": ["in", service_units]})
+        try:
+            if _date.fromisoformat(clinic_date).isoformat() != clinic_date:
+                return None
+            rows = self.frappe.get_list(
+                APPOINTMENT_DOCTYPE, filters=filters,
+                fields=["name"], order_by="modified desc, name asc",
+                limit_page_length=limit,
+            )
+        except Exception:
+            return None
+        if not isinstance(rows, (list, tuple)):
+            return None
+        names = []
+        for row in rows:
+            name = row.get("name") if hasattr(row, "get") else getattr(row, "name", None)
+            if not isinstance(name, str) or not name.strip() or name != name.strip():
+                return None
+            names.append(name)
         return names
 
     @staticmethod
@@ -1354,7 +2528,7 @@ class Gateway:
             return None
         return text
 
-    def native_appointment_view(self, native_appointment_id):
+    def native_appointment_view(self, native_appointment_id, *, strict=False):
         """Allowlisted appointment fields under document and field-level rights.
 
         The document read permission is checked first. Every allowlisted field
@@ -1372,30 +2546,37 @@ class Gateway:
         try:
             frappe = self.frappe
             user = frappe.session.user
-            if not frappe.has_permission(
+            permission = frappe.has_permission(
                 APPOINTMENT_DOCTYPE,
                 ptype="read",
                 doc=native_appointment_id,
                 user=user,
-            ):
+            )
+            if strict and type(permission) not in (bool, int):
+                raise ValueError("appointment permission unavailable")
+            if not permission:
                 return None
-            meta = frappe.get_meta(APPOINTMENT_DOCTYPE)
-            accessible_permlevels = meta.get_permlevel_access("read", user=user)
-            for field in APPOINTMENT_DOCFIELD_FIELDS:
-                field_definition = meta.get_field(field)
-                if (
-                    field_definition is None
-                    or field_definition.permlevel not in accessible_permlevels
-                ):
+            if strict:
+                if not self._queue_fields_readable(APPOINTMENT_DOCFIELD_FIELDS):
                     return None
-            masked_fields = meta.get_masked_fields() or ()
-            masked_names = {
-                masked.fieldname
-                for masked in masked_fields
-                if getattr(masked, "fieldname", None)
-            }
-            if any(field in masked_names for field in APPOINTMENT_DOCFIELD_FIELDS):
-                return None
+            else:
+                meta = frappe.get_meta(APPOINTMENT_DOCTYPE)
+                accessible_permlevels = meta.get_permlevel_access("read", user=user)
+                for field in APPOINTMENT_DOCFIELD_FIELDS:
+                    field_definition = meta.get_field(field)
+                    if (
+                        field_definition is None
+                        or field_definition.permlevel not in accessible_permlevels
+                    ):
+                        return None
+                masked_fields = meta.get_masked_fields() or ()
+                masked_names = {
+                    masked.fieldname
+                    for masked in masked_fields
+                    if getattr(masked, "fieldname", None)
+                }
+                if any(field in masked_names for field in APPOINTMENT_DOCFIELD_FIELDS):
+                    return None
             detail = {}
             for field in APPOINTMENT_DOCFIELD_FIELDS:
                 value = frappe.db.get_value(
@@ -1406,9 +2587,13 @@ class Gateway:
                 else:
                     value = self._text_value(value)
                 if not isinstance(value, str) or not value.strip():
+                    if strict:
+                        raise ValueError("appointment field unavailable")
                     return None
                 detail[field] = value.strip()
         except Exception:
+            if strict:
+                raise ValueError("appointment unavailable") from None
             return None
         return detail
 
@@ -1473,6 +2658,32 @@ class Gateway:
         except Exception:
             return False
 
+    def queue_patient_creation(self, patient):
+        """Check existing Patient authority without hiding indeterminate reads."""
+        try:
+            rows = self.frappe.get_list(
+                PATIENT_DOCTYPE, filters={"name": patient}, fields=["name"], limit_page_length=2
+            )
+            if not isinstance(rows, (list, tuple)):
+                raise ValueError("patient discovery unavailable")
+            if not rows:
+                return None
+            if len(rows) != 1 or not isinstance(rows[0], dict) or rows[0] != {"name": patient}:
+                raise ValueError("patient discovery unavailable")
+            allowed = self.frappe.has_permission(
+                PATIENT_DOCTYPE, ptype="read", doc=patient, user=self.frappe.session.user
+            )
+            if type(allowed) not in (bool, int):
+                raise ValueError("patient permission unavailable")
+            if not allowed:
+                return None
+            creation = self.frappe.db.get_value(PATIENT_DOCTYPE, patient, "creation")
+            if not isinstance(creation, _datetime) or creation.tzinfo is not None:
+                raise ValueError("patient creation unavailable")
+            return creation
+        except Exception:
+            raise ValueError("patient unavailable") from None
+
     def _encounter_read_denied(self):
         self.frappe.throw("Not permitted", self.frappe.PermissionError)
 
@@ -1510,22 +2721,38 @@ class Gateway:
             self._encounter_read_denied()
         return meta
 
-    def _production_encounter_patient_ref(self, patient):
+    def _production_patient_ref_optional(self, patient):
+        """Return an opaque ref only when current Patient detail is readable.
+
+        Unlike the encounter-facing strict wrapper, this projection never calls
+        ``frappe.throw``. Its helpers use permission predicates and return
+        ``False``/``None`` on refusal, so a skipped search candidate cannot add
+        a message to Frappe's successful response metadata.
+        """
         from clinic_ui.core import production_patient_ref
         from clinic_ui.endpoints import production_read
         from clinic_ui.runtime.production_read_gateway import exact_readable, patient_creation
 
         if not exact_readable(self, "Patient", patient) or self.native_patient_can_read(patient) is not True:
-            self._encounter_read_denied()
+            return None
         if self.native_patient_view(patient) is None:
-            self._encounter_read_denied()
+            return None
         creation = patient_creation(self, patient)
+        if creation is None:
+            return None
         try:
             return production_patient_ref.encode(
                 production_read.patient_ref_key(self), self.site, patient, creation
             )
         except ValueError:
+            return None
+
+    def _production_encounter_patient_ref(self, patient):
+        """Strict encounter wrapper; preserve denial behavior for callers."""
+        patient_ref = self._production_patient_ref_optional(patient)
+        if patient_ref is None:
             self._encounter_read_denied()
+        return patient_ref
 
     def _encounter_summary(self, row, production=False):
         patient = self._row_value(row, "patient")
@@ -5348,6 +6575,14 @@ class Gateway:
                 missing.append(role)
         return missing
 
+    def native_admin_pharmacy_batch_creator_valid(self):
+        try:
+            import frappe.permissions
+
+            return admin_contract.pharmacy_batch_creator_ready(self.frappe)
+        except Exception:
+            return False
+
     def native_admin_user_exists(self, identifier):
         try:
             return bool(
@@ -8541,11 +9776,33 @@ class Gateway:
         """Read payment fields without consulting the legacy fence."""
         return self._native_finance_payment_detail(payload, include_legacy=False)
 
+    def _finance_caller_invoice_state(self, invoice):
+        """Null caller-facing status and outstanding unless both are readable.
+
+        Internal totals and postconditions keep the complete row. A caller who
+        cannot read either field unmasked gets ``None`` here, so the existing
+        payment refusal path decides rather than a settlement made from
+        hidden values. Any probe failure fails closed.
+        """
+
+        try:
+            readable = all(
+                self._finance_field_readable(finance_contract.INVOICE_DOCTYPE, field)
+                for field in ("status", "outstanding_amount")
+            )
+        except Exception:
+            readable = False
+        if readable:
+            return invoice
+        return {**invoice, "status": None, "outstanding_amount": None}
+
     def _native_finance_payment_detail(self, payload, *, include_legacy):
         try:
             company, _currency = self._purchase_company_currency()
             defaults = self._finance_company_defaults(company)
             invoice = self._finance_invoice_state(payload["invoice"])
+            if not include_legacy:
+                invoice = self._finance_caller_invoice_state(invoice)
             return {
                 "today": self.site_today(),
                 "company": company,

@@ -9,7 +9,6 @@ import { Button } from "../../ui/Button";
 import { WriteGate } from "../../ui/WriteGate";
 import {
   AppointmentBookingError,
-  createDepartmentAppointment,
   createPractitionerAppointment,
   listPractitionerSlots,
   searchBookingLinks,
@@ -27,8 +26,6 @@ const fields = {
   practitioner: "appointment.doctor",
   appointment_type: "appointment.type",
 } satisfies Record<PractitionerBookingLinkField, string>;
-
-type BookingMode = "Department" | "Practitioner";
 
 function slotTime(value: string) {
   return value.replace(/^(\d{1,2}:\d{2}):00$/, "$1").padStart(5, "0");
@@ -56,13 +53,10 @@ function AppointmentBookingForm() {
   const [params] = useSearchParams();
   const enabled = getCapability(caps, "write.appointment.book") === "enabled";
   const [open, setOpen] = useState(params.get("book") === "1" && enabled);
-  const modeId = useId();
   const dateId = useId();
   const timeId = useId();
-  const [mode, setMode] = useState<BookingMode>("Department");
   const [selected, setSelected] = useState<Partial<Record<PractitionerBookingLinkField, BookingLinkOption>>>({});
   const [date, setDate] = useState("");
-  const [time, setTime] = useState("");
   const [slotId, setSlotId] = useState("");
   const dispatched = useRef(false);
   const [saving, setSaving] = useState(false);
@@ -81,14 +75,13 @@ function AppointmentBookingForm() {
         : null;
 
   const { patient, company, department, practitioner, appointment_type } = selected;
-  const byPractitioner = mode === "Practitioner";
   const appointment = patient && company && appointment_type ? {
     patient: patient.id,
     company: company.id,
     department: department?.id ?? "",
     appointment_type: appointment_type.id,
   } : null;
-  const availability = open && enabled && byPractitioner && appointment && practitioner && date
+  const availability = open && enabled && appointment && practitioner && date
     ? { practitioner: practitioner.id, date, appointment }
     : null;
   const slots = useQuery({
@@ -106,9 +99,7 @@ function AppointmentBookingForm() {
       appointment_date: availability.date,
       slot,
     })
-    : !byPractitioner && department && appointment && date && time
-      ? () => createDepartmentAppointment({ ...appointment, appointment_date: date, appointment_time: time })
-      : null;
+    : null;
 
   function selectLink(field: PractitionerBookingLinkField, option?: BookingLinkOption) {
     setSlotId("");
@@ -130,9 +121,7 @@ function AppointmentBookingForm() {
       const result = await save();
       setBooked(result);
       setDate("");
-      setTime("");
       setSlotId("");
-      setMode("Department");
       setSelected({});
       setOpen(false);
     } catch (error) {
@@ -149,7 +138,6 @@ function AppointmentBookingForm() {
   return (
     <section className="appointment-card appointment-write-card" aria-labelledby="appointment-booking-title">
       <h2 id="appointment-booking-title">{t("appointmentWrite.bookTitle")}</h2>
-      <p className="appointment-write-intro">{t("appointmentWrite.bookingScope")}</p>
       {sourceNote !== null && <p className="appointment-write-note" role="status">{sourceNote}</p>}
       {!open && (
         <WriteGate capability="write.appointment.book">
@@ -178,28 +166,14 @@ function AppointmentBookingForm() {
         <form className="appointment-write-form" onSubmit={(event) => void submit(event)}>
           {selectPatientAgain && <p>{t("appointmentWrite.reselectPatient")}</p>}
           <div className="appointment-form">
-            <label htmlFor={modeId}>
-              {t("appointmentWrite.bookingMode")}
-              <select id={modeId} value={mode} disabled={saving} onChange={(event) => {
-                setMode(event.target.value === "Practitioner" ? "Practitioner" : "Department");
-                setSelected((current) => ({ ...current, appointment_type: undefined, practitioner: undefined }));
-                setTime("");
-                setSlotId("");
-              }}>
-                <option value="Department">{t("appointmentWrite.department")}</option>
-                <option value="Practitioner">{t("appointment.doctor")}</option>
-              </select>
-            </label>
             {(Object.keys(fields) as PractitionerBookingLinkField[]).map((field) => (
-              field === "practitioner" && !byPractitioner ? null :
               <BookingLink
-                key={field === "appointment_type" ? `${field}-${mode}` : field}
+                key={field}
                 field={field}
                 selected={selected[field]}
                 disabled={saving}
-                required={field !== "department" || !byPractitioner}
+                required={field !== "department"}
                 department={field === "practitioner" ? department?.id : undefined}
-                appointmentFor={field === "appointment_type" ? mode : undefined}
                 onSelect={(option) => selectLink(field, option)}
               />
             ))}
@@ -211,34 +185,26 @@ function AppointmentBookingForm() {
                   setSlotId("");
                 }} />
             </label>
-            {byPractitioner ? (
-              <div className="appointment-write-inline">
-                <label htmlFor={timeId}>{t("appointment.time")}</label>
-                <select id={timeId} value={slot ? slotId : ""} required
-                  disabled={saving || slotOptions.size === 0} onChange={(event) => setSlotId(event.target.value)}>
-                  <option value="">{t("patientWrite.select")}</option>
-                  {[...slotOptions].map(([id, option]) => (
-                    <option key={id} value={id}>
-                      {slotTime(option.appointment_time)}–{slotTime(option.end_time)}
-                      {option.service_unit ? ` · ${option.service_unit}` : ""}
-                    </option>
-                  ))}
-                </select>
-                {!availability ? <p>{t("appointmentWrite.slotPrompt")}</p> :
-                  slots.isPending ? <p role="status">{t("common.loading")}</p> :
-                  slots.isError ? <p role="alert">{t(
-                    slots.error instanceof AppointmentBookingError && slots.error.reason === "denied"
-                      ? "appointmentWrite.lookupDenied" : "appointmentWrite.slotsFailed",
-                  )}</p> :
-                  slotOptions.size === 0 ? <p role="status">{t("appointmentWrite.noSlots")}</p> : null}
-              </div>
-            ) : (
-              <label htmlFor={timeId}>
-                {t("appointment.time")}
-                <input id={timeId} type="time" value={time} required disabled={saving}
-                  onChange={(event) => setTime(event.target.value)} />
-              </label>
-            )}
+            <div className="appointment-write-inline">
+              <label htmlFor={timeId}>{t("appointment.time")}</label>
+              <select id={timeId} value={slot ? slotId : ""} required
+                disabled={saving || slotOptions.size === 0} onChange={(event) => setSlotId(event.target.value)}>
+                <option value="">{t("patientWrite.select")}</option>
+                {[...slotOptions].map(([id, option]) => (
+                  <option key={id} value={id}>
+                    {slotTime(option.appointment_time)}–{slotTime(option.end_time)}
+                    {option.service_unit ? ` · ${option.service_unit}` : ""}
+                  </option>
+                ))}
+              </select>
+              {!availability ? <p>{t("appointmentWrite.slotPrompt")}</p> :
+                slots.isPending ? <p role="status">{t("common.loading")}</p> :
+                slots.isError ? <p role="alert">{t(
+                  slots.error instanceof AppointmentBookingError && slots.error.reason === "denied"
+                    ? "appointmentWrite.lookupDenied" : "appointmentWrite.slotsFailed",
+                )}</p> :
+                slotOptions.size === 0 ? <p role="status">{t("appointmentWrite.noSlots")}</p> : null}
+            </div>
           </div>
           <div className="appointment-write-actions">
             <Button type="submit" disabled={saving || !save || failure?.reason === "uncertain"}>
@@ -260,14 +226,13 @@ function AppointmentBookingForm() {
 }
 
 function BookingLink({
-  field, selected, disabled, required, department, appointmentFor, onSelect,
+  field, selected, disabled, required, department, onSelect,
 }: {
   field: PractitionerBookingLinkField;
   selected?: BookingLinkOption;
   disabled: boolean;
   required: boolean;
   department?: string;
-  appointmentFor?: BookingMode;
   onSelect: (option?: BookingLinkOption) => void;
 }) {
   const { t } = useTranslation();
@@ -276,6 +241,7 @@ function BookingLink({
   const [search, setSearch] = useState("");
   const [settled, setSettled] = useState("");
   const text = search.trim();
+  const appointmentFor = field === "appointment_type" ? "Practitioner" : undefined;
   const matches = useQuery({
     queryKey: ["native-appointment-booking-links", authGeneration, field, settled, department, appointmentFor],
     queryFn: ({ signal }) => searchBookingLinks(field, settled, signal, { department, appointment_for: appointmentFor }),

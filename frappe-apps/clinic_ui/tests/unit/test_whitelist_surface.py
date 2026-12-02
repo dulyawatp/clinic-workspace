@@ -12,9 +12,41 @@ APP_ROOT = Path(__file__).resolve().parents[2]
 PACKAGE_ROOT = APP_ROOT / "clinic_ui"
 
 EXPECTED_ENDPOINTS = {
+    "clinic_ui.api.manager_appointments.report",
+    "clinic_ui.api.payment_receipt.print_receipt",
     "clinic_ui.api.native_invoice.preview",
+    "clinic_ui.api.inventory.product_setup_options",
+    "clinic_ui.api.inventory.create_product",
+    "clinic_ui.api.inventory.product_detail",
+    "clinic_ui.api.inventory.update_product",
+    "clinic_ui.api.inventory.stock_item_setup_options",
+    "clinic_ui.api.inventory.create_stock_item",
+    "clinic_ui.api.inventory.stock_item_setup_status",
+    "clinic_ui.api.inventory.stock_item_price_options",
+    "clinic_ui.api.inventory.create_stock_item_price",
+    "clinic_ui.api.inventory.stock_item_price_status",
+    "clinic_ui.api.purchase_receipts.options",
+    "clinic_ui.api.purchase_receipts.list_receipts",
+    "clinic_ui.api.purchase_receipts.receipt_detail",
+    "clinic_ui.api.purchase_receipts.create_draft",
+    "clinic_ui.api.purchase_receipts.create_supplier",
+    "clinic_ui.api.purchase_receipts.search_suppliers",
+    "clinic_ui.api.purchase_receipts.status",
+    "clinic_ui.api.purchase_receipts.submit",
+    "clinic_ui.api.purchase_receipts.lot_options",
+    "clinic_ui.api.purchase_receipts.save_lot_draft",
+    "clinic_ui.api.purchase_receipts.lot_status",
+    "clinic_ui.api.purchase_receipts.submit_lot_draft",
+    "clinic_ui.api.purchase_receipts.save_delivery_draft",
+    "clinic_ui.api.purchase_receipts.delivery_status",
+    "clinic_ui.api.purchase_receipts.submit_delivery_draft",
+    "clinic_ui.api.receipt_batch_master.lots",
+    "clinic_ui.api.receipt_batch_master.lot_detail",
+    "clinic_ui.api.receipt_batch_master.create_lot",
+    "clinic_ui.api.receipt_batch_master.delete_lot",
     "clinic_ui.api.session.bootstrap",
     "clinic_ui.api.directory.synthetic_patients",
+    "clinic_ui.api.directory.search_patients",
     "clinic_ui.api.appointments.synthetic_appointments",
     "clinic_ui.api.appointments.view",
     "clinic_ui.api.appointments.book",
@@ -24,12 +56,21 @@ EXPECTED_ENDPOINTS = {
     "clinic_ui.api.encounters.list_for_patient",
     "clinic_ui.api.encounters.view",
     "clinic_ui.api.encounters.history_photo_appointment",
+    "clinic_ui.api.encounters.history_notes",
     "clinic_ui.api.encounters.open_for_appointment",
+    "clinic_ui.api.encounters.prescription_choices",
+    "clinic_ui.api.encounters.procedure_choices",
+    "clinic_ui.api.encounters.open_billing_for_appointment",
+    "clinic_ui.api.encounters.billing_preview_for_appointment",
+    "clinic_ui.api.encounters.charge_detail_for_appointment",
     "clinic_ui.api.encounters.save_linked",
     "clinic_ui.api.encounters.complete_linked",
+    "clinic_ui.api.encounters.linked_status",
     "clinic_ui.api.lab_reports.list_for_appointment",
     "clinic_ui.api.lab_reports.list_for_encounter",
     "clinic_ui.api.lab_reports.upload",
+    "clinic_ui.api.reception_checkin.eligibility",
+    "clinic_ui.api.reception_checkin.submit",
     "clinic_ui.api.appointments_cancel_write.cancel",
     "clinic_ui.api.appointments_cancel_write.no_show",
     "clinic_ui.api.encounters_write.save_draft",
@@ -82,9 +123,41 @@ EXPECTED_ENDPOINTS = {
 }
 
 EXPECTED_METHODS = {
+    "clinic_ui.api.manager_appointments.report": ["GET"],
+    "clinic_ui.api.payment_receipt.print_receipt": ["GET"],
     "clinic_ui.api.native_invoice.preview": ["POST"],
+    "clinic_ui.api.inventory.product_setup_options": ["GET"],
+    "clinic_ui.api.inventory.create_product": ["POST"],
+    "clinic_ui.api.inventory.product_detail": ["POST"],
+    "clinic_ui.api.inventory.update_product": ["POST"],
+    "clinic_ui.api.inventory.stock_item_setup_options": ["POST"],
+    "clinic_ui.api.inventory.create_stock_item": ["POST"],
+    "clinic_ui.api.inventory.stock_item_setup_status": ["POST"],
+    "clinic_ui.api.inventory.stock_item_price_options": ["POST"],
+    "clinic_ui.api.inventory.create_stock_item_price": ["POST"],
+    "clinic_ui.api.inventory.stock_item_price_status": ["POST"],
+    "clinic_ui.api.purchase_receipts.options": ["POST"],
+    "clinic_ui.api.purchase_receipts.list_receipts": ["POST"],
+    "clinic_ui.api.purchase_receipts.receipt_detail": ["POST"],
+    "clinic_ui.api.purchase_receipts.create_draft": ["POST"],
+    "clinic_ui.api.purchase_receipts.create_supplier": ["POST"],
+    "clinic_ui.api.purchase_receipts.search_suppliers": ["POST"],
+    "clinic_ui.api.purchase_receipts.status": ["POST"],
+    "clinic_ui.api.purchase_receipts.submit": ["POST"],
+    "clinic_ui.api.purchase_receipts.lot_options": ["POST"],
+    "clinic_ui.api.purchase_receipts.save_lot_draft": ["POST"],
+    "clinic_ui.api.purchase_receipts.lot_status": ["POST"],
+    "clinic_ui.api.purchase_receipts.submit_lot_draft": ["POST"],
+    "clinic_ui.api.purchase_receipts.save_delivery_draft": ["POST"],
+    "clinic_ui.api.purchase_receipts.delivery_status": ["POST"],
+    "clinic_ui.api.purchase_receipts.submit_delivery_draft": ["POST"],
+    "clinic_ui.api.receipt_batch_master.lots": ["POST"],
+    "clinic_ui.api.receipt_batch_master.lot_detail": ["POST"],
+    "clinic_ui.api.receipt_batch_master.create_lot": ["POST"],
+    "clinic_ui.api.receipt_batch_master.delete_lot": ["POST"],
     "clinic_ui.api.session.bootstrap": ["GET"],
     "clinic_ui.api.directory.synthetic_patients": ["GET"],
+    "clinic_ui.api.directory.search_patients": ["POST"],
     "clinic_ui.api.appointments.synthetic_appointments": ["GET"],
     "clinic_ui.api.appointments.view": ["GET"],
     "clinic_ui.api.appointments.book": ["POST"],
@@ -94,12 +167,21 @@ EXPECTED_METHODS = {
     "clinic_ui.api.encounters.list_for_patient": ["GET"],
     "clinic_ui.api.encounters.view": ["GET"],
     "clinic_ui.api.encounters.history_photo_appointment": ["POST"],
+    "clinic_ui.api.encounters.history_notes": ["POST"],
     "clinic_ui.api.encounters.open_for_appointment": ["GET"],
+    "clinic_ui.api.encounters.prescription_choices": ["GET"],
+    "clinic_ui.api.encounters.procedure_choices": ["GET"],
+    "clinic_ui.api.encounters.open_billing_for_appointment": ["GET"],
+    "clinic_ui.api.encounters.billing_preview_for_appointment": ["GET"],
+    "clinic_ui.api.encounters.charge_detail_for_appointment": ["GET"],
     "clinic_ui.api.encounters.save_linked": ["POST"],
     "clinic_ui.api.encounters.complete_linked": ["POST"],
+    "clinic_ui.api.encounters.linked_status": ["GET"],
     "clinic_ui.api.lab_reports.list_for_appointment": ["GET"],
     "clinic_ui.api.lab_reports.list_for_encounter": ["GET"],
     "clinic_ui.api.lab_reports.upload": ["POST"],
+    "clinic_ui.api.reception_checkin.eligibility": ["GET"],
+    "clinic_ui.api.reception_checkin.submit": ["POST"],
     "clinic_ui.api.appointments_cancel_write.cancel": ["POST"],
     "clinic_ui.api.appointments_cancel_write.no_show": ["POST"],
     "clinic_ui.api.encounters_write.save_draft": ["POST"],
@@ -220,6 +302,23 @@ class WhitelistSurfaceTests(unittest.TestCase):
         }
         self.assertEqual(guests, EXPECTED_GUEST_ENDPOINTS)
 
+    def test_linked_status_uses_authenticated_frappe_get_signature(self):
+        path = PACKAGE_ROOT / "api" / "encounters.py"
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        routes = [node for node in tree.body
+                  if isinstance(node, ast.FunctionDef) and node.name == "linked_status"]
+        self.assertEqual(len(routes), 1)
+        route = routes[0]
+        expected = ast.parse("def linked_status(appointment_ref=None, encounter_id=None): pass").body[0]
+        self.assertEqual(ast.dump(route.args), ast.dump(expected.args))
+        self.assertTrue(any(
+            isinstance(decorator, ast.Call) and ast.unparse(decorator.func) == "frappe.whitelist"
+            for decorator in route.decorator_list
+        ))
+        entry = next(entry for entry in whitelisted_functions(tree, path)
+                     if entry["name"] == "clinic_ui.api.encounters.linked_status")
+        self.assertTrue(entry["allow_guest"] is None or entry["allow_guest"] is False)
+
     def test_directory_stays_non_guest(self):
         for entry in app_whitelists():
             if entry["name"] == "clinic_ui.api.directory.synthetic_patients":
@@ -240,6 +339,7 @@ class WhitelistSurfaceTests(unittest.TestCase):
 
     def test_mutation_helpers_are_confined_to_the_runtime_adapter(self):
         adapter = PACKAGE_ROOT / "runtime" / "frappe_gateway.py"
+        receipt_adapter = PACKAGE_ROOT / "runtime" / "purchase_receipts.py"
         for path in sorted(PACKAGE_ROOT.rglob("*.py")):
             tree = _tree_without_docstrings(path)
             for node in ast.walk(tree):
@@ -253,6 +353,10 @@ class WhitelistSurfaceTests(unittest.TestCase):
                 func = node.func
                 if isinstance(func, ast.Attribute):
                     if func.attr in ("insert", "save", "submit", "cancel"):
+                        if (path == receipt_adapter and ast.unparse(func) in (
+                                "doc.insert", "doc.save", "doc.submit", "bundle.save")
+                                and not node.args and not node.keywords):
+                            continue
                         self.fail(f"{path}: forbidden mutation call .{func.attr}")
                     if (
                         func.attr in ("set_value", "delete")
@@ -266,6 +370,9 @@ class WhitelistSurfaceTests(unittest.TestCase):
                     and isinstance(func.value, ast.Name)
                     and func.value.id == "frappe"
                 ):
+                    if (path == receipt_adapter and len(node.args) == 1 and not node.keywords
+                            and isinstance(node.args[0], ast.Constant) and node.args[0].value == "Supplier"):
+                        continue
                     self.fail(f"{path}: forbidden frappe.new_doc")
 
     def test_adapter_never_bypasses_permissions_or_csrf(self):

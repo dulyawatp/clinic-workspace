@@ -1,0 +1,15 @@
+.visit-preview .linked-master-picker-results .visit-preview-choices {
+  display: grid;
+  gap: 3px;
+  max-block-size: 14rem;
+  overflow-y: auto;
+  padding: 3px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--visit-tint);
+}
+
+.visit-preview .linked-master-picker-results .visit-preview-choices button {
+  min-height: 44px;
+  overflow-wrap: anywhere;
+}
