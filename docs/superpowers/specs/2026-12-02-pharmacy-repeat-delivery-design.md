@@ -1,6 +1,6 @@
 # Pharmacy repeat delivery posting
 
-Status: approved design; reuse of the existing isolated site with fictional stock authorized. Not a release or permission change.
+Status: approved design. The current testing instruction supersedes disposable reuse: use UAT for read-only checks only. This is not a release or permission change.
 
 ## Goal
 
@@ -22,5 +22,5 @@ An enrolled Pharmacy operator can receive the same item into the same warehouse 
 
 ## Acceptance and release boundary
 
-- On an authorized isolated installed ERPNext environment at the UAT versions, use an opening mixed receipt and a native issue that drains one item. Follow with a changed-cost repeat containing a tracked split and an untracked line, covering both positive and zero-after-history baselines, then a newer receipt. Exercise explicit Pharmacy confirmation, native FIFO and inventory/GL readback, recovery after the newer receipt, stale/replay behavior, and a competing native stock writer. Inject a proof failure after native submit and show rollback leaves the draft, bundles, ledgers, Bin, and repost state unchanged. Unit and browser tests supplement, not replace, installed ledger evidence.
-- Reuse an available authorized disposable environment; if safe isolated infrastructure is unavailable, report the release blocker instead of using UAT to post test stock. UAT deployment is separate. This work does not authorize creating, editing, or posting UAT receipts or changing settings.
+- The first implementation candidate can be developed and checked locally against pinned native source, synthetic unit fixtures and mocked browser tests. Reuse the installed read-only baseline for `MAT-PRE-2026-00010`, and read existing UAT state only if additional evidence is required. Do not start or configure any disposable site. Do not deploy, create drafts, confirm a receipt, post stock, change UAT configuration, or use rollback as a substitute for permission to write.
+- Installed posting proof remains a separate release gate. It requires explicit authorization and an opening mixed receipt, a native issue that drains one item, a changed-cost repeat (positive and zero-after-history baselines) and a later receipt. It must prove explicit Pharmacy posting, FIFO/GL, historical recovery, a competing writer, stale/replay behavior and durable rollback after an induced post-proof failure. Mark these checks pending under the read-only boundary; unit tests cannot replace them.

@@ -15,9 +15,9 @@
 - Same-day, standalone FIFO, one warehouse and the existing native accounting group. No PO, alternate-unit, backdate, negative-stock, custom storage, permission or setting changes. Keep attached-bundle edit rules unchanged.
 - Native posting only, one explicit confirmation, no automatic write retry. Keep existing first-inward behavior and checks for already supported configurations.
 - Support ordinary decimal prices such as `12.34` at configured native precision. Treat batch-wise valuation and batch tracking without batch-wise valuation as distinct native paths; enable only modes proven on the installed version.
-- Use only the approved reusable isolated ERPNext environment for fictional stock. No actions against the UAT draft or live stock and no UAT rollout. If the lab cannot be safely reused, stop short of release and report the blocker.
+- Do not use or configure a disposable site. UAT testing is strictly read-only; no records, flags, permissions, stock posting, rollout or temporary writes followed by rollback. Retain the installed write-based acceptance as a separate, unauthorized release gate.
 - Work in an isolated source snapshot containing the exact released polish baseline; do not stage unrelated edits in the current dirty worktree. Review and test the reconciled candidate before any promotion.
-- Run Task 4's lab readiness and installed baseline steps before Tasks 1–2; the final installed comparison waits for the integrated candidate. Prove assumptions early, not just at the end.
+- Reuse the captured installed UAT read-only baseline (`MAT-PRE-2026-00010`: draft, existing active same-pair ledger row, `can_submit=false`) before Tasks 1–2. Prove candidate assumptions locally against pinned native source and synthetic tests; mark unverified installed behavior explicitly.
 
 ## Review Focus
 
@@ -65,9 +65,8 @@
 
 ### Task 4: Installed proof and final reconciliation
 
-**Files:** `frappe-apps/clinic_ui/tests/installed/repeat_delivery_witness.py` (isolated runner with explicit destructive-test target guard), plus private lab reports. No site credentials, config or ledgers in source.
+**Files:** Private read-only evidence and test reports only. Do not add a database-writing runner or credentials, config or ledgers to source under the current authorization.
 
-- [ ] Prove the reused lab is disconnected from UAT and cannot resolve or write its DB/Redis or persistent data; confirm versions, enrolled Pharmacy fixture and target guard before any fictional write. Confirm baseline tests only exercise the new candidate, and preserve lab recovery evidence. If reuse is not safe, stop and report; do not provision another site or substitute UAT.
-- [ ] Before changing the stock code, capture first-inward success and repeat `can_submit=false` on isolated fictional data if lab access permits. Run the installed comparison against the final code: opening mixed receipt → native issue draining one item → changed-cost repeat with tracked split and untracked line together → newer receipt. Read and reconcile all voucher SLE/GL and native queue/bundle data; verify the repeat remains readable after the newer receipt. Confirm explicit posting via ordinary Pharmacy React UI; direct ledger probes alone do not establish UI integration.
-- [ ] Exercise stale token, same-draft replay and a separate competing native writer; demonstrate losing attempts make no stock or accounting changes. Inject a verification mismatch after native submit and assert rollback preserves receipt/bundles, stock/GL, Bin and pending repost state. Record commands, exit codes, sanitized baselines and results; report exactly which tracked modes were proven.
-- [ ] Reconcile all writers and run once at the settled state: `git diff --check`, `cd frappe-apps/clinic_ui && python3 -m unittest discover -s tests/unit -t . -v`, `cd app && pnpm run typecheck && pnpm test`, and focused authenticated browser verification on the isolated site. Preserve candidate source/image identity and evidence; no UAT rollout in this plan.
+- [ ] Record the reuse of installed UAT negative baseline evidence before product edits. Under the current authorization, verify read-only eligibility and existing stock history only; do not change receipts or rerun the preserved disposable preflight.
+- [ ] Reconcile all writers and run once at the settled state: `git diff --check`, `cd frappe-apps/clinic_ui && python3 -m unittest discover -s tests/unit -t . -v`, `cd app && pnpm run typecheck && pnpm test`, and focused mocked Chromium coverage. Preserve exact candidate source and test evidence. No UAT rollout.
+- [ ] **Deferred until separately authorized:** Installed comparison through ordinary Pharmacy confirmation: opening mixed receipt → native issue draining one item → changed-cost repeat with tracked split and untracked line → newer receipt. Reconcile voucher SLE/GL and FIFO/bundle data, prove historical recovery, race and stale/replay handling, and induce a verification mismatch to verify durable rollback of receipt/bundles, SLE/GL, Bin and repost/closing state. Until then, report the candidate as not verified for release.
