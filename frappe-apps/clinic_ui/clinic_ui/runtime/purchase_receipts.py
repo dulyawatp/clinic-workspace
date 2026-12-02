@@ -160,11 +160,13 @@ def _posting_boundary(frappe):
 
 def _posting_bundle(frappe, exact, bundle_name, *, company, warehouse, voucher, line_id, item,
                     posted, for_update, rate, qty_units, rate_units, scale, precisions, posting_date,
-                    initial_queue=(), batchwise=None):
+                    initial_queue=(), batchwise=None, strict_read=False):
     """Validate a previously authorized native inward batch allocation; do not price from it."""
     try:
         bundle = frappe.get_doc("Serial and Batch Bundle", bundle_name, for_update=for_update)
     except (frappe.DoesNotExistError, frappe.PermissionError):
+        if strict_read:
+            raise
         return None
     if (tuple(bundle.get(field) for field in (
         "name", "company", "warehouse", "voucher_type", "voucher_no", "voucher_detail_no",
@@ -369,7 +371,7 @@ def _bundle_transition(baseline, qty, rate, parts, scale, batchwise, *, qty_prec
 
 
 def _tracked_repeat_baseline(frappe, exact, previous, *, qty_precision, svd_precision, gl_precision,
-                             rate_precision, round_native, for_update):
+                             rate_precision, round_native, for_update, strict_read):
     # Anchor only a clean, pure inward predecessor. Outward/mixed or legacy
     # bundle histories need separate proofs; an empty queue does not imply zero stock.
     if (previous["voucher_type"] != "Purchase Receipt" or not previous["serial_and_batch_bundle"]
@@ -413,6 +415,7 @@ def _tracked_repeat_baseline(frappe, exact, previous, *, qty_precision, svd_prec
         posted=True, for_update=for_update, rate=rate, qty_units=_minor_units(qty, scale),
         rate_units=_minor_units(rate, scale), scale=scale, precisions=(svd_precision, gl_precision),
         posting_date=previous["posting_datetime"][:10], initial_queue=baseline[2], batchwise=batchwise,
+        strict_read=strict_read,
     )
     if verified is None:
         return None
@@ -454,9 +457,9 @@ def _posted_positions(frappe, name, company, warehouse, rows, cutoff, *, for_upd
     return positions
 
 
-def _receipt_cutoff(frappe, posting_date, doc):
+def _receipt_cutoff(frappe, posting_date, posting_time):
     try:
-        return _stamp(frappe.utils.get_datetime(f'{posting_date} {doc.get("posting_time")}'))
+        return _stamp(frappe.utils.get_datetime(f"{posting_date} {posting_time}"))
     except (ValueError, TypeError, OverflowError):
         raise StockPredecessorUnavailable("receipt posting time is invalid") from None
 
@@ -470,7 +473,9 @@ def delivery_posting_expectations(frappe, doc, *, for_update=False, posted=False
     uses current verified configuration and earlier history only, not current Bin
     or this voucher's SLE/GL amounts. A draft repeat proves the same native
     transition from the read-only predecessor instead, and carries the internal
-    ``stock_transitions`` block. Unsupported proof returns None.
+    ``stock_transitions`` block. Unsupported proof returns None. Only the
+    unlocked posted read distinguishes an unprovable ledger position/state
+    with StockPredecessorUnavailable.
     """
     name, company, currency, warehouse = (
         doc.get(field) for field in ("name", "company", "currency", "set_warehouse")
@@ -495,15 +500,22 @@ def delivery_posting_expectations(frappe, doc, *, for_update=False, posted=False
     boundary = _posting_boundary(frappe)
     if boundary is None:
         return None
+    historical = posted and not for_update
+
+    def unproved_history():
+        if historical:
+            raise StockPredecessorUnavailable("posted stock history could not be verified")
+        return None
+
     positions = None
     if posted:
         try:
-            cutoff = _receipt_cutoff(frappe, posting_date, doc)
+            cutoff = _receipt_cutoff(frappe, posting_date, doc.get("posting_time"))
             positions = _posted_positions(frappe, name, company, warehouse, rows, cutoff, for_update=for_update)
         except StockPredecessorUnavailable:
-            return None
+            return unproved_history()
         if positions is None:
-            return None
+            return unproved_history()
 
     db = frappe.db
 
@@ -594,17 +606,20 @@ def delivery_posting_expectations(frappe, doc, *, for_update=False, posted=False
                     frappe, item, warehouse, before=positions[item] if posted else None, for_update=for_update,
                 )
                 if predecessor is not None and not posted:
-                    # Equal timestamps can trigger native repost even though creation would append.
-                    if predecessor["posting_datetime"] >= _receipt_cutoff(frappe, posting_date, doc):
+                    # The native controller refreshes time on submit. Use the
+                    # current clock here; check the persisted time again after submit.
+                    if predecessor["posting_datetime"] >= _receipt_cutoff(
+                        frappe, today, frappe.utils.nowtime(),
+                    ):
                         return None
             except StockPredecessorUnavailable:
-                return None
+                return unproved_history()
             if predecessor is not None and (
                 (predecessor["voucher_type"], predecessor["voucher_no"]) == (doc.doctype, name)
                 or (predecessor["company"], predecessor["stock_uom"]) != (company, uom)
                 or predecessor["serial_no"] or predecessor["batch_no"]
             ):
-                return None
+                return unproved_history()
             if predecessor is None:
                 if posted:
                     # Earlier rows are covered by the cursor. First inward also
@@ -614,7 +629,7 @@ def delivery_posting_expectations(frappe, doc, *, for_update=False, posted=False
                                dict(same_time, voucher_no=name, voucher_type=("!=", doc.doctype)))
                     if any(db.get_values("Stock Ledger Entry", filters, ("name",), as_dict=True,
                                          limit=1, for_update=for_update) for filters in foreign):
-                        return None
+                        return unproved_history()
                 else:
                     bin_row = db.get_value("Bin", scope, ("actual_qty",), as_dict=True)
                     if bin_row is not None and _decimal(bin_row.get("actual_qty")) != 0:
@@ -644,7 +659,7 @@ def delivery_posting_expectations(frappe, doc, *, for_update=False, posted=False
             # Same-voucher repeat ordering and legacy histories are not proven.
             if (item in predecessors or max(qty, rate, value) >= 10**6
                     or bool(tracked) != bool(predecessor["serial_and_batch_bundle"])):
-                return None
+                return unproved_history()
             from erpnext.stock.utils import get_valuation_method
 
             if get_valuation_method(item, company) != "FIFO":
@@ -655,12 +670,12 @@ def delivery_posting_expectations(frappe, doc, *, for_update=False, posted=False
                     verified = _tracked_repeat_baseline(
                         frappe, exact, predecessor, qty_precision=qty_precision, svd_precision=svd_precision,
                         gl_precision=gl_precision, rate_precision=rate_precision, round_native=round_native,
-                        for_update=for_update,
+                        for_update=for_update, strict_read=posted,
                     )
                 except StockPredecessorUnavailable:
-                    return None
+                    return unproved_history()
                 if verified is None:
-                    return None
+                    return unproved_history()
                 baseline, batchwise, tracked_baselines[item] = verified
                 initial_queue = baseline[2]
             else:
@@ -668,7 +683,7 @@ def delivery_posting_expectations(frappe, doc, *, for_update=False, posted=False
                     predecessor, qty_precision=qty_precision, svd_precision=svd_precision, round_native=round_native,
                 )
                 if baseline is None:
-                    return None
+                    return unproved_history()
             scale = 10**max(qty_precision, rate_precision, svd_precision, gl_precision)
             qty_units, rate_units, value_units = (_minor_units(part, scale) for part in (qty, rate, value))
             if None in (qty_units, rate_units, value_units):
@@ -688,10 +703,10 @@ def delivery_posting_expectations(frappe, doc, *, for_update=False, posted=False
                 line_id=detail, item=item, posted=posted, for_update=for_update, rate=rate,
                 qty_units=qty_units, rate_units=rate_units, scale=scale,
                 precisions=(svd_precision, gl_precision), posting_date=posting_date,
-                initial_queue=initial_queue, batchwise=batchwise,
+                initial_queue=initial_queue, batchwise=batchwise, strict_read=posted,
             )
             if parts is None:
-                return None
+                return unproved_history()
             tracked_items.add(item)
         elif bundle is not None:
             return None
@@ -706,7 +721,7 @@ def delivery_posting_expectations(frappe, doc, *, for_update=False, posted=False
                     baseline, qty, rate, qty_precision=qty_precision, svd_precision=svd_precision, round_native=round_native,
                 )
             if transition is None or transition[0] != value or _minor_units(value, 10**gl_precision) is None:
-                return None  # No divisional loss or round-off adjustment is proven.
+                return unproved_history()  # No divisional loss or round-off adjustment is proven.
             transitions[detail] = (item, warehouse, qty, rate, *transition)
         snapshot.append(dict(line_id=detail, item_code=item, warehouse=warehouse, stock_uom=uom, stock_qty=qty,
                              valuation_rate=rate, base_net_amount=value, bundle=bundle, conversion_factor=1,

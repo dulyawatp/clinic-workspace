@@ -13,6 +13,9 @@ from clinic_ui.core.text import is_wire_safe_text
 from clinic_ui.endpoints import common, purchase_receipts as receipts
 from clinic_ui.endpoints.delivery_receipt_posting import _posting_matches
 from clinic_ui.endpoints.purchase_receipts import DELIVERY_KEY, _finite_positive, _invalid
+from clinic_ui.runtime.delivery_receipt_history import (
+    StockPredecessorUnavailable, _stamp, stock_append_matches, stock_append_supported, stock_closing_snapshot,
+)
 
 MAX_ITEMS = 50
 MAX_IDENTIFIER_LENGTH = 140
@@ -981,7 +984,7 @@ def _posting_profile(gateway, doc, reviewed, *, center, lock=False, posted=False
     if type(profile) is not tuple or len(profile) != 2:
         return None
     expected, context = profile
-    if (not isinstance(expected, Mapping) or set(expected) != {
+    if (not isinstance(expected, Mapping) or set(expected) - {"stock_transitions"} != {
         "voucher_no", "company", "lines", "gl_precision", "stock_debits", "received_account",
         "received_credits", "cost_center",
     } or not isinstance(expected["lines"], Mapping)
@@ -991,6 +994,10 @@ def _posting_profile(gateway, doc, reviewed, *, center, lock=False, posted=False
             or not isinstance(context, (Mapping, tuple)) or not context
             or tuple(expected["lines"]) != tuple(item["line_id"] for item in reviewed["items"])):
         return None
+    if "stock_transitions" in expected:
+        transitions = expected["stock_transitions"]
+        if not isinstance(transitions, Mapping) or not transitions or transitions.keys() - expected["lines"].keys():
+            return None
     for row in doc.get("items"):
         line = expected["lines"][row.get("name")]
         protected = (
@@ -1075,23 +1082,33 @@ def _offer_workflow_submit(gateway, doc, signing_key, baseline):
             raise
         return baseline
     profile = _posting_profile(gateway, doc, reviewed, center=state["posting_centers"][0])
-    if profile is None:
+    if (profile is None or not stock_append_supported(frappe)
+            or stock_closing_snapshot(frappe, reviewed["company"], reviewed["posting_date"]) is None):
         return baseline
     return {**baseline, "can_submit": True, "submit_version": _submit_version(signing_key, reviewed, profile[1])}
 
 
-def _check_posted_ledger(gateway, reviewed, posted_state, expected, *, lock=False):
+def _posted_ledger_matches(gateway, reviewed, posted_state, expected, *, lock=False):
     frappe = gateway.frappe
     stock, gl = receipts.native.read_posting_ledger(
         frappe, reviewed["name"], len(reviewed["items"]), for_update=lock,
     )
     posting_date = reviewed["posting_date"]
-    posting_time = datetime.fromisoformat(f'{posting_date} {posted_state["metadata"][0]}')
-    if (any(str(row.get("posting_date")) != posting_date
-            or _native_posting_datetime(frappe, row.get("posting_datetime")) != posting_time for row in stock)
+    posting_time = posted_state["metadata"][0]
+    cutoff = _stamp(f"{posting_date} {posting_time}")
+    try:
+        dates_match = all(str(row.get("posting_date")) == posting_date
+                          and _stamp(row.get("posting_datetime")) == cutoff for row in stock)
+    except StockPredecessorUnavailable:
+        return False
+    if (not dates_match
             or any(str(row.get("posting_date")) != posting_date for row in gl)
             or not _posting_matches(stock, gl, **expected)):
-        _invalid(frappe)
+        return False
+    return not lock or stock_append_matches(
+        frappe, stock, voucher_type=receipts.RECEIPT, voucher_no=reviewed["name"],
+        company=reviewed["company"], posting_date=posting_date, posting_time=posting_time,
+    )
 
 
 def _recover_posted_delivery(gateway, doc, signing_key):
@@ -1101,11 +1118,15 @@ def _recover_posted_delivery(gateway, doc, signing_key):
     reviewed, state = _posting_snapshot(gateway, doc, signing_key, posted=True)
     if not receipts._unique_delivery(frappe, reviewed):
         _invalid(frappe)
-    profile = _posting_profile(gateway, doc, reviewed, center=state["posting_centers"][0], posted=True)
+    try:
+        profile = _posting_profile(gateway, doc, reviewed, center=state["posting_centers"][0], posted=True)
+    except StockPredecessorUnavailable:
+        return {**reviewed, "posted_verification": "unverified"}
     if profile is None:
         _invalid(frappe)
-    _check_posted_ledger(gateway, reviewed, state, profile[0])
-    return reviewed
+    if _posted_ledger_matches(gateway, reviewed, state, profile[0]):
+        return reviewed
+    return {**reviewed, "posted_verification": "unverified"}
 
 
 def _submit_delivery_draft(gateway, payload, csrf_token):
@@ -1135,6 +1156,11 @@ def _submit_delivery_draft(gateway, payload, csrf_token):
         return gateway.respond_write(409, {"code": "STALE_VERSION"})
     before, state = _posting_snapshot(gateway, doc, signing_key, lock=True)
     _require_submit_context(gateway, doc, before, state)
+    if not stock_append_supported(frappe, locked=True):
+        _invalid(frappe)
+    closing = stock_closing_snapshot(frappe, before["company"], before["posting_date"], for_update=True)
+    if closing is None:
+        _invalid(frappe)
     profile = _posting_profile(gateway, doc, before, center=state["posting_centers"][0], lock=True)
     if profile is None:
         _invalid(frappe)
@@ -1156,8 +1182,9 @@ def _submit_delivery_draft(gateway, payload, csrf_token):
     posted_profile = _posting_profile(
         gateway, persisted, after, center=posted_state["posting_centers"][0], lock=True, posted=True,
     )
-    if posted_profile is None or posted_profile[1] != profile[1]:
+    if (posted_profile is None or posted_profile[1] != profile[1]
+            or not _posted_ledger_matches(gateway, after, posted_state, profile[0], lock=True)
+            or stock_closing_snapshot(frappe, after["company"], after["posting_date"], for_update=True) != closing):
         _invalid(frappe)
-    _check_posted_ledger(gateway, after, posted_state, profile[0], lock=True)
     gateway.strip_message_channels()
     return after

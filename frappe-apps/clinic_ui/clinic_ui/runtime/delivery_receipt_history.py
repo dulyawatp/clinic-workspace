@@ -1,4 +1,4 @@
-"""Read-only native stock predecessor for repeat delivery proofs.
+"""Native stock ledger position for repeat delivery proofs.
 
 The voucher's own rows are never an input. Ordering follows the pinned native
 ``stock/stock_ledger.py:get_previous_sle_of_current_voucher`` read: latest
@@ -33,7 +33,7 @@ class StockPredecessorUnavailable(Exception):
 def _stamp(value):
     if isinstance(value, datetime):
         moment = value
-    elif isinstance(value, str) and len(value) >= 19:
+    elif isinstance(value, str) and len(value) >= 19 and value[10] in " T":
         try:
             moment = datetime.fromisoformat(value.strip())
         except ValueError:
@@ -144,6 +144,91 @@ def stock_position_is_unique(frappe, item, warehouse, position, name, *, for_upd
         ("name",), as_dict=True, limit=2, for_update=for_update,
     )
     return rows == [{"name": name}]
+
+
+def stock_append_supported(frappe, *, locked=False):
+    # Native final future-SLE FOR UPDATE is MariaDB-only. InnoDB next-key
+    # locking is required, including gaps when a suffix has no other entries.
+    # Native repost runs inline (and may commit) in Frappe test mode.
+    if frappe.db.db_type != "mariadb" or frappe.in_test:
+        return False
+    rows = frappe.db.sql(
+        "select @@session.tx_isolation, @@in_transaction, ENGINE from information_schema.TABLES "
+        "where TABLE_SCHEMA = database() and TABLE_NAME = 'tabStock Ledger Entry'"
+    )
+    if len(rows) != 1:
+        return False
+    isolation, active, engine = rows[0]
+    return engine == "InnoDB" and isolation == "REPEATABLE-READ" and (not locked or active == 1)
+
+
+def stock_closing_snapshot(frappe, company, posting_date, *, for_update=False):
+    # Native coordinates these three active statuses and marks Completed
+    # closings Outdated. Include Outdated identities so post-read can't hide
+    # a transition just by dropping a row from the active filter.
+    rows = frappe.db.get_values(
+        "Stock Closing Entry", {"company": company, "docstatus": 1, "to_date": (">=", posting_date),
+                                "status": ("in", ("Queued", "In Progress", "Completed", "Outdated"))},
+        ("name", "to_date", "status"), as_dict=True, order_by="to_date asc, name asc", limit=51,
+        for_update=for_update,
+    )
+    if len(rows) >= 51 or any(row["status"] != "Outdated" for row in rows):
+        return None
+    return tuple((row["name"], str(row["to_date"])) for row in rows)
+
+
+def stock_append_matches(frappe, stock, *, voucher_type, voucher_no, company, posting_date, posting_time):
+    """Check actual pair suffixes using current reads in the native write transaction."""
+    if not stock_append_supported(frappe, locked=True):
+        return False
+    pairs = {}
+    try:
+        stamp = _stamp(f"{posting_date} {posting_time}")
+        for row in stock:
+            name = row.get("name")
+            if not isinstance(name, str) or not name:
+                return False
+            pair = row["item_code"], row["warehouse"]
+            pairs.setdefault(pair, []).append((_stamp(row.get("creation")), name))
+    except StockPredecessorUnavailable:
+        return False
+    db = frappe.db
+    for (item, warehouse), targets in sorted(pairs.items()):
+        # Native predecessor already locks before the first target; native final
+        # future check locks >= the voucher timestamp. Recheck the complete >=
+        # suffix (including equal-time predecessors) without its voucher filter.
+        scope = {"item_code": item, "warehouse": warehouse}
+        suffix = db.get_values(
+            "Stock Ledger Entry", dict(scope, is_cancelled=0, posting_datetime=(">=", stamp)),
+            ("name", "posting_datetime", "creation"), as_dict=True, order_by=ORDER_BY,
+            limit=len(targets) + 1, for_update=True,
+        )
+        try:
+            observed = [(_stamp(row.get("creation")), row.get("name")) for row in suffix
+                        if _stamp(row.get("posting_datetime")) == stamp]
+        except StockPredecessorUnavailable:
+            return False
+        if (len(suffix) != len(targets) or len({created for created, _ in targets}) != len(targets)
+                or observed != sorted(targets, reverse=True)):
+            return False
+        # Native item-wise repost records have no voucher identity.
+        if db.get_values(
+            "Repost Item Valuation", dict(scope, docstatus=1, posting_date=posting_date, posting_time=posting_time),
+            ("name",), as_dict=True, limit=1, for_update=True,
+        ):
+            return False
+    if not pairs or db.get_values(
+        "Repost Item Valuation", {"voucher_type": voucher_type, "voucher_no": voucher_no, "docstatus": 1},
+        ("name",), as_dict=True, limit=1, for_update=True,
+    ):
+        return False
+    # Recheck the existing company-wide pending-repost restriction as a
+    # current read. A snapshot read could predate a concurrent queued job.
+    return not db.get_values(
+        "Repost Item Valuation",
+        {"company": company, "docstatus": 1, "status": ("in", ("Queued", "In Progress", "Failed"))},
+        ("name",), as_dict=True, limit=1, for_update=True,
+    )
 
 
 def read_stock_predecessor(frappe, item, warehouse, *, before=None, for_update=False):

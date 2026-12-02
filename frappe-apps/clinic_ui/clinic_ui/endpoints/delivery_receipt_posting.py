@@ -4,6 +4,8 @@ from collections import Counter
 from decimal import Context, Decimal, InvalidOperation
 from types import MappingProxyType
 
+from clinic_ui.runtime.delivery_receipt_history import StockPredecessorUnavailable, _queue
+
 
 def _decimal(value):
     try:
@@ -97,7 +99,8 @@ def _derive_posting_expectations(rows, *, voucher_no, company, warehouse, stock_
 
 
 def _posting_matches(sle_rows, gl_rows, *, voucher_no, company, lines, gl_precision,
-                     stock_debits, received_account, received_credits, cost_center=None):
+                     stock_debits, received_account, received_credits, cost_center=None,
+                     stock_transitions=None):
     """Check complete active voucher rows, not samples or results filtered by child/account.
 
     Trusted ``lines`` maps signed native child names to (item_code, warehouse,
@@ -118,7 +121,9 @@ def _posting_matches(sle_rows, gl_rows, *, voucher_no, company, lines, gl_precis
                 and row.get("voucher_no") == voucher_no and row.get("company") == company
                 and row.get("is_cancelled") == 0)
 
-    if not voucher_no or not company or not lines:
+    if (not voucher_no or not company or not lines
+            or (stock_transitions is not None
+                and (not stock_transitions or stock_transitions.keys() - lines.keys()))):
         return False
 
     unseen = set(lines)
@@ -146,6 +151,18 @@ def _posting_matches(sle_rows, gl_rows, *, voucher_no, company, lines, gl_precis
             return False
         else:
             bundles.add(bundle)
+        if stock_transitions is not None and detail in stock_transitions:
+            if "stock_queue" not in row:
+                return False
+            try:
+                queue = _queue(row["stock_queue"])
+            except StockPredecessorUnavailable:
+                return False
+            if stock_transitions[detail] != (
+                item, warehouse, actual_qty, incoming_rate, actual_value,
+                _decimal(row.get("qty_after_transaction")), _decimal(row.get("stock_value")), queue,
+            ):
+                return False
         unseen.remove(detail)
     if unseen or not stock_debits or received_account in stock_debits:
         return False

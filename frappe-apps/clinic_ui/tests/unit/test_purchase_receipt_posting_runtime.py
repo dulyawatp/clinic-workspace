@@ -131,6 +131,7 @@ class PostingProfileFixture:
         }
         self.frappe = Mock()
         self.frappe.utils.nowdate.return_value = self.header["posting_date"]
+        self.frappe.utils.nowtime.return_value = "10:00:00"
         self.frappe.utils.get_datetime.side_effect = datetime.fromisoformat
         self.frappe.db.get_default.return_value = "3"
         self.frappe.db.get_value.side_effect = self.get_value
@@ -724,7 +725,7 @@ class RepeatPostingProfileTests(PostingProfileFixture, TestCase):
                          ((Decimal("6"), Decimal("10.25")),))
         self.assertEqual(expected["stock_debits"], {"Stock": (Decimal("20.50"),)})
 
-    def test_posted_repeat_uses_its_own_position_and_ignores_its_amounts(self):
+    def test_recovery_uses_voucher_position_not_current_tail(self):
         draft = self.derive()
         self.header["docstatus"] = 1
         target = self.predecessor(
@@ -734,7 +735,7 @@ class RepeatPostingProfileTests(PostingProfileFixture, TestCase):
         )
         self.ledger.extend((target, self.predecessor(
             name="SLE-LATER", posting_datetime=datetime(2026, 12, 1, 9, 30),
-            creation=datetime(2026, 12, 1, 9, 30, 2),
+            creation=datetime(2026, 12, 1, 9, 30, 2), stock_queue="not the prior queue",
         )))
         self.assertEqual(self.derive(posted=True, for_update=False), draft)
         # Historical native order uses creation within a posting timestamp,
@@ -746,6 +747,29 @@ class RepeatPostingProfileTests(PostingProfileFixture, TestCase):
         self.assertEqual(dict(context)["stock_predecessors"][0][2]["name"], "SLE-PREV")
         self.assertTrue(all("stock_value_difference" not in fields for _, filters, fields, *_ in self.queries
                             if filters.get("voucher_no") == "PR-2"))
+
+    def test_historical_position_unavailable_is_distinct_from_native_failure(self):
+        self.header["docstatus"] = 1
+        with self.assertRaises(delivery_receipt_history.StockPredecessorUnavailable):
+            self.derive(posted=True, for_update=False)
+        self.frappe.db.get_values.side_effect = RuntimeError("ledger storage")
+        with self.assertRaisesRegex(RuntimeError, "^ledger storage$"):
+            self.derive(posted=True, for_update=False)
+
+    def test_missing_or_denied_predecessor_bundle_does_not_become_unverified_status(self):
+        self.tracked_repeat(batchwise=1)
+        self.header["docstatus"] = 1
+        self.ledger.append(self.predecessor(
+            name="SLE-TARGET", voucher_no="PR-2", voucher_detail_no="line-1",
+            posting_datetime=datetime(2026, 12, 1, 9, 30), creation=datetime(2026, 12, 1, 9, 30, 1),
+        ))
+        self.frappe.DoesNotExistError = LookupError
+        self.frappe.PermissionError = PermissionError
+        for error in (LookupError, PermissionError):
+            with self.subTest(error=error):
+                self.frappe.get_doc.side_effect = error("predecessor bundle")
+                with self.assertRaisesRegex(error, "^predecessor bundle$"):
+                    self.derive(posted=True, for_update=False)
 
     def test_posted_repeat_rejects_foreign_row_at_exact_target_key(self):
         self.header["docstatus"] = 1
@@ -858,8 +882,11 @@ class RepeatPostingProfileTests(PostingProfileFixture, TestCase):
         for entry in current["entries"]:
             entry.update(stock_value_difference="12.34", stock_queue=None)
         self.assertEqual(self.derive(posted=True), (expected, context))
+        # Same aggregate quantity and amount, but wrong amount for both lots.
+        current["entries"][0]["stock_value_difference"] = "12.35"
         current["entries"][1]["stock_value_difference"] = "12.33"
         self.assertIsNone(self.derive(posted=True))
+        current["entries"][0]["stock_value_difference"] = "12.34"
         current["entries"][1]["stock_value_difference"] = "12.34"
         self.ledger[0]["stock_value"] = 40
         self.assertIsNone(self.derive(posted=True))
@@ -918,8 +945,18 @@ class RepeatPostingProfileTests(PostingProfileFixture, TestCase):
         self.assertIsNone(self.derive())
 
     def test_rejects_predecessor_at_the_target_posting_moment(self):
-        self.ledger = [self.predecessor(posting_datetime=datetime(2026, 12, 1, 9, 30))]
+        self.ledger = [self.predecessor(posting_datetime=datetime(2026, 12, 1, 10))]
         self.assertIsNone(self.derive())
+
+    def test_exact_review_can_use_same_day_movement_after_stored_draft_time(self):
+        original = self.derive()
+        self.ledger = [self.predecessor(name="SLE-SAME-DAY",
+                                        posting_datetime=datetime(2026, 12, 1, 9, 45),
+                                        creation=datetime(2026, 12, 1, 9, 45, 1))]
+        fresh = self.derive()
+        self.assertIsNotNone(fresh)
+        self.assertEqual(fresh[0], original[0])
+        self.assertNotEqual(fresh[1], original[1])
 
 
 class PinnedFifoConformanceTests(TestCase):
