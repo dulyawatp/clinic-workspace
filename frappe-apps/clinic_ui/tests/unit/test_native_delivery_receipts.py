@@ -6,15 +6,15 @@ import sys
 import unittest
 from contextlib import contextmanager
 from datetime import datetime, timedelta
-from decimal import Decimal, localcontext
+from decimal import localcontext
 from pathlib import Path
 from types import ModuleType
 from unittest.mock import Mock, patch
 
+from clinic_ui.core import purchase_contract
 from clinic_ui.core.epoch import session_epoch
 from clinic_ui.endpoints import delivery_receipts
 from clinic_ui.endpoints.delivery_receipts import _delivery_payload
-from clinic_ui.runtime import delivery_receipt_history
 from tests.unit import test_native_purchase_receipt_lots as legacy
 
 
@@ -1549,53 +1549,22 @@ class DeliveryPostingTests(DeliveryWriterFixture, unittest.TestCase):
     def setUp(self):
         super().setUp()
         self.workflow_flag = True
-        self.profile_ready = True
-        self.stock_baseline = None
-        self.synthetic_attestation = True
         self.cost_center = "Main - C"
-        self.account_revision = "revision-1"
-        self.calls = []
-        self.ledger_changes = None
+        self.readback_changes = None
         self.created = self.save(self.mixed([{"batch_no": "LOT-A", "qty": 10}]))
         f = self.fixture
-        f.frappe.db.db_type = "mariadb"
-        f.frappe.in_test = False
-        f.frappe.db.sql.return_value = ((1, "InnoDB"),)
-        require = delivery_receipt_history.require_repeat_stock_transaction
+        f.frappe.get_hooks.return_value = {}
+        f.frappe.purchase_boundary_snapshot = {
+            "versions": purchase_contract.REVIEWED_VERSIONS,
+            "source_sha256": purchase_contract.REVIEWED_SOURCE_SHA256,
+            "controller_mro": purchase_contract.REVIEWED_MRO,
+            "submittable": {"Purchase Order": 1, "Purchase Receipt": 1},
+            "enabled_server_scripts": 0, "doc_events": {},
+            "wildcard_doc_events": purchase_contract.REVIEWED_WILDCARD_EVENTS,
+            "scheduler_purchase_jobs": (), "class_overrides": {},
+            "fence_kinds": purchase_contract.PURCHASE_KINDS,
+        }
 
-        def attest(frappe, *, locked):
-            if not self.synthetic_attestation:
-                require(frappe, locked=locked)
-
-        attestation = patch.object(delivery_receipt_history, "require_repeat_stock_transaction", side_effect=attest)
-        attestation.start()
-        self.addCleanup(attestation.stop)
-        self.foreign_stock = []
-        self.reposts = []
-        self.closings = []
-        read = f.frappe.db.get_values.side_effect
-
-        def read_values(doctype, filters, *fields, **kwargs):
-            if doctype == "Repost Item Valuation":
-                return [row for row in self.reposts
-                        if all(row.get(key) in value[1] if isinstance(value, tuple) else row.get(key) == value
-                               for key, value in filters.items())]
-            if doctype == "Stock Closing Entry":
-                rows = [row for row in self.closings if row["company"] == filters["company"]
-                        and row["docstatus"] == filters["docstatus"] and row["status"] in filters["status"][1]
-                        and row["to_date"] >= filters["to_date"][1]]
-                return sorted(rows, key=lambda row: (row["to_date"], row["name"]))[:kwargs["limit"]]
-            if doctype == "Stock Ledger Entry" and "item_code" in filters:
-                lower = datetime.fromisoformat(filters["posting_datetime"][1])
-                rows = [row for row in [*f.ledger, *self.foreign_stock]
-                        if row["item_code"] == filters["item_code"] and row["warehouse"] == filters["warehouse"]
-                        and row["is_cancelled"] == 0
-                        and datetime.fromisoformat(str(row["posting_datetime"])) >= lower]
-                rows.sort(key=lambda row: (str(row["posting_datetime"]), str(row["creation"])), reverse=True)
-                return rows[:kwargs["limit"]]
-            return read(doctype, filters, *fields, **kwargs)
-
-        f.frappe.db.get_values.side_effect = read_values
         f.doc.data["cost_center"] = self.cost_center
         f.doc.submit.side_effect = self.persist_submission
         f.bundle_docs["SBB-NEW"].data.update(is_cancelled=0, avg_rate=2.5, total_amount=25, total_qty=10)
@@ -1606,45 +1575,6 @@ class DeliveryPostingTests(DeliveryWriterFixture, unittest.TestCase):
             docstatus=0, is_cancelled=0, incoming_rate=2.5, stock_value_difference=25,
         )
         self.events.clear()
-        expectations = patch.object(delivery_receipts.receipts.native, "delivery_posting_expectations",
-                                    side_effect=self.posting_expectations, create=True)
-        expectations.start()
-        self.addCleanup(expectations.stop)
-        center = patch.object(delivery_receipts.receipts.native, "posting_cost_center",
-                              side_effect=self.posting_cost_center, create=True)
-        center.start()
-        self.addCleanup(center.stop)
-
-    @staticmethod
-    def posting_cost_center(doc):
-        centers = {row.get("cost_center") for row in doc.get("items")}
-        if len(centers) != 1:
-            return None
-        center = next(iter(centers))
-        return center if center and doc.get("cost_center") in (None, "", center) else None
-
-    def posting_expectations(self, frappe, doc, *, for_update=False, posted=False):
-        self.calls.append(("profile", for_update, posted))
-        if not self.profile_ready:
-            return None
-        expected = {
-            "voucher_no": "PR-1", "company": "Clinic", "gl_precision": 2, "cost_center": self.cost_center,
-            "lines": {
-                "NEW-1": ("PLAIN", "Stores", "Box", Decimal(5), Decimal("2.5"), None, Decimal("12.5")),
-                "NEW-2": ("SKU", "Stores", "Box", Decimal(10), Decimal("2.5"), "SBB-NEW", Decimal(25)),
-            },
-            "stock_debits": {"Stock - C": (Decimal("37.5"),)},
-            "received_account": "Nothing Billed - C", "received_credits": (Decimal("37.5"),),
-        }
-        claims = {"cost_center": self.cost_center, "valuation": ("FIFO",),
-                  "account_revision": self.account_revision}
-        if self.stock_baseline is not None:
-            transitions = {"NEW-2": ("SKU", "Stores", Decimal(10), Decimal("2.5"), Decimal(25),
-                                     Decimal(14), Decimal(33), ((Decimal(4), Decimal(2)),
-                                                                (Decimal(10), Decimal("2.5"))))}
-            expected["stock_transitions"] = transitions
-            claims.update(stock_predecessors=self.stock_baseline, stock_transitions=transitions)
-        return expected, claims
 
     def persist_submission(self):
         f = self.fixture
@@ -1659,27 +1589,8 @@ class DeliveryPostingTests(DeliveryWriterFixture, unittest.TestCase):
             for field in ("warehouse", "posting_datetime", "voucher_type", "voucher_no", "voucher_detail_no",
                           "type_of_transaction", "item_code"):
                 entry[field] = bundle.get(field)
-        voucher = dict(voucher_no="PR-1", voucher_type="Purchase Receipt", company="Clinic", is_cancelled=0,
-                       posting_date=posted_stamp.date())
-        f.ledger = [
-            {**voucher, "name": "SLE-1", "voucher_detail_no": "NEW-1", "item_code": "PLAIN",
-             "warehouse": "Stores", "stock_uom": "Box", "actual_qty": 5, "incoming_rate": 2.5,
-             "serial_and_batch_bundle": None, "stock_value_difference": 12.5, "batch_no": None, "serial_no": None,
-             "posting_datetime": posted_stamp, "creation": posted_stamp + timedelta(seconds=1)},
-            {**voucher, "name": "SLE-2", "voucher_detail_no": "NEW-2", "item_code": "SKU",
-             "warehouse": "Stores", "stock_uom": "Box", "actual_qty": 10, "incoming_rate": 2.5,
-             "serial_and_batch_bundle": "SBB-NEW", "stock_value_difference": 25, "batch_no": None, "serial_no": None,
-             "posting_datetime": posted_stamp.isoformat(sep=" "), "creation": posted_stamp + timedelta(seconds=2),
-             "qty_after_transaction": 14, "stock_value": 33, "stock_queue": "[[4, 2], [10, 2.5]]"},
-        ]
-        self.gl = [
-            dict(voucher, name="GL-1", voucher_detail_no=None, cost_center=self.cost_center,
-                 account="Stock - C", debit=37.5, credit=0),
-            dict(voucher, name="GL-2", voucher_detail_no=None, cost_center=self.cost_center,
-                 account="Nothing Billed - C", debit=0, credit=37.5),
-        ]
-        if self.ledger_changes:
-            self.ledger_changes()
+        if self.readback_changes:
+            self.readback_changes()
 
     def submit(self, version, **changes):
         return delivery_receipts._submit_delivery_draft(
@@ -1702,8 +1613,6 @@ class DeliveryPostingTests(DeliveryWriterFixture, unittest.TestCase):
         self.assertFalse(result["can_save"])
         self.assertNotIn("submit_version", result)
         self.assertEqual(self.events, [("submit", "PR-1")])
-        self.assertIn(("profile", True, False), self.calls)
-        self.assertIn(("profile", True, True), self.calls)
         self.assertEqual(self.submit(review["submit_version"]), {"code": "STALE_VERSION"})
         self.assertEqual(self.events, [("submit", "PR-1")])
         f.frappe.has_permission.side_effect = lambda doctype, ptype="read", **kw: not (
@@ -1712,34 +1621,9 @@ class DeliveryPostingTests(DeliveryWriterFixture, unittest.TestCase):
         self.assertEqual(self.status(), result)
         f.frappe.db.commit.assert_not_called()
 
-    def test_first_inward_keeps_eligibility_without_repeat_attestation_or_closing_clearance(self):
-        f = self.fixture
-        self.synthetic_attestation = False
-        f.frappe.db.sql.return_value = (("READ-COMMITTED", 1, "InnoDB"),)
-        self.closings.append(dict(name="CLOSE-1", company="Clinic", docstatus=1, status="Completed",
-                                  to_date="2026-11-30"))
-        token = self.status().get("submit_version")
-        self.assertIsNotNone(token)
-        self.assertEqual(self.submit(token)["docstatus"], 1)
-        f.frappe.db.sql.assert_not_called()
-
-    def test_repeat_session_default_does_not_attest_read_committed_override(self):
-        self.stock_baseline = "SLE-opening"
-        token = self.status()["submit_version"]
-        self.synthetic_attestation = False  # Actual isolation is not visible from unchanged session metadata.
-        db = self.fixture.frappe.db
-        db.sql.reset_mock()
-        # Even if old session-default metadata would have looked safe, don't query or trust it.
-        db.sql.return_value = (("REPEATABLE-READ", 1, "InnoDB"),)
-        self.assertFalse(self.status()["can_submit"])
-        with self.assertRaises(legacy.Invalid):
-            self.submit(token)
-        self.fixture.doc.submit.assert_not_called()
-        db.sql.assert_not_called()
-
     def test_native_submit_raises_when_child_keeps_same_day_old_time(self):
         entry = self.fixture.bundle_docs["SBB-NEW"].get("entries")[0]
-        self.ledger_changes = lambda: entry.update(posting_datetime=datetime(2026, 11, 30, 10, 20, 30))
+        self.readback_changes = lambda: entry.update(posting_datetime=datetime(2026, 11, 30, 10, 20, 30))
         with self.assertRaises(legacy.Invalid):
             self.submit(self.status()["submit_version"])
         self.fixture.doc.submit.assert_called_once()
@@ -1784,153 +1668,56 @@ class DeliveryPostingTests(DeliveryWriterFixture, unittest.TestCase):
             self.submit(review["submit_version"], company="Clinic")
         self.assertEqual(self.events, [])
 
-    def test_stale_posting_profile_and_duplicate_key_stop_before_submit_without_sibling_load(self):
+    def test_changed_child_or_bundle_stales_submit(self):
         f = self.fixture
         version = self.status()["submit_version"]
-        self.account_revision = "revision-2"
-        self.assertEqual(self.submit(version), {"code": "STALE_VERSION"})
+        for record in (f.doc.get("items")[0], f.bundle_docs["SBB-NEW"].get("entries")[0]):
+            modified = record.get("modified")
+            record["modified"] = "2026-11-30 10:21:05"
+            self.assertEqual(self.submit(version), {"code": "STALE_VERSION"})
+            record["modified"] = modified
+        f.doc.submit.assert_not_called()
+
+    def test_duplicate_key_stops_submit_without_sibling_load(self):
+        f = self.fixture
+        version = self.status()["submit_version"]
         f.matching = ["PR-1", "HIDDEN"]
         self.assertEqual(self.submit(version), {"code": "OPERATION_CONFLICT"})
         self.assertFalse(any(call.args[:2] == ("Purchase Receipt", "HIDDEN")
                              for call in f.frappe.get_doc.call_args_list))
         self.assertEqual(self.events, [])
 
-    def test_changed_stock_baseline_rejects_before_native_submit(self):
-        self.stock_baseline = "SLE-opening"
+    def test_unrelated_stock_history_does_not_block_or_stale_submit(self):
+        f = self.fixture
+        existing = dict(name="SLE-opening", voucher_no="PR-0", item_code="SKU", warehouse="Stores")
+        read = f.frappe.db.get_values.side_effect
+
+        def read_values(doctype, filters, *fields, **kwargs):
+            if doctype == "Stock Ledger Entry":
+                return [existing] if all(existing.get(key) == value for key, value in filters.items()) else []
+            return read(doctype, filters, *fields, **kwargs)
+
+        f.frappe.db.get_values.side_effect = read_values
+        f.frappe.db.get_values.reset_mock()
         old = self.status().get("submit_version")
         self.assertIsNotNone(old)
-        self.stock_baseline = "SLE-competitor"
+        existing.update(name="SLE-competitor", voucher_no="PR-NEW-FOREIGN")
+        self.assertEqual(self.status()["submit_version"], old)
+        posted = self.submit(old)
+        self.assertEqual(posted["docstatus"], 1)
+        self.assertEqual(self.status(), posted)
         self.assertEqual(self.submit(old), {"code": "STALE_VERSION"})
-        self.fixture.doc.submit.assert_not_called()
-        new = self.status()["submit_version"]
-        self.assertNotEqual(old, new)
-        self.assertEqual(self.submit(new)["docstatus"], 1)
-        self.assertEqual(self.submit(new), {"code": "STALE_VERSION"})
-        self.fixture.doc.submit.assert_called_once()
-
-    def test_non_append_native_post_raises_for_rollback(self):
-        self.stock_baseline = "SLE-opening"
-        def foreign_successor():
-            target = self.fixture.ledger[1]
-            self.foreign_stock.append(dict(target, name="SLE-OTHER", voucher_type="Stock Entry",
-                                           posting_datetime=datetime(2026, 11, 30, 10, 22, 34)))
-
-        review = self.status()["submit_version"]
-        self.ledger_changes = foreign_successor
-        with self.assertRaises(legacy.Invalid):
-            self.submit(review)
-        self.fixture.doc.submit.assert_called_once()
-        self.fixture.frappe.db.commit.assert_not_called()
-        pair_reads = [call for call in self.fixture.frappe.db.get_values.call_args_list
-                      if call.args[0] == "Stock Ledger Entry" and "item_code" in call.args[1]]
-        self.assertEqual({call.args[1]["item_code"] for call in pair_reads}, {"PLAIN", "SKU"})
-        self.assertTrue(all(call.kwargs["for_update"] and call.kwargs["limit"] == 2 for call in pair_reads))
-
-    def test_same_time_foreign_predecessor_raises_even_when_creation_would_append(self):
-        self.stock_baseline = "SLE-opening"
-        def foreign_tie():
-            target = self.fixture.ledger[1]
-            self.foreign_stock.append(dict(target, name="SLE-OTHER", voucher_no="OTHER",
-                                           creation=datetime(2026, 11, 30, 10, 22, 33)))
-
-        self.ledger_changes = foreign_tie
-        with self.assertRaises(legacy.Invalid):
-            self.submit(self.status()["submit_version"])
-        self.fixture.doc.submit.assert_called_once()
-
-    def test_item_wise_native_repost_raises_for_rollback(self):
-        self.stock_baseline = "SLE-opening"
-        self.ledger_changes = lambda: self.reposts.append({
-            "item_code": "SKU", "warehouse": "Stores", "docstatus": 1,
-            "posting_date": "2026-11-30", "posting_time": "10:22:33.123456",
-        })
-        with self.assertRaises(legacy.Invalid):
-            self.submit(self.status()["submit_version"])
-        self.fixture.doc.submit.assert_called_once()
-
-    def test_pending_company_repost_outside_target_time_raises_for_rollback(self):
-        self.stock_baseline = "SLE-opening"
-        self.ledger_changes = lambda: self.reposts.append({
-            "company": "Clinic", "docstatus": 1, "status": "Queued",
-            "posting_date": "2026-11-29", "posting_time": "07:00:00",
-        })
-        with self.assertRaises(legacy.Invalid):
-            self.submit(self.status()["submit_version"])
-        self.fixture.doc.submit.assert_called_once()
-
-    def test_stock_closing_horizon_blocks_submit_even_if_ledger_would_append(self):
-        self.stock_baseline = "SLE-opening"
-        token = self.status()["submit_version"]
-        self.closings.append(dict(name="CLOSE-1", company="Clinic", docstatus=1, status="Completed",
-                                  to_date="2026-11-30"))
-        self.assertFalse(self.status()["can_submit"])
-        with self.assertRaises(legacy.Invalid):
-            self.submit(token)
-        self.fixture.doc.submit.assert_not_called()
-
-    def test_draft_and_unchanged_outdated_closings_do_not_block_append(self):
-        self.stock_baseline = "SLE-opening"
-        closing = dict(name="CLOSE-1", company="Clinic", docstatus=1, status="Outdated", to_date="2026-11-30")
-        self.closings.extend((closing, dict(closing, name="CLOSE-DRAFT", docstatus=0, status="Completed")))
-        token = self.status().get("submit_version")
-        self.assertIsNotNone(token)
-        self.assertEqual(self.submit(token)["docstatus"], 1)
-
-    def test_new_outdated_closing_identity_raises_for_rollback(self):
-        self.stock_baseline = "SLE-opening"
-        closing = dict(name="CLOSE-1", company="Clinic", docstatus=1, status="Outdated", to_date="2026-11-30")
-        self.closings.append(closing)
-        self.ledger_changes = lambda: self.closings.__setitem__(0, dict(closing, name="CLOSE-OTHER"))
-        token = self.status().get("submit_version")
-        self.assertIsNotNone(token)
-        with self.assertRaises(legacy.Invalid):
-            self.submit(token)
-        self.fixture.doc.submit.assert_called_once()
-
-    def test_inactive_repeat_write_transaction_never_calls_native_submit(self):
-        self.stock_baseline = "SLE-opening"
-        token = self.status()["submit_version"]
-        self.fixture.frappe.db.sql.return_value = ((0, "InnoDB"),)
-        with self.assertRaises(legacy.Invalid):
-            self.submit(token)
-        self.fixture.doc.submit.assert_not_called()
-
-    def test_nontransactional_ledger_never_calls_native_submit(self):
-        self.stock_baseline = "SLE-opening"
-        token = self.status()["submit_version"]
-        f = self.fixture
-        f.frappe.db.sql.return_value = ((1, "MyISAM"),)
-        self.assertFalse(self.status()["can_submit"])
-        with self.assertRaises(legacy.Invalid):
-            self.submit(token)
-        f.doc.submit.assert_not_called()
-
-    def test_repeat_fifo_or_gl_mismatch_raises_for_rollback(self):
-        self.stock_baseline = "SLE-opening"
-        f = self.fixture
-        token = self.status().get("submit_version")
-        self.assertIsNotNone(token)
-        for bad in ("fifo", "gl"):
-            with self.subTest(bad=bad):
-                f.doc.data.update(docstatus=0, posting_time="10:20:30")
-                bundle = f.bundle_docs["SBB-NEW"]
-                bundle.data.update(docstatus=0, posting_datetime=datetime(2026, 11, 30, 10, 20, 30))
-                bundle.get("entries")[0]["posting_datetime"] = bundle.get("posting_datetime")
-                for row in (*f.doc.get("items"), *bundle.get("entries")):
-                    row["docstatus"] = 0
-                f.ledger, self.gl = [], []
-                f.doc.submit.reset_mock()
-                self.ledger_changes = (
-                    (lambda: f.ledger[1].update(stock_queue="[[10, 2.5], [4, 2]]")) if bad == "fifo"
-                    else (lambda: self.gl[0].update(debit=38))
-                )
-                with self.assertRaises(legacy.Invalid):
-                    self.submit(self.status()["submit_version"])
-                f.doc.submit.assert_called_once()
-                f.frappe.db.commit.assert_not_called()
+        f.doc.submit.assert_called_once()
+        self.assertTrue(any(call.args[0] == "Stock Ledger Entry" and call.kwargs.get("for_update")
+                            for call in f.frappe.db.get_values.call_args_list))
+        for call in f.frappe.db.get_values.call_args_list:
+            if call.args[0] in ("Stock Ledger Entry", "GL Entry"):
+                self.assertEqual(call.args[1], {"voucher_type": "Purchase Receipt", "voucher_no": "PR-1"})
+                self.assertEqual(call.args[2], "name")
+            self.assertNotIn(call.args[0], ("Repost Item Valuation", "Stock Closing Entry", "Bin"))
+        f.frappe.db.sql.assert_not_called()
 
     def test_repeat_wrong_lot_split_with_correct_total_raises_for_rollback(self):
-        self.stock_baseline = "SLE-opening"
         entries = self.fixture.bundle_docs["SBB-NEW"].get("entries")
         entries[0].update(qty=6, stock_value_difference=15)
         entries.append(legacy.Row(entries[0], name="SBB-NEW-2", idx=2, batch_no="LOT-B",
@@ -1943,28 +1730,29 @@ class DeliveryPostingTests(DeliveryWriterFixture, unittest.TestCase):
             self.assertEqual(sum(row["qty"] for row in entries), 10)
             self.assertEqual(sum(row["stock_value_difference"] for row in entries), 25)
 
-        self.ledger_changes = wrong_split
+        self.readback_changes = wrong_split
         with self.assertRaises(legacy.Invalid):
             self.submit(token)
         self.fixture.doc.submit.assert_called_once()
         self.fixture.frappe.db.commit.assert_not_called()
 
-    def test_unverified_posted_exact_read_has_no_authority(self):
-        self.stock_baseline = "SLE-opening"
+    def test_exact_posted_recovery_does_not_depend_on_ledger_proof(self):
         token = self.status().get("submit_version")
         self.assertIsNotNone(token)
-        self.submit(token)
+        posted = self.submit(token)
         f = self.fixture
-        f.ledger[1]["stock_queue"] = "[[14, 2.5]]"
+        f.frappe.utils.nowdate.return_value = "2026-12-01"
+        f.ledger.append({"name": "IRRELEVANT-HISTORY"})
         f.frappe.db.get_values.reset_mock()
         f.frappe.db.sql.reset_mock()
         status = self.status()
-        self.assertEqual((status["name"], status["docstatus"], status["posted_verification"]),
-                         ("PR-1", 1, "unverified"))
+        self.assertEqual(status, posted)
         self.assertFalse(status["can_submit"])
         self.assertFalse(status["can_save"])
         self.assertNotIn("submit_version", status)
         self.assertFalse(any(call.kwargs.get("for_update") for call in f.frappe.db.get_values.call_args_list))
+        self.assertFalse(any(call.args[0] in ("Stock Ledger Entry", "GL Entry")
+                             for call in f.frappe.db.get_values.call_args_list))
         f.frappe.db.sql.assert_not_called()
         with self.assertRaises(legacy.Invalid):
             self.status({"company": "Clinic", "supplier": "Supplier", "supplier_delivery_note": "DN-1"})
@@ -1974,25 +1762,14 @@ class DeliveryPostingTests(DeliveryWriterFixture, unittest.TestCase):
     def test_posted_read_does_not_mask_operational_or_permission_errors(self):
         self.submit(self.status()["submit_version"])
         f = self.fixture
-        with patch.object(delivery_receipts.receipts.native, "read_posting_ledger",
-                          side_effect=RuntimeError("ledger unavailable")):
-            with self.assertRaisesRegex(RuntimeError, "^ledger unavailable$"):
+        with patch.object(f.frappe, "get_doc", side_effect=RuntimeError("receipt unavailable")):
+            with self.assertRaisesRegex(RuntimeError, "^receipt unavailable$"):
                 self.status()
         f.frappe.has_permission.side_effect = lambda doctype, ptype="read", **kw: not (
             doctype == "Purchase Receipt" and ptype == "read"
         )
         with self.assertRaises(legacy.Denied):
             self.status()
-
-    def test_posted_status_with_pending_repost_has_no_submit_authority(self):
-        self.submit(self.status()["submit_version"])
-        with patch.object(delivery_receipts.receipts.native, "delivery_posting_expectations",
-                          side_effect=delivery_receipt_history.StockPredecessorUnavailable("pending repost")):
-            result = self.status()
-        self.assertEqual(result["posted_verification"], "unverified")
-        self.assertFalse(result["can_save"])
-        self.assertFalse(result["can_submit"])
-        self.assertNotIn("submit_version", result)
 
     def test_submit_strict_scope_storage_error_is_not_translated_to_denial(self):
         f = self.fixture
@@ -2008,11 +1785,9 @@ class DeliveryPostingTests(DeliveryWriterFixture, unittest.TestCase):
         def review_without_locks():
             for lookup in (f.frappe.db.get_value, f.frappe.db.get_values, f.frappe.get_doc):
                 lookup.reset_mock()
-            self.calls.clear()
             result = self.status()
             for lookup in (f.frappe.db.get_value, f.frappe.db.get_values, f.frappe.get_doc):
                 self.assertFalse(any(call.kwargs.get("for_update") for call in lookup.call_args_list))
-            self.assertEqual(self.calls, [("profile", False, result["docstatus"] == 1)])
             self.assertNotIn("http_status_code", f.frappe.local.response)
             return result
 
@@ -2020,7 +1795,18 @@ class DeliveryPostingTests(DeliveryWriterFixture, unittest.TestCase):
         self.assertEqual(review_without_locks()["docstatus"], 1)
         self.assertEqual(self.events, [("submit", "PR-1")])
 
-    def test_unallocated_profile_absence_and_native_bundle_submit_denial_do_not_offer(self):
+    def test_installed_controller_boundary_gates_offer_and_submit(self):
+        f = self.fixture
+        version = self.status()["submit_version"]
+        f.frappe.get_hooks.return_value = {
+            "override_doctype_class": {"Serial and Batch Bundle": ["custom.Bundle"]},
+        }
+        self.assertFalse(self.status()["can_submit"])
+        with self.assertRaises(legacy.Invalid):
+            self.submit(version)
+        f.doc.submit.assert_not_called()
+
+    def test_unallocated_and_native_bundle_submit_denial_do_not_offer(self):
         f = self.fixture
         version = self.status()["submit_version"]
         f.frappe.has_permission.side_effect = lambda doctype, ptype="read", **kw: not (
@@ -2030,11 +1816,6 @@ class DeliveryPostingTests(DeliveryWriterFixture, unittest.TestCase):
         with self.assertRaises(legacy.Denied):
             self.submit(version)
         f.frappe.has_permission.side_effect = None
-        self.profile_ready = False
-        self.assertFalse(self.status()["can_submit"])
-        with self.assertRaises(legacy.Invalid):
-            self.submit(version)
-        self.profile_ready = True
         f.bundle_docs.pop("SBB-NEW")
         f.doc.get("items")[1]["serial_and_batch_bundle"] = None
         self.assertFalse(self.status()["can_submit"])
@@ -2042,55 +1823,29 @@ class DeliveryPostingTests(DeliveryWriterFixture, unittest.TestCase):
             self.submit(version)
         self.assertEqual(self.events, [])
 
-    def test_incomplete_native_ledger_after_submit_raises_for_rollback(self):
+    def test_posted_recovery_rejects_wrong_identity_cancelled_and_scoped_collision(self):
+        self.submit(self.status()["submit_version"])
+        f = self.fixture
+        f.doc.data["name"] = "PR-OTHER"
+        with self.assertRaises(legacy.Denied):
+            self.status()
+        f.doc.data.update(name="PR-1", docstatus=2)
+        with self.assertRaises(legacy.Invalid):
+            self.status()
+        f.doc.data["docstatus"] = 1
+        f.matching = ["PR-1", "HIDDEN"]
+        with self.assertRaises(legacy.Invalid):
+            self.status()
+        self.assertEqual(self.events, [("submit", "PR-1")])
+
+    def test_native_submit_exception_propagates_without_retry(self):
         f = self.fixture
         version = self.status()["submit_version"]
-        self.ledger_changes = lambda: f.ledger.pop()
-        with self.assertRaises(legacy.Invalid):
+        f.doc.submit.side_effect = RuntimeError("native submit failed")
+        with self.assertRaisesRegex(RuntimeError, "^native submit failed$"):
             self.submit(version)
-        self.assertEqual(self.events, [("submit", "PR-1")])
-        self.assertEqual(self.status()["posted_verification"], "unverified")
+        f.doc.submit.assert_called_once()
         f.frappe.db.commit.assert_not_called()
-
-    def test_posted_recovery_cannot_verify_wrong_or_missing_ledger_dates_and_timestamps(self):
-        self.submit(self.status()["submit_version"])
-        sle = self.fixture.ledger[0]
-        gl = self.gl[0]
-        for row, field, bad in (
-            (sle, "posting_date", "2026-11-29"),
-            (sle, "posting_datetime", "2026-11-30 10:20:30"),
-            (sle, "posting_datetime", "2026-11-30 10:22:33.123455"),
-            (sle, "posting_datetime", "2026-11-30 10:22:33.123456+00:00"),
-            (sle, "posting_datetime", None),
-            (gl, "posting_date", "2026-12-01"),
-            (gl, "posting_date", None),
-        ):
-            with self.subTest(row=row["name"], field=field, bad=bad):
-                original = row.pop(field)
-                if bad is not None:
-                    row[field] = bad
-                self.assertEqual(self.status()["posted_verification"], "unverified")
-                row[field] = original
-        self.assertEqual(self.events, [("submit", "PR-1")])
-
-    def test_wrong_gl_posting_date_after_native_submit_raises_for_rollback(self):
-        version = self.status()["submit_version"]
-        self.ledger_changes = lambda: self.gl[0].update(posting_date="2026-12-01")
-        with self.assertRaises(legacy.Invalid):
-            self.submit(version)
-        self.assertEqual(self.events, [("submit", "PR-1")])
-        self.fixture.frappe.db.commit.assert_not_called()
-
-    def test_posted_recovery_rejects_missing_profile_and_scoped_collision(self):
-        self.submit(self.status()["submit_version"])
-        self.profile_ready = False
-        with self.assertRaises(legacy.Invalid):
-            self.status()
-        self.profile_ready = True
-        self.fixture.matching = ["PR-1", "HIDDEN"]
-        with self.assertRaises(legacy.Invalid):
-            self.status()
-        self.assertEqual(self.events, [("submit", "PR-1")])
 
 
 class DeliveryIntegrationTests(DeliveryFixture, unittest.TestCase):

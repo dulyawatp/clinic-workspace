@@ -11,11 +11,7 @@ from fractions import Fraction
 
 from clinic_ui.core.text import is_wire_safe_text
 from clinic_ui.endpoints import common, purchase_receipts as receipts
-from clinic_ui.endpoints.delivery_receipt_posting import _posting_matches
 from clinic_ui.endpoints.purchase_receipts import DELIVERY_KEY, _finite_positive, _invalid
-from clinic_ui.runtime.delivery_receipt_history import (
-    StockPredecessorUnavailable, _stamp, stock_append_matches, stock_append_supported, stock_closing_snapshot,
-)
 
 MAX_ITEMS = 50
 MAX_IDENTIFIER_LENGTH = 140
@@ -978,47 +974,20 @@ def _posting_wire(value):
     return value
 
 
-def _posting_profile(gateway, doc, reviewed, *, center, lock=False, posted=False):
-    adapter = getattr(receipts.native, "delivery_posting_expectations", None)
-    if not callable(adapter):
-        return None
-    profile = adapter(gateway.frappe, doc, for_update=lock, posted=posted)
-    if type(profile) is not tuple or len(profile) != 2:
-        return None
-    expected, context = profile
-    if (not isinstance(expected, Mapping) or set(expected) - {"stock_transitions"} != {
-        "voucher_no", "company", "lines", "gl_precision", "stock_debits", "received_account",
-        "received_credits", "cost_center",
-    } or not isinstance(expected["lines"], Mapping)
-            or expected["voucher_no"] != reviewed["name"] or expected["company"] != reviewed["company"]
-            or expected["cost_center"] != center
-            or type(expected["gl_precision"]) is not int or not 0 <= expected["gl_precision"] <= 9
-            or not isinstance(context, (Mapping, tuple)) or not context
-            or tuple(expected["lines"]) != tuple(item["line_id"] for item in reviewed["items"])):
-        return None
-    if "stock_transitions" in expected:
-        transitions = expected["stock_transitions"]
-        if not isinstance(transitions, Mapping) or not transitions or transitions.keys() - expected["lines"].keys():
-            return None
-    for row in doc.get("items"):
-        line = expected["lines"][row.get("name")]
-        protected = (
-            row.get("item_code"), row.get("warehouse"), row.get("stock_uom"),
-            Decimal(str(row.get("stock_qty"))), Decimal(str(row.get("valuation_rate"))),
-            row.get("serial_and_batch_bundle") or None,
-        )
-        if not isinstance(line, (tuple, list)) or len(line) != 7 or tuple(line[:6]) != protected:
-            return None
-    return expected, _posting_wire(profile)
-
-
 def _posting_snapshot(gateway, doc, signing_key, *, lock=False, posted=False):
     frappe = gateway.frappe
     access = doc.get_permlevel_access("read")
-    receipts._require_lot_fields(gateway, doc.meta, access, ("cost_center",))
-    receipts._require_lot_fields(gateway, frappe.get_meta(receipts.LINE), access, ("cost_center",), receipts.RECEIPT)
-    derive_center = getattr(receipts.native, "posting_cost_center", None)
-    center = derive_center(doc) if callable(derive_center) else None
+    line_meta = frappe.get_meta(receipts.LINE)
+    header_excluded = tuple(field for field in ("project", "finance_book") if doc.meta.get_field(field) is not None)
+    line_excluded = tuple(field for field in ("project", "finance_book", "purchase_invoice", "purchase_invoice_item")
+                          if line_meta.get_field(field) is not None)
+    receipts._require_lot_fields(gateway, doc.meta, access, ("cost_center", *header_excluded))
+    receipts._require_lot_fields(gateway, line_meta, access, ("cost_center", *line_excluded), receipts.RECEIPT)
+    if (doc.doctype != receipts.RECEIPT or not _identifier(doc.get("set_warehouse"))
+            or any(doc.get(field) for field in header_excluded)
+            or any(row.get(field) for row in doc.get("items") or () for field in line_excluded)):
+        _invalid(frappe)
+    center = receipts.native.posting_cost_center(doc)
     if not _identifier(center):
         _invalid(frappe)
     # All child centers are the resolved center. Preserve header absence or
@@ -1028,7 +997,8 @@ def _posting_snapshot(gateway, doc, signing_key, *, lock=False, posted=False):
         gateway, doc, signing_key, source="workflow-posted-recovery" if posted else "workflow-submit-snapshot",
         edit_state=state, lock=lock, verify_bundle_time=True, posting_status=int(posted),
     )
-    if not posted and reviewed["posting_date"] != frappe.utils.nowdate():
+    today = frappe.utils.nowdate()
+    if reviewed["posting_date"] > today or (not posted and reviewed["posting_date"] != today):
         _invalid(frappe)
     return reviewed, state
 
@@ -1061,10 +1031,12 @@ def _require_submit_context(gateway, doc, reviewed, state):
             if not all(frappe.has_permission(receipts.ENTRY, ptype=permission, doc=entry)
                        for permission in ("write", "submit")):
                 gateway.deny()
+    if receipts.native._posting_boundary(frappe) is None:
+        _invalid(frappe)
 
 
-def _submit_version(signing_key, reviewed, profile_claim):
-    claims = ["clinic-ui-delivery-submit-v1", reviewed["version"], profile_claim]
+def _submit_version(signing_key, reviewed):
+    claims = ["clinic-ui-delivery-submit-v2", reviewed["version"]]
     return hmac.new(signing_key, json.dumps(
         claims, sort_keys=True, separators=(",", ":"), allow_nan=False,
     ).encode(), hashlib.sha256).hexdigest()
@@ -1083,54 +1055,17 @@ def _offer_workflow_submit(gateway, doc, signing_key, baseline):
         if type(error) not in (frappe.PermissionError, frappe.ValidationError):
             raise
         return baseline
-    profile = _posting_profile(gateway, doc, reviewed, center=state["posting_centers"][0])
-    if profile is None:
-        return baseline
-    if "stock_transitions" in profile[0] and (not stock_append_supported(frappe)
-            or stock_closing_snapshot(frappe, reviewed["company"], reviewed["posting_date"]) is None):
-        return baseline
-    return {**baseline, "can_submit": True, "submit_version": _submit_version(signing_key, reviewed, profile[1])}
-
-
-def _posted_ledger_matches(gateway, reviewed, posted_state, expected, *, lock=False):
-    frappe = gateway.frappe
-    stock, gl = receipts.native.read_posting_ledger(
-        frappe, reviewed["name"], len(reviewed["items"]), for_update=lock,
-    )
-    posting_date = reviewed["posting_date"]
-    posting_time = posted_state["metadata"][0]
-    cutoff = _stamp(f"{posting_date} {posting_time}")
-    try:
-        dates_match = all(str(row.get("posting_date")) == posting_date
-                          and _stamp(row.get("posting_datetime")) == cutoff for row in stock)
-    except StockPredecessorUnavailable:
-        return False
-    if (not dates_match
-            or any(str(row.get("posting_date")) != posting_date for row in gl)
-            or not _posting_matches(stock, gl, **expected)):
-        return False
-    return not lock or "stock_transitions" not in expected or stock_append_matches(
-        frappe, stock, voucher_type=receipts.RECEIPT, voucher_no=reviewed["name"],
-        company=reviewed["company"], posting_date=posting_date, posting_time=posting_time,
-    )
+    return {**baseline, "can_submit": True, "submit_version": _submit_version(signing_key, reviewed)}
 
 
 def _recover_posted_delivery(gateway, doc, signing_key):
     frappe = gateway.frappe
     if not receipts._delivery_scope(frappe, strict=True):
         gateway.deny()
-    reviewed, state = _posting_snapshot(gateway, doc, signing_key, posted=True)
+    reviewed, _ = _posting_snapshot(gateway, doc, signing_key, posted=True)
     if not receipts._unique_delivery(frappe, reviewed):
         _invalid(frappe)
-    try:
-        profile = _posting_profile(gateway, doc, reviewed, center=state["posting_centers"][0], posted=True)
-    except StockPredecessorUnavailable:
-        return {**reviewed, "posted_verification": "unverified"}
-    if profile is None:
-        _invalid(frappe)
-    if _posted_ledger_matches(gateway, reviewed, state, profile[0]):
-        return reviewed
-    return {**reviewed, "posted_verification": "unverified"}
+    return reviewed
 
 
 def _submit_delivery_draft(gateway, payload, csrf_token):
@@ -1160,18 +1095,8 @@ def _submit_delivery_draft(gateway, payload, csrf_token):
         return gateway.respond_write(409, {"code": "STALE_VERSION"})
     before, state = _posting_snapshot(gateway, doc, signing_key, lock=True)
     _require_submit_context(gateway, doc, before, state)
-    profile = _posting_profile(gateway, doc, before, center=state["posting_centers"][0], lock=True)
-    if profile is None:
-        _invalid(frappe)
-    if not hmac.compare_digest(_submit_version(signing_key, before, profile[1]), payload["version"]):
+    if not hmac.compare_digest(_submit_version(signing_key, before), payload["version"]):
         return gateway.respond_write(409, {"code": "STALE_VERSION"})
-    repeat = "stock_transitions" in profile[0]
-    if repeat:
-        if not stock_append_supported(frappe, locked=True):
-            _invalid(frappe)
-        closing = stock_closing_snapshot(frappe, before["company"], before["posting_date"], for_update=True)
-        if closing is None:
-            _invalid(frappe)
 
     receipts.native.post_receipt(doc)
 
@@ -1184,15 +1109,6 @@ def _submit_delivery_draft(gateway, payload, csrf_token):
             or state["posting_centers"] != posted_state["posting_centers"]
             or any(after[field] != before[field] for field in before if field not in ("version", "docstatus"))
             or not receipts._unique_delivery(frappe, after, lock=True)):
-        _invalid(frappe)
-    posted_profile = _posting_profile(
-        gateway, persisted, after, center=posted_state["posting_centers"][0], lock=True, posted=True,
-    )
-    if (posted_profile is None or posted_profile[1] != profile[1]
-            or not _posted_ledger_matches(gateway, after, posted_state, profile[0], lock=True)
-            or (repeat and stock_closing_snapshot(
-                frappe, after["company"], after["posting_date"], for_update=True,
-            ) != closing)):
         _invalid(frappe)
     gateway.strip_message_channels()
     return after
