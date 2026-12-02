@@ -282,7 +282,9 @@ def _delivery_review(gateway, doc, signing_key, *, source, creating=False, edit_
                                              bundle.get_permlevel_access("read"), ("is_cancelled",), receipts.BUNDLE)
                 if bundle.get("is_cancelled") or any(
                     entry.get("docstatus") != docstatus or entry.get("is_cancelled") or entry.get("is_outward")
-                    or _native_posting_datetime(frappe, entry.get("posting_datetime")).date().isoformat() != posting_date
+                    or (_native_posting_datetime(frappe, entry.get("posting_datetime")) != expected_bundle_time
+                        if docstatus == 1 else
+                        _native_posting_datetime(frappe, entry.get("posting_datetime")).date().isoformat() != posting_date)
                     or any(entry.get(field) != bundle.get(field)
                            and (docstatus == 1 or entry.get(field) not in (None, ""))
                            for field in ENTRY_COPIED_FIELDS)
@@ -1082,7 +1084,9 @@ def _offer_workflow_submit(gateway, doc, signing_key, baseline):
             raise
         return baseline
     profile = _posting_profile(gateway, doc, reviewed, center=state["posting_centers"][0])
-    if (profile is None or not stock_append_supported(frappe)
+    if profile is None:
+        return baseline
+    if "stock_transitions" in profile[0] and (not stock_append_supported(frappe)
             or stock_closing_snapshot(frappe, reviewed["company"], reviewed["posting_date"]) is None):
         return baseline
     return {**baseline, "can_submit": True, "submit_version": _submit_version(signing_key, reviewed, profile[1])}
@@ -1105,7 +1109,7 @@ def _posted_ledger_matches(gateway, reviewed, posted_state, expected, *, lock=Fa
             or any(str(row.get("posting_date")) != posting_date for row in gl)
             or not _posting_matches(stock, gl, **expected)):
         return False
-    return not lock or stock_append_matches(
+    return not lock or "stock_transitions" not in expected or stock_append_matches(
         frappe, stock, voucher_type=receipts.RECEIPT, voucher_no=reviewed["name"],
         company=reviewed["company"], posting_date=posting_date, posting_time=posting_time,
     )
@@ -1156,16 +1160,18 @@ def _submit_delivery_draft(gateway, payload, csrf_token):
         return gateway.respond_write(409, {"code": "STALE_VERSION"})
     before, state = _posting_snapshot(gateway, doc, signing_key, lock=True)
     _require_submit_context(gateway, doc, before, state)
-    if not stock_append_supported(frappe, locked=True):
-        _invalid(frappe)
-    closing = stock_closing_snapshot(frappe, before["company"], before["posting_date"], for_update=True)
-    if closing is None:
-        _invalid(frappe)
     profile = _posting_profile(gateway, doc, before, center=state["posting_centers"][0], lock=True)
     if profile is None:
         _invalid(frappe)
     if not hmac.compare_digest(_submit_version(signing_key, before, profile[1]), payload["version"]):
         return gateway.respond_write(409, {"code": "STALE_VERSION"})
+    repeat = "stock_transitions" in profile[0]
+    if repeat:
+        if not stock_append_supported(frappe, locked=True):
+            _invalid(frappe)
+        closing = stock_closing_snapshot(frappe, before["company"], before["posting_date"], for_update=True)
+        if closing is None:
+            _invalid(frappe)
 
     receipts.native.post_receipt(doc)
 
@@ -1184,7 +1190,9 @@ def _submit_delivery_draft(gateway, payload, csrf_token):
     )
     if (posted_profile is None or posted_profile[1] != profile[1]
             or not _posted_ledger_matches(gateway, after, posted_state, profile[0], lock=True)
-            or stock_closing_snapshot(frappe, after["company"], after["posting_date"], for_update=True) != closing):
+            or (repeat and stock_closing_snapshot(
+                frappe, after["company"], after["posting_date"], for_update=True,
+            ) != closing)):
         _invalid(frappe)
     gateway.strip_message_channels()
     return after

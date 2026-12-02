@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import datetime, timedelta
 from decimal import Decimal
 from hashlib import sha256
 from os import getenv
@@ -282,8 +282,9 @@ class PostingProfileTests(PostingProfileFixture, TestCase):
         bundle = dict(name="BUNDLE-1", docstatus=self.header["docstatus"], is_cancelled=0,
                       voucher_type="Purchase Receipt", voucher_no="PR-1", voucher_detail_no="line-2",
                       item_code="LOT", warehouse="Main", company="Clinic", type_of_transaction="Inward",
+                      posting_datetime=datetime(2026, 12, 1, 9, 30),
                       entries=[dict(name=f"alloc-{n}", idx=n, is_cancelled=0, batch_no=f"BATCH-{n}",
-                                    qty=1, warehouse="Main",
+                                     qty=1, warehouse="Main", posting_datetime=datetime(2026, 12, 1, 9, 30),
                                     parent="BUNDLE-1", parentfield="entries",
                                     parenttype="Serial and Batch Bundle", incoming_rate=2.25) for n in (1, 2)])
         self.frappe.get_doc.return_value = bundle
@@ -317,6 +318,37 @@ class PostingProfileTests(PostingProfileFixture, TestCase):
         bundle["entries"][0]["qty"] = 1
         bundle["entries"][0]["incoming_rate"] = "2.250001"
         self.assertIsNone(self.derive())
+
+    def test_initial_pair_locks_follow_pair_order_not_signed_line_order(self):
+        self.mixed()
+        self.rows.reverse()
+        expected, context = self.derive()
+        self.assertEqual(tuple(expected["lines"]), ("line-2", "line-1"))
+        self.assertEqual(tuple(fact[0] for fact in dict(context)["native_lines"]), ("line-2", "line-1"))
+        locked = [call.args[1]["item_code"] for call in self.frappe.db.get_values.call_args_list
+                  if call.args[0] == "Stock Ledger Entry" and call.kwargs["for_update"]]
+        self.assertEqual(locked, ["ITEM", "LOT"])
+
+    def test_pending_repost_makes_authorized_historical_proof_unavailable(self):
+        self.post_bundle(self.mixed())
+        self.frappe.db.exists.side_effect = lambda doctype, filters: "REPOST" if doctype == "Repost Item Valuation" else None
+        with self.assertRaises(delivery_receipt_history.StockPredecessorUnavailable):
+            self.derive(posted=True, for_update=False)
+        self.assertIsNone(self.derive(posted=True, for_update=True))
+        self.frappe.db.exists.side_effect = RuntimeError("repost read failed")
+        with self.assertRaisesRegex(RuntimeError, "^repost read failed$"):
+            self.derive(posted=True, for_update=False)
+
+    def test_posted_candidate_lot_same_day_drift_is_not_proof(self):
+        bundle = self.mixed()
+        self.post_bundle(bundle)
+        self.assertIsNotNone(self.derive(posted=True))
+        for record in (bundle, bundle["entries"][0]):
+            with self.subTest(record=record["name"]):
+                stamp = record["posting_datetime"]
+                record["posting_datetime"] += timedelta(microseconds=1)
+                self.assertIsNone(self.derive(posted=True))
+                record["posting_datetime"] = stamp
 
     def test_posted_recomputes_same_context_without_current_bin_or_posted_voucher_values(self):
         bundle = self.mixed()
@@ -811,13 +843,14 @@ class RepeatPostingProfileTests(PostingProfileFixture, TestCase):
             ("BUNDLE-PREV", prior["voucher_no"], prior["voucher_detail_no"], 4, 1),
             ("BUNDLE-NEW", "PR-2", "line-1", 2, 0),
         ):
+            stamp = prior["posting_datetime"] if status else datetime(2026, 12, 1, 9, 30)
             entry = dict(name=f"{bundle}-entry", qty=qty, batch_no="Batch-X", idx=1, is_cancelled=0,
                          warehouse="Main", parent=bundle, parenttype="Serial and Batch Bundle",
-                         parentfield="entries", incoming_rate="10.25")
+                         parentfield="entries", incoming_rate="10.25", posting_datetime=stamp)
             bundles[bundle] = dict(name=bundle, voucher_no=voucher, voucher_detail_no=detail,
                                    company="Clinic", warehouse="Main", item_code="ITEM",
                                    voucher_type="Purchase Receipt", type_of_transaction="Inward",
-                                   docstatus=status, is_cancelled=0, entries=[entry])
+                                   docstatus=status, is_cancelled=0, entries=[entry], posting_datetime=stamp)
         bundles["BUNDLE-PREV"].update(total_qty=4, total_amount=41, avg_rate=10.25)
         bundles["BUNDLE-PREV"]["entries"][0].update(
             stock_queue=None if batchwise else "[[4,10.25]]", stock_value_difference=41,
@@ -850,6 +883,12 @@ class RepeatPostingProfileTests(PostingProfileFixture, TestCase):
         self.assertIsNone(self.derive())
         prior["entries"][0]["stock_queue"] = "[[4,10.25]]"
         self.records["Batch", "Batch-X"]["use_batchwise_valuation"] = 1
+        self.assertIsNone(self.derive())
+
+    def test_predecessor_lot_same_day_drift_is_not_a_repeat_baseline(self):
+        prior = self.tracked_repeat(batchwise=1)["BUNDLE-PREV"]
+        self.assertIsNotNone(self.derive())
+        prior["entries"][0]["posting_datetime"] += timedelta(microseconds=1)
         self.assertIsNone(self.derive())
 
     def test_batchwise_repeat_proves_split_inward_with_empty_fifo_queue(self):

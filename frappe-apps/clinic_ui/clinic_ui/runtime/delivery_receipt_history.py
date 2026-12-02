@@ -30,6 +30,10 @@ class StockPredecessorUnavailable(Exception):
     """The predecessor baseline or its native ledger order cannot be proven."""
 
 
+class RepeatStockTransactionUnattested(Exception):
+    """The active request transaction cannot prove repeat-append gap locking."""
+
+
 def _stamp(value):
     if isinstance(value, datetime):
         moment = value
@@ -146,20 +150,31 @@ def stock_position_is_unique(frappe, item, warehouse, position, name, *, for_upd
     return rows == [{"name": name}]
 
 
+def require_repeat_stock_transaction(frappe, *, locked):
+    # The session default cannot exclude a one-transaction isolation override.
+    # No pinned request boundary or ordinary-site-user active attestation is
+    # available. Keep repeat submit closed until that guarantee exists.
+    raise RepeatStockTransactionUnattested("active repeat-stock transaction isolation is not attested")
+
+
 def stock_append_supported(frappe, *, locked=False):
     # Native final future-SLE FOR UPDATE is MariaDB-only. InnoDB next-key
     # locking is required, including gaps when a suffix has no other entries.
     # Native repost runs inline (and may commit) in Frappe test mode.
     if frappe.db.db_type != "mariadb" or frappe.in_test:
         return False
+    try:
+        require_repeat_stock_transaction(frappe, locked=locked)
+    except RepeatStockTransactionUnattested:
+        return False
     rows = frappe.db.sql(
-        "select @@session.tx_isolation, @@in_transaction, ENGINE from information_schema.TABLES "
+        "select @@in_transaction, ENGINE from information_schema.TABLES "
         "where TABLE_SCHEMA = database() and TABLE_NAME = 'tabStock Ledger Entry'"
     )
     if len(rows) != 1:
         return False
-    isolation, active, engine = rows[0]
-    return engine == "InnoDB" and isolation == "REPEATABLE-READ" and (not locked or active == 1)
+    active, engine = rows[0]
+    return engine == "InnoDB" and (not locked or active == 1)
 
 
 def stock_closing_snapshot(frappe, company, posting_date, *, for_update=False):
