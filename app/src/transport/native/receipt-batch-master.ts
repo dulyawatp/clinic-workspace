@@ -14,14 +14,14 @@ const page = z.object({
   item: z.object({
     name, has_batch_no: z.union([z.literal(0), z.literal(1), z.boolean()]),
     has_expiry_date: z.union([z.literal(0), z.literal(1), z.boolean()]).nullish(),
-    shelf_life_in_days: z.number().finite().nonnegative().nullish(),
+    shelf_life_in_days: z.number().finite().nullish(),
     naming: z.enum(["manual", "automatic"]), can_create: z.boolean(),
   }),
   rows: z.array(batch).max(25), next_offset: z.number().int().positive().nullable(),
 });
 export type ReceiptBatchDetail = z.infer<typeof detail>;
 export type ReceiptBatchCreationPolicy = {
-  showExpiry: boolean; expiryRequired: boolean; manufactureRequired: boolean; current: () => boolean;
+  showExpiry: boolean; expiryRequired: boolean; showManufacture: boolean; current: () => boolean;
 };
 const batchCreationInput = z.strictObject({
   item: name, batch_id: name, expiry_date: date.optional(), manufacturing_date: date.optional(),

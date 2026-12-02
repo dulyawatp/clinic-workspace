@@ -519,7 +519,7 @@ it("checks native date policy and does not overwrite a lot with a different expi
   await user.click(screen.getByRole("button", { name: "Add lot" }));
   await user.click(await screen.findByRole("button", { name: "Create lot" }));
   await user.type(await screen.findByLabelText("Lot ID"), "LOT-A");
-  expect(screen.getByLabelText("Manufacture date")).toBeRequired();
+  expect(screen.getByLabelText("Manufacture date")).not.toBeRequired();
   fireEvent.change(screen.getByLabelText("Manufacture date"), { target: { value: "2029-03-01" } });
   fireEvent.change(screen.getByLabelText("Expiry date"), { target: { value: "2030-03-02" } });
   await user.click(screen.getByRole("button", { name: "Create and use lot" }));
@@ -611,7 +611,7 @@ it("survives unknown Batch deletion across reopen and only reads on an explicit 
   expect(localStorage.getItem(guard!)).toBe("1");
 });
 
-it.each(["lost", "duplicate", "confirmed"] as const)("checks exact batch eligibility after %s create, never silently replays", async (outcome) => {
+it.each(["lost", "duplicate", "confirmed", "signed native dates"] as const)("checks exact batch eligibility after %s create, never silently replays", async (outcome) => {
   splitHandlers(() => splitReview);
   const exact = vi.fn();
   const saves = vi.fn();
@@ -627,7 +627,9 @@ it.each(["lost", "duplicate", "confirmed"] as const)("checks exact batch eligibi
       return reply({ item_code: review.item_code, stock_uom: "Box",
         lots: exists ? [{ name: lotId, expiry_date: "2030-07-01" }] : [], has_more: false });
     }),
-    http.post(`${master}lots`, () => reply({ item: { ...masterPolicy, shelf_life_in_days: 0 }, rows: [], next_offset: null })),
+    http.post(`${master}lots`, () => reply({
+      item: { ...masterPolicy, shelf_life_in_days: outcome === "signed native dates" ? -30 : 0 }, rows: [], next_offset: null,
+    })),
     http.post(`${master}create_lot`, async ({ request }) => {
       creates(await request.json());
       exists = true;
@@ -648,8 +650,13 @@ it.each(["lost", "duplicate", "confirmed"] as const)("checks exact batch eligibi
   await user.click(screen.getByRole("button", { name: "Add lot" }));
   await user.click(await screen.findByRole("button", { name: "Create lot" }));
   await user.type(screen.getByLabelText("Lot ID"), `${lotId}\u200b`);
-  expect(screen.getByLabelText("Expiry date")).toBeRequired();
-  fireEvent.change(screen.getByLabelText("Expiry date"), { target: { value: "2030-07-01" } });
+  if (outcome === "signed native dates") {
+    expect(screen.getByLabelText("Manufacture date")).not.toBeRequired();
+    expect(screen.getByLabelText("Expiry date")).not.toBeRequired();
+  } else {
+    expect(screen.getByLabelText("Expiry date")).toBeRequired();
+    fireEvent.change(screen.getByLabelText("Expiry date"), { target: { value: "2030-07-01" } });
+  }
   await user.click(screen.getByRole("button", { name: "Create and use lot" }));
   expect(await screen.findByText(/This lot couldn’t be created. Check the lot ID and dates./)).toBeVisible();
   expect(creates).not.toHaveBeenCalled();
@@ -657,7 +664,7 @@ it.each(["lost", "duplicate", "confirmed"] as const)("checks exact batch eligibi
   await user.clear(screen.getByLabelText("Lot ID"));
   await user.type(screen.getByLabelText("Lot ID"), lotId);
   await user.click(screen.getByRole("button", { name: "Create and use lot" }));
-  if (outcome !== "confirmed") {
+  if (outcome === "lost" || outcome === "duplicate") {
     const check = await screen.findByRole("button", { name: "Check lot record" });
     expect(details).not.toHaveBeenCalled();
     await user.click(check);
@@ -672,7 +679,9 @@ it.each(["lost", "duplicate", "confirmed"] as const)("checks exact batch eligibi
   expect(await screen.findByRole("button", { name: "Save draft" })).toBeEnabled();
   expect(exact).toHaveBeenCalledTimes(2);
   expect(exact).toHaveBeenLastCalledWith({ item_code: review.item_code, query: lotId, exact: true });
-  expect(creates).toHaveBeenCalledExactlyOnceWith({ item: review.item_code, batch_id: lotId, expiry_date: "2030-07-01" });
+  expect(creates).toHaveBeenCalledExactlyOnceWith({
+    item: review.item_code, batch_id: lotId, ...(outcome !== "signed native dates" && { expiry_date: "2030-07-01" }),
+  });
   expect(saves).not.toHaveBeenCalled();
 });
 

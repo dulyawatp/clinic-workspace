@@ -1,5 +1,7 @@
 # React Stock Item and Batch Setup
 
+The separate purchase-only setup action below was superseded by the approved [unified Pharmacy product setup](../plans/2026-12-01-unified-pharmacy-product-setup.md). The native Batch authority and receipt handoff still apply.
+
 ## Goal
 
 Pharmacy can set up purchase stock items and their batches in React, then receive a delivery without using Desk or making manual API calls. Inventory setup never posts stock. The existing signed-in receiving acceptance on UAT stays separate.

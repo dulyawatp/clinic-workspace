@@ -14,10 +14,11 @@ import { NativeInventoryPage } from "./NativeInventoryPage";
 
 const inventory = "/api/method/clinic_ui.api.inventory.";
 const batches = "/api/method/clinic_ui.api.receipt_batch_master.";
-const receipt = "/api/method/clinic_ui.api.purchase_receipts.";
 const reply = (message: unknown) => HttpResponse.json({ message });
-const item = { code: "SETUP-1", name: "Receiving supply", group: "Supplies", uom: "Box",
-  tracking: "batch", track_expiry: true } as const;
+const item_defaults = { is_stock_item: true, is_sales_item: true, is_purchase_item: true, has_batch_no: false,
+  has_expiry_date: false, shelf_life_in_days: 0 };
+const ordinary = { code: "SETUP-1", name: "Receiving supply", group: "Supplies", uom: "Box", ...item_defaults };
+const item = { ...ordinary, has_batch_no: true, has_expiry_date: true, is_sales_item: false };
 const actor = { id: "stock-setup-pharmacy", displayName: "Pharmacy", roles: ["PHA"] };
 const route = ROUTES.pharmacyItems;
 let restore: () => void;
@@ -37,7 +38,9 @@ beforeEach(() => {
     http.get(NATIVE_BOOTSTRAP, () => reply({ mode: "live", csrfToken: "csrf", sessionEpoch: "setup-epoch",
       user: actor, eligibleWorkspaces: ["PHA"], capabilities: {} })),
     http.get("/api/resource/Item", () => HttpResponse.json({ data: [] })),
-    http.post(`${inventory}stock_item_setup_options`, () => reply({ item_groups: ["Supplies"], uoms: ["Box"], can_create: true })),
+    http.post(`${inventory}stock_item_setup_options`, () => reply({ item_groups: ["Supplies"], uoms: ["Box"], can_create: true,
+      item_defaults, batch_tracking_available: true })),
+    http.post(`${inventory}stock_item_price_options`, () => reply({ price_lists: [], default_price_list: null })),
   );
 });
 
@@ -52,9 +55,9 @@ async function open() {
   renderWithDataRouter([{ path: route, element: <NativeInventoryPage kind="items" /> }],
     { initialEntries: [route], role: "PHA", sessionMode: "live" });
   const user = userEvent.setup();
-  const trigger = await screen.findByRole("button", { name: "New stock item" });
+  const trigger = await screen.findByRole("button", { name: "Set up product" });
   await user.click(trigger);
-  return { trigger, user, dialog: within(screen.getByRole("dialog", { name: "New stock item" })) };
+  return { trigger, user, dialog: within(screen.getByRole("dialog", { name: "Set up product" })) };
 }
 
 async function fill(user: ReturnType<typeof userEvent.setup>, dialog: ReturnType<typeof within>, tracked: boolean) {
@@ -63,13 +66,14 @@ async function fill(user: ReturnType<typeof userEvent.setup>, dialog: ReturnType
   await user.selectOptions(dialog.getByLabelText("Item group"), item.group);
   await user.selectOptions(dialog.getByLabelText("Stock unit"), item.uom);
   if (tracked) {
-    await user.click(dialog.getByLabelText("Batch-tracked"));
-    await user.click(dialog.getByLabelText("Track expiry"));
+    await user.click(dialog.getByLabelText("Has Batch No"));
+    await user.click(dialog.getByLabelText("Has Expiry Date"));
+    await user.click(dialog.getByLabelText("Allow Sales"));
   }
 }
 
 it("does not retry uncertain setup, even after a miss and reopening; requires a matching exact snapshot", async () => {
-  const ordinary = { ...item, tracking: "ordinary", track_expiry: false };
+  const input = ordinary;
   const create = vi.fn();
   const status = vi.fn();
   let readback: unknown = null;
@@ -85,7 +89,7 @@ it("does not retry uncertain setup, even after a miss and reopening; requires a 
   );
   const { trigger, dialog, user } = await open();
   await fill(user, dialog, false);
-  await user.click(dialog.getByRole("button", { name: "Create stock item" }));
+  await user.click(dialog.getByRole("button", { name: "Save Item" }));
   const notice = await dialog.findByRole("alert");
   expect(notice).toHaveTextContent("Creation wasn’t confirmed");
   expect(notice).toHaveFocus();
@@ -95,17 +99,23 @@ it("does not retry uncertain setup, even after a miss and reopening; requires a 
   await user.click(dialog.getByRole("button", { name: "Close" }));
   expect(trigger).toHaveFocus();
   await user.click(trigger);
-  const reopened = within(screen.getByRole("dialog", { name: "New stock item" }));
+  const reopened = within(screen.getByRole("dialog", { name: "Set up product" }));
   await fill(user, reopened, false);
-  await user.click(reopened.getByRole("button", { name: "Create stock item" }));
+  await user.type(reopened.getByLabelText("Item name"), " changed");
+  await user.click(reopened.getByRole("button", { name: "Save Item" }));
+  expect(await reopened.findByRole("alert")).toHaveTextContent("Match the original setup details");
+  expect(reopened.queryByRole("button", { name: "Check exact item" })).not.toBeInTheDocument();
+  await user.clear(reopened.getByLabelText("Item name"));
+  await user.type(reopened.getByLabelText("Item name"), item.name);
+  await user.click(reopened.getByRole("button", { name: "Save Item" }));
   readback = { ...ordinary, name: "Different item" };
   await user.click(await reopened.findByRole("button", { name: "Check exact item" }));
   await reopened.findByText("Couldn’t verify an exact match yet. Check the item again later. No creation was retried.");
   readback = ordinary;
   await user.click(reopened.getByRole("button", { name: "Check exact item" }));
   expect(await reopened.findByText("Stock item SETUP-1 verified.")).toBeVisible();
-  expect(create).toHaveBeenCalledExactlyOnceWith(ordinary);
-  expect(status.mock.calls).toEqual([[{ code: item.code }], [{ code: item.code }], [{ code: item.code }]]);
+  expect(create).toHaveBeenCalledExactlyOnceWith(input);
+  expect(status.mock.calls).toEqual([[{ item: input }], [{ item: input }], [{ item: input }]]);
 });
 
 it("locks stale setup without losing entries or accepting a late success", async () => {
@@ -119,14 +129,14 @@ it("locks stale setup without losing entries or accepting a late success", async
   }));
   const { dialog, user } = await open();
   await fill(user, dialog, true);
-  await user.click(dialog.getByRole("button", { name: "Create stock item" }));
+  await user.click(dialog.getByRole("button", { name: "Save Item" }));
   await waitFor(() => expect(create).toHaveBeenCalledExactlyOnceWith(item));
   setClinicRequestContext({ workspace: "PHA", sessionEpoch: "different-epoch" });
   release();
   expect(await dialog.findByRole("alert")).toHaveTextContent("Your Pharmacy session changed.");
   expect(dialog.getByLabelText("Item code")).toHaveValue(item.code);
-  expect(dialog.getByLabelText("Track expiry")).toBeChecked();
-  expect(dialog.getByRole("button", { name: "Create stock item" })).toBeDisabled();
+  expect(dialog.getByLabelText("Has Expiry Date")).toBeChecked();
+  expect(dialog.getByRole("button", { name: "Save Item" })).toBeDisabled();
   expect(dialog.queryByRole("button", { name: "Add batch" })).not.toBeInTheDocument();
   expect(dialog.queryByText("Stock item SETUP-1 verified.")).not.toBeInTheDocument();
 });
@@ -139,62 +149,114 @@ it("leaves entered setup fields intact on native create denial", async () => {
   }));
   const { dialog, user } = await open();
   await fill(user, dialog, false);
-  await user.click(dialog.getByRole("button", { name: "Create stock item" }));
+  await user.click(dialog.getByRole("button", { name: "Save Item" }));
   expect(await dialog.findByRole("alert")).toHaveTextContent("You don’t have permission to create this stock item.");
   expect(dialog.getByLabelText("Item name")).toHaveValue(item.name);
   expect(dialog.getByLabelText("Stock unit")).toHaveValue(item.uom);
-  expect(dialog.getByRole("button", { name: "Create stock item" })).toBeDisabled();
+  expect(dialog.getByRole("button", { name: "Save Item" })).toBeDisabled();
   expect(dialog.queryByRole("button", { name: "Check exact item" })).not.toBeInTheDocument();
   expect(create).toHaveBeenCalledOnce();
 });
 
-it.each([true, false])("reads native batch-create grant only after verified tracked setup (granted: %s)", async (canCreate) => {
+it("controls visibility through native stock settings, while allowing independent purchase and sales flags", async () => {
+  const create = vi.fn();
+  const input = { ...ordinary, is_stock_item: false, is_purchase_item: false, is_sales_item: false };
+  server.use(
+    http.post(`${inventory}stock_item_setup_options`, () => reply({ item_groups: ["Supplies"], uoms: ["Box"], can_create: true,
+      item_defaults, batch_tracking_available: false })),
+    http.post(`${inventory}create_stock_item`, async ({ request }) => {
+      create(await request.json());
+      return reply(input);
+    }),
+  );
+  const { dialog, user } = await open();
+  expect(dialog.queryByLabelText("Has Batch No")).not.toBeInTheDocument();
+  expect(dialog.queryByLabelText("Product use")).not.toBeInTheDocument();
+  expect(dialog.queryByLabelText(/medication/i)).not.toBeInTheDocument();
+  await fill(user, dialog, false);
+  await user.click(dialog.getByLabelText("Maintain Stock"));
+  await user.click(dialog.getByLabelText("Allow Purchase"));
+  await user.click(dialog.getByLabelText("Allow Sales"));
+  await user.click(dialog.getByRole("button", { name: "Save Item" }));
+  expect(await dialog.findByText("Stock item SETUP-1 verified.")).toBeVisible();
+  expect(create).toHaveBeenCalledExactlyOnceWith(input);
+});
+
+it.each([30, -30])("shows shelf life only for batches with expiry and carries %i days exactly", async (days) => {
+  const create = vi.fn();
+  const input = { ...item, shelf_life_in_days: days };
+  server.use(
+    http.post(`${inventory}create_stock_item`, async ({ request }) => {
+      create(await request.json());
+      return reply(input);
+    }),
+    http.post(`${batches}lots`, () => new HttpResponse(null, { status: 403 })),
+  );
+  const { dialog, user } = await open();
+  expect(dialog.queryByLabelText("Has Expiry Date")).not.toBeInTheDocument();
+  expect(dialog.queryByLabelText("Shelf Life In Days")).not.toBeInTheDocument();
+  await fill(user, dialog, true);
+  const life = dialog.getByLabelText("Shelf Life In Days");
+  expect(life).not.toBeRequired();
+  await user.type(life, String(days));
+  await user.click(dialog.getByRole("button", { name: "Save Item" }));
+  expect(await dialog.findByText("Stock item SETUP-1 verified.")).toBeVisible();
+  expect(create).toHaveBeenCalledExactlyOnceWith(input);
+});
+
+it("clears only the batch flag when Maintain Stock is turned off, retaining hidden expiry and shelf life", async () => {
+  const create = vi.fn();
+  const defaults = { ...item_defaults, has_batch_no: true, has_expiry_date: true, shelf_life_in_days: 30 };
+  const input = { ...ordinary, ...defaults, is_stock_item: false, has_batch_no: false, shelf_life_in_days: 12 };
+  server.use(
+    http.post(`${inventory}stock_item_setup_options`, () => reply({ item_groups: ["Supplies"], uoms: ["Box"], can_create: true,
+      item_defaults: defaults, batch_tracking_available: true })),
+    http.post(`${inventory}create_stock_item`, async ({ request }) => {
+      create(await request.json());
+      return reply(input);
+    }),
+  );
+  const { dialog, user } = await open();
+  await fill(user, dialog, false);
+  expect(dialog.getByLabelText("Has Batch No")).toBeChecked();
+  expect(dialog.getByLabelText("Has Expiry Date")).toBeChecked();
+  const shelfLife = dialog.getByLabelText("Shelf Life In Days");
+  expect(shelfLife).toHaveValue(30);
+  await user.clear(shelfLife);
+  await user.type(shelfLife, "12");
+  await user.click(dialog.getByLabelText("Maintain Stock"));
+  expect(dialog.queryByLabelText("Has Batch No")).not.toBeInTheDocument();
+  expect(dialog.queryByLabelText("Has Expiry Date")).not.toBeInTheDocument();
+  expect(dialog.queryByLabelText("Shelf Life In Days")).not.toBeInTheDocument();
+  await user.click(dialog.getByRole("button", { name: "Save Item" }));
+  await waitFor(() => expect(create).toHaveBeenCalledExactlyOnceWith(input));
+});
+
+it("verifies tracked Item setup without offering or checking Batch creation", async () => {
   const creates = vi.fn();
   const policy = vi.fn();
   const lotCreates = vi.fn();
-  const written = new Map<string, string>();
   server.use(
     http.post(`${inventory}create_stock_item`, async ({ request }) => { creates(await request.json()); return reply(item); }),
     http.post(`${batches}lots`, async ({ request }) => {
       policy(await request.json());
       return reply({ item: { name: item.code, has_batch_no: true, has_expiry_date: true, shelf_life_in_days: 0,
-        naming: "manual", can_create: canCreate }, rows: [], next_offset: null });
+        naming: "manual", can_create: true }, rows: [], next_offset: null });
     }),
-    http.post(`${receipt}lot_options`, async ({ request }) => {
-      const query = await request.json() as { query: string };
-      return reply({ item_code: item.code, stock_uom: item.uom, has_more: false,
-        lots: written.has(query.query) ? [{ name: query.query, expiry_date: written.get(query.query) }] : [] });
-    }),
-    http.post(`${batches}create_lot`, async ({ request }) => {
-      const input = await request.json() as { item: string; batch_id: string; expiry_date: string };
-      lotCreates(input);
-      written.set(input.batch_id, input.expiry_date);
-      const version = "e".repeat(64);
-      return reply({ batch: { ...input, name: input.batch_id, version, disabled: 0 }, version, can_delete: false });
+    http.post(`${batches}create_lot`, () => {
+      lotCreates();
+      return HttpResponse.error();
     }),
   );
   const { dialog, user } = await open();
   await fill(user, dialog, true);
   expect(dialog.queryByRole("button", { name: "Add batch" })).not.toBeInTheDocument();
   expect(policy).not.toHaveBeenCalled();
-  await user.click(dialog.getByRole("button", { name: "Create stock item" }));
+  await user.click(dialog.getByRole("button", { name: "Save Item" }));
   expect(await dialog.findByText("Stock item SETUP-1 verified.")).toBeVisible();
-  if (canCreate) {
-    for (const batchId of ["LOT-1", "LOT-2"]) {
-      await user.click(await dialog.findByRole("button", { name: "Add batch" }));
-      await user.type(dialog.getByLabelText("Lot ID"), batchId);
-      await user.type(dialog.getByLabelText("Expiry date"), "2027-01-03");
-      await user.click(dialog.getByRole("button", { name: "Create batch" }));
-      expect(await dialog.findByText(`Batch ${batchId} verified. It hasn’t been added to a receipt.`)).toBeVisible();
-    }
-    expect(lotCreates.mock.calls).toEqual(["LOT-1", "LOT-2"].map((batch_id) =>
-      [{ item: item.code, batch_id, expiry_date: "2027-01-03" }]));
-  } else {
-    await dialog.findByText("Batch setup isn’t available for this item.");
-    expect(dialog.queryByRole("button", { name: "Add batch" })).not.toBeInTheDocument();
-    expect(lotCreates).not.toHaveBeenCalled();
-  }
+  expect(dialog.queryByRole("button", { name: "Add batch" })).not.toBeInTheDocument();
   expect(dialog.queryByRole("button", { name: /delete|edit/i })).not.toBeInTheDocument();
   expect(creates).toHaveBeenCalledExactlyOnceWith(item);
-  expect(policy).toHaveBeenCalledExactlyOnceWith({ item: item.code });
+  expect(policy).not.toHaveBeenCalled();
+  expect(lotCreates).not.toHaveBeenCalled();
 });

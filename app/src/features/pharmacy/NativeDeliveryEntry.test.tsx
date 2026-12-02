@@ -189,27 +189,27 @@ describe("delivery entry", () => {
     expect(screen.queryByRole("button", { name: /edit|review|post|save/i })).not.toBeInTheDocument();
   });
 
-  it("exposes Edit draft and Review receipt separately, without exposing Post receipt", async () => {
+  it("exposes Edit draft lots and Review for posting separately, without exposing Post receipt", async () => {
     const user = userEvent.setup();
     const onEditDraft = vi.fn();
     const onReviewPost = vi.fn();
     render(<Entry review={draft} reviewActions={{ mode: "overview", onEditDraft, onReviewPost }} />);
     expect(screen.queryByRole("button", { name: "Post receipt" })).not.toBeInTheDocument();
-    await user.click(screen.getByRole("button", { name: "Edit draft" }));
+    await user.click(screen.getByRole("button", { name: "Edit draft lots" }));
     expect(onEditDraft).toHaveBeenCalledTimes(1);
     expect(onReviewPost).not.toHaveBeenCalled();
-    await user.click(screen.getByRole("button", { name: "Review receipt" }));
+    await user.click(screen.getByRole("button", { name: "Review for posting" }));
     expect(onReviewPost).toHaveBeenCalledTimes(1);
     expect(onEditDraft).toHaveBeenCalledTimes(1);
   });
 
   it("never shows unsupported overview actions", () => {
     const { rerender } = render(<Entry review={draft} reviewActions={{ mode: "overview", onEditDraft: vi.fn() }} />);
-    expect(screen.getByRole("button", { name: "Edit draft" })).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "Review receipt" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Edit draft lots" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Review for posting" })).not.toBeInTheDocument();
     rerender(<Entry review={draft} reviewActions={{ mode: "overview", onReviewPost: vi.fn() }} />);
-    expect(screen.getByRole("button", { name: "Review receipt" })).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "Edit draft" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Review for posting" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Edit draft lots" })).not.toBeInTheDocument();
   });
 
   it("focuses confirmation for the same receipt and posts only after explicit keyboard activation", async () => {
@@ -218,16 +218,22 @@ describe("delivery entry", () => {
     const onCancel = vi.fn();
     const overview = { mode: "overview", onReviewPost: vi.fn() } as const;
     const { rerender } = render(<Entry review={draft} reviewActions={overview} />);
-    await user.click(screen.getByRole("button", { name: "Review receipt" }));
+    await user.click(screen.getByRole("button", { name: "Review for posting" }));
     expect(onPostReceipt).not.toHaveBeenCalled();
     const actions = { mode: "confirmPost", onPostReceipt, onCancel } as const;
     rerender(<Entry review={draft} reviewActions={actions} />);
     const title = screen.getByRole("heading", { name: /PR-2030-00007/ });
     expect(title).toHaveFocus();
-    expect(screen.getByText("2030-02-13")).toBeInTheDocument();
-    expect(screen.getByText("w1")).toBeInTheDocument();
-    expect(screen.getByText("119.875 THB")).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "Edit draft" })).not.toBeInTheDocument();
+    expect(screen.getByText("w1")).toBeVisible();
+    const details = screen.getByText("Receipt details and costs", { selector: "summary" });
+    expect(details.closest("details")).not.toHaveAttribute("open");
+    await user.tab();
+    expect(details).toHaveFocus();
+    await user.click(details);
+    expect(details.closest("details")).toHaveAttribute("open");
+    expect(screen.getByText("2030-02-13")).toBeVisible();
+    expect(screen.getByText("119.875 THB")).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Edit draft lots" })).not.toBeInTheDocument();
     const post = screen.getByRole("button", { name: "Post receipt" });
     expect(post).toHaveAccessibleDescription("Posting adds the received quantities to stock in the destination warehouse.");
     await user.click(screen.getByRole("button", { name: "Back to draft" }));
@@ -249,6 +255,8 @@ describe("delivery entry", () => {
     "makes posted receipts read-only even with supplied $mode callbacks", (reviewActions) => {
       render(<Entry review={{ ...draft, status: "posted" }} reviewActions={reviewActions} />);
       expect(screen.getByText("Posted · Read-only")).toBeInTheDocument();
+      expect(screen.getByRole("heading", { name: /PR-2030-00007/ })).toBeVisible();
+      expect(screen.getByText("w1")).toBeVisible();
       expect(screen.queryByText(/No stock was added/)).not.toBeInTheDocument();
       expect(screen.queryByRole("button", { name: /edit|review|post|save|back to draft/i })).not.toBeInTheDocument();
       expect(screen.queryByRole("spinbutton")).not.toBeInTheDocument();
@@ -260,5 +268,7 @@ describe("delivery entry", () => {
       reviewActions={{ mode: "confirmPost", onPostReceipt: vi.fn(), onCancel: vi.fn() }} />);
     const post = screen.getByRole("button", { name: "ยืนยันใบรับสินค้า" });
     expect(post).toHaveAccessibleDescription("เมื่อยืนยันแล้ว จำนวนที่รับจะถูกเพิ่มเข้าในสต็อกของคลังปลายทาง");
+    expect(screen.getByRole("region", { name: "สินค้าที่จะเพิ่มเข้าสต็อก" })).toBeVisible();
+    expect(screen.getByText("รายละเอียดใบรับสินค้าและต้นทุน", { selector: "summary" })).toBeVisible();
   });
 });

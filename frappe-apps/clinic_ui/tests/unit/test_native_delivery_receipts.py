@@ -488,6 +488,10 @@ class DeliveryWriterFixture(DeliveryFixture):
         f.frappe.utils.get_datetime.side_effect = lambda value: value
         list_docs = f.frappe.get_list.side_effect
         get_document = f.frappe.get_doc.side_effect
+        line_meta = f.frappe.get_meta("Purchase Receipt Item")
+        line_meta.get_field.side_effect = lambda field: (
+            None if field == "doctype" else line_meta.get_field.return_value
+        )
 
         def choices(doctype, *, filters, fields, **kwargs):
             if doctype == "Account":
@@ -501,6 +505,10 @@ class DeliveryWriterFixture(DeliveryFixture):
                 fields = doctype
                 doc = f.make_doc(fields["doctype"], legacy.Row(fields))
                 field = "items" if doc.doctype == "Purchase Receipt" else "entries"
+                # Frappe's child initializer mutates the supplied row dictionary.
+                if field == "items":
+                    for row in fields[field]:
+                        row["doctype"] = "Purchase Receipt Item"
                 doc.data[field] = [legacy.Row(row, parenttype=doc.doctype, parentfield=field)
                                    for row in fields[field]]
                 doc.insert.side_effect = lambda: self.insert(doc)
@@ -577,12 +585,17 @@ class DeliveryCreateTests(DeliveryWriterFixture, unittest.TestCase):
             self.assertTrue(exact["can_save"])
             self.assertNotEqual(created["version"], exact["version"])
 
-    def test_workflow_create_rejects_partial_allocation_and_bound_permission_overrides(self):
+    def test_workflow_create_allows_complete_line_beside_unallocated_line(self):
+        self.workflow_flag = True
+        result = self.save(_payload(_row(), _row(lots=[{"batch_no": "LOT-A", "qty": 10}])))
+        self.assertEqual([row["allocation_state"] for row in result["items"]], ["unallocated", "allocated"])
+
+    def test_workflow_create_rejects_incomplete_quantities_and_bound_permission_overrides(self):
         self.workflow_flag = True
         f = self.fixture
         lots = [{"batch_no": "LOT-A", "qty": 10}]
         with self.assertRaises(legacy.Invalid):
-            self.save(_payload(_row(), _row(lots=lots)))
+            self.save(_payload(_row(), _row(lots=[{"batch_no": "LOT-A", "qty": 6}])))
         f.frappe.get_hooks.side_effect = lambda hook, default=None: (
             {"Serial and Batch Bundle": ["owner_sensitive_hook"]} if hook == "has_permission" else {}
         )
@@ -814,7 +827,7 @@ class DeliveryEditTests(DeliveryWriterFixture, unittest.TestCase):
                 bundle.data.update(voucher_no="PR-1", voucher_detail_no=row["name"],
                                                 posting_datetime=datetime(2026, 11, 30, 11, 22, 33, 123456),
                                                 modified="2026-11-30 11:22:33.123456", is_cancelled=0)
-                if name == "SBB-1":
+                if name == "SBB-1" or row.get("valuation_rate"):
                     self.bundle_amounts(bundle)
         f.doc.data["modified"] = "2026-11-30 10:20:31"
         if self.changed_readback:
@@ -1177,9 +1190,10 @@ class DeliveryEditTests(DeliveryWriterFixture, unittest.TestCase):
             self.assertEqual(self.events, [])
             f.frappe.db.commit.assert_not_called()
 
-    def test_workflow_rejects_noop_and_partial_first_allocation_before_insert(self):
+    def test_workflow_rejects_noop_and_incomplete_first_allocation_before_insert(self):
         self.workflow_flag = True
         payload = self.edit_payload(self.status())
+        payload["items"][1]["lots"] = self.lots[:1]
         with self.assertRaises(legacy.Invalid):
             self.save(payload)
         for item in payload["items"]:
@@ -1265,20 +1279,20 @@ class DeliveryEditTests(DeliveryWriterFixture, unittest.TestCase):
         self.assertFalse(self.status()["can_save"])
         self.assertEqual(self.events, [])
 
-    def test_workflow_exact_does_not_offer_authority_for_ambiguous_or_unallocated_ineligible_draft(self):
+    def test_workflow_exact_refuses_ambiguous_draft_but_opens_without_any_batch(self):
         self.workflow_flag = True
         f = self.fixture
         f.matching = ["PR-1", "OTHER"]
         self.assertFalse(self.status()["can_save"])
         f.matching = ["PR-1"]
         f.batch_rows = []
-        self.assertFalse(self.status()["can_save"])
+        self.assertTrue(self.status()["can_save"])
         self.assertEqual(self.events, [])
 
     def test_workflow_exact_offers_attached_split_only_for_supported_mixed_shape(self):
         self.workflow_flag = True
         self.attach_sibling()
-        self.assertFalse(self.status()["can_save"])  # Cannot add beside existing.
+        self.assertTrue(self.status()["can_save"])
         f = self.fixture
         lines = f.doc.get("items")
         f.doc.data["items"] = [lines[0], lines[2]]
@@ -1293,6 +1307,88 @@ class DeliveryEditTests(DeliveryWriterFixture, unittest.TestCase):
         ))
         self.assertFalse(result["can_save"])
         self.assertEqual(self.events, [("save", "Serial and Batch Bundle"), ("save", "Purchase Receipt")])
+
+    def workflow_rows_payload(self, review, splits):
+        return _payload(*[
+            _row(line_id=row["line_id"], item_code=row["item_code"], qty=row["qty"], rate=row["rate"],
+                 lots=lots)
+            for row, lots in zip(review["items"], splits, strict=True)
+        ], name=review["name"], version=review["version"])
+
+    def test_workflow_saves_and_revises_two_tracked_lines_on_same_draft(self):
+        self.workflow_flag = True
+        f = self.fixture
+        f.matching = []
+        self.save(_payload(_row(item_code="PLAIN", qty=5), _row(), _row(qty=5)))
+        f.doc.save.side_effect = self.persist_edit
+        self.events.clear()
+        batches, f.batch_rows = f.batch_rows, []
+        review = self.status()
+        self.assertTrue(review["can_save"])
+        self.assertEqual(self.events, [])
+        f.batch_rows = batches  # Model two successful native Batch creates in Receive.
+        with self.assertRaises(legacy.Invalid):
+            self.save(self.workflow_rows_payload(review, [[], self.lots[:1], []]))
+        self.assertEqual(self.events, [])
+        first = self.save(self.workflow_rows_payload(review, [[], self.lots, []]))
+        self.assertEqual([row["allocation_state"] for row in first["items"]],
+                         ["not_required", "allocated", "unallocated"])
+        self.assertEqual(self.status()["items"], first["items"])
+        sibling = [{"batch_no": "LOT-A", "qty": 5}]
+        allocated = self.save(self.workflow_rows_payload(self.status(), [[], self.lots, sibling]))
+        self.assertEqual([row["allocation_state"] for row in allocated["items"]],
+                         ["not_required", "allocated", "allocated"])
+
+        # Prior native side effects populated valuation. Model direct save
+        # on first bundle only; unchanged sibling has one lot, not editable.
+        first_bundle, second_bundle = [f.bundle_docs[row["serial_and_batch_bundle"]]
+                                      for row in f.doc.get("items")[1:]]
+        f.bundle = first_bundle
+        f.doc.get("items")[1]["valuation_rate"] = self.valuation_rate
+        self.bundle_amounts(first_bundle)
+        first_bundle.save.side_effect = self.persist_bundle
+        review = self.status()
+        self.assertTrue(review["can_save"])
+        self.events.clear()
+        revised = [{"batch_no": "LOT-A", "qty": 7}, {"batch_no": "LOT-B", "qty": 3}]
+        payload = self.workflow_rows_payload(review, [[], revised, sibling])
+        result = self.save(payload)
+        self.assertEqual(result["name"], "PR-1")
+        self.assertEqual(result["items"][0], review["items"][0])
+        self.assertEqual(result["items"][2], review["items"][2])
+        self.assertEqual([row["qty"] for row in result["items"][1]["lots"]], [7, 3])
+        self.assertEqual(f.doc.get("items")[2]["serial_and_batch_bundle"], second_bundle.get("name"))
+        self.assertEqual(self.status()["items"], result["items"])
+        self.assertEqual(self.events, [("save", "Serial and Batch Bundle"), ("save", "Purchase Receipt")])
+        self.events.clear()
+        self.assertEqual(self.save(payload), {"code": "STALE_VERSION"})
+        self.assertEqual(self.events, [])
+        f.frappe.db.commit.assert_not_called()
+
+    def test_workflow_allocation_checks_unchanged_sibling_native_write_permission(self):
+        self.workflow_flag = True
+        self.attach_sibling()
+        f = self.fixture
+        payload = self.workflow_rows_payload(self.status(), [[], self.lots, self.lots, []])
+        f.frappe.has_permission.side_effect = lambda doctype, ptype="read", doc=None, **kw: not (
+            doctype == "Serial and Batch Entry" and ptype == "write" and doc.get("parent") == "SBB-1"
+        )
+        self.assertFalse(self.status()["can_save"])
+        with self.assertRaises(legacy.Denied):
+            self.save(payload)
+        self.assertEqual(self.events, [])
+
+    def test_workflow_allocation_raises_for_rollback_if_unchanged_sibling_readback_drifts(self):
+        self.workflow_flag = True
+        self.attach_sibling()
+        f = self.fixture
+        payload = self.workflow_rows_payload(self.status(), [[], self.lots, self.lots, []])
+        self.changed_readback = lambda doc: f.bundle.get("entries")[0].update(name="REPLACED-ENTRY")
+        with self.assertRaises(legacy.Invalid):
+            self.save(payload)
+        self.assertEqual(self.events, [("insert", "Serial and Batch Bundle"), ("save", "Purchase Receipt")])
+        f.frappe.db.commit.assert_not_called()
+        f.frappe.db.rollback.assert_not_called()  # Propagated exception leaves rollback to Frappe.
 
     def test_workflow_exact_propagates_storage_failure_during_eligibility_check(self):
         self.workflow_flag = True

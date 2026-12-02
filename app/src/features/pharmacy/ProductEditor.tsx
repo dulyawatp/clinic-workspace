@@ -4,6 +4,7 @@ import { Button, Drawer } from "../../design/components";
 import {
   type LinkedPrice, type ProductChanges, readExactPrice, readSavedProduct, type SavedProduct, updateLinkedPrice, updateSavedProduct,
 } from "../../transport/native/product-edit";
+import { NativeStockItemPrice } from "./NativeStockItemPrice";
 import "./product-setup.css";
 
 type Feedback = "saved" | "unavailable" | "denied" | "rejected" | "stale" | "unknown" | "newer" | "locked";
@@ -296,6 +297,15 @@ export function ProductEditor({ code, close, onSaved }: { code: string; close: (
     setPageBusy(false);
   }
 
+  async function refreshLinkedPrices() {
+    const signal = lifetime.current?.signal;
+    if (!signal || signal.aborted) return;
+    const result = await readSavedProduct(code, signal);
+    if (signal.aborted || result.state !== "ready" || !result.product.prices_available) return;
+    const { prices, prices_has_more, next_price_cursor } = result.product;
+    setSaved((previous) => previous && { ...previous, prices_available: true, prices, prices_has_more, next_price_cursor });
+  }
+
   return <Drawer title={text("action")} onClose={() => { if (!priceBusy && (!busy || !saved)) close(); }} footer={!selected && saved && <>
     <Button onClick={close} disabled={busy}>{t("action.cancel")}</Button>
     {saved.can_edit_item && <Button variant="primary" form={form} type="submit" disabled={frozen || !valid}>
@@ -350,6 +360,7 @@ export function ProductEditor({ code, close, onSaved }: { code: string; close: (
           {(pageError || (saved.prices_has_more && !saved.next_price_cursor)) &&
             <p role="alert" className="pc-error">{text("moreUnavailable")}</p>}
         </>}
+        <NativeStockItemPrice itemCode={saved.code} onVerified={() => { void refreshLinkedPrices(); }} />
       </section>}
       </>}
     </div>

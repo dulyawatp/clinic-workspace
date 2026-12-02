@@ -1,4 +1,4 @@
-import { useContext, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { type ComponentProps, useContext, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { UNSAFE_DataRouterContext, useBlocker } from "react-router-dom";
 import { useSession } from "../../app/SessionProvider";
@@ -14,6 +14,7 @@ import { InventoryReadError, searchReceivableItems } from "../../transport/nativ
 import {
   readReceiptOptions, type ReceiptOptions, ReceiptRequestError, searchReceiptSuppliers,
 } from "../../transport/native/receipt-draft";
+import { readReceiptBatchPolicy } from "../../transport/native/receipt-batch-master";
 import { readReceiptLotOptions } from "../../transport/native/receipt-lots";
 import type { StockItemSnapshot } from "../../transport/native/stock-item-setup";
 import {
@@ -23,6 +24,8 @@ import {
 import type { NativeDeliveryItemRow } from "./NativeDeliveryItems";
 import { NativeDeliveryLotEditor } from "./NativeDeliveryLotEditor";
 import { NativeReceiptItems } from "./NativeReceiptItems";
+import { ReceiptBatchCreate } from "./NativeReceiptLotMaster";
+import type { NativeReceiptLots } from "./NativeReceiptLots";
 import { NativeStockItemSetup, useStockItemSetupAuthority } from "./NativeStockItemSetup";
 import {
   type ReceiptActor, clearOwnedReceiptDraftGuard, existingReceiptDraftGuard, ownsReceiptDraftGuard,
@@ -48,6 +51,10 @@ function deliveryKey(header: NativeDeliveryHeader): DeliveryKey {
 function sameKey(left: DeliveryKey, right: DeliveryKey) {
   return left.company === right.company && left.supplier === right.supplier &&
     left.supplier_delivery_note === right.supplier_delivery_note;
+}
+
+function sameReceipt(before: DeliveryReview, after: DeliveryReview) {
+  return before.name === after.name && sameKey(before, after);
 }
 
 function panelReview(review: DeliveryReview): NativeDeliveryReview {
@@ -184,6 +191,7 @@ function DirtyNavigation({ dirty, warning }: { dirty: boolean; warning: string }
 function DeliveryEditor({ options, actor, current, receiptName, stale }: Admission & { receiptName?: string; stale: boolean }) {
   const { t } = useTranslation();
   const copy = (key: string) => t(`deliveryWorkspace.${key}`);
+  const entryId = useId();
   const [header, setHeader] = useState(emptyHeader);
   const [retainedSuppliers, setRetainedSuppliers] = useState<string[]>([]);
   const [rows, setRows] = useState<NativeDeliveryItemRow[]>([]);
@@ -191,6 +199,7 @@ function DeliveryEditor({ options, actor, current, receiptName, stale }: Admissi
   const [removed, setRemoved] = useState<{ row: NativeDeliveryItemRow; index: number }>();
   const nextRow = useRef(0);
   const [picking, setPicking] = useState(false);
+  const itemSearch = useRef<HTMLInputElement>(null);
   const stockAuthority = useStockItemSetupAuthority(receiptName === undefined && !stale);
   const [stockSetup, setStockSetup] = useState<typeof stockAuthority>();
   const [query, setQuery] = useState("");
@@ -203,6 +212,9 @@ function DeliveryEditor({ options, actor, current, receiptName, stale }: Admissi
   const frozenRef = useRef(false);
   const [review, setReview] = useState<DeliveryReview>();
   const [needsExact, setNeedsExact] = useState(false);
+  const [savedCheck, setSavedCheck] = useState<"checking" | "retrying" | "failed">();
+  const reviewHeading = useRef<HTMLHeadingElement>(null);
+  const postedFromSavedCheck = useRef<DeliveryReview>();
   const [mode, setMode] = useState<ReviewMode>();
   const modeRef = useRef<ReviewMode>();
   const [pending, setPending] = useState<PendingReviewWrite>();
@@ -212,6 +224,7 @@ function DeliveryEditor({ options, actor, current, receiptName, stale }: Admissi
   const createGuard = useRef<{ key: DeliveryKey; marker: string }>();
   const [candidate, setCandidate] = useState<{ key: DeliveryKey; name: string }>();
   useEffect(() => () => search.current?.abort(), []);
+  useLayoutEffect(() => { if (picking) itemSearch.current?.focus(); }, [picking]);
   const dataRouter = useContext(UNSAFE_DataRouterContext);
   const dirty = mode?.kind === "edit" ? editDirty :
     !review && Boolean(rows.length || removed || Object.values(header).some(Boolean));
@@ -269,7 +282,7 @@ function DeliveryEditor({ options, actor, current, receiptName, stale }: Admissi
   }
 
   async function searchItems(term = query.trim(), exact?: StockItemSnapshot) {
-    if (!validText(term) || !canChange()) return;
+    if (!validText(term) || !canChange() || (exact && (!exact.is_stock_item || !exact.is_purchase_item))) return;
     search.current?.abort();
     const controller = new AbortController();
     search.current = controller;
@@ -279,7 +292,7 @@ function DeliveryEditor({ options, actor, current, receiptName, stale }: Admissi
       if (current() && !controller.signal.aborted) setResults({
         hasMore: !exact && page.hasMore, rows: page.rows.filter((row) => exact
           ? row.item_code === exact.code && row.item_name === exact.name && row.stock_uom === exact.uom &&
-            row.has_batch_no === (exact.tracking === "batch" ? 1 : 0)
+            row.has_batch_no === Number(exact.has_batch_no)
           : row.has_batch_no === 0 || row.has_batch_no === 1),
       });
     } catch (error) {
@@ -340,6 +353,8 @@ function DeliveryEditor({ options, actor, current, receiptName, stale }: Admissi
     const keys = receiptDraftGuardKeys(attempted);
     const primary = keys[0];
     let sent = false;
+    let savedDraft: DeliveryReview | undefined;
+    let confirmed: DeliveryReview | undefined;
     try {
       if (!parsed.success || !currency || !supplierNames.includes(attempted.supplier) ||
           !options.warehouses.some((row) => row.name === snapshot.header.warehouse && row.company === attempted.company)) {
@@ -375,8 +390,7 @@ function DeliveryEditor({ options, actor, current, receiptName, stale }: Admissi
           if (!current()) return;
           if (!clearOwnedReceiptDraftGuard(keys, primary, marker)) { unknown(); return; }
           createGuard.current = undefined;
-          setReview(saved);
-          setNeedsExact(true);
+          savedDraft = saved;
         } catch (error) {
           if (!current()) return;
           if (error instanceof ReceiptRequestError && (error.kind === "rejected" || error.kind === "denied")) {
@@ -391,12 +405,46 @@ function DeliveryEditor({ options, actor, current, receiptName, stale }: Admissi
           unknown();
         }
       });
-      if (!acquired && current()) unknown();
+      if (acquired) confirmed = savedDraft;
+      else if (current()) unknown();
     } catch {
       if (current()) {
         if (sent) unknown();
         else setFeedback("protection");
       }
+    } finally {
+      try {
+        if (confirmed) await verifySavedDraft(confirmed);
+      } finally {
+        finish();
+      }
+    }
+  }
+
+  // Must run after the write lock has been released. A failed read cannot change the save outcome.
+  async function verifySavedDraft(saved: DeliveryReview, retryButton?: HTMLButtonElement) {
+    if (!current()) return;
+    setReview(saved);
+    setNeedsExact(true);
+    setSavedCheck(retryButton ? "retrying" : "checking");
+    const result = await readDeliveryStatus({ name: saved.name }).catch(() => null);
+    if (!current()) return;
+    if (!result || !sameReceipt(saved, result)) {
+      setSavedCheck("failed");
+      return;
+    }
+    // The retry control disappears on success. Only redirect focus if it still owns it.
+    if (retryButton && retryButton.ownerDocument.activeElement === retryButton) reviewHeading.current?.focus();
+    if (result.docstatus === 1) postedFromSavedCheck.current = result;
+    setReview(result);
+    setNeedsExact(false);
+    setSavedCheck(undefined);
+  }
+
+  async function retrySavedCheck(saved: DeliveryReview, button: HTMLButtonElement) {
+    if (!begin()) return;
+    try {
+      await verifySavedDraft(saved, button);
     } finally {
       finish();
     }
@@ -409,7 +457,7 @@ function DeliveryEditor({ options, actor, current, receiptName, stale }: Admissi
       const result = await readDeliveryStatus(name ? { name } : key);
       if (!current()) return;
       if (result === null) { setFeedback("missing"); return; }
-      if (!sameKey(result, key)) { setFeedback("readFailed"); return; }
+      if (!sameKey(result, key) || (name && result.name !== name)) { setFeedback("readFailed"); return; }
       if (name) {
         try { await recoverCreateGuard(result); }
         catch { /* An exact read is still useful while the write stays guarded. */ }
@@ -458,7 +506,7 @@ function DeliveryEditor({ options, actor, current, receiptName, stale }: Admissi
             setReview(result);
           });
         }
-      } else if (!result) {
+      } else if (!result || result.name !== name || (review && !sameReceipt(review, result))) {
         setReviewMessage("receiptDraft.unavailable");
       } else {
         try { await recoverCreateGuard(result); }
@@ -480,7 +528,7 @@ function DeliveryEditor({ options, actor, current, receiptName, stale }: Admissi
       if (reviewGuarded(snapshot)) { setReviewMessage("receiptDraft.conflict"); return; }
       const result = await readDeliveryStatus({ name: snapshot.name });
       if (!current()) return;
-      if (!result) {
+      if (!result || !sameReceipt(snapshot, result)) {
         setNeedsExact(true);
         setReviewMessage("receiptDraft.conflict");
         return;
@@ -514,6 +562,8 @@ function DeliveryEditor({ options, actor, current, receiptName, stale }: Admissi
     const { snapshot } = selected;
     let owned: PendingReviewWrite | undefined;
     let refresh = false;
+    let savedDraft: DeliveryReview | undefined;
+    let confirmed: DeliveryReview | undefined;
     const uncertain = () => {
       changeMode();
       if (owned) setPending(owned);
@@ -543,8 +593,11 @@ function DeliveryEditor({ options, actor, current, receiptName, stale }: Admissi
           if (!current()) return;
           if (!matchesReviewWrite(attempt, saved) || !clearReviewGuard(attempt, marker)) { uncertain(); return; }
           changeMode();
-          setReview(saved);
-          setNeedsExact(saved.docstatus === 0 && !saved.can_save && !saved.can_submit);
+          if (attempt.kind === "edit") savedDraft = saved;
+          else {
+            setReview(saved);
+            setNeedsExact(false);
+          }
         } catch (error) {
           if (!current()) return;
           if (error instanceof ReceiptRequestError && error.kind === "conflict" &&
@@ -569,6 +622,7 @@ function DeliveryEditor({ options, actor, current, receiptName, stale }: Admissi
           }
         }
       });
+      if (locked) confirmed = savedDraft;
       if (!locked && current()) {
         if (selected.kind === "post") changeMode();
         setReviewMessage("deliveryWorkspace.protection");
@@ -576,7 +630,7 @@ function DeliveryEditor({ options, actor, current, receiptName, stale }: Admissi
       if (refresh && current()) {
         const fresh = await readDeliveryStatus({ name: snapshot.name }).catch(() => null);
         if (!current()) return;
-        if (fresh) {
+        if (fresh && sameReceipt(snapshot, fresh)) {
           setReview(fresh);
           setNeedsExact(false);
         } else {
@@ -588,16 +642,36 @@ function DeliveryEditor({ options, actor, current, receiptName, stale }: Admissi
       if (owned) uncertain();
       else setReviewMessage("deliveryWorkspace.storage");
     } finally {
-      finish();
+      try {
+        if (confirmed) await verifySavedDraft(confirmed);
+      } finally {
+        finish();
+      }
     }
   }
 
   async function searchLots(itemCode: string, unit: string, query: string, signal: AbortSignal) {
     if (!current() || signal.aborted) throw new ReceiptRequestError("unavailable");
-    const page = await readReceiptLotOptions(itemCode, unit, query, signal);
+    const page = await readReceiptLotOptions(itemCode, unit, query, signal, true);
     if (!current() || signal.aborted) throw new ReceiptRequestError("unavailable");
     return { choices: page.lots.map((lot) => ({ lot: lot.name, expiry: lot.expiry_date })),
       hasMore: page.has_more, mayHaveMore: page.may_have_more };
+  }
+  function lotMaster(item: string, unit: string, inScope: () => boolean): ComponentProps<typeof NativeReceiptLots>["master"] {
+    return {
+      readPolicy: async (signal) => {
+        const policyCurrent = () => current() && inScope() && !signal.aborted;
+        if (!policyCurrent()) return undefined;
+        const value = await readReceiptBatchPolicy(item, signal);
+        if (!policyCurrent() || !value.has_batch_no || !value.can_create || value.naming !== "manual" ||
+            value.has_expiry_date == null || value.shelf_life_in_days == null) return undefined;
+        return { showExpiry: Boolean(value.has_expiry_date), expiryRequired: Boolean(value.has_expiry_date) && value.shelf_life_in_days === 0,
+          showManufacture: value.shelf_life_in_days !== 0, current: policyCurrent };
+      },
+      create: (policy, choose, close, initialBatchId) =>
+        <ReceiptBatchCreate item={item} unit={unit} actor={actor} policy={policy} initialBatchId={initialBatchId}
+          onCreated={choose} onClose={close} />,
+    };
   }
 
   let guarded = false;
@@ -649,11 +723,12 @@ function DeliveryEditor({ options, actor, current, receiptName, stale }: Admissi
           setReviewMessage(undefined);
         }}
         onSave={(input) => { void writeReview(mode, input); }}
-        searchLots={async (itemCode, query, signal) => {
-          const row = snapshot.items.find((row) => row.item_code === itemCode && row.allocation_state !== "not_required");
-          if (!row || modeRef.current !== mode) throw new ReceiptRequestError("unavailable");
-          return searchLots(itemCode, row.stock_uom, query, signal);
-        }} />
+        searchLots={async (itemCode, query, signal, stockUnit) => {
+          if (modeRef.current !== mode) throw new ReceiptRequestError("unavailable");
+          return searchLots(itemCode, stockUnit, query, signal);
+        }}
+        lotMasterForRow={(itemCode, stockUnit) => lotMaster(itemCode, stockUnit,
+          () => modeRef.current === mode && !inFlight.current)} />
       {message && <p role="status">{t(message)}</p>}
     </>;
   }
@@ -664,11 +739,13 @@ function DeliveryEditor({ options, actor, current, receiptName, stale }: Admissi
       if (canChange() && stockAuthority.current()) setStockSetup(stockAuthority);
     }}>{t("stockItemSetup.action")}</Button>}
     {picking && <>
-    <form role="search" aria-label={t("receiptItems.title")} onSubmit={(event) => {
-      event.preventDefault(); void searchItems();
-    }}>
-      <label>{t("receiptItems.search")} <input type="search" value={query} maxLength={140}
-        onChange={(event) => setQuery(event.target.value)} /></label>
+     <form className="delivery-entry__search" role="search" aria-label={t("receiptItems.title")} onSubmit={(event) => {
+       event.preventDefault(); void searchItems();
+     }}>
+       <label className="pc-field">
+         <span className="pc-field__label">{t("receiptItems.search")}</span>
+         <input ref={itemSearch} type="search" value={query} maxLength={140} onChange={(event) => setQuery(event.target.value)} />
+       </label>
       <Button type="submit" disabled={!query.trim()}>{t("action.search")}</Button>
     </form>
     {typeof results === "string" ? <p role="alert">{t(`receiptItems.${results}`)}</p> : results &&
@@ -686,15 +763,40 @@ function DeliveryEditor({ options, actor, current, receiptName, stale }: Admissi
           }}>{item.item_name} · <bdi>{item.item_code}</bdi></Button>
           </li>)}</ul>
           {results.hasMore && <p className="pc-note">{t("receiptItems.narrow")}</p>}
-        </>)}
+         </>)}
+     <Button variant="ghost" onClick={() => {
+       search.current?.abort();
+       setPicking(false);
+       setQuery("");
+       setResults(undefined);
+       const trigger = document.getElementById(`${entryId}-add`);
+       (trigger?.matches(":disabled") ? document.getElementById(`${entryId}-add-actions`) : trigger)?.focus();
+     }}>{t("deliveryEntry.doneAdding")}</Button>
     </>}
   </>;
 
   return <>
     {dataRouter && <DirtyNavigation dirty={dirty} warning={warning} />}
-    <fieldset disabled={stale || (frozen && !review)} style={{ border: 0, margin: 0, minWidth: 0, padding: 0 }}>
-      <NativeDeliveryEntry value={header} onChange={changeHeader}
-      suppliers={supplierNames.map((name) => ({ id: name, label: name }))}
+    <fieldset disabled={stale} style={{ border: 0, margin: 0, minWidth: 0, padding: 0 }}>
+      <NativeDeliveryEntry id={entryId} value={header} onChange={changeHeader} locked={frozen}
+       suppliers={supplierNames.map((name) => ({ id: name, label: name }))}
+       supplierLookup={!stale && options.suppliers_has_more && !frozen &&
+         <DeliverySupplierSearch supplierId={`${entryId}-supplier-input`} current={current} disabled={busy} onChoose={(name) => {
+           if (!canChange()) return false;
+           setRetainedSuppliers((prior) => prior.includes(name) ? prior : [...prior, name]);
+           changeHeader({ ...header, supplier: name });
+           return true;
+         }} />}
+       referenceRecovery={!stale && <>
+         <Button variant="ghost" disabled={!keyReady || busy} onClick={() => { void recover(); }}>{copy("checkKey")}</Button>
+         {(feedback === "missing" || feedback === "readFailed") && <p role="status" className="pc-note">{copy(feedback)}</p>}
+         {candidate && <>
+           <p className="pc-note">{copy("candidate")}</p>
+           <Button variant="ghost" disabled={busy} onClick={() => { void recover(candidate.name); }}>
+             {t("deliveryWorkspace.reviewExact", { name: candidate.name })}
+           </Button>
+         </>}
+       </>}
       companies={options.companies.map(({ name }) => ({ id: name, label: name }))}
       warehouses={options.warehouses.map(({ name, company }) => ({ id: name, label: name, company }))}
       items={{ rows, activeKey, onActiveKeyChange: setActiveKey,
@@ -715,6 +817,7 @@ function DeliveryEditor({ options, actor, current, receiptName, stale }: Admissi
           setRemoved(undefined);
         },
         searchLots: (row, query, signal) => searchLots(row.itemCode, row.stockUnit, query, signal),
+        lotMasterForRow: (row) => lotMaster(row.itemCode, row.stockUnit, canChange),
       }} onAddItem={() => {
         if (!canChange()) return;
         if (!receiptReady) {
@@ -724,9 +827,17 @@ function DeliveryEditor({ options, actor, current, receiptName, stale }: Admissi
         setPicking(true);
       }} itemPicker={itemPicker}
       canRecord={!blocked && !frozen && current()} busy={busy} onRecord={(snapshot) => { void record(snapshot); }}
-      review={review && panelReview(review)} reviewActions={reviewActions} />
+       review={review && panelReview(mode?.kind === "post" ? mode.snapshot : review)} reviewActions={reviewActions}
+       reviewHeadingRef={reviewHeading} preserveFocusOnPosted={!!review && review === postedFromSavedCheck.current}
+       reviewNotice={review && savedCheck && <div className="delivery-entry__save-status">
+         <p role="status" className="pc-note">{copy(savedCheck === "failed" ? "savedCheckFailed" : "savedChecking")}</p>
+         {savedCheck !== "checking" && !stale &&
+           <Button aria-disabled={busy} onClick={(event) => {
+             if (!busy) void retrySavedCheck(review, event.currentTarget);
+           }}>{copy("retrySavedCheck")}</Button>}
+       </div>} />
     </fieldset>
-    {stockSetup && <NativeStockItemSetup authority={stockSetup} close={() => setStockSetup(undefined)}
+    {stockSetup && !review && !frozen && <NativeStockItemSetup authority={stockSetup} close={() => setStockSetup(undefined)}
       onFindInReceipt={(item) => {
         if (!canChange()) return;
         setStockSetup(undefined);
@@ -735,38 +846,46 @@ function DeliveryEditor({ options, actor, current, receiptName, stale }: Admissi
         void searchItems(item.code, item);
       }} />}
     {review && message && <p role="status">{t(message)}</p>}
-    {!stale && exactTarget && review?.docstatus === 0 && (needsExact || pending || guarded) &&
+    {!stale && !savedCheck && exactTarget && review?.docstatus === 0 && (needsExact || pending || guarded) &&
       <Button disabled={busy} onClick={() => { void checkExact(exactTarget); }}>
         {needsExact && !pending ? t("deliveryWorkspace.reviewExact", { name: exactTarget }) : t("receiptDraft.check")}
       </Button>}
     {!stale && !review && <>
-      {options.suppliers_has_more && !frozen && <DeliverySupplierSearch current={current} disabled={busy} onChoose={(name) => {
-        if (!canChange()) return;
-        setRetainedSuppliers((prior) => prior.includes(name) ? prior : [...prior, name]);
-        changeHeader({ ...header, supplier: name });
-      }} />}
-      {(feedback || blocked) && <p role="status">{copy(feedback ?? "unknown")}</p>}
-      <Button disabled={!keyReady || busy} onClick={() => { void recover(); }}>{copy("checkKey")}</Button>
+      {feedback !== "missing" && feedback !== "readFailed" && (feedback || blocked) &&
+        <p role="status">{copy(feedback ?? "unknown")}</p>}
       {frozen && <Button disabled={busy} onClick={fresh}>{copy("fresh")}</Button>}
-      {candidate && <>
-        <p className="pc-note">{copy("candidate")}</p>
-        <Button disabled={busy} onClick={() => { void recover(candidate.name); }}>
-          {t("deliveryWorkspace.reviewExact", { name: candidate.name })}
-        </Button>
-      </>}
     </>}
   </>;
 }
 
-function DeliverySupplierSearch({ current, disabled, onChoose }: {
-  current: () => boolean; disabled: boolean; onChoose: (name: string) => void;
+function DeliverySupplierSearch({ supplierId, current, disabled, onChoose }: {
+  supplierId: string; current: () => boolean; disabled: boolean; onChoose: (name: string) => boolean;
 }) {
   const { t } = useTranslation();
   const copy = (key: string) => t(`receiptSupplier.${key}`);
+  const id = useId();
+  const [open, setOpen] = useState(false);
   const [input, setInput] = useState("");
   const [results, setResults] = useState<Awaited<ReturnType<typeof searchReceiptSuppliers>> | "loading" | "failed">();
   const request = useRef<AbortController>();
+  const searchField = useRef<HTMLInputElement>(null);
+  const returnFocus = useRef(false);
   useEffect(() => () => request.current?.abort(), []);
+  useLayoutEffect(() => {
+    if (open) searchField.current?.focus();
+    else if (returnFocus.current) {
+      returnFocus.current = false;
+      const supplier = document.getElementById(supplierId);
+      (supplier?.matches(":disabled") ? document.getElementById(`${id}-trigger`) : supplier)?.focus();
+    }
+  }, [id, open, supplierId]);
+  function close() {
+    request.current?.abort();
+    returnFocus.current = true;
+    setOpen(false);
+    setInput("");
+    setResults(undefined);
+  }
 
   async function search() {
     const query = input.trim();
@@ -789,26 +908,37 @@ function DeliverySupplierSearch({ current, disabled, onChoose }: {
   }
 
   return <>
-    <form role="search" aria-label={copy("find")} onSubmit={(event) => { event.preventDefault(); void search(); }}>
-      <label>{copy("id")} <input type="search" maxLength={140} value={input} disabled={disabled}
+    <Button id={`${id}-trigger`} variant="ghost" disabled={disabled} aria-expanded={open}
+      aria-controls={`${id}-lookup`} onClick={() => { if (open) close(); else setOpen(true); }}>{copy("find")}</Button>
+    <div id={`${id}-lookup`} className="delivery-entry__lookup" hidden={!open}>
+    {open && <>
+    <form className="delivery-entry__search" role="search" aria-label={copy("find")}
+      onSubmit={(event) => { event.preventDefault(); void search(); }}>
+      <label className="pc-field">
+        <span className="pc-field__label">{copy("id")}</span>
+        <input ref={searchField} type="search" maxLength={140} value={input} disabled={disabled}
         onChange={(event) => {
           request.current?.abort();
           setInput(event.target.value);
           setResults(undefined);
-        }} /></label>
+        }} />
+      </label>
       <Button type="submit" disabled={disabled || !validText(input.trim())}>{copy("search")}</Button>
-      <p className="pc-note">{copy("searchHint")}</p>
+      <p className="pc-note delivery-entry__search-hint">{copy("searchHint")}</p>
     </form>
     {results === "loading" ? <p role="status">{copy("working")}</p> :
       results === "failed" ? <p role="alert">{copy("searchFailed")}</p> : results && <>
         {results.suppliers.length > 0 ? <ul aria-label={copy("matches")}>
           {[...new Set(results.suppliers.map(({ name }) => name))].map((name) => <li key={name}>
-            <Button disabled={disabled} onClick={() => { if (!disabled && current()) onChoose(name); }}>
+            <Button disabled={disabled} onClick={() => { if (!disabled && current() && onChoose(name)) close(); }}>
               <bdi>{name}</bdi>
             </Button>
           </li>)}
         </ul> : <p role="status">{copy("noMatches")}</p>}
         {results.has_more && <p role="status">{copy("narrow")}</p>}
       </>}
+    <Button variant="ghost" disabled={disabled} onClick={close}>{copy("closeLookup")}</Button>
+    </>}
+    </div>
   </>;
 }

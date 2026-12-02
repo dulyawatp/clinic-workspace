@@ -142,7 +142,7 @@ function lotMaster(item: string, unit: string, actor: ReceiptActor) {
       if (!current() || !value.has_batch_no || !value.can_create || value.naming !== "manual" ||
           value.has_expiry_date == null || value.shelf_life_in_days == null) return undefined;
       return { showExpiry: Boolean(value.has_expiry_date), expiryRequired: Boolean(value.has_expiry_date) && value.shelf_life_in_days === 0,
-        manufactureRequired: value.shelf_life_in_days > 0, current };
+        showManufacture: value.shelf_life_in_days !== 0, current };
     },
     create: (policy: ReceiptBatchCreationPolicy, choose: (lot: ReceiptLotChoice) => boolean, close: () => void) =>
       <ReceiptBatchCreate item={item} unit={unit} actor={actor} policy={policy} onCreated={choose} onClose={close} />,

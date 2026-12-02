@@ -1,7 +1,7 @@
 import { type ComponentProps, useId, useLayoutEffect, useRef } from "react";
 import { useTranslation } from "react-i18next";
 import { Badge, Button } from "../../design/components";
-import { canSaveReceiptLots, type LotAllocation, NativeReceiptLots } from "./NativeReceiptLots";
+import { canSaveReceiptLots, type LotAllocation, NativeReceiptLots, ReceiptLotProgress } from "./NativeReceiptLots";
 import "./delivery-items.css";
 
 export type NativeDeliveryItemRow = {
@@ -25,6 +25,7 @@ export type NativeDeliveryItemRow = {
 export type NativeDeliveryItemPatch = Partial<Pick<NativeDeliveryItemRow, "qty" | "rate" | "lots" | "printedLot">>;
 type LotEditorProps = ComponentProps<typeof NativeReceiptLots>;
 export type NativeDeliveryItemsProps = {
+  idPrefix?: string;
   rows: readonly NativeDeliveryItemRow[];
   activeKey?: string;
   onActiveKeyChange: (key: string | undefined) => void;
@@ -40,12 +41,13 @@ export type NativeDeliveryItemsProps = {
 };
 
 export function NativeDeliveryItems({
-  rows, activeKey, onActiveKeyChange, onRowChange, onRemove, removedRow, onUndo, searchLots,
+  idPrefix, rows, activeKey, onActiveKeyChange, onRowChange, onRemove, removedRow, onUndo, searchLots,
   lotMasterForRow, readOnly = false, disabled = false,
 }: NativeDeliveryItemsProps) {
   const { t } = useTranslation();
   const copy = (key: string, data?: Record<string, string>) => t(`deliveryItems.${key}`, data);
-  const id = useId();
+  const generatedId = useId();
+  const id = idPrefix ?? generatedId;
   const heading = useRef<HTMLHeadingElement>(null);
   const undo = useRef<HTMLDivElement>(null);
   const pendingFocus = useRef<{ action: "remove" | "undo"; key: string }>();
@@ -81,7 +83,7 @@ export function NativeDeliveryItems({
         const qtyLabel = copy("received", { unit: receiveUnit });
         const rateLabel = row.currency ? copy("costCurrency", { currency: row.currency }) : copy("cost");
         return <li key={row.key} className="delivery-items__line">
-          <div role="group" aria-labelledby={`${lineId}-title`} aria-describedby={errorId}>
+           <div id={lineId} role="group" tabIndex={-1} aria-labelledby={`${lineId}-title`} aria-describedby={errorId}>
             <div className="delivery-items__summary">
               <div className="delivery-items__identity">
                 <h3 id={`${lineId}-title`}><span className="delivery-items__number">{index + 1}.</span>{" "}
@@ -105,7 +107,7 @@ export function NativeDeliveryItems({
                   </label>
                   <label className="pc-field">
                     <span className="pc-field__label">{rateLabel}</span>
-                    <input type="number" inputMode="decimal" step="any" min="0"
+                     <input id={`${lineId}-cost`} type="number" inputMode="decimal" step="any" min="0"
                       value={row.rate} disabled={disabled} aria-describedby={errorId}
                       onChange={(event) => onRowChange(row.key, { rate: event.target.value })} />
                   </label>
@@ -113,6 +115,8 @@ export function NativeDeliveryItems({
               </div>
             </div>
             {row.error && <p id={errorId} className="pc-note delivery-items__issue">{row.error}</p>}
+             {tracked && !expanded && <ReceiptLotProgress value={value} stockUnit={row.stockUnit}
+               receiveUnit={receiveUnit} factor={factor} readOnly={locked} unsaved={!locked && row.lots.length > 0} />}
             <div className="delivery-items__actions">
               {tracked && <Button variant="secondary" aria-expanded={expanded} aria-controls={`${lineId}-lots`}
                 onClick={() => onActiveKeyChange(expanded ? undefined : row.key)}>
@@ -134,7 +138,8 @@ export function NativeDeliveryItems({
             {setupMissing && <p className="pc-note delivery-items__issue" role="status">{copy("setupHelp")}</p>}
             {tracked && <div id={`${lineId}-lots`} hidden={!expanded}>
               {expanded && <NativeReceiptLots value={value} stockUnit={row.stockUnit} receiveUnit={receiveUnit}
-                factor={factor} search={(query, signal) => searchLots(row, query, signal)}
+                 factor={factor} exactLookup inlineActions unsaved={!locked && row.lots.length > 0}
+                 search={(query, signal) => searchLots(row, query, signal)}
                 readOnly={locked} master={locked ? undefined : lotMasterForRow?.(row)}
                 onChange={(next) => onRowChange(row.key, {
                   lots: next.rows,

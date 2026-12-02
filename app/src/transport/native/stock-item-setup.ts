@@ -5,18 +5,30 @@ import { nativeCsrfToken } from "./session";
 const method = "clinic_ui.api.inventory.";
 const text = z.string().min(1).max(140).refine((value) =>
   value === value.trim() && !/[\p{C}<>]/u.test(value));
-const snapshot = z.strictObject({
-  code: text, name: text, group: text, uom: text,
-  tracking: z.enum(["ordinary", "batch"]), track_expiry: z.boolean(),
-}).refine(({ tracking, track_expiry }) => tracking === "batch" || !track_expiry);
-const options = z.strictObject({
+const itemDefaults = z.strictObject({
+  is_stock_item: z.boolean(), is_purchase_item: z.boolean(), is_sales_item: z.boolean(),
+  has_batch_no: z.boolean(), has_expiry_date: z.boolean(), shelf_life_in_days: z.number().int(),
+});
+const snapshot = itemDefaults.extend({ code: text, name: text, group: text, uom: text });
+const unifiedOptions = z.strictObject({
   item_groups: z.array(text), uoms: z.array(text), can_create: z.boolean(),
-}).refine(({ can_create, item_groups, uoms }) => !can_create || (item_groups.length > 0 && uoms.length > 0));
+  item_defaults: itemDefaults.nullable(), batch_tracking_available: z.boolean(),
+}).refine(({ can_create, item_groups, uoms, item_defaults }) =>
+  !can_create || (item_groups.length > 0 && uoms.length > 0 && item_defaults !== null));
+const priceOptions = z.strictObject({
+  price_lists: z.array(z.strictObject({ name: text, currency: text })), default_price_list: text.nullable(),
+});
+const priceInput = z.strictObject({ item_code: text, price_list: text, price_list_rate: z.number() });
+const priceSnapshot = priceInput.extend({ currency: text, item_price: text });
 const error = z.strictObject({ code: z.string() });
 
 export type StockItemSnapshot = z.infer<typeof snapshot>;
 export type StockItemInput = StockItemSnapshot;
-export type StockItemSetupOptions = z.infer<typeof options>;
+export type StockItemDefaults = z.infer<typeof itemDefaults>;
+export type StockItemSetupOptions = z.infer<typeof unifiedOptions>;
+export type StockItemPriceOptions = z.infer<typeof priceOptions>;
+export type StockItemPriceInput = z.infer<typeof priceInput>;
+export type StockItemPriceSnapshot = z.infer<typeof priceSnapshot>;
 
 function post(methodName: string, body: object, token: string, signal?: AbortSignal) {
   return frappeRequest(`${method}${methodName}`, {
@@ -42,16 +54,38 @@ async function read<T>(methodName: string, body: object, schema: z.ZodType<T>, s
 }
 
 export async function readStockItemSetupOptions(signal: AbortSignal) {
-  const result = await read("stock_item_setup_options", {}, options, signal);
+  const result = await read("stock_item_setup_options", { unified: true }, unifiedOptions, signal);
   return result.state === "ready" ? { state: "ready", options: result.value } as const : result;
 }
 
-export async function readStockItemSetupStatus(code: string, signal: AbortSignal) {
+function matches<T extends object>(input: T, result: T) {
+  return (Object.keys(input) as Array<keyof T>).every((key) => input[key] === result[key]);
+}
+
+export async function readStockItemSetupStatus(input: StockItemInput, signal: AbortSignal) {
+  const parsed = snapshot.safeParse(input);
+  if (!parsed.success) return { state: "unavailable" } as const;
+  return readExact("stock_item_setup_status", { item: parsed.data }, snapshot, parsed.data, signal);
+}
+
+export async function readStockItemPriceOptions(code: string, signal: AbortSignal) {
   if (!text.safeParse(code).success) return { state: "unavailable" } as const;
-  const result = await read("stock_item_setup_status", { code }, snapshot.nullable(), signal);
+  return read("stock_item_price_options", { item_code: code }, priceOptions, signal);
+}
+
+export async function readStockItemPriceStatus(input: StockItemPriceInput, signal: AbortSignal) {
+  const parsed = priceInput.safeParse(input);
+  if (!parsed.success) return { state: "unavailable" } as const;
+  return readExact("stock_item_price_status", parsed.data, priceSnapshot, parsed.data, signal);
+}
+
+async function readExact<T extends object, R extends T>(
+  methodName: string, body: object, schema: z.ZodType<R>, input: T, signal: AbortSignal,
+) {
+  const result = await read(methodName, body, schema.nullable(), signal);
   if (result.state !== "ready") return result;
   if (result.value === null) return { state: "missing" } as const;
-  return result.value.code === code
+  return matches(input, result.value)
     ? { state: "found", item: result.value } as const
     : { state: "unavailable" } as const;
 }
@@ -59,19 +93,25 @@ export async function readStockItemSetupStatus(code: string, signal: AbortSignal
 export async function createStockItem(input: StockItemInput) {
   const submitted = snapshot.safeParse(input);
   if (!submitted.success) return { state: "rejected" } as const;
+  return create("create_stock_item", submitted.data, snapshot);
+}
+
+export async function createStockItemPrice(input: StockItemPriceInput) {
+  const submitted = priceInput.safeParse(input);
+  if (!submitted.success) return { state: "rejected" } as const;
+  return create("create_stock_item_price", submitted.data, priceSnapshot);
+}
+
+async function create<T extends object, R extends T>(methodName: string, input: T, schema: z.ZodType<R>) {
   const token = nativeCsrfToken();
   if (!token) return { state: "denied" } as const;
   try {
-    const response = await post("create_stock_item", submitted.data, token);
+    const response = await post(methodName, input, token);
     const body: unknown = await response.json();
     if (response.ok) {
-      const saved = z.object({ message: snapshot }).safeParse(body);
+      const saved = z.object({ message: schema }).safeParse(body);
       if (saved.success) {
-        const item = saved.data.message;
-        if (item.code === submitted.data.code && item.name === submitted.data.name &&
-            item.group === submitted.data.group && item.uom === submitted.data.uom &&
-            item.tracking === submitted.data.tracking && item.track_expiry === submitted.data.track_expiry)
-          return { state: "created", item } as const;
+        if (matches(input, saved.data.message)) return { state: "created", item: saved.data.message } as const;
       }
     } else {
       const parsed = error.safeParse(body);

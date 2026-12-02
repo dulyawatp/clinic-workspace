@@ -24,7 +24,7 @@
   gap: var(--pc-sp-2);
 }
 
-.stock-item-setup__tracking label {
+.stock-item-setup__tracking .stock-item-setup__actions label {
   display: inline-flex;
   align-items: center;
   gap: var(--pc-sp-2);

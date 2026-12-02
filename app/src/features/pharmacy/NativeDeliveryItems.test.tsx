@@ -59,8 +59,9 @@ describe("delivery items", () => {
     expect(third!.getByText("Lots not assigned")).toBeInTheDocument();
     await user.click(third!.getByRole("button", { name: "Assign lots" }));
     await user.click(third!.getByRole("button", { name: "Add lot" }));
+    await user.type(third!.getByRole("searchbox", { name: "Printed lot ID" }), "LOT-C{Enter}");
     expect(await third!.findByRole("button", { name: /LOT-C.*Expiry unavailable/ })).toBeInTheDocument();
-    expect(searchLots).toHaveBeenLastCalledWith(repeated, "", expect.any(AbortSignal));
+    expect(searchLots).toHaveBeenLastCalledWith(repeated, "LOT-C", expect.any(AbortSignal));
     expect(second!.queryByRole("button", { name: "Add lot" })).not.toBeInTheDocument();
   });
 

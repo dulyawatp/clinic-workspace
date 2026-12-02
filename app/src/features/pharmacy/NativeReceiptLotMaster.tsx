@@ -102,14 +102,16 @@ export function ReceiptBatchDetails({ item, lot, actor, onClose }: {
     } : undefined} />;
 }
 
-export function ReceiptBatchCreate({ item, unit, actor, policy, onCreated, onClose, standalone, onBusyChange }: {
+export function ReceiptBatchCreate({ item, unit, actor, policy, onCreated, onClose, initialBatchId }: {
   item: string; unit: string; actor: ReceiptActor; policy: ReceiptBatchCreationPolicy;
   onCreated: (choice: ReceiptLotChoice) => boolean; onClose: () => void;
-  standalone?: boolean; onBusyChange?: (busy: boolean) => void;
+  initialBatchId?: string;
 }) {
   const { t } = useTranslation();
   const copy = (key: string) => t(`receiptLots.${key}`);
-  const [batchId, setBatchId] = useState("");
+  const [batchId, setBatchId] = useState(initialBatchId ?? "");
+  const fixedId = initialBatchId !== undefined;
+  const [guardReady, setGuardReady] = useState(!fixedId);
   const [expiry, setExpiry] = useState("");
   const [manufacture, setManufacture] = useState("");
   const [feedback, setFeedback] = useState<"busy" | "unknown" | "denied" | "rejected" | "expiryMismatch" |
@@ -120,24 +122,39 @@ export function ReceiptBatchCreate({ item, unit, actor, policy, onCreated, onClo
   const life = useRef<AbortController>();
   const formTitle = useRef<HTMLHeadingElement>(null);
   const notice = useRef<HTMLParagraphElement>(null);
+  const [origin, actorId, workspace] = actor;
   useEffect(() => {
     const controller = new AbortController();
     life.current = controller;
     return () => controller.abort();
   }, [item]);
+  useEffect(() => {
+    if (initialBatchId === undefined) return;
+    let active = true;
+    void masterGuardKey("create", [origin, actorId, workspace], [item, initialBatchId.toUpperCase()]).then((guard) => {
+      if (active && localStorage.getItem(guard) !== null) setFeedback("unknown");
+    }).catch(() => {
+      if (active) setFeedback("unknown");
+    }).finally(() => {
+      if (active) setGuardReady(true);
+    });
+    return () => { active = false; };
+  }, [initialBatchId, item, origin, actorId, workspace]);
   useEffect(() => { formTitle.current?.focus(); }, []);
   useEffect(() => { if (feedback && feedback !== "busy") notice.current?.focus(); }, [feedback]);
 
   const needsCheck = feedback === "unknown" || feedback === "alreadyExists" || feedback === "conflict" ||
     feedback === "checkFailed" || feedback === "createdUnavailable";
   const frozen = feedback === "busy" || needsCheck || checking;
-  const ready = policy.current() && !frozen && feedback !== "denied" && feedback !== "assigned" &&
-    !!batchId.trim() && (!policy.manufactureRequired || !!manufacture) && (!policy.expiryRequired || !!expiry);
+  const ready = guardReady && policy.current() && !frozen && feedback !== "denied" && feedback !== "assigned" &&
+    !(fixedId && (feedback === "expiryMismatch" || feedback === "failed")) &&
+    !!batchId.trim() && (!policy.expiryRequired || !!expiry);
 
   async function selectable(typed: string, expected: string | null, signal: AbortSignal) {
     try {
-      const { lots } = await readReceiptLotOptions(item, unit, typed, signal, true);
-      return !!lots[0] && (!expected || !lots[0].expiry_date || lots[0].expiry_date === expected);
+      const { lots, may_have_more } = await readReceiptLotOptions(item, unit, typed, signal, true);
+      return (!fixedId || !may_have_more) && !!lots[0] &&
+        (!expected || !lots[0].expiry_date || lots[0].expiry_date === expected);
     } catch { return false; }
   }
 
@@ -150,12 +167,12 @@ export function ReceiptBatchCreate({ item, unit, actor, policy, onCreated, onClo
       return;
     }
     submitting.current = true;
-    onBusyChange?.(true);
     setFeedback("busy");
     try {
       const itemCurrent = () => policy.current() && !signal.aborted;
       const matches = await readReceiptLotOptions(item, unit, typed, signal, true);
       if (!itemCurrent()) return;
+      if (fixedId && matches.may_have_more) { setFeedback("failed"); return; }
       const existing = matches.lots[0];
       if (existing) {
         setFeedback(expiry && existing.expiry_date && existing.expiry_date !== expiry ? "expiryMismatch" : "alreadyExists");
@@ -175,14 +192,13 @@ export function ReceiptBatchCreate({ item, unit, actor, policy, onCreated, onClo
       else setFeedback(result === "linked" ? "alreadyExists" : result === "stale" ? "conflict" : result);
     } catch {
       if (!signal.aborted) setFeedback("failed");
-    } finally { submitting.current = false; onBusyChange?.(false); }
+    } finally { submitting.current = false; }
   }
 
   async function checkExact() {
     const signal = life.current?.signal;
     if (!needsCheck || !signal || signal.aborted || !policy.current() || submitting.current) return;
     submitting.current = true;
-    onBusyChange?.(true);
     setChecking(true);
     setFound(undefined);
     try {
@@ -203,28 +219,25 @@ export function ReceiptBatchCreate({ item, unit, actor, policy, onCreated, onClo
       if (!signal.aborted) setFeedback("checkFailed");
     } finally {
       submitting.current = false;
-      onBusyChange?.(false);
       if (!signal.aborted) setChecking(false);
     }
   }
 
   return <div className="receipt-lots__picker">
-    {standalone ? <h3 ref={formTitle} tabIndex={-1}>{t("stockItemSetup.addBatch")}</h3>
-      : <h4 ref={formTitle} tabIndex={-1}>{copy("newLot")}</h4>}
-         <p className="pc-note">{standalone ? t("stockItemSetup.scope") : copy("createScope")}</p>
+    <h4 ref={formTitle} tabIndex={-1}>{copy("newLot")}</h4>
+         <p className="pc-note">{copy("createScope")}</p>
         <label className="pc-field"><span className="pc-field__label">{copy("identifier")}</span>
-          <input value={batchId} onChange={(event) => setBatchId(event.target.value)} maxLength={140} required disabled={frozen} />
+          <input value={batchId} onChange={(event) => setBatchId(event.target.value)} maxLength={140}
+            required readOnly={fixedId} disabled={frozen} />
         </label>
-        {policy.manufactureRequired && <label className="pc-field"><span className="pc-field__label">{copy("manufacture")}</span>
-          <input type="date" value={manufacture} onChange={(event) => setManufacture(event.target.value)} required disabled={frozen} />
+         {policy.showManufacture && <label className="pc-field"><span className="pc-field__label">{copy("manufacture")}</span>
+           <input type="date" value={manufacture} onChange={(event) => setManufacture(event.target.value)} disabled={frozen} />
         </label>}
         {policy.showExpiry && <label className="pc-field"><span className="pc-field__label">{copy("expiry")}</span>
           <input type="date" value={expiry} onChange={(event) => setExpiry(event.target.value)} required={policy.expiryRequired} disabled={frozen} />
         </label>}
         {feedback && <p tabIndex={-1} ref={notice} role={feedback === "busy" ? "status" : "alert"}>
-           {standalone && feedback === "checkFailed" ? t("stockItemSetup.batchNotVerified") :
-             standalone && feedback === "createdUnavailable" ? t("stockItemSetup.batchUnavailable") :
-             copy(feedback === "expiryMismatch" ? feedback : `create_${feedback}`)}
+           {copy(feedback === "expiryMismatch" ? feedback : `create_${feedback}`)}
         </p>}
         {checking && <p role="status">{t("common.loading")}</p>}
         {found ? <div className="pc-stack">
@@ -233,12 +246,14 @@ export function ReceiptBatchCreate({ item, unit, actor, policy, onCreated, onClo
           <div><Button onClick={() => {
             if (!policy.current()) return;
             if (!onCreated(found)) { setFound(undefined); setFeedback("assigned"); }
-           }}>{standalone ? t("stockItemSetup.confirmBatch") : copy("useFound")}</Button></div>
+           }}>{copy("useFound")}</Button></div>
         </div> : needsCheck ?
           <div><Button disabled={checking} onClick={() => { void checkExact(); }}>{copy("checkExact")}</Button></div> :
-           <div><Button variant={standalone ? "primary" : undefined} disabled={!ready} onClick={() => { void add(); }}>
-             {standalone ? t("stockItemSetup.createBatch") : copy("createAndUse")}
+           <div><Button disabled={!ready} onClick={() => { void add(); }}>
+             {copy("createAndUse")}
            </Button></div>}
-    <div><Button variant="ghost" disabled={feedback === "busy" || (standalone && checking)} onClick={onClose}>{t("action.cancel")}</Button></div>
+    <div><Button variant="ghost" disabled={feedback === "busy"} onClick={onClose}>
+      {fixedId ? copy("backToSearch") : t("action.cancel")}
+    </Button></div>
   </div>;
 }

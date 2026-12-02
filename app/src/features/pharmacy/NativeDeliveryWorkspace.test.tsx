@@ -11,13 +11,14 @@ import { NATIVE_BOOTSTRAP } from "../../test/network-spy";
 import { renderWithDataRouter } from "../../test/render";
 import { setClinicRequestContext } from "../../transport/native/frappe";
 import * as deliveryTransport from "../../transport/native/delivery-receipts";
-import type { DeliveryEditInput, DeliveryEditReview } from "../../transport/native/delivery-receipts";
+import * as stockSetup from "../../transport/native/stock-item-setup";
 import { NativeDeliveryWorkspace } from "./NativeDeliveryWorkspace";
 import { PharmacyReceivePage } from "./PharmacyReceivePage";
 import { receiptDraftGuardKeys, receiptPostGuardKey } from "./receipt-write-intent";
 
 const method = "/api/method/clinic_ui.api.purchase_receipts.";
 const inventoryMethod = "/api/method/clinic_ui.api.inventory.";
+const batchMethod = "/api/method/clinic_ui.api.receipt_batch_master.";
 const path = ROUTES.pharmacyReceive;
 const key = { company: "Clinic Co", supplier: "Supply Co", supplier_delivery_note: "DN-7" };
 const options = {
@@ -40,14 +41,18 @@ const editReview = { ...review, can_save: true };
 const postReview = { ...editReview, items: allocated, can_submit: true, submit_version: "b".repeat(64) };
 const posted = { ...review, items: allocated, version: "c".repeat(64), docstatus: 1 };
 
-vi.mock("./NativeDeliveryLotEditor", () => ({
-  NativeDeliveryLotEditor: ({ snapshot, busy, onSave }: {
-    snapshot: DeliveryEditReview; busy: boolean; onSave: (input: DeliveryEditInput) => void;
-  }) => <button disabled={busy} onClick={() => onSave({ items: snapshot.items.map((row) => ({
+let realLotEditor = false;
+vi.mock("./NativeDeliveryLotEditor", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./NativeDeliveryLotEditor")>();
+  return { NativeDeliveryLotEditor: (props: import("./NativeDeliveryLotEditor").NativeDeliveryLotEditorProps) => {
+    if (realLotEditor) return <actual.NativeDeliveryLotEditor {...props} />;
+    const { snapshot, busy, onSave } = props;
+    return <button disabled={busy} onClick={() => onSave({ items: snapshot.items.map((row) => ({
     line_id: row.line_id, item_code: row.item_code, qty: row.qty, rate: row.rate,
     lots: row.line_id === "ROW-B" ? [{ batch_no: "LOT-X", qty: 10 }] : [],
-  })) })}>Save test lot assignments</button>,
-}));
+    })) })}>Save test lot assignments</button>;
+  } };
+});
 
 const reply = (message: unknown) => HttpResponse.json({ message });
 const open = () => renderWithDataRouter([{ path, element: <PharmacyReceivePage /> }],
@@ -98,6 +103,7 @@ async function mixed() {
 }
 
 beforeEach(() => {
+  realLotEditor = false;
   vi.stubEnv("VITE_CLINIC_NATIVE", "1");
   vi.stubGlobal("crypto", webcrypto);
   vi.stubGlobal("navigator", new Proxy(navigator, {
@@ -108,7 +114,8 @@ beforeEach(() => {
   held.clear();
   localStorage.setItem(LOCALE_KEY, "en");
   server.use(
-    http.post(`${inventoryMethod}stock_item_setup_options`, () => reply({ item_groups: [], uoms: [], can_create: false })),
+    http.post(`${inventoryMethod}stock_item_setup_options`, () => reply({ item_groups: [], uoms: [], can_create: false,
+      item_defaults: null, batch_tracking_available: false })),
     http.get(NATIVE_BOOTSTRAP, () => reply({
       mode: "live", sessionEpoch: "delivery-epoch", csrfToken: "native-csrf",
       user: { id: "delivery-pharmacy", displayName: "Pharmacy", roles: ["PHA"] },
@@ -123,33 +130,71 @@ beforeEach(() => {
   );
 });
 
-it("keeps receipt fields and rows mounted; exact setup item needs explicit receipt selection", async () => {
+it.each([false, true])("keeps receipt fields and exact handoff after an unconfirmed optional price (transport throws: %s)", async (throws) => {
   const restore = installDialogMethods();
   try {
     setOptions(true);
-    const item = { code: "NEW", name: "New supply", group: "Supplies", uom: "Box", tracking: "ordinary", track_expiry: false };
+    const item_defaults = { is_stock_item: true, is_purchase_item: true, is_sales_item: true, has_batch_no: false,
+      has_expiry_date: false, shelf_life_in_days: 0 };
+    const item = { code: "NEW", name: "New supply", group: "Supplies", uom: "Box", ...item_defaults };
     const create = vi.fn();
+    const price = vi.fn();
+    const check = vi.fn();
     const receiptWrite = vi.fn();
+    if (throws) {
+      const createPrice = stockSetup.createStockItemPrice;
+      vi.spyOn(stockSetup, "createStockItemPrice").mockImplementation(async (input) => {
+        await createPrice(input);
+        throw new Error("Response processing failed after dispatch");
+      });
+    }
     server.use(
       http.post(`${method}save_delivery_draft`, () => { receiptWrite(); return new HttpResponse(null, { status: 500 }); }),
       http.post(`${method}submit_delivery_draft`, () => { receiptWrite(); return new HttpResponse(null, { status: 500 }); }),
-      http.post(`${inventoryMethod}stock_item_setup_options`, () => reply({ item_groups: ["Supplies"], uoms: ["Box"], can_create: true })),
+      http.post(`${inventoryMethod}stock_item_setup_options`, () => reply({ item_groups: ["Supplies"], uoms: ["Box"], can_create: true,
+        item_defaults, batch_tracking_available: true })),
       http.post(`${inventoryMethod}create_stock_item`, async ({ request }) => {
         create(await request.json());
         return reply(item);
       }),
+      http.post(`${inventoryMethod}stock_item_price_options`, () => reply({
+        price_lists: [{ name: "Clinic Selling", currency: "THB" }, { name: "Other Selling", currency: "THB" }],
+        default_price_list: "Clinic Selling",
+      })),
+      http.post(`${inventoryMethod}create_stock_item_price`, async ({ request }) => {
+        price(await request.json());
+        return HttpResponse.error();
+      }),
+      http.post(`${inventoryMethod}stock_item_price_status`, async ({ request }) => {
+        check(await request.json());
+        return reply(null);
+      }),
     );
     open();
     const user = await mixed();
-    await user.click(await screen.findByRole("button", { name: "New stock item" }));
-    const dialog = within(screen.getByRole("dialog", { name: "New stock item" }));
+    const trigger = await screen.findByRole("button", { name: "Set up product" });
+    expect(screen.getAllByRole("button", { name: "Set up product" })).toHaveLength(1);
+    await user.click(trigger);
+    const dialog = within(screen.getByRole("dialog", { name: "Set up product" }));
     await user.type(dialog.getByLabelText("Item code"), item.code);
     await user.type(dialog.getByLabelText("Item name"), item.name);
     await user.selectOptions(dialog.getByLabelText("Item group"), item.group);
     await user.selectOptions(dialog.getByLabelText("Stock unit"), item.uom);
-    await user.click(dialog.getByRole("button", { name: "Create stock item" }));
+    await user.click(dialog.getByRole("button", { name: "Save Item" }));
     expect(await dialog.findByText("Stock item NEW verified.")).toBeVisible();
     expect(dialog.queryByRole("button", { name: "Add batch" })).not.toBeInTheDocument();
+    expect(price).not.toHaveBeenCalled();
+    await user.click(await dialog.findByRole("button", { name: "Add selling price" }));
+    expect(dialog.getByLabelText("Price List")).toHaveValue("Clinic Selling");
+    await user.selectOptions(dialog.getByLabelText("Price List"), "Other Selling");
+    await user.type(dialog.getByLabelText("Rate"), "0");
+    await user.click(dialog.getByRole("button", { name: "Save selling price" }));
+    await user.click(await dialog.findByRole("button", { name: "Check exact selling price" }));
+    expect(await dialog.findByText(/Couldn’t verify the selling price/)).toBeVisible();
+    expect(dialog.queryByRole("button", { name: "Save selling price" })).not.toBeInTheDocument();
+    const priceInput = { item_code: "NEW", price_list: "Other Selling", price_list_rate: 0 };
+    expect(price).toHaveBeenCalledExactlyOnceWith(priceInput);
+    expect(check).toHaveBeenCalledExactlyOnceWith(priceInput);
     server.use(http.get("/api/resource/Item", ({ request }) => {
       const query = new URL(request.url).searchParams;
       const filters = JSON.parse(query.get("filters")!);
@@ -174,6 +219,34 @@ it("keeps receipt fields and rows mounted; exact setup item needs explicit recei
   } finally { restore(); }
 });
 
+it.each(["is_stock_item", "is_purchase_item"] as const)("does not offer receipt handoff without %s", async (field) => {
+  const restore = installDialogMethods();
+  try {
+    setOptions(true);
+    const item_defaults = { is_stock_item: true, is_purchase_item: true, is_sales_item: true,
+      has_batch_no: false, has_expiry_date: false, shelf_life_in_days: 0, [field]: false };
+    const item = { code: "UNRECEIVABLE", name: "Unavailable to receive", group: "Supplies", uom: "Box", ...item_defaults };
+    server.use(
+      http.post(`${inventoryMethod}stock_item_setup_options`, () => reply({
+        item_groups: ["Supplies"], uoms: ["Box"], can_create: true, item_defaults, batch_tracking_available: true,
+      })),
+      http.post(`${inventoryMethod}create_stock_item`, () => reply(item)),
+      http.post(`${inventoryMethod}stock_item_price_options`, () => reply({ price_lists: [], default_price_list: null })),
+    );
+    open();
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole("button", { name: "Set up product" }));
+    const dialog = within(screen.getByRole("dialog", { name: "Set up product" }));
+    await user.type(dialog.getByLabelText("Item code"), item.code);
+    await user.type(dialog.getByLabelText("Item name"), item.name);
+    await user.selectOptions(dialog.getByLabelText("Item group"), item.group);
+    await user.selectOptions(dialog.getByLabelText("Stock unit"), item.uom);
+    await user.click(dialog.getByRole("button", { name: "Save Item" }));
+    expect(await dialog.findByText("Stock item UNRECEIVABLE verified.")).toBeVisible();
+    expect(dialog.queryByRole("button", { name: "Find item in receipt" })).not.toBeInTheDocument();
+  } finally { restore(); }
+});
+
 afterEach(() => {
   vi.unstubAllEnvs();
   vi.unstubAllGlobals();
@@ -181,28 +254,235 @@ afterEach(() => {
   localStorage.clear();
 });
 
-it("reopens the created name before saving lot assignments to the same immutable lines", async () => {
+const exactLot = { item_code: "TRACKED", query: "LOT-X", exact: true };
+const version = "e".repeat(64);
+const batchInput = { item: "TRACKED", batch_id: "LOT-X", expiry_date: "2027-01-03" };
+const batchReply = { batch: { ...batchInput, name: "LOT-X", version, disabled: 0 }, version, can_delete: false };
+const lotPage = (found = false) => ({ item_code: "TRACKED", stock_uom: "Box", has_more: false,
+  lots: found ? [{ name: "LOT-X", expiry_date: "2027-01-03" }] : [] });
+
+function lotPolicy(canCreate = true) {
+  server.use(http.post(`${batchMethod}lots`, () => reply({
+    item: { name: "TRACKED", has_batch_no: true, has_expiry_date: true, shelf_life_in_days: 0,
+      naming: "manual", can_create: canCreate }, rows: [], next_offset: null,
+  })));
+}
+
+async function openLot(reopen = false) {
   setOptions(true);
-  const reads: unknown[] = [];
+  if (reopen) {
+    realLotEditor = true;
+    server.use(http.post(`${method}delivery_status`, () => reply(editReview)));
+    openExact();
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole("button", { name: "Edit draft lots" }));
+    await user.click(screen.getByText("Assign lots"));
+    await user.click(screen.getByRole("button", { name: "Add lot" }));
+    return user;
+  }
+  open();
+  const user = await mixed();
+  await user.click(screen.getByRole("button", { name: "Assign lots" }));
+  await user.click(screen.getByRole("button", { name: "Add lot" }));
+  return user;
+}
+
+async function searchPrintedLot(user: Awaited<ReturnType<typeof openLot>>, id = "LOT-X") {
+  const field = screen.getByRole("searchbox", { name: "Printed lot ID" });
+  expect(field).toHaveFocus();
+  await user.type(field, `${id}{Enter}`);
+}
+
+it("reuses an exact selectable lot without Batch-create permission and keeps incomplete assignments in the editor", async () => {
+  lotPolicy(false);
+  const lookup = vi.fn();
+  const saves = vi.fn();
+  server.use(http.post(`${method}lot_options`, async ({ request }) => {
+    const body = await request.json() as { query: string };
+    lookup(body);
+    return reply({ ...lotPage(true), lots: [{ name: body.query, expiry_date: "2027-01-03" }] });
+  }), http.post(`${method}save_delivery_draft`, () => { saves(); return HttpResponse.error(); }));
+  const user = await openLot();
+  await searchPrintedLot(user);
+  await user.click(await screen.findByRole("button", { name: /LOT-X · Expiry/ }));
+  expect(lookup).toHaveBeenCalledExactlyOnceWith(exactLot);
+  const quantity = screen.getByRole("spinbutton", { name: "Assigned quantity (Box)" });
+  expect(quantity).toHaveFocus();
+  fireEvent.change(quantity, { target: { value: "6" } });
+  await user.click(screen.getByRole("button", { name: "Record delivery" }));
+  expect(screen.getByText("4 Box still to assign")).toBeVisible();
+  expect(screen.getByText("Lot assignments not saved.")).toBeVisible();
+  const blocker = screen.getByRole("link", { name: /Tracked gauze.*4 remaining/i });
+  await user.click(blocker);
+  const tracked = screen.getByRole("group", { name: /Tracked gauze/ });
+  expect(tracked).toHaveFocus();
+  const addAnother = within(tracked).getByRole("button", { name: "Add another lot" });
+  expect(addAnother.parentElement?.parentElement).toHaveTextContent("4 Box still to assign");
+  expect(quantity).toHaveValue(6);
+  expect(screen.getAllByRole("spinbutton", { name: "Received quantity (Box)" })[0]).toHaveValue(5);
+  expect(saves).not.toHaveBeenCalled();
+  const received = within(tracked).getByRole("spinbutton", { name: "Received quantity (Box)" });
+  await user.click(addAnother);
+  expect(received).toHaveValue(10);
+  await searchPrintedLot(user, "LOT-Y");
+  await user.click(await screen.findByRole("button", { name: /LOT-Y · Expiry/ }));
+  expect(received).toHaveValue(10);
+  expect(within(tracked).getAllByRole("spinbutton", { name: "Assigned quantity (Box)" })[1]).toHaveValue(4);
+  expect(within(tracked).getByText("Lot assignments not saved.")).toBeVisible();
+  expect(screen.queryByRole("link", { name: /Tracked gauze.*4 remaining/i })).not.toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Record delivery" })).toBeEnabled();
+  expect(saves).not.toHaveBeenCalled();
+});
+
+it.each([false, true])("leaves the save result unknown after losing a balanced split response (expanded: %s)", async (expanded) => {
+  lotPolicy(false);
+  let dropResponse = () => {};
+  const response = new Promise<void>((resolve) => { dropResponse = resolve; });
+  let committed = false;
+  const save = vi.fn(async () => {
+    committed = true;
+    await response;
+    return HttpResponse.error();
+  });
+  const recover = vi.fn(() => reply(committed ? { ...review, items: allocated } : null));
+  server.use(
+    http.post(`${method}lot_options`, () => reply(lotPage(true))),
+    http.post(`${method}save_delivery_draft`, save),
+    http.post(`${method}delivery_status`, recover),
+  );
+  const user = await openLot();
+  await searchPrintedLot(user);
+  await user.click(await screen.findByRole("button", { name: /LOT-X · Expiry/ }));
+  const tracked = within(screen.getByRole("group", { name: /Tracked gauze/ }));
+  if (!expanded) await user.click(tracked.getByRole("button", { name: "Hide lots" }));
+  expect(tracked.getByText("10 of 10 Box assigned")).toBeVisible();
+  expect(tracked.getByText("Lot assignments not saved.")).toBeVisible();
+  const record = screen.getByRole("button", { name: "Record delivery" });
+  await user.click(record);
+  await waitFor(() => expect(save).toHaveBeenCalledTimes(1));
+  const inFlightWording = tracked.queryByText("Lot assignments not saved.");
+  dropResponse();
+  await screen.findByText(/The result is unknown/);
+  expect(tracked.getByText("10 of 10 Box assigned")).toBeVisible();
+  expect(tracked.queryByText("Lot assignments not saved.")).not.toBeInTheDocument();
+  expect(inFlightWording).toBeNull();
+  expect(record).toBeDisabled();
+  expect(recover).not.toHaveBeenCalled();
+  const check = screen.getByRole("button", { name: "Check delivery reference" });
+  expect(check).toBeEnabled();
+  await user.click(check);
+  await screen.findByRole("button", { name: "Review exact receipt PR-7" });
+  expect(recover).toHaveBeenCalledTimes(1);
+  expect(save).toHaveBeenCalledTimes(1);
+});
+
+it.each([false, true])("explicitly creates a prefilled exact lot and verifies it before use (reopened: %s)", async (reopen) => {
+  lotPolicy();
+  const creates = vi.fn();
+  const lookup = vi.fn();
+  let created = false;
+  server.use(http.post(`${method}lot_options`, async ({ request }) => {
+    lookup(await request.json());
+    return reply(lotPage(created));
+  }), http.post(`${batchMethod}create_lot`, async ({ request }) => {
+    creates(await request.json());
+    created = true;
+    return reply(batchReply);
+  }));
+  const user = await openLot(reopen);
+  expect(screen.queryByRole("button", { name: "Create lot" })).not.toBeInTheDocument();
+  await searchPrintedLot(user);
+  await user.click(await screen.findByRole("button", { name: "Create lot" }));
+  expect(screen.getByLabelText("Lot ID")).toHaveValue("LOT-X");
+  expect(screen.getByLabelText("Expiry date")).toBeRequired();
+  expect(creates).not.toHaveBeenCalled();
+  await user.click(screen.getByRole("button", { name: "Back to lot search" }));
+  expect(screen.getByRole("searchbox", { name: "Printed lot ID" })).toHaveFocus();
+  expect(screen.getByRole("searchbox", { name: "Printed lot ID" })).toHaveValue("LOT-X");
+  await user.keyboard("{Enter}");
+  await user.click(await screen.findByRole("button", { name: "Create lot" }));
+  await user.type(screen.getByLabelText("Expiry date"), "2027-01-03");
+  await user.click(screen.getByRole("button", { name: "Create and use lot" }));
+  expect(await screen.findByRole("spinbutton", { name: "Assigned quantity (Box)" })).toHaveFocus();
+  expect(creates).toHaveBeenCalledExactlyOnceWith(batchInput);
+  expect(lookup.mock.calls).toEqual([[exactLot], [exactLot], [exactLot], [exactLot]]);
+});
+
+it.each(["failed", "partial"] as const)("does not offer creation from a %s exact lookup", async (outcome) => {
+  lotPolicy();
+  server.use(http.post(`${method}lot_options`, () => outcome === "failed"
+    ? HttpResponse.error() : reply({ ...lotPage(), may_have_more: true })));
+  const user = await openLot();
+  await searchPrintedLot(user);
+  if (outcome === "failed") expect(await screen.findByRole("alert")).toHaveTextContent(/couldn’t search/i);
+  else expect(await screen.findByText(/may not show every match/i)).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Create lot" })).not.toBeInTheDocument();
+});
+
+it.each(["collision", "lost"] as const)("checks the same lot without replay after a native %s", async (outcome) => {
+  lotPolicy();
+  const creates = vi.fn();
+  const checks = vi.fn();
+  let found = false;
+  server.use(http.post(`${method}lot_options`, () => reply(lotPage(found))),
+    http.post(`${batchMethod}create_lot`, async ({ request }) => {
+      creates(await request.json());
+      return outcome === "collision" ? new HttpResponse(null, { status: 409 }) : HttpResponse.error();
+    }),
+    http.post(`${batchMethod}lot_detail`, async ({ request }) => {
+      checks(await request.json());
+      if (outcome === "collision") return new HttpResponse(null, { status: 404 });
+      found = true;
+      return reply(batchReply);
+    }));
+  const user = await openLot();
+  await searchPrintedLot(user);
+  await user.click(await screen.findByRole("button", { name: "Create lot" }));
+  await user.type(screen.getByLabelText("Expiry date"), "2027-01-03");
+  await user.click(screen.getByRole("button", { name: "Create and use lot" }));
+  if (outcome === "lost") {
+    await screen.findByRole("button", { name: "Check lot record" });
+    await user.click(screen.getByRole("button", { name: "Back to lot search" }));
+    await user.keyboard("{Enter}");
+    await user.click(await screen.findByRole("button", { name: "Create lot" }));
+  }
+  await user.click(await screen.findByRole("button", { name: "Check lot record" }));
+  if (outcome === "lost") {
+    await user.click(await screen.findByRole("button", { name: "Use existing lot" }));
+    expect(screen.getByRole("spinbutton", { name: "Assigned quantity (Box)" })).toHaveFocus();
+  } else {
+    expect(await screen.findByText(/couldn’t confirm a matching lot/i)).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Create and use lot" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("spinbutton", { name: "Assigned quantity (Box)" })).not.toBeInTheDocument();
+  }
+  expect(creates).toHaveBeenCalledExactlyOnceWith(batchInput);
+  expect(checks).toHaveBeenCalledExactlyOnceWith({ name: "LOT-X" });
+});
+
+it("automatically checks the exact receipt after create and lot edit guards are released", async () => {
+  setOptions(true);
+  const traffic: unknown[] = [];
   const saves: unknown[] = [];
+  const canonical = receiptDraftGuardKeys(key)[0];
+  const savedEdit = { ...postReview, version: "d".repeat(64) };
   server.use(http.post(`${method}delivery_status`, async ({ request }) => {
-    reads.push(await request.json());
-    return reply(editReview);
+    traffic.push(["read", await request.json(), held.size, localStorage.getItem(canonical)]);
+    return reply(saves.length === 1 ? editReview : savedEdit);
   }), http.post(`${method}save_delivery_draft`, async ({ request }) => {
     saves.push(await request.json());
-    return reply(saves.length === 1 ? review : { ...postReview, version: "d".repeat(64) });
+    traffic.push("save");
+    return reply(saves.length === 1 ? review : { ...review, items: allocated, version: savedEdit.version });
   }));
   open();
   const user = await mixed();
   await user.click(screen.getByRole("button", { name: "Record delivery" }));
   await screen.findByRole("heading", { name: "Receipt PR-7" });
-  expect(reads).toEqual([]);
-  expect(screen.queryByRole("button", { name: "Edit draft" })).not.toBeInTheDocument();
-  await user.click(screen.getByRole("button", { name: "Review exact receipt PR-7" }));
-  await user.click(await screen.findByRole("button", { name: "Edit draft" }));
+  const exact = ["read", { name: "PR-7" }, 0, null];
+  await waitFor(() => expect(traffic).toEqual(["save", exact]));
+  await user.click(await screen.findByRole("button", { name: "Edit draft lots" }));
   await user.click(screen.getByRole("button", { name: "Save test lot assignments" }));
-  await screen.findByRole("button", { name: "Review receipt" });
-  expect(reads).toEqual([{ name: "PR-7" }]);
+  await waitFor(() => expect(traffic).toEqual(["save", exact, "save", exact]));
+  await screen.findByRole("button", { name: "Review for posting" });
   expect(saves[1]).toEqual({ ...key, warehouse: "Main stores", name: "PR-7", version: review.version,
     items: [
       { line_id: "ROW-A", item_code: "PLAIN", qty: 5, rate: 2, lots: [] },
@@ -210,13 +490,117 @@ it("reopens the created name before saving lot assignments to the same immutable
     ] });
 });
 
+it.each(["failed", "missing", "mismatched"] as const)("keeps the confirmed draft saved after a %s exact read and retries only the read", async (outcome) => {
+  setOptions(true);
+  let completeRead!: (response: Response) => void;
+  const firstRead = new Promise<Response>((resolve) => { completeRead = resolve; });
+  const save = vi.fn(() => reply(review));
+  const read = vi.fn(async ({ request }: { request: Request }) => {
+    expect(await request.json()).toEqual({ name: "PR-7" });
+    return read.mock.calls.length === 1 ? firstRead : reply(editReview);
+  });
+  server.use(http.post(`${method}save_delivery_draft`, save), http.post(`${method}delivery_status`, read));
+  open();
+  const user = await mixed();
+  await user.click(screen.getByRole("button", { name: "Record delivery" }));
+  expect(await screen.findByText("Draft saved · Checking receipt…")).toBeVisible();
+  expect(screen.getByRole("heading", { name: "Receipt PR-7" })).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Edit draft lots" })).not.toBeInTheDocument();
+  completeRead(outcome === "failed" ? new HttpResponse(null, { status: 503 }) :
+    reply(outcome === "missing" ? null : { ...editReview, supplier_delivery_note: "OTHER" }));
+  const retry = await screen.findByRole("button", { name: /Retry checking receipt/ });
+  expect(screen.getByText(/Draft saved/)).toBeVisible();
+  expect(screen.getByRole("heading", { name: "Receipt PR-7" })).toBeVisible();
+  expect(screen.getByText("DN-7")).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Edit draft lots" })).not.toBeInTheDocument();
+  expect(read).toHaveBeenCalledTimes(1);
+  await user.click(retry);
+  await screen.findByRole("button", { name: "Edit draft lots" });
+  expect(read).toHaveBeenCalledTimes(2);
+  expect(save).toHaveBeenCalledTimes(1);
+});
+
+it.each(["failed", "draft", "posted after moving focus"] as const)(
+  "preserves keyboard focus through a delayed receipt retry: %s",
+  async (outcome) => {
+    setOptions(true);
+    let completeRetry!: (response: Response) => void;
+    const delayedRetry = new Promise<Response>((resolve) => { completeRetry = resolve; });
+    const save = vi.fn(() => reply(review));
+    const read = vi.fn(async ({ request }: { request: Request }) => {
+      expect(await request.json()).toEqual({ name: "PR-7" });
+      return read.mock.calls.length === 1 ? new HttpResponse(null, { status: 503 }) : delayedRetry;
+    });
+    server.use(http.post(`${method}save_delivery_draft`, save), http.post(`${method}delivery_status`, read));
+    open();
+    const user = await mixed();
+    await user.click(screen.getByRole("button", { name: "Record delivery" }));
+    const retry = await screen.findByRole("button", { name: "Retry checking receipt" });
+    const heading = screen.getByRole("heading", { name: "Receipt PR-7" });
+    await user.tab();
+    expect(retry).toHaveFocus();
+    await user.keyboard("{Enter}");
+    await screen.findByText("Draft saved · Checking receipt…");
+    await waitFor(() => expect(read).toHaveBeenCalledTimes(2));
+    expect(document.body).not.toHaveFocus();
+    expect(retry).toHaveAttribute("aria-disabled", "true");
+    await user.keyboard("{Enter}");
+
+    const back = screen.getByRole("link", { name: "Back to receipts" });
+    if (outcome === "posted after moving focus") {
+      await user.tab({ shift: true });
+      expect(back).toHaveFocus();
+    }
+    completeRetry(outcome === "failed" ? new HttpResponse(null, { status: 503 }) :
+      reply(outcome === "draft" ? editReview : posted));
+    if (outcome === "failed") {
+      const availableRetry = await screen.findByRole("button", { name: "Retry checking receipt" });
+      await waitFor(() => expect(availableRetry).toHaveAttribute("aria-disabled", "false"));
+      expect(availableRetry).toHaveFocus();
+    } else if (outcome === "draft") {
+      await screen.findByRole("button", { name: "Edit draft lots" });
+      expect(heading).toHaveFocus();
+    } else {
+      await screen.findByText("Posted · Read-only");
+      expect(back).toHaveFocus();
+    }
+    expect(read).toHaveBeenCalledTimes(2);
+    expect(save).toHaveBeenCalledTimes(1);
+  },
+);
+
+it("shows the fresh stock change before posting, and does not reread after confirmed posting", async () => {
+  setOptions(true);
+  const read = vi.fn(() => reply(postReview));
+  const submit = vi.fn(() => reply(posted));
+  server.use(http.post(`${method}delivery_status`, read), http.post(`${method}submit_delivery_draft`, submit));
+  openExact();
+  const user = userEvent.setup();
+  await user.click(await screen.findByRole("button", { name: "Review for posting" }));
+  const post = await screen.findByRole("button", { name: "Post receipt" });
+  expect(screen.getByText("LOT-X")).toBeVisible();
+  const stock = within(screen.getByRole("region", { name: "Stock to receive" }));
+  expect(stock.getByText("Main stores")).toBeVisible();
+  expect(stock.getByText("5 Box")).toBeVisible();
+  expect(stock.getAllByText("10 Box")).toHaveLength(2);
+  expect(stock.getByText("LOT-X")).toBeVisible();
+  expect(stock.getByText("2027-01-01")).toBeVisible();
+  expect(screen.queryByRole("button", { name: "View lots" })).not.toBeInTheDocument();
+  expect(submit).not.toHaveBeenCalled();
+  expect(read).toHaveBeenCalledTimes(2);
+  await user.click(post);
+  await screen.findByText("Posted · Read-only", { exact: true });
+  expect(submit).toHaveBeenCalledTimes(1);
+  expect(read).toHaveBeenCalledTimes(2);
+});
+
 it("keeps exact review read-only without explicit server grants", async () => {
   setOptions(true);
   server.use(http.post(`${method}delivery_status`, () => reply(review)));
   openExact();
   await screen.findByRole("heading", { name: "Receipt PR-7" });
-  expect(screen.queryByRole("button", { name: "Edit draft" })).not.toBeInTheDocument();
-  expect(screen.queryByRole("button", { name: "Review receipt" })).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Edit draft lots" })).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Review for posting" })).not.toBeInTheDocument();
 });
 
 it("posts once after deliberate exact recheck and recovers uncertainty without replay", async () => {
@@ -238,8 +622,8 @@ it("posts once after deliberate exact recheck and recovers uncertainty without r
   openExact();
   const user = userEvent.setup();
   await screen.findByRole("heading", { name: "Receipt PR-7" });
-  expect(screen.queryByRole("button", { name: "Edit draft" })).not.toBeInTheDocument();
-  await user.click(await screen.findByRole("button", { name: "Review receipt" }));
+  expect(screen.queryByRole("button", { name: "Edit draft lots" })).not.toBeInTheDocument();
+  await user.click(await screen.findByRole("button", { name: "Review for posting" }));
   const post = await screen.findByRole("button", { name: "Post receipt" });
   expect(reads).toEqual([{ name: "PR-7" }, { name: "PR-7" }]);
   expect(submits).toEqual([]);
@@ -250,7 +634,7 @@ it("posts once after deliberate exact recheck and recovers uncertainty without r
   await user.click(check);
   await waitFor(() => expect(check).toBeEnabled());
   expect(reads).toHaveLength(3);
-  expect(screen.queryByRole("button", { name: "Review receipt" })).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Review for posting" })).not.toBeInTheDocument();
   expect(screen.queryByRole("button", { name: "Post receipt" })).not.toBeInTheDocument();
   expect(localStorage.getItem(postKey)).not.toBeNull();
   status = posted;
@@ -258,7 +642,7 @@ it("posts once after deliberate exact recheck and recovers uncertainty without r
   await screen.findByText("Posted · Read-only", { exact: true });
   expect(submits).toEqual([{ name: "PR-7", version: postReview.submit_version }]);
   expect(reads).toEqual(Array.from({ length: 4 }, () => ({ name: "PR-7" })));
-  expect(screen.queryByRole("button", { name: "Edit draft" })).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Edit draft lots" })).not.toBeInTheDocument();
   expect(localStorage.getItem(postKey)).toBeNull();
 });
 
@@ -270,7 +654,7 @@ it("does not enter confirmation when the fresh exact post snapshot changed", asy
     http.post(`${method}submit_delivery_draft`, post));
   openExact();
   const user = userEvent.setup();
-  const reviewButton = await screen.findByRole("button", { name: "Review receipt" });
+  const reviewButton = await screen.findByRole("button", { name: "Review for posting" });
   status = { ...postReview, posting_date: "2026-12-02", submit_version: "e".repeat(64) };
   await user.click(reviewButton);
   await screen.findByText(/The delivery or receipt has changed/);
@@ -287,13 +671,13 @@ it("refreshes changed receipt facts from exact status and requires a new Review 
     http.post(`${method}submit_delivery_draft`, post));
   openExact();
   const user = userEvent.setup();
-  const reviewButton = await screen.findByRole("button", { name: "Review receipt" });
+  const reviewButton = await screen.findByRole("button", { name: "Review for posting" });
   status = null;
   await user.click(reviewButton);
   const check = await screen.findByRole("button", { name: "Review exact receipt PR-7" });
   status = { ...postReview, posting_date: "2026-12-02", submit_version: "e".repeat(64) };
   await user.click(check);
-  const freshReview = await screen.findByRole("button", { name: "Review receipt" });
+  const freshReview = await screen.findByRole("button", { name: "Review for posting" });
   expect(screen.getByText("2026-12-02")).toBeInTheDocument();
   expect(screen.queryByRole("button", { name: "Post receipt" })).not.toBeInTheDocument();
   expect(post).not.toHaveBeenCalled();
@@ -303,9 +687,9 @@ it("refreshes changed receipt facts from exact status and requires a new Review 
 });
 
 it.each([
-  { action: "save_delivery_draft", opener: "Edit draft", final: "Save test lot assignments",
+   { action: "save_delivery_draft", opener: "Edit draft lots", final: "Save test lot assignments",
     code: "STALE_VERSION", markerKey: receiptDraftGuardKeys(key)[0] },
-  { action: "submit_delivery_draft", opener: "Review receipt", final: "Post receipt",
+   { action: "submit_delivery_draft", opener: "Review for posting", final: "Post receipt",
     code: "OPERATION_CONFLICT", markerKey: receiptPostGuardKey(review.name) },
 ])("refreshes after definitive $code from $action without a repeat write", async ({
   action, opener, final, code, markerKey,
@@ -328,7 +712,7 @@ it.each([
   await user.click(await screen.findByRole("button", { name: final }));
   await screen.findByText("2026-12-02");
   expect(screen.queryByRole("button", { name: final })).not.toBeInTheDocument();
-  expect(screen.getByRole("button", { name: "Review receipt" })).toBeEnabled();
+  expect(screen.getByRole("button", { name: "Review for posting" })).toBeEnabled();
   expect(localStorage.getItem(markerKey)).toBeNull();
   expect(write).toHaveBeenCalledTimes(1);
   expect(reads).toEqual(Array.from({ length: action === "submit_delivery_draft" ? 3 : 2 }, () => ({ name: "PR-7" })));
@@ -343,7 +727,7 @@ it("does not unlock an unstructured post conflict on a changed exact draft", asy
     http.post(`${method}submit_delivery_draft`, post));
   openExact();
   const user = userEvent.setup();
-  await user.click(await screen.findByRole("button", { name: "Review receipt" }));
+  await user.click(await screen.findByRole("button", { name: "Review for posting" }));
   await user.click(await screen.findByRole("button", { name: "Post receipt" }));
   const check = await screen.findByRole("button", { name: "Check receipt status" });
   const marker = localStorage.getItem(markerKey);
@@ -352,23 +736,23 @@ it("does not unlock an unstructured post conflict on a changed exact draft", asy
   await user.click(check);
   await waitFor(() => expect(check).toBeEnabled());
   expect(localStorage.getItem(markerKey)).toBe(marker);
-  expect(screen.queryByRole("button", { name: "Review receipt" })).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Review for posting" })).not.toBeInTheDocument();
   expect(screen.queryByRole("button", { name: "Post receipt" })).not.toBeInTheDocument();
   expect(post).toHaveBeenCalledTimes(1);
 });
 
 it.each([
-  { opener: "Edit draft", final: "Save test lot assignments", markerKey: receiptDraftGuardKeys(key)[0] },
-  { opener: "Review receipt", final: "Post receipt", markerKey: receiptPostGuardKey(review.name) },
+   { opener: "Edit draft lots", final: "Save test lot assignments", markerKey: receiptDraftGuardKeys(key)[0] },
+   { opener: "Review for posting", final: "Post receipt", markerKey: receiptPostGuardKey(review.name) },
 ])("keeps a mismatched $final success guarded at the workspace seam", async ({ opener, final, markerKey }) => {
   setOptions(true);
   const mismatchedPosted = deliveryTransport.deliveryReview.parse({ ...posted, posting_date: "2026-12-02" });
   if (mismatchedPosted.docstatus !== 1) throw new Error("Expected a posted fixture");
   // Bypass the transport's own success matching to exercise workspace's guard-clear boundary.
-  const write = opener === "Edit draft"
+  const write = opener === "Edit draft lots"
     ? vi.spyOn(deliveryTransport, "saveDeliveryDraft").mockResolvedValueOnce(deliveryTransport.deliveryEditResponse.parse(editReview))
     : vi.spyOn(deliveryTransport, "submitDeliveryDraft").mockResolvedValueOnce(mismatchedPosted);
-  server.use(http.post(`${method}delivery_status`, () => reply(opener === "Edit draft" ? editReview : postReview)));
+  server.use(http.post(`${method}delivery_status`, () => reply(opener === "Edit draft lots" ? editReview : postReview)));
   openExact();
   const user = userEvent.setup();
   await user.click(await screen.findByRole("button", { name: opener }));
@@ -379,8 +763,8 @@ it.each([
   await user.click(check);
   await waitFor(() => expect(check).toBeEnabled());
   expect(localStorage.getItem(markerKey)).toBe(marker);
-  expect(screen.queryByRole("button", { name: "Edit draft" })).not.toBeInTheDocument();
-  expect(screen.queryByRole("button", { name: "Review receipt" })).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Edit draft lots" })).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Review for posting" })).not.toBeInTheDocument();
   expect(write).toHaveBeenCalledTimes(1);
 });
 
@@ -400,18 +784,20 @@ it("keeps uncertain edits read-only until exact lot assignments match", async ()
   }));
   openExact();
   const user = userEvent.setup();
-  await user.click(await screen.findByRole("button", { name: "Edit draft" }));
+  await user.click(await screen.findByRole("button", { name: "Edit draft lots" }));
   const saveButton = screen.getByRole("button", { name: "Save test lot assignments" });
   fireEvent.click(saveButton);
   fireEvent.click(saveButton);
   const check = await screen.findByRole("button", { name: "Check receipt status" });
+  expect(reads).toEqual([{ name: "PR-7" }]);
+  expect(screen.queryByText(/Draft saved/)).not.toBeInTheDocument();
   await user.click(check);
   await waitFor(() => expect(check).toBeEnabled());
   expect(localStorage.getItem(canonical)).not.toBeNull();
-  expect(screen.queryByRole("button", { name: "Edit draft" })).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Edit draft lots" })).not.toBeInTheDocument();
   status = { ...postReview, version: "d".repeat(64) };
   await user.click(check);
-  await screen.findByRole("button", { name: "Review receipt" });
+  await screen.findByRole("button", { name: "Review for posting" });
   expect(localStorage.getItem(canonical)).toBeNull();
   expect(save).toHaveBeenCalledTimes(1);
   expect(reads).toEqual(Array.from({ length: 3 }, () => ({ name: "PR-7" })));
@@ -428,8 +814,8 @@ it.each([receiptDraftGuardKeys(key)[0], receiptPostGuardKey(review.name)])(
     const check = await screen.findByRole("button", { name: "Check receipt status" });
     await user.click(check);
     await waitFor(() => expect(status).toHaveBeenCalledTimes(2));
-    expect(screen.queryByRole("button", { name: "Edit draft" })).not.toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "Review receipt" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Edit draft lots" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Review for posting" })).not.toBeInTheDocument();
     expect(localStorage.getItem(markerKey)).toBe("foreign-write-marker");
   },
 );
@@ -470,7 +856,7 @@ it("records one mixed native draft and does not silently move rows to another co
     expect(Object.keys(localStorage).some((name) => name.startsWith("clinic.receipt.draft."))).toBe(true);
     requests.push(await request.json());
     return reply(review);
-  }));
+  }), http.post(`${method}delivery_status`, () => reply(review)));
   open();
   await mixed();
   fireEvent.change(screen.getByLabelText("Company", { exact: true }), { target: { value: "Other Co" } });
@@ -501,6 +887,8 @@ it("keeps mismatched empty tracking uncertain and requires deliberate two-step r
   const user = await mixed();
   await user.click(screen.getByRole("button", { name: "Record delivery" }));
   await screen.findByText(/The result is unknown/);
+  expect(reads).toEqual([]);
+  expect(screen.queryByText(/Draft saved/)).not.toBeInTheDocument();
   expect(screen.queryByRole("heading", { name: "Receipt PR-7" })).not.toBeInTheDocument();
   unmount();
   open();
@@ -542,10 +930,12 @@ it("allows correction after definite validation rejection but never unlocks an u
   const user = await mixed();
   await user.click(screen.getByRole("button", { name: "Record delivery" }));
   await screen.findByText(/This draft was not accepted/);
+  expect(status).not.toHaveBeenCalled();
   expect(screen.getByRole("button", { name: "Record delivery" })).toBeEnabled();
   code = 503;
   await user.click(screen.getByRole("button", { name: "Record delivery" }));
   await screen.findByText(/The result is unknown/);
+  expect(status).not.toHaveBeenCalled();
   unmount();
   open();
   await mixed();
@@ -756,16 +1146,33 @@ it("retains a long-tail supplier for recovery after later searches, with exact-o
     }),
   );
   open();
-  await header();
-  const user = userEvent.setup();
-  const search = screen.getByRole("searchbox", { name: "Supplier ID" });
+  const user = await mixed();
+  await user.click(screen.getByRole("button", { name: "Done adding items" }));
+  expect(screen.getByRole("button", { name: "Add item" })).toHaveFocus();
+  expect(screen.queryByRole("searchbox", { name: "Item code or name" })).not.toBeInTheDocument();
+  const details = screen.getByRole("group", { name: "Delivery details" });
+  const supplier = within(details).getByRole("combobox", { name: "Supplier" });
+  const lookup = within(details).getByRole("button", { name: "Find supplier" });
+  expect(lookup.parentElement).toContainElement(supplier);
+  expect(within(details).getByRole("button", { name: "Check delivery reference" }).parentElement)
+    .toContainElement(within(details).getByLabelText("Supplier’s delivery reference"));
+  await user.click(lookup);
+  const search = within(details).getByRole("searchbox", { name: "Supplier ID" });
+  expect(search).toHaveFocus();
   fireEvent.change(search, { target: { value: "Long-tail" } });
   await user.click(screen.getByRole("button", { name: "Search suppliers" }));
   await screen.findByText(/More suppliers match/);
   expect(screen.getByRole("combobox", { name: "Supplier" })).toHaveValue("Supply Co");
   await user.click(await screen.findByRole("button", { name: "Long-tail Supply" }));
-  expect(screen.getByRole("combobox", { name: "Supplier" })).toHaveValue("Long-tail Supply");
-  fireEvent.change(search, { target: { value: "Native_%\\Supply" } });
+  expect(supplier).toHaveValue("Long-tail Supply");
+  expect(supplier).toHaveFocus();
+  expect(screen.queryByRole("searchbox", { name: "Supplier ID" })).not.toBeInTheDocument();
+  expect(screen.getAllByRole("spinbutton", { name: "Received quantity (Box)" }).map((field) => (field as HTMLInputElement).value))
+    .toEqual(["5", "10"]);
+  expect(screen.getAllByRole("spinbutton", { name: /Unit purchase cost/ }).map((field) => (field as HTMLInputElement).value))
+    .toEqual(["2", "3"]);
+  await user.click(lookup);
+  fireEvent.change(screen.getByRole("searchbox", { name: "Supplier ID" }), { target: { value: "Native_%\\Supply" } });
   await user.click(screen.getByRole("button", { name: "Search suppliers" }));
   await screen.findByText(/No available suppliers match/);
   expect(screen.queryByRole("button", { name: "Similar Supplier" })).not.toBeInTheDocument();
@@ -788,7 +1195,7 @@ it.each([undefined, false])("does not offer or call supplier lookup when has_mor
   );
   open();
   await header();
-  expect(screen.queryByRole("button", { name: "Search suppliers" })).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Find supplier" })).not.toBeInTheDocument();
   expect(search).not.toHaveBeenCalled();
 });
 
@@ -810,6 +1217,7 @@ it("ignores superseded supplier results without changing selected supplier", asy
   open();
   await header();
   const user = userEvent.setup();
+  await user.click(screen.getByRole("button", { name: "Find supplier" }));
   const input = screen.getByRole("searchbox", { name: "Supplier ID" });
   fireEvent.change(input, { target: { value: "Old" } });
   await user.click(screen.getByRole("button", { name: "Search suppliers" }));
@@ -820,4 +1228,7 @@ it("ignores superseded supplier results without changing selected supplier", asy
   await act(async () => { release(); await older; });
   expect(screen.queryByRole("button", { name: "Old Supplier" })).not.toBeInTheDocument();
   expect(screen.getByRole("combobox", { name: "Supplier" })).toHaveValue("Supply Co");
+  await user.click(screen.getByRole("button", { name: "Close supplier lookup" }));
+  expect(screen.getByRole("combobox", { name: "Supplier" })).toHaveFocus();
+  expect(screen.queryByRole("button", { name: "New Supplier" })).not.toBeInTheDocument();
 });

@@ -6,6 +6,7 @@
 }
 
 .receipt-lots__heading,
+.receipt-lots__progress,
 .receipt-lots__summary,
 .receipt-lots__actions {
   display: flex;

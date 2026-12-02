@@ -21,9 +21,11 @@ BUNDLE_OWNERS = ("voucher_no", "voucher_detail_no")
 # Include indirect db_set writes from the pinned Receipt controller.
 BUNDLE_EDIT_FIELDS = ("entries", *BUNDLE_OWNERS, "posting_datetime", "is_cancelled",
                       "total_qty", "avg_rate", "total_amount")
+ATTACHED_SAVE_FIELDS = ("posting_datetime", "is_cancelled", "total_qty", "avg_rate", "total_amount")
+ENTRY_VALUATION_FIELDS = ("incoming_rate", "stock_value_difference", "stock_queue")
 ENTRY_COPIED_FIELDS = ("warehouse", "voucher_type", *BUNDLE_OWNERS, "type_of_transaction", "item_code")
 ENTRY_EDIT_FIELDS = ("batch_no", "qty", *ENTRY_COPIED_FIELDS, "posting_datetime", "is_outward",
-                     "incoming_rate", "stock_value_difference", "stock_queue")
+                     *ENTRY_VALUATION_FIELDS)
 VERSION_PATTERN = re.compile(r"[0-9a-f]{64}")
 DRAFT_ENABLED_KEY = "clinic_ui_delivery_receipt_draft_enabled"
 WORKFLOW_ENABLED_KEY = "clinic_ui_delivery_receipt_workflow_enabled"
@@ -383,6 +385,38 @@ def _delivery_expense_account(gateway, company):
     return account
 
 
+def _new_delivery_bundle(gateway, doc, line_meta, item_code, warehouse, lots):
+    frappe = gateway.frappe
+    receipts._require_lot_fields(gateway, line_meta, doc.get_permlevel_access("write"),
+                                 ("serial_and_batch_bundle",), receipts.RECEIPT)
+    if lots:
+        receipts._lot_sources(gateway, item_code, lots)
+    fields = {
+        "voucher_type": receipts.RECEIPT, "item_code": item_code,
+        "warehouse": warehouse, "type_of_transaction": "Inward", "is_rejected": 0,
+        "company": doc.get("company"),
+        "posting_datetime": frappe.utils.get_datetime(f'{doc.get("posting_date")} {doc.get("posting_time")}'),
+        "entries": [{**lot, "warehouse": warehouse} for lot in lots],
+    }
+    # Build the same new inward document as the native selector. For an
+    # opener with no selection yet, the empty candidate is never inserted.
+    bundle = frappe.get_doc({"doctype": receipts.BUNDLE, **fields})
+    for permission in ("create", "read", "write"):
+        receipts._require_doc_permission(gateway, receipts.BUNDLE, bundle, permission)
+    entry_meta = frappe.get_meta(receipts.ENTRY)
+    for permission in ("read", "write"):
+        access = bundle.get_permlevel_access(permission)
+        receipts._require_lot_fields(gateway, bundle.meta, access, (*fields, *BUNDLE_OWNERS))
+        entry_fields = ("batch_no", "qty", "warehouse")
+        if permission == "read":
+            entry_fields += ("serial_no",)
+        receipts._require_lot_fields(gateway, entry_meta, access, entry_fields, receipts.BUNDLE)
+    for entry, lot in zip(bundle.get("entries"), lots, strict=True):
+        if frappe.utils.flt(lot["qty"], entry.precision("qty")) != lot["qty"]:
+            _invalid(frappe)
+    return bundle
+
+
 def _new_delivery_bundles(gateway, doc, items, warehouse):
     frappe = gateway.frappe
     line_meta = frappe.get_meta(receipts.LINE)
@@ -399,37 +433,7 @@ def _new_delivery_bundles(gateway, doc, items, warehouse):
             bundles.append(None)
             continue
 
-        receipts._require_lot_fields(gateway, line_meta, doc.get_permlevel_access("write"),
-                                     ("serial_and_batch_bundle",), receipts.RECEIPT)
-        receipts._lot_sources(gateway, item["item_code"], lots)
-        fields = {
-            "voucher_type": receipts.RECEIPT, "item_code": item["item_code"],
-            "warehouse": warehouse, "type_of_transaction": "Inward", "is_rejected": 0,
-            "company": doc.get("company"),
-            "posting_datetime": frappe.utils.get_datetime(
-                f'{doc.get("posting_date")} {doc.get("posting_time")}',
-            ),
-            "entries": [{**lot, "warehouse": warehouse} for lot in lots],
-        }
-        # Build the same new inward document as the native selector. Insert that
-        # exact checked candidate; never enter the selector's update branch.
-        bundle = frappe.get_doc({"doctype": receipts.BUNDLE, **fields})
-        # Receipt controller attaches owner IDs via db_set; preflight the
-        # underlying Bundle write authority instead of relying on that call.
-        for permission in ("create", "read", "write"):
-            receipts._require_doc_permission(gateway, receipts.BUNDLE, bundle, permission)
-        entry_meta = frappe.get_meta(receipts.ENTRY)
-        for permission in ("read", "write"):
-            access = bundle.get_permlevel_access(permission)
-            receipts._require_lot_fields(gateway, bundle.meta, access, (*fields, *BUNDLE_OWNERS))
-            entry_fields = ("batch_no", "qty", "warehouse")
-            if permission == "read":
-                entry_fields += ("serial_no",)
-            receipts._require_lot_fields(gateway, entry_meta, access, entry_fields, receipts.BUNDLE)
-        for entry, lot in zip(bundle.get("entries"), lots, strict=True):
-            if frappe.utils.flt(lot["qty"], entry.precision("qty")) != lot["qty"]:
-                _invalid(frappe)
-        bundles.append(bundle)
+        bundles.append(_new_delivery_bundle(gateway, doc, line_meta, item["item_code"], warehouse, lots))
     if not _finite_positive(frappe.utils.flt(sum(amounts), doc.precision("net_total"))):
         _invalid(frappe)
     return bundles
@@ -456,21 +460,19 @@ def _save_delivery_draft(gateway, payload, csrf_token):
         _invalid(frappe)
     receipts._lot_write_context(gateway, key["company"], key["supplier"], warehouse, currency)
     posting_date, posting_time = frappe.utils.nowdate(), frappe.utils.nowtime()
-    stock_uoms, row_fields, allocation_modes = [], [], set()
+    stock_uoms, row_fields = [], []
     for item in items:
         tracked, stock_uom = _review_item(gateway, item["item_code"])
         if not tracked and item["lots"]:
             _invalid(frappe)
-        if tracked:
-            allocation_modes.add(bool(item["lots"]))
         stock_uoms.append(stock_uom)
         row_fields.append(dict(item_code=item["item_code"], uom=stock_uom, stock_uom=stock_uom,
                                conversion_factor=1, qty=item["qty"], received_qty=item["qty"],
                                rate=item["rate"], warehouse=warehouse, expense_account=account))
-    if workflow and len(allocation_modes) > 1:
-        _invalid(frappe)
     header_fields = dict(key, currency=currency, conversion_rate=1, set_warehouse=warehouse,
                          posting_date=posting_date, posting_time=posting_time, items=row_fields)
+    # Frappe adds child metadata such as "doctype" to the input row dicts.
+    row_fieldnames = tuple(row_fields[0])
     doc = frappe.get_doc({"doctype": receipts.RECEIPT, **header_fields})
     for permission in ("create", "read"):
         receipts._require_permission(gateway, doc, permission)
@@ -480,7 +482,7 @@ def _save_delivery_draft(gateway, payload, csrf_token):
                                  ("expense_account",), receipts.RECEIPT)
     access = doc.get_permlevel_access("write")
     receipts._require_lot_fields(gateway, doc.meta, access, header_fields)
-    receipts._require_lot_fields(gateway, line_meta, access, row_fields[0], receipts.RECEIPT)
+    receipts._require_lot_fields(gateway, line_meta, access, row_fieldnames, receipts.RECEIPT)
     build_bundles = _workflow_new_bundles if workflow else _new_delivery_bundles
     bundles = build_bundles(gateway, doc, items, warehouse)
 
@@ -730,21 +732,24 @@ def _require_lot_edit_write_context(gateway, doc, reviewed):
     receipts._require_lot_fields(gateway, doc.meta, doc.get_permlevel_access("write"), ("items",))
 
 
-def _workflow_new_bundles(gateway, doc, items, warehouse):
+def _require_workflow_bundle_policy(gateway):
     frappe = gateway.frappe
+    meta = frappe.get_meta(receipts.BUNDLE)
+    role = frappe.permissions.get_role_permissions(meta, user=frappe.session.user, is_owner=False)
+    if ({"create", "read", "write"}.intersection(role.get("if_owner", {}))
+            or receipts._has_doc_override(frappe, receipts.BUNDLE)
+            or frappe.db.exists("Server Script", {
+                "reference_doctype": receipts.BUNDLE,
+                "script_type": ("in", ("Permission Query", "DocType Event")), "disabled": 0,
+            })):
+        # Receipt binds owners through db_set. Unbound candidates cannot
+        # establish bound authority under custom or owner-sensitive policies.
+        gateway.deny()
+
+
+def _workflow_new_bundles(gateway, doc, items, warehouse):
     if any(item["lots"] for item in items):
-        meta = frappe.get_meta(receipts.BUNDLE)
-        role = frappe.permissions.get_role_permissions(meta, user=frappe.session.user, is_owner=False)
-        if ({"create", "read", "write"}.intersection(role.get("if_owner", {}))
-                or receipts._has_doc_override(frappe, receipts.BUNDLE)
-                or frappe.db.exists("Server Script", {
-                    "reference_doctype": receipts.BUNDLE,
-                    "script_type": ("in", ("Permission Query", "DocType Event")), "disabled": 0,
-                })):
-            # Native Receipt assigns voucher owners through db_set. Never
-            # infer bound document authority from an unbound candidate under
-            # custom or owner-sensitive permission policies.
-            gateway.deny()
+        _require_workflow_bundle_policy(gateway)
     bundles = _new_delivery_bundles(gateway, doc, items, warehouse)
     for bundle in bundles:
         if bundle is not None:
@@ -755,51 +760,67 @@ def _workflow_new_bundles(gateway, doc, items, warehouse):
     return bundles
 
 
-def _preflight_workflow_edit(gateway, doc, reviewed, state):
+def _attached_save_facts(gateway, bundle):
+    _bundle_edit_fields(gateway, bundle, "read")
+    return (
+        tuple(bundle.get(field) for field in ATTACHED_SAVE_FIELDS[1:]),
+        [tuple(entry.get(field) for field in ("posting_datetime", *ENTRY_VALUATION_FIELDS))
+         for entry in bundle.get("entries")],
+    )
+
+
+def _preflight_attached_save(gateway, bundle):
+    # Receipt.save refreshes even unchanged bundles and may db_set entry
+    # valuation. Unlike Bundle.save it does not write their split quantities.
+    frappe = gateway.frappe
+    receipts._require_doc_permission(gateway, receipts.BUNDLE, bundle, "write")
+    access = bundle.get_permlevel_access("write")
+    receipts._require_lot_fields(gateway, bundle.meta, access, ATTACHED_SAVE_FIELDS)
+    receipts._require_lot_fields(gateway, frappe.get_meta(receipts.ENTRY), access,
+                                 ENTRY_VALUATION_FIELDS, receipts.BUNDLE)
+    for entry in bundle.get("entries"):
+        if not frappe.has_permission(receipts.ENTRY, ptype="write", doc=entry):
+            gateway.deny()
+    facts = _attached_save_facts(gateway, bundle)
+    if facts[0][0]:
+        _invalid(frappe)
+    return facts
+
+
+def _preflight_workflow_edit_offer(gateway, doc, reviewed, state):
     frappe = gateway.frappe
     _require_lot_edit_write_context(gateway, doc, reviewed)
     attached = state["bundles"]
-    rows = list(zip(doc.get("items"), reviewed["items"], strict=True))
-    empty = [item for _, item in rows if item["allocation_state"] == "unallocated"]
-    if attached:
-        # The public capability is receipt-wide; do not advertise a mixed
-        # allocation mode (or a split with no possible quantity change).
-        if len(attached) != 1 or empty:
-            _invalid(frappe)
-        for line, item in rows:
-            if item["line_id"] not in attached:
-                continue
-            bundle, _ = attached[item["line_id"]]
-            entries = bundle.get("entries")
-            precision = min(*(line.precision(field) for field in ("qty", "stock_qty", "received_qty")),
-                            *(entry.precision("qty") for entry in entries))
-            step = Fraction(1, 10**precision)
-            if len(entries) < 2 or not any(Fraction(str(entry.get("qty"))) > step for entry in entries):
-                _invalid(frappe)
-            if not frappe.has_permission(receipts.LINE, ptype="write", doc=line):
-                gateway.deny()
-            entry_time = datetime.fromisoformat(f'{reviewed["posting_date"]} {state["metadata"][0]}')
-            _preflight_attached_edit(gateway, line, bundle, item, entry_time)
-        return
-    if not empty:
-        _invalid(frappe)
-    candidates = []
-    for line, item in rows:
-        lots = []
-        if item["allocation_state"] == "unallocated":
-            if not frappe.has_permission(receipts.LINE, ptype="write", doc=line):
-                gateway.deny()
-            names = receipts._selectable_batches(frappe, item["item_code"], "", receipts.LOT_MAX)
-            batch = next((name for name in names if _identifier(name) and receipts._lot_expiry(
-                gateway, item["item_code"], name, selected=True,
-            ) is not receipts._UNSELECTABLE), None)
-            if batch is None:
-                _invalid(frappe)
-            lots = [{"batch_no": batch, "qty": item["qty"]}]
-        candidates.append({**item, "lots": lots})
-    # Build an unpersisted candidate for each tracked row to prove actual
-    # document and field authority rather than relying on a doctype flag.
-    _workflow_new_bundles(gateway, doc, candidates, reviewed["warehouse"])
+    for bundle, _ in attached.values():
+        _preflight_attached_save(gateway, bundle)
+    for line, item in zip(doc.get("items"), reviewed["items"], strict=True):
+        if (item["allocation_state"] == "not_required"
+                or not frappe.has_permission(receipts.LINE, ptype="write", doc=line)):
+            continue
+        try:
+            if item["allocation_state"] == "unallocated":
+                _require_workflow_bundle_policy(gateway)
+                receipts._lot_precision(frappe, line, item["qty"], [])
+                bundle = _new_delivery_bundle(gateway, doc, frappe.get_meta(receipts.LINE),
+                                              item["item_code"], reviewed["warehouse"], [])
+                for permission in ("read", "write"):
+                    _bundle_edit_fields(gateway, bundle, permission)
+            else:
+                bundle, _ = attached[item["line_id"]]
+                entries = bundle.get("entries")
+                precision = min(*(line.precision(field) for field in ("qty", "stock_qty", "received_qty")),
+                                *(entry.precision("qty") for entry in entries))
+                step = Fraction(1, 10**precision)
+                if len(entries) < 2 or not any(Fraction(str(entry.get("qty"))) > step for entry in entries):
+                    continue
+                entry_time = datetime.fromisoformat(f'{reviewed["posting_date"]} {state["metadata"][0]}')
+                _preflight_attached_edit(gateway, line, bundle, item, entry_time)
+        except (frappe.PermissionError, frappe.ValidationError) as error:
+            if type(error) not in (frappe.PermissionError, frappe.ValidationError):
+                raise
+        else:
+            return
+    _invalid(frappe)
 
 
 def _offer_workflow_edit(gateway, doc, signing_key, baseline):
@@ -810,7 +831,7 @@ def _offer_workflow_edit(gateway, doc, signing_key, baseline):
     state = {}
     try:
         offered = _exact_delivery_lot_edit(gateway, doc, signing_key, state, workflow=True)
-        _preflight_workflow_edit(gateway, doc, offered, state)
+        _preflight_workflow_edit_offer(gateway, doc, offered, state)
     except (frappe.PermissionError, frappe.ValidationError) as error:
         if type(error) not in (frappe.PermissionError, frappe.ValidationError):
             raise
@@ -844,10 +865,7 @@ def _save_exact_lot_edit(gateway, payload, signing_key, *, workflow=False):
     warehouse, items = parsed["warehouse"], parsed["items"]
     if warehouse != before["warehouse"] or len(items) != len(before["items"]):
         _invalid(frappe)
-    if workflow:
-        _preflight_workflow_edit(gateway, doc, before, state)
-    else:
-        _require_lot_edit_write_context(gateway, doc, before)
+    _require_lot_edit_write_context(gateway, doc, before)
     lines = doc.get("items")
     new_allocations, existing_edits = [], []
     for idx, (item, saved, line) in enumerate(zip(items, before["items"], lines, strict=True)):
@@ -869,31 +887,26 @@ def _save_exact_lot_edit(gateway, payload, signing_key, *, workflow=False):
                 existing_edits.append(idx)
 
     adding = any(item["lots"] for item in new_allocations)
-    if workflow and (not adding and not existing_edits or (
-        adding and any(saved["allocation_state"] == "unallocated" and not item["lots"]
-                       for saved, item in zip(before["items"], new_allocations, strict=True))
-    )):
-        _invalid(frappe)
     if not adding and not existing_edits:
+        if workflow:
+            _invalid(frappe)
         gateway.strip_message_channels()
         return before
-    # ERPNext save db_set()s every attached bundle, even unchanged siblings.
-    if state["bundles"] and (adding or len(state["bundles"]) != 1 or len(existing_edits) != 1):
+    attached = state["bundles"]
+    if not workflow and attached and (adding or len(attached) != 1 or len(existing_edits) != 1):
         _invalid(frappe)
 
     attachments = [line.get("serial_and_batch_bundle") or None for line in lines]
     changed = set(existing_edits)
-    if existing_edits:
-        idx = existing_edits[0]
+    attached_facts = {line_id: _preflight_attached_save(gateway, bundle)
+                      for line_id, (bundle, _) in attached.items()} if workflow else {}
+    entry_time = datetime.fromisoformat(f'{before["posting_date"]} {state["metadata"][0]}')
+    edits = {}
+    for idx in existing_edits:
         item = items[idx]
-        bundle, entry_ids = state["bundles"][item["line_id"]]
-        entry_time = datetime.fromisoformat(f'{before["posting_date"]} {state["metadata"][0]}')
-        expected_queues = _preflight_attached_edit(gateway, lines[idx], bundle, item, entry_time)
-        quantities = _split(item["lots"])
-        for entry in bundle.get("entries"):
-            entry.qty = quantities[entry.get("batch_no")]
-        receipts.native.save_draft(bundle)
-    else:
+        bundle, _ = attached[item["line_id"]]
+        edits[idx] = _preflight_attached_edit(gateway, lines[idx], bundle, item, entry_time)
+    if adding:
         # Preflight every new candidate before the first insert.
         build_bundles = _workflow_new_bundles if workflow else _new_delivery_bundles
         bundles = build_bundles(gateway, doc, new_allocations, warehouse)
@@ -905,6 +918,13 @@ def _save_exact_lot_edit(gateway, payload, signing_key, *, workflow=False):
                     _invalid(frappe)
                 line.serial_and_batch_bundle = attachments[idx] = name
                 changed.add(idx)
+    for idx in existing_edits:
+        item = items[idx]
+        bundle, _ = attached[item["line_id"]]
+        quantities = _split(item["lots"])
+        for entry in bundle.get("entries"):
+            entry.qty = quantities[entry.get("batch_no")]
+        receipts.native.save_draft(bundle)
     receipts.native.save_draft(doc)
 
     # No conflict returns here: any incomplete readback raises for rollback.
@@ -926,13 +946,18 @@ def _save_exact_lot_edit(gateway, payload, signing_key, *, workflow=False):
                 or any(actual[field] != saved[field] for field in ("line_id", "item_code", "stock_uom", "qty", "rate"))
                 or (actual != saved if idx not in changed else actual["allocation_state"] != "allocated")):
             _invalid(frappe)
-        if idx in existing_edits:
-            bundle, actual_ids = readback_state["bundles"][actual["line_id"]]
-            if (actual_ids != entry_ids
-                    or [(lot["batch_no"], lot["expiry_date"]) for lot in actual["lots"]]
-                    != [(lot["batch_no"], lot["expiry_date"]) for lot in saved["lots"]]):
+        line_id = actual["line_id"]
+        if idx in edits or line_id in attached_facts:
+            bundle, actual_ids = readback_state["bundles"][line_id]
+            if actual_ids != attached[line_id][1]:
                 _invalid(frappe)
-            _readback_attached_edit(gateway, row, bundle, entry_time, expected_queues)
+            if idx in edits:
+                if ([(lot["batch_no"], lot["expiry_date"]) for lot in actual["lots"]]
+                        != [(lot["batch_no"], lot["expiry_date"]) for lot in saved["lots"]]):
+                    _invalid(frappe)
+                _readback_attached_edit(gateway, row, bundle, entry_time, edits[idx])
+            elif _attached_save_facts(gateway, bundle) != attached_facts[line_id]:
+                _invalid(frappe)
     gateway.strip_message_channels()
     return after
 

@@ -44,3 +44,21 @@ def stock_item_setup_status(**form):
         # Frappe's RPC dispatcher skips writing message when a method returns None.
         frappe.local.response["message"] = None
     return result
+
+
+@frappe.whitelist(methods=["POST"])
+def stock_item_price_options(**form):
+    return inventory.stock_item_price_options(Gateway(), _body(form), _csrf_token(form))
+
+
+@frappe.whitelist(methods=["POST"])
+def create_stock_item_price(**form):
+    return inventory.create_stock_item_price(Gateway(), _body(form), _csrf_token(form))
+
+
+@frappe.whitelist(methods=["POST"])
+def stock_item_price_status(**form):
+    result = inventory.stock_item_price_status(Gateway(), _body(form), _csrf_token(form))
+    if result is None:
+        frappe.local.response["message"] = None
+    return result

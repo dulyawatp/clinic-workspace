@@ -1,5 +1,6 @@
 """Native product catalog and purchase stock Item setup."""
 
+import math
 import re
 
 from clinic_ui.core import write_fence
@@ -11,6 +12,10 @@ _PRODUCT_FIELDS = {"code", "name", "group", "uom", "price_list", "rate", "is_med
 _MEDICATION_FIELDS = {"medication_class", "strength", "strength_uom", "dosage_form"}
 _STOCK_ITEM_FLAG = "clinic_ui_purchase_stock_item_create_enabled"
 _STOCK_ITEM_FIELDS = {"code", "name", "group", "uom", "tracking", "track_expiry"}
+_ITEM_IDENTITY = {"code", "name", "group", "uom"}
+_ITEM_CHECKS = {"is_stock_item", "is_purchase_item", "is_sales_item", "has_batch_no", "has_expiry_date"}
+_NATIVE_ITEM_FIELDS = _ITEM_IDENTITY | _ITEM_CHECKS | {"shelf_life_in_days"}
+_STOCK_PRICE_FIELDS = {"item_code", "price_list", "price_list_rate"}
 _STOCK_ITEM_LINKS = {
     "item_groups": ("Item Group", {"is_group": 0}),
     "uoms": ("UOM", {"enabled": 1}),
@@ -194,7 +199,8 @@ def _stock_link_allowed(gateway, doctype, filters, name, scoped_names):
 def stock_item_setup_options(gateway, payload, csrf_token):
     user = _authorize_stock_item(gateway, csrf_token)
     frappe = gateway.frappe
-    if payload:
+    unified = payload.keys() == {"unified"} and payload["unified"] is True
+    if payload and not unified:
         frappe.throw("Invalid stock Item setup options request.", frappe.ValidationError)
     choices = {key: [] for key in _STOCK_ITEM_LINKS}
     enabled = _stock_item_enabled(gateway, user)
@@ -208,44 +214,67 @@ def stock_item_setup_options(gateway, payload, csrf_token):
                 ]
             except frappe.PermissionError:
                 gateway.suppress_traceback()
+    if unified:
+        defaults, safe = gateway.stock_item_native_defaults() if enabled else (None, False)
+        return {**choices, "can_create": bool(defaults is not None and safe and all(choices.values())),
+                "batch_tracking_available": bool(enabled and _stock_batch_available(frappe)),
+                "item_defaults": defaults}
     return {**choices, "can_create": bool(
         enabled and all(choices.values()) and gateway.stock_item_setup_defaults_permitted()
     )}
 
 
+def _stock_batch_available(frappe):
+    return frappe.db.get_single_value("Stock Settings", "enable_serial_and_batch_no_for_item") == 1
+
+
 def stock_item_setup_status(gateway, payload, csrf_token):
-    _authorize_stock_item(gateway, csrf_token)
+    user = _authorize_stock_item(gateway, csrf_token)
+    if payload.keys() == {"item"}:
+        if user == write_fence.LATCH_ACTOR:
+            gateway.deny()
+        item = payload["item"]
+        _validate_stock_setup(gateway.frappe, item, native=True)
+        saved = _stock_item_snapshot(gateway, item["code"], native=True)
+        return saved if saved == item else None
     if payload.keys() != {"code"} or not _stock_text(payload["code"]):
         gateway.frappe.throw("Invalid stock Item code.", gateway.frappe.ValidationError)
     return _stock_item_snapshot(gateway, payload["code"])
 
 
-def _stock_item_snapshot(gateway, code, *, for_update=False, require_authoritative_miss=True):
+def _stock_item_snapshot(gateway, code, *, for_update=False, require_authoritative_miss=True, native=False):
     item = gateway.find_setup_stock_item(
         code, for_update=for_update, require_authoritative_miss=require_authoritative_miss,
     )
     if item is None:
         return None
-    projected = gateway.project_setup_stock_item(item, code)
+    projected = gateway.project_setup_stock_item(item, code, native=native)
     if projected is None or not all(_stock_text(projected[key]) for key in ("code", "name", "group", "uom")):
         gateway.deny()
     return projected
 
 
+def _validate_stock_setup(frappe, payload, *, native):
+    if (not isinstance(payload, dict)
+            or payload.keys() != (_NATIVE_ITEM_FIELDS if native else _STOCK_ITEM_FIELDS)
+            or not all(_stock_text(payload[key]) for key in _ITEM_IDENTITY)
+            or payload["code"] == "Item" or payload["code"].startswith("New Item")
+            or (native and (any(type(payload[field]) is not bool for field in _ITEM_CHECKS)
+                            or type(payload["shelf_life_in_days"]) is not int))
+            or (not native and (payload["tracking"] not in ("ordinary", "batch")
+                                or type(payload["track_expiry"]) is not bool
+                                or (payload["tracking"] == "ordinary" and payload["track_expiry"])))):
+        frappe.throw("Invalid stock Item setup fields.", frappe.ValidationError)
+
+
 def create_stock_item(gateway, payload, csrf_token):
     user = _authorize_stock_item(gateway, csrf_token)
     frappe = gateway.frappe
-    if (payload.keys() != _STOCK_ITEM_FIELDS
-            or not all(_stock_text(payload[key]) for key in ("code", "name", "group", "uom"))
-            or payload["code"] == "Item" or payload["code"].startswith("New Item")
-            or payload["tracking"] not in ("ordinary", "batch")
-            or type(payload["track_expiry"]) is not bool
-            or (payload["tracking"] == "ordinary" and payload["track_expiry"])):
-        frappe.throw("Invalid stock Item setup fields.", frappe.ValidationError)
+    native = isinstance(payload, dict) and payload.keys() == _NATIVE_ITEM_FIELDS
+    _validate_stock_setup(frappe, payload, native=native)
     if not _stock_item_enabled(gateway, user):
         gateway.deny()
-    if (payload["tracking"] == "batch"
-            and frappe.db.get_single_value("Stock Settings", "enable_serial_and_batch_no_for_item") != 1):
+    if not native and payload["tracking"] == "batch" and not _stock_batch_available(frappe):
         frappe.throw("Batch tracking is disabled in native Stock Settings.", frappe.ValidationError)
     scopes = _stock_item_link_scopes(frappe)
     for field, option in (("group", "item_groups"), ("uom", "uoms")):
@@ -254,25 +283,103 @@ def create_stock_item(gateway, payload, csrf_token):
         if (name not in _choices(frappe, doctype, {**filters, "name": name})
                 or not _stock_link_allowed(gateway, doctype, filters, name, scopes[doctype])):
             gateway.deny()
-    draft = gateway.prepare_setup_stock_item(payload)
-    if _stock_item_snapshot(gateway, payload["code"], require_authoritative_miss=False) is not None:
+    draft = gateway.prepare_setup_stock_item(payload, native=native)
+    if native:
+        existing = gateway.find_setup_stock_item(payload["code"], require_authoritative_miss=False)
+    else:
+        existing = _stock_item_snapshot(gateway, payload["code"], require_authoritative_miss=False)
+    if existing is not None:
         return gateway.respond_write(409, {"code": "OPERATION_CONFLICT"})
+    item_inserted = False
+    native_rejected = False
     try:
         gateway.insert_setup_stock_item(draft)
-        saved = _stock_item_snapshot(gateway, payload["code"], for_update=True)
-        if draft.get("name") == payload["code"] and saved == payload:
+        item_inserted = True
+        if draft.get("name") != payload["code"]:
+            raise RuntimeError("Native stock Item naming changed.")
+        saved = _stock_item_snapshot(gateway, payload["code"], for_update=True, native=native)
+        if saved == payload:
             return saved
         raise RuntimeError("Native stock Item readback did not match.")
     except Exception as error:
         try:
             gateway.rollback()
-            if isinstance(error, (frappe.DuplicateEntryError, frappe.UniqueValidationError)):
-                saved = _stock_item_snapshot(gateway, payload["code"], require_authoritative_miss=False)
+            if not item_inserted and isinstance(error, (frappe.DuplicateEntryError, frappe.UniqueValidationError)):
+                saved = _stock_item_snapshot(gateway, payload["code"], require_authoritative_miss=False,
+                                             native=native)
                 if saved is not None:
                     return gateway.respond_write(409, {"code": "OPERATION_CONFLICT"})
+            elif native and not item_inserted and type(error) is frappe.ValidationError:
+                native_rejected = gateway.find_setup_stock_item(payload["code"]) is None
         except Exception:
             pass
     # Do not let an exception after insert dispatch masquerade as a preflight
     # denial (including native PermissionError during exact readback).
     gateway.suppress_traceback()
+    if native_rejected:
+        frappe.throw("Native Item validation rejected the submitted fields.", frappe.ValidationError)
     raise RuntimeError("Native stock Item creation outcome unavailable.") from None
+
+
+def _authorize_stock_price(gateway, csrf_token):
+    if _authorize_stock_item(gateway, csrf_token) == write_fence.LATCH_ACTOR:
+        gateway.deny()
+
+
+def _validate_stock_price(frappe, payload, *, options=False):
+    fields = {"item_code"} if options else _STOCK_PRICE_FIELDS
+    rate = payload.get("price_list_rate")
+    if (payload.keys() != fields or not all(_stock_text(payload[field]) for field in fields - {"price_list_rate"})
+            or (not options and not (type(rate) is int or (type(rate) is float and math.isfinite(rate))))):
+        frappe.throw("Invalid native Item Price fields.", frappe.ValidationError)
+
+
+def stock_item_price_options(gateway, payload, csrf_token):
+    _authorize_stock_price(gateway, csrf_token)
+    frappe = gateway.frappe
+    _validate_stock_price(frappe, payload, options=True)
+    price_lists = []
+    default = None
+    if gateway.stock_item_price_write_supported():
+        gateway.stock_item_price_uom(payload["item_code"])
+        price_lists = [row for row in gateway.stock_item_price_lists()
+                       if _stock_text(row["name"]) and _stock_text(row["currency"])]
+        configured = frappe.db.get_single_value("Selling Settings", "selling_price_list")
+        default = configured if any(row["name"] == configured for row in price_lists) else None
+    return {"price_lists": price_lists, "default_price_list": default}
+
+
+def create_stock_item_price(gateway, payload, csrf_token):
+    _authorize_stock_price(gateway, csrf_token)
+    _validate_stock_price(gateway.frappe, payload)
+    if not gateway.stock_item_price_write_supported():
+        gateway.deny()
+    uom = gateway.stock_item_price_uom(payload["item_code"], for_update=True)
+    currency = gateway.stock_item_price_currency(payload["price_list"])
+    if not _stock_text(currency):
+        gateway.deny()
+    draft = gateway.prepare_stock_item_price(payload, uom, currency)
+    try:
+        gateway.insert_stock_item_price(draft)
+        if _stock_text(draft.name):
+            saved = gateway.read_stock_item_price(payload, uom, currency, inserted_name=draft.name)
+            if saved is not None:
+                return saved
+    except Exception:
+        pass
+    try:
+        gateway.rollback()
+    except Exception:
+        pass
+    gateway.suppress_traceback()
+    raise RuntimeError("Native Item Price creation outcome unavailable.") from None
+
+
+def stock_item_price_status(gateway, payload, csrf_token):
+    _authorize_stock_price(gateway, csrf_token)
+    _validate_stock_price(gateway.frappe, payload)
+    uom = gateway.stock_item_price_uom(payload["item_code"])
+    currency = gateway.stock_item_price_currency(payload["price_list"])
+    if not _stock_text(currency):
+        gateway.deny()
+    return gateway.read_stock_item_price(payload, uom, currency)

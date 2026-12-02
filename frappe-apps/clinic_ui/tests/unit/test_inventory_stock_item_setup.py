@@ -45,6 +45,7 @@ class StockItemSetupTest(unittest.TestCase):
         self.frappe.get_list.side_effect = lambda doctype, **_: self.rows[doctype]
         self.meta = Mock(issingle=0, is_submittable=0, autoname="field:item_code", title_field="item_name")
         self.meta.get_masked_fields.return_value = []
+        self.meta.get_permlevel_access.return_value = [0]
         self.fields = {}
         for fieldtype, names in {
             "Data": "item_code item_name batch_number_series serial_no_series",
@@ -117,6 +118,290 @@ class StockItemSetupTest(unittest.TestCase):
 
     def status(self, code="SKU-1"):
         return inventory.stock_item_setup_status(self.gateway, {"code": code}, "token")
+
+    def allow_native_pricing(self):
+        original_permission = self.frappe.has_permission.side_effect
+        self.frappe.has_permission.side_effect = lambda doctype, ptype, **kwargs: (
+            original_permission(doctype, ptype, **kwargs) or doctype in ("Item Price", "Price List")
+        )
+        self.frappe.db.get_single_value.side_effect = lambda doctype, _: (
+            1 if doctype == "Stock Settings" else "Standard Selling"
+        )
+        self.rows.update({"Price List": [{"name": "Standard Selling", "currency": "THB"},
+                                         {"name": "Special Selling", "currency": "USD"}],
+                          "Item Price": []})
+        self.related = {}
+        self.related_events = []
+        self.gateway.stock_item_price_native_supported = Mock(return_value=True)
+        self.fail_price_insert = None
+        self.price_readback_overrides = {}
+        self.native_price_duplicates = []
+        self.native_price_duplicate_names = []
+        for doctype in ("Item Price", "Price List"):
+            meta = Mock(issingle=0, is_submittable=0, istable=0)
+            meta.get_permlevel_access.return_value = [0]
+            meta.get_masked_fields.return_value = []
+            meta.get_field.side_effect = lambda _: SimpleNamespace(permlevel=0)
+            meta.fields = []
+            self.child_metas[doctype] = meta
+
+        def get_doc(doctype, name=None, **kwargs):
+            if isinstance(doctype, dict):
+                values = dict(doctype)
+                kind = values["doctype"]
+                doc_name = f"{kind}-1"
+                draft = self.doc(values)
+                draft.meta = self.child_metas[kind]
+                draft.precision.return_value = 2
+                draft.name = None
+                def duplicate_query():
+                    self.native_price_duplicate_names.append(draft.name)
+                    query = Mock()
+                    query.for_update.return_value.run.return_value = self.native_price_duplicates
+                    return query
+                draft.get_duplicate_price_query.side_effect = duplicate_query
+                def persist():
+                    self.related_events.append(kind)
+                    if self.fail_price_insert:
+                        raise self.fail_price_insert
+                    draft.name = doc_name
+                    saved = dict(values, name=doc_name, docstatus=0, selling=1, buying=0,
+                                 valid_from="2026-12-01", creation="2026-12-01 08:00:00")
+                    saved.update(self.price_readback_overrides)
+                    doc = self.doc(saved)
+                    doc.meta = self.child_metas[kind]
+                    self.related[kind, doc_name] = doc
+                    self.persisted_related[kind] = saved
+                    self.rows[kind].append(doc_name)
+
+                draft.insert.side_effect = persist
+                return draft
+            if doctype == "Price List":
+                currency = next((row["currency"] for row in self.rows["Price List"] if row["name"] == name), None)
+                return self.doc({"name": name, "currency": currency, "enabled": 1, "selling": 1})
+            if doctype == "Item Price":
+                if (doctype, name) not in self.related:
+                    raise Missing()
+                return self.related[doctype, name]
+            return self.get_doc(doctype, name, **kwargs)
+
+        self.frappe.get_doc.side_effect = get_doc
+        self.frappe.new_doc.side_effect = lambda doctype, **fields: (
+            self.draft if doctype == "Item" else get_doc(dict(fields, doctype=doctype))
+        )
+        self.persisted_related = {}
+        self.frappe.utils.today.return_value = "2026-12-01"
+        original_get_list = self.frappe.get_list.side_effect
+        self.excluded_price_names = []
+
+        def get_list(doctype, **kwargs):
+            rows = original_get_list(doctype, **kwargs)
+            if doctype == "Item Price":
+                identity = kwargs.get("filters", {}).get("name")
+                return [name for name in rows if name not in self.excluded_price_names
+                        and (identity is None or name == identity)]
+            return rows
+
+        self.frappe.get_list.side_effect = get_list
+
+    def native_payload(self, **overrides):
+        return dict({key: self.payload[key] for key in ("code", "name", "group", "uom")},
+                    **dict({"is_stock_item": True, "is_purchase_item": True, "is_sales_item": True,
+                            "has_batch_no": False, "has_expiry_date": False, "shelf_life_in_days": 0}, **overrides))
+
+    def native_status(self, item):
+        return inventory.stock_item_setup_status(self.gateway, {"item": item}, "token")
+
+    def test_unified_options_report_exact_native_defaults_without_changing_legacy(self):
+        self.values.update(is_stock_item=0, is_purchase_item=1, is_sales_item=1,
+                           has_batch_no=0, has_expiry_date=1, shelf_life_in_days=None)
+        legacy = inventory.stock_item_setup_options(self.gateway, {}, "token")
+        self.assertEqual(inventory.stock_item_setup_options(self.gateway, {"unified": True}, "token"),
+                         {**legacy, "batch_tracking_available": True, "item_defaults": {
+                             "is_stock_item": False, "is_purchase_item": True, "is_sales_item": True,
+                             "has_batch_no": False, "has_expiry_date": True, "shelf_life_in_days": 0,
+                         }})
+        self.assertEqual(inventory.stock_item_setup_options(self.gateway, {}, "token"), legacy)
+        for bad in ({"unified": 1}, {"unified": False}, {"unified": True, "extra": True}):
+            with self.assertRaises(Invalid):
+                inventory.stock_item_setup_options(self.gateway, bad, "token")
+
+    def test_native_sellable_item_without_purchase_or_price(self):
+        payload = self.native_payload(is_purchase_item=False, is_stock_item=False)
+        self.assertEqual(inventory.create_stock_item(self.gateway, payload, "token"), payload)
+        self.assertEqual({key: self.values[key] for key in (
+            "is_stock_item", "is_purchase_item", "is_sales_item", "opening_stock", "standard_rate",
+        )}, {"is_stock_item": 0, "is_purchase_item": 0, "is_sales_item": 1,
+             "opening_stock": 0, "standard_rate": 0})
+        self.assertEqual(self.native_status(payload), payload)
+        self.assertIsNone(self.native_status(dict(payload, is_sales_item=False)))
+        self.frappe.new_doc.assert_called_once_with("Item")
+        self.frappe.db.commit.assert_not_called()
+
+    def test_native_purchase_batch_accepts_native_shelf_life_without_automatic_batch(self):
+        payload = self.native_payload(is_sales_item=False, has_batch_no=True,
+                                      has_expiry_date=True, shelf_life_in_days=-2)
+        self.assertEqual(inventory.create_stock_item(self.gateway, payload, "token"), payload)
+        self.assertEqual(self.values["create_new_batch"], 0)
+        self.assertEqual(self.native_status(payload), payload)
+        self.assertIsNone(self.native_status(dict(payload, shelf_life_in_days=2)))
+
+    def test_native_hidden_shelf_life_is_forwarded_and_exact_readback_failure_rolls_back(self):
+        payload = self.native_payload(shelf_life_in_days=17, has_expiry_date=True)
+        def changed_insert():
+            self.insert()
+            self.saved.get.side_effect = dict(self.values, shelf_life_in_days=None).get
+        self.draft.insert.side_effect = changed_insert
+        with self.assertRaisesRegex(RuntimeError, "Native stock Item creation outcome unavailable"):
+            inventory.create_stock_item(self.gateway, payload, "token")
+        self.assertEqual((self.values["shelf_life_in_days"], self.values["has_expiry_date"]), (17, 1))
+        self.frappe.db.rollback.assert_called_once()
+
+    def test_price_options_offer_nondefault_selling_lists_for_item_without_sales_flag(self):
+        self.create()
+        self.allow_native_pricing()
+        self.assertEqual(inventory.stock_item_price_options(self.gateway, {"item_code": "SKU-1"}, "token"), {
+            "price_lists": self.rows["Price List"], "default_price_list": "Standard Selling",
+        })
+
+    def test_price_create_accepts_native_rate_and_reads_inserted_identity_despite_other_rows(self):
+        self.create()
+        self.allow_native_pricing()
+        self.rows["Item Price"] = ["existing-dated-or-party-price"]
+        payload = {"item_code": "SKU-1", "price_list": "Special Selling", "price_list_rate": -3.25}
+        snapshot = {**payload, "currency": "USD", "item_price": "Item Price-1"}
+        self.assertEqual(inventory.create_stock_item_price(self.gateway, payload, "token"), snapshot)
+        self.frappe.get_doc.assert_any_call("Item", "SKU-1", for_update=True)
+        self.frappe.get_doc.assert_any_call("Item Price", "Item Price-1", for_update=True)
+        self.assertEqual(self.native_price_duplicate_names, [""])
+        self.assertEqual(self.related_events, ["Item Price"])
+        self.draft.insert.assert_called_once_with()
+        self.draft.save.assert_not_called()
+        self.frappe.db.rollback.assert_not_called()
+
+    def test_price_create_preserves_rate_with_more_digits_than_display_precision(self):
+        self.create()
+        self.allow_native_pricing()
+        payload = {"item_code": "SKU-1", "price_list": "Special Selling", "price_list_rate": 3.123456789}
+        self.assertEqual(inventory.create_stock_item_price(self.gateway, payload, "token"),
+                         {**payload, "currency": "USD", "item_price": "Item Price-1"})
+        self.frappe.db.rollback.assert_not_called()
+
+    def test_price_create_defers_numeric_range_to_native_storage(self):
+        self.create()
+        self.allow_native_pricing()
+        self.fail_price_insert = Invalid("Native storage rejected rate")
+        payload = {"item_code": "SKU-1", "price_list": "Special Selling", "price_list_rate": 10**12}
+        with self.assertRaisesRegex(RuntimeError, "Native Item Price creation outcome unavailable"):
+            inventory.create_stock_item_price(self.gateway, payload, "token")
+        self.assertEqual(self.related_events, ["Item Price"])
+        self.frappe.db.rollback.assert_called_once()
+
+    def test_price_create_rejects_nonfinite_and_nonnumeric_values_before_insert(self):
+        self.create()
+        self.allow_native_pricing()
+        for rate in (float("inf"), float("-inf"), float("nan"), True, "3"):
+            with self.subTest(rate=rate), self.assertRaises(Invalid):
+                inventory.create_stock_item_price(self.gateway, {
+                    "item_code": "SKU-1", "price_list": "Special Selling", "price_list_rate": rate,
+                }, "token")
+        self.assertEqual(self.related_events, [])
+
+    def test_price_status_checks_exact_generic_scope_and_never_writes(self):
+        self.create()
+        self.allow_native_pricing()
+        payload = {"item_code": "SKU-1", "price_list": "Special Selling", "price_list_rate": 0}
+        snapshot = inventory.create_stock_item_price(self.gateway, payload, "token")
+        self.assertEqual(inventory.stock_item_price_status(self.gateway, payload, "token"), snapshot)
+        price = self.persisted_related["Item Price"]
+        for field, value in (("customer", "Customer"), ("supplier", "Supplier"), ("batch_no", "Lot"),
+                             ("uom", "Unit"), ("valid_from", "2026-11-01"), ("valid_upto", "2026-12-31")):
+            with self.subTest(field=field), patch.dict(price, {field: value}):
+                self.assertIsNone(inventory.stock_item_price_status(self.gateway, payload, "token"))
+        self.rows["Item Price"] = []
+        self.assertIsNone(inventory.stock_item_price_status(self.gateway, payload, "token"))
+        self.assertEqual(self.related_events, ["Item Price"])
+        self.frappe.db.rollback.assert_not_called()
+
+    def test_price_failure_does_not_retry_or_change_existing_item(self):
+        self.create()
+        self.allow_native_pricing()
+        self.fail_price_insert = Duplicate()
+        payload = {"item_code": "SKU-1", "price_list": "Special Selling", "price_list_rate": 3}
+        with self.assertRaisesRegex(RuntimeError, "Native Item Price creation outcome unavailable"):
+            inventory.create_stock_item_price(self.gateway, payload, "token")
+        self.assertEqual(self.status(), self.payload)
+        self.assertEqual(self.related_events, ["Item Price"])
+        self.draft.insert.assert_called_once_with()
+        self.draft.save.assert_not_called()
+        self.frappe.db.rollback.assert_called_once()
+
+    def test_current_native_price_duplicate_check_rejects_different_rate_before_dispatch(self):
+        self.create()
+        self.allow_native_pricing()
+        self.native_price_duplicates = [{"price_list_rate": 3}]
+        payload = {"item_code": "SKU-1", "price_list": "Special Selling", "price_list_rate": 4}
+        with self.assertRaisesRegex(Invalid, r"^An Item Price already exists for this scope\.$"):
+            inventory.create_stock_item_price(self.gateway, payload, "token")
+        self.frappe.get_doc.assert_any_call("Item", "SKU-1", for_update=True)
+        self.assertEqual(self.native_price_duplicate_names, [""])
+        self.assertEqual(self.related_events, [])
+        self.assertEqual(self.status(), self.payload)
+        self.draft.save.assert_not_called()
+        self.frappe.db.rollback.assert_not_called()
+
+    def test_price_readback_mismatch_is_uncertain_and_rolls_back_only_price(self):
+        self.create()
+        self.allow_native_pricing()
+        self.price_readback_overrides["currency"] = "THB"
+        payload = {"item_code": "SKU-1", "price_list": "Special Selling", "price_list_rate": 3}
+        with self.assertRaisesRegex(RuntimeError, "Native Item Price creation outcome unavailable"):
+            inventory.create_stock_item_price(self.gateway, payload, "token")
+        self.assertEqual(self.status(), self.payload)
+        self.frappe.db.rollback.assert_called_once()
+
+    def test_price_readback_requires_inserted_identity_in_native_query_scope(self):
+        self.create()
+        self.allow_native_pricing()
+        self.excluded_price_names = ["Item Price-1"]
+        payload = {"item_code": "SKU-1", "price_list": "Special Selling", "price_list_rate": 3}
+        with self.assertRaisesRegex(RuntimeError, "Native Item Price creation outcome unavailable"):
+            inventory.create_stock_item_price(self.gateway, payload, "token")
+        self.assertEqual(self.status(), self.payload)
+        self.frappe.db.rollback.assert_called_once()
+
+    def test_native_item_rejects_preset_and_bad_field_types_before_insert(self):
+        for bad in (dict(self.native_payload(), selling=None), dict(self.native_payload(), purpose="internal"),
+                    dict(self.native_payload(), medication=None), self.native_payload(is_stock_item=1),
+                    self.native_payload(shelf_life_in_days=True)):
+            with self.subTest(bad=bad), self.assertRaises(Invalid):
+                inventory.create_stock_item(self.gateway, bad, "token")
+        self.draft.insert.assert_not_called()
+
+    def test_native_options_and_create_fail_closed_on_incompatible_unexposed_default(self):
+        self.values.update(is_stock_item=1, is_purchase_item=1, is_sales_item=1, has_batch_no=1,
+                           has_expiry_date=0, create_new_batch=1)
+        options = inventory.stock_item_setup_options(self.gateway, {"unified": True}, "token")
+        self.assertFalse(options["can_create"])
+        self.assertTrue(options["item_defaults"]["has_batch_no"])
+        with self.assertRaises(Denied):
+            inventory.create_stock_item(self.gateway, self.native_payload(has_batch_no=True), "token")
+        self.assertEqual(self.values["create_new_batch"], 1)
+        self.draft.insert.assert_not_called()
+
+    def test_exact_native_validation_rejects_only_after_rollback_and_authoritative_miss(self):
+        payload = self.native_payload(has_batch_no=True)
+        self.draft.insert.side_effect = Invalid("Raw controller text")
+        with self.assertRaisesRegex(Invalid, "^Native Item validation rejected the submitted fields\\.$"):
+            inventory.create_stock_item(self.gateway, payload, "token")
+        self.frappe.db.rollback.assert_called_once()
+        self.frappe.db.rollback.side_effect = RuntimeError("rollback unavailable")
+        with self.assertRaisesRegex(RuntimeError, "Native stock Item creation outcome unavailable"):
+            inventory.create_stock_item(self.gateway, payload, "token")
+        self.frappe.db.rollback.side_effect = None
+        self.frappe.permissions.get_role_permissions.return_value = {"read": 1, "if_owner": {"read": 1}}
+        with self.assertRaisesRegex(RuntimeError, "Native stock Item creation outcome unavailable"):
+            inventory.create_stock_item(self.gateway, payload, "token")
 
     def test_options_require_strict_workspace_csrf_and_explicit_enable(self):
         self.assertEqual(inventory.stock_item_setup_options(self.gateway, {}, "token"),

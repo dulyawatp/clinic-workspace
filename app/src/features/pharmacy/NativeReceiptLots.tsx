@@ -13,12 +13,15 @@ type LotLookup = (query: string, signal: AbortSignal) => Promise<LotSearchPage>;
 type Props = {
   value: LotWorkingCopy; onChange: (value: LotWorkingCopy) => void;
   stockUnit: string; receiveUnit: string; factor: number;
-  search: LotLookup; readOnly?: boolean; disabled?: boolean; onPicking?: (open: boolean) => void;
+  search: LotLookup; exactLookup?: boolean; readOnly?: boolean; disabled?: boolean; onPicking?: (open: boolean) => void;
+  inlineActions?: boolean;
+  unsaved?: boolean;
   editMode?: "fixedReceived" | "quantitiesOnly";
   master?: {
     readPolicy: (signal: AbortSignal) => Promise<ReceiptBatchCreationPolicy | undefined>;
-    create: (policy: ReceiptBatchCreationPolicy, choose: (lot: ReceiptLotChoice) => boolean, close: () => void) => ReactNode;
-    details: (lot: ReceiptLotChoice, close: () => void) => ReactNode;
+    create: (policy: ReceiptBatchCreationPolicy, choose: (lot: ReceiptLotChoice) => boolean, close: () => void,
+      initialBatchId?: string) => ReactNode;
+    details?: (lot: ReceiptLotChoice, close: () => void) => ReactNode;
   };
 };
 
@@ -29,6 +32,11 @@ function equal(a: number, b: number) {
 function assigned(rows: LotAllocation[]) {
   return rows.reduce((sum, row) => sum + (positive(Number(row.qty)) ? Number(row.qty) : 0), 0);
 }
+export function remainingReceiptLots({ received, rows }: LotWorkingCopy, factor: number) {
+  const total = assigned(rows);
+  const required = received * factor;
+  return equal(total, required) ? 0 : required - total;
+}
 export function canSaveReceiptLots(value: LotWorkingCopy, factor: number) {
   return positive(factor) && positive(value.received) && value.rows.length > 0 && value.rows.length <= MAX_RECEIPT_LOTS &&
     new Set(value.rows.map((row) => row.lot.trim())).size === value.rows.length &&
@@ -36,8 +44,33 @@ export function canSaveReceiptLots(value: LotWorkingCopy, factor: number) {
     equal(assigned(value.rows), value.received * factor);
 }
 
+export function ReceiptLotProgress({ value, factor, stockUnit, receiveUnit, readOnly, unsaved, action }: {
+  value: LotWorkingCopy; factor: number; stockUnit: string; receiveUnit: string; readOnly?: boolean; unsaved?: boolean;
+  action?: ReactNode;
+}) {
+  const { t, i18n } = useTranslation();
+  const copy = (key: string, data?: Record<string, string>) => t(`receiptLots.${key}`, data);
+  if (!positive(factor)) return <div className="receipt-lots__progress">
+    <p className="pc-note">{copy("conversionUnknown")}</p>{action}
+  </div>;
+  const total = assigned(value.rows);
+  const required = value.received * factor;
+  const remaining = remainingReceiptLots(value, factor);
+  const format = new Intl.NumberFormat(i18n.language, { maximumSignificantDigits: 14 });
+  const unit = stockUnit;
+  const summary = <div className="receipt-lots__summary" role="status">
+      <strong>{copy("assigned", { unit, assigned: format.format(total), required: format.format(required) })}</strong>
+      {remaining !== 0 && !readOnly && <span>{copy(remaining > 0 ? "remaining" : "over",
+        { unit, qty: format.format(Math.abs(remaining)) })}</span>}
+      {(factor !== 1 || receiveUnit !== stockUnit) &&
+        <span>{copy("conversion", { unit, receiveUnit, factor: format.format(factor) })}</span>}
+      {unsaved && <span>{copy("unsaved")}</span>}
+    </div>;
+  return action ? <div className="receipt-lots__progress">{summary}{action}</div> : summary;
+}
+
 export function NativeReceiptLots({ value, onChange, stockUnit, receiveUnit, factor, search, readOnly, disabled,
-  master, onPicking, editMode }: Props) {
+  exactLookup, master, onPicking, editMode, inlineActions, unsaved }: Props) {
   const { t, i18n } = useTranslation();
   const copy = (key: string, data?: Record<string, string>) => t(`receiptLots.${key}`, data);
   const id = useId();
@@ -79,9 +112,8 @@ export function NativeReceiptLots({ value, onChange, stockUnit, receiveUnit, fac
   const editable = canChange && !masterView;
   const canChoose = !readOnly && editMode !== "quantitiesOnly";
   const limit = value.rows.length >= MAX_RECEIPT_LOTS;
-  const required = value.received * factor;
   const total = assigned(value.rows);
-  const remaining = equal(total, required) ? 0 : required - total;
+  const remaining = remainingReceiptLots(value, factor);
   const format = new Intl.NumberFormat(i18n.language, { maximumSignificantDigits: 14 });
   const qty = (n: number) => format.format(n);
   const shown = (n: number) => String(Number(n.toPrecision(16)));
@@ -98,12 +130,14 @@ export function NativeReceiptLots({ value, onChange, stockUnit, receiveUnit, fac
     update(value.rows.map((row) => row.key === key ? next : row));
   }
   function nextKey() { return Math.max(0, removed?.row.key ?? 0, ...value.rows.map((row) => row.key)) + 1; }
-  function resetSearch() {
+  function resetSearch(clearQuery = true) {
     request.current?.abort();
-    setQuery(""); setResults(undefined); setLookup(undefined);
+    if (clearQuery) setQuery("");
+    setResults(undefined); setLookup(undefined);
   }
   function open(key?: number) {
-    resetSearch(); setReplacing(key); setMasterView(undefined); setAdding(true); setCreationPolicy(undefined);
+    resetSearch(!exactLookup || key !== replacing);
+    setReplacing(key); setMasterView(undefined); setAdding(true); setCreationPolicy(undefined);
     policyRequest.current?.abort();
     if (master) {
       const controller = new AbortController();
@@ -112,7 +146,7 @@ export function NativeReceiptLots({ value, onChange, stockUnit, receiveUnit, fac
         if (!controller.signal.aborted) setCreationPolicy(policy);
       }).catch(() => { /* Batch create is unavailable; lot selection is independent. */ });
     }
-    void find("");
+    if (!exactLookup) void find("");
     if (adding) searchField.current?.focus();
   }
   function choose(choice: ReceiptLotChoice) {
@@ -142,19 +176,26 @@ export function NativeReceiptLots({ value, onChange, stockUnit, receiveUnit, fac
       if (!controller.signal.aborted) setLookup("failed");
     }
   }
+  const completeMiss = results && !results.hasMore && !results.mayHaveMore && !results.choices.length;
+  const addLot = canChoose && <span ref={add}><Button disabled={!editable || limit} onClick={() => open()}>
+    {copy(inlineActions && value.rows.length ? "addAnother" : "add")}
+  </Button></span>;
+  const recount = !readOnly && canReduce && (reduce ?
+    <div className="receipt-lots__actions">
+      <span>{copy("reduceCheck", { qty: qty(total / factor), unit: receiveUnit })}</span>
+      <Button disabled={!editable} onClick={() => { update(value.rows, total / factor); focusAdd(); }}>{copy("reduceConfirm")}</Button>
+      <Button variant="ghost" onClick={() => setReduce(false)}>{t("action.cancel")}</Button>
+    </div> :
+    <div><Button variant="ghost" disabled={!editable} onClick={() => setReduce(true)}>
+      {copy("reduce", { qty: qty(total / factor), unit: receiveUnit })}
+    </Button></div>);
   return <section ref={section} className="receipt-lots" aria-labelledby={`${id}-title`}>
     <div className="receipt-lots__heading">
       <h3 id={`${id}-title`}>{copy("title")}</h3>
-      {canChoose && <span ref={add}><Button disabled={!editable || limit} onClick={() => open()}>{copy("add")}</Button></span>}
+      {!inlineActions && addLot}
     </div>
     {canChoose && limit && <p className="pc-note">{copy("allocationLimit", { count: String(MAX_RECEIPT_LOTS) })}</p>}
-    {positive(factor) ? <div className="receipt-lots__summary" role="status">
-      <strong>{copy("assigned", { ...units, assigned: qty(total), required: qty(required) })}</strong>
-      {remaining !== 0 && !readOnly && <span>{copy(remaining > 0 ? "remaining" : "over",
-        { ...units, qty: qty(Math.abs(remaining)) })}</span>}
-      {(factor !== 1 || receiveUnit !== stockUnit) &&
-        <span>{copy("conversion", { ...units, receiveUnit, factor: qty(factor) })}</span>}
-    </div> : <p className="pc-note">{copy("conversionUnknown")}</p>}
+    <ReceiptLotProgress {...{ value, factor, stockUnit, receiveUnit, readOnly, unsaved }} action={inlineActions && addLot} />
     {value.rows.length > 0 && <ul className="receipt-lots__rows" aria-label={copy("title")}>
       {value.rows.map((row, index) => {
         const itemId = `${id}-${row.key}`;
@@ -199,24 +240,19 @@ export function NativeReceiptLots({ value, onChange, stockUnit, receiveUnit, fac
         focusAdd();
       }}>{copy("undo")}</Button>
     </div>}
-    {!readOnly && canReduce && (reduce ?
-      <div className="receipt-lots__actions">
-        <span>{copy("reduceCheck", { qty: qty(total / factor), unit: receiveUnit })}</span>
-        <Button disabled={!editable} onClick={() => { update(value.rows, total / factor); focusAdd(); }}>{copy("reduceConfirm")}</Button>
-        <Button variant="ghost" onClick={() => setReduce(false)}>{t("action.cancel")}</Button>
-      </div> :
-      <div><Button variant="ghost" disabled={!editable} onClick={() => setReduce(true)}>
-        {copy("reduce", { qty: qty(total / factor), unit: receiveUnit })}
-      </Button></div>)}
+    {!inlineActions && recount}
     {canChoose && adding && master && masterView === "create" && creationPolicy?.current() &&
-      master.create(creationPolicy, choose, () => setMasterView(undefined))}
-    {canChoose && adding && master && masterView && masterView !== "create" && master.details(masterView, () => {
+       master.create(creationPolicy, choose, () => {
+         if (exactLookup) resetSearch(false);
+         setMasterView(undefined);
+       }, exactLookup ? query.trim() : undefined)}
+     {canChoose && adding && masterView && masterView !== "create" && master?.details?.(masterView, () => {
       setMasterView(undefined); void find(query);
     })}
     {canChoose && adding && !masterView && <fieldset className="receipt-lots__picker" disabled={!editable}>
       <legend>{copy(replacing === undefined ? "add" : "changeLot")}</legend>
         <label className="pc-field">
-          <span className="pc-field__label">{copy("find")}</span>
+           <span className="pc-field__label">{copy(exactLookup ? "printedId" : "find")}</span>
           <input type="search" ref={searchField} maxLength={140} value={query}
             onKeyDown={(event) => { if (event.key === "Enter") { event.preventDefault(); if (query.trim()) void find(query); } }}
             onChange={(event) => {
@@ -225,8 +261,8 @@ export function NativeReceiptLots({ value, onChange, stockUnit, receiveUnit, fac
         </label>
         <div className="pc-row">
           <Button disabled={!query.trim() || lookup === "loading"} onClick={() => { void find(query); }}>{copy("search")}</Button>
-          {master && creationPolicy?.current() &&
-            <Button variant="ghost" onClick={() => setMasterView("create")}>{copy("newLot")}</Button>}
+           {master && creationPolicy?.current() && (!exactLookup || completeMiss) &&
+             <Button variant={exactLookup ? "secondary" : "ghost"} onClick={() => setMasterView("create")}>{copy("newLot")}</Button>}
         </div>
         {lookup && <p role={lookup === "failed" ? "alert" : "status"} className="pc-note">{copy(lookup)}</p>}
         {results && results.choices.length > 0 && <ul className="receipt-item-results" aria-label={copy("results")}>
@@ -234,17 +270,17 @@ export function NativeReceiptLots({ value, onChange, stockUnit, receiveUnit, fac
             <Button disabled={value.rows.some((row) => row.key !== replacing && row.lot === choice.lot)} onClick={() => choose(choice)}>
               <bdi>{choice.lot}</bdi>{" · "}{expiryText(choice.expiry)}
             </Button>
-            {master && <Button variant="ghost" aria-label={copy("detailsFor", { lot: choice.lot })}
+             {master?.details && <Button variant="ghost" aria-label={copy("detailsFor", { lot: choice.lot })}
               onClick={() => setMasterView(choice)}>{copy("details")}</Button>}
           </li>)}
         </ul>}
         {results && (results.hasMore || results.mayHaveMore) &&
           <p role="status" className="pc-note">{copy(results.hasMore ? "narrow" : "partial")}</p>}
-        {results && !results.hasMore && !results.mayHaveMore && !results.choices.length &&
-          <p role="status" className="pc-note">{copy("noResults")}</p>}
+         {completeMiss && <p role="status" className="pc-note">{copy(exactLookup ? "noSelectableMatch" : "noResults")}</p>}
       <div><Button variant="ghost" onClick={() => {
-        policyRequest.current?.abort(); setAdding(false); resetSearch(); focusAdd();
+         policyRequest.current?.abort(); setAdding(false); resetSearch(!exactLookup); focusAdd();
       }}>{copy("closePicker")}</Button></div>
-    </fieldset>}
+     </fieldset>}
+    {inlineActions && recount}
   </section>;
 }

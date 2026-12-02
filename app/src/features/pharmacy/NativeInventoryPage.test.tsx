@@ -1,3 +1,4 @@
+import { webcrypto } from "node:crypto";
 import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { http, HttpResponse } from "msw";
@@ -46,7 +47,7 @@ beforeEach(() => {
   vi.stubEnv("VITE_CLINIC_NATIVE", "1");
   server.use(http.get(NATIVE_BOOTSTRAP, () => nativeSession("PHA")),
     http.post("/api/method/clinic_ui.api.inventory.stock_item_setup_options", () => HttpResponse.json({
-      message: { item_groups: [], uoms: [], can_create: false },
+      message: { item_groups: [], uoms: [], can_create: false, item_defaults: null, batch_tracking_available: false },
     })));
 });
 
@@ -82,45 +83,58 @@ function enrolledPharmacy() {
   }));
 }
 
-it("opens stock setup only after authorized options and restores focus when closed", async () => {
+it("shows only one product setup after authorized options resolve, and restores focus when closed", async () => {
   const restore = installDialogMethods();
   try {
     enrolledPharmacy();
     rows("Item", []);
-    server.use(http.post(`${productAPI}stock_item_setup_options`, () => HttpResponse.json({
-      message: { item_groups: ["Supplies"], uoms: ["Box"], can_create: true },
-    })));
+    let release!: () => void;
+    const delayed = new Promise<void>((resolve) => { release = resolve; });
+    const requested = vi.fn();
+    server.use(http.post(`${productAPI}stock_item_setup_options`, async ({ request }) => {
+      requested(await request.json());
+      await delayed;
+      return HttpResponse.json({ message: { item_groups: ["Supplies"], uoms: ["Box"], can_create: true,
+        item_defaults: { is_stock_item: true, is_purchase_item: false, is_sales_item: true, has_batch_no: false,
+          has_expiry_date: false, shelf_life_in_days: 0 }, batch_tracking_available: true } });
+    }));
     open(ROUTES.pharmacyItems);
-    const trigger = await screen.findByRole("button", { name: "New stock item" });
+    await waitFor(() => expect(requested).toHaveBeenCalledOnce());
+    expect(screen.queryByRole("button", { name: "Set up product" })).not.toBeInTheDocument();
+    release();
+    const trigger = await screen.findByRole("button", { name: "Set up product" });
+    expect(requested).toHaveBeenCalledExactlyOnceWith({ unified: true });
+    expect(screen.getAllByRole("button", { name: "Set up product" })).toHaveLength(1);
+    expect(screen.queryByRole("button", { name: "New stock item" })).not.toBeInTheDocument();
     const user = userEvent.setup();
     await user.click(trigger);
-    const dialog = within(screen.getByRole("dialog", { name: "New stock item" }));
-    expect(dialog.getByLabelText("Ordinary")).toBeChecked();
+    const dialog = within(screen.getByRole("dialog", { name: "Set up product" }));
+    expect(dialog.queryByLabelText("Product use")).not.toBeInTheDocument();
+    expect(dialog.getByLabelText("Maintain Stock")).toBeChecked();
+    expect(dialog.getByLabelText("Allow Purchase")).not.toBeChecked();
+    expect(dialog.getByLabelText("Allow Sales")).toBeChecked();
     expect(dialog.queryByLabelText(/selling price/i)).not.toBeInTheDocument();
     await user.click(dialog.getByRole("button", { name: "Close" }));
     expect(trigger).toHaveFocus();
   } finally { restore(); }
 });
 
-it("does not expose stock setup when native create is denied", async () => {
+it("exposes no setup action when unified create is denied", async () => {
   enrolledPharmacy();
   rows("Item", []);
   const checked = vi.fn();
   server.use(http.post(`${productAPI}stock_item_setup_options`, () => {
     checked();
-    return HttpResponse.json({ message: { item_groups: ["Supplies"], uoms: ["Box"], can_create: false } });
+    return HttpResponse.json({ message: { item_groups: ["Supplies"], uoms: ["Box"], can_create: false,
+      item_defaults: null, batch_tracking_available: false } });
   }));
   open(ROUTES.pharmacyItems);
   await waitFor(() => expect(checked).toHaveBeenCalledOnce());
+  expect(screen.queryByRole("button", { name: "Set up product" })).not.toBeInTheDocument();
   expect(screen.queryByRole("button", { name: "New stock item" })).not.toBeInTheDocument();
 });
 
-const productOptions = {
-  price_list: "Clinic selling", currency: "THB", item_groups: ["Supplies"], uoms: ["Box", "mg"],
-  medication_classes: ["Pain relief"], dosage_forms: ["Tablet"],
-};
-const product = { code: "TEST-SUPPLY", name: "Fictional supply", group: "Supplies", uom: "Box",
-  price_list: "Clinic selling", rate: 19.125 };
+const product = { code: "TEST-SUPPLY", name: "Fictional supply", group: "Supplies", uom: "Box" };
 const persistedItem = {
   code: product.code, name: "Saved fictional supply", group: "Supplies", uom: "Box",
   version: "saved-v1", can_edit_item: true, item_groups: ["Supplies", "Dressings"],
@@ -128,68 +142,48 @@ const persistedItem = {
   prices: [{ id: "PRICE-SELL", version: "price-v1", price_list: "Clinic selling", currency: "THB", uom: "Box",
     rate: 20, can_edit: true, selling: true, buying: false, valid_from: "2026-11-01", valid_upto: "2026-11-30" }],
 };
-async function productForm(user: ReturnType<typeof userEvent.setup>) {
-  await user.click(await screen.findByRole("button", { name: "Set up product" }));
-  const dialog = within(screen.getByRole("dialog", { name: "Set up product" }));
-  await user.type(await dialog.findByLabelText("Product code"), product.code);
-  await user.type(dialog.getByLabelText("Product name"), product.name);
-  await user.selectOptions(dialog.getByLabelText("Product group"), product.group);
-  await user.selectOptions(dialog.getByLabelText("Stock unit"), product.uom);
-  await user.type(dialog.getByLabelText("Selling price per stock unit"), String(product.rate));
-  expect(dialog.getByText("THB per Box")).toBeVisible();
-  return dialog;
-}
 
-it.each([false, true])("creates a product without sending stock (%s medication)", async (isMedication) => {
+it("adds a selling price later from the existing linked prices view", async () => {
   const restore = installDialogMethods();
-  const reads = vi.fn();
-  const post = vi.fn();
   try {
+    vi.stubGlobal("crypto", webcrypto);
+    enrolledPharmacy();
+    let added = false;
+    const price = { item_code: product.code, price_list: "Clinic selling", price_list_rate: -2 };
+    const write = vi.fn();
+    rows("Item", [{ name: product.code, item_code: product.code, item_name: product.name, stock_uom: product.uom,
+      is_stock_item: 1, disabled: 0, has_batch_no: 0 }]);
     server.use(
-      http.get("/api/resource/Item", () => { reads(); return HttpResponse.json({ data: [] }); }),
-      http.get(`${productAPI}product_setup_options`, ({ request }) => {
-        expect(new URL(request.url).search).toBe("");
-        return HttpResponse.json({ message: isMedication ? productOptions :
-          { ...productOptions, medication_classes: [], dosage_forms: [] } });
+      http.post(`${productAPI}product_detail`, () => HttpResponse.json({
+        message: { ...persistedItem, prices: added ? persistedItem.prices : [] },
+      })),
+      http.post(`${productAPI}stock_item_price_options`, async ({ request }) => {
+        expect(await request.json()).toEqual({ item_code: product.code });
+        return HttpResponse.json({ message: { price_lists: [{ name: price.price_list, currency: "THB" }], default_price_list: null } });
       }),
-      http.post(`${productAPI}create_product`, async ({ request }) => {
-        expect(request.headers.get("X-Frappe-CSRF-Token")).toBe("native-csrf");
-        post(await request.json());
-        return HttpResponse.json({ message: {
-          item_code: product.code, medication: isMedication ? "MED-1" : null, item_price: "PRICE-1",
-        } });
-      }),
-      http.post(`${productAPI}product_detail`, async ({ request }) => {
-        expect(await request.json()).toEqual({ code: product.code });
-        return HttpResponse.json({ message: persistedItem });
+      http.post(`${productAPI}create_stock_item_price`, async ({ request }) => {
+        write(await request.json());
+        added = true;
+        return HttpResponse.json({ message: { ...price, item_price: "PRICE-SELL", currency: "THB" } });
       }),
     );
     open(ROUTES.pharmacyItems);
     const user = userEvent.setup();
-    const dialog = await productForm(user);
-    const toggle = dialog.getByRole("checkbox", { name: /orderable as a medication/ });
-    if (isMedication) {
-      await user.click(toggle);
-      await user.selectOptions(dialog.getByLabelText("Medication class"), "Pain relief");
-      await user.type(dialog.getByLabelText("Strength"), "250");
-      await user.selectOptions(dialog.getByLabelText("Strength unit"), "mg");
-      await user.selectOptions(dialog.getByLabelText("Dosage form"), "Tablet");
-    } else expect(toggle).toBeDisabled();
-    expect(dialog.queryByLabelText(/opening stock|quantity|warehouse/i)).not.toBeInTheDocument();
-    await user.click(dialog.getByRole("button", { name: "Create product" }));
-    expect(await dialog.findByText("Product TEST-SUPPLY created.")).toBeVisible();
-    expect(dialog.getByRole("button", { name: "Edit item" })).toBeVisible();
-    expect(post).toHaveBeenCalledExactlyOnceWith({
-      ...product, is_medication: isMedication,
-      ...(isMedication && { medication_class: "Pain relief", strength: 250, strength_uom: "mg", dosage_form: "Tablet" }),
-    });
-    await waitFor(() => expect(reads).toHaveBeenCalledTimes(2));
-    await user.click(dialog.getByRole("button", { name: "Edit item" }));
-    const editor = within(await screen.findByRole("dialog", { name: "Edit item" }));
-    expect(await editor.findByLabelText("Product name")).toHaveValue(persistedItem.name);
-    expect(editor.getByText(product.code)).toBeVisible();
-    expect(editor.getByRole("button", { name: "Open price PRICE-SELL" })).toBeVisible();
-  } finally { restore(); }
+    await user.click(await screen.findByRole("button", { name: "Edit item TEST-SUPPLY" }));
+    const editor = within(screen.getByRole("dialog", { name: "Edit item" }));
+    const name = await editor.findByLabelText("Product name");
+    await user.clear(name);
+    await user.type(name, "Unsaved item edit");
+    await user.click(await editor.findByRole("button", { name: "Add selling price" }));
+    expect(editor.getByLabelText("Price List")).toHaveValue("");
+    expect(editor.getByLabelText("Price List")).toHaveFocus();
+    await user.selectOptions(editor.getByLabelText("Price List"), price.price_list);
+    await user.type(editor.getByLabelText("Rate"), "-2");
+    await user.click(editor.getByRole("button", { name: "Save selling price" }));
+    expect(await editor.findByRole("button", { name: "Open price PRICE-SELL" })).toBeVisible();
+    expect(name).toHaveValue("Unsaved item edit");
+    expect(write).toHaveBeenCalledExactlyOnceWith(price);
+  } finally { restore(); vi.unstubAllGlobals(); }
 });
 
 it.each(["saved", "stale", "unknown", "rejected"] as const)("edits the same existing SKU without a price projection (%s)", async (outcome) => {
@@ -331,92 +325,6 @@ it.each(["saved", "stale", "unknown"] as const)("saves only the selected linked 
     restore();
     for (const key of Object.keys(localStorage).filter((key) => key.startsWith("clinic.product-edit.pending."))) localStorage.removeItem(key);
   }
-});
-
-it.each(["conflict", "unknown", "wrong receipt"] as const)("does not overwrite or replay after %s", async (outcome) => {
-  const restore = installDialogMethods();
-  const post = vi.fn(() => outcome === "conflict" ? new HttpResponse(null, { status: 409 }) :
-    outcome === "unknown" ? HttpResponse.error() :
-      HttpResponse.json({ message: { item_code: "OTHER", medication: null, item_price: "PRICE-1" } }));
-  try {
-    server.use(
-      http.get("/api/resource/Item", ({ request }) => HttpResponse.json({ data:
-        new URL(request.url).searchParams.get("filters") === JSON.stringify({ item_code: product.code })
-          ? [{ item_code: product.code, item_name: "Existing product", stock_uom: "Box" }] : [],
-      })),
-      http.get(`${productAPI}product_setup_options`, () => HttpResponse.json({ message: productOptions })),
-      http.post(`${productAPI}create_product`, post),
-    );
-    const page = open(ROUTES.pharmacyItems);
-    const user = userEvent.setup();
-    const dialog = await productForm(user);
-    await user.click(dialog.getByRole("button", { name: "Create product" }));
-    const message = outcome === "conflict" ? /already exists/ : /couldn’t be confirmed/;
-    expect(await dialog.findByText(message)).toBeVisible();
-    await user.click(dialog.getByRole("button", { name: "Check catalog" }));
-    expect(await dialog.findByText("Catalog match: TEST-SUPPLY · Existing product (Box).")).toBeVisible();
-    expect(dialog.getByRole("button", { name: "Create product" })).toBeDisabled();
-    expect(dialog.queryByText("Product TEST-SUPPLY created.")).not.toBeInTheDocument();
-    if (outcome !== "conflict") {
-      page.unmount();
-      open(ROUTES.pharmacyItems);
-      const again = await productForm(user);
-      await user.click(again.getByRole("button", { name: "Create product" }));
-      expect(await again.findByText(message)).toBeVisible();
-    }
-    expect(post).toHaveBeenCalledTimes(1);
-  } finally {
-    restore();
-    for (const key of Object.keys(localStorage).filter((key) => key.startsWith("clinic.product-setup.pending."))) {
-      localStorage.removeItem(key);
-    }
-  }
-});
-
-it("never enables the form when live setup options deny access", async () => {
-  const restore = installDialogMethods();
-  const post = vi.fn();
-  try {
-    rows("Item", []);
-    server.use(
-      http.get(`${productAPI}product_setup_options`, () => new HttpResponse(null, { status: 403 })),
-      http.post(`${productAPI}create_product`, post),
-    );
-    open(ROUTES.pharmacyItems);
-    await userEvent.setup().click(await screen.findByRole("button", { name: "Set up product" }));
-    expect(await screen.findByText("You don’t have access to set up products here.")).toBeVisible();
-    expect(screen.queryByRole("button", { name: "Create product" })).not.toBeInTheDocument();
-    expect(post).not.toHaveBeenCalled();
-  } finally { restore(); }
-});
-
-it("blocks a zero price and retains the form when native create denies access", async () => {
-  const restore = installDialogMethods();
-  const post = vi.fn(() => new HttpResponse(null, { status: 403 }));
-  try {
-    rows("Item", []);
-    server.use(
-      http.get(`${productAPI}product_setup_options`, () => HttpResponse.json({ message: productOptions })),
-      http.post(`${productAPI}create_product`, post),
-    );
-    open(ROUTES.pharmacyItems);
-    const user = userEvent.setup();
-    const dialog = await productForm(user);
-    const rate = dialog.getByLabelText("Selling price per stock unit");
-    const create = dialog.getByRole("button", { name: "Create product" });
-    await user.clear(rate);
-    await user.type(rate, "0");
-    await user.click(create);
-    expect(dialog.getByRole("alert")).toHaveTextContent(/price and strength greater than zero/);
-    expect(post).not.toHaveBeenCalled();
-    await user.clear(rate);
-    await user.type(rate, String(product.rate));
-    await user.click(create);
-    expect(await dialog.findByText("You don’t have access to set up products here.")).toBeVisible();
-    expect(dialog.getByLabelText("Product code")).toHaveValue(product.code);
-    expect(create).toBeDisabled();
-    expect(post).toHaveBeenCalledTimes(1);
-  } finally { restore(); }
 });
 
 it.each([

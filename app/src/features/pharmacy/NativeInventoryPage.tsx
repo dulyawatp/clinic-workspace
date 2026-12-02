@@ -11,7 +11,6 @@ import {
   type InventoryRows,
   readNativeInventory,
 } from "../../transport/native/inventory-read";
-import { ProductSetup } from "./ProductSetup";
 import { ProductEditor } from "./ProductEditor";
 import { NativeStockItemSetup, useStockItemSetupAuthority } from "./NativeStockItemSetup";
 
@@ -26,7 +25,7 @@ export function NativeInventoryPage({
   const stockAuthority = useStockItemSetupAuthority(kind === "items");
   const [stockSetup, setStockSetup] = useState<typeof stockAuthority>();
   const [stockRevision, setStockRevision] = useState(0);
-  const stockTrigger = stockAuthority && <Button onClick={() => {
+  const stockTrigger = stockAuthority && <Button variant="primary" onClick={() => {
     if (stockAuthority.current()) setStockSetup(stockAuthority);
   }}>{t("stockItemSetup.action")}</Button>;
   return (
@@ -71,8 +70,7 @@ function InventoryView({ kind, stockRevision, stockTrigger }: {
 }) {
   const { t } = useTranslation();
   const { session } = useSession();
-  const canOpenSetup = session?.mode === "live" && session.user.roles.includes("PHA");
-  const [setup, setSetup] = useState(false);
+  const canEdit = session?.mode === "live" && session.user.roles.includes("PHA");
   const [editCode, setEditCode] = useState<string>();
   const [catalogRevision, setCatalogRevision] = useState(0);
   const col = (key: string, align?: "end"): TableColumn => ({
@@ -91,10 +89,7 @@ function InventoryView({ kind, stockRevision, stockTrigger }: {
           <InventoryCard
             kind="items"
             revision={catalogRevision + stockRevision}
-            actions={<>
-              {stockTrigger}
-              {canOpenSetup && <Button variant="primary" onClick={() => setSetup(true)}>{t("productSetup.action")}</Button>}
-            </>}
+            actions={stockTrigger}
             columns={[col("item"), col("unit"), col("batchTracked"), col("status")]}
             cells={(row) => [
               <span key="item">
@@ -105,15 +100,12 @@ function InventoryView({ kind, stockRevision, stockTrigger }: {
               t(row.has_batch_no ? "inventoryRead.yes" : "inventoryRead.no"),
               <div className="pc-stack">
                 <div>{recordStatus(row.disabled)}</div>
-                {canOpenSetup && <div><Button size="sm" aria-label={t("productEdit.rowAction", { code: row.item_code })}
+                {canEdit && <div><Button size="sm" aria-label={t("productEdit.rowAction", { code: row.item_code })}
                   onClick={() => setEditCode(row.item_code)}>{t("productEdit.action")}</Button></div>}
               </div>,
             ]}
           />
-          {canOpenSetup && setup && <ProductSetup close={() => setSetup(false)}
-            onCreated={() => setCatalogRevision((revision) => revision + 1)}
-            onEdit={(code) => { setSetup(false); setEditCode(code); }} />}
-          {canOpenSetup && editCode && <ProductEditor key={editCode} code={editCode} close={() => setEditCode(undefined)}
+          {canEdit && editCode && <ProductEditor key={editCode} code={editCode} close={() => setEditCode(undefined)}
             onSaved={() => setCatalogRevision((revision) => revision + 1)} />}
         </>
       );

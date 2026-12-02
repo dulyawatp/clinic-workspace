@@ -50,6 +50,7 @@ describe("saved delivery lot editor", () => {
     expect(save()).toBeDisabled();
     expect(onDirtyChange).toHaveBeenLastCalledWith(true);
     await user.clear(b!); await user.type(b!, "3");
+    expect(allocated.getByText("Lot assignments not saved.")).toBeVisible();
     expect(onSave).not.toHaveBeenCalled();
     expect(searchLots).not.toHaveBeenCalled();
     expect(allocated.queryByRole("button", { name: /Add lot|Change lot|Remove from receipt|Change received quantity/i })).not.toBeInTheDocument();
@@ -70,7 +71,8 @@ describe("saved delivery lot editor", () => {
     await user.click(first.getByText("Assign lots"));
     expect(searchLots).not.toHaveBeenCalled();
     await user.click(first.getByRole("button", { name: "Add lot" }));
-    expect(searchLots).toHaveBeenCalledExactlyOnceWith("GAUZE", "", expect.any(AbortSignal));
+    await user.type(first.getByRole("searchbox", { name: "Printed lot ID" }), "LOT-C{Enter}");
+    expect(searchLots).toHaveBeenCalledExactlyOnceWith("GAUZE", "LOT-C", expect.any(AbortSignal), "boxes");
     await user.click(await first.findByRole("button", { name: /LOT-C.*Expiry unavailable/ }));
     const qty = first.getByRole("spinbutton", { name: "Assigned quantity (boxes)" });
     expect(qty).toHaveValue(4);
@@ -89,6 +91,27 @@ describe("saved delivery lot editor", () => {
     expect(onSave.mock.calls[0]?.[0]?.items[1]).toEqual({
       line_id: "row-b", item_code: "GAUZE", qty: 4, rate: 25, lots: [{ batch_no: "LOT-C", qty: 4 }],
     });
+  });
+
+  it("aborts the previous line's lookup when switching lines and keeps working quantities", async () => {
+    const user = userEvent.setup();
+    const searchLots = vi.fn<NativeDeliveryLotEditorProps["searchLots"]>(
+      () => new Promise(() => { /* Pending request until the line changes. */ }),
+    );
+    renderEditor({ searchLots });
+    const allocated = line("GAUZE · row-a");
+    const unallocated = line("GAUZE · row-b");
+    await user.click(allocated.getByText("Edit lot quantities"));
+    const quantity = allocated.getAllByRole("spinbutton")[0]!;
+    await user.clear(quantity);
+    await user.type(quantity, "7");
+    await user.click(unallocated.getByText("Assign lots"));
+    await user.click(unallocated.getByRole("button", { name: "Add lot" }));
+    await user.type(unallocated.getByRole("searchbox", { name: "Printed lot ID" }), "OLD{Enter}");
+    await user.click(allocated.getByText("Edit lot quantities"));
+    expect(searchLots.mock.calls[0]?.[2].aborted).toBe(true);
+    expect(unallocated.queryByRole("searchbox", { name: "Printed lot ID" })).not.toBeInTheDocument();
+    expect(allocated.getAllByRole("spinbutton")[0]).toHaveValue(7);
   });
 
   it("disables Save after reverting a change, and never saves through Cancel or while busy", async () => {

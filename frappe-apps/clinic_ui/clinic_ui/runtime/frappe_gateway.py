@@ -25,7 +25,7 @@ from collections.abc import Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date as _date, datetime as _datetime
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from clinic_ui.endpoints.linked_encounter import LinkedEncounterError
 
 from clinic_ui.core import (
@@ -407,8 +407,10 @@ _SETUP_ITEM_FIXED = {
     "create_new_batch": 0, "has_variants": 0, "is_fixed_asset": 0, "is_customer_provided_item": 0,
 }
 _SETUP_ITEM_INPUTS = ("item_code", "item_name", "item_group", "stock_uom", "has_batch_no", "has_expiry_date")
-_SETUP_ITEM_EMPTY = ("variant_of", "serial_no_series", "batch_number_series", "shelf_life_in_days")
-_SETUP_ITEM_FIELDS = {*_SETUP_ITEM_INPUTS, *_SETUP_ITEM_FIXED, *_SETUP_ITEM_EMPTY}
+_SETUP_ITEM_EMPTY = ("variant_of", "serial_no_series", "batch_number_series")
+_SETUP_NATIVE_CHECKS = ("is_stock_item", "is_purchase_item", "is_sales_item", "has_batch_no", "has_expiry_date")
+_SETUP_NATIVE_FIELDS = (*_SETUP_NATIVE_CHECKS, "shelf_life_in_days")
+_SETUP_ITEM_FIELDS = {*_SETUP_ITEM_INPUTS, *_SETUP_ITEM_FIXED, *_SETUP_ITEM_EMPTY, *_SETUP_NATIVE_FIELDS}
 _SETUP_ITEM_LINKS = {"item_group": "Item Group", "stock_uom": "UOM", "variant_of": "Item"}
 _SETUP_ITEM_TABLES = {"uoms": "UOM Conversion Detail", "item_defaults": "Item Default", "taxes": "Item Tax"}
 _SETUP_ITEM_TARGETS = {**_SETUP_ITEM_LINKS, **_SETUP_ITEM_TABLES}
@@ -430,6 +432,9 @@ _SETUP_ITEM_CHILD_FETCHES = {
 }
 _SETUP_ITEM_EVENTS = (*procedure_contract.REVIEWED_WILDCARD_EVENTS, "before_naming", "autoname")
 _SETUP_ITEM_REINDEX = ("erpnext.stock.doctype.item.item_search.reindex_item",)
+_SETUP_PRICE_FIELDS = ("item_code", "uom", "price_list", "currency", "price_list_rate",
+                       "selling", "customer", "supplier", "batch_no", "packing_unit", "valid_from", "valid_upto")
+_SETUP_PRICE_GENERIC_EMPTY = ("customer", "supplier", "batch_no", "packing_unit", "valid_upto")
 
 
 class Gateway:
@@ -621,27 +626,30 @@ class Gateway:
                     or not self._stock_item_setup_schema_supported(meta)
                     or frappe.get_cached_value("User", frappe.session.user, "follow_created_documents")):
                 return False
-            events = frappe.get_hooks("doc_events", default={})
-            for doctype, allowed in (("Item", {"on_update": _SETUP_ITEM_REINDEX}),
-                                     ("*", procedure_contract.REVIEWED_WILDCARD_EVENTS)):
-                handlers = events.get(doctype, {})
-                if any(tuple(handlers.get(event, ())) not in ((), allowed.get(event, ()))
-                       for event in _SETUP_ITEM_EVENTS):
-                    return False
-            return not any(frappe.db.exists(doctype, {field: "Item", active: value, **extra})
-                           for doctype, field, active, value, extra in (
-                ("Document Naming Rule", "document_type", "disabled", 0, {}),
-                ("Server Script", "reference_doctype", "disabled", 0, {"script_type": "DocType Event"}),
-                ("Webhook", "webhook_doctype", "enabled", 1, {}),
-                ("Notification", "document_type", "enabled", 1, {}),
-                ("Workflow", "document_type", "is_active", 1, {}),
-                ("Assignment Rule", "document_type", "disabled", 0, {}),
-                ("Automation Flow", "document_type", "enabled", 1, {}),
-                ("Milestone Tracker", "document_type", "disabled", 0, {}),
-            ))
+            return self._stock_setup_site_safe("Item", {"on_update": _SETUP_ITEM_REINDEX})
         except Exception:
             self.suppress_traceback()
             return False
+
+    def _stock_setup_site_safe(self, doctype, allowed):
+        frappe = self.frappe
+        events = frappe.get_hooks("doc_events", default={})
+        for target, handlers in ((doctype, allowed), ("*", procedure_contract.REVIEWED_WILDCARD_EVENTS)):
+            configured = events.get(target, {})
+            if any(tuple(configured.get(event, ())) not in ((), handlers.get(event, ()))
+                   for event in _SETUP_ITEM_EVENTS):
+                return False
+        return not any(frappe.db.exists(target, {field: doctype, active: value, **extra})
+                       for target, field, active, value, extra in (
+            ("Document Naming Rule", "document_type", "disabled", 0, {}),
+            ("Server Script", "reference_doctype", "disabled", 0, {"script_type": "DocType Event"}),
+            ("Webhook", "webhook_doctype", "enabled", 1, {}),
+            ("Notification", "document_type", "enabled", 1, {}),
+            ("Workflow", "document_type", "is_active", 1, {}),
+            ("Assignment Rule", "document_type", "disabled", 0, {}),
+            ("Automation Flow", "document_type", "enabled", 1, {}),
+            ("Milestone Tracker", "document_type", "disabled", 0, {}),
+        ))
 
     def _stock_item_setup_schema_supported(self, meta):
         for field, fieldtype in _SETUP_ITEM_TYPES.items():
@@ -679,18 +687,22 @@ class Gateway:
         return all((df := doc.meta.get_field(field)) is not None and field not in masked
                    and (df.permlevel == 0 or df.permlevel in read_levels) for field in _SETUP_ITEM_FIELDS)
 
-    def _stock_item_setup_fields_permitted(self, draft):
+    def _stock_item_setup_fields_permitted(self, draft, *, native=False):
         # Frappe insert checks Create, not Write. It uses Write levels only
         # for permlevel > 0 fields and can reset prohibited values silently.
         if not self._stock_item_fields_readable(draft):
             return False
         write_levels = draft.get_permlevel_access("write")
+        fields = (*_SETUP_ITEM_INPUTS, *_SETUP_ITEM_FIXED)
+        if native:
+            fields += ("shelf_life_in_days",)
         return all((df := draft.meta.get_field(field)).permlevel == 0 or df.permlevel in write_levels
-                   for field in (*_SETUP_ITEM_INPUTS, *_SETUP_ITEM_FIXED))
+                   for field in fields)
 
-    def _stock_item_setup_draft_permitted(self, draft):
-        return (self._stock_item_setup_fields_permitted(draft)
-                and all(draft.get(field) in (None, "", 0) for field in _SETUP_ITEM_EMPTY)
+    def _stock_item_setup_draft_permitted(self, draft, *, native=False):
+        empty = _SETUP_ITEM_EMPTY if native else (*_SETUP_ITEM_EMPTY, "shelf_life_in_days")
+        return (self._stock_item_setup_fields_permitted(draft, native=native)
+                and all(draft.get(field) in (None, "", 0) for field in empty)
                 # Native insert owns child generation. Refuse preloaded rows
                 # and defaults that can attach files or extract inline images.
                 and not draft.get("__temporary_name")
@@ -700,15 +712,48 @@ class Gateway:
     def stock_item_setup_defaults_permitted(self):
         return self._stock_item_setup_draft_permitted(self.frappe.new_doc("Item"))
 
-    def prepare_setup_stock_item(self, payload):
+    @staticmethod
+    def _stock_item_native_values(doc):
+        checks = {key: doc.get(key) for key in _SETUP_NATIVE_CHECKS}
+        days = doc.get("shelf_life_in_days")
+        if days is None or days == "":
+            days = 0
+        if type(days) is not int or any(value not in (0, 1) for value in checks.values()):
+            return None
+        return {**{key: bool(value) for key, value in checks.items()}, "shelf_life_in_days": days}
+
+    @staticmethod
+    def _stock_item_native_unexposed_defaults_safe(draft):
+        # This lane cannot configure automatic batch numbering, serials, or
+        # other excluded behaviors. Refuse conflicting site defaults, not silently erase them.
+        return all(draft.get(field) in (None, "", value) for field, value in _SETUP_ITEM_FIXED.items()
+                   if field not in _SETUP_NATIVE_CHECKS)
+
+    def stock_item_native_defaults(self):
         draft = self.frappe.new_doc("Item")
+        if not self._stock_item_fields_readable(draft):
+            return None, False
+        defaults = self._stock_item_native_values(draft)
+        return defaults, (self._stock_item_setup_draft_permitted(draft, native=True)
+                          and self._stock_item_native_unexposed_defaults_safe(draft))
+
+    def prepare_setup_stock_item(self, payload, *, native=False):
+        draft = self.frappe.new_doc("Item")
+        if native and not self._stock_item_native_unexposed_defaults_safe(draft):
+            self.deny()
+        tracking = ({
+            **{field: int(payload[field]) for field in _SETUP_NATIVE_CHECKS},
+            "shelf_life_in_days": payload["shelf_life_in_days"],
+        } if native else {
+            "has_batch_no": int(payload["tracking"] == "batch"), "has_expiry_date": int(payload["track_expiry"]),
+        })
         draft.update({
             **_SETUP_ITEM_FIXED,
             "item_code": payload["code"], "item_name": payload["name"],
             "item_group": payload["group"], "stock_uom": payload["uom"],
-            "has_batch_no": int(payload["tracking"] == "batch"), "has_expiry_date": int(payload["track_expiry"]),
+            **tracking,
         })
-        if (not self._stock_item_setup_draft_permitted(draft)
+        if (not self._stock_item_setup_draft_permitted(draft, native=native)
                 or not self.stock_item_doc_permitted("Item", draft, "create")
                 or not self.stock_item_doc_permitted("Item", draft, "read")):
             self.deny()
@@ -737,39 +782,189 @@ class Gateway:
             self.deny()
         return doc
 
-    def _stock_item_unrestricted_read(self):
+    def _stock_item_unrestricted_read(self, doctype="Item"):
         frappe = self.frappe
         user = frappe.session.user
-        role = frappe.permissions.get_role_permissions(frappe.get_meta("Item"), user=user, is_owner=False)
+        role = frappe.permissions.get_role_permissions(frappe.get_meta(doctype), user=user, is_owner=False)
         if not role.get("read") or "read" in role.get("if_owner", {}):
             return False
-        # Item (including its children) can link to any User Permission target;
+        # The document (including its children) can link to any User Permission target;
         # a filtered empty list is not an authoritative miss in that case.
         if (rules := frappe.permissions.get_user_permissions(user)) and any(
-            frappe.permissions.get_allowed_docs_for_doctype(entries, "Item") for entries in rules.values()
+            frappe.permissions.get_allowed_docs_for_doctype(entries, doctype) for entries in rules.values()
         ):
             return False
         for hook in ("has_permission", "permission_query_conditions", "override_doctype_class", "extend_doctype_class"):
             entries = frappe.get_hooks(hook, default={})
-            if not isinstance(entries, dict) or entries.get("Item") or entries.get("*"):
+            if not isinstance(entries, dict) or entries.get(doctype) or entries.get("*"):
                 return False
         return not frappe.db.exists("Server Script", {
-            "reference_doctype": "Item", "script_type": "Permission Query", "disabled": 0,
+            "reference_doctype": doctype, "script_type": "Permission Query", "disabled": 0,
         })
 
-    def project_setup_stock_item(self, doc, code):
+    def project_setup_stock_item(self, doc, code, *, native=False):
         if not self._stock_item_fields_readable(doc):
             return None
         if (doc.get("name") != code or doc.get("item_code") != code or doc.get("docstatus") != 0
-                or any(doc.get(field) != value for field, value in _SETUP_ITEM_FIXED.items())
+                or any(doc.get(field) != value for field, value in _SETUP_ITEM_FIXED.items()
+                       if not native or field not in _SETUP_NATIVE_CHECKS)
                 or any(doc.get(field) not in (None, "", 0) for field in _SETUP_ITEM_EMPTY)):
+            return None
+        basic = {"code": code, "name": doc.get("item_name"), "group": doc.get("item_group"),
+                 "uom": doc.get("stock_uom")}
+        if native:
+            values = self._stock_item_native_values(doc)
+            return {**basic, **values} if values is not None else None
+        if doc.get("shelf_life_in_days") not in (None, "", 0):
             return None
         batch, expiry = doc.get("has_batch_no"), doc.get("has_expiry_date")
         if batch not in (0, 1) or expiry not in (0, 1) or (expiry and not batch):
             return None
-        return {"code": code, "name": doc.get("item_name"), "group": doc.get("item_group"),
-                "uom": doc.get("stock_uom"), "tracking": "batch" if batch else "ordinary",
-                "track_expiry": bool(expiry)}
+        return {**basic, "tracking": "batch" if batch else "ordinary", "track_expiry": bool(expiry)}
+
+    def stock_item_price_native_supported(self):
+        import hashlib
+        import inspect
+
+        import erpnext
+        from erpnext.stock.doctype.item_price.item_price import ItemPrice
+        from frappe.model.document import Document, get_controller
+
+        if (erpnext.__version__ != stock_contract.REVIEWED_VERSIONS["erpnext"]
+                or self.frappe.__version__ != stock_contract.REVIEWED_VERSIONS["frappe"]
+                or get_controller("Item Price") is not ItemPrice):
+            return False
+        for native, digest in (
+            (ItemPrice, "b33fa49088649a5d87959286aaf15f95e4c82d1194925c6dca830bc61f05023a"),
+            (Document, "4c1bf95413517c7deed5ae2edd24a38cadf0e21869e0710c80ad62aaada459b3"),
+        ):
+            with open(inspect.getfile(native), "rb") as source:
+                if hashlib.sha256(source.read()).hexdigest() != digest:
+                    return False
+        return True
+
+    def stock_item_price_write_supported(self):
+        frappe = self.frappe
+        try:
+            if (not all(frappe.has_permission("Item Price", ptype=ptype, ignore_share_permissions=True)
+                        for ptype in ("create", "read"))
+                    or not self.stock_item_price_native_supported()
+                    or frappe.get_cached_value("User", frappe.session.user, "follow_created_documents")
+                    or not self._stock_setup_site_safe("Item Price", {})):
+                return False
+            meta = self._linked_fields("Item Price", _SETUP_PRICE_FIELDS)
+            allowed_fetches = {"uom": "item_code.stock_uom", "brand": "item_code.brand",
+                               "currency": "price_list.currency"}
+            return not meta.issingle and not meta.is_submittable and all(
+                getattr(df, "fetch_from", None) in (None, "", allowed_fetches.get(df.fieldname))
+                for df in meta.fields
+            )
+        except Exception:
+            self.suppress_traceback()
+            return False
+
+    def stock_item_price_uom(self, code, *, for_update=False):
+        try:
+            self._linked_fields("Item", ("item_code", "stock_uom"))
+        except LinkedFieldAccessError:
+            self.deny()
+        item = self.find_setup_stock_item(code, for_update=for_update, require_authoritative_miss=False)
+        if (item is None or item.get("name") != code or item.get("item_code") != code
+                or item.get("docstatus") != 0 or not item.get("stock_uom")):
+            self.deny()
+        return item.get("stock_uom")
+
+    def stock_item_price_lists(self, price_list=None):
+        frappe = self.frappe
+        eligible = []
+        try:
+            self._linked_fields("Price List", ("enabled", "selling", "currency"))
+            filters = {"enabled": 1, "selling": 1}
+            if price_list is not None:
+                filters["name"] = price_list
+            rows = frappe.get_list("Price List", filters=filters, fields=["name", "currency"],
+                                   order_by="name asc", limit_page_length=0)
+            for row in rows:
+                name = row.get("name")
+                if not name or (price_list is not None and name != price_list):
+                    continue
+                doc = frappe.get_doc("Price List", name)
+                if (doc.get("name") == name and doc.get("enabled") == doc.get("selling") == 1
+                        and row.get("currency") and row.get("currency") == doc.get("currency")
+                        and self.stock_item_doc_permitted("Price List", doc, "read")):
+                    eligible.append({"name": name, "currency": doc.get("currency")})
+        except (LinkedFieldAccessError, frappe.DoesNotExistError, frappe.PermissionError):
+            self.suppress_traceback()
+        return eligible
+
+    def stock_item_price_currency(self, price_list):
+        rows = self.stock_item_price_lists(price_list)
+        return rows[0]["currency"] if len(rows) == 1 else None
+
+    def prepare_stock_item_price(self, payload, uom, currency):
+        frappe = self.frappe
+        price = frappe.new_doc("Item Price", **payload, uom=uom, currency=currency)
+        levels = price.get_permlevel_access("write")
+        if (not all(self.stock_item_doc_permitted("Item Price", price, ptype) for ptype in ("create", "read"))
+                or any((df := price.meta.get_field(field)).permlevel != 0 and df.permlevel not in levels
+                       for field in (*payload, "uom", "currency"))
+                or price.get("__temporary_name")
+                or any(price.get(df.fieldname) for df in price.meta.fields
+                       if df.fieldtype in (*_SETUP_ITEM_EMPTY_TYPES, "HTML Editor"))
+                or any(price.get(field) not in (None, "", 0) for field in _SETUP_PRICE_GENERIC_EMPTY)
+                or (price.get("valid_from") and str(price.get("valid_from")) != frappe.utils.today())):
+            self.deny()
+        # The Item lock orders this lane's writers. A current read of the
+        # exact native duplicate predicate also sees the previous writer under
+        # REPEATABLE READ even if authorization already took a snapshot.
+        original_name = price.get("name")
+        price.name = original_name or ""
+        try:
+            duplicates = price.get_duplicate_price_query().for_update().run()
+        finally:
+            price.name = original_name
+        if duplicates:
+            self.suppress_traceback()
+            frappe.throw("An Item Price already exists for this scope.", frappe.ValidationError)
+        return price
+
+    @staticmethod
+    def insert_stock_item_price(price):
+        price.insert()
+
+    def read_stock_item_price(self, payload, uom, currency, *, inserted_name=None):
+        frappe = self.frappe
+        try:
+            self._linked_fields("Item Price", _SETUP_PRICE_FIELDS)
+            name = inserted_name
+            if name is None:
+                if (not frappe.has_permission("Item Price", ptype="read", ignore_share_permissions=True)
+                        or not self._stock_item_unrestricted_read("Item Price")):
+                    return None
+                names = frappe.get_list("Item Price", filters={
+                    "item_code": payload["item_code"], "price_list": payload["price_list"],
+                    "uom": uom, "selling": 1, "price_list_rate": payload["price_list_rate"],
+                }, pluck="name", limit_page_length=2)
+                if len(names) != 1:
+                    return None
+                name = names[0]
+            elif frappe.get_list("Item Price", filters={"name": name}, pluck="name", limit_page_length=1) != [name]:
+                return None
+            doc = frappe.get_doc("Item Price", name, for_update=inserted_name is not None)
+            if (not self.stock_item_doc_permitted("Item Price", doc, "read")
+                    or any(doc.get(field) != value for field, value in {
+                        "name": name, "docstatus": 0, "item_code": payload["item_code"],
+                        "price_list": payload["price_list"], "uom": uom, "currency": currency, "selling": 1,
+                    }.items())
+                    or any(doc.get(field) not in (None, "", 0) for field in _SETUP_PRICE_GENERIC_EMPTY)
+                    or (doc.get("valid_from") and (str(doc.get("valid_from")) != str(doc.get("creation"))[:10]
+                                                  or str(doc.get("valid_from")) > frappe.utils.today()))
+                    or Decimal(str(doc.get("price_list_rate"))) != Decimal(str(payload["price_list_rate"]))):
+                return None
+            return {**payload, "currency": currency, "item_price": name}
+        except (InvalidOperation, LinkedFieldAccessError, frappe.DoesNotExistError, frappe.PermissionError):
+            self.suppress_traceback()
+            return None
 
     def create_inventory_product(self, payload, currency):
         frappe = self.frappe

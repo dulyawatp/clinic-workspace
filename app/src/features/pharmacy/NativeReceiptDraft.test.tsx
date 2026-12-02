@@ -677,10 +677,11 @@ it("creates a standalone split only after explicit receipt save, with no implici
   await user.click(await screen.findByRole("button", { name: /LOT-A.*2030-03-01/ }));
   expect(create).not.toHaveBeenCalled();
   expect(screen.queryByRole("button", { name: "Create lot" })).not.toBeInTheDocument();
+  expect(screen.getByText("3 of 3 Box assigned")).toBeVisible();
   await user.click(screen.getByRole("button", { name: "Save draft for review" }));
-  expect(await screen.findByText("3 of 3 Box assigned")).toBeVisible();
+  expect(await screen.findByText(receipt.name, { selector: "bdi" })).toBeVisible();
+  expect(screen.getByText("3 of 3 Box assigned")).toBeVisible();
   expect(screen.getByText("01/12/2026")).toHaveAttribute("datetime", "2026-12-01");
-  expect(screen.getByText(receipt.name, { selector: "bdi" })).toBeVisible();
   expect(create).toHaveBeenCalledExactlyOnceWith({ ...input, lots: [{ batch_no: lot.name, qty: 3 }] });
   expect(masterWrite).not.toHaveBeenCalled();
 });
