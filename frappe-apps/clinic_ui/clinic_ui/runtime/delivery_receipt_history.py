@@ -134,6 +134,18 @@ def _native_order(rows, item, warehouse):
     return parsed
 
 
+def stock_position_is_unique(frappe, item, warehouse, position, name, *, for_update=False):
+    """Require exactly the target identity at its native order key."""
+    stamp, creation = position
+    rows = frappe.db.get_values(
+        "Stock Ledger Entry",
+        {"item_code": item, "warehouse": warehouse, "is_cancelled": 0,
+         "posting_datetime": stamp, "creation": creation},
+        ("name",), as_dict=True, limit=2, for_update=for_update,
+    )
+    return rows == [{"name": name}]
+
+
 def read_stock_predecessor(frappe, item, warehouse, *, before=None, for_update=False):
     """Return the native predecessor of ``(item, warehouse)``, or None when inactive.
 

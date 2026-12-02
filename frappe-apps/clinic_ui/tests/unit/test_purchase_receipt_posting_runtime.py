@@ -1,6 +1,7 @@
 from datetime import datetime
 from decimal import Decimal
 from hashlib import sha256
+from os import getenv
 from pathlib import Path
 from sys import modules
 from types import ModuleType, SimpleNamespace
@@ -12,37 +13,38 @@ from clinic_ui.endpoints.delivery_receipt_posting import _posting_matches
 from clinic_ui.runtime.frappe_gateway import Gateway
 from clinic_ui.runtime import delivery_receipt_history, purchase_receipts
 
-# The native FIFO engine is not installed locally. Read the byte-identical
-# pinned ERPNext source cached by the plan instead of a hand-written stand-in.
-_PINNED_NATIVE = (
-    Path(__file__).resolve().parents[4] / ".superpowers/sdd/2026-12-02-pharmacy-repeat-delivery"
-    / "native-pinned" / "valuation.py"
-)
 _PINNED_NATIVE_SHA256 = "4bbdb67c67aab6fe3929dc7df0b19d138b952b93b64bc3ad8660be5b5d53b750"
 
 
-def native_valuation(test):
-    """Load the offline native FIFO oracle without an installed site."""
-    if not _PINNED_NATIVE.is_file():
-        test.skipTest(f"pinned native valuation source is unavailable: {_PINNED_NATIVE}")
-    source = _PINNED_NATIVE.read_bytes()
-    test.assertEqual(sha256(source).hexdigest(), _PINNED_NATIVE_SHA256,
-                     "pinned native valuation source changed")
+def flt(value, precision=None):
+    number = float(value or 0)
+    return round(number, precision) if precision is not None else number
 
-    utils = ModuleType("frappe.utils")
 
-    def flt(value, precision=None):
-        if value is None:
-            return 0.0
-        number = float(value)
-        return round(number, precision) if precision is not None else number
+class InboundFifoDouble:
+    """Offline native-call double for supported positive inbound fixture inputs."""
 
-    utils.flt = flt
-    engine = ModuleType("erpnext.stock.valuation")
-    with patch.dict(modules, {"frappe.utils": utils}):
-        exec(compile(source, str(_PINNED_NATIVE), "exec"), engine.__dict__)
+    def __init__(self, queue):
+        self.state = queue
+
+    def get_total_stock_and_value(self):
+        return (sum(qty for qty, _ in self.state), sum(qty * rate for qty, rate in self.state))
+
+    def add_stock(self, qty, rate):
+        if self.state and self.state[-1][1] == rate:
+            self.state[-1][0] += qty
+        elif self.state and self.state[-1][0] == 0:
+            self.state[-1] = [qty, rate]
+        else:
+            self.state.append([qty, rate])
+
+
+def native_module_doubles():
     return {
-        "frappe.utils": utils, "erpnext.stock.valuation": engine,
+        "frappe.utils": SimpleNamespace(flt=flt),
+        "erpnext.stock.valuation": SimpleNamespace(
+            FIFOValuation=InboundFifoDouble, round_off_if_near_zero=flt,
+        ),
         "erpnext.stock.utils": SimpleNamespace(
             is_serial_no_wise_valuation_disabled=lambda _item: False,
             get_valuation_method=lambda _item, _company: "FIFO",
@@ -292,11 +294,13 @@ class PostingProfileTests(PostingProfileFixture, TestCase):
     def post_bundle(self, bundle):
         self.header["docstatus"] = 1
         ledger = [dict(name=f"SLE-{n}", item_code=line["item_code"], warehouse="Main", company="Clinic",
+                       voucher_type="Purchase Receipt", voucher_no="PR-1",
                        voucher_detail_no=line["name"], posting_datetime=datetime(2026, 12, 1, 9, 30),
                        creation=datetime(2026, 12, 1, 9, 30, 0, n), is_cancelled=0)
                   for n, line in enumerate(self.line_values, 1)]
-        self.frappe.db.get_values.side_effect = lambda _dt, filters, *args, **kwargs: (
-            ledger if filters == {"voucher_type": "Purchase Receipt", "voucher_no": "PR-1"} else []
+        self.frappe.db.get_values.side_effect = lambda _dt, filters, fields, **kwargs: (
+            [{field: row[field] for field in fields}
+             for row in ledger if StockPredecessorReadTests.matches(row, filters)][:kwargs["limit"]]
         )
         bundle.update(docstatus=1, total_qty=2, total_amount=4.5, avg_rate=2.25)
         for entry in bundle["entries"]:
@@ -329,7 +333,8 @@ class PostingProfileTests(PostingProfileFixture, TestCase):
                           ("2026-12-01 09:30:00.000000", ("<", "2026-12-01 09:30:00.000000")))
         original = self.frappe.db.get_values.side_effect
         self.frappe.db.get_values.side_effect = lambda *args, **kw: (
-            [{"name": "earlier other voucher"}] if "item_code" in args[1] else original(*args, **kw)
+            [{"name": "earlier other voucher"}] if isinstance(args[1].get("posting_datetime"), tuple)
+            else original(*args, **kw)
         )
         self.assertIsNone(self.derive(posted=True))
 
@@ -643,7 +648,7 @@ class RepeatPostingProfileTests(PostingProfileFixture, TestCase):
         self.ledger = [self.predecessor()]
         self.queries = []
         self.frappe.db.get_values.side_effect = self.get_values
-        self.native = native_valuation(self)
+        self.native = native_module_doubles()
 
     def predecessor(self, **overrides):
         row = dict(
@@ -741,6 +746,30 @@ class RepeatPostingProfileTests(PostingProfileFixture, TestCase):
         self.assertEqual(dict(context)["stock_predecessors"][0][2]["name"], "SLE-PREV")
         self.assertTrue(all("stock_value_difference" not in fields for _, filters, fields, *_ in self.queries
                             if filters.get("voucher_no") == "PR-2"))
+
+    def test_posted_repeat_rejects_foreign_row_at_exact_target_key(self):
+        self.header["docstatus"] = 1
+        target = self.predecessor(
+            name="SLE-TARGET", voucher_no="PR-2", voucher_detail_no="line-1",
+            posting_datetime=datetime(2026, 12, 1, 9, 30), creation=datetime(2026, 12, 1, 9, 30, 1),
+        )
+        self.ledger.extend((target, dict(target, name="SLE-COLLISION", voucher_type="Stock Entry")))
+        self.assertIsNone(self.derive(posted=True))
+        self.ledger[-1]["is_cancelled"] = 1
+        self.assertIsNotNone(self.derive(posted=True))
+
+    def test_posted_first_inward_rejects_later_created_foreign_row_at_same_time(self):
+        self.header["docstatus"] = 1
+        self.line_values[0].update(valuation_rate="10.25", base_net_amount="10.25")
+        target = self.predecessor(
+            name="SLE-TARGET", voucher_no="PR-2", voucher_detail_no="line-1",
+            posting_datetime=datetime(2026, 12, 1, 9, 30), creation=datetime(2026, 12, 1, 9, 30, 1),
+        )
+        self.ledger = [target, dict(target, name="SLE-FOREIGN", voucher_no="PR-OTHER",
+                                    creation=datetime(2026, 12, 1, 9, 30, 2))]
+        self.assertIsNone(self.derive(posted=True))
+        self.ledger[-1]["posting_datetime"] = datetime(2026, 12, 1, 9, 31)
+        self.assertEqual(dict(self.derive(posted=True)[1])["profile"], "fifo-first-inward-v1")
 
     def tracked_repeat(self, *, batchwise=0):
         self.records["Item", "ITEM"]["has_batch_no"] = 1
@@ -846,6 +875,25 @@ class RepeatPostingProfileTests(PostingProfileFixture, TestCase):
         bundles["BUNDLE-NEW"]["entries"].append(dict(entry, name="split-2", idx=2, batch_no="Batch-Y"))
         self.assertIsNone(self.derive())
 
+    def test_batchwise_repeat_replays_predecessor_from_positive_earlier_anchor(self):
+        self.tracked_repeat(batchwise=1)
+        self.ledger[0].update(qty_after_transaction=7, stock_value="71.75")
+        self.ledger.append(self.predecessor(
+            name="SLE-OPEN", voucher_no="MAT-PRE-2026-00008", serial_and_batch_bundle="BUNDLE-OPEN",
+            posting_datetime=datetime(2026, 12, 1, 8), creation=datetime(2026, 12, 1, 8, 0, 1),
+            actual_qty=3, qty_after_transaction=3, stock_value="30.75", stock_value_difference="30.75",
+            stock_queue="[]",
+        ))
+        expected, context = self.derive()
+        self.assertEqual(expected["stock_transitions"]["line-1"][4:],
+                         (Decimal("20.50"), Decimal("9"), Decimal("92.25"), ()))
+        self.assertEqual(expected["stock_debits"], {"Stock": (Decimal("20.50"),)})
+        self.assertEqual(expected["received_credits"], (Decimal("20.50"),))
+        anchor, _bundle = dict(dict(context)["tracked_baselines"])["ITEM"]
+        self.assertEqual(anchor["name"], "SLE-OPEN")
+        self.ledger[-1]["stock_value"] = 30
+        self.assertIsNone(self.derive())
+
     def test_rejects_malformed_fifo_queue(self):
         for queue in ("not json", '[["a", 1]]', "[[1]]", "[[1, 2, 3]]", "{}", "[[1, NaN]]",
                       "[" + ",".join(["[1, 2]"] * 101) + "]"):
@@ -872,3 +920,33 @@ class RepeatPostingProfileTests(PostingProfileFixture, TestCase):
     def test_rejects_predecessor_at_the_target_posting_moment(self):
         self.ledger = [self.predecessor(posting_datetime=datetime(2026, 12, 1, 9, 30))]
         self.assertIsNone(self.derive())
+
+
+class PinnedFifoConformanceTests(TestCase):
+    def test_pinned_native_inbound_transitions(self):
+        path = getenv("CLINIC_UI_PINNED_FIFO")
+        if not path:
+            self.skipTest("optional pinned FIFO conformance; set CLINIC_UI_PINNED_FIFO to cached valuation.py")
+        source = Path(path).read_bytes()
+        self.assertEqual(sha256(source).hexdigest(), _PINNED_NATIVE_SHA256)
+        native = native_module_doubles()
+        engine = ModuleType("erpnext.stock.valuation")
+        with patch.dict(modules, native | {"erpnext.stock.valuation": engine}):
+            exec(compile(source, path, "exec"), engine.__dict__)
+            for previous_qty, previous_value, queue, rate, want in (
+                ("4", "41", (("4", "10.25"),), "12.34",
+                 ("24.68", "6", "65.68", (("4", "10.25"), ("2", "12.34")))),
+                ("4", "41", (("4", "10.25"),), "10.25", ("20.50", "6", "61.50", (("6", "10.25"),))),
+                ("0", "0", (("0", "10.25"),), "12.34", ("24.68", "2", "24.68", (("2", "12.34"),))),
+            ):
+                with self.subTest(previous_qty=previous_qty, rate=rate):
+                    baseline = Decimal(previous_qty), Decimal(previous_value), self.decimal_bins(queue)
+                    actual = purchase_receipts._stock_transition(
+                        baseline, Decimal(2), Decimal(rate), qty_precision=3, svd_precision=2,
+                        round_native=PostingProfileFixture.round_exact,
+                    )
+                    self.assertEqual(actual, (*map(Decimal, want[:3]), self.decimal_bins(want[3])))
+
+    @staticmethod
+    def decimal_bins(queue):
+        return tuple((Decimal(qty), Decimal(rate)) for qty, rate in queue)

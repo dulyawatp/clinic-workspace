@@ -12,6 +12,7 @@ from clinic_ui.endpoints.delivery_receipt_posting import (
 from clinic_ui.runtime.delivery_receipt_history import (
     StockPredecessorUnavailable, _stamp,
     read_stock_predecessor,
+    stock_position_is_unique,
 )
 
 
@@ -443,7 +444,8 @@ def _posted_positions(frappe, name, company, warehouse, rows, cutoff, *, for_upd
             return None
         position = (_stamp(row.get("posting_datetime")), _stamp(row.get("creation")))
         key = (item, *position)
-        if position[0] != cutoff or key in order_keys:
+        if (position[0] != cutoff or key in order_keys
+                or not stock_position_is_unique(frappe, item, warehouse, position, sle, for_update=for_update)):
             return None
         order_keys.add(key)
         seen_names.add(sle)
@@ -603,10 +605,20 @@ def delivery_posting_expectations(frappe, doc, *, for_update=False, posted=False
                 or predecessor["serial_no"] or predecessor["batch_no"]
             ):
                 return None
-            if not posted and predecessor is None:
-                bin_row = db.get_value("Bin", scope, ("actual_qty",), as_dict=True)
-                if bin_row is not None and _decimal(bin_row.get("actual_qty")) != 0:
-                    return None
+            if predecessor is None:
+                if posted:
+                    # Earlier rows are covered by the cursor. First inward also
+                    # excludes foreign rows later in the same native time bucket.
+                    same_time = dict(scope, is_cancelled=0, posting_datetime=cutoff)
+                    foreign = (dict(same_time, voucher_no=("!=", name)),
+                               dict(same_time, voucher_no=name, voucher_type=("!=", doc.doctype)))
+                    if any(db.get_values("Stock Ledger Entry", filters, ("name",), as_dict=True,
+                                         limit=1, for_update=for_update) for filters in foreign):
+                        return None
+                else:
+                    bin_row = db.get_value("Bin", scope, ("actual_qty",), as_dict=True)
+                    if bin_row is not None and _decimal(bin_row.get("actual_qty")) != 0:
+                        return None
             items[item] = item_row["stock_uom"], item_row["has_batch_no"], predecessor
         native_uom, tracked, predecessor = items[item]
         if native_uom != uom:
