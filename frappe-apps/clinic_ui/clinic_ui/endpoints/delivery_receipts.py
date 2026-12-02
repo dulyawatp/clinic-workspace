@@ -1055,6 +1055,11 @@ def _offer_workflow_submit(gateway, doc, signing_key, baseline):
         if type(error) not in (frappe.PermissionError, frappe.ValidationError):
             raise
         return baseline
+    # The token must authorize the receipt facts returned to the reviewer.
+    authority = {"version", "can_save", "can_submit", "submit_version"}
+    if ({key: value for key, value in baseline.items() if key not in authority}
+            != {key: value for key, value in reviewed.items() if key not in authority}):
+        return baseline
     return {**baseline, "can_submit": True, "submit_version": _submit_version(signing_key, reviewed)}
 
 

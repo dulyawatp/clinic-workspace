@@ -1717,6 +1717,43 @@ class DeliveryPostingTests(DeliveryWriterFixture, unittest.TestCase):
             self.assertNotIn(call.args[0], ("Repost Item Valuation", "Stock Closing Entry", "Bin"))
         f.frappe.db.sql.assert_not_called()
 
+    def test_exact_review_withholds_submit_when_the_bundle_split_changes_between_reads(self):
+        f = self.fixture
+        bundle = f.bundle_docs["SBB-NEW"]
+        entries = bundle.get("entries")
+        entries[0].update(qty=6, stock_value_difference=15)
+        entries.append(legacy.Row(entries[0], name="SBB-NEW-2", idx=2, batch_no="LOT-B",
+                                  qty=4, stock_value_difference=10))
+        original = self.status()
+        self.assertTrue(original["can_submit"])
+        self.assertIn("submit_version", original)
+
+        get_doc = f.frappe.get_doc.side_effect
+        bundle_reads = 0
+
+        def read_doc(doctype, name=None, **kwargs):
+            nonlocal bundle_reads
+            if doctype == "Serial and Batch Bundle" and name == "SBB-NEW":
+                self.assertFalse(kwargs.get("for_update"))
+                bundle_reads += 1
+                # Exact display and edit offer saw 6/4; posting snapshot sees 4/6.
+                if bundle_reads == 3:
+                    entries[0].update(qty=4, stock_value_difference=10, modified="2026-11-30 10:21:05")
+                    entries[1].update(qty=6, stock_value_difference=15, modified="2026-11-30 10:21:05")
+                    bundle.data["modified"] = "2026-11-30 10:21:05"
+            return get_doc(doctype, name, **kwargs)
+
+        with patch.object(f.frappe.get_doc, "side_effect", read_doc):
+            changed = self.status()
+        self.assertEqual(bundle_reads, 3)
+        self.assertEqual(changed["items"], original["items"])
+        self.assertFalse(changed["can_submit"])
+        self.assertNotIn("submit_version", changed)
+        current = self.status()
+        self.assertEqual([lot["qty"] for lot in current["items"][1]["lots"]], [4, 6])
+        self.assertTrue(current["can_submit"])
+        self.assertEqual(self.events, [])
+
     def test_repeat_wrong_lot_split_with_correct_total_raises_for_rollback(self):
         entries = self.fixture.bundle_docs["SBB-NEW"].get("entries")
         entries[0].update(qty=6, stock_value_difference=15)
