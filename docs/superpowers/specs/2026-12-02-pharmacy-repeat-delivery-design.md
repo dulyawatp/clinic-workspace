@@ -1,0 +1,26 @@
+# Pharmacy repeat delivery posting
+
+Status: approved design; reuse of the existing isolated site with fictional stock authorized. Not a release or permission change.
+
+## Goal
+
+An enrolled Pharmacy operator can receive the same item into the same warehouse again through the React **Receive stock** flow. A saved, eligible native Purchase Receipt shows **Review for posting**, including warehouse, per-item quantities and lot splits. It remains a draft until **Post receipt** is explicitly confirmed. Prior active stock history alone is not a blocker. Draft `MAT-PRE-2026-00010` is the read-only UAT witness of the missing capability, not a test fixture to change or post.
+
+## Approaches
+
+- **Extend the existing guarded native posting flow (selected).** Use ERPNext’s native submission and valuation. Prove the inbound change against the applicable native predecessor and the same receipt’s complete Stock Ledger and GL entries; retain the existing transactional rollback and read-only recovery. This adds repeat delivery without adding another operator path.
+- **Merely remove the first-inward checks or route to the legacy Post action (rejected).** This could make the button appear without proving what was posted, and a legacy single-line path is not the multi-item native delivery contract.
+- **Show a preview but keep repeat posting blocked (not selected).** This makes the limitation clearer but doesn’t fix routine receiving.
+
+## Design and scope
+
+- Cover same-day, standalone FIFO receipts into one warehouse and the existing native accounting group. This includes the first receipt, a repeat receipt with positive existing stock, and repeat receipts after stock has returned to zero. Support ordinary currency prices such as `12.34` at configured native precision. Tracked and untracked items can share one receipt; preserve native per-line lot splits. Treat batch-wise valuation and batch tracking without batch-wise valuation as separate native modes: do not enable a mode until its installed proof passes. Do not expand to PO adjustments, new accounting profiles, alternate units, changing the posting date, negative stock, or reordering existing ledger movements. Leave attached-bundle edit rules unchanged.
+- Establish the relevant pre-receipt stock state from the native ledger, not from Batch existence or from the newly posted voucher. Retain the first-inward proof. For append-only repeat receipts, compare verified native FIFO layer transitions, quantity and stock-value increments, voucher line and bundle identities, per-lot quantities, and exact balanced GL accounts and amounts. Cover same-rate layer merges and empty-stock sentinel behavior. Use the pinned native transition and precision behavior against a verified predecessor rather than introducing a separate valuation engine; keep the amount checks independent of the posted rows. Where a repeat configuration cannot yet be proved, do not silently offer a post that cannot be verified.
+- Bind the review to the draft and pertinent native stock state. Recheck inside the native transaction before writing. Supplier and receipt locks alone do not cover other inventory writers: verify before commit that this voucher was a native append, with the reviewed predecessor and no retroactive ledger changes or repost side effects. Use the installed native ordering, including how it breaks posting-time ties. Roll back on a race or mismatch instead of reporting success. Keep one explicit submit, never auto-retry it, and keep recovery read-only.
+- Posted recovery verifies the voucher at its own persisted ledger position, not at today's tail or Bin. Later append-only receipts must not block recovery. If cancellation, backdating, or reposting makes historical proof unavailable, show a read-only unverified state, not a retry or Post action. With no new storage, do not claim to reconstruct the original signed baseline after history has changed.
+- Keep existing roles, permissions, native records, and flags. Do not introduce new storage, setup steps, or permission changes. Do not alter the already verified UI for eligible drafts; if a draft cannot post through this flow, give a truthful English/Thai explanation rather than a silent missing action. Do not expose internal account or ledger data to the browser.
+
+## Acceptance and release boundary
+
+- On an authorized isolated installed ERPNext environment at the UAT versions, use an opening mixed receipt and a native issue that drains one item. Follow with a changed-cost repeat containing a tracked split and an untracked line, covering both positive and zero-after-history baselines, then a newer receipt. Exercise explicit Pharmacy confirmation, native FIFO and inventory/GL readback, recovery after the newer receipt, stale/replay behavior, and a competing native stock writer. Inject a proof failure after native submit and show rollback leaves the draft, bundles, ledgers, Bin, and repost state unchanged. Unit and browser tests supplement, not replace, installed ledger evidence.
+- Reuse an available authorized disposable environment; if safe isolated infrastructure is unavailable, report the release blocker instead of using UAT to post test stock. UAT deployment is separate. This work does not authorize creating, editing, or posting UAT receipts or changing settings.
