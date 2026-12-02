@@ -39,9 +39,14 @@ const dualActionDraft = header.extend({
 });
 const actionableDraft = z.union([submitOnlyDraft, dualActionDraft]).refine((value) =>
   value.version !== value.submit_version && value.items.every((row) => row.allocation_state !== "unallocated"));
-const postedReview = header.extend({
+const postedHeader = header.extend({
   docstatus: z.literal(1), can_save: z.literal(false), can_submit: z.literal(false), version,
-}).strict().refine((value) => value.items.every((row) => row.allocation_state !== "unallocated"));
+}).strict();
+const hasNoUnallocatedRows = (value: z.infer<typeof postedHeader>) =>
+  value.items.every((row) => row.allocation_state !== "unallocated");
+const postedReview = postedHeader.refine(hasNoUnallocatedRows);
+const unverifiedPostedStatus = postedHeader.extend({ posted_verification: z.literal("unverified") })
+  .refine(hasNoUnallocatedRows);
 const keyedStatusReview = z.union([readOnlyDraft, postedReview]);
 const editableReview = z.union([editableDraft, dualActionDraft]);
 const editResponseReview = z.union([readOnlyDraft, editableDraft, dualActionDraft]);
@@ -49,6 +54,7 @@ const submitEligibleReview = actionableDraft;
 
 // These are distinct authority states; mixed action flags and stray submit tokens are rejected.
 export const deliveryReview = z.union([readOnlyDraft, editableDraft, submitOnlyDraft, dualActionDraft, postedReview]);
+const exactStatusReview = z.union([deliveryReview, unverifiedPostedStatus]);
 export const deliveryCreateReview = readOnlyDraft;
 export const deliveryEditReview = editableReview;
 export const deliveryEditResponse = editResponseReview;
@@ -65,6 +71,7 @@ const editInputSchema = z.object({
 }).strict();
 
 export type DeliveryReview = z.infer<typeof deliveryReview>;
+export type DeliveryStatusReview = z.infer<typeof exactStatusReview>;
 export type DeliveryCreateReview = z.infer<typeof deliveryCreateReview>;
 export type DeliveryEditReview = z.infer<typeof deliveryEditReview>;
 export type DeliveryEditResponse = z.infer<typeof deliveryEditResponse>;
@@ -208,7 +215,7 @@ export async function submitDeliveryDraft(snapshot: DeliverySubmitReview, signal
 export async function readDeliveryStatus(target: { name: string } | DeliveryKey, signal?: AbortSignal) {
   const byName = "name" in target;
   const result = await requestReceipt("delivery_status", target,
-    (byName ? deliveryReview : keyedStatusReview).nullable(), signal);
+    (byName ? exactStatusReview : keyedStatusReview).nullable(), signal);
   if (result === null) return null;
   const matches = "name" in target ? result.name === target.name
     : result.company === target.company && result.supplier === target.supplier &&
@@ -218,7 +225,7 @@ export async function readDeliveryStatus(target: { name: string } | DeliveryKey,
 }
 
 // Exact-name recovery can confirm a posted snapshot, but key recovery grants no action authority.
-export function matchesPostedDelivery(snapshot: DeliverySubmitReview, recovered: DeliveryReview | null) {
+export function matchesPostedDelivery(snapshot: DeliverySubmitReview, recovered: DeliveryStatusReview | null) {
   if (!submitEligibleReview.safeParse(snapshot).success || !recovered || !postedReview.safeParse(recovered).success)
     return false;
   return recovered.name === snapshot.name && recovered.company === snapshot.company &&

@@ -40,6 +40,9 @@ const allocated = [{ ...lines[0] }, { ...lines[1], allocation_state: "allocated"
 const editReview = { ...review, can_save: true };
 const postReview = { ...editReview, items: allocated, can_submit: true, submit_version: "b".repeat(64) };
 const posted = { ...review, items: allocated, version: "c".repeat(64), docstatus: 1 };
+const postedUnverified = { ...posted, posted_verification: "unverified" };
+const postingUnavailable = "Posting isn’t available for this draft.";
+const unverifiedStatus = "We couldn’t verify the stock and accounting changes for this receipt.";
 
 let realLotEditor = false;
 vi.mock("./NativeDeliveryLotEditor", async (importOriginal) => {
@@ -490,7 +493,7 @@ it("automatically checks the exact receipt after create and lot edit guards are 
     ] });
 });
 
-it.each(["failed", "missing", "mismatched"] as const)("keeps the confirmed draft saved after a %s exact read and retries only the read", async (outcome) => {
+it.each(["failed", "missing", "mismatched", "posted unverified"] as const)("keeps the confirmed draft saved after a %s exact read and retries only the read", async (outcome) => {
   setOptions(true);
   let completeRead!: (response: Response) => void;
   const firstRead = new Promise<Response>((resolve) => { completeRead = resolve; });
@@ -506,13 +509,16 @@ it.each(["failed", "missing", "mismatched"] as const)("keeps the confirmed draft
   expect(await screen.findByText("Draft saved · Checking receipt…")).toBeVisible();
   expect(screen.getByRole("heading", { name: "Receipt PR-7" })).toBeVisible();
   expect(screen.queryByRole("button", { name: "Edit draft lots" })).not.toBeInTheDocument();
+  expect(screen.queryByText(postingUnavailable)).not.toBeInTheDocument();
   completeRead(outcome === "failed" ? new HttpResponse(null, { status: 503 }) :
-    reply(outcome === "missing" ? null : { ...editReview, supplier_delivery_note: "OTHER" }));
+    reply(outcome === "missing" ? null : outcome === "posted unverified" ?
+      postedUnverified : { ...editReview, supplier_delivery_note: "OTHER" }));
   const retry = await screen.findByRole("button", { name: /Retry checking receipt/ });
   expect(screen.getByText(/Draft saved/)).toBeVisible();
   expect(screen.getByRole("heading", { name: "Receipt PR-7" })).toBeVisible();
   expect(screen.getByText("DN-7")).toBeVisible();
   expect(screen.queryByRole("button", { name: "Edit draft lots" })).not.toBeInTheDocument();
+  expect(screen.queryByText(postingUnavailable)).not.toBeInTheDocument();
   expect(read).toHaveBeenCalledTimes(1);
   await user.click(retry);
   await screen.findByRole("button", { name: "Edit draft lots" });
@@ -541,6 +547,7 @@ it.each(["failed", "draft", "posted after moving focus"] as const)(
     expect(retry).toHaveFocus();
     await user.keyboard("{Enter}");
     await screen.findByText("Draft saved · Checking receipt…");
+    expect(screen.queryByText(postingUnavailable)).not.toBeInTheDocument();
     await waitFor(() => expect(read).toHaveBeenCalledTimes(2));
     expect(document.body).not.toHaveFocus();
     expect(retry).toHaveAttribute("aria-disabled", "true");
@@ -569,20 +576,40 @@ it.each(["failed", "draft", "posted after moving focus"] as const)(
   },
 );
 
-it("shows the fresh stock change before posting, and does not reread after confirmed posting", async () => {
+it.each(["first inward", "synthetic eligible repeat"] as const)("shows stock first and posts once without a further read for %s", async (scenario) => {
   setOptions(true);
-  const read = vi.fn(() => reply(postReview));
-  const submit = vi.fn(() => reply(posted));
-  server.use(http.post(`${method}delivery_status`, read), http.post(`${method}submit_delivery_draft`, submit));
+  const repeat = scenario === "synthetic eligible repeat";
+  const facts = repeat ? { supplier_delivery_note: "DN-8", net_total: 55, grand_total: 55, items: [
+    { ...allocated[0], rate: 5 }, { ...allocated[1], lots: [
+      { batch_no: "LOT-X", qty: 4, expiry_date: "2027-01-01" },
+      { batch_no: "LOT-Y", qty: 6, expiry_date: "2027-06-01" },
+    ] },
+  ] } : {};
+  const read = vi.fn(() => reply({ ...postReview, ...facts }));
+  const submit = vi.fn(() => reply({ ...posted, ...facts }));
+  const save = vi.fn(() => new HttpResponse(null, { status: 503 }));
+  const legacyPost = vi.fn(() => new HttpResponse(null, { status: 503 }));
+  server.use(http.post(`${method}delivery_status`, read), http.post(`${method}submit_delivery_draft`, submit),
+    http.post(`${method}save_delivery_draft`, save), http.post(`${method}submit`, legacyPost));
   openExact();
   const user = userEvent.setup();
   await user.click(await screen.findByRole("button", { name: "Review for posting" }));
   const post = await screen.findByRole("button", { name: "Post receipt" });
   expect(screen.getByText("LOT-X")).toBeVisible();
-  const stock = within(screen.getByRole("region", { name: "Stock to receive" }));
+  const stockSection = screen.getByRole("region", { name: "Stock to receive" });
+  const stock = within(stockSection);
+  const details = screen.getByText("Receipt details and costs", { selector: "summary" }).closest("details")!;
+  expect(stockSection.compareDocumentPosition(details) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  expect(details).not.toHaveAttribute("open");
+  expect(screen.getAllByRole("button", { name: "Post receipt" })).toHaveLength(1);
   expect(stock.getByText("Main stores")).toBeVisible();
   expect(stock.getByText("5 Box")).toBeVisible();
-  expect(stock.getAllByText("10 Box")).toHaveLength(2);
+  expect(stock.getAllByText("10 Box")).toHaveLength(repeat ? 1 : 2);
+  if (repeat) {
+    expect(stock.getByText("4 Box")).toBeVisible();
+    expect(stock.getByText("6 Box")).toBeVisible();
+    expect(stock.getByText("LOT-Y")).toBeVisible();
+  }
   expect(stock.getByText("LOT-X")).toBeVisible();
   expect(stock.getByText("2027-01-01")).toBeVisible();
   expect(screen.queryByRole("button", { name: "View lots" })).not.toBeInTheDocument();
@@ -592,15 +619,36 @@ it("shows the fresh stock change before posting, and does not reread after confi
   await screen.findByText("Posted · Read-only", { exact: true });
   expect(submit).toHaveBeenCalledTimes(1);
   expect(read).toHaveBeenCalledTimes(2);
+  expect(save).not.toHaveBeenCalled();
+  expect(legacyPost).not.toHaveBeenCalled();
 });
 
-it("keeps exact review read-only without explicit server grants", async () => {
+it.each([false, true])("explains unsupported posting even when editing is allowed: %s", async (editable) => {
   setOptions(true);
-  server.use(http.post(`${method}delivery_status`, () => reply(review)));
+  server.use(http.post(`${method}delivery_status`, () => reply(editable ? editReview : review)));
   openExact();
-  await screen.findByRole("heading", { name: "Receipt PR-7" });
-  expect(screen.queryByRole("button", { name: "Edit draft lots" })).not.toBeInTheDocument();
+  expect(await screen.findByText(postingUnavailable)).toBeVisible();
+  expect(!!screen.queryByRole("button", { name: "Edit draft lots" })).toBe(editable);
   expect(screen.queryByRole("button", { name: "Review for posting" })).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Post receipt" })).not.toBeInTheDocument();
+});
+
+it("opens exact posted-unverified status without clearing a durable marker or offering actions", async () => {
+  setOptions(true);
+  const postKey = receiptPostGuardKey(review.name);
+  localStorage.setItem(postKey, "uncertain post");
+  const read = vi.fn(() => reply(postedUnverified));
+  const submit = vi.fn(() => new HttpResponse(null, { status: 503 }));
+  server.use(http.post(`${method}delivery_status`, read), http.post(`${method}submit_delivery_draft`, submit));
+  openExact();
+  expect(await screen.findByText(unverifiedStatus)).toBeVisible();
+  expect(screen.getByText("Posted · Read-only")).toBeVisible();
+  expect(screen.getByRole("heading", { name: "Receipt PR-7" })).toHaveFocus();
+  expect(screen.queryByRole("button", { name: /edit draft lots|review for posting|post receipt|check receipt status/i }))
+    .not.toBeInTheDocument();
+  expect(localStorage.getItem(postKey)).toBe("uncertain post");
+  expect(read).toHaveBeenCalledTimes(1);
+  expect(submit).not.toHaveBeenCalled();
 });
 
 it("posts once after deliberate exact recheck and recovers uncertainty without replay", async () => {
@@ -631,15 +679,22 @@ it("posts once after deliberate exact recheck and recovers uncertainty without r
   fireEvent.click(post);
   await screen.findByText(/Posting couldn’t be confirmed/);
   const check = screen.getByRole("button", { name: "Check receipt status" });
+  const marker = localStorage.getItem(postKey);
+  expect(marker).not.toBeNull();
+  status = postedUnverified;
   await user.click(check);
+  expect(await screen.findByText(unverifiedStatus)).toBeVisible();
   await waitFor(() => expect(check).toBeEnabled());
   expect(reads).toHaveLength(3);
+  expect(screen.getByText("Posted · Read-only")).toBeVisible();
+  expect(screen.queryByText(postingUnavailable)).not.toBeInTheDocument();
   expect(screen.queryByRole("button", { name: "Review for posting" })).not.toBeInTheDocument();
   expect(screen.queryByRole("button", { name: "Post receipt" })).not.toBeInTheDocument();
-  expect(localStorage.getItem(postKey)).not.toBeNull();
+  expect(localStorage.getItem(postKey)).toBe(marker);
   status = posted;
   await user.click(check);
-  await screen.findByText("Posted · Read-only", { exact: true });
+  await waitFor(() => expect(localStorage.getItem(postKey)).toBeNull());
+  expect(screen.queryByText(unverifiedStatus)).not.toBeInTheDocument();
   expect(submits).toEqual([{ name: "PR-7", version: postReview.submit_version }]);
   expect(reads).toEqual(Array.from({ length: 4 }, () => ({ name: "PR-7" })));
   expect(screen.queryByRole("button", { name: "Edit draft lots" })).not.toBeInTheDocument();
@@ -901,6 +956,32 @@ it("keeps mismatched empty tracking uncertain and requires deliberate two-step r
   await screen.findByRole("heading", { name: "Receipt PR-7" });
   expect(reads).toEqual([key, { name: "PR-7" }]);
   expect(save).toHaveBeenCalledTimes(1);
+});
+
+it("does not settle an owned create marker from a matching unverified posted receipt", async () => {
+  setOptions(true);
+  const save = vi.fn(() => new HttpResponse(null, { status: 503 }));
+  const read = vi.fn(async ({ request }: { request: Request }) => {
+    const target = await request.json();
+    return reply("name" in target ? { ...postedUnverified, items: [lines[0]], net_total: 10, grand_total: 10 }
+      : { ...review, items: [lines[0]], net_total: 10, grand_total: 10 });
+  });
+  server.use(http.post(`${method}save_delivery_draft`, save), http.post(`${method}delivery_status`, read));
+  open();
+  const user = await mixed();
+  const tracked = within(screen.getByRole("group", { name: /tracked gauze/i })).getByRole("button", { name: /remove/i });
+  await user.click(tracked);
+  await user.click(screen.getByRole("button", { name: "Record delivery" }));
+  await screen.findByText(/The result is unknown/);
+  const draftKey = receiptDraftGuardKeys(key)[0];
+  const marker = localStorage.getItem(draftKey);
+  expect(marker).toMatch(/^delivery-v2:/);
+  await user.click(screen.getByRole("button", { name: "Check delivery reference" }));
+  await user.click(await screen.findByRole("button", { name: "Review exact receipt PR-7" }));
+  expect(await screen.findByText(unverifiedStatus)).toBeVisible();
+  expect(localStorage.getItem(draftKey)).toBe(marker);
+  expect(save).toHaveBeenCalledTimes(1);
+  expect(read).toHaveBeenCalledTimes(2);
 });
 
 it("does not send a draft when durable storage is unavailable", async () => {

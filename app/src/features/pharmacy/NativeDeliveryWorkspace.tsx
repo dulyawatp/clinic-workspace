@@ -6,7 +6,7 @@ import { useDirtyBeforeUnload } from "../../app/useDirtyBeforeUnload";
 import { Button } from "../../design/components";
 import {
   createDeliveryDraft, type DeliveryDraftInput, type DeliveryEditInput, type DeliveryEditReview,
-  type DeliveryKey, type DeliveryReview, type DeliverySubmitReview,
+  type DeliveryKey, type DeliveryReview, type DeliveryStatusReview, type DeliverySubmitReview,
   deliveryDraftInput, matchesPostedDelivery, readDeliveryStatus, saveDeliveryDraft, submitDeliveryDraft,
 } from "../../transport/native/delivery-receipts";
 import { captureClinicRequestContext } from "../../transport/native/frappe";
@@ -57,9 +57,10 @@ function sameReceipt(before: DeliveryReview, after: DeliveryReview) {
   return before.name === after.name && sameKey(before, after);
 }
 
-function panelReview(review: DeliveryReview): NativeDeliveryReview {
+function panelReview(review: DeliveryStatusReview): NativeDeliveryReview {
   return {
     status: review.docstatus === 1 ? "posted" : "draft",
+    postedVerification: "posted_verification" in review ? review.posted_verification : undefined,
     header: { company: review.company, supplier: review.supplier, deliveryReference: review.supplier_delivery_note,
       warehouse: review.warehouse },
     receiptId: review.name, postingDate: review.posting_date, currency: review.currency,
@@ -110,7 +111,7 @@ function matchesEditedDelivery(snapshot: DeliveryEditReview, input: DeliveryEdit
     });
 }
 
-function matchesReviewWrite(attempt: ReviewWrite, result: DeliveryReview | null) {
+function matchesReviewWrite(attempt: ReviewWrite, result: DeliveryStatusReview | null) {
   return attempt.kind === "post" ? matchesPostedDelivery(attempt.snapshot, result)
     : matchesEditedDelivery(attempt.snapshot, attempt.input, result);
 }
@@ -210,7 +211,7 @@ function DeliveryEditor({ options, actor, current, receiptName, stale }: Admissi
   const inFlight = useRef(false);
   const [frozen, setFrozen] = useState(false);
   const frozenRef = useRef(false);
-  const [review, setReview] = useState<DeliveryReview>();
+  const [review, setReview] = useState<DeliveryStatusReview>();
   const [needsExact, setNeedsExact] = useState(false);
   const [savedCheck, setSavedCheck] = useState<"checking" | "retrying" | "failed">();
   const reviewHeading = useRef<HTMLHeadingElement>(null);
@@ -429,7 +430,7 @@ function DeliveryEditor({ options, actor, current, receiptName, stale }: Admissi
     setSavedCheck(retryButton ? "retrying" : "checking");
     const result = await readDeliveryStatus({ name: saved.name }).catch(() => null);
     if (!current()) return;
-    if (!result || !sameReceipt(saved, result)) {
+    if (!result || "posted_verification" in result || !sameReceipt(saved, result)) {
       setSavedCheck("failed");
       return;
     }
@@ -471,7 +472,8 @@ function DeliveryEditor({ options, actor, current, receiptName, stale }: Admissi
     }
   }
 
-  async function recoverCreateGuard(result: DeliveryReview) {
+  async function recoverCreateGuard(result: DeliveryStatusReview) {
+    if ("posted_verification" in result) return;
     const owned = createGuard.current;
     if (!owned || !sameKey(owned.key, result)) return;
     const items = result.items.map(({ item_code, qty, rate, lots }) =>
@@ -499,7 +501,9 @@ function DeliveryEditor({ options, actor, current, receiptName, stale }: Admissi
       if (!current()) return;
       if (pending) {
         const { attempt, marker } = pending;
-        if (result && matchesReviewWrite(attempt, result)) {
+        if (result && "posted_verification" in result && sameReceipt(attempt.snapshot, result)) {
+          setReview(result);
+        } else if (result && matchesReviewWrite(attempt, result)) {
           await withReviewLocks(attempt.snapshot, async () => {
             if (!current() || !clearReviewGuard(attempt, marker)) return;
             setPending(undefined);
@@ -846,7 +850,7 @@ function DeliveryEditor({ options, actor, current, receiptName, stale }: Admissi
         void searchItems(item.code, item);
       }} />}
     {review && message && <p role="status">{t(message)}</p>}
-    {!stale && !savedCheck && exactTarget && review?.docstatus === 0 && (needsExact || pending || guarded) &&
+    {!stale && !savedCheck && exactTarget && (pending || (review?.docstatus === 0 && (needsExact || guarded))) &&
       <Button disabled={busy} onClick={() => { void checkExact(exactTarget); }}>
         {needsExact && !pending ? t("deliveryWorkspace.reviewExact", { name: exactTarget }) : t("receiptDraft.check")}
       </Button>}

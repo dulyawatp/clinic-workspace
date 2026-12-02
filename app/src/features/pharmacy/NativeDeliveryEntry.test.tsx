@@ -207,9 +207,11 @@ describe("delivery entry", () => {
     const { rerender } = render(<Entry review={draft} reviewActions={{ mode: "overview", onEditDraft: vi.fn() }} />);
     expect(screen.getByRole("button", { name: "Edit draft lots" })).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Review for posting" })).not.toBeInTheDocument();
+    expect(screen.getByText("Posting isn’t available for this draft.")).toHaveAttribute("role", "status");
     rerender(<Entry review={draft} reviewActions={{ mode: "overview", onReviewPost: vi.fn() }} />);
     expect(screen.getByRole("button", { name: "Review for posting" })).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Edit draft lots" })).not.toBeInTheDocument();
+    expect(screen.queryByText("Posting isn’t available for this draft.")).not.toBeInTheDocument();
   });
 
   it("focuses confirmation for the same receipt and posts only after explicit keyboard activation", async () => {
@@ -262,6 +264,14 @@ describe("delivery entry", () => {
       expect(screen.queryByRole("spinbutton")).not.toBeInTheDocument();
     },
   );
+
+  it("explains an unverified posting in Thai without exposing posting actions", () => {
+    render(<Entry locale="th" review={{ ...draft, status: "posted", postedVerification: "unverified" }}
+      reviewActions={{ mode: "confirmPost", onPostReceipt: vi.fn(), onCancel: vi.fn() }} />);
+    expect(screen.getByText("ตรวจสอบการเปลี่ยนแปลงสต็อกและรายการบัญชีของใบรับสินค้านี้ไม่ได้"))
+      .toHaveAttribute("role", "status");
+    expect(screen.queryByRole("button", { name: "ยืนยันใบรับสินค้า" })).not.toBeInTheDocument();
+  });
 
   it("labels the final posting action and inventory effect in Thai", () => {
     render(<Entry locale="th" review={draft}

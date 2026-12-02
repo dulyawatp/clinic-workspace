@@ -3238,6 +3238,8 @@
   "deliveryEntry.receipt": "ใบรับสินค้า",
   "deliveryEntry.draft": "ฉบับร่าง",
   "deliveryEntry.posted": "ลงรายการแล้ว · ดูได้อย่างเดียว",
+  "deliveryEntry.postedUnverified": "ตรวจสอบการเปลี่ยนแปลงสต็อกและรายการบัญชีของใบรับสินค้านี้ไม่ได้",
+  "deliveryEntry.postingUnavailable": "ยังลงรายการใบรับสินค้าฉบับร่างนี้ไม่ได้",
   "deliveryEntry.recordedNoStock": "ใบรับสินค้านี้ยังเป็นฉบับร่างและยังไม่ได้เพิ่มสต็อก",
   "deliveryEntry.editDraft": "แก้ไขล็อตในฉบับร่าง",
   "deliveryEntry.reviewReceipt": "ตรวจสอบก่อนยืนยันรับสินค้า",

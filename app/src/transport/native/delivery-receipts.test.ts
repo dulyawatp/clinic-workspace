@@ -309,6 +309,7 @@ describe("edit and submit delivery drafts", () => {
       { batch_no: "B-A", qty: 7, expiry_date: null }, { batch_no: "B-B", qty: 3, expiry_date: null },
     ] }] })],
     ["malformed posted flags", { ...posted(), can_submit: true }],
+    ["unverified posted status", { ...posted(), posted_verification: "unverified" }],
     ["changed expiry snapshot", posted({ items: [reviewedItems[0]!, { ...reviewedItems[1]!,
       lots: [{ batch_no: "B-B", qty: 4, expiry_date: "2032-01-01" },
         { batch_no: "B-A", qty: 6, expiry_date: "2030-01-31" }] }] })],
@@ -325,6 +326,31 @@ describe("edit and submit delivery drafts", () => {
     expect(matchesPostedDelivery(actionableReview() as never, review() as never)).toBe(false);
     expect(matchesPostedDelivery(actionableReview() as never, null)).toBe(false);
     expect(matchesPostedDelivery(review() as never, posted() as never)).toBe(false);
+  });
+
+  it("accepts unverified posting only as exact-name status, not as recovery proof", async () => {
+    const { matchesPostedDelivery } = await import("./delivery-receipts");
+    const response = { ...posted(), posted_verification: "unverified" };
+    mocked.mockImplementation(async () => reply(200, { message: response }));
+    const exact = await readDeliveryStatus({ name: "MAT-DN-0001" });
+    expect(exact).toEqual(response);
+    expect(matchesPostedDelivery(actionableReview() as never, exact)).toBe(false);
+    await expect(readDeliveryStatus({ name: "MAT-DN-0002" })).rejects.toMatchObject({ kind: "unavailable" });
+    await expect(readDeliveryStatus({ company: "Clinic Co", supplier: "SUP-1", supplier_delivery_note: "DN-0001" }))
+      .rejects.toMatchObject({ kind: "unavailable" });
+  });
+
+  it.each([
+    ["unknown verification", { posted_verification: "unknown" }],
+    ["draft state", { docstatus: 0 }],
+    ["save authority", { can_save: true }],
+    ["submit authority", { can_submit: true }],
+    ["submit token", { submit_version: "b".repeat(64) }],
+    ["extra fields", { extra: true }],
+    ["unallocated items", { items: [{ ...reviewedItems[0]!, allocation_state: "unallocated", lots: [] }] }],
+  ])("rejects unverified exact reads with %s", async (_label, changes) => {
+    mocked.mockResolvedValue(reply(200, { message: { ...posted(), posted_verification: "unverified", ...changes } }));
+    await expect(readDeliveryStatus({ name: "MAT-DN-0001" })).rejects.toMatchObject({ kind: "unavailable" });
   });
 
   it("status by exact key returns no action authority and rejects malformed posted flag combinations", async () => {
