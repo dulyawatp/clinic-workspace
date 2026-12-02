@@ -6,7 +6,7 @@ import { useDirtyBeforeUnload } from "../../app/useDirtyBeforeUnload";
 import { Button } from "../../design/components";
 import {
   createDeliveryDraft, type DeliveryDraftInput, type DeliveryEditInput, type DeliveryEditReview,
-  type DeliveryKey, type DeliveryReview, type DeliveryStatusReview, type DeliverySubmitReview,
+  type DeliveryKey, type DeliveryReview, type DeliverySubmitReview,
   deliveryDraftInput, matchesPostedDelivery, readDeliveryStatus, saveDeliveryDraft, submitDeliveryDraft,
 } from "../../transport/native/delivery-receipts";
 import { captureClinicRequestContext } from "../../transport/native/frappe";
@@ -57,10 +57,9 @@ function sameReceipt(before: DeliveryReview, after: DeliveryReview) {
   return before.name === after.name && sameKey(before, after);
 }
 
-function panelReview(review: DeliveryStatusReview): NativeDeliveryReview {
+function panelReview(review: DeliveryReview): NativeDeliveryReview {
   return {
     status: review.docstatus === 1 ? "posted" : "draft",
-    postedVerification: "posted_verification" in review ? review.posted_verification : undefined,
     header: { company: review.company, supplier: review.supplier, deliveryReference: review.supplier_delivery_note,
       warehouse: review.warehouse },
     receiptId: review.name, postingDate: review.posting_date, currency: review.currency,
@@ -111,7 +110,7 @@ function matchesEditedDelivery(snapshot: DeliveryEditReview, input: DeliveryEdit
     });
 }
 
-function matchesReviewWrite(attempt: ReviewWrite, result: DeliveryStatusReview | null) {
+function matchesReviewWrite(attempt: ReviewWrite, result: DeliveryReview | null) {
   return attempt.kind === "post" ? matchesPostedDelivery(attempt.snapshot, result)
     : matchesEditedDelivery(attempt.snapshot, attempt.input, result);
 }
@@ -211,11 +210,11 @@ function DeliveryEditor({ options, actor, current, receiptName, stale }: Admissi
   const inFlight = useRef(false);
   const [frozen, setFrozen] = useState(false);
   const frozenRef = useRef(false);
-  const [review, setReview] = useState<DeliveryStatusReview>();
+  const [review, setReview] = useState<DeliveryReview>();
   const [needsExact, setNeedsExact] = useState(false);
   const [savedCheck, setSavedCheck] = useState<{ saved: DeliveryReview; status: "checking" | "retrying" | "failed" }>();
   const reviewHeading = useRef<HTMLHeadingElement>(null);
-  const postedWithoutFocus = useRef<DeliveryStatusReview>();
+  const postedWithoutFocus = useRef<DeliveryReview>();
   const [mode, setMode] = useState<ReviewMode>();
   const modeRef = useRef<ReviewMode>();
   const [pending, setPending] = useState<PendingReviewWrite>();
@@ -434,12 +433,6 @@ function DeliveryEditor({ options, actor, current, receiptName, stale }: Admissi
       setSavedCheck({ saved, status: "failed" });
       return;
     }
-    if ("posted_verification" in result) {
-      postedWithoutFocus.current = result;
-      setReview(result);
-      setSavedCheck({ saved, status: "failed" });
-      return;
-    }
     // The retry control disappears on success. Only redirect focus if it still owns it.
     if (retryButton && retryButton.ownerDocument.activeElement === retryButton) reviewHeading.current?.focus();
     if (result.docstatus === 1) postedWithoutFocus.current = result;
@@ -478,8 +471,7 @@ function DeliveryEditor({ options, actor, current, receiptName, stale }: Admissi
     }
   }
 
-  async function recoverCreateGuard(result: DeliveryStatusReview) {
-    if ("posted_verification" in result) return;
+  async function recoverCreateGuard(result: DeliveryReview) {
     const owned = createGuard.current;
     if (!owned || !sameKey(owned.key, result)) return;
     const items = result.items.map(({ item_code, qty, rate, lots }) =>
@@ -507,10 +499,7 @@ function DeliveryEditor({ options, actor, current, receiptName, stale }: Admissi
       if (!current()) return;
       if (pending) {
         const { attempt, marker } = pending;
-        if (result && "posted_verification" in result && sameReceipt(attempt.snapshot, result)) {
-          postedWithoutFocus.current = result;
-          setReview(result);
-        } else if (result && matchesReviewWrite(attempt, result)) {
+        if (result && matchesReviewWrite(attempt, result)) {
           await withReviewLocks(attempt.snapshot, async () => {
             if (!current() || !clearReviewGuard(attempt, marker)) return;
             if (result.docstatus === 1 && checkButton && checkButton.ownerDocument.activeElement !== checkButton) {

@@ -328,28 +328,23 @@ describe("edit and submit delivery drafts", () => {
     expect(matchesPostedDelivery(review() as never, posted() as never)).toBe(false);
   });
 
-  it("accepts unverified posting only as exact-name status, not as recovery proof", async () => {
-    const { matchesPostedDelivery } = await import("./delivery-receipts");
+  it("rejects the unpublished posted status extension on every lookup", async () => {
     const response = { ...posted(), posted_verification: "unverified" };
     mocked.mockImplementation(async () => reply(200, { message: response }));
-    const exact = await readDeliveryStatus({ name: "MAT-DN-0001" });
-    expect(exact).toEqual(response);
-    expect(matchesPostedDelivery(actionableReview() as never, exact)).toBe(false);
-    await expect(readDeliveryStatus({ name: "MAT-DN-0002" })).rejects.toMatchObject({ kind: "unavailable" });
+    await expect(readDeliveryStatus({ name: "MAT-DN-0001" })).rejects.toMatchObject({ kind: "unavailable" });
     await expect(readDeliveryStatus({ company: "Clinic Co", supplier: "SUP-1", supplier_delivery_note: "DN-0001" }))
       .rejects.toMatchObject({ kind: "unavailable" });
   });
 
   it.each([
-    ["unknown verification", { posted_verification: "unknown" }],
-    ["draft state", { docstatus: 0 }],
+    ["cancelled state", { docstatus: 2 }],
     ["save authority", { can_save: true }],
     ["submit authority", { can_submit: true }],
     ["submit token", { submit_version: "b".repeat(64) }],
     ["extra fields", { extra: true }],
     ["unallocated items", { items: [{ ...reviewedItems[0]!, allocation_state: "unallocated", lots: [] }] }],
-  ])("rejects unverified exact reads with %s", async (_label, changes) => {
-    mocked.mockResolvedValue(reply(200, { message: { ...posted(), posted_verification: "unverified", ...changes } }));
+  ])("rejects posted exact reads with %s", async (_label, changes) => {
+    mocked.mockResolvedValue(reply(200, { message: { ...posted(), ...changes } }));
     await expect(readDeliveryStatus({ name: "MAT-DN-0001" })).rejects.toMatchObject({ kind: "unavailable" });
   });
 

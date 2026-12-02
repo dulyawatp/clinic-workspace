@@ -19,7 +19,6 @@ export type NativeDeliverySnapshot = {
 };
 export type NativeDeliveryReview = NativeDeliverySnapshot & {
   status?: "draft" | "posted";
-  postedVerification?: "unverified";
   receiptId: string;
   postingDate: string;
   currency: string;
@@ -115,8 +114,6 @@ export function NativeDeliveryEntry({ id: entryId, value, onChange, suppliers, c
           <Badge tone={posted ? "success" : "info"}>{copy(posted ? "posted" : "draft")}</Badge>
         </div>
         {!posted && <p className="pc-note">{copy(confirming ? "confirmHint" : "recordedNoStock")}</p>}
-        {posted && review.postedVerification === "unverified" &&
-          <p role="status" className="pc-note">{copy("postedUnverified")}</p>}
         {actions?.mode === "overview" && !actions.onReviewPost &&
           <p role="status" className="pc-note">{copy("postingUnavailable")}</p>}
         {reviewNotice}

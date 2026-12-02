@@ -3238,7 +3238,6 @@
   "deliveryEntry.receipt": "Receipt",
   "deliveryEntry.draft": "Draft",
   "deliveryEntry.posted": "Posted · Read-only",
-  "deliveryEntry.postedUnverified": "We couldn’t verify the stock and accounting changes for this receipt.",
   "deliveryEntry.postingUnavailable": "Posting isn’t available for this draft.",
   "deliveryEntry.recordedNoStock": "This receipt is still a draft. No stock was added.",
   "deliveryEntry.editDraft": "Edit draft lots",

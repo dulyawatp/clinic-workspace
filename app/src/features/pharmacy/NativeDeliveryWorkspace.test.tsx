@@ -40,9 +40,7 @@ const allocated = [{ ...lines[0] }, { ...lines[1], allocation_state: "allocated"
 const editReview = { ...review, can_save: true };
 const postReview = { ...editReview, items: allocated, can_submit: true, submit_version: "b".repeat(64) };
 const posted = { ...review, items: allocated, version: "c".repeat(64), docstatus: 1 };
-const postedUnverified = { ...posted, posted_verification: "unverified" };
 const postingUnavailable = "Posting isn’t available for this draft.";
-const unverifiedStatus = "We couldn’t verify the stock and accounting changes for this receipt.";
 
 let realLotEditor = false;
 vi.mock("./NativeDeliveryLotEditor", async (importOriginal) => {
@@ -493,7 +491,7 @@ it("automatically checks the exact receipt after create and lot edit guards are 
     ] });
 });
 
-it.each(["failed", "missing", "mismatched", "mismatched posted unverified"] as const)("keeps the confirmed draft saved after a %s exact read and retries only the read", async (outcome) => {
+it.each(["failed", "missing", "mismatched", "mismatched posted"] as const)("keeps the confirmed draft saved after a %s exact read and retries only the read", async (outcome) => {
   setOptions(true);
   let completeRead!: (response: Response) => void;
   const firstRead = new Promise<Response>((resolve) => { completeRead = resolve; });
@@ -512,7 +510,7 @@ it.each(["failed", "missing", "mismatched", "mismatched posted unverified"] as c
   expect(screen.queryByText(postingUnavailable)).not.toBeInTheDocument();
   completeRead(outcome === "failed" ? new HttpResponse(null, { status: 503 }) :
     reply(outcome === "missing" ? null : {
-      ...(outcome === "mismatched posted unverified" ? postedUnverified : editReview), supplier_delivery_note: "OTHER",
+      ...(outcome === "mismatched posted" ? posted : editReview), supplier_delivery_note: "OTHER",
     }));
   const retry = await screen.findByRole("button", { name: /Retry checking receipt/ });
   expect(screen.getByText(/Draft saved/)).toBeVisible();
@@ -520,7 +518,6 @@ it.each(["failed", "missing", "mismatched", "mismatched posted unverified"] as c
   expect(screen.getByText("DN-7")).toBeVisible();
   expect(screen.queryByRole("button", { name: "Edit draft lots" })).not.toBeInTheDocument();
   expect(screen.queryByText(postingUnavailable)).not.toBeInTheDocument();
-  expect(screen.queryByText(unverifiedStatus)).not.toBeInTheDocument();
   expect(read).toHaveBeenCalledTimes(1);
   await user.click(retry);
   await screen.findByRole("button", { name: "Edit draft lots" });
@@ -528,7 +525,7 @@ it.each(["failed", "missing", "mismatched", "mismatched posted unverified"] as c
   expect(save).toHaveBeenCalledTimes(1);
 });
 
-it("shows matching unverified posting after confirmed save and retains read-only retry", async () => {
+it("shows exact posted status read-only after confirmed save without touching a foreign marker", async () => {
   setOptions(true);
   const save = vi.fn(() => reply(review));
   const submit = vi.fn(() => reply(posted));
@@ -536,32 +533,18 @@ it("shows matching unverified posting after confirmed save and retains read-only
   const read = vi.fn(async ({ request }: { request: Request }) => {
     expect(await request.json()).toEqual({ name: review.name });
     localStorage.setItem(postKey, "foreign marker");
-    return reply([postedUnverified, null, posted][read.mock.calls.length - 1]);
+    return reply(posted);
   });
   server.use(http.post(`${method}save_delivery_draft`, save), http.post(`${method}delivery_status`, read),
     http.post(`${method}submit_delivery_draft`, submit));
   open();
   const user = await mixed();
   await user.click(screen.getByRole("button", { name: "Record delivery" }));
-  expect(await screen.findByText(unverifiedStatus)).toBeVisible();
-  expect(screen.getByText("Posted · Read-only")).toBeVisible();
-  const retry = screen.getByRole("button", { name: "Retry checking receipt" });
+  expect(await screen.findByText("Posted · Read-only")).toBeVisible();
   expect(read).toHaveBeenCalledTimes(1);
-  await user.tab();
-  expect(retry).toHaveFocus();
-  await user.keyboard("{Enter}");
-  await waitFor(() => expect(read).toHaveBeenCalledTimes(2));
-  await waitFor(() => expect(retry).toHaveAttribute("aria-disabled", "false"));
-  expect(retry).toHaveFocus();
-  expect(screen.getByText(unverifiedStatus)).toBeVisible();
   expect(screen.queryByText(/Draft saved|No stock was added/)).not.toBeInTheDocument();
-  expect(screen.queryByRole("button", { name: /edit draft lots|review for posting|post receipt/i })).not.toBeInTheDocument();
-  expect(localStorage.getItem(postKey)).toBe("foreign marker");
-  await user.keyboard("{Enter}");
-  await waitFor(() => expect(retry).not.toBeInTheDocument());
-  expect(screen.getByRole("heading", { name: "Receipt PR-7" })).toHaveFocus();
-  expect(screen.queryByText(unverifiedStatus)).not.toBeInTheDocument();
-  expect(read).toHaveBeenCalledTimes(3);
+  expect(screen.queryByRole("button", { name: /edit draft lots|review for posting|post receipt|retry checking receipt/i }))
+    .not.toBeInTheDocument();
   expect(save).toHaveBeenCalledTimes(1);
   expect(submit).not.toHaveBeenCalled();
   expect(localStorage.getItem(postKey)).toBe("foreign marker");
@@ -674,16 +657,15 @@ it.each([false, true])("explains unsupported posting even when editing is allowe
   expect(screen.queryByRole("button", { name: "Post receipt" })).not.toBeInTheDocument();
 });
 
-it("opens exact posted-unverified status without clearing a durable marker or offering actions", async () => {
+it("opens exact posted status without clearing an unowned marker or offering actions", async () => {
   setOptions(true);
   const postKey = receiptPostGuardKey(review.name);
   localStorage.setItem(postKey, "uncertain post");
-  const read = vi.fn(() => reply(postedUnverified));
+  const read = vi.fn(() => reply(posted));
   const submit = vi.fn(() => new HttpResponse(null, { status: 503 }));
   server.use(http.post(`${method}delivery_status`, read), http.post(`${method}submit_delivery_draft`, submit));
   openExact();
-  expect(await screen.findByText(unverifiedStatus)).toBeVisible();
-  expect(screen.getByText("Posted · Read-only")).toBeVisible();
+  expect(await screen.findByText("Posted · Read-only")).toBeVisible();
   expect(screen.getByRole("heading", { name: "Receipt PR-7" })).toHaveFocus();
   expect(screen.queryByRole("button", { name: /edit draft lots|review for posting|post receipt|check receipt status/i }))
     .not.toBeInTheDocument();
@@ -692,11 +674,15 @@ it("opens exact posted-unverified status without clearing a durable marker or of
   expect(submit).not.toHaveBeenCalled();
 });
 
-it.each([false, true])("posts once and preserves focus through uncertainty (move before verified read: %s)", async (moveFocus) => {
+it.each([false, true])("posts a repeat once and preserves focus through mismatched then exact recovery (%s)", async (moveFocus) => {
   setOptions(true);
   const reads: unknown[] = [];
   const submits: unknown[] = [];
-  let status: unknown = { ...postReview, can_save: false };
+  const withSplit = (first: number, second: number) => [allocated[0], { ...allocated[1], lots: [
+    { batch_no: "LOT-X", qty: first, expiry_date: "2027-01-01" },
+    { batch_no: "LOT-Y", qty: second, expiry_date: "2027-06-01" },
+  ] }];
+  let status: unknown = { ...postReview, can_save: false, items: withSplit(4, 6) };
   let completeCheck!: (response: Response) => void;
   const verifiedRead = new Promise<Response>((resolve) => { completeCheck = resolve; });
   const postKey = receiptPostGuardKey(review.name);
@@ -724,18 +710,20 @@ it.each([false, true])("posts once and preserves focus through uncertainty (move
   const check = screen.getByRole("button", { name: "Check receipt status" });
   const marker = localStorage.getItem(postKey);
   expect(marker).not.toBeNull();
-  status = postedUnverified;
+  status = { ...posted, items: withSplit(6, 4) };
   check.focus();
   await user.keyboard("{Enter}");
-  expect(await screen.findByText(unverifiedStatus)).toBeVisible();
+  await waitFor(() => expect(reads).toHaveLength(3));
   await waitFor(() => expect(check).toHaveAttribute("aria-disabled", "false"));
   expect(check).toHaveFocus();
   expect(reads).toHaveLength(3);
-  expect(screen.getByText("Posted · Read-only")).toBeVisible();
+  expect(screen.queryByText("Posted · Read-only")).not.toBeInTheDocument();
+  expect(screen.getByText(/Posting couldn’t be confirmed/)).toBeVisible();
   expect(screen.queryByText(postingUnavailable)).not.toBeInTheDocument();
   expect(screen.queryByRole("button", { name: "Review for posting" })).not.toBeInTheDocument();
   expect(screen.queryByRole("button", { name: "Post receipt" })).not.toBeInTheDocument();
   expect(localStorage.getItem(postKey)).toBe(marker);
+  expect(submits).toHaveLength(1);
   await user.keyboard("{Enter}");
   await waitFor(() => expect(reads).toHaveLength(4));
   expect(check).toHaveFocus();
@@ -745,10 +733,10 @@ it.each([false, true])("posts once and preserves focus through uncertainty (move
     await user.tab({ shift: true });
     expect(lots).toHaveFocus();
   }
-  completeCheck(reply(posted));
+  completeCheck(reply({ ...posted, items: withSplit(4, 6) }));
   await waitFor(() => expect(check).not.toBeInTheDocument());
   expect(moveFocus ? lots : screen.getByRole("heading", { name: "Receipt PR-7" })).toHaveFocus();
-  expect(screen.queryByText(unverifiedStatus)).not.toBeInTheDocument();
+  expect(screen.getByText("Posted · Read-only")).toBeVisible();
   expect(submits).toEqual([{ name: "PR-7", version: postReview.submit_version }]);
   expect(reads).toEqual(Array.from({ length: 4 }, () => ({ name: "PR-7" })));
   expect(screen.queryByRole("button", { name: "Edit draft lots" })).not.toBeInTheDocument();
@@ -1012,12 +1000,12 @@ it("keeps mismatched empty tracking uncertain and requires deliberate two-step r
   expect(save).toHaveBeenCalledTimes(1);
 });
 
-it("does not settle an owned create marker from a matching unverified posted receipt", async () => {
+it("does not settle an owned create marker from a posted receipt with mismatched quantities", async () => {
   setOptions(true);
   const save = vi.fn(() => new HttpResponse(null, { status: 503 }));
   const read = vi.fn(async ({ request }: { request: Request }) => {
     const target = await request.json();
-    return reply("name" in target ? { ...postedUnverified, items: [lines[0]], net_total: 10, grand_total: 10 }
+    return reply("name" in target ? { ...posted, items: [{ ...lines[0], qty: 6 }], net_total: 12, grand_total: 12 }
       : { ...review, items: [lines[0]], net_total: 10, grand_total: 10 });
   });
   server.use(http.post(`${method}save_delivery_draft`, save), http.post(`${method}delivery_status`, read));
@@ -1032,7 +1020,7 @@ it("does not settle an owned create marker from a matching unverified posted rec
   expect(marker).toMatch(/^delivery-v2:/);
   await user.click(screen.getByRole("button", { name: "Check delivery reference" }));
   await user.click(await screen.findByRole("button", { name: "Review exact receipt PR-7" }));
-  expect(await screen.findByText(unverifiedStatus)).toBeVisible();
+  expect(await screen.findByText("Posted · Read-only")).toBeVisible();
   expect(localStorage.getItem(draftKey)).toBe(marker);
   expect(save).toHaveBeenCalledTimes(1);
   expect(read).toHaveBeenCalledTimes(2);

@@ -265,10 +265,9 @@ describe("delivery entry", () => {
     },
   );
 
-  it("explains an unverified posting in Thai without exposing posting actions", () => {
-    render(<Entry locale="th" review={{ ...draft, status: "posted", postedVerification: "unverified" }}
-      reviewActions={{ mode: "confirmPost", onPostReceipt: vi.fn(), onCancel: vi.fn() }} />);
-    expect(screen.getByText("ตรวจสอบการเปลี่ยนแปลงสต็อกและรายการบัญชีของใบรับสินค้านี้ไม่ได้"))
+  it("explains unavailable posting in Thai without offering posting actions", () => {
+    render(<Entry locale="th" review={draft} reviewActions={{ mode: "overview" }} />);
+    expect(screen.getByText("ยังลงรายการใบรับสินค้าฉบับร่างนี้ไม่ได้"))
       .toHaveAttribute("role", "status");
     expect(screen.queryByRole("button", { name: "ยืนยันใบรับสินค้า" })).not.toBeInTheDocument();
   });
