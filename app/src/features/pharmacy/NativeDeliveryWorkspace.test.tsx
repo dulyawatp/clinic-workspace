@@ -493,7 +493,7 @@ it("automatically checks the exact receipt after create and lot edit guards are 
     ] });
 });
 
-it.each(["failed", "missing", "mismatched", "posted unverified"] as const)("keeps the confirmed draft saved after a %s exact read and retries only the read", async (outcome) => {
+it.each(["failed", "missing", "mismatched", "mismatched posted unverified"] as const)("keeps the confirmed draft saved after a %s exact read and retries only the read", async (outcome) => {
   setOptions(true);
   let completeRead!: (response: Response) => void;
   const firstRead = new Promise<Response>((resolve) => { completeRead = resolve; });
@@ -511,19 +511,60 @@ it.each(["failed", "missing", "mismatched", "posted unverified"] as const)("keep
   expect(screen.queryByRole("button", { name: "Edit draft lots" })).not.toBeInTheDocument();
   expect(screen.queryByText(postingUnavailable)).not.toBeInTheDocument();
   completeRead(outcome === "failed" ? new HttpResponse(null, { status: 503 }) :
-    reply(outcome === "missing" ? null : outcome === "posted unverified" ?
-      postedUnverified : { ...editReview, supplier_delivery_note: "OTHER" }));
+    reply(outcome === "missing" ? null : {
+      ...(outcome === "mismatched posted unverified" ? postedUnverified : editReview), supplier_delivery_note: "OTHER",
+    }));
   const retry = await screen.findByRole("button", { name: /Retry checking receipt/ });
   expect(screen.getByText(/Draft saved/)).toBeVisible();
   expect(screen.getByRole("heading", { name: "Receipt PR-7" })).toBeVisible();
   expect(screen.getByText("DN-7")).toBeVisible();
   expect(screen.queryByRole("button", { name: "Edit draft lots" })).not.toBeInTheDocument();
   expect(screen.queryByText(postingUnavailable)).not.toBeInTheDocument();
+  expect(screen.queryByText(unverifiedStatus)).not.toBeInTheDocument();
   expect(read).toHaveBeenCalledTimes(1);
   await user.click(retry);
   await screen.findByRole("button", { name: "Edit draft lots" });
   expect(read).toHaveBeenCalledTimes(2);
   expect(save).toHaveBeenCalledTimes(1);
+});
+
+it("shows matching unverified posting after confirmed save and retains read-only retry", async () => {
+  setOptions(true);
+  const save = vi.fn(() => reply(review));
+  const submit = vi.fn(() => reply(posted));
+  const postKey = receiptPostGuardKey(review.name);
+  const read = vi.fn(async ({ request }: { request: Request }) => {
+    expect(await request.json()).toEqual({ name: review.name });
+    localStorage.setItem(postKey, "foreign marker");
+    return reply([postedUnverified, null, posted][read.mock.calls.length - 1]);
+  });
+  server.use(http.post(`${method}save_delivery_draft`, save), http.post(`${method}delivery_status`, read),
+    http.post(`${method}submit_delivery_draft`, submit));
+  open();
+  const user = await mixed();
+  await user.click(screen.getByRole("button", { name: "Record delivery" }));
+  expect(await screen.findByText(unverifiedStatus)).toBeVisible();
+  expect(screen.getByText("Posted · Read-only")).toBeVisible();
+  const retry = screen.getByRole("button", { name: "Retry checking receipt" });
+  expect(read).toHaveBeenCalledTimes(1);
+  await user.tab();
+  expect(retry).toHaveFocus();
+  await user.keyboard("{Enter}");
+  await waitFor(() => expect(read).toHaveBeenCalledTimes(2));
+  await waitFor(() => expect(retry).toHaveAttribute("aria-disabled", "false"));
+  expect(retry).toHaveFocus();
+  expect(screen.getByText(unverifiedStatus)).toBeVisible();
+  expect(screen.queryByText(/Draft saved|No stock was added/)).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: /edit draft lots|review for posting|post receipt/i })).not.toBeInTheDocument();
+  expect(localStorage.getItem(postKey)).toBe("foreign marker");
+  await user.keyboard("{Enter}");
+  await waitFor(() => expect(retry).not.toBeInTheDocument());
+  expect(screen.getByRole("heading", { name: "Receipt PR-7" })).toHaveFocus();
+  expect(screen.queryByText(unverifiedStatus)).not.toBeInTheDocument();
+  expect(read).toHaveBeenCalledTimes(3);
+  expect(save).toHaveBeenCalledTimes(1);
+  expect(submit).not.toHaveBeenCalled();
+  expect(localStorage.getItem(postKey)).toBe("foreign marker");
 });
 
 it.each(["failed", "draft", "posted after moving focus"] as const)(
@@ -651,15 +692,17 @@ it("opens exact posted-unverified status without clearing a durable marker or of
   expect(submit).not.toHaveBeenCalled();
 });
 
-it("posts once after deliberate exact recheck and recovers uncertainty without replay", async () => {
+it.each([false, true])("posts once and preserves focus through uncertainty (move before verified read: %s)", async (moveFocus) => {
   setOptions(true);
   const reads: unknown[] = [];
   const submits: unknown[] = [];
   let status: unknown = { ...postReview, can_save: false };
+  let completeCheck!: (response: Response) => void;
+  const verifiedRead = new Promise<Response>((resolve) => { completeCheck = resolve; });
   const postKey = receiptPostGuardKey(review.name);
   server.use(http.post(`${method}delivery_status`, async ({ request }) => {
     reads.push(await request.json());
-    return reply(status);
+    return reads.length === 4 ? verifiedRead : reply(status);
   }), http.post(`${method}submit_delivery_draft`, async ({ request }) => {
     submits.push(await request.json());
     expect(held.has(receiptDraftGuardKeys(key)[0])).toBe(true);
@@ -682,18 +725,29 @@ it("posts once after deliberate exact recheck and recovers uncertainty without r
   const marker = localStorage.getItem(postKey);
   expect(marker).not.toBeNull();
   status = postedUnverified;
-  await user.click(check);
+  check.focus();
+  await user.keyboard("{Enter}");
   expect(await screen.findByText(unverifiedStatus)).toBeVisible();
-  await waitFor(() => expect(check).toBeEnabled());
+  await waitFor(() => expect(check).toHaveAttribute("aria-disabled", "false"));
+  expect(check).toHaveFocus();
   expect(reads).toHaveLength(3);
   expect(screen.getByText("Posted · Read-only")).toBeVisible();
   expect(screen.queryByText(postingUnavailable)).not.toBeInTheDocument();
   expect(screen.queryByRole("button", { name: "Review for posting" })).not.toBeInTheDocument();
   expect(screen.queryByRole("button", { name: "Post receipt" })).not.toBeInTheDocument();
   expect(localStorage.getItem(postKey)).toBe(marker);
-  status = posted;
-  await user.click(check);
-  await waitFor(() => expect(localStorage.getItem(postKey)).toBeNull());
+  await user.keyboard("{Enter}");
+  await waitFor(() => expect(reads).toHaveLength(4));
+  expect(check).toHaveFocus();
+  await user.keyboard("{Enter}");
+  const lots = screen.getByRole("button", { name: "View lots" });
+  if (moveFocus) {
+    await user.tab({ shift: true });
+    expect(lots).toHaveFocus();
+  }
+  completeCheck(reply(posted));
+  await waitFor(() => expect(check).not.toBeInTheDocument());
+  expect(moveFocus ? lots : screen.getByRole("heading", { name: "Receipt PR-7" })).toHaveFocus();
   expect(screen.queryByText(unverifiedStatus)).not.toBeInTheDocument();
   expect(submits).toEqual([{ name: "PR-7", version: postReview.submit_version }]);
   expect(reads).toEqual(Array.from({ length: 4 }, () => ({ name: "PR-7" })));
@@ -789,7 +843,7 @@ it("does not unlock an unstructured post conflict on a changed exact draft", asy
   expect(marker).not.toBeNull();
   status = { ...postReview, posting_date: "2026-12-02", submit_version: "e".repeat(64) };
   await user.click(check);
-  await waitFor(() => expect(check).toBeEnabled());
+  await waitFor(() => expect(check).toHaveAttribute("aria-disabled", "false"));
   expect(localStorage.getItem(markerKey)).toBe(marker);
   expect(screen.queryByRole("button", { name: "Review for posting" })).not.toBeInTheDocument();
   expect(screen.queryByRole("button", { name: "Post receipt" })).not.toBeInTheDocument();
@@ -816,7 +870,7 @@ it.each([
   const marker = localStorage.getItem(markerKey);
   expect(marker).not.toBeNull();
   await user.click(check);
-  await waitFor(() => expect(check).toBeEnabled());
+  await waitFor(() => expect(check).toHaveAttribute("aria-disabled", "false"));
   expect(localStorage.getItem(markerKey)).toBe(marker);
   expect(screen.queryByRole("button", { name: "Edit draft lots" })).not.toBeInTheDocument();
   expect(screen.queryByRole("button", { name: "Review for posting" })).not.toBeInTheDocument();
@@ -847,7 +901,7 @@ it("keeps uncertain edits read-only until exact lot assignments match", async ()
   expect(reads).toEqual([{ name: "PR-7" }]);
   expect(screen.queryByText(/Draft saved/)).not.toBeInTheDocument();
   await user.click(check);
-  await waitFor(() => expect(check).toBeEnabled());
+  await waitFor(() => expect(check).toHaveAttribute("aria-disabled", "false"));
   expect(localStorage.getItem(canonical)).not.toBeNull();
   expect(screen.queryByRole("button", { name: "Edit draft lots" })).not.toBeInTheDocument();
   status = { ...postReview, version: "d".repeat(64) };

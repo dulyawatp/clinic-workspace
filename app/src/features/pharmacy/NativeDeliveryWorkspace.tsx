@@ -213,9 +213,9 @@ function DeliveryEditor({ options, actor, current, receiptName, stale }: Admissi
   const frozenRef = useRef(false);
   const [review, setReview] = useState<DeliveryStatusReview>();
   const [needsExact, setNeedsExact] = useState(false);
-  const [savedCheck, setSavedCheck] = useState<"checking" | "retrying" | "failed">();
+  const [savedCheck, setSavedCheck] = useState<{ saved: DeliveryReview; status: "checking" | "retrying" | "failed" }>();
   const reviewHeading = useRef<HTMLHeadingElement>(null);
-  const postedFromSavedCheck = useRef<DeliveryReview>();
+  const postedWithoutFocus = useRef<DeliveryStatusReview>();
   const [mode, setMode] = useState<ReviewMode>();
   const modeRef = useRef<ReviewMode>();
   const [pending, setPending] = useState<PendingReviewWrite>();
@@ -425,18 +425,24 @@ function DeliveryEditor({ options, actor, current, receiptName, stale }: Admissi
   // Must run after the write lock has been released. A failed read cannot change the save outcome.
   async function verifySavedDraft(saved: DeliveryReview, retryButton?: HTMLButtonElement) {
     if (!current()) return;
-    setReview(saved);
+    if (!retryButton) setReview(saved);
     setNeedsExact(true);
-    setSavedCheck(retryButton ? "retrying" : "checking");
+    setSavedCheck({ saved, status: retryButton ? "retrying" : "checking" });
     const result = await readDeliveryStatus({ name: saved.name }).catch(() => null);
     if (!current()) return;
-    if (!result || "posted_verification" in result || !sameReceipt(saved, result)) {
-      setSavedCheck("failed");
+    if (!result || !sameReceipt(saved, result)) {
+      setSavedCheck({ saved, status: "failed" });
+      return;
+    }
+    if ("posted_verification" in result) {
+      postedWithoutFocus.current = result;
+      setReview(result);
+      setSavedCheck({ saved, status: "failed" });
       return;
     }
     // The retry control disappears on success. Only redirect focus if it still owns it.
     if (retryButton && retryButton.ownerDocument.activeElement === retryButton) reviewHeading.current?.focus();
-    if (result.docstatus === 1) postedFromSavedCheck.current = result;
+    if (result.docstatus === 1) postedWithoutFocus.current = result;
     setReview(result);
     setNeedsExact(false);
     setSavedCheck(undefined);
@@ -493,7 +499,7 @@ function DeliveryEditor({ options, actor, current, receiptName, stale }: Admissi
     setEditDirty(false);
   }
 
-  async function checkExact(name: string) {
+  async function checkExact(name: string, checkButton?: HTMLButtonElement) {
     if (!validText(name) || !begin()) return;
     if (modeRef.current) changeMode();
     try {
@@ -502,10 +508,14 @@ function DeliveryEditor({ options, actor, current, receiptName, stale }: Admissi
       if (pending) {
         const { attempt, marker } = pending;
         if (result && "posted_verification" in result && sameReceipt(attempt.snapshot, result)) {
+          postedWithoutFocus.current = result;
           setReview(result);
         } else if (result && matchesReviewWrite(attempt, result)) {
           await withReviewLocks(attempt.snapshot, async () => {
             if (!current() || !clearReviewGuard(attempt, marker)) return;
+            if (result.docstatus === 1 && checkButton && checkButton.ownerDocument.activeElement !== checkButton) {
+              postedWithoutFocus.current = result;
+            }
             setPending(undefined);
             setReview(result);
           });
@@ -832,12 +842,13 @@ function DeliveryEditor({ options, actor, current, receiptName, stale }: Admissi
       }} itemPicker={itemPicker}
       canRecord={!blocked && !frozen && current()} busy={busy} onRecord={(snapshot) => { void record(snapshot); }}
        review={review && panelReview(mode?.kind === "post" ? mode.snapshot : review)} reviewActions={reviewActions}
-       reviewHeadingRef={reviewHeading} preserveFocusOnPosted={!!review && review === postedFromSavedCheck.current}
-       reviewNotice={review && savedCheck && <div className="delivery-entry__save-status">
-         <p role="status" className="pc-note">{copy(savedCheck === "failed" ? "savedCheckFailed" : "savedChecking")}</p>
-         {savedCheck !== "checking" && !stale &&
-           <Button aria-disabled={busy} onClick={(event) => {
-             if (!busy) void retrySavedCheck(review, event.currentTarget);
+        reviewHeadingRef={reviewHeading} preserveFocusOnPosted={!!review && review === postedWithoutFocus.current}
+        reviewNotice={review && savedCheck && <div className="delivery-entry__save-status">
+          {review.docstatus === 0 &&
+            <p role="status" className="pc-note">{copy(savedCheck.status === "failed" ? "savedCheckFailed" : "savedChecking")}</p>}
+          {savedCheck.status !== "checking" && !stale &&
+            <Button aria-disabled={busy} onClick={(event) => {
+              if (!busy) void retrySavedCheck(savedCheck.saved, event.currentTarget);
            }}>{copy("retrySavedCheck")}</Button>}
        </div>} />
     </fieldset>
@@ -851,7 +862,9 @@ function DeliveryEditor({ options, actor, current, receiptName, stale }: Admissi
       }} />}
     {review && message && <p role="status">{t(message)}</p>}
     {!stale && !savedCheck && exactTarget && (pending || (review?.docstatus === 0 && (needsExact || guarded))) &&
-      <Button disabled={busy} onClick={() => { void checkExact(exactTarget); }}>
+      <Button disabled={busy && !pending} aria-disabled={pending ? busy : undefined} onClick={(event) => {
+        if (!busy) void checkExact(exactTarget, event.currentTarget);
+      }}>
         {needsExact && !pending ? t("deliveryWorkspace.reviewExact", { name: exactTarget }) : t("receiptDraft.check")}
       </Button>}
     {!stale && !review && <>
