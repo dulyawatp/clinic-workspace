@@ -9,7 +9,7 @@ from clinic_ui.endpoints import owner_doctor_profile, session
 from clinic_ui.runtime.frappe_gateway import Gateway
 
 from .fake_gateway import SECRET
-from .test_staff_access import Meta, enroll_create, gateway, grant
+from .test_staff_access import CurrentStaffEvidence, Meta, enroll_create, gateway, grant
 
 PRACTITIONER = "Healthcare Practitioner"
 DEPARTMENT = "Medical Department"
@@ -40,6 +40,14 @@ def enrolled_practitioner(monkeypatch):
         grant(f, doctype, "read", doc=name)
     grant(f, PRACTITIONER, "create")
     f.meta[PRACTITIONER].access[("write", None)] = ()
+    f.cached_roles[f.session.user] += ("Guest",)
+    f.local.role_permissions = {("User", f.session.user, False): {"read": 0}}
+    f.db._conn = evidence = CurrentStaffEvidence(f)
+    for doctype, create in ((PRACTITIONER, 1), (DEPARTMENT, 0)):
+        row = {"parent": doctype, "role": "Custom Staff Clerk", "permlevel": 0,
+               "read": 1, "create": create, "write": 0, "select": 0, "if_owner": 0, "mask": 0}
+        evidence.standard[doctype] = [row]
+        f.meta[doctype].permissions = [dict(row)]
     get_doc = f.get_doc
     f.inserts = []
     f.lists = []
@@ -87,6 +95,56 @@ def test_custom_non_manager_creates_only_disabled_unlinked_draft(enrolled_practi
         "user_id": "", "show_in_portal": 0, "practitioner_schedules": [],
     })]
     assert not any(call[0] in {"User", "Has Role"} for call in value.frappe.calls)
+    statements = value.frappe.db._conn.statements
+    assert any("FROM `tabUser` FORCE INDEX" in sql for sql in statements)
+    assert any("FROM `tabHas Role` FORCE INDEX" in sql for sql in statements)
+    assert any("FROM `tabRole` FORCE INDEX" in sql for sql in statements)
+
+
+@pytest.mark.parametrize("failure", ["membership revoked", "role disabled", "ACL changed", "lock denied",
+                                    "connection replaced"])
+def test_final_practitioner_fence_refuses_stale_native_snapshot(enrolled_practitioner, failure):
+    value = enrolled_practitioner
+    f = value.frappe
+    evidence = f.db._conn
+    actor = f.session.user
+    expected_roles = value.fresh_user_roles(actor)
+    if failure == "membership revoked":
+        evidence.grants[actor] = []
+    elif failure == "role disabled":
+        evidence.role_docs["Custom Staff Clerk"]["disabled"] = 1
+    elif failure == "ACL changed":
+        evidence.custom[PRACTITIONER] = [{**evidence.standard[PRACTITIONER][0], "create": 0}]
+    elif failure == "lock denied":
+        evidence.lock_failure = True
+    else:
+        permission = f.has_permission
+
+        def replace_connection(doctype, ptype="read", doc=None, **kwargs):
+            if doctype == DEPARTMENT and doc == "Dept-1":
+                f.db._conn = object()
+            return permission(doctype, ptype, doc, **kwargs)
+
+        f.has_permission = replace_connection
+    assert owner_doctor_profile.lookup(value)["canCreate"] is True
+    assert f.has_permission(PRACTITIONER, "create")
+    with pytest.raises(PermissionError):
+        owner_doctor_profile.create(value, BODY, "csrf")
+    assert value.fresh_user_roles(actor) == expected_roles == ("Custom Staff Clerk",)
+    assert f.inserts == []
+    f.db.rollback.assert_called_once_with()
+
+
+def test_final_practitioner_fence_refreshes_only_relevant_native_permission_cache(enrolled_practitioner):
+    value = enrolled_practitioner
+    f = value.frappe
+    actor = f.session.user
+    cache = f.local.role_permissions
+    cache[(PRACTITIONER, actor, False)] = {"create": 1}
+    cache[(DEPARTMENT, actor, True)] = {"read": 1}
+    cache[(DEPARTMENT, "someone-else", True)] = {"read": 1}
+    assert owner_doctor_profile.create(value, BODY, "csrf")["displayName"] == "Ada Narin"
+    assert cache == {("User", actor, False): {"read": 0}, (DEPARTMENT, "someone-else", True): {"read": 1}}
 
 
 @pytest.mark.parametrize("write_levels, can_create", [((), False), ((1,), False), ((2,), True)])

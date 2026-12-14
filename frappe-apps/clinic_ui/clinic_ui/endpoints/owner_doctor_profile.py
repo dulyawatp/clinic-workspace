@@ -6,6 +6,7 @@ from clinic_ui.core import owner_doctor_profile
 from clinic_ui.core.text import is_valid_identifier
 from clinic_ui.endpoints import owner_doctor_access, production_read
 from clinic_ui.runtime import staff_access
+from clinic_ui.runtime.staff_creation_freshness import practitioner_creation_current
 
 
 def _readable_names(frappe, doctype, filters=None):
@@ -91,10 +92,14 @@ def create(gateway, body, csrf):
         native_name = f"clinic-ui-draft-{uuid4()}"
         if frappe.db.exists("Healthcare Practitioner", native_name):
             return gateway.respond_write(409, {"code": "WRITE_UNCERTAIN"})
+        connection = getattr(frappe.db, "_conn", None)
+        if not practitioner_creation_current(gateway, connection, view.user):
+            gateway.deny()
         current = owner_doctor_access.practitioner_context(gateway, csrf, write=True)
         if (
             (current.user, current.sid) != (view.user, view.sid)
             or not staff_access.staff_allowed(gateway, "practitioner", target=department)
+            or frappe.db._conn is not connection
         ):
             gateway.deny()
         doc = gateway.owner_doctor_create_draft({

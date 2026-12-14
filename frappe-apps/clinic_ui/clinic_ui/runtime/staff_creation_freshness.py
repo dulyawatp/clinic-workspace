@@ -9,6 +9,7 @@ from clinic_ui.runtime.owner_assignment_freshness import (
 TABLES = ("tabUser", "tabHas Role", "tabRole", "tabDocPerm", "tabCustom DocPerm")
 _IMPLICIT_ROLES = {"All", "Guest", "Desk User"}
 _ACL_PARENTS = {"User", "Role", "Company"}
+_PRACTITIONER_ACL_PARENTS = ("Healthcare Practitioner", "Medical Department")
 _PROTECTED_PARENTS = {
     "User", "Role", "Role Profile", "User Permission", "DocPerm",
     "Custom DocPerm", "Server Script", "System Settings", "Customize Form",
@@ -84,46 +85,64 @@ def _acl_projection(rows, native_roles):
     return sorted(projected)
 
 
+def _lock_actor_roles(cursor, actor, native_roles, assigned, tables):
+    user, grants, roles = tables[:3]
+    user_key = _lock_index(cursor, user, "name")
+    cursor.execute(
+        f"SELECT name, enabled, user_type FROM {_quoted(user)} FORCE INDEX ({user_key}) "
+        "WHERE name = %s LOCK IN SHARE MODE", (actor,),
+    )
+    if _fetch_dicts(cursor) != [{"name": actor, "enabled": 1, "user_type": "System User"}]:
+        return None
+    role_grants = _parent_rows(
+        cursor, grants, _lock_index(cursor, grants, "parent"), actor,
+        "parent, parenttype, parentfield, role, parenttype = %s AS user_grant",
+        field_params=("User",),
+    )
+    # Cap the complete indexed parent range before classifying User rows.
+    # The SQL comparison preserves native collation without hiding rows
+    # from the cap; ambiguous variants of User do not count as evidence.
+    actor_grants = []
+    for row in role_grants:
+        user_grant = row["user_grant"]
+        if user_grant not in (0, 1) or (user_grant == 1) != (row["parenttype"] == "User"):
+            return None
+        if user_grant:
+            if row["parentfield"] != "roles":
+                return None
+            actor_grants.append(row["role"])
+    if _role_set(actor_grants) != native_roles - _IMPLICIT_ROLES:
+        return None
+    names = tuple(sorted((native_roles - _IMPLICIT_ROLES).union(assigned)))
+    if not names:
+        return None
+    role_key = _lock_index(cursor, roles, "name")
+    cursor.execute(
+        f"SELECT name, {', '.join(_ROLE_FIELDS)} FROM {_quoted(roles)} FORCE INDEX ({role_key}) "
+        f"WHERE name IN ({', '.join(['%s'] * len(names))}) ORDER BY name LOCK IN SHARE MODE",
+        names,
+    )
+    role_rows = {row["name"]: row for row in _fetch_dicts(cursor)}
+    if set(role_rows) != set(names) or any(row["disabled"] != 0 for row in role_rows.values()):
+        return None
+    return role_rows
+
+
+def _native_role_rows_match(frappe, role_rows):
+    for name, row in role_rows.items():
+        doc = frappe.get_doc("Role", name)
+        if doc.name != name or any(getattr(doc, field) != row[field] for field in _ROLE_FIELDS):
+            return False
+    return True
+
+
 def _lock_evidence(connection, actor, native_roles, assigned, tables):
-    user, grants, roles, standard, custom = tables
+    standard, custom = tables[3:]
     cursor = connection.cursor()
     try:
         _require_repeatable_read_transaction(cursor)
-        user_key = _lock_index(cursor, user, "name")
-        cursor.execute(
-            f"SELECT name, enabled, user_type FROM {_quoted(user)} FORCE INDEX ({user_key}) "
-            "WHERE name = %s LOCK IN SHARE MODE", (actor,),
-        )
-        if _fetch_dicts(cursor) != [{"name": actor, "enabled": 1, "user_type": "System User"}]:
-            return None
-        role_grants = _parent_rows(
-            cursor, grants, _lock_index(cursor, grants, "parent"), actor,
-            "parent, parenttype, parentfield, role, parenttype = %s AS user_grant",
-            field_params=("User",),
-        )
-        # Cap the complete indexed parent range before classifying User rows.
-        # The SQL comparison preserves native collation without hiding rows
-        # from the cap; ambiguous variants of User do not count as evidence.
-        actor_grants = []
-        for row in role_grants:
-            user_grant = row["user_grant"]
-            if user_grant not in (0, 1) or (user_grant == 1) != (row["parenttype"] == "User"):
-                return None
-            if user_grant:
-                if row["parentfield"] != "roles":
-                    return None
-                actor_grants.append(row["role"])
-        if _role_set(actor_grants) != native_roles - _IMPLICIT_ROLES:
-            return None
-        names = tuple(sorted((native_roles - _IMPLICIT_ROLES) | assigned))
-        role_key = _lock_index(cursor, roles, "name")
-        cursor.execute(
-            f"SELECT name, {', '.join(_ROLE_FIELDS)} FROM {_quoted(roles)} FORCE INDEX ({role_key}) "
-            f"WHERE name IN ({', '.join(['%s'] * len(names))}) ORDER BY name LOCK IN SHARE MODE",
-            names,
-        )
-        role_rows = {row["name"]: row for row in _fetch_dicts(cursor)}
-        if set(role_rows) != set(names) or any(row["disabled"] != 0 for row in role_rows.values()):
+        role_rows = _lock_actor_roles(cursor, actor, native_roles, assigned, tables)
+        if role_rows is None:
             return None
 
         indexes = {table: _lock_index(cursor, table, "parent") for table in (standard, custom)}
@@ -169,10 +188,8 @@ def staff_creation_current(gateway, connection, actor, assigned_roles, *, tables
         if evidence is None:
             return False
         role_rows, acl = evidence
-        for name, row in role_rows.items():
-            doc = frappe.get_doc("Role", name)
-            if doc.name != name or any(getattr(doc, field) != row[field] for field in _ROLE_FIELDS):
-                return False
+        if not _native_role_rows_match(frappe, role_rows):
+            return False
         for parent, locked in acl.items():
             native = [native_permission_mapping(row) for row in frappe.get_meta(parent).permissions]
             if locked != _acl_projection(native, native_roles):
@@ -187,6 +204,65 @@ def staff_creation_current(gateway, connection, actor, assigned_roles, *, tables
                 parent == "User" and not any(create for _, create in base_grants)
             ):
                 return False
+        return True
+    except Exception:
+        return False
+
+
+def practitioner_creation_current(gateway, connection, actor):
+    """Fence current actor and draft ACL evidence on the native write transaction."""
+    try:
+        frappe = gateway.frappe
+        if frappe.db._conn is not connection or frappe.session.user != actor:
+            return False
+        native_roles = _role_set(frappe.get_roles(actor))
+        if (
+            native_roles.intersection(AUTOMATIC_FRAMEWORK_ROLES) != _IMPLICIT_ROLES
+            or actor in ("Administrator", "Guest")
+        ):
+            return False
+        standard, custom = TABLES[3:]
+        cursor = connection.cursor()
+        try:
+            _require_repeatable_read_transaction(cursor)
+            role_rows = _lock_actor_roles(cursor, actor, native_roles, (), TABLES)
+            if role_rows is None:
+                return False
+            standard_index = _lock_index(cursor, standard, "parent")
+            custom_index = _lock_index(cursor, custom, "parent")
+            fields = "parent, role, permlevel, " + ", ".join(map(_quoted, _ACL_FLAGS))
+            acl = {}
+            for parent in _PRACTITIONER_ACL_PARENTS:
+                base = _parent_rows(
+                    cursor, standard, standard_index, parent, fields + ", parenttype, parentfield",
+                )
+                override = _parent_rows(cursor, custom, custom_index, parent, fields)
+                acl[parent] = _acl_projection(override or [
+                    row for row in base
+                    if (row["parenttype"], row["parentfield"]) == ("DocType", "permissions")
+                ], native_roles)
+        finally:
+            cursor.close()
+        if not _native_role_rows_match(frappe, role_rows):
+            return False
+        for parent, locked in acl.items():
+            native = [native_permission_mapping(row) for row in frappe.get_meta(parent).permissions]
+            if locked != _acl_projection(native, native_roles):
+                return False
+            base_grants = [(read, create) for _, level, _, read, create, *_ in locked if level == 0]
+            if not any(read for read, _ in base_grants) or (
+                parent == "Healthcare Practitioner" and not any(create for _, create in base_grants)
+            ):
+                return False
+        if frappe.db._conn is not connection:
+            return False
+        # Pinned native permission cache is request-local and ownership-keyed.
+        cache = frappe.local.role_permissions
+        if not isinstance(cache, dict):
+            return False
+        for parent in _PRACTITIONER_ACL_PARENTS:
+            for is_owner in (False, True):
+                cache.pop((parent, actor, is_owner), None)
         return True
     except Exception:
         return False
