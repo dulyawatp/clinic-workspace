@@ -12293,7 +12293,7 @@ class Gateway(OwnerAssignmentGatewayMixin):
             raise ClinicalMasterWriteUncertain() from exc
         return {"name": saved.name}
 
-    def _staff_directory_roles_safe(self, roles):
+    def _staff_directory_roles_safe(self, roles, *, cache=None, budget=None, automatic=False):
         """Classify native role effects without treating role names as authority."""
         from clinic_ui.core import owner_clinic_role_assignment as assignment
 
@@ -12302,27 +12302,55 @@ class Gateway(OwnerAssignmentGatewayMixin):
             "Custom DocPerm", "Server Script", "System Settings", "Customize Form",
             "Property Setter", "Custom Field", "Client Script", "Web Form",
             "DocType", "Module Def", "Installed Application",
+            "Workspace", "Dock", "Custom Sidebar", "Custom Workspace", "Custom HTML Block",
         }
         administrative = {
             "write", "create", "delete", "share", "import", "submit", "cancel",
             "amend", "set_user_permissions",
         }
+        cache = {} if cache is None else cache
+        bounded = budget is not None
+        budget = [0, 0] if budget is None else budget
         try:
             if not roles or len(roles) != len(set(roles)):
                 return False
             for role in roles:
                 if (not isinstance(role, str) or not role or role != role.strip()
-                        or role == "System Manager"):
+                        or role in ("System Manager", "Workspace Manager")):
                     return False
+                if role in cache:
+                    if not cache[role]:
+                        return False
+                    continue
+                if len(cache) >= 256:
+                    raise OverflowError("directory role budget")
+                cache[role] = False
                 meta = self.frappe.db.get_value(
                     "Role", role, ["name", "disabled"], as_dict=True, cache=False
                 )
                 if (not meta or meta.get("name") != role
                         or type(meta.get("disabled")) is not int or meta["disabled"] != 0):
                     return False
+                estimate = 0
+                if bounded:
+                    counts = [
+                        self.frappe.db.count("DocPerm", {"role": role}),
+                        self.frappe.db.count("Custom DocPerm", {"role": role}),
+                    ]
+                    if any(type(count) is not int or count < 0 for count in counts):
+                        return False
+                    # get_all_perms also scans all distinct custom-permission
+                    # parents on every role lookup.
+                    estimate = sum(counts) + budget[1]
+                    if sum(counts) > 10000 or budget[0] + estimate > 20000:
+                        raise OverflowError("directory permission budget")
                 rows = self.frappe.permissions.get_all_perms(role)
-                if not isinstance(rows, (list, tuple)) or not rows or len(rows) > 10000:
+                if not isinstance(rows, (list, tuple)) or (not rows and not automatic):
                     return False
+                work = max(estimate, len(rows))
+                if len(rows) > 10000 or budget[0] + work > 20000:
+                    raise OverflowError("directory permission budget")
+                budget[0] += work
                 for row in rows:
                     values = assignment.native_permission_mapping(row)
                     if not isinstance(values, dict) or values.get("role") != role:
@@ -12353,11 +12381,27 @@ class Gateway(OwnerAssignmentGatewayMixin):
                             if flag not in rights:
                                 return False
                             grants.add(flag)
+                    restricted = grants.intersection(administrative)
+                    # These are the pinned stock Desk User personal-navigation
+                    # grants; shared navigation remains gated by Workspace Manager.
+                    if role == "Desk User" and automatic and values.get("permlevel", 0) == 0:
+                        personal = {
+                            "Workspace": {"create", "write", "delete", "share"},
+                            "Custom Sidebar": {"create", "write", "delete"},
+                            "Custom HTML Block": (
+                                {"create", "write", "delete", "share"}
+                                if values.get("if_owner", 0) == 1 else {"share"}
+                            ),
+                        }
+                        restricted = restricted.difference(personal.get(doctype, set()))
                     if "impersonate" in grants or (
-                        doctype in protected_doctypes and grants.intersection(administrative)
+                        doctype in protected_doctypes and restricted
                     ):
                         return False
+                cache[role] = True
             return True
+        except OverflowError:
+            raise
         except Exception:
             return False
 
@@ -12372,8 +12416,19 @@ class Gateway(OwnerAssignmentGatewayMixin):
             ):
                 return None
             rows = []
+            role_cache = {}
+            custom_count = self.frappe.db.count("Custom DocPerm")
+            if type(custom_count) is not int or not 0 <= custom_count <= 20000:
+                return None
+            role_budget = [0, custom_count]
+            if not self._staff_directory_roles_safe(
+                ("All", "Guest", "Desk User"), cache=role_cache,
+                budget=role_budget, automatic=True,
+            ):
+                return None
             offset = 0
             qualified = 0
+            role_references = 0
             while offset < 10000:
                 names = self.frappe.get_list(
                     "User", fields=["name"], order_by="name asc",
@@ -12389,7 +12444,13 @@ class Gateway(OwnerAssignmentGatewayMixin):
                     doc.check_permission("read")
                     if doc.name != name:
                         return None
-                    roles = [getattr(child, "role", None) for child in doc.roles or ()]
+                    children = doc.roles or ()
+                    if not isinstance(children, (list, tuple)) or len(children) > 256:
+                        return None
+                    role_references += len(children)
+                    if role_references > 20000:
+                        return None
+                    roles = [getattr(child, "role", None) for child in children]
                     if any(not isinstance(role, str) or not role for role in roles):
                         return None
                     codes = sorted(code for code, mapped in role_map.items()
@@ -12397,7 +12458,9 @@ class Gateway(OwnerAssignmentGatewayMixin):
                     if (name in (actor, "Administrator", "Guest")
                             or doc.user_type != "System User" or doc.role_profile_name or doc.role_profiles
                             or not codes or set(codes).intersection({"MGR", "ADM"})
-                            or not self._staff_directory_roles_safe(roles)):
+                            or not self._staff_directory_roles_safe(
+                                roles, cache=role_cache, budget=role_budget
+                            )):
                         continue
                     if qualified >= start:
                         display = doc.full_name or name

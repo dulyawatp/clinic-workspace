@@ -568,8 +568,12 @@ def list_staff(gateway, start=0, page_size=25):
     settings, view, role = production
     # The legacy writer projection remains available only through all its
     # original gates. It never follows from independent directory read.
-    legacy = legacy_directory_allowed(gateway, view, role, require_headers=True)
-    if not legacy and not staff_access.directory_read_allowed(gateway, view):
+    legacy = staff_access.safe_discovery_probe(
+        gateway, lambda: legacy_directory_allowed(gateway, view, role, require_headers=True)
+    )
+    if not legacy and not staff_access.safe_discovery_probe(
+        gateway, lambda: staff_access.directory_read_allowed(gateway, view)
+    ):
         gateway.deny()
     start = _number(start, contract.MAX_START)
     page_size = _number(page_size, contract.MAX_PAGE_SIZE)

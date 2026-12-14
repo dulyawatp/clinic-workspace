@@ -1,7 +1,7 @@
 """Independent directory read: native authority, scope and safe projection."""
 
 from types import SimpleNamespace as NS
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 import pytest
 
@@ -28,12 +28,15 @@ def scope_gateway(count=1, visible=("Clinic",)):
         get_meta=Mock(return_value=object()),
         get_list=Mock(return_value=[NS(name=name) for name in visible]),
         get_doc=Mock(side_effect=lambda _doctype, name: docs[name]),
+        session=NS(user="reader"),
+        permissions=NS(has_permission=Mock(return_value=True)),
     )
     return NS(frappe=f, _fields_readable=Mock(return_value=True))
 
 
 def ordinary_role_evidence(f):
-    f.db = NS(get_value=Mock(side_effect=lambda _doctype, name, *_args, **_kwargs:
+    f.db = NS(count=Mock(return_value=0),
+              get_value=Mock(side_effect=lambda _doctype, name, *_args, **_kwargs:
                              {"name": name, "disabled": 0}))
     f.permissions = NS(
         get_all_perms=Mock(side_effect=lambda role: [
@@ -55,13 +58,13 @@ def test_new_reader_requires_one_sitewide_and_visible_company(count, visible, ex
 
 def test_new_reader_denied_when_company_document_read_fails():
     g = scope_gateway()
-    g.frappe.get_doc.return_value = None
-    g.frappe.get_doc.side_effect = PermissionError()
+    g.frappe.permissions.has_permission.side_effect = PermissionError()
     assert staff_access.directory_company_scoped(g) is False
 
 
 def test_bootstrap_only_advertises_implemented_list_action():
     g = session_gateway()
+    g.frappe = NS(local=NS())
     enrolled = Settings(role_map=(), allowlist=(), epoch_secret=SECRET.encode())
     with patch("clinic_ui.endpoints.production_read.authorize_if_selected",
                return_value=(enrolled, g.current_session, "REC", ["REC"])), \
@@ -95,7 +98,8 @@ def test_rec_list_requires_native_authority_and_uses_read_only_projection():
 
 def test_new_reader_without_native_authority_cannot_query():
     settings = NS(as_role_map=lambda: {})
-    g = NS(deny=Mock(side_effect=PermissionError), owner_staff_list=Mock())
+    g = NS(frappe=NS(local=NS()), deny=Mock(side_effect=PermissionError),
+           owner_staff_list=Mock())
     with patch.object(owner_staff.production_read, "authorize_if_selected",
                       return_value=(settings, NS(user="reader"), "REC")), \
          patch.object(staff_access, "directory_read_allowed", return_value=False):
@@ -158,7 +162,7 @@ def test_directory_read_requires_actor_session_and_profile_field_authority():
 
 def test_new_reader_never_receives_forged_write_capabilities():
     settings = NS(as_role_map=lambda: {})
-    g = NS(deny=Mock(side_effect=PermissionError),
+    g = NS(frappe=NS(local=NS()), deny=Mock(side_effect=PermissionError),
            owner_staff_list=Mock(return_value={
                "staff": [], "capabilities": {"write.owner.staff.role_assignment": "enabled"},
            }))
@@ -198,10 +202,12 @@ def test_read_only_projection_fails_closed_on_document_permission_error():
     f = NS(get_meta=Mock(return_value=object()),
            get_list=Mock(return_value=[{"name": "ordinary"}]),
            get_doc=Mock(return_value=doc))
+    ordinary_role_evidence(f)
     g = Gateway(f)
     g._fields_readable = Mock(return_value=True)
     assert g.owner_staff_list(0, 25, {"REC": ("Reception",)}, "reader",
                               read_only=True) is None
+    doc.check_permission.assert_called_once_with("read")
 
 
 def test_hidden_accounts_do_not_affect_pagination_or_counts():
@@ -226,6 +232,7 @@ def test_hidden_accounts_do_not_affect_pagination_or_counts():
 
 def test_bootstrap_denied_authority_advertises_no_staff_actions():
     g = session_gateway()
+    g.frappe = NS(local=NS())
     enrolled = Settings(role_map=(), allowlist=(), epoch_secret=SECRET.encode())
     with patch("clinic_ui.endpoints.production_read.authorize_if_selected",
                return_value=(enrolled, g.current_session, "REC", ["REC"])), \
@@ -255,6 +262,7 @@ def test_directory_gate_rechecks_real_native_permissions_and_actor():
 
 def test_bootstrap_advertises_legacy_directory_when_original_checks_pass():
     g = session_gateway()
+    g.frappe = NS(local=NS())
     g.fresh_user_roles = Mock(return_value=("System Manager",))
     g.native_doctype_can_read = Mock(return_value=True)
     enrolled = Settings(role_map=(), allowlist=(), epoch_secret=SECRET.encode())
@@ -284,13 +292,13 @@ def test_read_only_projection_uses_actual_role_effects_not_role_name():
         "Stock Manager": [{"role": "Stock Manager", "parent": "Stock Entry", "write": 1}],
         "Purchase Master Manager": [{"role": "Purchase Master Manager", "parent": "Purchase Order", "write": 1}],
         "Unlabelled Role": [{"role": "Unlabelled Role", "parent": "User", "write": 1}],
-        "System Manager": [], "Clinic Manager": [],
+        "System Manager": [], "Clinic Manager": [], "All": [], "Guest": [], "Desk User": [],
     }
     f = NS(
         get_meta=Mock(return_value=object()),
         get_list=Mock(return_value=[{"name": n} for n in docs]),
         get_doc=Mock(side_effect=lambda _type, name: docs[name]),
-        db=NS(get_value=Mock(side_effect=lambda _type, name, *_args, **_kwargs:
+        db=NS(count=Mock(return_value=0), get_value=Mock(side_effect=lambda _type, name, *_args, **_kwargs:
                             {"name": name, "disabled": 0} if name in role_rows else None)),
         permissions=NS(get_all_perms=Mock(side_effect=lambda role: role_rows[role]),
                        get_rights=Mock(return_value=["read", "write"])),
@@ -325,3 +333,262 @@ def test_unverified_or_privileged_role_effects_fail_closed(metadata, rows):
            permissions=NS(get_all_perms=Mock(return_value=rows),
                           get_rights=Mock(return_value=["read", "write", "impersonate"])))
     assert Gateway(f)._staff_directory_roles_safe(["Clinic Worker"]) is False
+
+
+def test_unselected_bootstrap_contains_empty_staff_actions():
+    g = session_gateway()
+    enrolled = Settings(role_map=(), allowlist=(), epoch_secret=SECRET.encode())
+    with patch("clinic_ui.endpoints.production_read.authorize_if_selected",
+               return_value=(enrolled, g.current_session, None, ["REC", "PHA"])):
+        assert session.bootstrap(g)["staffActions"] == []
+
+
+def test_discovery_probe_restores_existing_message_and_response_state():
+    flags = {"error_message": "prior error", "has_permission_check_logs": ["prior log"]}
+    response = {"_error_message": "prior response", "unrelated": "keep"}
+    local = NS(flags=flags, response=response, message_log=["prior message"],
+               error_log=["prior error log"], debug_log=["prior debug"])
+    g = NS(frappe=NS(local=local))
+    def deny():
+        local.flags["error_message"] = "secret company"
+        local.flags["has_permission_check_logs"].append("secret log")
+        local.message_log.append("secret message")
+        local.error_log.append("secret error")
+        local.debug_log.append("secret debug")
+        local.response["_server_messages"] = "secret"
+        local.response["debug"] = ["secret"]
+        local.response["_error_message"] = "secret company"
+        return False
+    assert staff_access.safe_discovery_probe(g, deny) is False
+    assert local.flags == {"error_message": "prior error", "has_permission_check_logs": ["prior log"]}
+    assert local.message_log == ["prior message"]
+    assert local.error_log == ["prior error log"]
+    assert local.debug_log == ["prior debug"]
+    assert local.response == {"_error_message": "prior response", "unrelated": "keep"}
+
+
+def test_company_permission_probe_is_nonthrowing_and_silent():
+    g = scope_gateway()
+    g.frappe.session = NS(user="reader")
+    g.frappe.permissions = NS(has_permission=Mock(return_value=False))
+    assert staff_access.directory_company_scoped(g) is False
+    args, kwargs = g.frappe.permissions.has_permission.call_args
+    assert args == ("Company",)
+    assert kwargs["print_logs"] is False
+    assert kwargs["ptype"] == "read"
+    assert kwargs["user"] == "reader"
+
+
+@pytest.mark.parametrize("privileged_role", ["All", "Guest", "Desk User"])
+def test_automatic_privileged_roles_deny_before_any_user_query(privileged_role):
+    f = NS(db=NS(count=Mock(return_value=0), get_value=Mock(side_effect=lambda _doctype, name, *_a, **_kw:
+                                {"name": name, "disabled": 0})),
+           permissions=NS(
+               get_all_perms=Mock(side_effect=lambda role:
+                   [{"role": role, "parent": "User", "write": 1}] if role == privileged_role else []),
+               get_rights=Mock(return_value=["read", "write"]),
+           ),
+           get_list=Mock(), get_meta=Mock(return_value=object()))
+    g = Gateway(f)
+    g._fields_readable = Mock(return_value=True)
+    assert g.owner_staff_list(0, 25, {"REC": ("Reception",)}, "reader", read_only=True) is None
+    f.get_list.assert_not_called()
+
+
+def test_request_role_checks_are_deduplicated_but_rechecked_next_request():
+    docs = [NS(name=f"user-{i}", roles=[NS(role="Reception")], enabled=1,
+               user_type="System User", role_profile_name=None, role_profiles=[],
+               full_name=f"user-{i}", modified="v", check_permission=Mock())
+            for i in range(3)]
+    f = NS(get_meta=Mock(return_value=object()),
+           get_list=Mock(return_value=[{"name": d.name} for d in docs]),
+           get_doc=Mock(side_effect=lambda _type, name: next(d for d in docs if d.name == name)))
+    ordinary_role_evidence(f)
+    g = Gateway(f)
+    g._fields_readable = Mock(return_value=True)
+    for _ in range(2):
+        result = g.owner_staff_list(0, 25, {"REC": ("Reception",)}, "reader", read_only=True)
+        assert len(result["staff"]) == 3
+    assert f.permissions.get_all_perms.call_args_list.count(call("Reception")) == 2
+    for role in ("All", "Guest", "Desk User"):
+        assert f.permissions.get_all_perms.call_args_list.count(call(role)) == 2
+
+
+def test_navigation_admin_excluded_with_stock_personal_automatic_grants_allowed():
+    def record(name, roles):
+        return NS(name=name, roles=[NS(role=r) for r in roles], enabled=1,
+                  user_type="System User", role_profile_name=None, role_profiles=[],
+                  full_name=name, modified="v", check_permission=Mock())
+    docs = {
+        "worker": record("worker", ["Reception"]),
+        "native-admin": record("native-admin", ["Reception", "Workspace Manager"]),
+        "custom-admin": record("custom-admin", ["Reception", "Editor"]),
+        "custom-admin-two": record("custom-admin-two", ["Reception", "Editor"]),
+    }
+    rows = {
+        "All": [], "Guest": [],
+        "Desk User": [
+            {"role": "Desk User", "parent": "Workspace", "create": 1, "write": 1, "delete": 1},
+            {"role": "Desk User", "parent": "Custom Sidebar", "create": 1, "write": 1, "delete": 1},
+            {"role": "Desk User", "parent": "Custom HTML Block", "share": 1},
+            {"role": "Desk User", "parent": "Custom HTML Block", "if_owner": 1, "write": 1},
+        ],
+        "Reception": [{"role": "Reception", "parent": "Patient", "read": 1}],
+        "Editor": [{"role": "Editor", "parent": "Dock", "write": 1}],
+    }
+    f = NS(get_meta=Mock(return_value=object()),
+           get_list=Mock(return_value=[{"name": name} for name in docs]),
+           get_doc=Mock(side_effect=lambda _doctype, name: docs[name]),
+           db=NS(count=Mock(return_value=0), get_value=Mock(side_effect=lambda _doctype, name, *_a, **_kw:
+                                {"name": name, "disabled": 0})),
+           permissions=NS(get_all_perms=Mock(side_effect=lambda role: rows[role]),
+                          get_rights=Mock(return_value=["read", "write", "create", "delete", "share"])))
+    g = Gateway(f)
+    g._fields_readable = Mock(return_value=True)
+    result = g.owner_staff_list(0, 25, {"REC": ("Reception",)}, "reader", read_only=True)
+    assert [row["userId"] for row in result["staff"]] == ["worker"]
+    assert f.permissions.get_all_perms.call_args_list.count(call("Editor")) == 1
+
+
+@pytest.mark.parametrize("doctype", ["Workspace", "Dock", "Custom Sidebar",
+                                      "Custom Workspace", "Custom HTML Block"])
+def test_custom_navigation_role_with_write_grant_is_privileged(doctype):
+    f = NS(db=NS(get_value=Mock(return_value={"name": "Editor", "disabled": 0})),
+           permissions=NS(get_all_perms=Mock(return_value=[
+               {"role": "Editor", "parent": doctype, "write": 1}]),
+               get_rights=Mock(return_value=["write"])))
+    assert Gateway(f)._staff_directory_roles_safe(["Editor"]) is False
+
+
+@pytest.mark.parametrize("doctype,grant", [
+    ("Dock", {"write": 1}),
+    ("Custom Workspace", {"write": 1}),
+    ("Custom HTML Block", {"write": 1}),
+    ("Workspace", {"set_user_permissions": 1}),
+])
+def test_automatic_navigation_exceptions_do_not_allow_extra_grants(doctype, grant):
+    f = NS(db=NS(get_value=Mock(return_value={"name": "Desk User", "disabled": 0})),
+           permissions=NS(get_all_perms=Mock(return_value=[
+               {"role": "Desk User", "parent": doctype, **grant},
+           ]), get_rights=Mock(return_value=list(grant))))
+    assert Gateway(f)._staff_directory_roles_safe(["Desk User"], automatic=True) is False
+
+
+def test_user_scan_cap_exhaustion_fails_closed_without_hidden_count():
+    f = NS(get_meta=Mock(return_value=object()),
+           get_list=Mock(side_effect=lambda _doctype, **kwargs: [
+               {"name": f"user-{i}"} for i in range(kwargs["limit_start"], kwargs["limit_start"] + 100)
+           ]),
+           get_doc=Mock(side_effect=lambda _doctype, name: NS(
+               name=name, roles=[], user_type="System User", role_profile_name=None,
+               role_profiles=[], check_permission=lambda _permission: None)))
+    ordinary_role_evidence(f)
+    g = Gateway(f)
+    g._fields_readable = Mock(return_value=True)
+    assert g.owner_staff_list(0, 25, {"REC": ("Reception",)}, "reader", read_only=True) is None
+    assert f.get_list.call_count == 100
+
+
+def test_permission_row_budget_exhaustion_denies_whole_directory():
+    f = NS(get_meta=Mock(return_value=object()), get_list=Mock(),
+           db=NS(count=Mock(return_value=0), get_value=Mock(side_effect=lambda _type, name, *_a, **_kw:
+                                {"name": name, "disabled": 0})),
+           permissions=NS(get_all_perms=Mock(side_effect=lambda role: [
+               {"role": role, "parent": "Patient", "read": 1}
+           ] * 7000), get_rights=Mock(return_value=["read"])))
+    g = Gateway(f)
+    g._fields_readable = Mock(return_value=True)
+    assert g.owner_staff_list(0, 25, {"REC": ("Reception",)}, "reader", read_only=True) is None
+    f.get_list.assert_not_called()
+
+
+def test_excessive_role_references_deny_instead_of_exposing_filtered_count():
+    doc = NS(name="person", roles=[NS(role="Reception")] * 257, enabled=1,
+             user_type="System User", role_profile_name=None, role_profiles=[],
+             full_name="Person", modified="v", check_permission=Mock())
+    f = NS(get_meta=Mock(return_value=object()),
+           get_list=Mock(return_value=[{"name": "person"}]),
+           get_doc=Mock(return_value=doc))
+    ordinary_role_evidence(f)
+    g = Gateway(f)
+    g._fields_readable = Mock(return_value=True)
+    assert g.owner_staff_list(0, 25, {"REC": ("Reception",)}, "reader", read_only=True) is None
+
+
+def test_unique_role_query_budget_fails_closed():
+    roles = [f"Role-{i}" for i in range(254)]
+    f = NS(get_meta=Mock(return_value=object()),
+           get_list=Mock(side_effect=lambda _doctype, **kw: [
+               {"name": roles[i]} for i in range(
+                   kw["limit_start"], min(kw["limit_start"] + 100, len(roles))
+               )
+           ]),
+           get_doc=Mock(side_effect=lambda _doctype, name: NS(
+               name=name, roles=[NS(role=name)], enabled=1, user_type="System User",
+               role_profile_name=None, role_profiles=[], full_name=name, modified="v",
+               check_permission=lambda _ptype: None,
+           )))
+    ordinary_role_evidence(f)
+    g = Gateway(f)
+    g._fields_readable = Mock(return_value=True)
+    # Skip all qualifying rows so classification reaches the query budget.
+    assert g.owner_staff_list(1000, 25, {"REC": tuple(roles)}, "reader", read_only=True) is None
+    assert f.permissions.get_all_perms.call_count == 256
+
+
+def test_oversized_permission_source_is_rejected_before_fetch():
+    f = NS(get_meta=Mock(return_value=object()), get_list=Mock(),
+           db=NS(count=Mock(return_value=20001),
+                 get_value=Mock(side_effect=lambda _type, name, *_a, **_kw:
+                                {"name": name, "disabled": 0})),
+           permissions=NS(get_all_perms=Mock()))
+    g = Gateway(f)
+    g._fields_readable = Mock(return_value=True)
+    assert g.owner_staff_list(0, 25, {"REC": ("Reception",)}, "reader", read_only=True) is None
+    f.permissions.get_all_perms.assert_not_called()
+    f.get_list.assert_not_called()
+
+
+def test_custom_permission_parent_scan_counts_against_each_role_lookup():
+    f = NS(get_meta=Mock(return_value=object()), get_list=Mock(),
+           db=NS(count=Mock(side_effect=lambda doctype, *args:
+                            10000 if doctype == "Custom DocPerm" and not args else 0),
+                 get_value=Mock(side_effect=lambda _type, name, *_a, **_kw:
+                                {"name": name, "disabled": 0})),
+           permissions=NS(get_all_perms=Mock(return_value=[])))
+    g = Gateway(f)
+    g._fields_readable = Mock(return_value=True)
+    assert g.owner_staff_list(0, 25, {"REC": ("Reception",)}, "reader", read_only=True) is None
+    assert f.permissions.get_all_perms.call_count == 2
+    f.get_list.assert_not_called()
+
+
+def test_native_workspace_manager_protected_even_when_overlay_has_no_sensitive_rows():
+    f = NS(db=NS(get_value=Mock(return_value={"name": "Workspace Manager", "disabled": 0})),
+           permissions=NS(get_all_perms=Mock(return_value=[
+               {"role": "Workspace Manager", "parent": "Patient", "read": 1},
+           ]), get_rights=Mock(return_value=["read"])))
+    assert Gateway(f)._staff_directory_roles_safe(["Workspace Manager"]) is False
+
+
+@pytest.mark.parametrize("raises", [False, True])
+def test_bootstrap_denied_discovery_does_not_leak_or_erase_prior_state(raises):
+    g = session_gateway()
+    local = NS(flags={"error_message": "existing"}, message_log=["existing"],
+               response={"_server_messages": "existing", "other": "untouched"})
+    g.frappe = NS(local=local)
+    def probe(*_args):
+        local.flags["error_message"] = "secret company"
+        local.message_log.append("secret")
+        local.response["_error_message"] = "secret"
+        if raises:
+            raise PermissionError("secret")
+        return False
+    enrolled = Settings(role_map=(), allowlist=(), epoch_secret=SECRET.encode())
+    with patch("clinic_ui.endpoints.production_read.authorize_if_selected",
+               return_value=(enrolled, g.current_session, "REC", ["REC"])), \
+         patch.object(staff_access, "directory_read_allowed", side_effect=probe):
+        assert session.bootstrap(g, workspace="REC")["staffActions"] == []
+    assert local.flags == {"error_message": "existing"}
+    assert local.message_log == ["existing"]
+    assert local.response == {"_server_messages": "existing", "other": "untouched"}

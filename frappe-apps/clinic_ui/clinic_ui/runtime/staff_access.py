@@ -1,9 +1,53 @@
 """Native, action-specific staff authority. Unknown or unverified paths deny."""
 
+from collections.abc import MutableMapping
+from copy import deepcopy
+
 _DIRECTORY_FIELDS = (
     "full_name", "enabled", "user_type", "role_profile_name", "roles",
 )
 _PROFILE_FIELDS = {"first_name", "last_name"}
+
+
+def safe_discovery_probe(gateway, probe):
+    """Discard only diagnostic side effects produced by an optional probe."""
+    missing = object()
+    try:
+        local = gateway.frappe.local
+        flags = getattr(local, "flags", None)
+        response = getattr(local, "response", None)
+        targets = [(local, key) for key in ("message_log", "error_log", "debug_log")]
+        if flags is not None:
+            targets += [(flags, "error_message"), (flags, "has_permission_check_logs")]
+        if isinstance(response, MutableMapping):
+            targets += [(response, key) for key in (
+                "exc", "_exc_source", "_debug_messages", "_server_messages",
+                "_error_message", "exception", "message_log", "messages", "debug",
+                "errors", "exc_type",
+            )]
+        saved = []
+        for container, key in targets:
+            if isinstance(container, MutableMapping):
+                value = container.get(key, missing)
+            else:
+                value = getattr(container, key, missing)
+            saved.append((container, key, deepcopy(value) if isinstance(value, (list, dict)) else value))
+        try:
+            return probe() is True
+        finally:
+            for container, key, value in saved:
+                if isinstance(container, MutableMapping):
+                    if value is missing:
+                        container.pop(key, None)
+                    else:
+                        container[key] = value
+                elif value is missing:
+                    if hasattr(container, key):
+                        delattr(container, key)
+                else:
+                    setattr(container, key, value)
+    except Exception:
+        return False
 
 
 def directory_company_scoped(gateway):
@@ -22,8 +66,13 @@ def directory_company_scoped(gateway):
                 or not isinstance(rows[0].name, str) or not rows[0].name):
             return False
         doc = frappe.get_doc("Company", rows[0].name)
-        doc.check_permission("read")
-        return doc.name == rows[0].name and doc.is_group == 0
+        return (
+            doc.name == rows[0].name and doc.is_group == 0
+            and frappe.permissions.has_permission(
+                "Company", ptype="read", doc=doc, user=frappe.session.user,
+                print_logs=False,
+            ) is True
+        )
     except Exception:
         return False
 
