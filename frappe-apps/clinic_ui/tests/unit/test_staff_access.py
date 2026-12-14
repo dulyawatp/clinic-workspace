@@ -460,7 +460,8 @@ def enroll_create(value, monkeypatch):
             "X-Clinic-Session-Epoch": session_epoch(SECRET.encode(), value.site, f.session.sid),
         },
     )
-    f.permission_rows.remove(("Has Role", "read", None, "User"))
+    # Has Role read inherits User read; mask a directory-only field instead.
+    f.meta["User"].masked.add("full_name")
     native_get_all = f.db.get_all
     def get_all(doctype, **kwargs):
         assert doctype != "User", "create-only path scanned the User table"
@@ -471,7 +472,42 @@ def enroll_create(value, monkeypatch):
 
 
 @pytest.fixture
-def enrolled_create(delegated_create, monkeypatch):
+def stock_create_sources(delegated_create, monkeypatch, tmp_path):
+    class User:
+        pass
+
+    class Document:
+        pass
+
+    paths = {cls.__name__: tmp_path / f"{cls.__name__}.py" for cls in (User, Document)}
+    for name, path in paths.items():
+        path.write_bytes(name.encode())
+    digests = {
+        b"User": "9b8cef481ac0508fcc14fc57fd7d30b2ebc717e2ad631ed6da668ba07b02dd9b",
+        b"Document": "4c1bf95413517c7deed5ae2edd24a38cadf0e21869e0710c80ad62aaada459b3",
+    }
+    checks = []
+    sha256 = hashlib.sha256
+    getfile = inspect.getfile
+
+    def hash_source(data=b""):
+        if data in digests:
+            checks.append(data)
+            return SimpleNamespace(hexdigest=lambda: digests[data])
+        return sha256(data)
+
+    monkeypatch.setattr(inspect, "getfile", lambda cls: paths[cls.__name__]
+                        if cls in (User, Document) else getfile(cls))
+    monkeypatch.setattr(hashlib, "sha256", hash_source)
+    monkeypatch.setattr(sys.modules["frappe.core.doctype.user.user"], "User", User, raising=False)
+    monkeypatch.setitem(sys.modules, "frappe.model.document", SimpleNamespace(
+        Document=Document, get_controller=lambda doctype: User,
+    ))
+    return paths, checks
+
+
+@pytest.fixture
+def enrolled_create(delegated_create, stock_create_sources, monkeypatch):
     value, eligible = delegated_create
     enroll_create(value, monkeypatch)
     return value, eligible
@@ -491,6 +527,17 @@ def test_enrolled_bootstrap_create_without_directory(enrolled_create, eligible_r
     assert "Clinic Reception" not in repr(payload) and "Clinic Cashier" not in repr(payload)
 
 
+def test_directory_only_mask_denies_list_with_inherited_child_read(enrolled_create):
+    value, _ = enrolled_create
+    f = value.frappe
+    assert f.has_permission("User", "read", user=f.session.user)
+    assert f.has_permission("Has Role", "read", user=f.session.user, parent_doctype="User")
+    assert not staff_allowed(value, "list", fields=DIRECTORY_FIELDS)
+    assert owner_staff.create_options(value)["choices"]
+    f.meta["User"].masked.remove("full_name")
+    assert staff_allowed(value, "list", fields=DIRECTORY_FIELDS)
+
+
 def test_enrolled_create_options_filter_native_catalog_and_keep_cashier_separate(enrolled_create):
     value, eligible = enrolled_create
     assert owner_staff.create_options(value) == {
@@ -502,6 +549,67 @@ def test_enrolled_create_options_filter_native_catalog_and_keep_cashier_separate
     eligible.remove("Clinic Reception")
     with pytest.raises(PermissionError):
         owner_staff.create_options(value)
+
+
+def break_stock_create_proof(paths, issue):
+    if issue == "missing source":
+        paths["User"].unlink()
+    elif issue == "changed User":
+        paths["User"].write_bytes(b"modified User")
+    elif issue == "changed Document":
+        paths["Document"].write_bytes(b"modified Document")
+    else:
+        sys.modules["frappe.model.document"].get_controller = lambda doctype: object
+
+
+@pytest.mark.parametrize("issue", ["missing source", "changed User", "changed Document", "controller override"])
+@pytest.mark.parametrize("role", ["Clinic Reception", "Clinic Cashier"])
+@pytest.mark.parametrize("surface", ["bootstrap", "options"])
+def test_enrolled_create_discovery_and_options_require_stock_proof(
+    enrolled_create, stock_create_sources, issue, role, surface,
+):
+    value, eligible = enrolled_create
+    eligible[:] = [role]
+    options = owner_staff.cashier_create_options if role == "Clinic Cashier" else owner_staff.create_options
+    paths, _ = stock_create_sources
+    break_stock_create_proof(paths, issue)
+    if surface == "bootstrap":
+        assert session.bootstrap(value, workspace="REC")["staffActions"] == []
+    else:
+        with pytest.raises(PermissionError):
+            options(value)
+
+
+def test_stock_create_discovery_checks_once_and_silences_controller_diagnostics(
+    enrolled_create, stock_create_sources,
+):
+    value, eligible = enrolled_create
+    _, checks = stock_create_sources
+    role = "Clinic Front Desk"
+    eligible.append(role)
+    for key in ("clinic_ui_production_role_map", "clinic_ui_owner_assignable_roles"):
+        value._site_config[key]["REC"].append(role)
+    value.frappe.documents[("Role", role)] = {"name": role, "disabled": 0, "desk_access": 1}
+    grant(value.frappe, "Role", "read", doc=role)
+    framework = sys.modules["frappe.model.document"]
+    get_controller = framework.get_controller
+    overridden = False
+    def controller(doctype):
+        value.frappe.local.response["_server_messages"] = ["private source diagnostics"]
+        return object if overridden else get_controller(doctype)
+    framework.get_controller = controller
+    for probe in (
+        lambda: session.bootstrap(value, workspace="REC")["staffActions"] == ["create"],
+        lambda: len(owner_staff.create_options(value)["choices"]) == 2,
+        lambda: len(owner_staff.cashier_create_options(value)["choices"]) == 1,
+    ):
+        checks.clear()
+        assert probe()
+        assert checks == [b"User", b"Document"]
+        assert "_server_messages" not in value.frappe.local.response
+    overridden = True
+    assert session.bootstrap(value, workspace="REC")["staffActions"] == []
+    assert "_server_messages" not in value.frappe.local.response
 
 
 @pytest.mark.parametrize("denial", ["read only", "no delegation", "unknown scope", "stale roles"])
@@ -524,26 +632,12 @@ def test_enrolled_role_bearing_discovery_denies_without_full_authority(enrolled_
 
 
 @pytest.fixture
-def native_create(delegated_create, monkeypatch, tmp_path):
+def native_create(delegated_create, stock_create_sources, monkeypatch):
     value, _ = delegated_create
     f = value.frappe
     calls = []
     user = "new@example.test"
 
-    class User:
-        pass
-
-    class Document:
-        pass
-
-    # Stand in for pinned source provenance only; use real mutation, field
-    # authorization, permission-denial handling and readback below.
-    source = tmp_path / "pinned.py"
-    source.write_bytes(b"pinned source")
-    monkeypatch.setattr(sys.modules["frappe.core.doctype.user.user"], "User", User, raising=False)
-    monkeypatch.setitem(sys.modules, "frappe.model.document", SimpleNamespace(
-        Document=Document, get_controller=lambda doctype: User,
-    ))
     monkeypatch.setitem(sys.modules, "frappe.utils", SimpleNamespace(
         validate_email_address=lambda email: email,
     ))
@@ -578,22 +672,33 @@ def native_create(delegated_create, monkeypatch, tmp_path):
     body = {"email": user, "firstName": "New", "lastName": "Staff", "roles": ["Clinic Reception"]}
 
     def mutate(operation=None):
-        digests = iter((
-            "9b8cef481ac0508fcc14fc57fd7d30b2ebc717e2ad631ed6da668ba07b02dd9b",
-            "4c1bf95413517c7deed5ae2edd24a38cadf0e21869e0710c80ad62aaada459b3",
-        ))
-        sha256 = hashlib.sha256
-        with monkeypatch.context() as patch:
-            patch.setattr(inspect, "getfile", lambda cls: source)
-            patch.setattr(hashlib, "sha256", lambda data=b"": (
-                SimpleNamespace(hexdigest=lambda: next(digests))
-                if data == b"pinned source" else sha256(data)
-            ))
-            return operation() if operation else value.owner_staff_create(
-                body, f.session.user, sid=f.session.sid,
-            )
+        return operation() if operation else value.owner_staff_create(
+            body, f.session.user, sid=f.session.sid,
+        )
 
     return value, body, calls, mutate
+
+
+@pytest.mark.parametrize("issue", ["missing source", "changed User", "changed Document", "controller override"])
+@pytest.mark.parametrize("cashier", [False, True])
+def test_native_create_rechecks_stock_proof_after_options(
+    native_create, stock_create_sources, monkeypatch, cashier, issue,
+):
+    value, body, calls, mutate = native_create
+    enroll_create(value, monkeypatch)
+    grant(value.frappe, "User", "create", doc=body["email"])
+    if cashier:
+        assert owner_staff.cashier_create_options(value)["choices"]
+        body.pop("roles")
+        create = owner_staff.create_cashier
+    else:
+        assert owner_staff.create_options(value)["choices"]
+        create = owner_staff.create_staff
+    paths, _ = stock_create_sources
+    break_stock_create_proof(paths, issue)
+    with pytest.raises(PermissionError):
+        mutate(lambda: create(value, body, "csrf"))
+    assert calls == []
 
 
 @pytest.mark.parametrize("drift", ["roles", "catalog", "actor", "sid", "company", "fields"])
@@ -639,6 +744,7 @@ def test_native_create_rechecks_delegation_after_identity_checks(native_create):
 def test_enrolled_direct_create_as_custom_actor(native_create, monkeypatch, cashier):
     value, body, calls, mutate = native_create
     enroll_create(value, monkeypatch)
+    assert not staff_allowed(value, "list", fields=DIRECTORY_FIELDS)
     grant(value.frappe, "User", "create", doc=body["email"])
     if cashier:
         body.pop("roles")

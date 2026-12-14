@@ -6,7 +6,7 @@ import pytest
 
 from clinic_ui.endpoints import owner_staff
 
-from .test_staff_access import delegated_create, enrolled_create
+from .test_staff_access import delegated_create, enrolled_create, stock_create_sources
 
 
 BODY = {"email": "cashier@example.test", "firstName": "Casey", "lastName": "Cashier"}

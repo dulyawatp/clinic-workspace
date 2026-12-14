@@ -47,6 +47,9 @@ def _create_gate(gateway, csrf=None, *, write=False):
         or getattr(native_session, "sid", None) != view.sid
         or (write and not gateway.csrf_token_valid(csrf))
         or not staff_access.staff_allowed(gateway, "create")
+        or (not write and not staff_access.safe_discovery_probe(
+            gateway, lambda: gateway.staff_create_stock_ready(),
+        ))
     ):
         gateway.deny()
     return view, settings.as_role_map()

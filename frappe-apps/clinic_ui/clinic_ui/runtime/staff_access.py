@@ -124,6 +124,7 @@ def create_available(gateway, view, role_map):
         gateway.frappe.session.user == view.user
         and gateway.frappe.session.sid == view.sid
         and staff_allowed(gateway, "create")
+        and gateway.staff_create_stock_ready() is True
         and (bool(create_choices(gateway, role_map)) or staff_allowed(
             gateway, "create", fields=CREATE_FIELDS, roles=_CASHIER_ROLES,
         ))

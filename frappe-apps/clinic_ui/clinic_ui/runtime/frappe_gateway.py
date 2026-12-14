@@ -11788,12 +11788,28 @@ class Gateway(OwnerAssignmentGatewayMixin):
             return False
         return True
 
-    def owner_staff_create(self, body, actor, *, sid, strict_roles=None):
-        """Create only against the reviewed stock native User insertion path."""
+    def staff_create_stock_ready(self):
+        """Verify the reviewed stock User and Document sources and controller."""
         import hashlib
         import inspect
-        from frappe.core.doctype.user.user import User
-        from frappe.model.document import Document, get_controller
+        try:
+            from frappe.core.doctype.user.user import User
+            from frappe.model.document import Document, get_controller
+
+            expected = (
+                (User, "9b8cef481ac0508fcc14fc57fd7d30b2ebc717e2ad631ed6da668ba07b02dd9b"),
+                (Document, "4c1bf95413517c7deed5ae2edd24a38cadf0e21869e0710c80ad62aaada459b3"),
+            )
+            for cls, digest in expected:
+                with open(inspect.getfile(cls), "rb") as source:
+                    if hashlib.sha256(source.read()).hexdigest() != digest:
+                        return False
+            return get_controller("User") is User
+        except Exception:
+            return False
+
+    def owner_staff_create(self, body, actor, *, sid, strict_roles=None):
+        """Create only against the reviewed stock native User insertion path."""
         from frappe.utils import validate_email_address
 
         roles = body.get("roles") if isinstance(body, dict) else None
@@ -11815,15 +11831,7 @@ class Gateway(OwnerAssignmentGatewayMixin):
                 self.deny()
 
         try:
-            expected = (
-                (User, "9b8cef481ac0508fcc14fc57fd7d30b2ebc717e2ad631ed6da668ba07b02dd9b"),
-                (Document, "4c1bf95413517c7deed5ae2edd24a38cadf0e21869e0710c80ad62aaada459b3"),
-            )
-            for cls, digest in expected:
-                with open(inspect.getfile(cls), "rb") as source:
-                    if hashlib.sha256(source.read()).hexdigest() != digest:
-                        self.deny()
-            if get_controller("User") is not User:
+            if not self.staff_create_stock_ready():
                 self.deny()
             doc = self.frappe.get_doc({
                 "doctype": "User", "email": email,
