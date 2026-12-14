@@ -3,11 +3,12 @@ import importlib
 import hashlib
 import sys
 import types
+from dataclasses import replace
 from unittest.mock import Mock
 
 import pytest
 
-from clinic_photos.publication.contracts import VisitBinding, VISIT_ORIGINAL_CREATE
+from clinic_photos.publication.contracts import BeforeScope, VisitBinding, VISIT_ORIGINAL_CREATE
 from test_async_publication_staging import PNG_BYTES
 
 
@@ -15,6 +16,7 @@ from test_async_publication_staging import PNG_BYTES
 def env(monkeypatch):
     frappe = types.ModuleType("frappe")
     frappe.PermissionError = PermissionError
+    frappe.whitelist = lambda **kwargs: lambda fn: fn
     frappe.session = types.SimpleNamespace(user="reception")
     frappe.local = types.SimpleNamespace(site="site")
     frappe.conf = {"clinic_visit_photos_enabled": True, "clinic_visit_photos_site": "site"}
@@ -75,7 +77,7 @@ def env(monkeypatch):
     monkeypatch.setattr(module, "frappe", frappe)
     return types.SimpleNamespace(module=module, frappe=frappe, slot=slot, photo=photo,
         file=file, row=row, user=user, operation=operation, verify=verify, read=read,
-        consent=consent, audit=audit)
+        consent=consent, audit=audit, appointment=appointment)
 
 
 def test_own_before_resolves_exact_proof_and_rechecks(env):
@@ -93,6 +95,223 @@ def test_enrolled_reception_without_legacy_role_rechecks_proof(env):
     assert len(calls) == 2
     assert calls[0].kwargs.get("for_update", False) is False
     assert calls[1].kwargs["for_update"] is True and calls[1].kwargs["wait"] is False and calls[1].kwargs["cache"] is False
+
+
+@pytest.fixture
+def covering_reception(env):
+    viewer = "reception-covering-shift"
+    env.frappe.session.user = viewer
+    env.user["name"] = viewer
+    env.frappe.db.sql.return_value = [("Healthcare Administrator",)]
+    _set_before_scope(env, BeforeScope(1, "REC", "2026-11-22", "Clinic One"))
+    return env
+
+
+def _set_before_scope(env, scope):
+    binding = replace(env.operation.request.visit_binding, before_scope=scope)
+    env.operation.request.visit_binding = env.operation.published.reservation.visit_binding = binding
+
+
+@pytest.fixture
+def covering_route(covering_reception, monkeypatch):
+    from clinic_photos.api import visit_photos
+    from clinic_ui.endpoints import appointments, production_read
+    from clinic_ui.runtime import production_site
+
+    env = covering_reception
+    env.frappe.conf["clinic_ui_production_read_enabled"] = True
+    env.frappe.session.sid = "test-session"
+    env.session_row = {"sid": "test-session", "user": env.frappe.session.user, "status": "Active"}
+    env.duplicate_session = False
+    view = types.SimpleNamespace(user=env.frappe.session.user)
+    env.authorize = Mock(return_value=(None, view, "REC", ("Healthcare Administrator",)))
+    env.detail = Mock(return_value={"reception_intake_eligible": True})
+    env.locked = types.SimpleNamespace(**vars(env.appointment), service_unit="intake", company="Clinic One")
+    env.contended = None
+    get_value = env.frappe.db.get_value.side_effect
+    get_doc = env.frappe.get_doc.side_effect
+
+    def lookup(doctype, name, fields, **kwargs):
+        if doctype in ("Patient Appointment", "Healthcare Service Unit"):
+            assert kwargs == {"cache": False, "for_update": True, "wait": False}
+            env.read.assert_called_once()
+            if env.contended == doctype:
+                raise RuntimeError("lock unavailable")
+            return env.locked.name if doctype == "Patient Appointment" else env.locked.service_unit
+        return get_value(doctype, name, fields, **kwargs)
+
+    def sessions(*args, **kwargs):
+        env.read.assert_called_once()
+        if env.contended == "Sessions":
+            raise RuntimeError("lock unavailable")
+        if env.session_row is None:
+            return []
+        return [env.session_row, env.session_row.copy()] if env.duplicate_session else [env.session_row]
+
+    def doc(doctype, name, **kwargs):
+        if doctype == "Patient Appointment" and kwargs.get("for_update"):
+            env.read.assert_called_once()
+            return env.locked
+        return get_doc(doctype, name)
+
+    def current_scope(gateway, appointment, *, locked, require_rec):
+        assert require_rec is True and locked is env.locked and appointment == "A"
+        if locked.service_unit != "intake":
+            raise PermissionError("outside visit scope")
+        return "2026-12-05", locked.company
+
+    env.frappe.db.get_value.side_effect = lookup
+    env.frappe.db.get_values = Mock(side_effect=sessions)
+    env.frappe.get_doc.side_effect = doc
+    wrappers = types.ModuleType("werkzeug.wrappers")
+    wrappers.Response = lambda data, content_type: types.SimpleNamespace(
+        data=data, content_type=content_type, headers={})
+    monkeypatch.setitem(sys.modules, "werkzeug.wrappers", wrappers)
+    monkeypatch.setattr(visit_photos.photo_save, "require_post", lambda: None)
+    monkeypatch.setattr(visit_photos.photo_save, "require_native_session", lambda: None)
+    monkeypatch.setattr(production_site, "enrolled", lambda *args: True)
+    monkeypatch.setattr(production_read, "authorize_if_selected", env.authorize)
+    monkeypatch.setattr(appointments, "appointment_detail", env.detail)
+    monkeypatch.setattr(appointments, "require_reception_mutation_scope", current_scope)
+    env.request = lambda: visit_photos.read_own_before({"appointment": "A"})
+    return env
+
+
+def test_enrolled_reception_can_read_same_visit_before_from_another_uploader(covering_route):
+    env = covering_route
+    image = env.request()
+
+    assert (image.data, image.content_type) == (PNG_BYTES, "image/png")
+    assert image.headers["Cache-Control"] == "no-store"
+    assert env.operation.actor == env.file.owner == "reception"
+
+
+def test_cross_uploader_queries_session_without_default_ordering(covering_route):
+    env = covering_route
+    assert env.request().data == PNG_BYTES
+    env.frappe.db.get_values.assert_called_once_with(
+        "Sessions", {"sid": "test-session"}, ["sid", "user", "status"],
+        as_dict=True, cache=False, for_update=True, wait=False, order_by=None, limit=2,
+    )
+
+
+def test_cross_uploader_rejects_duplicate_exact_session_rows(covering_route):
+    env = covering_route
+    env.duplicate_session = True
+    with pytest.raises(PermissionError, match="^Visit photo request unavailable$"):
+        env.request()
+    env.read.assert_called_once()
+
+
+@pytest.mark.parametrize("flag", [{}, {"reception_intake_eligible": 1}])
+def test_patient_read_without_eligible_visit_cannot_open_storage(covering_route, flag):
+    env = covering_route
+    env.detail.return_value = flag
+    with pytest.raises(PermissionError, match="^Visit photo request unavailable$"):
+        env.request()
+    assert any(call.args[0] == "Patient" for call in env.frappe.has_permission.call_args_list)
+    assert env.detail.call_args.args[1] == "A"
+    env.read.assert_not_called()
+
+
+@pytest.mark.parametrize("scope", [None, BeforeScope(1, "non_REC", None, None)])
+def test_cross_uploader_requires_rec_capture_scope(covering_route, scope):
+    env = covering_route
+    _set_before_scope(env, scope)
+    with pytest.raises(PermissionError, match="^Visit photo request unavailable$"):
+        env.request()
+    env.read.assert_not_called()
+
+
+def test_cross_uploader_cannot_view_after_visit_moves_to_another_clinic(covering_route):
+    env = covering_route
+
+    def read(*args):
+        env.locked.company = "Clinic Two"
+        return PNG_BYTES
+
+    env.read.side_effect = read
+    with pytest.raises(PermissionError, match="^Visit photo request unavailable$"):
+        env.request()
+    env.read.assert_called_once()
+
+
+@pytest.mark.parametrize("change", ["logout", "inactive", "viewer", "sid", "request_sid", "lock"])
+def test_cross_uploader_discards_bytes_without_same_active_native_session(covering_route, change):
+    env = covering_route
+
+    def read(*args):
+        if change == "logout":
+            env.session_row = None
+        elif change == "inactive":
+            env.session_row["status"] = "Expired"
+        elif change == "viewer":
+            env.session_row["user"] = "other-viewer"
+        elif change == "sid":
+            env.session_row["sid"] = "another-session"
+        elif change == "request_sid":
+            env.frappe.session.sid = "another-session"
+        else:
+            env.contended = "Sessions"
+        return PNG_BYTES
+
+    env.read.side_effect = read
+    with pytest.raises(PermissionError, match="^Visit photo request unavailable$"):
+        env.request()
+    env.read.assert_called_once()
+
+
+@pytest.mark.parametrize("change", [
+    "scope", "role", "consent", "uploader", "creation", "patient", "appointment_lock", "unit_lock",
+])
+def test_cross_uploader_read_discards_bytes_after_state_changes(covering_route, change):
+    env = covering_route
+
+    def read(*args):
+        if change == "scope":
+            env.locked.service_unit = "out-of-scope"
+        elif change == "role":
+            env.authorize.return_value = None
+        elif change == "consent":
+            env.consent["consent_granted"] = 0
+        elif change == "uploader":
+            env.row["actor"] = env.operation.actor = env.file.owner = "replacement"
+            env.operation.published.reservation.actor = "replacement"
+        elif change == "creation":
+            env.locked.creation = "different-generation"
+        elif change == "patient":
+            env.locked.patient = "different-patient"
+        elif change == "appointment_lock":
+            env.contended = "Patient Appointment"
+        else:
+            env.contended = "Healthcare Service Unit"
+        return PNG_BYTES
+
+    env.read.side_effect = read
+    with pytest.raises(PermissionError, match="^Visit photo request unavailable$"):
+        env.request()
+    env.read.assert_called_once()
+
+
+@pytest.mark.parametrize("field", ["journal", "verified", "reservation", "file"])
+def test_cross_uploader_read_denies_inconsistent_uploader_proof(covering_route, field):
+    env = covering_route
+    if field == "journal": env.row["actor"] = "other"
+    if field == "verified": env.operation.actor = "other"
+    if field == "reservation": env.operation.published.reservation.actor = "other"
+    if field == "file": env.file.owner = "other"
+    with pytest.raises(PermissionError, match="^Visit photo request unavailable$"):
+        env.request()
+    env.read.assert_not_called()
+
+
+def test_legacy_reception_cannot_read_another_upload(covering_route):
+    env = covering_route
+    env.frappe.conf["clinic_ui_production_read_enabled"] = False
+    env.frappe.db.sql.return_value = [("Receptionist",)]
+    with pytest.raises(PermissionError, match="^Visit photo request unavailable$"):
+        env.request()
+    env.read.assert_not_called()
 
 
 @pytest.mark.parametrize("failure", ["revoked", "replaced", "audit", "identity"])

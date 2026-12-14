@@ -57,7 +57,7 @@ def test_own_before_response_and_safe_denial(env):
         assert response.data == b"image" and response.content_type == "image/png"
         assert response.headers["Cache-Control"] == "no-store"
         assert response.headers["X-Content-Type-Options"] == "nosniff"
-        read.assert_called_once_with("A", enrolled_reception=False, current_authority=None)
+        read.assert_called_once_with("A", enrolled_reception=False, current_authority=None, view_scope=None)
         protected.assert_called_once()
         read.side_effect = RuntimeError("secret")
         with pytest.raises(PermissionError, match="^Visit photo request unavailable$"):
@@ -77,6 +77,7 @@ def test_own_before_uses_only_server_workspace_decision(env):
         assert read.call_args.args == ("A",)
         assert read.call_args.kwargs["enrolled_reception"] is True
         assert callable(read.call_args.kwargs["current_authority"])
+        assert callable(read.call_args.kwargs["view_scope"])
         for payload, extra in (({"appointment": "A", "enrolled_reception": True}, {}),
                                ({"appointment": "A"}, {"enrolled_reception": True})):
             with pytest.raises(ValueError):
@@ -147,7 +148,7 @@ def test_enrolled_role_changes_during_io_deny_but_order_does_not(env, final_role
     modules = {"clinic_ui": types.ModuleType("clinic_ui"), "clinic_ui.endpoints": endpoints,
                "clinic_ui.runtime": types.ModuleType("clinic_ui.runtime"),
                "clinic_ui.runtime.frappe_gateway": gateway_module}
-    def read(appointment, *, enrolled_reception, current_authority):
+    def read(appointment, *, enrolled_reception, current_authority, view_scope):
         assert enrolled_reception
         current_authority()
         return b"image", "image/png"
@@ -162,6 +163,56 @@ def test_enrolled_role_changes_during_io_deny_but_order_does_not(env, final_role
         ((("gateway", frozenset({"REC"}))), {"include_roles": True}),
         ((("gateway", frozenset({"REC"}))), {"include_roles": True, "current_actor": True}),
     ]
+
+
+def test_current_cross_uploader_scope_passes_bound_patient_generation_before_unit(env):
+    from clinic_photos.visit import reception_read
+
+    frappe = env.frappe
+    frappe.session.sid = "sid"
+    result = (None, types.SimpleNamespace(user=frappe.session.user), "REC", ("Reception",))
+    locked = types.SimpleNamespace(name="A", patient="P", creation="2026-11-25 09:00:00",
+                                   service_unit="Unit")
+    binding = types.SimpleNamespace(
+        appointment="A", patient="P", appointment_creation=locked.creation,
+        patient_creation="2026-11-24 09:00:00",
+        before_scope=types.SimpleNamespace(company="Clinic"),
+    )
+    frappe.db = types.SimpleNamespace(
+        get_values=Mock(return_value=[{"sid": "sid", "user": frappe.session.user, "status": "Active"}]),
+        get_value=Mock(return_value="A"),
+    )
+    frappe.get_doc = Mock(return_value=locked)
+    endpoints = types.ModuleType("clinic_ui.endpoints")
+    endpoints.production_read = types.SimpleNamespace(authorize_if_selected=Mock(return_value=result))
+    endpoints.appointments = types.SimpleNamespace(
+        appointment_detail=Mock(return_value={"reception_intake_eligible": True}),
+        require_reception_mutation_scope=Mock(return_value=("2026-11-25", "Clinic")),
+    )
+    gateway_module = types.ModuleType("clinic_ui.runtime.frappe_gateway")
+    gateway = types.SimpleNamespace(setting=Mock(return_value={"patient_identity_mode": "native"}))
+    gateway_module.Gateway = Mock(return_value=gateway)
+    modules = {"clinic_ui": types.ModuleType("clinic_ui"), "clinic_ui.endpoints": endpoints,
+               "clinic_ui.runtime": types.ModuleType("clinic_ui.runtime"),
+               "clinic_ui.runtime.frappe_gateway": gateway_module}
+    def read(appointment, *, enrolled_reception, current_authority, view_scope):
+        assert enrolled_reception
+        view_scope(binding)
+        current_authority()
+        view_scope(binding, current=True)
+        return b"image", "image/png"
+
+    with patch.dict(sys.modules, modules), patch.object(env.api, "require_visit_request", return_value=result), \
+         patch.object(reception_read, "read_own_before", side_effect=read):
+        assert env.api.read_own_before({"appointment": "A"}).data == b"image"
+    frappe.db.get_value.assert_called_once_with(
+        "Patient Appointment", "A", "name", cache=False, for_update=True, wait=False,
+    )
+    frappe.get_doc.assert_called_once_with("Patient Appointment", "A", for_update=True)
+    endpoints.appointments.require_reception_mutation_scope.assert_called_once_with(
+        gateway, "A", locked=locked, require_rec=True,
+        before_patient_creation=binding.patient_creation,
+    )
 
 
 def test_read_pair_filters_sensitive_private_projection(env):

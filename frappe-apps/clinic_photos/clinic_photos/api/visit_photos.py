@@ -162,6 +162,7 @@ def read_own_before(payload=None, **extra):
         from clinic_photos.visit import reception_read
 
         user = frappe.session.user
+        sid = getattr(frappe.session, "sid", None)
 
         def role_set(result):
             if (not isinstance(result, tuple) or len(result) != 4 or result[2] != "REC" or
@@ -182,9 +183,66 @@ def read_own_before(payload=None, **extra):
             if role_set(result) != initial_roles:
                 raise ValueError(SAFE_DENIAL)
 
+        def view_scope(binding, *, current=False):
+            from clinic_ui.endpoints import appointments
+            from clinic_ui.runtime.frappe_gateway import Gateway
+
+            gateway = Gateway(frappe)
+            if type(sid) is not str or not sid or getattr(frappe.session, "sid", None) != sid:
+                raise ValueError(SAFE_DENIAL)
+            if current:
+                sessions = frappe.db.get_values(
+                    "Sessions", {"sid": sid}, ["sid", "user", "status"],
+                    as_dict=True, cache=False, for_update=True, wait=False, order_by=None, limit=2,
+                )
+                if not isinstance(sessions, (list, tuple)) or len(sessions) != 1:
+                    raise ValueError(SAFE_DENIAL)
+                session = sessions[0]
+                if (not isinstance(session, dict) or session.get("sid") != sid or session.get("user") != user or
+                    session.get("status") != "Active"):
+                    raise ValueError(SAFE_DENIAL)
+                # The normal detail's snapshot may not see a reassigned visit.
+                # Acquire the current appointment only after private storage I/O.
+                name = frappe.db.get_value(
+                    "Patient Appointment", appointment, "name", cache=False, for_update=True, wait=False,
+                )
+                if name != appointment:
+                    raise ValueError(SAFE_DENIAL)
+                locked = frappe.get_doc("Patient Appointment", appointment, for_update=True)
+                if (locked.name != binding.appointment or locked.patient != binding.patient or
+                    str(locked.creation) != binding.appointment_creation):
+                    raise ValueError(SAFE_DENIAL)
+                # This cached setting only chooses lock order. The shared
+                # scope check still authorizes the exact profile and actor.
+                profile = gateway.setting("clinic_ui_production_reception_appointment_read")
+                binding_scope = {}
+                if isinstance(profile, dict) and profile.get("patient_identity_mode") == "native":
+                    if not isinstance(binding.patient_creation, str) or not binding.patient_creation:
+                        raise ValueError(SAFE_DENIAL)
+                    binding_scope["before_patient_creation"] = binding.patient_creation
+                else:
+                    # Legacy scope still preflights the same unit for update.
+                    unit = locked.service_unit
+                    if not unit or frappe.db.get_value(
+                        "Healthcare Service Unit", unit, "name", cache=False, for_update=True, wait=False,
+                    ) != unit:
+                        raise ValueError(SAFE_DENIAL)
+                _, company = appointments.require_reception_mutation_scope(
+                    gateway, appointment, locked=locked, require_rec=True, **binding_scope,
+                )
+                if company != binding.before_scope.company:
+                    raise ValueError(SAFE_DENIAL)
+            else:
+                detail = appointments.appointment_detail(gateway, appointment)
+                if not isinstance(detail, dict) or detail.get("reception_intake_eligible") is not True:
+                    raise ValueError(SAFE_DENIAL)
+            if frappe.session.user != user or getattr(frappe.session, "sid", None) != sid:
+                raise ValueError(SAFE_DENIAL)
+
         data, mime = reception_read.read_own_before(
             appointment, enrolled_reception=(authorization is not None),
             current_authority=current_authority if authorization is not None else None,
+            view_scope=view_scope if authorization is not None else None,
         )
         response = Response(data, content_type=mime)
         response.headers["Cache-Control"] = "no-store"

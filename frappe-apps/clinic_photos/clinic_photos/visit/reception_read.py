@@ -1,4 +1,4 @@
-"""Narrow, uploader-only proof for one published Before original."""
+"""Narrow reader with original-uploader proof for one published Before photo."""
 
 import hashlib
 import re
@@ -8,7 +8,7 @@ import frappe
 
 from clinic_photos.access.storage import is_canonical_visit_key
 from clinic_photos.publication import journal, validation
-from clinic_photos.publication.contracts import VisitBinding, VISIT_ORIGINAL_CREATE
+from clinic_photos.publication.contracts import BeforeScope, VisitBinding, VISIT_ORIGINAL_CREATE
 from clinic_photos.visit import capture
 from clinic_photos.visit.runtime import enabled_for_site
 
@@ -66,11 +66,14 @@ def _proof(appointment_name, user, site, enrolled_reception):
     _generation(slot.file_creation)
     row = frappe.db.get_value(journal.OPERATION_DOCTYPE, slot.operation,
                               ["name", "actor", "site", "kind", "state"], as_dict=True)
-    _require(row and row.get("name") == slot.operation and row.get("actor") == user and
-             row.get("site") == site and row.get("kind") == VISIT_ORIGINAL_CREATE and
-             row.get("state") == "PUBLISHED")
+    _require(row and row.get("name") == slot.operation and
+              row.get("site") == site and row.get("kind") == VISIT_ORIGINAL_CREATE and
+              row.get("state") == "PUBLISHED")
+    uploader = row.get("actor")
+    _require(type(uploader) is str and bool(uploader) and
+             (uploader == user or enrolled_reception is True))
     operation = journal.load_verified_operation(slot.operation)
-    _require(operation.id == slot.operation and operation.actor == user and operation.site == site and
+    _require(operation.id == slot.operation and operation.actor == uploader and operation.site == site and
              operation.kind == VISIT_ORIGINAL_CREATE and operation.state == "PUBLISHED" and operation.published)
     binding = operation.request.visit_binding
     _require(type(binding) is VisitBinding and binding.appointment == slot.appointment and
@@ -82,7 +85,7 @@ def _proof(appointment_name, user, site, enrolled_reception):
     reservation = published.reservation
     _require(published.domain_doctype == "Clinic Photo" and published.domain_name == slot.photo and
              published.file_name == slot.file_name and reservation.visit_binding == binding and
-             reservation.actor == user and reservation.site == site and
+             reservation.actor == uploader and reservation.site == site and
              is_canonical_visit_key(reservation.key) and
              type(reservation.expected_size) is int and
              type(published.creation_identity) is str and bool(published.creation_identity))
@@ -95,13 +98,13 @@ def _proof(appointment_name, user, site, enrolled_reception):
              _generation(photo.creation) == slot.photo_creation and
              file.name == slot.file_name and _generation(file.creation) == slot.file_creation and
              file.file_url == reservation.key and file.is_private == 1 and
-             file.file_name == reservation.key.rsplit("/", 1)[-1] and file.owner == user and
+             file.file_name == reservation.key.rsplit("/", 1)[-1] and file.owner == uploader and
              file.file_size == reservation.expected_size and
              file.attached_to_doctype == "Clinic Photo" and file.attached_to_name == photo.name and
              file.attached_to_field in (None, ""))
     return (user, site, appointment.name, patient.name, slot.name, slot.operation, slot.photo,
             slot.photo_creation, slot.file_name, slot.file_creation, binding, reservation.key,
-            reservation.expected_size, reservation.expected_sha256, published.creation_identity)
+             reservation.expected_size, reservation.expected_sha256, published.creation_identity, uploader)
 
 
 def _consent(binding, *, current=False):
@@ -123,15 +126,22 @@ def _consent(binding, *, current=False):
                  audit.patient == binding.patient and audit.action == "Granted" and audit.attested == 1)
 
 
-def read_own_before(appointment, *, enrolled_reception=False, current_authority=None):
+def read_own_before(appointment, *, enrolled_reception=False, current_authority=None, view_scope=None):
     from clinic_photos.visit.annotation_read import read_verified_original_bytes
 
     user, site = frappe.session.user, frappe.local.site
     _require(type(user) is str and bool(user) and type(site) is str and bool(site))
     proof = _proof(appointment, user, site, enrolled_reception)
+    binding = proof[10]
+    cross_uploader = proof[-1] != user
     if enrolled_reception:
         _require(callable(current_authority))
-        _consent(proof[10])
+        if cross_uploader:
+            scope = binding.before_scope
+            _require(callable(view_scope) and type(scope) is BeforeScope and scope.kind == "REC" and
+                     type(scope.company) is str and bool(scope.company))
+            view_scope(binding)
+        _consent(binding)
     data = read_verified_original_bytes(site, proof[11], proof[12], proof[14], proof[13])
     _require(type(data) is bytes and len(data) == proof[12] and
              hashlib.sha256(data).hexdigest() == proof[13])
@@ -145,5 +155,7 @@ def read_own_before(appointment, *, enrolled_reception=False, current_authority=
     _require(_proof(appointment, user, site, enrolled_reception) == proof)
     if enrolled_reception:
         current_authority()
-        _consent(proof[10], current=True)
+        if cross_uploader:
+            view_scope(binding, current=True)
+        _consent(binding, current=True)
     return data, mime
