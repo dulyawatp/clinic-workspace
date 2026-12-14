@@ -555,7 +555,7 @@ def bootstrap(gateway, workspace=None):
                 ["list"] if staff_access.safe_discovery_probe(
                     gateway, lambda: owner_staff.legacy_directory_allowed(
                         gateway, view, role, require_headers=False
-                    ) or staff_access.directory_read_allowed(gateway, view)
+                    ) or staff_access.directory_read_preflight(gateway, view) is not None
                 ) else []
             )
             if write_payment_receive:

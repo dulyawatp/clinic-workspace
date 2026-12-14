@@ -92,6 +92,16 @@ def directory_read_allowed(gateway, view):
         return False
 
 
+def directory_read_preflight(gateway, view):
+    """Prepare the same native list boundary used by discovery and the RPC."""
+    try:
+        if not directory_read_allowed(gateway, view):
+            return None
+        return gateway.staff_directory_preflight()
+    except Exception:
+        return None
+
+
 def staff_allowed(gateway, action: str, *, target=None, fields=(), roles=()) -> bool:
     """Authorize discovery or a specifically evidenced native operation."""
     if action not in {"list", "create", "edit", "roles", "activation", "reset",

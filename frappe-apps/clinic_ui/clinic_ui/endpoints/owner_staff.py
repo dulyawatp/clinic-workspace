@@ -571,10 +571,16 @@ def list_staff(gateway, start=0, page_size=25):
     legacy = staff_access.safe_discovery_probe(
         gateway, lambda: legacy_directory_allowed(gateway, view, role, require_headers=True)
     )
-    if not legacy and not staff_access.safe_discovery_probe(
-        gateway, lambda: staff_access.directory_read_allowed(gateway, view)
-    ):
-        gateway.deny()
+    preflight = []
+    if not legacy:
+        def prepare():
+            state = staff_access.directory_read_preflight(gateway, view)
+            if state is None:
+                return False
+            preflight.append(state)
+            return True
+        if not staff_access.safe_discovery_probe(gateway, prepare):
+            gateway.deny()
     start = _number(start, contract.MAX_START)
     page_size = _number(page_size, contract.MAX_PAGE_SIZE)
     if start is None or page_size is None or page_size == 0:
@@ -583,7 +589,9 @@ def list_staff(gateway, start=0, page_size=25):
     if legacy:
         result = gateway.owner_staff_list(start, page_size, role_map, view.user)
     else:
-        result = gateway.owner_staff_list(start, page_size, role_map, view.user, read_only=True)
+        result = gateway.owner_staff_list(
+            start, page_size, role_map, view.user, read_only=True, preflight=preflight[0]
+        )
     if result is None:
         gateway.deny()
     if not legacy:

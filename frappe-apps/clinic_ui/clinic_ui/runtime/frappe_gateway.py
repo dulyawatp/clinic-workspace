@@ -12405,17 +12405,9 @@ class Gateway(OwnerAssignmentGatewayMixin):
         except Exception:
             return False
 
-    def _staff_read_only_list(self, start, page_size, role_map, actor):
-        """Project only ordinary clinic users; pagination counts projected rows."""
+    def staff_directory_preflight(self):
+        """Prepare request-local native role authority without querying Users."""
         try:
-            if not self._fields_readable(
-                self.frappe.get_meta("User"),
-                ("full_name", "enabled", "user_type", "role_profile_name", "role_profiles", "roles"),
-            ) or not self._fields_readable(
-                self.frappe.get_meta("Has Role"), ("role",), parenttype="User"
-            ):
-                return None
-            rows = []
             role_cache = {}
             custom_count = self.frappe.db.count("Custom DocPerm")
             if type(custom_count) is not int or not 0 <= custom_count <= 20000:
@@ -12426,9 +12418,26 @@ class Gateway(OwnerAssignmentGatewayMixin):
                 budget=role_budget, automatic=True,
             ):
                 return None
+            return role_cache, role_budget
+        except Exception:
+            return None
+
+    def _staff_read_only_list(self, start, page_size, role_map, actor, preflight):
+        """Project only ordinary clinic users; pagination counts projected rows."""
+        try:
+            if not self._fields_readable(
+                self.frappe.get_meta("User"),
+                ("full_name", "enabled", "user_type", "role_profile_name", "role_profiles", "roles"),
+            ) or not self._fields_readable(
+                self.frappe.get_meta("Has Role"), ("role",), parenttype="User"
+            ):
+                return None
+            role_cache, role_budget = preflight
+            rows = []
             offset = 0
             qualified = 0
             role_references = 0
+            counted_references = 0
             while offset < 10000:
                 names = self.frappe.get_list(
                     "User", fields=["name"], order_by="name asc",
@@ -12439,6 +12448,14 @@ class Gateway(OwnerAssignmentGatewayMixin):
                 for entry in names:
                     name = entry.get("name")
                     if not isinstance(name, str) or not name or len(name) > 140:
+                        return None
+                    count = self.frappe.db.count("Has Role", {
+                        "parent": name, "parenttype": "User", "parentfield": "roles",
+                    })
+                    if type(count) is not int or count < 0 or count > 256:
+                        return None
+                    counted_references += count
+                    if counted_references > 20000:
                         return None
                     doc = self.frappe.get_doc("User", name)
                     doc.check_permission("read")
@@ -12484,10 +12501,14 @@ class Gateway(OwnerAssignmentGatewayMixin):
         except Exception:
             return None
 
-    def owner_staff_list(self, start, page_size, role_map, actor, *, read_only=False):
+    def owner_staff_list(self, start, page_size, role_map, actor, *, read_only=False, preflight=None):
         """List native Users under current permissions; never return raw documents."""
         if read_only:
-            return self._staff_read_only_list(start, page_size, role_map, actor)
+            if preflight is None:
+                preflight = self.staff_directory_preflight()
+            if preflight is None:
+                return None
+            return self._staff_read_only_list(start, page_size, role_map, actor, preflight)
         try:
             meta = self.frappe.get_meta("User")
             role_meta = self.frappe.get_meta("Has Role")

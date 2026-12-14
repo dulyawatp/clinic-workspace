@@ -65,6 +65,7 @@ def test_new_reader_denied_when_company_document_read_fails():
 def test_bootstrap_only_advertises_implemented_list_action():
     g = session_gateway()
     g.frappe = NS(local=NS())
+    g.staff_directory_preflight = Mock(return_value=object())
     enrolled = Settings(role_map=(), allowlist=(), epoch_secret=SECRET.encode())
     with patch("clinic_ui.endpoints.production_read.authorize_if_selected",
                return_value=(enrolled, g.current_session, "REC", ["REC"])), \
@@ -81,6 +82,7 @@ def test_rec_list_requires_native_authority_and_uses_read_only_projection():
             "X-Clinic-Workspace": "REC", "X-Clinic-Session-Epoch": "epoch",
         }))),
         fresh_user_roles=Mock(return_value=("Clinic Reception",)),
+        staff_directory_preflight=Mock(return_value="prepared"),
         owner_staff_list=Mock(return_value={"staff": []}),
         deny=Mock(side_effect=PermissionError),
     )
@@ -92,13 +94,14 @@ def test_rec_list_requires_native_authority_and_uses_read_only_projection():
     assert result == {"staff": []}
     assert authorize.call_args.kwargs["strict_selection"] is True
     g.owner_staff_list.assert_called_once_with(
-        0, 25, settings.as_role_map(), view.user, read_only=True,
+        0, 25, settings.as_role_map(), view.user, read_only=True, preflight="prepared",
     )
 
 
 def test_new_reader_without_native_authority_cannot_query():
     settings = NS(as_role_map=lambda: {})
     g = NS(frappe=NS(local=NS()), deny=Mock(side_effect=PermissionError),
+           staff_directory_preflight=Mock(return_value=object()),
            owner_staff_list=Mock())
     with patch.object(owner_staff.production_read, "authorize_if_selected",
                       return_value=(settings, NS(user="reader"), "REC")), \
@@ -163,6 +166,7 @@ def test_directory_read_requires_actor_session_and_profile_field_authority():
 def test_new_reader_never_receives_forged_write_capabilities():
     settings = NS(as_role_map=lambda: {})
     g = NS(frappe=NS(local=NS()), deny=Mock(side_effect=PermissionError),
+           staff_directory_preflight=Mock(return_value=object()),
            owner_staff_list=Mock(return_value={
                "staff": [], "capabilities": {"write.owner.staff.role_assignment": "enabled"},
            }))
@@ -179,6 +183,7 @@ def test_real_production_gate_rejects_missing_stale_and_other_workspace_headers(
     })
     g.current_session = session_view(roles=("Reception",))
     g.fresh_user_roles = Mock(return_value=("Reception",))
+    g.staff_directory_preflight = Mock(return_value=object())
     g.owner_staff_list = Mock(return_value={"staff": []})
     request = g.frappe.local.request
     request.cookies = {"sid": g.current_session.sid}
@@ -592,3 +597,135 @@ def test_bootstrap_denied_discovery_does_not_leak_or_erase_prior_state(raises):
     assert local.flags == {"error_message": "existing"}
     assert local.message_log == ["existing"]
     assert local.response == {"_server_messages": "existing", "other": "untouched"}
+
+
+def test_bootstrap_does_not_advertise_list_when_native_preflight_fails():
+    g = session_gateway()
+    g.frappe = NS(local=NS())
+    g.staff_directory_preflight = Mock(return_value=None)
+    enrolled = Settings(role_map=(), allowlist=(), epoch_secret=SECRET.encode())
+    with patch("clinic_ui.endpoints.production_read.authorize_if_selected",
+               return_value=(enrolled, g.current_session, "REC", ["REC"])), \
+         patch.object(staff_access, "directory_read_allowed", return_value=True):
+        assert session.bootstrap(g, workspace="REC")["staffActions"] == []
+    g.staff_directory_preflight.assert_called_once_with()
+
+
+@pytest.mark.parametrize("privileged", [False, True])
+def test_bootstrap_real_native_preflight_never_scans_user_directory(privileged):
+    f = NS(get_list=Mock())
+    ordinary_role_evidence(f)
+    if privileged:
+        f.permissions.get_all_perms.side_effect = lambda role: (
+            [{"role": "All", "parent": "User", "write": 1}] if role == "All" else []
+        )
+        f.permissions.get_rights.return_value = ["read", "write"]
+    adapter = Gateway(f)
+    g = session_gateway()
+    g.frappe = NS(local=NS())
+    g.staff_directory_preflight = adapter.staff_directory_preflight
+    enrolled = Settings(role_map=(), allowlist=(), epoch_secret=SECRET.encode())
+    with patch("clinic_ui.endpoints.production_read.authorize_if_selected",
+               return_value=(enrolled, g.current_session, "REC", ["REC"])), \
+         patch.object(staff_access, "directory_read_allowed", return_value=True):
+        actions = session.bootstrap(g, workspace="REC")["staffActions"]
+    assert actions == ([] if privileged else ["list"])
+    f.get_list.assert_not_called()
+
+
+def test_rpc_reuses_single_native_preflight_and_denies_when_unavailable():
+    settings = NS(as_role_map=lambda: {"REC": ("Reception",)})
+    preflight = object()
+    g = NS(frappe=NS(local=NS()), deny=Mock(side_effect=PermissionError),
+           staff_directory_preflight=Mock(return_value=preflight),
+           owner_staff_list=Mock(return_value={"staff": []}))
+    with patch.object(owner_staff.production_read, "authorize_if_selected",
+                      return_value=(settings, NS(user="reader"), "REC")), \
+         patch.object(staff_access, "directory_read_allowed", return_value=True):
+        assert owner_staff.list_staff(g) == {"staff": []}
+        g.staff_directory_preflight.assert_called_once_with()
+        assert g.owner_staff_list.call_args.kwargs["preflight"] is preflight
+        g.owner_staff_list.reset_mock()
+        g.staff_directory_preflight.return_value = None
+        with pytest.raises(PermissionError):
+            owner_staff.list_staff(g)
+        g.owner_staff_list.assert_not_called()
+
+
+def test_legacy_directory_does_not_depend_on_new_preflight():
+    settings = NS(as_role_map=lambda: {"MGR": ("Manager",)})
+    g = NS(frappe=NS(local=NS(request=NS(headers={
+        "X-Clinic-Workspace": "MGR", "X-Clinic-Session-Epoch": "epoch",
+    }))), fresh_user_roles=Mock(return_value=("System Manager",)),
+        native_doctype_can_read=Mock(return_value=True),
+        staff_directory_preflight=Mock(side_effect=AssertionError("new path")),
+        owner_staff_list=Mock(return_value={"staff": []}),
+        deny=Mock(side_effect=PermissionError))
+    with patch.object(owner_staff.production_read, "authorize_if_selected",
+                      return_value=(settings, NS(user="owner"), "MGR")):
+        assert owner_staff.list_staff(g) == {"staff": []}
+    g.staff_directory_preflight.assert_not_called()
+    g.owner_staff_list.assert_called_once_with(0, 25, settings.as_role_map(), "owner")
+
+
+def test_rpc_runs_real_automatic_preflight_only_once():
+    doc = NS(name="staff", roles=[NS(role="Reception")], enabled=1,
+             user_type="System User", role_profile_name=None, role_profiles=[],
+             full_name="Staff", modified="v", check_permission=Mock())
+    f = NS(local=NS(), get_meta=Mock(return_value=object()),
+           get_list=Mock(return_value=[{"name": "staff"}]), get_doc=Mock(return_value=doc))
+    ordinary_role_evidence(f)
+    g = Gateway(f)
+    g._fields_readable = Mock(return_value=True)
+    g.deny = Mock(side_effect=PermissionError)
+    g.staff_directory_preflight = Mock(wraps=g.staff_directory_preflight)
+    settings = NS(as_role_map=lambda: {"REC": ("Reception",)})
+    with patch.object(owner_staff.production_read, "authorize_if_selected",
+                      return_value=(settings, NS(user="reader"), "REC")), \
+         patch.object(staff_access, "directory_read_allowed", return_value=True):
+        result = owner_staff.list_staff(g)
+    assert [row["userId"] for row in result["staff"]] == ["staff"]
+    g.staff_directory_preflight.assert_called_once_with()
+    for role in ("All", "Guest", "Desk User", "Reception"):
+        assert f.permissions.get_all_perms.call_args_list.count(call(role)) == 1
+
+
+def test_user_role_children_are_counted_before_materialization():
+    f = NS(get_meta=Mock(return_value=object()), get_list=Mock(return_value=[{"name": "person"}]),
+           get_doc=Mock())
+    ordinary_role_evidence(f)
+    f.db.count.side_effect = lambda doctype, *args: 257 if doctype == "Has Role" else 0
+    g = Gateway(f)
+    g._fields_readable = Mock(return_value=True)
+    assert g.owner_staff_list(0, 25, {"REC": ("Reception",)}, "reader", read_only=True) is None
+    f.get_doc.assert_not_called()
+    f.db.count.assert_any_call("Has Role", {
+        "parent": "person", "parenttype": "User", "parentfield": "roles",
+    })
+
+
+@pytest.mark.parametrize("bad_count", [None, True, -1, "1"])
+def test_unknown_scoped_child_count_denies_before_materialization(bad_count):
+    f = NS(get_meta=Mock(return_value=object()),
+           get_list=Mock(return_value=[{"name": "person"}]), get_doc=Mock())
+    ordinary_role_evidence(f)
+    f.db.count.side_effect = lambda doctype, *args: bad_count if doctype == "Has Role" else 0
+    g = Gateway(f)
+    g._fields_readable = Mock(return_value=True)
+    assert g.owner_staff_list(0, 25, {"REC": ("Reception",)}, "reader", read_only=True) is None
+    f.get_doc.assert_not_called()
+
+
+def test_role_child_aggregate_limit_is_checked_before_loading_next_document():
+    names = [f"person-{i}" for i in range(80)]
+    f = NS(get_meta=Mock(return_value=object()),
+           get_list=Mock(return_value=[{"name": name} for name in names]),
+           get_doc=Mock(side_effect=lambda _doctype, name: NS(
+               name=name, roles=[], user_type="System User", role_profile_name=None,
+               role_profiles=[], check_permission=lambda _permission: None)))
+    ordinary_role_evidence(f)
+    f.db.count.side_effect = lambda doctype, *args: 256 if doctype == "Has Role" else 0
+    g = Gateway(f)
+    g._fields_readable = Mock(return_value=True)
+    assert g.owner_staff_list(0, 25, {"REC": ("Reception",)}, "reader", read_only=True) is None
+    assert f.get_doc.call_count == 78
