@@ -29,6 +29,23 @@ Marker removal also affects photo workflow selection. Check the separate
 `frappe-apps/clinic_photos/clinic_photos/api/photo_save.py:133-134` before
 changing either the environment variable or production read setting.
 
+## Do not confuse the two UI paths
+
+- `app/src/transport/native/flag.ts:14-16` selects the native transport
+  at build time. Check the deployed bundle before diagnosing missing actions.
+- `proxy/src/capabilities.ts:186-203` starts read-only and can enable only
+  photo upload, patient creation and encounter draft in this function.
+  The `_active` argument is unused. This is **not** the capability source
+  for native Frappe sessions. Owner staff management explicitly requires
+  native mode (`app/src/features/owner-staff/access.ts:10-21`).
+- One **active** role does not mean a user can hold only one Frappe role.
+  `endpoints/production_read.py:107-133` derives eligible workspaces and
+  validates the selection. Before selection, a multi-workspace user gets
+  no active role or capabilities (`endpoints/session.py:469-477`).
+  `app/src/transport/native/session.ts:189-198,233-249` validates these
+  states. Test selection, switching and revocation; do not union all grants
+  or remove workspace checks based on a UI role-count search.
+
 ## Reproduce the inventory count
 
 From the repository root, count distinct quoted setting names, not uses:
