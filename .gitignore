@@ -24,3 +24,4 @@ __pycache__/
 app/.vitest/
 .playwright-mcp/
 .superpowers/
+.slim/deepwork/

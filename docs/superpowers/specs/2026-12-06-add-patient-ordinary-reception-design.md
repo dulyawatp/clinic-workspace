@@ -1,0 +1,32 @@
+# Add Patient: ordinary Reception
+
+## Decision and scope
+
+Extend the existing Clinic Add Patient and status endpoints to a repeatable, explicitly enrolled **one-clinic site**. Keep the historical U1 site, actor, receipt, approval rules and Call Log guard separate. A new one-shot pilot would not prove ordinary permissions or repeat use. Do not add a billing handoff or Customer picker: registration may create only a **new** linked Customer and Contact with its Patient and receipt. It does not grant general Customer CRUD or create appointments, charges, invoices, payments, or messages.
+
+Phase 1 proved the native transaction in one pinned synthetic profile, including matched Call Logs and two forced rollbacks. It does not prove application authority or the optional email-present shape. Start with a read-only slice, then design and review the write fence and browser changes as separate implementation slices before turning anything on. No new grant, deploy, or configuration on `18093`, another existing site, or production is part of this work. Owner preset UI stays deferred.
+
+Keep `Healthcare Administrator` as the base REC workspace role. Native Patient Create for this path belongs to the separately assigned **`Clinic Reception Patient Creator`**, with exactly one unconditional level-0 Create-only Patient grant. **`Clinic Reception Patient Reader`** stays Read-only. Neither supplemental role can select or replace the REC workspace. Both must be held by the named registration actor; no grant to the shared base role or Owners follows from this design. The old synthetic actor was a Website User; use a fresh, enabled, natively persisted System User profile to test normal browser authority. If base or automatic roles already grant Patient rights outside the reviewed two-row shape, deny; do not filter those grants away or silently change the site's ACL.
+
+## Configuration and status
+
+Use a server-owned `clinic_ui_production_patient_registration` site setting with exactly `{"version": 1, "site": "<exact enrolled site>"}`. No boolean/string version coercion, extra keys, mismatched site, or U1 eligibility. This marker does not grant enrollment or turn writes on. Later writes also require explicit literal `true` in the separate `clinic_ui_production_patient_registration_write_enabled` setting, independent from receipt reads. Missing or malformed configuration denies; it cannot select an alternative ledger.
+
+Use the existing JSON POST and header CSRF endpoint. Verify strict selected REC, a current native browser session and epoch on the exact enrolled site, and current framework-role parity. No token or role fallback. Look up by `(site, actor, create, operation_key)` on the reviewed dedicated schema, without requiring the write switch, native Patient Create, operation secret, or insert-hook readiness. Status never dispatches or reveals a native Patient ID. For a committed row, return only the sealed reference after current native Read and equality of the exact saved Patient generation. Missing/pending rows and inaccessible or changed generations return the same `status_only` result. When ordinary scope is not authorized or supported, fail closed. The historical U1 branch retains its existing checks and legacy lookup.
+
+## Write path (later slice)
+
+Start with the independently proved native Read/Create ACL profile. Lock and recheck the exact claim, same site's write configuration, native session, selected REC, actor User/Has Role and current effective permission scope in Tx B. Refuse unsupported owner/share/User Permission shapes or hook/schema drift; do not override native document insert permissions. The dedicated store claims `pending` in its own quiescent Tx A, with just one definite winner. The exact effects and receipt commit together through the existing native fencing. A replay cannot write; a digest conflict denies. An uncertain result offers only status, with no reclaim, replacement key, replay dispatch, or destructive reconciliation.
+
+Duplicate review stays advisory and masked. The ordinary acknowledgement binds site, actor, normalized operation digest and authorized `(native Patient ID, creation, reason)` candidates, checked before claim and inside Tx B. No raw contact, unreadable-candidate signals, native ID or generation in the duplicate DTO. Keep the Call Log guard on U1; only the attested ordinary profile, whose native Contact hook runs before phones are added, may replace it with exact scoped guard and effects checks. Explicitly prove safety with email present.
+
+## Browser and acceptance (later slice)
+
+Keep the approved bilingual form and entry points. Allow only the in-memory status path across write capability loss in the **same valid actor/session/site/REC scope**; never reopen the form or submit from it. Drop context on logout, actor/role/site/session change. No storage, URL or log of new Patient data.
+
+Prove on a pinned isolated application release through real Clinic UI: default-off and denied role controls, ordinary registration and duplicate acknowledgement, lost-response status, exact linked readback and no implicit billing or messaging. Then independently prove Visit Charges, under the designated role, with the exact Patient from that registration. No Phase 1 fixture or API-only substitute.
+
+### Verification budget
+
+- Run unit tests only for added or changed behavior (use targeted test cases/selectors). Reuse attributable results for unchanged code and inputs. Reviewers inspect the diff and evidence rather than rerunning tests. Do not run intermediate integration tests or duplicate unit suites. Run required artifact build/checks once on the settled candidate. Repeat only checks affected by a repair; release evidence must still identify the exact artifact.
+- Use one isolated release candidate and one UAT runbook. Combine the positive evidence in one same-Patient flow: Reception registration, native Patient/Customer readback, and Visit Charges by its designated role. Group default-off, no-Creator denial, masked duplicate acknowledgement, and same-key lost-response status as controls in that runbook. Use one native transaction session for the outstanding lock/authority and exact rollback/no-double-write checks; reuse its evidence rather than rehearsing it in separate sandboxes. Keep email-present and clinic-scope/privacy evidence where required. Do not replace any independent release, Customer-role, or rollback requirement with a mock or prior build.

@@ -1,0 +1,9 @@
+# Reception Patient Read default
+
+Finish Reception Patient Profile access on a fresh, enrolled single-clinic site before changing Owner onboarding. Reception's confirmed base role remains `Healthcare Administrator`. A new `Clinic Reception Patient Reader` role adds only native `Patient` Read at permission level 0, with no creator restriction. Include the supplemental role in the initial Reception account setup; do not assign it to all holders of the base role or implicitly to Owners. A future fixed Owner preset can reuse this pair of roles.
+
+**Approaches:** Adding Patient Read to the shared base role would also grant it to non-Reception holders; do not do that. Use a dedicated supplemental role and an explicit initial-site provisioning step. Let the site operator assign the approved pair to designated Reception staff for this pass; defer the Owner role picker and preset assignment UI.
+
+The setup must be inspectable, repeatable, preserve all pre-existing permission rows and user restrictions, and stop on drift. It must not add Patient Select, Create, Write, Delete, Share, Export or other rights, or change permissions on other records or fields. Keep Add Patient disabled for this acceptance. Native level-0 Patient Read is site-wide absent other native restrictions, not a multi-clinic or Clinic-UI-only boundary.
+
+Accept on the pinned candidate in synthetic UAT only: two ordinary staff users with the approved bundle must each find and open both same-name Patients created by different users, including a non-series ID. Check a staff control without the supplemental role still cannot read, and confirm native field and related-data restrictions. Record dense-name result limits, any other untested Reception workflows, and production rollout separately. Do not touch shared UAT or deploy to production.
