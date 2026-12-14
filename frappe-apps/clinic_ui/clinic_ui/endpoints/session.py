@@ -558,6 +558,10 @@ def bootstrap(gateway, workspace=None):
                     ) or staff_access.directory_read_preflight(gateway, view) is not None
                 ) else []
             )
+            if staff_access.safe_discovery_probe(
+                gateway, lambda: staff_access.create_available(gateway, view, settings.as_role_map())
+            ):
+                result["staffActions"].append("create")
             if write_payment_receive:
                 result["paymentSettlement"] = "full_balance_v1"
             return result

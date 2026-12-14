@@ -15,7 +15,7 @@ class RoleAssignmentWriteUncertain(Exception):
     safe_code = "WRITE_UNCERTAIN"
 
 
-def _role_gate(gateway, csrf=None, write=False, create=False):
+def _role_gate(gateway, csrf=None, write=False):
     production = production_read.authorize_if_selected(gateway, contract.OWNER_ROLE_CODES)
     if production is None:
         gateway.deny()
@@ -26,20 +26,46 @@ def _role_gate(gateway, csrf=None, write=False, create=False):
     fresh = gateway.fresh_user_roles(view.user)
     if role != "MGR" or not isinstance(fresh, tuple) or "System Manager" not in fresh:
         gateway.deny()
-    if create and (view.user in ("Administrator", "Guest") or not gateway.owner_staff_create_authorized(view.user)):
-        gateway.deny()
     if write and not gateway.csrf_token_valid(csrf):
         gateway.deny()
-    choices = gateway.owner_role_choices(settings.as_role_map(), create=create)
+    choices = gateway.owner_role_choices(settings.as_role_map(), create=False)
     if choices is None:
         gateway.deny()
     return settings, view, choices
+
+
+def _create_gate(gateway, csrf=None, *, write=False):
+    production = production_read.authorize_if_selected(
+        gateway, SUPPORTED_ROLE_CODES, strict_selection=True,
+    )
+    if production is None:
+        gateway.deny()
+    settings, view, _ = production
+    if (
+        gateway.frappe.session.user != view.user
+        or gateway.frappe.session.sid != view.sid
+        or (write and not gateway.csrf_token_valid(csrf))
+        or not staff_access.staff_allowed(gateway, "create")
+    ):
+        gateway.deny()
+    return view, settings.as_role_map()
+
+
+def _generic_create_choices(gateway, role_map):
+    choices = staff_access.create_choices(gateway, role_map)
+    if not choices:
+        gateway.deny()
+    return choices
+
+
 def create_options(gateway):
-    _, _, choices = _role_gate(gateway, create=True)
+    _, role_map = _create_gate(gateway)
+    choices = _generic_create_choices(gateway, role_map)
     return {"choices": [{"role": name, "label": name} for name in choices]}
 
 def create_staff(gateway, body, csrf):
-    _, view, choices = _role_gate(gateway, csrf, write=True, create=True)
+    view, role_map = _create_gate(gateway, csrf, write=True)
+    choices = _generic_create_choices(gateway, role_map)
     if (
         not isinstance(body, dict)
         or set(body) != {"email", "firstName", "lastName", "roles"}
@@ -51,27 +77,36 @@ def create_staff(gateway, body, csrf):
         or len(set(body["roles"])) != len(body["roles"])
     ):
         return gateway.respond_write(422, {"code": "VALIDATION"})
-    return gateway.owner_staff_create(body, view.user)
+    if not staff_access.staff_allowed(
+        gateway, "create", fields=staff_access.CREATE_FIELDS, roles=body["roles"],
+    ):
+        gateway.deny()
+    return gateway.owner_staff_create(body, view.user, sid=view.sid)
+
+
+def _cashier_create_role(gateway, role_map):
+    role = gateway.owner_cashier_create_role(role_map)
+    if role != "Clinic Cashier":
+        return None
+    if not staff_access.staff_allowed(
+        gateway, "create", fields=staff_access.CREATE_FIELDS, roles=(role,),
+    ):
+        gateway.deny()
+    return role
 
 
 def cashier_create_options(gateway):
     """Offer one dedicated role only after live, site-bound native attestation."""
-    _, _, role_map, choices = _assignment_gate(gateway)
-    if choices is None:
-        return _assignment_unavailable(gateway)
-    role = gateway.owner_cashier_create_role(role_map)
-    if role != "Clinic Cashier":
+    _, role_map = _create_gate(gateway)
+    role = _cashier_create_role(gateway, role_map)
+    if role is None:
         return _assignment_unavailable(gateway)
     return {"choices": [{"role": role, "label": role}]}
 
 
 def create_cashier(gateway, body, csrf):
     """Create a new cashier without accepting a role or invitation from the client."""
-    _, view, role_map, choices = _assignment_gate(
-        gateway, csrf, write=True
-    )
-    if choices is None:
-        return _assignment_unavailable(gateway)
+    view, role_map = _create_gate(gateway, csrf, write=True)
     if (
         not isinstance(body, dict)
         or set(body) != {"email", "firstName", "lastName"}
@@ -83,8 +118,8 @@ def create_cashier(gateway, body, csrf):
         )
     ):
         return gateway.respond_write(422, {"code": "VALIDATION"})
-    role = gateway.owner_cashier_create_role(role_map)
-    if role != "Clinic Cashier":
+    role = _cashier_create_role(gateway, role_map)
+    if role is None:
         return _assignment_unavailable(gateway)
     email = body["email"].strip().lower()
     try:
@@ -96,9 +131,12 @@ def create_cashier(gateway, body, csrf):
                 "send_welcome_email": 0,
             },
             view.user,
+            sid=view.sid,
             strict_roles=(role,),
         )
-    except Exception:
+    except Exception as exc:
+        if gateway.is_native_permission_denial(exc):
+            raise
         gateway.rollback()
         return gateway.respond_write(409, {"code": "WRITE_UNCERTAIN"})
     if isinstance(result, tuple):
@@ -120,7 +158,7 @@ def create_cashier(gateway, body, csrf):
     ):
         gateway.rollback()
         return gateway.respond_write(409, {"code": "WRITE_UNCERTAIN"})
-    return result
+    return {key: result[key] for key in ("userId", "email", "enabled", "roles")}
 
 
 def role_options(gateway, user_id):

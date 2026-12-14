@@ -7,6 +7,11 @@ _DIRECTORY_FIELDS = (
     "full_name", "enabled", "user_type", "role_profile_name", "roles",
 )
 _PROFILE_FIELDS = {"first_name", "last_name"}
+CREATE_FIELDS = (
+    "email", "first_name", "last_name", "enabled", "user_type",
+    "send_welcome_email", "roles",
+)
+_CASHIER_ROLES = ("Clinic Cashier",)
 
 
 def safe_discovery_probe(gateway, probe):
@@ -102,6 +107,29 @@ def directory_read_preflight(gateway, view):
         return None
 
 
+def create_choices(gateway, role_map):
+    """Return only currently grantable generic roles; the cashier lane is separate."""
+    choices = gateway.owner_role_choices(role_map, create=True)
+    if not isinstance(choices, tuple):
+        return ()
+    return tuple(
+        role for role in choices
+        if role not in _CASHIER_ROLES
+        and staff_allowed(gateway, "create", fields=CREATE_FIELDS, roles=(role,))
+    )
+
+
+def create_available(gateway, view, role_map):
+    return (
+        gateway.frappe.session.user == view.user
+        and gateway.frappe.session.sid == view.sid
+        and staff_allowed(gateway, "create")
+        and (bool(create_choices(gateway, role_map)) or staff_allowed(
+            gateway, "create", fields=CREATE_FIELDS, roles=_CASHIER_ROLES,
+        ))
+    )
+
+
 def staff_allowed(gateway, action: str, *, target=None, fields=(), roles=()) -> bool:
     """Authorize discovery or a specifically evidenced native operation."""
     if action not in {"list", "create", "edit", "roles", "activation", "reset",
@@ -145,6 +173,7 @@ def staff_allowed(gateway, action: str, *, target=None, fields=(), roles=()) -> 
                 or len(roles) != len(set(roles))
                 or not gateway.owner_staff_create_authorized(actor)
                 or not gateway._staff_create_fields_authorized(fields, user=actor)
+                or not directory_company_scoped(gateway)
             ):
                 return False
 

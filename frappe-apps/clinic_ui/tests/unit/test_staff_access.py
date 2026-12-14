@@ -1,13 +1,19 @@
+import base64
 import hashlib
+import importlib
 import inspect
 import sys
 from types import SimpleNamespace
 
 import pytest
 
+from clinic_ui.core import production_enrollment
+from clinic_ui.core.epoch import session_epoch
+from clinic_ui.endpoints import owner_staff, session
 from clinic_ui.runtime.frappe_gateway import Gateway
 from clinic_ui.runtime.staff_access import staff_allowed
 
+from .fake_gateway import SECRET
 
 CREATE_FIELDS = (
     "email", "first_name", "last_name", "enabled", "user_type",
@@ -298,6 +304,18 @@ def delegated_create(monkeypatch):
     f.meta["User"].access.update({("write", None): (1,), ("read", None): (0, 1)})
     f.meta["Has Role"].parent_metas["User"] = f.meta["User"]
     f.permission_rows.remove(("Has Role", "write", None, "User"))
+    f.db.count = lambda doctype, filters: 1
+    f.meta["Company"] = Meta({"is_group": ("Check", None)}, {("read", None): (0,)})
+    f.documents[("Company", "Clinic")] = {"name": "Clinic", "is_group": 0}
+    grant(f, "Company", "read", doc="Clinic")
+    def company_list(doctype, **kwargs):
+        assert doctype == "Company", "create-only path queried directory data"
+        return [SimpleNamespace(name="Clinic")]
+    f.get_list = company_list
+    native_permission = f.has_permission
+    f.permissions.has_permission = lambda doctype, ptype, doc, **kwargs: native_permission(
+        doctype, ptype, doc=doc.name, **kwargs,
+    )
     eligible = ["Clinic Reception", "Clinic Cashier", "Unreviewed Custom Role", "System Manager"]
     monkeypatch.setitem(sys.modules, "frappe.core.doctype.user.user", SimpleNamespace(
         get_all_roles=lambda: list(eligible),
@@ -381,7 +399,7 @@ def test_create_cannot_treat_dedicated_cashier_as_generic_role(delegated_create)
     value, _ = delegated_create
     value._site_config["clinic_ui_production_role_map"] = {"REC": ["Clinic Cashier"]}
     value._site_config["clinic_ui_owner_assignable_roles"] = {"REC": ["Clinic Cashier"]}
-    assert value.owner_role_choices(value._staff_role_map(), create=True) == ("Clinic Cashier",)
+    assert value.owner_role_choices(value._staff_role_map(), create=True) == ()
     assert not staff_allowed(value, "create", fields=CREATE_FIELDS, roles=("Clinic Cashier",))
 
 
@@ -422,6 +440,89 @@ def test_create_higher_level_fields_use_write_level_without_user_write_doctype_g
     assert not value._staff_create_fields_authorized(CREATE_FIELDS, user=f.session.user)
 
 
+def enroll_create(value, monkeypatch):
+    f = value.frappe
+    value._site_config.update({
+        "clinic_ui_production_read_enabled": True,
+        "clinic_ui_production_site": value.site,
+        "clinic_ui_production_marker_sha256": "a" * 64,
+        "clinic_ui_production_epoch_secret": SECRET,
+        "clinic_ui_production_patient_ref_key": base64.urlsafe_b64encode(bytes(64)).decode().rstrip("="),
+    })
+    value._site_config["clinic_ui_production_role_map"]["REC"].append("Custom Staff Clerk")
+    f.local.session = f.session
+    f.local.response = {}
+    f.session.csrf_token = "csrf"
+    f.get_site_path = lambda part: f"/sites/{value.site}/{part}"
+    f.local.request = SimpleNamespace(
+        cookies={"sid": f.session.sid}, headers={
+            "X-Clinic-Workspace": "REC",
+            "X-Clinic-Session-Epoch": session_epoch(SECRET.encode(), value.site, f.session.sid),
+        },
+    )
+    f.permission_rows.remove(("Has Role", "read", None, "User"))
+    native_get_all = f.db.get_all
+    def get_all(doctype, **kwargs):
+        assert doctype != "User", "create-only path scanned the User table"
+        return native_get_all(doctype, **kwargs)
+    f.db.get_all = get_all
+    monkeypatch.setattr(production_enrollment, "verify_production_enrollment", lambda *args: True)
+    monkeypatch.setitem(sys.modules, "frappe.sessions", SimpleNamespace(get_csrf_token=lambda: "csrf"))
+
+
+@pytest.fixture
+def enrolled_create(delegated_create, monkeypatch):
+    value, eligible = delegated_create
+    enroll_create(value, monkeypatch)
+    return value, eligible
+
+
+@pytest.mark.parametrize("eligible_roles, actions", [
+    (["Clinic Reception", "Clinic Cashier"], ["create"]),
+    (["Clinic Cashier"], ["create"]),
+    (["Clinic Reception"], ["create"]),
+    (["Unreviewed Custom Role"], []),
+])
+def test_enrolled_bootstrap_create_without_directory(enrolled_create, eligible_roles, actions):
+    value, eligible = enrolled_create
+    eligible[:] = eligible_roles
+    payload = session.bootstrap(value, workspace="REC")
+    assert payload["staffActions"] == actions
+    assert "Clinic Reception" not in repr(payload) and "Clinic Cashier" not in repr(payload)
+
+
+def test_enrolled_create_options_filter_native_catalog_and_keep_cashier_separate(enrolled_create):
+    value, eligible = enrolled_create
+    assert owner_staff.create_options(value) == {
+        "choices": [{"role": "Clinic Reception", "label": "Clinic Reception"}],
+    }
+    assert owner_staff.cashier_create_options(value) == {
+        "choices": [{"role": "Clinic Cashier", "label": "Clinic Cashier"}],
+    }
+    eligible.remove("Clinic Reception")
+    with pytest.raises(PermissionError):
+        owner_staff.create_options(value)
+
+
+@pytest.mark.parametrize("denial", ["read only", "no delegation", "unknown scope", "stale roles"])
+def test_enrolled_role_bearing_discovery_denies_without_full_authority(enrolled_create, denial):
+    value, _ = enrolled_create
+    f = value.frappe
+    if denial == "read only":
+        f.permission_rows.remove(("User", "create", None, None))
+    elif denial == "no delegation":
+        f.meta["User"].access[("write", None)] = (0,)
+    elif denial == "unknown scope":
+        f.db.count = lambda *args: None
+    else:
+        f.cached_roles[f.session.user] += ("Stale Clerk Role",)
+    assert session.bootstrap(value, workspace="REC")["staffActions"] == []
+    with pytest.raises(PermissionError):
+        owner_staff.create_options(value)
+    with pytest.raises(PermissionError):
+        owner_staff.cashier_create_options(value)
+
+
 @pytest.fixture
 def native_create(delegated_create, monkeypatch, tmp_path):
     value, _ = delegated_create
@@ -439,10 +540,6 @@ def native_create(delegated_create, monkeypatch, tmp_path):
     # authorization, permission-denial handling and readback below.
     source = tmp_path / "pinned.py"
     source.write_bytes(b"pinned source")
-    digests = iter((
-        "9b8cef481ac0508fcc14fc57fd7d30b2ebc717e2ad631ed6da668ba07b02dd9b",
-        "4c1bf95413517c7deed5ae2edd24a38cadf0e21869e0710c80ad62aaada459b3",
-    ))
     monkeypatch.setattr(sys.modules["frappe.core.doctype.user.user"], "User", User, raising=False)
     monkeypatch.setitem(sys.modules, "frappe.model.document", SimpleNamespace(
         Document=Document, get_controller=lambda doctype: User,
@@ -465,11 +562,14 @@ def native_create(delegated_create, monkeypatch, tmp_path):
             calls.append(("native permission", ptype))
             if not f.has_permission("User", ptype, doc=user):
                 raise PermissionError("target create denied")
+            if hasattr(f, "before_create"):
+                f.before_create()
 
         def insert():
             calls.append("insert")
             f.documents[("User", user)] = dict(
-                doctype, name=user, roles=[SimpleNamespace(**row) for row in doctype["roles"]],
+                doctype, name=user, roles=[SimpleNamespace(**row) for row in doctype["roles"]]
+                + [SimpleNamespace(role=role) for role in getattr(f, "extra_insert_roles", ())],
             )
 
         return SimpleNamespace(check_permission=check_permission, insert=insert)
@@ -477,15 +577,138 @@ def native_create(delegated_create, monkeypatch, tmp_path):
     f.get_doc = create_doc
     body = {"email": user, "firstName": "New", "lastName": "Staff", "roles": ["Clinic Reception"]}
 
-    def mutate():
+    def mutate(operation=None):
+        digests = iter((
+            "9b8cef481ac0508fcc14fc57fd7d30b2ebc717e2ad631ed6da668ba07b02dd9b",
+            "4c1bf95413517c7deed5ae2edd24a38cadf0e21869e0710c80ad62aaada459b3",
+        ))
+        sha256 = hashlib.sha256
         with monkeypatch.context() as patch:
             patch.setattr(inspect, "getfile", lambda cls: source)
-            patch.setattr(hashlib, "sha256", lambda data: SimpleNamespace(
-                hexdigest=lambda: next(digests),
+            patch.setattr(hashlib, "sha256", lambda data=b"": (
+                SimpleNamespace(hexdigest=lambda: next(digests))
+                if data == b"pinned source" else sha256(data)
             ))
-            return value.owner_staff_create(body, f.session.user, strict_roles=tuple(body["roles"]))
+            return operation() if operation else value.owner_staff_create(
+                body, f.session.user, sid=f.session.sid,
+            )
 
     return value, body, calls, mutate
+
+
+@pytest.mark.parametrize("drift", ["roles", "catalog", "actor", "sid", "company", "fields"])
+def test_native_create_rechecks_policy_after_native_target_gate(native_create, drift):
+    value, body, calls, mutate = native_create
+    f = value.frappe
+    grant(f, "User", "create", doc=body["email"])
+    assert staff_allowed(value, "create", fields=CREATE_FIELDS, roles=body["roles"])
+    def revoke():
+        if drift == "roles":
+            f.role_rows[f.session.user] = []
+        elif drift == "catalog":
+            sys.modules["frappe.core.doctype.user.user"].get_all_roles = lambda: []
+        elif drift == "actor":
+            f.session.user = "other@example.test"
+        elif drift == "sid":
+            f.session.sid = "other-sid"
+        elif drift == "company":
+            f.db.count = lambda *args: 2
+        else:
+            f.meta["User"].access[("write", None)] = (0,)
+    f.before_create = revoke
+    with pytest.raises(PermissionError):
+        mutate()
+    assert calls == [("native permission", "create")]
+
+
+def test_native_create_rechecks_delegation_after_identity_checks(native_create):
+    value, body, calls, mutate = native_create
+    f = value.frappe
+    grant(f, "User", "create", doc=body["email"])
+    def exists(doctype, filters):
+        if doctype == "Contact Email":
+            f.meta["User"].access[("write", None)] = (0,)
+        return False
+    f.db.exists = exists
+    with pytest.raises(PermissionError):
+        mutate()
+    assert calls == [("native permission", "create")]
+
+
+@pytest.mark.parametrize("cashier", [False, True])
+def test_enrolled_direct_create_as_custom_actor(native_create, monkeypatch, cashier):
+    value, body, calls, mutate = native_create
+    enroll_create(value, monkeypatch)
+    grant(value.frappe, "User", "create", doc=body["email"])
+    if cashier:
+        body.pop("roles")
+        result = mutate(lambda: owner_staff.create_cashier(value, body, "csrf"))
+    else:
+        result = mutate(lambda: owner_staff.create_staff(value, body, "csrf"))
+    assert result == {
+        "userId": body["email"], "email": body["email"], "enabled": True,
+        "roles": ["Clinic Cashier" if cashier else "Clinic Reception"],
+    }
+    assert calls == [("native permission", "create"), "insert", "commit"]
+
+
+@pytest.mark.parametrize("roles", [
+    ["Clinic Reception", "Clinic Reception"], ["Unreviewed Custom Role"],
+    ["Clinic Reception", "System Manager"], ["Clinic Cashier"], ["Accounts User"],
+])
+def test_enrolled_direct_generic_create_never_inserts_unapproved_grants(native_create, monkeypatch, roles):
+    value, body, calls, _ = native_create
+    enroll_create(value, monkeypatch)
+    body["roles"] = roles
+    assert owner_staff.create_staff(value, body, "csrf") == {"code": "VALIDATION"}
+    assert calls == []
+
+
+@pytest.mark.parametrize("cashier", [False, True])
+def test_direct_rpc_rechecks_native_delegation_after_options(native_create, monkeypatch, cashier):
+    value, body, calls, mutate = native_create
+    enroll_create(value, monkeypatch)
+    f = value.frappe
+    grant(f, "User", "create", doc=body["email"])
+    name = "create_cashier" if cashier else "create_staff"
+    if cashier:
+        body.pop("roles")
+        assert owner_staff.cashier_create_options(value)["choices"]
+    else:
+        assert owner_staff.create_options(value)["choices"]
+    command = f"clinic_ui.api.owner_staff.{name}"
+    f.local.request.method = "POST"
+    f.local.request.path = f"/api/method/{command}"
+    f.local.form_dict = SimpleNamespace(cmd=command)
+    f.whitelist = lambda **options: lambda fn: fn
+    monkeypatch.setitem(sys.modules, "frappe", f)
+    for module in ("clinic_ui.api.patients", "clinic_ui.api.owner_staff"):
+        monkeypatch.setitem(sys.modules, module, None)
+        sys.modules.pop(module)
+    api = importlib.import_module("clinic_ui.api.owner_staff")
+    monkeypatch.setattr(api, "Gateway", lambda: value)
+    f.meta["User"].access[("write", None)] = (0,)
+    with pytest.raises(PermissionError):
+        mutate(lambda: getattr(api, name)(**body, csrf_token="csrf"))
+    assert calls == []
+
+
+@pytest.mark.parametrize("cashier", [False, True])
+@pytest.mark.parametrize("duplicate", [False, True])
+def test_native_unexpected_readback_rolls_back_without_retry(native_create, cashier, duplicate):
+    value, body, calls, mutate = native_create
+    grant(value.frappe, "User", "create", doc=body["email"])
+    if cashier:
+        body["roles"] = ["Clinic Cashier"]
+    value.frappe.extra_insert_roles = [body["roles"][0] if duplicate else "System Manager"]
+    def operation():
+        f = value.frappe
+        return value.owner_staff_create(
+            body, f.session.user, sid=f.session.sid,
+            strict_roles=("Clinic Cashier",) if cashier else None,
+        )
+    assert mutate(operation) == {"code": "WRITE_UNCERTAIN"}
+    assert calls == [("native permission", "create"), "insert", "rollback"]
 
 
 @pytest.mark.parametrize("levels, field_drift, target_create, allowed", [

@@ -48,15 +48,12 @@ from clinic_ui.core import (
 )
 from clinic_ui.core.text import is_valid_identifier, is_valid_text, normalize_identifier
 from clinic_ui.runtime.owner_assignment_gateway import OwnerAssignmentGatewayMixin
+from clinic_ui.runtime.staff_access import CREATE_FIELDS as _STAFF_CREATE_FIELDS, staff_allowed
 from clinic_ui.runtime.traceback import UNSAFE_V1_KEYS, WRITE_ERROR_CODES
 
 
 PATIENT_DOCTYPE = "Patient"
 APPOINTMENT_DOCTYPE = "Patient Appointment"
-_STAFF_CREATE_FIELDS = (
-    "email", "first_name", "last_name", "enabled", "user_type",
-    "send_welcome_email", "roles",
-)
 _ENCOUNTER_CHILD_FIELDS = (
     "symptoms", "diagnosis", "codification_table", "drug_prescription",
     "lab_test_prescription", "procedure_prescription", "therapies",
@@ -11606,14 +11603,11 @@ class Gateway(OwnerAssignmentGatewayMixin):
             for code, roles in mapping.items():
                 if not isinstance(roles, list) or not roles:
                     return None
-                # Cashier assignment is exposed only through the pinned,
-                # Owner-only create surface below. The legacy generic create
-                # form must never offer broad Accounts User or the dedicated
-                # role to a Manager/System Manager lane.
+                # Cashier is exposed only through the dedicated create path.
                 if create and code == "CAS":
                     continue
                 for role in roles:
-                    if create and role == "Accounts User":
+                    if create and role in ("Accounts User", "Clinic Cashier"):
                         continue
                     if (
                         not isinstance(role, str) or not is_valid_text(role, 140)
@@ -11744,8 +11738,8 @@ class Gateway(OwnerAssignmentGatewayMixin):
         """Require native create/read authority and fields used by readback."""
         try:
             return (
-                self.frappe.has_permission("User", ptype="create", user=actor)
-                and self.frappe.has_permission("User", ptype="read", user=actor)
+                self.frappe.has_permission("User", ptype="create", user=actor) is True
+                and self.frappe.has_permission("User", ptype="read", user=actor) is True
                 and self._fields_readable(self.frappe.get_meta("User"),
                                           ("email", "roles", "enabled", "user_type"))
                 and self._fields_readable(self.frappe.get_meta("Has Role"),
@@ -11766,9 +11760,7 @@ class Gateway(OwnerAssignmentGatewayMixin):
         )
 
     @staticmethod
-    def owner_staff_roles_match(roles, strict_roles=None):
-        if strict_roles is None:
-            return True
+    def owner_staff_roles_match(roles, strict_roles):
         if (
             not isinstance(roles, (list, tuple))
             or any(not isinstance(role, str) or not role for role in roles)
@@ -11785,7 +11777,7 @@ class Gateway(OwnerAssignmentGatewayMixin):
         )
 
     @staticmethod
-    def owner_staff_creation_matches(doc, email, roles, *, strict_roles=None):
+    def owner_staff_creation_matches(doc, email, roles, *, strict_roles):
         """Validate the native User readback before claiming creation success."""
         if (
             getattr(doc, "enabled", None) != 1
@@ -11796,7 +11788,7 @@ class Gateway(OwnerAssignmentGatewayMixin):
             return False
         return True
 
-    def owner_staff_create(self, body, actor, *, strict_roles=None):
+    def owner_staff_create(self, body, actor, *, sid, strict_roles=None):
         """Create only against the reviewed stock native User insertion path."""
         import hashlib
         import inspect
@@ -11804,19 +11796,24 @@ class Gateway(OwnerAssignmentGatewayMixin):
         from frappe.model.document import Document, get_controller
         from frappe.utils import validate_email_address
 
-        if not self.owner_staff_cashier_assignment_allowed(
-            body.get("roles") if isinstance(body, dict) else None,
-            strict_roles,
-        ):
+        roles = body.get("roles") if isinstance(body, dict) else None
+        if not self.owner_staff_cashier_assignment_allowed(roles, strict_roles):
             return self.respond_write(422, {"code": "VALIDATION"})
+        if not self.owner_staff_roles_match(roles, roles if strict_roles is None else strict_roles):
+            return self.respond_write(422, {"code": "VALIDATION"})
+        roles = tuple(roles)
         email = body["email"].strip().lower()
-        if strict_roles is not None and not self.owner_staff_roles_match(
-            body.get("roles"), strict_roles
-        ):
-            return self.respond_write(422, {"code": "VALIDATION"})
         if (len(email) > 140 or email.count("@") != 1 or "," in email
             or validate_email_address(email) != email):
             return self.respond_write(422, {"code": "VALIDATION"})
+
+        def require_authority():
+            if (
+                self.frappe.session.user != actor or self.frappe.session.sid != sid
+                or not staff_allowed(self, "create", fields=_STAFF_CREATE_FIELDS, roles=roles)
+            ):
+                self.deny()
+
         try:
             expected = (
                 (User, "9b8cef481ac0508fcc14fc57fd7d30b2ebc717e2ad631ed6da668ba07b02dd9b"),
@@ -11833,11 +11830,10 @@ class Gateway(OwnerAssignmentGatewayMixin):
                 "first_name": body["firstName"].strip(),
                 "last_name": body["lastName"].strip(),
                 "enabled": 1, "user_type": "System User", "send_welcome_email": 0,
-                "roles": [{"role": role} for role in sorted(body["roles"])],
+                "roles": [{"role": role} for role in sorted(roles)],
             })
             doc.check_permission("create")
-            if not self._staff_create_fields_authorized(_STAFF_CREATE_FIELDS, user=actor):
-                self.deny()
+            require_authority()
             if self.frappe.db.exists("User", email):
                 return self.respond_write(409, {"code": "EMAIL_IN_USE"})
             if (
@@ -11855,6 +11851,7 @@ class Gateway(OwnerAssignmentGatewayMixin):
                 or self.frappe.db.exists("Contact Email", {"email_id": email})
             ):
                 return self.respond_write(422, {"code": "VALIDATION"})
+            require_authority()
         except Exception as exc:
             if self.is_native_permission_denial(exc):
                 raise
@@ -11867,26 +11864,14 @@ class Gateway(OwnerAssignmentGatewayMixin):
                 if exc.args[:2] == ("User", email):
                     return self.respond_write(409, {"code": "EMAIL_IN_USE"})
                 return self.respond_write(409, {"code": "WRITE_UNCERTAIN"})
-            before_commit, before_roles = self.owner_role_readback(email)
+            after, persisted_roles = self.owner_role_readback(email)
             if not self.owner_staff_creation_matches(
-                before_commit, email, before_roles, strict_roles=strict_roles
-            ) or not set(body["roles"]).issubset(before_roles):
+                after, email, persisted_roles, strict_roles=roles
+            ):
                 raise ValueError("unexpected native User state")
             self.commit()
-            # The new exact-role path verifies every synchronous User insert
-            # effect before commit. Avoid a post-commit mismatch that cannot be
-            # rolled back; a commit error remains an uncertain, non-retryable
-            # outcome guarded by the unique native User identity.
-            if strict_roles is None:
-                after, roles = self.owner_role_readback(email)
-            else:
-                after, roles = before_commit, before_roles
-            if not self.owner_staff_creation_matches(
-                after, email, roles, strict_roles=strict_roles
-            ) or not set(body["roles"]).issubset(roles):
-                raise ValueError("unexpected native User state")
             self.strip_message_channels()
-            return {"userId": after.name, "email": after.email, "enabled": True, "roles": sorted(set(roles))}
+            return {"userId": after.name, "email": after.email, "enabled": True, "roles": sorted(roles)}
         except Exception:
             self.rollback()
             return self.respond_write(409, {"code": "WRITE_UNCERTAIN"})
