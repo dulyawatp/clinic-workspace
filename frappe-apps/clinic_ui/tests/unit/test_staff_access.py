@@ -46,6 +46,7 @@ class Meta:
         self.access = access
         self.masked = set()
         self.istable = istable
+        self.parent_metas = {}
 
     def get_field(self, name):
         definition = self.fields.get(name)
@@ -63,6 +64,8 @@ class Meta:
         return name in self.fields
 
     def get_permlevel_access(self, permission_type="read", parenttype=None, user=None):
+        if self.istable and parenttype in self.parent_metas:
+            return self.parent_metas[parenttype].get_permlevel_access(permission_type, user=user)
         return list(self.access.get((permission_type, parenttype), ()))
 
     def get_masked_fields(self, parenttype=None):
@@ -290,8 +293,10 @@ def delegated_create(monkeypatch):
     table = f.meta["User"].fields["roles"]
     table.fieldtype, table.options, table.permlevel = "Table", "Has Role", 1
     table.read_only = True  # Stock User.roles uses a dedicated Desk editor.
+    user_type = f.meta["User"].fields["user_type"]
+    user_type.fieldtype, user_type.options, user_type.permlevel = "Link", "User Type", 1
     f.meta["User"].access.update({("write", None): (1,), ("read", None): (0, 1)})
-    f.meta["Has Role"].access[("write", "User")] = ()
+    f.meta["Has Role"].parent_metas["User"] = f.meta["User"]
     f.permission_rows.remove(("Has Role", "write", None, "User"))
     eligible = ["Clinic Reception", "Clinic Cashier", "Unreviewed Custom Role", "System Manager"]
     monkeypatch.setitem(sys.modules, "frappe.core.doctype.user.user", SimpleNamespace(
@@ -405,16 +410,9 @@ def test_create_rejects_stale_actor_or_missing_insert_and_readback_evidence(dele
     assert not staff_allowed(value, "create", fields=CREATE_FIELDS, roles=("Clinic Reception",))
 
 
-def test_create_higher_level_fields_use_write_level_without_user_write_doctype_grant():
-    value = gateway()
-    grant_user_create(value)
+def test_create_higher_level_fields_use_write_level_without_user_write_doctype_grant(delegated_create):
+    value, _ = delegated_create
     f = value.frappe
-    f.meta["User"].fields["roles"].permlevel = 1
-    f.meta["User"].fields["roles"].fieldtype = "Table"
-    f.meta["User"].fields["roles"].options = "Has Role"
-    f.meta["User"].access[("create", None)] = (0,)
-    f.meta["User"].access[("write", None)] = (0, 1)
-    f.meta["User"].access[("read", None)] = (0, 1)
     assert value._staff_fields_authorized("User", "create", CREATE_FIELDS, user=f.session.user)
     assert value._staff_create_fields_authorized(CREATE_FIELDS, user=f.session.user)
     f.meta["User"].access[("create", None)] = ()
@@ -490,28 +488,29 @@ def native_create(delegated_create, monkeypatch, tmp_path):
     return value, body, calls, mutate
 
 
-@pytest.mark.parametrize("levels, child_drift, target_create, allowed", [
+@pytest.mark.parametrize("levels, field_drift, target_create, allowed", [
     ((1,), None, True, True),
     ((), None, True, False),
     ((0,), None, True, False),
     ((0, 2), None, True, False),
-    ((0, 1), {"fieldtype": "Data"}, True, False),
-    ((0, 1), {"options": "User"}, True, False),
-    ((0, 1), {"permlevel": 1}, True, False),
+    ((1,), ("Has Role", "role", "fieldtype", "Data"), True, False),
+    ((1,), ("Has Role", "role", "options", "User"), True, False),
+    ((1,), ("Has Role", "role", "permlevel", 1), True, False),
+    ((1,), ("User", "user_type", "permlevel", 2), True, False),
     ((1,), None, False, False),
 ])
 def test_native_create_enforces_same_field_authority_as_policy_and_keeps_document_gate(
-    native_create, levels, child_drift, target_create, allowed,
+    native_create, levels, field_drift, target_create, allowed,
 ):
     value, body, calls, mutate = native_create
     f = value.frappe
     f.meta["User"].access[("write", None)] = levels
-    if child_drift:
-        child = f.meta["Has Role"]
-        vars(child.fields["role"]).update(child_drift)
-        # Keep the existing readback check green so schema drift itself denies.
-        child.access[("read", "User")] = (0, 1)
-        child.access[("write", "User")] = (0, 1)
+    if field_drift:
+        doctype, field, attribute, replacement = field_drift
+        setattr(f.meta[doctype].fields[field], attribute, replacement)
+        # Keep readback preflight green so the insert-side check itself denies.
+        f.meta["User"].access[("read", None)] = (0, 1, 2)
+        assert value.owner_staff_create_authorized(f.session.user)
     if target_create:
         grant(f, "User", "create", doc=body["email"])
     assert staff_allowed(value, "create")
