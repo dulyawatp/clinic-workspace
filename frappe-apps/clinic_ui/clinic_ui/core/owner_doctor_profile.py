@@ -20,16 +20,47 @@ def check_field_authority(frappe, write=False):
         _check_fields(frappe, "Healthcare Practitioner", _PRACTITIONER, "write")
 
 
+def _draft_read_levels(frappe, doctype, fields):
+    try:
+        meta = frappe.get_meta(doctype)
+        levels = meta.get_permlevel_access("read", user=frappe.session.user)
+        masks = meta.get_masked_fields()
+        if (not isinstance(levels, list)
+                or any(type(level) is not int or level < 0 for level in levels)
+                or not isinstance(masks, list)):
+            raise ValueError("Invalid read metadata")
+        masked = set()
+        for mask in masks:
+            name = getattr(mask, "fieldname", None)
+            if not isinstance(name, str) or not name or meta.get_field(name) is None:
+                raise ValueError("Invalid field mask")
+            masked.add(name)
+        field_levels = set()
+        for name, (fieldtype, options) in fields.items():
+            definition = meta.get_field(name)
+            if (definition is None or definition.fieldtype != fieldtype
+                    or (options is not None and definition.options != options)
+                    or type(definition.permlevel) is not int or definition.permlevel < 0
+                    or definition.permlevel not in levels or name in masked):
+                raise ValueError("Field authority unavailable")
+            field_levels.add(definition.permlevel)
+        return field_levels
+    except Exception as exc:
+        raise frappe.PermissionError("Field authority unavailable") from exc
+
+
+def check_draft_read_field_authority(frappe):
+    levels = _draft_read_levels(frappe, "Healthcare Practitioner", _PRACTITIONER)
+    _draft_read_levels(frappe, "Medical Department", _DEPARTMENT)
+    return levels
+
+
 def check_draft_create_field_authority(frappe):
     """Insert covers level 0 via native Create; elevated parent fields need Write."""
-    check_field_authority(frappe)
+    elevated = check_draft_read_field_authority(frappe) - {0}
     try:
-        meta = frappe.get_meta("Healthcare Practitioner")
-        levels = [meta.get_field(name).permlevel for name in _PRACTITIONER]
-        if any(type(level) is not int or level < 0 for level in levels):
-            raise ValueError("Invalid field permlevel")
-        elevated = {level for level in levels if level > 0}
         if elevated:
+            meta = frappe.get_meta("Healthcare Practitioner")
             write_levels = meta.get_permlevel_access("write", user=frappe.session.user)
             if (
                 not isinstance(write_levels, (list, tuple))

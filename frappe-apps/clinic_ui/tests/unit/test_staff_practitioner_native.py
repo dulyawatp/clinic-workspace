@@ -51,6 +51,8 @@ def enrolled_practitioner(monkeypatch):
     get_doc = f.get_doc
     f.inserts = []
     f.lists = []
+    f.draft_probes = []
+    f.draft_denied_departments = set()
 
     def native_list(doctype, filters=None, **kwargs):
         assert doctype in {"Company", DEPARTMENT, PRACTITIONER}
@@ -63,7 +65,7 @@ def enrolled_practitioner(monkeypatch):
     def native_doc(doctype, name=None):
         if not isinstance(doctype, dict):
             return get_doc(doctype, name)
-        doc = SimpleNamespace()
+        doc = SimpleNamespace(**doctype)
 
         def insert(*, set_name):
             doc.name = set_name
@@ -77,6 +79,14 @@ def enrolled_practitioner(monkeypatch):
     native_permission = f.has_permission
 
     def has_permission(doctype, ptype="read", doc=None, **kwargs):
+        if doctype == PRACTITIONER and ptype == "create" and doc is not None:
+            assert doc.owner == f.session.user and getattr(doc, "name", None) is None
+            assert doc.status == "Disabled" and not doc.user_id and not doc.show_in_portal
+            assert not doc.practitioner_schedules
+            f.draft_probes.append((doc.department, doc.first_name, doc.last_name))
+            f.local.response["_server_messages"] = ["private draft permission diagnostic"]
+            f.local.message_log = ["private permission diagnostic"]
+            return doc.department not in f.draft_denied_departments
         return native_permission(doctype, ptype, getattr(doc, "name", doc), **kwargs)
 
     f.permissions.has_permission = f.has_permission = has_permission
@@ -175,7 +185,9 @@ def test_invalid_draft_field_level_fails_closed(enrolled_practitioner, level):
     meta.fields["first_name"].permlevel = level
     meta.access[("read", None)] = meta.access[("write", None)] = (0, level)
     assert session.bootstrap(value, workspace="REC")["staffActions"] == []
-    assert owner_doctor_profile.lookup(value)["canCreate"] is False
+    with pytest.raises(PermissionError):
+        owner_doctor_profile.lookup(value)
+    assert PRACTITIONER not in value.frappe.lists
     with pytest.raises(PermissionError):
         owner_doctor_profile.create(value, BODY, "csrf")
     assert value.frappe.inserts == []
@@ -193,6 +205,76 @@ def test_read_only_lookup_remains_available_without_staff_or_create_permissions(
         owner_doctor_profile.create(value, BODY, "csrf")
     assert value.frappe.inserts == []
     assert not any(call[0] in {"User", "Has Role"} for call in value.frappe.calls)
+    assert value.frappe.draft_probes == []
+
+
+def test_native_draft_denial_disables_discovery_without_hiding_readable_drafts(enrolled_practitioner):
+    value = enrolled_practitioner
+    f = value.frappe
+    f.draft_denied_departments.add("Dept-1")
+    assert f.has_permission(PRACTITIONER, "create")
+    assert session.bootstrap(value, workspace="REC")["staffActions"] == []
+    lookup = owner_doctor_profile.lookup(value)
+    assert lookup["canCreate"] is False
+    assert [row["name"] for row in lookup["practitioners"]] == ["Draft-1"]
+    assert f.inserts == []
+    assert "_server_messages" not in f.local.response
+    assert not getattr(f.local, "message_log", None)
+    with pytest.raises(PermissionError):
+        owner_doctor_profile.create(value, BODY, "csrf")
+    assert f.draft_probes[-1] == ("Dept-1", "Ada", "Narin")
+    assert f.inserts == []
+    assert "_server_messages" not in f.local.response
+    assert not getattr(f.local, "message_log", None)
+
+
+def test_discovery_finds_later_usable_department_but_checks_exact_submission(enrolled_practitioner):
+    value = enrolled_practitioner
+    f = value.frappe
+    f.documents[(DEPARTMENT, "Dept-2")] = {"name": "Dept-2", "department": "Permitted"}
+    grant(f, DEPARTMENT, "read", doc="Dept-2")
+    f.draft_denied_departments.add("Dept-1")
+    assert session.bootstrap(value, workspace="REC")["staffActions"] == ["practitioner"]
+    assert owner_doctor_profile.lookup(value)["canCreate"] is True
+    assert [item[0] for item in f.draft_probes] == ["Dept-1", "Dept-2", "Dept-1", "Dept-2"]
+    assert f.inserts == []
+    assert "_server_messages" not in f.local.response
+    assert not getattr(f.local, "message_log", None)
+    with pytest.raises(PermissionError):
+        owner_doctor_profile.create(value, BODY, "csrf")
+    assert f.inserts == []
+    assert owner_doctor_profile.create(value, {**BODY, "department": "Dept-2"}, "csrf")["displayName"] == "Ada Narin"
+    assert f.draft_probes[-1] == ("Dept-2", "Ada", "Narin")
+    assert f.inserts[0][1]["department"] == "Dept-2"
+    assert "_server_messages" not in f.local.response
+    assert not getattr(f.local, "message_log", None)
+
+
+@pytest.mark.parametrize("malformed", ["read level bool", "read level negative", "read levels mapping",
+                                      "masks mapping", "mask without name", "department level bool"])
+def test_unknown_draft_read_metadata_denies_before_disclosure(enrolled_practitioner, malformed):
+    value = enrolled_practitioner
+    f = value.frappe
+    meta = f.meta[PRACTITIONER]
+    if malformed == "read level bool":
+        meta.access[("read", None)] = (0, False)
+    elif malformed == "read level negative":
+        meta.access[("read", None)] = (0, -1)
+    elif malformed == "read levels mapping":
+        meta.get_permlevel_access = lambda *args, **kwargs: {0: "read"}
+    elif malformed == "masks mapping":
+        meta.get_masked_fields = lambda: {}
+    elif malformed == "mask without name":
+        meta.get_masked_fields = lambda: [SimpleNamespace()]
+    else:
+        f.meta[DEPARTMENT].fields["department"].permlevel = False
+    assert session.bootstrap(value, workspace="REC")["staffActions"] == []
+    with pytest.raises(PermissionError):
+        owner_doctor_profile.lookup(value)
+    assert PRACTITIONER not in f.lists and DEPARTMENT not in f.lists
+    with pytest.raises(PermissionError):
+        owner_doctor_profile.create(value, BODY, "csrf")
+    assert f.draft_probes == [] and f.inserts == []
 
 
 def test_lookup_requires_exact_readable_department_even_with_native_practitioner_read(enrolled_practitioner):

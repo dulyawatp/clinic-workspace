@@ -35,6 +35,36 @@ def _readable_departments(frappe, actor):
             yield doc
 
 
+def _draft_values(first, last, department):
+    return {
+        "doctype": "Healthcare Practitioner", "first_name": first, "last_name": last,
+        "practitioner_name": f"{first} {last}" if last else first, "department": department,
+        "status": "Disabled", "user_id": "", "show_in_portal": 0, "practitioner_schedules": [],
+    }
+
+
+def _native_draft_create_allowed(gateway, actor, values):
+    def probe():
+        frappe = gateway.frappe
+        # Native insert checks Create after assigning owner and before assigning name.
+        draft = frappe.get_doc({**values, "owner": actor, "__islocal": True})
+        return (
+            getattr(draft, "name", None) is None
+            and draft.owner == actor
+            and frappe.has_permission(
+                "Healthcare Practitioner", "create", doc=draft, user=actor,
+            ) is True
+        )
+
+    return staff_access.safe_discovery_probe(gateway, probe)
+
+
+def _any_draft_create_allowed(gateway, actor, departments):
+    return any(_native_draft_create_allowed(
+        gateway, actor, _draft_values("Clinic practitioner draft", "", department),
+    ) for department in departments)
+
+
 def practitioner_available(gateway, view):
     """Bootstrap preflight only; never return native rows or authorize a write."""
     production_read.require_browser_session(gateway, view)
@@ -42,7 +72,9 @@ def practitioner_available(gateway, view):
         owner_doctor_access.practitioner_session_matches(gateway, view)
         and staff_access.staff_allowed(gateway, "practitioner")
         and staff_access.directory_company_scoped(gateway)
-        and next(_readable_departments(gateway.frappe, view.user), None) is not None
+        and _any_draft_create_allowed(
+            gateway, view.user, (doc.name for doc in _readable_departments(gateway.frappe, view.user)),
+        )
     )
 
 
@@ -50,7 +82,7 @@ def lookup(gateway):
     view = owner_doctor_access.practitioner_context(gateway)
     frappe = gateway.frappe
     try:
-        owner_doctor_profile.check_field_authority(frappe)
+        owner_doctor_profile.check_draft_read_field_authority(frappe)
         if not all(frappe.has_permission(doctype, "read", user=view.user) is True
                    for doctype in ("Healthcare Practitioner", "Medical Department")):
             gateway.deny()
@@ -74,7 +106,10 @@ def lookup(gateway):
     gateway.strip_message_channels()
     return {"departments": departments, "practitioners": practitioners,
             "canCreate": bool(departments) and staff_access.safe_discovery_probe(
-                gateway, lambda: staff_access.staff_allowed(gateway, "practitioner"),
+                gateway, lambda: staff_access.staff_allowed(gateway, "practitioner")
+                and _any_draft_create_allowed(
+                    gateway, view.user, (department["name"] for department in departments),
+                ),
             )}
 
 
@@ -88,7 +123,7 @@ def create(gateway, body, csrf):
     except ValueError:
         return gateway.respond_write(422, {"code": "VALIDATION"})
     try:
-        display_name = f"{first} {last}" if last else first
+        values = _draft_values(first, last, department)
         native_name = f"clinic-ui-draft-{uuid4()}"
         if frappe.db.exists("Healthcare Practitioner", native_name):
             return gateway.respond_write(409, {"code": "WRITE_UNCERTAIN"})
@@ -99,21 +134,17 @@ def create(gateway, body, csrf):
         if (
             (current.user, current.sid) != (view.user, view.sid)
             or not staff_access.staff_allowed(gateway, "practitioner", target=department)
+            or not _native_draft_create_allowed(gateway, view.user, values)
             or frappe.db._conn is not connection
         ):
             gateway.deny()
-        doc = gateway.owner_doctor_create_draft({
-            "doctype": "Healthcare Practitioner", "first_name": first, "last_name": last,
-            "practitioner_name": display_name, "department": department,
-            "status": "Disabled", "user_id": "", "show_in_portal": 0,
-            "practitioner_schedules": [],
-        }, native_name)
+        doc = gateway.owner_doctor_create_draft(values, native_name)
         saved = frappe.get_doc("Healthcare Practitioner", doc.name)
         saved.check_permission("read")
         if (saved.name != native_name or not owner_doctor_profile.eligible_practitioner(saved)
                 or saved.practitioner_schedules or saved.first_name != first
                 or (saved.last_name or "") != last or saved.department != department
-                or saved.practitioner_name != display_name):
+                or saved.practitioner_name != values["practitioner_name"]):
             raise ValueError("Native readback mismatch")
         return owner_doctor_profile.present(saved)
     except Exception as exc:
