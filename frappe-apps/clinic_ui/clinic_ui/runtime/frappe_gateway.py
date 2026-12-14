@@ -12293,6 +12293,74 @@ class Gateway(OwnerAssignmentGatewayMixin):
             raise ClinicalMasterWriteUncertain() from exc
         return {"name": saved.name}
 
+    def _staff_directory_roles_safe(self, roles):
+        """Classify native role effects without treating role names as authority."""
+        from clinic_ui.core import owner_clinic_role_assignment as assignment
+
+        protected_doctypes = {
+            "User", "Role", "Role Profile", "User Permission", "DocPerm",
+            "Custom DocPerm", "Server Script", "System Settings", "Customize Form",
+            "Property Setter", "Custom Field", "Client Script", "Web Form",
+            "DocType", "Module Def", "Installed Application",
+        }
+        administrative = {
+            "write", "create", "delete", "share", "import", "submit", "cancel",
+            "amend", "set_user_permissions",
+        }
+        try:
+            if not roles or len(roles) != len(set(roles)):
+                return False
+            for role in roles:
+                if (not isinstance(role, str) or not role or role != role.strip()
+                        or role == "System Manager"):
+                    return False
+                meta = self.frappe.db.get_value(
+                    "Role", role, ["name", "disabled"], as_dict=True, cache=False
+                )
+                if (not meta or meta.get("name") != role
+                        or type(meta.get("disabled")) is not int or meta["disabled"] != 0):
+                    return False
+                rows = self.frappe.permissions.get_all_perms(role)
+                if not isinstance(rows, (list, tuple)) or not rows or len(rows) > 10000:
+                    return False
+                for row in rows:
+                    values = assignment.native_permission_mapping(row)
+                    if not isinstance(values, dict) or values.get("role") != role:
+                        return False
+                    doctype = values.get("parent")
+                    if not isinstance(doctype, str) or not doctype:
+                        return False
+                    rights = self.frappe.permissions.get_rights(doctype)
+                    if (not isinstance(rights, (tuple, list, set))
+                            or not set(rights).issubset(assignment.KNOWN_PERMISSION_FLAGS)
+                            or set(values).difference(
+                                assignment.PERMISSION_ROW_METADATA | assignment.KNOWN_PERMISSION_FLAGS
+                            )
+                            or type(values.get("permlevel", 0)) is not int
+                            or values.get("permlevel", 0) < 0
+                            or type(values.get("if_owner", 0)) not in (int, bool)
+                            or values.get("if_owner", 0) not in (0, 1)
+                            or type(values.get("mask", 0)) not in (int, bool)
+                            or values.get("mask", 0) != 0
+                            or values.get("match") not in (None, "")):
+                        return False
+                    grants = set()
+                    for flag in assignment.KNOWN_PERMISSION_FLAGS:
+                        value = values.get(flag, 0)
+                        if type(value) not in (int, bool) or value not in (0, 1):
+                            return False
+                        if value:
+                            if flag not in rights:
+                                return False
+                            grants.add(flag)
+                    if "impersonate" in grants or (
+                        doctype in protected_doctypes and grants.intersection(administrative)
+                    ):
+                        return False
+            return True
+        except Exception:
+            return False
+
     def _staff_read_only_list(self, start, page_size, role_map, actor):
         """Project only ordinary clinic users; pagination counts projected rows."""
         try:
@@ -12329,8 +12397,7 @@ class Gateway(OwnerAssignmentGatewayMixin):
                     if (name in (actor, "Administrator", "Guest")
                             or doc.user_type != "System User" or doc.role_profile_name or doc.role_profiles
                             or not codes or set(codes).intersection({"MGR", "ADM"})
-                            or any("admin" in r.casefold() or "manager" in r.casefold()
-                                   for r in roles)):
+                            or not self._staff_directory_roles_safe(roles)):
                         continue
                     if qualified >= start:
                         display = doc.full_name or name

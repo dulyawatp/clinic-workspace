@@ -32,6 +32,17 @@ def scope_gateway(count=1, visible=("Clinic",)):
     return NS(frappe=f, _fields_readable=Mock(return_value=True))
 
 
+def ordinary_role_evidence(f):
+    f.db = NS(get_value=Mock(side_effect=lambda _doctype, name, *_args, **_kwargs:
+                             {"name": name, "disabled": 0}))
+    f.permissions = NS(
+        get_all_perms=Mock(side_effect=lambda role: [
+            {"role": role, "parent": "Patient", "read": 1},
+        ]),
+        get_rights=Mock(return_value=["read"]),
+    )
+
+
 @pytest.mark.parametrize("count,visible,expected", [
     (1, ("Clinic",), True), (2, ("Clinic",), False),
     (None, ("Clinic",), False), (True, ("Clinic",), False),
@@ -113,6 +124,7 @@ def test_read_only_projection_excludes_protected_users_and_never_resolves_writes
     f = NS(get_meta=Mock(return_value=object()),
            get_list=Mock(return_value=[{"name": n} for n in docs]),
            get_doc=Mock(side_effect=lambda _type, name: docs[name]))
+    ordinary_role_evidence(f)
     g = Gateway(f)
     g._fields_readable = Mock(return_value=True)
     g.owner_role_choices = Mock(side_effect=AssertionError("write path"))
@@ -204,6 +216,7 @@ def test_hidden_accounts_do_not_affect_pagination_or_counts():
     f = NS(get_meta=Mock(return_value=object()),
            get_list=Mock(return_value=[{"name": n} for n in docs]),
            get_doc=Mock(side_effect=lambda _type, name: docs[name]))
+    ordinary_role_evidence(f)
     g = Gateway(f)
     g._fields_readable = Mock(return_value=True)
     result = g.owner_staff_list(0, 1, {"REC": ("Reception",)}, "reader", read_only=True)
@@ -249,3 +262,66 @@ def test_bootstrap_advertises_legacy_directory_when_original_checks_pass():
                return_value=(enrolled, g.current_session, "MGR", ["MGR"])), \
          patch.object(staff_access, "directory_read_allowed", return_value=False):
         assert session.bootstrap(g, workspace="MGR")["staffActions"] == ["list"]
+
+
+def test_read_only_projection_uses_actual_role_effects_not_role_name():
+    def doc(name, roles, profile=None):
+        return NS(name=name, roles=[NS(role=r) for r in roles], enabled=1,
+                  user_type="System User", role_profile_name=profile, role_profiles=[],
+                  full_name=name, modified="v", check_permission=Mock())
+
+    docs = {
+        "health": doc("health", ["Healthcare Administrator"]),
+        "stock": doc("stock", ["Stock Manager", "Purchase Master Manager"]),
+        "hidden": doc("hidden", ["Stock Manager", "Unlabelled Role"]),
+        "self": doc("self", ["Stock Manager"]),
+        "profile": doc("profile", ["Stock Manager"], profile="Some Profile"),
+        "system": doc("system", ["Stock Manager", "System Manager"]),
+        "mgr": doc("mgr", ["Clinic Manager"]),
+    }
+    role_rows = {
+        "Healthcare Administrator": [{"role": "Healthcare Administrator", "parent": "Patient", "read": 1}],
+        "Stock Manager": [{"role": "Stock Manager", "parent": "Stock Entry", "write": 1}],
+        "Purchase Master Manager": [{"role": "Purchase Master Manager", "parent": "Purchase Order", "write": 1}],
+        "Unlabelled Role": [{"role": "Unlabelled Role", "parent": "User", "write": 1}],
+        "System Manager": [], "Clinic Manager": [],
+    }
+    f = NS(
+        get_meta=Mock(return_value=object()),
+        get_list=Mock(return_value=[{"name": n} for n in docs]),
+        get_doc=Mock(side_effect=lambda _type, name: docs[name]),
+        db=NS(get_value=Mock(side_effect=lambda _type, name, *_args, **_kwargs:
+                            {"name": name, "disabled": 0} if name in role_rows else None)),
+        permissions=NS(get_all_perms=Mock(side_effect=lambda role: role_rows[role]),
+                       get_rights=Mock(return_value=["read", "write"])),
+    )
+    g = Gateway(f)
+    g._fields_readable = Mock(return_value=True)
+    mapping = {"REC": ("Healthcare Administrator",), "PHA": ("Stock Manager",),
+               "MGR": ("Clinic Manager",)}
+    first = g.owner_staff_list(0, 1, mapping, "self", read_only=True)
+    assert [row["userId"] for row in first["staff"]] == ["health"]
+    assert first["hasMore"] is True
+    second = g.owner_staff_list(1, 1, mapping, "self", read_only=True)
+    assert [row["userId"] for row in second["staff"]] == ["stock"]
+    assert second["hasMore"] is False
+    assert not first["staff"][0]["editable"] and not second["staff"][0]["editable"]
+
+
+@pytest.mark.parametrize("metadata,rows", [
+    (None, []),
+    ({"name": "Other", "disabled": 0}, []),
+    ({"name": "Clinic Worker", "disabled": 1}, []),
+    ({"name": "Clinic Worker", "disabled": 0}, None),
+    ({"name": "Clinic Worker", "disabled": 0},
+     [{"role": "Clinic Worker", "parent": "Patient", "mystery": 1}]),
+    ({"name": "Clinic Worker", "disabled": 0},
+     [{"role": "Clinic Worker", "parent": "User", "write": 1}]),
+    ({"name": "Clinic Worker", "disabled": 0},
+     [{"role": "Clinic Worker", "parent": "Patient", "impersonate": 1}]),
+])
+def test_unverified_or_privileged_role_effects_fail_closed(metadata, rows):
+    f = NS(db=NS(get_value=Mock(return_value=metadata)),
+           permissions=NS(get_all_perms=Mock(return_value=rows),
+                          get_rights=Mock(return_value=["read", "write", "impersonate"])))
+    assert Gateway(f)._staff_directory_roles_safe(["Clinic Worker"]) is False
