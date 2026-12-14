@@ -3,6 +3,7 @@
 from uuid import uuid4
 
 from clinic_ui.core import owner_doctor_profile
+from clinic_ui.core.text import is_valid_identifier
 from clinic_ui.endpoints import owner_doctor_access, production_read
 from clinic_ui.runtime import staff_access
 
@@ -27,6 +28,12 @@ def _readable_docs(frappe, doctype, actor, filters=None):
             yield doc
 
 
+def _readable_departments(frappe, actor):
+    for doc in _readable_docs(frappe, "Medical Department", actor):
+        if is_valid_identifier(doc.name) and doc.name == doc.name.strip():
+            yield doc
+
+
 def practitioner_available(gateway, view):
     """Bootstrap preflight only; never return native rows or authorize a write."""
     production_read.require_browser_session(gateway, view)
@@ -34,7 +41,7 @@ def practitioner_available(gateway, view):
         owner_doctor_access.practitioner_session_matches(gateway, view)
         and staff_access.staff_allowed(gateway, "practitioner")
         and staff_access.directory_company_scoped(gateway)
-        and next(_readable_docs(gateway.frappe, "Medical Department", view.user), None) is not None
+        and next(_readable_departments(gateway.frappe, view.user), None) is not None
     )
 
 
@@ -48,13 +55,19 @@ def lookup(gateway):
             gateway.deny()
         departments = [
             {"name": doc.name, "displayName": doc.department}
-            for doc in _readable_docs(frappe, "Medical Department", view.user)
+            for doc in _readable_departments(frappe, view.user)
         ]
-        practitioners = [
-            owner_doctor_profile.present(doc) for doc in _readable_docs(
+        department_ids = {department["name"] for department in departments}
+        practitioners = []
+        if department_ids:
+            for doc in _readable_docs(
                 frappe, "Healthcare Practitioner", view.user, {"status": "Disabled"},
-            ) if owner_doctor_profile.eligible_practitioner(doc)
-        ]
+            ):
+                # This link ignores native User Permissions; require separate department read.
+                department = getattr(doc, "department", None)
+                if (isinstance(department, str) and department in department_ids
+                        and owner_doctor_profile.eligible_practitioner(doc)):
+                    practitioners.append(owner_doctor_profile.present(doc))
     except Exception:
         gateway.deny()
     gateway.strip_message_channels()

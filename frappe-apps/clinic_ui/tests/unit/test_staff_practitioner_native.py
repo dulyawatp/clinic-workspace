@@ -26,7 +26,7 @@ def enrolled_practitioner(monkeypatch):
     f.db.rollback = Mock()
     f.documents[("Company", "Clinic")] = {"name": "Clinic", "is_group": 0}
     f.documents[(DEPARTMENT, "Dept-1")] = {"name": "Dept-1", "department": "General"}
-    draft = {"name": "Draft-1", "status": "Disabled", "user_id": "",
+    draft = {"name": "Draft-1", "status": "Disabled", "user_id": "", "department": "Dept-1",
              "show_in_portal": 0, "practitioner_name": "Available draft", "modified": "v1"}
     f.documents[(PRACTITIONER, "Draft-1")] = draft
     f.documents[(PRACTITIONER, "Linked")] = {**draft, "name": "Linked", "user_id": "linked"}
@@ -135,6 +135,49 @@ def test_read_only_lookup_remains_available_without_staff_or_create_permissions(
         owner_doctor_profile.create(value, BODY, "csrf")
     assert value.frappe.inserts == []
     assert not any(call[0] in {"User", "Has Role"} for call in value.frappe.calls)
+
+
+def test_lookup_requires_exact_readable_department_even_with_native_practitioner_read(enrolled_practitioner):
+    value = enrolled_practitioner
+    f = value.frappe
+    f.documents[(DEPARTMENT, "Dept-denied")] = {"name": "Dept-denied", "department": "Denied"}
+    f.documents[(DEPARTMENT, "Dept-\nmalformed")] = {
+        "name": "Dept-\nmalformed", "department": "Malformed",
+    }
+    grant(f, DEPARTMENT, "read", doc="Dept-\nmalformed")
+    for i, department in enumerate(
+        ["Dept-denied", "Dept-missing", None, "", ["Dept-1"], "Dept-1 ", "Dept-\nmalformed"],
+    ):
+        name = f"Out-of-scope-{i}"
+        f.documents[(PRACTITIONER, name)] = {
+            **f.documents[(PRACTITIONER, "Draft-1")], "name": name, "department": department,
+        }
+        grant(f, PRACTITIONER, "read", doc=name)
+    del f.documents[(PRACTITIONER, "Out-of-scope-2")]["department"]
+
+    assert owner_doctor_profile.lookup(value) == {
+        "departments": [{"name": "Dept-1", "displayName": "General"}],
+        "practitioners": [{"name": "Draft-1", "displayName": "Available draft", "version": "v1"}],
+        "canCreate": True,
+    }
+
+
+@pytest.mark.parametrize("department_scope", ["denied", "empty", "malformed"])
+def test_lookup_skips_practitioner_query_without_readable_departments(enrolled_practitioner, department_scope):
+    value = enrolled_practitioner
+    f = value.frappe
+    f.permission_rows.remove((DEPARTMENT, "read", "Dept-1", None))
+    if department_scope == "empty":
+        del f.documents[(DEPARTMENT, "Dept-1")]
+    elif department_scope == "malformed":
+        f.documents[(DEPARTMENT, " ")] = {"name": " ", "department": "Malformed"}
+        grant(f, DEPARTMENT, "read", doc=" ")
+
+    assert session.bootstrap(value, workspace="REC")["staffActions"] == []
+    assert owner_doctor_profile.lookup(value) == {
+        "departments": [], "practitioners": [], "canCreate": False,
+    }
+    assert PRACTITIONER not in f.lists
 
 
 @pytest.mark.parametrize("failure", ["missing headers", "wrong epoch", "wrong cookie", "wrong sid",
