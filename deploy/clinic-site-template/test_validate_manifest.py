@@ -63,7 +63,7 @@ class ManifestTests(unittest.TestCase):
         additional = "Purchase Master Manager"
         required = "required_additional_native_roles"
         status = "observed_uat_assumption_only"
-        pharmacy = {"native_role": primary, required: [additional], "status": status}
+        pharmacy = {"native_role": primary, required: [additional, "Clinic Pharmacy Purchasing"], "status": status}
         data = copy.deepcopy(self.manifest)
         data["role_mappings"]["PHA"] = pharmacy
         validate_manifest.validate(data)
@@ -73,7 +73,11 @@ class ManifestTests(unittest.TestCase):
         supplement = self.manifest.get("supplemental_native_roles")
         self.assertEqual(supplement, {
             "PHA": {"role": "Clinic Pharmacy Batch Creator", "doctype": "Batch",
-                    "permission": "create", "desk_access": 0},
+                    "permission": "create", "desk_access": 0,
+                    "purchasing": {"role": "Clinic Pharmacy Purchasing",
+                                   "doctypes": ["Purchase Order", "Purchase Invoice", "Payment Entry"],
+                                   "permissions": ["read", "create", "write", "submit"],
+                                   "permlevel": 0, "desk_access": 0}},
         })
         self.assertNotIn("Clinic Pharmacy Batch Creator", repr(self.manifest["role_mappings"]))
         settings = self.manifest["settings"]
@@ -84,6 +88,49 @@ class ManifestTests(unittest.TestCase):
             data["settings"][flag]["intended"] = 1
             self.reject(data)
         self.assertNotIn("clinic_ui_receipt_batch_master_write_enabled", settings)
+
+    def test_pharmacy_purchasing_role_is_a_standard_supplemental_default(self):
+        self.assertEqual(
+            self.manifest["supplemental_native_roles"]["PHA"]["purchasing"],
+            {"role": "Clinic Pharmacy Purchasing",
+             "doctypes": ["Purchase Order", "Purchase Invoice", "Payment Entry"],
+             "permissions": ["read", "create", "write", "submit"], "permlevel": 0,
+             "desk_access": 0},
+        )
+
+    def test_assignment_catalog_has_exact_reviewed_supplemental_effects(self):
+        catalog = self.manifest["owner_assignment_catalog"]
+        self.assertEqual(set(catalog), {
+            "PHA_BATCH_CREATOR", "PHA_PURCHASING",
+            "CLINICAL_MASTER_MAINTAINER", "REC_PATIENT_READER",
+        })
+        for key in catalog:
+            data = copy.deepcopy(self.manifest)
+            data["owner_assignment_catalog"][key]["permissions"] = {"System Settings": {"write": True}}
+            self.reject(data)
+
+    def test_assignment_site_wiring_is_explicit_site_bound_and_closed(self):
+        settings = self.manifest["settings"]
+        names = (
+            "clinic_ui_owner_role_assignment_enabled",
+            "clinic_ui_owner_role_assignment_site",
+            "clinic_ui_owner_role_assignment_owner_user",
+            "clinic_ui_owner_role_assignment_catalog",
+        )
+        for name in names:
+            self.assertEqual(settings[name]["expected_current"], {"state": "absent"})
+        self.assertEqual(settings[names[1]]["intended"],
+                         {"source": "operator_supplied_site_identity", "required": True})
+        self.assertEqual(settings[names[2]]["intended"],
+                         {"source": "operator_supplied_named_owner", "required": True})
+        for name in names:
+            changed = copy.deepcopy(self.manifest)
+            changed["settings"][name]["source"] = "implicit_default"
+            self.reject(changed)
+        self.assertIn(
+            "Clinic Pharmacy Purchasing",
+            self.manifest["role_mappings"]["PHA"]["required_additional_native_roles"],
+        )
 
     def test_pharmacy_rejects_incomplete_or_incorrect_native_roles(self):
         primary = "Stock Manager"
@@ -114,6 +161,29 @@ class ManifestTests(unittest.TestCase):
     def test_settings_are_fixed_deltas_with_reference_and_precondition(self):
         settings = self.manifest["settings"]
         expected = {
+            "clinic_ui_owner_role_assignment_enabled": {
+                "expected_current": {"state": "absent"},
+                "intended": True,
+                "source": "owner_assignment_review_gate",
+            },
+            "clinic_ui_owner_role_assignment_site": {
+                "expected_current": {"state": "absent"},
+                "intended": {"source": "operator_supplied_site_identity", "required": True},
+                "source": "owner_assignment_review_gate",
+            },
+            "clinic_ui_owner_role_assignment_owner_user": {
+                "expected_current": {"state": "absent"},
+                "intended": {"source": "operator_supplied_named_owner", "required": True},
+                "source": "owner_assignment_review_gate",
+            },
+            "clinic_ui_owner_role_assignment_catalog": {
+                "expected_current": {"state": "absent"},
+                "intended": {
+                    "source": "owner_assignment_catalog",
+                    "keys": ["CLINICAL_MASTER_MAINTAINER", "REC_PATIENT_READER"],
+                },
+                "source": "owner_assignment_review_gate",
+            },
             "clinic_ui_production_booking_enabled": {
                 "expected_current": {"state": "absent"},
                 "intended": True,

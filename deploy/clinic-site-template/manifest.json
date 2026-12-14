@@ -29,7 +29,7 @@
     "DOC": {"native_role": "Physician", "status": "observed_uat_assumption_only"},
     "PHA": {
       "native_role": "Stock Manager",
-      "required_additional_native_roles": ["Purchase Master Manager"],
+      "required_additional_native_roles": ["Purchase Master Manager", "Clinic Pharmacy Purchasing"],
       "status": "observed_uat_assumption_only"
     },
     "CAS": {"native_role": "Accounts User", "status": "observed_uat_assumption_only"},
@@ -37,7 +37,52 @@
     "ADM": {"native_role": "Item Manager", "status": "observed_uat_assumption_only"}
   },
   "supplemental_native_roles": {
-    "PHA": {"role": "Clinic Pharmacy Batch Creator", "doctype": "Batch", "permission": "create", "desk_access": 0}
+    "PHA": {
+      "role": "Clinic Pharmacy Batch Creator", "doctype": "Batch", "permission": "create", "desk_access": 0,
+      "purchasing": {
+        "role": "Clinic Pharmacy Purchasing",
+        "doctypes": ["Purchase Order", "Purchase Invoice", "Payment Entry"],
+        "permissions": ["read", "create", "write", "submit"],
+        "permlevel": 0,
+        "desk_access": 0
+      }
+    }
+  },
+  "owner_assignment_catalog": {
+    "PHA_BATCH_CREATOR": {
+      "role": "Clinic Pharmacy Batch Creator",
+      "desk_access": 0,
+      "permlevel": 0,
+      "permissions": {"Batch": {"create": true}}
+    },
+    "PHA_PURCHASING": {
+      "role": "Clinic Pharmacy Purchasing",
+      "desk_access": 0,
+      "permlevel": 0,
+      "permissions": {
+        "Purchase Order": {"read": true, "create": true, "write": true, "submit": true},
+        "Purchase Invoice": {"read": true, "create": true, "write": true, "submit": true},
+        "Payment Entry": {"read": true, "create": true, "write": true, "submit": true}
+      }
+    },
+    "CLINICAL_MASTER_MAINTAINER": {
+      "role": "Clinic Clinical Master Maintainer",
+      "desk_access": 0,
+      "permlevel": 0,
+      "permissions": {
+        "Healthcare Practitioner": {"read": true, "write": true},
+        "Lab Test Template": {"read": true, "create": true},
+        "Item Price": {"read": true, "create": true},
+        "Medical Department": {"read": true},
+        "Price List": {"read": true}
+      }
+    },
+    "REC_PATIENT_READER": {
+      "role": "Clinic Reception Patient Reader",
+      "desk_access": 0,
+      "permlevel": 0,
+      "permissions": {"Patient": {"read": true}}
+    }
   },
   "selectors": {
     "company": {"type": "Company", "source": "operator_supplied", "required": true},
@@ -45,6 +90,29 @@
     "practitioner": {"type": "Healthcare Practitioner", "source": "operator_supplied", "required": true}
   },
   "settings": {
+    "clinic_ui_owner_role_assignment_enabled": {
+      "expected_current": {"state": "absent"},
+      "intended": true,
+      "source": "owner_assignment_review_gate"
+    },
+    "clinic_ui_owner_role_assignment_site": {
+      "expected_current": {"state": "absent"},
+      "intended": {"source": "operator_supplied_site_identity", "required": true},
+      "source": "owner_assignment_review_gate"
+    },
+    "clinic_ui_owner_role_assignment_owner_user": {
+      "expected_current": {"state": "absent"},
+      "intended": {"source": "operator_supplied_named_owner", "required": true},
+      "source": "owner_assignment_review_gate"
+    },
+    "clinic_ui_owner_role_assignment_catalog": {
+      "expected_current": {"state": "absent"},
+      "intended": {
+        "source": "owner_assignment_catalog",
+        "keys": ["CLINICAL_MASTER_MAINTAINER", "REC_PATIENT_READER"]
+      },
+      "source": "owner_assignment_review_gate"
+    },
     "clinic_ui_production_booking_enabled": {
       "expected_current": {"state": "absent"},
       "intended": true,

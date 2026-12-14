@@ -1,0 +1,87 @@
+{
+  "schema_version": 1,
+  "kind": "source-only",
+  "behavioral_qualification": null,
+  "origins": {
+    "erpnext_image": {
+      "type": "oci_image",
+      "reference": "frappe/erpnext@sha256:88654c9f5fb8e47266b492932270239d4d7c3edd4af3966d0768616c0cd20a42",
+      "verification": "docker run --rm --network none --read-only --entrypoint python <reference>"
+    },
+    "marley": {
+      "type": "git_commit",
+      "repository": "https://github.com/earthians/marley",
+      "commit": "dda107b26e3a0fe1dbd65c7257371235de054a04",
+      "verification": "static HTTPS raw files and GitHub commit tree"
+    },
+    "clinic_base": {
+      "type": "git_commit_context",
+      "repository": "local Clinic repository",
+      "commit": "694a49c9e26060ca84378f077089eda6f5294a4e",
+      "note": "Clean integration baseline; not treated as a substitute for native runtime pins or behavioral expectations."
+    }
+  },
+  "files": {
+    "apps/frappe/frappe/core/doctype/user/user.py": {
+      "origin": "erpnext_image",
+      "sha256": "9b8cef481ac0508fcc14fc57fd7d30b2ebc717e2ad631ed6da668ba07b02dd9b"
+    },
+    "apps/frappe/frappe/contacts/doctype/contact/contact.py": {
+      "origin": "erpnext_image",
+      "sha256": "0d2d444dbd4bee8b001bfec7b4eab92bdbbd720fdc8694daa17a6c4ba54f8674"
+    },
+    "apps/frappe/frappe/desk/doctype/notification_settings/notification_settings.py": {
+      "origin": "erpnext_image",
+      "sha256": "4457f62982e5104117b6c0f287497003d976d3f2fb24f523b994a3749d564da6"
+    },
+    "apps/frappe/frappe/integrations/doctype/webhook/webhook.py": {
+      "origin": "erpnext_image",
+      "sha256": "9fe398a8ba3918f304f6fb51ebf2cd33836eeb510174a0b27cf7c5f288c89e59"
+    },
+    "apps/frappe/frappe/core/doctype/server_script/server_script.py": {
+      "origin": "erpnext_image",
+      "sha256": "b43abb4dd045bf6b2797e70490eae1239f2977859a5b3b9565be6f94200e8614"
+    },
+    "apps/frappe/frappe/email/doctype/notification/notification.py": {
+      "origin": "erpnext_image",
+      "sha256": "4d0d0bb7938281dd1e49ca46ceefbb9c697f6f7fcc4408b8ba7b0802dc4ac39b"
+    },
+    "apps/frappe/frappe/hooks.py": {
+      "origin": "erpnext_image",
+      "sha256": "1dec47e8e86292e27209520d07bb1e9a44973cbd6f4bc4f6f8648f30ac002594"
+    },
+    "apps/erpnext/erpnext/hooks.py": {
+      "origin": "erpnext_image",
+      "sha256": "524122b9734fcadcbc519ff82e43bab18e08351bfa2424d8583c1f5275b90cb7"
+    },
+    "apps/healthcare/healthcare/healthcare/doctype/healthcare_practitioner/healthcare_practitioner.py": {
+      "origin": "marley",
+      "sha256": "55f01ecd6a3dd1c2954a9e9c79cb6ecccf8e78add473fec907c126b02c18a0b2"
+    },
+    "apps/healthcare/healthcare/healthcare/doctype/practitioner_schedule/practitioner_schedule.py": {
+      "origin": "marley",
+      "sha256": "cdf33bc7ea991d19eea2fbba4e43169606896cdd8ea73bf185f15c315bc5548f"
+    },
+    "apps/healthcare/healthcare/healthcare/doctype/healthcare_schedule_time_slot/healthcare_schedule_time_slot.py": {
+      "origin": "marley",
+      "sha256": "4c6b677a8a77fbb6646c23a7741c7a6ac031bfc3495e2d84f9766edecd549c6d"
+    },
+    "apps/healthcare/healthcare/hooks.py": {
+      "origin": "marley",
+      "sha256": "404902599d6fc5caf4d103b250b2908667cc4fce5bad80b67898e3f15912a20d"
+    }
+  },
+  "clinic_integration_baseline": {
+    "commit": "694a49c9e26060ca84378f077089eda6f5294a4e",
+    "files": {
+      "frappe-apps/clinic_ui/clinic_ui/hooks.py": "6bc289e9009e78e7bb9f9fd6aeb83213cf06717b1779878bd4f1571ad6616a66",
+      "frappe-apps/clinic_ui/clinic_ui/api/owner_doctor_profile.py": "8ab1ede0fa575979b88d6c7e36e5596d4b4c5a2668ea185a290643e249e47c3c",
+      "frappe-apps/clinic_ui/clinic_ui/endpoints/owner_doctor_profile.py": "1b6259621e9797150e5a2789dbda1daad2fbe7ad88dc1723ffe83dc98df7c9fd",
+      "frappe-apps/clinic_ui/clinic_ui/api/owner_doctor_hours.py": "d11b968532201a7e24206a3a4403f7fb8dbd8b0424cc9a9a67ff0193c966878f",
+      "frappe-apps/clinic_ui/clinic_ui/endpoints/owner_doctor_hours.py": "c72d2b809d24428a47bb3164f6f6e12f4577750cc0042628c5705392d7261899",
+      "frappe-apps/clinic_ui/clinic_ui/api/owner_doctor_finish.py": "9b567214f9efdb2ae182bae2815d0bfab4de26d8e87c31a4e120654d6b197c0d",
+      "frappe-apps/clinic_ui/clinic_ui/endpoints/owner_doctor_finish.py": "64f251411893c9a4c16c17531d7f00b880c633fe43d0e8e0afa1e0853303ab15"
+    },
+    "scope": "independently hashed repository baseline context; not included in runtime source_matched until separately checked against the site"
+  }
+}

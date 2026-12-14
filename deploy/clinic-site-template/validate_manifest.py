@@ -33,7 +33,7 @@ EXPECTED = {
         "DOC": {"native_role": "Physician", "status": "observed_uat_assumption_only"},
         "PHA": {
             "native_role": "Stock Manager",
-            "required_additional_native_roles": ["Purchase Master Manager"],
+            "required_additional_native_roles": ["Purchase Master Manager", "Clinic Pharmacy Purchasing"],
             "status": "observed_uat_assumption_only",
         },
         "CAS": {"native_role": "Accounts User", "status": "observed_uat_assumption_only"},
@@ -42,7 +42,33 @@ EXPECTED = {
     },
     "supplemental_native_roles": {
         "PHA": {"role": "Clinic Pharmacy Batch Creator", "doctype": "Batch",
-                "permission": "create", "desk_access": 0},
+                "permission": "create", "desk_access": 0, "purchasing": {
+                    "role": "Clinic Pharmacy Purchasing",
+                    "doctypes": ["Purchase Order", "Purchase Invoice", "Payment Entry"],
+                    "permissions": ["read", "create", "write", "submit"],
+                    "permlevel": 0, "desk_access": 0,
+        }},
+    },
+    "owner_assignment_catalog": {
+        "PHA_BATCH_CREATOR": {"role": "Clinic Pharmacy Batch Creator", "desk_access": 0,
+                              "permlevel": 0,
+                              "permissions": {"Batch": {"create": True}}},
+        "PHA_PURCHASING": {"role": "Clinic Pharmacy Purchasing", "desk_access": 0, "permlevel": 0,
+                           "permissions": {
+                               "Purchase Order": {"read": True, "create": True, "write": True, "submit": True},
+                               "Purchase Invoice": {"read": True, "create": True, "write": True, "submit": True},
+                               "Payment Entry": {"read": True, "create": True, "write": True, "submit": True},
+                           }},
+        "CLINICAL_MASTER_MAINTAINER": {"role": "Clinic Clinical Master Maintainer", "desk_access": 0, "permlevel": 0,
+                                       "permissions": {
+                                           "Healthcare Practitioner": {"read": True, "write": True},
+                                           "Lab Test Template": {"read": True, "create": True},
+                                           "Item Price": {"read": True, "create": True},
+                                           "Medical Department": {"read": True},
+                                           "Price List": {"read": True},
+                                       }},
+        "REC_PATIENT_READER": {"role": "Clinic Reception Patient Reader", "desk_access": 0, "permlevel": 0,
+                               "permissions": {"Patient": {"read": True}}},
     },
     "selectors": {
         name: {"type": doctype, "source": "operator_supplied", "required": True}
@@ -52,6 +78,29 @@ EXPECTED = {
         )
     },
     "settings": {
+        "clinic_ui_owner_role_assignment_enabled": {
+            "expected_current": {"state": "absent"},
+            "intended": True,
+            "source": "owner_assignment_review_gate",
+        },
+        "clinic_ui_owner_role_assignment_site": {
+            "expected_current": {"state": "absent"},
+            "intended": {"source": "operator_supplied_site_identity", "required": True},
+            "source": "owner_assignment_review_gate",
+        },
+        "clinic_ui_owner_role_assignment_owner_user": {
+            "expected_current": {"state": "absent"},
+            "intended": {"source": "operator_supplied_named_owner", "required": True},
+            "source": "owner_assignment_review_gate",
+        },
+        "clinic_ui_owner_role_assignment_catalog": {
+            "expected_current": {"state": "absent"},
+            "intended": {
+                "source": "owner_assignment_catalog",
+                "keys": ["CLINICAL_MASTER_MAINTAINER", "REC_PATIENT_READER"],
+            },
+            "source": "owner_assignment_review_gate",
+        },
         # These are future clean-site preconditions, not historical observations.
         "clinic_ui_production_booking_enabled": {
             "expected_current": {"state": "absent"},

@@ -6,6 +6,26 @@ interactive and blockers remain open. No production parity is claimed.
 
 ## Default Pharmacy stock setup
 
+On a new Clinic site, run `env/bin/python
+/absolute/path/to/provision_pharmacy_purchasing.py --site EXACT_SITE` from the
+bench root to inspect status. Add `--apply` only for approved site setup. The
+installer creates the non-Desk `Clinic Pharmacy Purchasing` role and the
+`Clinic Pharmacy` Role Profile, containing exactly `Stock Manager`,
+`Purchase Master Manager`, and `Clinic Pharmacy Purchasing`. The supplemental
+role grants only Read, Create, Write, and Submit on Purchase Order, Purchase
+Invoice, and Payment Entry. The installer requires the
+two baseline roles to exist, preserves existing DocType permissions, refuses
+conflicts, and is idempotent. Select the `Clinic Pharmacy` Role Profile for
+new Pharmacy staff during native User onboarding; this is the standard
+onboarding default, not automatic user assignment. It does not edit users,
+existing profiles, or `Stock Manager`, and does not backfill existing staff.
+
+Native roles do not activate Clinic writes. On a verified enrolled release,
+the operator must explicitly enable `clinic_ui_production_purchase_write_enabled`
+for Clinic PO actions and `clinic_ui_production_stock_transfer_enabled` for
+Pharmacy transfers. Neither switch activates PO receipt, supplier settlement,
+stock adjustment, or a legacy SIT route.
+
 For a clean reviewed site, use literal JSON `true` for
 `clinic_ui_purchase_stock_item_create_enabled` and
 `clinic_ui_receipt_batch_create_enabled`. These are independent. Leave
@@ -67,6 +87,70 @@ that any user is assigned or can use the feature.
   account identifier and roles; keep them private. DocType checks do not
   replace React acceptance or native document and field-permission checks.
 
+## Required Reception Patient Profile read setup
+
+On a fresh, enrolled single-clinic site, provision `Clinic Reception Patient
+Reader` before onboarding ordinary Reception staff. This is a required initial
+setup step, not part of User creation and not an Owner preset. Do not run it on
+shared UAT, a multi-clinic site, or any site whose single-clinic layout the
+operator cannot confirm. Complete enrollment and verify that layout first.
+
+The role carries exactly one unconditional level-zero **Patient Read** rule. It
+stores no Select bit and grants no Create, Write, Delete, Share, Export, other
+DocType, or workspace access; Frappe can still derive effective `select` from
+Read, which is framework behavior rather than a stored grant. Level-zero native
+Read applies site-wide unless separate native restrictions exist; it is not a
+multi-clinic or Clinic-UI-only boundary. Keep the existing REC workspace mapping
+on `Healthcare Administrator`, and do not add the supplemental role as a
+workspace by itself. Do not map it as a primary role in
+`clinic_ui_production_role_map`.
+
+Run only in the pinned Bench environment (Frappe 16.54.0 / ERPNext 16.52.1)
+with the Clinic app installed and that site's protected enrollment configured.
+Run both status and apply from the Bench `sites` directory and set `PYTHONPATH`
+to the absolute Bench `apps` path. Starting from the Bench root can fail before
+any database work when Frappe resolves its log directory outside the site tree.
+Status is a read-only dry run:
+
+```sh
+cd /absolute/path/to/frappe-bench/sites
+PYTHONPATH=/absolute/path/to/frappe-bench/apps ../env/bin/python \
+  /absolute/path/to/provision_reception_patient_read.py \
+  --site EXACT_SITE --sites-path .
+```
+
+`pending` means both installer-owned rows (the Role and its Patient rule) are
+absent; if only one exists, the command refuses instead of reporting `pending`.
+`pending` is not site readiness, enrollment proof, or evidence of effective
+Patient permissions. `ready` means valid native metadata was inspected and is
+already correct. Neither means a user is assigned or can read Patients. On an
+approved enrolled site, apply from that same directory with the same
+environment, adding only the explicit single-clinic confirmation:
+
+```sh
+PYTHONPATH=/absolute/path/to/frappe-bench/apps ../env/bin/python \
+  /absolute/path/to/provision_reception_patient_read.py \
+  --site EXACT_SITE --sites-path . --apply --confirm-single-clinic
+```
+
+Apply refuses without enrollment or that confirmation, and on any same-name
+Role or grant with unexpected metadata, extra rights, another DocType, or a
+foreign reference. A pre-existing Role without the exact installer grant is
+refused rather than adopted. Standard Patient rules are preserved on the first
+custom overlay, an existing overlay is kept as-is apart from the new rule, and
+the whole effective Patient set must match before commit. The command writes no
+User, role assignment, or site setting. When it changes the overlay it clears
+the Patient permission cache after commit; dry runs and repeated applies do not.
+Recheck after upstream upgrades.
+
+After metadata is `ready`, assign the role separately and only to the named
+designated Reception (REC) staff, in addition to `Healthcare Administrator`. Do
+not add it to every holder of the base role, and do not attach it to Owners by
+default. Where the native appointment profile is activated, configure and
+document its exact role bundle separately, including this supplemental role as
+appropriate for the site's ordinary REC accounts. The installer never assigns
+users.
+
 ## Default for every site: Physician clinical notes
 
 For existing and new sites in every environment, including UAT and production,
@@ -117,6 +201,54 @@ Private run records and screenshots remain outside this repository. The
 assessment is the public summary; do not copy private evidence or site data into
 the template.
 
+## Reception registration diagnostics
+
+After the site and its ordinary Reception accounts are enrolled, run the
+read-only diagnostic with that site's Bench Python and existing, protected
+enrollment marker environment. Run it from the Bench directory, using the
+exact site and an existing Reception account:
+
+```sh
+./env/bin/python /path/to/check_reception_registration.py \
+  --site EXACT_SITE --sites-path ./sites --target EXACT_RECEPTION_USER
+```
+
+The checker reports only named checks and `pass`, `fail`, or `unavailable`.
+It exits nonzero if a prerequisite cannot be verified. It checks the pinned
+version tuple, site/account enrollment, effective Patient access, naming and
+nickname, duplicate-search indexes, Healthcare settings, hook attestation and
+receipt schema. It does not grant permissions, install metadata, run
+migrations, or enable registration. A diagnostic pass does not prove the
+installed source identity or a successful native registration. In particular,
+do not set an arbitrary receipt digest or manually alter the legacy ledger to
+make this check pass.
+
+The Booking probe and the Registration profile intentionally differ: a
+Patient Read-only account can book on a compatible site but cannot register a
+Patient. Complete the production Registration design and its native commit,
+rollback and Customer-link verification before advertising the feature.
+
+### Dedicated receipt storage (does not enable registration)
+
+Run the storage status check from the Bench `sites` directory. Use the
+existing enrollment marker environment and normal Bench and site log
+directories. The schema-scoped database account must be able to read the
+table definition and prove direct `TRIGGER` visibility; applying also
+requires `CREATE`.
+
+```sh
+cd /path/to/frappe-bench/sites
+../env/bin/python /path/to/install_reception_registration_store.py \
+  --sites-path . --site EXACT_SITE
+```
+
+`absent` exits 1 and makes no database changes. On an approved site, rerun
+with `--apply` to create only the dedicated table. `installed` and `ready`
+exit 0. An exact match is a no-op; on `mismatch` or `unavailable`, stop and
+diagnose rather than altering or replacing the table. This command does not
+change the legacy ledger, enable Add Patient, or satisfy the pilot schema
+check in the diagnostic above.
+
 ## Gaps and blockers
 
 ### Site setup and configuration
@@ -127,13 +259,15 @@ the template.
 - Six observed native role mappings are evidence-backed **UAT assumptions
   only**, not assignments or entitlements: REC `Healthcare Administrator`,
   DOC `Physician`, PHA `Stock Manager`, CAS `Accounts User`, MGR `Purchase
-  User`, ADM `Item Manager`. No Role Profiles or reference-site permission rows.
+  User`, ADM `Item Manager`. No observed reference-site Role Profiles or
+  permission rows are shipped.
   Existing `Healthcare Administrator` provisioning fences still apply.
 - For future explicit Pharmacy (PHA) enrollments, the manifest requires
-  `Stock Manager` as the primary native role and `Purchase Master Manager`
-  as an additional native role. Neither role, alone or together, establishes
-  enrollment or workspace access. The manifest and offline validator do not
-  provision users or grant roles.
+  `Stock Manager` as the primary native role, with `Purchase Master Manager`
+  and `Clinic Pharmacy Purchasing` supplied by the default `Clinic Pharmacy`
+  Role Profile. Those native roles do not establish Clinic enrollment or
+  workspace access. The manifest and offline validator do not provision users
+  or grant roles.
 - Owner is not provisioned. Do not conflate Owner with Manager or built-in
   Administrator.
 
@@ -183,3 +317,81 @@ readback. Stop on drift or an unresolved selector.
   — dated evidence classes, provenance, bounded results, and open workflows.
 - [`docs/superpowers/specs/2026-11-29-clinic-site-template-design.md`](../../docs/superpowers/specs/2026-11-29-clinic-site-template-design.md)
   — intended boundaries and stage gates.
+### Clinic Admin: permanent clinical master permissions
+
+Use the site-local Frappe Role `Clinic Clinical Master Maintainer` for the two
+clinical-master forms. Use the same permission definition in UAT and in an
+approved production rollout, including the UAT role classification
+`is_custom=0`. A differing role definition is refused, not silently migrated.
+Do not extend the shared `Item Manager` role or
+use a per-user document permission as a substitute.
+
+| Native DocType | Supplemental permissions (level 0) |
+| --- | --- |
+| Healthcare Practitioner | Read, Write |
+| Lab Test Template | Read, Create |
+| Item Price | Read, Create |
+| Medical Department | Read |
+| Price List | Read |
+
+These permissions supplement an existing Clinic Admin's access: verify Item
+Read/Create, Item Group Read, and UOM Read separately. This role neither grants
+the `ADM` workspace nor changes Owner access. Practitioner Write is native
+document-level authority, not a restriction to two fields on other native
+surfaces. Assign the role only to designated maintainers; keep the role
+definition when an assignee changes. Do not add Delete, Submit, Export,
+System Manager, or finance-posting authority. Test the same account after a
+fresh sign-in, and retain a separate ordinary denial control.
+
+### Owner assignment-only role catalog
+
+Owner role assignment is a closed, site-reviewed add-only catalog; it is not
+the staff-creation role list and must never be derived by enumerating installed
+Roles. Each catalog entry uses a stable clinic key and resolves to the complete
+native bundle below only after checking every native Role exists, is enabled,
+and the site-specific permission definition is the reviewed one. Resolution
+uses the pinned Frappe `get_all_perms(role)` path across all DocTypes, which
+applies the installed Custom DocPerm-over-DocPerm selection; it compares every
+effective native right (including cancel/amend, print/email, report/import,
+export/share and user-permission flags), permission level and owner scope.
+`owner_assignment_catalog` is the full reviewed inventory. The runtime site
+setting and release marker each require exactly the complete definitions for
+`CLINICAL_MASTER_MAINTAINER` and `REC_PATIENT_READER`, not that inventory or a
+map of role names. Unknown rights, inaccessible metadata, or native grant
+drift in either verified role make the entire release unavailable.
+Assignment preserves existing memberships and does not edit Role Profiles or
+DocPerms. The catalog does not authorize any site write by itself.
+
+| Stable key | Reviewed native bundle | Status / boundary |
+| --- | --- | --- |
+| `REC` | — | Unavailable: `Healthcare Administrator` is an administrator-equivalent native grant. |
+| `DOC` | — | Unavailable: `Physician` is observed in UAT, but its exact effective role boundary is not reviewed here. |
+| `NUR` | — | Unavailable: no reviewed native mapping; do not guess `Nurse`. |
+| `PHA` | — | Unavailable: observed PHA bundle lacks a reviewed exact assignment-effect boundary. |
+| `CAS` | — | Unavailable: observed mapping does not establish an exact safe assignment boundary. |
+| `MGR` | — | Unavailable as a grant: `Purchase User` identifies the ordinary Manager workspace, not Owner authority; exact effects are not reviewed here. |
+| `ADM` | — | Unavailable as a grant: `Item Manager` mapping is not an exact permission-effect review. Ordinary ADM accounts remain eligible targets. |
+| `PHA_BATCH_CREATOR` | `Clinic Pharmacy Batch Creator` | Site-specific only when enabled, desk access is off, and its complete grant is exactly Batch Create at level 0. |
+| `PHA_PURCHASING` | `Clinic Pharmacy Purchasing` | Site-specific only when enabled, desk access is off, and its complete grant is exactly Read/Create/Write/Submit on Purchase Order, Purchase Invoice, and Payment Entry at level 0. |
+| `CLINICAL_MASTER_MAINTAINER` | `Clinic Clinical Master Maintainer` | Site-specific only when the native definition matches the exact supplemental matrix above; no workspace. |
+| `REC_PATIENT_READER` | `Clinic Reception Patient Reader` | Site-specific only when enabled, desk access is off, and its complete grant is Patient Read only. |
+
+Never include `Owner`, `System Manager`, `Administrator`, or any native role
+that directly or indirectly grants site administration. If any member of a
+bundle is protected, unreviewed, missing, or otherwise fails validation, hide
+the entire key. Owner actor authorization is checked independently on every
+request; a Manager sharing the Owner workspace is not an Owner.
+
+### Offline Owner identity wiring
+
+The task-1 catalog is not enabled by default on any site. The offline manifest
+requires the four settings below to be absent before any future explicit
+configuration: assignment enablement, the exact current site name, the named
+Owner User ID, and the exact reviewed catalog JSON. A future operator must
+supply the site identity and named Owner explicitly; no role marker (including
+`Clinic Owner Practitioner Editor`) substitutes for that identity. Runtime
+eligibility requires that exact site-bound User ID, enabled System User status,
+fresh native `System Manager` and MGR-role membership, and native User/Has Role
+read access. A Manager/editor-role account not named in the site-bound setting
+is refused. The manifest validator is offline-only and performs no settings
+write or account change.
