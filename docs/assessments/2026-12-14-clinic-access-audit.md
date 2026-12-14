@@ -46,6 +46,27 @@ changing either the environment variable or production read setting.
   states. Test selection, switching and revocation; do not union all grants
   or remove workspace checks based on a UI role-count search.
 
+## Payment and stock: trace the entry point first
+
+- `endpoints/finance_write.py:1024-1026` dispatches to `_receive_native_payment`
+  (`:901-925`), which uses `_write_authority` (`:219-240`), not the old
+  shared SIT payment slot. Production selection still checks enrollment.
+  Do not infer a one-payment quota from a legacy budget constant. The
+  current path checks Payment Entry create/submit, the invoice and ledger
+  reads. An advertised button is not proof that posting will succeed.
+- `runtime/frappe_gateway.py:10507-10513` maps exact mode names Cash to
+  Cash and Credit Card to Bank. `endpoints/payment_receipt.py:51` also
+  checks these names. A differently named mode cannot be assumed usable
+  just because it exists in the site. Qualify approved modes and accounts
+  together, including receipt printing, before supporting other names.
+- `endpoints/cashier_billing_handoff.py:157-165` reports a queue limit of
+  50. This is a display boundary, not an invoice or payment quota.
+- `endpoints/stock_write.py:164-195,358,418,498` keeps a separate guarded
+  receive path. The enrolled transfer checks its own switch (`:525,558`).
+  Do not infer the behavior of purchase-order receipts from stock transfer.
+  `core/config.py:145-152,392-407` contains literal site restrictions for
+  legacy writes; these are not global constraints on all native workflows.
+
 ## Reproduce the inventory count
 
 From the repository root, count distinct quoted setting names, not uses:
