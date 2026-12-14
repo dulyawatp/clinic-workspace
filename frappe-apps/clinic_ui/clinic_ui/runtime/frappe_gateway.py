@@ -3668,28 +3668,62 @@ class Gateway(OwnerAssignmentGatewayMixin):
                 "User", actor, ["name", "enabled", "user_type"],
                 as_dict=True, cache=False,
             )
-            return bool(
+            if not (
                 account and account.get("name") == actor
                 and account.get("enabled") == 1
                 and account.get("user_type") == "System User"
-            )
+            ):
+                return False
+            fresh = self.fresh_user_roles(actor)
+            cached = self.frappe.get_roles(actor)
+            if (fresh is None or not isinstance(cached, (tuple, list))
+                    or any(not isinstance(role, str) or not role for role in cached)
+                    or len(fresh) != len(set(fresh))
+                    or len(cached) != len(set(cached))):
+                return False
+            automatic = set(policy.AUTOMATIC_FRAMEWORK_ROLES)
+            return set(fresh) == set(cached).difference(automatic)
         except Exception:
             return False
 
     def _staff_fields_authorized(self, doctype, permission, fields, *, user, parenttype=None):
-        """Check native doctype and permlevel authority for every requested field."""
+        """Check native doctype, DocField level, and masked-field authority."""
         try:
             if not self.frappe.has_permission(
                 doctype, ptype=permission, user=user, parent_doctype=parenttype
             ):
                 return False
             if not fields:
-                return True
+                return False
             meta = self.frappe.get_meta(doctype)
             if permission == "read":
                 return self._fields_readable(meta, fields, parenttype=parenttype)
+            levels = set(meta.get_permlevel_access(permission, parenttype=parenttype, user=user))
+            write_levels = (
+                set(meta.get_permlevel_access("write", parenttype=parenttype, user=user))
+                if permission == "create" else levels
+            )
+            for field in fields:
+                definition = meta.get_field(field)
+                if definition is None:
+                    return False
+                level = definition.permlevel
+                # Document.insert checks create on the document and then uses
+                # write authority to preserve higher-permlevel fields.
+                if level not in levels and not (permission == "create" and level > 0 and level in write_levels):
+                    return False
+            return True
+        except Exception:
+            return False
+
+    def _staff_create_fields_authorized(self, doctype, fields, *, user, parenttype=None):
+        """Check the exact write-level DocFields used by the verified User insert."""
+        try:
+            if not fields:
+                return False
+            meta = self.frappe.get_meta(doctype)
             levels = set(meta.get_permlevel_access(
-                permission, parenttype=parenttype, user=user
+                "write", parenttype=parenttype, user=user
             ))
             for field in fields:
                 definition = meta.get_field(field)
@@ -3698,6 +3732,16 @@ class Gateway(OwnerAssignmentGatewayMixin):
             return True
         except Exception:
             return False
+
+    def _staff_role_map(self):
+        """Resolve the production role map only for protected-target screening."""
+        try:
+            from clinic_ui.core import config
+
+            parsed = config._role_map(self.setting("clinic_ui_production_role_map"))
+            return dict(parsed) if parsed is not None else None
+        except Exception:
+            return None
 
     def staff_target(self, doctype, target):
         """Confirm a requested document under its native read permission."""
@@ -3708,6 +3752,41 @@ class Gateway(OwnerAssignmentGatewayMixin):
             doc = self.frappe.get_doc(doctype, target)
             doc.check_permission("read")
             return doc.name == target
+        except Exception:
+            return False
+
+    def staff_user_target(self, user, actor, role_map):
+        """Check existing staff-target protections without borrowing role-write authority."""
+        try:
+            if user == actor or user in ("Administrator", "Guest"):
+                return False
+            meta = self.frappe.get_meta("User")
+            if not self._fields_readable(
+                meta, ("roles", "enabled", "user_type", "role_profile_name", "role_profiles",
+                       "social_logins", "user_emails", "user_image", "banner_image")
+            ) or not self._fields_readable(
+                self.frappe.get_meta("Has Role"), ("role",), parenttype="User"
+            ) or not self._fields_readable(
+                self.frappe.get_meta("User Social Login"), ("provider",), parenttype="User"
+            ):
+                return False
+            doc = self.frappe.get_doc("User", user)
+            doc.check_permission("read")
+            doc.check_permission("write")
+            roles = [row.role for row in doc.roles or ()]
+            if (
+                doc.name != user or doc.enabled != 1 or doc.user_type != "System User"
+                or doc.role_profile_name or doc.role_profiles
+                or any(row.provider != "frappe" for row in doc.social_logins or ())
+                or doc.user_emails or doc.user_image or doc.banner_image
+                or any(not isinstance(role, str) or not role for role in roles)
+                or len(set(roles)) != len(roles)
+                or any(any(word in role.casefold() for word in ("admin", "manager"))
+                       for role in roles)
+                or any(set(roles).intersection(role_map.get(code, ())) for code in ("MGR", "ADM"))
+            ):
+                return False
+            return self.owner_roles_keep_desk(roles)
         except Exception:
             return False
 

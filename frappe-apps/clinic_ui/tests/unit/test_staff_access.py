@@ -1,184 +1,406 @@
 from types import SimpleNamespace
 
+from clinic_ui.runtime.frappe_gateway import Gateway
 from clinic_ui.runtime.staff_access import staff_allowed
 
 
-class NativeGateway:
-    """Small surface matching FrappeGateway's native runtime contracts."""
+CREATE_FIELDS = (
+    "email", "first_name", "last_name", "enabled", "user_type",
+    "send_welcome_email", "roles",
+)
+DIRECTORY_FIELDS = ("full_name", "enabled", "user_type", "role_profile_name", "roles")
 
-    def __init__(self, permissions=(), *, actor="staff@example.test"):
-        self.permissions = set(permissions)
-        self.actor = actor
+PRACTITIONER_FIELDS = {
+    "first_name": ("Data", None), "last_name": ("Data", None),
+    "practitioner_name": ("Data", None), "department": ("Link", "Medical Department"),
+    "status": ("Select", None), "user_id": ("Link", "User"),
+    "show_in_portal": ("Check", None),
+    "practitioner_schedules": ("Table", "Practitioner Service Unit Schedule"),
+}
+UNIT_FIELDS = {
+    "company": ("Link", "Company"), "is_group": ("Check", None),
+    "allow_appointments": ("Check", None),
+}
+SCHEDULE_FIELDS = {
+    "schedule_name": ("Data", None), "disabled": ("Check", None),
+    "allow_video_conferencing": ("Check", None), "time_slots": ("Table", "Healthcare Schedule Time Slot"),
+}
+ATTACHMENT_FIELDS = {
+    "schedule": ("Link", "Practitioner Schedule"),
+    "service_unit": ("Link", "Healthcare Service Unit"),
+}
+SLOT_FIELDS = {
+    "day": ("Select", None), "from_time": ("Time", None), "to_time": ("Time", None),
+    "duration": ("Float", None), "maximum_appointments": ("Int", None),
+}
+
+
+class Meta:
+    def __init__(self, fields, access):
+        self.fields = fields
+        self.access = access
+        self.masked = set()
+
+    def get_field(self, name):
+        definition = self.fields.get(name)
+        if definition is None:
+            return None
+        if isinstance(definition, tuple):
+            fieldtype, options = definition
+            return SimpleNamespace(
+                fieldname=name, fieldtype=fieldtype, options=options,
+                permlevel=0, read_only=False,
+            )
+        return definition
+
+    def has_field(self, name):
+        return name in self.fields
+
+    def get_permlevel_access(self, permission_type="read", parenttype=None, user=None):
+        return list(self.access.get((permission_type, parenttype), ()))
+
+    def get_masked_fields(self, parenttype=None):
+        return [SimpleNamespace(fieldname=name) for name in self.masked]
+
+
+class FakeFrappe:
+    """Provides framework-shaped APIs; tests run FrappeGateway's real adapters."""
+
+    def __init__(self, actor="manager@example.test", roles=("Manager",)):
+        self.session = SimpleNamespace(user=actor, sid="sid-1")
+        self.local = SimpleNamespace(site="clinic.local")
+        self.accounts = {}
+        self.documents = {}
+        self.permission_rows = set()
+        self.cached_roles = {actor: tuple(roles) + ("All", "Desk User")}
+        self.role_rows = {actor: list(roles)}
+        self.meta = {}
         self.calls = []
-        self.accounts = {
-            actor: {"name": actor, "enabled": 1, "user_type": "System User"},
-            "peer@example.test": {
-                "name": "peer@example.test", "enabled": 1, "user_type": "System User"
-            },
-        }
-        self.roles = {
-            "Clinic Reception": {"name": "Clinic Reception", "disabled": 0},
-            "System Manager": {"name": "System Manager", "disabled": 0},
-        }
-        self.fields = {
-            "User": {"email": (0, True), "first_name": (0, True), "roles": (0, True),
-                     "enabled": (0, True), "new_password": (0, True)},
-            "Has Role": {"role": (0, True)},
-        }
-        self.frappe = SimpleNamespace(
-            session=SimpleNamespace(user=actor, sid="fresh-session"),
-            db=SimpleNamespace(get_value=self._get_value),
-            has_permission=self._has_permission,
-            get_meta=self._get_meta,
-            get_doc=self._get_doc,
+        self.PermissionError = PermissionError
+        self.db = SimpleNamespace(
+            get_value=self._get_value,
+            get_all=self._get_all,
+            exists=lambda *args, **kwargs: False,
+        )
+        self.permissions = SimpleNamespace(
+            get_all_perms=lambda role: (
+                [{"role": role, "parent": "Company", "read": 1},
+                 {"role": role, "parent": "Sales Invoice", "read": 1}]
+                if role == "Clinic Cashier" else []
+            ),
+            get_rights=lambda doctype: ("read", "write", "create", "delete"),
         )
 
-    def _has_permission(self, doctype, ptype="read", **kwargs):
-        self.calls.append((doctype, ptype, kwargs))
-        return (doctype, ptype, kwargs.get("doc"), kwargs.get("parent_doctype")) in self.permissions
-
-    def _get_value(self, doctype, name, fields, *, as_dict=False, cache=True):
-        assert cache is False
+    def _get_value(self, doctype, name, fields, *, as_dict=False, cache=True, **kwargs):
         row = self.accounts.get(name) if doctype == "User" else None
-        return row if as_dict else (row or {}).get(fields)
+        if as_dict:
+            return dict(row) if row else None
+        if isinstance(fields, (list, tuple)):
+            return tuple(row.get(field) for field in fields) if row else None
+        return row.get(fields) if row else None
 
-    def _get_doc(self, doctype, name):
-        row = self.roles.get(name) if doctype == "Role" else (
-            self.accounts.get(name) if doctype == "User" else {"name": name}
+    def _get_all(self, doctype, *, filters=None, pluck=None, **kwargs):
+        if doctype == "Has Role":
+            actor = (filters or {}).get("parent")
+            rows = list(self.role_rows.get(actor, ()))
+            excluded = set((filters or {}).get("role", ("not in", []))[1])
+            return [role for role in rows if role not in excluded]
+        if doctype == "User":
+            return [{"name": name} for name in sorted(self.accounts)]
+        return []
+
+    def get_roles(self, actor):
+        return list(self.cached_roles[actor])
+
+    def has_permission(self, doctype, ptype="read", doc=None, user=None, *,
+                       parent_doctype=None, **kwargs):
+        self.calls.append((doctype, ptype, doc, parent_doctype))
+        return (doctype, ptype, doc, parent_doctype) in self.permission_rows
+
+    def get_meta(self, doctype):
+        return self.meta[doctype]
+
+    def get_doc(self, doctype, name=None, **kwargs):
+        if isinstance(doctype, dict):
+            raise AssertionError("No document construction occurs in permission checks")
+        doc = self.documents[(doctype, name)]
+        result = SimpleNamespace(**doc)
+        result.doctype = doctype
+        result.check_permission = lambda ptype: self._check_doc(doctype, name, ptype)
+        return result
+
+    def _check_doc(self, doctype, name, ptype):
+        if not self.has_permission(doctype, ptype, doc=name):
+            raise PermissionError(f"{ptype} denied for {doctype}/{name}")
+
+    def get_list(self, doctype, **kwargs):
+        return [{"name": name} for d, name in self.documents if d == doctype]
+
+
+def gateway(*, actor="manager@example.test", roles=("Manager",)):
+    frappe = FakeFrappe(actor, roles)
+    frappe.accounts[actor] = {
+        "name": actor, "enabled": 1, "user_type": "System User",
+    }
+    frappe.documents[("User", actor)] = {
+        "name": actor, "enabled": 1, "user_type": "System User", "roles": [],
+        "role_profile_name": None, "role_profiles": [], "social_logins": [],
+        "user_emails": [], "user_image": None, "banner_image": None,
+        "full_name": "Manager", "modified": "v1",
+    }
+    frappe.meta["User"] = Meta({
+        name: SimpleNamespace(fieldname=name, fieldtype="Data", options=None, permlevel=0, read_only=False)
+        for name in (
+            "email", "first_name", "last_name", "user_type", "roles", "full_name",
+            "enabled", "send_welcome_email", "role_profile_name", "role_profiles", "social_logins",
+            "user_emails", "user_image", "banner_image",
         )
-        if row is None:
-            raise LookupError(name)
-        doc = SimpleNamespace(**row)
-        doc.check_permission = lambda permission: (
-            None if self._has_permission(
-                doctype, permission, doc=name
-            ) else (_ for _ in ()).throw(PermissionError())
-        )
-        return doc
-
-    def _get_meta(self, doctype):
-        values = self.fields[doctype]
-        return SimpleNamespace(
-            get_field=lambda field: (
-                SimpleNamespace(permlevel=values[field][0]) if field in values else None
-            ),
-            get_permlevel_access=lambda permission, **kwargs: (
-                [0] if (doctype, permission, None, kwargs.get("parenttype")) in self.permissions
-                else []
-            ),
-        )
-
-    def _staff_fields_authorized(self, doctype, permission, fields, *, user, parenttype=None):
-        if not self._has_permission(doctype, permission, parent_doctype=parenttype):
-            return False
-        if not fields:
-            return True
-        meta = self._get_meta(doctype)
-        levels = set(meta.get_permlevel_access(permission, parenttype=parenttype))
-        return all(
-            field in self.fields[doctype]
-            and self.fields[doctype][field][1]
-            and self.fields[doctype][field][0] in levels
-            for field in fields
-        )
-
-    def _staff_active_actor(self):
-        actor = self.frappe.session.user
-        if actor == "Guest" or not actor or not self.frappe.session.sid:
-            return False
-        row = self._get_value("User", actor, ["name", "enabled", "user_type"], as_dict=True, cache=False)
-        return bool(row and row.get("name") == actor and row.get("enabled") == 1
-                    and row.get("user_type") == "System User")
-
-    def staff_target(self, doctype, target):
-        if doctype == "User" and (target in {"Administrator", "Guest"} or target == self.actor):
-            return False
-        self.frappe.get_doc(doctype, target).check_permission("read")
-        return True
-
-
-def perms(*entries):
-    return set(entries)
-
-
-def test_create_does_not_imply_directory_discovery_or_role_assignment():
-    gateway = NativeGateway(perms(("User", "create", None, None)))
-    assert staff_allowed(gateway, "create")
-    assert staff_allowed(gateway, "create", fields=("email",))
-    assert not staff_allowed(gateway, "create", roles=("Clinic Reception",))
-    assert not staff_allowed(gateway, "create", fields=("enabled",))
-    assert not staff_allowed(gateway, "list")
-    editor = NativeGateway(perms(("User", "write", None, None),
-                                 ("User", "write", "peer@example.test", None),
-                                 ("User", "read", "peer@example.test", None)))
-    assert not staff_allowed(editor, "edit", target="peer@example.test", fields=("roles",))
+    }, {("read", None): (0,), ("write", None): (0,), ("create", None): (0,)})
+    frappe.meta["Has Role"] = Meta({
+        "role": SimpleNamespace(fieldname="role", fieldtype="Link", options="Role",
+                                permlevel=0, read_only=False)
+    }, {
+        ("read", "User"): (0,), ("write", "User"): (0,), ("create", "User"): (0,),
+    })
+    frappe.meta["Role"] = Meta({
+        name: SimpleNamespace(fieldname=name, fieldtype="Check", options=None, permlevel=0, read_only=False)
+        for name in ("disabled", "desk_access", "is_custom")
+    }, {("read", None): (0,)})
+    frappe.meta["User Social Login"] = Meta({
+        "provider": SimpleNamespace(fieldname="provider", fieldtype="Data", options=None,
+                                    permlevel=0, read_only=False)
+    }, {("read", "User"): (0,)})
+    for doctype, fields in (
+        ("Healthcare Practitioner", PRACTITIONER_FIELDS),
+        ("Healthcare Service Unit", UNIT_FIELDS),
+        ("Practitioner Schedule", SCHEDULE_FIELDS),
+        ("Practitioner Service Unit Schedule", ATTACHMENT_FIELDS),
+        ("Healthcare Schedule Time Slot", SLOT_FIELDS),
+        ("Medical Department", {"department": ("Data", None)}),
+    ):
+        frappe.meta[doctype] = Meta({
+            name: SimpleNamespace(fieldname=name, fieldtype=fieldtype, options=options,
+                                  permlevel=0, read_only=False)
+            for name, (fieldtype, options) in fields.items()
+        }, {("read", None): (0,), ("write", None): (0,), ("create", None): (0,)})
+    frappe.meta["Practitioner Service Unit Schedule"].access.update({
+        ("read", "Healthcare Practitioner"): (0,),
+        ("write", "Healthcare Practitioner"): (0,),
+    })
+    frappe.meta["Healthcare Schedule Time Slot"].access.update({
+        ("read", "Practitioner Schedule"): (0,),
+        ("write", "Practitioner Schedule"): (0,),
+    })
+    value = Gateway(frappe)
+    value._site_config = {
+        "clinic_ui_production_role_map": {"REC": ["Clinic Reception"], "CAS": ["Clinic Cashier"]},
+        "clinic_ui_owner_staff_create_enabled": True,
+        "clinic_ui_owner_staff_create_site": "clinic.local",
+        "clinic_ui_owner_staff_create_hooks_reviewed_site": "clinic.local",
+        "clinic_ui_owner_assignable_roles": {
+            "REC": ["Clinic Reception"], "CAS": ["Clinic Cashier"]
+        },
+    }
+    frappe.documents[("Role", "Clinic Reception")] = {
+        "name": "Clinic Reception", "disabled": 0, "desk_access": 1, "is_custom": 1,
+    }
+    frappe.permission_rows.add(("Role", "read", "Clinic Reception", None))
+    frappe.documents[("Role", "Clinic Cashier")] = {
+        "name": "Clinic Cashier", "disabled": 0, "desk_access": 1, "is_custom": 1,
+    }
+    frappe.permission_rows.add(("Role", "read", "Clinic Cashier", None))
+    return value
 
 
-def test_list_fields_need_native_read_field_authority():
-    gateway = NativeGateway(perms(("User", "read", None, None)))
-    assert staff_allowed(gateway, "list", fields=("email",))
-    assert not staff_allowed(gateway, "list", fields=("new_password",))
-    assert not staff_allowed(gateway, "list", fields=("unknown",))
+def grant(frappe, doctype, ptype, doc=None, parent_doctype=None):
+    frappe.permission_rows.add((doctype, ptype, doc, parent_doctype))
 
 
-def test_activation_and_reset_fail_closed_until_native_paths_are_reviewed():
-    gateway = NativeGateway(perms(("User", "write", None, None)))
-    assert not staff_allowed(gateway, "activation", target="peer@example.test")
-    assert not staff_allowed(gateway, "reset", target="peer@example.test")
+def grant_user_create(frappe):
+    f = frappe.frappe
+    grant(f, "User", "create")
+    grant(f, "User", "read")
+    grant(f, "Has Role", "read", parent_doctype="User")
+    grant(f, "Has Role", "create", parent_doctype="User")
+    grant(f, "Has Role", "write", parent_doctype="User")
+    f.meta["User"].access[("write", None)] = (0,)
 
 
-def test_role_changes_require_user_target_child_parent_and_field_authority():
-    base = perms(("Has Role", "write", None, "User"),
-                 ("User", "write", None, None),
-                 ("User", "write", "peer@example.test", None),
-                 ("User", "read", "peer@example.test", None),
-                 ("Role", "read", "Clinic Reception", None),
-                 ("Role", "read", "System Manager", None),
-                 ("Has Role", "write", None, "User"))
-    gateway = NativeGateway(base)
-    assert not staff_allowed(gateway, "roles", target="peer@example.test",
+def add_role_user_target(value, name="peer@example.test", *, roles=("Clinic Reception",), **overrides):
+    f = value.frappe
+    account = {
+        "name": name, "enabled": 1, "user_type": "System User", "roles": [
+            SimpleNamespace(role=role) for role in roles
+        ],
+        "role_profile_name": None, "role_profiles": [], "social_logins": [
+            SimpleNamespace(provider="frappe")
+        ], "user_emails": [], "user_image": None, "banner_image": None,
+        "full_name": "Peer", "modified": "target-v1",
+    }
+    account.update(overrides)
+    f.accounts[name] = {"name": name, "enabled": account["enabled"], "user_type": account["user_type"]}
+    f.documents[("User", name)] = account
+    for ptype in ("read", "write"):
+        grant(f, "User", ptype, doc=name)
+    f.documents[("Role", "Clinic Reception")] = {
+        "name": "Clinic Reception", "disabled": 0, "desk_access": 1, "is_custom": 1,
+    }
+    f.permission_rows.add(("Role", "read", "Clinic Reception", None))
+
+
+def test_create_discovery_does_not_need_directory_read_but_execution_needs_safe_role_evidence():
+    value = gateway()
+    grant(value.frappe, "User", "create")
+    assert staff_allowed(value, "create")
+    assert not staff_allowed(value, "create", fields=CREATE_FIELDS, roles=("Clinic Reception",))
+    assert not staff_allowed(
+        value, "create", target="peer@example.test",
+        fields=CREATE_FIELDS, roles=("Clinic Reception",),
+    )
+
+    grant_user_create(value)
+    assert staff_allowed(value, "create", fields=CREATE_FIELDS, roles=("Clinic Reception",))
+    assert staff_allowed(value, "create", fields=CREATE_FIELDS, roles=("Clinic Cashier",))
+    assert not staff_allowed(
+        value, "create", fields=CREATE_FIELDS,
+        roles=("Clinic Reception", "Unreviewed Custom Role"),
+    )
+    value._site_config["clinic_ui_owner_assignable_roles"]["CAS"] = ["Accounts User"]
+    assert not staff_allowed(value, "create", fields=CREATE_FIELDS, roles=("Clinic Cashier",))
+    assert not staff_allowed(value, "create", fields=CREATE_FIELDS, roles=("System Manager",))
+    assert not any(call[:2] == ("User", "write") and call[2] is None for call in value.frappe.calls)
+
+
+def test_create_higher_level_fields_use_write_level_without_user_write_doctype_grant():
+    value = gateway()
+    grant_user_create(value)
+    f = value.frappe
+    f.meta["User"].fields["roles"].permlevel = 1
+    f.meta["User"].access[("create", None)] = (0,)
+    f.meta["User"].access[("write", None)] = (0, 1)
+    f.meta["User"].access[("read", None)] = (0, 1)
+    assert staff_allowed(value, "create", fields=CREATE_FIELDS, roles=("Clinic Reception",))
+    f.meta["User"].access[("create", None)] = ()
+    assert not staff_allowed(value, "create", fields=CREATE_FIELDS, roles=("Clinic Reception",))
+    f.meta["User"].access[("create", None)] = (0,)
+    f.meta["User"].access[("write", None)] = ()
+    assert not staff_allowed(value, "create", fields=CREATE_FIELDS, roles=("Clinic Reception",))
+
+
+def test_directory_requires_exact_safe_projection_and_child_role_read():
+    value = gateway()
+    grant(value.frappe, "User", "read")
+    grant(value.frappe, "Has Role", "read", parent_doctype="User")
+    assert staff_allowed(value, "list", fields=DIRECTORY_FIELDS)
+    assert not staff_allowed(value, "list")
+    assert not staff_allowed(value, "list", target="peer@example.test", fields=DIRECTORY_FIELDS)
+    assert not staff_allowed(value, "list", fields=DIRECTORY_FIELDS + ("email",))
+    value.frappe.permission_rows.remove(("Has Role", "read", None, "User"))
+    assert not staff_allowed(value, "list", fields=DIRECTORY_FIELDS)
+    value.frappe.permission_rows.add(("Has Role", "read", None, "User"))
+    value.frappe.meta["User"].masked.add("roles")
+    assert not staff_allowed(value, "list", fields=DIRECTORY_FIELDS)
+
+
+def test_staff_edit_reuses_real_target_guards_and_requires_target_document_write():
+    value = gateway()
+    add_role_user_target(value)
+    grant(value.frappe, "User", "write")
+    f = value.frappe
+    f.meta["User"].fields["roles"].permlevel = 1
+    f.meta["User"].access[("read", None)] = (0, 1)
+    f.meta["User"].access[("write", None)] = (0,)
+    f.meta["Has Role"].fields["role"].permlevel = 1
+    f.meta["Has Role"].access[("read", "User")] = (0, 1)
+    f.meta["Has Role"].access[("write", "User")] = (0,)
+    assert staff_allowed(value, "edit", target="peer@example.test",
+                         fields=("first_name", "last_name"))
+    for protected in (
+        {"enabled": 0},
+        {"user_type": "Website User"},
+        {"role_profile_name": "Managed Profile"},
+        {"user_image": "/private/image.png"},
+    ):
+        add_role_user_target(value, **protected)
+        assert not staff_allowed(value, "edit", target="peer@example.test",
+                                 fields=("first_name",))
+    add_role_user_target(value, roles=("Clinic Manager",))
+    value.frappe.documents[("Role", "Clinic Manager")] = {
+        "name": "Clinic Manager", "disabled": 0, "desk_access": 1, "is_custom": 1,
+    }
+    value.frappe.permission_rows.add(("Role", "read", "Clinic Manager", None))
+    assert not staff_allowed(value, "edit", target="peer@example.test",
+                             fields=("first_name",))
+    actor = value.frappe.session.user
+    grant(value.frappe, "User", "write", doc=actor)
+    assert not staff_allowed(value, "edit", target=actor, fields=("first_name",))
+
+
+def test_fresh_role_revocation_denies_while_account_remains_enabled():
+    value = gateway()
+    grant(value.frappe, "User", "create")
+    assert staff_allowed(value, "create")
+    value.frappe.role_rows["manager@example.test"] = []
+    assert value.frappe.accounts["manager@example.test"]["enabled"] == 1
+    assert not staff_allowed(value, "create")
+    value.frappe.role_rows["manager@example.test"] = ["Manager", "Manager"]
+    assert not staff_allowed(value, "create")
+
+
+def test_manager_admin_custom_and_owner_names_have_no_extra_authority():
+    result = []
+    for principal in ("Manager", "Administrator", "Custom Role", "Owner"):
+        actor = f"{principal.lower().replace(' ', '.')}@example.test"
+        value = gateway(actor=actor, roles=(principal,))
+        value.frappe.accounts[actor] = {"name": actor, "enabled": 1, "user_type": "System User"}
+        value.frappe.documents[("User", actor)]["name"] = actor
+        grant(value.frappe, "User", "create")
+        result.append(staff_allowed(value, "create"))
+    assert result == [True, True, True, True]
+
+
+def test_roles_fail_before_native_reads_and_privileged_targets_reject_with_control():
+    value = gateway()
+    assert not staff_allowed(value, "roles", target="peer@example.test",
                              roles=("Clinic Reception",), fields=("roles",))
-    assert ("Role", "read", {"doc": "Clinic Reception"}) in gateway.calls
-    assert not staff_allowed(gateway, "roles", target="peer@example.test",
-                             roles=("System Manager",), fields=("roles",))
-    assert not staff_allowed(gateway, "roles", target="peer@example.test",
-                             roles=("Clinic Reception",), fields=("enabled",))
+    assert not staff_allowed(value, "activation", target="peer@example.test")
+    assert not staff_allowed(value, "reset", target="peer@example.test")
+    assert value.frappe.calls == []
+    add_role_user_target(value, name="Administrator")
+    grant(value.frappe, "User", "write")
+    assert not staff_allowed(value, "edit", target="Administrator", fields=("first_name",))
+    add_role_user_target(value)
+    assert staff_allowed(value, "edit", target="peer@example.test", fields=("first_name",))
 
 
-def test_roles_rejects_missing_role_document_read_and_child_parent_authority():
-    gateway = NativeGateway(perms(("User", "write", "peer@example.test", None),
-                                  ("User", "read", "peer@example.test", None),
-                                  ("Role", "read", "Clinic Reception", None)))
-    assert not staff_allowed(gateway, "roles", target="peer@example.test",
-                             roles=("Clinic Reception",), fields=("roles",))
-
-
-def test_practitioner_and_schedule_use_their_own_target_doctype():
-    gateway = NativeGateway(perms(
-        ("Healthcare Practitioner", "write", None, None),
-        ("Healthcare Practitioner", "write", "P-1", None),
-        ("Healthcare Practitioner", "read", "P-1", None),
-        ("Practitioner Schedule", "write", None, None),
-        ("Practitioner Schedule", "write", "S-1", None),
-        ("Practitioner Schedule", "read", "S-1", None),
-    ))
-    gateway.accounts["P-1"] = {"name": "P-1"}
-    assert staff_allowed(gateway, "practitioner", target="P-1")
-    assert staff_allowed(gateway, "schedule", target="S-1")
-    assert ("Healthcare Practitioner", "write", {"doc": "P-1", "user": "staff@example.test"}) in gateway.calls
-    assert ("Practitioner Schedule", "write", {"doc": "S-1", "user": "staff@example.test"}) in gateway.calls
-
-
-def test_inactive_guest_protected_self_and_unknown_actions_deny():
-    permissions = perms(("User", "write", "peer@example.test", None),
-                        ("User", "read", "peer@example.test", None))
-    gateway = NativeGateway(permissions)
-    assert not staff_allowed(gateway, "unknown")
-    assert not staff_allowed(gateway, "edit", target="staff@example.test")
-    assert not staff_allowed(gateway, "edit", target="Administrator")
-    gateway.accounts[gateway.actor]["enabled"] = 0
-    assert not staff_allowed(gateway, "edit", target="peer@example.test")
-    guest = NativeGateway(actor="Guest")
-    assert not staff_allowed(guest, "list")
-    gateway.frappe.session.sid = ""
-    assert not staff_allowed(gateway, "list")
+def test_practitioner_draft_and_schedule_staging_use_exact_native_create_checks():
+    value = gateway()
+    for doctype, ptype in (
+        ("Healthcare Practitioner", "read"),
+        ("Healthcare Practitioner", "create"),
+        ("Medical Department", "read"),
+    ):
+        grant(value.frappe, doctype, ptype)
+    assert staff_allowed(value, "practitioner")
+    assert not staff_allowed(value, "practitioner", fields=("email",))
+    practitioner = {
+        "name": "P-1", "status": "Disabled", "user_id": None,
+        "practitioner_schedules": [], "modified": "p1",
+    }
+    value.frappe.documents[("Healthcare Practitioner", "P-1")] = practitioner
+    value.frappe.documents[("Healthcare Service Unit", "U-1")] = {
+        "name": "U-1", "company": "C-1", "is_group": 0, "allow_appointments": 1,
+    }
+    for ptype in ("read", "write"):
+        grant(value.frappe, "Healthcare Practitioner", ptype, doc="P-1")
+    grant(value.frappe, "Healthcare Service Unit", "read", doc="U-1")
+    grant(value.frappe, "Practitioner Schedule", "create")
+    grant(value.frappe, "Healthcare Service Unit", "read")
+    target = {"practitioner": "P-1", "service_unit": "U-1"}
+    assert staff_allowed(value, "schedule", target=target)
+    value.frappe.permission_rows.remove(("Healthcare Service Unit", "read", "U-1", None))
+    assert not staff_allowed(value, "schedule", target=target)
+    grant(value.frappe, "Healthcare Service Unit", "read", doc="U-1")
+    value.frappe.permission_rows.remove(("Practitioner Schedule", "create", None, None))
+    grant(value.frappe, "Practitioner Schedule", "write")
+    assert not staff_allowed(value, "schedule", target=target)
