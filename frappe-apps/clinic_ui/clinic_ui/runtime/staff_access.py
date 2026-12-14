@@ -227,7 +227,7 @@ def staff_allowed(gateway, action: str, *, target=None, fields=(), roles=()) -> 
                 and frappe.has_permission("Healthcare Practitioner", ptype="create", user=actor) is True
             ):
                 return False
-            owner_doctor_profile.check_field_authority(frappe, write=True)
+            owner_doctor_profile.check_draft_create_field_authority(frappe)
             return target is None or gateway.staff_target("Medical Department", target) is True
 
         if action == "schedule":

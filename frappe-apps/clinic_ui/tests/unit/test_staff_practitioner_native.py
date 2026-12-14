@@ -39,6 +39,7 @@ def enrolled_practitioner(monkeypatch):
                           (PRACTITIONER, "Portal")):
         grant(f, doctype, "read", doc=name)
     grant(f, PRACTITIONER, "create")
+    f.meta[PRACTITIONER].access[("write", None)] = ()
     get_doc = f.get_doc
     f.inserts = []
     f.lists = []
@@ -86,6 +87,40 @@ def test_custom_non_manager_creates_only_disabled_unlinked_draft(enrolled_practi
         "user_id": "", "show_in_portal": 0, "practitioner_schedules": [],
     })]
     assert not any(call[0] in {"User", "Has Role"} for call in value.frappe.calls)
+
+
+@pytest.mark.parametrize("write_levels, can_create", [((), False), ((1,), False), ((2,), True)])
+def test_elevated_draft_field_requires_exact_write_level(enrolled_practitioner, write_levels, can_create):
+    value = enrolled_practitioner
+    meta = value.frappe.meta[PRACTITIONER]
+    meta.fields["first_name"].permlevel = 2
+    meta.access[("read", None)] = (0, 2)
+    meta.access[("write", None)] = write_levels
+    assert session.bootstrap(value, workspace="REC")["staffActions"] == (
+        ["practitioner"] if can_create else []
+    )
+    lookup = owner_doctor_profile.lookup(value)
+    assert lookup["practitioners"][0]["name"] == "Draft-1"
+    assert lookup["canCreate"] is can_create
+    if can_create:
+        assert owner_doctor_profile.create(value, BODY, "csrf")["displayName"] == "Ada Narin"
+    else:
+        with pytest.raises(PermissionError):
+            owner_doctor_profile.create(value, BODY, "csrf")
+        assert value.frappe.inserts == []
+
+
+@pytest.mark.parametrize("level", [None, -1, False, 0.0])
+def test_invalid_draft_field_level_fails_closed(enrolled_practitioner, level):
+    value = enrolled_practitioner
+    meta = value.frappe.meta[PRACTITIONER]
+    meta.fields["first_name"].permlevel = level
+    meta.access[("read", None)] = meta.access[("write", None)] = (0, level)
+    assert session.bootstrap(value, workspace="REC")["staffActions"] == []
+    assert owner_doctor_profile.lookup(value)["canCreate"] is False
+    with pytest.raises(PermissionError):
+        owner_doctor_profile.create(value, BODY, "csrf")
+    assert value.frappe.inserts == []
 
 
 def test_read_only_lookup_remains_available_without_staff_or_create_permissions(enrolled_practitioner):
@@ -137,7 +172,9 @@ def test_draft_creation_denies_before_insert(enrolled_practitioner, monkeypatch,
     elif failure == "read field masked":
         f.meta[DEPARTMENT].masked.add("department")
     elif failure == "write field denied":
-        f.meta[PRACTITIONER].access[("write", None)] = ()
+        meta = f.meta[PRACTITIONER]
+        meta.fields["first_name"].permlevel = 2
+        meta.access[("read", None)] = (0, 2)
     elif failure == "ambiguous company":
         f.db.count = lambda *args: 2  # Only one of two companies visible.
     elif failure == "department denied":
@@ -225,3 +262,5 @@ def test_bootstrap_practitioner_advertises_only_usable_action_silently(enrolled_
     assert "Dept-1" not in repr(payload) and "Draft-1" not in repr(payload)
     assert "_server_messages" not in f.local.response
     assert PRACTITIONER not in f.lists
+    if availability == "usable":
+        assert owner_doctor_profile.lookup(value)["canCreate"] is True

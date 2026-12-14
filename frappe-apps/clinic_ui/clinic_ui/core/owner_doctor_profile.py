@@ -20,6 +20,27 @@ def check_field_authority(frappe, write=False):
         _check_fields(frappe, "Healthcare Practitioner", _PRACTITIONER, "write")
 
 
+def check_draft_create_field_authority(frappe):
+    """Insert covers level 0 via native Create; elevated parent fields need Write."""
+    check_field_authority(frappe)
+    try:
+        meta = frappe.get_meta("Healthcare Practitioner")
+        levels = [meta.get_field(name).permlevel for name in _PRACTITIONER]
+        if any(type(level) is not int or level < 0 for level in levels):
+            raise ValueError("Invalid field permlevel")
+        elevated = {level for level in levels if level > 0}
+        if elevated:
+            write_levels = meta.get_permlevel_access("write", user=frappe.session.user)
+            if (
+                not isinstance(write_levels, (list, tuple))
+                or any(type(level) is not int or level < 0 for level in write_levels)
+                or not elevated.issubset(write_levels)
+            ):
+                raise ValueError("Elevated field authority unavailable")
+    except Exception as exc:
+        raise frappe.PermissionError("Field authority unavailable") from exc
+
+
 def eligible_practitioner(doc):
     return doc.status == "Disabled" and not doc.user_id and not doc.show_in_portal
 
