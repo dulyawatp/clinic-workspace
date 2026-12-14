@@ -94,6 +94,130 @@ def enrolled_practitioner(monkeypatch):
     return value
 
 
+@pytest.fixture
+def share_only_department(enrolled_practitioner):
+    value = enrolled_practitioner
+    f = value.frappe
+    meta = f.meta[DEPARTMENT]
+    other_role = {**meta.permissions[0], "role": "Department Reader"}
+    meta.permissions = [other_role]
+    f.db._conn.standard[DEPARTMENT] = [dict(other_role)]
+    meta.access[("read", None)] = ()
+    meta.get_permissions = lambda: meta.permissions
+    f.department_shares = {"Dept-1"}
+    meta.get_permitted_fieldnames = lambda *, user, permission_type: (
+        ["department"] if user == f.session.user and permission_type == "read" and f.department_shares else []
+    )
+    f.permission_rows.remove((DEPARTMENT, "read", None, None))
+    f.permission_rows.remove((DEPARTMENT, "read", "Dept-1", None))
+    permission = f.has_permission
+
+    def native_permission(doctype, ptype="read", doc=None, **kwargs):
+        if doctype == DEPARTMENT and ptype == "read":
+            return bool(f.department_shares) if doc is None else getattr(doc, "name", doc) in f.department_shares
+        return permission(doctype, ptype, doc, **kwargs)
+
+    f.has_permission = native_permission
+    return value
+
+
+def test_share_only_department_has_discovery_lookup_and_exact_draft_access(share_only_department):
+    value = share_only_department
+    f = value.frappe
+    f.documents[(DEPARTMENT, "Other dept")] = {"name": "Other dept", "department": "Unshared"}
+    f.documents[(PRACTITIONER, "Other draft")] = {
+        **f.documents[(PRACTITIONER, "Draft-1")], "name": "Other draft", "department": "Other dept",
+    }
+    grant(f, PRACTITIONER, "read", doc="Other draft")
+    assert f.meta[DEPARTMENT].get_permlevel_access("read", user=f.session.user) == []
+    assert session.bootstrap(value, workspace="REC")["staffActions"] == ["practitioner"]
+    assert owner_doctor_profile.lookup(value) == {
+        "departments": [{"name": "Dept-1", "displayName": "General"}],
+        "practitioners": [{"name": "Draft-1", "displayName": "Available draft", "version": "v1"}],
+        "canCreate": True,
+    }
+    with pytest.raises(PermissionError):
+        owner_doctor_profile.create(value, {**BODY, "department": "Other dept"}, "csrf")
+    assert f.inserts == []
+    assert owner_doctor_profile.create(value, BODY, "csrf")["displayName"] == "Ada Narin"
+    assert f.inserts[0][1]["department"] == "Dept-1"
+
+
+@pytest.mark.parametrize("failure", ["no share", "missing permissions", "empty permissions", "unknown fields",
+                                    "field denied", "mask", "elevated", "bad schema", "invalid read levels"])
+def test_shared_department_requires_known_unmasked_level_zero_field(share_only_department, failure):
+    value = share_only_department
+    f = value.frappe
+    meta = f.meta[DEPARTMENT]
+    if failure == "no share":
+        f.department_shares.clear()
+    elif failure == "missing permissions":
+        meta.permissions = None
+    elif failure == "empty permissions":
+        meta.permissions = []
+    elif failure == "unknown fields":
+        meta.get_permitted_fieldnames = lambda **kwargs: {"department": True}
+    elif failure == "field denied":
+        meta.get_permitted_fieldnames = lambda **kwargs: []
+    elif failure == "mask":
+        meta.masked.add("department")
+    elif failure == "elevated":
+        meta.fields["department"] = SimpleNamespace(permlevel=1, fieldtype="Data", options=None)
+    elif failure == "bad schema":
+        meta.fields["department"] = ("Select", None)
+    else:
+        meta.access[("read", None)] = (False,)
+    assert session.bootstrap(value, workspace="REC")["staffActions"] == []
+    with pytest.raises(PermissionError):
+        owner_doctor_profile.lookup(value)
+    assert PRACTITIONER not in f.lists and DEPARTMENT not in f.lists
+    with pytest.raises(PermissionError):
+        owner_doctor_profile.create(value, BODY, "csrf")
+    assert f.draft_probes == [] and f.inserts == []
+
+
+def test_shared_department_still_denies_write_on_current_acl_drift(share_only_department):
+    value = share_only_department
+    f = value.frappe
+    evidence = f.db._conn
+    evidence.custom[DEPARTMENT] = [
+        {**evidence.standard[DEPARTMENT][0], "role": "Custom Staff Clerk"},
+    ]
+    assert owner_doctor_profile.lookup(value)["canCreate"] is True
+    with pytest.raises(PermissionError):
+        owner_doctor_profile.create(value, BODY, "csrf")
+    assert f.inserts == []
+    f.db.rollback.assert_called_once_with()
+
+
+@pytest.mark.parametrize("has_elevated_read", [True, False])
+def test_shared_department_elevated_field_needs_independent_role_read(
+    share_only_department, has_elevated_read,
+):
+    value = share_only_department
+    f = value.frappe
+    meta = f.meta[DEPARTMENT]
+    meta.fields["department"] = SimpleNamespace(permlevel=1, fieldtype="Data", options=None)
+    select = {**meta.permissions[0], "role": "Custom Staff Clerk", "read": 0, "select": 1}
+    meta.permissions = [select]
+    if has_elevated_read:
+        meta.permissions.append({**select, "permlevel": 1, "read": 1, "select": 0})
+        meta.access[("read", None)] = (1,)
+    f.db._conn.standard[DEPARTMENT] = [dict(row) for row in meta.permissions]
+    assert session.bootstrap(value, workspace="REC")["staffActions"] == (
+        ["practitioner"] if has_elevated_read else []
+    )
+    if has_elevated_read:
+        assert owner_doctor_profile.lookup(value)["canCreate"] is True
+        assert owner_doctor_profile.create(value, BODY, "csrf")["displayName"] == "Ada Narin"
+    else:
+        with pytest.raises(PermissionError):
+            owner_doctor_profile.lookup(value)
+        with pytest.raises(PermissionError):
+            owner_doctor_profile.create(value, BODY, "csrf")
+        assert f.inserts == []
+
+
 def test_custom_non_manager_creates_only_disabled_unlinked_draft(enrolled_practitioner):
     value = enrolled_practitioner
     result = owner_doctor_profile.create(value, BODY, "csrf")

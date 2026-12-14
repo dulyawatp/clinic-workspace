@@ -20,10 +20,28 @@ def check_field_authority(frappe, write=False):
         _check_fields(frappe, "Healthcare Practitioner", _PRACTITIONER, "write")
 
 
+def _shared_department_field_readable(meta, actor, name):
+    permissions = meta.get_permissions()
+    # Native field projection falls back to all fields when ACL metadata is absent.
+    if not isinstance(permissions, list) or not permissions or any(
+        not isinstance(row.get("role"), str) or not row.get("role")
+        or type(row.get("permlevel")) is not int or row.get("permlevel") < 0
+        for row in permissions
+    ):
+        return False
+    permitted = meta.get_permitted_fieldnames(user=actor, permission_type="read")
+    return (
+        isinstance(permitted, list)
+        and all(isinstance(field, str) and bool(field) for field in permitted)
+        and name in permitted
+    )
+
+
 def _draft_read_levels(frappe, doctype, fields):
     try:
         meta = frappe.get_meta(doctype)
-        levels = meta.get_permlevel_access("read", user=frappe.session.user)
+        actor = frappe.session.user
+        levels = meta.get_permlevel_access("read", user=actor)
         masks = meta.get_masked_fields()
         if (not isinstance(levels, list)
                 or any(type(level) is not int or level < 0 for level in levels)
@@ -41,7 +59,12 @@ def _draft_read_levels(frappe, doctype, fields):
             if (definition is None or definition.fieldtype != fieldtype
                     or (options is not None and definition.options != options)
                     or type(definition.permlevel) is not int or definition.permlevel < 0
-                    or definition.permlevel not in levels or name in masked):
+                    or name in masked):
+                raise ValueError("Field authority unavailable")
+            if definition.permlevel not in levels and not (
+                doctype == "Medical Department" and definition.permlevel == 0
+                and _shared_department_field_readable(meta, actor, name)
+            ):
                 raise ValueError("Field authority unavailable")
             field_levels.add(definition.permlevel)
         return field_levels

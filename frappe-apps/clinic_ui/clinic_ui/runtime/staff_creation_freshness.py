@@ -249,11 +249,12 @@ def practitioner_creation_current(gateway, connection, actor):
             native = [native_permission_mapping(row) for row in frappe.get_meta(parent).permissions]
             if locked != _acl_projection(native, native_roles):
                 return False
-            base_grants = [(read, create) for _, level, _, read, create, *_ in locked if level == 0]
-            if not any(read for read, _ in base_grants) or (
-                parent == "Healthcare Practitioner" and not any(create for _, create in base_grants)
-            ):
-                return False
+            # Department Read can come from a share. Final native document
+            # permission decides it for the exact target; shares cannot grant Create.
+            if parent == "Healthcare Practitioner":
+                base_grants = [(read, create) for _, level, _, read, create, *_ in locked if level == 0]
+                if not any(read for read, _ in base_grants) or not any(create for _, create in base_grants):
+                    return False
         if frappe.db._conn is not connection:
             return False
         # Pinned native permission cache is request-local and ownership-keyed.
