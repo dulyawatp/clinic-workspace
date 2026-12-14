@@ -45,11 +45,11 @@ def _lock_index(cursor, table, column):
     raise ValueError("staff evidence index unavailable")
 
 
-def _parent_rows(cursor, table, index, parent, fields, extra="", params=(), *, field_params=()):
+def _parent_rows(cursor, table, index, parent, fields, *, field_params=()):
     cursor.execute(
         f"SELECT {fields} FROM {_quoted(table)} FORCE INDEX ({index}) "
-        f"WHERE parent = %s{extra} LIMIT {_MAX_PARENT_ROWS + 1} LOCK IN SHARE MODE",
-        (*field_params, parent, *params),
+        f"WHERE parent = %s LIMIT {_MAX_PARENT_ROWS + 1} LOCK IN SHARE MODE",
+        (*field_params, parent),
     )
     rows = _fetch_dicts(cursor)
     if len(rows) > _MAX_PARENT_ROWS or any(row["parent"] != parent for row in rows):
@@ -98,11 +98,22 @@ def _lock_evidence(connection, actor, native_roles, assigned, tables):
             return None
         role_grants = _parent_rows(
             cursor, grants, _lock_index(cursor, grants, "parent"), actor,
-            "parent, parenttype, parentfield, role", " AND parenttype = %s", ("User",),
+            "parent, parenttype, parentfield, role, parenttype = %s AS user_grant",
+            field_params=("User",),
         )
-        if any(row["parenttype"] != "User" or row["parentfield"] != "roles" for row in role_grants):
-            return None
-        if _role_set([row["role"] for row in role_grants]) != native_roles - _IMPLICIT_ROLES:
+        # Cap the complete indexed parent range before classifying User rows.
+        # The SQL comparison preserves native collation without hiding rows
+        # from the cap; ambiguous variants of User do not count as evidence.
+        actor_grants = []
+        for row in role_grants:
+            user_grant = row["user_grant"]
+            if user_grant not in (0, 1) or (user_grant == 1) != (row["parenttype"] == "User"):
+                return None
+            if user_grant:
+                if row["parentfield"] != "roles":
+                    return None
+                actor_grants.append(row["role"])
+        if _role_set(actor_grants) != native_roles - _IMPLICIT_ROLES:
             return None
         names = tuple(sorted((native_roles - _IMPLICIT_ROLES) | assigned))
         role_key = _lock_index(cursor, roles, "name")
@@ -166,10 +177,12 @@ def staff_creation_current(gateway, connection, actor, assigned_roles, *, tables
             native = [native_permission_mapping(row) for row in frappe.get_meta(parent).permissions]
             if locked != _acl_projection(native, native_roles):
                 return False
-            # A cached or shared read must not substitute for a current native
-            # role grant. Actual document, field and hook checks still run.
+            # Native create is not owner-gated. The new User is owned by the
+            # caller; native readback still checks ownership and all other
+            # read restrictions. Do not extend owner-only evidence to Role
+            # or Company, which are existing documents.
             base_grants = [(read, create) for _, level, owner, read, create, *_ in locked
-                           if level == 0 and owner == 0]
+                           if level == 0 and (parent == "User" or owner == 0)]
             if not any(read for read, _ in base_grants) or (
                 parent == "User" and not any(create for _, create in base_grants)
             ):

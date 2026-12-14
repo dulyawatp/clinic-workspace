@@ -219,7 +219,16 @@ class CurrentStaffEvidence:
             if table == "tabUser":
                 self.rows = [self.accounts[params[0]]] if params[0] in self.accounts else []
             elif table == "tabHas Role":
-                self.rows = self.grants.get(params[0], [])
+                if "AND parenttype = %s" in sql:
+                    parent, parenttype = params
+                    rows = [row for row in self.grants.get(parent, [])
+                            if row["parenttype"].casefold() == parenttype.casefold()]
+                else:
+                    rows = self.grants.get(params[-1], [])
+                if "AS user_grant" in sql:
+                    rows = [{**row, "user_grant": int(row["parenttype"].casefold() == params[0].casefold())}
+                            for row in rows]
+                self.rows = rows[:int(re.search(r"LIMIT (\d+)", sql)[1])]
             elif table == "tabRole":
                 self.rows = [self.role_docs[name] for name in params if name in self.role_docs]
             else:
@@ -753,7 +762,8 @@ def native_create(delegated_create, stock_create_sources, monkeypatch):
         def insert():
             calls.append("insert")
             f.documents[("User", user)] = dict(
-                doctype, name=user, roles=[SimpleNamespace(**row) for row in doctype["roles"]]
+                doctype, name=user, owner=f.session.user,
+                roles=[SimpleNamespace(**row) for row in doctype["roles"]]
                 + [SimpleNamespace(role=role) for role in getattr(f, "extra_insert_roles", ())],
             )
 
@@ -771,7 +781,7 @@ def native_create(delegated_create, stock_create_sources, monkeypatch):
 
 
 @pytest.mark.parametrize("issue", [
-    "revoked actor grant", "extra actor grant", "wrong parent field", "disabled actor",
+    "revoked actor grant", "extra actor grant", "wrong parent field", "noncanonical User row", "disabled actor",
     "missing role", "disabled role", "changed role domain", "stale create ACL",
     "changed delegation", "malformed standard ACL", "missing index", "lock failure",
     "escalating candidate", "prefix index", "non-InnoDB", "wrong transaction",
@@ -791,6 +801,8 @@ def test_native_writer_denies_drift_in_current_transaction(native_create, cashie
         current.grants[actor].append({**current.grants[actor][0], "role": "Additional Role"})
     elif issue == "wrong parent field":
         current.grants[actor][0]["parentfield"] = "role_profiles"
+    elif issue == "noncanonical User row":
+        current.grants[actor].append({**current.grants[actor][0], "parenttype": "user"})
     elif issue == "disabled actor":
         current.accounts[actor]["enabled"] = 0
     elif issue == "missing role":
@@ -826,6 +838,74 @@ def test_native_writer_denies_drift_in_current_transaction(native_create, cashie
             body, actor, sid=f.session.sid, strict_roles=("Clinic Cashier",) if cashier else None,
         ))
     assert calls == [("native permission", "create")]
+
+
+@pytest.mark.parametrize("cashier", [False, True])
+@pytest.mark.parametrize("denial", [None, "create", "read", "role fields", "Role", "Company"])
+def test_native_writer_corroborates_owner_only_user_acl_without_bypassing_native_checks(
+    native_create, cashier, denial,
+):
+    value, body, calls, mutate = native_create
+    f = value.frappe
+    actor = f.session.user
+    body["roles"] = ["Clinic Cashier" if cashier else "Clinic Reception"]
+    current = f.db._conn
+    current.standard["User"][0]["if_owner"] = 1
+    f.meta["User"].permissions[0]["if_owner"] = 1
+    if denial != "create":
+        grant(f, "User", "create", doc=body["email"])
+    if denial == "read":
+        f.permission_rows.remove(("User", "read", body["email"], None))
+    elif denial == "role fields":
+        f.meta["User"].access[("write", None)] = (0,)
+    elif denial in ("Role", "Company"):
+        current.standard[denial][0]["if_owner"] = 1
+        f.meta[denial].permissions[0]["if_owner"] = 1
+
+    def operation():
+        return value.owner_staff_create(
+            body, actor, sid=f.session.sid, strict_roles=("Clinic Cashier",) if cashier else None,
+        )
+
+    if denial is None:
+        assert mutate(operation)["roles"] == body["roles"]
+        assert f.documents[("User", body["email"])]["owner"] == actor
+        assert calls == [("native permission", "create"), "insert", "commit"]
+    elif denial == "read":
+        assert mutate(operation) == {"code": "WRITE_UNCERTAIN"}
+        assert calls == [("native permission", "create"), "insert", "rollback"]
+    else:
+        with pytest.raises(PermissionError):
+            mutate(operation)
+        assert calls == [("native permission", "create")]
+
+
+@pytest.mark.parametrize("cashier", [False, True])
+@pytest.mark.parametrize("profile_rows", [1, 255, 256])
+def test_native_writer_caps_complete_shared_has_role_parent_range(native_create, cashier, profile_rows):
+    value, body, calls, mutate = native_create
+    f = value.frappe
+    current = f.db._conn
+    actor = f.session.user
+    current.grants[actor].extend({
+        "parent": actor, "parenttype": "Role Profile",
+        "parentfield": "roles", "role": f"Profile Role {number}",
+    } for number in range(profile_rows))
+    body["roles"] = ["Clinic Cashier" if cashier else "Clinic Reception"]
+    grant(f, "User", "create", doc=body["email"])
+
+    def operation():
+        return value.owner_staff_create(
+            body, actor, sid=f.session.sid, strict_roles=("Clinic Cashier",) if cashier else None,
+        )
+
+    if profile_rows < 256:
+        assert mutate(operation)["roles"] == body["roles"]
+        assert calls == [("native permission", "create"), "insert", "commit"]
+    else:
+        with pytest.raises(PermissionError):
+            mutate(operation)
+        assert calls == [("native permission", "create")]
 
 
 def test_native_writer_matches_complete_custom_acl_override(native_create):
