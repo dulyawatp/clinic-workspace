@@ -46,11 +46,13 @@ def _draft_values(first, last, department):
 def _native_draft_create_allowed(gateway, actor, values):
     def probe():
         frappe = gateway.frappe
-        # Native insert checks Create after assigning owner and before assigning name.
+        # Match native insert's in-memory defaults before Create, without naming or saving.
         draft = frappe.get_doc({**values, "owner": actor, "__islocal": True})
+        draft._set_defaults()
         return (
             getattr(draft, "name", None) is None
             and draft.owner == actor
+            and all(getattr(draft, key, None) == value for key, value in values.items())
             and frappe.has_permission(
                 "Healthcare Practitioner", "create", doc=draft, user=actor,
             ) is True

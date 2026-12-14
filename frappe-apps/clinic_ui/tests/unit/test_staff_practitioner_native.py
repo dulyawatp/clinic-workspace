@@ -53,6 +53,10 @@ def enrolled_practitioner(monkeypatch):
     f.lists = []
     f.draft_probes = []
     f.draft_denied_departments = set()
+    f.draft_defaults = {}
+    f.default_attempts = []
+    f.allowed_draft_currencies = None
+    f.default_init_failed = False
 
     def native_list(doctype, filters=None, **kwargs):
         assert doctype in {"Company", DEPARTMENT, PRACTITIONER}
@@ -67,12 +71,26 @@ def enrolled_practitioner(monkeypatch):
             return get_doc(doctype, name)
         doc = SimpleNamespace(**doctype)
 
+        def set_defaults():
+            f.default_attempts.append(f.draft_defaults.get("default_currency"))
+            if f.default_init_failed:
+                f.local.response["_server_messages"] = ["private default diagnostic"]
+                raise RuntimeError("Defaults unavailable")
+            for key, value in f.draft_defaults.items():
+                if getattr(doc, key, None) is None:
+                    setattr(doc, key, value)
+
         def insert(*, set_name):
+            set_defaults()
+            currency = getattr(doc, "default_currency", None)
+            if f.allowed_draft_currencies is not None and currency not in f.allowed_draft_currencies:
+                raise PermissionError("Native strict Currency permission denied")
             doc.name = set_name
             f.inserts.append((f.session.user, doctype))
             f.documents[(PRACTITIONER, doc.name)] = {**doctype, "name": doc.name, "modified": "v2"}
             grant(f, PRACTITIONER, "read", doc=doc.name)
 
+        doc._set_defaults = set_defaults
         doc.insert = insert
         return doc
 
@@ -86,7 +104,11 @@ def enrolled_practitioner(monkeypatch):
             f.draft_probes.append((doc.department, doc.first_name, doc.last_name))
             f.local.response["_server_messages"] = ["private draft permission diagnostic"]
             f.local.message_log = ["private permission diagnostic"]
-            return doc.department not in f.draft_denied_departments
+            return (
+                doc.department not in f.draft_denied_departments
+                and (f.allowed_draft_currencies is None
+                     or getattr(doc, "default_currency", None) in f.allowed_draft_currencies)
+            )
         return native_permission(doctype, ptype, getattr(doc, "name", doc), **kwargs)
 
     f.permissions.has_permission = f.has_permission = has_permission
@@ -350,6 +372,39 @@ def test_native_draft_denial_disables_discovery_without_hiding_readable_drafts(e
     assert f.inserts == []
     assert "_server_messages" not in f.local.response
     assert not getattr(f.local, "message_log", None)
+
+
+@pytest.mark.parametrize("default, can_create", [
+    ("THB", True), ("USD", False), (None, False), ("unknown", False),
+])
+def test_draft_probe_checks_native_currency_default_before_create(enrolled_practitioner, default, can_create):
+    value = enrolled_practitioner
+    f = value.frappe
+    f.allowed_draft_currencies = {"THB"}
+    f.draft_defaults = {"default_currency": default, "department": "Not submitted",
+                        "first_name": "Not submitted", "last_name": "Not submitted"}
+    f.default_init_failed = default == "unknown"
+    assert session.bootstrap(value, workspace="REC")["staffActions"] == (
+        ["practitioner"] if can_create else []
+    )
+    lookup = owner_doctor_profile.lookup(value)
+    assert lookup["canCreate"] is can_create
+    assert lookup["practitioners"][0]["name"] == "Draft-1"
+    assert f.default_attempts == [default, default]
+    assert len(f.draft_probes) == (0 if default == "unknown" else 2)
+    assert f.inserts == []
+    assert "_server_messages" not in f.local.response
+    body = {**BODY, "lastName": ""}
+    if can_create:
+        assert owner_doctor_profile.create(value, body, "csrf")["displayName"] == "Ada"
+        assert len(f.inserts) == 1
+        assert f.inserts[0][1]["department"] == "Dept-1"
+        assert f.draft_probes[-1] == ("Dept-1", "Ada", "")
+    else:
+        with pytest.raises(PermissionError):
+            owner_doctor_profile.create(value, body, "csrf")
+        assert f.inserts == []
+    assert "_server_messages" not in f.local.response
 
 
 def test_discovery_finds_later_usable_department_but_checks_exact_submission(enrolled_practitioner):
