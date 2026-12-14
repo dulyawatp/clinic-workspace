@@ -548,6 +548,15 @@ def bootstrap(gateway, workspace=None):
                 ),
             )
             result["eligibleWorkspaces"] = eligible
+            from clinic_ui.endpoints import owner_staff
+            from clinic_ui.runtime import staff_access
+            result["staffActions"] = (
+                ["list"] if (
+                    owner_staff.legacy_directory_allowed(
+                        gateway, view, role, require_headers=False
+                    ) or staff_access.directory_read_allowed(gateway, view)
+                ) else []
+            )
             if write_payment_receive:
                 result["paymentSettlement"] = "full_balance_v1"
             return result

@@ -1,7 +1,9 @@
 """Production-only, permission-filtered Owner staff list."""
 
 from clinic_ui.core import owner_staff_contract as contract
+from clinic_ui.core.policy import SUPPORTED_ROLE_CODES
 from clinic_ui.endpoints import production_read
+from clinic_ui.runtime import staff_access
 
 ROLE_ASSIGNMENT_CAPABILITY = "write.owner.staff.role_assignment"
 
@@ -538,31 +540,57 @@ def _number(value, maximum):
     return number if 0 <= number <= maximum else None
 
 
+def legacy_directory_allowed(gateway, view, role, *, require_headers):
+    """The unchanged legacy gate, never an implication of native list access."""
+    try:
+        if role != "MGR":
+            return False
+        if require_headers:
+            headers = gateway.frappe.local.request.headers
+            if (headers.get("X-Clinic-Workspace") != "MGR"
+                    or not headers.get("X-Clinic-Session-Epoch")):
+                return False
+        fresh = gateway.fresh_user_roles(view.user)
+        return (
+            isinstance(fresh, tuple) and "System Manager" in fresh
+            and gateway.native_doctype_can_read("User") is True
+        )
+    except Exception:
+        return False
+
+
 def list_staff(gateway, start=0, page_size=25):
-    production = production_read.authorize_if_selected(gateway, contract.OWNER_ROLE_CODES)
+    production = production_read.authorize_if_selected(
+        gateway, SUPPORTED_ROLE_CODES, strict_selection=True
+    )
     if production is None:
         gateway.deny()
     settings, view, role = production
-    # Require explicit workspace context even when MGR is the sole eligible role.
-    try:
-        headers = gateway.frappe.local.request.headers
-        if headers.get("X-Clinic-Workspace") != "MGR" or not headers.get("X-Clinic-Session-Epoch"):
-            gateway.deny()
-        fresh = gateway.fresh_user_roles(view.user)
-        if role != "MGR" or not isinstance(fresh, tuple) or "System Manager" not in fresh:
-            gateway.deny()
-    except Exception:
+    # The legacy writer projection remains available only through all its
+    # original gates. It never follows from independent directory read.
+    legacy = legacy_directory_allowed(gateway, view, role, require_headers=True)
+    if not legacy and not staff_access.directory_read_allowed(gateway, view):
         gateway.deny()
     start = _number(start, contract.MAX_START)
     page_size = _number(page_size, contract.MAX_PAGE_SIZE)
     if start is None or page_size is None or page_size == 0:
         return gateway.respond_write(422, {"code": "VALIDATION"})
-    if gateway.native_doctype_can_read("User") is not True:
-        gateway.deny()
     role_map = settings.as_role_map()
-    result = gateway.owner_staff_list(start, page_size, role_map, view.user)
+    if legacy:
+        result = gateway.owner_staff_list(start, page_size, role_map, view.user)
+    else:
+        result = gateway.owner_staff_list(start, page_size, role_map, view.user, read_only=True)
     if result is None:
         gateway.deny()
+    if not legacy:
+        if not isinstance(result, dict) or not isinstance(result.get("staff"), list):
+            gateway.deny()
+        if any(not isinstance(row, dict) for row in result["staff"]):
+            gateway.deny()
+        response = {key: result[key] for key in ("staff", "start", "pageSize", "hasMore")
+                    if key in result}
+        response["staff"] = [dict(row, editable=False) for row in result["staff"]]
+        return response
     if isinstance(result, dict):
         response = dict(result)
         existing = response.get("capabilities")
@@ -576,7 +604,7 @@ def list_staff(gateway, start=0, page_size=25):
             )
             enabled = (
                 callable(readiness)
-                and readiness(view.user, "MGR", role_map) is True
+                and readiness(view.user, role, role_map) is True
             )
         except Exception:
             enabled = False

@@ -6,6 +6,43 @@ _DIRECTORY_FIELDS = (
 _PROFILE_FIELDS = {"first_name", "last_name"}
 
 
+def directory_company_scoped(gateway):
+    """Allow unscoped User records only on a provably single-company site."""
+    try:
+        frappe = gateway.frappe
+        count = frappe.db.count("Company", {"is_group": 0})
+        if type(count) is not int or count != 1:
+            return False
+        if not gateway._fields_readable(frappe.get_meta("Company"), ("is_group",)):
+            return False
+        rows = frappe.get_list(
+            "Company", filters={"is_group": 0}, fields=["name"], page_length=2,
+        )
+        if (not isinstance(rows, (list, tuple)) or len(rows) != 1
+                or not isinstance(rows[0].name, str) or not rows[0].name):
+            return False
+        doc = frappe.get_doc("Company", rows[0].name)
+        doc.check_permission("read")
+        return doc.name == rows[0].name and doc.is_group == 0
+    except Exception:
+        return False
+
+
+def directory_read_allowed(gateway, view):
+    try:
+        return (
+            gateway.frappe.session.user == view.user
+            and gateway.frappe.session.sid == view.sid
+            and staff_allowed(gateway, "list", fields=_DIRECTORY_FIELDS)
+            and gateway._staff_fields_authorized(
+                "User", "read", ("role_profiles",), user=view.user
+            )
+            and directory_company_scoped(gateway)
+        ) is True
+    except Exception:
+        return False
+
+
 def staff_allowed(gateway, action: str, *, target=None, fields=(), roles=()) -> bool:
     """Authorize discovery or a specifically evidenced native operation."""
     if action not in {"list", "create", "edit", "roles", "activation", "reset",

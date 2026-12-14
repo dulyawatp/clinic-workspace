@@ -12293,8 +12293,71 @@ class Gateway(OwnerAssignmentGatewayMixin):
             raise ClinicalMasterWriteUncertain() from exc
         return {"name": saved.name}
 
-    def owner_staff_list(self, start, page_size, role_map, actor):
+    def _staff_read_only_list(self, start, page_size, role_map, actor):
+        """Project only ordinary clinic users; pagination counts projected rows."""
+        try:
+            if not self._fields_readable(
+                self.frappe.get_meta("User"),
+                ("full_name", "enabled", "user_type", "role_profile_name", "role_profiles", "roles"),
+            ) or not self._fields_readable(
+                self.frappe.get_meta("Has Role"), ("role",), parenttype="User"
+            ):
+                return None
+            rows = []
+            offset = 0
+            qualified = 0
+            while offset < 10000:
+                names = self.frappe.get_list(
+                    "User", fields=["name"], order_by="name asc",
+                    limit_start=offset, limit_page_length=100,
+                )
+                if not isinstance(names, (tuple, list)) or len(names) > 100:
+                    return None
+                for entry in names:
+                    name = entry.get("name")
+                    if not isinstance(name, str) or not name or len(name) > 140:
+                        return None
+                    doc = self.frappe.get_doc("User", name)
+                    doc.check_permission("read")
+                    if doc.name != name:
+                        return None
+                    roles = [getattr(child, "role", None) for child in doc.roles or ()]
+                    if any(not isinstance(role, str) or not role for role in roles):
+                        return None
+                    codes = sorted(code for code, mapped in role_map.items()
+                                   if set(roles).intersection(mapped))
+                    if (name in (actor, "Administrator", "Guest")
+                            or doc.user_type != "System User" or doc.role_profile_name or doc.role_profiles
+                            or not codes or set(codes).intersection({"MGR", "ADM"})
+                            or any("admin" in r.casefold() or "manager" in r.casefold()
+                                   for r in roles)):
+                        continue
+                    if qualified >= start:
+                        display = doc.full_name or name
+                        if not is_valid_text(display, 140):
+                            return None
+                        rows.append({
+                            "userId": name, "displayName": display,
+                            "enabled": bool(doc.enabled), "roles": codes,
+                            "editable": False, "protectedReason": "staff_controls_unavailable",
+                            "onboardingStatus": None, "version": str(doc.modified),
+                        })
+                        if len(rows) > page_size:
+                            return {"staff": rows[:page_size], "start": start,
+                                    "pageSize": page_size, "hasMore": True}
+                    qualified += 1
+                offset += len(names)
+                if len(names) < 100:
+                    return {"staff": rows, "start": start, "pageSize": page_size,
+                            "hasMore": False}
+            return None
+        except Exception:
+            return None
+
+    def owner_staff_list(self, start, page_size, role_map, actor, *, read_only=False):
         """List native Users under current permissions; never return raw documents."""
+        if read_only:
+            return self._staff_read_only_list(start, page_size, role_map, actor)
         try:
             meta = self.frappe.get_meta("User")
             role_meta = self.frappe.get_meta("Has Role")
