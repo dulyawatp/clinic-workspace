@@ -3655,6 +3655,62 @@ class Gateway(OwnerAssignmentGatewayMixin):
         except Exception:
             return False
 
+    def _staff_active_actor(self):
+        """Require the current signed-in principal to be an active System User."""
+        try:
+            actor = self.frappe.session.user
+            sid = self.frappe.session.sid
+            if not isinstance(actor, str) or not actor or actor == "Guest":
+                return False
+            if not isinstance(sid, str) or not sid:
+                return False
+            account = self.frappe.db.get_value(
+                "User", actor, ["name", "enabled", "user_type"],
+                as_dict=True, cache=False,
+            )
+            return bool(
+                account and account.get("name") == actor
+                and account.get("enabled") == 1
+                and account.get("user_type") == "System User"
+            )
+        except Exception:
+            return False
+
+    def _staff_fields_authorized(self, doctype, permission, fields, *, user, parenttype=None):
+        """Check native doctype and permlevel authority for every requested field."""
+        try:
+            if not self.frappe.has_permission(
+                doctype, ptype=permission, user=user, parent_doctype=parenttype
+            ):
+                return False
+            if not fields:
+                return True
+            meta = self.frappe.get_meta(doctype)
+            if permission == "read":
+                return self._fields_readable(meta, fields, parenttype=parenttype)
+            levels = set(meta.get_permlevel_access(
+                permission, parenttype=parenttype, user=user
+            ))
+            for field in fields:
+                definition = meta.get_field(field)
+                if definition is None or definition.permlevel not in levels:
+                    return False
+            return True
+        except Exception:
+            return False
+
+    def staff_target(self, doctype, target):
+        """Confirm a requested document under its native read permission."""
+        try:
+            actor = self.frappe.session.user
+            if doctype == "User" and (target in ("Administrator", "Guest") or target == actor):
+                return False
+            doc = self.frappe.get_doc(doctype, target)
+            doc.check_permission("read")
+            return doc.name == target
+        except Exception:
+            return False
+
     def reset_native_read_snapshot(self):
         """Restart the native transaction so later locks read current rows."""
 
