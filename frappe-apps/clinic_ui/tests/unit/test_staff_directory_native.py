@@ -182,6 +182,9 @@ def test_real_production_gate_rejects_missing_stale_and_other_workspace_headers(
         "REC": ["Reception"], "DOC": ["Doctor"],
     })
     g.current_session = session_view(roles=("Reception",))
+    g.frappe.session = NS(user=g.current_session.user, sid=g.current_session.sid)
+    g._staff_active_actor = Mock(return_value=True)
+    g.frappe.has_permission = Mock(return_value=False)
     g.fresh_user_roles = Mock(return_value=("Reception",))
     g.staff_directory_preflight = Mock(return_value=object())
     g.owner_staff_list = Mock(return_value={"staff": []})
@@ -200,6 +203,40 @@ def test_real_production_gate_rejects_missing_stale_and_other_workspace_headers(
         assert owner_staff.list_staff(g) == {"staff": []}
         with pytest.raises(Denied):
             owner_staff.create_options(g)
+    g.frappe.has_permission.assert_called_once_with(
+        "User", ptype="create", user=g.current_session.user,
+    )
+
+
+@pytest.mark.parametrize("session_state", ["missing", "no user", "no sid", "wrong user", "wrong sid"])
+@pytest.mark.parametrize("create", [owner_staff.create_staff, owner_staff.create_cashier])
+def test_create_denies_unbound_native_session_before_write(session_state, create):
+    g = production_gateway(clinic_ui_production_role_map={"REC": ["Reception"]})
+    view = session_view(roles=("Reception",))
+    g.current_session = view
+    g.fresh_user_roles = Mock(return_value=("Reception",))
+    g.csrf_token_valid = Mock(return_value=True)
+    g.owner_staff_create = Mock()
+    request = g.frappe.local.request
+    request.cookies = {"sid": view.sid}
+    request.headers = {
+        "X-Clinic-Workspace": "REC",
+        "X-Clinic-Session-Epoch": session_epoch(SECRET.encode(), g.site, view.sid),
+    }
+    if session_state != "missing":
+        g.frappe.session = NS()
+        if session_state != "no user":
+            g.frappe.session.user = "other@example.test" if session_state == "wrong user" else view.user
+        if session_state != "no sid":
+            g.frappe.session.sid = "other-sid" if session_state == "wrong sid" else view.sid
+    body = {"email": "staff@example.test", "firstName": "New", "lastName": "Staff"}
+    if create is owner_staff.create_staff:
+        body["roles"] = ["Reception"]
+    with patch.object(production_enrollment, "verify_production_enrollment", return_value=True):
+        with pytest.raises(Denied):
+            create(g, body, "csrf")
+    g.csrf_token_valid.assert_not_called()
+    g.owner_staff_create.assert_not_called()
 
 
 def test_read_only_projection_fails_closed_on_document_permission_error():

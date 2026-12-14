@@ -41,9 +41,10 @@ def _create_gate(gateway, csrf=None, *, write=False):
     if production is None:
         gateway.deny()
     settings, view, _ = production
+    native_session = getattr(gateway.frappe, "session", None)
     if (
-        gateway.frappe.session.user != view.user
-        or gateway.frappe.session.sid != view.sid
+        getattr(native_session, "user", None) != view.user
+        or getattr(native_session, "sid", None) != view.sid
         or (write and not gateway.csrf_token_valid(csrf))
         or not staff_access.staff_allowed(gateway, "create")
     ):
