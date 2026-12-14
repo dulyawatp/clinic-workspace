@@ -64,6 +64,16 @@ def _validate_procedures(clinical):
         raise LinkedEncounterError("invalid procedures")
 
 
+def _validate_lab_tests(clinical):
+    if "lab_tests" not in clinical:
+        return
+    values = clinical["lab_tests"]
+    if (not isinstance(values, list) or len(values) > 100
+            or any(not isinstance(value, str) or not is_valid_identifier(value)
+                   or value != value.strip() for value in values)):
+        raise LinkedEncounterError("invalid lab tests")
+
+
 def _validate_note_operation(clinical):
     if "note" not in clinical:
         return
@@ -95,6 +105,22 @@ def procedure_choices(gateway, appointment_ref, search=""):
     return gateway.procedure_choices(context, search)
 
 
+def lab_choices(gateway, appointment_ref, search=""):
+    if not isinstance(search, str) or len(search) > 100 or search != search.strip():
+        raise LinkedEncounterError("invalid lab search")
+    production = production_read.authorize_if_selected(
+        gateway, frozenset({"DOC"}), strict_selection=True
+    )
+    if production is None:
+        gateway.deny()
+    from clinic_ui.runtime.production_linked import read_context
+    appointment_ref = _ref(appointment_ref)
+    if appointment_ref != appointment_ref.strip():
+        raise LinkedEncounterError("invalid appointment reference")
+    context, _patient_ref = read_context(gateway, appointment_ref, production[1].user)
+    return gateway.lab_choices(context, search)
+
+
 def open_for_appointment(gateway, appointment_ref, note_offset=0):
     production = production_read.authorize_if_selected(gateway, frozenset({"DOC"}))
     if isinstance(note_offset, bool) or not isinstance(note_offset, (int, str)):
@@ -116,7 +142,7 @@ def open_for_appointment(gateway, appointment_ref, note_offset=0):
         not isinstance(encounter, dict) or encounter.get("docstatus") not in (0, 1)
     ):
         raise LinkedEncounterError("linked visit unavailable")
-    result = gateway.linked_project(context, encounter, note_offset)
+    result = gateway.linked_project(context, encounter, note_offset, include_labs=True)
     if (
         not isinstance(result, dict)
         or not isinstance(result.get("context"), dict)
@@ -259,7 +285,13 @@ def charge_detail_for_appointment(gateway, appointment_ref):
 
 
 def save_linked(gateway, payload):
-    production = production_read.authorize_if_selected(gateway, frozenset({"DOC"}))
+    clinical_payload = payload.get("clinical") if isinstance(payload, dict) else None
+    strict_lab_selection = (
+        isinstance(clinical_payload, dict) and "lab_tests" in clinical_payload
+    )
+    production = production_read.authorize_if_selected(
+        gateway, frozenset({"DOC"}), strict_selection=strict_lab_selection
+    )
     if production is not None and gateway.setting("clinic_ui_production_linked_draft_enabled") is not True:
         gateway.deny()
     if not isinstance(payload, dict) or set(payload) != {"appointment_ref", "expected_version", "clinical"}:
@@ -269,13 +301,14 @@ def save_linked(gateway, payload):
         appointment_ref = _ref(payload["appointment_ref"])
         if appointment_ref != appointment_ref.strip():
             raise LinkedEncounterError("invalid appointment reference")
-        if not isinstance(clinical, dict) or not set(clinical) <= {"symptoms", "diagnoses", "note", "medications", "procedures"}:
+        if not isinstance(clinical, dict) or not set(clinical) <= {"symptoms", "diagnoses", "note", "medications", "procedures", "lab_tests"}:
             raise LinkedEncounterError("invalid clinical payload")
         _validate_medication_operations(clinical)
         _validate_procedures(clinical)
+        _validate_lab_tests(clinical)
         _validate_note_operation(clinical)
         for key, values in clinical.items():
-            if key in ("medications", "procedures", "note"):
+            if key in ("medications", "procedures", "lab_tests", "note"):
                 continue
             if not isinstance(values, list) or any(
                 not isinstance(value, str) or not is_valid_identifier(value) for value in values

@@ -183,16 +183,11 @@ class ReuseGateTests(unittest.TestCase):
         gateway.site = "site"
         gateway.deny.side_effect = Denied
         gateway.setting.side_effect = lambda key: {
-            "clinic_ui_owner_doctor_finish_enabled": True,
-            "clinic_ui_owner_doctor_finish_site": "site",
             "clinic_ui_owner_doctor_finish_hooks_reviewed_site": "site",
-            "clinic_ui_owner_doctor_finish_company": "company",
-            "clinic_ui_owner_doctor_finish_role": "Doctor",
             "clinic_ui_owner_doctor_finish_reuse_enabled": True,
             "clinic_ui_owner_doctor_finish_reuse_site": "site",
             "clinic_ui_owner_doctor_finish_reuse_hooks_reviewed_site": "site",
         }.get(key)
-        gateway.fresh_user_roles.return_value = ("System Manager",)
         gateway.owner_staff_create_authorized.return_value = True
         gateway._fields_readable.return_value = True
         gateway.frappe.local.request.headers = {"X-Clinic-Workspace": "MGR", "X-Clinic-Session-Epoch": "epoch"}
@@ -203,8 +198,9 @@ class ReuseGateTests(unittest.TestCase):
         settings = mock.Mock()
         settings.as_role_map.return_value = {"DOC": ("Doctor",)}
         view = SimpleNamespace(user="owner")
-        with mock.patch.object(finish.production_read, "authorize_if_selected",
-                               return_value=(settings, view, "MGR")), \
+        with mock.patch.object(finish.owner_doctor_access, "owner_context",
+                               return_value=(settings, view, {"DOC": ("Doctor",)})), \
+                mock.patch.object(finish.owner_doctor_access, "company", return_value="company"), \
                 mock.patch.object(finish.doctor_hours, "check_field_authority") as fields, \
                 mock.patch.object(finish.doctor_hours, "_check_fields"), \
                 mock.patch.object(finish.owner_doctor_profile, "check_field_authority"):
@@ -232,11 +228,7 @@ class ReuseGateTests(unittest.TestCase):
         gateway.site = "site"
         gateway.deny.side_effect = Denied
         gateway.setting.side_effect = lambda key: {
-            "clinic_ui_owner_doctor_finish_enabled": True,
-            "clinic_ui_owner_doctor_finish_site": "site",
             "clinic_ui_owner_doctor_finish_hooks_reviewed_site": "site",
-            "clinic_ui_owner_doctor_finish_company": "company",
-            "clinic_ui_owner_doctor_finish_role": "Doctor",
         }.get(key)
         with self.assertRaises(Denied):
             finish._gate(gateway, reuse=True)

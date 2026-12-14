@@ -236,11 +236,19 @@ class ProductionOpenTest(unittest.TestCase):
         self.ref = production_patient_ref.encode(REF_KEY, "client.example", "PAT-1", datetime(2025, 1, 1))
         self.gateway._production_encounter_patient_ref = Mock(return_value=self.ref)
         self.gateway.linked_find = Mock(return_value={"id": "ENC-1", "modified": "v1", "docstatus": 0})
-        self.gateway.linked_project = Mock(side_effect=lambda context, encounter, offset: {
-            "context": {k: v for k, v in context.items() if not k.startswith("_")},
-            "encounter": encounter, "notes": {"state": "unavailable"},
-            "medications": {"state": "unavailable"},
-        })
+        def project(context, encounter, offset=0, *, include_labs=False):
+            result = {
+                "context": {k: v for k, v in context.items() if not k.startswith("_")},
+                "encounter": encounter, "notes": {"state": "unavailable"},
+                "medications": {"state": "unavailable"},
+            }
+            if include_labs:
+                result["lab_tests"] = {
+                    "state": "available", "items": [], "complete": True,
+                }
+            return result
+
+        self.gateway.linked_project = Mock(side_effect=project)
         self.witness = Mock(return_value=True)
         state = types.ModuleType("clinic_photos.visit.state")
         state.has_checkin_witness = self.witness
@@ -261,6 +269,10 @@ class ProductionOpenTest(unittest.TestCase):
         self.assertNotIn("PAT-1", repr(result))
         self.assertEqual(result["notes"]["state"], "unavailable")
         self.assertEqual(result["medications"]["state"], "unavailable")
+        self.assertEqual(result["lab_tests"]["state"], "available")
+        self.gateway.linked_project.assert_called_once_with(
+            self.context, self.gateway.linked_find.return_value, 0, include_labs=True
+        )
         self.gateway.linked_resolve.assert_not_called()
         self.witness.assert_called_once_with("APT-1", "PAT-1")
     def test_charge_detail_uses_same_witness_and_exact_linked_projection(self):
@@ -365,7 +377,8 @@ class LinkedContextProjectionTest(unittest.TestCase):
         self.assertEqual(result["context"]["patient"], "opaque")
         self.assertNotIn("PAT-1", repr(result))
         gateway._linked_project_doc.assert_called_once_with(
-            context, {"id": "ENC-1", "modified": "v1", "docstatus": 0}, doc
+            context, {"id": "ENC-1", "modified": "v1", "docstatus": 0}, doc,
+            include_labs=True,
         )
         gateway.linked_project.assert_not_called()
 

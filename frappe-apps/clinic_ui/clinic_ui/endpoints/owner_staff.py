@@ -3,6 +3,15 @@
 from clinic_ui.core import owner_staff_contract as contract
 from clinic_ui.endpoints import production_read
 
+ROLE_ASSIGNMENT_CAPABILITY = "write.owner.staff.role_assignment"
+
+
+class RoleAssignmentWriteUncertain(Exception):
+    """Escalate a possibly committed assignment to the Frappe request boundary."""
+
+    http_status_code = 409
+    safe_code = "WRITE_UNCERTAIN"
+
 
 def _role_gate(gateway, csrf=None, write=False, create=False):
     production = production_read.authorize_if_selected(gateway, contract.OWNER_ROLE_CODES)
@@ -41,6 +50,75 @@ def create_staff(gateway, body, csrf):
     ):
         return gateway.respond_write(422, {"code": "VALIDATION"})
     return gateway.owner_staff_create(body, view.user)
+
+
+def cashier_create_options(gateway):
+    """Offer one dedicated role only after live, site-bound native attestation."""
+    _, _, role_map, choices = _assignment_gate(gateway)
+    if choices is None:
+        return _assignment_unavailable(gateway)
+    role = gateway.owner_cashier_create_role(role_map)
+    if role != "Clinic Cashier":
+        return _assignment_unavailable(gateway)
+    return {"choices": [{"role": role, "label": role}]}
+
+
+def create_cashier(gateway, body, csrf):
+    """Create a new cashier without accepting a role or invitation from the client."""
+    _, view, role_map, choices = _assignment_gate(
+        gateway, csrf, write=True
+    )
+    if choices is None:
+        return _assignment_unavailable(gateway)
+    if (
+        not isinstance(body, dict)
+        or set(body) != {"email", "firstName", "lastName"}
+        or any(
+            not isinstance(body[key], str)
+            or not body[key].strip()
+            or len(body[key]) > 140
+            for key in ("email", "firstName", "lastName")
+        )
+    ):
+        return gateway.respond_write(422, {"code": "VALIDATION"})
+    role = gateway.owner_cashier_create_role(role_map)
+    if role != "Clinic Cashier":
+        return _assignment_unavailable(gateway)
+    email = body["email"].strip().lower()
+    try:
+        result = gateway.owner_staff_create(
+            {
+                **body,
+                "email": email,
+                "roles": [role],
+                "send_welcome_email": 0,
+            },
+            view.user,
+            strict_roles=(role,),
+        )
+    except Exception:
+        gateway.rollback()
+        return gateway.respond_write(409, {"code": "WRITE_UNCERTAIN"})
+    if isinstance(result, tuple):
+        if result == (409, {"code": "EMAIL_IN_USE"}):
+            return gateway.respond_write(409, {"code": "EMAIL_IN_USE"})
+        return _writer_failure(gateway, result)
+    if isinstance(result, dict) and set(result) == {"code"}:
+        if result["code"] == "EMAIL_IN_USE":
+            return gateway.respond_write(409, {"code": "EMAIL_IN_USE"})
+        if result["code"] == "VALIDATION":
+            return gateway.respond_write(422, {"code": "VALIDATION"})
+        return gateway.respond_write(409, {"code": "WRITE_UNCERTAIN"})
+    if (
+        not isinstance(result, dict)
+        or result.get("email") != email
+        or result.get("userId") != email
+        or result.get("enabled") is not True
+        or result.get("roles") != [role]
+    ):
+        gateway.rollback()
+        return gateway.respond_write(409, {"code": "WRITE_UNCERTAIN"})
+    return result
 
 
 def role_options(gateway, user_id):
@@ -112,6 +190,342 @@ def update_roles(gateway, body, csrf):
         return gateway.respond_write(409, {"code": "WRITE_UNCERTAIN"})
 
 
+def _assignment_gate(gateway, csrf=None, write=False):
+    """Use the enrolled MGR browser lane plus the separately pinned Owner authority."""
+    production = production_read.authorize_if_selected(
+        gateway, contract.OWNER_ROLE_CODES, strict_selection=True,
+    )
+    if production is None:
+        gateway.deny()
+    settings, view, workspace = production
+    if workspace != "MGR":
+        gateway.deny()
+    if write and not gateway.csrf_token_valid(csrf):
+        gateway.deny()
+    role_map = settings.as_role_map()
+    if not gateway.owner_assignment_actor_authorized(view.user, workspace, role_map):
+        gateway.deny()
+    choices = gateway.owner_assignment_role_choices()
+    if not _valid_assignment_catalog(choices):
+        return settings, view, role_map, None
+    return settings, view, role_map, choices
+
+
+def _assignment_unavailable(gateway):
+    return gateway.respond_write(503, {"code": "UNAVAILABLE"})
+
+
+def _role_names(value):
+    return (
+        isinstance(value, (list, tuple))
+        and all(isinstance(role, str) and role and role == role.strip() for role in value)
+        and len(value) == len(set(value))
+    )
+
+
+def _valid_assignment_catalog(catalog):
+    from clinic_ui.core import owner_clinic_role_assignment as assignment
+
+    if not isinstance(catalog, dict):
+        return False
+    for key, bundle in catalog.items():
+        reviewed = assignment.REVIEWED_CATALOG.get(key) if isinstance(key, str) else None
+        if (
+            reviewed is None
+            or not isinstance(bundle, (list, tuple)) or not bundle
+            or not all(isinstance(role, str) and role for role in bundle)
+            or tuple(bundle) != (reviewed["role"],)
+        ):
+            return False
+    return True
+
+
+def _receipt_matches(receipt, actor, target_id, version, catalog, *, strict_catalog=True):
+    """Validate an actor-bound receipt; a write always needs the live catalog to agree."""
+    if not isinstance(receipt, dict):
+        return False
+    snapshot = receipt.get("catalog")
+    if not _valid_assignment_catalog(snapshot):
+        return False
+    if strict_catalog and snapshot != catalog:
+        return False
+    if not strict_catalog and catalog and snapshot != catalog:
+        return False
+    allowed = receipt.get("allowedKeys")
+    return (
+        receipt.get("actor") == actor
+        and receipt.get("userId") == target_id
+        and receipt.get("version") == version
+        and _role_names(receipt.get("roles"))
+        and isinstance(allowed, (list, tuple, set, frozenset))
+        and all(isinstance(key, str) for key in allowed)
+        and set(allowed) == set(snapshot)
+        and (receipt.get("profile") is None or isinstance(receipt.get("profile"), str))
+    )
+
+
+def _writer_failure(gateway, result):
+    """Only translate known non-success result envelopes; everything else is uncertain."""
+    safe = {
+        (409, "STALE_VERSION"), (409, "STALE_REVIEW"),
+        (409, "WRITE_UNCERTAIN"), (422, "VALIDATION"), (503, "UNAVAILABLE"),
+    }
+    if (
+        isinstance(result, tuple) and len(result) == 2
+        and isinstance(result[0], int) and not isinstance(result[0], bool)
+        and isinstance(result[1], dict) and set(result[1]) == {"code"}
+        and isinstance(result[1]["code"], str)
+        and (result[0], result[1]["code"]) in safe
+    ):
+        return gateway.respond_write(result[0], {"code": result[1]["code"]})
+    return gateway.respond_write(409, {"code": "WRITE_UNCERTAIN"})
+
+
+def _assignment_evidence_matches(
+    evidence, *, status, review_id, target_id, additions, receipt, catalog,
+):
+    if not isinstance(evidence, dict):
+        return False
+    if (
+        evidence.get("status") != status
+        or evidence.get("reviewId") != review_id
+        or evidence.get("userId") != target_id
+        or evidence.get("requestedAdditions") != additions
+        or not isinstance(evidence.get("version"), str)
+        or not evidence["version"]
+        or not _role_names(evidence.get("beforeRoles"))
+        or not _role_names(evidence.get("afterRoles"))
+        or not _role_names(evidence.get("added"))
+        or not _role_names(evidence.get("removed"))
+        or evidence.get("beforeRoles") != list(receipt["roles"])
+        or evidence.get("beforeProfile") != receipt.get("profile")
+        or evidence.get("afterProfile") != receipt.get("profile")
+    ):
+        return False
+    before = set(receipt["roles"])
+    requested_native = {role for key in additions for role in catalog[key]}
+    if status == "applied":
+        expected_after = before | requested_native
+        return (
+            set(evidence["afterRoles"]) == expected_after
+            and set(evidence["added"]) == expected_after - before
+            and not evidence["removed"]
+        )
+    if status == "not_applied":
+        return (
+            not requested_native.intersection(before)
+            and set(evidence["afterRoles"]) == before
+            and not evidence["added"]
+            and not evidence["removed"]
+        )
+    return False
+
+
+def role_assignment_options(gateway, body, csrf):
+    """POST preview; exact body and CSRF are required before issuing a receipt."""
+    _, view, role_map, catalog = _assignment_gate(gateway, csrf, write=True)
+    if catalog is None:
+        return _assignment_unavailable(gateway)
+    if (
+        not isinstance(body, dict) or set(body) != {"user_id"}
+        or not isinstance(body["user_id"], str)
+    ):
+        return gateway.respond_write(422, {"code": "VALIDATION"})
+    user_id = body["user_id"]
+    if not isinstance(user_id, str) or not user_id or user_id != user_id.strip() or len(user_id) > 140:
+        return gateway.respond_write(422, {"code": "VALIDATION"})
+    # An enrolled site with no assignable key is a valid read-only preview: it
+    # mints no receipt, so nothing is confirmable and no capability is assumed.
+    issue = getattr(gateway, "owner_role_assignment_receipt_issue", None)
+    if catalog and not callable(issue):
+        return _assignment_unavailable(gateway)
+    try:
+        doc, roles = gateway.owner_assignment_target(user_id, view.user, role_map)
+        if not _role_names(roles):
+            return _assignment_unavailable(gateway)
+        version = str(doc.modified)
+        receipt = None
+        if catalog:
+            receipt = issue(
+                view.user, doc.name, version, dict(catalog), list(roles),
+                getattr(doc, "role_profile_name", None),
+            )
+            if not isinstance(receipt, str) or not receipt or len(receipt) > 256:
+                return _assignment_unavailable(gateway)
+        return {
+            "userId": doc.name,
+            "version": version,
+            "reviewId": receipt,
+            "currentRoles": sorted(set(roles)),
+            "allowedAdditions": [
+                {"key": key, "role": role, "label": role}
+                for key, native_roles in sorted(catalog.items())
+                for role in native_roles
+            ],
+        }
+    except Exception:
+        gateway.deny()
+
+
+def confirm_role_assignment(gateway, body, csrf):
+    """Confirm only catalog keys from a server-held review; never use replacement roles."""
+    _, view, role_map, catalog = _assignment_gate(gateway, csrf, write=True)
+    if catalog is None:
+        return _assignment_unavailable(gateway)
+    if (
+        not isinstance(body, dict)
+        or set(body) != {"userId", "version", "reviewId", "additions"}
+        or not isinstance(body["userId"], str)
+        or not body["userId"] or body["userId"] != body["userId"].strip()
+        or len(body["userId"]) > 140
+        or not isinstance(body["version"], str)
+        or not body["version"] or len(body["version"]) > 64
+        or not isinstance(body["reviewId"], str)
+        or not body["reviewId"] or len(body["reviewId"]) > 256
+        or not isinstance(body["additions"], list)
+        or not body["additions"]
+        or len(body["additions"]) > len(catalog)
+        or any(not isinstance(key, str) or key not in catalog for key in body["additions"])
+        or len(set(body["additions"])) != len(body["additions"])
+    ):
+        return gateway.respond_write(422, {"code": "VALIDATION"})
+    read_receipt = getattr(gateway, "owner_role_assignment_receipt_read", None)
+    save = getattr(gateway, "owner_role_assignment_additive_save", None)
+    if not callable(read_receipt) or not callable(save):
+        return _assignment_unavailable(gateway)
+    try:
+        receipt = read_receipt(view.user, body["reviewId"])
+    except Exception:
+        return _assignment_unavailable(gateway)
+    if (
+        not _receipt_matches(
+            receipt, view.user, body["userId"], body["version"], catalog,
+        )
+        or receipt.get("state") != "pending"
+        or not set(body["additions"]).issubset(receipt["allowedKeys"])
+    ):
+        return gateway.respond_write(409, {"code": "STALE_REVIEW"})
+    try:
+        # This is intentionally a capability contract, not an implementation
+        # through owner_role_update: the runtime must lock, re-authorize, compare
+        # actor/session/CSRF, target eligibility, catalog and version, then
+        # perform the exact additive native lifecycle atomically. The deployed
+        # Gateway does not yet provide this capability, so it fails unavailable.
+        result = save(
+            view.user, body["reviewId"], body["userId"], body["version"],
+            body["additions"], receipt,
+        )
+        if isinstance(result, tuple) or result is None:
+            return _writer_failure(gateway, result)
+        if not _assignment_evidence_matches(
+            result, status="applied", review_id=body["reviewId"],
+            target_id=body["userId"], additions=body["additions"],
+            receipt=receipt, catalog=catalog,
+        ):
+            return gateway.respond_write(409, {"code": "WRITE_UNCERTAIN"})
+        # Project the validated evidence into the shape the staff editor reads.
+        return dict(result, profilePreserved=True)
+    except Exception as exc:
+        # Do not rollback the request's shared transaction here. Raising at the
+        # RPC boundary lets Frappe own rollback for the whole request.
+        raise RoleAssignmentWriteUncertain() from exc
+
+
+def reconcile_role_assignment(gateway, review_id):
+    """Read the outcome of one exact server-held review, without replaying it."""
+    _, view, _, catalog = _assignment_gate(gateway)
+    if catalog is None:
+        return _assignment_unavailable(gateway)
+    if not isinstance(review_id, str) or not review_id or len(review_id) > 256:
+        return gateway.respond_write(422, {"code": "VALIDATION"})
+    reconcile = getattr(gateway, "owner_role_assignment_reconcile", None)
+    if not callable(reconcile):
+        return _assignment_unavailable(gateway)
+    read_receipt = getattr(gateway, "owner_role_assignment_receipt_read", None)
+    if not callable(read_receipt):
+        return _assignment_unavailable(gateway)
+    try:
+        receipt = read_receipt(view.user, review_id)
+        if (
+            not isinstance(receipt, dict)
+            or not isinstance(receipt.get("userId"), str)
+            or not isinstance(receipt.get("version"), str)
+            # Reconciliation is read-only: it validates the reviewed snapshot the
+            # receipt already carries, and only insists the live catalog agrees
+            # while that catalog is still configured.
+            or not _receipt_matches(
+                receipt, view.user, receipt["userId"], receipt["version"], catalog,
+                strict_catalog=False,
+            )
+        ):
+            return {"status": "unknown"}
+        snapshot = receipt["catalog"]
+        additions = receipt.get("requestedAdditions")
+        if (
+            not isinstance(additions, (list, tuple))
+            or any(not isinstance(key, str) or key not in snapshot for key in additions)
+            or len(set(additions)) != len(additions)
+            or not set(additions).issubset(receipt["allowedKeys"])
+        ):
+            return {"status": "unknown"}
+        if not additions:
+            if receipt.get("state") != "closed":
+                return {"status": "unknown"}
+            result = reconcile(view.user, review_id)
+            if (
+                isinstance(result, dict)
+                and set(result) == {"status", "reviewId", "proof"}
+                and result.get("status") == "closed"
+                and result.get("reviewId") == review_id
+                and result.get("proof") == "closed"
+            ):
+                return {"status": "not_applied", "reviewId": review_id}
+            return {"status": "unknown"}
+        if receipt.get("state") not in {"dispatched", "applied", "unknown"}:
+            return {"status": "unknown"}
+        # The read-only seam must return fresh, complete evidence for this
+        # actor-bound receipt and its exact requested additions.
+        result = reconcile(view.user, review_id)
+    except Exception:
+        return {"status": "unknown"}
+    if not isinstance(result, dict) or result.get("status") not in {"applied", "not_applied"}:
+        return {"status": "unknown"}
+    if not _assignment_evidence_matches(
+        result, status=result["status"], review_id=review_id,
+        target_id=receipt["userId"], additions=list(additions),
+        receipt=receipt, catalog=snapshot,
+    ):
+        return {"status": "unknown"}
+    return result
+
+
+def close_unused_role_assignment(gateway, body, csrf):
+    """Explicit POST opt-in to close this actor-bound, expired unused review."""
+    _, view, _, catalog = _assignment_gate(gateway, csrf, write=True)
+    if catalog is None:
+        return _assignment_unavailable(gateway)
+    if (
+        not isinstance(body, dict) or set(body) != {"reviewId"}
+        or not isinstance(body["reviewId"], str)
+        or len(body["reviewId"]) != 64
+        or any(char not in "0123456789abcdef" for char in body["reviewId"])
+    ):
+        return gateway.respond_write(422, {"code": "VALIDATION"})
+    close = getattr(gateway, "owner_role_assignment_close_unused", None)
+    if not callable(close):
+        return {"status": "unknown", "reviewId": body["reviewId"]}
+    result = close(view.user, body["reviewId"])
+    if (
+        isinstance(result, dict)
+        and set(result) == {"status", "reviewId", "proof"}
+        and result.get("status") == "closed"
+        and result.get("reviewId") == body["reviewId"]
+        and result.get("proof") == "closed"
+    ):
+        return {"status": "not_applied", "reviewId": body["reviewId"]}
+    return {"status": "unknown", "reviewId": body["reviewId"]}
+
+
 def _number(value, maximum):
     if isinstance(value, bool):
         return None
@@ -145,7 +559,32 @@ def list_staff(gateway, start=0, page_size=25):
         return gateway.respond_write(422, {"code": "VALIDATION"})
     if gateway.native_doctype_can_read("User") is not True:
         gateway.deny()
-    result = gateway.owner_staff_list(start, page_size, settings.as_role_map(), view.user)
+    role_map = settings.as_role_map()
+    result = gateway.owner_staff_list(start, page_size, role_map, view.user)
     if result is None:
         gateway.deny()
+    if isinstance(result, dict):
+        response = dict(result)
+        existing = response.get("capabilities")
+        capabilities = dict(existing) if isinstance(existing, dict) else {}
+        # Never pass through a capability claim from the list projection. Only
+        # the dedicated target-independent readiness predicate may restore it.
+        capabilities.pop(ROLE_ASSIGNMENT_CAPABILITY, None)
+        try:
+            readiness = getattr(
+                gateway, "owner_role_assignment_directory_capable", None,
+            )
+            enabled = (
+                callable(readiness)
+                and readiness(view.user, "MGR", role_map) is True
+            )
+        except Exception:
+            enabled = False
+        if enabled:
+            capabilities[ROLE_ASSIGNMENT_CAPABILITY] = "enabled"
+        if capabilities:
+            response["capabilities"] = capabilities
+        else:
+            response.pop("capabilities", None)
+        return response
     return result

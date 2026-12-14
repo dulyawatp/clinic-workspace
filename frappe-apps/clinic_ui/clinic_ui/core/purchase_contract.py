@@ -169,7 +169,6 @@ INSTALLED_CANDIDATES = {
         "conversion_factor": ("conversion_factor",),
         "schedule_date": ("schedule_date",),
         "received_qty": ("received_qty",),
-        "purchase_order": ("purchase_order",),
     },
     PURCHASE_RECEIPT_DOCTYPE: {
         "supplier": ("supplier",),
@@ -213,11 +212,9 @@ INSTALLED_CANDIDATES = {
 # The converted draft lane installs and reads only this subset. It never
 # submits, never touches a receipt or batch and never reads the purchase-order
 # line back for received quantities, so it must not be blocked by the receipt
-# family or by fields ERPNext only places on other doctypes. Verified against
-# the installed 16.52.1 shape: ``Purchase Order Item`` has no
-# ``purchase_order`` and no ``received_qty`` column (those live on
-# ``Purchase Receipt Item`` and on the order header respectively), while the
-# installed metadata does carry the Table field ``Purchase Order.items``.
+# family. ERPNext 16.52.1 links an order item through its standard ``parent``
+# column; ``purchase_order`` and ``purchase_order_item`` are receipt-item
+# fields. Only the fenced lane uses the order item's ``received_qty``.
 DRAFT_INSTALLED_CANDIDATES = {
     PURCHASE_ORDER_DOCTYPE: {
         "supplier": ("supplier",),

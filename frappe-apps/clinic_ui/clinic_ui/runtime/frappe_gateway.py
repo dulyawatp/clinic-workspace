@@ -47,6 +47,7 @@ from clinic_ui.core import (
     write_fence,
 )
 from clinic_ui.core.text import is_valid_identifier, is_valid_text, normalize_identifier
+from clinic_ui.runtime.owner_assignment_gateway import OwnerAssignmentGatewayMixin
 from clinic_ui.runtime.traceback import UNSAFE_V1_KEYS, WRITE_ERROR_CODES
 
 
@@ -437,8 +438,272 @@ _SETUP_PRICE_FIELDS = ("item_code", "uom", "price_list", "currency", "price_list
 _SETUP_PRICE_GENERIC_EMPTY = ("customer", "supplier", "batch_no", "packing_unit", "valid_upto")
 
 
-class Gateway:
+def _install_patient_nickname_field():
+    import frappe
+
+    filters = {"dt": "Patient", "fieldname": "custom_nickname"}
+    custom_field_name = frappe.db.exists("Custom Field", filters)
+    native_field_name = frappe.db.exists(
+        "DocField", {"parent": "Patient", "fieldname": "custom_nickname"}
+    )
+    effective_field = frappe.get_meta("Patient", cached=False).get_field("custom_nickname")
+
+    if custom_field_name:
+        custom_field = frappe.get_doc("Custom Field", custom_field_name)
+        expected = {
+            "dt": "Patient",
+            "fieldname": "custom_nickname",
+            "fieldtype": "Data",
+            "reqd": 0,
+            "permlevel": 0,
+        }
+        if (
+            native_field_name
+            or effective_field is None
+            or any(getattr(custom_field, key, None) != value for key, value in expected.items())
+            or getattr(custom_field, "options", None) not in (None, "")
+            or any(
+                getattr(effective_field, key, None) != value
+                for key, value in expected.items()
+                if key not in ("dt",)
+            )
+            or getattr(effective_field, "options", None) not in (None, "")
+        ):
+            raise RuntimeError("Patient.custom_nickname exists with incompatible metadata")
+        return
+
+    if effective_field is not None or native_field_name:
+        raise RuntimeError("Patient.custom_nickname collides with existing field metadata")
+
+    frappe.get_doc({
+        "doctype": "Custom Field",
+        "dt": "Patient",
+        "fieldname": "custom_nickname",
+        "label": "Nickname",
+        "fieldtype": "Data",
+        "options": "",
+        "reqd": 0,
+        "permlevel": 0,
+    }).insert()
+
+
+class Gateway(OwnerAssignmentGatewayMixin):
     """Adapter used by the whitelisted entry points."""
+
+    def owner_assignment_lock_database_facts(
+        self, *, actor, target, target_version, manager_roles, site_catalog,
+    ):
+        """Lock fresh DB facts on the request-owned confirmation connection.
+
+        This write-only seam is deliberately not used by the target-independent
+        directory capability. The helper does not replace native ACL checks.
+        """
+        from clinic_ui.runtime import owner_assignment_freshness
+
+        connection = getattr(self.frappe.db, "_conn", None)
+        if connection is None:
+            return None
+        return owner_assignment_freshness.lock_assignment_database_facts(
+            connection,
+            actor=actor,
+            target=target,
+            target_version=target_version,
+            manager_roles=manager_roles,
+            site_catalog=site_catalog,
+        )
+
+    def owner_assignment_native_policy_attested(self, database_facts, *, actor, target):
+        """Check the narrow native User ACL and linked-target eligibility.
+
+        Pinned offline source image
+        ``clinic-local/clinical-masters-18093-offline-backend:r2-20261208``;
+        source hashes and paths:
+        ``frappe/permissions.py`` (role-permission request-local cache and
+        ``get_doctype_ptype_map`` site cache),
+        ``frappe/core/doctype/user_permission/user_permission.py``
+        (``get_user_permissions`` Redis hash and post-commit invalidation),
+        and ``frappe/core/doctype/user/user.py`` (normal User validation and
+        callbacks). Offline source-bundle SHA-256:
+        ``permissions.py`` =
+        ``403a611e0c4d65b0a91eefe633b8700e8550e5ac6cd20ce2c53df6c15d9167cb``;
+        ``user.py`` =
+        ``9b8cef481ac0508fcc14fc57fd7d30b2ebc717e2ad631ed6da668ba07b02dd9b``;
+        ``user_permission.py`` =
+        ``79331ad9c35f82701975111eaad8dd572a31d6039876509f6b200b0c0cdf610d``.
+        Locked grants are corroboration, never an alternate ACL. This check
+        does not attest general hook, trigger, or callback safety.
+        """
+        from clinic_ui.runtime.owner_assignment_freshness import (
+            lock_assignment_native_policy_facts,
+        )
+
+        try:
+            if (
+                self.frappe.session.user != actor or not actor or actor == target
+                or actor in ("Administrator", "Guest")
+                or database_facts.get("database_facts_match") is not True
+                or database_facts["actor"] != actor or database_facts["target"] != target
+                or {"Employee", "Employee Self Service"}.intersection(database_facts["target_roles"])
+            ):
+                return False
+
+            policy = lock_assignment_native_policy_facts(
+                self.frappe.db._conn, actor=actor, target=target
+            )
+            if (
+                policy["employee_linked"] or policy["portal_linked"]
+                or policy["role_fields_match"] is not True
+                or any(self._owner_assignment_user_rule_scoped(row)
+                       for row in policy["user_permission_rules"])
+                or not self._owner_assignment_native_link_snapshot_safe(target)
+            ):
+                return False
+
+            # Frappe includes these automatic roles for an ordinary System User.
+            locked_roles = set(database_facts["actor_roles"])
+            expected_roles = (locked_roles - {"Administrator"}) | {"All", "Guest", "Desk User"}
+            if set(self.frappe.get_roles(actor)) != expected_roles:
+                return False
+
+            permissions = self.frappe.permissions
+            if any(
+                self._owner_assignment_user_rule_scoped(row)
+                for rows in permissions.get_user_permissions(actor).values() for row in rows
+            ):
+                return False
+
+            user_meta = self.frappe.get_meta("User")
+            role_meta = self.frappe.get_meta("Has Role")
+            if not self._owner_assignment_native_types_safe(
+                policy["custom_permission_types"], database_facts, user_meta,
+                actor=actor, target=target, actor_roles=expected_roles,
+            ):
+                return False
+            locked_grants = self._owner_assignment_native_grants(
+                database_facts["user_permissions"], expected_roles
+            )
+            if locked_grants != self._owner_assignment_native_grants(
+                user_meta.permissions, expected_roles
+            ):
+                return False
+
+            parent_field = user_meta.get_field("roles")
+            role_field = role_meta.get_field("role")
+            if (
+                (parent_field.fieldtype, parent_field.options, parent_field.permlevel,
+                 parent_field.read_only) != ("Table", "Has Role", 1, 1)
+                or (role_field.fieldtype, role_field.options, role_field.permlevel)
+                != ("Link", "Role", 0) or role_field.read_only
+            ):
+                return False
+            doc = self.frappe.get_doc("User", target, for_update=True)
+            if (
+                doc.doctype != "User" or doc.name != target or doc.email != target
+                or sorted(row.role for row in doc.roles) != sorted(database_facts["target_roles"])
+            ):
+                return False
+
+            for ptype, right in (("read", 3), ("write", 4)):
+                direct_levels = {
+                    row[1] for row in locked_grants if not row[2] and row[right]
+                }
+                if not {0, parent_field.permlevel, role_field.permlevel} <= direct_levels:
+                    return False
+                if not all(
+                    permissions.get_role_permissions(user_meta, user=actor, is_owner=owner)
+                    .get(ptype) == 1 for owner in (False, True)
+                ):
+                    return False
+                if (
+                    parent_field.permlevel not in user_meta.get_permlevel_access(ptype, user=actor)
+                    or role_field.permlevel not in role_meta.get_permlevel_access(
+                        ptype, parenttype="User", user=actor
+                    )
+                    or not self.frappe.has_permission(
+                        "User", ptype=ptype, user=actor, doc=doc,
+                        ignore_share_permissions=True,
+                    )
+                    # Pinned Has Role delegation does not propagate the no-share
+                    # flag; never accept it in lieu of the direct User check.
+                    or not self.frappe.has_permission(
+                        "Has Role", ptype=ptype, user=actor, parent_doctype="User",
+                    )
+                ):
+                    return False
+            return True
+        except Exception:
+            return False
+
+    def _owner_assignment_native_types_safe(
+        self, definitions, database_facts, user_meta, *, actor, target, actor_roles,
+    ):
+        from clinic_ui.core import owner_clinic_role_assignment as assignment
+
+        permissions = self.frappe.permissions
+        live = permissions.get_doctype_ptype_map()
+        # Pinned Frappe installs a definition and zero-default permission
+        # columns; the definition alone does not grant impersonation.
+        defined = definitions == (("user_impersonate", "User", "impersonate", 0),)
+        if not defined and definitions != ():
+            return False
+        if live != ({"User": ["impersonate"]} if defined else {}):
+            return False
+
+        target_roles = (set(database_facts["target_roles"]) - {"Administrator"}) | {
+            "All", "Guest", "Desk User",
+        }
+        if set(self.frappe.get_roles(target)) != target_roles:
+            return False
+        relevant_roles = actor_roles | target_roles | {
+            assignment.REVIEWED_CATALOG[key]["role"]
+            for key in assignment.OWNER_ASSIGNMENT_VERIFIED_KEYS
+        }
+        # Freshness selected complete effective User permissions (a Custom
+        # DocPerm parent override replaces the standard permissions as a set).
+        missing_flag = None if defined else 0
+        for rows in (database_facts["user_permissions"], user_meta.permissions):
+            for row in rows:
+                if row.get("role") in relevant_roles:
+                    flag = row.get("impersonate", missing_flag)
+                    if type(flag) is not int or flag != 0:
+                        return False
+        for principal in (actor, target):
+            for owner in (False, True):
+                flag = permissions.get_role_permissions(
+                    user_meta, user=principal, is_owner=owner
+                ).get("impersonate", missing_flag)
+                if type(flag) is not int or flag != 0:
+                    return False
+            # Pinned User.impersonate checks doctype-level permission and can
+            # fall back to a DocShare; do not accept a current native grant.
+            if defined and self.frappe.has_permission("User", ptype="impersonate", user=principal):
+                return False
+        return True
+
+    @staticmethod
+    def _owner_assignment_native_grants(rows, roles):
+        return sorted(
+            (row.get("role"), row.get("permlevel"), row.get("if_owner"),
+             row.get("read"), row.get("write"))
+            for row in rows if row.get("role") in roles
+        )
+
+    @staticmethod
+    def _owner_assignment_user_rule_scoped(row):
+        # Reject all rules scoped globally or to User, even if a particular
+        # link is empty; strict User Permissions can include empty links.
+        return row.get("applicable_for") in (None, "", "User")
+
+    def _owner_assignment_native_link_snapshot_safe(self, target):
+        # Pinned ERPNext callbacks use ordinary, nonlocking reads. An existing
+        # consistent snapshot may still see a link absent in the locked view.
+        if self.frappe.db.get_value("Employee", {"user_id": target}):
+            return False
+        contact = self.frappe.db.get_value("Contact", {"email_id": target})
+        return not contact or not any(
+            row.link_doctype in ("Customer", "Supplier", "Student", "Guardian")
+            for row in self.frappe.get_doc("Contact", contact).links
+        )
 
     def owner_role_update(self, doc, choices, requested, before):
         for row in list(doc.roles):
@@ -447,6 +712,257 @@ class Gateway:
         for role in sorted(requested - before):
             doc.append("roles", {"role": role})
         doc.save()
+
+    def owner_assignment_actor_authorized(self, actor, workspace, role_map):
+        """Read-only gate for the specifically enrolled Owner in the MGR lane."""
+        from clinic_ui.core import owner_clinic_role_assignment as assignment
+
+        try:
+            if (
+                not isinstance(actor, str) or not actor or workspace != "MGR"
+                or self.frappe.session.user != actor
+                or self.setting("clinic_ui_owner_role_assignment_enabled") is not True
+                or not assignment.site_owner_identity_matches(
+                    actor,
+                    self.setting("clinic_ui_owner_role_assignment_owner_user"),
+                    self.site,
+                    self.setting("clinic_ui_owner_role_assignment_site"),
+                )
+                or not self.frappe.has_permission("User", ptype="read", user=actor)
+                or not self.frappe.has_permission(
+                    "Has Role", ptype="read", user=actor, parent_doctype="User"
+                )
+                # `name` and Has Role's parent columns are native system
+                # columns, not DocFields. Document/child read checks above
+                # authorize those; only actual business DocFields go here.
+                or not self._fields_readable(
+                    self.frappe.get_meta("User"), ("enabled", "user_type")
+                )
+                or not self._fields_readable(
+                    self.frappe.get_meta("Has Role"), ("role",), parenttype="User",
+                )
+            ):
+                return False
+            account = self.frappe.db.get_value(
+                "User", actor, ["name", "enabled", "user_type"], as_dict=True, cache=False
+            )
+            rows = self.frappe.db.get_values(
+                "Has Role", {"parent": actor, "parenttype": "User", "parentfield": "roles"},
+                "role", cache=False,
+            )
+            if (
+                not account or account.get("name") != actor or account.get("enabled") != 1
+                or account.get("user_type") != "System User"
+                or not isinstance(rows, (tuple, list))
+                or any(not isinstance(row, (tuple, list)) or len(row) != 1
+                       or not isinstance(row[0], str) for row in rows)
+            ):
+                return False
+            roles = {row[0] for row in rows}
+            mgr_roles = set(role_map.get("MGR", ())) if isinstance(role_map, dict) else set()
+            return (
+                "System Manager" in roles
+                and bool(roles.intersection(mgr_roles))
+            )
+        except Exception:
+            return False
+
+    def owner_assignment_role_choices(self):
+        """Resolve the complete release; drift in either native role refuses both."""
+        from clinic_ui.core import owner_clinic_role_assignment as assignment
+
+        try:
+            catalog = self.setting("clinic_ui_owner_role_assignment_catalog")
+            owner_user = self.setting("clinic_ui_owner_role_assignment_owner_user")
+            if (
+                self.setting("clinic_ui_owner_role_assignment_enabled") is not True
+                or self.setting("clinic_ui_owner_role_assignment_site") != self.site
+                or not isinstance(owner_user, str) or not owner_user
+                or owner_user != owner_user.strip()
+                or not assignment.release_catalog_matches(catalog)
+            ):
+                return None
+            installed = set()
+            names = {definition["role"] for definition in catalog.values()}
+            effects = {}
+            for name in names:
+                if self.frappe.db.get_value("Role", name, "disabled") != 0:
+                    continue
+                role_doc = self.frappe.get_doc("Role", name)
+                role_doc.check_permission("read")
+                if getattr(role_doc, "desk_access", None) != 0:
+                    continue
+                rows = self.frappe.permissions.get_all_perms(name)
+                if not isinstance(rows, (tuple, list)):
+                    return None
+                role_rows = []
+                for row in rows:
+                    values = assignment.native_permission_mapping(row)
+                    if not isinstance(values, dict) or values.get("role") != name:
+                        return None
+                    doctype = values.get("parent")
+                    if not isinstance(doctype, str) or not doctype:
+                        return None
+                    rights = self.frappe.permissions.get_rights(doctype)
+                    if (not isinstance(rights, (tuple, list, set))
+                            or not set(rights).issubset(assignment.KNOWN_PERMISSION_FLAGS)):
+                        return None
+                    normalized = assignment.normalize_native_permission_row(
+                        name, values, rights
+                    )
+                    if normalized is None or normalized["parent"] != doctype:
+                        return None
+                    role_rows.append(normalized)
+                permissions = assignment.effective_role_definition(name, role_rows)
+                if permissions is None:
+                    continue
+                effects[name] = {
+                    "role": name, "desk_access": 0, "permlevel": 0,
+                    "permissions": permissions,
+                }
+                installed.add(name)
+            resolved = assignment.resolved_catalog(catalog, installed, effects)
+            return resolved if set(resolved) == assignment.OWNER_ASSIGNMENT_VERIFIED_KEYS else None
+        except Exception:
+            return None
+
+    def owner_assignment_save_user_roles(self, doc, roles):
+        """Perform the permitted additive native User mutation in this adapter."""
+        for role in roles:
+            doc.append("roles", {"role": role})
+        doc.save()
+
+    def owner_assignment_target(self, user, actor, role_map, lock=False):
+        """Read-only existing-User eligibility for a future additive endpoint."""
+        from clinic_ui.core import owner_clinic_role_assignment as assignment
+
+        try:
+            if (
+                not isinstance(user, str) or not user or user != user.strip()
+                or not self.owner_assignment_actor_authorized(actor, "MGR", role_map)
+                or not assignment.site_owner_identity_matches(
+                    actor,
+                    self.setting("clinic_ui_owner_role_assignment_owner_user"),
+                    self.site,
+                    self.setting("clinic_ui_owner_role_assignment_site"),
+                )
+                or not self.frappe.has_permission("User", ptype="read", user=actor)
+                or not self.frappe.has_permission("User", ptype="write", user=actor)
+            ):
+                raise ValueError("assignment authority denied")
+            meta = self.frappe.get_meta("User")
+            child_meta = self.frappe.get_meta("Has Role")
+            user_fields = (
+                "roles", "enabled", "user_type", "role_profile_name",
+                "role_profiles", "social_logins", "user_emails", "user_image", "banner_image",
+            )
+            if (not self._fields_readable(meta, user_fields)
+                    or not self._fields_readable(
+                        child_meta, ("role",), parenttype="User"
+                    )
+                    or not self._fields_readable(
+                        self.frappe.get_meta("User Social Login"),
+                        ("provider",), parenttype="User",
+                    )):
+                raise ValueError("target read fields unavailable")
+            for target_meta, field, parent in (
+                (meta, "roles", None), (child_meta, "role", "User"),
+            ):
+                definition = target_meta.get_field(field)
+                levels = target_meta.get_permlevel_access(
+                    "write", parenttype=parent, user=actor
+                )
+                if (definition is None or definition.permlevel not in levels
+                        or (parent is not None and definition.read_only)):
+                    raise ValueError("target role fields are not writable")
+            doc = (
+                self.frappe.get_doc("User", user, for_update=True)
+                if lock else self.frappe.get_doc("User", user)
+            )
+            doc.check_permission("read")
+            doc.check_permission("write")
+            roles = [row.role for row in doc.roles]
+            if (
+                doc.name != user or doc.enabled != 1 or doc.user_type != "System User"
+                or doc.role_profile_name or doc.role_profiles or doc.user_emails
+                or doc.user_image or doc.banner_image
+                or any(row.provider != "frappe" for row in doc.social_logins or ())
+                or len(roles) != len(set(roles))
+                or not assignment.target_eligible(actor, user, roles)
+                or not self.owner_assignment_target_effects_safe(roles)
+                or not self.owner_roles_keep_desk(roles)
+            ):
+                raise ValueError("ineligible target")
+            return doc, roles
+        except Exception as exc:
+            if self.is_native_permission_denial(exc):
+                raise
+            raise ValueError("ineligible target") from exc
+
+    def owner_assignment_target_effects_safe(self, roles):
+        """Refuse targets with native site-administration effects, not MGR/ADM labels."""
+        protected_doctypes = {
+            "User", "Role", "Role Profile", "User Permission", "DocPerm",
+            "Custom DocPerm", "Server Script", "System Settings", "Customize Form",
+            "Property Setter", "Custom Field", "Client Script", "Web Form",
+            "DocType", "Module Def", "Installed Application",
+        }
+        try:
+            from clinic_ui.core import owner_clinic_role_assignment as assignment
+
+            if not isinstance(roles, (tuple, list, set, frozenset)) or not roles:
+                return False
+            for role in roles:
+                if (
+                    not isinstance(role, str) or not role or role != role.strip()
+                    or role in assignment.PROTECTED_ROLE_NAMES
+                    or "system manager" in role.casefold()
+                    or "site administrator" in role.casefold()
+                ):
+                    return False
+                rows = self.frappe.permissions.get_all_perms(role)
+                if not isinstance(rows, (tuple, list)):
+                    return False
+                for row in rows:
+                    values = assignment.native_permission_mapping(row)
+                    if not isinstance(values, dict) or values.get("role") != role:
+                        return False
+                    doctype = values.get("parent")
+                    if not isinstance(doctype, str) or not doctype:
+                        return False
+                    rights = self.frappe.permissions.get_rights(doctype)
+                    if (not isinstance(rights, (tuple, list, set))
+                            or not set(rights).issubset(assignment.KNOWN_PERMISSION_FLAGS)):
+                        return False
+                    if set(values).difference(
+                        assignment.PERMISSION_ROW_METADATA | assignment.KNOWN_PERMISSION_FLAGS
+                    ):
+                        return False
+                    mask = values.get("mask", 0)
+                    match = values.get("match")
+                    permlevel = values.get("permlevel", 0)
+                    if (type(mask) not in (int, bool) or mask != 0
+                            or match not in (None, "")
+                            or type(permlevel) is not int or permlevel < 0
+                            or type(values.get("if_owner", 0)) not in (int, bool)
+                            or values.get("if_owner", 0) not in (0, 1, False, True)):
+                        return False
+                    grants = set()
+                    for flag in assignment.KNOWN_PERMISSION_FLAGS:
+                        value = values.get(flag, 0)
+                        if type(value) not in (int, bool) or value not in (0, 1):
+                            return False
+                        if value and flag not in rights:
+                            return False
+                        if value:
+                            grants.add(flag)
+                    if "impersonate" in grants:
+                        return False
+                    if doctype in protected_doctypes and grants:
+                        return False
+            return True
+        except Exception:
+            return False
 
     def owner_doctor_create_draft(self, values, name):
         doc = self.frappe.get_doc(values)
@@ -1087,6 +1603,10 @@ class Gateway:
         return {"doctype": "Sales Invoice", "docstatus": 0,
                 **fields(invoice.meta, invoice.as_dict())}
 
+    def preview_native_healthcare_invoice(self, *, patient, customer, company, checked_values):
+        """Unavailable: native item details can write Item Price before save."""
+        return None
+
     @property
     def frappe(self):
         if self._frappe is None:
@@ -1618,6 +2138,104 @@ class Gateway:
             })
         return {"items": items, "complete": len(rows) <= 20}
 
+    def _linked_lab_schema(self, permission="read"):
+        meta = self._linked_fields(
+            "Patient Encounter", ("lab_test_prescription",), permission
+        )
+        table = meta.get_field("lab_test_prescription")
+        if table.fieldtype != "Table" or table.options != "Lab Prescription":
+            raise LinkedFieldAccessError("lab prescriptions unavailable")
+        child_fields = ("lab_test_code", "service_request") if permission == "read" else ("lab_test_code",)
+        child = self._linked_fields(
+            "Lab Prescription", child_fields, permission, parent_meta=meta
+        )
+        code = child.get_field("lab_test_code")
+        if code.fieldtype != "Link" or code.options != "Lab Test Template":
+            raise LinkedFieldAccessError("lab prescription schema unavailable")
+        if permission == "read" and child.get_field("service_request").fieldtype != "Data":
+            raise LinkedFieldAccessError("lab prescription request field unavailable")
+        return child
+
+    def lab_choices(self, context, search=""):
+        if not isinstance(context.get("appointment"), str):
+            raise LinkedEncounterError("linked visit unavailable")
+        template_meta = self._linked_fields(
+            "Lab Test Template", ("lab_test_name", "disabled"), "read"
+        )
+        if (template_meta.get_field("lab_test_name").fieldtype != "Data"
+                or template_meta.get_field("disabled").fieldtype != "Check"):
+            raise LinkedFieldAccessError("lab templates unavailable")
+        rows = self.frappe.get_list(
+            "Lab Test Template",
+            filters={"disabled": 0},
+            or_filters=(
+                [["Lab Test Template", "name", "like", f"%{search}%"],
+                 ["Lab Test Template", "lab_test_name", "like", f"%{search}%"]]
+                if search else None
+            ),
+            fields=["name", "lab_test_name"],
+            order_by="name asc",
+            page_length=21,
+        )
+        items = []
+        for row in rows[:20]:
+            name = row.get("name")
+            if not isinstance(name, str) or not name:
+                raise LinkedFieldAccessError("lab choice unavailable")
+            template = self.frappe.get_doc("Lab Test Template", name)
+            template.check_permission("read")
+            if template.disabled:
+                continue
+            label = template.lab_test_name
+            items.append({
+                "id": name,
+                "label": label.strip() if isinstance(label, str) and label.strip() else name,
+            })
+        return {"items": items, "complete": len(rows) <= 20}
+
+    def _apply_linked_labs(self, doc, additions):
+        self._linked_lab_schema("write")
+        templates = []
+        for name in additions:
+            template = self.frappe.get_doc("Lab Test Template", name)
+            template.check_permission("read")
+            if template.disabled:
+                raise LinkedEncounterError("lab template unavailable")
+            templates.append(name)
+        for name in templates:
+            doc.append("lab_test_prescription", {"lab_test_code": name})
+
+    def _linked_labs(self, doc):
+        unavailable = {"state": "unavailable", "items": [], "complete": False}
+        try:
+            self._linked_lab_schema("read")
+            rows = getattr(doc, "lab_test_prescription", None)
+            if not isinstance(rows, (list, tuple)):
+                raise LinkedFieldAccessError("lab rows unavailable")
+            items = []
+            seen_ids = set()
+            for row in rows[:100]:
+                row_id = self._row_value(row, "name")
+                if (not isinstance(row_id, str) or not is_valid_identifier(row_id)
+                        or row_id in seen_ids):
+                    raise LinkedFieldAccessError("lab row identity unavailable")
+                seen_ids.add(row_id)
+                code = self._row_value(row, "lab_test_code")
+                if not isinstance(code, str) or not code:
+                    raise LinkedFieldAccessError("lab template reference unavailable")
+                self.frappe.get_doc("Lab Test Template", code).check_permission("read")
+                items.append({
+                    "id": row_id,
+                    "lab_test_code": code,
+                    "issued": bool(self._row_value(row, "service_request")),
+                })
+            return {"state": "available", "items": items, "complete": len(rows) <= 100}
+        except (
+            self.frappe.PermissionError, self.frappe.DoesNotExistError,
+            LinkedFieldAccessError, AttributeError, TypeError,
+        ):
+            return unavailable
+
     def _apply_linked_procedures(self, doc, additions):
         child_meta = self._linked_procedure_schema("write")
         # Validate all additions before appending any child row.
@@ -1781,17 +2399,28 @@ class Gateway:
         except (self.frappe.PermissionError, self.frappe.DoesNotExistError, LinkedFieldAccessError):
             return unavailable
 
-    def linked_project(self, context, encounter, note_offset=0):
+    def linked_project(self, context, encounter, note_offset=0, *, include_labs=False):
         public_context = {key: value for key, value in context.items() if not key.startswith("_")}
         if encounter is None:
-            return {"context": public_context, "encounter": None,
-                    "medications": {"state": "available", "items": [], "complete": True},
-                    "procedures": {"state": "available", "items": [], "complete": True},
-                    "notes": {"state": "available", "items": [], "next_offset": None}}
+            result = {
+                "context": public_context, "encounter": None,
+                "medications": {"state": "available", "items": [], "complete": True},
+                "procedures": {"state": "available", "items": [], "complete": True},
+                "notes": {"state": "available", "items": [], "next_offset": None},
+            }
+            if include_labs:
+                result["lab_tests"] = {
+                    "state": "available", "items": [], "complete": True,
+                }
+            return result
         doc = self.frappe.get_doc("Patient Encounter", encounter["id"])
-        return self._linked_project_doc(context, encounter, doc, note_offset, display_identity=True)
+        return self._linked_project_doc(
+            context, encounter, doc, note_offset, display_identity=True,
+            include_labs=include_labs,
+        )
 
-    def _linked_project_doc(self, context, encounter, doc, note_offset=0, display_identity=False):
+    def _linked_project_doc(self, context, encounter, doc, note_offset=0,
+                            display_identity=False, include_labs=False):
         self._linked_validate_doc(context, doc)
         if doc.name != encounter["id"]:
             raise LinkedEncounterError("encounter identity mismatch")
@@ -1801,13 +2430,16 @@ class Gateway:
         diagnoses = self._encounter_read_children(doc, meta, "diagnosis", "Patient Encounter Diagnosis", "diagnosis")
         if symptoms is None or diagnoses is None:
             raise LinkedEncounterError("clinical fields unavailable")
-        return {
+        result = {
             "context": public_context,
             "encounter": {**encounter, "symptoms": symptoms, "diagnoses": diagnoses},
             "medications": self._linked_medications(doc, display_identity=display_identity),
             "procedures": self._linked_procedures(doc),
             "notes": self._linked_notes(context, doc.name, note_offset),
         }
+        if include_labs:
+            result["lab_tests"] = self._linked_labs(doc)
+        return result
 
     def _persist_linked_draft(self, doc, is_new):
         if is_new:
@@ -2262,18 +2894,20 @@ class Gateway:
             return None
 
     def native_reception_appointment_profile_valid(self, profile):
-        """Verify pilot naming policy and configured leaf-to-company relationships."""
+        """Verify Appointment metadata, configured leaves and legacy naming policy."""
         try:
-            if self.frappe.db.get_single_value("Healthcare Settings", "patient_name_by") != "Naming Series":
-                return False
-            patient_meta = self.frappe.get_meta("Patient")
-            if getattr(patient_meta, "autoname", None) != "naming_series:":
-                return False
-            field = patient_meta.get_field("naming_series")
-            options = getattr(field, "options", None)
-            if (getattr(field, "fieldtype", None) != "Select"
-                or not isinstance(options, str) or profile["patient_naming_series"] not in options.splitlines()):
-                return False
+            legacy = profile.get("patient_identity_mode") != "native"
+            if legacy:
+                if self.frappe.db.get_single_value("Healthcare Settings", "patient_name_by") != "Naming Series":
+                    return False
+                patient_meta = self.frappe.get_meta("Patient")
+                if getattr(patient_meta, "autoname", None) != "naming_series:":
+                    return False
+                field = patient_meta.get_field("naming_series")
+                options = getattr(field, "options", None)
+                if (getattr(field, "fieldtype", None) != "Select"
+                    or not isinstance(options, str) or profile["patient_naming_series"] not in options.splitlines()):
+                    return False
             appt_meta = self.frappe.get_meta(APPOINTMENT_DOCTYPE)
             patient_link = appt_meta.get_field("patient")
             patient_name = appt_meta.get_field("patient_name")
@@ -2282,12 +2916,13 @@ class Gateway:
                 or getattr(patient_name, "fieldtype", None) != "Data"
                 or getattr(patient_name, "fetch_from", None) != "patient.patient_name"):
                 return False
-            rules = self.frappe.get_all(
-                "Document Naming Rule", filters={"document_type": "Patient", "disabled": 0},
-                fields=["name"], limit_page_length=1,
-            )
-            if not isinstance(rules, (list, tuple)) or rules:
-                return False
+            if legacy:
+                rules = self.frappe.get_all(
+                    "Document Naming Rule", filters={"document_type": "Patient", "disabled": 0},
+                    fields=["name"], limit_page_length=1,
+                )
+                if not isinstance(rules, (list, tuple)) or rules:
+                    return False
             for unit in profile["service_units"]:
                 row = self.frappe.db.get_value(
                     "Healthcare Service Unit", unit, ["name", "company", "is_group", "allow_appointments"], as_dict=True
@@ -2298,21 +2933,24 @@ class Gateway:
         except Exception:
             return False
 
-    def _queue_fields_readable(self, fields):
+    def _queue_fields_readable(self, fields, *, doctype=APPOINTMENT_DOCTYPE):
         """Distinguish known field restrictions from metadata failures."""
-        meta = self.frappe.get_meta(APPOINTMENT_DOCTYPE)
+        meta = self.frappe.get_meta(doctype)
         levels = meta.get_permlevel_access("read", user=self.frappe.session.user)
         masked = meta.get_masked_fields()
         if not isinstance(levels, (list, tuple, set)) or not isinstance(masked, (list, tuple)):
-            raise ValueError("appointment metadata unavailable")
+            raise ValueError("queue field metadata unavailable")
+        if doctype == PATIENT_DOCTYPE and any(type(level) is not int for level in levels):
+            raise ValueError("queue field metadata unavailable")
         if any(not isinstance(getattr(field, "fieldname", None), str) or not field.fieldname.strip() for field in masked):
-            raise ValueError("appointment metadata unavailable")
+            raise ValueError("queue field metadata unavailable")
         masked_names = {field.fieldname for field in masked}
         for field in fields:
             definition = meta.get_field(field)
-            if definition is None or not isinstance(getattr(definition, "permlevel", None), int):
-                raise ValueError("appointment metadata unavailable")
-            if field in masked_names or definition.permlevel not in levels:
+            permlevel = getattr(definition, "permlevel", None)
+            if not isinstance(permlevel, int) or (doctype == PATIENT_DOCTYPE and type(permlevel) is not int):
+                raise ValueError("queue field metadata unavailable")
+            if field in masked_names or permlevel not in levels:
                 return False
         return True
 
@@ -2658,28 +3296,52 @@ class Gateway:
         except Exception:
             return False
 
-    def queue_patient_creation(self, patient):
+    def queue_patient_creation(self, patient, *, exact_generation=False, expected_label=None):
         """Check existing Patient authority without hiding indeterminate reads."""
         try:
-            rows = self.frappe.get_list(
-                PATIENT_DOCTYPE, filters={"name": patient}, fields=["name"], limit_page_length=2
-            )
-            if not isinstance(rows, (list, tuple)):
-                raise ValueError("patient discovery unavailable")
-            if not rows:
-                return None
-            if len(rows) != 1 or not isinstance(rows[0], dict) or rows[0] != {"name": patient}:
-                raise ValueError("patient discovery unavailable")
-            allowed = self.frappe.has_permission(
-                PATIENT_DOCTYPE, ptype="read", doc=patient, user=self.frappe.session.user
-            )
+            try:
+                rows = self.frappe.get_list(
+                    PATIENT_DOCTYPE, filters={"name": patient}, fields=["name"], limit_page_length=2
+                )
+                if not isinstance(rows, (list, tuple)):
+                    raise ValueError("patient discovery unavailable")
+                if not rows:
+                    return None
+                if len(rows) != 1 or not isinstance(rows[0], dict) or rows[0] != {"name": patient}:
+                    raise ValueError("patient discovery unavailable")
+                allowed = self.frappe.has_permission(
+                    PATIENT_DOCTYPE, ptype="read", doc=patient, user=self.frappe.session.user
+                )
+            except Exception as exc:
+                if exact_generation and self.is_native_permission_denial(exc):
+                    self.strip_message_channels()
+                    return None
+                raise
             if type(allowed) not in (bool, int):
                 raise ValueError("patient permission unavailable")
             if not allowed:
+                if exact_generation:
+                    self.strip_message_channels()
                 return None
-            creation = self.frappe.db.get_value(PATIENT_DOCTYPE, patient, "creation")
+            if exact_generation:
+                fields = ["name", "creation"]
+                if expected_label is not None:
+                    if not self._queue_fields_readable(("patient_name",), doctype=PATIENT_DOCTYPE):
+                        return None
+                    fields.append("patient_name")
+                row = self.frappe.db.get_value(
+                    PATIENT_DOCTYPE, {"name": patient}, fields,
+                    as_dict=True, cache=False, order_by=None,
+                )
+                if not isinstance(row, dict) or row.get("name") != patient:
+                    raise ValueError("patient generation unavailable")
+                creation = row.get("creation")
+            else:
+                creation = self.frappe.db.get_value(PATIENT_DOCTYPE, patient, "creation")
             if not isinstance(creation, _datetime) or creation.tzinfo is not None:
                 raise ValueError("patient creation unavailable")
+            if exact_generation and expected_label is not None and row.get("patient_name") != expected_label:
+                return None
             return creation
         except Exception:
             raise ValueError("patient unavailable") from None
@@ -4052,14 +4714,21 @@ class Gateway:
             }
             if any(field in masked_names for field in PATIENT_DOCFIELD_FIELDS):
                 return None
-            # ``modified`` is a standard column with no DocField metadata. It is
-            # safe here because the document-level read permission above already
-            # succeeded; do not call ``get_field`` for it.
-            detail = {}
-            for field in PATIENT_VIEW_FIELDS:
-                detail[field] = self._text_value(
-                    frappe.db.get_value(PATIENT_DOCTYPE, native_patient_id, field)
-                )
+            # Standard columns have no DocField metadata. Use ``name`` only
+            # to confirm identity, never in the returned detail.
+            fields = ["name", *PATIENT_VIEW_FIELDS]
+            row = frappe.db.get_value(
+                PATIENT_DOCTYPE, {"name": native_patient_id}, fields,
+                as_dict=True, cache=False, order_by=None,
+            )
+            if (
+                not isinstance(row, dict)
+                or set(row) != set(fields)
+                or row["name"] != native_patient_id
+                or not is_valid_text(row["patient_name"])
+            ):
+                return None
+            detail = {field: self._text_value(row[field]) for field in PATIENT_VIEW_FIELDS}
         except Exception:
             return None
         return detail
@@ -4349,6 +5018,106 @@ class Gateway:
             before_insert()
         self._require_clean_new_patient(doc)
         return doc
+
+    def native_registration_contact_defaults_safe(self) -> bool:
+        """Check Google sync flags on an unsaved native Contact."""
+
+        doc = self.frappe.new_doc("Contact")
+        pulled = getattr(doc, "pulled_from_google_contacts", None)
+        sync = getattr(doc, "sync_with_google_contacts", None)
+        return type(pulled) is int and pulled == 0 and type(sync) is int and sync == 0
+
+    def prepare_native_patient_registration(self, fields, *, ordinary=False):
+        """Vet construction defaults without running native insert hooks."""
+
+        if type(ordinary) is not bool:
+            raise patient_write.WriteUncertain() from None
+        doc = self.frappe.new_doc(PATIENT_DOCTYPE)
+        # The installed native form defaults invitations on; Clinic never does.
+        doc.invite_user = 0
+        if ordinary:
+            # The site's native Patient default is not a caller-supplied
+            # address. Ordinary registration must not persist it implicitly.
+            doc.country = ""
+        self._require_clean_new_patient(doc)
+        nickname_field = self.frappe.get_meta(PATIENT_DOCTYPE, cached=False).get_field(
+            "custom_nickname"
+        )
+        if (
+            getattr(nickname_field, "fieldtype", None) != "Data"
+            or getattr(nickname_field, "reqd", None) != 0
+            or getattr(nickname_field, "permlevel", None) != 0
+            or getattr(nickname_field, "options", None) not in (None, "")
+            or getattr(nickname_field, "default", None) not in (None, "")
+            or getattr(doc, "custom_nickname", None) not in (None, "")
+        ):
+            raise patient_write.UnsafeSideEffect("custom_nickname")
+
+        mobile = fields.get("mobile")
+        if (
+            not isinstance(mobile, str)
+            or patient_write.MOBILE_DIGITS_RE.fullmatch(mobile) is None
+        ):
+            raise patient_write.WriteInputError("mobile is invalid")
+
+        doc.first_name = fields["first_name"]
+        if fields.get("last_name") is not None:
+            doc.last_name = fields["last_name"]
+        doc.sex = fields["sex"]
+        if fields.get("dob") is not None:
+            doc.dob = fields["dob"]
+        doc.mobile = mobile
+        if fields.get("email") is not None:
+            doc.email = fields["email"]
+        if fields.get("nickname") is not None:
+            doc.custom_nickname = fields["nickname"]
+        return doc
+
+    def insert_native_patient_registration(self, doc, *, ordinary=False):
+        """Insert once via native hooks; read back exact identity in this transaction.
+
+        Unwired: caller must prove D20/D24 guards before insert and verify the
+        persisted Patient, Contact and applicable Customer in the same
+        transaction. Identity readback does not prove permissions or side effects.
+        """
+
+        if type(ordinary) is not bool:
+            raise patient_write.WriteUncertain() from None
+        doc.insert()
+        native_patient_id = getattr(doc, "name", None)
+        if (
+            not is_valid_text(native_patient_id, 140)
+            or native_patient_id != native_patient_id.strip()
+        ):
+            raise patient_write.WriteUncertain() from None
+
+        try:
+            if ordinary:
+                row = self.frappe.db.get_value(
+                    PATIENT_DOCTYPE, {"name": native_patient_id}, ("name", "creation"),
+                    as_dict=True, cache=False, order_by=None,
+                )
+            else:
+                row = self.frappe.db.get_value(
+                    PATIENT_DOCTYPE, native_patient_id, ("name", "creation"),
+                    as_dict=True, cache=False,
+                )
+        except Exception:
+            raise patient_write.WriteUncertain() from None
+        if (
+            not isinstance(row, dict)
+            or set(row) != {"name", "creation"}
+            or row["name"] != native_patient_id
+        ):
+            raise patient_write.WriteUncertain() from None
+        creation = row["creation"]
+        if (
+            not isinstance(creation, _datetime)
+            or creation.tzinfo is not None
+            or creation.year < 1000
+        ):
+            raise patient_write.WriteUncertain() from None
+        return native_patient_id, creation
 
     @staticmethod
     def _require_clean_new_patient(doc):
@@ -8388,6 +9157,14 @@ class Gateway:
             return {"exists": False, "readable": False, "denied": exists}
         return {**self._stock_item(item_code), "readable": True, "denied": False}
 
+    def save_locked_purchase_order_draft(self, doc):
+        """Run the native save lifecycle on an already locked, authorized PO."""
+        doc.save()
+
+    def submit_locked_purchase_order(self, doc):
+        """Run the native submit lifecycle on an already locked, authorized PO."""
+        doc.submit()
+
     def native_purchase_order_draft_detail(self, payload):
         """Read the converted draft decision fields under native authority.
 
@@ -10672,7 +11449,15 @@ class Gateway:
             for code, roles in mapping.items():
                 if not isinstance(roles, list) or not roles:
                     return None
+                # Cashier assignment is exposed only through the pinned,
+                # Owner-only create surface below. The legacy generic create
+                # form must never offer broad Accounts User or the dedicated
+                # role to a Manager/System Manager lane.
+                if create and code == "CAS":
+                    continue
                 for role in roles:
+                    if create and role == "Accounts User":
+                        continue
                     if (
                         not isinstance(role, str) or not is_valid_text(role, 140)
                         or role != role.strip()
@@ -10708,6 +11493,96 @@ class Gateway:
         except Exception:
             return None
 
+    def owner_cashier_create_role(self, role_map):
+        """Prove the exact dedicated CAS role is site-mapped and safely enabled."""
+        role = "Clinic Cashier"
+        try:
+            mapping = self.setting("clinic_ui_owner_assignable_roles")
+            if (
+                self.setting("clinic_ui_owner_staff_create_enabled") is not True
+                or self.setting("clinic_ui_owner_staff_create_site") != self.site
+                or self.setting("clinic_ui_owner_staff_create_hooks_reviewed_site") != self.site
+                or not isinstance(mapping, dict)
+                or mapping.get("CAS") != [role]
+                or not isinstance(role_map, dict)
+                or any(
+                    not isinstance(code, str)
+                    or not isinstance(values, (tuple, list))
+                    or any(not isinstance(value, str) or not value for value in values)
+                    for code, values in role_map.items()
+                )
+                or role not in role_map.get("CAS", ())
+                or any(
+                    role in values
+                    for code, values in role_map.items()
+                    if code != "CAS" and isinstance(values, (tuple, list, set, frozenset))
+                )
+                or self.owner_role_choices(role_map, create=True) is None
+            ):
+                return None
+            role_doc = self.frappe.get_doc("Role", role)
+            role_doc.check_permission("read")
+            if (
+                getattr(role_doc, "name", None) != role
+                or type(getattr(role_doc, "disabled", None)) is not int
+                or role_doc.disabled != 0
+                or type(getattr(role_doc, "desk_access", None)) is not int
+                or role_doc.desk_access != 1
+                or type(getattr(role_doc, "is_custom", None)) is not int
+                or role_doc.is_custom != 1
+                or not self._fields_readable(
+                    self.frappe.get_meta("Role"),
+                    ("disabled", "desk_access", "is_custom"),
+                )
+            ):
+                return None
+            targets = (
+                "User", "Role", "Role Profile", "User Permission", "DocPerm",
+                "Custom DocPerm", "Server Script", "System Settings",
+                "Customize Form", "Property Setter", "Custom Field",
+                "Client Script", "Web Form",
+            )
+            for doctype in ("DocPerm", "Custom DocPerm"):
+                for target in targets:
+                    for permission in (
+                        "write", "create", "delete", "share", "submit",
+                        "cancel", "amend",
+                    ):
+                        if self.frappe.db.exists(
+                            doctype,
+                            {"role": role, "parent": target, permission: 1},
+                        ):
+                            return None
+            from clinic_ui.core import owner_clinic_role_assignment as assignment
+
+            native_rows = []
+            rows = self.frappe.permissions.get_all_perms(role)
+            if not isinstance(rows, (tuple, list)) or len(rows) > 1000:
+                return None
+            for row in rows:
+                values = assignment.native_permission_mapping(row)
+                if not isinstance(values, dict) or values.get("role") != role:
+                    return None
+                parent = values.get("parent", values.get("doctype"))
+                if not isinstance(parent, str) or not parent:
+                    return None
+                rights = self.frappe.permissions.get_rights(parent)
+                normalized = assignment.normalize_native_permission_row(
+                    role, values, rights
+                )
+                if normalized is None:
+                    return None
+                native_rows.append(normalized)
+            effective = assignment.effective_role_definition(role, native_rows)
+            if effective != {
+                "Company": {"read"},
+                "Sales Invoice": {"read"},
+            }:
+                return None
+            return role
+        except Exception:
+            return None
+
     def owner_staff_create_authorized(self, actor):
         """Require native create/read authority and fields used by readback."""
         try:
@@ -10722,7 +11597,49 @@ class Gateway:
         except Exception:
             return False
 
-    def owner_staff_create(self, body, actor):
+    @staticmethod
+    def owner_staff_cashier_assignment_allowed(roles, strict_roles=None):
+        if not isinstance(roles, (list, tuple)):
+            return False
+        if "Clinic Cashier" not in roles:
+            return True
+        return (
+            strict_roles == ("Clinic Cashier",)
+            and tuple(roles) == ("Clinic Cashier",)
+        )
+
+    @staticmethod
+    def owner_staff_roles_match(roles, strict_roles=None):
+        if strict_roles is None:
+            return True
+        if (
+            not isinstance(roles, (list, tuple))
+            or any(not isinstance(role, str) or not role for role in roles)
+            or len(roles) != len(set(roles))
+        ):
+            return False
+        return (
+            isinstance(strict_roles, (list, tuple))
+            and bool(strict_roles)
+            and all(isinstance(role, str) and role for role in strict_roles)
+            and len(strict_roles) == len(set(strict_roles))
+            and set(roles) == set(strict_roles)
+            and len(roles) == len(strict_roles)
+        )
+
+    @staticmethod
+    def owner_staff_creation_matches(doc, email, roles, *, strict_roles=None):
+        """Validate the native User readback before claiming creation success."""
+        if (
+            getattr(doc, "enabled", None) != 1
+            or getattr(doc, "email", None) != email
+            or getattr(doc, "user_type", None) != "System User"
+            or not Gateway.owner_staff_roles_match(roles, strict_roles)
+        ):
+            return False
+        return True
+
+    def owner_staff_create(self, body, actor, *, strict_roles=None):
         """Create only against the reviewed stock native User insertion path."""
         import hashlib
         import inspect
@@ -10730,7 +11647,16 @@ class Gateway:
         from frappe.model.document import Document, get_controller
         from frappe.utils import validate_email_address
 
+        if not self.owner_staff_cashier_assignment_allowed(
+            body.get("roles") if isinstance(body, dict) else None,
+            strict_roles,
+        ):
+            return self.respond_write(422, {"code": "VALIDATION"})
         email = body["email"].strip().lower()
+        if strict_roles is not None and not self.owner_staff_roles_match(
+            body.get("roles"), strict_roles
+        ):
+            return self.respond_write(422, {"code": "VALIDATION"})
         if (len(email) > 140 or email.count("@") != 1 or "," in email
             or validate_email_address(email) != email):
             return self.respond_write(422, {"code": "VALIDATION"})
@@ -10793,14 +11719,22 @@ class Gateway:
                     return self.respond_write(409, {"code": "EMAIL_IN_USE"})
                 return self.respond_write(409, {"code": "WRITE_UNCERTAIN"})
             before_commit, before_roles = self.owner_role_readback(email)
-            if (before_commit.enabled != 1 or before_commit.email != email
-                or before_commit.user_type != "System User"
-                or not set(body["roles"]).issubset(before_roles)):
+            if not self.owner_staff_creation_matches(
+                before_commit, email, before_roles, strict_roles=strict_roles
+            ) or not set(body["roles"]).issubset(before_roles):
                 raise ValueError("unexpected native User state")
             self.commit()
-            after, roles = self.owner_role_readback(email)
-            if (after.enabled != 1 or after.email != email or after.user_type != "System User"
-                or not set(body["roles"]).issubset(roles)):
+            # The new exact-role path verifies every synchronous User insert
+            # effect before commit. Avoid a post-commit mismatch that cannot be
+            # rolled back; a commit error remains an uncertain, non-retryable
+            # outcome guarded by the unique native User identity.
+            if strict_roles is None:
+                after, roles = self.owner_role_readback(email)
+            else:
+                after, roles = before_commit, before_roles
+            if not self.owner_staff_creation_matches(
+                after, email, roles, strict_roles=strict_roles
+            ) or not set(body["roles"]).issubset(roles):
                 raise ValueError("unexpected native User state")
             self.strip_message_channels()
             return {"userId": after.name, "email": after.email, "enabled": True, "roles": sorted(set(roles))}
@@ -10881,6 +11815,345 @@ class Gateway:
             return desk
         except Exception:
             return False
+
+    def _clinical_master_permission(self, doctype, permission_type, doc=None):
+        user = self.frappe.session.user
+        if not self.frappe.has_permission(
+            doctype, ptype=permission_type, doc=doc, user=user
+        ):
+            raise self.frappe.PermissionError
+
+    def _clinical_master_fields(self, doctype, permission_type, fields):
+        meta = self.frappe.get_meta(doctype)
+        if not all(meta.has_field(field) for field in fields):
+            raise self.frappe.PermissionError
+        # Installed Frappe v16 Meta.get_permitted_fieldnames routes this exact
+        # permission_type (create/write/read) to get_permlevel_access. Do not
+        # ask this field-level API about standard name/modified properties.
+        permitted = set(meta.get_permitted_fieldnames(
+            user=self.frappe.session.user, permission_type=permission_type
+        ))
+        if not set(fields).issubset(permitted):
+            raise self.frappe.PermissionError
+
+    def _clinical_master_readable(self, doctype, name):
+        doc = self.frappe.get_doc(doctype, name)
+        self._clinical_master_permission(doctype, "read", doc)
+        if getattr(doc, "name", None) != name:
+            raise self.frappe.PermissionError
+        return doc
+
+    def clinical_master_practitioner(self, name):
+        """Read only consultation charge fields under the actor's own ACL."""
+        doctype = "Healthcare Practitioner"
+        doc = self._clinical_master_readable(doctype, name)
+        self._clinical_master_fields(
+            doctype, "read", ("op_consulting_charge_item", "op_consulting_charge")
+        )
+        return {
+            "name": doc.name,
+            "modified": str(doc.modified),
+            "item": doc.op_consulting_charge_item or "",
+            "rate": doc.op_consulting_charge or 0,
+        }
+
+    def save_clinical_master_practitioner(self, name, modified, item, rate):
+        """Update only the two approved fields, preserving the rest of the doc."""
+        from clinic_ui.runtime.clinical_master_forms import (
+            ClinicalMasterOperationConflict,
+            ClinicalMasterStaleVersion,
+            ClinicalMasterWriteUncertain,
+        )
+
+        doctype = "Healthcare Practitioner"
+        self._clinical_master_permission(doctype, "write")
+        self._clinical_master_fields(
+            doctype, "write", ("op_consulting_charge_item", "op_consulting_charge")
+        )
+        self._clinical_master_fields(
+            doctype, "read",
+            ("user_id", "first_name", "last_name", "practitioner_name"),
+        )
+        doc = self.frappe.get_doc(doctype, name, for_update=True)
+        self._clinical_master_permission(doctype, "read", doc)
+        self._clinical_master_permission(doctype, "write", doc)
+        if str(doc.modified) != modified:
+            raise ClinicalMasterStaleVersion()
+        expected_name = (
+            f"{doc.first_name} {doc.last_name}" if doc.last_name else doc.first_name
+        )
+        if doc.practitioner_name != expected_name:
+            raise ClinicalMasterOperationConflict()
+        stored_user_id = self.frappe.db.get_value(
+            doctype, name, "user_id", cache=False, for_update=True, wait=False
+        )
+        user_id = getattr(doc, "user_id", None)
+        if (stored_user_id or None) != (user_id or None):
+            raise ClinicalMasterOperationConflict()
+        if user_id:
+            # The link stays unchanged; native validation checks its existence.
+            # Prove the hook is a no-op without loading the linked User document.
+            permission_name = self.frappe.db.get_value(
+                "User Permission",
+                {
+                    "user": user_id,
+                    "allow": "Healthcare Practitioner",
+                    "for_value": name,
+                    "applicable_for": None,
+                },
+                "name",
+                cache=False,
+                for_update=True,
+                wait=False,
+            )
+            if not permission_name:
+                # The native on_update hook would insert this User Permission;
+                # that effect is outside this form's two-field write scope.
+                raise ClinicalMasterOperationConflict()
+            try:
+                # The locked row remains present through commit. Refresh the
+                # same cache consumed by the controller hook so it takes its
+                # existing-permission no-op path, even if cache was stale.
+                self.frappe.cache.hdel("user_permissions", user_id)
+                from frappe.core.doctype.user_permission.user_permission import (
+                    user_permission_exists,
+                )
+                if not user_permission_exists(
+                    user_id, "Healthcare Practitioner", name
+                ):
+                    raise ClinicalMasterOperationConflict()
+            except ClinicalMasterOperationConflict:
+                raise
+            except Exception as exc:
+                raise self.frappe.PermissionError from exc
+        if item:
+            self._clinical_master_fields("Item", "read", ("is_stock_item",))
+            item_doc = self._clinical_master_readable("Item", item)
+        if item and not rate:
+            raise self.frappe.ValidationError(
+                "Outpatient consulting charge requires a positive rate."
+            )
+        if item and item_doc.is_stock_item:
+            raise self.frappe.ValidationError(
+                "Outpatient consulting charge Item must be non-stock."
+            )
+        if item:
+            doc.op_consulting_charge_item = item
+        else:
+            doc.op_consulting_charge_item = None
+        doc.op_consulting_charge = rate or 0
+        try:
+            doc.save()
+        except Exception as exc:
+            self.rollback()
+            raise ClinicalMasterWriteUncertain() from exc
+        try:
+            saved = self._clinical_master_readable(doctype, name)
+            proven = (
+                str(saved.modified) != modified
+                and (saved.op_consulting_charge_item or "") == (item or "")
+                and (saved.op_consulting_charge or 0) == (rate or 0)
+            )
+        except Exception as exc:
+            self.rollback()
+            raise ClinicalMasterWriteUncertain() from exc
+        if not proven:
+            self.rollback()
+            raise ClinicalMasterWriteUncertain()
+        return {"name": saved.name}
+
+    def _clinical_master_link(self, doctype, name, allowed_fields):
+        doc = self._clinical_master_readable(doctype, name)
+        if not all(getattr(doc, field, None) == expected for field, expected in allowed_fields.items()):
+            raise self.frappe.PermissionError
+        return doc
+
+    def create_clinical_master_lab(self, payload):
+        """Create one billable external No Result template through its controller.
+
+        The installed controller ignores permissions for its generated Item and
+        Item Price. Preflight every affected DocType/field/link and mandatory
+        Item value before allowing that native lifecycle to run.
+        """
+        from clinic_ui.runtime.clinical_master_forms import (
+            ClinicalMasterOperationConflict,
+            ClinicalMasterWriteUncertain,
+        )
+
+        f = self.frappe
+        template_fields = (
+            "lab_test_name", "lab_test_code", "lab_test_group", "department",
+            "lab_test_template_type", "is_billable", "lab_test_rate",
+            "link_existing_item", "disabled", "item", "sample", "sample_uom", "sample_qty",
+        )
+        item_fields = (
+            "item_code", "item_name", "item_group", "description", "is_sales_item",
+            "is_purchase_item", "is_stock_item",
+            "include_item_in_manufacturing", "disabled", "stock_uom",
+        )
+        price_fields = ("price_list", "item_code", "price_list_rate", "valid_from", "uom")
+        self._clinical_master_permission("Lab Test Template", "create")
+        self._clinical_master_fields("Lab Test Template", "create", template_fields)
+        self._clinical_master_permission("Lab Test Template", "read")
+        self._clinical_master_fields(
+            "Lab Test Template", "read",
+            ("lab_test_name", "lab_test_code", "lab_test_group", "department",
+             "lab_test_template_type", "is_billable", "lab_test_rate",
+             "link_existing_item", "disabled", "item",
+             "sample", "sample_uom", "sample_qty"),
+        )
+        item_meta = f.get_meta("Item")
+        # These names are passed by the pinned Marley controller but are not
+        # persisted fields in the reviewed ERPNext schema. If a future install
+        # adds one, its side effect needs review before this lane can write.
+        if any(item_meta.has_field(field) for field in (
+            "is_service_item", "show_in_website", "is_pro_applicable"
+        )):
+            raise f.PermissionError
+        self._clinical_master_permission("Item", "create")
+        self._clinical_master_fields("Item", "create", item_fields)
+        self._clinical_master_permission("Item", "read")
+        self._clinical_master_fields(
+            "Item", "read",
+            ("item_code", "item_name", "item_group", "description", "is_sales_item",
+             "is_purchase_item", "is_stock_item", "include_item_in_manufacturing",
+             "stock_uom", "disabled"),
+        )
+        self._clinical_master_permission("Item Price", "create")
+        self._clinical_master_fields("Item Price", "create", price_fields)
+        self._clinical_master_permission("Item Price", "read")
+        self._clinical_master_fields("Item Price", "read", price_fields + ("currency",))
+        if f.db.exists("Lab Test Template", payload["name"]) or f.db.exists(
+            "Item", payload["item_code"]
+        ):
+            raise ClinicalMasterOperationConflict()
+
+        self._clinical_master_fields("Item Group", "read", ("is_group",))
+        self._clinical_master_link("Item Group", payload["item_group"], {"is_group": 0})
+        self._clinical_master_readable("Medical Department", payload["department"])
+
+        selling_list = f.db.get_single_value("Selling Settings", "selling_price_list")
+        price_list = selling_list or f.db.get_value("Price List", {"selling": 1})
+        if not price_list:
+            raise f.PermissionError
+        price_list_doc = self._clinical_master_link("Price List", price_list, {"selling": 1})
+        self._clinical_master_fields("Price List", "read", ("selling", "enabled", "currency"))
+        currency = getattr(price_list_doc, "currency", None)
+        if not currency or not price_list_doc.enabled:
+            raise f.PermissionError
+        uom = f.db.exists("UOM", "Unit") or f.db.get_single_value("Stock Settings", "stock_uom")
+        if not uom:
+            raise f.PermissionError
+        self._clinical_master_readable("UOM", uom)
+
+        item_values = {
+            "doctype": "Item",
+            "item_code": payload["item_code"],
+            "item_name": payload["name"],
+            "item_group": payload["item_group"],
+            "description": "",
+            "is_sales_item": 1,
+            "is_purchase_item": 0,
+            "is_stock_item": 0,
+            "include_item_in_manufacturing": 0,
+            "disabled": 0,
+            "stock_uom": uom,
+        }
+        item_probe = f.get_doc(item_values)
+        item_probe.check_permission("create")
+        if item_probe._get_missing_mandatory_fields():
+            raise f.ValidationError("Generated Item has unresolved mandatory fields.")
+        price_probe = f.get_doc({
+            "doctype": "Item Price",
+            "price_list": price_list,
+            "item_code": payload["item_code"],
+            "price_list_rate": payload["rate"],
+            "valid_from": f.utils.today(),
+            "uom": uom,
+            "currency": currency,
+        })
+        price_probe.check_permission("create")
+        if price_probe._get_missing_mandatory_fields():
+            raise f.ValidationError("Generated Item Price has unresolved mandatory fields.")
+
+        template = f.get_doc({
+            "doctype": "Lab Test Template",
+            "lab_test_name": payload["name"],
+            "lab_test_code": payload["item_code"],
+            "lab_test_group": payload["item_group"],
+            "department": payload["department"],
+            "lab_test_template_type": "No Result",
+            "is_billable": 1,
+            "lab_test_rate": payload["rate"],
+            "link_existing_item": 0,
+            "disabled": 0,
+            "sample": "",
+            "sample_uom": "",
+            "sample_qty": 0,
+        })
+        template.check_permission("create")
+        if template._get_missing_mandatory_fields():
+            raise f.ValidationError("Lab Test Template has unresolved mandatory fields.")
+        try:
+            template.insert()
+            saved = self._clinical_master_readable("Lab Test Template", template.name)
+            item_name = getattr(saved, "item", None)
+            if (
+                saved.lab_test_name != payload["name"]
+                or saved.name != payload["name"]
+                or saved.lab_test_code != payload["item_code"]
+                or saved.lab_test_group != payload["item_group"]
+                or saved.department != payload["department"]
+                or saved.lab_test_template_type != "No Result"
+                or not saved.is_billable
+                or saved.lab_test_rate != payload["rate"]
+                or saved.link_existing_item
+                or saved.disabled
+                or saved.sample
+                or saved.sample_uom
+                or saved.sample_qty
+                or not item_name
+                or item_name != payload["item_code"]
+                or f.db.exists("Lab Test", {"template": saved.name})
+            ):
+                raise ValueError("template postcondition mismatch")
+            item = self._clinical_master_readable("Item", item_name)
+            if (
+                item.item_code != payload["item_code"]
+                or item.item_name != payload["name"]
+                or item.item_group != payload["item_group"]
+                or item.description
+                or item.is_stock_item
+                or not item.is_sales_item
+                or item.is_purchase_item
+                or item.include_item_in_manufacturing
+                or item.stock_uom != uom
+                or item.disabled
+            ):
+                raise ValueError("generated Item postcondition mismatch")
+            prices = f.get_list(
+                "Item Price",
+                filters={"item_code": item_name, "price_list": price_list, "valid_from": f.utils.today()},
+                fields=["name", "item_code", "price_list", "price_list_rate", "valid_from", "uom", "currency"],
+                limit_page_length=2,
+            )
+            if len(prices) != 1:
+                raise ValueError("generated Item Price missing or ambiguous")
+            price = prices[0]
+            if (
+                price.get("item_code") != item_name
+                or price.get("price_list") != price_list
+                or price.get("price_list_rate") != payload["rate"]
+                or str(price.get("valid_from")) != str(f.utils.today())
+                or price.get("uom") != uom
+                or price.get("currency") != currency
+                or currency != price_list_doc.currency
+            ):
+                raise ValueError("generated Item Price postcondition mismatch")
+        except Exception as exc:
+            self.rollback()
+            raise ClinicalMasterWriteUncertain() from exc
+        return {"name": saved.name}
 
     def owner_staff_list(self, start, page_size, role_map, actor):
         """List native Users under current permissions; never return raw documents."""

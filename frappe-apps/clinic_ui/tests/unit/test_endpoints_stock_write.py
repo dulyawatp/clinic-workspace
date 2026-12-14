@@ -12,7 +12,7 @@ import unittest
 from unittest import mock
 
 from clinic_ui.core import config, patient_write, stock_contract, write_fence
-from clinic_ui.endpoints import session, stock_write
+from clinic_ui.endpoints import production_read, session, stock_write
 
 from .fake_gateway import (
     Denied,
@@ -333,6 +333,96 @@ class ReceiveTests(unittest.TestCase):
 
 
 class TransferTests(unittest.TestCase):
+    def _selected_transfer(self, fake, *, flag=True):
+        fake._settings["clinic_ui_production_stock_transfer_enabled"] = flag
+        selected = (None, fake.current_session, "PHA")
+        return mock.patch.object(
+            production_read, "authorize_if_selected", return_value=selected
+        )
+
+    def test_selected_production_transfer_uses_strict_current_actor_gate(self):
+        fake = gateway()
+        with self._selected_transfer(fake) as selected:
+            payload = stock_write.transfer(fake, transfer_body(), CSRF)
+
+        selected.assert_called_once_with(
+            fake, stock_write.STOCK_ROLE_CODES,
+            strict_selection=True, current_actor=True,
+        )
+        self.assertEqual(payload["status"], "transferred")
+        self.assertEqual(fake.commit_calls, 1)
+
+    def test_selected_production_transfer_denies_csrf_and_disabled_flag(self):
+        for csrf, enabled in ((None, True), (CSRF, False)):
+            with self.subTest(csrf=csrf, enabled=enabled):
+                fake = gateway()
+                with self._selected_transfer(fake, flag=enabled):
+                    if csrf is None:
+                        fake.csrf_token_valid = lambda _token: False
+                    with self.assertRaises(Denied):
+                        stock_write.transfer(fake, transfer_body(), csrf)
+                self.assertEqual(fake.stock_transfer_calls, [])
+
+    def test_selected_production_transfer_denies_actor_boundary_and_native_caps(self):
+        for denial in ("actor", "boundary", "create", "submit"):
+            with self.subTest(denial=denial):
+                fake = gateway()
+                if denial == "boundary":
+                    fake.stock_boundary_problem = "drift"
+                elif denial == "create":
+                    fake.stock_create_authority = {"Stock Entry": False}
+                elif denial == "submit":
+                    fake.stock_submit_authority = {"Stock Entry": False}
+                selected = mock.patch.object(
+                    production_read, "authorize_if_selected",
+                    side_effect=Denied() if denial == "actor" else None,
+                    return_value=(None, fake.current_session, "PHA"),
+                )
+                with selected:
+                    if denial == "actor":
+                        with self.assertRaises(Denied):
+                            stock_write.transfer(fake, transfer_body(), CSRF)
+                    else:
+                        with self.assertRaises(Denied):
+                            stock_write.transfer(fake, transfer_body(), CSRF)
+                self.assertEqual(fake.stock_transfer_calls, [])
+                self.assertEqual(fake.commit_calls, 0)
+
+    def test_selected_production_transfer_requires_submitted_native_result(self):
+        for result in ({"name": "SE-DRAFT", "docstatus": 0}, {"name": "SE-1", "docstatus": True}):
+            with self.subTest(result=result):
+                fake = gateway()
+                fake.stock_transfer_result = result
+                with self._selected_transfer(fake):
+                    payload = stock_write.transfer(fake, transfer_body(), CSRF)
+                self.assertNotEqual(payload.get("status"), "transferred")
+                self.assertEqual(len(fake.stock_transfer_calls), 1)
+                self.assertEqual(fake.commit_calls, 0)
+                self.assertEqual(fake.rollback_calls, 1)
+
+    def test_selected_transfer_failure_rolls_back_without_success(self):
+        fake = gateway()
+        fake.stock_mutation_error = patient_write.WriteUncertain()
+        with mock.patch.object(
+            fake, "create_and_submit_native_stock_transfer",
+            wraps=fake.create_and_submit_native_stock_transfer,
+        ) as submit:
+            with self._selected_transfer(fake):
+                payload = stock_write.transfer(fake, transfer_body(), CSRF)
+        self.assertEqual(payload, {"code": "WRITE_UNCERTAIN"})
+        submit.assert_called_once()
+        self.assertEqual(fake.rollback_calls, 1)
+        self.assertEqual(fake.commit_calls, 0)
+
+    def test_transfer_bootstrap_helper_is_read_only_and_checks_native_authority(self):
+        fake = gateway()
+        fake._settings["clinic_ui_production_stock_transfer_enabled"] = True
+        self.assertTrue(stock_write.enrolled_transfer_enabled(fake, "PHA"))
+        self.assertFalse(stock_write.enrolled_transfer_enabled(fake, "ADM"))
+        fake.stock_submit_authority = {"Stock Entry": False}
+        self.assertFalse(stock_write.enrolled_transfer_enabled(fake, "PHA"))
+        self.assertEqual(fake.stock_transfer_calls, [])
+
     def test_a_material_transfer_is_created_and_submitted_natively(self):
         fake = gateway()
 

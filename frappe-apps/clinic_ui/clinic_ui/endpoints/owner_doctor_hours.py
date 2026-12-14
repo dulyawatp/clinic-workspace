@@ -1,37 +1,12 @@
-"""Default-off production Owner access to draft practitioner hours.
+"""Enrolled Owner access to draft practitioner hours."""
 
-Site settings: clinic_ui_owner_doctor_hours_enabled must be JSON true;
-clinic_ui_owner_doctor_hours_company must name the authorized native company.
-"""
-
-from clinic_ui.core import doctor_hours, owner_staff_contract
-from clinic_ui.endpoints import production_read
+from clinic_ui.core import doctor_hours
+from clinic_ui.endpoints import owner_doctor_access
 
 
 def _gate(gateway, csrf=None, write=False):
-    if gateway.setting("clinic_ui_owner_doctor_hours_enabled") is not True:
-        gateway.deny()
-    company = gateway.setting("clinic_ui_owner_doctor_hours_company")
-    if not isinstance(company, str) or not company.strip() or len(company) > 140:
-        gateway.deny()
-    production = production_read.authorize_if_selected(gateway, owner_staff_contract.OWNER_ROLE_CODES)
-    if production is None:
-        gateway.deny()
-    _, view, role = production
-    headers = gateway.frappe.local.request.headers
-    if (
-        view.user in ("Administrator", "Guest")
-        or role != "MGR"
-        or headers.get("X-Clinic-Workspace") != "MGR"
-        or not headers.get("X-Clinic-Session-Epoch")
-    ):
-        gateway.deny()
-    roles = gateway.fresh_user_roles(view.user)
-    if not isinstance(roles, tuple) or "System Manager" not in roles:
-        gateway.deny()
-    if write and not gateway.csrf_token_valid(csrf):
-        gateway.deny()
-    return company
+    owner_doctor_access.owner_context(gateway, csrf, write)
+    return owner_doctor_access.company(gateway)
 
 
 def lookup(gateway):

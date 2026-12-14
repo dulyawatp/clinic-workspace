@@ -10,8 +10,8 @@ That import needs this package to exist as a real package (``__init__.py``), not
 a namespace package whose ``__file__`` is ``None``. Without it, install and
 migrate fail before any of this app's code runs.
 
-This slice ships no DocType, page, report or workspace, so the package is
-intentionally empty: it is the module anchor only. Feature code lives in
+This package is the module anchor and contains the private Cashier billing
+handoff DocType. Feature code also lives in
 ``clinic_ui.core``, ``clinic_ui.endpoints``, ``clinic_ui.api``, ``clinic_ui.runtime``
-and ``clinic_ui.www``; doctype folders belong here when the module gains one.
+and ``clinic_ui.www``.
 """

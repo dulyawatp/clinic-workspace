@@ -114,6 +114,23 @@ class LinkedSaveTests(unittest.TestCase):
         self.assertEqual(applied, [(self.mapped, {"add": additions, "edit": []}, True)])
         self.assertEqual(self.mapped.operation, "insert")
 
+    def test_enrolled_draft_saves_lab_template_ids_to_native_child_writer(self):
+        self.mapped.lab_test_prescription = []
+        applied = []
+        self.gateway._apply_linked_labs = (
+            lambda doc, values: applied.append((doc, values))
+        )
+        lab_tests = ["CBC-1", "CHEM-2"]
+
+        result = save_locked_draft(
+            self.gateway, self.appointment, None, self.context, None,
+            {"lab_tests": lab_tests},
+        )
+
+        self.assertIs(result, self.mapped)
+        self.assertEqual(applied, [(self.mapped, lab_tests)])
+        self.assertEqual(self.mapped.operation, "insert")
+
     def test_mapped_binding_mismatch_and_field_permission_fail_closed(self):
         self.mapped.company = "wrong"
         with self.assertRaises(LinkedEncounterError):

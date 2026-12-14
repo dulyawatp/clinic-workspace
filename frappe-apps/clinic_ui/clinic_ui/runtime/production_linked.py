@@ -75,7 +75,9 @@ def project_saved_draft(gateway, context, patient_ref, encounter_doc):
             "modified": str(encounter_doc.modified),
             "docstatus": 0,
         }
-        result = gateway._linked_project_doc(context, encounter, encounter_doc)
+        result = gateway._linked_project_doc(
+            context, encounter, encounter_doc, include_labs=True
+        )
         if not isinstance(result, dict) or not isinstance(result.get("context"), dict) or result["context"].get("patient") != context["patient"]:
             raise ValueError()
         result["context"]["patient"] = patient_ref

@@ -59,6 +59,15 @@ RECEIPT_KEYS = frozenset(
 RECEIPT_VERSION = 1
 RECEIPT_KINDS = frozenset({"create", "update"})
 
+REGISTRATION_CREATE_KEYS = CREATE_KEYS | frozenset(
+    {"mobile", "email", "nickname"}
+)
+REGISTRATION_REQUIRED_KEYS = frozenset({"first_name", "sex", "mobile"})
+MAX_MOBILE_INPUT_LENGTH = 32
+MOBILE_DIGITS_RE = re.compile(r"^[0-9]{9,10}$")
+MOBILE_SEPARATOR_RE = re.compile(r"[ ()-]")
+MAX_EMAIL_LENGTH = 140
+
 ACK_KEYS = frozenset({"operation_key", "kind", "ack_token"})
 ACK_TOKEN_LENGTH = 64
 ACK_TOKEN_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -290,6 +299,66 @@ def validate_update(body):
     if "operation_key" in body:
         payload["operation_key"] = _operation_key(body["operation_key"])
     return payload
+
+
+def _registration_mobile(value):
+    """Return the canonical national digits for a formatted Thai mobile.
+
+    Spaces, hyphens and parentheses are formatting only. Any other character,
+    including ``+`` and country-code prefixes, is refused.
+    """
+
+    if not is_valid_text(value, MAX_MOBILE_INPUT_LENGTH):
+        raise WriteInputError("mobile is invalid")
+    digits = MOBILE_SEPARATOR_RE.sub("", value.strip())
+    if MOBILE_DIGITS_RE.fullmatch(digits) is None:
+        raise WriteInputError("mobile is invalid")
+    return digits
+
+
+def _optional_email(value):
+    text = _optional_text(value, field="email", max_length=MAX_EMAIL_LENGTH)
+    if text is None:
+        return None
+    return text
+
+
+def validate_registration_create(body):
+    """Return the registration create payload or raise ``WriteInputError``.
+
+    Separate from ``validate_create`` so the existing create contract keeps its
+    keys and behavior. ``mobile`` is required; ``email`` and ``nickname`` are
+    optional and never replace it.
+    """
+
+    body = _require_mapping(body)
+    unknown = set(body) - REGISTRATION_CREATE_KEYS
+    if unknown:
+        raise WriteInputError("unknown create field")
+    if REGISTRATION_REQUIRED_KEYS - set(body):
+        raise WriteInputError("missing create field")
+    if "operation_key" not in body:
+        raise WriteInputError("missing create field")
+
+    # Reuse the established create contract for common Patient fields and key
+    # validation. Registration-only fields are projected in after validation.
+    base = validate_create(
+        {
+            field: body[field]
+            for field in ("operation_key", "first_name", "last_name", "sex", "dob")
+            if field in body
+        }
+    )
+    base["fields"].update(
+        {
+            "mobile": _registration_mobile(body["mobile"]),
+            "email": _optional_email(body.get("email")),
+            "nickname": _optional_text(
+                body.get("nickname"), field="nickname", max_length=MAX_NAME_LENGTH
+            ),
+        }
+    )
+    return base
 
 
 def canonical_payload(payload):

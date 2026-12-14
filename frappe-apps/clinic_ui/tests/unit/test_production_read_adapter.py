@@ -53,7 +53,12 @@ def gateway(**changes):
         names = fake.readable_patients if doctype == "Patient" else fake.readable_appointments
         return [{"name": name} for name in names if name == filters["name"]][:2]
     fake.frappe.get_list = get_list
-    fake.frappe.db = SimpleNamespace(get_value=lambda *args: CREATION)
+    def get_value(doctype, filters, fields, **kwargs):
+        assert doctype == "Patient" and fields == ["name", "creation"]
+        assert kwargs == {"as_dict": True, "cache": False, "order_by": None}
+        return {"name": filters["name"], "creation": CREATION}
+
+    fake.frappe.db = SimpleNamespace(get_value=get_value)
     return fake
 
 
@@ -150,6 +155,155 @@ class ProductionReadTests(unittest.TestCase):
         fake.native_reception_appointment_profile_valid = Mock(return_value=True)
         fake.queue_patient_creation = Mock(side_effect=lambda patient: CREATION if patient == "PAT-1" else None)
         return fake
+
+    def native_reception_gateway(self):
+        fake = self.queue_gateway(True)
+        profile = fake.setting("clinic_ui_production_reception_appointment_read")
+        del profile["patient_naming_series"]
+        profile["patient_identity_mode"] = "native"
+        fake.readable_appointments = ["APT-1"]
+        fake.list_readable_appointments_for_date.return_value = ["APT-1"]
+        fake.native_reception_appointment = Mock(return_value={
+            "patient": "080-555-0100", "patient_name": "Same Patient",
+            "company": "Clinic", "service_unit": "Room A",
+            "appointment_date": "2026-11-25", "appointment_time": "09:30",
+            "status": "Open", "modified": "2026-11-25 09:00:00",
+        })
+        fake.queue_patient_creation = Mock(return_value=CREATION)
+        return fake, profile
+
+    def test_native_reception_queue_and_detail_hide_phone_like_id(self):
+        fake, _ = self.native_reception_gateway()
+        with patch.object(production_enrollment, "verify_production_enrollment", return_value=True):
+            item, = appointments.synthetic_appointments(fake, projection="reception_queue")["items"]
+            detail = appointments.appointment_detail(fake, "APT-1")
+        self.assertEqual(item, {
+            "appointment_id": "APT-1", "appointment_date": "2026-11-25",
+            "appointment_time": "09:30", "status": "Open",
+            "patient_number": None, "patient_display_name": "Same Patient",
+        })
+        self.assertEqual(detail, {
+            **item, "modified": "2026-11-25 09:00:00", "can_reschedule": False,
+            "can_checkin": False, "reception_intake_eligible": True,
+        })
+        self.assertEqual(fake.list_readable_appointments_for_date.call_args_list, [
+            (("2026-11-25", 201), {"company": "Clinic", "service_units": ["Room A"]}),
+        ] * 2)
+
+    def test_native_reception_profile_requires_exact_opt_in(self):
+        fake, profile = self.native_reception_gateway()
+        native = dict(profile)
+        legacy = {k: v for k, v in native.items() if k != "patient_identity_mode"}
+        for shape in (legacy, {**native, "patient_naming_series": "HLC-PAT-.YYYY.-"},
+                      {**native, "patient_identity_mode": "other"}, {**native, "extra": True}):
+            with self.subTest(shape=shape):
+                profile.clear()
+                profile.update(shape)
+                with self.assertRaises(Denied):
+                    appointments._reception_profile_for_roles(fake, "REC", ("Reception",))
+        profile.clear()
+        profile.update({**legacy, "patient_naming_series": "HLC-PAT-.YYYY.-"})
+        self.assertEqual(appointments._reception_profile_for_roles(fake, "REC", ("Reception",)), profile)
+
+    def test_native_reception_detail_does_not_offer_intake_for_different_source_identity(self):
+        fake, _ = self.native_reception_gateway()
+        row = fake.native_reception_appointment.return_value
+        with patch.object(production_enrollment, "verify_production_enrollment", return_value=True):
+            for new_patient, second_creation in (("080-555-0101", CREATION),
+                                                 (row["patient"], CREATION.replace(year=2026))):
+                with self.subTest(new_patient=new_patient, second_creation=second_creation):
+                    fake.queue_patient_creation.side_effect = [CREATION, second_creation]
+                    fake.native_reception_appointment.side_effect = (
+                        lambda name, **kwargs: row if kwargs.get("detail") else {**row, "patient": new_patient}
+                    )
+                    detail = appointments.appointment_detail(fake, "APT-1")
+                    self.assertNotIn("reception_intake_eligible", detail)
+                    self.assertIsNone(detail["patient_number"])
+                    self.assertNotIn(row["patient"], repr(detail))
+
+    def test_native_reception_omits_known_denials_but_does_not_hide_query_failure(self):
+        fake, _ = self.native_reception_gateway()
+        row = fake.native_reception_appointment.return_value
+        with patch.object(production_enrollment, "verify_production_enrollment", return_value=True):
+            for changes, creation in (({}, None), ({"patient_name": "XXXXXXXX"}, CREATION),
+                                      ({"company": "Other"}, CREATION), ({"service_unit": "Other"}, CREATION)):
+                fake.native_reception_appointment.return_value = {**row, **changes}
+                fake.queue_patient_creation.return_value = creation
+                self.assertEqual(appointments.synthetic_appointments(fake, projection="reception_queue")["items"], [])
+                with self.assertRaises(Denied):
+                    appointments.appointment_detail(fake, "APT-1")
+            fake.native_reception_appointment.return_value = row
+            fake.queue_patient_creation.side_effect = ValueError("patient unavailable")
+            with self.assertRaises(Denied):
+                appointments.synthetic_appointments(fake, projection="reception_queue")
+
+    def test_native_reception_allows_name_derived_id_but_not_phone_echo(self):
+        fake, _ = self.native_reception_gateway()
+        row = fake.native_reception_appointment.return_value
+        meta = SimpleNamespace(get_permlevel_access=Mock(return_value=[0]),
+                               get_masked_fields=Mock(return_value=[]),
+                               get_field=Mock(return_value=SimpleNamespace(permlevel=0)))
+        fake.frappe.get_meta = Mock(return_value=meta)
+        fake.frappe.session = SimpleNamespace(user=fake.current_session.user)
+        fake.frappe.has_permission = Mock(return_value=True)
+        fake.queue_patient_creation = Gateway(fake.frappe).queue_patient_creation
+        patient_label = "ผู้ป่วย ตัวอย่าง"
+
+        def get_value(doctype, filters, fields, **kwargs):
+            generation = {"name": row["patient"], "creation": CREATION, "patient_name": patient_label}
+            return {field: generation[field] for field in fields} if isinstance(fields, list) else CREATION
+
+        fake.frappe.db.get_value = get_value
+        with patch.object(production_enrollment, "verify_production_enrollment", return_value=True):
+            row.update(patient="ผู้ป่วย ตัวอย่าง", patient_name="ผู้ป่วย ตัวอย่าง")
+            fake.readable_patients = [row["patient"]]
+            items = appointments.synthetic_appointments(fake, projection="reception_queue")["items"]
+            self.assertEqual([item["patient_display_name"] for item in items], ["ผู้ป่วย ตัวอย่าง"])
+            self.assertIsNone(items[0]["patient_number"])
+            row.update(patient="MRN-123", patient_name="MRN-123")
+            fake.readable_patients = [row["patient"]]
+            self.assertEqual(appointments.synthetic_appointments(fake, projection="reception_queue")["items"], [])
+            with self.assertRaises(Denied):
+                appointments.appointment_detail(fake, "APT-1")
+            patient_label = "MRN-123"
+            meta.get_masked_fields.return_value = [SimpleNamespace(fieldname="patient_name")]
+            self.assertEqual(appointments.synthetic_appointments(fake, projection="reception_queue")["items"], [])
+            meta.get_masked_fields.return_value = []
+            fake.frappe.has_permission.return_value = False
+            self.assertEqual(appointments.synthetic_appointments(fake, projection="reception_queue")["items"], [])
+            fake.frappe.has_permission.return_value = True
+            row.update(patient="080-555-0100", patient_name="080-555-0100")
+            fake.readable_patients = [row["patient"]]
+            patient_label = row["patient_name"]
+            self.assertEqual(appointments.synthetic_appointments(fake, projection="reception_queue")["items"], [])
+            with self.assertRaises(Denied):
+                appointments.appointment_detail(fake, "APT-1")
+
+    def test_native_reception_resolves_exact_patient_named_like_doctype(self):
+        fake, _ = self.native_reception_gateway()
+        fake.native_reception_appointment.return_value["patient"] = "Patient"
+        fake.readable_patients = ["Patient"]
+        fake.frappe.session = SimpleNamespace(user=fake.current_session.user)
+        fake.frappe.has_permission = Mock(return_value=True)
+        fake.queue_patient_creation = Gateway(fake.frappe).queue_patient_creation
+        generation = {"name": "Patient", "creation": CREATION}
+
+        def get_value(doctype, filters, fields, **kwargs):
+            if (doctype, filters, fields, kwargs) == (
+                "Patient", {"name": "Patient"}, ["name", "creation"],
+                {"as_dict": True, "cache": False, "order_by": None},
+            ):
+                return generation
+            return None
+
+        fake.frappe.db.get_value = get_value
+        with patch.object(production_enrollment, "verify_production_enrollment", return_value=True):
+            item, = appointments.synthetic_appointments(fake, projection="reception_queue")["items"]
+            self.assertEqual(item["patient_display_name"], "Same Patient")
+            self.assertIsNone(item["patient_number"])
+            generation["name"] = "patient"
+            with self.assertRaises(Denied):
+                appointments.synthetic_appointments(fake, projection="reception_queue")
 
     def test_profiled_reception_detail_intake_eligibility_matches_queue(self):
         fake = self.queue_gateway(True)
@@ -851,6 +1005,93 @@ class ProductionReadTests(unittest.TestCase):
             fake.patient_view_detail = {}
             with self.assertRaises(Denied):
                 patients.view(fake, patient_ref("PAT-1"))
+
+    def test_receipt_to_profile_reads_literal_patient_through_native_projection(self):
+        from clinic_ui.runtime.patient_registration_receipt import read_receipt_reference
+        from .test_gateway_adapter import FakeMeta
+
+        fake = gateway()
+        fake.readable_patients = ["Patient"]
+        meta = FakeMeta()
+        fake.frappe.session = SimpleNamespace(user="reception@example.test")
+        fake.frappe.get_meta = Mock(return_value=meta)
+        fake.frappe.has_permission = Mock(return_value=True)
+        fake.native_patient_view = Gateway(fake.frappe).native_patient_view
+        generation = {"name": "Patient", "creation": CREATION}
+        valid_detail = {"name": "Patient", **DETAIL}
+        detail = dict(valid_detail)
+        generation_fields = ["name", "creation"]
+        detail_fields = ["name", *DETAIL]
+        docfields = detail_fields[1:-1]
+
+        def get_value(doctype, filters, fields, **kwargs):
+            if filters == "Patient":
+                return None
+            self.assertEqual((doctype, filters), ("Patient", {"name": "Patient"}))
+            self.assertEqual(kwargs, {"as_dict": True, "cache": False, "order_by": None})
+            self.assertEqual(fake.patient_read_calls[-1], "Patient")
+            if fields == generation_fields:
+                return generation
+            self.assertEqual(fields, detail_fields)
+            fake.frappe.has_permission.assert_called_with(
+                "Patient", ptype="read", doc="Patient", user="reception@example.test",
+            )
+            self.assertEqual(meta.field_calls[-len(docfields):], docfields)
+            self.assertGreater(meta.masked_calls, 0)
+            return detail
+
+        fake.frappe.db.get_value = Mock(side_effect=get_value)
+
+        def read_receipt():
+            return read_receipt_reference(fake, native_patient_id="Patient", saved_creation=CREATION)
+
+        with patch.object(production_enrollment, "verify_production_enrollment", return_value=True):
+            ref = read_receipt()
+            self.assertEqual(ref, patient_ref("Patient"))
+            payload = patients.view(fake, ref)
+            self.assertEqual(payload["workspace_patient_id"], ref)
+            self.assertEqual(payload["display_name"], DETAIL["patient_name"])
+            self.assertNotIn("Patient", payload["workspace_patient_id"])
+            self.assertNotIn("name", payload)
+            self.assertNotIn("patient_id", payload)
+            self.assertIs(payload["editable"], False)
+            self.assertEqual(
+                [call.args[2] for call in fake.frappe.db.get_value.call_args_list],
+                [generation_fields, detail_fields] * 2,
+            )
+            for row in (
+                {"name": "other-native-patient", "creation": CREATION},
+                {"name": "Patient", "creation": CREATION.replace(microsecond=0)},
+            ):
+                with self.subTest(row=row), self.assertRaises(Denied):
+                    generation.update(row)
+                    patients.view(fake, ref)
+            generation.update(name="Patient", creation=CREATION)
+            for row in (
+                {},
+                {"name": "Patient"},
+                {**valid_detail, "name": "other-native-patient"},
+                {**valid_detail, "patient_name": "  "},
+                {**valid_detail, "patient_name": CREATION},
+                {**valid_detail, "unexpected": "unprojected"},
+            ):
+                with self.subTest(row=row):
+                    detail.clear()
+                    detail.update(row)
+                    self.assertIsNone(read_receipt())
+                    with self.assertRaises(Denied):
+                        patients.view(fake, ref)
+            detail.clear()
+            detail.update(valid_detail)
+            meta.masked = ["sex"]
+            fake.frappe.db.get_value.reset_mock()
+            self.assertIsNone(read_receipt())
+            with self.assertRaises(Denied):
+                patients.view(fake, ref)
+            self.assertEqual(
+                [call.args[2] for call in fake.frappe.db.get_value.call_args_list],
+                [generation_fields, generation_fields],
+            )
 
     def test_appointments_discovery_and_detail_are_read_only(self):
         fake = gateway(clinic_ui_production_role_map={"DOC": ["Physician"]})

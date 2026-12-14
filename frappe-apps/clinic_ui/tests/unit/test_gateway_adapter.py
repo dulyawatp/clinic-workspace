@@ -190,8 +190,8 @@ class FakeMeta:
         return FakeField(
             self.permlevels[fieldname],
             fieldname=fieldname,
-            fieldtype="Link" if options else self.fieldtypes.get(
-                fieldname, "Data"
+            fieldtype=self.fieldtypes.get(
+                fieldname, "Link" if options else "Data"
             ),
             options=options,
         )
@@ -311,6 +311,110 @@ class GatewayTestCase(unittest.TestCase):
         return frappe_gateway.Gateway(frappe_module=stub)
 
 
+class LinkedLabAdapterTests(GatewayTestCase):
+    def configure_lab_metadata(self, stub):
+        stub.meta.permlevels.update({
+            "lab_test_name": 0, "disabled": 0,
+            "lab_test_prescription": 0, "lab_test_code": 0, "service_request": 0,
+        })
+        stub.meta.fieldtypes.update({
+            "disabled": "Check", "lab_test_prescription": "Table",
+        })
+        stub.meta.link_options.update({
+            "lab_test_prescription": "Lab Prescription",
+            "lab_test_code": "Lab Test Template",
+        })
+        stub.meta.fieldtypes["service_request"] = "Data"
+
+    def test_lab_choices_require_template_read_and_return_native_template_names(self):
+        stub = FakeFrappe(session=types.SimpleNamespace(user="doctor@example.com"))
+        self.configure_lab_metadata(stub)
+        stub.get_list_rows = [{"name": "CBC-1", "lab_test_name": "Complete blood count"}]
+        permission_checks = []
+        stub.docs[("Lab Test Template", "CBC-1")] = types.SimpleNamespace(
+            name="CBC-1", lab_test_name="Complete blood count", disabled=0,
+            check_permission=lambda action: permission_checks.append(action),
+        )
+        gateway = self.gateway(stub)
+
+        result = gateway.lab_choices({"appointment": "APT-1"}, "blood")
+
+        self.assertEqual(result, {
+            "items": [{"id": "CBC-1", "label": "Complete blood count"}],
+            "complete": True,
+        })
+        self.assertEqual(permission_checks, ["read"])
+        query = stub.get_list_calls[0]
+        self.assertEqual(query[:3], (
+            "Lab Test Template", ["name", "lab_test_name"], "name asc",
+        ))
+        self.assertEqual(query[4]["page_length"], 21)
+
+    def test_linked_lab_write_uses_only_readable_enabled_templates_and_native_code_field(self):
+        stub = FakeFrappe(session=types.SimpleNamespace(user="doctor@example.com"))
+        gateway = self.gateway(stub)
+        permission_checks = []
+
+        def template(name):
+            return types.SimpleNamespace(
+                name=name, disabled=0,
+                check_permission=lambda action: permission_checks.append((name, action)),
+            )
+
+        stub.docs[("Lab Test Template", "CBC-1")] = template("CBC-1")
+        stub.docs[("Lab Test Template", "CBC-2")] = template("CBC-2")
+        appended = []
+        encounter = types.SimpleNamespace(
+            append=lambda field, values: appended.append((field, values))
+        )
+        self.configure_lab_metadata(stub)
+
+        gateway._apply_linked_labs(encounter, ["CBC-1", "CBC-2"])
+
+        self.assertEqual(appended, [
+            ("lab_test_prescription", {"lab_test_code": "CBC-1"}),
+            ("lab_test_prescription", {"lab_test_code": "CBC-2"}),
+        ])
+        self.assertEqual(permission_checks, [("CBC-1", "read"), ("CBC-2", "read")])
+
+    def test_linked_lab_write_rejects_disabled_template_before_appending(self):
+        stub = FakeFrappe(session=types.SimpleNamespace(user="doctor@example.com"))
+        gateway = self.gateway(stub)
+        stub.docs[("Lab Test Template", "CBC-1")] = types.SimpleNamespace(
+            name="CBC-1", disabled=1, check_permission=mock.Mock()
+        )
+        self.configure_lab_metadata(stub)
+        appended = []
+        encounter = types.SimpleNamespace(
+            append=lambda field, values: appended.append((field, values))
+        )
+        with self.assertRaises(frappe_gateway.LinkedEncounterError):
+            gateway._apply_linked_labs(encounter, ["CBC-1"])
+
+        self.assertEqual(appended, [])
+
+    def test_linked_lab_projection_reads_exact_native_rows_and_request_state(self):
+        stub = FakeFrappe(session=types.SimpleNamespace(user="doctor@example.com"))
+        self.configure_lab_metadata(stub)
+        stub.meta.permlevels.update({"lab_test_name": 0, "disabled": 0})
+        stub.meta.fieldtypes["disabled"] = "Check"
+        stub.docs[("Lab Test Template", "CBC-1")] = types.SimpleNamespace(
+            name="CBC-1", disabled=0, check_permission=mock.Mock()
+        )
+        gateway = self.gateway(stub)
+        encounter = types.SimpleNamespace(lab_test_prescription=[
+            {"name": "ROW-1", "lab_test_code": "CBC-1", "service_request": "SR-1"},
+        ])
+
+        result = gateway._linked_labs(encounter)
+
+        self.assertEqual(result, {
+            "state": "available",
+            "items": [{"id": "ROW-1", "lab_test_code": "CBC-1", "issued": True}],
+            "complete": True,
+        })
+
+
 class DoctorAppointmentScopeAdapterTests(GatewayTestCase):
     def setUp(self):
         self.stub = FakeFrappe(session=types.SimpleNamespace(user="doctor@example.com"))
@@ -418,6 +522,27 @@ class DoctorAppointmentScopeAdapterTests(GatewayTestCase):
         self.stub.get_all.return_value = []
         self.stub.db.get_value.return_value["name"] = "room a"
         self.assertFalse(self.adapter.native_reception_appointment_profile_valid(profile))
+
+    def test_native_reception_profile_skips_naming_not_appointment_metadata_or_unit(self):
+        profile = {"patient_identity_mode": "native", "company": "Clinic", "service_units": ["Room A"]}
+        self.stub.db.get_single_value = mock.Mock(return_value="Patient Name")
+        self.stub.get_all = mock.Mock(return_value=[{"name": "RULE"}])
+        link = types.SimpleNamespace(fieldtype="Link", options="Patient")
+        display = types.SimpleNamespace(fieldtype="Data", fetch_from="patient.patient_name")
+        self.stub.get_meta = mock.Mock(return_value=types.SimpleNamespace(
+            get_field={"patient": link, "patient_name": display}.get,
+        ))
+        unit = {"name": "Room A", "company": "Clinic", "is_group": 0, "allow_appointments": 1}
+        self.stub.db.get_value = mock.Mock(return_value=unit)
+        self.assertTrue(self.adapter.native_reception_appointment_profile_valid(profile))
+        self.stub.db.get_single_value.assert_not_called()
+        self.stub.get_all.assert_not_called()
+        link.options = "Customer"
+        self.assertFalse(self.adapter.native_reception_appointment_profile_valid(profile))
+        link.options = "Patient"
+        for change in ({"company": "Other"}, {"is_group": 1}, {"allow_appointments": 0}):
+            self.stub.db.get_value.return_value = {**unit, **change}
+            self.assertFalse(self.adapter.native_reception_appointment_profile_valid(profile))
 
     def test_reception_snapshot_rejects_padded_location_links(self):
         self.stub.meta.permlevels.update({"patient_name": 0, "company": 0, "service_unit": 0})
@@ -654,6 +779,15 @@ class NativePatientViewAdapterTests(GatewayTestCase):
         stub.db.values[("Patient", "PAT-1", "modified")] = (
             "2026-11-14T09:30:00.123456"
         )
+        stub.db.values[("Patient", "PAT-1", "name")] = "PAT-1"
+        get_value = stub.db.get_value
+
+        def read_projection(doctype, filters, fields, **kwargs):
+            self.assertEqual(filters, {"name": "PAT-1"})
+            self.assertEqual(kwargs, {"as_dict": True, "cache": False, "order_by": None})
+            return get_value(doctype, filters["name"], fields, as_dict=True, cache=False)
+
+        stub.db.get_value = mock.Mock(side_effect=read_projection)
         return stub
 
     def test_authorized_patient_returns_only_allowlisted_fields(self):
@@ -680,9 +814,9 @@ class NativePatientViewAdapterTests(GatewayTestCase):
             [("read", None, "doctor@example.test")],
         )
         self.assertEqual(stub.meta.masked_calls, 1)
-        self.assertEqual(
-            stub.db.calls,
-            [("Patient", "PAT-1", field) for field in self.FIELDS],
+        stub.db.get_value.assert_called_once_with(
+            "Patient", {"name": "PAT-1"}, ["name", *self.FIELDS],
+            as_dict=True, cache=False, order_by=None,
         )
 
     def test_masked_field_fails_closed_before_any_field_read(self):
@@ -692,7 +826,7 @@ class NativePatientViewAdapterTests(GatewayTestCase):
         self.assertIsNone(self.gateway(stub).native_patient_view("PAT-1"))
 
         self.assertEqual(stub.meta.masked_calls, 1)
-        self.assertEqual(stub.db.calls, [])
+        stub.db.get_value.assert_not_called()
 
     def test_mask_read_failure_fails_closed_before_any_field_read(self):
         stub = self.stub_with_patient(True)
@@ -702,7 +836,7 @@ class NativePatientViewAdapterTests(GatewayTestCase):
 
         stub.meta.get_masked_fields = boom
         self.assertIsNone(self.gateway(stub).native_patient_view("PAT-1"))
-        self.assertEqual(stub.db.calls, [])
+        stub.db.get_value.assert_not_called()
 
     def test_restricted_docfield_fails_closed_before_any_field_read(self):
         stub = self.stub_with_patient(True)
@@ -710,7 +844,7 @@ class NativePatientViewAdapterTests(GatewayTestCase):
 
         self.assertIsNone(self.gateway(stub).native_patient_view("PAT-1"))
 
-        self.assertEqual(stub.db.calls, [])
+        stub.db.get_value.assert_not_called()
         self.assertEqual(
             stub.permission_calls,
             [("Patient", "read", "PAT-1", "doctor@example.test")],
@@ -723,21 +857,21 @@ class NativePatientViewAdapterTests(GatewayTestCase):
         self.assertEqual(detail["modified"], "2026-11-14T09:30:00.123456")
         self.assertNotIn("modified", stub.meta.permlevels)
         self.assertNotIn("modified", stub.meta.field_calls)
-        self.assertIn(("Patient", "PAT-1", "modified"), stub.db.calls)
+        self.assertIn("modified", stub.db.get_value.call_args.args[2])
 
     def test_no_accessible_permlevel_fails_closed_before_any_field_read(self):
         stub = self.stub_with_patient(True)
         stub.meta.accessible = []
 
         self.assertIsNone(self.gateway(stub).native_patient_view("PAT-1"))
-        self.assertEqual(stub.db.calls, [])
+        stub.db.get_value.assert_not_called()
 
     def test_missing_meta_field_fails_closed_before_any_field_read(self):
         stub = self.stub_with_patient(True)
         del stub.meta.permlevels["dob"]
 
         self.assertIsNone(self.gateway(stub).native_patient_view("PAT-1"))
-        self.assertEqual(stub.db.calls, [])
+        stub.db.get_value.assert_not_called()
 
     def test_meta_failure_fails_closed(self):
         stub = self.stub_with_patient(True)
@@ -747,12 +881,12 @@ class NativePatientViewAdapterTests(GatewayTestCase):
 
         stub.get_meta = boom
         self.assertIsNone(self.gateway(stub).native_patient_view("PAT-1"))
-        self.assertEqual(stub.db.calls, [])
+        stub.db.get_value.assert_not_called()
 
     def test_denied_patient_returns_none_without_reading_fields(self):
         stub = self.stub_with_patient(False)
         self.assertIsNone(self.gateway(stub).native_patient_view("PAT-1"))
-        self.assertEqual(stub.db.calls, [])
+        stub.db.get_value.assert_not_called()
 
     def test_authority_failure_fails_closed(self):
         stub = self.stub_with_patient(True)
@@ -885,6 +1019,97 @@ class NativeAppointmentViewAdapterTests(GatewayTestCase):
         stub.get_list_rows = [{"other": "PAT-1"}]
         with self.assertRaises(ValueError):
             gateway.queue_patient_creation("PAT-1")
+
+    def test_native_queue_patient_skips_only_typed_authorization_denial(self):
+        stub = self.stub_with_appointment(True)
+        stub.PermissionError = type("FrappePermissionError", (Exception,), {})
+        stub.get_list_rows = [{"name": "PAT-1"}]
+        stub.has_permission = mock.Mock(side_effect=stub.PermissionError)
+        gateway = self.gateway(stub)
+        self.assertIsNone(gateway.queue_patient_creation("PAT-1", exact_generation=True))
+        stub.has_permission.side_effect = RuntimeError("backend")
+        with self.assertRaises(ValueError):
+            gateway.queue_patient_creation("PAT-1", exact_generation=True)
+        stub.has_permission.side_effect = None
+        stub.has_permission.return_value = True
+        stub.get_list_error = stub.PermissionError()
+        self.assertIsNone(gateway.queue_patient_creation("PAT-1", exact_generation=True))
+        stub.get_list_error = RuntimeError("backend")
+        with self.assertRaises(ValueError):
+            gateway.queue_patient_creation("PAT-1", exact_generation=True)
+        stub.get_list_error = None
+        stub.db.get_value = mock.Mock(side_effect=stub.PermissionError)
+        with self.assertRaises(ValueError):
+            gateway.queue_patient_creation("PAT-1", exact_generation=True)
+
+    def test_native_queue_patient_omissions_clear_v1_and_v2_diagnostics(self):
+        stub = self.stub_with_appointment(True)
+        stub.PermissionError = type("FrappePermissionError", (Exception,), {})
+        stub.get_list_rows = [{"name": "PAT-1"}]
+        gateway = self.gateway(stub)
+        response = {
+            "data": {"safe": True}, "_server_messages": "private v1 message",
+            "_error_message": "private v1 error", "messages": ["private v2 message"],
+            "errors": [{"message": "private v2 error"}],
+        }
+        for error in (stub.PermissionError, None):
+            with self.subTest(error=error):
+                stub.local.response = response.copy()
+                stub.local.message_log = ["private log entry"]
+                stub.local.flags.error_message = "private flag"
+                stub.has_permission = mock.Mock(return_value=False, side_effect=error)
+                self.assertIsNone(gateway.queue_patient_creation("PAT-1", exact_generation=True))
+                self.assertEqual(stub.local.response, {"data": {"safe": True}})
+                self.assertEqual(stub.local.message_log, [])
+                self.assertIsNone(stub.local.flags.error_message)
+        stub.local.response = response.copy()
+        self.assertIsNone(gateway.queue_patient_creation("PAT-1"))
+        self.assertEqual(stub.local.response, response)
+
+    def test_native_equal_label_separates_field_denial_from_unavailable_metadata(self):
+        from datetime import datetime
+
+        stub = self.stub_with_appointment(True)
+        stub.get_list_rows = [{"name": "PAT-1"}]
+        stub.has_permission = mock.Mock(return_value=True)
+        creation = datetime(2026, 1, 1)
+        stub.db.get_value = mock.Mock(return_value={"name": "PAT-1", "creation": creation, "patient_name": "PAT-1"})
+        meta = types.SimpleNamespace(
+            get_permlevel_access=mock.Mock(return_value=[0]),
+            get_masked_fields=mock.Mock(return_value=[]),
+            get_field=mock.Mock(return_value=types.SimpleNamespace(permlevel=0)),
+        )
+        stub.get_meta = mock.Mock(return_value=meta)
+        gateway = self.gateway(stub)
+
+        def generation():
+            return gateway.queue_patient_creation("PAT-1", exact_generation=True, expected_label="PAT-1")
+
+        self.assertEqual(generation(), creation)
+        stub.get_meta.assert_called_with("Patient")
+        stub.db.get_value.reset_mock()
+        meta.get_masked_fields.return_value = [types.SimpleNamespace(fieldname="patient_name")]
+        self.assertIsNone(generation())
+        meta.get_masked_fields.return_value = []
+        meta.get_permlevel_access.return_value = [1]
+        self.assertIsNone(generation())
+        stub.db.get_value.assert_not_called()
+        meta.get_permlevel_access.return_value = [0]
+        for method, invalid in (
+            (meta.get_permlevel_access, None), (meta.get_permlevel_access, ["0"]),
+            (meta.get_masked_fields, None), (meta.get_masked_fields, [None]),
+            (meta.get_field, None), (meta.get_field, types.SimpleNamespace(permlevel="0")),
+        ):
+            with self.subTest(method=method, invalid=invalid):
+                saved = method.return_value
+                method.return_value = invalid
+                with self.assertRaises(ValueError):
+                    generation()
+                method.return_value = saved
+        stub.get_meta.side_effect = RuntimeError("backend")
+        with self.assertRaises(ValueError):
+            generation()
+        stub.db.get_value.assert_not_called()
 
     def test_time_accepts_a_string_or_time_value(self):
         import datetime
@@ -6943,15 +7168,13 @@ class PurchaseDraftAndReadTests(GatewayTestCase):
         self.assertEqual(detail["company"], "")
         self.assertEqual(detail["currency"], "")
 
-    def test_a_real_erpnext_16_shape_passes_the_draft_preflight_only(self):
+    def test_a_missing_received_qty_blocks_the_fenced_but_not_the_draft_lane(self):
         stub = self.stub()
-        # Installed ERPNext 16.52.1 has no Purchase Order Item.purchase_order
-        # and no Purchase Order Item.received_qty: both live elsewhere.
         order_item = stub.metas["Purchase Order Item"]
         order_item.fields = [
             field
             for field in order_item.fields
-            if field.fieldname not in ("purchase_order", "received_qty")
+            if field.fieldname != "received_qty"
         ]
         gateway = self.gateway(stub)
 
@@ -6961,20 +7184,10 @@ class PurchaseDraftAndReadTests(GatewayTestCase):
             "missing field Purchase Order Item.received_qty",
         )
 
-        only_order = self.stub()
-        order_item = only_order.metas["Purchase Order Item"]
-        order_item.fields = [
-            field
-            for field in order_item.fields
-            if field.fieldname != "purchase_order"
-        ]
-        self.assertEqual(
-            self.gateway(only_order).native_purchase_install_problem(),
-            "missing field Purchase Order Item.purchase_order",
-        )
-        self.assertIsNone(
-            self.gateway(only_order).native_purchase_draft_install_problem()
-        )
+    def test_the_installed_erpnext_order_child_passes_both_preflights(self):
+        gateway = self.gateway(self.stub())
+        self.assertIsNone(gateway.native_purchase_install_problem())
+        self.assertIsNone(gateway.native_purchase_draft_install_problem())
 
     def test_a_missing_field_the_draft_needs_is_refused(self):
         for doctype, fieldname, message in (

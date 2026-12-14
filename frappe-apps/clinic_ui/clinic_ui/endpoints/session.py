@@ -157,6 +157,36 @@ def _production_owner_staff_enabled(gateway, role, actor):
         return False
 
 
+def _production_purchase_order_draft_enabled(gateway, role):
+    """Advertise enrolled PO draft creation only after native preflights."""
+    if role not in PO_ROLE_CODES:
+        return False
+    try:
+        return (
+            gateway.setting("clinic_ui_production_purchase_write_enabled") is True
+            and gateway.native_purchase_boundary_problem() is None
+            and gateway.native_purchase_draft_install_problem() is None
+            and gateway.native_purchase_can_create("Purchase Order") is True
+        )
+    except Exception:
+        return False
+
+
+def _production_procurement_workspace(gateway, role, actor):
+    """Don't advertise ordinary-only writes to an Owner using Manager."""
+    if role not in PO_ROLE_CODES:
+        return None
+    try:
+        roles = gateway.fresh_user_roles(actor)
+    except Exception:
+        return None
+    if isinstance(roles, tuple) and roles and not (
+        {"System Manager", "Administrator"}.intersection(roles)
+    ):
+        return role
+    return None
+
+
 def _encounter_write_flags(gateway, settings, role):
     """Return ``(draft, complete, amend)`` after the encounter write gate.
 
@@ -417,7 +447,7 @@ def _admin_write_flags(gateway, settings, role):
 
 
 def bootstrap(gateway, workspace=None):
-    from clinic_ui.endpoints import production_read
+    from clinic_ui.endpoints import production_read, purchase_order_actions, stock_write
 
     common.begin(gateway)
 
@@ -448,6 +478,49 @@ def bootstrap(gateway, workspace=None):
             write_invoice_submit, write_payment_receive = _finance_write_flags(
                 gateway, settings, role, view.user
             )
+            procurement_workspace = _production_procurement_workspace(
+                gateway, role, view.user
+            )
+            try:
+                write_stock_transfer = stock_write.enrolled_transfer_enabled(
+                    gateway, procurement_workspace
+                )
+            except Exception:
+                write_stock_transfer = False
+            write_patient_register = False
+            if role == "REC":
+                try:
+                    from clinic_ui.endpoints.patient_registration_gate import (
+                        U1_SITE,
+                        ordinary_registration_configured_for,
+                        registration_configured_for,
+                    )
+                    if gateway.site == U1_SITE:
+                        from clinic_ui.runtime.patient_registration_store import (
+                            RegistrationStore,
+                        )
+
+                        write_patient_register = (
+                            registration_configured_for(gateway, view.user)
+                            is True
+                            and RegistrationStore(gateway.frappe.db._conn).schema_ready(
+                                gateway.setting(
+                                    "clinic_ui_patient_registration_schema_sha256"
+                                )
+                            )
+                            is True
+                        )
+                    else:
+                        from clinic_ui.endpoints.patient_registration import (
+                            ordinary_registration_store_if_ready,
+                        )
+
+                        write_patient_register = (
+                            ordinary_registration_configured_for(gateway, view, role)
+                            and ordinary_registration_store_if_ready(gateway) is not None
+                        )
+                except Exception:
+                    write_patient_register = False
             result = dto.build_bootstrap(
                 session_epoch=epoch,
                 user_id=view.user,
@@ -461,6 +534,17 @@ def bootstrap(gateway, workspace=None):
                     ),
                     write_invoice_submit=write_invoice_submit,
                     write_payment_receive=write_payment_receive,
+                    write_patient_register=write_patient_register,
+                    write_stock_transfer=write_stock_transfer,
+                    write_purchase_order_draft=(
+                        _production_purchase_order_draft_enabled(gateway, procurement_workspace)
+                    ),
+                    write_purchase_order_edit=purchase_order_actions.enrolled_actions_enabled(
+                        gateway, procurement_workspace, "edit"
+                    ),
+                    write_purchase_order_submit=purchase_order_actions.enrolled_actions_enabled(
+                        gateway, procurement_workspace, "submit"
+                    ),
                 ),
             )
             result["eligibleWorkspaces"] = eligible

@@ -257,7 +257,7 @@ class ErrorEnvelopeSanitizerTests(unittest.TestCase):
                 self.assertEqual(self.body(), {"code": code})
 
     def test_server_set_write_codes_are_preserved_for_409(self):
-        for code in ("WRITE_LOCKED", "OPERATION_CONFLICT", "STALE_VERSION"):
+        for code in ("WRITE_LOCKED", "OPERATION_CONFLICT", "STALE_VERSION", "STALE_REVIEW"):
             with self.subTest(code=code):
                 self.local.flags.clinic_ui_write_error_code = code
                 self.response = FakeResponse('{"code": "client-forged"}', status=409)

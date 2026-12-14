@@ -84,6 +84,21 @@ class CheckinTests(unittest.TestCase):
         )
         self.assertNotEqual(initial, self.confirmation().split(".")[1])
 
+    def test_confirmation_rejects_changed_native_identity_without_changed_version(self):
+        name, creation = "080-555-0100", "2026-11-25T09:00:00"
+        for changed in (("080-555-0101", creation), (name, "2026-11-25T09:00:01")):
+            self.gateway.snapshot = {"appointment_id": "apt", "modified": "version",
+                                     "patient_identity": (name, creation)}
+            review = endpoint.eligibility(self.gateway, "apt", "version")
+            self.assertEqual(set(review), {"eligible", "confirmation"})
+            self.assertTrue(review["eligible"])
+            self.assertNotIn(name, review["confirmation"])
+            self.assertNotIn(creation, review["confirmation"])
+            self.gateway.snapshot["patient_identity"] = changed
+            self.assertEqual(self.call(review["confirmation"]),
+                             {"status_code": 409, "code": "OPERATION_CONFLICT"})
+        self.assertEqual(self.gateway.native_calls, [])
+
     def test_valid_submit_calls_native_once_and_returns_only_native_identity_and_state(self):
         token = self.confirmation()
         result = self.call(token)

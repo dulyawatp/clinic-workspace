@@ -55,6 +55,11 @@ def procedure_choices(appointment_ref=None, search=""):
 
 
 @frappe.whitelist(methods=["GET"])
+def lab_choices(appointment_ref=None, search=""):
+    return _linked_call(linked_encounter.lab_choices, appointment_ref, search)
+
+
+@frappe.whitelist(methods=["GET"])
 def open_billing_for_appointment(appointment_ref=None):
     return _linked_call(linked_encounter.open_billing_for_appointment, appointment_ref)
 

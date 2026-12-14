@@ -1,4 +1,4 @@
-"""Static surface tests: the app exposes read-only whitelisted endpoints only.
+"""Static surface tests: the app exposes only its explicit whitelisted RPCs.
 
 The package is scanned with ``ast`` so no Frappe import is needed. Any new
 whitelisted method, a non-GET method, or a guest-enabled method fails here.
@@ -12,6 +12,12 @@ APP_ROOT = Path(__file__).resolve().parents[2]
 PACKAGE_ROOT = APP_ROOT / "clinic_ui"
 
 EXPECTED_ENDPOINTS = {
+    "clinic_ui.api.clinical_master_forms.practitioner",
+    "clinic_ui.api.clinical_master_forms.save_practitioner",
+    "clinic_ui.api.clinical_master_forms.create_lab",
+    "clinic_ui.api.purchase_order_actions.form",
+    "clinic_ui.api.purchase_order_actions.save",
+    "clinic_ui.api.purchase_order_actions.submit",
     "clinic_ui.api.manager_appointments.report",
     "clinic_ui.api.payment_receipt.print_receipt",
     "clinic_ui.api.native_invoice.preview",
@@ -60,6 +66,7 @@ EXPECTED_ENDPOINTS = {
     "clinic_ui.api.encounters.open_for_appointment",
     "clinic_ui.api.encounters.prescription_choices",
     "clinic_ui.api.encounters.procedure_choices",
+    "clinic_ui.api.encounters.lab_choices",
     "clinic_ui.api.encounters.open_billing_for_appointment",
     "clinic_ui.api.encounters.billing_preview_for_appointment",
     "clinic_ui.api.encounters.charge_detail_for_appointment",
@@ -89,6 +96,12 @@ EXPECTED_ENDPOINTS = {
     "clinic_ui.api.owner_staff.update_roles",
     "clinic_ui.api.owner_staff.create_options",
     "clinic_ui.api.owner_staff.create_staff",
+    "clinic_ui.api.owner_staff.cashier_create_options",
+    "clinic_ui.api.owner_staff.create_cashier",
+    "clinic_ui.api.owner_staff.role_assignment_options",
+    "clinic_ui.api.owner_staff.confirm_role_assignment",
+    "clinic_ui.api.owner_staff.reconcile_role_assignment",
+    "clinic_ui.api.owner_staff.close_unused_role_assignment",
     "clinic_ui.api.owner_doctor_hours.lookup",
     "clinic_ui.api.owner_doctor_hours.stage",
     "clinic_ui.api.doctor_hours.get",
@@ -116,13 +129,29 @@ EXPECTED_ENDPOINTS = {
     "clinic_ui.api.finance_write.ack",
     "clinic_ui.api.finance_write.view",
     "clinic_ui.api.finance_write.invoices",
+    "clinic_ui.api.cashier_appointment_billing.queue",
+    "clinic_ui.api.cashier_appointment_billing.review",
+    "clinic_ui.api.cashier_appointment_billing.source_review",
+    "clinic_ui.api.cashier_appointment_billing.posted",
+    "clinic_ui.api.cashier_billing_handoff.publish",
+    "clinic_ui.api.cashier_billing_handoff.read",
+    "clinic_ui.api.cashier_billing_handoff.queue",
     "clinic_ui.api.patients.view",
     "clinic_ui.api.patients.genders",
     "clinic_ui.api.patients.create",
     "clinic_ui.api.patients.update",
+    "clinic_ui.api.patients.register",
+    "clinic_ui.api.patients.registration_status",
+    "clinic_ui.api.patients.registration_genders",
 }
 
 EXPECTED_METHODS = {
+    "clinic_ui.api.clinical_master_forms.practitioner": ["POST"],
+    "clinic_ui.api.clinical_master_forms.save_practitioner": ["POST"],
+    "clinic_ui.api.clinical_master_forms.create_lab": ["POST"],
+    "clinic_ui.api.purchase_order_actions.form": ["GET"],
+    "clinic_ui.api.purchase_order_actions.save": ["POST"],
+    "clinic_ui.api.purchase_order_actions.submit": ["POST"],
     "clinic_ui.api.manager_appointments.report": ["GET"],
     "clinic_ui.api.payment_receipt.print_receipt": ["GET"],
     "clinic_ui.api.native_invoice.preview": ["POST"],
@@ -171,6 +200,7 @@ EXPECTED_METHODS = {
     "clinic_ui.api.encounters.open_for_appointment": ["GET"],
     "clinic_ui.api.encounters.prescription_choices": ["GET"],
     "clinic_ui.api.encounters.procedure_choices": ["GET"],
+    "clinic_ui.api.encounters.lab_choices": ["GET"],
     "clinic_ui.api.encounters.open_billing_for_appointment": ["GET"],
     "clinic_ui.api.encounters.billing_preview_for_appointment": ["GET"],
     "clinic_ui.api.encounters.charge_detail_for_appointment": ["GET"],
@@ -200,6 +230,12 @@ EXPECTED_METHODS = {
     "clinic_ui.api.owner_staff.update_roles": ["POST"],
     "clinic_ui.api.owner_staff.create_options": ["GET"],
     "clinic_ui.api.owner_staff.create_staff": ["POST"],
+    "clinic_ui.api.owner_staff.cashier_create_options": ["GET"],
+    "clinic_ui.api.owner_staff.create_cashier": ["POST"],
+    "clinic_ui.api.owner_staff.role_assignment_options": ["POST"],
+    "clinic_ui.api.owner_staff.confirm_role_assignment": ["POST"],
+    "clinic_ui.api.owner_staff.reconcile_role_assignment": ["GET"],
+    "clinic_ui.api.owner_staff.close_unused_role_assignment": ["POST"],
     "clinic_ui.api.owner_doctor_hours.lookup": ["GET"],
     "clinic_ui.api.owner_doctor_hours.stage": ["POST"],
     "clinic_ui.api.doctor_hours.get": ["GET"],
@@ -227,10 +263,20 @@ EXPECTED_METHODS = {
     "clinic_ui.api.finance_write.ack": ["POST"],
     "clinic_ui.api.finance_write.view": ["GET"],
     "clinic_ui.api.finance_write.invoices": ["GET"],
+    "clinic_ui.api.cashier_appointment_billing.queue": ["GET"],
+    "clinic_ui.api.cashier_appointment_billing.review": ["POST"],
+    "clinic_ui.api.cashier_appointment_billing.source_review": ["POST"],
+    "clinic_ui.api.cashier_appointment_billing.posted": ["GET"],
+    "clinic_ui.api.cashier_billing_handoff.publish": ["POST"],
+    "clinic_ui.api.cashier_billing_handoff.read": ["POST"],
+    "clinic_ui.api.cashier_billing_handoff.queue": ["POST"],
     "clinic_ui.api.patients.view": ["GET"],
     "clinic_ui.api.patients.genders": ["GET"],
     "clinic_ui.api.patients.create": ["POST"],
     "clinic_ui.api.patients.update": ["POST"],
+    "clinic_ui.api.patients.register": ["POST"],
+    "clinic_ui.api.patients.registration_status": ["POST"],
+    "clinic_ui.api.patients.registration_genders": ["GET"],
 }
 
 # Guest dispatch exists only so an anonymous/expired caller receives an explicit
@@ -285,7 +331,7 @@ def app_whitelists():
 
 
 class WhitelistSurfaceTests(unittest.TestCase):
-    def test_exact_read_only_endpoint_set(self):
+    def test_exact_endpoint_set(self):
         found = app_whitelists()
         self.assertEqual({entry["name"] for entry in found}, EXPECTED_ENDPOINTS)
 
@@ -293,6 +339,17 @@ class WhitelistSurfaceTests(unittest.TestCase):
         for entry in app_whitelists():
             with self.subTest(endpoint=entry["name"]):
                 self.assertEqual(entry["methods"], EXPECTED_METHODS[entry["name"]])
+
+    def test_cashier_posted_get_accepts_only_the_selected_invoice(self):
+        path = PACKAGE_ROOT / "api" / "cashier_appointment_billing.py"
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        routes = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "posted"]
+        self.assertEqual(len(routes), 1)
+        expected = ast.parse("def posted(invoice_id=None): pass").body[0]
+        self.assertEqual(ast.dump(routes[0].args), ast.dump(expected.args))
+        entry = next(entry for entry in whitelisted_functions(tree, path) if entry["name"].endswith(".posted"))
+        self.assertEqual(entry["methods"], ["GET"])
+        self.assertIsNot(entry["allow_guest"], True)
 
     def test_only_bootstrap_dispatches_guests(self):
         guests = {
@@ -337,7 +394,7 @@ class WhitelistSurfaceTests(unittest.TestCase):
         ]
         self.assertEqual(modules, ["session.py"])
 
-    def test_mutation_helpers_are_confined_to_the_runtime_adapter(self):
+    def test_mutation_helpers_are_confined_to_runtime_adapter(self):
         adapter = PACKAGE_ROOT / "runtime" / "frappe_gateway.py"
         receipt_adapter = PACKAGE_ROOT / "runtime" / "purchase_receipts.py"
         for path in sorted(PACKAGE_ROOT.rglob("*.py")):

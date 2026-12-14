@@ -1,8 +1,7 @@
 """Bounded practitioner-first Finish; enabled source schedules are unsupported.
 
-Opt-in requires exact site and reviewed hooks, company, and one native DOC role:
-clinic_ui_owner_doctor_finish_enabled, _site, _hooks_reviewed_site,
-_company and _role (all prefixed clinic_ui_owner_doctor_finish).
+Finish requires a site-bound reviewed-hooks marker and an enrolled Owner;
+company and the one native DOC role come from the verified site context.
 """
 
 import hashlib
@@ -10,8 +9,8 @@ import hmac
 import json
 from decimal import Decimal
 
-from clinic_ui.core import doctor_hours, owner_doctor_profile, owner_staff_contract
-from clinic_ui.endpoints import owner_doctor_reuse, production_read
+from clinic_ui.core import doctor_hours, owner_doctor_profile
+from clinic_ui.endpoints import owner_doctor_access, owner_doctor_reuse
 
 
 def _reuse_qualified(gateway):
@@ -25,30 +24,18 @@ def _reuse_qualified(gateway):
 
 def _gate(gateway, csrf=None, write=False, reuse=False, allow_unqualified=False):
     prefix = "clinic_ui_owner_doctor_finish"
-    if (gateway.setting(prefix + "_enabled") is not True
-            or gateway.setting(prefix + "_site") != gateway.site
-            or gateway.setting(prefix + "_hooks_reviewed_site") != gateway.site):
+    if gateway.setting(prefix + "_hooks_reviewed_site") != gateway.site:
         gateway.deny()
     if reuse and not allow_unqualified and not _reuse_qualified(gateway):
         gateway.deny()
-    company = gateway.setting(prefix + "_company")
-    role = gateway.setting(prefix + "_role")
-    if any(not isinstance(v, str) or not v or v != v.strip() or len(v) > 140
-           for v in (company, role)):
+    _, view, role_map = owner_doctor_access.owner_context(gateway, csrf, write)
+    company = owner_doctor_access.company(gateway)
+    doc_roles = role_map.get("DOC", ())
+    if not isinstance(doc_roles, (tuple, list)) or len(doc_roles) != 1:
         gateway.deny()
-    production = production_read.authorize_if_selected(gateway, owner_staff_contract.OWNER_ROLE_CODES)
-    if production is None:
+    role = doc_roles[0]
+    if not isinstance(role, str) or not role or role != role.strip() or len(role) > 140:
         gateway.deny()
-    settings, view, workspace = production
-    headers = gateway.frappe.local.request.headers
-    fresh = gateway.fresh_user_roles(view.user)
-    if (view.user in ("Administrator", "Guest") or workspace != "MGR"
-            or headers.get("X-Clinic-Workspace") != "MGR"
-            or not headers.get("X-Clinic-Session-Epoch")
-            or not isinstance(fresh, tuple) or "System Manager" not in fresh
-            or (write and not gateway.csrf_token_valid(csrf))):
-        gateway.deny()
-    role_map = settings.as_role_map()
     if (role not in role_map.get("DOC", ())
             or any(role in roles for code, roles in role_map.items() if code != "DOC")
             or role.casefold() in ("all", "guest", "desk user")

@@ -1,0 +1,584 @@
+import unittest
+import json
+from types import SimpleNamespace
+from unittest.mock import Mock
+from pathlib import Path
+
+from clinic_ui.core import owner_clinic_role_assignment as assignment
+from clinic_ui.runtime.frappe_gateway import Gateway
+
+
+class NativeFrappeDict(dict):
+    __getattr__ = dict.get
+
+
+class NativeMeta:
+    def __init__(self, fields):
+        self.fields = {
+            field: SimpleNamespace(permlevel=0, read_only=False)
+            for field in fields
+        }
+
+    def get_field(self, field):
+        return self.fields.get(field)
+
+    def get_permlevel_access(self, permission, **kwargs):
+        return {0}
+
+    def get_masked_fields(self, **kwargs):
+        return ()
+
+
+class OwnerClinicRoleAssignmentTest(unittest.TestCase):
+    def setUp(self):
+        self.site = {
+            "CLINICAL_MASTER_MAINTAINER": {
+                "role": "Clinic Clinical Master Maintainer", "desk_access": 0,
+                "permissions": {
+                    "Healthcare Practitioner": {"read", "write"},
+                    "Lab Test Template": {"read", "create"},
+                    "Item Price": {"read", "create"},
+                    "Medical Department": {"read"},
+                    "Price List": {"read"},
+                },
+            },
+            "PHA_BATCH_CREATOR": {
+                "role": "Clinic Pharmacy Batch Creator", "desk_access": 0,
+                "permissions": {"Batch": {"create"}},
+            },
+            "REC_PATIENT_READER": {
+                "role": "Clinic Reception Patient Reader", "desk_access": 0,
+                "permissions": {"Patient": {"read"}},
+            },
+        }
+        self.roles = {
+            "Clinic Clinical Master Maintainer", "Clinic Pharmacy Batch Creator",
+            "Clinic Reception Patient Reader",
+        }
+        self.effects = {name: dict(value, permlevel=0) for key, value in self.site.items()
+                        for name in (value["role"],)}
+
+    def test_reviewed_supplemental_catalog_resolves_exact_native_definitions(self):
+        expected = {
+            "CLINICAL_MASTER_MAINTAINER": ("Clinic Clinical Master Maintainer",),
+            "PHA_BATCH_CREATOR": ("Clinic Pharmacy Batch Creator",),
+            "REC_PATIENT_READER": ("Clinic Reception Patient Reader",),
+        }
+        self.assertEqual(assignment.resolved_catalog(self.site, self.roles, self.effects), expected)
+
+    def test_manifest_catalog_matches_gateway_site_setting_contract(self):
+        manifest = json.loads(Path("deploy/clinic-site-template/manifest.json").read_text())
+        self.assertEqual(manifest["owner_assignment_catalog"], assignment.site_catalog_definition())
+
+    def test_full_catalog_is_preserved_but_only_two_assignment_keys_are_verified(self):
+        expected = {
+            "CLINICAL_MASTER_MAINTAINER",
+            "REC_PATIENT_READER",
+        }
+        self.assertTrue(expected.issubset(assignment.REVIEWED_CATALOG))
+        self.assertEqual(assignment.OWNER_ASSIGNMENT_VERIFIED_KEYS, expected)
+        self.assertEqual(
+            set(assignment.site_catalog_definition()),
+            {key for key, definition in assignment.REVIEWED_CATALOG.items()
+             if definition is not None},
+        )
+
+    def test_native_effect_builder_captures_all_known_flags_and_rejects_unknown_flags(self):
+        native_dict = NativeFrappeDict({"role": "Clinic Reception Patient Reader"})
+        self.assertTrue(hasattr(native_dict, "as_dict"))
+        self.assertIsNone(native_dict.as_dict)
+        self.assertEqual(
+            assignment.native_permission_mapping(native_dict),
+            {"role": "Clinic Reception Patient Reader"},
+        )
+        effects = assignment.effective_role_definition("Clinic Reception Patient Reader", [
+            {"role": "Clinic Reception Patient Reader", "parent": "Patient",
+             "permlevel": 0, "if_owner": False, "read": True, "write": False,
+             "cancel": False, "amend": False, "report": False, "print": False,
+             "email": False, "import": False, "export": False, "share": False,
+             "submit": False, "delete": False, "create": False,
+             "set_user_permissions": False, "select": False},
+        ])
+        self.assertEqual(effects, {"Patient": {"read"}})
+        self.assertIsNone(assignment.effective_role_definition(
+            "Clinic Reception Patient Reader", [{
+                "role": "Clinic Reception Patient Reader", "parent": "Patient",
+                "permlevel": 0, "if_owner": False, "read": True,
+                "unreviewed_native_flag": True,
+            }]
+        ))
+        native_row = {
+            "role": "Clinic Reception Patient Reader", "parent": "Patient",
+            "permlevel": 0, "if_owner": 0, "mask": 0, "read": 1, "print": 1,
+        }
+        self.assertIsNone(assignment.normalize_native_permission_row(
+            "Clinic Reception Patient Reader", native_row, {"read"}
+        ))
+        native_row.pop("print")
+        self.assertEqual(
+            assignment.normalize_native_permission_row(
+                "Clinic Reception Patient Reader", native_row, {"read"}
+            )["mask"],
+            0,
+        )
+        native_row["custom_scope"] = "unreviewed"
+        self.assertIsNone(assignment.normalize_native_permission_row(
+            "Clinic Reception Patient Reader", native_row, {"read"}
+        ))
+        native_row.pop("custom_scope")
+        native_row["match"] = "unreviewed scope"
+        self.assertIsNone(assignment.normalize_native_permission_row(
+            "Clinic Reception Patient Reader", native_row, {"read"}
+        ))
+        native_row.pop("match")
+        native_row["mask"] = 1
+        self.assertIsNone(assignment.normalize_native_permission_row(
+            "Clinic Reception Patient Reader", native_row, {"read"}
+        ))
+
+    def test_standard_roles_without_reviewed_exact_effect_are_unavailable(self):
+        for key, native in (
+            ("REC", "Healthcare Administrator"), ("DOC", "Physician"),
+            ("PHA", "Stock Manager"), ("CAS", "Accounts User"),
+            ("MGR", "Purchase User"), ("ADM", "Item Manager"),
+        ):
+            self.assertIsNone(assignment.resolve(
+                key, {key: {"role": native, "desk_access": 1, "permissions": {}}},
+                {native}, {native: {"role": native, "desk_access": 1, "permissions": {}}},
+            ))
+
+    def test_nurse_unavailable_without_reviewed_mapping(self):
+        self.assertIsNone(assignment.resolve(
+            "NUR", {"NUR": {"role": "Nurse", "desk_access": 1, "permissions": {}}},
+            {"Nurse"}, {"Nurse": {"role": "Nurse", "desk_access": 1, "permissions": {}}},
+        ))
+
+    def test_unreviewed_key_member_or_extra_effect_rejects_whole_entry(self):
+        catalog = dict(self.site)
+        catalog["CLINICAL_MASTER_MAINTAINER"] = {
+            "role": "Clinic Clinical Master Maintainer + System Manager",
+            "desk_access": 0, "permissions": {},
+        }
+        self.assertIsNone(assignment.resolve(
+            "CLINICAL_MASTER_MAINTAINER", catalog, self.roles, self.effects
+        ))
+        drifted = dict(self.effects)
+        drifted["Clinic Pharmacy Batch Creator"] = {
+            "role": "Clinic Pharmacy Batch Creator", "desk_access": 0,
+            "permissions": {"Batch": {"create", "delete"}},
+        }
+        self.assertIsNone(assignment.resolve("PHA_BATCH_CREATOR", self.site, self.roles, drifted))
+
+    def test_missing_native_role_rejects_without_partial_assignment(self):
+        self.assertIsNone(assignment.resolve(
+            "PHA_PURCHASING", self.site, self.roles, self.effects
+        ))
+
+    def test_supplemental_role_effect_drift_and_privileged_permission_are_rejected(self):
+        drifted_site = dict(self.site)
+        drifted_site["REC_PATIENT_READER"] = {
+            "role": "Clinic Reception Patient Reader", "desk_access": 0,
+            "permissions": {"Patient": {"read", "write"}},
+        }
+        self.assertIsNone(assignment.resolve(
+            "REC_PATIENT_READER", drifted_site, self.roles, self.effects
+        ))
+
+    def test_unreviewed_catalog_key_invalidates_site_catalog(self):
+        self.assertEqual(
+            assignment.resolved_catalog(
+                dict(self.site, arbitrary={"role": "System Manager"}),
+                self.roles, self.effects,
+            ),
+            {},
+        )
+
+    def test_effects_with_other_doctype_or_additional_native_flag_are_rejected(self):
+        extra_doctype = dict(self.effects["Clinic Reception Patient Reader"])
+        extra_doctype["permissions"] = {
+            "Patient": {"read"}, "User": {"read", "write"},
+        }
+        changed = dict(self.effects, **{"Clinic Reception Patient Reader": extra_doctype})
+        self.assertIsNone(assignment.resolve(
+            "REC_PATIENT_READER", self.site, self.roles, changed
+        ))
+        extra_flag = dict(self.effects["Clinic Reception Patient Reader"])
+        extra_flag["permissions"] = {"Patient": {"read", "print"}}
+        changed = dict(self.effects, **{"Clinic Reception Patient Reader": extra_flag})
+        self.assertIsNone(assignment.resolve(
+            "REC_PATIENT_READER", self.site, self.roles, changed
+        ))
+
+    def test_owner_identity_must_be_explicit_and_site_bound_not_editor_marker(self):
+        self.assertFalse(assignment.site_owner_identity_matches(
+            "staff@example.test", "staff@example.test", "clinic-a", "clinic-b"
+        ))
+        self.assertFalse(assignment.site_owner_identity_matches(
+            "staff@example.test", None, "clinic-a", "clinic-a"
+        ))
+        self.assertFalse(assignment.site_owner_identity_matches(
+            "staff@example.test", "owner@example.test", "clinic-a", "clinic-a"
+        ))
+        self.assertFalse(assignment.site_owner_identity_matches(
+            "Administrator", "Administrator", "clinic-a", "clinic-a"
+        ))
+        self.assertTrue(assignment.site_owner_identity_matches(
+            "owner@example.test", "owner@example.test", "clinic-a", "clinic-a"
+        ))
+
+    def test_target_validation_rejects_bad_roles_and_protected_equivalent_roles(self):
+        for roles in (None, (), ("Doctor", 3), ["Clinic Owner Practitioner Editor"],
+                      frozenset({"Site Administrator"}), {"System Manager"}):
+            self.assertFalse(assignment.target_eligible("owner@example.test", "staff@example.test", roles))
+        self.assertFalse(assignment.target_eligible("x", "x", ("Physician",)))
+        self.assertTrue(assignment.target_eligible(
+            "owner@example.test", "manager@example.test", ("Purchase User",)
+        ))
+        self.assertTrue(assignment.target_eligible(
+            "owner@example.test", "admin@example.test", ("Item Manager",)
+        ))
+
+    def test_gateway_requires_site_bound_named_owner_plus_fresh_authority(self):
+        gateway = Gateway.__new__(Gateway)
+        native_meta = {
+            "User": NativeMeta(("enabled", "user_type")),
+            "Has Role": NativeMeta(("role",)),
+        }
+        self.assertIsNone(native_meta["User"].get_field("name"))
+        self.assertIsNone(native_meta["Has Role"].get_field("parent"))
+        self.assertIsNone(native_meta["Has Role"].get_field("parenttype"))
+        self.assertIsNone(native_meta["Has Role"].get_field("parentfield"))
+        gateway._frappe = SimpleNamespace(
+            session=SimpleNamespace(user="owner@example.test"),
+            local=SimpleNamespace(site="clinic-a"),
+            has_permission=Mock(return_value=True),
+            get_meta=Mock(side_effect=lambda doctype: native_meta[doctype]),
+            db=SimpleNamespace(
+                get_value=Mock(return_value={
+                    "name": "owner@example.test", "enabled": 1, "user_type": "System User",
+                }),
+                get_values=Mock(return_value=[
+                    ("System Manager",), ("Purchase User",),
+                ]),
+            ),
+        )
+        gateway.setting = Mock(side_effect=lambda name: {
+            "clinic_ui_owner_role_assignment_enabled": True,
+            "clinic_ui_owner_role_assignment_site": "clinic-a",
+            "clinic_ui_owner_role_assignment_owner_user": "owner@example.test",
+        }.get(name))
+        self.assertTrue(gateway.owner_assignment_actor_authorized(
+            "owner@example.test", "MGR", {"MGR": ("Purchase User",)}
+        ))
+        gateway._frappe.has_permission.assert_any_call(
+            "Has Role", ptype="read", user="owner@example.test", parent_doctype="User"
+        )
+        gateway._frappe.session.user = "staff@example.test"
+        gateway._frappe.db.get_value.return_value = {
+            "name": "staff@example.test", "enabled": 1, "user_type": "System User",
+        }
+        gateway._frappe.db.get_values.return_value = [
+            ("Clinic Owner Practitioner Editor",), ("System Manager",), ("Purchase User",),
+        ]
+        self.assertFalse(gateway.owner_assignment_actor_authorized(
+            "staff@example.test", "MGR", {"MGR": ("Purchase User",)}
+        ))
+        gateway._frappe.session.user = "owner@example.test"
+        gateway._frappe.db.get_value.return_value = {
+            "name": "owner@example.test", "enabled": 1, "user_type": "System User",
+        }
+        gateway._frappe.db.get_values.return_value = [
+            ("Purchase User",),
+        ]
+        self.assertFalse(gateway.owner_assignment_actor_authorized(
+            "owner@example.test", "MGR", {"MGR": ("Purchase User",)}
+        ))
+        gateway._frappe.db.get_values.return_value = [
+            ("Clinic Owner Practitioner Editor",), ("System Manager",), ("Purchase User",),
+        ]
+        gateway.setting = Mock(side_effect=lambda name: {
+            "clinic_ui_owner_role_assignment_enabled": True,
+            "clinic_ui_owner_role_assignment_site": "other-site",
+            "clinic_ui_owner_role_assignment_owner_user": "owner@example.test",
+        }.get(name))
+        self.assertFalse(gateway.owner_assignment_actor_authorized(
+            "owner@example.test", "MGR", {"MGR": ("Purchase User",)}
+        ))
+
+    def test_actor_gate_denies_when_native_business_field_is_missing(self):
+        gateway = Gateway.__new__(Gateway)
+        native_meta = {
+            "User": NativeMeta(("user_type",)),
+            "Has Role": NativeMeta(("role",)),
+        }
+        gateway._frappe = SimpleNamespace(
+            session=SimpleNamespace(user="owner@example.test"),
+            local=SimpleNamespace(site="clinic-a"),
+            has_permission=Mock(return_value=True),
+            get_meta=Mock(side_effect=lambda doctype: native_meta[doctype]),
+            db=SimpleNamespace(
+                get_value=Mock(return_value={
+                    "name": "owner@example.test", "enabled": 1, "user_type": "System User",
+                }),
+                get_values=Mock(return_value=[("System Manager",), ("Purchase User",)]),
+            ),
+        )
+        gateway.setting = Mock(side_effect=lambda name: {
+            "clinic_ui_owner_role_assignment_enabled": True,
+            "clinic_ui_owner_role_assignment_site": "clinic-a",
+            "clinic_ui_owner_role_assignment_owner_user": "owner@example.test",
+        }.get(name))
+        self.assertFalse(gateway.owner_assignment_actor_authorized(
+            "owner@example.test", "MGR", {"MGR": ("Purchase User",)}
+        ))
+
+    def test_gateway_catalog_resolution_uses_read_only_site_definition_hook(self):
+        gateway = Gateway.__new__(Gateway)
+        gateway.setting = Mock(return_value=self.site)
+        gateway._frappe = SimpleNamespace(
+            db=SimpleNamespace(get_value=Mock(return_value=0)),
+            get_doc=Mock(side_effect=lambda doctype, name: SimpleNamespace(
+                check_permission=Mock(), desk_access=0
+            )),
+            get_all=Mock(side_effect=lambda doctype, filters, fields: [{
+                "parent": next(iter(filters.values())) if "parent" in filters else "",
+                "permlevel": 0, "if_owner": 0,
+                "read": int("read" in self.effects[filters["role"]]["permissions"].get(
+                    filters.get("parent"), set())),
+                "create": int("create" in self.effects[filters["role"]]["permissions"].get(
+                    filters.get("parent"), set())),
+                "write": int("write" in self.effects[filters["role"]]["permissions"].get(
+                    filters.get("parent"), set())),
+                "submit": int("submit" in self.effects[filters["role"]]["permissions"].get(
+                    filters.get("parent"), set())),
+                "delete": 0, "share": 0, "export": 0,
+            }]),
+        )
+        # The real method reads native rows; the fake rows above intentionally
+        # exercise fail-closed drift handling rather than inventing site state.
+        self.assertIsNone(gateway.owner_assignment_role_choices())
+
+    def test_gateway_full_resolution_returns_supplemental_with_native_zero_mask(self):
+        gateway = self._gateway_with_native_assignment_rows(mask=0)
+        choices = gateway.owner_assignment_role_choices()
+        self.assertEqual(
+            choices["REC_PATIENT_READER"],
+            ("Clinic Reception Patient Reader",),
+        )
+        self.assertEqual(
+            set(choices),
+            {"CLINICAL_MASTER_MAINTAINER", "REC_PATIENT_READER"},
+        )
+
+    def test_gateway_full_resolution_refuses_same_native_row_with_nonzero_mask(self):
+        gateway = self._gateway_with_native_assignment_rows(mask=1)
+        self.assertIsNone(gateway.owner_assignment_role_choices())
+
+    def test_gateway_full_resolution_refuses_enabled_impersonate_permission(self):
+        gateway = self._gateway_with_native_assignment_rows(mask=0, impersonate=1)
+        self.assertIsNone(gateway.owner_assignment_role_choices())
+
+    def test_target_effect_risk_allows_manager_rights_on_ordinary_doctypes(self):
+        rights = (
+            "select", "read", "write", "create", "delete", "submit", "cancel",
+            "amend", "print", "email", "report", "import", "export", "share",
+        )
+        rows = [
+            self._native_target_row("Item Manager", doctype, rights)
+            for doctype in ("Item", "Item Group", "UOM", "Batch")
+        ]
+        gateway = self._target_effect_gateway(rows, rights)
+        self.assertTrue(gateway.owner_assignment_target_effects_safe(["Item Manager"]))
+
+    def test_target_effect_risk_rejects_admin_doctype_effects(self):
+        rights = ("select", "read", "write", "create", "delete", "print", "email")
+        rows = [
+            self._native_target_row("Item Manager", "Item", ("read", "write", "print", "email")),
+            self._native_target_row("Item Manager", "User", ("read",)),
+        ]
+        self.assertFalse(self._target_effect_gateway(
+            rows, rights
+        ).owner_assignment_target_effects_safe(["Item Manager"]))
+
+    def test_target_effect_risk_rejects_impersonation_and_malformed_grants(self):
+        rights = ("select", "read", "write", "create", "delete", "print", "email", "impersonate")
+        impersonate = self._native_target_row(
+            "Item Manager", "Item", ("read",), impersonate=1
+        )
+        self.assertFalse(self._target_effect_gateway(
+            [impersonate], rights
+        ).owner_assignment_target_effects_safe(["Item Manager"]))
+        malformed = self._native_target_row("Item Manager", "Item", ("read",))
+        malformed["unexpected_grant"] = 1
+        self.assertFalse(self._target_effect_gateway(
+            [malformed], rights
+        ).owner_assignment_target_effects_safe(["Item Manager"]))
+        masked = self._native_target_row("Item Manager", "Item", ("read",), mask=1)
+        self.assertFalse(self._target_effect_gateway(
+            [masked], rights
+        ).owner_assignment_target_effects_safe(["Item Manager"]))
+
+    @staticmethod
+    def _native_target_row(role, doctype, granted, *, impersonate=0, mask=0):
+        flags = (
+            "select", "read", "write", "create", "delete", "submit", "cancel",
+            "amend", "print", "email", "report", "import", "export", "share",
+        )
+        return NativeFrappeDict({
+            "name": f"{role}-{doctype}", "role": role, "parent": doctype,
+            "idx": 1, "owner": "Administrator", "creation": "2026-01-01",
+            "modified": "2026-01-01", "modified_by": "Administrator",
+            "docstatus": 0, "permlevel": 0, "if_owner": 0, "mask": mask,
+            "match": None, "_assign": None, "_comments": None,
+            "_liked_by": None, "_user_tags": None,
+            **{flag: int(flag in granted) for flag in flags},
+            "impersonate": impersonate,
+        })
+
+    @staticmethod
+    def _target_effect_gateway(rows, rights):
+        return Gateway(SimpleNamespace(permissions=SimpleNamespace(
+            get_all_perms=lambda role: [row for row in rows if row["role"] == role],
+            get_rights=lambda doctype: rights,
+        )))
+
+    def test_gateway_refuses_missing_extra_and_drifted_release_config(self):
+        full = assignment.site_catalog_definition()
+        key = "REC_PATIENT_READER"
+        for bad in (
+            {key: full[key]},
+            full,
+            {"CLINICAL_MASTER_MAINTAINER": full["CLINICAL_MASTER_MAINTAINER"],
+             key: dict(full[key], permissions={"Patient": {"read": 1}})},
+        ):
+            with self.subTest(catalog=bad):
+                gateway = self._gateway_with_native_assignment_rows(mask=0, catalog=bad)
+                self.assertIsNone(gateway.owner_assignment_role_choices())
+                gateway.frappe.db.get_value.assert_not_called()
+
+    def test_gateway_refuses_entire_release_if_one_native_role_is_disabled(self):
+        gateway = self._gateway_with_native_assignment_rows(mask=0)
+        gateway.frappe.db.get_value.side_effect = lambda doctype, name, field: (
+            int(name == "Clinic Reception Patient Reader")
+        )
+        self.assertIsNone(gateway.owner_assignment_role_choices())
+
+    def _gateway_with_native_assignment_rows(self, mask, impersonate=0, catalog=None):
+        if catalog is None:
+            full = assignment.site_catalog_definition()
+            catalog = {
+                key: full[key] for key in ("CLINICAL_MASTER_MAINTAINER", "REC_PATIENT_READER")
+            }
+        matrices = {
+            "Clinic Pharmacy Batch Creator": {"Batch": {"create"}},
+            "Clinic Pharmacy Purchasing": {
+                doctype: {"read", "create", "write", "submit"}
+                for doctype in ("Purchase Order", "Purchase Invoice", "Payment Entry")
+            },
+            "Clinic Clinical Master Maintainer": {
+                "Healthcare Practitioner": {"read", "write"},
+                "Lab Test Template": {"read", "create"},
+                "Item Price": {"read", "create"},
+                "Medical Department": {"read"},
+                "Price List": {"read"},
+            },
+            "Clinic Reception Patient Reader": {"Patient": {"read"}},
+        }
+        all_rights = (
+            "select", "read", "write", "create", "delete", "submit", "cancel",
+            "amend", "print", "email", "report", "import", "export", "share",
+            "impersonate",
+        )
+        role_rows = {}
+        for role, permissions in matrices.items():
+            rows = []
+            for doctype, enabled_rights in permissions.items():
+                rows.append(NativeFrappeDict({
+                    "name": f"{role}-{doctype}", "role": role, "parent": doctype,
+                    "idx": 1,
+                    "owner": "Administrator", "creation": "2026-01-01",
+                    "modified": "2026-01-01", "modified_by": "Administrator",
+                    "docstatus": 0, "permlevel": 0, "if_owner": 0,
+                    "mask": mask if role == "Clinic Reception Patient Reader" else 0,
+                    "match": None,
+                    "_assign": None, "_comments": None, "_liked_by": None, "_user_tags": None,
+                    **{right: int(right in enabled_rights) for right in all_rights},
+                    "impersonate": impersonate if role == "Clinic Reception Patient Reader" else 0,
+                }))
+            role_rows[role] = rows
+        fake_frappe = SimpleNamespace(
+            local=SimpleNamespace(site="clinic-a"),
+            db=SimpleNamespace(get_value=Mock(return_value=0)),
+            permissions=SimpleNamespace(
+                get_all_perms=lambda role: role_rows[role],
+                get_rights=lambda doctype: list(all_rights),
+            ),
+            get_doc=lambda doctype, name: SimpleNamespace(
+                desk_access=0, check_permission=lambda permission: None
+            ),
+        )
+        gateway = Gateway(fake_frappe)
+        setting_values = {
+            "clinic_ui_owner_role_assignment_enabled": True,
+            "clinic_ui_owner_role_assignment_site": "clinic-a",
+            "clinic_ui_owner_role_assignment_owner_user": "owner@example.test",
+            "clinic_ui_owner_role_assignment_catalog": catalog,
+        }
+        gateway.setting = lambda name: setting_values.get(name)
+        return gateway
+
+    def test_read_only_target_seam_preserves_native_field_profile_link_and_manager_checks(self):
+        for role in ("Purchase User", "Item Manager"):
+            with self.subTest(role=role):
+                gateway = Gateway.__new__(Gateway)
+                user_fields = (
+                    "roles", "enabled", "user_type", "role_profile_name", "role_profiles",
+                    "social_logins", "user_emails", "user_image", "banner_image",
+                )
+                user_meta = NativeMeta(user_fields)
+                child_meta = NativeMeta(("role",))
+                social_meta = NativeMeta(("provider",))
+                native_meta = {"User": user_meta, "Has Role": child_meta,
+                               "User Social Login": social_meta}
+                target = SimpleNamespace(
+                    name="staff@example.test", enabled=1, user_type="System User",
+                    role_profile_name=None, role_profiles=[], user_emails=[],
+                    user_image=None, banner_image=None, social_logins=[],
+                    roles=[SimpleNamespace(role=role)],
+                    check_permission=Mock(),
+                )
+                gateway._frappe = SimpleNamespace(
+                    session=SimpleNamespace(user="owner@example.test"),
+                    local=SimpleNamespace(site="clinic-a"),
+                    has_permission=Mock(return_value=True),
+                    get_meta=Mock(side_effect=lambda doctype: native_meta[doctype]),
+                    get_doc=Mock(return_value=target),
+                    get_all=Mock(),
+                )
+                gateway.owner_assignment_actor_authorized = Mock(return_value=True)
+                gateway.owner_assignment_target_effects_safe = Mock(return_value=True)
+                gateway.owner_roles_keep_desk = Mock(return_value=True)
+                gateway.setting = Mock(side_effect=lambda name: {
+                    "clinic_ui_owner_role_assignment_owner_user": "owner@example.test",
+                    "clinic_ui_owner_role_assignment_site": "clinic-a",
+                }.get(name))
+                doc, roles = gateway.owner_assignment_target(
+                    "staff@example.test", "owner@example.test", {"MGR": ("Purchase User",)}
+                )
+                self.assertIs(doc, target)
+                self.assertEqual(roles, [role])
+                self.assertTrue(gateway._fields_readable(
+                    user_meta, ("enabled", "user_type")
+                ))
+                target.check_permission.assert_any_call("read")
+                target.check_permission.assert_any_call("write")
+
+        target.role_profile_name = "Unreviewed Profile"
+        with self.assertRaises(ValueError):
+            gateway.owner_assignment_target(
+                "staff@example.test", "owner@example.test", {"MGR": ("Purchase User",)}
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()

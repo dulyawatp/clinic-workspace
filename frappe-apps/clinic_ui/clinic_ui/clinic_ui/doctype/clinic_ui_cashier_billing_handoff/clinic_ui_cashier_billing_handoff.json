@@ -1,0 +1,171 @@
+{
+  "actions": [],
+  "allow_import": 0,
+  "allow_rename": 0,
+  "creation": "2026-12-11 00:00:00.000000",
+  "doctype": "DocType",
+  "editable_grid": 0,
+  "engine": "InnoDB",
+  "field_order": [
+    "idempotency_key",
+    "site",
+    "company",
+    "appointment_number",
+    "source_revision",
+    "event_id",
+    "source_event",
+    "producer_user",
+    "recipient_user",
+    "recipient_role_code",
+    "payload_fingerprint",
+    "binding_key",
+    "payload_json"
+  ],
+  "fields": [
+    {
+      "fieldname": "idempotency_key",
+      "fieldtype": "Data",
+      "label": "Internal Idempotency Key",
+      "length": 64,
+      "no_copy": 1,
+      "read_only": 1,
+      "reqd": 1,
+      "unique": 1
+    },
+    {
+      "fieldname": "site",
+      "fieldtype": "Data",
+      "label": "Site",
+      "no_copy": 1,
+      "read_only": 1,
+      "reqd": 1
+    },
+    {
+      "fieldname": "company",
+      "fieldtype": "Data",
+      "label": "Company",
+      "no_copy": 1,
+      "read_only": 1,
+      "reqd": 1
+    },
+    {
+      "fieldname": "appointment_number",
+      "fieldtype": "Data",
+      "label": "Appointment Number",
+      "no_copy": 1,
+      "read_only": 1,
+      "reqd": 1
+    },
+    {
+      "fieldname": "source_revision",
+      "fieldtype": "Data",
+      "label": "Source Revision",
+      "no_copy": 1,
+      "read_only": 1,
+      "reqd": 1
+    },
+    {
+      "fieldname": "event_id",
+      "fieldtype": "Data",
+      "label": "Source Event ID",
+      "no_copy": 1,
+      "read_only": 1,
+      "reqd": 1
+    },
+    {
+      "fieldname": "source_event",
+      "fieldtype": "Select",
+      "label": "Source Event",
+      "no_copy": 1,
+      "options": "native_submit\nauthorized_reprojection",
+      "read_only": 1,
+      "reqd": 1
+    },
+    {
+      "fieldname": "producer_user",
+      "fieldtype": "Data",
+      "label": "Authorized Producer",
+      "no_copy": 1,
+      "read_only": 1,
+      "reqd": 1
+    },
+    {
+      "fieldname": "recipient_user",
+      "fieldtype": "Data",
+      "label": "Authorized Recipient",
+      "no_copy": 1,
+      "read_only": 1,
+      "reqd": 1
+    },
+    {
+      "fieldname": "recipient_role_code",
+      "fieldtype": "Data",
+      "label": "Recipient Role Code",
+      "no_copy": 1,
+      "read_only": 1,
+      "reqd": 1
+    },
+    {
+      "fieldname": "payload_fingerprint",
+      "fieldtype": "Data",
+      "label": "Internal Payload Fingerprint",
+      "length": 64,
+      "no_copy": 1,
+      "read_only": 1,
+      "reqd": 1
+    },
+    {
+      "fieldname": "binding_key",
+      "fieldtype": "Data",
+      "label": "Internal Visit Recipient Binding",
+      "length": 64,
+      "no_copy": 1,
+      "read_only": 1,
+      "reqd": 1,
+      "unique": 1
+    },
+    {
+      "fieldname": "payload_json",
+      "fieldtype": "Long Text",
+      "hidden": 1,
+      "label": "Private Billing Snapshot",
+      "no_copy": 1,
+      "read_only": 1,
+      "reqd": 1
+    }
+  ],
+  "index_web_pages_for_search": 0,
+  "links": [],
+  "modified": "2026-12-12 16:45:00.000000",
+  "modified_by": "Administrator",
+  "module": "Clinic UI",
+  "name": "Clinic UI Cashier Billing Handoff",
+  "naming_rule": "By fieldname",
+  "autoname": "field:idempotency_key",
+  "owner": "Administrator",
+  "permissions": [
+    {
+      "role": "Clinic UI Handoff Internal",
+      "permlevel": 0,
+      "select": 1,
+      "read": 0,
+      "write": 0,
+      "create": 0,
+      "delete": 0,
+      "report": 0,
+      "export": 0,
+      "print": 0,
+      "email": 0,
+      "share": 0,
+      "submit": 0,
+      "cancel": 0,
+      "amend": 0,
+      "import": 0,
+      "if_owner": 0
+    }
+  ],
+  "sort_field": "creation",
+  "sort_order": "ASC",
+  "states": [],
+  "track_changes": 0
+}

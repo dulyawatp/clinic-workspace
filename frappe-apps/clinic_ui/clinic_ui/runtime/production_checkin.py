@@ -35,9 +35,15 @@ def _authority(gateway, appointment_id):
         profile = appointments._reception_profile(gateway, production)
         if profile is None or not exact_readable(gateway, "Patient Appointment", appointment_id):
             return None
-        appointment = appointments._production_appointment(
-            gateway, appointment_id, detail=True, reception=True, profile=profile, strict=True
-        )
+        identity = None
+        if profile.get("patient_identity_mode") == "native":
+            appointment, identity = appointments._reception_appointment(
+                gateway, appointment_id, profile, detail=True, strict=True,
+            )
+        else:
+            appointment = appointments._production_appointment(
+                gateway, appointment_id, detail=True, reception=True, profile=profile, strict=True
+            )
         if appointment is None:
             return None
         permission = gateway.frappe.has_permission(
@@ -45,13 +51,16 @@ def _authority(gateway, appointment_id):
         )
         if type(permission) not in (bool, int) or permission != 1:
             return None
-        return {
+        authority = {
             "actor": view.user,
             "profile": profile,
             "appointment": appointment,
             "role_map": production[0].as_role_map(),
             "fresh_roles": production[3],
         }
+        if identity is not None:
+            authority["patient_identity"] = identity
+        return authority
     except Exception:
         return None
 
@@ -106,7 +115,25 @@ def qualify(gateway, appointment_id, *, lock=False):
             or getattr(doc, "status", None) not in ("Scheduled", *appointment_contract.CHECKIN_STATUSES)
         ):
             return None
-        return {"appointment_id": appointment_id, "modified": expected_version}
+        snapshot = {"appointment_id": appointment_id, "modified": expected_version}
+        if profile.get("patient_identity_mode") == "native":
+            identity = authority.get("patient_identity")
+            if (not isinstance(identity, appointments._ReceptionPatientIdentity)
+                or identity.name != getattr(doc, "patient", None)):
+                return None
+            if lock:
+                if frappe.db.db_type != "mariadb":
+                    return None
+                patient = frappe.get_doc("Patient", identity.name, for_update=True)
+                if (getattr(patient, "name", None) != identity.name
+                    or getattr(patient, "creation", None) != identity.creation):
+                    return None
+                permission = frappe.has_permission("Patient", ptype="read", doc=patient, user=actor)
+                if type(permission) not in (bool, int) or permission != 1:
+                    return None
+                appointments._require_current_reception_unit(gateway, doc, profile)
+            snapshot["patient_identity"] = (identity.name, identity.creation.isoformat())
+        return snapshot
     except Exception:
         return None
 

@@ -7,9 +7,10 @@ the network. These tests prove the gate, DTO and no-leak decisions only.
 import json
 import logging
 import unittest
+from unittest.mock import patch
 
 from clinic_ui.core import policy
-from clinic_ui.core.config import APPROVED_WRITE_SITE
+from clinic_ui.core.config import APPROVED_WRITE_SITE, Settings
 from clinic_ui.core.epoch import session_epoch
 from clinic_ui.endpoints import session as session_endpoint
 
@@ -31,6 +32,82 @@ def gateway(**overrides):
 
 
 class BootstrapSuccessTests(unittest.TestCase):
+    def test_enrolled_owner_does_not_see_ordinary_purchase_actions(self):
+        fake = gateway()
+        fake.fresh_user_roles = lambda _user: ("System Manager", "Clinic Owner")
+        enrolled = Settings(role_map=(), allowlist=(), epoch_secret=SECRET.encode())
+        with patch(
+            "clinic_ui.endpoints.production_read.authorize_if_selected",
+            return_value=(enrolled, fake.current_session, "MGR", ["MGR"]),
+        ), patch(
+            "clinic_ui.endpoints.session._production_purchase_order_draft_enabled",
+            side_effect=lambda _gateway, role: role == "MGR",
+        ), patch(
+            "clinic_ui.endpoints.purchase_order_actions.enrolled_actions_enabled",
+            side_effect=lambda _gateway, role, _action: role == "MGR",
+        ):
+            capabilities = session_endpoint.bootstrap(fake, workspace="MGR")["capabilities"]
+        self.assertTrue(all(
+            capabilities[f"write.purchase_order.{action}"] == "read_only"
+            for action in ("draft", "edit", "submit")
+        ))
+
+    def test_enrolled_purchase_order_edit_and_submit_are_advertised_separately(self):
+        fake = gateway()
+        enrolled = Settings(role_map=(), allowlist=(), epoch_secret=SECRET.encode())
+        for allowed_action in ("edit", "submit"):
+            with self.subTest(allowed_action=allowed_action), patch(
+                "clinic_ui.endpoints.production_read.authorize_if_selected",
+                return_value=(enrolled, fake.current_session, "MGR", ["MGR"]),
+            ), patch(
+                "clinic_ui.endpoints.purchase_order_actions.enrolled_actions_enabled",
+                side_effect=lambda _gateway, role, action: role == "MGR" and action == allowed_action,
+            ):
+                capabilities = session_endpoint.bootstrap(fake, workspace="MGR")["capabilities"]
+                self.assertEqual(
+                    {action for action in ("edit", "submit")
+                     if capabilities[f"write.purchase_order.{action}"] == "enabled"},
+                    {allowed_action},
+                )
+                self.assertEqual(capabilities["write.purchase_order.draft"], "read_only")
+
+    def test_enrolled_stock_transfer_advertises_only_native_allowed_pharmacy(self):
+        fake = gateway()
+        fake.setting = lambda key: key == "clinic_ui_production_stock_transfer_enabled"
+        fake.native_stock_boundary_problem = lambda: None
+        fake.native_stock_can_create = lambda doctype: doctype == "Stock Entry"
+        fake.native_stock_can_submit = lambda doctype: doctype == "Stock Entry"
+        enrolled = Settings(role_map=(), allowlist=(), epoch_secret=SECRET.encode())
+        for role, allowed in (("PHA", True), ("MGR", False), ("PHA", False)):
+            if role == "PHA" and not allowed:
+                fake.native_stock_can_submit = lambda _doctype: False
+            with self.subTest(role=role, allowed=allowed), patch(
+                "clinic_ui.endpoints.production_read.authorize_if_selected",
+                return_value=(enrolled, fake.current_session, role, ["PHA", "MGR"]),
+            ):
+                capabilities = session_endpoint.bootstrap(fake, workspace=role)["capabilities"]
+                self.assertEqual(capabilities["write.stock.transfer"] == "enabled", allowed)
+                self.assertEqual(capabilities["write.stock.adjust"], "read_only")
+
+    def test_production_po_draft_capability_requires_literal_flag_and_native_preflights(self):
+        fake = gateway()
+        fake.setting = lambda key: {
+            "clinic_ui_production_purchase_write_enabled": True,
+        }.get(key)
+        fake.native_purchase_boundary_problem = lambda: None
+        fake.native_purchase_draft_install_problem = lambda: None
+        fake.native_purchase_can_create = lambda doctype: doctype == "Purchase Order"
+        self.assertTrue(
+            session_endpoint._production_purchase_order_draft_enabled(fake, "PHA")
+        )
+        self.assertFalse(
+            session_endpoint._production_purchase_order_draft_enabled(fake, "REC")
+        )
+        fake.setting = lambda key: 1
+        self.assertFalse(
+            session_endpoint._production_purchase_order_draft_enabled(fake, "PHA")
+        )
+
     def test_returns_live_bootstrap_for_a_mapped_role(self):
         fake = gateway()
         payload = session_endpoint.bootstrap(fake)

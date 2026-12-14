@@ -717,9 +717,24 @@ class BoundaryAndInstallTests(unittest.TestCase):
             purchase_contract.install_problem(broken),
         )
 
+    def test_the_fenced_preflight_accepts_the_native_purchase_order_child(self):
+        meta = {
+            doctype: {candidates[0] for candidates in fields.values()}
+            for doctype, fields in purchase_contract.INSTALLED_CANDIDATES.items()
+        }
+        meta[purchase_contract.PURCHASE_ORDER_ITEM_DOCTYPE] = {
+            "name", "parent", "item_code", "qty", "rate", "uom", "stock_uom",
+            "conversion_factor", "schedule_date", "received_qty",
+        }
+        self.assertIsNone(purchase_contract.install_problem(meta))
+        meta[purchase_contract.PURCHASE_RECEIPT_ITEM_DOCTYPE].remove("purchase_order_item")
+        self.assertEqual(
+            purchase_contract.install_problem(meta),
+            "missing field Purchase Receipt Item.purchase_order_item",
+        )
+
     def test_the_draft_preflight_ignores_receipt_only_fields(self):
-        # ERPNext 16.52.1: Purchase Order Item has no purchase_order and no
-        # received_qty column; a healthy install must still open the draft.
+        # Draft creation does not read received_qty, even when it is installed.
         meta = {
             doctype: {candidates[0] for candidates in fields.values()}
             for doctype, fields in purchase_contract.INSTALLED_CANDIDATES.items()
@@ -745,16 +760,6 @@ class BoundaryAndInstallTests(unittest.TestCase):
             "missing field Purchase Order Item.received_qty",
         )
         self.assertIsNone(purchase_contract.draft_install_problem(meta))
-
-        only_order = dict(meta)
-        only_order[purchase_contract.PURCHASE_ORDER_ITEM_DOCTYPE] = (
-            meta[purchase_contract.PURCHASE_ORDER_ITEM_DOCTYPE]
-            | {"received_qty"}
-        )
-        self.assertEqual(
-            purchase_contract.install_problem(only_order),
-            "missing field Purchase Order Item.purchase_order",
-        )
 
     def test_the_draft_preflight_still_names_a_missing_needed_field(self):
         meta = {

@@ -90,10 +90,32 @@ class CapabilityTests(unittest.TestCase):
 
 
 class BootstrapCapabilityTests(unittest.TestCase):
+    def test_purchase_order_edit_is_independent_of_create_and_submit(self):
+        self.assertEqual(
+            bootstrap_capabilities(write_purchase_order_edit=1)["write.purchase_order.edit"],
+            READ_ONLY_STATE,
+        )
+        capabilities = bootstrap_capabilities(write_purchase_order_edit=True)
+        self.assertEqual(
+            {name for name, state in capabilities.items() if state == ENABLED_STATE},
+            {"write.purchase_order.edit"},
+        )
+
     def test_defaults_to_every_capability_read_only(self):
         capabilities = bootstrap_capabilities()
         self.assertEqual(set(capabilities), set(CAPABILITY_NAMES))
         self.assertEqual(set(capabilities.values()), {READ_ONLY_STATE})
+
+    def test_strict_registration_does_not_enable_legacy_patient_writes(self):
+        self.assertEqual(
+            bootstrap_capabilities(write_patient_register=1)["write.patient.register"],
+            READ_ONLY_STATE,
+        )
+        capabilities = bootstrap_capabilities(write_patient_register=True)
+        self.assertEqual(
+            {name for name, state in capabilities.items() if state == ENABLED_STATE},
+            {"write.patient.register"},
+        )
 
     def test_enables_only_the_requested_patient_writes(self):
         both = bootstrap_capabilities(
@@ -197,6 +219,7 @@ class BootstrapCapabilityTests(unittest.TestCase):
         valid = read_only_capabilities()
         allowed = {
             "write.patient.create",
+            "write.patient.register",
             "write.patient.update",
             "write.appointment.book",
             "write.appointment.reschedule",
@@ -213,6 +236,7 @@ class BootstrapCapabilityTests(unittest.TestCase):
             "write.stock.transfer",
             "write.stock.adjust",
             "write.purchase_order.draft",
+            "write.purchase_order.edit",
             "write.purchase_order.submit",
             "write.invoice.submit",
             "write.payment.receive",

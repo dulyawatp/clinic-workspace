@@ -1,7 +1,9 @@
 """Save a narrowly scoped clinical draft using already locked native documents."""
 
 from clinic_ui.core.text import is_valid_identifier
-from clinic_ui.endpoints.linked_encounter import LinkedEncounterError, _validate_note_operation
+from clinic_ui.endpoints.linked_encounter import (
+    LinkedEncounterError, _validate_lab_tests, _validate_note_operation,
+)
 
 
 _MAPPING = (
@@ -25,9 +27,10 @@ _SOURCE_FIELDS = tuple(source for source, _ in _MAPPING) + (
 def save_locked_draft(gateway, appointment_doc, encounter_doc, context,
                       expected_version, clinical):
     if (not isinstance(clinical, dict)
-            or not set(clinical) <= {"symptoms", "diagnoses", "note", "medications", "procedures"}):
+            or not set(clinical) <= {"symptoms", "diagnoses", "note", "medications", "procedures", "lab_tests"}):
         raise LinkedEncounterError("invalid clinical payload")
     _validate_note_operation(clinical)
+    _validate_lab_tests(clinical)
     incoming_note = clinical.get("note")
     note_only = set(clinical) == {"note"}
     if incoming_note is not None and incoming_note["id"] is not None and encounter_doc is None:
@@ -53,7 +56,7 @@ def save_locked_draft(gateway, appointment_doc, encounter_doc, context,
         if len(ids) != len(set(ids)):
             raise LinkedEncounterError("repeated medication edit")
     for key, values in clinical.items():
-        if key in ("medications", "procedures", "note"):
+        if key in ("medications", "procedures", "lab_tests", "note"):
             continue
         if (not isinstance(values, list)
                 or any(not isinstance(value, str) or not is_valid_identifier(value)
@@ -133,6 +136,8 @@ def save_locked_draft(gateway, appointment_doc, encounter_doc, context,
         )
     if "procedures" in clinical:
         gateway._apply_linked_procedures(doc, clinical["procedures"])
+    if "lab_tests" in clinical:
+        gateway._apply_linked_labs(doc, clinical["lab_tests"])
     gateway._linked_fields("Patient Encounter", ("submit_orders_on_save",), "write")
     doc.submit_orders_on_save = 0
     old_name = doc.name

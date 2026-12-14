@@ -1,25 +1,22 @@
 import base64
 import unittest
-from datetime import datetime, timedelta
-from types import SimpleNamespace
+from datetime import timedelta
 from unittest.mock import patch
 
 from clinic_ui.core import production_enrollment, production_patient_ref
 from clinic_ui.endpoints import appointments, directory, patients, session
 from .fake_gateway import Denied, session_view
 from .test_endpoints_patient_view import DETAIL
-from .test_production_read_adapter import gateway
+from .test_production_read_adapter import CREATION, gateway
 
 KEY = bytes(range(64))
 KEY_TEXT = base64.urlsafe_b64encode(KEY).rstrip(b"=").decode("ascii")
-CREATION = datetime(2025, 1, 1, 12, 0, 0, 123456)
 
 
 def configured():
     fake = gateway(clinic_ui_production_patient_ref_key=KEY_TEXT,
                    clinic_ui_production_role_map={"DOC": ["Physician"]})
     fake.current_session = session_view(roles=("Physician",))
-    fake.frappe.db = SimpleNamespace(get_value=lambda doctype, name, field: CREATION)
     return fake
 
 

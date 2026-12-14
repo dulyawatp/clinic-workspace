@@ -4,7 +4,9 @@ import types
 import unittest
 from unittest import mock
 
-from clinic_ui.endpoints import owner_doctor_finish, owner_doctor_invitation, owner_doctor_profile
+from clinic_ui.endpoints import (
+    owner_doctor_finish, owner_doctor_hours, owner_doctor_invitation, owner_doctor_profile,
+)
 
 
 class PermissionDenied(Exception):
@@ -22,14 +24,25 @@ class OwnerDoctorOnboardingTests(unittest.TestCase):
         gateway.frappe.DoesNotExistError = LookupError
         return gateway
 
-    def test_all_onboarding_gates_are_default_off(self):
-        for endpoint in (owner_doctor_profile, owner_doctor_finish, owner_doctor_invitation):
+    def test_profile_and_hours_use_enrolled_owner_without_feature_switches(self):
+        gateway = self.gateway()
+        with mock.patch.object(owner_doctor_profile.owner_doctor_access, "owner_context") as context:
+            owner_doctor_profile._gate(gateway)
+        context.assert_called_once_with(gateway, None, False)
+        with mock.patch.object(owner_doctor_hours.owner_doctor_access, "owner_context") as context, \
+                mock.patch.object(owner_doctor_hours.owner_doctor_access, "company", return_value="Clinic"):
+            self.assertEqual(owner_doctor_hours._gate(gateway), "Clinic")
+        context.assert_called_once_with(gateway, None, False)
+        gateway.setting.assert_not_called()
+
+    def test_finish_and_invitation_gates_remain_default_off_without_review(self):
+        for endpoint in (owner_doctor_finish, owner_doctor_invitation):
             with self.subTest(endpoint=endpoint.__name__):
                 gateway = self.gateway()
-                with mock.patch.object(endpoint.production_read, "authorize_if_selected") as authorize:
+                with mock.patch.object(owner_doctor_finish.owner_doctor_access, "owner_context") as context:
                     with self.assertRaises(PermissionDenied):
                         endpoint._gate(gateway)
-                    authorize.assert_not_called()
+                    context.assert_not_called()
 
     def test_finish_rejects_changed_slot_digest_before_writes(self):
         gateway = self.gateway()

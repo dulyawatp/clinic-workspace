@@ -57,7 +57,7 @@ partial transaction; a rollback failure raises ``RollbackFailed`` instead of
 returning a normal error.
 """
 
-from clinic_ui.core import patient_write, purchase_contract
+from clinic_ui.core import patient_write, purchase_contract, write_fence
 from clinic_ui.core.policy import PO_ROLE_CODES
 from clinic_ui.core.text import is_valid_text
 from clinic_ui.endpoints import aliases, common
@@ -191,6 +191,28 @@ def _draft_gate(gateway, csrf_token):
     untouched and remains strict. The native create permission and every
     Supplier/Item read are checked per request.
     """
+
+    from clinic_ui.endpoints import production_read
+
+    selected = production_read.authorize_if_selected(
+        gateway,
+        PO_ROLE_CODES,
+        strict_selection=True,
+        current_actor=True,
+    )
+    if selected is not None:
+        settings, view, role = selected
+        if (
+            gateway.setting("clinic_ui_production_purchase_write_enabled")
+            is not True
+            or role not in PO_ROLE_CODES
+            or view.user == write_fence.LATCH_ACTOR
+            or not gateway.csrf_token_valid(csrf_token)
+            or gateway.native_purchase_boundary_problem() is not None
+            or gateway.native_purchase_draft_install_problem() is not None
+        ):
+            gateway.deny()
+        return settings, view, role
 
     settings, view, role = common.authorize_purchase_draft_write(
         gateway, PO_ROLE_CODES, csrf_token
@@ -791,12 +813,23 @@ def _strict_text(value, max_length):
 
 
 def _read_gate(gateway):
-    """Authenticated/no-store gate for the purchase-order read surface.
+    """Authenticated gate for native-readable purchase-order records.
 
-    It requires the authenticated session, a purchasing clinic role and the
-    exact approved development site. Every record read afterwards still needs
-    the current user's own native Purchase Order read permission.
+    Enrolled production selection is independent of the write switch. Native
+    Supplier and Purchase Order permission checks still scope discovery and
+    each returned record. Legacy selection retains its approved-site gate.
     """
+
+    from clinic_ui.endpoints import production_read
+
+    selected = production_read.authorize_if_selected(
+        gateway, PO_ROLE_CODES, strict_selection=True
+    )
+    if selected is not None:
+        settings, view, role = selected
+        if role not in PO_ROLE_CODES:
+            gateway.deny()
+        return settings, view
 
     settings, view, _role = common.authorize(gateway, PO_ROLE_CODES)
     if aliases.native_read_scope_enabled(gateway) is not True:

@@ -1,0 +1,263 @@
+"""Ordinary-session POST publish and exact-visit Cashier handoff reads."""
+
+import types
+import unittest
+from unittest.mock import Mock, patch
+
+from clinic_ui.endpoints.linked_encounter import LinkedEncounterError
+from clinic_ui.endpoints import cashier_billing_handoff as endpoint
+
+
+def gateway(user="doctor@example.test", csrf=True):
+    value = Mock()
+    value.site = "clinic.local"
+    value.current_session = types.SimpleNamespace(user=user)
+    value.frappe.db._conn = object()
+    value.csrf_token_valid.return_value = csrf
+    value.deny.side_effect = PermissionError("denied")
+    return value
+
+
+class CashierBillingHandoffEndpointTests(unittest.TestCase):
+    def test_queue_accepts_no_company_input_and_returns_bounded_contract(self):
+        cashier = gateway("cashier@example.test")
+        scope = {
+            "user": "cashier@example.test", "role_code": "CAS",
+            "site": "clinic.local", "company": "Clinic", "authorized": True,
+        }
+        store = Mock()
+        store.read_shared_queue.return_value = ((), False)
+        with patch.object(endpoint.common, "begin"), patch.object(
+            endpoint.production_read, "authorize_if_selected",
+            return_value=(object(), cashier.current_session, "CAS"),
+        ), patch.object(
+            endpoint.source, "authorize_shared_handoff_scope", return_value=scope
+        ), patch.object(endpoint, "_store", return_value=store):
+            response = endpoint.queue(cashier, {}, "csrf")
+            with self.assertRaises(PermissionError):
+                endpoint.queue(cashier, {"company": "Other Clinic"}, "csrf")
+        self.assertEqual(response, {
+            "state": "ready", "items": [], "limit": 50, "truncated": False
+        })
+        store.read_shared_queue.assert_called_once_with(scope)
+
+    def test_doctor_publish_uses_exact_visit_and_company_shared_store_replay(self):
+        doctor = gateway()
+        handoff = types.SimpleNamespace(appointment_number="APT-1")
+        store = Mock()
+        store.create_or_replay.side_effect = [
+            types.SimpleNamespace(outcome="created"),
+            types.SimpleNamespace(outcome="replayed"),
+        ]
+        request = {"appointment_number": "APT-1"}
+        with patch.object(endpoint.common, "begin"), patch.object(
+            endpoint.source, "publish_shared_completed_encounter", return_value=handoff
+        ) as authorize_source, patch.object(
+            endpoint, "_store", return_value=store
+        ):
+            created = endpoint.publish(doctor, request, "csrf")
+            replayed = endpoint.publish(doctor, request, "csrf")
+
+        self.assertEqual(created, {
+            "appointment_number": "APT-1", "state": "published", "outcome": "created"
+        })
+        self.assertEqual(replayed["outcome"], "replayed")
+        self.assertNotIn("idempotency_key", repr(created))
+        self.assertEqual(authorize_source.call_args_list, [
+            unittest.mock.call(doctor, "APT-1"),
+            unittest.mock.call(doctor, "APT-1"),
+        ])
+        self.assertEqual(store.create_or_replay.call_count, 2)
+
+    def test_two_doctor_sessions_are_independently_bound_by_source_authorizer(self):
+        doctor_a = gateway("doctor-a@example.test")
+        doctor_b = gateway("doctor-b@example.test")
+        calls = []
+
+        def source_for_actor(actor_gateway, appointment):
+            calls.append((actor_gateway.current_session.user, appointment))
+            if (actor_gateway.current_session.user, appointment) != (
+                "doctor-a@example.test", "APT-A"
+            ):
+                raise LinkedEncounterError("unavailable")
+            return types.SimpleNamespace(appointment_number=appointment)
+
+        store = Mock()
+        store.create_or_replay.return_value = types.SimpleNamespace(outcome="created")
+        with patch.object(endpoint.common, "begin"), patch.object(
+            endpoint.source, "publish_shared_completed_encounter", side_effect=source_for_actor
+        ), patch.object(endpoint, "_store", return_value=store):
+            result = endpoint.publish(
+                doctor_a,
+                {"appointment_number": "APT-A"},
+                "csrf",
+            )
+            with self.assertRaises(PermissionError):
+                endpoint.publish(
+                    doctor_b,
+                    {"appointment_number": "APT-A"},
+                    "csrf",
+                )
+
+        self.assertEqual(result["state"], "published")
+        self.assertEqual(calls, [
+            ("doctor-a@example.test", "APT-A"),
+            ("doctor-b@example.test", "APT-A"),
+        ])
+        self.assertEqual(store.create_or_replay.call_count, 1)
+
+    def test_publish_requires_csrf_and_exact_body_without_trusting_client_facts(self):
+        doctor = gateway(csrf=False)
+        with patch.object(endpoint.common, "begin"), patch.object(
+            endpoint.source, "publish_shared_completed_encounter"
+        ) as authorize_source:
+            with self.assertRaises(PermissionError):
+                endpoint.publish(
+                    doctor,
+                    {"appointment_number": "APT-1"},
+                    "bad",
+                )
+            authorize_source.assert_not_called()
+
+        doctor = gateway()
+        with patch.object(endpoint.common, "begin"), patch.object(
+            endpoint.source, "reproject_completed_encounter"
+        ) as authorize_source:
+            with self.assertRaises(PermissionError):
+                endpoint.publish(
+                    doctor,
+                    {
+                        "appointment_number": "APT-1",
+                        "native_submit_succeeded": True,
+                    },
+                    "csrf",
+                )
+            authorize_source.assert_not_called()
+
+    def test_uncertain_store_result_fails_closed_without_claiming_publish(self):
+        doctor = gateway()
+        handoff = types.SimpleNamespace(appointment_number="APT-1")
+        store = Mock()
+        store.create_or_replay.side_effect = RuntimeError("uncertain")
+        with patch.object(endpoint.common, "begin"), patch.object(
+            endpoint.source, "reproject_completed_encounter", return_value=handoff
+        ), patch.object(endpoint, "_store", return_value=store):
+            with self.assertRaises(PermissionError):
+                endpoint.publish(
+                    doctor,
+                    {"appointment_number": "APT-1", "recipient_user": "cashier@example.test"},
+                    "csrf",
+                )
+
+    def test_cashier_reads_by_exact_appointment_and_current_recipient_only(self):
+        cashier = gateway("cashier@example.test")
+        handoff = types.SimpleNamespace(
+            site="clinic.local",
+            company="Clinic",
+            appointment_number="APT-1",
+            recipient_user="Clinic",
+            recipient_role_code="CAS_SHARED",
+        )
+        recipient = {
+            "user": "cashier@example.test", "role_code": "CAS",
+            "site": "clinic.local", "company": "Clinic", "authorized": True,
+        }
+        store = Mock()
+        store.read_shared_visit.return_value = handoff
+        sanitized = {
+            "appointment_number": "APT-1",
+            "rows": [{"kind": "lab", "service_display": "CBC", "quantity": 1,
+                      "billing_status_at_snapshot": "Pending", "state": "snapshot"}],
+        }
+        with patch.object(endpoint.common, "begin"), patch.object(
+            endpoint.production_read, "authorize_if_selected",
+            return_value=(object(), cashier.current_session, "CAS"),
+        ) as strict_session, patch.object(
+            endpoint.source, "authorize_shared_handoff_scope", return_value=recipient
+        ) as recipient_auth, patch.object(
+            endpoint, "_store", return_value=store
+        ), patch.object(endpoint, "_shared_projection", return_value=sanitized):
+            response = endpoint.read(
+                cashier, {"appointment_number": "APT-1"}, "csrf"
+            )
+
+        self.assertEqual(response, {
+            "state": "ready",
+            "appointment_number": "APT-1",
+            "rows": [{"kind": "lab", "service_display": "CBC", "quantity": 1,
+                      "billing_status_at_snapshot": "Pending", "state": "snapshot"}],
+        })
+        self.assertEqual(set(response), {"state", "appointment_number", "rows"})
+        strict_session.assert_called_once()
+        recipient_auth.assert_called_once_with(cashier, "cashier@example.test")
+        store.read_shared_visit.assert_called_once_with(recipient, "APT-1")
+        cashier.frappe.get_doc.assert_not_called()
+        cashier.frappe.get_all.assert_not_called()
+
+    def test_cashier_gets_unavailable_for_another_recipients_handoff(self):
+        cashier = gateway("other@example.test")
+        store = Mock()
+        store.read_shared_visit.return_value = None
+        with patch.object(endpoint.common, "begin"), patch.object(
+            endpoint.production_read, "authorize_if_selected",
+            return_value=(object(), cashier.current_session, "CAS"),
+        ), patch.object(endpoint.source, "authorize_shared_handoff_scope",
+                        return_value={"user": "other@example.test", "role_code": "CAS",
+                                      "site": "clinic.local", "company": "Clinic",
+                                      "authorized": True}), patch.object(endpoint, "_store", return_value=store):
+            response = endpoint.read(
+                cashier, {"appointment_number": "APT-1"}, "csrf"
+            )
+        self.assertEqual(response, {"state": "unavailable"})
+        store.read_shared_visit.assert_called_once()
+        cashier.frappe.get_doc.assert_not_called()
+        cashier.frappe.get_all.assert_not_called()
+
+    def test_cashier_rechecks_stored_company_before_projection(self):
+        cashier = gateway("cashier@example.test")
+        handoff = types.SimpleNamespace(
+            site="clinic.local",
+            company="Clinic",
+            appointment_number="APT-1",
+            recipient_user="Clinic",
+            recipient_role_code="CAS_SHARED",
+        )
+        store = Mock()
+        store.read_unique_visit_handoff.return_value = handoff
+        wrong_company = {
+            "user": "cashier@example.test", "role_code": "CAS",
+            "site": "clinic.local", "company": "Other Clinic", "authorized": True,
+        }
+        with patch.object(endpoint.common, "begin"), patch.object(
+            endpoint.production_read, "authorize_if_selected",
+            return_value=(object(), cashier.current_session, "CAS"),
+        ), patch.object(
+            endpoint.source, "authorize_shared_handoff_scope",
+            return_value=wrong_company,
+        ), patch.object(endpoint, "_store", return_value=store), patch.object(
+            endpoint, "_shared_projection"
+        ) as project:
+            with self.assertRaises(PermissionError):
+                endpoint.read(cashier, {"appointment_number": "APT-1"}, "csrf")
+        project.assert_not_called()
+
+    def test_selected_read_unexpected_store_error_fails_closed(self):
+        cashier = gateway("cashier@example.test")
+        scope = {
+            "user": "cashier@example.test", "role_code": "CAS",
+            "site": "clinic.local", "company": "Clinic", "authorized": True,
+        }
+        store = Mock()
+        store.read_shared_visit.side_effect = RuntimeError("private detail")
+        with patch.object(endpoint.common, "begin"), patch.object(
+            endpoint.production_read, "authorize_if_selected",
+            return_value=(object(), cashier.current_session, "CAS"),
+        ), patch.object(
+            endpoint.source, "authorize_shared_handoff_scope", return_value=scope
+        ), patch.object(endpoint, "_store", return_value=store):
+            with self.assertRaises(PermissionError):
+                endpoint.read(cashier, {"appointment_number": "APT-1"}, "csrf")
+
+
+if __name__ == "__main__":
+    unittest.main()

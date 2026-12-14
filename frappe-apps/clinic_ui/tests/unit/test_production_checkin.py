@@ -2,8 +2,9 @@ import unittest
 import sys
 from datetime import datetime
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
+from clinic_ui.endpoints import appointments
 from clinic_ui.runtime.frappe_gateway import Gateway as FrappeGateway
 from clinic_ui.runtime import production_checkin
 
@@ -254,6 +255,160 @@ class ProductionCheckinAuthorityTests(unittest.TestCase):
         self.gateway.frappe.has_permission.assert_called_once_with(
             "Patient Appointment", ptype="write", doc="APT-1", user="rec@example.com"
         )
+
+    def native_reception_documents(self):
+        original = self.gateway.setting.side_effect
+        key = "clinic_ui_production_reception_appointment_read"
+        profile = original(key)
+        del profile["patient_naming_series"]
+        profile["patient_identity_mode"] = "native"
+        self.gateway.setting.side_effect = lambda name: profile if name == key else original(name)
+        row = self.gateway.native_reception_appointment.return_value
+        row.update(patient="080-555-0100", status="Scheduled")
+        self.gateway.site_today.return_value = row["appointment_date"]
+        self.gateway._text_value.side_effect = FrappeGateway._text_value
+        self.gateway._time_value.side_effect = FrappeGateway._time_value
+        self.gateway._queue_fields_readable.return_value = True
+        self.gateway.deny.side_effect = PermissionError
+        created = datetime(2026, 11, 1, 9, 0)
+        appt = SimpleNamespace(name="APT-1", creation=created, **row, check_permission=Mock())
+        patient = SimpleNamespace(name=row["patient"], creation=created, check_permission=Mock())
+        self.gateway.queue_patient_creation.return_value = created
+        self.gateway.frappe.db.db_type = "mariadb"
+        def get_value(doctype, filters, fields, **kwargs):
+            if doctype == "Healthcare Service Unit":
+                return {"name": "Unit", "company": "Clinic", "is_group": 0, "allow_appointments": 1}
+            if doctype == "Patient Appointment":
+                return {"name": appt.name, "patient": appt.patient, "creation": appt.creation}
+            if doctype == "Patient":
+                return {"name": patient.name, "creation": patient.creation}
+            raise AssertionError("unexpected current row read")
+
+        self.gateway.frappe.db.get_value.side_effect = get_value
+
+        def get_doc(doctype, name, *, for_update=False):
+            if doctype == "Patient Appointment" and name == "APT-1":
+                return appt
+            if doctype == "Patient" and name == patient.name and for_update:
+                return patient
+            raise AssertionError("unexpected document read")
+
+        self.gateway.frappe.get_doc.side_effect = get_doc
+        return appt, patient
+
+    def test_native_checkin_compares_source_with_current_locked_patient(self):
+        appt, patient = self.native_reception_documents()
+        unlocked = production_checkin.qualify(self.gateway, "APT-1")
+        self.assertEqual(unlocked, {
+            "appointment_id": "APT-1", "modified": appt.modified,
+            "patient_identity": (patient.name, patient.creation.isoformat()),
+        })
+        self.assertEqual(production_checkin.qualify(self.gateway, "APT-1", lock=True), unlocked)
+        old_name = appt.patient
+        appt.patient = "080-555-0101"
+        self.assertIsNone(production_checkin.qualify(self.gateway, "APT-1", lock=True))
+        appt.patient = old_name
+        patient.creation = patient.creation.replace(day=2)
+        self.assertIsNone(production_checkin.qualify(self.gateway, "APT-1", lock=True))
+        patient.creation = patient.creation.replace(day=1)
+        self.gateway.frappe.has_permission.side_effect = lambda doctype, **kwargs: doctype != "Patient"
+        self.assertIsNone(production_checkin.qualify(self.gateway, "APT-1", lock=True))
+
+    def test_native_mutation_scope_checks_current_identity_not_display_number(self):
+        appt, patient = self.native_reception_documents()
+        with patch.object(appointments, "require_current_production_role", return_value=self.production):
+            def scope():
+                return appointments.require_reception_mutation_scope(
+                    self.gateway, "APT-1", authorized_patient=patient.name,
+                    locked=SimpleNamespace(**vars(appt)),
+                )
+            self.assertEqual(scope(), ("2026-11-25", "Clinic"))
+            self.assertIn(call(
+                "Patient", {"name": patient.name}, ["name", "creation"], as_dict=True,
+                cache=False, for_update=True, wait=False, order_by=None,
+            ), self.gateway.frappe.db.get_value.call_args_list)
+            patient.creation = patient.creation.replace(day=2)
+            with self.assertRaises(PermissionError):
+                scope()
+            patient.creation = patient.creation.replace(day=1)
+            get_value = self.gateway.frappe.db.get_value.side_effect
+            def contested(doctype, *args, **kwargs):
+                if doctype == "Patient":
+                    raise RuntimeError("NOWAIT contention")
+                return get_value(doctype, *args, **kwargs)
+            self.gateway.frappe.db.get_value.side_effect = contested
+            with self.assertRaises(PermissionError):
+                scope()
+            self.gateway.frappe.db.get_value.side_effect = get_value
+            stale = SimpleNamespace(**vars(appt))
+            appt.patient = "080-555-0101"
+            with self.assertRaises(PermissionError):
+                appointments.require_reception_mutation_scope(self.gateway, "APT-1", locked=stale)
+
+    def test_bound_before_scope_checks_patient_parent_and_full_read_before_unit(self):
+        appt, patient = self.native_reception_documents()
+        frappe = self.gateway.frappe
+        calls = Mock()
+        calls.attach_mock(frappe.db.get_value, "current_row")
+        calls.attach_mock(frappe.get_doc, "doc")
+        calls.attach_mock(frappe.has_permission, "permission")
+        get_value = frappe.db.get_value.side_effect
+
+        def current_row(doctype, filters, fields, **kwargs):
+            if doctype == "Healthcare Service Unit" and fields == "name":
+                return "Unit"
+            return get_value(doctype, filters, fields, **kwargs)
+
+        frappe.db.get_value.side_effect = current_row
+        bound = str(patient.creation)
+        with patch.object(appointments, "require_current_production_role", return_value=self.production):
+            def scope(creation=bound):
+                return appointments.require_reception_mutation_scope(
+                    self.gateway, "APT-1", locked=appt, require_rec=True,
+                    before_patient_creation=creation,
+                )
+
+            self.assertEqual(scope(), ("2026-11-25", "Clinic"))
+            ordered = [
+                call.current_row("Patient", {"name": patient.name}, ["name", "creation"],
+                                 as_dict=True, cache=False, for_update=True, wait=False, order_by=None),
+                call.doc("Patient", patient.name, for_update=True),
+                call.permission("Patient", ptype="read", doc=patient, user=self.view.user),
+                call.current_row("Healthcare Service Unit", "Unit", "name",
+                                 cache=False, for_update=True, wait=False),
+            ]
+            calls.assert_has_calls(ordered)
+            for denied in ("stored binding", "parent lock", "native permission"):
+                with self.subTest(denied=denied):
+                    calls.reset_mock()
+                    def lock(doctype, *args, **kwargs):
+                        if doctype == "Patient" and denied == "parent lock":
+                            raise RuntimeError("NOWAIT contention")
+                        return current_row(doctype, *args, **kwargs)
+                    frappe.db.get_value.side_effect = lock
+                    frappe.has_permission.side_effect = (
+                        lambda doctype, **kwargs: doctype != "Patient" or denied != "native permission"
+                    )
+                    with self.assertRaises(PermissionError):
+                        scope("2026-11-02 09:00:00" if denied == "stored binding" else bound)
+                    self.assertNotIn(ordered[-1], calls.mock_calls)
+                    if denied != "native permission":
+                        frappe.get_doc.assert_not_called()
+
+            original = self.gateway.setting.side_effect
+            key = "clinic_ui_production_reception_appointment_read"
+            legacy = {k: v for k, v in original(key).items() if k != "patient_identity_mode"}
+            legacy["patient_naming_series"] = "HLC-PAT-.YYYY.-"
+            self.gateway.setting.side_effect = lambda name: legacy if name == key else original(name)
+            appt.patient = "HLC-PAT-2026-00001"
+            calls.reset_mock()
+            self.assertEqual(scope(None), ("2026-11-25", "Clinic"))
+            frappe.get_doc.assert_not_called()
+            self.assertNotIn(ordered[0], calls.mock_calls)
+            frappe.db.get_value.assert_called_once_with(
+                "Healthcare Service Unit", "Unit", ["name", "company", "is_group", "allow_appointments"],
+                as_dict=True, for_update=True,
+            )
 
     def test_rejects_missing_explicit_workspace_epoch_or_cookie(self):
         for key in ("X-Clinic-Workspace", "X-Clinic-Session-Epoch"):

@@ -31,7 +31,9 @@ class ProductionLinkedEndpointSaveBase(unittest.TestCase):
 class ProductionLinkedEndpointSaveTest(ProductionLinkedEndpointSaveBase):
     def test_saves_once_and_projects_actual_saved_document_after_revalidation(self):
         self.assertIs(linked_encounter.save_linked(self.gateway, self.payload), self.projected)
-        self.auth.assert_called_once_with(self.gateway, frozenset({"DOC"}))
+        self.auth.assert_called_once_with(
+            self.gateway, frozenset({"DOC"}), strict_selection=False
+        )
         self.lock.assert_called_once_with(self.gateway, "APT-1")
         self.save.assert_called_once_with(self.gateway, self.appointment, None, self.context, None, self.payload["clinical"])
         self.assertEqual(self.read.call_count, 2)

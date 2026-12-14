@@ -7,7 +7,13 @@ from hmac import digest
 def patient_creation(gateway, name):
     """Read creation only after caller checked current Patient authority."""
     try:
-        value = gateway.frappe.db.get_value("Patient", name, "creation")
+        row = gateway.frappe.db.get_value(
+            "Patient", {"name": name}, ["name", "creation"],
+            as_dict=True, cache=False, order_by=None,
+        )
+        if not isinstance(row, dict) or row.get("name") != name:
+            return None
+        value = row.get("creation")
         return value if isinstance(value, datetime) and value.tzinfo is None else None
     except Exception:
         return None

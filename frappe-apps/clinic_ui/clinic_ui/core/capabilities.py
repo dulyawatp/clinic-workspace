@@ -20,6 +20,7 @@ promotion decision below and in the endpoint boundary.
 
 CAPABILITY_NAMES = (
     "write.patient.create",
+    "write.patient.register",
     "write.patient.update",
     "write.appointment.book",
     "write.appointment.reschedule",
@@ -43,6 +44,7 @@ CAPABILITY_NAMES = (
     "write.stock.adjust",
     "write.stock.consume",
     "write.purchase_order.draft",
+    "write.purchase_order.edit",
     "write.purchase_order.submit",
     "write.invoice.submit",
     "write.invoice.void_amend",
@@ -73,6 +75,7 @@ BOOTSTRAP_STATES = frozenset({READ_ONLY_STATE, ENABLED_STATE})
 PATIENT_WRITE_NAMES = frozenset(
     {"write.patient.create", "write.patient.update"}
 )
+REGISTRATION_WRITE_NAMES = frozenset({"write.patient.register"})
 # The reviewed local appointment surface. The designed cancel transition and
 # the manual no-show ride the same reviewed appointment gate as booking,
 # rescheduling and check-in: the exact approved site, the appointment flag, the
@@ -105,6 +108,7 @@ DEPLOYMENT_GATED_WRITE_NAMES = frozenset(
         "write.stock.transfer",
         "write.stock.adjust",
         "write.purchase_order.draft",
+        "write.purchase_order.edit",
         "write.purchase_order.submit",
         "write.invoice.submit",
         "write.payment.receive",
@@ -119,6 +123,7 @@ DEPLOYMENT_GATED_WRITE_NAMES = frozenset(
 OWNER_STAFF_WRITE_NAMES = frozenset({"write.owner.staff"})
 ENABLEABLE_NAMES = (
     PATIENT_WRITE_NAMES
+    | REGISTRATION_WRITE_NAMES
     | APPOINTMENT_WRITE_NAMES
     | DEPLOYMENT_GATED_WRITE_NAMES
     | OWNER_STAFF_WRITE_NAMES
@@ -134,6 +139,7 @@ def read_only_capabilities():
 def bootstrap_capabilities(
     *,
     write_patient_create=False,
+    write_patient_register=False,
     write_patient_update=False,
     write_appointment_book=False,
     write_appointment_reschedule=False,
@@ -149,6 +155,7 @@ def bootstrap_capabilities(
     write_stock_transfer=False,
     write_stock_adjust=False,
     write_purchase_order_draft=False,
+    write_purchase_order_edit=False,
     write_purchase_order_submit=False,
     write_invoice_submit=False,
     write_payment_receive=False,
@@ -166,6 +173,8 @@ def bootstrap_capabilities(
     capabilities = read_only_capabilities()
     if write_patient_create is True:
         capabilities["write.patient.create"] = ENABLED_STATE
+    if write_patient_register is True:
+        capabilities["write.patient.register"] = ENABLED_STATE
     if write_patient_update is True:
         capabilities["write.patient.update"] = ENABLED_STATE
     if write_appointment_book is True:
@@ -209,11 +218,11 @@ def bootstrap_capabilities(
         capabilities["write.stock.transfer"] = ENABLED_STATE
     if write_stock_adjust is True:
         capabilities["write.stock.adjust"] = ENABLED_STATE
-    # Purchase-order draft and submit are two contract surfaces under one
-    # site-config gate; the PO-referenced receipt is the stock receipt surface
-    # (the one receipt write), advertised through ``write.stock.receive``.
+    # Draft creation, edit and submit can be granted independently.
     if write_purchase_order_draft is True:
         capabilities["write.purchase_order.draft"] = ENABLED_STATE
+    if write_purchase_order_edit is True:
+        capabilities["write.purchase_order.edit"] = ENABLED_STATE
     if write_purchase_order_submit is True:
         capabilities["write.purchase_order.submit"] = ENABLED_STATE
     # Invoice submit and payment receive are advertised independently from their

@@ -1,0 +1,270 @@
+"""Closed-world assignment catalog for the enrolled, named Clinic Owner."""
+
+from collections.abc import Mapping
+import json
+
+# Native grants and exact effective rights reviewed in the site template.
+# Standard workspace roles lack an approved exact effect boundary here and
+# therefore remain unavailable for assignment, despite observed UAT mappings.
+REVIEWED_CATALOG = {
+    "REC": None,
+    "DOC": None,
+    "NUR": None,
+    "PHA": None,
+    "CAS": None,
+    "MGR": None,
+    "ADM": None,
+    "PHA_BATCH_CREATOR": {
+        "role": "Clinic Pharmacy Batch Creator",
+        "desk_access": 0,
+        "permlevel": 0,
+        "permissions": {"Batch": {"create"}},
+    },
+    "PHA_PURCHASING": {
+        "role": "Clinic Pharmacy Purchasing",
+        "desk_access": 0,
+        "permlevel": 0,
+        "permissions": {
+            "Purchase Order": {"read", "create", "write", "submit"},
+            "Purchase Invoice": {"read", "create", "write", "submit"},
+            "Payment Entry": {"read", "create", "write", "submit"},
+        },
+    },
+    "CLINICAL_MASTER_MAINTAINER": {
+        "role": "Clinic Clinical Master Maintainer",
+        "desk_access": 0,
+        "permlevel": 0,
+        "permissions": {
+            "Healthcare Practitioner": {"read", "write"},
+            "Lab Test Template": {"read", "create"},
+            "Item Price": {"read", "create"},
+            "Medical Department": {"read"},
+            "Price List": {"read"},
+        },
+    },
+    "REC_PATIENT_READER": {
+        "role": "Clinic Reception Patient Reader",
+        "desk_access": 0,
+        "permlevel": 0,
+        "permissions": {"Patient": {"read"}},
+    },
+}
+PROTECTED_ROLE_NAMES = frozenset({
+    "Owner", "Clinic Owner Practitioner Editor", "Clinic Owner Practitioner Creator",
+    "System Manager", "Administrator", "Healthcare Administrator",
+})
+# Only these native definitions have the additional Owner-assignment UAT
+# evidence. Keep the broader reviewed catalog intact for existing clinic role
+# intent; a workspace name alone never makes another entry assignable.
+OWNER_ASSIGNMENT_VERIFIED_KEYS = frozenset({
+    "CLINICAL_MASTER_MAINTAINER",
+    "REC_PATIENT_READER",
+})
+FORBIDDEN_RIGHTS = frozenset({
+    "delete", "share", "export", "print", "email", "report", "impersonate",
+})
+KNOWN_PERMISSION_FLAGS = frozenset({
+    "read", "write", "create", "submit", "cancel", "delete", "amend",
+    "report", "export", "import", "share", "print", "email",
+    "set_user_permissions", "select", "impersonate",
+})
+PERMISSION_ROW_METADATA = frozenset({
+    "role", "parent", "doctype", "permlevel", "if_owner", "parenttype",
+    "parentfield", "name", "idx", "owner", "creation", "modified",
+    "modified_by", "docstatus", "mask", "_assign", "_comments",
+    "_liked_by", "_user_tags", "match",
+})
+
+
+def _valid_effect(role, definition):
+    reviewed = REVIEWED_CATALOG.get(role)
+    if reviewed is None or not isinstance(definition, Mapping):
+        return False
+    if (definition.get("role") != reviewed["role"] or definition.get("desk_access") != 0
+            or definition.get("permlevel", 0) != 0):
+        return False
+    permissions = definition.get("permissions")
+    if not isinstance(permissions, Mapping) or set(permissions) != set(reviewed["permissions"]):
+        return False
+    for doctype, rights in permissions.items():
+        expected = reviewed["permissions"][doctype]
+        if isinstance(rights, Mapping):
+            if any(not isinstance(right, str) or type(enabled) is not bool
+                   for right, enabled in rights.items()):
+                return False
+            rights = {right for right, enabled in rights.items() if enabled}
+        if (not isinstance(rights, (tuple, list, set, frozenset))
+                or any(not isinstance(right, str) for right in rights)
+                or set(rights) != expected
+                or set(rights).intersection(FORBIDDEN_RIGHTS)):
+            return False
+    return True
+
+
+def resolve(key, site_catalog, installed_roles, native_effects):
+    """Resolve a site-declared key only when its entire bundle is reviewed."""
+    if (not isinstance(key, str) or key not in REVIEWED_CATALOG
+            or not isinstance(site_catalog, Mapping) or not isinstance(installed_roles, (set, frozenset))
+            or not isinstance(native_effects, Mapping)):
+        return None
+    site_definition = site_catalog.get(key)
+    if not _valid_effect(key, site_definition):
+        return None
+    role = REVIEWED_CATALOG[key]["role"]
+    if role in PROTECTED_ROLE_NAMES or role not in installed_roles:
+        return None
+    if native_effects.get(role) != REVIEWED_CATALOG[key]:
+        return None
+    return (role,)
+
+
+def resolved_catalog(site_catalog, installed_roles, native_effects):
+    """Return available stable keys; malformed/unreviewed entries fail closed."""
+    if (not isinstance(site_catalog, Mapping)
+            or not set(site_catalog).issubset(REVIEWED_CATALOG)
+            or not isinstance(installed_roles, (set, frozenset))):
+        return {}
+    return {
+        key: resolved
+        for key in REVIEWED_CATALOG
+        if (resolved := resolve(key, site_catalog, installed_roles, native_effects)) is not None
+    }
+
+
+def site_owner_identity_matches(actor, configured_owner, current_site, configured_site):
+    return (
+        isinstance(actor, str) and bool(actor) and actor == configured_owner
+        and actor.casefold() not in {"administrator", "guest"}
+        and isinstance(current_site, str) and bool(current_site)
+        and current_site == configured_site
+    )
+
+
+def site_catalog_definition():
+    """Full reviewed catalog for template and policy inventory."""
+    return {
+        key: {
+            "role": definition["role"],
+            "desk_access": definition["desk_access"],
+            "permlevel": definition["permlevel"],
+            "permissions": {
+                doctype: {right: True for right in sorted(rights)}
+                for doctype, rights in definition["permissions"].items()
+            },
+        }
+        for key, definition in REVIEWED_CATALOG.items()
+        if definition is not None
+    }
+
+
+def release_catalog_definition():
+    """Exact JSON definitions for the keys verified for Owner assignment."""
+    return {
+        key: definition for key, definition in site_catalog_definition().items()
+        if key in OWNER_ASSIGNMENT_VERIFIED_KEYS
+    }
+
+
+def release_catalog_matches(catalog):
+    """Compare JSON shapes without Python's bool/int equality alias."""
+    try:
+        return json.dumps(catalog, sort_keys=True) == json.dumps(
+            release_catalog_definition(), sort_keys=True
+        )
+    except (TypeError, ValueError):
+        return False
+
+
+def effective_role_definition(role, rows):
+    """Normalize complete effective role grants; unknown flags/constraints fail closed."""
+    if not isinstance(role, str) or not isinstance(rows, (tuple, list)):
+        return None
+    permissions = {}
+    for row in rows:
+        if not isinstance(row, Mapping) or row.get("role") != role:
+            return None
+        doctype = row.get("parent", row.get("doctype"))
+        if not isinstance(doctype, str) or not doctype:
+            return None
+        if row.get("permlevel", 0) != 0 or row.get("if_owner", 0) not in (0, False, None):
+            return None
+        mask = row.get("mask", 0)
+        if type(mask) not in (int, bool) or mask != 0:
+            return None
+        if row.get("match") not in (None, ""):
+            return None
+        rights = set()
+        for key, value in row.items():
+            if key in PERMISSION_ROW_METADATA:
+                continue
+            if key not in KNOWN_PERMISSION_FLAGS or type(value) is not bool:
+                return None
+            if value and key in FORBIDDEN_RIGHTS:
+                return None
+            if value:
+                rights.add(key)
+        if rights:
+            if doctype in permissions:
+                return None
+            permissions[doctype] = rights
+    return permissions
+
+
+def normalize_native_permission_row(role, row, rights):
+    """Keep every known permission flag and reject unknown native constraints."""
+    if (not isinstance(row, Mapping) or row.get("role") != role
+            or not isinstance(rights, (tuple, list, set))
+            or not set(rights).issubset(KNOWN_PERMISSION_FLAGS)):
+        return None
+    mask = row.get("mask", 0)
+    if type(mask) not in (int, bool) or mask not in (0, 1) or bool(mask):
+        return None
+    if row.get("match") not in (None, ""):
+        return None
+    if set(row).difference(PERMISSION_ROW_METADATA | KNOWN_PERMISSION_FLAGS):
+        return None
+    normalized = {
+        "role": role,
+        "parent": row.get("parent"),
+        "permlevel": row.get("permlevel", 0),
+        "if_owner": row.get("if_owner", 0),
+        "mask": int(bool(mask)),
+    }
+    for flag in KNOWN_PERMISSION_FLAGS:
+        value = row.get(flag, 0)
+        if value not in (0, 1, False, True):
+            return None
+        if value and flag in FORBIDDEN_RIGHTS:
+            return None
+        if value and flag not in rights:
+            return None
+        normalized[flag] = bool(value)
+    return normalized
+
+
+def native_permission_mapping(row):
+    """Convert native Frappe _dict rows without relying on hasattr/getattr."""
+    if isinstance(row, Mapping):
+        return dict(row)
+    converter = getattr(type(row), "as_dict", None)
+    if callable(converter):
+        converted = converter(row)
+        return dict(converted) if isinstance(converted, Mapping) else None
+    return None
+
+
+def target_eligible(actor, target, roles):
+    if (not isinstance(actor, str) or not actor or not isinstance(target, str) or not target
+            or target != target.strip() or actor == target
+            or target.casefold() in {"administrator", "guest"}):
+        return False
+    if not isinstance(roles, (tuple, list, set, frozenset)) or not roles:
+        return False
+    if any(not isinstance(role, str) or not role or role != role.strip() for role in roles):
+        return False
+    return not any(
+        role in PROTECTED_ROLE_NAMES
+        or "system manager" in role.casefold()
+        or "site administrator" in role.casefold()
+        for role in roles
+    )

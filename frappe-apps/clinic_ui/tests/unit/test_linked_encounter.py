@@ -4,6 +4,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from clinic_ui.endpoints import linked_encounter
+from clinic_ui.endpoints import production_read
 from clinic_ui.runtime.frappe_gateway import (
     Gateway as NativeGateway, LinkedFieldAccessError, LinkedNoteMismatch,
 )
@@ -153,6 +154,64 @@ class LinkedEncounterTests(unittest.TestCase):
             {"appointment": "A1", "patient": "P1", "practitioner": "DR1", "status": "Open"},
             "peel",
         )
+    def test_lab_draft_write_remains_unavailable_in_unenrolled_lane(self):
+        self.gateway.save_enabled = True
+        with self.assertRaises(ValueError):
+            linked_encounter.save_linked(self.gateway, {
+                "appointment_ref": "A1", "expected_version": None,
+                "clinical": {"lab_tests": ["LAB-TEMPLATE-1"]},
+            })
+        self.assertEqual(self.gateway.calls, [])
+
+    def test_lab_choices_remain_unavailable_in_unenrolled_lane(self):
+        self.gateway.deny = Mock(side_effect=ValueError("denied"))
+        with patch.object(production_read, "authorize_if_selected", return_value=None) as authorize, \
+                self.assertRaises(ValueError):
+            linked_encounter.lab_choices(self.gateway, "A1", "blood")
+        authorize.assert_called_once_with(
+            self.gateway, frozenset({"DOC"}), strict_selection=True
+        )
+        self.gateway.deny.assert_called_once_with()
+        self.assertFalse(hasattr(self.gateway, "lab_choices"))
+
+    def test_enrolled_linked_save_passes_lab_template_ids_to_locked_writer(self):
+        appointment = SimpleNamespace(name="A1", status="Checked In")
+        encounter = SimpleNamespace(
+            name="E1", modified="v1", creation="created", docstatus=0,
+        )
+        saved = SimpleNamespace(name="E1", modified="v2", docstatus=0)
+        context = {
+            "appointment": "A1", "patient": "P1", "practitioner": "DR1",
+            "status": "Checked In", "_alternative": False,
+        }
+        gateway = SimpleNamespace(
+            setting=lambda key: key == "clinic_ui_production_linked_draft_enabled",
+            frappe=SimpleNamespace(
+                db=SimpleNamespace(sql=Mock(return_value=[{
+                    "isolation": "REPEATABLE-READ", "snapshot": 0,
+                }])),
+                get_doc=Mock(return_value=appointment),
+            ),
+        )
+        lab_tests = ["LAB-TEMPLATE-1"]
+        payload = {
+            "appointment_ref": "A1", "expected_version": None,
+            "clinical": {"lab_tests": lab_tests},
+        }
+        with (
+            patch.object(production_read, "authorize_if_selected", return_value=(None, SimpleNamespace(user="doctor@example.test"))) as authorize,
+            patch("clinic_ui.runtime.production_linked.lock_current_linked", return_value=(appointment, encounter)),
+            patch("clinic_ui.runtime.production_linked.read_context", return_value=(context, "P1")),
+            patch("clinic_ui.runtime.production_linked_save.save_locked_draft", return_value=saved) as save,
+            patch("clinic_ui.runtime.production_linked.project_saved_draft", return_value={"context": {"patient": "P1"}}),
+            patch.object(linked_encounter, "_set_issue_capability"),
+        ):
+            linked_encounter.save_linked(gateway, payload)
+
+        authorize.assert_called_once_with(
+            gateway, frozenset({"DOC"}), strict_selection=True
+        )
+        self.assertEqual(save.call_args.args[-1], {"lab_tests": lab_tests})
 
     def test_procedure_payload_accepts_multiple_ids_and_rejects_invalid_rows(self):
         self.gateway.save_enabled = True

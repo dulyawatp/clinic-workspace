@@ -217,6 +217,45 @@ def committed(fake, kind="purchase_receipt", key=KEY):
 
 
 class DraftTests(unittest.TestCase):
+    def test_selected_production_draft_uses_strict_current_actor_gate(self):
+        fake = gateway()
+        fake.setting = mock.Mock(side_effect=lambda key: {
+            "clinic_ui_production_purchase_write_enabled": True
+        }.get(key))
+        with mock.patch(
+            "clinic_ui.endpoints.production_read.authorize_if_selected",
+            return_value=(object(), fake.current_session, "PHA"),
+        ) as authorize:
+            with mock.patch.object(
+                fake,
+                "native_purchase_boundary_problem",
+                wraps=fake.native_purchase_boundary_problem,
+            ) as boundary:
+                with mock.patch.object(
+                    fake,
+                    "native_purchase_draft_install_problem",
+                    wraps=fake.native_purchase_draft_install_problem,
+                ) as install:
+                    purchase_write._draft_gate(fake, CSRF)
+        authorize.assert_called_once_with(
+            fake,
+            purchase_write.PO_ROLE_CODES,
+            strict_selection=True,
+            current_actor=True,
+        )
+        boundary.assert_called_once_with()
+        install.assert_called_once_with()
+
+    def test_selected_production_draft_refuses_without_exact_true_switch(self):
+        fake = gateway()
+        fake.setting = mock.Mock(return_value=1)
+        with mock.patch(
+            "clinic_ui.endpoints.production_read.authorize_if_selected",
+            return_value=(object(), fake.current_session, "PHA"),
+        ):
+            with self.assertRaises(Denied):
+                purchase_write._draft_gate(fake, CSRF)
+
     def test_a_draft_is_inserted_and_read_back_without_a_fence(self):
         fake = gateway()
 
@@ -437,6 +476,74 @@ class DraftTests(unittest.TestCase):
 
 
 class ReadTests(unittest.TestCase):
+    def test_enrolled_drafts_use_native_supplier_and_order_read_permissions_without_write_flag(self):
+        fake = gateway()
+        fake.purchase_draft_names = ["PO-1"]
+        fake.setting = mock.Mock(return_value=False)
+        with mock.patch(
+            "clinic_ui.endpoints.production_read.authorize_if_selected",
+            return_value=(object(), fake.current_session, "PHA"),
+        ) as authorize:
+            payload = purchase_write.drafts(fake, "SUP-1")
+        authorize.assert_called_once_with(
+            fake, purchase_write.PO_ROLE_CODES, strict_selection=True
+        )
+        self.assertEqual(payload["items"][0]["purchase_order_id"], "PO-1")
+        self.assertEqual(fake.purchase_order_drafts_calls, [("SUP-1", 50)])
+        self.assertEqual(fake.purchase_order_view_calls, ["PO-1"])
+
+    def test_enrolled_reads_refuse_native_unreadable_po_and_non_purchasing_workspace(self):
+        fake = gateway()
+        fake.purchase_order_view_missing = True
+        with mock.patch(
+            "clinic_ui.endpoints.production_read.authorize_if_selected",
+            return_value=(object(), fake.current_session, "MGR"),
+        ):
+            with self.assertRaises(Denied):
+                purchase_write.view(fake, "PO-404")
+        unauthorized = gateway()
+        with mock.patch(
+            "clinic_ui.endpoints.production_read.authorize_if_selected",
+            return_value=(object(), unauthorized.current_session, "REC"),
+        ):
+            with self.assertRaises(Denied):
+                purchase_write.view(unauthorized, "PO-1")
+
+    def test_enrolled_manager_reads_and_supplier_denial_stops_draft_discovery(self):
+        manager = gateway()
+        with mock.patch(
+            "clinic_ui.endpoints.production_read.authorize_if_selected",
+            return_value=(object(), manager.current_session, "MGR"),
+        ):
+            self.assertEqual(
+                purchase_write.view(manager, "PO-1")["purchase_order"][
+                    "purchase_order_id"
+                ],
+                "PO-1",
+            )
+        unreadable_supplier = gateway()
+        unreadable_supplier.doctype_reads = {"Supplier": False}
+        with mock.patch(
+            "clinic_ui.endpoints.production_read.authorize_if_selected",
+            return_value=(object(), unreadable_supplier.current_session, "PHA"),
+        ):
+            with self.assertRaises(Denied):
+                purchase_write.drafts(unreadable_supplier, "SUP-1")
+        self.assertEqual(unreadable_supplier.purchase_order_drafts_calls, [])
+
+    def test_selected_production_read_denial_never_falls_back_to_legacy(self):
+        fake = gateway()
+        with mock.patch(
+            "clinic_ui.endpoints.production_read.authorize_if_selected",
+            side_effect=Denied,
+        ), mock.patch(
+            "clinic_ui.endpoints.common.authorize",
+            side_effect=AssertionError("legacy fallback used"),
+        ) as legacy:
+            with self.assertRaises(Denied):
+                purchase_write.view(fake, "PO-1")
+        legacy.assert_not_called()
+
     def test_view_returns_only_the_native_id_status_and_docstatus(self):
         fake = gateway()
 
@@ -777,7 +884,7 @@ class GateTests(unittest.TestCase):
     def test_a_receipt_family_install_gap_does_not_close_the_draft(self):
         fake = gateway()
         fake.purchase_install_problem = (
-            "missing field Purchase Order Item.purchase_order"
+            "missing field Purchase Receipt Item.purchase_order_item"
         )
 
         draft = purchase_write.save_po_draft(fake, draft_body(), CSRF)
@@ -785,7 +892,7 @@ class GateTests(unittest.TestCase):
 
         fenced = gateway()
         fenced.purchase_install_problem = (
-            "missing field Purchase Order Item.purchase_order"
+            "missing field Purchase Receipt Item.purchase_order_item"
         )
         with self.assertRaises(Denied):
             purchase_write.submit_po(fenced, submit_body(), CSRF)
@@ -1219,7 +1326,7 @@ class BootstrapTests(unittest.TestCase):
     def test_a_fenced_install_gap_keeps_only_the_fenced_surfaces_closed(self):
         fake = gateway()
         fake.purchase_install_problem = (
-            "missing field Purchase Order Item.purchase_order"
+            "missing field Purchase Receipt Item.purchase_order_item"
         )
 
         capabilities = session.bootstrap(fake)["capabilities"]

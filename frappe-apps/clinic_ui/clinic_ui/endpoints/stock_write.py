@@ -51,7 +51,7 @@ Any other post-dispatch failure is uncertain and answers
 
 from clinic_ui.core import patient_write, stock_contract
 from clinic_ui.core.policy import ADJUST_ROLE_CODES, STOCK_ROLE_CODES
-from clinic_ui.endpoints import common
+from clinic_ui.endpoints import common, production_read
 
 HTTP_OK = 200
 HTTP_REFUSED = stock_contract.HTTP_REFUSED
@@ -516,6 +516,19 @@ def receive(gateway, body, csrf_token=None):
     )
 
 
+def enrolled_transfer_enabled(gateway, role):
+    """Read-only bootstrap capability check; never grants write authority."""
+
+    doctype = stock_contract.STOCK_ENTRY_DOCTYPE
+    return (
+        role in STOCK_ROLE_CODES
+        and gateway.setting("clinic_ui_production_stock_transfer_enabled") is True
+        and gateway.native_stock_boundary_problem() is None
+        and gateway.native_stock_can_create(doctype) is True
+        and gateway.native_stock_can_submit(doctype) is True
+    )
+
+
 def transfer(gateway, body, csrf_token=None):
     """Create and submit one Material Transfer from the native document fields.
 
@@ -531,7 +544,24 @@ def transfer(gateway, body, csrf_token=None):
     create and submit authority stay required; nothing is granted.
     """
 
-    _native_gate(gateway, csrf_token, STOCK_ROLE_CODES)
+    selected = production_read.authorize_if_selected(
+        gateway,
+        STOCK_ROLE_CODES,
+        strict_selection=True,
+        current_actor=True,
+    )
+    enrolled = selected is not None
+    if enrolled:
+        _settings, _view, role = selected
+        if (
+            role not in STOCK_ROLE_CODES
+            or gateway.setting("clinic_ui_production_stock_transfer_enabled") is not True
+            or not gateway.csrf_token_valid(csrf_token)
+            or gateway.native_stock_boundary_problem() is not None
+        ):
+            gateway.deny()
+    else:
+        _native_gate(gateway, csrf_token, STOCK_ROLE_CODES)
     try:
         payload = stock_contract.validate_transfer(body)
     except stock_contract.StockContractError:
@@ -552,6 +582,8 @@ def transfer(gateway, body, csrf_token=None):
         if not isinstance(reference, str) or not reference.strip():
             raise patient_write.WriteUncertain()
         if not isinstance(docstatus, int) or isinstance(docstatus, bool):
+            raise patient_write.WriteUncertain()
+        if enrolled and docstatus != 1:
             raise patient_write.WriteUncertain()
         gateway.commit()
     except Exception as exc:
