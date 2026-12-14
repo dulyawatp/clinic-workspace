@@ -2,6 +2,7 @@ import base64
 import hashlib
 import importlib
 import inspect
+import re
 import sys
 from types import SimpleNamespace
 
@@ -150,6 +151,94 @@ class FakeFrappe:
 
     def get_list(self, doctype, **kwargs):
         return [{"name": name} for d, name in self.documents if d == doctype]
+
+
+class CurrentStaffEvidence:
+    """Independent writer evidence; no fallback to Frappe's snapshot or caches."""
+
+    def __init__(self, frappe):
+        actor = frappe.session.user
+        actor_role = frappe.role_rows[actor][0]
+        self.accounts = {actor: dict(frappe.accounts[actor])}
+        self.grants = {actor: [{"parent": actor, "parenttype": "User",
+                               "parentfield": "roles", "role": actor_role}]}
+        self.role_docs = {}
+        for name in (actor_role, "Clinic Reception", "Clinic Cashier"):
+            doc = frappe.documents.setdefault(("Role", name), {
+                "name": name, "disabled": 0, "desk_access": 1, "is_custom": 1,
+            })
+            doc.setdefault("restrict_to_domain", None)
+            self.role_docs[name] = dict(doc)
+        self.standard = {
+            dt: [{"parent": dt, "role": actor_role, "permlevel": 0,
+                  "read": 1, "create": int(dt == "User"), "write": 0,
+                  "select": 0, "if_owner": 0, "mask": 0}]
+            for dt in ("Company", "Role", "User")
+        }
+        self.standard["User"].append({
+            **self.standard["User"][0], "permlevel": 1, "create": 0, "write": 1,
+        })
+        for dt, rows in self.standard.items():
+            frappe.meta[dt].permissions = [dict(row) for row in rows]
+        self.custom = {}
+        self.index_missing = None
+        self.prefix_index = False
+        self.engine = "InnoDB"
+        self.transaction = ("REPEATABLE-READ", 0, 1)
+        self.lock_failure = False
+        self.statements = []
+
+    def cursor(self):
+        return self
+
+    def close(self):
+        pass
+
+    def execute(self, sql, params=()):
+        self.statements.append(sql)
+        self.description = None
+        if "@@SESSION.tx_isolation" in sql:
+            self.rows = [self.transaction]
+        elif "information_schema.tables" in sql:
+            self.rows = [(self.engine,)]
+        elif sql.startswith("SHOW INDEX"):
+            table = sql.split("`")[1]
+            self.rows = [{
+                "Key_name": name, "Column_name": column, "Seq_in_index": 1,
+                "Non_unique": int(name != "PRIMARY"),
+                "Sub_part": 20 if self.prefix_index and column == "parent" else None,
+                "Index_type": "BTREE",
+            } for name, column in (("PRIMARY", "name"), ("parent", "parent"))
+                if (table, column) != self.index_missing]
+            self.description = ()
+        else:
+            assert ("FOR UPDATE" in sql or "LOCK IN SHARE MODE" in sql) and "FORCE INDEX" in sql
+            if self.lock_failure:
+                raise RuntimeError("lock unavailable")
+            table = re.search(r"FROM `([^`]+)`", sql)[1]
+            if table == "tabUser":
+                self.rows = [self.accounts[params[0]]] if params[0] in self.accounts else []
+            elif table == "tabHas Role":
+                self.rows = self.grants.get(params[0], [])
+            elif table == "tabRole":
+                self.rows = [self.role_docs[name] for name in params if name in self.role_docs]
+            else:
+                assert table in ("tabDocPerm", "tabCustom DocPerm")
+                self.rows = (self.standard if table == "tabDocPerm" else self.custom).get(params[-1], [])
+                columns = set(re.findall(r"`([^`]+)`", sql.split(" FROM ")[0]))
+                assigned = {name.casefold() for name in params[:-1]}
+                self.rows = [{
+                    **{key: 0 for key in columns}, "parenttype": "DocType",
+                    "parentfield": "permissions", "requested": int(row["role"].casefold() in assigned),
+                    **row,
+                } for row in self.rows]
+            self.description = ()
+
+    def fetchone(self):
+        return self.rows[0] if self.rows else None
+
+    def fetchall(self):
+        return self.rows
 
 
 def gateway(*, actor="manager@example.test", roles=("Manager",)):
@@ -642,6 +731,8 @@ def native_create(delegated_create, stock_create_sources, monkeypatch):
         validate_email_address=lambda email: email,
     ))
     f.DuplicateEntryError = type("DuplicateEntryError", (Exception,), {})
+    f.cached_roles[f.session.user] += ("Guest",)
+    f.db._conn = CurrentStaffEvidence(f)
     f.db.sql = lambda *args: []
     f.db.commit = lambda: calls.append("commit")
     f.db.rollback = lambda: calls.append("rollback")
@@ -677,6 +768,74 @@ def native_create(delegated_create, stock_create_sources, monkeypatch):
         )
 
     return value, body, calls, mutate
+
+
+@pytest.mark.parametrize("issue", [
+    "revoked actor grant", "extra actor grant", "wrong parent field", "disabled actor",
+    "missing role", "disabled role", "changed role domain", "stale create ACL",
+    "changed delegation", "malformed standard ACL", "missing index", "lock failure",
+    "escalating candidate", "prefix index", "non-InnoDB", "wrong transaction",
+])
+@pytest.mark.parametrize("cashier", [False, True])
+def test_native_writer_denies_drift_in_current_transaction(native_create, cashier, issue):
+    value, body, calls, mutate = native_create
+    f = value.frappe
+    current = f.db._conn
+    actor = f.session.user
+    candidate = "Clinic Cashier" if cashier else "Clinic Reception"
+    body["roles"] = [candidate]
+    grant(f, "User", "create", doc=body["email"])
+    if issue == "revoked actor grant":
+        current.grants[actor].clear()
+    elif issue == "extra actor grant":
+        current.grants[actor].append({**current.grants[actor][0], "role": "Additional Role"})
+    elif issue == "wrong parent field":
+        current.grants[actor][0]["parentfield"] = "role_profiles"
+    elif issue == "disabled actor":
+        current.accounts[actor]["enabled"] = 0
+    elif issue == "missing role":
+        del current.role_docs[candidate]
+    elif issue == "disabled role":
+        current.role_docs[candidate]["disabled"] = 1
+    elif issue == "changed role domain":
+        current.role_docs[candidate]["restrict_to_domain"] = "Other Domain"
+    elif issue == "stale create ACL":
+        current.custom["User"] = [{**current.standard["User"][0], "create": 0}]
+    elif issue == "changed delegation":
+        current.standard["User"][1]["write"] = 0
+    elif issue == "malformed standard ACL":
+        current.standard["User"][0]["parentfield"] = "not_permissions"
+    elif issue == "missing index":
+        current.index_missing = ("tabHas Role", "parent")
+    elif issue == "prefix index":
+        current.prefix_index = True
+    elif issue == "non-InnoDB":
+        current.engine = "MyISAM"
+    elif issue == "wrong transaction":
+        current.transaction = ("READ-COMMITTED", 0, 1)
+    elif issue == "lock failure":
+        current.lock_failure = True
+    else:
+        current.custom["System Settings"] = [{
+            "parent": "System Settings", "role": candidate.lower(), "write": 1,
+        }]
+
+    assert staff_allowed(value, "create", fields=CREATE_FIELDS, roles=body["roles"])
+    with pytest.raises(PermissionError):
+        mutate(lambda: value.owner_staff_create(
+            body, actor, sid=f.session.sid, strict_roles=("Clinic Cashier",) if cashier else None,
+        ))
+    assert calls == [("native permission", "create")]
+
+
+def test_native_writer_matches_complete_custom_acl_override(native_create):
+    value, body, calls, mutate = native_create
+    current = value.frappe.db._conn
+    current.custom["User"] = current.standard["User"]
+    current.standard["User"] = [{**current.custom["User"][0], "create": 0}]
+    grant(value.frappe, "User", "create", doc=body["email"])
+    assert mutate()["roles"] == ["Clinic Reception"]
+    assert calls == [("native permission", "create"), "insert", "commit"]
 
 
 @pytest.mark.parametrize("issue", ["missing source", "changed User", "changed Document", "controller override"])

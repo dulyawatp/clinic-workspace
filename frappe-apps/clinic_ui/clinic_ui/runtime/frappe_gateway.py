@@ -11810,6 +11810,7 @@ class Gateway(OwnerAssignmentGatewayMixin):
 
     def owner_staff_create(self, body, actor, *, sid, strict_roles=None):
         """Create only against the reviewed stock native User insertion path."""
+        from clinic_ui.runtime.staff_creation_freshness import staff_creation_current
         from frappe.utils import validate_email_address
 
         roles = body.get("roles") if isinstance(body, dict) else None
@@ -11859,7 +11860,12 @@ class Gateway(OwnerAssignmentGatewayMixin):
                 or self.frappe.db.exists("Contact Email", {"email_id": email})
             ):
                 return self.respond_write(422, {"code": "VALIDATION"})
+            connection = self.frappe.db._conn
+            if not staff_creation_current(self, connection, actor, roles):
+                self.deny()
             require_authority()
+            if self.frappe.db._conn is not connection:
+                self.deny()
         except Exception as exc:
             if self.is_native_permission_denial(exc):
                 raise
