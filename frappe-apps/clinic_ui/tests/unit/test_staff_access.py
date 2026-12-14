@@ -1,3 +1,5 @@
+import hashlib
+import inspect
 import sys
 from types import SimpleNamespace
 
@@ -39,10 +41,11 @@ SLOT_FIELDS = {
 
 
 class Meta:
-    def __init__(self, fields, access):
+    def __init__(self, fields, access, *, istable=0):
         self.fields = fields
         self.access = access
         self.masked = set()
+        self.istable = istable
 
     def get_field(self, name):
         definition = self.fields.get(name)
@@ -164,7 +167,7 @@ def gateway(*, actor="manager@example.test", roles=("Manager",)):
                                 permlevel=0, read_only=False)
     }, {
         ("read", "User"): (0,), ("write", "User"): (0,), ("create", "User"): (0,),
-    })
+    }, istable=1)
     frappe.meta["Role"] = Meta({
         name: SimpleNamespace(fieldname=name, fieldtype="Check", options=None, permlevel=0, read_only=False)
         for name in ("disabled", "desk_access", "is_custom")
@@ -287,7 +290,9 @@ def delegated_create(monkeypatch):
     table = f.meta["User"].fields["roles"]
     table.fieldtype, table.options, table.permlevel = "Table", "Has Role", 1
     table.read_only = True  # Stock User.roles uses a dedicated Desk editor.
-    f.meta["User"].access.update({("write", None): (0, 1), ("read", None): (0, 1)})
+    f.meta["User"].access.update({("write", None): (1,), ("read", None): (0, 1)})
+    f.meta["Has Role"].access[("write", "User")] = ()
+    f.permission_rows.remove(("Has Role", "write", None, "User"))
     eligible = ["Clinic Reception", "Clinic Cashier", "Unreviewed Custom Role", "System Manager"]
     monkeypatch.setitem(sys.modules, "frappe.core.doctype.user.user", SimpleNamespace(
         get_all_roles=lambda: list(eligible),
@@ -387,7 +392,7 @@ def test_create_accepts_multiple_reviewed_generic_roles(delegated_create):
     assert staff_allowed(value, "create", fields=CREATE_FIELDS, roles=(role, "Clinic Reception"))
 
 
-@pytest.mark.parametrize("boundary", ["revocation", "parent insert", "child insert", "readback"])
+@pytest.mark.parametrize("boundary", ["revocation", "parent insert", "readback"])
 def test_create_rejects_stale_actor_or_missing_insert_and_readback_evidence(delegated_create, boundary):
     value, _ = delegated_create
     f = value.frappe
@@ -395,8 +400,6 @@ def test_create_rejects_stale_actor_or_missing_insert_and_readback_evidence(dele
         f.role_rows[f.session.user] = []
     elif boundary == "parent insert":
         f.meta["User"].fields["send_welcome_email"].permlevel = 2
-    elif boundary == "child insert":
-        f.meta["Has Role"].access[("write", "User")] = ()
     else:
         f.meta["Has Role"].masked.add("role")
     assert not staff_allowed(value, "create", fields=CREATE_FIELDS, roles=("Clinic Reception",))
@@ -407,16 +410,122 @@ def test_create_higher_level_fields_use_write_level_without_user_write_doctype_g
     grant_user_create(value)
     f = value.frappe
     f.meta["User"].fields["roles"].permlevel = 1
+    f.meta["User"].fields["roles"].fieldtype = "Table"
+    f.meta["User"].fields["roles"].options = "Has Role"
     f.meta["User"].access[("create", None)] = (0,)
     f.meta["User"].access[("write", None)] = (0, 1)
     f.meta["User"].access[("read", None)] = (0, 1)
     assert value._staff_fields_authorized("User", "create", CREATE_FIELDS, user=f.session.user)
-    assert value._staff_create_fields_authorized("User", CREATE_FIELDS, user=f.session.user)
+    assert value._staff_create_fields_authorized(CREATE_FIELDS, user=f.session.user)
     f.meta["User"].access[("create", None)] = ()
     assert not value._staff_fields_authorized("User", "create", CREATE_FIELDS, user=f.session.user)
     f.meta["User"].access[("create", None)] = (0,)
     f.meta["User"].access[("write", None)] = ()
-    assert not value._staff_create_fields_authorized("User", CREATE_FIELDS, user=f.session.user)
+    assert not value._staff_create_fields_authorized(CREATE_FIELDS, user=f.session.user)
+
+
+@pytest.fixture
+def native_create(delegated_create, monkeypatch, tmp_path):
+    value, _ = delegated_create
+    f = value.frappe
+    calls = []
+    user = "new@example.test"
+
+    class User:
+        pass
+
+    class Document:
+        pass
+
+    # Stand in for pinned source provenance only; use real mutation, field
+    # authorization, permission-denial handling and readback below.
+    source = tmp_path / "pinned.py"
+    source.write_bytes(b"pinned source")
+    digests = iter((
+        "9b8cef481ac0508fcc14fc57fd7d30b2ebc717e2ad631ed6da668ba07b02dd9b",
+        "4c1bf95413517c7deed5ae2edd24a38cadf0e21869e0710c80ad62aaada459b3",
+    ))
+    monkeypatch.setattr(sys.modules["frappe.core.doctype.user.user"], "User", User, raising=False)
+    monkeypatch.setitem(sys.modules, "frappe.model.document", SimpleNamespace(
+        Document=Document, get_controller=lambda doctype: User,
+    ))
+    monkeypatch.setitem(sys.modules, "frappe.utils", SimpleNamespace(
+        validate_email_address=lambda email: email,
+    ))
+    f.DuplicateEntryError = type("DuplicateEntryError", (Exception,), {})
+    f.db.sql = lambda *args: []
+    f.db.commit = lambda: calls.append("commit")
+    f.db.rollback = lambda: calls.append("rollback")
+    grant(f, "User", "read", doc=user)
+    get_doc = f.get_doc
+
+    def create_doc(doctype, name=None):
+        if not isinstance(doctype, dict):
+            return get_doc(doctype, name)
+
+        def check_permission(ptype):
+            calls.append(("native permission", ptype))
+            if not f.has_permission("User", ptype, doc=user):
+                raise PermissionError("target create denied")
+
+        def insert():
+            calls.append("insert")
+            f.documents[("User", user)] = dict(
+                doctype, name=user, roles=[SimpleNamespace(**row) for row in doctype["roles"]],
+            )
+
+        return SimpleNamespace(check_permission=check_permission, insert=insert)
+
+    f.get_doc = create_doc
+    body = {"email": user, "firstName": "New", "lastName": "Staff", "roles": ["Clinic Reception"]}
+
+    def mutate():
+        with monkeypatch.context() as patch:
+            patch.setattr(inspect, "getfile", lambda cls: source)
+            patch.setattr(hashlib, "sha256", lambda data: SimpleNamespace(
+                hexdigest=lambda: next(digests),
+            ))
+            return value.owner_staff_create(body, f.session.user, strict_roles=tuple(body["roles"]))
+
+    return value, body, calls, mutate
+
+
+@pytest.mark.parametrize("levels, child_drift, target_create, allowed", [
+    ((1,), None, True, True),
+    ((), None, True, False),
+    ((0,), None, True, False),
+    ((0, 2), None, True, False),
+    ((0, 1), {"fieldtype": "Data"}, True, False),
+    ((0, 1), {"options": "User"}, True, False),
+    ((0, 1), {"permlevel": 1}, True, False),
+    ((1,), None, False, False),
+])
+def test_native_create_enforces_same_field_authority_as_policy_and_keeps_document_gate(
+    native_create, levels, child_drift, target_create, allowed,
+):
+    value, body, calls, mutate = native_create
+    f = value.frappe
+    f.meta["User"].access[("write", None)] = levels
+    if child_drift:
+        child = f.meta["Has Role"]
+        vars(child.fields["role"]).update(child_drift)
+        # Keep the existing readback check green so schema drift itself denies.
+        child.access[("read", "User")] = (0, 1)
+        child.access[("write", "User")] = (0, 1)
+    if target_create:
+        grant(f, "User", "create", doc=body["email"])
+    assert staff_allowed(value, "create")
+    policy_allowed = staff_allowed(value, "create", fields=CREATE_FIELDS, roles=body["roles"])
+    if allowed:
+        assert mutate() == {
+            "userId": body["email"], "email": body["email"], "enabled": True, "roles": body["roles"],
+        }
+        assert calls == [("native permission", "create"), "insert", "commit"]
+    else:
+        with pytest.raises(PermissionError):
+            mutate()
+        assert calls == [("native permission", "create")]
+    assert policy_allowed is (allowed or not target_create)
 
 
 def test_directory_requires_exact_safe_projection_and_child_role_read():

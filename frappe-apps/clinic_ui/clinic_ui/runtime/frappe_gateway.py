@@ -53,6 +53,10 @@ from clinic_ui.runtime.traceback import UNSAFE_V1_KEYS, WRITE_ERROR_CODES
 
 PATIENT_DOCTYPE = "Patient"
 APPOINTMENT_DOCTYPE = "Patient Appointment"
+_STAFF_CREATE_FIELDS = (
+    "email", "first_name", "last_name", "enabled", "user_type",
+    "send_welcome_email", "roles",
+)
 _ENCOUNTER_CHILD_FIELDS = (
     "symptoms", "diagnosis", "codification_table", "drug_prescription",
     "lab_test_prescription", "procedure_prescription", "therapies",
@@ -3719,18 +3723,33 @@ class Gateway(OwnerAssignmentGatewayMixin):
         except Exception:
             return False
 
-    def _staff_create_fields_authorized(self, doctype, fields, *, user, parenttype=None):
-        """Check the exact write-level DocFields used by the verified User insert."""
+    def _staff_create_fields_authorized(self, fields, *, user):
+        """Check the verified User insert projection after native create authority."""
         try:
-            if not fields:
+            if tuple(fields) != _STAFF_CREATE_FIELDS:
                 return False
-            meta = self.frappe.get_meta(doctype)
-            levels = set(meta.get_permlevel_access(
-                "write", parenttype=parenttype, user=user
-            ))
-            for field in fields:
+            meta = self.frappe.get_meta("User")
+            table = meta.get_field("roles")
+            child_meta = self.frappe.get_meta("Has Role")
+            role = child_meta.get_field("role")
+            if (
+                table is None or table.fieldtype != "Table" or table.options != "Has Role"
+                or type(table.permlevel) is not int or table.permlevel < 1
+                or child_meta.istable != 1
+                or role is None or role.fieldtype != "Link" or role.options != "Role"
+                or type(role.permlevel) is not int or role.permlevel != 0
+            ):
+                return False
+            # Document.insert checks create for level 0 and resets only
+            # higher-level parent fields by exact write level on new docs.
+            levels = set(meta.get_permlevel_access("write", user=user))
+            for field in _STAFF_CREATE_FIELDS:
                 definition = meta.get_field(field)
-                if definition is None or definition.permlevel not in levels:
+                if (
+                    definition is None or type(definition.permlevel) is not int
+                    or definition.permlevel < 0
+                    or (definition.permlevel > 0 and definition.permlevel not in levels)
+                ):
                     return False
             return True
         except Exception:
@@ -11817,16 +11836,8 @@ class Gateway(OwnerAssignmentGatewayMixin):
                 "roles": [{"role": role} for role in sorted(body["roles"])],
             })
             doc.check_permission("create")
-            for meta, fields, parent in (
-                (self.frappe.get_meta("User"),
-                 ("email", "first_name", "last_name", "enabled", "user_type", "send_welcome_email", "roles"), None),
-                (self.frappe.get_meta("Has Role"), ("role",), "User"),
-            ):
-                levels = meta.get_permlevel_access("write", parenttype=parent, user=actor)
-                for field in fields:
-                    definition = meta.get_field(field)
-                    if definition is None or definition.permlevel not in levels:
-                        self.deny()
+            if not self._staff_create_fields_authorized(_STAFF_CREATE_FIELDS, user=actor):
+                self.deny()
             if self.frappe.db.exists("User", email):
                 return self.respond_write(409, {"code": "EMAIL_IN_USE"})
             if (

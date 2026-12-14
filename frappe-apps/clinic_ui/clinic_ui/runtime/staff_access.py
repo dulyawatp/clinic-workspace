@@ -6,10 +6,6 @@ from copy import deepcopy
 _DIRECTORY_FIELDS = (
     "full_name", "enabled", "user_type", "role_profile_name", "roles",
 )
-_CREATE_FIELDS = (
-    "email", "first_name", "last_name", "enabled", "user_type",
-    "send_welcome_email", "roles",
-)
 _PROFILE_FIELDS = {"first_name", "last_name"}
 
 
@@ -144,23 +140,11 @@ def staff_allowed(gateway, action: str, *, target=None, fields=(), roles=()) -> 
             if not roles and not fields:
                 return frappe.has_permission("User", ptype="create", user=actor) is True
             if (
-                tuple(fields) != _CREATE_FIELDS
-                or not isinstance(roles, (list, tuple)) or not roles
+                not isinstance(roles, (list, tuple)) or not roles
                 or any(not isinstance(role, str) or not role for role in roles)
                 or len(roles) != len(set(roles))
                 or not gateway.owner_staff_create_authorized(actor)
-            ):
-                return False
-            table = frappe.get_meta("User").get_field("roles")
-            if (
-                table is None or table.fieldtype != "Table" or table.options != "Has Role"
-                or type(table.permlevel) is not int or table.permlevel < 1
-                # Native insert preserves high-level fields by exact write level,
-                # not by create level or standalone Has Role permissions.
-                or not gateway._staff_create_fields_authorized("User", _CREATE_FIELDS, user=actor)
-                or not gateway._staff_create_fields_authorized(
-                    "Has Role", ("role",), user=actor, parenttype="User"
-                )
+                or not gateway._staff_create_fields_authorized(fields, user=actor)
             ):
                 return False
 
