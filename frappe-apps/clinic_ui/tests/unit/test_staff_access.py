@@ -1,4 +1,7 @@
+import sys
 from types import SimpleNamespace
+
+import pytest
 
 from clinic_ui.runtime.frappe_gateway import Gateway
 from clinic_ui.runtime.staff_access import staff_allowed
@@ -251,7 +254,12 @@ def add_role_user_target(value, name="peer@example.test", *, roles=("Clinic Rece
 def test_create_discovery_does_not_need_directory_read_but_execution_needs_safe_role_evidence():
     value = gateway()
     grant(value.frappe, "User", "create")
+    value.frappe.get_list = lambda *args, **kwargs: pytest.fail("create probed the directory")
     assert staff_allowed(value, "create")
+    assert not staff_allowed(value, "list", fields=DIRECTORY_FIELDS)
+    assert value.frappe.calls == [
+        ("User", "create", None, None), ("User", "read", None, None),
+    ]
     assert not staff_allowed(value, "create", fields=CREATE_FIELDS, roles=("Clinic Reception",))
     assert not staff_allowed(
         value, "create", target="peer@example.test",
@@ -269,6 +277,129 @@ def test_create_discovery_does_not_need_directory_read_but_execution_needs_safe_
     assert not staff_allowed(value, "create", fields=CREATE_FIELDS, roles=("Clinic Cashier",))
     assert not staff_allowed(value, "create", fields=CREATE_FIELDS, roles=("System Manager",))
     assert not any(call[:2] == ("User", "write") and call[2] is None for call in value.frappe.calls)
+
+
+@pytest.fixture
+def delegated_create(monkeypatch):
+    value = gateway(actor="delegate@example.test", roles=("Custom Staff Clerk",))
+    grant_user_create(value)
+    f = value.frappe
+    table = f.meta["User"].fields["roles"]
+    table.fieldtype, table.options, table.permlevel = "Table", "Has Role", 1
+    table.read_only = True  # Stock User.roles uses a dedicated Desk editor.
+    f.meta["User"].access.update({("write", None): (0, 1), ("read", None): (0, 1)})
+    eligible = ["Clinic Reception", "Clinic Cashier", "Unreviewed Custom Role", "System Manager"]
+    monkeypatch.setitem(sys.modules, "frappe.core.doctype.user.user", SimpleNamespace(
+        get_all_roles=lambda: list(eligible),
+    ))
+    return value, eligible
+
+
+@pytest.mark.parametrize("role", ["Clinic Reception", "Clinic Cashier"])
+def test_create_requires_exact_native_write_level_independent_of_eligible_roles(delegated_create, role):
+    value, _ = delegated_create
+    f = value.frappe
+    access = f.meta["User"].access
+    assert staff_allowed(value, "create", fields=CREATE_FIELDS, roles=(role,))
+    assert ("User", "write", None, None) not in f.calls
+    access[("create", None)] = (0, 1)
+    grant(f, "User", "write")
+    for levels in ((0,), (0, 2)):
+        access[("write", None)] = levels
+        assert staff_allowed(value, "create")
+        assert not staff_allowed(value, "create", fields=CREATE_FIELDS, roles=(role,))
+    access[("write", None)] = (0, 1)
+    f.permission_rows.remove(("User", "create", None, None))
+    assert not staff_allowed(value, "create", fields=CREATE_FIELDS, roles=(role,))
+
+
+@pytest.mark.parametrize("change", [
+    {"fieldtype": "Data"}, {"options": "Other Child"}, {"permlevel": 0}, {"permlevel": 2},
+    None,
+])
+def test_create_rejects_missing_or_unproven_role_table(delegated_create, change):
+    value, _ = delegated_create
+    fields = value.frappe.meta["User"].fields
+    if change is None:
+        del fields["roles"]
+    else:
+        vars(fields["roles"]).update(change)
+    assert not staff_allowed(value, "create", fields=CREATE_FIELDS, roles=("Clinic Reception",))
+
+
+@pytest.mark.parametrize("fields, roles", [
+    (CREATE_FIELDS[:-1], ("Clinic Reception",)),
+    (CREATE_FIELDS + ("role_profile_name",), ("Clinic Reception",)),
+    (CREATE_FIELDS + ("roles",), ("Clinic Reception",)),
+    ((), ("Clinic Reception",)),
+    (CREATE_FIELDS, ()),
+    (CREATE_FIELDS, ("Clinic Reception", "Clinic Reception")),
+    (CREATE_FIELDS, ("",)),
+    (CREATE_FIELDS, "Clinic Reception"),
+    (CREATE_FIELDS, ("Unreviewed Custom Role",)),
+    (CREATE_FIELDS, ("System Manager",)),
+    (CREATE_FIELDS, ("Clinic Cashier", "Clinic Reception")),
+])
+def test_create_rejects_invalid_fields_or_roles_despite_native_write_level(delegated_create, fields, roles):
+    value, _ = delegated_create
+    assert not staff_allowed(value, "create", fields=fields, roles=roles)
+
+
+def test_create_rejects_role_outside_native_catalog_or_with_disabled_role_doc(delegated_create):
+    value, eligible = delegated_create
+    eligible.remove("Clinic Reception")
+    assert not staff_allowed(value, "create", fields=CREATE_FIELDS, roles=("Clinic Reception",))
+    eligible.append("Clinic Reception")
+    value.frappe.documents[("Role", "Clinic Reception")]["disabled"] = 1
+    assert not staff_allowed(value, "create", fields=CREATE_FIELDS, roles=("Clinic Reception",))
+
+
+def test_create_rejects_escalating_role_and_drifted_cashier_mapping(delegated_create):
+    value, _ = delegated_create
+    value.frappe.db.exists = lambda doctype, filters: (
+        doctype == "Custom DocPerm" and filters == {
+            "role": "Clinic Reception", "parent": "User", "create": 1,
+        }
+    )
+    assert not staff_allowed(value, "create", fields=CREATE_FIELDS, roles=("Clinic Reception",))
+    value.frappe.db.exists = lambda *args, **kwargs: False
+    value._site_config["clinic_ui_owner_assignable_roles"]["CAS"] = ["Accounts User"]
+    assert not staff_allowed(value, "create", fields=CREATE_FIELDS, roles=("Clinic Cashier",))
+
+
+def test_create_cannot_treat_dedicated_cashier_as_generic_role(delegated_create):
+    value, _ = delegated_create
+    value._site_config["clinic_ui_production_role_map"] = {"REC": ["Clinic Cashier"]}
+    value._site_config["clinic_ui_owner_assignable_roles"] = {"REC": ["Clinic Cashier"]}
+    assert value.owner_role_choices(value._staff_role_map(), create=True) == ("Clinic Cashier",)
+    assert not staff_allowed(value, "create", fields=CREATE_FIELDS, roles=("Clinic Cashier",))
+
+
+def test_create_accepts_multiple_reviewed_generic_roles(delegated_create):
+    value, eligible = delegated_create
+    f = value.frappe
+    role = "Clinic Front Desk"
+    eligible.append(role)
+    for key in ("clinic_ui_production_role_map", "clinic_ui_owner_assignable_roles"):
+        value._site_config[key]["REC"].append(role)
+    f.documents[("Role", role)] = {"name": role, "disabled": 0, "desk_access": 1}
+    grant(f, "Role", "read", doc=role)
+    assert staff_allowed(value, "create", fields=CREATE_FIELDS, roles=(role, "Clinic Reception"))
+
+
+@pytest.mark.parametrize("boundary", ["revocation", "parent insert", "child insert", "readback"])
+def test_create_rejects_stale_actor_or_missing_insert_and_readback_evidence(delegated_create, boundary):
+    value, _ = delegated_create
+    f = value.frappe
+    if boundary == "revocation":
+        f.role_rows[f.session.user] = []
+    elif boundary == "parent insert":
+        f.meta["User"].fields["send_welcome_email"].permlevel = 2
+    elif boundary == "child insert":
+        f.meta["Has Role"].access[("write", "User")] = ()
+    else:
+        f.meta["Has Role"].masked.add("role")
+    assert not staff_allowed(value, "create", fields=CREATE_FIELDS, roles=("Clinic Reception",))
 
 
 def test_create_higher_level_fields_use_write_level_without_user_write_doctype_grant():

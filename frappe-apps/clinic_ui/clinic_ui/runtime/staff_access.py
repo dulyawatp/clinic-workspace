@@ -6,6 +6,10 @@ from copy import deepcopy
 _DIRECTORY_FIELDS = (
     "full_name", "enabled", "user_type", "role_profile_name", "roles",
 )
+_CREATE_FIELDS = (
+    "email", "first_name", "last_name", "enabled", "user_type",
+    "send_welcome_email", "roles",
+)
 _PROFILE_FIELDS = {"first_name", "last_name"}
 
 
@@ -134,13 +138,50 @@ def staff_allowed(gateway, action: str, *, target=None, fields=(), roles=()) -> 
             )
 
         if action == "create":
-            # Discovery is independent of listing. The verified native path
-            # does not establish caller authority to grant a specific role.
             if target is not None:
                 return False
+            # Raw discovery is not a decision to offer role-bearing onboarding.
             if not roles and not fields:
-                return frappe.has_permission("User", ptype="create", user=actor)
-            return False
+                return frappe.has_permission("User", ptype="create", user=actor) is True
+            if (
+                tuple(fields) != _CREATE_FIELDS
+                or not isinstance(roles, (list, tuple)) or not roles
+                or any(not isinstance(role, str) or not role for role in roles)
+                or len(roles) != len(set(roles))
+                or not gateway.owner_staff_create_authorized(actor)
+            ):
+                return False
+            table = frappe.get_meta("User").get_field("roles")
+            if (
+                table is None or table.fieldtype != "Table" or table.options != "Has Role"
+                or type(table.permlevel) is not int or table.permlevel < 1
+                # Native insert preserves high-level fields by exact write level,
+                # not by create level or standalone Has Role permissions.
+                or not gateway._staff_create_fields_authorized("User", _CREATE_FIELDS, user=actor)
+                or not gateway._staff_create_fields_authorized(
+                    "Has Role", ("role",), user=actor, parenttype="User"
+                )
+            ):
+                return False
+
+            from frappe.core.doctype.user.user import get_all_roles
+
+            # Stock eligibility and the site grant safeguards narrow the roles;
+            # neither can substitute for the caller's native write authority.
+            eligible = get_all_roles()
+            if (
+                not isinstance(eligible, list)
+                or any(not isinstance(role, str) or not role for role in eligible)
+                or not set(roles).issubset(eligible)
+            ):
+                return False
+            role_map = gateway._staff_role_map()
+            if role_map is None:
+                return False
+            if gateway.owner_staff_cashier_assignment_allowed(roles):
+                choices = gateway.owner_role_choices(role_map, create=True)
+                return choices is not None and set(roles).issubset(choices)
+            return len(roles) == 1 and roles[0] == gateway.owner_cashier_create_role(role_map)
 
         if action == "edit":
             if (not isinstance(target, str) or not target
