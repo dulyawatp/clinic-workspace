@@ -6,6 +6,7 @@ import { FRAPPE_CSRF_HEADER, frappeRequest } from "./frappe";
 import { classifyNativeForbidden, nativeCsrfToken } from "./session";
 
 export const OWNER_STAFF_PAGE_SIZE = 25;
+export const OWNER_ROLE_ASSIGNMENT_CAPABILITY = "write.owner.staff.role_assignment";
 
 const staffRow = z.object({
   userId: z.string().min(1),
@@ -24,6 +25,9 @@ const envelope = z.object({
     start: z.number().int().nonnegative(),
     pageSize: z.literal(OWNER_STAFF_PAGE_SIZE),
     hasMore: z.boolean(),
+    capabilities: z.object({
+      [OWNER_ROLE_ASSIGNMENT_CAPABILITY]: z.unknown().optional(),
+    }).optional(),
   }),
 });
 
@@ -31,22 +35,30 @@ export type OwnerStaffPageData = z.infer<typeof envelope>["message"];
 
 const text = z.string().min(1);
 const roles = z.array(text);
-const roleVersion = z.object({ userId: text, version: text });
+const reviewId = z.string().min(1).max(256);
 const roleOptionsEnvelope = z.object({
-  message: roleVersion.extend({
-    roles,
-    choices: z.array(z.object({ role: text, label: text })),
+  message: z.object({
+    userId: text.max(140),
+    version: text.max(64),
+    reviewId: reviewId.nullable(),
+    currentRoles: roles,
+    allowedAdditions: z.array(z.object({ key: text, role: text, label: text })),
   }),
 });
 const roleUpdateEnvelope = z.object({
-  message: roleVersion.extend({
-    beforeRoles: roles,
+  message: z.object({
+    userId: text,
     afterRoles: roles,
-    automaticAdded: roles,
-    automaticRemoved: roles,
-    beforeUserType: text,
-    afterUserType: text,
+    added: roles,
+    removed: roles.max(0),
+    profilePreserved: z.literal(true),
   }),
+});
+const reconciliationEnvelope = z.object({
+  message: z.object({ status: z.enum(["applied", "not_applied"]), reviewId }),
+});
+const closeUnusedEnvelope = z.object({
+  message: z.object({ status: z.literal("not_applied"), reviewId }).strict(),
 });
 const errorEnvelope = z.object({
   code: z.string().optional(),
@@ -55,8 +67,7 @@ const errorEnvelope = z.object({
 
 export type OwnerStaffRoleOptions = z.infer<typeof roleOptionsEnvelope>["message"];
 export type OwnerStaffRoleUpdate = z.infer<typeof roleUpdateEnvelope>["message"];
-type RoleUpdateInput = z.infer<typeof roleVersion> & { roles: string[] };
-type RoleUpdateResult =
+export type RoleAssignmentResult =
   | { kind: "saved"; update: OwnerStaffRoleUpdate }
   | { kind: "denied" | "expired" | "validation" | "stale" | "uncertain" };
 
@@ -89,32 +100,57 @@ export async function listNativeOwnerStaff(
   return parsed.data.message;
 }
 
-export async function loadNativeOwnerStaffRoleOptions(
+export async function loadNativeOwnerRoleAssignment(
   userId: string,
   signal: AbortSignal,
 ): Promise<OwnerStaffRoleOptions> {
-  const query = new URLSearchParams({ user_id: userId });
+  const token = nativeCsrfToken();
+  if (!token) throw { code: "AUTH_EXPIRED", retryable: false } satisfies AppError;
+
+  // Preview issues a persisted review receipt, so it needs a CSRF-protected POST.
   const response = await frappeRequest(
-    `clinic_ui.api.owner_staff.role_options?${query}`,
-    { method: "GET", signal },
+    "clinic_ui.api.owner_staff.role_assignment_options",
+    {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        [FRAPPE_CSRF_HEADER]: token,
+      },
+      body: JSON.stringify({ user_id: userId }),
+      signal,
+    },
   );
   if (response.status === 403) throw await classifyNativeForbidden(signal);
   if (!response.ok) throw mapHttpError(response.status, null);
   const parsed = roleOptionsEnvelope.safeParse(await response.json().catch(() => null));
-  if (!parsed.success || parsed.data.message.userId !== userId) {
+  if (
+    !parsed.success ||
+    parsed.data.message.userId !== userId ||
+    (parsed.data.message.reviewId === null && parsed.data.message.allowedAdditions.length > 0)
+  ) {
     throw { code: "UPSTREAM_UNAVAILABLE", retryable: true } satisfies AppError;
   }
   return parsed.data.message;
 }
 
-export async function updateNativeOwnerStaffRoles(
-  input: RoleUpdateInput,
-): Promise<RoleUpdateResult> {
+function sameMembership(actual: string[], expected: string[]) {
+  return actual.length === expected.length &&
+    new Set(actual).size === expected.length &&
+    actual.every((role) => expected.includes(role));
+}
+
+export async function confirmNativeOwnerRoleAssignment(
+  input: Pick<OwnerStaffRoleOptions, "userId" | "version"> & { reviewId: string; additions: string[] },
+  expected: { added: string[]; afterRoles: string[] },
+): Promise<RoleAssignmentResult> {
+  if (!reviewId.safeParse(input.reviewId).success || input.additions.length === 0) {
+    return { kind: "validation" };
+  }
   const token = nativeCsrfToken();
   if (!token) return { kind: "expired" };
 
   try {
-    const response = await frappeRequest("clinic_ui.api.owner_staff.update_roles", {
+    const response = await frappeRequest("clinic_ui.api.owner_staff.confirm_role_assignment", {
       method: "POST",
       headers: {
         "content-type": "application/json",
@@ -130,11 +166,13 @@ export async function updateNativeOwnerStaffRoles(
     if (response.status === 409) {
       const parsed = errorEnvelope.safeParse(body);
       const code = parsed.success && (parsed.data.message?.code ?? parsed.data.code);
-      return { kind: code === "STALE_VERSION" ? "stale" : "uncertain" };
+      return { kind: code === "STALE_REVIEW" ? "stale" : "uncertain" };
     }
     if (response.ok) {
       const parsed = roleUpdateEnvelope.safeParse(body);
-      if (parsed.success && parsed.data.message.userId === input.userId) {
+      if (parsed.success && parsed.data.message.userId === input.userId &&
+        sameMembership(parsed.data.message.added, expected.added) &&
+        sameMembership(parsed.data.message.afterRoles, expected.afterRoles)) {
         return { kind: "saved", update: parsed.data.message };
       }
     }
@@ -142,4 +180,55 @@ export async function updateNativeOwnerStaffRoles(
     // The request may have reached Frappe. Never resend a write here.
   }
   return { kind: "uncertain" };
+}
+
+export async function reconcileNativeOwnerRoleAssignment(
+  id: string,
+): Promise<"applied" | "not_applied" | "unknown"> {
+  if (!reviewId.safeParse(id).success) return "unknown";
+  try {
+    const query = new URLSearchParams({ review_id: id });
+    const response = await frappeRequest(
+      `clinic_ui.api.owner_staff.reconcile_role_assignment?${query}`,
+      { method: "GET" },
+    );
+    if (response.ok) {
+      const parsed = reconciliationEnvelope.safeParse(await response.json().catch(() => null));
+      if (parsed.success && parsed.data.message.reviewId === id) return parsed.data.message.status;
+    }
+  } catch {
+    // Preserve the marker if we cannot verify this exact review.
+  }
+  return "unknown";
+}
+
+export function canCloseUnusedOwnerReview(id: string): boolean {
+  return id.length === 64 && /^[a-f0-9]{64}$/.test(id);
+}
+
+export async function closeUnusedNativeOwnerRoleAssignment(
+  id: string,
+): Promise<"not_applied" | "unknown"> {
+  const token = nativeCsrfToken();
+  if (!token || !canCloseUnusedOwnerReview(id)) return "unknown";
+  try {
+    const response = await frappeRequest(
+      "clinic_ui.api.owner_staff.close_unused_role_assignment",
+      {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          [FRAPPE_CSRF_HEADER]: token,
+        },
+        body: JSON.stringify({ reviewId: id }),
+      },
+    );
+    if (response.ok) {
+      const parsed = closeUnusedEnvelope.safeParse(await response.json().catch(() => null));
+      if (parsed.success && parsed.data.message.reviewId === id) return "not_applied";
+    }
+  } catch {
+    // Keep the marker. The read-only check can resolve a lost close response.
+  }
+  return "unknown";
 }

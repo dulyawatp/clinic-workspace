@@ -6,13 +6,19 @@ import { useSession } from "../../app/SessionProvider";
 import { Badge, Button, Card, PageHeader } from "../../design/components";
 import { fromWire } from "../../domain/errors";
 import {
+  canCloseUnusedOwnerReview,
+  closeUnusedNativeOwnerRoleAssignment,
   listNativeOwnerStaff,
+  OWNER_ROLE_ASSIGNMENT_CAPABILITY,
   OWNER_STAFF_PAGE_SIZE,
   type OwnerStaffPageData,
   type OwnerStaffRoleUpdate,
+  reconcileNativeOwnerRoleAssignment,
+  type RoleAssignmentResult,
 } from "../../transport/native/owner-staff";
 import { StatePanel } from "../../ui/StatePanel";
 import { canViewOwnerStaff } from "./access";
+import { AddCashier } from "./AddCashier";
 import { AddDoctor } from "./AddDoctor";
 import { AddStaff } from "./AddStaffForm";
 import { DoctorInvitation } from "./DoctorInvitation";
@@ -29,6 +35,27 @@ const reasonKeys: ReadonlyMap<string, string> = new Map([
 ]);
 
 type StaffIdentity = { userId: string; displayName: string };
+const assignmentReviewKey = "clinic.ownerStaff.assignmentReview";
+
+function readPendingReview(): string | null {
+  try {
+    return sessionStorage.getItem(assignmentReviewKey);
+  } catch {
+    return null; // Confirmation independently requires a durable marker.
+  }
+}
+
+function clearPendingReview(reviewId: string) {
+  try {
+    const stored = sessionStorage.getItem(assignmentReviewKey);
+    if (stored === null) return true;
+    if (stored !== reviewId) return false;
+    sessionStorage.removeItem(assignmentReviewKey);
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 function StaffDenied() {
   const { t } = useTranslation();
@@ -52,10 +79,16 @@ function StaffDirectory() {
   const { t } = useTranslation();
   const pageLabel = useRef<HTMLParagraphElement>(null);
   const editTrigger = useRef<HTMLButtonElement | null>(null);
+  const reconciliationHeading = useRef<HTMLHeadingElement>(null);
   const invitePanelId = useId();
   const [invitationUser, setInvitationUser] = useState<string | null>(null);
   const [sendingInvitation, setSendingInvitation] = useState(false);
   const [editing, setEditing] = useState<StaffIdentity | null>(null);
+  const [pendingReview, setPendingReview] = useState(readPendingReview);
+  const [reconciliation, setReconciliation] = useState<
+    "checking" | "closing" | "unknown" | "close_unverified" | "applied" | "not_applied" | null
+  >(null);
+  const recovering = useRef(false);
   const [receipt, setReceipt] = useState<{
     staff: StaffIdentity;
     update: OwnerStaffRoleUpdate;
@@ -67,6 +100,12 @@ function StaffDirectory() {
     | { kind: "denied" | "expired" | "error" }
   >({ kind: "loading" });
   const { start } = request;
+  const mayGrant = result.kind === "ready" &&
+    result.page.capabilities?.[OWNER_ROLE_ASSIGNMENT_CAPABILITY] === "enabled";
+
+  useEffect(() => {
+    if (mayGrant && pendingReview !== null && !editing) reconciliationHeading.current?.focus();
+  }, [mayGrant, pendingReview, editing]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -114,13 +153,61 @@ function StaffDirectory() {
   }
 
   const page = result.kind === "ready" ? result.page : null;
+  const showCloseUnused = pendingReview !== null && canCloseUnusedOwnerReview(pendingReview) &&
+    (reconciliation === "unknown" || reconciliation === "closing");
   const size = page?.pageSize ?? OWNER_STAFF_PAGE_SIZE;
   const previous = !editing && !sendingInvitation && start > 0 && result.kind !== "loading";
   const next = !editing && !sendingInvitation && page?.hasMore === true;
 
+  function beginAssignment(reviewId: string) {
+    if (!mayGrant || pendingReview !== null) return false;
+    try {
+      // Keep only the actor-bound receipt, never target/version/roles or a
+      // payload that could be replayed. Persist before sending the POST.
+      if (sessionStorage.getItem(assignmentReviewKey) !== null) return false;
+      sessionStorage.setItem(assignmentReviewKey, reviewId);
+    } catch {
+      return false;
+    }
+    setPendingReview(reviewId);
+    return true;
+  }
+
+  function assignmentOutcome(reviewId: string, outcome: RoleAssignmentResult) {
+    if (outcome.kind === "uncertain" || !clearPendingReview(reviewId)) {
+      setEditing(null);
+      return;
+    }
+    setPendingReview(null);
+    if (outcome.kind === "saved" && editing) {
+      setReceipt({ staff: editing, update: outcome.update });
+      setEditing(null);
+      loadAt(start);
+    }
+  }
+
+  async function recoverAssignment(action: "check" | "close") {
+    if (!mayGrant || !pendingReview || recovering.current || readPendingReview() !== pendingReview) return;
+    if (action === "close" && reconciliation !== "unknown") return;
+    recovering.current = true;
+    setReconciliation(action === "close" ? "closing" : "checking");
+    const status = await (action === "close"
+      ? closeUnusedNativeOwnerRoleAssignment(pendingReview)
+      : reconcileNativeOwnerRoleAssignment(pendingReview));
+    recovering.current = false;
+    if (status === "unknown" || !clearPendingReview(pendingReview)) {
+      setReconciliation(action === "close" ? "close_unverified" : "unknown");
+      return;
+    }
+    setPendingReview(null);
+    setReconciliation(status);
+    loadAt(start);
+  }
+
   return (
     <Card title={t("ownerStaff.directory")} flush>
       <AddStaff onReload={() => loadAt(start)} />
+      <AddCashier onReload={() => loadAt(0)} />
       <nav
         className="owner-staff-pager"
         aria-label={t("ownerStaff.pagination")}
@@ -165,24 +252,62 @@ function StaffDirectory() {
         </div>
       </nav>
 
-      {editing && (
+      {editing && mayGrant && (
         <StaffRoleEditor
           staff={editing}
           onCancel={() => {
             setEditing(null);
             editTrigger.current?.focus();
           }}
-          onReload={() => {
-            setEditing(null);
-            pageLabel.current?.focus();
-            loadAt(start);
-          }}
-          onSaved={(update) => {
-            setReceipt({ staff: editing, update });
-            setEditing(null);
-            loadAt(start);
-          }}
+          onConfirm={beginAssignment}
+          onOutcome={assignmentOutcome}
         />
+      )}
+      {mayGrant && pendingReview !== null && !editing && (
+        <section className="owner-staff-edit owner-staff-assignment" aria-labelledby="owner-staff-review-outcome">
+          <h3 id="owner-staff-review-outcome" ref={reconciliationHeading} tabIndex={-1}>
+            {t("ownerStaff.reconciliation.title")}
+          </h3>
+          <p role="status">{t("ownerStaff.roleFailure.uncertain")}</p>
+          {reconciliation === "unknown" && (
+            <p className="owner-staff-edit-alert" role="alert" data-testid="owner-staff-role-unknown">
+              {t("ownerStaff.reconciliation.unknown")}
+            </p>
+          )}
+          {reconciliation === "close_unverified" && (
+            <p className="owner-staff-edit-alert" role="alert" data-testid="owner-staff-role-close-unverified">
+              {t("ownerStaff.reconciliation.closeUnverified")}
+            </p>
+          )}
+          {showCloseUnused && (
+            <p id="owner-staff-close-unused-hint">{t("ownerStaff.reconciliation.closeHint")}</p>
+          )}
+          <div className="owner-staff-page-buttons">
+            <Button
+              variant="primary"
+              disabled={reconciliation === "checking" || reconciliation === "closing"}
+              onClick={() => void recoverAssignment("check")}
+              data-testid="owner-staff-role-reconcile"
+            >
+              {t(reconciliation === "checking" ? "ownerStaff.reconciliation.checking" : "ownerStaff.reconcile")}
+            </Button>
+            {showCloseUnused && (
+              <Button
+                disabled={reconciliation === "closing"}
+                onClick={() => void recoverAssignment("close")}
+                aria-describedby="owner-staff-close-unused-hint"
+                data-testid="owner-staff-role-close-unused"
+              >
+                {t(reconciliation === "closing" ? "ownerStaff.reconciliation.closing" : "ownerStaff.reconciliation.closeUnused")}
+              </Button>
+            )}
+          </div>
+        </section>
+      )}
+      {(reconciliation === "applied" || reconciliation === "not_applied") && (
+        <p className="owner-staff-edit" role="status" data-testid={`owner-staff-role-${reconciliation}`}>
+          {t(`ownerStaff.reconciliation.${reconciliation}`)}
+        </p>
       )}
       {receipt && <StaffRoleReceipt staff={receipt.staff} update={receipt.update} />}
 
@@ -196,6 +321,11 @@ function StaffDirectory() {
               .map((role) => t(`role.${role.toLowerCase()}.short`))
               .join(", ");
             const editable = staff.editable && staff.protectedReason === null;
+            // `editable` describes the legacy replacement editor; this
+            // read-only entry point independently checks additive eligibility.
+            const canCheckEligibility = mayGrant && staff.enabled &&
+              staff.protectedReason !== "self" && staff.protectedReason !== "protected_identity";
+            const canReview = canCheckEligibility && pendingReview === null;
             // Directory roles are mapped codes, not proof of a linked practitioner.
             const invitationCandidate = staff.enabled && staff.roles.length === 1 && staff.roles[0] === "DOC";
             const invitationOpen = invitationUser === staff.userId;
@@ -235,17 +365,18 @@ function StaffDirectory() {
                   <div className="owner-staff-restriction">
                     <dt>{t("ownerStaff.restrictions")}</dt>
                     <dd>
-                      {t(reasonKey)}
-                      {editable && (
+                      {t(canCheckEligibility ? "ownerStaff.assignmentEligibility" : reasonKey)}
+                      {canReview && (
                         <div className="owner-staff-edit-trigger">
                           <Button
                             aria-label={t("ownerStaff.editRolesFor", { name: staff.displayName })}
-                            aria-disabled={editing !== null}
+                             aria-disabled={editing?.userId === staff.userId}
                             data-testid="owner-staff-edit-roles"
                             onClick={(event) => {
-                              if (editing) return;
-                              editTrigger.current = event.currentTarget;
-                              setReceipt(null);
+                               if (editing?.userId === staff.userId) return;
+                               editTrigger.current = event.currentTarget;
+                               setReceipt(null);
+                               setReconciliation(null);
                               setEditing(staff);
                             }}
                           >

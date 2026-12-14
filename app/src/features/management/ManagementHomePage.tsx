@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { Fragment, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Link } from "react-router-dom";
 import { ROUTES } from "../../app/routes";
@@ -27,7 +27,10 @@ import {
   useOpsFormat,
 } from "../operations/ops-ui";
 import { canViewOwnerStaff } from "../owner-staff/access";
-import { NativeManagerAppointments } from "./NativeManagerAppointments";
+import { EnrolledPurchaseOrderActions } from "../pharmacy/EnrolledPurchaseOrderActions";
+import { PurchaseOrderDraftForm } from "../pharmacy/purchase-write";
+import { useCapabilities } from "../shell/CapabilityProvider";
+import { NativeManagerAppointments, useNativeManagerAuthority } from "./NativeManagerAppointments";
 
 type Period = "today" | "week" | "month";
 
@@ -44,6 +47,10 @@ export function ManagementHomePage() {
 function NativeManagementHome() {
   const { t } = useTranslation();
   const { session } = useSession();
+  const authority = useNativeManagerAuthority();
+  const { get } = useCapabilities();
+  const canEdit = get("write.purchase_order.edit") === "enabled";
+  const canSubmit = get("write.purchase_order.submit") === "enabled";
   const showStaff =
     session &&
     canViewOwnerStaff(session.mode, session.user.roles, session.capabilities);
@@ -53,6 +60,14 @@ function NativeManagementHome() {
       <PageHeader title={t("surface.MGR-01")} />
       <div className="pc-page__body">
         <NativeManagerAppointments />
+        {authority ? (
+          <Fragment key={authority}>
+            {get("write.purchase_order.draft") === "enabled" ? <PurchaseOrderDraftForm /> : null}
+            {canEdit || canSubmit ? (
+              <EnrolledPurchaseOrderActions key={`${canEdit}:${canSubmit}`} canEdit={canEdit} canSubmit={canSubmit} />
+            ) : null}
+          </Fragment>
+        ) : null}
         <nav className="pc-tilegrid" aria-label={t("nav.group.oversight")}>
           <Link className="pc-tile" to={ROUTES.pharmacyBalances}>
             <span className="pc-tile__icon">

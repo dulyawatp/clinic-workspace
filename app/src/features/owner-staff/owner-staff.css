@@ -118,6 +118,29 @@
   margin: 0;
 }
 
+.owner-staff-assignment {
+  display: grid;
+  gap: var(--pc-sp-3);
+}
+
+.owner-staff-assignment h4 {
+  margin: 0;
+}
+
+.owner-staff-memberships {
+  margin: 0;
+  padding-inline-start: var(--pc-sp-5);
+}
+
+.owner-staff-delta {
+  display: grid;
+  gap: var(--pc-sp-2);
+  padding: var(--pc-sp-3);
+  border: 1px solid var(--pc-border);
+  border-radius: var(--pc-radius-m);
+  background: var(--pc-surface);
+}
+
 .owner-staff-choices {
   min-inline-size: 0;
   margin: 0;

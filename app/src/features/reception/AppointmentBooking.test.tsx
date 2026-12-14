@@ -56,12 +56,14 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.unstubAllEnvs();
+  vi.restoreAllMocks();
   clearNativeCsrfToken();
 });
 
 async function fillBooking() {
   const user = userEvent.setup();
-  renderWithFixtures(<AppointmentBooking />, { path: "/clinic/reception?book=1" });
+  renderWithFixtures(<AppointmentBooking />, { path: "/clinic/reception?book=1&patient=UNVERIFIED-REFERENCE" });
+  await user.type(await screen.findByRole("searchbox", { name: "ค้นหาผู้ป่วย" }), "PAT");
   const links: [string, string][] = [
     ["ผู้ป่วย", "PAT-1"],
     ["บริษัท", "Hospital Co"],
@@ -78,6 +80,51 @@ async function fillBooking() {
 
 const confirm = () => screen.getByRole("button", { name: "ยืนยันการจอง" });
 const times = () => screen.getByRole("combobox", { name: "เวลา" });
+
+it("only requests bounded Patient matches for typed text, never the URL reference", async () => {
+  const user = userEvent.setup();
+  const fetch = vi.spyOn(globalThis, "fetch");
+  const patientRequests = () => fetch.mock.calls.filter(
+    ([input, init]) => String(input).startsWith(LINK) && init?.method === "POST",
+  );
+  renderWithFixtures(<AppointmentBooking />, {
+    path: "/clinic/reception?book=1&patient=UNVERIFIED-REFERENCE",
+  });
+  const search = await screen.findByRole("searchbox", { name: "ค้นหาผู้ป่วย" });
+  const patient = screen.getByRole("combobox", { name: "ผู้ป่วย" });
+  await screen.findByRole("option", { name: "Doctor One" });
+  expect(patientRequests()).toHaveLength(0);
+  expect(search).toHaveValue("");
+  expect(patient).toBeDisabled();
+  await user.type(search, "   ");
+  expect(patient).toBeDisabled();
+
+  await user.type(search, "PAT");
+  await screen.findByRole("option", { name: "PAT-1" });
+  expect(patientRequests()).toEqual([[LINK, expect.objectContaining({
+    body: JSON.stringify({
+      doctype: "Patient", filters: { status: "Active" }, txt: "PAT",
+      reference_doctype: "Patient Appointment", link_fieldname: "patient", page_length: 10,
+    }),
+  })]]);
+  expect(patient).toHaveValue("");
+  await user.selectOptions(patient, "PAT-1");
+  expect(patient).toHaveValue("PAT-1");
+  await user.clear(search);
+  expect(patient).toBeDisabled();
+  expect(patient).toHaveValue("");
+  expect(screen.queryByRole("option", { name: "PAT-1" })).not.toBeInTheDocument();
+});
+
+it("does not offer a Patient choice when native lookup denies access", async () => {
+  server.use(http.post(LINK, () => new HttpResponse(null, { status: 403 })));
+  const user = userEvent.setup();
+  renderWithFixtures(<AppointmentBooking />, { path: "/clinic/reception?book=1" });
+  await user.type(await screen.findByRole("searchbox", { name: "ค้นหาผู้ป่วย" }), "PAT");
+  expect(await screen.findByRole("alert")).toBeVisible();
+  expect(screen.getByRole("combobox", { name: "ผู้ป่วย" })).toBeDisabled();
+  expect(confirm()).toBeDisabled();
+});
 
 it("opens directly to Doctor and an optional Department filter with no manual time entry", async () => {
   const user = userEvent.setup();
@@ -122,7 +169,7 @@ it("shows only available times and books one native appointment with the chosen 
   await user.click(confirm());
   expect(await screen.findByRole("link", { name: "HLC-APP-0001" })).toBeVisible();
   expect(book).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
-    practitioner: "Doctor One", appointment_for: "Practitioner", appointment_date: DATE,
+    patient: "PAT-1", practitioner: "Doctor One", appointment_for: "Practitioner", appointment_date: DATE,
     appointment_time: "10:00:00", service_unit: "Room One", duration: 20,
   }));
 });

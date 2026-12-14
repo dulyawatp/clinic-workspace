@@ -1,4 +1,4 @@
-import { screen, waitFor, within } from "@testing-library/react";
+import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { HttpResponse, http } from "msw";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
@@ -12,6 +12,7 @@ import { PharmacyReceivePage } from "./PharmacyReceivePage";
 
 const DRAFT = "/api/method/clinic_ui.api.purchase_write.save_po_draft";
 const SUBMIT = "/api/method/clinic_ui.api.purchase_write.submit_po";
+const PERMISSION = "/api/method/frappe.client.has_permission";
 const RECEIVE = "/api/method/clinic_ui.api.purchase_write.receive";
 const ACK = "/api/method/clinic_ui.api.purchase_write.ack";
 const TOKEN = "a".repeat(64);
@@ -50,6 +51,7 @@ it("hides every purchasing form while the capabilities are read_only", async () 
   });
   await screen.findByTestId("pharmacy-purchasing");
   expect(screen.queryByTestId("purchase-write-form")).toBeNull();
+  expect(screen.queryByTestId("purchase-submit-form")).toBeNull();
 });
 
 it("allows manual recovery when draft writes are disabled, with server permission authoritative", async () => {
@@ -217,11 +219,19 @@ it("shows a known refusal for a rejected draft instead of the uncertain copy", a
   expect(bodies).toHaveLength(1);
 });
 
-it("submits an existing draft and shows the server status", async () => {
+it("submits the same trimmed native PO only after its named permission allows it", async () => {
   const user = userEvent.setup();
   const bodies: Record<string, unknown>[] = [];
+  const checks: Record<string, string>[] = [];
+  let release!: () => void;
+  const pending = new Promise<void>((resolve) => { release = resolve; });
   serve(ENABLED, "MGR");
   server.use(
+    http.get(PERMISSION, async ({ request }) => {
+      checks.push(Object.fromEntries(new URL(request.url).searchParams));
+      await pending;
+      return HttpResponse.json({ message: { has_permission: true } });
+    }),
     http.post(SUBMIT, async ({ request }) => {
       bodies.push((await request.json()) as Record<string, unknown>);
       return HttpResponse.json({
@@ -242,15 +252,82 @@ it("submits an existing draft and shows the server status", async () => {
   const form = await screen.findByRole("region", {
     name: "ยืนยันใบสั่งซื้อ",
   });
-  await user.type(within(form).getByLabelText("เลขที่ใบสั่งซื้อ"), "PO-1");
-  await user.click(within(form).getByRole("button", { name: "ยืนยันใบสั่งซื้อ" }));
+  await user.type(within(form).getByLabelText("เลขที่ใบสั่งซื้อ"), "  PO-1  ");
+  const submit = within(form).getByRole("button", { name: "ยืนยันใบสั่งซื้อ" });
+  try {
+    await user.click(submit);
+    await waitFor(() => expect(checks).toEqual([
+      { doctype: "Purchase Order", perm_type: "submit", docname: "PO-1" },
+    ]));
+    expect(submit).toBeDisabled();
+    fireEvent.submit(submit.closest("form")!);
+    expect(bodies).toHaveLength(0);
+  } finally {
+    release();
+  }
 
   await waitFor(() => expect(bodies).toHaveLength(1));
+  expect(checks).toHaveLength(1);
   expect(bodies[0]).toEqual({
     operation_key: expect.any(String),
     purchase_order: "PO-1",
   });
   expect(await screen.findByText("ยืนยันใบสั่งซื้อแล้ว")).toBeTruthy();
+});
+
+it.each([
+  ["denied", () => HttpResponse.json({ message: { has_permission: false } })],
+  ["unavailable", () => new HttpResponse(null, { status: 503 })],
+] as const)("shows refusal and never posts when native PO permission is %s", async (_, reply) => {
+  const user = userEvent.setup();
+  const mutation = vi.fn(() => HttpResponse.json({ message: {} }));
+  const check = vi.fn(reply);
+  serve(ENABLED);
+  server.use(http.get(PERMISSION, check), http.post(SUBMIT, mutation));
+  renderWithFixtures(<PharmacyPurchasingPage />, {
+    role: "PHA",
+    sessionMode: "live",
+    path: ROUTES.pharmacyPurchasing,
+  });
+  const form = await screen.findByRole("region", { name: "ยืนยันใบสั่งซื้อ" });
+  await user.type(within(form).getByLabelText("เลขที่ใบสั่งซื้อ"), "PO-2");
+  await user.click(within(form).getByRole("button", { name: "ยืนยันใบสั่งซื้อ" }));
+
+  expect(await within(form).findByText("คุณไม่มีสิทธิ์บันทึกการจัดซื้อนี้")).toBeTruthy();
+  expect(check).toHaveBeenCalledTimes(1);
+  expect(mutation).not.toHaveBeenCalled();
+});
+
+it("refuses a native PO permission result after the target changes", async () => {
+  const user = userEvent.setup();
+  const mutation = vi.fn(() => HttpResponse.json({ message: {} }));
+  let release!: () => void;
+  const pending = new Promise<void>((resolve) => { release = resolve; });
+  const check = vi.fn(async () => {
+    await pending;
+    return HttpResponse.json({ message: { has_permission: true } });
+  });
+  serve(ENABLED);
+  server.use(http.get(PERMISSION, check), http.post(SUBMIT, mutation));
+  renderWithFixtures(<PharmacyPurchasingPage />, {
+    role: "PHA",
+    sessionMode: "live",
+    path: ROUTES.pharmacyPurchasing,
+  });
+  const form = await screen.findByRole("region", { name: "ยืนยันใบสั่งซื้อ" });
+  const field = within(form).getByLabelText("เลขที่ใบสั่งซื้อ");
+  await user.type(field, "PO-1");
+  try {
+    await user.click(within(form).getByRole("button", { name: "ยืนยันใบสั่งซื้อ" }));
+    await waitFor(() => expect(check).toHaveBeenCalledTimes(1));
+    await user.clear(field);
+    await user.type(field, "PO-2");
+  } finally {
+    release();
+  }
+
+  expect(await within(form).findByText("คุณไม่มีสิทธิ์บันทึกการจัดซื้อนี้")).toBeTruthy();
+  expect(mutation).not.toHaveBeenCalled();
 });
 
 it("receives against the purchase order with one acknowledgement", async () => {

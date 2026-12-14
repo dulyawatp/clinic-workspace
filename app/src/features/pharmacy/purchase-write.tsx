@@ -1,4 +1,4 @@
-import { useId, useState } from "react";
+import { useId, useLayoutEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useSession } from "../../app/SessionProvider";
 import { Button } from "../../design/components";
@@ -17,6 +17,8 @@ import {
   type PurchaseDraftRecord,
 } from "../../transport/native/purchase-draft";
 import { nativeTransportEnabled } from "../../transport/native/flag";
+import { captureClinicRequestContext } from "../../transport/native/frappe";
+import { readPurchasePermission } from "../../transport/native/purchase-permission";
 
 /**
  * PHA-07 / PHA-05 purchasing server writes.
@@ -321,27 +323,47 @@ export function PurchaseOrderSubmitForm() {
   const [saving, setSaving] = useState(false);
   const [done, setDone] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const pending = useRef<{ orderId: string; stale: boolean } | null>(null);
+  const canSubmit = get("write.purchase_order.submit") === "enabled";
 
-  if (get("write.purchase_order.submit") !== "enabled") return null;
+  useLayoutEffect(() => {
+    return () => {
+      if (pending.current) pending.current.stale = true;
+    };
+  }, [canSubmit]);
+
+  if (!canSubmit) return null;
 
   async function submit() {
-    if (saving) return;
-    if (!order.trim()) {
+    if (saving || pending.current) return;
+    const orderId = order.trim();
+    if (!orderId) {
       setError(t("purchaseWrite.invalid"));
       return;
     }
+    const preflight = nativeTransportEnabled() ? { orderId, stale: false } : null;
+    pending.current = preflight;
     setError(null);
     setDone(false);
     setSaving(true);
     try {
+      if (preflight) {
+        const isCurrent = captureClinicRequestContext();
+        const allowed = await readPurchasePermission("Purchase Order", "submit", orderId);
+        if (!allowed || preflight.stale || !isCurrent()) {
+          setError(t("purchaseWrite.forbidden"));
+          return;
+        }
+      }
       await submitPurchaseOrder({
         operation_key: newOperationKey(),
-        purchase_order: order.trim(),
+        purchase_order: orderId,
       });
       setDone(true);
     } catch (failure) {
       setError(t(failureKey(failure)));
     } finally {
+      pending.current = null;
       setSaving(false);
     }
   }
@@ -363,7 +385,11 @@ export function PurchaseOrderSubmitForm() {
         label={t("purchaseWrite.order")}
         value={order}
         required
-        onChange={setOrder}
+        onChange={(value) => {
+          if (pending.current && value.trim() !== pending.current.orderId)
+            pending.current.stale = true;
+          setOrder(value);
+        }}
       />
     </FormShell>
   );

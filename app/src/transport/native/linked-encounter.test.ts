@@ -1,7 +1,7 @@
 import { HttpResponse, http } from "msw";
 import { expect, it } from "vitest";
 import { server } from "../../test/msw/server";
-import { openLinkedBilling, openLinkedEncounter, searchPrescriptionChoices, searchProcedureChoices } from "./linked-encounter";
+import { openLinkedBilling, openLinkedEncounter, searchLabChoices, searchPrescriptionChoices, searchProcedureChoices } from "./linked-encounter";
 
 const METHOD = "/api/method/clinic_ui.api.encounters.open_for_appointment";
 
@@ -76,6 +76,26 @@ it.each([{ items: [beautyItem] }, { items: [beautyItem, beautyItem], complete: t
 );
 
 const procedureLookup = "/api/method/clinic_ui.api.encounters.procedure_choices";
+const labLookup = "/api/method/clinic_ui.api.encounters.lab_choices";
+it("requests Lab choices only through the appointment and preserves template IDs and completeness", async () => {
+  const ref = "wsa1_0123456789abcdef0123456789abcdef_0123456789abcdef_abcdefghijklmnop";
+  const message = { items: [{ id: "TEST-BLOOD-07", label: "Blood & iron" }], complete: false };
+  server.use(http.get(labLookup, ({ request }) => {
+    expect(Object.fromEntries(new URL(request.url).searchParams)).toEqual({
+      appointment_ref: ref, search: "Blood & iron",
+    });
+    return HttpResponse.json({ message });
+  }));
+  await expect(searchLabChoices(ref, "Blood & iron", new AbortController().signal)).resolves.toEqual(message);
+});
+it("keeps persisted Lab row identity, template code, and issuance separate", async () => {
+  const lab_tests = { state: "available", complete: true, items: [
+    { id: "LAB-ROW-1", lab_test_code: "TEST-BLOOD-07", issued: false },
+    { id: "LAB-ROW-2", lab_test_code: "TEST-BLOOD-07", issued: true },
+  ] };
+  server.use(http.get(METHOD, () => HttpResponse.json({ message: { ...beautyVisit, lab_tests } })));
+  await expect(openLinkedEncounter("APPT-1", new AbortController().signal)).resolves.toMatchObject({ lab_tests });
+});
 const pearlTemplate = { id: "FICTIONAL-PEARL-FACIAL", label: "Fictional Pearl Facial" };
 const pearlRow = { id: "FICTIONAL-PEARL-ROW", procedure: pearlTemplate.id, issued: false };
 const silkRow = { id: "FICTIONAL-SILK-ROW", procedure: "FICTIONAL-SILK-FACIAL", issued: true };

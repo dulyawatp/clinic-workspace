@@ -2,6 +2,7 @@ import { useMemo, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { useTranslation } from "react-i18next";
 import { ROUTES } from "../../app/routes";
+import { useSession } from "../../app/SessionProvider";
 import {
   Badge,
   Card,
@@ -31,6 +32,8 @@ import {
   SourceNote,
   useOpsFormat,
 } from "../operations/ops-ui";
+import { useCapabilities } from "../shell/CapabilityProvider";
+import { EnrolledPurchaseOrderActions } from "./EnrolledPurchaseOrderActions";
 import {
   PurchaseOrderDraftForm,
   PurchaseOrderSubmitForm,
@@ -68,6 +71,13 @@ export function PharmacyPurchasingPage() {
 function NativePharmacyPurchasingPage() {
   const { t } = useTranslation();
   const copy = useOpsCopy();
+  const { status, session, authGeneration } = useSession();
+  const { get } = useCapabilities();
+  const selected = session?.user.roles.length === 1 ? session.user.roles[0] : undefined;
+  const enrolled = status === "authenticated" && session?.mode === "live" &&
+    selected && session.eligibleWorkspaces?.includes(selected);
+  const canEdit = get("write.purchase_order.edit") === "enabled";
+  const canSubmit = get("write.purchase_order.submit") === "enabled";
 
   return (
     <div data-surface="PHA-07" data-testid="pharmacy-purchasing">
@@ -80,7 +90,15 @@ function NativePharmacyPurchasingPage() {
           <p className="pc-note">{t("common.unavailable")}</p>
         </Card>
         <PurchaseOrderDraftForm />
-        <PurchaseOrderSubmitForm />
+        {enrolled ? (
+          selected === "PHA" && (canEdit || canSubmit) ? (
+            <EnrolledPurchaseOrderActions
+              key={JSON.stringify([authGeneration, session.user.id, session.sessionEpoch, canEdit, canSubmit])}
+              canEdit={canEdit}
+              canSubmit={canSubmit}
+            />
+          ) : null
+        ) : <PurchaseOrderSubmitForm />}
       </div>
     </div>
   );

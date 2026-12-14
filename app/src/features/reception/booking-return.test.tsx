@@ -7,16 +7,7 @@ import { clearNativeCsrfToken } from "../../transport/native/session";
 import { ReceptionHomePage } from "./ReceptionHomePage";
 
 const BOOTSTRAP = "/api/method/clinic_ui.api.session.bootstrap";
-const LIST = "/api/method/clinic_ui.api.appointments.synthetic_appointments";
 const LINK = "/api/method/frappe.desk.search.search_link";
-
-const ROW = {
-  workspace_patient_id: "WS-1",
-  appointment_id: "appointment-alias-1",
-  appointment_date: "2026-11-20",
-  appointment_time: "09:30:00",
-  status: "Open",
-};
 
 beforeEach(() => {
   localStorage.clear();
@@ -40,9 +31,7 @@ beforeEach(() => {
         },
       }),
     ),
-    http.get(LIST, () => HttpResponse.json({ message: { items: [ROW] } })),
     http.get(LINK, () => HttpResponse.json({ message: [] })),
-    http.post(LINK, () => HttpResponse.json({ message: [{ value: "WS-1" }] })),
   );
 });
 
@@ -59,7 +48,7 @@ it("claims the Demo/Sample source only when the authored return record is carrie
   expect(
     await screen.findByText("แหล่งที่มาเป็นนัดติดตาม: ระเบียนตัวอย่าง Demo/Sample"),
   ).toBeVisible();
-  expect(await screen.findByRole("option", { name: "WS-1" })).toBeInTheDocument();
+  expect(screen.queryByRole("option", { name: "WS-1" })).not.toBeInTheDocument();
   expect(screen.getByRole("combobox", { name: "ผู้ป่วย" })).toHaveValue("");
   expect(screen.getByText(/ลิงก์นี้ไม่สามารถเลือกผู้ป่วยให้โดยอัตโนมัติ/)).toBeVisible();
 });

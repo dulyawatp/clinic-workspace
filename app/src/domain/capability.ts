@@ -21,6 +21,7 @@ export function isRoleCode(value: unknown): value is RoleCode {
 
 export type Capability =
   | "write.patient.create"
+  | "write.patient.register"
   | "write.patient.update"
   | "write.appointment.book"
   | "write.appointment.reschedule"
@@ -44,6 +45,7 @@ export type Capability =
   | "write.stock.adjust"
   | "write.stock.consume"
   | "write.purchase_order.draft"
+  | "write.purchase_order.edit"
   | "write.purchase_order.submit"
   | "write.invoice.submit"
   | "write.invoice.void_amend"

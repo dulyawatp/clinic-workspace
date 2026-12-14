@@ -1,6 +1,7 @@
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { http, HttpResponse } from "msw";
+import { Link } from "react-router-dom";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { ROUTES } from "../../app/routes";
 import { useSession } from "../../app/SessionProvider";
@@ -9,17 +10,12 @@ import { server } from "../../test/msw/server";
 import { NATIVE_BOOTSTRAP, nativeSession } from "../../test/network-spy";
 import { renderWithDataRouter } from "../../test/render";
 import * as financeWrite from "../../transport/native/finance-write";
+import { PayableInvoiceReadError as ReadError } from "../../transport/native/payable-invoice";
 import { clearNativeCsrfToken } from "../../transport/native/session";
 import { PaymentsPage } from "./PaymentsPage";
+import { postedInvoicePaymentLink } from "./posted-invoice-payment";
 
-const { list, ReadError } = vi.hoisted(() => ({
-  list: vi.fn(),
-  ReadError: class extends Error {
-    constructor(public kind: "permission" | "unavailable") {
-      super(kind);
-    }
-  },
-}));
+const { list } = vi.hoisted(() => ({ list: vi.fn() }));
 
 const SALES_INVOICE = "/api/resource/Sales%20Invoice";
 const RECEIVE = "/api/method/clinic_ui.api.finance_write.receive_payment";
@@ -29,10 +25,9 @@ const PAYMENT_ID = "PE-TEST-1";
 const PAYMENT_ENTRY = `/api/resource/Payment%20Entry/${PAYMENT_ID}`;
 const RECEIPT_NAME = "Open receipt (new tab)";
 
-vi.mock("../../transport/native/payable-invoice", () => ({
+vi.mock("../../transport/native/payable-invoice", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../../transport/native/payable-invoice")>(),
   listNativePayableInvoices: list,
-  PayableInvoiceReadError: ReadError,
-  PAYABLE_INVOICE_PAGE_SIZE: 25,
 }));
 
 const thb = {
@@ -65,10 +60,10 @@ function RefreshSession() {
   return <button type="button" onClick={() => void refresh()}>Refresh session</button>;
 }
 
-function open() {
+function open(path: string = ROUTES.payments) {
   return renderWithDataRouter(
     [{ path: ROUTES.payments, element: <><RefreshSession /><PaymentsPage /></> }],
-    { initialEntries: [ROUTES.payments], role: "CAS" },
+    { initialEntries: [path], role: "CAS" },
   );
 }
 
@@ -154,6 +149,124 @@ afterEach(() => {
   clearNativeCsrfToken();
   localStorage.removeItem(LOCALE_KEY);
   localStorage.removeItem(PAYMENT_LOCK);
+});
+
+function openFromPostedInvoice({ generationOffset = 0, marker }: { generationOffset?: number; marker?: string } = {}) {
+  list.mockResolvedValue({ rows: [], hasMore: false });
+  function PostedInvoiceSource() {
+    const { status, authGeneration } = useSession();
+    if (status !== "authenticated") return null;
+    const link = postedInvoicePaymentLink(usd, authGeneration + generationOffset);
+    return <Link
+      {...link}
+      state={marker === undefined ? link.state : { ...link.state, marker }}
+    >
+      Open payment
+    </Link>;
+  }
+  return renderWithDataRouter([
+    { path: ROUTES.home, element: <PostedInvoiceSource /> },
+    { path: ROUTES.payments, element: <><RefreshSession /><PaymentsPage /></> },
+  ], { initialEntries: [ROUTES.home], role: "CAS" });
+}
+
+it("opens review for only the confirmed invoice and never submits automatically", async () => {
+  optIn();
+  const fetchSpy = vi.spyOn(globalThis, "fetch");
+  server.use(http.get(SALES_INVOICE, () => HttpResponse.json({ data: [{
+    name: usd.id, customer: usd.customer, customer_name: usd.customerName,
+    posting_date: usd.postingDate, currency: "USD", grand_total: 160,
+    outstanding_amount: 82.5, docstatus: 1, is_return: 0, status: "Unpaid",
+  }] })));
+  const { router } = openFromPostedInvoice();
+  await userEvent.click(await screen.findByRole("link", { name: "Open payment" }));
+
+  expect(await screen.findByDisplayValue(/USD\s*82\.50/)).toBeVisible();
+  expect(confirm()).toBeEnabled();
+  expect(screen.queryByRole("search")).not.toBeInTheDocument();
+  expect(list).not.toHaveBeenCalled();
+  expect(router.state.location.pathname).toBe(ROUTES.payments);
+  expect(router.state.location.search).toBe("?review=posted");
+  expect(router.state.location.state).toEqual({
+    marker: expect.stringMatching(/^posted-invoice-payment:/),
+    authGeneration: expect.any(Number), id: usd.id, currency: usd.currency,
+  });
+  expect(fetchSpy.mock.calls.every(([, init]) => !init?.method || init.method === "GET")).toBe(true);
+});
+
+it.each([200, 403])("never falls back to the invoice list when exact lookup fails (%i)", async (code) => {
+  optIn();
+  const read = vi.fn(() => HttpResponse.json({ data: [] }, { status: code }));
+  server.use(http.get(SALES_INVOICE, read));
+  openFromPostedInvoice();
+  await userEvent.click(await screen.findByRole("link", { name: "Open payment" }));
+
+  expect(await screen.findByRole("alert")).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Confirm full payment" })).not.toBeInTheDocument();
+  expect(screen.queryByRole("search")).not.toBeInTheDocument();
+  expect(read).toHaveBeenCalledTimes(1);
+  expect(list).not.toHaveBeenCalled();
+});
+
+it.each([
+  { generationOffset: -1 },
+  { marker: "posted-invoice-payment:old" },
+  { marker: "malformed-marker" },
+])("rejects invalid posted-review state without any invoice lookup (%o)", async (options) => {
+  optIn();
+  const fetchSpy = vi.spyOn(globalThis, "fetch");
+  openFromPostedInvoice(options);
+  await userEvent.click(await screen.findByRole("link", { name: "Open payment" }));
+
+  expect(await screen.findByRole("alert")).toHaveTextContent("This invoice is unavailable");
+  expect(screen.queryByRole("search")).not.toBeInTheDocument();
+  expect(list).not.toHaveBeenCalled();
+  expect(fetchSpy.mock.calls.some(([url]) => String(url).startsWith(SALES_INVOICE))).toBe(false);
+});
+
+it.each(["", `&invoice=${thb.id}`])("fails closed when the posted-review URL opens without state (%s)", async (extraQuery) => {
+  optIn();
+  list.mockResolvedValue({ rows: [thb], hasMore: false });
+  const fetchSpy = vi.spyOn(globalThis, "fetch");
+  open(`${ROUTES.payments}?review=posted${extraQuery}`);
+
+  expect(await screen.findByRole("alert")).toHaveTextContent("This invoice is unavailable");
+  expect(screen.queryByRole("search")).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Confirm full payment" })).not.toBeInTheDocument();
+  expect(list).not.toHaveBeenCalled();
+  expect(fetchSpy.mock.calls.some(([url]) => String(url).startsWith(SALES_INVOICE))).toBe(false);
+});
+
+it("ignores an in-flight exact response after the auth generation changes", async () => {
+  optIn();
+  let respond!: (response: Response) => void;
+  const read = vi.fn(() => new Promise<Response>((resolve) => { respond = resolve; }));
+  server.use(http.get(SALES_INVOICE, read));
+  openFromPostedInvoice();
+  await userEvent.click(await screen.findByRole("link", { name: "Open payment" }));
+  await waitFor(() => expect(read).toHaveBeenCalledTimes(1));
+
+  optIn({ sessionEpoch: "new-native-epoch" });
+  await userEvent.click(screen.getByRole("button", { name: "Refresh session" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent("This invoice is unavailable");
+  await act(async () => respond(HttpResponse.json({ data: [{
+    name: usd.id, customer: usd.customer, posting_date: usd.postingDate, currency: usd.currency,
+    grand_total: usd.total, outstanding_amount: usd.outstanding, docstatus: 1, is_return: 0, status: "Unpaid",
+  }] })));
+
+  expect(screen.queryByRole("button", { name: "Confirm full payment" })).not.toBeInTheDocument();
+  expect(read).toHaveBeenCalledTimes(1);
+  expect(list).not.toHaveBeenCalled();
+});
+
+it("treats invoice and marker query parameters as search only, not a payment handoff", async () => {
+  optIn();
+  list.mockResolvedValue({ rows: [thb], hasMore: false });
+  open(`${ROUTES.payments}?invoice=${thb.id}&kind=posted-invoice-payment&currency=THB`);
+
+  expect(await selectInvoice(thb.id)).toHaveAttribute("aria-pressed", "false");
+  expect(confirm()).toBeDisabled();
+  expect(list).toHaveBeenCalledWith({ currency: "THB", search: thb.id, offset: 0 }, expect.any(AbortSignal));
 });
 
 it("keeps the fixture payment route local without a Sales Invoice read or a write", async () => {

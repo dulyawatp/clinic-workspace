@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { listNativePayableInvoices, PAYABLE_INVOICE_PAGE_SIZE, PayableInvoiceReadError } from "./payable-invoice";
+import { getNativePayableInvoice, listNativePayableInvoices, PAYABLE_INVOICE_PAGE_SIZE, PayableInvoiceReadError } from "./payable-invoice";
 
 const invoice = (changes: Record<string, unknown> = {}) => ({
   name: "SINV-001", customer: "CUST-1", customer_name: "Billing party",
@@ -15,6 +15,53 @@ function respond(data: unknown, status = 200) {
 }
 
 afterEach(() => vi.unstubAllGlobals());
+
+describe("getNativePayableInvoice", () => {
+  it("requests only the exact posted non-return invoice in its confirmed currency", async () => {
+    const mock = respond({ data: [invoice({ is_return: 0, status: "Unpaid", currency: "USD" })] });
+    await expect(getNativePayableInvoice({ id: "SINV-001", currency: "USD" })).resolves.toEqual({
+      id: "SINV-001", customer: "CUST-1", customerName: "Billing party", postingDate: "2026-01-01",
+      currency: "USD", total: 120, outstanding: 50,
+    });
+    const params = new URL(mock.mock.calls[0]![0], "http://localhost").searchParams;
+    expect(JSON.parse(params.get("filters")!)).toEqual([
+      ["docstatus", "=", 1], ["outstanding_amount", ">", 0],
+      ["currency", "=", "USD"], ["name", "=", "SINV-001"], ["is_return", "=", 0],
+    ]);
+    expect(JSON.parse(params.get("fields")!)).toContain("is_return");
+    expect(params.has("or_filters")).toBe(false);
+    expect(params.get("limit_page_length")).toBe("2");
+    expect(mock).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    { name: "SINV-001-SUFFIX" }, { currency: "EUR" }, { is_return: 1 },
+    { is_return: undefined }, { status: "Paid" }, { docstatus: 0 }, { outstanding_amount: 0 },
+  ])("rejects mismatched or non-payable rows: %o", async (change) => {
+    respond({ data: [invoice({ is_return: 0, status: "Unpaid", ...change })] });
+    await expect(getNativePayableInvoice({ id: "SINV-001", currency: "THB" }))
+      .rejects.toMatchObject({ kind: "unavailable" });
+  });
+
+  it("rejects ambiguous results even when both rows match", async () => {
+    const candidate = invoice({ is_return: 0, status: "Unpaid" });
+    respond({ data: [candidate, candidate] });
+    await expect(getNativePayableInvoice({ id: "SINV-001", currency: "THB" }))
+      .rejects.toMatchObject({ kind: "unavailable" });
+  });
+
+  it("returns no invoice for an empty exact lookup", async () => {
+    respond({ data: [] });
+    await expect(getNativePayableInvoice({ id: "SINV-001", currency: "THB" })).resolves.toBeNull();
+  });
+
+  it("preserves permission denial without retry", async () => {
+    const mock = respond({}, 403);
+    await expect(getNativePayableInvoice({ id: "SINV-001", currency: "THB" }))
+      .rejects.toMatchObject({ kind: "permission" });
+    expect(mock).toHaveBeenCalledTimes(1);
+  });
+});
 
 describe("listNativePayableInvoices", () => {
   it("requests no patient fields and does not leak unexpected patient data", async () => {

@@ -1,4 +1,4 @@
-import { useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   type FormEvent,
   type ReactNode,
@@ -9,53 +9,64 @@ import {
   useState,
 } from "react";
 import { useTranslation } from "react-i18next";
-import { Link } from "react-router-dom";
+import { Link, useNavigate } from "react-router-dom";
 import { RequireSession } from "../../app/guards";
 import { ROUTES } from "../../app/routes";
-import { useSession } from "../../app/SessionProvider";
-import { Badge } from "../../design/components";
-import { Button } from "../../design/components";
-import { Card } from "../../design/components";
-import { PageHeader } from "../../design/components";
-import { SampleBanner } from "../../design/components";
-import { consentForm } from "../../fixtures/data-clinical";
-import { SAMPLE_LABEL } from "../../fixtures/data";
+import {
+  type PatientRegistrationScope,
+  useSession,
+} from "../../app/SessionProvider";
+import {
+  Badge,
+  Button,
+  Card,
+  PageHeader,
+  SampleBanner,
+} from "../../design/components";
 import { getCapability } from "../../domain/capability";
 import type { PatientSummary } from "../../domain/patient";
+import { SAMPLE_LABEL } from "../../fixtures/data";
+import { consentForm } from "../../fixtures/data-clinical";
 import { formatDate } from "../../i18n/format";
 import { useLocale } from "../../i18n/LocaleProvider";
 import { nativeTransportEnabled } from "../../transport/native/flag";
 import {
+  fetchNativePatientRegistrationGenders,
+  readNativePatientRegistrationStatus,
+  registerNativePatient,
+} from "../../transport/native/patient-registration";
+import {
+  type PatientWriteFailureKind,
   PatientWriteRejectedError,
   saveNativePatient,
-  type PatientWriteFailureKind,
 } from "../../transport/native/patient-write";
 import { useReadQuery } from "../../transport/read/query";
 import { StatePanel } from "../../ui/StatePanel";
 import { WriteGate } from "../../ui/WriteGate";
 import { useCapabilities } from "../shell/CapabilityProvider";
+import { LivePatientRegistrationFlow } from "./LivePatientRegistrationFlow";
 import { useLivePatients } from "./live-directory";
-import {
-  patientGenderLabelKey,
-  usePatientGenderOptions,
-} from "./use-patient-genders";
 import {
   bangkokTodayKey,
   type CreateField,
   type CreateFieldError,
   type CreateSex,
+  clearCreateDraft,
   type DirectoryCandidate,
   emptyCreateInput,
   FIXTURE_SEX_VALUES,
   findDuplicateCandidates,
   type PatientCreateInput,
+  readCreateDraft,
   type SampleRegistration,
   saveSampleRegistration,
-  clearCreateDraft,
-  readCreateDraft,
   validatePatientCreate,
   writeCreateDraft,
 } from "./patient-create";
+import {
+  patientGenderLabelKey,
+  usePatientGenderOptions,
+} from "./use-patient-genders";
 import "./patients.css";
 
 const SEX_OPTIONS: readonly CreateSex[] = ["female", "male", "other"];
@@ -119,6 +130,64 @@ function LiveCreateForm() {
   return <CreateForm lookup={lookup} />;
 }
 
+function StrictLiveCreate({
+  scope,
+  authGeneration,
+  canRegister,
+}: {
+  scope: PatientRegistrationScope;
+  authGeneration: number;
+  canRegister: boolean;
+}) {
+  const { t } = useTranslation();
+  const navigate = useNavigate();
+  const [recovering] = useState(() => scope.recovery.operationKey !== null);
+  const statusOnly = !canRegister || scope.recovery.statusOnly === true;
+  const loadGenders = !recovering && !statusOnly;
+  const genders = useQuery({
+    queryKey: ["registration-genders", authGeneration],
+    queryFn: fetchNativePatientRegistrationGenders,
+    enabled: loadGenders,
+    retry: false,
+  });
+
+  return (
+    <>
+      {loadGenders && genders.isPending && (
+        <p role="status">{t("common.loading")}</p>
+      )}
+      {loadGenders && (genders.isError || genders.data?.length === 0) && (
+        <p role="alert">{t("errors.UPSTREAM_UNAVAILABLE")}</p>
+      )}
+      <LivePatientRegistrationFlow
+        key={statusOnly ? "status-only" : "registration"}
+        recovery={scope.recovery}
+        statusOnly={statusOnly}
+        sexOptions={genders.data ?? []}
+        submit={(request) => {
+          if (!scope.active || statusOnly)
+            return Promise.resolve({ kind: "rejected" });
+          scope.saved = null;
+          return registerNativePatient(request);
+        }}
+        status={(key) =>
+          scope.active
+            ? readNativePatientRegistrationStatus(key)
+            : Promise.resolve({ kind: "status_only" })
+        }
+        onVerified={(saved) => {
+          if (!scope.active) return;
+          scope.saved = saved;
+          navigate(ROUTES.patients);
+        }}
+        openExisting={(id) => {
+          if (scope.active) navigate(ROUTES.patient(id));
+        }}
+      />
+    </>
+  );
+}
+
 export function PatientCreatePage() {
   return (
     <RequireSession>
@@ -130,10 +199,20 @@ export function PatientCreatePage() {
 function CreateGate() {
   const { t } = useTranslation();
   const { caps } = useCapabilities();
-  const { session } = useSession();
+  const { session, patientRegistration, authGeneration } = useSession();
+  const canRegister = getCapability(caps, "write.patient.register") === "enabled";
+  const strictScope =
+    nativeTransportEnabled() &&
+    patientRegistration?.active &&
+    (canRegister || patientRegistration.recovery.operationKey !== null)
+      ? patientRegistration
+      : null;
   const capability = getCapability(caps, "write.patient.create");
 
-  if (capability === "denied" || capability === "blocked_unverified")
+  if (
+    !strictScope &&
+    (capability === "denied" || capability === "blocked_unverified")
+  )
     return (
       <>
         <PageHeader title={t("surface.PAT-02")} />
@@ -146,7 +225,7 @@ function CreateGate() {
         </div>
       </>
     );
-  if (capability === "error_upstream")
+  if (!strictScope && capability === "error_upstream")
     return (
       <>
         <PageHeader title={t("surface.PAT-02")} />
@@ -160,7 +239,9 @@ function CreateGate() {
     <>
       <PageHeader
         title={t("surface.PAT-02")}
-        eyebrow={`${t("app.name")} · ${t("app.demoTag")}`}
+        eyebrow={
+          strictScope ? t("app.name") : `${t("app.name")} · ${t("app.demoTag")}`
+        }
         breadcrumb={
           <>
             <Link to={ROUTES.patients}>{t("surface.PAT-01")}</Link>
@@ -170,7 +251,18 @@ function CreateGate() {
         }
       />
       <div className="shell-page-body">
-        {session?.mode === "live" ? <LiveCreateForm /> : <ProxyCreateForm />}
+        {strictScope ? (
+          <StrictLiveCreate
+            key={authGeneration}
+            scope={strictScope}
+            authGeneration={authGeneration}
+            canRegister={canRegister}
+          />
+        ) : session?.mode === "live" ? (
+          <LiveCreateForm />
+        ) : (
+          <ProxyCreateForm />
+        )}
       </div>
     </>
   );

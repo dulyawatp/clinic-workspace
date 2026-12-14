@@ -1,11 +1,12 @@
 import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { Link } from "react-router-dom";
+import { Link, useSearchParams } from "react-router-dom";
 import { ROUTES } from "../../app/routes";
 import { useSession } from "../../app/SessionProvider";
 import { Card, DataTable, PageHeader } from "../../design/components";
 import { useLocale } from "../../i18n/LocaleProvider";
 import {
+  isPayableInvoiceStatus,
   listNativePayableInvoices,
   PAYABLE_INVOICE_PAGE_SIZE,
   PayableInvoiceReadError,
@@ -16,7 +17,10 @@ import {
   type NativePostedInvoiceDetail,
 } from "../../transport/native/posted-invoice";
 import { useCapabilities } from "../shell/CapabilityProvider";
+import { CashierPrivateBillingHandoff, PRIVATE_BILLING_HANDOFF_QUERY } from "./CashierPrivateBillingHandoff";
+import { CashierPostedCharges } from "./CashierPostedCharges";
 import { InvoiceSubmitForm, PostedInvoiceDetails } from "./finance-write";
+import { postedInvoicePaymentLink } from "./posted-invoice-payment";
 
 type InvoiceListResult =
   | Awaited<ReturnType<typeof listNativePayableInvoices>>
@@ -25,12 +29,16 @@ type InvoiceListResult =
 
 export function NativeCashierInvoicesPage() {
   const { t } = useTranslation();
+  const { locale } = useLocale();
+  const [params] = useSearchParams();
   const { status, session, authGeneration } = useSession();
   const { get } = useCapabilities();
   const canRead =
     status === "authenticated" &&
     session?.mode === "live" &&
-    session.user.roles.includes("CAS");
+    session.user.roles[0] === "CAS";
+
+  if (params.get("view") === "billing-handoff") return <CashierPrivateBillingHandoff />;
 
   return (
     <div data-surface="CAS-02" data-testid="invoices-page">
@@ -44,6 +52,14 @@ export function NativeCashierInvoicesPage() {
         }
         eyebrow={t("inventoryRead.source")}
         title={t("nav.invoices")}
+        actions={canRead && session?.user.roles.length === 1 ? (
+          <Link
+            className="pc-button pc-button--secondary"
+            to={`${ROUTES.invoices}${PRIVATE_BILLING_HANDOFF_QUERY}`}
+          >
+            {locale === "th" ? "คิวส่งต่อข้อมูลค่าบริการ" : "Billing handoff queue"}
+          </Link>
+        ) : undefined}
       />
       <div className="pc-page__body">
         {canRead ? (
@@ -78,6 +94,7 @@ export function NativeCashierInvoicesPage() {
 function OutstandingInvoices() {
   const { t } = useTranslation();
   const { locale } = useLocale();
+  const { session, authGeneration } = useSession();
   const [offset, setOffset] = useState(0);
   const [result, setResult] = useState<InvoiceListResult | null>(null);
   const [detail, setDetail] = useState<
@@ -133,6 +150,14 @@ function OutstandingInvoices() {
   }
 
   const page = result && typeof result !== "string" ? result : null;
+  const posted = detail?.status === "ready" ? detail.invoice : null;
+  const paymentLink = posted && session?.paymentSettlement === "full_balance_v1" &&
+    session.capabilities["write.payment.receive"] === "enabled" &&
+    isPayableInvoiceStatus(posted.status) && posted.outstanding > 0 &&
+    page?.rows.some((row) => row.id === posted.id && row.currency === posted.currency &&
+      row.outstanding === posted.outstanding)
+      ? postedInvoicePaymentLink(posted, authGeneration)
+      : null;
   const amount = (value: number, currency: string) =>
     new Intl.NumberFormat(locale, {
       style: "currency",
@@ -223,7 +248,19 @@ function OutstandingInvoices() {
           {t(detail.status === "denied" ? "financeWrite.detailDenied" : "financeWrite.detailUnavailable")}
         </p>
       ) : null}
-      {detail?.status === "ready" ? <PostedInvoiceDetails invoice={detail.invoice} /> : null}
+      {detail?.status === "ready" ? (
+        <>
+          <PostedInvoiceDetails invoice={detail.invoice} />
+          {paymentLink && (
+            <div className="ops-form__actions">
+              <Link className="pc-button pc-button--secondary" {...paymentLink}>
+                {t("nativePayment.openPayment")}
+              </Link>
+            </div>
+          )}
+          <CashierPostedCharges key={detail.invoice.id} invoiceId={detail.invoice.id} />
+        </>
+      ) : null}
     </Card>
   );
 }

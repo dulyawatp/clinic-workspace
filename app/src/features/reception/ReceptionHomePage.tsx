@@ -5,15 +5,17 @@ import { ROUTES } from "../../app/routes";
 import { useSession } from "../../app/SessionProvider";
 import { getCapability } from "../../domain/capability";
 import { toI18nKey } from "../../domain/errors";
+import { nativeTransportEnabled } from "../../transport/native/flag";
 import { Button } from "../../ui/Button";
 import { PageHeader } from "../../ui/PageHeader";
 import { StatePanel } from "../../ui/StatePanel";
 import { WriteGate } from "../../ui/WriteGate";
 import { LiveAppointments } from "../appointments/LiveAppointments";
 import { useCapabilities } from "../shell/CapabilityProvider";
+import { AppointmentBooking } from "./AppointmentBooking";
 import { KpiCard } from "./KpiCard";
 import { PatientRegistration } from "./PatientRegistration";
-import { AppointmentBooking } from "./AppointmentBooking";
+import { ReceptionTodaySchedule } from "./ReceptionTodaySchedule";
 import { isReceptionScope, type ReceptionScope, SCOPE_BY_KPI } from "./scopes";
 import { TodayAppointments } from "./TodayAppointments";
 import { type KpiRange, useReceptionKpis } from "./useReceptionKpis";
@@ -211,22 +213,96 @@ export function ReceptionHomePage() {
 }
 
 function ReceptionMode() {
-  const { session, authGeneration } = useSession();
+  const { status, session, authGeneration, patientRegistration } = useSession();
   const { caps } = useCapabilities();
+  const { t, i18n } = useTranslation();
+  const [params] = useSearchParams();
+  const native = nativeTransportEnabled();
+  const showNativeSchedule =
+    native &&
+    status === "authenticated" &&
+    session?.mode === "live" &&
+    session.user.roles.length === 1 &&
+    session.user.roles[0] === "REC";
+  const strictRegistration =
+    native &&
+    patientRegistration?.active &&
+    getCapability(caps, "write.patient.register") === "enabled";
+  if (native && session?.mode === "live" && params.get("book") === "1")
+    return (
+      <>
+        <PageHeader
+          title={t("surface.REC-01")}
+          actions={
+            <Link to={ROUTES.reception} className="reception-schedule-nav">
+              {t("receptionSchedule.title")}
+            </Link>
+          }
+        />
+        <div className="shell-page-body" key="focused-booking">
+          <AppointmentBooking />
+        </div>
+      </>
+    );
   return session?.mode === "live" ? (
     <>
+      {showNativeSchedule && <NativeReceptionToday />}
       <div className="shell-page-body">
         <AppointmentBooking />
       </div>
-      <LiveAppointments />
-      {session.user.roles.includes("REC") &&
+      {!showNativeSchedule && <LiveAppointments />}
+      {strictRegistration ? (
+        <div className="shell-page-body">
+          <Link className="pc-button pc-button--primary" to={ROUTES.patientNew}>
+            {i18n.resolvedLanguage?.startsWith("th")
+              ? "เพิ่มผู้ป่วย"
+              : "Add patient"}
+          </Link>
+        </div>
+      ) : (
+        session.user.roles.includes("REC") &&
         getCapability(caps, "write.patient.create") === "enabled" && (
           <div className="shell-page-body">
             <PatientRegistration key={authGeneration} />
           </div>
-        )}
+        )
+      )}
     </>
   ) : (
     <ReceptionContent />
+  );
+}
+
+function NativeReceptionToday() {
+  const { t } = useTranslation();
+  const { caps } = useCapabilities();
+  const capability = getCapability(caps, "read.appointment");
+
+  return (
+    <>
+      <PageHeader title={t("surface.REC-01")} />
+      <div className="shell-page-body reception-today">
+        {capability === "denied" || capability === "blocked_unverified" ? (
+          <StatePanel kind="permission-denied" title={t("state.denied.title")} />
+        ) : capability === "error_upstream" ? (
+          <StatePanel kind="error" title={t("errors.UPSTREAM_UNAVAILABLE")} />
+        ) : (
+          <>
+            <section
+              aria-labelledby="reception-arrivals-title"
+              className="reception-arrivals"
+            >
+              <h2 id="reception-arrivals-title">
+                {t("receptionSchedule.arrivals")}
+              </h2>
+              <Link to={ROUTES.queue} className="reception-schedule-nav">
+                {t("receptionSchedule.fullQueue")}
+              </Link>
+            </section>
+            <ReceptionTodaySchedule />
+          </>
+        )}
+      </div>
+    </>
   );
 }

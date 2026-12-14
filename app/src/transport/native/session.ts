@@ -125,6 +125,7 @@ function identityOf(session: SessionDTO): string {
  */
 const NATIVE_ENABLEABLE = new Set<string>([
   "write.patient.create",
+  "write.patient.register",
   "write.patient.update",
   "write.appointment.book",
   "write.appointment.reschedule",
@@ -144,6 +145,7 @@ const NATIVE_ENABLEABLE = new Set<string>([
   "write.stock.transfer",
   "write.stock.adjust",
   "write.purchase_order.draft",
+  "write.purchase_order.edit",
   "write.purchase_order.submit",
   "write.invoice.submit",
   "write.payment.receive",

@@ -6,7 +6,7 @@ const APPOINTMENT = "Patient Appointment";
 // Pinned Desk Link field settings. Frappe verifies ignore_user_permissions
 // against the reference DocType/field metadata; Company uses normal filtering.
 const links = {
-  patient: { doctype: "Patient", ignore_user_permissions: true, filters: { status: "Active" } },
+  patient: { doctype: "Patient", filters: { status: "Active" } },
   company: { doctype: "Company" },
   department: { doctype: "Medical Department", ignore_user_permissions: true },
   practitioner: { doctype: "Healthcare Practitioner" },

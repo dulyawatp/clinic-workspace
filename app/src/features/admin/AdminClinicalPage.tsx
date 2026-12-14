@@ -26,6 +26,7 @@ import {
   useOpsFormat,
 } from "../operations/ops-ui";
 import { AdminMasterWriteForm } from "./admin-write";
+import { ClinicalMasterForms } from "./ClinicalMasterForms";
 import { NativeAdminPage } from "./NativeAdminPage";
 
 const TABS = [
@@ -43,7 +44,8 @@ type TabId = (typeof TABS)[number]["id"];
 
 export function AdminClinicalPage() {
   return nativeTransportEnabled() ? (
-    <NativeAdminPage surface="ADM-03" testId="admin-clinical">
+    <NativeAdminPage surface="ADM-03" testId="admin-clinical" unavailableTitle="clinicalMasters.listsTitle">
+      <ClinicalMasterForms />
       <AdminMasterWriteForm masterType="procedure_template" />
       <AdminMasterWriteForm masterType="practitioner" />
     </NativeAdminPage>

@@ -12,6 +12,14 @@ const invoice = z.object({
   posting_date: text, currency: currencyCode, grand_total: z.number().finite(),
   outstanding_amount: z.number().finite().positive(), docstatus: z.literal(1),
 });
+const exactInvoice = invoice.extend({ is_return: z.literal(0), status: text });
+const fields = ["name", "customer", "customer_name", "posting_date", "currency", "grand_total", "outstanding_amount", "docstatus"];
+const payableFilters = () => [["docstatus", "=", 1], ["outstanding_amount", ">", 0]];
+const payableStatuses = new Set([
+  "Submitted", "Unpaid", "Overdue", "Partly Paid",
+  "Unpaid and Discounted", "Overdue and Discounted", "Partly Paid and Discounted",
+]);
+export const isPayableInvoiceStatus = (status: string): boolean => payableStatuses.has(status);
 
 export type NativePayableInvoice = {
   id: string; customer: string; customerName?: string; postingDate: string;
@@ -26,6 +34,29 @@ export class PayableInvoiceReadError extends Error {
   }
 }
 
+export async function getNativePayableInvoice(
+  { id, currency }: Pick<NativePayableInvoice, "id" | "currency">,
+  signal?: AbortSignal,
+): Promise<NativePayableInvoice | null> {
+  if (!text.safeParse(id).success || id.length > 256 || id.trim() !== id ||
+    id === "." || id === ".." || /[/\\%]/.test(id) || !currencyCode.safeParse(currency).success) {
+    throw new PayableInvoiceReadError("unavailable");
+  }
+  const params = new URLSearchParams({
+    fields: JSON.stringify([...fields, "is_return", "status"]),
+    filters: JSON.stringify([...payableFilters(), ["currency", "=", currency], ["name", "=", id], ["is_return", "=", 0]]),
+    limit_start: "0", limit_page_length: "2",
+  });
+  const parsed = z.object({ data: z.array(exactInvoice).max(1) }).safeParse(await readInvoiceRows(params, signal));
+  if (!parsed.success) throw new PayableInvoiceReadError("unavailable");
+  const row = parsed.data.data[0];
+  if (!row) return null;
+  if (row.name !== id || row.currency !== currency || !isPayableInvoiceStatus(row.status)) {
+    throw new PayableInvoiceReadError("unavailable");
+  }
+  return toPayableInvoice(row);
+}
+
 export async function listNativePayableInvoices(
   { currency, search, offset = 0 }: { currency?: string; search?: string; offset?: number },
   signal?: AbortSignal,
@@ -35,10 +66,10 @@ export async function listNativePayableInvoices(
       (search !== undefined && (typeof search !== "string" || search.length > 1024))) {
     throw new PayableInvoiceReadError("unavailable");
   }
-  const filters: (string | number)[][] = [["docstatus", "=", 1], ["outstanding_amount", ">", 0]];
+  const filters = payableFilters();
   if (currency !== undefined) filters.push(["currency", "=", currency]);
   const params = new URLSearchParams({
-    fields: JSON.stringify(["name", "customer", "customer_name", "posting_date", "currency", "grand_total", "outstanding_amount", "docstatus"]),
+    fields: JSON.stringify(fields),
     filters: JSON.stringify(filters), order_by: "posting_date desc, name desc",
     limit_start: String(offset), limit_page_length: String(PAYABLE_INVOICE_PAGE_SIZE + 1),
   });
@@ -46,6 +77,27 @@ export async function listNativePayableInvoices(
     const value = `%${search.trim()}%`;
     params.set("or_filters", JSON.stringify([["name", "like", value], ["customer", "like", value]]));
   }
+  const parsed = z.object({ data: z.array(invoice).max(PAYABLE_INVOICE_PAGE_SIZE + 1) })
+    .safeParse(await readInvoiceRows(params, signal));
+  if (!parsed.success || (currency !== undefined && parsed.data.data.some((row) => row.currency !== currency))) {
+    throw new PayableInvoiceReadError("unavailable");
+  }
+  return {
+    hasMore: parsed.data.data.length > PAYABLE_INVOICE_PAGE_SIZE,
+    rows: parsed.data.data.slice(0, PAYABLE_INVOICE_PAGE_SIZE).map(toPayableInvoice),
+  };
+}
+
+function toPayableInvoice(row: z.infer<typeof invoice>): NativePayableInvoice {
+  const customerName = optionalText(row.customer_name);
+  return {
+    id: row.name, customer: row.customer, ...(customerName ? { customerName } : {}),
+    postingDate: row.posting_date, currency: row.currency, total: row.grand_total,
+    outstanding: row.outstanding_amount,
+  };
+}
+
+async function readInvoiceRows(params: URLSearchParams, signal?: AbortSignal): Promise<unknown> {
   let response: Response;
   try {
     response = await fetch(`/api/resource/Sales%20Invoice?${params}`, {
@@ -57,26 +109,10 @@ export async function listNativePayableInvoices(
   }
   if (response.status === 401 || response.status === 403) throw new PayableInvoiceReadError("permission");
   if (!response.ok) throw new PayableInvoiceReadError("unavailable");
-  let body: unknown;
   try {
-    body = await response.json();
+    return await response.json();
   } catch (error) {
     if (signal?.aborted || isAbortError(error)) throw error;
     throw new PayableInvoiceReadError("unavailable");
   }
-  const parsed = z.object({ data: z.array(invoice).max(PAYABLE_INVOICE_PAGE_SIZE + 1) }).safeParse(body);
-  if (!parsed.success || (currency !== undefined && parsed.data.data.some((row) => row.currency !== currency))) {
-    throw new PayableInvoiceReadError("unavailable");
-  }
-  return {
-    hasMore: parsed.data.data.length > PAYABLE_INVOICE_PAGE_SIZE,
-    rows: parsed.data.data.slice(0, PAYABLE_INVOICE_PAGE_SIZE).map((row) => {
-      const customerName = optionalText(row.customer_name);
-      return {
-        id: row.name, customer: row.customer, ...(customerName ? { customerName } : {}),
-        postingDate: row.posting_date, currency: row.currency, total: row.grand_total,
-        outstanding: row.outstanding_amount,
-      };
-    }),
-  };
 }

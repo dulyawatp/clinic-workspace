@@ -73,7 +73,7 @@ afterEach(() => {
   localStorage.removeItem(LOCALE_KEY);
 });
 
-it("uses the confirmed appointment ID for native Lab upload and Before capture/status only", async () => {
+it.each([detail.patient_number, null])("uses the confirmed appointment ID for native Lab upload and Before capture/status with patient number %j", async (patient_number) => {
   const { requests, stop } = recordIntakeRequests();
   const labLists = vi.fn();
   const ownReads = vi.fn();
@@ -84,7 +84,7 @@ it("uses the confirmed appointment ID for native Lab upload and Before capture/s
   server.use(
     http.get(view, ({ request }) => {
       expect(new URL(request.url).searchParams.get("workspace_appointment_id")).toBe(appointment);
-      return reply(eligible);
+      return reply({ ...eligible, patient_number });
     }),
     http.get(`${lab}list_for_appointment`, ({ request }) => {
       labLists(Object.fromEntries(new URL(request.url).searchParams));
@@ -128,7 +128,14 @@ it("uses the confirmed appointment ID for native Lab upload and Before capture/s
     renderWithFixtures(<LiveAppointmentPage id={appointment} />);
     const user = userEvent.setup();
     expect(await screen.findByText(detail.patient_display_name)).toBeVisible();
-    expect(screen.getByText(detail.patient_number)).toBeVisible();
+    if (patient_number === null) {
+      expect(screen.queryByText("Patient number")).not.toBeInTheDocument();
+      expect(screen.queryByText(/^\s*null\s*$/i)).not.toBeInTheDocument();
+    } else {
+      expect(screen.getByText(patient_number)).toBeVisible();
+    }
+    for (const value of [appointment, detail.appointment_date, detail.appointment_time, detail.status])
+      expect(screen.getByText(value)).toBeVisible();
     expect(screen.queryByText(detail.modified)).not.toBeInTheDocument();
     await user.upload(await screen.findByLabelText("Lab report file"), new File(
       ["%PDF-test"], receipt.name, { type: "application/pdf" },

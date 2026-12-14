@@ -42,14 +42,19 @@ afterEach(() => {
   localStorage.removeItem(LOCALE_KEY);
 });
 
-function bootstrap(roles = ["MGR"], epoch = "mgr-epoch") {
+function bootstrap(
+  roles = ["MGR"],
+  epoch = "mgr-epoch",
+  capabilities: Record<string, string> = {},
+  enrolled = true,
+) {
   return HttpResponse.json({
     message: {
       mode: "live",
       sessionEpoch: epoch,
       user: { id: "manager@example.test", displayName: "Manager", roles },
-      eligibleWorkspaces: ["MGR", "PHA"],
-      capabilities: {},
+      ...(enrolled ? { eligibleWorkspaces: ["MGR", "PHA"] } : {}),
+      capabilities,
       csrfToken: "native-csrf",
     },
   });
@@ -74,6 +79,49 @@ function open(path: string = ROUTES.managementReports) {
     { path, role: "MGR" },
   );
 }
+
+const draftCapability = "write.purchase_order.draft";
+const editCapability = "write.purchase_order.edit";
+const submitCapability = "write.purchase_order.submit";
+
+it.each([
+  ["draft only", { [draftCapability]: "enabled" }, true, false],
+  ["submit only", { [submitCapability]: "enabled" }, false, true],
+  ["edit only", { [editCapability]: "enabled" }, false, true],
+  ["both", { [draftCapability]: "enabled", [submitCapability]: "enabled" }, true, true],
+  ["read-only", { [draftCapability]: "read_only", [submitCapability]: "read_only" }, false, false],
+  ["unknown", { "write.purchase_order.unknown": "enabled" }, false, false],
+] as const)("shows only the published Manager PO actions: %s", async (_, capabilities, draft, actions) => {
+  server.use(
+    http.get(NATIVE_BOOTSTRAP, () => bootstrap(["MGR"], "mgr-epoch", capabilities)),
+    http.get(reportMethod, () => HttpResponse.json({ message })),
+  );
+  open(ROUTES.management);
+
+  const home = within(await screen.findByTestId("management-page"));
+  expect(home.queryAllByRole("region", { name: "New draft purchase order (server)" })).toHaveLength(draft ? 1 : 0);
+  expect(home.queryAllByRole("region", { name: "Inspect purchase orders" })).toHaveLength(draft ? 1 : 0);
+  expect(home.queryAllByTestId("enrolled-purchase-order-actions")).toHaveLength(actions ? 1 : 0);
+  expect(home.queryByTestId("purchase-submit-form")).not.toBeInTheDocument();
+});
+
+it.each([
+  ["selected Pharmacy despite Manager enrollment", "PHA", true],
+  ["selected Manager without enrollment", "MGR", false],
+] as const)("hides all Manager PO actions for %s even with enabled capabilities", async (_, role, enrolled) => {
+  server.use(http.get(NATIVE_BOOTSTRAP, () => bootstrap([role], "other-epoch", {
+    [draftCapability]: "enabled",
+    [editCapability]: "enabled",
+    [submitCapability]: "enabled",
+  }, enrolled)));
+  open(ROUTES.management);
+
+  const home = within(await screen.findByTestId("management-page"));
+  expect(home.queryByRole("region", { name: "New draft purchase order (server)" })).not.toBeInTheDocument();
+  expect(home.queryByRole("region", { name: "Inspect purchase orders" })).not.toBeInTheDocument();
+  expect(home.queryByRole("region", { name: "Submit purchase order" })).not.toBeInTheDocument();
+  expect(home.queryByTestId("enrolled-purchase-order-actions")).not.toBeInTheDocument();
+});
 
 it("uses the same clinic cohort and filters for Home, drilldown, and back; pages only the report", async () => {
   const seen: string[] = [];

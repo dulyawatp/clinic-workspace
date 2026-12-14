@@ -128,6 +128,30 @@ it.each([
   },
 );
 
+it("keeps the patient-number column aligned when a limited queue row has no number", async () => {
+  serveQueue(envelope([
+    limitedRow,
+    {
+      ...limitedRow,
+      appointment_id: "APPT-27",
+      appointment_time: "10:15:30",
+      patient_display_name: "ริน ทดสอบ",
+      patient_number: null,
+    },
+  ]));
+  renderWithDataRouter(appRoutes, { initialEntries: [ROUTES.queue] });
+
+  const table = within(await screen.findByRole("table"));
+  expect(table.getByText(limitedRow.patient_number)).toBeVisible();
+  const unnumbered = table.getByRole("row", { name: /ริน ทดสอบ.*APPT-27/ });
+  const cells = within(unnumbered).getAllByRole("cell");
+  expect(cells.map((cell) => cell.getAttribute("data-label")))
+    .toEqual(table.getAllByRole("columnheader").map((header) => header.textContent));
+  expect(cells.map((cell) => cell.textContent))
+    .toEqual(["10:15:30", "ริน ทดสอบ", "", "APPT-27", "Checked In"]);
+  expect(within(unnumbered).queryByRole("link")).not.toBeInTheDocument();
+});
+
 it("shows a marked empty queue with the server date, not an error", async () => {
   serveQueue(envelope([]));
   renderWithFixtures(

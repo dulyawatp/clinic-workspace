@@ -68,6 +68,28 @@ it("accepts the exact limited read detail and keeps legacy item/write parsers st
   expect(() => parseNativeAppointmentDetail({ ...limitedItem, modified: limitedDetail.modified })).toThrow();
 });
 
+it("accepts an explicit null patient number on a limited list item", () => {
+  const item = { ...limitedItem, patient_number: null };
+  expect(readNativeAppointmentListItem(item)).toEqual(item);
+});
+
+it.each([{}, { reception_intake_eligible: true }])(
+  "accepts an explicit null patient number on limited detail with fields %j",
+  (extra) => {
+    const detail = { ...limitedDetail, patient_number: null, ...extra };
+    expect(parseNativeAppointmentRead(detail, "APPT-1")).toEqual(detail);
+  },
+);
+
+it("rejects missing patient numbers on limited list items and details", () => {
+  const { patient_number: _listNumber, ...item } = limitedItem;
+  const { patient_number: _detailNumber, ...detail } = limitedDetail;
+  expect(() => readNativeAppointmentListItem(item))
+    .toThrow(expect.objectContaining({ code: "UPSTREAM_UNAVAILABLE" }));
+  expect(() => parseNativeAppointmentRead(detail))
+    .toThrow(expect.objectContaining({ code: "UPSTREAM_UNAVAILABLE" }));
+});
+
 it("accepts the intake witness only on limited detail", () => {
   const intake = { reception_intake_eligible: true };
   const detail = { ...limitedDetail, ...intake };
@@ -119,8 +141,10 @@ it("accepts the 140-character limit for a generated number", () => {
 
 it.each([
   "", "-PAT-1", "PAT-1-", "PAT", "1_23", "PAT 1", "PAT-๑", " PAT-1", "PAT-1\n",
-  `A${"0".repeat(140)}`, 123, null, undefined,
+  `A${"0".repeat(140)}`, 123, "null", undefined,
 ])("rejects an invalid patient number %j", (patient_number) => {
+  expect(() => readNativeAppointmentListItem({ ...limitedItem, patient_number }))
+    .toThrow(expect.objectContaining({ code: "UPSTREAM_UNAVAILABLE" }));
   expect(() => parseNativeAppointmentRead({ ...limitedDetail, patient_number }))
     .toThrow(expect.objectContaining({ code: "UPSTREAM_UNAVAILABLE" }));
 });

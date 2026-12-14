@@ -126,7 +126,7 @@ function NativeQueueTable({ items }: { items: QueueSnapshot["items"] }) {
               {"patient_number" in row && (
                 <>
                   <td data-label={patientName}>{row.patient_display_name}</td>
-                  <td data-label={patientNumber}>{row.patient_number}</td>
+                  <td data-label={patientNumber}>{row.patient_number ?? ""}</td>
                 </>
               )}
               <td data-label={reference}>{row.appointment_id}</td>

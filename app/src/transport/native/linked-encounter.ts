@@ -62,6 +62,11 @@ const procedures = z.discriminatedUnion("state", [
   z.object({ state: z.literal("available"), complete: z.boolean(), items: z.array(procedure).max(100) }),
   z.object({ state: z.literal("unavailable"), complete: z.literal(false), items: z.tuple([]) }),
 ]);
+const labTest = z.object({ id, lab_test_code: id, issued: z.boolean() }).strict();
+const labTests = z.discriminatedUnion("state", [
+  z.object({ state: z.literal("available"), complete: z.boolean(), items: z.array(labTest).max(100) }),
+  z.object({ state: z.literal("unavailable"), complete: z.literal(false), items: z.tuple([]) }),
+]);
 const projection = z.object({
   context: z.object({ appointment: id, patient: patientId, practitioner: id, status: z.string().min(1) }),
   encounter: z.object({
@@ -74,6 +79,7 @@ const projection = z.object({
   ]),
   medications,
   procedures: procedures.default({ state: "unavailable", complete: false, items: [] }),
+  lab_tests: labTests.default({ state: "unavailable", complete: false, items: [] }),
   can_issue: z.boolean().optional(),
 });
 
@@ -82,6 +88,7 @@ export type LinkedNote = z.infer<typeof note>;
 export type LinkedMedication = z.infer<typeof medication>;
 export type LinkedMedications = z.infer<typeof medications>;
 export type LinkedProcedures = z.infer<typeof procedures>;
+export type LinkedLabTests = z.infer<typeof labTests>;
 export type PrescriptionDosage = { dosage: string; period: string; dosage_form: string };
 export type MedicationChanges = {
   add: (PrescriptionDosage & { medication: string; drug_code: string })[];
@@ -93,6 +100,7 @@ export type LinkedClinical = {
   note?: { id: string | null; modified: string | null; text: string };
   medications?: MedicationChanges;
   procedures?: string[];
+  lab_tests?: string[];
 };
 export const invalidLinkedEncounter = { code: "MALFORMED", retryable: false } as const;
 const method = "clinic_ui.api.encounters.";
@@ -115,15 +123,17 @@ async function linkedProjection(
   const parsed = z.object({ message: projection }).safeParse(await json(response, signal));
   if (!parsed.success) throw invalidLinkedEncounter;
   const result = parsed.data.message;
-  const { notes, encounter, context, medications: prescriptions, procedures: orders } = result;
+  const { notes, encounter, context, medications: prescriptions, procedures: orders, lab_tests: labs } = result;
   const prescriptionRows = prescriptions.state === "available" ? prescriptions.items : prescriptions.display_items ?? [];
   if ((!alias.test(ref) && context.appointment !== ref) ||
       (!encounter && (notes.state !== "available" || notes.items.length || notes.next_offset !== null)) ||
       (!encounter && (!prescriptions.complete || prescriptions.items.length)) ||
       (!encounter && orders.state === "available" && (!orders.complete || orders.items.length)) ||
+      (!encounter && labs.state === "available" && (!labs.complete || labs.items.length)) ||
       (notes.next_offset !== null && notes.next_offset <= offset) ||
       new Set(prescriptionRows.map((item) => item.id)).size !== prescriptionRows.length ||
       new Set(orders.items.map((item) => item.id)).size !== orders.items.length ||
+      new Set(labs.items.map((item) => item.id)).size !== labs.items.length ||
       new Set(notes.items.map((item) => item.id)).size !== notes.items.length) throw invalidLinkedEncounter;
   return result;
 }
@@ -228,6 +238,16 @@ export type PrescriptionChoices = z.infer<typeof prescriptionChoices>;
 export async function searchProcedureChoices(ref: string, search: string, signal: AbortSignal): Promise<PrescriptionChoices> {
   const params = new URLSearchParams({ appointment_ref: ref, search });
   const response = await frappeRequest(`${method}procedure_choices?${params}`, { signal, redirect: "error" });
+  const parsed = z.object({ message: prescriptionChoices }).safeParse(await json(response, signal));
+  if (!parsed.success) throw invalidLinkedEncounter;
+  const result = parsed.data.message;
+  if (new Set(result.items.map((item) => item.id)).size !== result.items.length) throw invalidLinkedEncounter;
+  return result;
+}
+
+export async function searchLabChoices(ref: string, search: string, signal: AbortSignal): Promise<PrescriptionChoices> {
+  const params = new URLSearchParams({ appointment_ref: ref, search });
+  const response = await frappeRequest(`${method}lab_choices?${params}`, { signal, redirect: "error" });
   const parsed = z.object({ message: prescriptionChoices }).safeParse(await json(response, signal));
   if (!parsed.success) throw invalidLinkedEncounter;
   const result = parsed.data.message;

@@ -3,11 +3,13 @@ import userEvent from "@testing-library/user-event";
 import { HttpResponse, http } from "msw";
 import { Route, Routes } from "react-router-dom";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { ROUTES } from "../../app/routes";
 import { server } from "../../test/msw/server";
 import { renderWithFixtures, setViewport } from "../../test/render";
 import { clearNativeCsrfToken } from "../../transport/native/session";
 import { AppointmentPage } from "./AppointmentPage";
 import { ReceptionHomePage } from "../reception/ReceptionHomePage";
+import { CalendarPage } from "./CalendarPage";
 
 const BOOTSTRAP = "/api/method/clinic_ui.api.session.bootstrap";
 const LIST = "/api/method/clinic_ui.api.appointments.synthetic_appointments";
@@ -21,14 +23,26 @@ const CHECKIN = "/api/method/clinic_ui.api.appointments.checkin";
 const CANCEL = "/api/method/clinic_ui.api.appointments_cancel_write.cancel";
 const NO_SHOW = "/api/method/clinic_ui.api.appointments_cancel_write.no_show";
 const ALIAS = "appointment-alias-1";
+const QUEUE_QUERY = "?projection=reception_queue";
 
-const ROW = {
-  workspace_patient_id: "WS-1",
+const QUEUE_ROW = {
   appointment_id: ALIAS,
   appointment_date: "2026-11-20",
   appointment_time: "09:30:00",
   status: "Open",
 };
+
+const ROW = { ...QUEUE_ROW, workspace_patient_id: "WS-1" };
+
+function queueResponse(items = [QUEUE_ROW]) {
+  return HttpResponse.json({
+    message: {
+      projection: "reception_queue",
+      clinic_date: QUEUE_ROW.appointment_date,
+      items,
+    },
+  });
+}
 
 const DETAIL = {
   ...ROW,
@@ -83,6 +97,7 @@ function serveBooking() {
 
 async function fillBooking(user: ReturnType<typeof userEvent.setup>) {
   await user.click(await screen.findByRole("button", { name: "เริ่มจองนัด" }));
+  await user.type(screen.getByRole("searchbox", { name: "ค้นหาผู้ป่วย" }), "native");
   for (const [, , label, id] of bookingFields) {
     await screen.findByRole("option", { name: id });
     await user.selectOptions(screen.getByRole("combobox", { name: label }), id);
@@ -106,7 +121,12 @@ function bootstrap(caps: Record<string, string>) {
 function serveBase(caps: Record<string, string>) {
   server.use(
     http.get(BOOTSTRAP, () => HttpResponse.json({ message: bootstrap(caps) })),
-    http.get(LIST, () => HttpResponse.json({ message: { items: [ROW] } })),
+    http.get(LIST, ({ request }) => {
+      const { search } = new URL(request.url);
+      if (search === QUEUE_QUERY) return queueResponse();
+      if (!search) return HttpResponse.json({ message: { items: [ROW] } });
+      return new HttpResponse(null, { status: 400 });
+    }),
     http.get(DIRECTORY, () =>
       HttpResponse.json({
         message: { items: [{ workspace_patient_id: "WS-1", display_name: "Patient One" }] },
@@ -155,9 +175,11 @@ it("posts exact native Link values once, refreshes appointments and shows the re
   let release!: () => void;
   const pending = new Promise<void>((resolve) => { release = resolve; });
   server.use(
-    http.get(LIST, () => {
+    http.get(LIST, ({ request }) => {
+      if (new URL(request.url).search !== QUEUE_QUERY)
+        return new HttpResponse(null, { status: 400 });
       list();
-      return HttpResponse.json({ message: { items: [ROW] } });
+      return queueResponse();
     }),
     http.post(BOOK, async ({ request }) => {
       book(await request.json(), request.headers.get("X-Frappe-CSRF-Token"));
@@ -189,17 +211,64 @@ it("posts exact native Link values once, refreshes appointments and shows the re
   expect(localStorage.length).toBe(0);
 });
 
-it("offers Link lookup patients even without any fixture appointments", async () => {
+it("offers deliberate Patient lookup even without any fixture appointments", async () => {
   const lookups = serveBooking();
   server.use(
-    http.get(LIST, () => HttpResponse.json({ message: { items: [] } })),
+    http.get(LIST, ({ request }) =>
+      new URL(request.url).search === QUEUE_QUERY
+        ? queueResponse([])
+        : new HttpResponse(null, { status: 400 }),
+    ),
   );
   const user = userEvent.setup();
   renderWithFixtures(<ReceptionHomePage />);
   await user.click(await screen.findByRole("button", { name: "เริ่มจองนัด" }));
+  expect(screen.queryByRole("option", { name: "PAT-NATIVE" })).not.toBeInTheDocument();
+  await user.type(screen.getByRole("searchbox", { name: "ค้นหาผู้ป่วย" }), "native");
   expect(await screen.findByRole("option", { name: "PAT-NATIVE" })).toBeInTheDocument();
+  expect(lookups).toHaveBeenCalledWith(expect.objectContaining({ txt: "native", doctype: "Patient" }));
+});
+
+it("searches patients with ordinary native permissions instead of ignoring them", async () => {
+  const lookups = serveBooking();
+  const user = userEvent.setup();
+  renderWithFixtures(<ReceptionHomePage />);
+  await user.click(await screen.findByRole("button", { name: "เริ่มจองนัด" }));
   await user.type(screen.getByRole("searchbox", { name: "ค้นหาผู้ป่วย" }), "native");
   await waitFor(() => expect(lookups).toHaveBeenCalledWith(expect.objectContaining({ txt: "native", doctype: "Patient" })));
+  const patientCalls = lookups.mock.calls
+    .map(([args]) => args as Record<string, unknown>)
+    .filter((args) => args.link_fieldname === "patient");
+  expect(patientCalls.length).toBeGreaterThan(0);
+  for (const args of patientCalls) expect(args).not.toHaveProperty("ignore_user_permissions");
+});
+
+it("keeps a patient lookup denial specific to the field", async () => {
+  serveBooking();
+  server.use(http.post(LINK, () => HttpResponse.json({ exc: "secret traceback" }, { status: 403 })));
+  const user = userEvent.setup();
+  renderWithFixtures(<ReceptionHomePage />);
+  await user.click(await screen.findByRole("button", { name: "เริ่มจองนัด" }));
+  await user.type(screen.getByRole("searchbox", { name: "ค้นหาผู้ป่วย" }), "native");
+  expect(await screen.findByText("บัญชีนี้ไม่มีสิทธิ์ค้นหาข้อมูลในช่องนี้")).toBeVisible();
+  expect(screen.queryByText(/secret traceback/)).not.toBeInTheDocument();
+});
+
+it("names availability when slots are denied, clearing stale choices and confirmation", async () => {
+  serveBooking();
+  const user = userEvent.setup();
+  renderWithFixtures(<ReceptionHomePage />);
+  const submit = await fillBooking(user);
+  expect(submit).not.toBeDisabled();
+  server.use(http.post(AVAILABILITY, () => HttpResponse.json({ exc: "secret traceback" }, { status: 403 })));
+  const date = screen.getByLabelText("วันที่");
+  await user.clear(date);
+  await user.type(date, "2026-11-26");
+  expect(await screen.findByText("บัญชีของคุณไม่สามารถดูเวลาว่างสำหรับการจองนี้ได้")).toBeVisible();
+  expect(screen.queryByRole("option", { name: "10:15–10:35 · Exam Room One" })).not.toBeInTheDocument();
+  expect(screen.getByRole("combobox", { name: "เวลา" })).toHaveValue("");
+  expect(submit).toBeDisabled();
+  expect(screen.queryByText(/secret traceback/)).not.toBeInTheDocument();
 });
 
 it.each([
@@ -318,7 +387,7 @@ it("reports a stale version conflict without locking or retrying", async () => {
 
 it("offers check-in only when the server detail flag is true", async () => {
   serveBase({ "write.appointment.checkin": "enabled" });
-  renderWithFixtures(<ReceptionHomePage />);
+  renderWithFixtures(<CalendarPage />, { path: ROUTES.appointments });
   expect(await screen.findByText(ALIAS)).toBeVisible();
   expect(
     screen.queryByRole("button", { name: "รับเข้าตรวจ" }),
@@ -345,7 +414,7 @@ it("checks in an eligible row through an explicit confirmation", async () => {
     }),
   );
   const user = userEvent.setup();
-  renderWithFixtures(<ReceptionHomePage />);
+  renderWithFixtures(<CalendarPage />, { path: ROUTES.appointments });
 
   await user.click(
     await screen.findByRole("button", { name: "รับเข้าตรวจ" }),
@@ -648,7 +717,7 @@ it("does not fetch or show check-in when the capability is not enabled", async (
       });
     }),
   );
-  renderWithFixtures(<ReceptionHomePage />);
+  renderWithFixtures(<CalendarPage />, { path: ROUTES.appointments });
   await screen.findByText(ALIAS);
   await waitFor(() =>
     expect(

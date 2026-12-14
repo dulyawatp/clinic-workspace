@@ -29,6 +29,7 @@ import {
   SourceNote,
   useOpsFormat,
 } from "../operations/ops-ui";
+import { CashierAppointmentBilling } from "./CashierAppointmentBilling";
 
 const INVOICE_TONES = {
   draft: "neutral",
@@ -83,6 +84,7 @@ function NativeCashierPage() {
             </div>
           </dl>
         </Card>
+        <CashierAppointmentBilling />
       </div>
     </div>
   );

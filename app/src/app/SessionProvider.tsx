@@ -13,6 +13,8 @@ import { ROLE_HOME, surfacePath } from "../design/surfaces";
 import type { RoleCode } from "../domain/capability";
 import { type AppError, fromWire } from "../domain/errors";
 import { isRoleList, isSessionDTO, type SessionDTO } from "../domain/session";
+import type { LivePatientRegistrationRecovery } from "../features/patients/LivePatientRegistrationFlow";
+import type { VerifiedLivePatientRegistration } from "../features/patients/LivePatientRegistrationNotice";
 import { postLogout } from "../transport/auth";
 import { nativeTransportEnabled } from "../transport/native/flag";
 import { setClinicForbiddenHandler, setClinicRequestContext } from "../transport/native/frappe";
@@ -43,6 +45,7 @@ export interface SessionContextValue {
    * user's rows.
    */
   authGeneration: number;
+  patientRegistration: PatientRegistrationScope | null;
   /** Resume verification gates doctor hours without unmounting the workspace. */
   nativeHoursAuth: NativeHoursAuth;
   refresh: () => Promise<SessionRefreshResult>;
@@ -64,6 +67,12 @@ export interface SessionContextValue {
   clearLogoutFailure: () => void;
 }
 
+export type PatientRegistrationScope = {
+  active: boolean;
+  recovery: LivePatientRegistrationRecovery;
+  saved: VerifiedLivePatientRegistration | null;
+};
+
 interface SessionState {
   status: SessionStatus;
   session: SessionDTO | null;
@@ -78,6 +87,7 @@ type CheckedSessionState = SessionState & {
 interface SessionSnapshot {
   state: SessionState;
   authGeneration: number;
+  patientRegistration: PatientRegistrationScope | null;
 }
 
 /** A missing or expired session is a normal anonymous state, never an error. */
@@ -197,13 +207,13 @@ function identityOf(state: SessionState): string {
   if (state.status !== "authenticated" || state.session === null) {
     return state.status;
   }
-  return [
+  return JSON.stringify([
     state.status,
     state.session.sessionEpoch,
     state.session.mode ?? "fixture",
     state.session.user.id,
-    state.session.user.roles.join("|"),
-  ].join(":");
+    state.session.user.roles,
+  ]);
 }
 
 /**
@@ -228,12 +238,20 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   const [snapshot, setSnapshot] = useState<SessionSnapshot>({
     state: LOADING,
     authGeneration: 0,
+    patientRegistration: null,
   });
   // Monotonic request generation: a stalled earlier response never overwrites a
   // newer one or a state update after unmount.
   const generation = useRef(0);
   const identity = useRef(identityOf(LOADING));
   const authGeneration = useRef(0);
+  const patientRegistration = useRef<PatientRegistrationScope | null>(null);
+  const pendingRegistrationRefresh = useRef<{
+    actorId: string;
+    sessionEpoch: string;
+    operationKey: string;
+    statusOnly?: boolean;
+  }>();
   const [hoursAuth, setHoursAuth] = useState<{
     generation: number;
     status: NativeHoursAuth;
@@ -250,9 +268,27 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   const [logoutFailure, setLogoutFailure] = useState<AppError | null>(null);
 
   const commit = useCallback(
-    (state: SessionState) => {
+    (state: SessionState, refreshing = false) => {
+      const previous = stateRef.current;
       stateRef.current = state;
       const nextIdentity = identityOf(state);
+      if (state.status === "loading") {
+        if (!refreshing) {
+          pendingRegistrationRefresh.current = undefined;
+        } else if (previous.status === "authenticated") {
+          const recovery = patientRegistration.current?.recovery;
+          const operationKey = recovery?.operationKey;
+          pendingRegistrationRefresh.current =
+            previous.session && operationKey
+              ? {
+                  actorId: previous.session.user.id,
+                  sessionEpoch: previous.session.sessionEpoch,
+                  operationKey,
+                  statusOnly: recovery?.statusOnly,
+                }
+              : undefined;
+        }
+      }
       if ((state.status === "authenticated" || state.status === "workspace") && state.session) {
         if (ambiguousHoursEpoch.current !== state.session.sessionEpoch)
           ambiguousHoursEpoch.current = null;
@@ -277,6 +313,41 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       if (nextIdentity !== identity.current) {
         identity.current = nextIdentity;
         authGeneration.current += 1;
+        const previousRegistration = patientRegistration.current;
+        if (previousRegistration) {
+          previousRegistration.active = false;
+          previousRegistration.saved = null;
+          previousRegistration.recovery.operationKey = null;
+          previousRegistration.recovery.statusOnly = false;
+        }
+        const selected = state.session;
+        const pending = pendingRegistrationRefresh.current;
+        const carried =
+          pending &&
+          selected &&
+          pending.actorId === selected.user.id &&
+          pending.sessionEpoch === selected.sessionEpoch
+            ? pending
+            : undefined;
+        patientRegistration.current =
+          state.status === "authenticated" &&
+          selected?.mode === "live" &&
+          selected.user.roles.length === 1 &&
+          selected.user.roles[0] === "REC"
+            ? {
+                active: true,
+                recovery: {
+                  operationKey: carried?.operationKey ?? null,
+                  // A withdrawn write stays status-only until this key settles.
+                  statusOnly:
+                    carried !== undefined &&
+                    (carried.statusOnly === true ||
+                      selected.capabilities["write.patient.register"] !==
+                        "enabled"),
+                },
+                saved: null,
+              }
+            : null;
         // Logout feedback belongs to the identity that attempted it, never to
         // a replacement one.
         setLogoutFailure(null);
@@ -292,7 +363,14 @@ export function SessionProvider({ children }: { children: ReactNode }) {
           }
         }
       }
-      setSnapshot({ state, authGeneration: authGeneration.current });
+      if (state.status !== "loading") {
+        pendingRegistrationRefresh.current = undefined;
+      }
+      setSnapshot({
+        state,
+        authGeneration: authGeneration.current,
+        patientRegistration: patientRegistration.current,
+      });
     },
     [queryClient],
   );
@@ -319,8 +397,8 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     const current = generation.current + 1;
     generation.current = current;
 
-    // Unverified identity must expose neither protected content nor cached rows.
-    commit(LOADING);
+    // The status-only key stays private until the same registration binding is verified.
+    commit(LOADING, true);
     const isCurrent = () => generation.current === current;
 
     let next: CheckedSessionState;
@@ -544,6 +622,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     return () => {
       generation.current += 1;
       lifetime.current += 1;
+      pendingRegistrationRefresh.current = undefined;
       if (nativeTransportEnabled()) setClinicRequestContext(undefined);
     };
   }, [refresh]);
@@ -553,6 +632,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       status: snapshot.state.status,
       session: snapshot.state.session,
       authGeneration: snapshot.authGeneration,
+      patientRegistration: snapshot.patientRegistration,
       nativeHoursAuth: snapshot.state.session?.sessionEpoch === ambiguousHoursEpoch.current && ambiguousHoursEpoch.current !== null
         ? "unavailable"
         : hoursAuth?.generation === snapshot.authGeneration ? hoursAuth.status : "confirmed",

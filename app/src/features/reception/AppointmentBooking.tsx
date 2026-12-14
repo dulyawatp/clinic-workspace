@@ -201,7 +201,7 @@ function AppointmentBookingForm() {
                 slots.isPending ? <p role="status">{t("common.loading")}</p> :
                 slots.isError ? <p role="alert">{t(
                   slots.error instanceof AppointmentBookingError && slots.error.reason === "denied"
-                    ? "appointmentWrite.lookupDenied" : "appointmentWrite.slotsFailed",
+                    ? "appointmentWrite.slotsDenied" : "appointmentWrite.slotsFailed",
                 )}</p> :
                 slotOptions.size === 0 ? <p role="status">{t("appointmentWrite.noSlots")}</p> : null}
             </div>
@@ -238,13 +238,19 @@ function BookingLink({
   const { t } = useTranslation();
   const { authGeneration } = useSession();
   const selectId = useId();
+  const promptId = useId();
   const [search, setSearch] = useState("");
   const [settled, setSettled] = useState("");
   const text = search.trim();
+  const patientLookup = field === "patient";
+  const needsPatientQuery = patientLookup && text === "";
+  const lookupText = patientLookup && settled !== text ? "" : settled;
   const appointmentFor = field === "appointment_type" ? "Practitioner" : undefined;
   const matches = useQuery({
-    queryKey: ["native-appointment-booking-links", authGeneration, field, settled, department, appointmentFor],
-    queryFn: ({ signal }) => searchBookingLinks(field, settled, signal, { department, appointment_for: appointmentFor }),
+    queryKey: ["native-appointment-booking-links", authGeneration, field, lookupText, department, appointmentFor],
+    queryFn: patientLookup && !lookupText
+      ? skipToken
+      : ({ signal }) => searchBookingLinks(field, lookupText, signal, { department, appointment_for: appointmentFor }),
     enabled: !disabled && settled === text,
     retry: false,
     gcTime: 0,
@@ -259,13 +265,14 @@ function BookingLink({
     ? [selected, ...matchesForText]
     : matchesForText;
   const label = required ? t(fields[field]) : t("appointmentWrite.optionalDepartment");
-  const loading = settled !== text || matches.isPending;
+  const loading = !needsPatientQuery && (settled !== text || matches.isPending);
   return (
     <div className="appointment-write-inline">
       <label htmlFor={selectId}>{label}</label>
       <input
         type="search"
         aria-label={t(`appointmentWrite.search.${field}`)}
+        aria-describedby={needsPatientQuery && !disabled ? promptId : undefined}
         placeholder={t(`appointmentWrite.search.${field}`)}
         autoComplete="off"
         maxLength={100}
@@ -277,12 +284,13 @@ function BookingLink({
         }}
       />
       <select id={selectId} value={selected?.id ?? ""} required={required}
-        disabled={disabled || loading || matches.isError}
+        disabled={disabled || needsPatientQuery || loading || matches.isError}
         onChange={(event) => onSelect(options.find((option) => option.id === event.target.value))}>
         <option value="">{t("patientWrite.select")}</option>
         {options.map(({ id, label }) => <option key={id} value={id}>{label === id ? id : `${label} · ${id}`}</option>)}
       </select>
       {!disabled && (
+        needsPatientQuery ? <p id={promptId}>{t("appointmentWrite.patientSearchPrompt")}</p> :
         loading ? <p role="status">{t("common.loading")}</p> :
         matches.isError ? <p role="alert">{t(
           matches.error instanceof AppointmentBookingError && matches.error.reason === "denied"

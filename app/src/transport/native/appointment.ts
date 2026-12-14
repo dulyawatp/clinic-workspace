@@ -129,7 +129,10 @@ function readItemFields(value: Record<string, unknown>): NativeAppointmentItem {
 }
 
 function readLimitedItemFields(value: Record<string, unknown>): NativeLimitedAppointmentItem {
-  if (!isPatientNumber(value.patient_number) || !isSafePatientDisplayName(value.patient_display_name))
+  if (
+    (value.patient_number !== null && !isPatientNumber(value.patient_number)) ||
+    !isSafePatientDisplayName(value.patient_display_name)
+  )
     throw unavailable();
   return {
     ...readCommonItemFields(value),
@@ -167,7 +170,7 @@ export interface NativeAppointmentItem extends NativeAppointmentFields {
 }
 
 export interface NativeLimitedAppointmentItem extends NativeAppointmentFields {
-  patient_number: string;
+  patient_number: string | null;
   patient_display_name: string;
 }
 

@@ -29,6 +29,7 @@ import {
 import { ReceiveStockForm } from "./stock-write";
 import { PurchaseReceiptForm } from "./purchase-write";
 import { NativeReceiptItems } from "./NativeReceiptItems";
+import { NativePoReceiptReview } from "./NativePoReceiptReview";
 import { NativeReceiptWorkspace } from "./NativeReceiptWorkspace";
 
 export function PharmacyReceivePage() {
@@ -54,7 +55,12 @@ function NativePharmacyReceivePage() {
         title={t("nav.receive")}
       />
       <div className="pc-page__body">
-        {enrolled && !params.has("po") ? <NativeReceiptWorkspace key={authGeneration} /> : <>
+        {enrolled && !params.has("po") ? <>
+          {session.user.roles.length === 1 && !params.has("view") && !params.has("receipt") && (
+            <NativePoReceiptReview key={JSON.stringify([authGeneration, "PHA", session.user.id, session.sessionEpoch])} />
+          )}
+          <NativeReceiptWorkspace key={authGeneration} />
+        </> : <>
           {pharmacy && session.eligibleWorkspaces === undefined && <NativeReceiptItems key={authGeneration} />}
           <Card title={copy("ใบสั่งซื้อและใบรับ", "PO & receipt sources")}>
             <p className="pc-note">{t("common.unavailable")}</p>

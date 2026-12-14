@@ -67,7 +67,7 @@ function LimitedAppointmentDetail({ appointment, checkIn, receptionIntake }: {
           style={receptionIntake ? { maxWidth: 1200, margin: "0 auto 14px" } : undefined}>
           <h2 id="live-detail-title">{t("appointment.detail")}</h2>
           <dl className="appointment-detail-list">
-            {fields.map(([label, value]) => (
+            {fields.map(([label, value]) => value === null ? null : (
               <div key={label}><dt>{t(label)}</dt><dd>{value}</dd></div>
             ))}
           </dl>

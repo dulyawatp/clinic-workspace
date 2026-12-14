@@ -2,13 +2,15 @@ import { useQueryClient } from "@tanstack/react-query";
 import { screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { HttpResponse, http } from "msw";
-import { expect, it, vi } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
+import { appRoutes } from "../../app/router";
 import { useSession } from "../../app/SessionProvider";
 import { ROUTES } from "../../app/routes";
 import { useLocale } from "../../i18n/LocaleProvider";
 import { createHandlers } from "../../test/msw/handlers";
 import { server } from "../../test/msw/server";
-import { renderWithFixtures } from "../../test/render";
+import { renderWithDataRouter, renderWithFixtures } from "../../test/render";
+import { clearNativeCsrfToken } from "../../transport/native/session";
 import { PatientDirectoryPage } from "./PatientDirectoryPage";
 
 function Language() {
@@ -359,3 +361,252 @@ it.each(["PHA", "CAS", "MGR", "ADM"] as const)(
     expect(read).not.toHaveBeenCalled();
   },
 );
+
+const nativeBase = "/api/method/clinic_ui.api.";
+const nativeSearch = `${nativeBase}directory.search_patients`;
+
+function serveNativeReception(epoch: () => string = () => "one") {
+  vi.stubEnv("VITE_CLINIC_NATIVE", "1");
+  server.use(
+    http.get(`${nativeBase}session.bootstrap`, () =>
+      HttpResponse.json({
+        message: {
+          mode: "live",
+          sessionEpoch: epoch(),
+          user: {
+            id: `reception-${epoch()}`,
+            displayName: "Reception",
+            roles: ["REC"],
+          },
+          capabilities: { "read.patient": "enabled" },
+          csrfToken: "directory-csrf",
+        },
+      }),
+    ),
+    http.get(`${nativeBase}directory.synthetic_patients`, () =>
+      searchResponse("cpr1_initial", `Initial patient ${epoch()}`),
+    ),
+  );
+}
+
+function searchResponse(id: string, name: string, hasMore = false) {
+  return HttpResponse.json({
+    message: {
+      items: [{ workspace_patient_id: id, display_name: name }],
+      has_more: hasMore,
+    },
+  });
+}
+
+afterEach(() => {
+  vi.unstubAllEnvs();
+  clearNativeCsrfToken();
+});
+
+it("finds patients outside the native browse list and opens only the chosen opaque Profile", async () => {
+  serveNativeReception();
+  const searches = vi.fn();
+  const views = vi.fn();
+  server.use(
+    http.post(nativeSearch, async ({ request }) => {
+      const body = await request.json();
+      searches(new URL(request.url).search, body);
+      return (body as { page: number }).page === 0
+        ? searchResponse("cpr1_other", "Shared Name", true)
+        : searchResponse("cpr1_target", "Shared Name");
+    }),
+    http.get(`${nativeBase}patients.view`, ({ request }) => {
+      const id = new URL(request.url).searchParams.get("workspace_patient_id");
+      views(id);
+      return HttpResponse.json({
+        message: {
+          workspace_patient_id: id,
+          display_name: "Target Profile",
+          first_name: null,
+          last_name: null,
+          sex: null,
+          dob: null,
+          status: null,
+        },
+      });
+    }),
+  );
+  const { router } = renderWithDataRouter(appRoutes, {
+    initialEntries: [ROUTES.patients],
+    role: "REC",
+    sessionMode: "live",
+  });
+  const user = userEvent.setup();
+  expect(await screen.findByText("Initial patient one")).toBeVisible();
+  expect(searches).not.toHaveBeenCalled();
+  await user.type(screen.getByRole("searchbox"), "Shared Name");
+  expect(await screen.findByText("Shared Name")).toBeVisible();
+  expect(searches).toHaveBeenCalledExactlyOnceWith("", {
+    query: "Shared Name",
+    page: 0,
+  });
+  expect(router.state.location.search).toBe("");
+  expect(screen.queryByText("Initial patient one")).not.toBeInTheDocument();
+  const pagination = () =>
+    within(screen.getByRole("navigation", { name: "หน้าผลการค้นหา" }));
+  expect(pagination().getByText("หน้า 1")).toBeVisible();
+  await user.click(pagination().getByRole("button", { name: "ถัดไป" }));
+  await screen.findByText("cpr1_target");
+  expect(searches).toHaveBeenLastCalledWith("", {
+    query: "Shared Name",
+    page: 1,
+  });
+  expect(screen.queryByText("cpr1_other")).not.toBeInTheDocument();
+  expect(pagination().getByText("หน้า 2")).toBeVisible();
+  expect(
+    pagination().getByRole("button", { name: "ถัดไป" }),
+  ).toBeDisabled();
+  await user.click(pagination().getByRole("button", { name: "ก่อนหน้า" }));
+  expect(await screen.findByText("cpr1_other")).toBeVisible();
+  expect(searches).toHaveBeenLastCalledWith("", {
+    query: "Shared Name",
+    page: 0,
+  });
+  await user.click(screen.getByRole("button", { name: "ถัดไป" }));
+  const open = await screen.findByRole("link", {
+    name: /เปิดระเบียน.*cpr1_target/,
+  });
+  expect(open).toHaveAttribute("href", "/clinic/patients/cpr1_target");
+  expect(views).not.toHaveBeenCalled();
+  await user.click(open);
+  expect(await screen.findByText("Target Profile")).toBeVisible();
+  expect(router.state.location.pathname).toBe("/clinic/patients/cpr1_target");
+  expect(views).toHaveBeenCalledExactlyOnceWith("cpr1_target");
+});
+
+it("ignores a late next page when Reception returns to the previous page", async () => {
+  serveNativeReception();
+  let pendingSignal: AbortSignal | undefined;
+  let release = () => {};
+  const pending = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let firstPageRead = 0;
+  server.use(
+    http.post(nativeSearch, async ({ request }) => {
+      const { page } = (await request.json()) as { page: number };
+      if (page === 0)
+        return searchResponse(
+          "cpr1_first",
+          `First match ${++firstPageRead}`,
+          true,
+        );
+      pendingSignal = request.signal;
+      await pending;
+      return searchResponse("cpr1_later", "Stale next page");
+    }),
+  );
+  renderWithFixtures(<PatientDirectoryPage />, {
+    role: "REC",
+    sessionMode: "live",
+  });
+  const user = userEvent.setup();
+  try {
+    await screen.findByText("Initial patient one");
+    await user.type(screen.getByRole("searchbox"), "Match");
+    await screen.findByText("First match 1");
+    await user.click(screen.getByRole("button", { name: "ถัดไป" }));
+    await waitFor(() => expect(pendingSignal).toBeDefined());
+    await user.click(screen.getByRole("button", { name: "ก่อนหน้า" }));
+    await waitFor(() => expect(pendingSignal?.aborted).toBe(true));
+    release();
+    expect(await screen.findByText("First match 2")).toBeVisible();
+    expect(screen.queryByText("Stale next page")).not.toBeInTheDocument();
+  } finally {
+    release();
+  }
+});
+
+it.each(["clear", "new input", "session change"] as const)(
+  "aborts pending native search on %s without restoring old rows",
+  async (reset) => {
+    let epoch = "one";
+    serveNativeReception(() => epoch);
+    let pendingSignal: AbortSignal | undefined;
+    let release = () => {};
+    const pending = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const searches = vi.fn();
+    server.use(
+      http.post(nativeSearch, async ({ request }) => {
+        const body = (await request.json()) as { query: string; page: number };
+        searches(body);
+        if (body.query === "New") return searchResponse("cpr1_new", "New match");
+        pendingSignal = request.signal;
+        await pending;
+        return searchResponse("cpr1_old", "Stale match");
+      }),
+    );
+    renderWithFixtures(
+      <>
+        <Refresh />
+        <PatientDirectoryPage />
+      </>,
+      { role: "REC", sessionMode: "live" },
+    );
+    const user = userEvent.setup();
+    try {
+      await screen.findByText("Initial patient one");
+      const input = screen.getByRole("searchbox");
+      await user.type(input, "Old");
+      await waitFor(() => expect(pendingSignal).toBeDefined());
+      if (reset === "session change") {
+        epoch = "two";
+        await user.click(screen.getByRole("button", { name: "Refresh session" }));
+      } else {
+        await user.clear(input);
+        if (reset === "new input") await user.type(input, "New");
+      }
+      await waitFor(() => expect(pendingSignal?.aborted).toBe(true));
+      release();
+      const visible =
+        reset === "new input" ? "New match" : `Initial patient ${epoch}`;
+      expect(await screen.findByText(visible)).toBeVisible();
+      expect(screen.queryByText("Stale match")).not.toBeInTheDocument();
+      expect(screen.getByRole("searchbox")).toHaveValue(
+        reset === "new input" ? "New" : "",
+      );
+      expect(searches.mock.calls).toEqual(
+        reset === "new input"
+          ? [[{ query: "Old", page: 0 }], [{ query: "New", page: 0 }]]
+          : [[{ query: "Old", page: 0 }]],
+      );
+    } finally {
+      release();
+    }
+  },
+);
+
+it("does not substitute browse rows or echo upstream text when a native search fails", async () => {
+  serveNativeReception();
+  const searches = vi.fn();
+  server.use(
+    http.post(nativeSearch, async ({ request }) => {
+      searches(await request.json());
+      return searches.mock.calls.length === 1
+        ? HttpResponse.json({ message: "Private upstream detail" }, { status: 503 })
+        : searchResponse("cpr1_found", "Recovered match");
+    }),
+  );
+  renderWithFixtures(<PatientDirectoryPage />, {
+    role: "REC",
+    sessionMode: "live",
+  });
+  await screen.findByText("Initial patient one");
+  await userEvent.type(screen.getByRole("searchbox"), "Missing");
+  expect(await screen.findByRole("alert")).toBeVisible();
+  expect(screen.queryByText("Initial patient one")).not.toBeInTheDocument();
+  expect(screen.queryByText("Private upstream detail")).not.toBeInTheDocument();
+  await userEvent.click(screen.getByRole("button", { name: /ลองใหม่|retry/i }));
+  expect(await screen.findByText("Recovered match")).toBeVisible();
+  expect(searches.mock.calls).toEqual([
+    [{ query: "Missing", page: 0 }],
+    [{ query: "Missing", page: 0 }],
+  ]);
+});

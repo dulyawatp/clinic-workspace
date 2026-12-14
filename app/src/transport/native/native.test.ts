@@ -160,6 +160,7 @@ describe("native auth invalidation broadcast", () => {
 // without a client union update fails here, not at runtime.
 const FROZEN_CAPABILITY_NAMES = [
   "write.patient.create",
+  "write.patient.register",
   "write.patient.update",
   "write.appointment.book",
   "write.appointment.reschedule",
@@ -183,6 +184,7 @@ const FROZEN_CAPABILITY_NAMES = [
   "write.stock.adjust",
   "write.stock.consume",
   "write.purchase_order.draft",
+  "write.purchase_order.edit",
   "write.purchase_order.submit",
   "write.invoice.submit",
   "write.invoice.void_amend",
@@ -221,6 +223,22 @@ describe("native transport opt-in", () => {
 });
 
 describe("native session bootstrap", () => {
+  it("keeps strict registration separate from both legacy Patient writes", async () => {
+    serveBootstrap(liveMessage({
+      user: { id: "native|rec", displayName: "Reception", roles: ["REC"] },
+      capabilities: {
+        "write.patient.register": "enabled",
+        "write.patient.create": "read_only",
+        "write.patient.update": "read_only",
+      },
+    }));
+    expect((await fetchNativeSession())?.capabilities).toEqual({
+      "write.patient.register": "enabled",
+      "write.patient.create": "read_only",
+      "write.patient.update": "read_only",
+    });
+  });
+
   it.each([
     [undefined, undefined],
     ["full_balance_v1", "full_balance_v1"],

@@ -3,20 +3,39 @@ import { useTranslation } from "react-i18next";
 import { Link, useNavigate } from "react-router-dom";
 import { RequireSession } from "../../app/guards";
 import { ROUTES } from "../../app/routes";
-import { useSession } from "../../app/SessionProvider";
+import {
+  type PatientRegistrationScope,
+  useSession,
+} from "../../app/SessionProvider";
+import { Badge } from "../../design/components";
 import { getCapability } from "../../domain/capability";
-import { toI18nKey } from "../../domain/errors";
+import { type AppError, fromWire, toI18nKey } from "../../domain/errors";
+import {
+  type NativeDirectorySearchResult,
+  searchNativeDirectory,
+} from "../../transport/native/directory";
+import { nativeTransportEnabled } from "../../transport/native/flag";
+import { captureClinicRequestContext } from "../../transport/native/frappe";
+import { fetchNativePatientDetailBody } from "../../transport/native/patient";
 import { Button } from "../../ui/Button";
 import { PageHeader } from "../../ui/PageHeader";
 import { StatePanel } from "../../ui/StatePanel";
 import { WriteGate } from "../../ui/WriteGate";
 import { useCapabilities } from "../shell/CapabilityProvider";
 import { useEncounterDraft } from "./EncounterDraft";
-import { useLivePatients } from "./live-directory";
+import { registrationStatusLabel } from "./LivePatientRegistrationFlow";
+import {
+  isSavedPatientRow,
+  LivePatientRegistrationNotice,
+} from "./LivePatientRegistrationNotice";
+import { type LivePatient, useLivePatients } from "./live-directory";
 import { PatientRow } from "./PatientRow";
 import { PatientWriteForm } from "./PatientWriteForm";
-import { nativeTransportEnabled } from "../../transport/native/flag";
 import { PATIENTS_PAGE_SIZE, usePatients } from "./usePatients";
+
+// Native name-search contract; UI pages are one-based, POST pages are zero-based.
+const NATIVE_SEARCH_NAME_LIMIT = 80;
+const NATIVE_SEARCH_LAST_PAGE = 50;
 
 function DirectoryRows({
   q,
@@ -136,6 +155,8 @@ function LiveDirectoryRows({
   page,
   onPage,
   onDraft,
+  registration,
+  useNativeNameSearch,
 }: {
   q: string;
   page: number;
@@ -144,10 +165,51 @@ function LiveDirectoryRows({
     display_name: string;
     workspace_patient_id: string;
   }) => void;
+  registration?: PatientRegistrationScope;
+  useNativeNameSearch: boolean;
 }) {
   const { t } = useTranslation();
   const { refresh } = useSession();
   const query = useLivePatients();
+  const nativeName = useNativeNameSearch ? q.trim() : "";
+  const [response, setResponse] = useState<{
+    version: number;
+    result: NativeDirectorySearchResult | AppError;
+  } | null>(null);
+  const [searchVersion, setSearchVersion] = useState(0);
+  const searchResult =
+    response?.version === searchVersion ? response.result : null;
+  // Input edits (including composition) unmount these rows until settled.
+  // RequireSession unmounts them on auth changes; no shared cache holds names or results.
+  useEffect(() => {
+    if (!nativeName) return;
+    const controller = new AbortController();
+    const current = captureClinicRequestContext();
+    const finish = (result: NativeDirectorySearchResult | AppError) => {
+      if (!controller.signal.aborted && current())
+        setResponse({ version: searchVersion, result });
+    };
+    void searchNativeDirectory(nativeName, page - 1, controller.signal).then(
+      finish,
+      (error: unknown) =>
+        finish(
+          error && typeof error === "object" && "code" in error
+            ? {
+                code: fromWire(error.code),
+                retryable: "retryable" in error && error.retryable === true,
+              }
+            : { code: "UPSTREAM_UNAVAILABLE", retryable: true },
+        ),
+    );
+    return () => controller.abort();
+  }, [nativeName, page, searchVersion]);
+
+  const [revealed, setRevealed] = useState<LivePatient | null>(null);
+  const saved = registration?.active ? registration.saved : null;
+  const savedRow =
+    revealed && saved && isSavedPatientRow(saved, revealed.workspace_patient_id)
+      ? revealed
+      : null;
   const search = q.trim().toLocaleLowerCase();
   const filtered = (query.data ?? []).filter(
     (patient) =>
@@ -156,42 +218,137 @@ function LiveDirectoryRows({
   );
   const pages = Math.max(1, Math.ceil(filtered.length / PATIENTS_PAGE_SIZE));
   useEffect(() => {
-    if (query.isSuccess && !query.isFetching && page > pages) onPage(pages);
-  }, [query.isSuccess, query.isFetching, page, pages, onPage]);
-  if (query.isError) {
-    if (query.error.code === "AUTH_EXPIRED")
-      return (
-        <StatePanel
-          kind="error"
-          title={t(toI18nKey(query.error))}
-          onRetry={() => {
-            void refresh();
-          }}
-          retryLabel={t("action.retry")}
-        />
-      );
-    if (!query.error.retryable)
-      return <StatePanel kind="error" title={t(toI18nKey(query.error))} />;
+    if (!nativeName && query.isSuccess && !query.isFetching && page > pages)
+      onPage(pages);
+  }, [nativeName, query.isSuccess, query.isFetching, page, pages, onPage]);
+  const remoteData =
+    searchResult && "items" in searchResult ? searchResult : null;
+  const error = nativeName
+    ? searchResult && "code" in searchResult
+      ? searchResult
+      : null
+    : query.error;
+  const pending = nativeName
+    ? !searchResult
+    : query.isPending || query.isFetching || !query.isFetchedAfterMount;
+  const currentPage = nativeName ? page : Math.min(page, pages);
+
+  function changePage(next: number) {
+    if (nativeName) {
+      setResponse(null);
+      setSearchVersion((version) => version + 1);
+    }
+    onPage(next);
+  }
+
+  const pagination = (
+    <div className="patients-pagination-row" key="live-pagination">
+      {!nativeName && (
+        <p className="patients-total" role="status">
+          {t("patients.total", { total: filtered.length })}
+        </p>
+      )}
+      <nav className="patients-pagination" aria-label={t("search.pagination")}>
+        <Button
+          variant="secondary"
+          disabled={currentPage <= 1}
+          onClick={() => changePage(currentPage - 1)}
+        >
+          {t("button.previous")}
+        </Button>
+        <span>
+          {nativeName
+            ? t("clinical.page", { page: currentPage })
+            : t("search.pageOf", { page: currentPage, total: pages })}
+        </span>
+        <Button
+          variant="secondary"
+          disabled={
+            nativeName
+              ? !remoteData?.has_more || page >= NATIVE_SEARCH_LAST_PAGE
+              : currentPage >= pages
+          }
+          onClick={() => changePage(currentPage + 1)}
+        >
+          {t("action.next")}
+        </Button>
+      </nav>
+    </div>
+  );
+  if (error || pending) {
+    const retry =
+      error?.code === "AUTH_EXPIRED"
+        ? () => void refresh()
+        : error?.retryable
+          ? () => {
+              if (nativeName) setSearchVersion((version) => version + 1);
+              else void query.refetch();
+            }
+          : null;
+    const errorTitle = error ? t(toI18nKey(error)) : null;
     return (
-      <StatePanel
-        kind="error"
-        title={t(toI18nKey(query.error))}
-        onRetry={() => {
-          void query.refetch();
-        }}
-        retryLabel={t("action.retry")}
-      />
+      <>
+        {errorTitle === null ? (
+          <StatePanel kind="loading" title={t("common.loading")} />
+        ) : retry ? (
+          <StatePanel
+            kind="error"
+            title={errorTitle}
+            onRetry={retry}
+            retryLabel={t("action.retry")}
+          />
+        ) : (
+          <StatePanel kind="error" title={errorTitle} />
+        )}
+        {nativeName && page > 1 ? pagination : null}
+      </>
     );
   }
-  if (query.isPending || query.isFetching || !query.isFetchedAfterMount)
-    return <StatePanel kind="loading" title={t("common.loading")} />;
-  const currentPage = Math.min(page, pages);
-  const items = filtered.slice(
-    (currentPage - 1) * PATIENTS_PAGE_SIZE,
-    currentPage * PATIENTS_PAGE_SIZE,
-  );
+  const pageItems = nativeName
+    ? remoteData?.items ?? []
+    : filtered.slice(
+        (currentPage - 1) * PATIENTS_PAGE_SIZE,
+        currentPage * PATIENTS_PAGE_SIZE,
+      );
+  const items =
+    savedRow &&
+    !pageItems.some(
+      (row) => row.workspace_patient_id === savedRow.workspace_patient_id,
+    )
+      ? [savedRow, ...pageItems]
+      : pageItems;
   return (
     <>
+      {saved && (
+        <LivePatientRegistrationNotice
+          saved={saved}
+          visiblePatientIds={items.map((row) => row.workspace_patient_id)}
+          reveal={async (id) => {
+            if (!registration?.active) return null;
+            const current = captureClinicRequestContext();
+            const row = await fetchNativePatientDetailBody(
+              id,
+              new AbortController().signal,
+            );
+            if (
+              !registration.active ||
+              !current() ||
+              !row ||
+              typeof row !== "object" ||
+              !("workspace_patient_id" in row) ||
+              row.workspace_patient_id !== id ||
+              !("display_name" in row) ||
+              typeof row.display_name !== "string" ||
+              !row.display_name.trim()
+            )
+              return null;
+            return { workspace_patient_id: id, display_name: row.display_name };
+          }}
+          onRevealPatient={(row) => {
+            if (registration?.active) setRevealed(row);
+          }}
+        />
+      )}
       {items.length === 0 ? (
         <StatePanel
           kind="empty"
@@ -224,6 +381,14 @@ function LiveDirectoryRows({
                       <span className="patients-name-text">
                         {patient.display_name}
                       </span>
+                      {isSavedPatientRow(
+                        saved ?? undefined,
+                        patient.workspace_patient_id,
+                      ) && (
+                        <Badge tone="success">
+                          {t("patientCreate.createdNative")}
+                        </Badge>
+                      )}
                       <Link
                         className="patients-open"
                         to={ROUTES.patient(patient.workspace_patient_id)}
@@ -260,43 +425,34 @@ function LiveDirectoryRows({
           </table>
         </div>
       )}
-      <div className="patients-pagination-row">
-        <p className="patients-total" role="status">
-          {t("patients.total", { total: filtered.length })}
-        </p>
-        <nav
-          className="patients-pagination"
-          aria-label={t("search.pagination")}
-        >
-          <Button
-            variant="secondary"
-            disabled={currentPage <= 1}
-            onClick={() => onPage(currentPage - 1)}
-          >
-            {t("button.previous")}
-          </Button>
-          <span>{t("search.pageOf", { page: currentPage, total: pages })}</span>
-          <Button
-            variant="secondary"
-            disabled={currentPage >= pages}
-            onClick={() => onPage(currentPage + 1)}
-          >
-            {t("action.next")}
-          </Button>
-        </nav>
-      </div>
+      {pagination}
     </>
   );
 }
 
 function DirectoryContent() {
-  const { t } = useTranslation();
+  const { i18n, t } = useTranslation();
   const { caps } = useCapabilities();
-  const { session } = useSession();
+  const { session, authGeneration, patientRegistration } = useSession();
   const navigate = useNavigate();
   const live = session?.mode === "live";
   const native = nativeTransportEnabled();
   const nativeLive = native && live;
+  const useNativeNameSearch =
+    nativeLive &&
+    session.user.roles.length === 1 &&
+    session.user.roles[0] === "REC";
+  const strictRegistration =
+    nativeLive && patientRegistration?.active
+      ? patientRegistration
+      : undefined;
+  const canRegister =
+    strictRegistration !== undefined &&
+    getCapability(caps, "write.patient.register") === "enabled";
+  const canRecover =
+    strictRegistration !== undefined &&
+    strictRegistration.recovery.operationKey !== null;
+  const thai = i18n.resolvedLanguage?.startsWith("th");
   const [text, setText] = useState("");
   const [settledText, setSettledText] = useState<string | null>("");
   const [page, setPage] = useState(1);
@@ -371,11 +527,17 @@ function DirectoryContent() {
                 id={inputId}
                 type="search"
                 autoComplete="off"
+                maxLength={
+                  useNativeNameSearch ? NATIVE_SEARCH_NAME_LIMIT : undefined
+                }
+                spellCheck={useNativeNameSearch ? false : undefined}
                 value={text}
                 placeholder={t(
-                  live
-                    ? "patients.liveSearchPlaceholder"
-                    : "search.globalPlaceholder",
+                  useNativeNameSearch
+                    ? "liveAppointments.patientName"
+                    : live
+                      ? "patients.liveSearchPlaceholder"
+                      : "search.globalPlaceholder",
                 )}
                 aria-describedby={hintId}
                 onChange={(event) => changeText(event.target.value)}
@@ -407,19 +569,48 @@ function DirectoryContent() {
                 </Button>
               </WriteGate>
             )}
+            {(canRegister || canRecover) && (
+              <Link
+                className="pc-button pc-button--primary"
+                to={ROUTES.patientNew}
+              >
+                {canRecover
+                  ? registrationStatusLabel(thai)
+                  : thai
+                    ? "เพิ่มผู้ป่วย"
+                    : "Add patient"}
+              </Link>
+            )}
           </form>
           <p id={hintId} className="patients-hint">
-            {t(live ? "patients.liveSearchHint" : "patients.searchHint")}
+            {useNativeNameSearch
+              ? thai
+                ? "ค้นหาด้วยชื่อผู้ป่วย"
+                : "Search by patient name."
+               : canRegister
+                ? thai
+                  ? "ค้นหาด้วยชื่อหรือรหัสอ้างอิงพื้นที่ทำงาน"
+                  : "Search by name or workspace reference."
+                : t(live ? "patients.liveSearchHint" : "patients.searchHint")}
           </p>
-          {live && nativeTransportEnabled() && getCapability(caps, "write.patient.create") === "enabled" && <PatientWriteForm />}
+          {!canRegister &&
+            !canRecover &&
+            live &&
+            nativeTransportEnabled() &&
+            getCapability(caps, "write.patient.create") === "enabled" && (
+              <PatientWriteForm />
+            )}
           {canDraft && draft.panel}
           {settledText !== null && !composing ? (
             live ? (
               <LiveDirectoryRows
+                key={strictRegistration ? authGeneration : undefined}
                 q={settledText}
                 page={page}
                 onPage={setPage}
                 onDraft={canDraft ? draft.select : undefined}
+                 registration={strictRegistration}
+                 useNativeNameSearch={useNativeNameSearch}
               />
             ) : (
               <DirectoryRows

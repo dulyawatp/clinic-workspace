@@ -26,6 +26,7 @@ export function isRoleCode(value: unknown): value is RoleCode {
  */
 export type Capability =
   | "write.patient.create"
+  | "write.patient.register"
   | "write.patient.update"
   | "write.appointment.book"
   | "write.appointment.reschedule"
@@ -79,6 +80,7 @@ export type CapabilityMap = Partial<Record<Capability, CapabilityState>>;
 
 export const CAPABILITY_NAMES = [
   "write.patient.create",
+  "write.patient.register",
   "write.patient.update",
   "write.appointment.book",
   "write.appointment.reschedule",

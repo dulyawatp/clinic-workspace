@@ -1,6 +1,6 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import { useTranslation } from "react-i18next";
-import { Link, useSearchParams } from "react-router-dom";
+import { Link, useLocation, useSearchParams } from "react-router-dom";
 import { ROUTES } from "../../app/routes";
 import { useSession } from "../../app/SessionProvider";
 import { Card, DataTable, PageHeader } from "../../design/components";
@@ -12,6 +12,8 @@ import {
   subscribeFinanceWriteLock,
 } from "../../transport/native/finance-write";
 import {
+  getNativePayableInvoice,
+  isPayableInvoiceStatus,
   listNativePayableInvoices,
   type NativePayableInvoice,
   PAYABLE_INVOICE_PAGE_SIZE,
@@ -20,13 +22,10 @@ import {
 import { getNativePaymentReceipt } from "../../transport/native/payment-receipt";
 import { getNativePostedInvoiceDetail } from "../../transport/native/posted-invoice";
 import { FilterField } from "../operations/ops-ui";
+import { postedInvoicePaymentIntent, readPostedInvoicePayment } from "./posted-invoice-payment";
 
 const DEFAULT_CURRENCY = "THB";
 const MAX_BALANCE_FRACTION_DIGITS = 20;
-const PAYABLE_STATUSES = new Set([
-  "Submitted", "Unpaid", "Overdue", "Partly Paid",
-  "Unpaid and Discounted", "Overdue and Discounted", "Partly Paid and Discounted",
-]);
 type InvoiceRequest = { currency: string; search: string; offset: number };
 type PaymentMode = "cash" | "card";
 type Receipt = { kind: "loading" | "unavailable" } | { kind: "ready"; href: string };
@@ -38,6 +37,10 @@ export function NativeCashierPaymentPage() {
   const { t } = useTranslation();
   const { status, session, authGeneration } = useSession();
   const [params] = useSearchParams();
+  const location = useLocation();
+  const handoff = params.get(postedInvoicePaymentIntent.key) === postedInvoicePaymentIntent.value
+    ? readPostedInvoicePayment(location.state, authGeneration) ?? "stale"
+    : null;
   const canRead = status === "authenticated" && session?.mode === "live" &&
     session.user.roles.includes("CAS");
   const canSettle = canRead && session.paymentSettlement === "full_balance_v1" &&
@@ -57,7 +60,13 @@ export function NativeCashierPaymentPage() {
         subtitle={t("nativePayment.intro")}
       />
       <div className="pc-page__body">
-        {canRead ? (
+        {canRead && handoff ? (
+          <PostedInvoiceReview
+            key={`${authGeneration}:${canSettle}:${location.key}`}
+            target={handoff}
+            canSettle={canSettle}
+          />
+        ) : canRead ? (
           <PayableInvoicePicker
             key={`${authGeneration}:${canSettle}:${params.toString()}`}
             initialSearch={params.get("invoice") ?? ""}
@@ -77,6 +86,69 @@ export function NativeCashierPaymentPage() {
         )}
       </div>
     </div>
+  );
+}
+
+function formatPaymentAmount(locale: string, value: number, currency: string) {
+  return new Intl.NumberFormat(locale, {
+    style: "currency", currency, currencyDisplay: "code",
+    maximumFractionDigits: MAX_BALANCE_FRACTION_DIGITS,
+  }).format(value);
+}
+
+function PostedInvoiceReview({ target, canSettle }: {
+  target: Pick<NativePayableInvoice, "id" | "currency"> | "stale";
+  canSettle: boolean;
+}) {
+  const { t } = useTranslation();
+  const { locale } = useLocale();
+  const [revision, setRevision] = useState(0);
+  const [stale, setStale] = useState(false);
+  const [result, setResult] = useState<NativePayableInvoice | "permission" | "unavailable" | null>(null);
+  const id = target === "stale" ? undefined : target.id;
+  const currency = target === "stale" ? undefined : target.currency;
+
+  useEffect(() => {
+    if (id === undefined || currency === undefined) return;
+    const controller = new AbortController();
+    void getNativePayableInvoice({ id, currency }, controller.signal).then(
+      (invoice) => {
+        if (!controller.signal.aborted) setResult(invoice ?? "unavailable");
+      },
+      (error: unknown) => {
+        if (!controller.signal.aborted) {
+          setResult(error instanceof PayableInvoiceReadError ? error.kind : "unavailable");
+        }
+      },
+    );
+    return () => controller.abort();
+  }, [id, currency, revision]);
+
+  if (result && typeof result === "object") return (
+    <PaymentReview
+      invoice={result}
+      initialMode="cash"
+      amount={(value, code) => formatPaymentAmount(locale, value, code)}
+      canSettle={canSettle}
+      stale={stale}
+      markStale={() => setStale(true)}
+      refresh={() => {
+        setResult(null);
+        setStale(false);
+        setRevision((value) => value + 1);
+      }}
+    />
+  );
+  return (
+    <Card title={t("nativePayment.review")}>
+      {target === "stale" || result ? (
+        <p role="alert" className="pc-error">
+          {t(result === "permission" ? "nativePayment.permission" : "nativePayment.postedInvoiceUnavailable")}
+        </p>
+      ) : (
+        <p role="status" className="pc-note">{t("common.loading")}</p>
+      )}
+    </Card>
   );
 }
 
@@ -133,11 +205,7 @@ function PayableInvoicePicker({
   const page = outcome && typeof outcome === "object" ? outcome : null;
   const selected = page?.rows.find((row) => row.id === selectedId);
   const { offset } = request;
-  const amount = (value: number, currency: string) =>
-    new Intl.NumberFormat(locale, {
-      style: "currency", currency, currencyDisplay: "code",
-      maximumFractionDigits: MAX_BALANCE_FRACTION_DIGITS,
-    }).format(value);
+  const amount = (value: number, currency: string) => formatPaymentAmount(locale, value, currency);
 
   return (
     <>
@@ -304,7 +372,7 @@ function PaymentReview({
 
     const current = await getNativePostedInvoiceDetail(invoice.id, signal).catch(() => null);
     if (signal.aborted) return;
-    if (!current || current.id !== invoice.id || !PAYABLE_STATUSES.has(current.status) ||
+    if (!current || current.id !== invoice.id || !isPayableInvoiceStatus(current.status) ||
       current.currency !== invoice.currency || current.outstanding !== invoice.outstanding) {
       markStale(invoice.id);
       setConfirmation({ kind: "idle" });

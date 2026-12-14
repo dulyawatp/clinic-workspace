@@ -1,12 +1,12 @@
 import { http, HttpResponse } from "msw";
 import { expect, it, vi } from "vitest";
 import { server } from "../../test/msw/server";
-import { readNativeInventory, searchReceivableItems } from "./inventory-read";
+import { readNativeInventory, readNativeItemReorderLevels, searchReceivableItems } from "./inventory-read";
 
 const samples = {
   items: { name: "MED-1", item_code: "MED-1", item_name: "Paracetamol", stock_uom: "Tablet", disabled: 0, is_stock_item: 1, has_batch_no: 1 },
   batches: { name: "LOT-1", batch_id: "LOT-1", item: "MED-1", expiry_date: null, disabled: 0 },
-  balances: { name: "BIN-1", item_code: "MED-1", warehouse: "Pharmacy", stock_uom: "Tablet", actual_qty: 42 },
+  balances: { name: "BIN-1", item_code: "MED-1", warehouse: "Pharmacy", stock_uom: "Tablet", actual_qty: 42, projected_qty: 42 },
   movements: { name: "SLE-1", item_code: "MED-1", warehouse: "Pharmacy", posting_date: "2026-01-01", posting_time: "12:00:00", actual_qty: -3, qty_after_transaction: 42, voucher_type: "Stock Entry", voucher_no: "STE-1", is_cancelled: 0 },
   warehouses: { name: "Pharmacy", company: "Clinic", disabled: 0 },
 };
@@ -36,6 +36,23 @@ it.each([
   } finally {
     fetchSpy.mockRestore();
   }
+});
+
+it("reads complete reorder levels through the permission-checked exact Item document", async () => {
+  const item = {
+    name: "MED-1",
+    reorder_levels: [{
+      warehouse: "Pharmacy", warehouse_group: "Pharmacy",
+      warehouse_reorder_level: 20, warehouse_reorder_qty: 20, material_request_type: "Purchase",
+    }],
+  };
+  let requestUrl: string | undefined;
+  server.use(http.get("http://localhost:5173/api/resource/Item/MED-1", ({ request }) => {
+    requestUrl = request.url;
+    return HttpResponse.json({ data: item });
+  }));
+  await expect(readNativeItemReorderLevels("MED-1", new AbortController().signal)).resolves.toEqual(item.reorder_levels);
+  expect(requestUrl).toBe("http://localhost:5173/api/resource/Item/MED-1");
 });
 
 it.each([401, 403])("maps Warehouse HTTP %i to permission", async (status) => {

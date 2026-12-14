@@ -18,7 +18,11 @@ const batchRecords = [
   { name: "AMX-A7P193", batch_id: "A7P193", item: "AMOXICILLIN-500MG-CAP", expiry_date: "2027-09-30", disabled: 1 },
   { name: "NS-S8H071", batch_id: "S8H071", item: "SODIUM-CHLORIDE-09-100ML", expiry_date: "2028-06-30", disabled: 0 },
 ];
-const balance = { name: "BIN-88", item_code: "PARACETAMOL-500MG-TAB", warehouse: "Main Pharmacy - CL", stock_uom: "Tablet", actual_qty: 125.5 };
+const balance = { name: "BIN-88", item_code: "PARACETAMOL-500MG-TAB", warehouse: "Main Pharmacy - CL", stock_uom: "Tablet", actual_qty: 125.5, projected_qty: 125.5 };
+const reorderLevels = [{
+  warehouse: "Main Pharmacy - CL", warehouse_group: "Main Pharmacy - CL",
+  warehouse_reorder_level: 20, warehouse_reorder_qty: 20, material_request_type: "Purchase",
+}];
 const movement = {
   name: "SLE-204", item_code: "PARACETAMOL-500MG-TAB", warehouse: "Main Pharmacy - CL",
   posting_date: "2026-11-20", posting_time: "09:42:11", actual_qty: -2.5,
@@ -27,6 +31,9 @@ const movement = {
 
 function rows(doctype: string, data: unknown[]) {
   server.use(http.get(`/api/resource/${encodeURIComponent(doctype)}`, () => HttpResponse.json({ data })));
+  if (doctype === "Bin") {
+    server.use(http.get("/api/resource/Item/:item", () => HttpResponse.json({ data: { reorder_levels: reorderLevels } })));
+  }
 }
 
 function open(path: string, withSessionChange = false) {
@@ -379,15 +386,54 @@ it("shows an empty live batch list without substituting demo lots", async () => 
 });
 
 it("shows the recorded actual balance and unit, not available stock", async () => {
-  rows("Bin", [balance]);
+  rows("Bin", [{ ...balance, projected_qty: 10 }]);
   open(ROUTES.pharmacyBalances);
   const row = within(await screen.findByRole("row", { name: /PARACETAMOL-500MG-TAB/ }));
   for (const value of ["Main Pharmacy - CL", "Tablet", "125.5"]) {
     expect(row.getByRole("cell", { name: value })).toBeVisible();
   }
+  expect(row.getByRole("cell", { name: "20" })).toBeVisible();
+  expect(row.getByRole("cell", { name: "Low stock" })).toBeVisible();
   expect(screen.getByRole("columnheader", { name: "Actual quantity" })).toBeVisible();
+  expect(screen.getByRole("columnheader", { name: "Reorder level" })).toBeVisible();
+  expect(screen.getByRole("columnheader", { name: "Low-stock status" })).toBeVisible();
   expect(screen.getByText(/not available or usable stock/i)).toBeVisible();
   expect(screen.queryByText("Demo data", { exact: true })).not.toBeInTheDocument();
+});
+
+it("marks an unreadable reorder setting unavailable instead of inferring stock status", async () => {
+  rows("Bin", [balance]);
+  server.use(http.get("/api/resource/Item/:item", () => HttpResponse.json({ data: { reorder_levels: null } })));
+  open(ROUTES.pharmacyBalances);
+  const row = within(await screen.findByRole("row", { name: /PARACETAMOL-500MG-TAB/ }));
+  expect(row.getAllByRole("cell").at(-1)).toHaveTextContent("Unavailable");
+});
+
+it("does not treat a zero-level and zero-quantity reorder row as active", async () => {
+  rows("Bin", [{ ...balance, projected_qty: 0 }]);
+  server.use(http.get("/api/resource/Item/:item", () => HttpResponse.json({
+    data: { reorder_levels: [{
+      ...reorderLevels[0], warehouse_reorder_level: 0, warehouse_reorder_qty: 0,
+    }] },
+  })));
+  open(ROUTES.pharmacyBalances);
+  const row = within(await screen.findByRole("row", { name: /PARACETAMOL-500MG-TAB/ }));
+  expect(row.getAllByRole("cell").at(-2)).toHaveTextContent("Not configured");
+  expect(row.getAllByRole("cell").at(-1)).toHaveTextContent("No reorder level");
+});
+
+it("marks multiple active direct reorder rows unavailable rather than picking one", async () => {
+  rows("Bin", [{ ...balance, projected_qty: 0 }]);
+  server.use(http.get("/api/resource/Item/:item", () => HttpResponse.json({
+    data: { reorder_levels: [
+      ...reorderLevels,
+      { ...reorderLevels[0], material_request_type: "Transfer" },
+    ] },
+  })));
+  open(ROUTES.pharmacyBalances);
+  const row = within(await screen.findByRole("row", { name: /PARACETAMOL-500MG-TAB/ }));
+  expect(row.getAllByRole("cell").at(-2)).toHaveTextContent("Unavailable");
+  expect(row.getAllByRole("cell").at(-1)).toHaveTextContent("Unavailable");
 });
 
 it("keeps ledger quantities signed and separate from post-movement balances and sample operations", async () => {

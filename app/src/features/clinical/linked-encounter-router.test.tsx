@@ -862,7 +862,34 @@ function setupEnrolledIssuance() {
   );
   return renderWithDataRouter(appRoutes, { initialEntries: [canonical], role: "DOC", sessionMode: "live" });
 }
-
+it("offers completed linked-visit handoff only after a fresh matching native number is verified", async () => {
+  let release!: () => void;
+  const pending = new Promise<void>((resolve) => { release = resolve; });
+  const publish = vi.fn(() => reply({ state: "published", appointment_number: APT, outcome: "created" }));
+  server.use(
+    http.get(APPOINTMENT_VIEW, async () => {
+      await pending;
+      return reply({ ...detail, status: "Closed", native_appointment_id: APT });
+    }),
+    http.get(`${METHOD}open_for_appointment`, () => reply(completed)),
+    http.post("/api/method/clinic_ui.api.cashier_billing_handoff.publish", publish),
+  );
+  setupEnrolledIssuance();
+  try {
+    expect(await screen.findByText("Submitted", { exact: true })).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Publish billing handoff" })).not.toBeInTheDocument();
+  } finally {
+    release();
+  }
+  const handoff = await screen.findByRole("region", { name: "Billing handoff" });
+  const user = userEvent.setup();
+  expect(within(handoff).queryByRole("textbox")).toBeNull();
+  await user.click(within(handoff).getByRole("button", { name: "Publish billing handoff" }));
+  expect(await within(handoff).findByText(/published to the company billing queue/i)).toBeVisible();
+  expect(within(handoff).getByText(APT)).toBeVisible();
+  expect(within(handoff).queryByText(REF)).not.toBeInTheDocument();
+  expect(publish).toHaveBeenCalledTimes(1);
+});
 it("enrolled issuance requires saving dirty edits and explicitly confirming mixed orders", async () => {
   let current = enrolledDraft;
   const saved = vi.fn();

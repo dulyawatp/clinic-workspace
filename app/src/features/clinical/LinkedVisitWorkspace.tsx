@@ -25,8 +25,10 @@ import type { VisitAnnotationCallbacks } from "../../transport/native/visit-anno
 import { nativeVisitAnnotationCallbacks } from "../../transport/native/visit-annotations";
 import { StatePanel } from "../../ui/StatePanel";
 import { useLiveAppointment } from "../appointments/live-appointment";
+import { DoctorBillingHandoff } from "../finance/DoctorBillingHandoff";
 import { EncounterReadFailure, EncounterStatus, SavedTerms } from "./ApprovedVisitWorkspace";
 import { FormattedNoteEditor, FormattedNotePreview } from "./LinkedFormattedNote";
+import { labChange, type LabDraft, LabRecovery, LinkedLabOrders } from "./LinkedLabOrders";
 import { LinkedPrescriptions, prescriptionChange, type PrescriptionDraft, PrescriptionRecovery } from "./LinkedPrescriptions";
 import { LinkedProcedures, procedureChange, type ProcedureDraft, ProcedureRecovery } from "./LinkedProcedures";
 import { LinkedVisitSections } from "./LinkedVisitSections";
@@ -257,6 +259,7 @@ function LinkedVisit({ initial, appointmentRef, enrolledDoctor, annotationCallba
   const [noteError, setNoteError] = useState<"noteDenied" | "noteRejected" | null>(null);
   const [prescriptions, setPrescriptions] = useState<PrescriptionDraft[]>([]);
   const [procedureDrafts, setProcedureDrafts] = useState<ProcedureDraft[]>([]);
+  const [labDrafts, setLabDrafts] = useState<LabDraft[]>([]);
   const [attachments, setAttachments] = useState(() => new Map<string, VisitAttachmentState>());
   const recordAttachment = useCallback((id: string, state: VisitAttachmentState | null) => {
     setAttachments((current) => {
@@ -295,7 +298,7 @@ function LinkedVisit({ initial, appointmentRef, enrolledDoctor, annotationCallba
     if (submitKey && initial.encounter?.docstatus === 1) clearPending(submitKey);
   }, [submitKey, initial.encounter?.docstatus]);
 
-  const { context, encounter, notes, medications, procedures } = record;
+  const { context, encounter, notes, medications, procedures, lab_tests: labs } = record;
   const encounterId = encounter?.id;
   const visitScope = JSON.stringify([authGeneration, session?.sessionEpoch, appointmentRef, encounterId]);
   const appointment = useLiveAppointment(appointmentRef);
@@ -345,7 +348,7 @@ function LinkedVisit({ initial, appointmentRef, enrolledDoctor, annotationCallba
       fallback && !fallback.disabled ? fallback : patientHeading.current)?.focus();
   }, [noteDialog, busy]);
   const hasClinicalChanges = Object.keys(clinical).length > 0;
-  const dirty = hasClinicalChanges || edit !== null || prescriptions.length > 0 || procedureDrafts.length > 0;
+  const dirty = hasClinicalChanges || edit !== null || prescriptions.length > 0 || procedureDrafts.length > 0 || labDrafts.length > 0;
   const attachmentStates = [...attachments.values()];
   const attachmentDirty = attachmentStates.some((state) => state.dirty);
   const attachmentBusy = attachmentStates.some((state) => state.busy);
@@ -376,6 +379,7 @@ function LinkedVisit({ initial, appointmentRef, enrolledDoctor, annotationCallba
   }, [blocker, attachmentModal, noteDialog, writeBusy, t]);
   const medication = prescriptions.length ? prescriptionChange(prescriptions, medications) : null;
   const procedureAdditions = procedureDrafts.length ? procedureChange(procedureDrafts, procedures) : undefined;
+  const labAdditions = labDrafts.length ? labChange(labDrafts, labs) : undefined;
   const noteChanged = edit && (edit.rich ? edit.rich.html !== null && edit.rich.html !== edit.rich.baseline :
     edit.text !== (edit.original ? noteContent(edit.original.text).text : ""));
   const noteInput = noteChanged ? {
@@ -388,10 +392,11 @@ function LinkedVisit({ initial, appointmentRef, enrolledDoctor, annotationCallba
     ...clinical,
     ...(medication?.changes && { medications: medication.changes }),
     ...(procedureAdditions && { procedures: procedureAdditions }),
+    ...(labAdditions && { lab_tests: labAdditions }),
     ...(!enrolledDoctor && noteInput && { note: noteInput }),
   };
-  const cannotSave = medication?.invalid || procedureAdditions === null ||
-    (encounter !== null && !hasClinicalChanges && !noteChanged && !medication?.changes && !procedureAdditions) ||
+  const cannotSave = medication?.invalid || procedureAdditions === null || labAdditions === null ||
+    (encounter !== null && !hasClinicalChanges && !noteChanged && !medication?.changes && !procedureAdditions && !labAdditions) ||
     Boolean(edit && ((!edit.rich && !edit.text.trim()) || edit.rich?.html === null || (noteChanged && !edit.text.trim())));
   useBeforeUnload((event) => {
     if (leavingUnsafe) {
@@ -420,6 +425,7 @@ function LinkedVisit({ initial, appointmentRef, enrolledDoctor, annotationCallba
     setEdit(null);
     setPrescriptions([]);
     setProcedureDrafts([]);
+    setLabDrafts([]);
     setPageError(false);
     setRecord(next);
     if (next.encounter && (!encounter || next.encounter.docstatus === 1)) {
@@ -644,6 +650,7 @@ function LinkedVisit({ initial, appointmentRef, enrolledDoctor, annotationCallba
             </div>}
             {prescriptions.length > 0 && <PrescriptionRecovery drafts={prescriptions} />}
             {procedureDrafts.length > 0 && <ProcedureRecovery drafts={procedureDrafts} />}
+            {labDrafts.length > 0 && <LabRecovery drafts={labDrafts} />}
           </div>
         )}
       </div>
@@ -653,7 +660,9 @@ function LinkedVisit({ initial, appointmentRef, enrolledDoctor, annotationCallba
 
   const pendingMedications = confirm && canSubmit ? medications.items.filter((row) => !row.medication_request) : [];
   const pendingProcedures = confirm && canSubmit ? procedures.items.filter((row) => !row.issued) : [];
-  const completeOrderDisplay = canReviewPrescriptions && canReviewProcedures;
+  const pendingLabOrders = enrolledDoctor && confirm && canSubmit ? labs.items.filter((row) => !row.issued) : [];
+  const canReviewLabOrders = !enrolledDoctor || (labs.state === "available" && labs.complete);
+  const completeOrderDisplay = canReviewPrescriptions && canReviewProcedures && canReviewLabOrders;
   const noteEditor = edit?.rich ? <FormattedNoteEditor lines={edit.rich.lines} disabled={locked} onChange={(value) => {
     setEdit((previous) => previous?.rich ? {
       ...previous, text: value?.text ?? previous.text, rich: { ...previous.rich, html: value?.html ?? null },
@@ -703,6 +712,9 @@ function LinkedVisit({ initial, appointmentRef, enrolledDoctor, annotationCallba
           {encounter && <div><dt>{t("clinical.encounterId")}</dt><dd><bdi>{encounter.id}</bdi></dd></div>}
         </dl>
       </header>
+      {enrolledDoctor && completed && confirmedNativeAppointment && appointment.data?.status === "Closed" && (
+        <DoctorBillingHandoff appointmentNumber={context.appointment} />
+      )}
       <LinkedVisitSections
         details={<div className="visit-preview-stack">
           <div className="visit-preview-fields">
@@ -782,9 +794,13 @@ function LinkedVisit({ initial, appointmentRef, enrolledDoctor, annotationCallba
             staffTarget={(encounter === null && session?.user.roles.includes("DOC")) || encounter?.docstatus === 0
               ? { appointment: context.appointment, ...(encounter && { encounter: encounter.id }) } : undefined} />
           : undefined}
-        lab={<NativeLabReportPanel context={encounter
-          ? { kind: "encounter", id: encounter.id }
-          : { kind: "appointment", id: appointmentRef }} uploadAppointmentRef={labUploadRef} />}
+        lab={<>
+          {enrolledDoctor && <LinkedLabOrders labs={labs} drafts={labDrafts} editable={!readOnly}
+            appointmentRef={appointmentRef} visitScope={visitScope} locked={locked} onChange={setLabDrafts} />}
+          <NativeLabReportPanel context={encounter
+            ? { kind: "encounter", id: encounter.id }
+            : { kind: "appointment", id: appointmentRef }} uploadAppointmentRef={labUploadRef} />
+        </>}
       />
       {(feedback || !completed || exitBlocked) && (
         <div className={`linked-visit-actionbar${confirm || exitBlocked ? " linked-visit-actionbar--expanded" : ""}`}>
@@ -803,9 +819,10 @@ function LinkedVisit({ initial, appointmentRef, enrolledDoctor, annotationCallba
               <div id={`${confirmLabel}-orders`} className="visit-preview-stack">
                 <p className="pc-note">{t("linkedRx.submitWarning")}</p>
                 {(procedures.items.length > 0 || !canReviewProcedures) && <p className="pc-note">{t("linkedProcedure.submitWarning")}</p>}
+                {(pendingLabOrders.length > 0 || !canReviewLabOrders) && <p className="pc-note">{t("linkedLab.submitWarning")}</p>}
                 {!completeOrderDisplay && <p className="pc-note">{t("linkedEncounter.incompleteOrderDisplay")}</p>}
               </div>
-              {pendingMedications.length + pendingProcedures.length > 0
+              {pendingMedications.length + pendingProcedures.length + pendingLabOrders.length > 0
                 ? <div className="linked-visit-review-orders">
                   {pendingMedications.length > 0 && <div>
                     <h3>{t("workspace.medications")}</h3>
@@ -815,6 +832,10 @@ function LinkedVisit({ initial, appointmentRef, enrolledDoctor, annotationCallba
                   {pendingProcedures.length > 0 && <div>
                     <h3>{t("workspace.procedures")}</h3>
                     <ul>{pendingProcedures.map((row) => <li key={row.id}><bdi>{row.procedure}</bdi></li>)}</ul>
+                  </div>}
+                  {pendingLabOrders.length > 0 && <div>
+                    <h3>{t("linkedLab.orders")}</h3>
+                    <ul>{pendingLabOrders.map((row) => <li key={row.id}><bdi>{row.lab_test_code}</bdi></li>)}</ul>
                   </div>}
                 </div>
                 : completeOrderDisplay && <p className="pc-note">{t("linkedWorkspace.noPendingOrders")}</p>}

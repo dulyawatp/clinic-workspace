@@ -97,6 +97,212 @@
   font-weight: 600;
 }
 
+.reception-today {
+  display: grid;
+  gap: 0.75rem;
+  padding-block-end: 0;
+}
+
+.reception-arrivals {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0 1rem;
+  padding: 0.125rem clamp(1rem, 2.5vw, 1.75rem);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-card);
+  background: var(--surface);
+}
+
+.reception-today > .reception-arrivals > h2 {
+  margin: 0;
+  font-size: 1rem;
+}
+
+.reception-schedule {
+  min-width: 0;
+}
+
+.reception-schedule-heading,
+.reception-schedule-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.5rem 0.75rem;
+}
+
+.reception-schedule-heading {
+  justify-content: space-between;
+  margin-block-end: 0.875rem;
+}
+
+.reception-schedule-heading h2 {
+  margin: 0;
+}
+
+.reception-schedule-heading p {
+  margin: 0.25rem 0 0;
+  color: var(--muted);
+  font-size: 0.875rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.reception-schedule-actions [aria-disabled="true"] {
+  cursor: wait;
+  opacity: 0.65;
+}
+
+.reception-schedule-nav {
+  display: inline-flex;
+  align-items: center;
+  min-height: var(--target-min);
+  color: var(--primary);
+  font-size: 0.875rem;
+  font-weight: 600;
+  text-underline-offset: 0.2em;
+}
+
+.reception-schedule-timeline {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.reception-schedule-hour-tick,
+.reception-schedule-hour.is-blank,
+.reception-schedule-view {
+  display: none;
+}
+
+.reception-schedule-start {
+  padding-block: 0.625rem;
+  border-block-start: 1px solid var(--border);
+  min-width: 0;
+}
+
+.reception-schedule-start time,
+.reception-schedule-hour-tick {
+  color: var(--muted);
+  font-size: 0.8125rem;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.reception-schedule-entry {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  min-width: 0;
+  gap: 0.625rem;
+}
+
+.reception-schedule-entry + .reception-schedule-entry {
+  border-block-start: 1px solid var(--border);
+}
+
+.reception-schedule-entry a {
+  display: flex;
+  flex-wrap: wrap;
+  align-content: center;
+  align-items: baseline;
+  gap: 0 0.625rem;
+  width: fit-content;
+  min-width: 0;
+  min-height: var(--target-min);
+  padding-block: 0.25rem;
+  color: var(--ink);
+  text-decoration-color: var(--primary);
+  text-underline-offset: 0.2em;
+  overflow-wrap: anywhere;
+}
+
+.reception-schedule-entry a span {
+  font-size: 0.8125rem;
+}
+
+.reception-schedule-entry a:focus-visible,
+.reception-schedule-nav:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: 2px;
+}
+
+.reception-schedule-status {
+  flex: 0 1 auto;
+  max-width: 38%;
+  padding: 0.125rem 0.5rem;
+  border-radius: 0.25rem;
+  background: var(--canvas);
+  color: var(--ink);
+  font-size: 0.8125rem;
+  overflow-wrap: anywhere;
+}
+
+@media (min-width: 901px) {
+  .reception-schedule-view {
+    display: inline-flex;
+  }
+
+  .reception-schedule-view[aria-pressed="true"] {
+    border-color: var(--primary);
+    color: var(--primary);
+  }
+
+  .reception-schedule-timeline:not(.is-list) {
+    --schedule-hour: 7.5rem;
+    --schedule-rail: 4.25rem;
+    border-block-end: 1px solid var(--border);
+  }
+
+  .reception-schedule-timeline:not(.is-list) .reception-schedule-hour {
+    display: grid;
+    grid-template-columns: var(--schedule-rail) minmax(0, 1fr);
+    position: relative;
+    min-height: var(--schedule-hour);
+    border-block-start: 1px solid var(--border);
+  }
+
+  .reception-schedule-timeline:not(.is-list) .reception-schedule-hour-tick {
+    display: block;
+    padding-block-start: 0.25rem;
+  }
+
+  .reception-schedule-timeline:not(.is-list) .reception-schedule-starts {
+    display: grid;
+    padding-inline: 0.875rem 0.25rem;
+    border-inline-start: 1px solid var(--border);
+  }
+
+  .reception-schedule-timeline:not(.is-list) .reception-schedule-start {
+    display: grid;
+    grid-template-columns: 5rem minmax(0, 1fr);
+    align-content: start;
+    align-items: start;
+    padding-block: 0;
+    border: 0;
+  }
+
+  .reception-schedule-timeline:not(.is-list) .reception-schedule-start::before {
+    content: "";
+    position: absolute;
+    inset-block-start: var(--schedule-start);
+    inset-inline-start: var(--schedule-rail);
+    width: 0.4375rem;
+    height: 0.4375rem;
+    transform: translate(-50%, -50%);
+    border-radius: 50%;
+    background: var(--primary);
+  }
+
+  .reception-schedule-timeline:not(.is-list) .reception-schedule-start time {
+    padding-block: 0.75rem;
+  }
+
+  .reception-schedule-timeline:not(.is-list) .reception-schedule-entry {
+    grid-column: 2;
+  }
+}
+
 .reception-table-wrap {
   max-width: 100%;
   overflow-x: auto;

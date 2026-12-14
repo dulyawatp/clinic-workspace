@@ -1,0 +1,29 @@
+.clinical-master-form {
+  display: grid;
+  gap: var(--pc-sp-4);
+  max-width: 52rem;
+}
+
+.clinical-master-form__lookup {
+  display: flex;
+  align-items: end;
+  flex-wrap: wrap;
+  gap: var(--pc-sp-3);
+}
+
+.clinical-master-form__lookup > .pc-field {
+  flex: 1 1 16rem;
+}
+
+.clinical-master-form__detail {
+  border-top: 1px solid var(--pc-field-border);
+  padding-top: var(--pc-sp-4);
+}
+
+.clinical-master-form input[readonly] {
+  background: var(--pc-sage-deep);
+}
+
+.clinical-master-form [role="status"]:empty {
+  margin-top: calc(-1 * var(--pc-sp-4));
+}

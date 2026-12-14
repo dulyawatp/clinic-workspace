@@ -1,0 +1,100 @@
+import { z } from "zod";
+import { frappeRequest, FRAPPE_CSRF_HEADER } from "./frappe";
+import { nativeCsrfToken } from "./session";
+
+function isHandoffIdentifier(value: string, max = 140) {
+  return value.length > 0 && Array.from(value).length <= max &&
+    value === value.trim() && !/[\p{Cc}\p{Cf}]/u.test(value);
+}
+
+export function isHandoffAppointmentNumber(value: string) {
+  return isHandoffIdentifier(value) &&
+    !/^wsa1_[0-9a-f]{32}_[0-9a-f]{16}_[A-Za-z0-9_-]{16,128}$/.test(value);
+}
+
+const number = z.string().refine(isHandoffAppointmentNumber);
+const catalogueLabel = z.string().refine((value) =>
+  isHandoffIdentifier(value, 80) && value.split(/\s+/).length <= 8 &&
+  /^[\p{L}\p{N} &()/.,-]+$/u.test(value));
+const row = z.strictObject({
+  kind: z.enum(["consultation", "lab"]),
+  service_display: catalogueLabel.nullable(),
+  quantity: z.literal(1).nullable(),
+  billing_status_at_snapshot: z.enum(["Pending", "Partly Invoiced", "Invoiced"]).nullable(),
+  state: z.enum(["snapshot", "unknown"]),
+}).refine((value) => value.state === "unknown" ||
+  (value.service_display !== null && value.quantity !== null && value.billing_status_at_snapshot !== null));
+const readResponse = z.object({ message: z.discriminatedUnion("state", [
+  z.strictObject({ state: z.literal("unavailable") }),
+  z.strictObject({
+    state: z.literal("ready"),
+    appointment_number: number,
+    rows: z.array(row).min(1).max(50),
+  }),
+]) });
+const publishResponse = z.object({ message: z.strictObject({
+  appointment_number: number,
+  state: z.literal("published"),
+  outcome: z.enum(["created", "replayed"]),
+}) });
+
+export type PrivateBillingSnapshot = Extract<z.infer<typeof readResponse>["message"], { state: "ready" }>;
+const queueResponse = z.object({ message: z.discriminatedUnion("state", [
+  z.strictObject({ state: z.literal("ready"), items: z.array(z.strictObject({
+    appointment_number: number,
+    rows: z.array(row).min(1).max(50),
+  })).max(50), limit: z.literal(50), truncated: z.boolean() }),
+]) });
+export type PrivateBillingQueue = { numbers: string[]; truncated: boolean };
+export class HandoffDenied extends Error {}
+
+function post(
+  operation: "read" | "publish" | "queue",
+  body: { appointment_number?: string },
+  signal: AbortSignal,
+) {
+  const csrf = nativeCsrfToken();
+  if (!csrf || (operation !== "queue" && !isHandoffAppointmentNumber(body.appointment_number ?? ""))) {
+    throw new Error("Handoff unavailable");
+  }
+  return frappeRequest(`clinic_ui.api.cashier_billing_handoff.${operation}`, {
+    method: "POST", signal,
+    headers: { "content-type": "application/json", [FRAPPE_CSRF_HEADER]: csrf },
+    body: JSON.stringify(body),
+  });
+}
+
+export async function listPrivateBillingHandoffs(signal: AbortSignal): Promise<PrivateBillingQueue> {
+  const response = await post("queue", {}, signal);
+  if (response.status === 401 || response.status === 403) throw new HandoffDenied();
+  if (!response.ok) throw new Error("Handoff unavailable");
+  const { message } = queueResponse.parse(await response.json());
+  const numbers = message.items.map((item) => item.appointment_number);
+  if (new Set(numbers).size !== numbers.length || (message.truncated && numbers.length !== message.limit)) {
+    throw new Error("Handoff unavailable");
+  }
+  return { numbers, truncated: message.truncated };
+}
+
+export async function readPrivateBillingHandoff(appointmentNumber: string, signal: AbortSignal) {
+  const response = await post("read", { appointment_number: appointmentNumber }, signal);
+  if (response.status === 401 || response.status === 403) throw new HandoffDenied();
+  if (!response.ok) throw new Error("Handoff unavailable");
+  const { message } = readResponse.parse(await response.json());
+  if (message.state === "ready" && message.appointment_number !== appointmentNumber) {
+    throw new Error("Handoff unavailable");
+  }
+  return message;
+}
+
+export async function publishPrivateBillingHandoff(
+  appointmentNumber: string,
+  signal: AbortSignal,
+) {
+  const response = await post("publish", { appointment_number: appointmentNumber }, signal);
+  if (!response.ok) throw new Error("Handoff publish unconfirmed");
+  const { message } = publishResponse.parse(await response.json());
+  if (message.appointment_number !== appointmentNumber) {
+    throw new Error("Handoff publish unconfirmed");
+  }
+}
