@@ -1,35 +1,10 @@
-"""Enrolled Owner access to native practitioner drafts."""
+"""Enrolled access to native practitioner drafts."""
 
 from uuid import uuid4
 
 from clinic_ui.core import owner_doctor_profile
-from clinic_ui.endpoints import owner_doctor_access
-
-
-def _gate(gateway, csrf=None, write=False):
-    owner_doctor_access.owner_context(gateway, csrf, write)
-
-
-def _authority(gateway, write=False):
-    frappe = gateway.frappe
-    try:
-        owner_doctor_profile.check_field_authority(frappe, write)
-    except frappe.PermissionError:
-        gateway.deny()
-    if (not frappe.has_permission("Healthcare Practitioner", "read")
-            or not frappe.has_permission("Medical Department", "read")
-            or (write and not frappe.has_permission("Healthcare Practitioner", "create"))):
-        gateway.deny()
-
-
-def _can_create(frappe):
-    if not frappe.has_permission("Healthcare Practitioner", "create"):
-        return False
-    try:
-        owner_doctor_profile.check_field_authority(frappe, write=True)
-    except frappe.PermissionError:
-        return False
-    return True
+from clinic_ui.endpoints import owner_doctor_access, production_read
+from clinic_ui.runtime import staff_access
 
 
 def _readable_names(frappe, doctype, filters=None):
@@ -43,41 +18,72 @@ def _readable_names(frappe, doctype, filters=None):
         start += len(rows)
 
 
+def _readable_docs(frappe, doctype, actor, filters=None):
+    for row in _readable_names(frappe, doctype, filters):
+        doc = frappe.get_doc(doctype, row.name)
+        if doc.name == row.name and frappe.has_permission(
+            doctype, "read", doc=doc, user=actor,
+        ) is True:
+            yield doc
+
+
+def practitioner_available(gateway, view):
+    """Bootstrap preflight only; never return native rows or authorize a write."""
+    production_read.require_browser_session(gateway, view)
+    return (
+        owner_doctor_access.practitioner_session_matches(gateway, view)
+        and staff_access.staff_allowed(gateway, "practitioner")
+        and staff_access.directory_company_scoped(gateway)
+        and next(_readable_docs(gateway.frappe, "Medical Department", view.user), None) is not None
+    )
+
+
 def lookup(gateway):
-    _gate(gateway)
-    _authority(gateway)
+    view = owner_doctor_access.practitioner_context(gateway)
     frappe = gateway.frappe
-    departments = []
-    for row in _readable_names(frappe, "Medical Department"):
-        doc = frappe.get_doc("Medical Department", row.name)
-        if frappe.has_permission("Medical Department", "read", doc=doc):
-            departments.append({"name": doc.name, "displayName": doc.department})
-    practitioners = []
-    for row in _readable_names(frappe, "Healthcare Practitioner", {"status": "Disabled"}):
-        doc = frappe.get_doc("Healthcare Practitioner", row.name)
-        if (frappe.has_permission("Healthcare Practitioner", "read", doc=doc)
-                and owner_doctor_profile.eligible_practitioner(doc)):
-            practitioners.append(owner_doctor_profile.present(doc))
+    try:
+        owner_doctor_profile.check_field_authority(frappe)
+        if not all(frappe.has_permission(doctype, "read", user=view.user) is True
+                   for doctype in ("Healthcare Practitioner", "Medical Department")):
+            gateway.deny()
+        departments = [
+            {"name": doc.name, "displayName": doc.department}
+            for doc in _readable_docs(frappe, "Medical Department", view.user)
+        ]
+        practitioners = [
+            owner_doctor_profile.present(doc) for doc in _readable_docs(
+                frappe, "Healthcare Practitioner", view.user, {"status": "Disabled"},
+            ) if owner_doctor_profile.eligible_practitioner(doc)
+        ]
+    except Exception:
+        gateway.deny()
+    gateway.strip_message_channels()
     return {"departments": departments, "practitioners": practitioners,
-            "canCreate": _can_create(frappe)}
+            "canCreate": bool(departments) and staff_access.safe_discovery_probe(
+                gateway, lambda: staff_access.staff_allowed(gateway, "practitioner"),
+            )}
 
 
 def create(gateway, body, csrf):
-    _gate(gateway, csrf, write=True)
-    _authority(gateway, write=True)
+    view = owner_doctor_access.practitioner_context(gateway, csrf, write=True)
+    if not staff_access.staff_allowed(gateway, "practitioner"):
+        gateway.deny()
     frappe = gateway.frappe
     try:
         first, last, department = owner_doctor_profile.validate_input(body)
     except ValueError:
         return gateway.respond_write(422, {"code": "VALIDATION"})
     try:
-        dept = frappe.get_doc("Medical Department", department)
-        if not frappe.has_permission("Medical Department", "read", doc=dept):
-            gateway.deny()
         display_name = f"{first} {last}" if last else first
         native_name = f"clinic-ui-draft-{uuid4()}"
         if frappe.db.exists("Healthcare Practitioner", native_name):
             return gateway.respond_write(409, {"code": "WRITE_UNCERTAIN"})
+        current = owner_doctor_access.practitioner_context(gateway, csrf, write=True)
+        if (
+            (current.user, current.sid) != (view.user, view.sid)
+            or not staff_access.staff_allowed(gateway, "practitioner", target=department)
+        ):
+            gateway.deny()
         doc = gateway.owner_doctor_create_draft({
             "doctype": "Healthcare Practitioner", "first_name": first, "last_name": last,
             "practitioner_name": display_name, "department": department,

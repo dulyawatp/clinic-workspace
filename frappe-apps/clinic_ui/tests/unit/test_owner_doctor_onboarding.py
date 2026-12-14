@@ -5,7 +5,7 @@ import unittest
 from unittest import mock
 
 from clinic_ui.endpoints import (
-    owner_doctor_finish, owner_doctor_hours, owner_doctor_invitation, owner_doctor_profile,
+    owner_doctor_finish, owner_doctor_hours, owner_doctor_invitation,
 )
 
 
@@ -24,11 +24,8 @@ class OwnerDoctorOnboardingTests(unittest.TestCase):
         gateway.frappe.DoesNotExistError = LookupError
         return gateway
 
-    def test_profile_and_hours_use_enrolled_owner_without_feature_switches(self):
+    def test_hours_use_enrolled_owner_without_feature_switches(self):
         gateway = self.gateway()
-        with mock.patch.object(owner_doctor_profile.owner_doctor_access, "owner_context") as context:
-            owner_doctor_profile._gate(gateway)
-        context.assert_called_once_with(gateway, None, False)
         with mock.patch.object(owner_doctor_hours.owner_doctor_access, "owner_context") as context, \
                 mock.patch.object(owner_doctor_hours.owner_doctor_access, "company", return_value="Clinic"):
             self.assertEqual(owner_doctor_hours._gate(gateway), "Clinic")

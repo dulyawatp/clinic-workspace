@@ -1,6 +1,8 @@
 """Shared authorization and native company scope for Owner doctor workflows."""
 
-from clinic_ui.endpoints import owner_staff
+from clinic_ui.core.policy import SUPPORTED_ROLE_CODES
+from clinic_ui.endpoints import owner_staff, production_read
+from clinic_ui.runtime import staff_access
 
 
 def owner_context(gateway, csrf=None, write=False):
@@ -9,6 +11,28 @@ def owner_context(gateway, csrf=None, write=False):
         gateway, csrf, write=write,
     )
     return settings, view, role_map
+
+
+def practitioner_session_matches(gateway, view):
+    native = getattr(gateway.frappe, "session", None)
+    return getattr(native, "user", None) == view.user and getattr(native, "sid", None) == view.sid
+
+
+def practitioner_context(gateway, csrf=None, *, write=False):
+    production = production_read.authorize_if_selected(
+        gateway, SUPPORTED_ROLE_CODES, strict_selection=True,
+    )
+    if production is None:
+        gateway.deny()
+    _, view, _ = production
+    if (
+        not practitioner_session_matches(gateway, view)
+        or (write and not gateway.csrf_token_valid(csrf))
+        or not gateway._staff_active_actor()
+        or not staff_access.directory_company_scoped(gateway)
+    ):
+        gateway.deny()
+    return view
 
 
 def company(gateway):

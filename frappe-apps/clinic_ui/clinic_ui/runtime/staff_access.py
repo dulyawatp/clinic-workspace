@@ -56,7 +56,7 @@ def safe_discovery_probe(gateway, probe):
 
 
 def directory_company_scoped(gateway):
-    """Allow unscoped User records only on a provably single-company site."""
+    """Allow unscoped records only on a provably single-company site."""
     try:
         frappe = gateway.frappe
         count = frappe.db.count("Company", {"is_group": 0})
@@ -222,13 +222,13 @@ def staff_allowed(gateway, action: str, *, target=None, fields=(), roles=()) -> 
             ):
                 return False
             if not (
-                frappe.has_permission("Healthcare Practitioner", ptype="read", user=actor)
-                and frappe.has_permission("Medical Department", ptype="read", user=actor)
-                and frappe.has_permission("Healthcare Practitioner", ptype="create", user=actor)
+                frappe.has_permission("Healthcare Practitioner", ptype="read", user=actor) is True
+                and frappe.has_permission("Medical Department", ptype="read", user=actor) is True
+                and frappe.has_permission("Healthcare Practitioner", ptype="create", user=actor) is True
             ):
                 return False
             owner_doctor_profile.check_field_authority(frappe, write=True)
-            return target is None or gateway.staff_target("Medical Department", target)
+            return target is None or gateway.staff_target("Medical Department", target) is True
 
         if action == "schedule":
             if (not isinstance(target, dict)

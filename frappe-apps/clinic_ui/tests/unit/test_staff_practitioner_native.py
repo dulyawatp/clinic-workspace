@@ -1,0 +1,227 @@
+from dataclasses import replace
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+
+from clinic_ui.core.epoch import session_epoch
+from clinic_ui.endpoints import owner_doctor_profile, session
+from clinic_ui.runtime.frappe_gateway import Gateway
+
+from .fake_gateway import SECRET
+from .test_staff_access import Meta, enroll_create, gateway, grant
+
+PRACTITIONER = "Healthcare Practitioner"
+DEPARTMENT = "Medical Department"
+BODY = {"firstName": "Ada", "lastName": "Narin", "department": "Dept-1"}
+
+
+@pytest.fixture
+def enrolled_practitioner(monkeypatch):
+    value = gateway(actor="delegate@example.test", roles=("Custom Staff Clerk",))
+    enroll_create(value, monkeypatch)
+    f = value.frappe
+    f.meta["Company"] = Meta({"is_group": ("Check", None)}, {("read", None): (0,)})
+    f.db.count = lambda doctype, filters: 1
+    f.db.rollback = Mock()
+    f.documents[("Company", "Clinic")] = {"name": "Clinic", "is_group": 0}
+    f.documents[(DEPARTMENT, "Dept-1")] = {"name": "Dept-1", "department": "General"}
+    draft = {"name": "Draft-1", "status": "Disabled", "user_id": "",
+             "show_in_portal": 0, "practitioner_name": "Available draft", "modified": "v1"}
+    f.documents[(PRACTITIONER, "Draft-1")] = draft
+    f.documents[(PRACTITIONER, "Linked")] = {**draft, "name": "Linked", "user_id": "linked"}
+    f.documents[(PRACTITIONER, "Enabled")] = {**draft, "name": "Enabled", "status": "Active"}
+    f.documents[(PRACTITIONER, "Portal")] = {**draft, "name": "Portal", "show_in_portal": 1}
+    f.documents[(PRACTITIONER, "Hidden")] = {**draft, "name": "Hidden"}
+    for doctype, name in (("Company", "Clinic"), (DEPARTMENT, None), (DEPARTMENT, "Dept-1"),
+                          (PRACTITIONER, None), (PRACTITIONER, "Draft-1"),
+                          (PRACTITIONER, "Linked"), (PRACTITIONER, "Enabled"),
+                          (PRACTITIONER, "Portal")):
+        grant(f, doctype, "read", doc=name)
+    grant(f, PRACTITIONER, "create")
+    get_doc = f.get_doc
+    f.inserts = []
+    f.lists = []
+
+    def native_list(doctype, filters=None, **kwargs):
+        assert doctype in {"Company", DEPARTMENT, PRACTITIONER}
+        f.lists.append(doctype)
+        return [
+            SimpleNamespace(name=name) for (dt, name), row in f.documents.items()
+            if dt == doctype and all(row.get(key) == val for key, val in (filters or {}).items())
+        ]
+
+    def native_doc(doctype, name=None):
+        if not isinstance(doctype, dict):
+            return get_doc(doctype, name)
+        doc = SimpleNamespace()
+
+        def insert(*, set_name):
+            doc.name = set_name
+            f.inserts.append((f.session.user, doctype))
+            f.documents[(PRACTITIONER, doc.name)] = {**doctype, "name": doc.name, "modified": "v2"}
+            grant(f, PRACTITIONER, "read", doc=doc.name)
+
+        doc.insert = insert
+        return doc
+
+    native_permission = f.has_permission
+
+    def has_permission(doctype, ptype="read", doc=None, **kwargs):
+        return native_permission(doctype, ptype, getattr(doc, "name", doc), **kwargs)
+
+    f.permissions.has_permission = f.has_permission = has_permission
+    f.get_list, f.get_doc = native_list, native_doc
+    return value
+
+
+def test_custom_non_manager_creates_only_disabled_unlinked_draft(enrolled_practitioner):
+    value = enrolled_practitioner
+    result = owner_doctor_profile.create(value, BODY, "csrf")
+    assert result["name"].startswith("clinic-ui-draft-")
+    assert result == {"name": result["name"], "displayName": "Ada Narin", "version": "v2"}
+    assert value.frappe.inserts == [("delegate@example.test", {
+        "doctype": PRACTITIONER, "first_name": "Ada", "last_name": "Narin",
+        "practitioner_name": "Ada Narin", "department": "Dept-1", "status": "Disabled",
+        "user_id": "", "show_in_portal": 0, "practitioner_schedules": [],
+    })]
+    assert not any(call[0] in {"User", "Has Role"} for call in value.frappe.calls)
+
+
+def test_read_only_lookup_remains_available_without_staff_or_create_permissions(enrolled_practitioner):
+    value = enrolled_practitioner
+    value.frappe.permission_rows.remove((PRACTITIONER, "create", None, None))
+    assert owner_doctor_profile.lookup(value) == {
+        "departments": [{"name": "Dept-1", "displayName": "General"}],
+        "practitioners": [{"name": "Draft-1", "displayName": "Available draft", "version": "v1"}],
+        "canCreate": False,
+    }
+    with pytest.raises(PermissionError):
+        owner_doctor_profile.create(value, BODY, "csrf")
+    assert value.frappe.inserts == []
+    assert not any(call[0] in {"User", "Has Role"} for call in value.frappe.calls)
+
+
+@pytest.mark.parametrize("failure", ["missing headers", "wrong epoch", "wrong cookie", "wrong sid",
+                                    "wrong actor", "wrong csrf", "stale roles", "no selected role",
+                                    "read field masked", "write field denied", "ambiguous company",
+                                    "department denied", "department revoked before insert",
+                                    "role revoked before insert"])
+def test_draft_creation_denies_before_insert(enrolled_practitioner, monkeypatch, failure):
+    value = enrolled_practitioner
+    f = value.frappe
+    request = f.local.request
+    csrf = "csrf"
+    if failure == "missing headers":
+        request.headers.clear()
+    elif failure == "wrong epoch":
+        request.headers["X-Clinic-Session-Epoch"] = "wrong"
+    elif failure == "wrong cookie":
+        request.cookies["sid"] = "wrong"
+    elif failure == "wrong sid":
+        view = replace(value.current_session, sid="other-sid")
+        monkeypatch.setattr(Gateway, "current_session", property(lambda _: view))
+        request.cookies["sid"] = view.sid
+        request.headers["X-Clinic-Session-Epoch"] = session_epoch(SECRET.encode(), value.site, view.sid)
+    elif failure == "wrong actor":
+        view = replace(value.current_session, user="other@example.test")
+        f.role_rows[view.user] = ["Custom Staff Clerk"]
+        monkeypatch.setattr(Gateway, "current_session", property(lambda _: view))
+    elif failure == "wrong csrf":
+        csrf = "wrong"
+    elif failure == "stale roles":
+        f.cached_roles[f.session.user] += ("Revoked Creator",)
+    elif failure == "no selected role":
+        f.role_rows[f.session.user] = []
+        f.cached_roles[f.session.user] = ("All", "Desk User")
+    elif failure == "read field masked":
+        f.meta[DEPARTMENT].masked.add("department")
+    elif failure == "write field denied":
+        f.meta[PRACTITIONER].access[("write", None)] = ()
+    elif failure == "ambiguous company":
+        f.db.count = lambda *args: 2  # Only one of two companies visible.
+    elif failure == "department denied":
+        f.permission_rows.remove((DEPARTMENT, "read", "Dept-1", None))
+    else:
+        def exists(*args):
+            if failure == "department revoked before insert":
+                f.permission_rows.remove((DEPARTMENT, "read", "Dept-1", None))
+            else:
+                f.role_rows[f.session.user] = []
+                f.cached_roles[f.session.user] = ("All", "Desk User")
+            return False
+        f.db.exists = exists
+    with pytest.raises(PermissionError):
+        owner_doctor_profile.create(value, BODY, csrf)
+    assert f.inserts == []
+
+
+@pytest.mark.parametrize("failure", ["stale roles", "read field masked", "ambiguous company"])
+def test_lookup_denies_before_practitioner_queries(enrolled_practitioner, failure):
+    value = enrolled_practitioner
+    f = value.frappe
+    if failure == "stale roles":
+        f.cached_roles[f.session.user] += ("Revoked Reader",)
+    elif failure == "read field masked":
+        f.meta[PRACTITIONER].masked.add("practitioner_name")
+    else:
+        f.db.count = lambda *args: 2
+    with pytest.raises(PermissionError):
+        owner_doctor_profile.lookup(value)
+    assert PRACTITIONER not in f.lists
+
+
+def test_native_readback_mismatch_rolls_back_without_diagnostics(enrolled_practitioner):
+    value = enrolled_practitioner
+    f = value.frappe
+    get_doc = f.get_doc
+
+    def wrong_readback(doctype, name=None):
+        doc = get_doc(doctype, name)
+        if doctype == PRACTITIONER:
+            doc.user_id = "private-user"
+            f.local.response["_server_messages"] = ["private-user"]
+        return doc
+
+    f.get_doc = wrong_readback
+    value.respond_write = lambda status, payload: (status, payload)
+    assert owner_doctor_profile.create(value, BODY, "csrf") == (409, {"code": "WRITE_UNCERTAIN"})
+    f.db.rollback.assert_called_once_with()
+    assert "_server_messages" not in f.local.response
+
+
+@pytest.mark.parametrize("availability", ["usable", "read only", "no usable department",
+                                         "ambiguous company", "stale roles", "legacy"])
+def test_bootstrap_practitioner_advertises_only_usable_action_silently(enrolled_practitioner, availability):
+    value = enrolled_practitioner
+    f = value.frappe
+    permission = f.has_permission
+
+    def native_permission(doctype, *args, **kwargs):
+        if doctype == PRACTITIONER:
+            f.local.response["_server_messages"] = ["private diagnostics"]
+        return permission(doctype, *args, **kwargs)
+
+    f.has_permission = native_permission
+    if availability == "read only":
+        f.permission_rows.remove((PRACTITIONER, "create", None, None))
+    elif availability == "no usable department":
+        f.permission_rows.remove((DEPARTMENT, "read", "Dept-1", None))
+    elif availability == "ambiguous company":
+        f.db.count = lambda *args: 2
+    elif availability == "stale roles":
+        f.cached_roles[f.session.user] += ("Revoked Creator",)
+    elif availability == "legacy":
+        value._site_config["clinic_ui_production_read_enabled"] = False
+        value._site_config.update({
+            "clinic_ui_enabled": True, "clinic_ui_synthetic_site": value.site,
+            "clinic_ui_role_map": {"REC": ["Custom Staff Clerk"]},
+            "clinic_ui_epoch_secret": SECRET, "clinic_ui_synthetic_patients": [],
+        })
+        f.local.request.headers.clear()
+    payload = session.bootstrap(value, workspace="REC")
+    assert payload.get("staffActions", []) == (["practitioner"] if availability == "usable" else [])
+    assert not {"practitioners", "departments", "staff"} & payload.keys()
+    assert "Dept-1" not in repr(payload) and "Draft-1" not in repr(payload)
+    assert "_server_messages" not in f.local.response
+    assert PRACTITIONER not in f.lists
