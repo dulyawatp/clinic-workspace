@@ -259,8 +259,8 @@ def test_create_discovery_does_not_need_directory_read_but_execution_needs_safe_
     )
 
     grant_user_create(value)
-    assert staff_allowed(value, "create", fields=CREATE_FIELDS, roles=("Clinic Reception",))
-    assert staff_allowed(value, "create", fields=CREATE_FIELDS, roles=("Clinic Cashier",))
+    assert not staff_allowed(value, "create", fields=CREATE_FIELDS, roles=("Clinic Reception",))
+    assert not staff_allowed(value, "create", fields=CREATE_FIELDS, roles=("Clinic Cashier",))
     assert not staff_allowed(
         value, "create", fields=CREATE_FIELDS,
         roles=("Clinic Reception", "Unreviewed Custom Role"),
@@ -279,12 +279,13 @@ def test_create_higher_level_fields_use_write_level_without_user_write_doctype_g
     f.meta["User"].access[("create", None)] = (0,)
     f.meta["User"].access[("write", None)] = (0, 1)
     f.meta["User"].access[("read", None)] = (0, 1)
-    assert staff_allowed(value, "create", fields=CREATE_FIELDS, roles=("Clinic Reception",))
+    assert value._staff_fields_authorized("User", "create", CREATE_FIELDS, user=f.session.user)
+    assert value._staff_create_fields_authorized("User", CREATE_FIELDS, user=f.session.user)
     f.meta["User"].access[("create", None)] = ()
-    assert not staff_allowed(value, "create", fields=CREATE_FIELDS, roles=("Clinic Reception",))
+    assert not value._staff_fields_authorized("User", "create", CREATE_FIELDS, user=f.session.user)
     f.meta["User"].access[("create", None)] = (0,)
     f.meta["User"].access[("write", None)] = ()
-    assert not staff_allowed(value, "create", fields=CREATE_FIELDS, roles=("Clinic Reception",))
+    assert not value._staff_create_fields_authorized("User", CREATE_FIELDS, user=f.session.user)
 
 
 def test_directory_requires_exact_safe_projection_and_child_role_read():
@@ -348,15 +349,50 @@ def test_fresh_role_revocation_denies_while_account_remains_enabled():
 
 
 def test_manager_admin_custom_and_owner_names_have_no_extra_authority():
-    result = []
-    for principal in ("Manager", "Administrator", "Custom Role", "Owner"):
+    for principal in ("Manager", "Clinic Admin", "Custom Role", "Owner", "System Manager"):
         actor = f"{principal.lower().replace(' ', '.')}@example.test"
         value = gateway(actor=actor, roles=(principal,))
         value.frappe.accounts[actor] = {"name": actor, "enabled": 1, "user_type": "System User"}
         value.frappe.documents[("User", actor)]["name"] = actor
+        assert not staff_allowed(value, "create")
+        assert not staff_allowed(value, "list", fields=DIRECTORY_FIELDS)
         grant(value.frappe, "User", "create")
-        result.append(staff_allowed(value, "create"))
-    assert result == [True, True, True, True]
+        assert staff_allowed(value, "create")
+        assert not staff_allowed(value, "list", fields=DIRECTORY_FIELDS)
+        grant(value.frappe, "User", "read")
+        grant(value.frappe, "Has Role", "read", parent_doctype="User")
+        assert staff_allowed(value, "list", fields=DIRECTORY_FIELDS)
+
+
+def test_builtin_administrator_and_guest_are_explicitly_excluded():
+    for actor in ("Administrator", "Guest"):
+        value = gateway(actor=actor, roles=("System Manager",))
+        value.frappe.cached_roles[actor] = ("System Manager", "All", "Desk User")
+        grant(value.frappe, "User", "create")
+        grant(value.frappe, "User", "read")
+        grant(value.frappe, "Has Role", "read", parent_doctype="User")
+        assert not value._staff_active_actor()
+        assert not staff_allowed(value, "list", fields=DIRECTORY_FIELDS)
+        assert not staff_allowed(value, "create")
+        if actor == "Administrator":
+            value.frappe.cached_roles[actor] += ("Role Catalog Entry",)
+            assert not staff_allowed(value, "list", fields=DIRECTORY_FIELDS)
+            value.frappe.get_roles = lambda user: (_ for _ in ()).throw(
+                AssertionError("Administrator roles must not be resolved")
+            )
+            assert not value._staff_active_actor()
+
+
+def test_missing_sid_disabled_actor_and_unknown_action_deny():
+    value = gateway()
+    grant(value.frappe, "User", "create")
+    assert staff_allowed(value, "create")
+    assert not staff_allowed(value, "unknown")
+    value.frappe.session.sid = ""
+    assert not staff_allowed(value, "create")
+    value.frappe.session.sid = "sid-1"
+    value.frappe.accounts[value.frappe.session.user]["enabled"] = 0
+    assert not staff_allowed(value, "create")
 
 
 def test_roles_fail_before_native_reads_and_privileged_targets_reject_with_control():
@@ -383,6 +419,12 @@ def test_practitioner_draft_and_schedule_staging_use_exact_native_create_checks(
         grant(value.frappe, doctype, ptype)
     assert staff_allowed(value, "practitioner")
     assert not staff_allowed(value, "practitioner", fields=("email",))
+    value.frappe.documents[("Medical Department", "D-1")] = {"name": "D-1"}
+    assert not staff_allowed(value, "practitioner", target="D-1")
+    grant(value.frappe, "Medical Department", "read", doc="D-1")
+    assert staff_allowed(value, "practitioner", target="D-1")
+    grant(value.frappe, "Medical Department", "read", doc="D-missing")
+    assert not staff_allowed(value, "practitioner", target="D-missing")
     practitioner = {
         "name": "P-1", "status": "Disabled", "user_id": None,
         "practitioner_schedules": [], "modified": "p1",

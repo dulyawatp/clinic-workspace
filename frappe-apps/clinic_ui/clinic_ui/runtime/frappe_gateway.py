@@ -3660,7 +3660,10 @@ class Gateway(OwnerAssignmentGatewayMixin):
         try:
             actor = self.frappe.session.user
             sid = self.frappe.session.sid
-            if not isinstance(actor, str) or not actor or actor == "Guest":
+            # Built-in principals are excluded by the Clinic staff policy;
+            # Administrator's native roles are the entire Role catalog rather
+            # than its stored Has Role rows.
+            if not isinstance(actor, str) or not actor or actor in ("Guest", "Administrator"):
                 return False
             if not isinstance(sid, str) or not sid:
                 return False

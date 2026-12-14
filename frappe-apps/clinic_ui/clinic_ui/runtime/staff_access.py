@@ -3,10 +3,6 @@
 _DIRECTORY_FIELDS = (
     "full_name", "enabled", "user_type", "role_profile_name", "roles",
 )
-_CREATE_FIELDS = (
-    "email", "first_name", "last_name", "enabled", "user_type",
-    "send_welcome_email", "roles",
-)
 _PROFILE_FIELDS = {"first_name", "last_name"}
 
 
@@ -42,42 +38,13 @@ def staff_allowed(gateway, action: str, *, target=None, fields=(), roles=()) -> 
             )
 
         if action == "create":
-            # Discovery is independent of listing. Execution requires the
-            # actual System User readback projection plus one safe role grant.
+            # Discovery is independent of listing. The verified native path
+            # does not establish caller authority to grant a specific role.
             if target is not None:
                 return False
             if not roles and not fields:
                 return frappe.has_permission("User", ptype="create", user=actor)
-            if (not isinstance(roles, (tuple, list)) or not roles
-                    or len(roles) != len(set(roles))
-                    or tuple(fields) != _CREATE_FIELDS):
-                return False
-            if not gateway.owner_staff_create_authorized(actor):
-                return False
-            if not gateway._staff_fields_authorized(
-                "User", "create", _CREATE_FIELDS, user=actor
-            ) or not gateway._staff_create_fields_authorized(
-                "User", _CREATE_FIELDS, user=actor
-            ) or not gateway._staff_create_fields_authorized(
-                "Has Role", ("role",), user=actor, parenttype="User"
-            ):
-                return False
-            role_map = gateway._staff_role_map()
-            if role_map is None:
-                return False
-            generic_choices = gateway.owner_role_choices(role_map, create=True)
-            if generic_choices is None:
-                return False
-            if roles == ("Clinic Cashier",) or roles == ["Clinic Cashier"]:
-                return (
-                    gateway.owner_staff_cashier_assignment_allowed(
-                        roles, strict_roles=("Clinic Cashier",)
-                    )
-                    and gateway.owner_cashier_create_role(role_map) == "Clinic Cashier"
-                )
-            return bool(roles) and all(
-                isinstance(role, str) and role in generic_choices for role in roles
-            )
+            return False
 
         if action == "edit":
             if (not isinstance(target, str) or not target
@@ -99,7 +66,9 @@ def staff_allowed(gateway, action: str, *, target=None, fields=(), roles=()) -> 
         from clinic_ui.core import doctor_hours, owner_doctor_profile
 
         if action == "practitioner":
-            if target is not None or fields or roles:
+            if fields or roles or (
+                target is not None and (not isinstance(target, str) or not target)
+            ):
                 return False
             if not (
                 frappe.has_permission("Healthcare Practitioner", ptype="read", user=actor)
@@ -108,7 +77,7 @@ def staff_allowed(gateway, action: str, *, target=None, fields=(), roles=()) -> 
             ):
                 return False
             owner_doctor_profile.check_field_authority(frappe, write=True)
-            return True
+            return target is None or gateway.staff_target("Medical Department", target)
 
         if action == "schedule":
             if (not isinstance(target, dict)
