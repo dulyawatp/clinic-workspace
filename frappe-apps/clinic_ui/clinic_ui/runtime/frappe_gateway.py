@@ -1110,6 +1110,9 @@ class Gateway(OwnerAssignmentGatewayMixin):
         if published.name != expected_name or published.schedule_name != expected_name:
             raise ValueError("Native schedule name mismatch")
 
+    def owner_doctor_finish_save_practitioner(self, practitioner):
+        practitioner.save()
+
     def owner_doctor_invitation_native(self):
         import hashlib
         import inspect

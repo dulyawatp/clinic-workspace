@@ -129,6 +129,9 @@ def lane(request, monkeypatch):
     gateway.owner_doctor_finish_publish.side_effect = (
         lambda *args: Gateway.owner_doctor_finish_publish(gateway, *args)
     )
+    gateway.owner_doctor_finish_save_practitioner.side_effect = (
+        lambda practitioner: Gateway.owner_doctor_finish_save_practitioner(gateway, practitioner)
+    )
     frappe.get_doc_hooks.return_value = {}
     frappe.cache_manager.get_doctype_map.return_value = []
     frappe.client_cache.get_value.return_value = None
@@ -178,6 +181,7 @@ def test_finish_with_readable_department(lane):
         lane.prepared.insert.assert_called_once_with()
         lane.prepared._set_defaults.assert_called_once_with()
     assert lane.doc.other_children == [other_child]
+    lane.gateway.owner_doctor_finish_save_practitioner.assert_called_once_with(lane.doc)
     lane.doc.save.assert_called_once_with()
     lane.gateway.commit.assert_called_once()
 

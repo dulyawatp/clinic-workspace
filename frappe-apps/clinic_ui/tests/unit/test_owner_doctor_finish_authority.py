@@ -175,6 +175,7 @@ class DoctorFinishMutationTests(unittest.TestCase):
             patch.start()
             self.addCleanup(patch.stop)
         self.gateway.owner_doctor_finish_propose.side_effect = self.propose
+        self.gateway.owner_doctor_finish_save_practitioner.side_effect = lambda practitioner: practitioner.save()
 
     def get_doc(self, kind, *args, **kwargs):
         if isinstance(kind, dict):

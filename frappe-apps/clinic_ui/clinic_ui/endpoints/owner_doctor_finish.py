@@ -405,7 +405,7 @@ def finish(gateway, body, csrf):
             raise ValueError("Native User name mismatch")
         if not reuse:
             gateway.owner_doctor_finish_publish(published, published_name)
-        doc.save()
+        gateway.owner_doctor_finish_save_practitioner(doc)
         after = frappe.get_doc("Healthcare Practitioner", doc.name, for_update=True)
         after.check_permission("read")
         actual = doctor_hours.exact_doc(frappe, "Practitioner Schedule", published_name, lock=True)

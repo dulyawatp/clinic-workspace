@@ -79,6 +79,9 @@ class ReuseFinishTests(unittest.TestCase):
         self.addCleanup(self.prepare.stop)
         self.addCleanup(self.normalized.stop)
         self.gateway.owner_doctor_finish_propose.side_effect = self.propose
+        self.gateway.owner_doctor_finish_save_practitioner.side_effect = (
+            lambda practitioner: Gateway.owner_doctor_finish_save_practitioner(self.gateway, practitioner)
+        )
 
     def get_doc(self, kind, *args, **kwargs):
         if isinstance(kind, dict):
