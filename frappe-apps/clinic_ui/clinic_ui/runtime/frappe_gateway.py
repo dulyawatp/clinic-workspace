@@ -12130,16 +12130,20 @@ class Gateway(OwnerAssignmentGatewayMixin):
                     self, practitioner_link, actor=actor, sid=sid, email=email, roles=roles,
                 )
                 transaction.begin()
-            values = {
-                "doctype": "User", "email": email,
-                "first_name": body["firstName"].strip(),
-                "last_name": body["lastName"].strip(),
-                "enabled": 1, "user_type": "System User", "send_welcome_email": 0,
-                "roles": [{"role": role} for role in sorted(roles)],
-            }
-            if link:
-                values["__islocal"] = True
-            doc = self.frappe.get_doc(values)
+            first_name, last_name = body["firstName"].strip(), body["lastName"].strip()
+
+            def new_user_proposal():
+                values = {
+                    "doctype": "User", "email": email,
+                    "first_name": first_name, "last_name": last_name,
+                    "enabled": 1, "user_type": "System User", "send_welcome_email": 0,
+                    "roles": [{"role": role} for role in sorted(roles)],
+                }
+                if link:
+                    values["__islocal"] = True
+                return self.frappe.get_doc(values)
+
+            doc = new_user_proposal()
             doc.check_permission("create")
             require_authority()
             if self.frappe.db.exists("User", email):
@@ -12163,15 +12167,13 @@ class Gateway(OwnerAssignmentGatewayMixin):
             if not staff_creation_current(self, connection, actor, roles):
                 self.deny()
             if transaction is not None:
-                link.require_user_proposal(self.frappe, doc, email, roles)
                 link.require_insert_naming(self.frappe, "User")
                 link.require_grant_scope(self.frappe)
-            require_authority()
+                transaction.prepare(doc, require_authority)
+            else:
+                require_authority()
             if self.frappe.db._conn is not connection:
                 self.deny()
-            if transaction is not None:
-                doc.check_permission("create")
-                transaction.prepare()
         except Exception as exc:
             if link:
                 try:
@@ -12198,7 +12200,7 @@ class Gateway(OwnerAssignmentGatewayMixin):
                     return veto(409, "EMAIL_IN_USE")
                 return veto(409, "WRITE_UNCERTAIN")
             if transaction is not None:
-                result = transaction.save_and_confirm(doc, require_authority)
+                result = transaction.save_and_confirm(doc, new_user_proposal, require_authority)
             else:
                 after, persisted_roles = self.owner_role_readback(email)
                 if not self.owner_staff_creation_matches(

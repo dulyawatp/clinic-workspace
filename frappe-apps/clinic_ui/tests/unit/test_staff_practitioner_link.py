@@ -188,6 +188,7 @@ def freshness(lane, monkeypatch):
     frappe.get_doc.side_effect = load
     frappe.get_doc.reset_mock()
     lane.calls.clear()
+    real_user_permissions_current = runtime._user_permissions_current
     checks = {name: Mock(return_value=True) for name in (
         "_staff_permissions_current", "_share_evidence", "_user_permissions_current",
         "_company_scope_current",
@@ -196,7 +197,7 @@ def freshness(lane, monkeypatch):
         monkeypatch.setattr(runtime, name, check)
     yield Doc(lane=lane, gateway=gateway, connection=connection, cursor=cursor,
               targets=targets, baseline=baseline, company_snapshot=company_snapshot,
-              field_calls=field_calls, **checks)
+              field_calls=field_calls, real_user_permissions_current=real_user_permissions_current, **checks)
     assert all(call.args[0].startswith("SELECT ") for call in cursor.execute.call_args_list)
     connection.commit.assert_not_called()
     connection.rollback.assert_not_called()
@@ -239,7 +240,7 @@ def transaction(freshness, monkeypatch):
 
     events = []
     state = Doc(f=f, gateway=gateway, events=events, user=None, grant=None,
-                failure=None, token=None, body={
+                failure=None, token=None, domain=None, body={
                     "email": EMAIL, "firstName": "New", "lastName": "Clinician",
                     "roles": ["Attending Clinician"],
                 })
@@ -259,7 +260,14 @@ def transaction(freshness, monkeypatch):
 
     def get_meta(dt):
         if dt in ("User", "Has Role", "Role"):
-            return Doc(autoname=None, issingle=0, is_virtual=0, fields=[])
+            fields = {
+                "User": [Doc(fieldname="roles", fieldtype="Table", options="Has Role")],
+                "Has Role": [Doc(fieldname="role", fieldtype="Link", options="Role")],
+                "Role": [],
+            }[dt]
+            return Doc(autoname=None, issingle=0, is_virtual=0, fields=fields,
+                       get_table_fields=lambda **_: [f for f in fields if f.fieldtype == "Table"],
+                       is_nested_set=lambda: False)
         result = meta(dt)
         fields = list(result.fields.values())
         if dt == PRACTITIONER:
@@ -271,9 +279,13 @@ def transaction(freshness, monkeypatch):
 
     f.get_meta.side_effect = get_meta
 
-    def permission(dt, name, action):
-        events.append(("native", dt, name, action))
-        if state.failure == "grant read" and dt == GRANT and action == "read":
+    def permission(doc, action):
+        events.append(("native", doc.doctype, doc.name, action))
+        if doc.doctype == "User" and action == "create":
+            events.append(("create proposal", doc.is_new(), doc.name, bool(state.user)))
+            if state.user and state.failure == "midflight native create":
+                raise PermissionError("native detail")
+        if state.failure == "grant read" and doc.doctype == GRANT and action == "read":
             raise PermissionError("native detail")
 
     def make_doc(values):
@@ -283,7 +295,7 @@ def transaction(freshness, monkeypatch):
             key: [entry.as_dict() for entry in value] if isinstance(value, list) else deepcopy(value)
             for key, value in vars(doc).items() if key != "flags" and not callable(value)
         }
-        doc.check_permission = lambda action: permission(doc.doctype, doc.name, action)
+        doc.check_permission = lambda action: permission(doc, action)
         doc.is_new = lambda: doc.name is None
         return doc
 
@@ -368,7 +380,8 @@ def transaction(freshness, monkeypatch):
             doc.insert = lambda: insert(doc)
             return doc
         if (dt, name) == ("Role", "Attending Clinician"):
-            return make_doc(dict(doctype=dt, name=name, disabled=0, desk_access=1, flags={}))
+            return make_doc(dict(doctype=dt, name=name, disabled=0, desk_access=1, is_custom=1,
+                                 restrict_to_domain=state.domain, flags={}))
         if (dt, name) == (PRACTITIONER, NAME):
             source = state.persisted
             values = {key: val for key, val in vars(source).items() if not callable(val)}
@@ -449,6 +462,13 @@ def transaction(freshness, monkeypatch):
                 raw *= 257
             if state.user and state.failure == "raw role identity":
                 raw[-1]["name"] = "different-role-row"
+        elif "FROM `tabRole`" in query:
+            raw = [dict(name="Attending Clinician", disabled=0, desk_access=1, is_custom=1,
+                        restrict_to_domain=state.domain)]
+        elif "FROM `tabHas Domain`" in query:
+            raw = [] if state.failure == "inactive domain" or (
+                state.user and state.failure == "domain drift"
+            ) else [dict(parent="Domain Settings", domain="Clinic Domain")]
         else:
             if query.startswith("SELECT name, parent"):
                 cursor.description = [(key,) for key in (
@@ -456,9 +476,52 @@ def transaction(freshness, monkeypatch):
                 )]
             cursor.fetchall.side_effect = select_attachments
             return
-        cursor.description = [(key,) for key in raw[0]]
+        cursor.description = [(key,) for key in raw[0]] if raw else []
         cursor.fetchall.side_effect = lambda: [tuple(row.values()) for row in raw]
 
+    def rule(value, *, scope="User"):
+        return dict(allow="Role", for_value=value, applicable_for=scope, is_default=0, hide_descendants=0)
+
+    def actor_rules(*args):
+        events.append(("permission evidence", bool(state.user)))
+        if state.failure == "User scoped allowed":
+            current = [rule("Attending Clinician")]
+            return current, current
+        if state.failure == "unrelated scoped rule":
+            return [], [rule("Other Role", scope="Sales Invoice")]
+        if state.failure == "role permission snapshot" or (
+            state.user and state.failure == "midflight role permission snapshot"
+        ):
+            return [], [rule("Other Role")]
+        if state.failure == "role permission cache" or (
+            state.user and state.failure == "midflight role permission cache"
+        ):
+            current = [rule("Other Role")]
+            return current, current
+        if state.failure == "Role scoped permission cache":
+            current = [rule("Other Role", scope="Role")]
+            return current, current
+        return [], []
+
+    def current_cache(actor):
+        assert actor == ACTOR
+        if state.failure == "User scoped allowed":
+            return {"Role": [{"doc": "Attending Clinician", "applicable_for": "User"}]}
+        return {}
+
+    f.permissions = Doc(get_user_permissions=current_cache)
+    f.get_active_domains = lambda: ["", "Clinic Domain"]
+
+    def native_practitioner_permission(target, doc):
+        if target[:2] == (GRANT, "create"):
+            events.append(("grant create", bool(state.user)))
+            if state.user and state.failure == "midflight native grant":
+                raise PermissionError("native detail")
+
+    freshness.lane.permission_side_effect = native_practitioner_permission
+    monkeypatch.setattr(evidence, "_user_permissions_current", freshness.real_user_permissions_current)
+    monkeypatch.setattr(evidence, "_paired_rows", actor_rules)
+    monkeypatch.setattr(evidence, "_lock_index", lambda cursor, table, field: f"`{field}`")
     f.get_doc.side_effect = get_doc
     cursor.execute.side_effect = cursor_sql
     original_db = f.db
@@ -509,6 +572,33 @@ def test_create_link_reads_bounded_current_full_target_role_range(transaction, f
         assert params == ("User", EMAIL)
 
 
+@pytest.mark.parametrize("rules", ["User scoped allowed", "unrelated scoped rule"])
+def test_user_scopes_allow_clean_target_then_recheck_native_create(transaction, freshness, rules):
+    transaction.failure = rules
+    transaction.persisted.practitioner_schedules.clear()
+    assert create_link(transaction) == {"userId": EMAIL, "practitionerId": NAME}
+    events = transaction.events
+    for midflight in (False, True):
+        authority = [i for i, event in enumerate(events)
+                     if event == ("create proposal", True, None, midflight)]
+        assert any(events.index(("permission evidence", midflight)) < i for i in authority)
+        assert ("grant create", midflight) in events[events.index(("permission evidence", midflight)) + 1:]
+    assert {("User", EMAIL), ("Role", "Attending Clinician")} <= {
+        call.args[-2:] for call in freshness._share_evidence.call_args_list
+    }
+    assert {"User", "Role"} <= set(freshness._staff_permissions_current.call_args.args[3])
+    assert not any(key[0] in (SCHEDULE, UNIT) for key, _, _ in freshness.lane.calls)
+    assert not any("FROM `tabHas Domain`" in call.args[0] for call in freshness.cursor.execute.call_args_list)
+
+
+def test_restricted_candidate_active_domain_allows_both_mutations(transaction, freshness):
+    transaction.domain = "Clinic Domain"
+    assert create_link(transaction) == {"userId": EMAIL, "practitionerId": NAME}
+    ranges = [call.args[1] for call in freshness.cursor.execute.call_args_list
+              if "FROM `tabHas Domain`" in call.args[0]]
+    assert ranges == [("Domain Settings",)] * 2
+
+
 def test_create_link_body_cannot_request_link(transaction):
     transaction.body.update(practitionerId=NAME, practitionerVersion=VERSION)
     transaction.gateway.owner_staff_create(transaction.body, ACTOR, sid="session")
@@ -530,6 +620,7 @@ def test_create_link_fails_closed_without_exact_deployment_qualification(transac
     "default attachment", "grant attachment",
     "orphan raw role", "ambiguous raw parenttype", "ambiguous raw parent", "overfull raw roles",
     "password default", "role profile default", "role profile table default", "non-new user proposal",
+    "role permission snapshot", "role permission cache", "Role scoped permission cache", "inactive domain",
 ])
 def test_create_link_vetoes_before_native_insert(transaction, freshness, failure):
     transaction.failure = failure
@@ -543,6 +634,8 @@ def test_create_link_vetoes_before_native_insert(transaction, freshness, failure
         transaction.persisted.image = "/files/photo"
     if failure == "cached naming":
         transaction.f.client_cache.get_value = lambda key: ["rule"] if key.endswith("::User Permission") else None
+    if failure == "inactive domain":
+        transaction.domain = "Clinic Domain"
     with pytest.raises(PermissionError):
         create_link(transaction, version="stale" if failure == "stale" else VERSION)
     assert not {"insert", "save", "commit"}.intersection(e for e in transaction.events if isinstance(e, str))
@@ -556,9 +649,14 @@ def test_create_link_vetoes_before_native_insert(transaction, freshness, failure
     "mapping drift", "authority drift", "late role drift", "grant read", "grant fields", "missing grant",
     "child drift", "profile drift", "raw parent drift", "raw child drift", "grant naming drift",
     "midflight raw role", "late raw role", "raw role identity",
+    "midflight role permission snapshot", "midflight role permission cache", "midflight native create",
+    "midflight native grant",
+    "domain drift",
 ])
 def test_create_link_rolls_back_once_instead_of_retrying(transaction, failure):
     transaction.failure = failure
+    if failure == "domain drift":
+        transaction.domain = "Clinic Domain"
     assert create_link(transaction) == {"code": "EMAIL_IN_USE" if failure == "duplicate" else "WRITE_UNCERTAIN"}
     assert transaction.events.count("insert") == 1
     assert transaction.events.count("rollback") == 1

@@ -249,7 +249,7 @@ class PractitionerLinkTransaction:
             raise self.frappe.PermissionError
         require_practitioner_link_current(
             self.gateway, self.proposal, actor=self.actor, sid=self.sid,
-            connection=self.connection, company=self.company,
+            connection=self.connection, company=self.company, user_scope=(self.email, self.roles[0]),
         )
         if not staff_creation_freshness.practitioner_link_empty_current(
             self.frappe, self.connection, self.actor, self.sid, email=self.email,
@@ -278,7 +278,12 @@ class PractitionerLinkTransaction:
         _require_no_attachment_effect(self.frappe, self.proposal)
         return state
 
-    def prepare(self):
+    def _require_user_create(self, user, require_authority):
+        require_authority()
+        require_user_proposal(self.frappe, user, self.email, self.roles)
+        user.check_permission("create")
+
+    def prepare(self, user, require_authority):
         self.company = staff_access.single_company(self.gateway)
         if not _identifier(self.company):
             raise self.frappe.PermissionError
@@ -287,6 +292,7 @@ class PractitionerLinkTransaction:
             self.frappe, name, version, self.email, actor=self.actor, sid=self.sid,
         )
         self._scope_and_empty()
+        self._require_user_create(user, require_authority)
         if not staff_creation_freshness.practitioner_link_user_roles_current(
             self.frappe, self.connection, self.actor, self.sid, email=self.email,
         ):
@@ -350,7 +356,7 @@ class PractitionerLinkTransaction:
         ):
             raise f.PermissionError
 
-    def save_and_confirm(self, inserted, require_authority):
+    def save_and_confirm(self, inserted, new_user_proposal, require_authority):
         self._fence(renew=True)
         if inserted.name != self.email or inserted.email != self.email:
             raise self.frappe.PermissionError
@@ -358,9 +364,9 @@ class PractitionerLinkTransaction:
             self.gateway, self.connection, self.actor, self.roles,
         ):
             raise self.frappe.PermissionError
-        require_authority()
-        self._read_user()
         self._scope_and_empty()
+        self._require_user_create(new_user_proposal(), require_authority)
+        self._read_user()
         require_grant_scope(self.frappe)
         if self._unlinked_state() != self.baseline:
             raise self.frappe.PermissionError
@@ -500,7 +506,7 @@ def _attachments(frappe, doc):
     return tuple(tuples.values())
 
 
-def require_practitioner_link_current(gateway, doc, *, actor, sid, connection, company):
+def require_practitioner_link_current(gateway, doc, *, actor, sid, connection, company, user_scope=None):
     """Veto linking unless the caller's exact preflight instance is in scope.
 
     Call on the same writer transaction, before any mutation. Caller supplies
@@ -551,7 +557,8 @@ def require_practitioner_link_current(gateway, doc, *, actor, sid, connection, c
     # Take the current exact row before the topology share lock; no lock upgrade.
     company_doc = doctor_hours.exact_doc(frappe, "Company", company, lock=True)
     if not staff_creation_freshness.practitioner_link_current(
-        gateway, connection, actor, sid, targets=targets, company=company, attached=bool(attachments),
+        gateway, connection, actor, sid, targets=targets, company=company,
+        attached=bool(attachments), user_scope=user_scope,
     ):
         raise frappe.PermissionError
 

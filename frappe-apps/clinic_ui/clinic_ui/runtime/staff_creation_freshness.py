@@ -1314,10 +1314,13 @@ def practitioner_link_attachment_rows(connection, practitioner):
         cursor.close()
 
 
-def practitioner_link_current(gateway, connection, actor, sid, *, targets, company, attached):
+def practitioner_link_current(gateway, connection, actor, sid, *, targets, company, attached, user_scope=None):
     """Corroborate scoped native decisions; never grant authority."""
     frappe = gateway.frappe
     try:
+        if user_scope is not None:
+            email, role = user_scope
+            targets = (*targets, ("User", email), ("Role", role))
         parents = tuple(dict.fromkeys((*[doctype for doctype, _ in targets], "User Permission")))
         if not _link_writer_matches(frappe, connection, actor, sid) or not _staff_permissions_current(
             gateway, connection, actor, parents,
@@ -1326,9 +1329,22 @@ def practitioner_link_current(gateway, connection, actor, sid, *, targets, compa
         cursor = connection.cursor()
         try:
             _require_repeatable_read_transaction(cursor)
+            if user_scope is not None:
+                candidate = _lock_exact_role_rows(cursor, TABLES[2], (role,), _ROLE_FIELDS)
+                if candidate is None or not _native_role_rows_match(frappe, candidate):
+                    return False
+                domain = candidate[role]["restrict_to_domain"]
+                if domain not in (None, "") and (
+                    not is_valid_text(domain, 140) or domain != domain.strip()
+                    or not _active_role_domains_current(frappe, cursor, {domain})
+                ):
+                    return False
             omit = None if attached else ("Healthcare Practitioner", "practitioner_schedules")
             scopes = {parent: _permission_doctypes(frappe, (parent,), omit_table=omit)
                       for parent in parents}
+            if user_scope is not None and "Role" not in scopes["User"]:
+                # Native evaluates Has Role.role under User's permission scope.
+                return False
             return (
                 all(_share_evidence(cursor, actor, doctype, name) for doctype, name in targets)
                 and _user_permissions_current(
