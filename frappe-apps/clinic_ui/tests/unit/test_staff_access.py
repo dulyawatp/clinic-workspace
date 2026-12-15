@@ -3079,6 +3079,57 @@ def profile_read(enrolled_role_edit):
     grant(f, "User", "write")
     record = f.documents[("User", target)]
     record.update(first_name="ชื่อ", last_name="Surname")
+    get_doc, has_permission = f.get_doc, f.has_permission
+    f.profile_documents = []
+    f.profile_company_document = None
+    f.profile_user_checks = []
+    f.profile_company_checks = []
+    f.profile_share_only = False
+
+    def fetch(doctype, name, **kwargs):
+        doc = get_doc(doctype, name, **kwargs)
+        if doctype == "User":
+            assert name == target and not kwargs
+            f.profile_documents.append(doc)
+
+            def check_permission(ptype="read", permlevel=None):
+                if not permissions_has_permission("User", ptype, doc):
+                    raise PermissionError("native document permission denied")
+
+            doc.check_permission = check_permission
+        elif doctype == "Company":
+            f.profile_company_document = doc
+        return doc
+
+    def permissions_has_permission(doctype, ptype="read", doc=None, user=None, *,
+                                   parent_doctype=None, print_logs=True, debug=False,
+                                   ignore_share_permissions=False):
+        if doctype == "Company":
+            assert ptype == "read" and doc is f.profile_company_document and doc.name == "Clinic"
+            assert user == f.session.user and print_logs is False
+            f.profile_company_checks.append(doc)
+        elif doctype == "User" and doc is not None:
+            assert doc is f.profile_documents[0]
+            if not print_logs:
+                assert user == f.session.user
+                f.profile_user_checks.append((ptype, ignore_share_permissions))
+            if f.profile_share_only and ignore_share_permissions:
+                # Native checks can populate permission logs even without printing.
+                f.local.flags.has_permission_check_logs.append(target)
+                f.local.response["_server_messages"] = target
+                return False
+        return has_permission(doctype, ptype, doc=doc, user=user, parent_doctype=parent_doctype)
+
+    def public_has_permission(doctype=None, ptype="read", doc=None, user=None, throw=False, *,
+                              parent_doctype=None, debug=False, ignore_share_permissions=False):
+        return permissions_has_permission(
+            doctype, ptype, doc=doc, user=user, parent_doctype=parent_doctype,
+            print_logs=throw, debug=debug, ignore_share_permissions=ignore_share_permissions,
+        )
+
+    f.get_doc = fetch
+    f.has_permission = public_has_permission
+    f.permissions.has_permission = permissions_has_permission
     return value, target, record, events
 
 
@@ -3087,37 +3138,38 @@ def test_profile_options_exact_projection_without_list_or_role_write(profile_rea
     value, target, record, events = profile_read
     f = value.frappe
     record["last_name"] = surname
-    fetched, checked = [], []
-    get_doc, has_permission = f.get_doc, f.has_permission
-
-    def fetch(doctype, name, **kwargs):
-        doc = get_doc(doctype, name, **kwargs)
-        if doctype == "User":
-            assert name == target and not kwargs
-            fetched.append(doc)
-        return doc
-
-    def check(doctype, ptype="read", doc=None, **kwargs):
-        if doctype == "User" and "ignore_share_permissions" in kwargs:
-            assert kwargs["user"] == f.session.user and kwargs["ignore_share_permissions"] is True
-            assert doc is fetched[0]
-            checked.append(ptype)
-        return has_permission(doctype, ptype, doc=doc, **kwargs)
-
-    f.get_doc, f.has_permission = fetch, check
     assert not staff_allowed(value, "list", fields=DIRECTORY_FIELDS)
     assert ("Has Role", "write", None, "User") not in f.permission_rows
     assert owner_staff.profile_options(value, target) == {
         "userId": target, "firstName": "ชื่อ", "lastName": surname or "", "version": "target-v1",
     }
-    assert len(fetched) == 1
-    assert set(checked) == {"read", "write"}
+    assert len(f.profile_documents) == 1
+    assert len(f.profile_company_checks) == 1
+    assert f.profile_user_checks == [("read", True), ("write", True)]
+    assert events == []
+
+
+def test_profile_options_rejects_share_only_without_leaking_diagnostics(profile_read):
+    value, _, _, events = profile_read
+    f = value.frappe
+    f.profile_share_only = True
+    f.local.flags = SimpleNamespace(has_permission_check_logs=[])
+
+    with pytest.raises(PermissionError) as denied:
+        owner_staff.profile_options(value, "peer@example.test")
+    with pytest.raises(PermissionError) as missing:
+        owner_staff.profile_options(value, "missing@example.test")
+
+    assert denied.value.args == missing.value.args
+    assert f.profile_user_checks == [("read", True)]
+    assert f.local.flags.has_permission_check_logs == []
+    assert "_server_messages" not in f.local.response
     assert events == []
 
 
 @pytest.mark.parametrize("issue", [
     "name_read", "surname_write", "name_mask", "version_mask", "child_read",
-    "exact_read", "exact_write", "shared_only", "unknown", "self", "builtin",
+    "exact_read", "exact_write", "unknown", "self", "builtin",
     "alias", "email_alias", "wrong_doctype", "profile", "protected", "role_effect",
     "malformed_name", "malformed_surname", "malformed_version",
     "missing_actor", "missing_sid", "company", "workspace", "legacy",
@@ -3139,16 +3191,6 @@ def test_profile_options_denies_without_disclosing_target(profile_read, issue):
         f.meta["Has Role"].fields["role"].permlevel = 2
     elif issue in {"exact_read", "exact_write"}:
         f.permission_rows.remove(("User", issue.split("_")[1], target, None))
-    elif issue == "shared_only":
-        native_permission = f.has_permission
-
-        def check(doctype, ptype="read", doc=None, **kwargs):
-            if doctype == "User" and getattr(doc, "name", None) == target:
-                if kwargs.get("ignore_share_permissions"):
-                    return False
-            return native_permission(doctype, ptype, doc=doc, **kwargs)
-
-        f.has_permission = check
     elif issue == "unknown":
         target = "unknown@example.test"
     elif issue == "self":

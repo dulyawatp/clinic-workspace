@@ -4013,7 +4013,7 @@ class Gateway(OwnerAssignmentGatewayMixin):
                 doc.check_permission(permission)
                 if exact and self.frappe.has_permission(
                     "User", ptype=permission, user=actor, doc=doc,
-                    ignore_share_permissions=True, print_logs=False,
+                    ignore_share_permissions=True, throw=False,
                 ) is not True:
                     return False
             roles = [row.role for row in doc.roles or ()]
