@@ -14,7 +14,7 @@ _PHONE = "tabContact Phone"
 _LINK = "tabDynamic Link"
 _CONTACT_FIELDS = (
     "name, creation, modified, email_id, user, is_primary_contact, "
-    "pulled_from_google_contacts, sync_with_google_contacts, google_contacts, google_contacts_id"
+    "pulled_from_google_contacts, sync_with_google_contacts, google_contacts, google_contacts_id, docstatus"
 )
 _CHILD_FIELDS = "name, creation, modified, parent, parenttype, parentfield, idx"
 _EMAIL_FIELDS = _CHILD_FIELDS + ", email_id, is_primary"
@@ -143,15 +143,17 @@ class _Mapping:
         contact = discovered[0][3]
         primary_index = self._index(_CONTACT, "name")
         parent = self._pair(
-            _CONTACT, primary_index, _CONTACT_FIELDS, " WHERE name = %s", (contact,), 10, cap=1,
+            _CONTACT, primary_index, _CONTACT_FIELDS, " WHERE name = %s", (contact,), 11, cap=1,
         )
         _require(len(parent) == 1)
-        name, created, revision, parent_email, linked_user, primary, pulled, sync, google, google_id = parent[0]
+        (
+            name, created, revision, parent_email, linked_user, primary, pulled, sync, google, google_id, status,
+        ) = parent[0]
         _require(
             all(_present_text(value) for value in (name, parent_email, linked_user))
             and (name, parent_email, linked_user) == (contact, email, user)
             and _clock(created) and _clock(revision)
-            and all(type(flag) is int and flag == 0 for flag in (primary, pulled, sync))
+            and all(type(value) is int and value == 0 for value in (primary, pulled, sync, status))
             and all(value is None or (type(value) is str and not value) for value in (google, google_id))
         )
 

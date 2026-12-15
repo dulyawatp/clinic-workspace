@@ -30,6 +30,7 @@ def mapped(transaction, monkeypatch):
     cursor = SimpleNamespace()
     db._cursor = cursor
     state.mapping_fault = None
+    state.contact_docstatus = 0
     state.token_inputs = []
 
     def tokens(writer, sql_cursor, identity):
@@ -81,12 +82,13 @@ def mapped(transaction, monkeypatch):
             assert index == "FORCE INDEX (`PRIMARY`) WHERE name = %s" and params[:-1] == (_CONTACT,)
             assert fields == (
                 "SELECT name, creation, modified, email_id, user, is_primary_contact, "
-                "pulled_from_google_contacts, sync_with_google_contacts, google_contacts, google_contacts_id"
+                "pulled_from_google_contacts, sync_with_google_contacts, google_contacts, google_contacts_id, docstatus"
             )
             revision = _BEFORE if fault == "final Contact revision" and state.saved else _REV
             created = _BEFORE if fault == "Contact incarnation" and state.locks else _CREATED
+            docstatus = 2 if fault == "final Contact docstatus" and state.saved else state.contact_docstatus
             cursor.rows = [(_CONTACT, created, revision, _USER, _USER, int(fault == "primary party"),
-                            0, int(fault == "Google sync"), None, None)]
+                            0, int(fault == "Google sync"), None, None, docstatus)]
             event = "contact parent"
         elif table == "tabContact":
             if "WHERE email_id" in index:
@@ -226,7 +228,17 @@ def test_real_mapping_writer_replacement_has_no_registry_or_user_access(mapped):
     assert mapped.saved == mapped.commits == mapped.rolled_back == 0
 
 
-@pytest.mark.parametrize("fault", ["final Contact revision", "final child revision"])
+@pytest.mark.parametrize("docstatus", [1, 2, False, 0.0, "0", None])
+def test_real_mapping_rejects_non_draft_contact_before_dml(mapped, docstatus):
+    mapped.contact_docstatus = docstatus
+    with pytest.raises(_Denied):
+        edit._update_profile(mapped.gateway, _body(firstName="Jo"), "csrf")
+    assert mapped.events[-1] == ("contact parent", True)
+    assert "witness lock" not in mapped.events and "user lock" not in mapped.events
+    assert mapped.saved == mapped.commits == 0 and mapped.rolled_back == 1 and mapped.rows == []
+
+
+@pytest.mark.parametrize("fault", ["final Contact revision", "final child revision", "final Contact docstatus"])
 def test_real_mapping_post_save_drift_rolls_back_registry_and_user(mapped, fault):
     mapped.mapping_fault = fault
     assert edit._update_profile(mapped.gateway, _body(firstName="Jo"), "csrf") == {"code": "WRITE_UNCERTAIN"}
