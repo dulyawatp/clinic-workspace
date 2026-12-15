@@ -284,6 +284,10 @@ class PractitionerLinkTransaction:
             self.frappe, name, version, self.email, actor=self.actor, sid=self.sid,
         )
         self._scope_and_empty()
+        if not staff_creation_freshness.practitioner_link_user_roles_current(
+            self.frappe, self.connection, self.actor, self.sid, email=self.email,
+        ):
+            raise self.frappe.PermissionError
         self.baseline = self._unlinked_state()
         self._fence(renew=True)
 
@@ -294,7 +298,7 @@ class PractitionerLinkTransaction:
         after.check_permission("read")
         rows = after.roles
         if (
-            not isinstance(rows, list)
+            not isinstance(rows, list) or len(rows) != 1
             or not self.gateway.owner_staff_creation_matches(
                 after, self.email, [row.role for row in rows], strict_roles=self.roles,
             )
@@ -310,14 +314,17 @@ class PractitionerLinkTransaction:
             or f.db.sql(_PASSWORD_EXISTS, (self.email,))
         ):
             raise f.PermissionError
-        for row in rows:
-            _require_native(f, "Has Role", row, "read")
-            if (
-                not _identifier(row.name)
-                or (row.parent, row.parenttype, row.parentfield) != (self.email, "User", "roles")
-                or (row.owner, row.modified_by) != (self.actor, self.actor)
-            ):
-                raise f.PermissionError
+        row = rows[0]
+        _require_native(f, "Has Role", row, "read")
+        if (
+            not _identifier(row.name)
+            or (row.parent, row.parenttype, row.parentfield) != (self.email, "User", "roles")
+            or (row.owner, row.modified_by) != (self.actor, self.actor)
+            or not staff_creation_freshness.practitioner_link_user_roles_current(
+                f, self.connection, self.actor, self.sid, email=self.email, expected=(row.name, row.role),
+            )
+        ):
+            raise f.PermissionError
         return after
 
     def _read_grant(self, name):

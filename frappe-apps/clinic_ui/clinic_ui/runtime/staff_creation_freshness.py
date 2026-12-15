@@ -1096,6 +1096,47 @@ def practitioner_link_writer_current(frappe, connection, actor, sid):
         return False
 
 
+def practitioner_link_user_roles_current(frappe, connection, actor, sid, *, email, expected=None):
+    """Corroborate empty or exact target User roles, including hidden parentfields."""
+    try:
+        if not _link_writer_matches(frappe, connection, actor, sid) or (
+            not is_valid_text(email, 140) or email != email.strip()
+        ):
+            return False
+        cursor = connection.cursor()
+        try:
+            _require_repeatable_read_transaction(cursor)
+            rows = _parent_rows(
+                cursor, TABLES[1], _tree_index(cursor, "Has Role", "parent"), email,
+                "name, parent, parenttype, parentfield, role, parenttype = %s AS user_grant",
+                field_params=("User",),
+            )
+            grants = []
+            for row in rows:
+                # Native role resolution uses the SQL collation for parenttype
+                # and does not constrain parentfield. Do not trust hydration.
+                user_grant = row["user_grant"]
+                if type(user_grant) is not int or user_grant not in (0, 1) or (
+                    bool(user_grant) != (row["parenttype"] == "User")
+                ):
+                    return False
+                if user_grant:
+                    if row["parentfield"] != "roles":
+                        return False
+                    grants.append((row["name"], row["role"]))
+            _require_repeatable_read_transaction(cursor)
+            return (
+                grants == ([] if expected is None else [expected])
+                and _link_writer_matches(frappe, connection, actor, sid)
+            )
+        finally:
+            cursor.close()
+    except AssertionError:
+        raise
+    except Exception:
+        return False
+
+
 def _practitioner_link_inverse_rows(cursor, table, column, fields, email, cap):
     index = _lock_index(cursor, table, column)
     snapshot, current = _paired_rows(cursor, table, index, fields, f"`{column}` = %s", (email,), cap)

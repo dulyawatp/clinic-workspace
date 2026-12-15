@@ -404,6 +404,27 @@ def transaction(freshness, monkeypatch):
                    else "same"}
                 for row in state.persisted.practitioner_schedules
             ]
+        elif "FROM `tabHas Role`" in query:
+            raw = [dict(name="unrelated-role", parent=EMAIL, parenttype="Role Profile",
+                        parentfield="roles", role="Unrelated Role", user_grant=0)]
+            if state.user:
+                raw.append(dict(name="role-row", parent=EMAIL, parenttype="User",
+                                parentfield="roles", role="Attending Clinician", user_grant=1))
+            if (
+                (not state.user and state.failure == "orphan raw role")
+                or (state.user and not state.grant and state.failure == "midflight raw role")
+                or (state.grant and state.failure == "late raw role")
+            ):
+                raw.append(dict(name="hidden-role", parent=EMAIL, parenttype="User",
+                                parentfield="other_field", role="Other Role", user_grant=1))
+            if not state.user and state.failure == "ambiguous raw parenttype":
+                raw[0].update(parenttype="user", user_grant=1)
+            if not state.user and state.failure == "ambiguous raw parent":
+                raw[0]["parent"] = EMAIL.upper()
+            if not state.user and state.failure == "overfull raw roles":
+                raw *= 257
+            if state.user and state.failure == "raw role identity":
+                raw[-1]["name"] = "different-role-row"
         else:
             if query.startswith("SELECT name, parent"):
                 cursor.description = [(key,) for key in (
@@ -451,6 +472,17 @@ def test_create_link_commits_only_after_exact_native_readbacks(transaction):
     assert transaction.f.local.message_log == []
 
 
+def test_create_link_reads_bounded_current_full_target_role_range(transaction, freshness):
+    assert create_link(transaction) == {"userId": EMAIL, "practitionerId": NAME}
+    queries = [call.args for call in freshness.cursor.execute.call_args_list
+               if "FROM `tabHas Role`" in call.args[0]]
+    assert len(queries) == 3
+    for query, params in queries:
+        assert "parenttype = %s AS user_grant" in query
+        assert "FORCE INDEX (`parent`) WHERE parent = %s LIMIT 257 LOCK IN SHARE MODE" in query
+        assert params == ("User", EMAIL)
+
+
 def test_create_link_body_cannot_request_link(transaction):
     transaction.body.update(practitionerId=NAME, practitionerVersion=VERSION)
     transaction.gateway.owner_staff_create(transaction.body, ACTOR, sid="session")
@@ -468,6 +500,7 @@ def test_create_link_fails_closed_without_exact_deployment_qualification(transac
 @pytest.mark.parametrize("failure", [
     "stale", "forbidden", "roles", "orphan", "unsupported", "populated attachment", "cached naming",
     "default attachment", "grant attachment",
+    "orphan raw role", "ambiguous raw parenttype", "ambiguous raw parent", "overfull raw roles",
 ])
 def test_create_link_vetoes_before_native_insert(transaction, freshness, failure):
     transaction.failure = failure
@@ -491,6 +524,7 @@ def test_create_link_vetoes_before_native_insert(transaction, freshness, failure
     "duplicate", "duplicate drift",
     "mapping drift", "authority drift", "late role drift", "grant read", "grant fields", "missing grant",
     "child drift", "profile drift", "raw parent drift", "raw child drift", "grant naming drift",
+    "midflight raw role", "late raw role", "raw role identity",
 ])
 def test_create_link_rolls_back_once_instead_of_retrying(transaction, failure):
     transaction.failure = failure
@@ -501,6 +535,7 @@ def test_create_link_rolls_back_once_instead_of_retrying(transaction, failure):
     late = failure in (
         "grant read", "grant fields", "missing grant", "child drift", "profile drift",
         "late role drift", "raw parent drift", "raw child drift",
+        "late raw role",
     )
     assert transaction.events.count("save") == int(late)
     assert "_server_messages" not in transaction.f.local.response
