@@ -35,13 +35,15 @@ _DB_ACCOUNT = re.compile(r"([A-Za-z0-9_.-]+)@([A-Za-z0-9_.:%-]+)")
 _APPS = {"frappe", "erpnext", "healthcare", "clinic_ui", "clinic_photos"}
 _USER = "frappe.core.doctype.user.user"
 _DOCUMENT = "frappe.model.document"
+_CONTACT = "frappe.contacts.doctype.contact.contact"
+_USER_PERMISSION = "frappe.core.doctype.user_permission.user_permission"
 # Pinned release source from the 18093 evidence and pinned app-file snapshot.
 _NATIVE_SOURCE_PINS = {
     _USER: "9b8cef481ac0508fcc14fc57fd7d30b2ebc717e2ad631ed6da668ba07b02dd9b",
     _DOCUMENT: "4c1bf95413517c7deed5ae2edd24a38cadf0e21869e0710c80ad62aaada459b3",
     "erpnext.setup.doctype.employee.employee": "d28dc53db69b294bfa55f13081a2fc65444c3974e95066d3e41bf8e1bb3719a5",
     "erpnext.portal.utils": "1ac75b44df39937d0774f1d29400d31149025f7f055e26aa80f11692c1a83a3d",
-    "frappe.contacts.doctype.contact.contact": "0d2d444dbd4bee8b001bfec7b4eab92bdbbd720fdc8694daa17a6c4ba54f8674",
+    _CONTACT: "0d2d444dbd4bee8b001bfec7b4eab92bdbbd720fdc8694daa17a6c4ba54f8674",
 }
 # Generic User edit has no assignment marker. Pin the same reviewed hook
 # closure directly: Frappe 2fcb9397, ERPNext ade850bb, Marley dda107b2.
@@ -63,7 +65,7 @@ _USER_PERMISSION_SOURCE_PINS = {
     "frappe.permissions": "403a611e0c4d65b0a91eefe633b8700e8550e5ac6cd20ce2c53df6c15d9167cb",
     "frappe.model.meta": "80c16cb2e4294589ad49c2e0ca286dcb304f9826179c54c52df557ce7d34b101",
     "frappe.core.doctype.domain_settings.domain_settings": "01d275fed5f60127cb252d8a809edff13d59cd02a9f71aac57310a577cf68008",
-    "frappe.core.doctype.user_permission.user_permission": "79331ad9c35f82701975111eaad8dd572a31d6039876509f6b200b0c0cdf610d",
+    _USER_PERMISSION: "79331ad9c35f82701975111eaad8dd572a31d6039876509f6b200b0c0cdf610d",
 }
 _DOC_EVENTS_SHA256 = "9b0a16e31c66773b6f353b0e34437ac96e890e219a159546ac5ea4ae2612afc2"
 _CLASS_HOOKS = ("override_doctype_class", "extend_doctype_class")
@@ -114,6 +116,52 @@ _LINKED_WRITE_TABLES = tuple(dict.fromkeys((
     *_USER_WRITE_TABLES,
     *(f"tab{name}" for name in (*_LINKED_PARENT_FIELDS, *_LINKED_CHILDREN)),
 )))
+_CONTACT_ACCESS = "frappe.contacts.address_and_contact"
+_NOTIFICATION_SETTINGS = "frappe.desk.doctype.notification_settings.notification_settings"
+_PRACTITIONER = "healthcare.healthcare.doctype.healthcare_practitioner.healthcare_practitioner"
+_GOOGLE_CONTACTS = "frappe.integrations.doctype.google_contacts.google_contacts"
+_CALL_LOG = "erpnext.telephony.doctype.call_log.call_log"
+_CRM = "erpnext.crm.utils"
+_ISSUE = "erpnext.support.doctype.issue.issue"
+_LINKED_CONTROLLERS = {
+    "User": (_USER, "User"),
+    "Contact": (_CONTACT, "Contact"),
+    "Notification Settings": (_NOTIFICATION_SETTINGS, "NotificationSettings"),
+    "User Permission": (_USER_PERMISSION, "UserPermission"),
+    "Healthcare Practitioner": (_PRACTITIONER, "HealthcarePractitioner"),
+}
+_LINKED_HOOK_SOURCE_PINS = {
+    _USER_PERMISSION: _USER_PERMISSION_SOURCE_PINS[_USER_PERMISSION],
+    _NOTIFICATION_SETTINGS: "4457f62982e5104117b6c0f287497003d976d3f2fb24f523b994a3749d564da6",
+    _PRACTITIONER: "55f01ecd6a3dd1c2954a9e9c79cb6ecccf8e78add473fec907c126b02c18a0b2",
+    _CONTACT_ACCESS: "c297d750ffac709a4f975dcf2f7f2f3fe199f37d87378319be42f019fb7caade",
+    _GOOGLE_CONTACTS: "f5c6c60f303ce511f77f91b2ed8f2c90c096e472c118f32579640d40f618d123",
+    _CALL_LOG: "34370e8e2ef64df42c14e37487226af8e4ad9f2c0dd45c7273b37643a8929026",
+    _CRM: "ef593d736c067baeead4b8f41ea1aa43e4f71a65bf308d0cf00a1d1e195b4f46",
+    _ISSUE: "90dfa78debd44dc9eb09340dd25c7ddf24905f1daa670977512884537eb83122",
+}
+# Frappe then ERPNext append to Contact.after_insert in installed-app order.
+_CONTACT_DOC_EVENTS = {
+    "validate": [f"{_CRM}.update_lead_phone_numbers"],
+    "after_insert": [
+        f"{_GOOGLE_CONTACTS}.insert_contacts_to_google_contacts",
+        f"{_CALL_LOG}.link_existing_conversations",
+    ],
+    "on_update": [f"{_GOOGLE_CONTACTS}.update_contacts_to_google_contacts"],
+    "on_trash": [f"{_ISSUE}.update_issue"],
+}
+_LINKED_PERMISSION_HOOKS = {
+    "has_permission": {
+        "User": [_PERMISSION_HOOKS["has_permission"]],
+        "Contact": [f"{_CONTACT_ACCESS}.has_permission"],
+        "Notification Settings": [f"{_NOTIFICATION_SETTINGS}.has_permission"],
+    },
+    "permission_query_conditions": {
+        "User": [_PERMISSION_HOOKS["permission_query_conditions"]],
+        "Contact": [f"{_CONTACT_ACCESS}.get_permission_query_conditions_for_contact"],
+        "Notification Settings": [f"{_NOTIFICATION_SETTINGS}.get_permission_query_conditions"],
+    },
+}
 
 
 def _canonical_digest(value):
@@ -202,21 +250,30 @@ def _hook_graph(frappe):
     return graph
 
 
+def _reviewed_function(module, handler, name, qualname):
+    return (
+        type(handler) is FunctionType and handler.__globals__ is vars(module)
+        and handler.__module__ == name
+        and handler.__qualname__ == qualname and handler.__code__.co_qualname == qualname
+        and Path(handler.__code__.co_filename).resolve(strict=True)
+        == Path(module.__file__).resolve(strict=True)
+    )
+
+
+def _reviewed_handler(frappe, path, modules):
+    name, symbol = path.rsplit(".", 1)
+    module = modules[name]
+    handler = frappe.get_attr(path)
+    return vars(module).get(symbol) is handler and _reviewed_function(module, handler, name, symbol)
+
+
 def _source_pins(frappe, paths):
     modules = {name: importlib.import_module(name) for name in _NATIVE_SOURCE_PINS}
     for path in paths:
-        name, symbol = path.rsplit(".", 1)
+        name = path.rsplit(".", 1)[0]
         if name not in modules:
             modules[name] = importlib.import_module(name)
-        module = modules[name]
-        handler = frappe.get_attr(path)
-        if (
-            type(handler) is not FunctionType or vars(module).get(symbol) is not handler
-            or handler.__globals__ is not vars(module) or handler.__module__ != name
-            or handler.__qualname__ != symbol or handler.__code__.co_qualname != symbol
-            or Path(handler.__code__.co_filename).resolve(strict=True)
-            != Path(module.__file__).resolve(strict=True)
-        ):
+        if not _reviewed_handler(frappe, path, modules):
             return None
     user, document = modules[_USER].User, modules[_DOCUMENT]
     if document.get_controller("User") is not user or document.Document not in user.__mro__:
@@ -258,6 +315,120 @@ def _native_matches(frappe, marker=None):
         for field in meta.get_table_fields(include_computed=True)
     ]
     return not meta.is_virtual and sorted(children) == sorted(_USER_CHILDREN)
+
+
+def _linked_doc_events(events, *, registered):
+    scopes = {*_LINKED_CONTROLLERS, "*"}
+    if not isinstance(events, dict):
+        return None
+    for key in events:
+        if type(key) is str:
+            continue
+        # Frappe expands tuple registrations before dispatch. No reviewed tuple
+        # targets these DocTypes, even if it duplicates a direct registration.
+        if (
+            not registered or type(key) is not tuple or not key
+            or any(type(name) is not str for name in key) or scopes.intersection(key)
+        ):
+            return None
+    relevant = {scope: events[scope] for scope in scopes if scope in events}
+    if set(relevant) != {"User", "*", "Contact"} or any(
+        not isinstance(methods, dict)
+        or any(
+            type(method) is not str or type(paths) is not list
+            or any(type(path) is not str for path in paths)
+            for method, paths in methods.items()
+        )
+        for methods in relevant.values()
+    ):
+        return None
+    if (
+        _canonical_digest(_select_doc_events(relevant)) != _DOC_EVENTS_SHA256
+        or relevant["Contact"] != _CONTACT_DOC_EVENTS
+    ):
+        return None
+    return relevant
+
+
+def _linked_hook_scopes_match(frappe):
+    relevant = {*_LINKED_CONTROLLERS, "Has Role", "*"}
+    expected_hooks = dict.fromkeys(_CLASS_HOOKS, {}) | _LINKED_PERMISSION_HOOKS
+    for key, expected in expected_hooks.items():
+        hooks = frappe.get_hooks(key, default={})
+        if not isinstance(hooks, dict) or any(type(scope) is not str for scope in hooks):
+            return False
+        selected = {scope: hooks[scope] for scope in relevant if scope in hooks}
+        if any(
+            type(paths) is not list or any(type(path) is not str for path in paths)
+            for paths in selected.values()
+        ) or selected != expected:
+            return False
+    return True
+
+
+def _linked_controllers_match(modules):
+    document = modules[_DOCUMENT]
+    for doctype, (name, symbol) in _LINKED_CONTROLLERS.items():
+        native = vars(modules[name]).get(symbol)
+        if (
+            type(native) is not type or native.__module__ != name or native.__qualname__ != symbol
+            or native.__bases__ != (document.Document,)
+            or document.get_controller(doctype) is not native
+        ):
+            return False
+    user = modules[_USER]
+    return _reviewed_function(user, vars(user.User).get("on_update"), _USER, "User.on_update")
+
+
+def _observe_linked_creation_hooks(frappe):
+    """Observe pinned linked dispatch in this process, not execution or approval.
+
+    Caller must first prove the active site's database/connection with
+    attest_linked_creation_storage, and retain that context for this call.
+    Native lookups can populate framework caches. No callbacks are invoked.
+    """
+    try:
+        apps = frappe.get_installed_apps()
+        if not isinstance(apps, (list, tuple)) or len(apps) != len(_APPS) or set(apps) != _APPS:
+            return False
+        registered = _linked_doc_events(frappe.get_hooks("doc_events", default={}), registered=True)
+        if registered is None or not _linked_hook_scopes_match(frappe):
+            return False
+        events = _linked_doc_events(frappe.get_doc_hooks(), registered=False)
+        if events is None or events != registered:
+            return False
+
+        # Document.hook resolves DocType handlers first, then wildcard handlers
+        # for that method, regardless of where the wildcard was registered.
+        paths = {}
+        wildcard = events["*"]
+        for doctype in _LINKED_CONTROLLERS:
+            specific = events.get(doctype, {})
+            for method in dict.fromkeys((*specific, *wildcard)):
+                for path in specific.get(method, []) + wildcard.get(method, []):
+                    paths[path] = None
+        for hooks in _LINKED_PERMISSION_HOOKS.values():
+            for path, in hooks.values():
+                paths[path] = None
+        # Both the worker and the immediate enqueue branch resolve this path
+        # with frappe.get_attr. The job itself is not inspected or executed.
+        paths[f"{_USER}.create_contact"] = None
+
+        pins = {**_USER_WRITE_SOURCE_PINS, **_LINKED_HOOK_SOURCE_PINS}
+        required = {_DOCUMENT, *(name for name, _ in _LINKED_CONTROLLERS.values())}
+        if set(pins) != required | {path.rsplit(".", 1)[0] for path in paths}:
+            return False
+        modules = {name: importlib.import_module(name) for name in pins}
+        return (
+            all(
+                hashlib.sha256(Path(modules[name].__file__).read_bytes()).hexdigest() == digest
+                for name, digest in pins.items()
+            )
+            and all(_reviewed_handler(frappe, path, modules) for path in paths)
+            and _linked_controllers_match(modules)
+        )
+    except Exception:
+        return False
 
 
 def _check_matches(value, expected=0):
