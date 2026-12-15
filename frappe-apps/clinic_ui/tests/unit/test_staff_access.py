@@ -1004,15 +1004,42 @@ def reviewed_roles_rpc(enrolled_role_edit, monkeypatch):
     monkeypatch.setattr(value, "owner_assignment_role_choices", lambda: {
         "REC_PATIENT_READER": (role,),
     })
+    actor = f.session.user
     native_user_grants = f.meta["User"].permissions
-    f.db._conn = CurrentStaffEvidence(f)
+    writer = f.db._conn = CurrentStaffEvidence(f)
     f.meta["User"].permissions = native_user_grants
+    writer.standard["User"] = [dict(row) for row in native_user_grants]
+    for name, desk in (("Neutral Clerk", 1), (role, 0)):
+        doc = f.documents.setdefault(("Role", name), {"name": name, "disabled": 0, "desk_access": desk})
+        doc.update(owner="Administrator", is_custom=1, restrict_to_domain=None)
+    f.cached_roles[body["userId"]] = ("Neutral Clerk", "All", "Guest", "Desk User")
+    f.local.role_permissions = {}
+    f.permissions.get_role_permissions = lambda *args, **kwargs: {"read": 1, "write": 1}
+    f.permissions.get_user_permissions = lambda user: {}
     monkeypatch.setattr(staff_creation_freshness, "_company_scope_current", lambda *args: True)
-    monkeypatch.setattr(staff_creation_freshness, "_share_evidence", lambda *args: True)
-    monkeypatch.setattr(value, "owner_assignment_native_policy_attested", lambda *args, **kwargs: True)
-    monkeypatch.setattr(owner_assignment_freshness, "lock_assignment_database_facts", lambda *args, **kwargs: {
-        "database_facts_match": True, "target_roles": ("Neutral Clerk",),
-        "permission_rows": ((), ()),
+    monkeypatch.setattr(value, "_owner_assignment_native_link_snapshot_safe", lambda target: True)
+    locked_roles = {
+        name: dict(f.documents[("Role", name)]) for name in (f.role_rows[actor][0], "Neutral Clerk", role)
+    }
+
+    def lock_facts(*args, **kwargs):
+        return {
+            "database_facts_match": True, "target_roles": ("Neutral Clerk",),
+            "actor": actor, "target": body["userId"], "actor_roles": tuple(f.role_rows[actor]),
+            "role_rows": locked_roles,
+            "catalog": {"REC_PATIENT_READER": (role,)},
+            "permission_rows": (
+                tuple({**row, "parenttype": "DocType", "parentfield": "permissions"}
+                      for rows in writer.standard.values() for row in rows),
+                tuple(row for rows in writer.custom.values() for row in rows),
+            ),
+            "user_permissions": tuple(writer.standard["User"]),
+        }
+
+    monkeypatch.setattr(owner_assignment_freshness, "lock_assignment_database_facts", lock_facts)
+    monkeypatch.setattr(owner_assignment_freshness, "lock_assignment_native_policy_facts", lambda *args, **kwargs: {
+        "employee_linked": False, "portal_linked": False, "role_fields_match": True,
+        "custom_permission_types": (), "user_permission_rules": writer.user_permission_current,
     })
 
     def use_rpc(name, method="POST"):
@@ -1090,12 +1117,11 @@ def test_reviewed_confirm_corroborates_locked_target_effects(reviewed_roles_rpc,
     custom = () if drift == "locked standard" else ({"parent": parent, "role": "Separate Clerk", "read": 1},)
     if drift == "locked overlay shape":
         f.db._conn.doctype_tables[parent] = 1
-    monkeypatch.setattr(owner_assignment_freshness, "lock_assignment_database_facts", lambda *args, **kwargs: {
-        "database_facts_match": True, "target_roles": ("Neutral Clerk",),
-        "actor_roles": ("Custom Staff Clerk",),
-        # Actor privilege over protected targets is not a target role effect.
-        "permission_rows": ((admin_row, {**admin_row, "parent": "Dock", "role": "Custom Staff Clerk"}), custom),
-    })
+    writer = f.db._conn
+    writer.standard[parent] = [admin_row]
+    # Actor privilege over protected targets is not a target role effect.
+    writer.standard["Dock"] = [{**admin_row, "parent": "Dock", "role": "Custom Staff Clerk"}]
+    writer.custom[parent] = custom
     use_rpc("confirm_role_assignment")
     result = owner_staff.confirm_role_assignment(value, {
         "reviewId": preview["reviewId"], "userId": target, "version": preview["version"],
@@ -1106,6 +1132,66 @@ def test_reviewed_confirm_corroborates_locked_target_effects(reviewed_roles_rpc,
         assert store.claims == 1 and events.count("save") == 1
     else:
         assert result == {"code": "STALE_REVIEW"}
+        assert store.writes == 1 and store.claims == 0
+        assert not {"save", "commit"}.intersection(events)
+
+
+@pytest.mark.parametrize("drift", [
+    "Company ACL", "Role ACL", "candidate share", "target share", "Company share",
+    "Role owner", "Role domain", "active domain", "matching scoped rule",
+    "revoked scoped rule", "stale scoped cache",
+])
+def test_reviewed_confirm_fences_company_role_and_scoped_rules(reviewed_roles_rpc, monkeypatch, drift):
+    value, store, events, target, use_rpc = reviewed_roles_rpc
+    f = value.frappe
+    writer = f.db._conn
+    use_rpc("role_assignment_options")
+    preview = owner_staff.role_assignment_options(value, {"user_id": target}, "csrf")
+    role = "Clinic Reception Patient Reader"
+    locked = owner_assignment_freshness.lock_assignment_database_facts
+
+    def at_lock(*args, **kwargs):
+        if drift in ("Company ACL", "Role ACL"):
+            writer.standard[drift.split()[0]][0]["read"] = 0
+        facts = locked(*args, **kwargs)
+        if drift == "Role owner":
+            facts["role_rows"][role]["owner"] = "other@example.test"
+        if drift in ("Role domain", "active domain"):
+            facts["role_rows"][role]["restrict_to_domain"] = "Practice"
+            f.get_active_domains = lambda: ["", "Practice"]
+            writer.domains = [{"parent": "Domain Settings", "domain": "Practice"}]
+            if drift == "active domain":
+                f.documents[("Role", role)]["restrict_to_domain"] = "Practice"
+                writer.domains.clear()
+        return facts
+
+    monkeypatch.setattr(owner_assignment_freshness, "lock_assignment_database_facts", at_lock)
+    if drift.endswith("share"):
+        scope = {"candidate share": ("Role", role), "target share": ("Role", "Neutral Clerk"),
+                 "Company share": ("Company", "Clinic")}[drift]
+        writer.share_snapshot[scope] = [{
+            "name": "effective-share", "user": f.session.user, "is_actor": 1, "everyone": 0,
+            "read": 1, "write": 0, "share": 0, "submit": 0,
+        }]
+    if "scoped" in drift:
+        rule = {"name": "scoped-company", "allow": "Company", "for_value": "Clinic",
+                "applicable_for": "Company", "is_default": 0, "hide_descendants": 1}
+        writer.user_permission_snapshot = [rule]
+        writer.user_permission_current = [] if drift == "revoked scoped rule" else [rule]
+        if drift != "stale scoped cache":
+            f.permissions.get_user_permissions = lambda actor: {
+                "Company": [{"doc": "Clinic", "applicable_for": "Company", "hide_descendants": 1}],
+            }
+    use_rpc("confirm_role_assignment")
+    result = owner_staff.confirm_role_assignment(value, {
+        "reviewId": preview["reviewId"], "userId": target, "version": preview["version"],
+        "additions": ["REC_PATIENT_READER"],
+    }, "csrf")
+    if drift == "matching scoped rule":
+        assert result["status"] == "applied"
+        assert store.claims == 1 and events.count("save") == 1
+    else:
+        assert result in ({"code": "STALE_REVIEW"}, {"code": "UNAVAILABLE"})
         assert store.writes == 1 and store.claims == 0
         assert not {"save", "commit"}.intersection(events)
 

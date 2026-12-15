@@ -410,8 +410,6 @@ class OwnerAssignmentGatewayMixin:
             return (409, {"code": "STALE_REVIEW"})
         if self._assignment_ready() is None or self.frappe.db._conn is not connection:
             return self._assignment_confirmation_unavailable("confirm.deployment_drift")
-        if self._assignment_capability(actor, write=True, csrf=csrf) != capability:
-            return (409, {"code": "STALE_REVIEW"})
         # This is intentionally distinct from native ACL checks below. The
         # current Frappe permission caches/policy sources are not all
         # transaction-attested, so DB facts alone may never authorize a save.
@@ -419,6 +417,8 @@ class OwnerAssignmentGatewayMixin:
             database_facts, actor=actor, target=target
         ):
             return self._assignment_confirmation_unavailable("confirm.native_policy_denied")
+        if self._assignment_capability(actor, write=True, csrf=csrf) != capability:
+            return (409, {"code": "STALE_REVIEW"})
         try:
             doc, before = self.owner_assignment_target(
                 target, actor, role_map, lock=True

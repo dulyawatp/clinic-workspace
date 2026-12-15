@@ -40,7 +40,8 @@ class OwnerAssignmentFreshnessModuleTests(unittest.TestCase):
                                  for name, role in ((actor, "Custom Staff Editor"),
                                                     (target, "Reception"))]
                 elif "FROM `tabRole`" in sql:
-                    self.rows = [dict(name=role, disabled=0, desk_access=0) for role in args]
+                    self.rows = [dict(name=role, disabled=0, desk_access=0, is_custom=1,
+                                      restrict_to_domain=None, owner="Administrator") for role in args]
                 else:
                     raise AssertionError(sql)
 
@@ -69,5 +70,6 @@ class OwnerAssignmentFreshnessModuleTests(unittest.TestCase):
             )
         self.assertIs(facts["database_facts_match"], True)
         self.assertEqual(facts["actor_roles"], ("Custom Staff Editor",))
+        self.assertEqual(facts["role_rows"]["Custom Staff Editor"]["owner"], "Administrator")
         self.assertEqual(facts["permission_rows"], (standard, custom))
         self.assertIs(facts["native_policy_attested"], False)

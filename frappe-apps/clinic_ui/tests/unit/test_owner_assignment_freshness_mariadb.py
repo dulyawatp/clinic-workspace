@@ -107,7 +107,10 @@ class OwnerAssignmentFreshnessMariaDbTests(unittest.TestCase):
                 f"CREATE TABLE `{TABLES.roles}` ("
                 "`name` varchar(140) NOT NULL PRIMARY KEY, "
                 "`disabled` tinyint NOT NULL DEFAULT 0, "
-                "`desk_access` tinyint NOT NULL DEFAULT 0) ENGINE=InnoDB"
+                "`desk_access` tinyint NOT NULL DEFAULT 0, "
+                "`is_custom` tinyint NOT NULL DEFAULT 0, "
+                "`restrict_to_domain` varchar(140) DEFAULT NULL, "
+                "`owner` varchar(140) NOT NULL DEFAULT 'Administrator') ENGINE=InnoDB"
             )
             cursor.execute(
                 f"CREATE TABLE `{TABLES.permissions}` ({row_columns}) ENGINE=InnoDB"

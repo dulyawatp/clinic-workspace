@@ -195,6 +195,31 @@ def _native_role_rows_match(frappe, role_rows):
     return True
 
 
+def _active_role_domains_current(frappe, cursor, required):
+    if not required:
+        return True
+    rows = _parent_rows(
+        cursor, "tabHas Domain", _lock_index(cursor, "tabHas Domain", "parent"),
+        "Domain Settings", "parent, domain",
+    )
+    current = {row["domain"] for row in rows}
+    return (
+        all(isinstance(domain, str) and domain for domain in current)
+        and required.issubset(current)
+        and current | {""} == set(frappe.get_active_domains())
+    )
+
+
+def _refresh_staff_role_permission_cache(frappe, actor, parents):
+    cache = frappe.local.role_permissions
+    if not isinstance(cache, dict):
+        return False
+    for parent in parents:
+        for is_owner in (False, True):
+            cache.pop((parent, actor, is_owner), None)
+    return True
+
+
 def _impersonation_defined(frappe, rows):
     definitions = tuple(tuple(row[field] for field in _PERMISSION_TYPE_FIELDS) for row in rows)
     if definitions not in ((), _STOCK_IMPERSONATE):
@@ -281,6 +306,40 @@ def staff_role_locked_admin_effects_safe(frappe, cursor, roles, permission_rows)
         if not _locked_admin_flags_safe(row for row in effective if row["role"].casefold() in observed):
             return False
     return True
+
+
+def staff_reviewed_assignment_access_current(frappe, cursor, actor, company, facts):
+    """Corroborate current Company/Role access without relocking permission tables."""
+    roles = facts["role_rows"]
+    native_roles = _role_set(frappe.get_roles(actor))
+    target_roles = set(facts["target_roles"])
+    reviewed_roles = {role for bundle in facts["catalog"].values() for role in bundle}
+    if (
+        set(roles) != set(facts["actor_roles"]) | target_roles | reviewed_roles
+        or native_roles != set(facts["actor_roles"]) | _IMPLICIT_ROLES
+        or not _native_role_rows_match(frappe, roles)
+        or not _active_role_domains_current(
+            frappe, cursor, {row["restrict_to_domain"] for row in roles.values()} - {"", None},
+        )
+    ):
+        return False
+
+    standard, custom = facts["permission_rows"]
+    for parent in _ACL_PARENTS:
+        effective = [row for row in custom if row["parent"] == parent] or [
+            row for row in standard if row["parent"] == parent
+            and (row["parenttype"], row["parentfield"]) == ("DocType", "permissions")
+        ]
+        native = [native_permission_mapping(row) for row in frappe.get_meta(parent).permissions]
+        if _acl_projection(effective, native_roles) != _acl_projection(native, native_roles):
+            return False
+    return (
+        _company_scope_current(cursor, company)
+        and _share_evidence(cursor, actor, "Company", company)
+        and all(_share_evidence(cursor, actor, "Role", role)
+                for role in sorted(target_roles | reviewed_roles))
+        and _refresh_staff_role_permission_cache(frappe, actor, _ACL_PARENTS)
+    )
 
 
 def staff_role_edit_native_effects_safe(frappe, roles):
@@ -464,18 +523,8 @@ def staff_role_edit_current(gateway, connection, actor, doc, before, choices, co
         cursor = connection.cursor()
         try:
             required_domains = {roles[name]["restrict_to_domain"] for name in choices} - {"", None}
-            if required_domains:
-                domains = _parent_rows(
-                    cursor, "tabHas Domain", _lock_index(cursor, "tabHas Domain", "parent"),
-                    "Domain Settings", "parent, domain",
-                )
-                current_domains = {row["domain"] for row in domains}
-                if (
-                    any(not isinstance(domain, str) or not domain for domain in current_domains)
-                    or not required_domains.issubset(current_domains)
-                    or current_domains | {""} != set(frappe.get_active_domains())
-                ):
-                    return False
+            if not _active_role_domains_current(frappe, cursor, required_domains):
+                return False
             user_key = _lock_index(cursor, TABLES[0], "name")
             fields = ("name", "email", "enabled", "user_type", "owner", "modified")
             cursor.execute(
@@ -521,13 +570,7 @@ def staff_role_edit_current(gateway, connection, actor, doc, before, choices, co
             or frappe.db._conn is not connection
         ):
             return False
-        cache = frappe.local.role_permissions
-        if not isinstance(cache, dict):
-            return False
-        for parent in acl:
-            for is_owner in (False, True):
-                cache.pop((parent, actor, is_owner), None)
-        return True
+        return _refresh_staff_role_permission_cache(frappe, actor, acl)
     except Exception:
         return False
 
@@ -895,6 +938,10 @@ def _user_permissions_current(frappe, cursor, actor, relevant, *, scopes=None):
         cursor, "tabUser Permission", index, _USER_PERMISSION_FIELDS,
         "`user` = %s", (actor,), _MAX_USER_PERMISSION_ROWS,
     )
+    return _user_permission_views_match(frappe, cursor, actor, relevant, snapshot, current, scopes=scopes)
+
+
+def _user_permission_views_match(frappe, cursor, actor, relevant, snapshot, current, *, scopes=None):
     snapshot, current = map(_user_permission_projection, (snapshot, current))
     if scopes is not None:
         def scoped(rows):
@@ -915,6 +962,22 @@ def _user_permissions_current(frappe, cursor, actor, relevant, *, scopes=None):
         # checks. A cache miss is not itself proof of the effective permissions.
         cached = frappe.permissions.get_user_permissions(actor)
     return _cached_user_permission_projection(cached, relevant, scopes=scopes) == current_projection
+
+
+def staff_reviewed_assignment_user_permissions_current(frappe, cursor, actor, locked_rules):
+    """Reuse the already-locked actor rules and compare snapshot and native cache."""
+    index = _lock_index(cursor, "tabUser Permission", "user")
+    cursor.execute(
+        f"SELECT {_USER_PERMISSION_FIELDS} FROM `tabUser Permission` FORCE INDEX ({index}) "
+        f"WHERE `user` = %s LIMIT {_MAX_USER_PERMISSION_ROWS + 1}", (actor,),
+    )
+    snapshot = _fetch_dicts(cursor)
+    if max(len(snapshot), len(locked_rules)) > _MAX_USER_PERMISSION_ROWS:
+        return False
+    scopes = {parent: _permission_doctypes(frappe, (parent,)) for parent in _ACL_PARENTS}
+    return _user_permission_views_match(
+        frappe, cursor, actor, set().union(*scopes.values()), snapshot, locked_rules, scopes=scopes,
+    )
 
 
 def _schedule_sharing_current(gateway, cursor, actor, targets, *, extra_doctypes=()):

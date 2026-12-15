@@ -2,7 +2,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from clinic_ui.runtime import owner_assignment_freshness
+from clinic_ui.runtime import owner_assignment_freshness, staff_creation_freshness
 from clinic_ui.runtime.frappe_gateway import Gateway
 
 
@@ -60,7 +60,10 @@ class NativeOwnerAssignmentPolicyTests(unittest.TestCase):
         self.actor = SimpleNamespace(user=ACTOR)
         self.gateway = Gateway(SimpleNamespace(
             session=self.actor,
-            db=SimpleNamespace(_conn=object(), get_value=lambda *args: None),
+            db=SimpleNamespace(
+                _conn=SimpleNamespace(cursor=lambda: SimpleNamespace(close=lambda: None)),
+                get_value=lambda *args: None,
+            ),
             get_meta=lambda doctype: {"User": self.user_meta, "Has Role": self.role_meta}[doctype],
             get_doc=lambda *args, **kwargs: self.doc,
             get_roles=lambda user: self.native_roles if user == ACTOR else ["All", "Guest", "Desk User"],
@@ -84,8 +87,12 @@ class NativeOwnerAssignmentPolicyTests(unittest.TestCase):
         return not (self.share_only and kwargs.get("ignore_share_permissions"))
 
     def assert_attested(self, expected):
-        with patch.object(owner_assignment_freshness, "lock_assignment_native_policy_facts",
-                          return_value=self.policy, create=True):
+        with (
+            patch.object(owner_assignment_freshness, "lock_assignment_native_policy_facts",
+                         return_value=self.policy, create=True),
+            patch.object(staff_creation_freshness, "staff_reviewed_assignment_user_permissions_current",
+                         return_value=True),
+        ):
             result = self.gateway.owner_assignment_native_policy_attested(
                 self.locked, actor=ACTOR, target=TARGET
             )

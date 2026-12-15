@@ -172,7 +172,7 @@ def lock_assignment_database_facts(
             | set(target_roles)
         )
         cursor.execute(
-            f"SELECT name, disabled, desk_access FROM {roles} "
+            f"SELECT name, disabled, desk_access, is_custom, restrict_to_domain, owner FROM {roles} "
             f"WHERE name IN ({', '.join(['%s'] * len(required_role_names))}) "
             "ORDER BY name FOR UPDATE",
             tuple(required_role_names),
@@ -223,6 +223,7 @@ def lock_assignment_database_facts(
         result.update(
             actor=actor, target=target, actor_roles=actor_roles,
             permission_rows=(standard_rows, custom_rows),
+            role_rows=role_state,
             user_permissions=user_permissions or tuple(
                 row for row in standard_rows if row["parent"] == "User"
             ),

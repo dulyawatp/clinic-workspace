@@ -502,7 +502,7 @@ class Gateway(OwnerAssignmentGatewayMixin):
         """
         from clinic_ui.runtime import owner_assignment_freshness
         from clinic_ui.runtime.staff_creation_freshness import (
-            _company_scope_current, _share_evidence, staff_role_locked_admin_effects_safe,
+            staff_reviewed_assignment_access_current, staff_role_locked_admin_effects_safe,
         )
 
         connection = getattr(self.frappe.db, "_conn", None)
@@ -519,10 +519,11 @@ class Gateway(OwnerAssignmentGatewayMixin):
             cursor = connection.cursor()
             try:
                 facts["database_facts_match"] = (
-                    _company_scope_current(cursor, company)
-                    and _share_evidence(cursor, actor, "Company", company)
-                    and staff_role_locked_admin_effects_safe(
+                    staff_role_locked_admin_effects_safe(
                         self.frappe, cursor, facts["target_roles"], facts["permission_rows"],
+                    )
+                    and staff_reviewed_assignment_access_current(
+                        self.frappe, cursor, actor, company, facts,
                     )
                 )
             finally:
@@ -553,6 +554,9 @@ class Gateway(OwnerAssignmentGatewayMixin):
         from clinic_ui.runtime.owner_assignment_freshness import (
             lock_assignment_native_policy_facts,
         )
+        from clinic_ui.runtime.staff_creation_freshness import (
+            staff_reviewed_assignment_user_permissions_current,
+        )
 
         try:
             if (
@@ -564,9 +568,8 @@ class Gateway(OwnerAssignmentGatewayMixin):
             ):
                 return False
 
-            policy = lock_assignment_native_policy_facts(
-                self.frappe.db._conn, actor=actor, target=target
-            )
+            connection = self.frappe.db._conn
+            policy = lock_assignment_native_policy_facts(connection, actor=actor, target=target)
             if (
                 policy["employee_linked"] or policy["portal_linked"]
                 or policy["role_fields_match"] is not True
@@ -575,6 +578,15 @@ class Gateway(OwnerAssignmentGatewayMixin):
                 or not self._owner_assignment_native_link_snapshot_safe(target)
             ):
                 return False
+
+            cursor = connection.cursor()
+            try:
+                if not staff_reviewed_assignment_user_permissions_current(
+                    self.frappe, cursor, actor, policy["user_permission_rules"],
+                ):
+                    return False
+            finally:
+                cursor.close()
 
             # Frappe includes these automatic roles for an ordinary System User.
             locked_roles = set(database_facts["actor_roles"])
