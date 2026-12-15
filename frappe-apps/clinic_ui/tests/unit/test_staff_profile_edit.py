@@ -78,6 +78,7 @@ def transaction(monkeypatch):
     state = SimpleNamespace(
         fault=None, pending=_User().data, persisted=_User().data, saved=0, commits=0,
         rolled_back=0, locks=[], corroborated=[], point=None, refreshed=False,
+        active=False, inactive_checks=0, mappings=[],
         events=[], previews=[], rows=[], witness=_signed([]), committed_rows=[],
         committed_witness=_signed([]),
         contact={"name": "contact-1", "creation": "contact-created", "child": "child-1",
@@ -96,7 +97,9 @@ def transaction(monkeypatch):
             if sql == "SELECT DATABASE()":
                 cur.rows = [("offline",)]
             elif sql == "SELECT @@session.in_transaction, @@session.autocommit":
-                cur.rows = [(int(state.point is not None), 0)]
+                if not state.active:
+                    state.inactive_checks += 1
+                cur.rows = [(int(state.active), 0)]
             elif sql.startswith("SELECT"):
                 assert sql.endswith(" FOR UPDATE")
                 if "staff_contact_witness" in sql:
@@ -127,8 +130,10 @@ def transaction(monkeypatch):
                 cur.rowcount = int(state.fault != "update")
                 if cur.rowcount:
                     state.witness = (*state.witness[:3], *params[:3])
-                if state.fault == "lost during update":
+                if state.fault in {"lost during update", "savepoint lost during update"}:
                     state.point = None
+                if state.fault == "lost during update":
+                    state.active = False
 
         cur.execute = execute
         cur.fetchall = lambda: cur.rows
@@ -136,9 +141,14 @@ def transaction(monkeypatch):
 
     def savepoint(name):
         state.events.append("savepoint")
+        state.active = True
         state.point = name
 
     def sql(statement):
+        if state.point is None:
+            assert statement == "RELEASE SAVEPOINT clinic_staff_profile_edit" and state.active
+            state.events.append("release missing")
+            raise RuntimeError("synthetic missing savepoint")
         assert statement == f"RELEASE SAVEPOINT {state.point}"
         state.events.append("release")
         state.point = None
@@ -152,6 +162,7 @@ def transaction(monkeypatch):
         db.before_commit._functions.clear()
         db.after_commit._functions.clear()
         state.point = None
+        state.active = False
         state.pending = deepcopy(state.persisted)
         state.rows = list(state.committed_rows)
         state.witness = state.committed_witness
@@ -163,6 +174,7 @@ def transaction(monkeypatch):
         state.commits += 1
         if state.fault == "silent commit":
             return
+        state.active = False
         state.persisted = deepcopy(state.pending)
         state.committed_rows = list(state.rows)
         state.committed_witness = state.witness
@@ -179,7 +191,7 @@ def transaction(monkeypatch):
     db = local.db = SimpleNamespace(
         _conn=connection, savepoint=savepoint, sql=sql, rollback=rollback, commit=commit,
         _cursor=object(), _disable_transaction_control=0, transaction_writes=0,
-        auto_commit_on_many_writes=False,
+        auto_commit_on_many_writes=0,
     )
     for name in ("before_commit", "after_commit", "before_rollback", "after_rollback"):
         pending = deque()
@@ -364,10 +376,16 @@ def qualified(transaction, monkeypatch):
                 contact["child_creation"] = "different child incarnation"
             if transaction.fault == "registry before User":
                 transaction.gateway.frappe.local.session = object()
-            return _CONTACT_KEYS, _Evidence(
-                _Binding(user["name"], str(user["creation"]), contact["name"], contact["creation"]),
-                user["email"], contact["child_email"], contact["child"], contact["child_creation"],
+            creation = str(_AFTER if transaction.fault == "wrong evidenced creation" else user["creation"])
+            email, child_email = user["email"], contact["child_email"]
+            if transaction.fault == "wrong evidenced email":
+                email = child_email = "other@example.test"
+            mapping = _CONTACT_KEYS, _Evidence(
+                _Binding(user["name"], creation, contact["name"], contact["creation"]),
+                email, child_email, contact["child"], contact["child_creation"],
             )
+            transaction.mappings.append(mapping)
+            return mapping
 
         return store, mapping(identity), mapping
 
@@ -502,6 +520,27 @@ def test_contact_pre_mutation_veto_has_no_writes(qualified, fault):
         assert qualified.rolled_back == 1
 
 
+@pytest.mark.parametrize(("fault", "creation", "email"), [
+    ("wrong evidenced creation", str(_AFTER), _USER),
+    ("wrong evidenced email", str(_BEFORE), "other@example.test"),
+])
+def test_stable_contact_evidence_must_match_locked_user_incarnation(qualified, fault, creation, email):
+    qualified.fault = fault
+    with pytest.raises(_Denied):
+        edit._update_profile(qualified.gateway, _body(firstName="Jo"), "csrf")
+    assert len(qualified.locks) == 2
+    assert all((doc.name, doc.creation, doc.email) == (_USER, _BEFORE, _USER) for doc in qualified.locks)
+    assert len(qualified.mappings) == 2 and qualified.mappings[0] == qualified.mappings[1]
+    keys, evidence = qualified.mappings[0]
+    assert keys == _CONTACT_KEYS
+    assert (evidence.binding.user_name, evidence.binding.user_creation, evidence.email, evidence.child_email) == (
+        _USER, creation, email, email,
+    )
+    assert qualified.events.count("registry lock") == 1  # Prelock only; never classify the wrong identity.
+    assert {"insert", "update"}.isdisjoint(qualified.events)
+    assert qualified.saved == qualified.commits == 0 and qualified.rolled_back == 1
+
+
 @pytest.mark.parametrize("fault", [
     "insert", "update", "registry readback", "lost during update", "session during insert",
     "final registry drift", "final mapping drift", "auto commit during insert",
@@ -518,6 +557,22 @@ def test_contact_possible_mutation_failure_rolls_back_both_surfaces(qualified, f
     assert qualified.persisted["first_name"] == qualified.pending["first_name"] == "Jane"
     if fault in {"insert", "session during insert", "auto commit during insert"}:
         assert "update" not in qualified.events
+    if fault == "lost during update":
+        assert qualified.inactive_checks == 1 and "release missing" not in qualified.events
+
+
+def test_contact_missing_savepoint_in_active_transaction_blocks_native_save(qualified):
+    qualified.fault = "savepoint lost during update"
+    assert edit._update_profile(qualified.gateway, _body(firstName="Jo"), "csrf") == {
+        "code": "WRITE_UNCERTAIN",
+    }
+    assert qualified.events.count("insert") == qualified.events.count("update") == 1
+    assert qualified.events[-4:] == ["update", "witness lock", "registry lock", "release missing"]
+    assert qualified.inactive_checks == 0 and not qualified.active
+    assert qualified.saved == qualified.commits == 0 and qualified.rolled_back == 1
+    assert qualified.rows == qualified.committed_rows == []
+    assert qualified.witness == qualified.committed_witness == _signed([])
+    assert qualified.persisted["first_name"] == qualified.pending["first_name"] == "Jane"
 
 
 def test_contact_writer_replacement_during_insert_aborts_without_further_writes(qualified):
