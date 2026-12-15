@@ -136,8 +136,8 @@ def _status(result=(1, 0)):
     return [result]
 
 
-def _reads(witness, rows):
-    return [_status(), witness, rows, _status()]
+def _reads(witness, rows, *, final_status=(1, 0)):
+    return [_status(), witness, rows, _status(final_status)]
 
 
 def _read_calls(lock):
@@ -186,6 +186,19 @@ def test_inactive_autocommit_or_malformed_status_refuses_before_membership(statu
     db = _Connection([_status(status)])
     _failure(lambda: _store(db)._resolve_worker(keys=_KEYS))
     assert db.calls == [(_STATUS, ())]
+
+
+@pytest.mark.parametrize("status", [(0, 0), (1, 1)])
+def test_worker_refuses_lost_transaction_after_valid_locked_reads(status):
+    db = _Connection(_reads([_signed([_ROW])], [_ROW], final_status=status))
+    store = _store(db)
+    _failure(lambda: store._resolve_worker(keys=_KEYS, evidence=_EVIDENCE))
+    assert db.calls == _read_calls(" LOCK IN SHARE MODE")
+    assert db.pending == []
+    assert db.rollbacks == 0
+    _failure(lambda: store._resolve_worker(keys=_KEYS, evidence=_EVIDENCE))
+    _failure(lambda: store._enroll(keys=_NEW_KEYS, evidence=_NEW_EVIDENCE))
+    assert db.calls == _read_calls(" LOCK IN SHARE MODE")
 
 
 @pytest.mark.parametrize("continuity", [None, False, 1])
@@ -258,6 +271,46 @@ def test_enrollment_inserts_one_row_uses_exact_prior_witness_and_reads_back_lock
     assert len(db.pending) == 2
     assert db.rollbacks == 0
     assert db.closed == len(db.calls)
+
+
+@pytest.mark.parametrize("fault,final_status", [
+    ("different-signed-set", (1, 0)),
+    ("inactive", (0, 0)),
+    ("autocommit", (1, 1)),
+])
+def test_enrollment_requires_exact_signed_successor_and_active_final_status(fault, final_status):
+    prior = _signed([_ROW])
+    expected = _signed([_ROW, _NEW_ROW], generation=5)
+    rows = [_ROW, _NEW_ROW]
+    witness = expected
+    if fault == "different-signed-set":
+        other_evidence = replace(_NEW_EVIDENCE, child_creation="different incarnation")
+        rows = [_ROW, _raw_row(_NEW_KEYS, other_evidence)]
+        witness = _signed(rows, generation=5)
+        assert witness[:5] == expected[:5]
+        assert witness[5] != expected[5]
+        other_db = _Connection(_reads([witness], rows))
+        assert _store(other_db)._resolve_worker(keys=_NEW_KEYS, evidence=other_evidence) == (
+            other_evidence.binding,
+        ) * 3
+
+    db = _Connection([
+        *_reads([prior], [_ROW]), 1, _status(), 1,
+        *_reads([witness], rows, final_status=final_status),
+    ])
+    store = _store(db)
+    _failure(lambda: store._enroll(keys=_NEW_KEYS, evidence=_NEW_EVIDENCE))
+    writes = [(_INSERT, _NEW_ROW), (_UPDATE, (5, 2, expected[5], *prior))]
+    expected_calls = [*_read_calls(" FOR UPDATE"), writes[0], (_STATUS, ()), writes[1], *_read_calls(" FOR UPDATE")]
+    assert db.calls == expected_calls
+    assert db.pending == writes
+    assert db.rollbacks == 0
+    _failure(lambda: store._enroll(keys=_NEW_KEYS, evidence=_NEW_EVIDENCE))
+    _failure(lambda: store._resolve_worker(keys=_KEYS, evidence=_EVIDENCE))
+    assert db.calls == expected_calls
+    db.rollback()
+    assert db.pending == []
+    assert db.rollbacks == 1
 
 
 @pytest.mark.parametrize("after_read,statement_count", [
