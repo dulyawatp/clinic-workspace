@@ -238,6 +238,51 @@ def _supports_custom_overlay(frappe, parent, meta):
     )
 
 
+def _lock_custom_overlay_shape(frappe, cursor, parent, meta, index):
+    """Corroborate a supported overlay on just its protected DocType row."""
+    if not _supports_custom_overlay(frappe, parent, meta):
+        return None
+    index = index or _lock_index(cursor, "tabDocType", "name")
+    cursor.execute(
+        f"SELECT name, istable FROM `tabDocType` FORCE INDEX ({index}) "
+        "WHERE name = %s LOCK IN SHARE MODE", (parent,),
+    )
+    return index if _fetch_dicts(cursor) == [{"name": parent, "istable": 0}] else None
+
+
+def _locked_admin_flags_safe(rows):
+    return all(
+        type(flag := row.get(right, 0) if right == "set_user_permissions" else row[right]) is int
+        and flag == 0 for row in rows for right in STAFF_ADMIN_RIGHTS
+    )
+
+
+def staff_role_locked_admin_effects_safe(frappe, cursor, roles, permission_rows):
+    """Screen current protected-parent effects using already-locked DocPerm rows."""
+    protected = {parent.casefold(): parent for parent in STAFF_ADMIN_PARENTS}
+    observed = {role.casefold() for role in roles}
+    standard, custom = {}, {}
+    for rows, groups in zip(permission_rows, (standard, custom), strict=True):
+        for row in rows:
+            parent = row["parent"]
+            if parent.casefold() not in protected:
+                continue
+            if parent != protected[parent.casefold()]:
+                return False
+            if groups is custom or (row["parenttype"], row["parentfield"]) == ("DocType", "permissions"):
+                groups.setdefault(parent, []).append(row)
+    index = None
+    for parent in sorted(standard.keys() | custom.keys()):
+        if parent in custom:
+            index = _lock_custom_overlay_shape(frappe, cursor, parent, frappe.get_meta(parent), index)
+            if index is None:
+                return False
+        effective = custom.get(parent, standard.get(parent, ()))
+        if not _locked_admin_flags_safe(row for row in effective if row["role"].casefold() in observed):
+            return False
+    return True
+
+
 def staff_role_edit_native_effects_safe(frappe, roles):
     """Check protected native Meta, not just the raw get_all_perms overlay."""
     try:
@@ -332,14 +377,8 @@ def _lock_evidence(frappe, connection, actor, native_roles, assigned, tables, *,
                 if not _native_admin_effects_safe(meta, candidates):
                     return None
                 if override:
-                    if not _supports_custom_overlay(frappe, parent, meta):
-                        return None
-                    doctype_index = doctype_index or _lock_index(cursor, "tabDocType", "name")
-                    cursor.execute(
-                        f"SELECT name, istable FROM `tabDocType` FORCE INDEX ({doctype_index}) "
-                        "WHERE name = %s LOCK IN SHARE MODE", (parent,),
-                    )
-                    if _fetch_dicts(cursor) != [{"name": parent, "istable": 0}]:
+                    doctype_index = _lock_custom_overlay_shape(frappe, cursor, parent, meta, doctype_index)
+                    if doctype_index is None:
                         return None
             # Any Custom DocPerm for a parent replaces that whole set, even
             # when none of its rows are for the candidates, on supported Meta.
@@ -350,10 +389,7 @@ def _lock_evidence(frappe, connection, actor, native_roles, assigned, tables, *,
                 return None
             if edit and parent in protected and (
                 any(row["requested"] is None for row in effective)
-                or any(
-                    type(flag := row.get(right, 0) if right == "set_user_permissions" else row[right]) is not int
-                    or flag != 0 for row in screened for right in STAFF_ADMIN_RIGHTS
-                )
+                or not _locked_admin_flags_safe(screened)
             ):
                 return None
             if parent in _ACL_PARENTS:

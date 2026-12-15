@@ -387,10 +387,14 @@ class OwnerClinicRoleAssignmentTest(unittest.TestCase):
 
     @staticmethod
     def _target_effect_gateway(rows, rights):
-        return Gateway(SimpleNamespace(permissions=SimpleNamespace(
-            get_all_perms=lambda role: [row for row in rows if row["role"] == role],
-            get_rights=lambda doctype: rights,
-        )))
+        return Gateway(SimpleNamespace(
+            permissions=SimpleNamespace(
+                get_all_perms=lambda role: [row for row in rows if row["role"] == role],
+                get_rights=lambda doctype: rights,
+            ),
+            get_meta=lambda doctype: SimpleNamespace(permissions=(), istable=0),
+            db=SimpleNamespace(exists=lambda *args: False),
+        ))
 
     def test_gateway_refuses_missing_extra_and_drifted_release_config(self):
         full = assignment.site_catalog_definition()

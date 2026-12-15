@@ -502,7 +502,7 @@ class Gateway(OwnerAssignmentGatewayMixin):
         """
         from clinic_ui.runtime import owner_assignment_freshness
         from clinic_ui.runtime.staff_creation_freshness import (
-            _company_scope_current, _share_evidence,
+            _company_scope_current, _share_evidence, staff_role_locked_admin_effects_safe,
         )
 
         connection = getattr(self.frappe.db, "_conn", None)
@@ -521,6 +521,9 @@ class Gateway(OwnerAssignmentGatewayMixin):
                 facts["database_facts_match"] = (
                     _company_scope_current(cursor, company)
                     and _share_evidence(cursor, actor, "Company", company)
+                    and staff_role_locked_admin_effects_safe(
+                        self.frappe, cursor, facts["target_roles"], facts["permission_rows"],
+                    )
                 )
             finally:
                 cursor.close()
@@ -1013,6 +1016,9 @@ class Gateway(OwnerAssignmentGatewayMixin):
         }
         try:
             from clinic_ui.core import owner_clinic_role_assignment as assignment
+            from clinic_ui.runtime.staff_creation_freshness import (
+                STAFF_ADMIN_PARENTS, STAFF_ADMIN_RIGHTS, staff_role_edit_native_effects_safe,
+            )
 
             if not isinstance(roles, (tuple, list, set, frozenset)) or not roles:
                 return False
@@ -1060,11 +1066,13 @@ class Gateway(OwnerAssignmentGatewayMixin):
                             return False
                         if value:
                             grants.add(flag)
-                    if "impersonate" in grants:
+                    if (
+                        "impersonate" in grants
+                        or (doctype in protected_doctypes and grants)
+                        or (doctype in STAFF_ADMIN_PARENTS and grants.intersection(STAFF_ADMIN_RIGHTS))
+                    ):
                         return False
-                    if doctype in protected_doctypes and grants:
-                        return False
-            return True
+            return staff_role_edit_native_effects_safe(self.frappe, roles)
         except Exception:
             return False
 

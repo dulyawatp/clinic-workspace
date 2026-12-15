@@ -53,12 +53,14 @@ class OwnerAssignmentFreshnessModuleTests(unittest.TestCase):
         class Connection:
             cursor = Cursor
 
+        standard = [{"parent": "User", "role": "Custom Staff Editor"}]
+        custom = [{"parent": "Workspace", "role": "Reception"}]
         with (
             patch.object(freshness, "_require_repeatable_read_transaction"),
             patch.object(freshness, "_require_index"),
             patch.object(freshness, "_require_primary"),
             patch.object(freshness, "_fetch_dicts", side_effect=lambda cursor: cursor.rows),
-            patch.object(freshness, "lock_bounded_primary_rows", return_value=()),
+            patch.object(freshness, "lock_bounded_primary_rows", side_effect=(standard, custom)),
             patch.object(freshness, "_resolved_verified_catalog", return_value=catalog),
         ):
             facts = freshness.lock_assignment_database_facts(
@@ -67,4 +69,5 @@ class OwnerAssignmentFreshnessModuleTests(unittest.TestCase):
             )
         self.assertIs(facts["database_facts_match"], True)
         self.assertEqual(facts["actor_roles"], ("Custom Staff Editor",))
+        self.assertEqual(facts["permission_rows"], (standard, custom))
         self.assertIs(facts["native_policy_attested"], False)

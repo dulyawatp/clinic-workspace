@@ -222,6 +222,7 @@ def lock_assignment_database_facts(
         user_permissions = tuple(row for row in custom_rows if row["parent"] == "User")
         result.update(
             actor=actor, target=target, actor_roles=actor_roles,
+            permission_rows=(standard_rows, custom_rows),
             user_permissions=user_permissions or tuple(
                 row for row in standard_rows if row["parent"] == "User"
             ),

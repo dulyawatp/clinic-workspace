@@ -981,6 +981,135 @@ def test_reviewed_preview_checks_strict_scope_and_native_target(enrolled_role_ed
         issue.assert_not_called()
 
 
+@pytest.fixture
+def reviewed_roles_rpc(enrolled_role_edit, monkeypatch):
+    from datetime import datetime
+
+    from .test_owner_assignment_gateway import MemoryStore
+
+    value, eligible, events, body = enrolled_role_edit
+    f = value.frappe
+    for permission in ("read", "write"):
+        grant(f, "Has Role", permission, parent_doctype="User")
+    f.documents[("User", body["userId"])]["roles"] = [SimpleNamespace(role="Neutral Clerk")]
+    f.documents[("Role", "Neutral Clerk")] = {"name": "Neutral Clerk", "disabled": 0, "desk_access": 1}
+    grant(f, "Role", "read", doc="Neutral Clerk")
+    role = "Clinic Reception Patient Reader"
+    eligible.append(role)
+    store = MemoryStore()
+    store.now = datetime(2026, 12, 9, 9, 1, 0)
+    monkeypatch.setattr(value, "_assignment_now", lambda: store.now)
+    monkeypatch.setattr(value, "_assignment_ready", lambda: store)
+    monkeypatch.setattr(value, "_assignment_user_automation_safe", lambda: True)
+    monkeypatch.setattr(value, "owner_assignment_role_choices", lambda: {
+        "REC_PATIENT_READER": (role,),
+    })
+    native_user_grants = f.meta["User"].permissions
+    f.db._conn = CurrentStaffEvidence(f)
+    f.meta["User"].permissions = native_user_grants
+    monkeypatch.setattr(staff_creation_freshness, "_company_scope_current", lambda *args: True)
+    monkeypatch.setattr(staff_creation_freshness, "_share_evidence", lambda *args: True)
+    monkeypatch.setattr(value, "owner_assignment_native_policy_attested", lambda *args, **kwargs: True)
+    monkeypatch.setattr(owner_assignment_freshness, "lock_assignment_database_facts", lambda *args, **kwargs: {
+        "database_facts_match": True, "target_roles": ("Neutral Clerk",),
+        "permission_rows": ((), ()),
+    })
+
+    def use_rpc(name, method="POST"):
+        command = f"clinic_ui.api.owner_staff.{name}"
+        f.local.request.method = method
+        f.local.request.path = f"/api/method/{command}"
+        f.local.form_dict = SimpleNamespace(cmd=command)
+
+    return value, store, events, body["userId"], use_rpc
+
+
+@pytest.mark.parametrize("parent, source", [
+    ("Workspace", "native"), ("Dock", "native"), ("Custom HTML Block", "native"),
+    ("Workspace", "aggregate"),
+    ("Module Def", "unsupported overlay"), ("Installed Application", "unsupported overlay"),
+])
+def test_reviewed_preview_refuses_target_effects_missing_from_aggregate(reviewed_roles_rpc, parent, source):
+    value, store, events, target, use_rpc = reviewed_roles_rpc
+    f = value.frappe
+    if source == "native":
+        f.meta[parent].permissions = [{"role": "Neutral Clerk", "write": 1}]
+    elif source == "aggregate":
+        f.permissions.get_all_perms = lambda role: [{"parent": parent, "role": role, "write": 1}]
+    else:
+        f.db.exists = lambda doctype, filters: doctype == "Custom DocPerm" and filters["parent"] == parent
+    use_rpc("role_assignment_options")
+    with pytest.raises(PermissionError):
+        owner_staff.role_assignment_options(value, {"user_id": target}, "csrf")
+    assert store.writes == 0 and events == []
+
+
+@pytest.mark.parametrize("route", ["confirm_role_assignment", "close_unused_role_assignment", "reconcile_role_assignment"])
+def test_reviewed_rpc_does_not_use_protected_target_receipt(reviewed_roles_rpc, route):
+    from datetime import timedelta
+
+    value, store, events, target, use_rpc = reviewed_roles_rpc
+    use_rpc("role_assignment_options")
+    preview = owner_staff.role_assignment_options(value, {"user_id": target}, "csrf")
+    review = preview["reviewId"]
+    store.now += timedelta(hours=1) if route != "confirm_role_assignment" else timedelta()
+    if route == "reconcile_role_assignment":
+        assert store.close_unused_review(site=value.site, actor=value.frappe.session.user, review_id=review)
+    writes = store.writes
+    value.frappe.meta["Workspace"].permissions = [{"role": "Neutral Clerk", "write": 1}]
+    if route == "confirm_role_assignment":
+        use_rpc(route)
+        result = owner_staff.confirm_role_assignment(value, {
+            "reviewId": review, "userId": target, "version": preview["version"],
+            "additions": ["REC_PATIENT_READER"],
+        }, "csrf")
+        assert result == {"code": "STALE_REVIEW"}
+    elif route == "close_unused_role_assignment":
+        use_rpc(route)
+        assert owner_staff.close_unused_role_assignment(value, {"reviewId": review}, "csrf")["status"] == "unknown"
+    else:
+        use_rpc(route, "GET")
+        assert owner_staff.reconcile_role_assignment(value, review) == {"status": "unknown"}
+    assert store.writes == writes and store.claims == 0 and events == []
+
+
+@pytest.mark.parametrize("drift", [
+    "locked standard", "locked exempt overlay", "locked overlay shape", "ordinary override",
+])
+def test_reviewed_confirm_corroborates_locked_target_effects(reviewed_roles_rpc, monkeypatch, drift):
+    value, store, events, target, use_rpc = reviewed_roles_rpc
+    f = value.frappe
+    use_rpc("role_assignment_options")
+    preview = owner_staff.role_assignment_options(value, {"user_id": target}, "csrf")
+    parent = "Module Def" if drift == "locked exempt overlay" else "Workspace"
+    admin_row = {
+        "parent": parent, "parenttype": "DocType", "parentfield": "permissions",
+        **dict.fromkeys(staff_creation_freshness.STAFF_ADMIN_RIGHTS, 0),
+        "role": "Neutral Clerk", "write": 1,
+    }
+    custom = () if drift == "locked standard" else ({"parent": parent, "role": "Separate Clerk", "read": 1},)
+    if drift == "locked overlay shape":
+        f.db._conn.doctype_tables[parent] = 1
+    monkeypatch.setattr(owner_assignment_freshness, "lock_assignment_database_facts", lambda *args, **kwargs: {
+        "database_facts_match": True, "target_roles": ("Neutral Clerk",),
+        "actor_roles": ("Custom Staff Clerk",),
+        # Actor privilege over protected targets is not a target role effect.
+        "permission_rows": ((admin_row, {**admin_row, "parent": "Dock", "role": "Custom Staff Clerk"}), custom),
+    })
+    use_rpc("confirm_role_assignment")
+    result = owner_staff.confirm_role_assignment(value, {
+        "reviewId": preview["reviewId"], "userId": target, "version": preview["version"],
+        "additions": ["REC_PATIENT_READER"],
+    }, "csrf")
+    if drift == "ordinary override":
+        assert result["afterRoles"] == ["Clinic Reception Patient Reader", "Neutral Clerk"]
+        assert store.claims == 1 and events.count("save") == 1
+    else:
+        assert result == {"code": "STALE_REVIEW"}
+        assert store.writes == 1 and store.claims == 0
+        assert not {"save", "commit"}.intersection(events)
+
+
 @pytest.mark.parametrize("drift", ["duplicate", "unrelated role", "user type", "actor", "connection", "unrelated field"])
 def test_generic_roles_rolls_back_readback_drift_before_commit(enrolled_role_edit, drift, monkeypatch):
     value, _, events, body = enrolled_role_edit
