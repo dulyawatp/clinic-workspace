@@ -6,6 +6,8 @@ from unittest import mock
 import pytest
 
 from clinic_ui.endpoints import owner_doctor_finish as finish
+from clinic_ui.runtime.frappe_gateway import Gateway
+from clinic_ui.runtime.staff_access import CREATE_FIELDS
 
 
 @pytest.fixture(params=[False, True], ids=["publish", "reuse"])
@@ -24,20 +26,50 @@ def lane(request, monkeypatch):
     frappe.has_permission.return_value = True
     frappe.db.exists.return_value = False
     frappe.db.sql.return_value = []
-    frappe.get_meta.return_value.is_submittable = True
-    meta = frappe.get_meta.return_value
-    meta.get_field.return_value = Doc(fieldtype="Link", options="Medical Department", permlevel=0)
-    meta.get_permlevel_access.return_value = [0]
-    meta.get_masked_fields.return_value = []
     monkeypatch.setattr(finish.owner_doctor_access, "practitioner_scope",
                         lambda *a, **k: (Doc(**vars(frappe.session)), "Clinic"))
     monkeypatch.setattr(finish.staff_access, "eligible_role", lambda role: role == "Doctor")
-    monkeypatch.setattr(finish.doctor_hours, "check_field_authority", mock.Mock())
-    monkeypatch.setattr(finish.owner_doctor_profile, "check_field_authority", mock.Mock())
-    check_fields = finish.doctor_hours._check_fields
-    monkeypatch.setattr(finish.doctor_hours, "_check_fields",
-                        lambda f, dt, fields, *a, **k: (
-                            check_fields(f, dt, fields, *a, **k) if "department" in fields else None))
+    hours = finish.doctor_hours
+    shapes = {
+        "Role": {},
+        "User": {**{field: ("Data", None) for field in CREATE_FIELDS}, "roles": ("Table", "Has Role")},
+        "Has Role": {"role": ("Link", "Role")},
+        "Healthcare Practitioner": finish.owner_doctor_profile._PRACTITIONER,
+        "Medical Department": {"department": ("Data", None)},
+        "Healthcare Service Unit": hours._UNIT,
+        "Practitioner Schedule": hours._SCHEDULE,
+        "Practitioner Service Unit Schedule": hours._ATTACHMENT,
+        "Healthcare Schedule Time Slot": hours._SLOT,
+        "Practitioner Availability": {"scope_type": ("Link", "DocType"),
+                                      "scope": ("Dynamic Link", "scope_type"), "status": ("Select", None)},
+        "User Permission": {
+            "user": ("Link", "User"), "allow": ("Link", "DocType"), "for_value": ("Dynamic Link", "allow"),
+            "applicable_for": ("Link", "DocType"), "is_default": ("Check", None),
+            "apply_to_all_doctypes": ("Check", None), "hide_descendants": ("Check", None),
+        },
+    }
+    def native_meta(doctype, shape):
+        fields = {key: Doc(fieldtype=kind, options=options, permlevel=0)
+                  for key, (kind, options) in shape.items()}
+        return Doc(
+            get_field=fields.get, get_masked_fields=mock.Mock(return_value=[]), is_submittable=True,
+            get_permlevel_access=lambda access, **kw: [] if access == "write" and doctype in (
+                "Practitioner Schedule", "Healthcare Schedule Time Slot", "User Permission",
+            ) else [0],
+        )
+    metas = {doctype: native_meta(doctype, shape) for doctype, shape in shapes.items()}
+    metas["Has Role"].istable = 1
+    metas["User"].get_field("roles").permlevel = 1
+    user_write_levels = [1]
+    metas["User"].get_permlevel_access = lambda access, **kw: user_write_levels if access == "write" else [0, 1]
+    gateway._staff_create_fields_authorized.side_effect = (
+        lambda fields, *, user: Gateway._staff_create_fields_authorized(gateway, fields, user=user)
+    )
+    meta = metas["Healthcare Practitioner"]
+    frappe.get_meta.side_effect = metas.__getitem__
+    frappe.has_permission.side_effect = lambda dt, ptype, **kw: not (
+        dt == "Practitioner Schedule" and (ptype == "write" or (reuse and ptype == "create"))
+    )
     current = mock.Mock(return_value=True)
     monkeypatch.setattr(finish, "staff_creation_current", current)
     target_current = mock.Mock(return_value=True)
@@ -56,10 +88,15 @@ def lane(request, monkeypatch):
     published = document(name="published", disabled=0, allow_video_conferencing=0, time_slots=source.time_slots)
     role = document(name="Doctor", disabled=0, desk_access=1)
     permission = document(user="new@example.test", allow="Healthcare Practitioner", for_value="doctor",
-                          apply_to_all_doctypes=1, is_default=0)
+                          apply_to_all_doctypes=1, is_default=0, applicable_for=None, hide_descendants=0)
+    permission_probe = mock.Mock()
+    def compose(values):
+        return Doc(name=None, _set_defaults=mock.Mock(), set_user_and_timestamp=mock.Mock(),
+                   set_docstatus=mock.Mock(), is_new=lambda: True, check_permission=permission_probe, **values)
     docs = {"Healthcare Practitioner": doc, "Medical Department": department, "Healthcare Service Unit": unit,
             "Role": role, "User Permission": permission}
     frappe.get_doc.side_effect = lambda dt, name=None, **kw: (
+        compose(dt) if isinstance(dt, dict) and dt["doctype"] == "User Permission" else
         document() if isinstance(dt, dict) else
         {"source": source, "published": published}[name] if dt == "Practitioner Schedule" else docs[dt])
     frappe.get_list.side_effect = lambda dt, **kw: [Doc(name={
@@ -73,7 +110,22 @@ def lane(request, monkeypatch):
         return published
 
     gateway.owner_doctor_finish_link.side_effect = activate
-    gateway.owner_doctor_finish_publish.side_effect = activate
+    def publish(practitioner, email, schedule):
+        assert schedule is prepared
+        schedule.name = published.name
+        Gateway.owner_doctor_finish_publish(gateway, practitioner, email, schedule)
+
+    gateway.owner_doctor_finish_publish.side_effect = publish
+    schedule_insert = mock.Mock()
+    prepared = Doc(name=None, owner=frappe.session.user, is_new=lambda: True,
+                   _set_defaults=mock.Mock(), check_permission=mock.Mock(),
+                   set_user_and_timestamp=mock.Mock(), set_docstatus=mock.Mock(),
+                   append=mock.Mock(), insert=schedule_insert)
+    doc.save = mock.Mock()
+    frappe.new_doc.return_value = prepared
+    gateway.owner_doctor_finish_prepare_schedule.side_effect = (
+        lambda slots: Gateway.owner_doctor_finish_prepare_schedule(gateway, slots)
+    )
     preview = (lambda: finish.reuse_review(gateway, "doctor", "source", "unit")) if reuse else (
         lambda: finish.options(gateway, "doctor"))
     review = preview()
@@ -81,13 +133,23 @@ def lane(request, monkeypatch):
     body.update(email=permission.user)
     if reuse:
         body.update(mode="reuse", serviceUnit="unit")
-    return Doc(**locals())
+    return Doc(
+        reuse=reuse, gateway=gateway, frappe=frappe, doc=doc, department=department, source=source,
+        unit=unit, meta=meta, metas=metas, preview=preview, body=body, current=current,
+        target_current=target_current, user_write_levels=user_write_levels,
+        permission_probe=permission_probe, prepared=prepared,
+    )
 
 
 def test_finish_with_readable_department(lane):
     result = finish.finish(lane.gateway, lane.body, "csrf")
     assert result["schedule"] == ("source" if lane.reuse else "published")
     lane.gateway.owner_doctor_finish_insert_user.assert_called_once()
+    lane.permission_probe.assert_called_once_with("create")
+    if not lane.reuse:
+        lane.prepared.check_permission.assert_called_once_with("create")
+        lane.prepared.insert.assert_called_once_with()
+        lane.prepared._set_defaults.assert_called_once_with()
     lane.gateway.commit.assert_called_once()
 
 
@@ -117,7 +179,10 @@ def test_department_failure_denies_review_and_finish_without_dispatch(lane, fail
     with pytest.raises(PermissionError):
         finish.finish(lane.gateway, lane.body, "csrf")
     lane.gateway.owner_doctor_finish_insert_user.assert_not_called()
-    lane.gateway.rollback.assert_called_once()
+    if failure == "masked":
+        lane.gateway.rollback.assert_not_called()  # Initial gate, before acquiring locks.
+    else:
+        lane.gateway.rollback.assert_called_once()
 
 
 @pytest.mark.parametrize("change", ["sid", "department"])
@@ -156,6 +221,88 @@ def test_finish_denies_revoked_exact_target_after_evidence(lane, failure):
         target.check_permission.side_effect = PermissionError
         return True
     lane.target_current.side_effect = revoke
+    with pytest.raises(PermissionError):
+        finish.finish(lane.gateway, lane.body, "csrf")
+    lane.gateway.owner_doctor_finish_insert_user.assert_not_called()
+    lane.gateway.rollback.assert_called_once()
+
+
+def test_options_and_review_deny_without_user_roles_field_authority(lane):
+    lane.user_write_levels[:] = [0]
+    with pytest.raises(PermissionError):
+        lane.preview()
+    if lane.reuse:
+        with pytest.raises(PermissionError):
+            finish.reuse_options(lane.gateway, "doctor")
+    lane.gateway.owner_doctor_finish_insert_user.assert_not_called()
+
+
+def test_revoked_user_roles_field_at_final_gate_rolls_back(lane):
+    def revoke(*args, **kwargs):
+        lane.user_write_levels[:] = [0]
+        return True
+
+    lane.target_current.side_effect = revoke
+    with pytest.raises(PermissionError):
+        finish.finish(lane.gateway, lane.body, "csrf")
+    lane.gateway.owner_doctor_finish_insert_user.assert_not_called()
+    lane.gateway.rollback.assert_called_once()
+
+
+def test_finish_accepts_conditional_practitioner_write_with_exact_target_grant(lane):
+    native = lane.frappe.has_permission.side_effect
+    lane.meta.permissions = [{"role": "Delegate", "permlevel": 0, "write": 1, "if_owner": 1}]
+    lane.frappe.get_roles.return_value = ["Delegate"]
+    lane.frappe.has_permission.side_effect = lambda dt, ptype, **kw: (
+        False if dt == "Healthcare Practitioner" and ptype == "write" else native(dt, ptype, **kw)
+    )
+    assert finish.finish(lane.gateway, lane.body, "csrf")["enabled"] is True
+    lane.doc.check_permission.assert_any_call("write")
+
+
+def test_exact_user_permission_create_vetoes_both_lanes_before_dispatch(lane):
+    lane.permission_probe.side_effect = PermissionError
+    with pytest.raises(PermissionError):
+        finish.finish(lane.gateway, lane.body, "csrf")
+    lane.frappe.get_doc.assert_any_call({
+        "doctype": "User Permission", "user": lane.body["email"], "allow": "Healthcare Practitioner",
+        "for_value": lane.body["practitioner"], "applicable_for": None, "hide_descendants": 0,
+        "is_default": 0, "apply_to_all_doctypes": 1, "__islocal": True, "owner": lane.frappe.session.user,
+    })
+    lane.permission_probe.assert_called_once_with("create")
+    lane.gateway.owner_doctor_finish_insert_user.assert_not_called()
+    lane.gateway.rollback.assert_called_once()
+
+
+def test_user_permission_elevated_field_requires_native_write(lane):
+    meta = lane.metas["User Permission"]
+    meta.get_field("for_value").permlevel = 1
+    meta.get_permlevel_access = lambda access, **kw: [0, 1] if access == "read" else [0]
+    with pytest.raises(PermissionError):
+        finish.finish(lane.gateway, lane.body, "csrf")
+    lane.permission_probe.assert_not_called()
+    lane.gateway.owner_doctor_finish_insert_user.assert_not_called()
+    lane.gateway.rollback.assert_called_once()
+
+
+def test_exact_schedule_create_vetoes_publish_not_reuse(lane):
+    lane.prepared.check_permission.side_effect = PermissionError
+    if lane.reuse:
+        assert finish.finish(lane.gateway, lane.body, "csrf")["schedule"] == "source"
+        lane.frappe.new_doc.assert_not_called()
+        return
+    with pytest.raises(PermissionError):
+        finish.finish(lane.gateway, lane.body, "csrf")
+    lane.prepared.check_permission.assert_called_once_with("create")
+    assert lane.prepared.schedule_name.startswith("Clinic doctor hours ")
+    lane.prepared.append.assert_called_once()
+    lane.gateway.owner_doctor_finish_insert_user.assert_not_called()
+    lane.gateway.rollback.assert_called_once()
+
+
+@pytest.mark.parametrize("target", ["doc", "source", "unit"])
+def test_finish_rejects_nonexact_locked_document(lane, target):
+    getattr(lane, target).name = "not-requested"
     with pytest.raises(PermissionError):
         finish.finish(lane.gateway, lane.body, "csrf")
     lane.gateway.owner_doctor_finish_insert_user.assert_not_called()

@@ -45,7 +45,7 @@ class ReuseFinishTests(unittest.TestCase):
                                       check_permission=mock.Mock(), save=mock.Mock(), insert=mock.Mock())
         self.permission = SimpleNamespace(user="doctor@example.test", allow="Healthcare Practitioner",
                                           for_value="doc", apply_to_all_doctypes=1, is_default=0,
-                                          check_permission=mock.Mock())
+                                          applicable_for=None, hide_descendants=0, check_permission=mock.Mock())
         self.user = mock.Mock()
         self.saved_user = SimpleNamespace(enabled=1, user_type="System User", email="doctor@example.test")
         self.gateway.owner_role_readback.return_value = (self.saved_user, ["Doctor"])
@@ -61,16 +61,19 @@ class ReuseFinishTests(unittest.TestCase):
             finish, "_gate", side_effect=[("company", "Doctor", "owner")] * 2)
         self.current = mock.patch.object(finish, "staff_creation_current", return_value=True)
         self.target_current = mock.patch.object(finish, "doctor_finish_current", return_value=True)
+        self.preflight = mock.patch.object(finish, "_check_permission_insert")
         self.prepare = mock.patch.object(finish.owner_doctor_reuse, "prepare_review", return_value=self.review)
         self.normalized = mock.patch.object(finish.owner_doctor_reuse, "normalized_slots", return_value=self.slots)
         self.gate.start()
         self.current.start()
         self.target_current.start()
+        self.preflight.start()
         self.prepare.start()
         self.normalized.start()
         self.addCleanup(self.gate.stop)
         self.addCleanup(self.current.stop)
         self.addCleanup(self.target_current.stop)
+        self.addCleanup(self.preflight.stop)
         self.addCleanup(self.prepare.stop)
         self.addCleanup(self.normalized.stop)
         self.gateway.owner_doctor_finish_link.side_effect = self.link
@@ -187,15 +190,17 @@ class ReuseFinishTests(unittest.TestCase):
         unit = SimpleNamespace(name="unit")
         self.doc.practitioner_schedules = [SimpleNamespace(schedule="schedule", service_unit="unit")]
         body["slotDigest"] = finish._slot_digest("schedule", "unit", self.slots)
-        def publish(doc, email, slots):
+        self.source.check_permission.reset_mock()
+        self.gateway.owner_doctor_finish_prepare_schedule.return_value = self.source
+        def publish(doc, email, schedule):
             doc.user_id, doc.status = email, "Active"
-            return self.source
         self.gateway.owner_doctor_finish_publish.side_effect = publish
         with mock.patch.object(finish, "_draft", return_value=(self.doc, self.source, unit, self.slots)), \
                 mock.patch.object(finish, "_slots", return_value=self.slots):
             result = finish.finish(self.gateway, body, "csrf")
         self.assertEqual(result["schedule"], "schedule")
-        self.gateway.owner_doctor_finish_publish.assert_called_once_with(self.doc, "doctor@example.test", self.slots)
+        self.gateway.owner_doctor_finish_prepare_schedule.assert_called_once_with(self.slots)
+        self.gateway.owner_doctor_finish_publish.assert_called_once_with(self.doc, "doctor@example.test", self.source)
         self.gateway.owner_doctor_finish_link.assert_not_called()
 
     def test_gateway_appends_one_child_and_saves_only_practitioner(self):

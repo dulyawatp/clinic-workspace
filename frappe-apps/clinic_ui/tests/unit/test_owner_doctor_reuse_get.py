@@ -197,8 +197,8 @@ class ReuseGateTests(unittest.TestCase):
         gateway.frappe.local.request.headers = {"X-Clinic-Workspace": "MGR", "X-Clinic-Session-Epoch": "epoch"}
         gateway.frappe.db.exists.return_value = False
         gateway.frappe.get_doc.return_value = SimpleNamespace(disabled=0, desk_access=1, check_permission=mock.Mock())
-        gateway.frappe.has_permission.side_effect = lambda doctype, access, **kw: not (
-            doctype == "Practitioner Schedule" and access in ("create", "write"))
+        gateway.frappe.has_permission.side_effect = lambda doctype, ptype, **kw: not (
+            doctype == "Practitioner Schedule" and ptype in ("create", "write"))
         view = SimpleNamespace(user="owner", sid="sid")
         eligible = SimpleNamespace(get_all_roles=lambda: ["Doctor"])
         with mock.patch.dict(
@@ -210,6 +210,8 @@ class ReuseGateTests(unittest.TestCase):
             finish.doctor_hours, "check_field_authority",
         ) as fields, mock.patch.object(
             finish.doctor_hours, "_check_fields",
+        ), mock.patch.object(
+            finish.doctor_hours, "check_staging_field_authority",
         ), mock.patch.object(
             finish.owner_doctor_profile, "check_field_authority",
         ):

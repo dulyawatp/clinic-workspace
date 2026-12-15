@@ -9,7 +9,6 @@ from types import SimpleNamespace
 from unittest import mock
 
 from clinic_ui.endpoints import owner_doctor_finish as finish
-from clinic_ui.runtime import staff_access
 
 
 class PermissionDenied(Exception):
@@ -146,7 +145,7 @@ class DoctorFinishMutationTests(unittest.TestCase):
             check_permission=mock.Mock(), save=mock.Mock(), insert=mock.Mock())
         self.permission = SimpleNamespace(
             user="doctor@example.test", allow="Healthcare Practitioner", for_value="doc",
-            apply_to_all_doctypes=1, is_default=0, check_permission=mock.Mock())
+            apply_to_all_doctypes=1, is_default=0, applicable_for=None, hide_descendants=0, check_permission=mock.Mock())
         self.user = mock.Mock()
         self.saved_user = SimpleNamespace(enabled=1, user_type="System User", email="doctor@example.test")
         self.gateway.owner_role_readback.return_value = (self.saved_user, ["Doctor"])
@@ -169,7 +168,8 @@ class DoctorFinishMutationTests(unittest.TestCase):
             finish.owner_doctor_reuse, "normalized_slots", return_value=self.slots)
         self.current = mock.patch.object(finish, "staff_creation_current", return_value=True)
         self.target_current = mock.patch.object(finish, "doctor_finish_current", return_value=True)
-        for patch in (self.gate, self.prepare, self.normalized, self.current, self.target_current):
+        self.preflight = mock.patch.object(finish, "_check_permission_insert")
+        for patch in (self.gate, self.prepare, self.normalized, self.current, self.target_current, self.preflight):
             patch.start()
             self.addCleanup(patch.stop)
         self.gateway.owner_doctor_finish_link.side_effect = self.link
@@ -186,25 +186,16 @@ class DoctorFinishMutationTests(unittest.TestCase):
         doc.status = "Active"
         doc.practitioner_schedules.append(SimpleNamespace(schedule=schedule, service_unit=unit))
 
-    def test_completion_uses_exact_insert_field_authority_and_current_evidence(self):
+    def test_completion_uses_current_account_evidence(self):
         self.assertEqual(finish.finish(self.gateway, self.body, "csrf"), {
             "practitioner": "doc", "userId": "doctor@example.test", "schedule": "schedule",
             "serviceUnit": "unit", "slots": self.slots, "enabled": True,
         })
         finish._gate.assert_has_calls(self.gate_calls)
-        self.gateway._staff_create_fields_authorized.assert_called_once_with(
-            staff_access.CREATE_FIELDS, user="owner")
         finish.staff_creation_current.assert_called_once_with(
             self.gateway, self.gateway.frappe.db._conn, "owner", ("Doctor",))
         self.gateway.owner_doctor_finish_insert_user.assert_called_once_with(self.user)
         self.gateway.commit.assert_called_once()
-
-    def test_revoked_insert_field_authority_denies_before_mutation(self):
-        self.gateway._staff_create_fields_authorized.return_value = False
-        with self.assertRaises(PermissionDenied):
-            finish.finish(self.gateway, self.body, "csrf")
-        self.gateway.owner_doctor_finish_insert_user.assert_not_called()
-        self.gateway.rollback.assert_called_once_with()
 
     def test_revoked_actor_evidence_denies_before_mutation(self):
         finish.staff_creation_current.return_value = False

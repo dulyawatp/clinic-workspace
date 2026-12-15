@@ -1015,21 +1015,31 @@ class Gateway(OwnerAssignmentGatewayMixin):
         practitioner.status = "Active"
         practitioner.save()
 
-    def owner_doctor_finish_publish(self, practitioner, email, slots):
+    def owner_doctor_finish_prepare_schedule(self, slots):
         from uuid import uuid4
 
         published = self.frappe.new_doc("Practitioner Schedule")
-        published.schedule_name = "Clinic doctor hours " + uuid4().hex
+        name = "Clinic doctor hours " + uuid4().hex
+        published.schedule_name = name
         published.disabled = 0
         published.allow_video_conferencing = 0
         for slot in slots:
             published.append("time_slots", dict(slot))
+        published._set_defaults()
+        published.set_user_and_timestamp()
+        published.set_docstatus()
+        if (published.name or not published.is_new() or published.owner != self.frappe.session.user
+                or published.schedule_name != name or published.disabled != 0
+                or published.allow_video_conferencing != 0):
+            self.deny()
+        return published
+
+    def owner_doctor_finish_publish(self, practitioner, email, published):
         published.insert()
         practitioner.practitioner_schedules[0].schedule = published.name
         practitioner.user_id = email
         practitioner.status = "Active"
         practitioner.save()
-        return published
 
     def owner_doctor_invitation_native(self):
         import hashlib

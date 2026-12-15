@@ -16,6 +16,13 @@ from clinic_ui.runtime import staff_access
 from clinic_ui.runtime.staff_creation_freshness import doctor_finish_current, staff_creation_current
 
 
+_PERMISSION_FIELDS = {
+    "user": ("Link", "User"), "allow": ("Link", "DocType"), "for_value": ("Dynamic Link", "allow"),
+    "is_default": ("Check", None), "applicable_for": ("Link", "DocType"),
+    "apply_to_all_doctypes": ("Check", None), "hide_descendants": ("Check", None),
+}
+
+
 def _reuse_qualified(gateway):
     """Separate site attestation: installed practitioner and User Permission hooks
     do not commit early or write source schedules or reverse links."""
@@ -63,10 +70,12 @@ def _gate(gateway, csrf=None, write=False, reuse=False, allow_unqualified=False)
                 for permission in ("write", "create", "delete", "share", "submit", "cancel", "amend"):
                     if gateway.frappe.db.exists(doctype, {"role": role, "parent": target, permission: 1}):
                         gateway.deny()
-        if not gateway.owner_staff_create_authorized(view.user):
+        if (not gateway.owner_staff_create_authorized(view.user)
+                or not gateway._staff_create_fields_authorized(staff_access.CREATE_FIELDS, user=view.user)
+                or not staff_access._level_zero_write_potential(gateway.frappe, "Healthcare Practitioner", view.user)):
             gateway.deny()
-        permissions = (("Healthcare Practitioner", "read"), ("Healthcare Practitioner", "write"),
-                       ("Practitioner Schedule", "read"))
+        permissions = (("Healthcare Practitioner", "read"),
+                        ("Practitioner Schedule", "read"))
         if not reuse:
             permissions += (("Practitioner Schedule", "create"),)
         permissions += (("Healthcare Service Unit", "read"), ("Practitioner Availability", "read"),
@@ -74,8 +83,8 @@ def _gate(gateway, csrf=None, write=False, reuse=False, allow_unqualified=False)
         for doctype, access in permissions:
             if not gateway.frappe.has_permission(doctype, access, user=view.user):
                 gateway.deny()
-        doctor_hours.check_field_authority(gateway.frappe, write=not reuse)
         if reuse:
+            doctor_hours.check_field_authority(gateway.frappe, write=False)
             doctor_hours._check_fields(
                 gateway.frappe, "Healthcare Practitioner",
                 {"practitioner_schedules": doctor_hours._PRACTITIONER["practitioner_schedules"]}, "write",
@@ -84,16 +93,14 @@ def _gate(gateway, csrf=None, write=False, reuse=False, allow_unqualified=False)
                 gateway.frappe, "Practitioner Service Unit Schedule",
                 doctor_hours._ATTACHMENT, "write", "Healthcare Practitioner",
             )
+        else:
+            doctor_hours.check_staging_field_authority(gateway.frappe)
         owner_doctor_profile.check_field_authority(gateway.frappe)
         doctor_hours._check_fields(gateway.frappe, "Healthcare Practitioner",
                                    {"status": doctor_hours._PRACTITIONER["status"],
                                     "user_id": doctor_hours._PRACTITIONER["user_id"]}, "write")
-        if not gateway._fields_readable(gateway.frappe.get_meta("User Permission"),
-                                        ("user", "allow", "for_value", "apply_to_all_doctypes", "is_default")):
-            gateway.deny()
         doctor_hours._check_fields(
-            gateway.frappe, "User Permission",
-            {"apply_to_all_doctypes": ("Check", None), "is_default": ("Check", None)}, "read",
+            gateway.frappe, "User Permission", _PERMISSION_FIELDS, "read", staging=True,
         )
         availability = gateway.frappe.get_meta("Practitioner Availability")
         if not availability.is_submittable:
@@ -106,6 +113,22 @@ def _gate(gateway, csrf=None, write=False, reuse=False, allow_unqualified=False)
     except Exception:
         gateway.deny()
     return company, role, view.user
+
+
+def _check_permission_insert(frappe, email, practitioner, actor):
+    # Match the stock User Permission constructed by the practitioner hook.
+    doctor_hours._check_fields(frappe, "User Permission", _PERMISSION_FIELDS, "write", staging=True, insert=True)
+    fields = {"user": email, "allow": "Healthcare Practitioner", "for_value": practitioner,
+              "is_default": 0, "apply_to_all_doctypes": 1, "hide_descendants": 0}
+    doc = frappe.get_doc({"doctype": "User Permission", **fields, "applicable_for": None,
+                          "__islocal": True, "owner": actor})
+    doc._set_defaults()
+    doc.set_user_and_timestamp()
+    doc.set_docstatus()
+    if (doc.name or not doc.is_new() or doc.owner != actor or doc.applicable_for not in (None, "")
+            or any(getattr(doc, key) != value for key, value in fields.items())):
+        raise frappe.PermissionError
+    doc.check_permission("create")
 
 
 def _slots(schedule):
@@ -153,11 +176,11 @@ def _draft(frappe, name, company, lock=False):
     }):
         raise ValueError("Practitioner availability override")
     row = practitioner.practitioner_schedules[0]
-    unit = frappe.get_doc("Healthcare Service Unit", row.service_unit, for_update=lock)
+    unit = doctor_hours.exact_doc(frappe, "Healthcare Service Unit", row.service_unit, lock=lock)
     unit.check_permission("read")
     if not doctor_hours.eligible_unit(unit, company):
         raise ValueError("Unsupported unit")
-    schedule = frappe.get_doc("Practitioner Schedule", row.schedule, for_update=lock)
+    schedule = doctor_hours.exact_doc(frappe, "Practitioner Schedule", row.schedule, lock=lock)
     schedule.check_permission("read")
     if schedule.disabled != 1 or schedule.allow_video_conferencing != 0:
         raise ValueError("Unsupported schedule")
@@ -215,7 +238,7 @@ def reuse_options(gateway, practitioner):
             return result
         for row in units:
             try:
-                unit = frappe.get_doc("Healthcare Service Unit", row.name)
+                unit = doctor_hours.exact_doc(frappe, "Healthcare Service Unit", row.name)
                 unit.check_permission("read")
             except frappe.PermissionError:
                 gateway.strip_message_channels()
@@ -224,7 +247,7 @@ def reuse_options(gateway, practitioner):
                 result["serviceUnits"].append({"name": unit.name})
         for row in schedules:
             try:
-                source = frappe.get_doc("Practitioner Schedule", row.name)
+                source = doctor_hours.exact_doc(frappe, "Practitioner Schedule", row.name)
                 source.check_permission("read")
             except frappe.PermissionError:
                 gateway.strip_message_channels()
@@ -253,7 +276,7 @@ def reuse_review(gateway, practitioner, schedule, service_unit):
         return gateway.respond_write(422, {"code": "VALIDATION"})
     try:
         result = owner_doctor_reuse.prepare_review(gateway.frappe, practitioner, schedule, service_unit, company)
-        doc = gateway.frappe.get_doc("Healthcare Practitioner", practitioner)
+        doc = doctor_hours.exact_doc(gateway.frappe, "Healthcare Practitioner", practitioner)
         doc.check_permission("write")
         return result
     except gateway.frappe.PermissionError:
@@ -339,16 +362,10 @@ def finish(gateway, body, csrf):
                 or frappe.db.exists("Contact Email", {"email_id": email})):
             gateway.rollback()
             return gateway.respond_write(422, {"code": "VALIDATION"})
-        # The reviewed stock insert path preserves higher-permlevel parent
-        # fields by exact write level; reuse that field authority instead of
-        # a generic level-zero write loop.
-        if not gateway._staff_create_fields_authorized(staff_access.CREATE_FIELDS, user=actor):
-            raise frappe.PermissionError
         user = frappe.get_doc({"doctype": "User", "email": email, "first_name": doc.first_name.strip(),
                                "last_name": (doc.last_name or "").strip(), "enabled": 1,
                                "user_type": "System User", "send_welcome_email": 0,
                                "roles": [{"role": role}]})
-        user.check_permission("create")
         if not staff_creation_current(gateway, connection, actor, (role,)):
             raise frappe.PermissionError
         if not doctor_finish_current(
@@ -365,6 +382,11 @@ def finish(gateway, body, csrf):
             ("Healthcare Service Unit", unit_name), ("Practitioner Schedule", body["schedule"]),
         ):
             doctor_hours.exact_doc(frappe, doctype, name, lock=True).check_permission("read")
+        user.check_permission("create")
+        _check_permission_insert(frappe, email, doc.name, actor)
+        if not reuse:
+            published = gateway.owner_doctor_finish_prepare_schedule(slots)
+            published.check_permission("create")
         if (owner_doctor_access.require_practitioner_department(frappe, doc, lock=True) != department
                 or (frappe.session.user, frappe.session.sid) != (actor, sid)
                 or frappe.db._conn is not connection):
@@ -382,11 +404,11 @@ def finish(gateway, body, csrf):
             gateway.owner_doctor_finish_link(doc, email, body["schedule"], unit_name)
             published_name = body["schedule"]
         else:
-            published = gateway.owner_doctor_finish_publish(doc, email, slots)
+            gateway.owner_doctor_finish_publish(doc, email, published)
             published_name = published.name
         after = frappe.get_doc("Healthcare Practitioner", doc.name, for_update=True)
         after.check_permission("read")
-        actual = frappe.get_doc("Practitioner Schedule", published_name, for_update=True)
+        actual = doctor_hours.exact_doc(frappe, "Practitioner Schedule", published_name, lock=True)
         actual.check_permission("read")
         saved_user, roles = gateway.owner_role_readback(email)
         permissions = frappe.get_list("User Permission", filters={"user": email, "allow": "Healthcare Practitioner",
@@ -406,7 +428,8 @@ def finish(gateway, body, csrf):
         permission.check_permission("read")
         if (permission.user != email or permission.allow != "Healthcare Practitioner"
                 or permission.for_value != doc.name or permission.apply_to_all_doctypes != 1
-                or permission.is_default != 0):
+                or permission.is_default != 0 or permission.hide_descendants != 0
+                or permission.applicable_for not in (None, "")):
             raise ValueError("Native User Permission mismatch")
         gateway.commit()
         gateway.strip_message_channels()

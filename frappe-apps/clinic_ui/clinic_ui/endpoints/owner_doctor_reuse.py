@@ -78,11 +78,11 @@ def prepare_review(frappe, practitioner, schedule, service_unit, company, lock=F
         "scope": doc.name, "status": "Active", "docstatus": 1,
     }):
         raise ValueError("Practitioner availability override")
-    unit = frappe.get_doc("Healthcare Service Unit", service_unit, for_update=lock)
+    unit = doctor_hours.exact_doc(frappe, "Healthcare Service Unit", service_unit, lock=lock)
     unit.check_permission("read")
     if not doctor_hours.eligible_unit(unit, company):
         raise ValueError("Unsupported unit")
-    source = frappe.get_doc("Practitioner Schedule", schedule, for_update=lock)
+    source = doctor_hours.exact_doc(frappe, "Practitioner Schedule", schedule, lock=lock)
     source.check_permission("read")
     if source.disabled != 0 or source.allow_video_conferencing != 0:
         raise ValueError("Unsupported schedule")
