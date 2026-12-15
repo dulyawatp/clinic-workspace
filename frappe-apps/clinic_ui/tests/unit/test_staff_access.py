@@ -2556,7 +2556,14 @@ def test_generic_creation_keeps_reviewed_role_without_bundling_batch_creator(
     value.frappe.local.request.headers["X-Clinic-Workspace"] = workspace
 
     if surface == "options":
-        choices = {row["role"] for row in owner_staff.create_options(value)["choices"]}
+        rows = owner_staff.create_options(value)["choices"]
+        choices = {row["role"] for row in rows}
+        for row in rows:
+            expected = {"role": row["role"], "label": row["role"]}
+            if row["role"] == "Stock Manager":
+                expected["exclusive"] = True
+                assert row.get("exclusive") is True
+            assert row == expected
         assert role in choices
         assert "Clinic Pharmacy Batch Creator" not in choices
         assert "Custom Staff Clerk" not in choices

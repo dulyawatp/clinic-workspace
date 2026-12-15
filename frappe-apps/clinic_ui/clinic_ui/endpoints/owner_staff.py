@@ -64,7 +64,13 @@ def _generic_create_choices(gateway, role_map):
 def create_options(gateway):
     _, role_map = _create_gate(gateway)
     choices = _generic_create_choices(gateway, role_map)
-    return {"choices": [{"role": name, "label": name} for name in choices]}
+    rows = []
+    for name in choices:
+        row = {"role": name, "label": name}
+        if name in staff_access.EXCLUSIVE_CREATE_ROLES:
+            row["exclusive"] = True
+        rows.append(row)
+    return {"choices": rows}
 
 def create_staff(gateway, body, csrf):
     view, role_map = _create_gate(gateway, csrf, write=True)
