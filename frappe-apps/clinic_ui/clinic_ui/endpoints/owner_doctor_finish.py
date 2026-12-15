@@ -13,7 +13,7 @@ from decimal import Decimal
 from clinic_ui.core import doctor_hours, owner_doctor_profile
 from clinic_ui.endpoints import owner_doctor_access, owner_doctor_reuse
 from clinic_ui.runtime import staff_access
-from clinic_ui.runtime.staff_creation_freshness import staff_creation_current
+from clinic_ui.runtime.staff_creation_freshness import doctor_finish_current, staff_creation_current
 
 
 def _reuse_qualified(gateway):
@@ -351,9 +351,20 @@ def finish(gateway, body, csrf):
         user.check_permission("create")
         if not staff_creation_current(gateway, connection, actor, (role,)):
             raise frappe.PermissionError
+        if not doctor_finish_current(
+            gateway, connection, actor, sid, practitioner=doc.name, department=department,
+            service_unit=unit_name, schedule=body["schedule"], company=company,
+        ):
+            raise frappe.PermissionError
         current = _gate(gateway, csrf, write=True, reuse=reuse)
         if current != (company, role, actor):
             raise frappe.PermissionError
+        doc.check_permission("read")
+        doc.check_permission("write")
+        for doctype, name in (
+            ("Healthcare Service Unit", unit_name), ("Practitioner Schedule", body["schedule"]),
+        ):
+            doctor_hours.exact_doc(frappe, doctype, name, lock=True).check_permission("read")
         if (owner_doctor_access.require_practitioner_department(frappe, doc, lock=True) != department
                 or (frappe.session.user, frappe.session.sid) != (actor, sid)
                 or frappe.db._conn is not connection):

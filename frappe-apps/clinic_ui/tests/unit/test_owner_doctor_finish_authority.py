@@ -168,7 +168,8 @@ class DoctorFinishMutationTests(unittest.TestCase):
         self.normalized = mock.patch.object(
             finish.owner_doctor_reuse, "normalized_slots", return_value=self.slots)
         self.current = mock.patch.object(finish, "staff_creation_current", return_value=True)
-        for patch in (self.gate, self.prepare, self.normalized, self.current):
+        self.target_current = mock.patch.object(finish, "doctor_finish_current", return_value=True)
+        for patch in (self.gate, self.prepare, self.normalized, self.current, self.target_current):
             patch.start()
             self.addCleanup(patch.stop)
         self.gateway.owner_doctor_finish_link.side_effect = self.link
@@ -177,7 +178,8 @@ class DoctorFinishMutationTests(unittest.TestCase):
         if isinstance(kind, dict):
             return self.user
         return {"Healthcare Practitioner": self.doc, "Practitioner Schedule": self.source,
-                "User Permission": self.permission, "Medical Department": SimpleNamespace(name="dept")}[kind]
+                "User Permission": self.permission, "Medical Department": SimpleNamespace(name="dept"),
+                "Healthcare Service Unit": SimpleNamespace(name="unit", check_permission=mock.Mock())}[kind]
 
     def link(self, doc, email, schedule, unit):
         doc.user_id = email

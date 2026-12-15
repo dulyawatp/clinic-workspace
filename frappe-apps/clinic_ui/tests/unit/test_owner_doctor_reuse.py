@@ -60,14 +60,17 @@ class ReuseFinishTests(unittest.TestCase):
         self.gate = mock.patch.object(
             finish, "_gate", side_effect=[("company", "Doctor", "owner")] * 2)
         self.current = mock.patch.object(finish, "staff_creation_current", return_value=True)
+        self.target_current = mock.patch.object(finish, "doctor_finish_current", return_value=True)
         self.prepare = mock.patch.object(finish.owner_doctor_reuse, "prepare_review", return_value=self.review)
         self.normalized = mock.patch.object(finish.owner_doctor_reuse, "normalized_slots", return_value=self.slots)
         self.gate.start()
         self.current.start()
+        self.target_current.start()
         self.prepare.start()
         self.normalized.start()
         self.addCleanup(self.gate.stop)
         self.addCleanup(self.current.stop)
+        self.addCleanup(self.target_current.stop)
         self.addCleanup(self.prepare.stop)
         self.addCleanup(self.normalized.stop)
         self.gateway.owner_doctor_finish_link.side_effect = self.link
@@ -76,7 +79,8 @@ class ReuseFinishTests(unittest.TestCase):
         if isinstance(kind, dict):
             return self.user
         return {"Healthcare Practitioner": self.doc, "Practitioner Schedule": self.source,
-                "User Permission": self.permission, "Medical Department": SimpleNamespace(name="dept")}[kind]
+                "User Permission": self.permission, "Medical Department": SimpleNamespace(name="dept"),
+                "Healthcare Service Unit": SimpleNamespace(name="unit", check_permission=mock.Mock())}[kind]
 
     def link(self, doc, email, schedule, unit):
         doc.user_id = email

@@ -7,10 +7,41 @@ import pytest
 
 from clinic_ui.core import doctor_hours
 from clinic_ui.endpoints import owner_doctor_hours, session
+from clinic_ui.runtime import staff_creation_freshness as finish_evidence
 from clinic_ui.runtime.staff_access import staff_allowed
 
 from .test_staff_access import CurrentStaffEvidence, Meta, grant
 from .test_staff_practitioner_native import enrolled_practitioner
+
+
+@pytest.mark.parametrize("failure", [
+    None, "source share", "permission ACL", "availability ACL", "actor cache", "permission cache", "sid",
+])
+def test_doctor_finish_fences_current_source_and_finish_only_permissions(enrolled_schedule, failure):
+    f = enrolled_schedule.frappe
+    for doctype in ("User", "Role", "Practitioner Availability", "User Permission"):
+        if doctype not in f.meta:
+            f.meta[doctype] = Meta({}, {})
+        _with_table_fields(f.meta[doctype])
+        row = {**f.evidence.standard[COMPANY][0], "parent": doctype}
+        f.evidence.standard[doctype] = [row]
+        f.meta[doctype].permissions = [dict(row)]
+    sid = f.session.sid
+    if failure == "source share":
+        f.evidence.snapshot_shares = [_share(f.session.user, SCHEDULE, "Selected", read=1)]
+    elif failure in ("permission ACL", "availability ACL"):
+        doctype = "User Permission" if failure == "permission ACL" else "Practitioner Availability"
+        f.evidence.standard[doctype][0]["create"] ^= 1
+    elif failure == "actor cache":
+        f.evidence.grants[f.session.user] = []
+    elif failure == "permission cache":
+        f.cached_user_permissions = _cached_key("User Permission", "old-grant")
+    elif failure == "sid":
+        sid = "other"
+    assert finish_evidence.doctor_finish_current(
+        enrolled_schedule, f.db._conn, f.session.user, sid, practitioner="Draft-1",
+        department="Medicine", service_unit="Unit-1", schedule="Selected", company="Clinic",
+    ) is (failure is None)
 
 PRACTITIONER = "Healthcare Practitioner"
 DEPARTMENT = "Medical Department"

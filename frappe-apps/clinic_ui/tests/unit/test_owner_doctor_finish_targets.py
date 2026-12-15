@@ -40,6 +40,8 @@ def lane(request, monkeypatch):
                             check_fields(f, dt, fields, *a, **k) if "department" in fields else None))
     current = mock.Mock(return_value=True)
     monkeypatch.setattr(finish, "staff_creation_current", current)
+    target_current = mock.Mock(return_value=True)
+    monkeypatch.setattr(finish, "doctor_finish_current", target_current, raising=False)
     def document(**fields):
         return Doc(check_permission=mock.Mock(), **fields)
 
@@ -143,3 +145,18 @@ def test_changed_department_on_readback_rolls_back(lane):
     lane.gateway.owner_doctor_finish_insert_user.assert_called_once()
     lane.gateway.rollback.assert_called_once()
     lane.gateway.commit.assert_not_called()
+
+
+@pytest.mark.parametrize("failure", ["writer evidence", "practitioner", "schedule", "unit"])
+def test_finish_denies_revoked_exact_target_after_evidence(lane, failure):
+    def revoke(*args, **kwargs):
+        if failure == "writer evidence":
+            return False
+        target = {"practitioner": lane.doc, "schedule": lane.source, "unit": lane.unit}[failure]
+        target.check_permission.side_effect = PermissionError
+        return True
+    lane.target_current.side_effect = revoke
+    with pytest.raises(PermissionError):
+        finish.finish(lane.gateway, lane.body, "csrf")
+    lane.gateway.owner_doctor_finish_insert_user.assert_not_called()
+    lane.gateway.rollback.assert_called_once()

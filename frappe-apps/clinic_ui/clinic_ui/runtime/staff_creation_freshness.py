@@ -17,6 +17,7 @@ _SCHEDULE_ACL_PARENTS = (
     "Company", "Healthcare Practitioner", "Healthcare Service Unit", "Medical Department",
     "Practitioner Schedule",
 )
+_FINISH_ONLY_PARENTS = ("User Permission", "Practitioner Availability")
 _PROTECTED_PARENTS = {
     "User", "Role", "Role Profile", "User Permission", "DocPerm",
     "Custom DocPerm", "Server Script", "System Settings", "Customize Form",
@@ -276,6 +277,41 @@ def schedule_staging_current(gateway, connection, actor, *, practitioner, depart
         return False
 
 
+def doctor_finish_current(gateway, connection, actor, sid, *, practitioner, department,
+                          service_unit, schedule, company):
+    """Veto stale authority for the exact completion targets on the writer."""
+    frappe = gateway.frappe
+    try:
+        if (frappe.session.user, frappe.session.sid) != (actor, sid) or not sid:
+            return False
+        if not _practitioner_permissions_current(
+            gateway, connection, actor, _SCHEDULE_ACL_PARENTS + _FINISH_ONLY_PARENTS,
+        ):
+            return False
+        targets = (
+            ("Healthcare Practitioner", practitioner),
+            ("Medical Department", department),
+            ("Healthcare Service Unit", service_unit),
+            ("Practitioner Schedule", schedule),
+            ("Company", company),
+        )
+        cursor = connection.cursor()
+        try:
+            _require_repeatable_read_transaction(cursor)
+            return (
+                _schedule_sharing_current(
+                    gateway, cursor, actor, targets, extra_doctypes=(*_FINISH_ONLY_PARENTS, "User", "Role"),
+                )
+                and _company_scope_current(cursor, company)
+                and (frappe.session.user, frappe.session.sid) == (actor, sid)
+                and frappe.db._conn is connection
+            )
+        finally:
+            cursor.close()
+    except Exception:
+        return False
+
+
 def _paired_rows(cursor, table, index, fields, where, params, cap):
     """Compare the snapshot view with a locking read of the same bounded range."""
     query = (
@@ -464,7 +500,7 @@ def _table_options(meta):
     return options
 
 
-def _schedule_evidence_doctypes(frappe, targets):
+def _schedule_evidence_doctypes(frappe, targets, *, extra_doctypes=()):
     """Every User Permission DocType native consults for these documents.
 
     Native checks the exact document and every populated child row, so include
@@ -472,7 +508,7 @@ def _schedule_evidence_doctypes(frappe, targets):
     only: no unrelated or recursive doctype traversal.
     """
     relevant = set()
-    for doctype in [doctype for doctype, _ in targets] + [_SCHEDULE_DOCUMENT]:
+    for doctype in dict.fromkeys((*[doctype for doctype, _ in targets], _SCHEDULE_DOCUMENT, *extra_doctypes)):
         relevant.add(doctype)
         meta = frappe.get_meta(doctype)
         relevant |= _link_options(meta)
@@ -564,11 +600,11 @@ def _current_user_permission_projection(frappe, cursor, rows, relevant):
     return projected
 
 
-def _schedule_sharing_current(gateway, cursor, actor, targets):
+def _schedule_sharing_current(gateway, cursor, actor, targets, *, extra_doctypes=()):
     for doctype, name in targets:
         if not _share_evidence(cursor, actor, doctype, name):
             return False
-    relevant = _schedule_evidence_doctypes(gateway.frappe, targets)
+    relevant = _schedule_evidence_doctypes(gateway.frappe, targets, extra_doctypes=extra_doctypes)
     index = _lock_index(cursor, "tabUser Permission", "user")
     snapshot, current = _paired_rows(
         cursor, "tabUser Permission", index, _USER_PERMISSION_FIELDS,
