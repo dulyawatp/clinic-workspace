@@ -267,30 +267,89 @@ def _paired_rows(cursor, table, index, fields, where, params, cap):
     return snapshot, current
 
 
-def _share_projection(rows, actor):
+def _index_rows(cursor, table):
+    cursor.execute(f"SHOW INDEX FROM {_quoted(table)}")
+    rows = _fetch_dicts(cursor)
+    if not isinstance(rows, list) or not rows:
+        raise ValueError("share index metadata unavailable")
+    for row in rows:
+        key, column, seq = row["Key_name"], row["Column_name"], row["Seq_in_index"]
+        if (not isinstance(key, str) or not key or key != key.strip()
+                or not isinstance(column, str) or not column
+                or type(seq) is not int or seq < 1):
+            raise ValueError("malformed index metadata")
+    return rows
+
+
+def _compound_index(cursor, table, columns):
+    """Return a verified BTREE index whose leading columns are ``columns``."""
+    indexes = {}
+    for row in _index_rows(cursor, table):
+        indexes.setdefault(row["Key_name"], []).append(row)
+    for key, key_rows in indexes.items():
+        ordered = sorted(key_rows, key=lambda row: row["Seq_in_index"])
+        if len(ordered) < len(columns):
+            continue
+        if [row["Column_name"] for row in ordered[:len(columns)]] != list(columns):
+            continue
+        if any(row["Seq_in_index"] != position + 1 for position, row in enumerate(ordered)):
+            continue
+        if any(row["Sub_part"] is not None or row["Index_type"] != "BTREE"
+               or row.get("Ignored", "NO") != "NO" for row in ordered):
+            continue
+        return _quoted(key)
+    raise ValueError("share evidence compound index unavailable")
+
+
+def _optional_index(cursor, table, column):
+    """Return a usable index, or None only when the column carries no index.
+
+    Storage or primary-key problems raise instead of silently degrading.
+    """
+    try:
+        return _lock_index(cursor, table, column)
+    except ValueError as exc:
+        if str(exc) == "staff evidence index unavailable":
+            return None
+        raise
+
+
+def _share_projection(rows):
+    """Project only this actor's and everyone's shares, rejecting odd shapes."""
     projected = []
     for row in rows:
-        user, everyone = row["user"], row["everyone"]
+        user, everyone, is_actor = row["user"], row["everyone"], row["is_actor"]
         if type(everyone) is not int or everyone not in (0, 1):
-            raise ValueError("malformed share")
-        if not isinstance(user, str) or not user:
             raise ValueError("malformed share")
         rights = tuple(row[right] for right in _SHARE_RIGHTS)
         if any(type(right) is not int or right not in (0, 1) for right in rights):
             raise ValueError("malformed share rights")
-        if user == actor or everyone == 1:
-            projected.append((user, everyone, *rights))
+        if everyone == 1:
+            # Stock DocShare.validate_user stores no user for everyone shares.
+            if user is not None or is_actor is not None:
+                raise ValueError("malformed everyone share")
+            projected.append((1, 0, *rights))
+            continue
+        if not isinstance(user, str) or not user or is_actor is None:
+            raise ValueError("malformed individual share")
+        if type(is_actor) is not int or is_actor not in (0, 1):
+            raise ValueError("malformed share actor")
+        if is_actor:
+            projected.append((0, 1, *rights))
     return sorted(projected)
 
 
 def _share_evidence(cursor, actor, doctype, name):
-    index = _lock_index(cursor, "tabDocShare", "share_doctype")
-    fields = "name, user, everyone, " + ", ".join(map(_quoted, _SHARE_RIGHTS))
+    index = _compound_index(cursor, "tabDocShare", ("share_doctype", "share_name"))
+    fields = (
+        "name, user, everyone, user = %s AS is_actor, "
+        + ", ".join(map(_quoted, _SHARE_RIGHTS))
+    )
     snapshot, current = _paired_rows(
         cursor, "tabDocShare", index, fields,
-        "share_doctype = %s AND share_name = %s", (doctype, name), _MAX_SHARE_ROWS,
+        "share_doctype = %s AND share_name = %s", (actor, doctype, name), _MAX_SHARE_ROWS,
     )
-    return _share_projection(snapshot, actor) == _share_projection(current, actor)
+    return _share_projection(snapshot) == _share_projection(current)
 
 
 def _user_permission_projection(rows):
@@ -376,15 +435,13 @@ def _schedule_sharing_current(gateway, cursor, actor, targets):
 
 def _company_scope_current(cursor, company):
     """Prove one non-group Company and that exact identifier on this connection."""
-    try:
-        index = _lock_index(cursor, "tabCompany", "is_group")
-    except ValueError:
-        index = None
+    index = _optional_index(cursor, "tabCompany", "is_group")
     if index is None:
-        # Bounded primary-key projection: reject overflow instead of filtering
-        # before LIMIT, which could hide a second visible company.
+        # No usable is_group index: fall back to the verified primary key so the
+        # projection stays bounded. Overflow is rejected, not filtered away.
+        primary = _lock_index(cursor, "tabCompany", "name")
         query = (
-            f"SELECT name, is_group FROM {_quoted('tabCompany')} FORCE INDEX (PRIMARY) "
+            f"SELECT name, is_group FROM {_quoted('tabCompany')} FORCE INDEX ({primary}) "
             f"ORDER BY name LIMIT {_MAX_COMPANY_ROWS + 1} LOCK IN SHARE MODE"
         )
         cursor.execute(query)

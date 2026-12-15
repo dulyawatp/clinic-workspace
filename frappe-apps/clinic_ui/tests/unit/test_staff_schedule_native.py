@@ -27,44 +27,78 @@ class ScheduleEvidence(CurrentStaffEvidence):
     """Writer evidence plus shares, user permissions and the company topology."""
 
     def execute(self, sql, params=()):
+        if "information_schema.tables" in sql:
+            self.statements.append(sql)
+            self.description = (("ENGINE",),)
+            self.rows = [(self.table_engines.get(params[0], self.engine),)]
+            return
         if sql.startswith("SHOW INDEX"):
-            columns = {
-                "tabDocShare": ("name", "user", "share_doctype"),
-                "tabUser Permission": ("name", "user"),
-                "tabCompany": ("name",),
+            listing = {
+                "tabDocShare": self.docshare_indexes,
+                "tabUser Permission": self.user_permission_indexes,
+                "tabCompany": self.company_indexes,
             }.get(sql.split("`")[1])
-            if columns is not None:
+            if listing is not None:
                 self.statements.append(sql)
                 self.description = ()
-                self.rows = [{
-                    "Key_name": "PRIMARY" if column == "name" else column,
-                    "Column_name": column, "Seq_in_index": 1,
-                    "Non_unique": int(column != "name"), "Sub_part": None,
-                    "Index_type": "BTREE", "Ignored": "NO",
-                } for column in columns]
+                self.rows = [dict(row) for row in listing]
                 return
         table = re.search(r"FROM `([^`]+)`", sql)
         if table and table[1] in ("tabDocShare", "tabUser Permission", "tabCompany"):
             assert "FORCE INDEX" in sql
             self.statements.append(sql)
-            selected = sql.split("SELECT ", 1)[1].split(" FROM ")[0]
-            self.description = tuple(
-                (name.strip().strip("`"),) for name in selected.split(",")
-            )
             locked = "LOCK IN SHARE MODE" in sql
+            columns = ()
             if table[1] == "tabDocShare":
-                doctype, name = params
-                rows = [row for row in (self.live_shares if locked else self.snapshot_shares)
-                        if (row["share_doctype"], row["share_name"]) == (doctype, name)]
+                actor, doctype, name = params
+                columns = ("name", "user", "everyone", "is_actor",
+                           "read", "write", "share", "submit")
+                rows = []
+                for row in (self.live_shares if locked else self.snapshot_shares):
+                    if (row["share_doctype"], row["share_name"]) != (doctype, name):
+                        continue
+                    user = row["user"]
+                    rows.append({
+                        **{column: row[column] for column in columns if column != "is_actor"},
+                        "is_actor": None if user is None else int(
+                            user.casefold() == actor.casefold()
+                        ),
+                    })
             elif table[1] == "tabUser Permission":
-                rows = [row for row in (
+                columns = ("name", "allow", "for_value", "applicable_for",
+                           "is_default", "hide_descendants")
+                rows = [dict(row) for row in (
                     self.live_user_permissions if locked else self.snapshot_user_permissions
                 ) if row["user"] == params[0]]
             else:
-                rows = list(self.companies) if locked else []
-            self.rows = rows[:int(re.search(r"LIMIT (\d+)", sql)[1])]
+                columns = ("name", "is_group")
+                rows = [dict(row) for row in self.companies] if locked else []
+                if "WHERE is_group = 0" in sql:
+                    rows = [row for row in rows if row["is_group"] == 0]
+            self.description = tuple((column,) for column in columns)
+            self.rows = [tuple(row[column] for column in columns) for row in rows][
+                :int(re.search(r"LIMIT (\d+)", sql)[1])
+            ]
             return
         return super().execute(sql, params)
+
+
+def _index(key, column, seq, **overrides):
+    row = {"Key_name": key, "Column_name": column, "Seq_in_index": seq,
+           "Non_unique": int(key != "PRIMARY"), "Sub_part": None,
+           "Index_type": "BTREE", "Ignored": "NO"}
+    row.update(overrides)
+    return row
+
+
+DOCSHARE_INDEXES = [
+    _index("share_doctype", "share_doctype", 1),
+    _index("share_doctype_share_name", "share_doctype", 1),
+    _index("share_doctype_share_name", "share_name", 2),
+]
+USER_PERMISSION_INDEXES = [_index("user", "user", 1), _index("PRIMARY", "name", 1)]
+COMPANY_INDEXES = [_index("PRIMARY", "name", 1)]
+
 
 
 def _share(user, doctype, name, **rights):
@@ -98,6 +132,10 @@ def enrolled_schedule(enrolled_practitioner):
     f.evidence.snapshot_shares, f.evidence.live_shares = [], []
     f.evidence.snapshot_user_permissions, f.evidence.live_user_permissions = [], []
     f.evidence.companies = [{"name": "Clinic", "is_group": 0}]
+    f.evidence.docshare_indexes = [dict(row) for row in DOCSHARE_INDEXES]
+    f.evidence.user_permission_indexes = [dict(row) for row in USER_PERMISSION_INDEXES]
+    f.evidence.company_indexes = [dict(row) for row in COMPANY_INDEXES]
+    f.evidence.table_engines = {}
     f.cached_user_permissions = None
     f.cache = SimpleNamespace(hget=lambda doctype, user: f.cached_user_permissions)
     for doctype in (COMPANY, PRACTITIONER, DEPARTMENT, UNIT):
@@ -284,6 +322,110 @@ def test_schedule_fence_allows_stable_share_only_department_access(enrolled_sche
     assert any("FROM `tabDocShare` FORCE INDEX" in sql for sql in f.evidence.statements)
     assert any("FROM `tabUser Permission` FORCE INDEX" in sql for sql in f.evidence.statements)
     f.db.rollback.assert_not_called()
+
+
+def test_schedule_fence_accepts_stock_everyone_and_mixed_shares(enrolled_schedule):
+    value = enrolled_schedule
+    f = value.frappe
+    everyone = _share(None, DEPARTMENT, "Dept-1", everyone=1, read=1)
+    individual = _share(f.session.user, PRACTITIONER, "Draft-1", write=1)
+    f.evidence.snapshot_shares = f.evidence.live_shares = [everyone, individual]
+    assert owner_doctor_hours.stage(value, BODY, "csrf") == {
+        "practitioner": "Draft-1", "version": "v2", "schedule": "schedule-1",
+    }
+    f.db.rollback.assert_not_called()
+
+
+def test_schedule_fence_rejects_stale_everyone_share_withdrawal(enrolled_schedule):
+    value = enrolled_schedule
+    f = value.frappe
+    f.evidence.snapshot_shares = [
+        _share(None, DEPARTMENT, "Dept-1", everyone=1, read=1),
+    ]
+    with pytest.raises(PermissionError):
+        owner_doctor_hours.stage(value, BODY, "csrf")
+    value.owner_doctor_stage_schedule.assert_not_called()
+    assert f.inserts == []
+    f.db.rollback.assert_called_once_with()
+
+
+def test_schedule_fence_rejects_null_individual_share(enrolled_schedule):
+    value = enrolled_schedule
+    f = value.frappe
+    f.evidence.snapshot_shares = f.evidence.live_shares = [
+        _share(None, DEPARTMENT, "Dept-1", read=1),
+    ]
+    with pytest.raises(PermissionError):
+        owner_doctor_hours.stage(value, BODY, "csrf")
+    value.owner_doctor_stage_schedule.assert_not_called()
+
+
+def test_schedule_fence_matches_actor_by_database_collation(enrolled_schedule):
+    value = enrolled_schedule
+    f = value.frappe
+    spelled = _share("Delegate@Example.Test", DEPARTMENT, "Dept-1", read=1)
+    f.evidence.snapshot_shares = [spelled]
+    with pytest.raises(PermissionError):
+        owner_doctor_hours.stage(value, BODY, "csrf")
+    f.evidence.live_shares = [spelled]
+    assert owner_doctor_hours.stage(value, BODY, "csrf")["schedule"] == "schedule-1"
+
+
+@pytest.mark.parametrize("indexes, usable", [
+    (DOCSHARE_INDEXES, True),
+    ([_index("share_doctype", "share_doctype", 1)], False),
+    ([_index("share_doctype", "share_doctype", 1), _index("share_name", "share_name", 1)], False),
+    ([_index("share_doctype_share_name", "share_name", 1),
+      _index("share_doctype_share_name", "share_doctype", 2)], False),
+    ([_index("share_doctype_share_name", "share_doctype", 1),
+      _index("share_doctype_share_name", "share_name", 2, Sub_part=20)], False),
+    ([_index("share_doctype_share_name", "share_doctype", 1),
+      _index("share_doctype_share_name", "share_name", 2, Ignored="YES")], False),
+    ([_index("share_doctype_share_name", "share_doctype", 1, Index_type="HASH"),
+      _index("share_doctype_share_name", "share_name", 2, Index_type="HASH")], False),
+])
+def test_share_evidence_requires_verified_compound_index(enrolled_schedule, indexes, usable):
+    value = enrolled_schedule
+    f = value.frappe
+    f.evidence.docshare_indexes = [dict(row) for row in indexes]
+    if usable:
+        assert owner_doctor_hours.stage(value, BODY, "csrf")["schedule"] == "schedule-1"
+        return
+    with pytest.raises(PermissionError):
+        owner_doctor_hours.stage(value, BODY, "csrf")
+    value.owner_doctor_stage_schedule.assert_not_called()
+    assert f.inserts == []
+
+
+@pytest.mark.parametrize("engines, indexes, companies, staged", [
+    ({}, COMPANY_INDEXES, [{"name": "Clinic", "is_group": 0}], True),
+    ({}, COMPANY_INDEXES + [_index("is_group", "is_group", 1)],
+     [{"name": "Clinic", "is_group": 0}, {"name": "Group", "is_group": 1}], True),
+    ({}, COMPANY_INDEXES + [_index("is_group", "is_group", 1, Sub_part=10)],
+     [{"name": "Clinic", "is_group": 0}, {"name": "Group", "is_group": 1}], True),
+    ({"tabCompany": "MyISAM"}, COMPANY_INDEXES, [{"name": "Clinic", "is_group": 0}], False),
+    ({}, [_index("idx", "name", 1)], [{"name": "Clinic", "is_group": 0}], False),
+    ({"tabCompany": "MyISAM"}, COMPANY_INDEXES + [_index("is_group", "is_group", 1)],
+     [{"name": "Clinic", "is_group": 0}], False),
+    ({}, COMPANY_INDEXES + [_index("is_group", "is_group", 1)],
+     [{"name": "Clinic", "is_group": 0}, {"name": "Second", "is_group": 0}], False),
+])
+def test_company_evidence_requires_innodb_and_indexed_scope(
+    enrolled_schedule, engines, indexes, companies, staged,
+):
+    value = enrolled_schedule
+    f = value.frappe
+    assert session.bootstrap(value, workspace="REC")["staffActions"] == ["schedule"]
+    f.evidence.table_engines = dict(engines)
+    f.evidence.company_indexes = [dict(row) for row in indexes]
+    f.evidence.companies = companies
+    if staged:
+        assert owner_doctor_hours.stage(value, BODY, "csrf")["schedule"] == "schedule-1"
+        return
+    with pytest.raises(PermissionError):
+        owner_doctor_hours.stage(value, BODY, "csrf")
+    value.owner_doctor_stage_schedule.assert_not_called()
+    assert f.inserts == []
 
 
 def test_schedule_department_exact_read_and_pagination(enrolled_schedule):
