@@ -40,7 +40,7 @@ class _Fixture:
             object(), object(), 1, _ACTOR, _ACTOR, "lazy" if lazy else "ordinary", self.current,
         )
         self.candidate = worker._Candidate("c", "created-c", False)
-        self.registry = (_SCOPE, _KEY_VERSION, _KEY, keys, evidence)
+        self.registry = (_SCOPE, _KEY_VERSION, _KEY, keys, evidence, True)
         self.base = worker._Contact(
             dict(name="c", creation="created-c", modified="contact-revision", owner="owner",
                  modified_by="old-actor", docstatus=0, user="u", email_id="a@invalid",
@@ -138,6 +138,7 @@ def test_exact_pending_sync_passes_three_checkpoints(worker, lazy, phones):
 def test_independent_unrelated_or_never_enrolled_bypasses_without_registry(worker, changes):
     f = _Fixture(worker)
     f.frame = replace(f.frame, **changes)
+    f.registry = None
     assert f.pre() is _Scope.BYPASS
     assert f.save() is _Scope.BYPASS
     assert f.post() is _Scope.BYPASS
@@ -155,11 +156,25 @@ def test_insert_with_actual_reverse_key_and_signed_triple_miss_bypasses(worker):
     assert len(f.db.calls) == 4
 
 
+@pytest.mark.parametrize("rows", [(), (_ROW,)], ids=["signed-empty", "signed-protected"])
+@pytest.mark.parametrize("proof", [(), (None,), (False,), (1,), ("true",), (object(),)],
+                         ids=["absent", "none", "false", "integer", "string", "object"])
+def test_restore_continuity_is_required_before_any_registry_sql(worker, rows, proof):
+    f = _Fixture(worker, rows=rows, evidence=_EVIDENCE if rows else None)
+    if not rows:
+        f.candidate = worker._Candidate("new-contact", None, True)
+    scope, version, key, keys, evidence = f.registry[:5]
+    f.registry = (scope, version, key, keys, evidence, *proof)
+    _denied(worker, f.pre)
+    assert f.db.calls == []
+    assert f.calls == ["candidate", ("registry", ("u", "a@invalid", f.candidate.name))]
+
+
 @pytest.mark.parametrize("case", ["reverse", "insert-hit", "missing-key", "bad-mac", "no-evidence", "missing-registry"])
 def test_membership_uncertainty_never_becomes_miss(worker, case):
     f = _Fixture(worker)
     if case == "reverse":
-        f.registry = (*f.registry[:3], _Keys(b"x" * 32, b"y" * 32, _KEYS.contact), None)
+        f.registry = (*f.registry[:3], _Keys(b"x" * 32, b"y" * 32, _KEYS.contact), None, True)
         f.candidate = worker._Candidate("c", None, True)
     elif case == "insert-hit":
         f.candidate = worker._Candidate("c", None, True)
@@ -168,7 +183,7 @@ def test_membership_uncertainty_never_becomes_miss(worker, case):
     elif case == "bad-mac":
         f.db.responses = iter(_reads([(*_signed((_ROW,))[:-1], b"!" * 32)], [_ROW]))
     elif case == "no-evidence":
-        f.registry = (*f.registry[:4], None)
+        f.registry = (*f.registry[:4], None, True)
     else:
         f.registry = None
     _denied(worker, f.pre)
@@ -297,7 +312,7 @@ def test_native_validation_cannot_strip_a_protected_email_and_keep_mapping(worke
     evidence = replace(_EVIDENCE, email=email, child_email=email)
     row = _raw_row(_KEYS, evidence)
     f.db.responses = iter(_reads([_signed((row,))], [row]))
-    f.registry = (*f.registry[:4], evidence)
+    f.registry = (*f.registry[:4], evidence, True)
     f.current = replace(f.current, email=email)
     f.frame = replace(f.frame, queued=f.current)
     for state in (f.base, f.draft.contact):

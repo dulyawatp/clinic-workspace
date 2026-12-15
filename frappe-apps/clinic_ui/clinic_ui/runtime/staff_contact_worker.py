@@ -199,8 +199,9 @@ class _WorkerAttempt:
     not merely a session transaction flag. The slot must route nested callbacks
     through this same gate. No default path supplies any of these proofs.
 
-    Registry reader derives all three DB-equivalent tokens from supplied exact
-    identities and returns scope/version/key/keys/locked C2 evidence. Baseline
+    Registry trust reader derives all three DB-equivalent tokens from supplied
+    exact identities and returns scope/version/key/keys/locked C2 evidence and
+    independent registry restore continuity. Baseline
     reader supplies the complete locked and uniquely mapped Contact; readback
     supplies a fresh complete current read on the same writer. Draft reader
     supplies detached controller fields, native save action/original revision/
@@ -272,9 +273,12 @@ class _WorkerAttempt:
         _require(type(candidate) is _Candidate and _present_text(candidate.name) and type(candidate.is_insert) is bool)
         queued = frame.queued
         self._fence(document)
-        scope, version, key, keys, evidence = self._registry((queued.name, queued.email, candidate.name))
+        trust = self._registry((queued.name, queued.email, candidate.name))
+        _require(type(trust) is tuple and len(trust) == 6)
+        scope, version, key, keys, evidence, continuity = trust
+        _require(continuity is True)
         self._fence(document)
-        store = _ContactStore(frame.connection, scope=scope, key_version=version, key=key, continuity=True)
+        store = _ContactStore(frame.connection, scope=scope, key_version=version, key=key, continuity=continuity)
         name_hit, email_hit, reverse_hit = store._resolve_worker(keys=keys, evidence=evidence)
         self._fence(document)
         decision = _classify_scope(
