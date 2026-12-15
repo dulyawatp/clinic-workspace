@@ -748,6 +748,16 @@ class Gateway(OwnerAssignmentGatewayMixin):
         """Name changes can reach Contact and workers; neither is qualified."""
         return False
 
+    def _staff_profile_contact_provider(self, identity, *, connection, cursor, scope):
+        """Supply locked Contact evidence only on a separately qualified writer.
+
+        A qualified provider would return the pinned v2 store, the initial
+        (keys, evidence), and a reader deriving it again from locked facts.
+        Contact parent, children and applicable policy ranges must already be
+        locked until outer cleanup. No installed provider is qualified.
+        """
+        return None
+
     def _staff_profile_save(self, doc, user, *, actor, sid, connection, cursor):
         """Save the exact User already checked by the private profile transaction."""
         frappe = self.frappe

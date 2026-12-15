@@ -160,6 +160,31 @@ def test_signed_empty_scope_supplies_three_proved_misses_to_c1():
     assert _c1(hits, _EVIDENCE.binding, _EVIDENCE.email, is_insert=True) is _Scope.BYPASS
 
 
+def test_profile_prelock_rejects_unauthenticated_set_before_review():
+    db = _Connection(_reads([_signed([])], [_ROW]))
+    _failure(_store(db)._lock_profile)
+    assert db.calls == _read_calls(" FOR UPDATE") and db.pending == []
+
+
+def test_profile_review_rejects_signed_set_drift_even_with_same_exact_binding():
+    db = _Connection(
+        _reads([_signed([_ROW])], [_ROW])
+        + _reads([_signed([_ROW, _NEW_ROW], generation=5)], [_ROW, _NEW_ROW]),
+    )
+    store = _store(db)
+    expected = store._lock_profile()
+    _failure(lambda: store._review_profile(keys=_KEYS, evidence=_EVIDENCE, expected=expected))
+    assert db.calls == _read_calls(" FOR UPDATE") * 2 and db.pending == []
+
+
+def test_profile_miss_does_not_authorize_missing_exact_mapping():
+    db = _Connection(_reads([_signed([])], []) * 2)
+    store = _store(db)
+    expected = store._lock_profile()
+    _failure(lambda: store._review_profile(keys=_KEYS, evidence=None, expected=expected))
+    assert db.pending == []
+
+
 def _failure(operation):
     with pytest.raises(_module()._ContactStoreUnavailable, match="caller must roll back") as caught:
         operation()

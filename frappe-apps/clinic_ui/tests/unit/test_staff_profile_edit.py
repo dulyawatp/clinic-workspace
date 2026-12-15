@@ -6,16 +6,26 @@ from types import SimpleNamespace
 
 import pytest
 
+from clinic_ui.core.staff_contact_membership import _Evidence, _Keys
+from clinic_ui.core.staff_contact_sync import _Binding
 from clinic_ui.endpoints import production_read
 from clinic_ui.endpoints import staff_profile_edit as edit
-from clinic_ui.runtime import staff_access, staff_creation_freshness
+from clinic_ui.runtime import staff_access, staff_contact_store, staff_creation_freshness
 from clinic_ui.runtime.frappe_gateway import Gateway
+
+from .test_staff_contact_store import _KEY, _KEY_VERSION, _SCOPE, _raw_row, _signed
 
 
 _USER = "staff@example.test"
 _ACTOR = "editor@example.test"
 _BEFORE = datetime(2026, 12, 14, 10, 0)
 _AFTER = datetime(2026, 12, 14, 10, 1)
+_CONTACT_KEYS = _Keys(b"u" * 32, b"e" * 32, b"c" * 32)
+_CONTACT_EVIDENCE = _Evidence(
+    _Binding(_USER, str(_BEFORE), "contact-1", "contact-created"),
+    _USER, _USER, "child-1", "child-created",
+)
+_CONTACT_ROW = _raw_row(_CONTACT_KEYS, _CONTACT_EVIDENCE)
 
 
 class _User:
@@ -68,6 +78,10 @@ def transaction(monkeypatch):
     state = SimpleNamespace(
         fault=None, pending=_User().data, persisted=_User().data, saved=0, commits=0,
         rolled_back=0, locks=[], corroborated=[], point=None, refreshed=False,
+        events=[], previews=[], rows=[], witness=_signed([]), committed_rows=[],
+        committed_witness=_signed([]),
+        contact={"name": "contact-1", "creation": "contact-created", "child": "child-1",
+                 "child_creation": "child-created", "child_email": _USER},
     )
     session = SimpleNamespace(user=_ACTOR, sid="sid")
     conf = {"db_name": "offline", "db_type": "mariadb"}
@@ -75,17 +89,56 @@ def transaction(monkeypatch):
     settings = SimpleNamespace(as_role_map=lambda: {"REC": ["Clinic Staff"]})
 
     def cursor():
-        def execute(sql):
-            assert sql == "SELECT DATABASE()"
-        return SimpleNamespace(
-            execute=execute, fetchall=lambda: [("offline",)], close=lambda: None,
-        )
+        cur = SimpleNamespace(close=lambda: None)
+
+        def execute(sql, params=()):
+            sql = " ".join(sql.split())
+            if sql == "SELECT DATABASE()":
+                cur.rows = [("offline",)]
+            elif sql == "SELECT @@session.in_transaction, @@session.autocommit":
+                cur.rows = [(int(state.point is not None), 0)]
+            elif sql.startswith("SELECT"):
+                assert sql.endswith(" FOR UPDATE")
+                if "staff_contact_witness" in sql:
+                    assert params == (_SCOPE,)
+                    state.events.append("witness lock")
+                    cur.rows = [state.witness]
+                else:
+                    assert "staff_contact_binding" in sql and params == (_SCOPE, 1025)
+                    state.events.append("registry lock")
+                    cur.rows = list(state.rows)
+                    if state.fault == "registry readback" and "update" in state.events:
+                        cur.rows.clear()
+            elif sql.startswith("INSERT"):
+                state.events.append("insert")
+                state.rows.append(params)
+                if state.fault == "insert":
+                    raise RuntimeError("private insert diagnostics")
+                if state.fault == "writer during insert":
+                    db._cursor = object()
+                if state.fault == "session during insert":
+                    local.session = SimpleNamespace(user=_ACTOR, sid="sid")
+                cur.rowcount = 1
+            else:
+                assert sql.startswith("UPDATE") and params[3:] == state.witness
+                state.events.append("update")
+                cur.rowcount = int(state.fault != "update")
+                if cur.rowcount:
+                    state.witness = (*state.witness[:3], *params[:3])
+                if state.fault == "lost during update":
+                    state.point = None
+
+        cur.execute = execute
+        cur.fetchall = lambda: cur.rows
+        return cur
 
     def savepoint(name):
+        state.events.append("savepoint")
         state.point = name
 
     def sql(statement):
         assert statement == f"RELEASE SAVEPOINT {state.point}"
+        state.events.append("release")
         state.point = None
 
     def rollback():
@@ -98,14 +151,19 @@ def transaction(monkeypatch):
         db.after_commit._functions.clear()
         state.point = None
         state.pending = deepcopy(state.persisted)
+        state.rows = list(state.committed_rows)
+        state.witness = state.committed_witness
         db.transaction_writes = 0
         run_callbacks(db.after_rollback)
 
     def commit():
+        state.events.append("commit")
         state.commits += 1
         if state.fault == "silent commit":
             return
         state.persisted = deepcopy(state.pending)
+        state.committed_rows = list(state.rows)
+        state.committed_witness = state.witness
         if state.fault == "commit":
             raise RuntimeError("private native diagnostics")
         db.transaction_writes = 0
@@ -119,6 +177,7 @@ def transaction(monkeypatch):
     db = local.db = SimpleNamespace(
         _conn=connection, savepoint=savepoint, sql=sql, rollback=rollback, commit=commit,
         _cursor=object(), _disable_transaction_control=0, transaction_writes=0,
+        auto_commit_on_many_writes=False,
     )
     for name in ("before_commit", "after_commit", "before_rollback", "after_rollback"):
         pending = deque()
@@ -163,8 +222,12 @@ def transaction(monkeypatch):
             assert state.point is not None
             assert frappe.session.user == _ACTOR and db._conn is connection
             state.saved += 1
+            state.events.append("save")
             db.transaction_writes += 1
-            _apply_native_effect(self, full_name="Jo Anne Smith")
+            modified = _AFTER if self.modified == _BEFORE else datetime(2026, 12, 14, 10, 2)
+            _apply_native_effect(self, modified=modified, full_name=" ".join(
+                part for part in (self.first_name, self.middle_name, self.last_name) if part
+            ))
             state.pending = deepcopy(self.data)
             local.message_log.append("private native diagnostics")
             if state.fault == "readback":
@@ -183,13 +246,23 @@ def transaction(monkeypatch):
                 db._cursor = object()
             if state.fault == "disabled after save":
                 db._disable_transaction_control = 1
+            if state.fault == "final registry drift":
+                state.rows.clear()
+                state.witness = _signed([], generation=9)
 
-    def get_doc(doctype, user, *, for_update):
-        assert doctype == "User" and user == _USER and for_update is True
+    def get_doc(doctype, user, *, for_update=False):
+        assert doctype == "User" and user == _USER
         assert state.point is not None
         doc = User()
         doc.data = deepcopy(state.pending)
-        state.locks.append(doc)
+        if for_update:
+            state.events.append("user lock")
+            state.locks.append(doc)
+            if state.fault == "creation drift":
+                doc.creation = _AFTER
+        else:
+            state.events.append("user preview")
+            state.previews.append(doc)
         return doc
 
     def selected(value, codes, *, strict_selection):
@@ -206,7 +279,9 @@ def transaction(monkeypatch):
     def staff_allowed(value, action, *, target, fields, target_doc):
         assert value is gateway and action == "edit"
         assert target == _USER and fields == ("first_name", "last_name")
-        assert any(target_doc is doc for doc in state.locks)
+        assert any(target_doc is doc for doc in state.locks + state.previews)
+        if any(target_doc is doc for doc in state.previews):
+            state.events.append("preview authorization")
         if state.fault == "protected":
             return False
         if state.fault == "revoked" and state.refreshed:
@@ -263,6 +338,38 @@ def qualified(transaction, monkeypatch):
     # No role-edit/list/grant enrollment is installed on this gateway.
     monkeypatch.setattr(transaction.gateway, "_staff_profile_edit_deployment_ready", lambda _: True,
                         raising=False)
+
+    def provider(identity, *, connection, cursor, scope):
+        db = transaction.gateway.frappe.db
+        assert connection is db._conn and cursor is db._cursor and scope[2] == "Clinic"
+        assert identity == (_USER, str(_BEFORE), _USER)
+        transaction.events.extend(("contact parent lock", "contact children lock", "policy range lock"))
+        if transaction.fault == "recreated before Contact lock":
+            transaction.pending["creation"] = _AFTER
+        writer = object() if transaction.fault == "wrong store writer" else connection
+        store = staff_contact_store._ContactStore(
+            writer, scope=_SCOPE, key_version=_KEY_VERSION, key=_KEY, continuity=True,
+        )
+
+        def mapping(locked_identity):
+            transaction.events.append("mapping")
+            if transaction.fault == "mapping unavailable":
+                return None
+            user = transaction.pending
+            contact = transaction.contact.copy()
+            if (transaction.fault == "mapping drift" and transaction.locks
+                    or transaction.fault == "final mapping drift" and transaction.saved):
+                contact["child_creation"] = "different child incarnation"
+            if transaction.fault == "registry before User":
+                transaction.gateway.frappe.local.session = object()
+            return _CONTACT_KEYS, _Evidence(
+                _Binding(user["name"], str(user["creation"]), contact["name"], contact["creation"]),
+                user["email"], contact["child_email"], contact["child"], contact["child_creation"],
+            )
+
+        return store, mapping(identity), mapping
+
+    monkeypatch.setattr(transaction.gateway, "_staff_profile_contact_provider", provider, raising=False)
     return transaction
 
 
@@ -271,6 +378,95 @@ def test_transaction_production_default_denied_even_if_role_writer_ready(transac
     with pytest.raises(_Denied, match="^denied$"):
         edit._update_profile(transaction.gateway, _body(firstName="Jo"), "csrf")
     assert transaction.locks == [] and transaction.saved == transaction.commits == 0
+
+
+def test_readiness_override_alone_cannot_qualify_contact(transaction, monkeypatch):
+    monkeypatch.setattr(transaction.gateway, "_staff_profile_edit_deployment_ready", lambda _: True)
+    with pytest.raises(_Denied):
+        edit._update_profile(transaction.gateway, _body(firstName="Jo"), "csrf")
+    assert transaction.previews and not transaction.locks
+    assert transaction.saved == transaction.commits == 0 and transaction.rolled_back == 1
+
+
+def test_first_enrollment_and_repeat_use_contact_first_and_one_commit_per_edit(qualified):
+    gateway = qualified.gateway
+    result = edit._update_profile(gateway, _body(firstName="Jo"), "csrf")
+    assert result["firstName"] == "Jo"
+    assert qualified.committed_rows == [_CONTACT_ROW]
+    assert qualified.committed_witness == _signed([_CONTACT_ROW], generation=5)
+    events = qualified.events
+    assert events[:9] == [
+        "savepoint", "user preview", "preview authorization", "contact parent lock",
+        "contact children lock", "policy range lock", "mapping", "witness lock", "registry lock",
+    ]
+    assert events[:events.index("insert")].count("user lock") == 2
+    assert events[events.index("insert") - 2:events.index("insert") + 2] == [
+        "release", "savepoint", "insert", "update",
+    ]
+    assert events[events.index("save") - 2:events.index("save")] == ["release", "savepoint"]
+    assert events[-4:] == ["witness lock", "registry lock", "release", "commit"]
+    assert qualified.commits == 1 and qualified.rolled_back == 0
+    events.clear()
+    result = edit._update_profile(gateway, _body(version=result["version"], firstName="Jane"), "csrf")
+    assert result["firstName"] == "Jane"
+    assert qualified.commits == qualified.saved == 2 and qualified.rolled_back == 0
+    assert qualified.committed_rows == [_CONTACT_ROW]
+    assert qualified.committed_witness == _signed([_CONTACT_ROW], generation=5)
+    assert "insert" not in events and "update" not in events
+    assert events.index("registry lock") < events.index("user lock")
+
+
+@pytest.mark.parametrize("fault", [
+    "protected", "creation drift", "mapping drift", "mapping unavailable", "partial hit",
+    "registry before User", "dirty writer", "auto commit", "recreated before Contact lock",
+    "wrong store writer",
+])
+def test_contact_pre_mutation_veto_has_no_writes(qualified, fault):
+    qualified.fault = fault
+    db = qualified.gateway.frappe.db
+    if fault == "dirty writer":
+        db.transaction_writes = 1
+    elif fault == "auto commit":
+        db.auto_commit_on_many_writes = True
+    elif fault == "partial hit":
+        qualified.rows = [_raw_row(_Keys(_CONTACT_KEYS.user, b"x" * 32, b"y" * 32), _CONTACT_EVIDENCE)]
+        qualified.witness = _signed(qualified.rows)
+    with pytest.raises(_Denied):
+        edit._update_profile(qualified.gateway, _body(firstName="Jo"), "csrf")
+    assert qualified.saved == qualified.commits == 0
+    assert {"insert", "update"}.isdisjoint(qualified.events)
+    if fault in {"protected", "dirty writer", "auto commit"}:
+        assert "contact parent lock" not in qualified.events
+    if fault in {"dirty writer", "auto commit"}:
+        assert qualified.rolled_back == 0
+    else:
+        assert qualified.rolled_back == 1
+
+
+@pytest.mark.parametrize("fault", [
+    "insert", "update", "registry readback", "lost during update", "session during insert",
+    "final registry drift", "final mapping drift",
+])
+def test_contact_possible_mutation_failure_rolls_back_both_surfaces(qualified, fault):
+    qualified.fault = fault
+    assert edit._update_profile(qualified.gateway, _body(firstName="Jo"), "csrf") == {
+        "code": "WRITE_UNCERTAIN",
+    }
+    assert qualified.events.count("insert") == qualified.rolled_back == 1
+    assert qualified.saved == int(fault.startswith("final "))
+    assert qualified.commits == 0 and qualified.rows == qualified.committed_rows == []
+    assert qualified.witness == qualified.committed_witness == _signed([])
+    assert qualified.persisted["first_name"] == qualified.pending["first_name"] == "Jane"
+    if fault in {"insert", "session during insert"}:
+        assert "update" not in qualified.events
+
+
+def test_contact_writer_replacement_during_insert_aborts_without_further_writes(qualified):
+    qualified.fault = "writer during insert"
+    with pytest.raises(edit._ProfileWriteUncertain):
+        edit._update_profile(qualified.gateway, _body(firstName="Jo"), "csrf")
+    assert qualified.events.count("insert") == 1 and "update" not in qualified.events
+    assert qualified.saved == qualified.commits == qualified.rolled_back == 0
 
 
 def test_transaction_saves_once_without_role_write_and_corroborates_fresh_readback(qualified, monkeypatch):
@@ -342,6 +538,9 @@ def test_transaction_invalid_stale_and_noop_never_save(qualified, body, status, 
     assert qualified.saved == qualified.commits == 0
     assert bool(qualified.locks) == (status != 422)
     assert qualified.rolled_back == (0 if status == 422 else 1)
+    assert {"insert", "update"}.isdisjoint(qualified.events)
+    if status is None:
+        assert qualified.events.index("registry lock") < qualified.events.index("user lock")
 
 
 @pytest.mark.parametrize("fault", [

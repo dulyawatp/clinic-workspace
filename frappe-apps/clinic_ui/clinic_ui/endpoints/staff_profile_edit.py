@@ -215,13 +215,15 @@ def _expected_with_readback_audit(proposal, observed, error, reset_tables):
 def _update_profile(gateway, body, csrf):
     """Run an internal transaction; no RPC or deployment is qualified to call it."""
     from clinic_ui.core.policy import SUPPORTED_ROLE_CODES
+    from clinic_ui.core.staff_contact_membership import _MISSES, _Evidence
     from clinic_ui.endpoints import production_read
     from clinic_ui.runtime import staff_access
     from clinic_ui.runtime.owner_assignment_site_policy import _selected_database_matches
     from clinic_ui.runtime.patient_registration_transaction import commit_transaction, rollback_transaction
+    from clinic_ui.runtime.staff_contact_store import _ContactStore
     from clinic_ui.runtime.staff_creation_freshness import staff_profile_edit_current
 
-    transaction = dispatched = committed = abort_request = False
+    transaction = mutated = committed = abort_request = False
     status = code = None
 
     def require(condition):
@@ -255,7 +257,14 @@ def _update_profile(gateway, body, csrf):
             )
 
         def writer_current():
-            return bound() and _selected_database_matches(connection, db_name) and bound()
+            return (
+                bound() and database.auto_commit_on_many_writes is False
+                and _selected_database_matches(connection, db_name) and bound()
+                and database.auto_commit_on_many_writes is False
+            )
+
+        def clean_counter():
+            return type(database.transaction_writes) is int and database.transaction_writes == 0
 
         def current_scope():
             require(writer_current())
@@ -296,6 +305,40 @@ def _update_profile(gateway, body, csrf):
                 ) and writer_current()
             )
 
+        def identity(doc):
+            creation = _version(doc.creation)
+            require(creation is not None)
+            return doc.name, creation, doc.email
+
+        def mapping_for(doc):
+            require(current_scope() == scope)
+            actual = identity(doc)
+            require(actual == preview_identity)  # Incarnation drift is a veto, not a rebind.
+            mapping = read_mapping(actual)
+            require(current_scope() == scope and mapping == initial_mapping)
+            keys, evidence = mapping
+            require(
+                type(evidence) is _Evidence
+                and (evidence.binding.user_name, evidence.binding.user_creation, evidence.email)
+                == actual
+            )
+            return keys, evidence
+
+        def write_gate():
+            require(current_scope() == scope and clean_counter())
+
+        def rearm():
+            write_gate()
+            database.sql(f"RELEASE SAVEPOINT {_SAVEPOINT}")
+            require(bound())
+            database.savepoint(_SAVEPOINT)
+            require(writer_current() and clean_counter())
+
+        def begin_registry_write():
+            nonlocal mutated
+            rearm()
+            mutated = True
+
         require(bound() and gateway._staff_profile_edit_deployment_ready(connection) is True)
         scope = current_scope()
         _check_body(body)
@@ -303,11 +346,27 @@ def _update_profile(gateway, body, csrf):
         user = body["userId"]
         company = scope[2]
         require(user not in (actor, "Administrator", "Guest"))
+        require(writer_current() and clean_counter())
 
         transaction = True
         database.savepoint(_SAVEPOINT)
         require(writer_current())
+        preview = frappe.get_doc("User", user, for_update=False)
+        authorize(preview)
+        preview_identity = identity(preview)
+        write_gate()
+        provider = gateway._staff_profile_contact_provider(
+            preview_identity, connection=connection, cursor=cursor, scope=scope,
+        )
+        write_gate()
+        require(provider is not None)
+        store, initial_mapping, read_mapping = provider
+        require(type(store) is _ContactStore and store._connection is connection)
+        registry = store._lock_profile()
+        write_gate()
+
         locked = frappe.get_doc("User", user, for_update=True)
+        require(locked is not preview)
         authorize(locked)
         roles = tuple(row.role for row in locked.roles)
         role_set = frozenset(roles)
@@ -317,7 +376,7 @@ def _update_profile(gateway, body, csrf):
         require(current_scope() == scope)
 
         current = frappe.get_doc("User", user, for_update=True)
-        require(current is not locked)
+        require(current is not locked and current is not preview)
         authorize(current)
         require(
             _project(current, _ProfileDenied) == snapshot
@@ -326,6 +385,9 @@ def _update_profile(gateway, body, csrf):
             and (current.last_name in (None, "") or is_valid_text(current.last_name, 140))
         )
         proposal = _propose(current, body, actor=actor)
+        keys, evidence = mapping_for(current)
+        hits = store._review_profile(keys=keys, evidence=evidence, expected=registry)
+        write_gate()
         after = current
         if proposal.changes:
             tables = {key for key, val in snapshot[1].items() if isinstance(val, list)}
@@ -337,18 +399,21 @@ def _update_profile(gateway, body, csrf):
             authorize(current)
             require(current_scope() == scope)
             require(_table_audit_policy(gateway, current, actor, tables) == audit_policy)
-            # Releasing and rearming verifies continuity without dropping locks.
-            database.sql(f"RELEASE SAVEPOINT {_SAVEPOINT}")
-            require(bound())
-            database.savepoint(_SAVEPOINT)
-            require(writer_current())
-            dispatched = True
+            if hits is _MISSES:
+                write_gate()
+                registry = store._enroll(
+                    keys=keys, evidence=evidence, expected=registry,
+                    before_insert=begin_registry_write, fence=write_gate,
+                )
+            # Rearm independently of registry writes; native save may also run callbacks.
+            rearm()
+            mutated = True
             gateway._staff_profile_save(
                 current, user, actor=actor, sid=sid, connection=connection, cursor=cursor,
             )
             require(current_scope() == scope)
             after = frappe.get_doc("User", user, for_update=True)
-            require(after is not current and after is not locked)
+            require(after is not current and after is not locked and after is not preview)
             authorize(after)
             _require_readback(proposal, after, reset_tables=reset_tables)
             require(tuple(row.role for row in after.roles) == roles)
@@ -357,21 +422,25 @@ def _update_profile(gateway, body, csrf):
             authorize(after)  # Use the permissions renewed by corroboration.
             require(_table_audit_policy(gateway, after, actor, tables) == audit_policy)
             _require_readback(proposal, after, reset_tables=reset_tables)
+            final_keys, final_evidence = mapping_for(after)
+            require(store._review_profile(
+                keys=final_keys, evidence=final_evidence, expected=registry,
+            ) == (final_evidence.binding,) * 3)
 
         result = {"userId": user, "firstName": after.first_name, "lastName": after.last_name or "",
                   "version": _version(after.modified)}
         require(current_scope() == scope)
         database.sql(f"RELEASE SAVEPOINT {_SAVEPOINT}")
-        require(bound())
-        if dispatched:
+        require(writer_current())
+        if mutated:
             require(commit_transaction(database) is True and bound() and database.transaction_writes == 0)
             committed = True
     except _StaleProfileEdit:
-        status, code = (409, "WRITE_UNCERTAIN") if dispatched else (409, "STALE_VERSION")
+        status, code = (409, "WRITE_UNCERTAIN") if mutated else (409, "STALE_VERSION")
     except _InvalidProfileEdit:
-        status, code = (409, "WRITE_UNCERTAIN") if dispatched else (422, "VALIDATION")
+        status, code = (409, "WRITE_UNCERTAIN") if mutated else (422, "VALIDATION")
     except Exception:
-        status, code = (409, "WRITE_UNCERTAIN") if dispatched else (403, None)
+        status, code = (409, "WRITE_UNCERTAIN") if mutated else (403, None)
     finally:
         try:
             if transaction and not committed:

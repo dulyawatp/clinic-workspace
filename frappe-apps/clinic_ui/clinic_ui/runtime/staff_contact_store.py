@@ -15,15 +15,18 @@ transaction, never continue or replay. No implicit initialization or recovery.
 
 from clinic_ui.core.staff_contact_membership import (
     _LIMIT,
+    _MISSES,
     _UNAVAILABLE,
     _Keys,
     _Row,
     _State,
     _Witness,
     _add,
+    _fingerprints,
     _fixed,
     _positive_u64,
     _resolve,
+    _verified,
 )
 from clinic_ui.core.staff_contact_schema import BINDING_TABLE, WITNESS_TABLE
 from clinic_ui.core.staff_contact_sync import _Binding
@@ -130,7 +133,7 @@ class _ContactStore:
         self._require_transaction()
         return rows, witness
 
-    def _run(self, operation, *, keys, evidence, lock):
+    def _run(self, operation, *, keys, evidence, lock, **options):
         if not self._failed:
             try:
                 if (
@@ -142,6 +145,7 @@ class _ContactStore:
                 return operation(
                     rows=rows, witness=witness, scope=self._scope, key_version=self._key_version,
                     key=self._key, continuity=self._continuity, keys=keys, evidence=evidence,
+                    **options,
                 )
             except Exception:
                 self._failed = True
@@ -170,25 +174,65 @@ class _ContactStore:
             raise ValueError
         return hits[0]
 
-    def _enroll(self, *, keys, evidence):
-        """Stage exactly one new binding; caller decides whether to commit."""
-        self._run(self._insert_successor, keys=keys, evidence=evidence, lock=_EXCLUSIVE)
+    def _lock_profile(self):
+        """Hold the authenticated exclusive current set before any User lock."""
+        return self._run(self._profile_snapshot, keys=None, evidence=None, lock=_EXCLUSIVE)
 
-    def _insert_successor(self, **inputs):
+    @staticmethod
+    def _profile_snapshot(*, keys, evidence, **registry):
+        if not _verified(**registry):
+            raise ValueError
+        return registry["rows"], registry["witness"]
+
+    def _review_profile(self, *, keys, evidence, expected):
+        """Classify only exact retention or a proved miss on the pinned set."""
+        return self._run(
+            self._profile_hits, keys=keys, evidence=evidence, lock=_EXCLUSIVE, expected=expected,
+        )
+
+    @staticmethod
+    def _profile_hits(*, expected, **inputs):
+        if (inputs["rows"], inputs["witness"]) != expected:
+            raise ValueError
+        hits = _resolve(**inputs)
+        # A negative lookup alone does not prove the intended mapping.
+        if hits is _UNAVAILABLE or (
+            hits is _MISSES and _fingerprints(inputs["key"], inputs["witness"], inputs["evidence"]) is None
+        ):
+            raise ValueError
+        return hits
+
+    def _enroll(self, *, keys, evidence, expected=None, before_insert=None, fence=None):
+        """Stage exactly one new binding; caller decides whether to commit."""
+        return self._run(
+            self._insert_successor, keys=keys, evidence=evidence, lock=_EXCLUSIVE,
+            expected=expected, before_insert=before_insert, fence=fence,
+        )
+
+    def _insert_successor(self, *, expected, before_insert, fence, **inputs):
+        if expected is not None and (inputs["rows"], inputs["witness"]) != expected:
+            raise ValueError
         proposal = _add(**inputs)
         if proposal is None:
             raise ValueError
         expected_rows, successor = proposal
         added = next(row for row in expected_rows if row.keys == inputs["keys"])
         prior = inputs["witness"]
+        if before_insert is not None:
+            before_insert()
         self._execute(_INSERT, (
             prior.scope, added.keys.user, added.keys.email, added.keys.contact, added.state.value,
             added.user_exact, added.contact_exact, added.child_exact, added.email_exact,
         ))
+        if fence is not None:
+            fence()
         self._require_transaction()
         self._execute(_UPDATE, (
             successor.generation, successor.count, successor.mac,
             prior.scope, prior.schema, prior.key_version, prior.generation, prior.count, prior.mac,
         ))
+        if fence is not None:
+            fence()
         if self._locked(_EXCLUSIVE) != proposal:
             raise ValueError
+        return proposal
