@@ -112,6 +112,8 @@ def _propose(doc, body, *, actor):
         expected["full_name"] = " ".join(
             part for part in (expected["first_name"], middle, expected["last_name"]) if part
         )
+        if len(expected["full_name"]) > 140:
+            raise _InvalidProfileEdit
     return _Proposal(changes, version, actor, expected)
 
 

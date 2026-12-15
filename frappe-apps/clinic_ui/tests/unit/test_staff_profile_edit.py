@@ -46,11 +46,11 @@ def _body(**fields):
     }
 
 
-def _apply_native_effect(doc, **names):
-    doc.data.update(modified=_AFTER, modified_by=_ACTOR, **names)
+def _apply_native_effect(doc, *, modified=_AFTER, **names):
+    doc.data.update(modified=modified, modified_by=_ACTOR, **names)
     for field in ("roles", "defaults"):
         for row in doc.data[field]:
-            row.update(modified=_AFTER, modified_by=_ACTOR)
+            row.update(modified=modified, modified_by=_ACTOR)
 
 
 @pytest.mark.parametrize(
@@ -70,6 +70,19 @@ def test_exact_name_proposal_preserves_middle_and_matches_native_full_name(first
     readback = _User(middle_name=middle)
     _apply_native_effect(readback, first_name=first, last_name=last, full_name=expected)
     edit._require_readback(proposal, readback)
+
+
+def test_accepts_derived_full_name_of_140_characters_including_middle_and_spaces():
+    first, last = "ก" * 129, "Smith"
+    proposal = edit._propose(_User(), _body(firstName=first, lastName=last), actor=_ACTOR)
+    readback = _User()
+    _apply_native_effect(readback, first_name=first, full_name=first + " Anne Smith")
+    edit._require_readback(proposal, readback)
+
+
+def test_rejects_derived_full_name_of_141_characters_including_middle_and_spaces():
+    with pytest.raises(edit._InvalidProfileEdit):
+        edit._propose(_User(), _body(firstName="ก" * 130, lastName="Smith"), actor=_ACTOR)
 
 
 @pytest.mark.parametrize("stored_surname", [None, ""])
@@ -122,7 +135,7 @@ def test_conflict_distinct_from_invalid_even_for_otherwise_unchanged_names():
     ("name", "other@example.test"), ("email", "alias@example.test"),
     ("owner", _ACTOR), ("enabled", 0), ("user_type", "Website User"), ("creation", _AFTER),
     ("middle_name", "Beth"), ("last_name", "Jones"), ("first_name", "Jane"),
-    ("full_name", "Jo Smith"), ("modified", _BEFORE), ("modified", ""),
+    ("full_name", "Jo Smith"), ("modified", ""),
     ("modified_by", _USER), ("new_field", "unexpected"), ("roles", []), ("defaults", []),
 ])
 def test_rejects_unexpected_readback(field, value):
@@ -132,6 +145,14 @@ def test_rejects_unexpected_readback(field, value):
     doc.data[field] = value
     with pytest.raises(edit._UnexpectedProfileReadback):
         edit._require_readback(proposal, doc)
+
+
+def test_rejects_unchanged_version_with_correct_names_and_consistent_audit():
+    proposal = edit._propose(_User(), _body(firstName="Jo"), actor=_ACTOR)
+    readback = _User()
+    _apply_native_effect(readback, modified=_BEFORE, first_name="Jo", full_name="Jo Anne Smith")
+    with pytest.raises(edit._UnexpectedProfileReadback):
+        edit._require_readback(proposal, readback)
 
 
 @pytest.mark.parametrize("table, field, value", [
