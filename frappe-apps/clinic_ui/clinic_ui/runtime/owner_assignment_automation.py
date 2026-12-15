@@ -1,17 +1,27 @@
-"""Verify current and request-visible automation before an existing User save.
+"""Verify automation observations for User save or linked creation.
 
-Locks stay with the caller's transaction. No rule/cache mutations, code
-evaluation, or transaction control. Observed cache absence is not a fence
-against another process publishing a stale snapshot after this check.
-Post-commit Contact work and other non-automation native effects need separate
-proof; this module attests the synchronous save closure only.
+User save checks synchronous effects and holds rule locks with the caller.
+Linked creation includes Contact insert/update rules and takes no rule locks.
+Neither check evaluates rule code, mutates rules/caches or establishes
+cross-worker cache coherence.
 """
 import hashlib
 import importlib
+import pickle
+import pickletools
+import re
+from io import BytesIO
+from math import isfinite
 from pathlib import Path
+from time import monotonic
 
 from clinic_ui.runtime.owner_assignment_freshness import _require_repeatable_read_transaction
 from clinic_ui.runtime.owner_assignment_site_policy import _hook_graph
+from clinic_ui.runtime.staff_creation_freshness import (
+    _DiscardCacheDisassembly,
+    _link_writer_matches,
+    _UserPermissionCacheUnpickler,
+)
 
 
 _RULE_CAP = 128
@@ -21,6 +31,11 @@ _RULE_CAP = 128
 _NESTED = ("DocShare", "Comment", "Notification Settings", "Version")
 _SCOPES = ("User", *_NESTED)
 _SCOPE_KEYS = {name.casefold() for name in _SCOPES} | {"*", "all"}
+_LINKED_SCOPES = (*_SCOPES, "Healthcare Practitioner", "User Permission", "Contact")
+_LINKED_SCOPE_KEYS = {name.casefold() for name in _LINKED_SCOPES}
+_WILDCARDS = ("*", "All", "all")
+_DOCTYPE_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_ -]{1,60}")
+_CACHE_BYTE_CAP = 1024 * 1024
 _DOCSHARE_MODULE = "clinic_photos.access.share"
 _DOCSHARE_HOOK = f"{_DOCSHARE_MODULE}.validate_docshare"
 _DOCSHARE_HOOK_SHA256 = "f53326503cc5b055ea038bdd9cae0c11fb2306e2e4620eac54c345f5d90f4193"
@@ -56,6 +71,11 @@ _RULES = {
 }
 _SAVE_METHODS = {"before_validate", "validate", "before_save", "on_update", "on_change"}
 _INSERT_METHODS = {"before_insert", "after_insert", "autoname", "before_naming"}
+_OTHER_LIFECYCLE_METHODS = {
+    "before_submit", "on_submit", "before_cancel", "on_cancel", "on_trash", "after_delete",
+    "before_rename", "after_rename", "before_discard", "on_discard", "before_print",
+    "before_update_after_submit", "on_update_after_submit",
+}
 _SCRIPT_EVENTS = {
     "Before Insert", "After Insert", "Before Validate", "Before Save", "After Save",
     "Before Rename", "After Rename", "Before Submit", "After Submit", "Before Cancel",
@@ -141,11 +161,42 @@ def _event_applies(table, scope, event, method=None):
     raise ValueError("unexpected event classifier")
 
 
-def _safe_rows(table, rows):
+def _linked_event_applies(table, scope, event, method=None):
+    """Document.insert includes on_update; Flow and Value Change dispatch differ."""
+    inserts = scope.casefold() != "healthcare practitioner"
+    saves = scope.casefold() not in {"user", "user permission"}
+    if table == "tabServer Script":
+        return (
+            event not in _SCRIPT_EVENTS or event in {"Before Validate", "Before Save", "After Save"}
+            or (inserts and event in {"Before Insert", "After Insert"})
+        )
+    if table == "tabNotification":
+        if event == "Method":
+            return (
+                method in _SAVE_METHODS or (inserts and method in _INSERT_METHODS)
+                or method not in _OTHER_LIFECYCLE_METHODS | _INSERT_METHODS
+            )
+        return (
+            event not in _NOTIFICATION_EVENTS or event == "Save"
+            or (inserts and event == "New") or (saves and event == "Value Change")
+        )
+    if table == "tabAutomation Flow":
+        return (
+            event not in _FLOW_TYPES or (inserts and event == "Doc Created")
+            or (saves and event in {"Doc Updated", "Field Value Changed"})
+        )
+    raise ValueError("unexpected event classifier")
+
+
+def _safe_rows(table, rows, *, linked=False):
     active, fields = _RULES[table]
     if len(rows) > _RULE_CAP:
         return False
     for row in rows:
+        if linked:
+            *row, matches_native_scope = row
+            if type(matches_native_scope) is not int or matches_native_scope not in (0, 1):
+                return False
         if (
             len(row) != len(fields) + 1 or not _text(row[0])
             or type(row[1]) is not int or row[1] not in (0, 1)
@@ -160,6 +211,8 @@ def _safe_rows(table, rows):
             continue
         if not _text(scope) or scope.casefold() in {"*", "all"}:
             return False
+        if linked and not _DOCTYPE_NAME.fullmatch(scope):
+            return False
         if table == "tabServer Script" and detail[0] == "DocType Event" and detail[1] not in _SCRIPT_EVENTS:
             return False
         if table == "tabWebhook" and detail[0] not in _WEBHOOK_EVENTS:
@@ -170,16 +223,22 @@ def _safe_rows(table, rows):
             return False
         if table == "tabAutomation Flow" and detail[0] not in _FLOW_TYPES:
             return False
-        if scope.casefold() not in _SCOPE_KEYS:
+        if linked:
+            if not matches_native_scope and scope.casefold() not in _LINKED_SCOPE_KEYS:
+                continue
+            applies = _linked_event_applies
+        elif scope.casefold() not in _SCOPE_KEYS:
             continue
+        else:
+            applies = _event_applies
         # Webhooks evaluate conditions before checking the event. Never read
         # or run conditions just to decide whether a scoped hook is harmless.
         if table in {"tabWorkflow", "tabAssignment Rule", "tabMilestone Tracker", "tabWebhook"}:
             return False
         if table == "tabServer Script":
-            if detail[0] == "Permission Query" or _event_applies(table, scope, detail[1]):
+            if detail[0] == "Permission Query" or applies(table, scope, detail[1]):
                 return False
-        elif _event_applies(table, scope, *detail):
+        elif applies(table, scope, *detail):
             return False
     return True
 
@@ -302,5 +361,195 @@ def configured_user_automation_safe(frappe, connection) -> bool:
             and _scoped_cache_safe(frappe)
             and frappe.db._conn is connection
         )
+    except Exception:
+        return False
+
+
+def _linked_snapshot_safe(cursor):
+    slots = ", ".join("%s" for _ in _LINKED_SCOPES)
+    for table, (_, fields) in _RULES.items():
+        columns = ("name", *fields)
+        if not _schema_matches(cursor, table, columns):
+            return False
+        projection = ", ".join(f"`{field}`" for field in columns)
+        # Native scoped queries use DB collation, not Python's case folding.
+        cursor.execute(
+            f"SELECT {projection}, COALESCE(`{fields[1]}` IN ({slots}), 0) AS `linked_scope` "
+            f"FROM `{table}` FORCE INDEX (PRIMARY) ORDER BY `name` LIMIT {_RULE_CAP + 1}",
+            _LINKED_SCOPES,
+        )
+        if not _safe_rows(table, cursor.fetchall(), linked=True):
+            return False
+    return True
+
+
+def _decode_linked_cache(raw):
+    # Reuse scoped permission-cache observer's stock _dict data reconstruction.
+    # No REDUCE, persistent IDs or extensions.
+    if type(raw) is not bytes or len(raw) > _CACHE_BYTE_CAP or raw[:2] != b"\x80\x05":
+        raise ValueError("invalid automation cache encoding")
+    allowed = {
+        "PROTO", "FRAME", "MEMOIZE", "BINGET", "LONG_BINGET", "SHORT_BINUNICODE", "BINUNICODE",
+        "NONE", "NEWTRUE", "NEWFALSE", "BININT", "BININT1", "BININT2", "EMPTY_TUPLE",
+        "EMPTY_DICT", "EMPTY_LIST", "MARK", "SETITEM", "SETITEMS", "APPEND", "APPENDS",
+        "STACK_GLOBAL", "NEWOBJ", "BUILD", "STOP",
+    }
+    marks = 0
+    for opcode, _, position in pickletools.genops(raw):
+        if opcode.name not in allowed or (opcode.name == "STOP" and position != len(raw) - 1):
+            raise ValueError("invalid automation cache opcode")
+        if opcode.name == "MARK":
+            marks += 1
+        elif opcode.name in {"SETITEMS", "APPENDS"}:
+            marks -= 1
+    if marks:
+        raise ValueError("unbalanced automation cache marks")
+    pickletools.dis(raw, out=_DiscardCacheDisassembly(), indentlevel=0)
+    return _UserPermissionCacheUnpickler(BytesIO(raw), fix_imports=False).load()
+
+
+def _linked_map(value):
+    return isinstance(value, dict) and len(value) <= _RULE_CAP and all(_text(key) for key in value)
+
+
+def _linked_global_cache_safe(key, value):
+    if not _linked_map(value):
+        return False
+    for scope, entries in value.items():
+        if key == "server_script_map" and scope == "_api":
+            continue
+        if key == "server_script_map" and scope == "permission_query":
+            if not _linked_map(entries) or any(
+                not _DOCTYPE_NAME.fullmatch(name)
+                or name.casefold() in _LINKED_SCOPE_KEYS or name.casefold() == "all"
+                for name in entries
+            ):
+                return False
+            continue
+        folded = scope.casefold()
+        if folded in {"*", "all"}:
+            if not _empty(entries, dict if key == "server_script_map" else (list, tuple)):
+                return False
+        elif not _DOCTYPE_NAME.fullmatch(scope):
+            return False
+        elif folded in _LINKED_SCOPE_KEYS:
+            if key == "webhooks":
+                if not _empty(entries, (list, tuple)):
+                    return False
+            elif not _linked_map(entries) or any(
+                not isinstance(names, (list, tuple)) or len(names) > _RULE_CAP
+                or not all(_text(name) for name in names)
+                or event not in _SCRIPT_EVENTS
+                or (names and _linked_event_applies("tabServer Script", scope, event))
+                for event, names in entries.items()
+            ):
+                return False
+    return True
+
+
+def _linked_scoped_entries_safe(table, scope, entries):
+    if not isinstance(entries, (list, tuple)) or len(entries) > _RULE_CAP:
+        return False
+    if table is None or scope in _WILDCARDS:
+        return not entries
+    field = "event" if table == "tabNotification" else "trigger_type"
+    return all(
+        isinstance(entry, dict) and _text(entry.get("name"))
+        and not _linked_event_applies(table, scope, entry.get(field), entry.get("method"))
+        for entry in entries
+    )
+
+
+def _linked_caches_safe(frappe):
+    wrapper = importlib.import_module("frappe.utils.redis_wrapper")
+    cache, worker, request = frappe.cache, frappe.client_cache, frappe.local.cache
+    if (
+        type(cache) is not wrapper.RedisWrapper or type(worker) is not wrapper.ClientCache
+        or type(worker.redis) is not wrapper.RedisWrapper or worker.invalidator is not cache
+        or worker.healthy is not True or type(worker.cache) is not dict or type(request) is not dict
+    ):
+        return False
+    client, worker_entries = worker.redis, worker.cache
+
+    def observations(key):
+        wire = client.make_key(key)
+        if wire in worker_entries:
+            cached = worker_entries[wire]
+            if (
+                type(cached) is not wrapper.CachedValue
+                or type(cached.expiry) not in (int, float) or not isfinite(cached.expiry)
+            ):
+                raise ValueError("unrecognized automation worker cache entry")
+            if cached.expiry > monotonic() and cached.value is not None:
+                yield cached.value
+        if request.get(wire) is not None:
+            yield request[wire]
+        # Raw reads surface transport failures and don't fill local caches.
+        raw = client.execute_command("GETRANGE", wire, 0, _CACHE_BYTE_CAP)
+        if raw != b"" or client.execute_command("EXISTS", wire) != 0:
+            yield _decode_linked_cache(raw)
+
+    for key in ("server_script_map", "webhooks"):
+        if not all(_linked_global_cache_safe(key, value) for value in observations(key)):
+            return False
+    workflow_key = cache.make_key("workflow")
+    local_workflow = request.get(workflow_key, {})
+    if not isinstance(local_workflow, dict):
+        return False
+    empty_workflow = pickle.dumps("", protocol=5)
+    for scope in (*_LINKED_SCOPES, *_WILDCARDS):
+        if local_workflow.get(scope) not in (None, ""):
+            return False
+        size = cache.execute_command("HSTRLEN", workflow_key, scope)
+        if size == 0:
+            if cache.execute_command("HEXISTS", workflow_key, scope) != 0:
+                return False
+        elif size != len(empty_workflow) or cache.execute_command("HGET", workflow_key, scope) != empty_workflow:
+            return False
+        for table, key in (
+            (None, f"assignment_rule_map::{scope}"),
+            (None, f"assignment_rule_map::due_date_rules_for_{scope}"),
+            (None, f"milestone_tracker_map::{scope}"),
+            ("tabNotification", f"notifications::{scope}"),
+            ("tabAutomation Flow", f"automations::{scope}"),
+        ):
+            if not all(_linked_scoped_entries_safe(table, scope, value) for value in observations(key)):
+                return False
+    return (
+        frappe.cache is cache and frappe.client_cache is worker and worker.healthy is True
+        and worker.redis is client and worker.cache is worker_entries and frappe.local.cache is request
+    )
+
+
+def configured_linked_creation_automation_safe(frappe, connection, *, actor, sid) -> bool:
+    """Observe linked-creation rules; caller must prove stable config and worker state."""
+    try:
+        database = frappe.conf.get("db_name")
+        if (
+            not _text(actor) or not _text(sid) or not isinstance(database, str) or not database
+            or frappe.conf.get("db_type") != "mariadb"
+            or not _link_writer_matches(frappe, connection, actor, sid)
+        ):
+            return False
+        cursor = connection.cursor()
+        try:
+            _require_repeatable_read_transaction(cursor)
+            cursor.execute("SELECT DATABASE()")
+            if (
+                tuple(cursor.fetchall()) != ((database,),) or not _linked_snapshot_safe(cursor)
+                or not _link_writer_matches(frappe, connection, actor, sid)
+                or not _linked_caches_safe(frappe)
+            ):
+                return False
+            _require_repeatable_read_transaction(cursor)
+            cursor.execute("SELECT DATABASE()")
+            return (
+                tuple(cursor.fetchall()) == ((database,),)
+                and frappe.conf.get("db_name") == database
+                and frappe.conf.get("db_type") == "mariadb"
+                and _link_writer_matches(frappe, connection, actor, sid)
+            )
+        finally:
+            cursor.close()
     except Exception:
         return False
