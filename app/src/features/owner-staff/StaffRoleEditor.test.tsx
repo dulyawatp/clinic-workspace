@@ -41,6 +41,7 @@ afterEach(() => {
 function mount(state?: string) {
   server.use(http.get(NATIVE_BOOTSTRAP, () => nativeSession(
     "MGR", {}, state === "enabled" ? ["list", "roles"] : ["list"],
+    state === "enabled" ? ["reviewed"] : undefined,
   )));
   server.use(http.get(`${api}.list_staff`, () => HttpResponse.json({
     message: { staff, start: 0, pageSize: 25, hasMore: false, capabilities: state ? { [capability]: state } : {} },

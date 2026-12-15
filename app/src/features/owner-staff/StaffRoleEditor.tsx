@@ -3,16 +3,15 @@ import { useTranslation } from "react-i18next";
 import { Link } from "react-router-dom";
 import { ROUTES } from "../../app/routes";
 import { Button } from "../../design/components";
-import { fromWire } from "../../domain/errors";
 import {
   confirmNativeOwnerRoleAssignment,
-  loadNativeOwnerRoleAssignment,
   type OwnerStaffRoleOptions,
   type OwnerStaffRoleUpdate,
   type RoleAssignmentResult,
 } from "../../transport/native/owner-staff";
 
-type StaffIdentity = { userId: string; displayName: string };
+export type StaffIdentity = { userId: string; displayName: string };
+export type RoleOptionsFailure = "denied" | "expired" | "unavailable";
 type Failure = Exclude<RoleAssignmentResult["kind"], "saved" | "uncertain"> | "unavailable";
 
 // Recognize stable assignment keys, never infer grants from workspace names.
@@ -46,6 +45,9 @@ function grantChoices({ allowedAdditions, currentRoles }: OwnerStaffRoleOptions)
 
 export function StaffRoleEditor(props: {
   staff: StaffIdentity;
+  options: OwnerStaffRoleOptions | null;
+  loadFailure: RoleOptionsFailure | null;
+  onReload: () => void;
   onCancel: () => void;
   onConfirm: (reviewId: string) => boolean;
   onOutcome: (reviewId: string, result: RoleAssignmentResult) => void;
@@ -54,36 +56,21 @@ export function StaffRoleEditor(props: {
 }
 
 function RoleAssignment({
-  staff, onCancel, onConfirm, onOutcome,
+  staff, options, loadFailure, onReload, onCancel, onConfirm, onOutcome,
 }: Parameters<typeof StaffRoleEditor>[0]) {
   const { t } = useTranslation();
   const id = useId();
   const heading = useRef<HTMLHeadingElement>(null);
   const deltaHeading = useRef<HTMLHeadingElement>(null);
-  const [revision, setRevision] = useState(0);
-  const [options, setOptions] = useState<OwnerStaffRoleOptions | null>(null);
   const [selected, setSelected] = useState<string[]>([]);
   const [reviewing, setReviewing] = useState(false);
   const [saving, setSaving] = useState(false);
-  const [failure, setFailure] = useState<Failure | null>(null);
+  const [saveFailure, setFailure] = useState<Failure | null>(null);
+  const failure = loadFailure ?? saveFailure;
 
   useEffect(() => {
     heading.current?.focus();
-    const controller = new AbortController();
-    void loadNativeOwnerRoleAssignment(staff.userId, controller.signal).then(
-      (data) => {
-        if (!controller.signal.aborted) setOptions(data);
-      },
-      (error: unknown) => {
-        if (controller.signal.aborted) return;
-        const code = fromWire(
-          error && typeof error === "object" && "code" in error ? error.code : undefined,
-        );
-        setFailure(code === "FORBIDDEN" ? "denied" : code === "AUTH_EXPIRED" ? "expired" : "unavailable");
-      },
-    );
-    return () => controller.abort();
-  }, [staff.userId, revision]);
+  }, []);
 
   useEffect(() => {
     if (reviewing) deltaHeading.current?.focus();
@@ -93,14 +80,6 @@ function RoleAssignment({
   const proposed = [...new Set(choices
     .filter(({ key }) => selected.includes(key))
     .flatMap(({ added }) => added.map(({ role }) => role)))];
-
-  function reload() {
-    setReviewing(false);
-    setSelected([]);
-    setOptions(null);
-    setFailure(null);
-    setRevision((current) => current + 1);
-  }
 
   async function confirm() {
     if (!options?.reviewId || !reviewing || !proposed.length || failure || saving) return;
@@ -126,9 +105,9 @@ function RoleAssignment({
   return (
     <section className="owner-staff-edit owner-staff-assignment" aria-labelledby={`${id}-title`} data-testid="owner-staff-role-editor">
       <h3 ref={heading} tabIndex={-1} id={`${id}-title`}>
-        {t("ownerStaff.editRoles")} · <bdi>{staff.displayName}</bdi>
+        {t("ownerStaff.editRoles")}{(options || !failure) && staff.displayName !== staff.userId && <> · <bdi>{staff.displayName}</bdi></>}
       </h3>
-      {staff.userId !== staff.displayName && <bdi className="owner-staff-id">{staff.userId}</bdi>}
+      {options && <bdi className="owner-staff-id">{staff.userId}</bdi>}
       {!options && !failure && <p role="status">{t("ownerStaff.rolesLoading")}</p>}
       {options && (
         <>
@@ -189,7 +168,7 @@ function RoleAssignment({
           </Button>
         )}
         {(failure === "stale" || failure === "validation" || failure === "unavailable") && (
-          <Button onClick={reload} data-testid="owner-staff-role-reload">{t("ownerStaff.reloadRoles")}</Button>
+          <Button onClick={onReload} data-testid="owner-staff-role-reload">{t("ownerStaff.reloadRoles")}</Button>
         )}
         <Button disabled={saving} onClick={onCancel}>{t("action.cancel")}</Button>
         {failure === "expired" && (
@@ -202,7 +181,7 @@ function RoleAssignment({
   );
 }
 
-function MembershipList({ roles }: { roles: string[] }) {
+export function MembershipList({ roles }: { roles: string[] }) {
   const { t } = useTranslation();
   return roles.length ? (
     <ul className="owner-staff-memberships">

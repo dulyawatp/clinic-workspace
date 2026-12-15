@@ -1,6 +1,6 @@
 import { type CapabilityMap, isCapability, type RoleCode } from "../../domain/capability";
 import type { AppError } from "../../domain/errors";
-import { isRoleList, isSessionDTO, STAFF_ACTIONS, type SessionDTO } from "../../domain/session";
+import { isRoleList, isSessionDTO, STAFF_ACTIONS, STAFF_ROLE_MODES, type SessionDTO } from "../../domain/session";
 import { mapHttpError } from "../error-map";
 import { FRAPPE_CSRF_HEADER, frappeRequest } from "./frappe";
 
@@ -177,7 +177,7 @@ function parseBootstrap(body: unknown): {
 } {
   if (!isRecord(body) || !isRecord(body.message)) throw unavailable();
   const message = body.message;
-  const { csrfToken, paymentSettlement: marker, staffActions: advertisedActions } = message;
+  const { csrfToken, paymentSettlement: marker, staffActions: advertisedActions, staffRoleModes: advertisedModes } = message;
 
   // Existing validator: roles/epoch/capability shape are unchanged here.
   if (!isSessionDTO(message)) throw unavailable();
@@ -201,6 +201,9 @@ function parseBootstrap(body: unknown): {
   const staffActions = roles.length === 1 && eligible && Array.isArray(advertisedActions)
     ? STAFF_ACTIONS.filter((action) => advertisedActions.includes(action))
     : [];
+  const staffRoleModes = staffActions.includes("roles") && Array.isArray(advertisedModes)
+    ? STAFF_ROLE_MODES.filter((mode) => advertisedModes.includes(mode))
+    : [];
 
   return {
     session: {
@@ -211,6 +214,8 @@ function parseBootstrap(body: unknown): {
       ...(eligible ? { eligibleWorkspaces: eligible } : {}),
       ...(marker === "full_balance_v1" ? { paymentSettlement: marker } : {}),
       ...(staffActions.length ? { staffActions } : {}),
+      ...(Array.isArray(advertisedModes) && staffRoleModes.length && staffRoleModes.length === advertisedModes.length
+        ? { staffRoleModes } : {}),
     },
     csrfToken,
   };

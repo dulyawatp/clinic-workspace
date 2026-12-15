@@ -64,7 +64,32 @@ const errorEnvelope = z.object({
   code: z.string().optional(),
   message: z.object({ code: z.string() }).optional(),
 });
+const genericText = z.string().min(1).max(140);
+const genericVersion = z.string().min(1).max(64);
+const genericOptionsEnvelope = z.object({
+  message: z.object({
+    userId: genericText,
+    version: genericVersion,
+    roles: z.array(genericText),
+    choices: z.array(z.object({ role: genericText, label: genericText })),
+    editContract: text.optional(),
+  }),
+});
+const genericUpdateEnvelope = z.object({
+  message: z.object({
+    userId: genericText,
+    version: genericVersion,
+    beforeRoles: z.array(genericText),
+    afterRoles: z.array(genericText),
+    automaticAdded: roles.max(0),
+    automaticRemoved: roles.max(0),
+    beforeUserType: z.literal("System User"),
+    afterUserType: z.literal("System User"),
+  }),
+});
 
+type GenericRoleOptions = z.infer<typeof genericOptionsEnvelope>["message"];
+export type GenericRoleResult = "saved" | "denied" | "expired" | "validation" | "stale" | "uncertain";
 export type OwnerStaffRoleOptions = z.infer<typeof roleOptionsEnvelope>["message"];
 export type OwnerStaffRoleUpdate = z.infer<typeof roleUpdateEnvelope>["message"];
 export type RoleAssignmentResult =
@@ -121,6 +146,7 @@ export async function loadNativeOwnerRoleAssignment(
     },
   );
   if (response.status === 403) throw await classifyNativeForbidden(signal);
+  if (response.status === 404) throw { code: "FORBIDDEN", retryable: false } satisfies AppError;
   if (!response.ok) throw mapHttpError(response.status, null);
   const parsed = roleOptionsEnvelope.safeParse(await response.json().catch(() => null));
   if (
@@ -137,6 +163,77 @@ function sameMembership(actual: string[], expected: string[]) {
   return actual.length === expected.length &&
     new Set(actual).size === expected.length &&
     actual.every((role) => expected.includes(role));
+}
+
+function cleanWireText(value: string) {
+  return value === value.trim() && !/[\x00-\x1f\x7f]/.test(value);
+}
+
+function validMembership(items: string[]) {
+  return new Set(items).size === items.length && items.every(cleanWireText);
+}
+
+export async function loadNativeGenericRoleOptions(userId: string, signal: AbortSignal): Promise<GenericRoleOptions> {
+  const query = new URLSearchParams({ user_id: userId });
+  const response = await frappeRequest(`clinic_ui.api.owner_staff.role_options?${query}`, { method: "GET", signal });
+  if (response.status === 403) throw await classifyNativeForbidden(signal);
+  if (response.status === 404) throw { code: "FORBIDDEN", retryable: false } satisfies AppError;
+  if (!response.ok) throw mapHttpError(response.status, null);
+  const parsed = genericOptionsEnvelope.safeParse(await response.json().catch(() => null));
+  if (parsed.success) {
+    const options = parsed.data.message;
+    const choices = options.choices.map(({ role }) => role);
+    if (options.userId === userId && cleanWireText(userId) && cleanWireText(options.version) &&
+      validMembership(options.roles) && validMembership(choices) &&
+      options.choices.every(({ role, label }) => role === label) &&
+      options.roles.every((role) => choices.includes(role))) return options;
+  }
+  throw { code: "UPSTREAM_UNAVAILABLE", retryable: true } satisfies AppError;
+}
+
+export async function updateNativeGenericRoles(
+  options: GenericRoleOptions, desired: string[],
+): Promise<GenericRoleResult> {
+  const { userId, version, roles: expectedRoles, choices } = options;
+  const editable = new Set(choices.map(({ role }) => role));
+  if (options.editContract !== "checked-membership-v1" || !validMembership(desired) ||
+    sameMembership(desired, expectedRoles) || !desired.every((role) => editable.has(role))) return "validation";
+  const token = nativeCsrfToken();
+  if (!token) return "expired";
+
+  try {
+    const response = await frappeRequest("clinic_ui.api.owner_staff.update_roles", {
+      method: "POST",
+      headers: { "content-type": "application/json", [FRAPPE_CSRF_HEADER]: token },
+      body: JSON.stringify({ userId, version, expectedRoles, roles: desired }),
+    });
+    if (response.status === 401) return "expired";
+    if (response.status === 403) return "denied";
+    if (response.status === 422) return "validation";
+    const body: unknown = await response.json().catch(() => null);
+    if (response.status === 409) {
+      const parsed = errorEnvelope.safeParse(body);
+      if (parsed.success && (parsed.data.message?.code ?? parsed.data.code) === "STALE_VERSION") return "stale";
+    }
+    if (response.ok) {
+      const parsed = genericUpdateEnvelope.safeParse(body);
+      if (parsed.success) {
+        const { beforeRoles, afterRoles } = parsed.data.message;
+        if (parsed.data.message.userId === userId && parsed.data.message.version !== version &&
+          cleanWireText(parsed.data.message.version) &&
+          validMembership(beforeRoles) && validMembership(afterRoles) &&
+          sameMembership(beforeRoles.filter((role) => editable.has(role)), expectedRoles) &&
+          sameMembership(afterRoles.filter((role) => editable.has(role)), desired) &&
+          sameMembership(
+            afterRoles.filter((role) => !editable.has(role)),
+            beforeRoles.filter((role) => !editable.has(role)),
+          )) return "saved";
+      }
+    }
+  } catch {
+    // The request may have reached Frappe. Never resend it.
+  }
+  return "uncertain";
 }
 
 export async function confirmNativeOwnerRoleAssignment(

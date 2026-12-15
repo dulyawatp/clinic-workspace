@@ -1,6 +1,6 @@
 import { HttpResponse } from "msw";
 import type { CapabilityMap, RoleCode } from "../domain/capability";
-import type { StaffAction } from "../domain/session";
+import type { StaffAction, StaffRoleMode } from "../domain/session";
 import { server } from "./msw/server";
 
 export const NATIVE_BOOTSTRAP = "/api/method/clinic_ui.api.session.bootstrap";
@@ -10,6 +10,7 @@ export function nativeSession(
   role: RoleCode,
   caps: CapabilityMap = { "read.patient": "enabled" },
   staffActions?: readonly StaffAction[],
+  staffRoleModes?: readonly StaffRoleMode[],
 ) {
   return HttpResponse.json({
     message: {
@@ -23,6 +24,7 @@ export function nativeSession(
       capabilities: caps,
       csrfToken: "native-csrf",
       ...(staffActions ? { staffActions, eligibleWorkspaces: [role] } : {}),
+      ...(staffRoleModes ? { staffRoleModes } : {}),
     },
   });
 }

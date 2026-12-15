@@ -1,4 +1,5 @@
-import { act, fireEvent, screen, waitFor } from "@testing-library/react";
+import { StrictMode } from "react";
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { http, HttpResponse } from "msw";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { RequireSession } from "../../app/guards";
@@ -31,6 +32,7 @@ function serve(
   userId = "actor@example.test",
   eligibleWorkspaces = roles,
   sessionEpoch = "same-epoch",
+  staffRoleModes: unknown = Array.isArray(staffActions) && staffActions.includes("roles") ? ["reviewed"] : null,
 ) {
   return HttpResponse.json({ message: {
     mode: "live", sessionEpoch, csrfToken: "native-csrf",
@@ -38,6 +40,7 @@ function serve(
     eligibleWorkspaces,
     capabilities: role ? { "write.owner.staff": "enabled" } : {},
     staffActions,
+    staffRoleModes,
   } });
 }
 
@@ -67,8 +70,13 @@ function StaffUnderTest() {
   );
 }
 
-function mount(role: RoleCode, staffActions?: unknown) {
-  server.use(http.get(NATIVE_BOOTSTRAP, () => serve(role, staffActions)));
+function mount(role: RoleCode, staffActions?: unknown, modes?: unknown, strict = false) {
+  server.use(http.get(NATIVE_BOOTSTRAP, () => serve(role, staffActions, undefined, roles, undefined, modes)));
+  if (strict) {
+    return renderWithFixtures(<StrictMode><RequireSession><StaffUnderTest /></RequireSession></StrictMode>, {
+      role, path: ROUTES.ownerStaff,
+    });
+  }
   return mountStaff(role);
 }
 
@@ -355,6 +363,7 @@ it.each([
   const marker = 'clinic.ownerStaff.assignmentReview:["same-epoch","actor@example.test"]';
   if (operation !== "confirmation") sessionStorage.setItem(marker, reviewId);
   const delayed = vi.fn();
+  const allMatching = vi.fn();
   const checks = vi.fn();
   let inspectedOldReview = false;
   let actions = ["list", "roles"];
@@ -363,7 +372,9 @@ it.each([
   const fetch = globalThis.fetch;
   vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
     const url = new URL(String(input), "http://localhost:5173");
-    if (url.pathname !== `${staffApi}.${rpc}` || delayed.mock.calls.length) return fetch(input, init);
+    if (url.pathname !== `${staffApi}.${rpc}`) return fetch(input, init);
+    allMatching(url, init);
+    if (delayed.mock.calls.length) return fetch(input, init);
     delayed(url, init);
     return pending;
   });
@@ -412,6 +423,7 @@ it.each([
   expect(checks).toHaveBeenCalledTimes(operation === "close" ? 1 : 0);
   expect(listRequests).toHaveLength(2);
   expect(reviewedTargets).toHaveLength(operation === "confirmation" ? 1 : 0);
+  expect(allMatching).toHaveBeenCalledTimes(1);
 
   inspectedOldReview = true;
   fireEvent.click(get("owner-staff-role-reconcile"));
@@ -419,6 +431,7 @@ it.each([
   expect(checks).toHaveBeenLastCalledWith(reviewId);
   expect(sessionStorage.getItem(marker)).toBeNull();
   expect(delayed).toHaveBeenCalledTimes(1);
+  expect(allMatching).toHaveBeenCalledTimes(operation === "reconciliation" ? 2 : 1);
   expect(await find("owner-staff-edit-roles")).toBeEnabled();
 });
 
@@ -429,10 +442,266 @@ it("does not enumerate staff or issue a role review without a directory target",
     return HttpResponse.error();
   }));
   mount("CAS", ["roles"]);
-  expect(await screen.findByText("Staff records are not available to select for role review.")).toBeVisible();
+  expect(await find("owner-staff-exact-account")).toBeVisible();
+  fireEvent.change(get("owner-staff-exact-account"), { target: { value: row().userId } });
+  fireEvent.focus(window);
   expect(listRequests).toHaveLength(0);
   expect(reviews).not.toHaveBeenCalled();
   expect(query("owner-staff-empty")).not.toBeInTheDocument();
+});
+
+const genericOptions = {
+  userId: row().userId, version: "native-v1", editContract: "checked-membership-v1",
+  roles: ["Clinic Reception Clerk"],
+  choices: [
+    { role: "Clinic Reception Clerk", label: "Clinic Reception Clerk" },
+    { role: "Clinic Intake Clerk", label: "Clinic Intake Clerk" },
+  ],
+};
+
+it.each([
+  [["roles"], null], [["roles"], "generic"], [["roles"], ["generic", "unknown"]],
+  [["list"], ["generic", "reviewed"]], [["roles"], []],
+])("requires roles action and valid native mode evidence: %j %j", async (actions, modes) => {
+  mount("CAS", actions, modes);
+  await find((actions as string[]).includes("list") ? "owner-staff-list" : "owner-staff-denied");
+  expect(query("owner-staff-exact-account")).not.toBeInTheDocument();
+  expect(query("owner-staff-generic-roles")).not.toBeInTheDocument();
+  expect(query("owner-staff-edit-roles")).not.toBeInTheDocument();
+});
+
+it("uses distinct explicit operations and issues one reviewed preview under StrictMode", async () => {
+  const preview = vi.fn();
+  const fetch = globalThis.fetch;
+  vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+    if (String(input).endsWith(".role_assignment_options")) preview(init?.method);
+    return fetch(input, init);
+  });
+  mount("CAS", ["list", "roles"], ["generic", "reviewed"], true);
+  expect(await find("owner-staff-generic-roles")).toBeVisible();
+  expect(preview).not.toHaveBeenCalled();
+  fireEvent.click(get("owner-staff-edit-roles"));
+  await screen.findByRole("checkbox", { name: "Clinic Receptionist" });
+  expect(preview.mock.calls).toEqual([["POST"]]);
+});
+
+it("opens a reviewed preview for one exact account without listing or querying as the user types", async () => {
+  mount("CAS", ["roles"], ["reviewed"], true);
+  const input = await find("owner-staff-exact-account");
+  expect(input).toHaveAttribute("autocomplete", "off");
+  fireEvent.change(input, { target: { value: `${row().userId} ` } });
+  fireEvent.click(get("owner-staff-edit-roles"));
+  expect(get("owner-staff-edit-roles")).toHaveAttribute("aria-disabled", "true");
+  expect(reviewedTargets).toHaveLength(0);
+  fireEvent.change(input, { target: { value: row().userId } });
+  fireEvent.click(get("owner-staff-edit-roles"));
+  expect(await screen.findByRole("checkbox", { name: "Clinic Receptionist" })).toBeVisible();
+  expect(reviewedTargets).toEqual([row().userId]);
+  expect(listRequests).toHaveLength(0);
+  expect(query("owner-staff-generic-roles")).not.toBeInTheDocument();
+});
+
+it("reviews exact Thai generic changes for a no-list account and sends only checked membership", async () => {
+  localStorage.setItem(LOCALE_KEY, "th");
+  installViewport(390);
+  const reads = vi.fn();
+  const writes = vi.fn();
+  server.use(
+    http.get(`${staffApi}.role_options`, ({ request }) => {
+      reads(new URL(request.url).searchParams.get("user_id"));
+      return HttpResponse.json({ message: genericOptions });
+    }),
+    http.post(`${staffApi}.update_roles`, async ({ request }) => {
+      writes(await request.json(), request.headers.get("X-Frappe-CSRF-Token"), request.headers.get("X-Clinic-Workspace"));
+      return HttpResponse.json({ message: {
+        userId: row().userId, version: "native-v2",
+        beforeRoles: ["Clinic Reception Clerk", "Unrelated private role"],
+        afterRoles: ["Clinic Intake Clerk", "Unrelated private role"],
+        beforeUserType: "System User", afterUserType: "System User", automaticAdded: [], automaticRemoved: [],
+      } });
+    }),
+  );
+  mount("CAS", ["roles"], ["generic"]);
+  fireEvent.change(await find("owner-staff-exact-account"), { target: { value: row().userId } });
+  expect(reads).not.toHaveBeenCalled();
+  expect(query("owner-staff-edit-roles")).not.toBeInTheDocument();
+  fireEvent.click(get("owner-staff-generic-roles"));
+  fireEvent.click(await screen.findByRole("checkbox", { name: "Clinic Reception Clerk" }));
+  fireEvent.click(screen.getByRole("checkbox", { name: "Clinic Intake Clerk" }));
+  fireEvent.click(get("owner-staff-generic-review"));
+  const exact = get("owner-staff-generic-delta");
+  expect(exact).toHaveTextContent("ตรวจสอบการเปลี่ยนแปลง");
+  expect(within(exact).getByText(row().userId)).toBeVisible();
+  expect(within(exact).getByText("Clinic Reception Clerk")).toBeVisible();
+  expect(within(exact).getByText("Clinic Intake Clerk")).toBeVisible();
+  expect(writes).not.toHaveBeenCalled();
+  fireEvent.click(get("owner-staff-generic-save"));
+  expect(await find("owner-staff-generic-saved")).toBeVisible();
+  expect(get("owner-staff-generic-result")).toHaveTextContent("Clinic Intake Clerk");
+  expect(get("owner-staff-generic-result")).not.toHaveTextContent("Clinic Reception Clerk");
+  expect(writes.mock.calls).toEqual([[{
+    userId: row().userId, version: "native-v1",
+    expectedRoles: ["Clinic Reception Clerk"], roles: ["Clinic Intake Clerk"],
+  }, "native-csrf", "CAS"]]);
+  expect(reads.mock.calls).toEqual([[row().userId]]);
+  expect(listRequests).toHaveLength(0);
+  expect(reviewedTargets).toHaveLength(0);
+  expect(screen.queryByText("Unrelated private role")).not.toBeInTheDocument();
+  expect(JSON.stringify([localStorage, sessionStorage, window.location.href])).not.toContain(row().userId);
+});
+
+it.each([null, "unrecognized-v2"])("inspects generic options without a recognized edit contract (%s)", async (editContract) => {
+  server.use(http.get(`${staffApi}.role_options`, () => HttpResponse.json({ message: { ...genericOptions, editContract: editContract ?? undefined } })));
+  mount("CAS", ["roles"], ["generic"]);
+  fireEvent.change(await find("owner-staff-exact-account"), { target: { value: row().userId } });
+  fireEvent.click(get("owner-staff-generic-roles"));
+  expect(await find("owner-staff-generic-readonly")).toBeVisible();
+  expect(screen.queryByRole("checkbox")).not.toBeInTheDocument();
+  expect(query("owner-staff-generic-save")).not.toBeInTheDocument();
+});
+
+it("ignores late generic options after cancel and inspection of a different exact account", async () => {
+  let release!: (response: Response) => void;
+  const pending = new Promise<Response>((resolve) => { release = resolve; });
+  const reads = vi.fn();
+  const second = "another@example.test";
+  server.use(http.get(`${staffApi}.role_options`, ({ request }) => {
+    const userId = new URL(request.url).searchParams.get("user_id");
+    reads(userId);
+    return userId === row().userId ? pending : HttpResponse.json({ message: {
+      ...genericOptions, userId: second, roles: [], choices: [{ role: "New role", label: "New role" }],
+    } });
+  }));
+  mount("CAS", ["roles"], ["generic"]);
+  const input = await find("owner-staff-exact-account");
+  fireEvent.change(input, { target: { value: row().userId } });
+  fireEvent.click(get("owner-staff-generic-roles"));
+  await waitFor(() => expect(reads).toHaveBeenCalledWith(row().userId));
+  fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+  fireEvent.change(input, { target: { value: second } });
+  fireEvent.click(get("owner-staff-generic-roles"));
+  expect(await screen.findByRole("checkbox", { name: "New role" })).toBeVisible();
+  await act(async () => { release(HttpResponse.json({ message: genericOptions })); await pending; });
+  expect(screen.getByRole("checkbox", { name: "New role" })).toBeVisible();
+  expect(screen.queryByText("Clinic Reception Clerk")).not.toBeInTheDocument();
+  expect(reads.mock.calls).toEqual([[row().userId], [second]]);
+});
+
+it.each([403, 404])("denies generic target lookup (%s) without revealing target details or starting a reviewed preview", async (status) => {
+  const reads = vi.fn(() => HttpResponse.json({ message: genericOptions }, { status }));
+  server.use(http.get(`${staffApi}.role_options`, reads));
+  mount("CAS", ["roles"], ["generic", "reviewed"]);
+  fireEvent.change(await find("owner-staff-exact-account"), { target: { value: row().userId } });
+  fireEvent.click(get("owner-staff-generic-roles"));
+  expect(await find("owner-staff-generic-denied")).toBeVisible();
+  expect(screen.queryByText("Clinic Reception Clerk")).not.toBeInTheDocument();
+  expect(reads).toHaveBeenCalledTimes(1);
+  expect(reviewedTargets).toHaveLength(0);
+  expect(listRequests).toHaveLength(0);
+});
+
+it("clears a pending options request after a mode-only refresh without issuing reviewed preview", async () => {
+  let modes = ["generic", "reviewed"];
+  let settle!: (result: Response) => void;
+  const pending = new Promise<Response>((resolve) => { settle = resolve; });
+  const reads = vi.fn(() => pending);
+  server.use(
+    http.get(NATIVE_BOOTSTRAP, () => serve("ADM", ["roles"], undefined, ["ADM"], undefined, modes)),
+    http.get(`${staffApi}.role_options`, reads),
+  );
+  mountStaff("ADM");
+  fireEvent.change(await find("owner-staff-exact-account"), { target: { value: row().userId } });
+  fireEvent.click(get("owner-staff-generic-roles"));
+  await waitFor(() => expect(reads).toHaveBeenCalledTimes(1));
+  modes = ["reviewed"];
+  vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+  fireEvent.focus(window);
+  await waitFor(() => expect(query("owner-staff-generic-roles")).not.toBeInTheDocument());
+  expect(get("owner-staff-exact-account")).toHaveValue("");
+  await act(async () => { settle(HttpResponse.json({ message: genericOptions })); await pending; });
+  expect(screen.queryByText("Clinic Reception Clerk")).not.toBeInTheDocument();
+  expect(reviewedTargets).toHaveLength(0);
+});
+
+it("keeps a reviewed recovery marker across a mode-only 403 recheck and does not replay", async () => {
+  const marker = 'clinic.ownerStaff.assignmentReview:["same-epoch","actor@example.test"]';
+  const fetch = globalThis.fetch;
+  let release!: (response: Response) => void;
+  const pending = new Promise<Response>((resolve) => { release = resolve; });
+  const allConfirmations = vi.fn(() => pending);
+  let modes = ["generic", "reviewed"];
+  vi.spyOn(globalThis, "fetch").mockImplementation((input, init) =>
+    String(input).endsWith(".confirm_role_assignment") ? allConfirmations() : fetch(input, init));
+  server.use(
+    http.get(NATIVE_BOOTSTRAP, () => serve("ADM", ["roles"], undefined, ["ADM"], undefined, modes)),
+    http.get(`${api}.test_permission`, () => new HttpResponse(null, { status: 403 })),
+  );
+  mountStaff("ADM");
+  fireEvent.change(await find("owner-staff-exact-account"), { target: { value: row().userId } });
+  fireEvent.click(get("owner-staff-edit-roles"));
+  fireEvent.click(await screen.findByRole("checkbox", { name: "Clinic Receptionist" }));
+  fireEvent.click(get("owner-staff-role-review"));
+  fireEvent.click(get("owner-staff-role-save"));
+  expect(sessionStorage.getItem(marker)).toBe("review-for-old-target");
+  modes = ["generic"];
+  fireEvent.click(screen.getByRole("button", { name: "Check unrelated permission" }));
+  await waitFor(() => expect(query("owner-staff-role-editor")).not.toBeInTheDocument());
+  expect(query("owner-staff-role-reconcile")).not.toBeInTheDocument();
+  expect(get("owner-staff-generic-roles")).toHaveAttribute("aria-disabled", "true");
+  await act(async () => {
+    release(HttpResponse.json({ message: {
+      userId: row().userId, afterRoles: ["Clinic Doctor", "Clinic Receptionist"],
+      added: ["Clinic Receptionist"], removed: [], profilePreserved: true,
+    } }));
+    await pending;
+  });
+  expect(sessionStorage.getItem(marker)).toBe("review-for-old-target");
+  expect(query("owner-staff-role-result")).not.toBeInTheDocument();
+  modes = ["generic", "reviewed"];
+  fireEvent.click(screen.getByRole("button", { name: "Check unrelated permission" }));
+  expect(await find("owner-staff-role-reconcile")).toBeVisible();
+  expect(allConfirmations).toHaveBeenCalledTimes(1);
+  expect(reviewedTargets).toEqual([row().userId]);
+});
+
+it.each([
+  { userId: "different@example.test" },
+  { version: "" },
+  { roles: ["unlisted role"] },
+  { choices: [genericOptions.choices[0], genericOptions.choices[0]] },
+])("rejects inconsistent generic options without displaying roles: %j", async (override) => {
+  server.use(http.get(`${staffApi}.role_options`, () => HttpResponse.json({ message: { ...genericOptions, ...override } })));
+  mount("CAS", ["roles"], ["generic"]);
+  fireEvent.change(await find("owner-staff-exact-account"), { target: { value: row().userId } });
+  fireEvent.click(get("owner-staff-generic-roles"));
+  expect(await find("owner-staff-generic-unavailable")).toBeVisible();
+  expect(screen.queryByText("Clinic Reception Clerk")).not.toBeInTheDocument();
+  expect(query("owner-staff-generic-save")).not.toBeInTheDocument();
+});
+
+it.each([
+  [409, { code: "STALE_VERSION" }, "stale"],
+  [200, {
+    userId: row().userId, version: "native-v2", beforeRoles: ["Clinic Reception Clerk", "Hidden"],
+    afterRoles: ["Clinic Reception Clerk", "Clinic Intake Clerk"],
+    automaticAdded: [], automaticRemoved: [], beforeUserType: "System User", afterUserType: "System User",
+  }, "uncertain"],
+] as const)("never retries or switches after generic %s (%s)", async (status, message, failure) => {
+  const writes = vi.fn(() => HttpResponse.json({ message }, { status }));
+  server.use(
+    http.get(`${staffApi}.role_options`, () => HttpResponse.json({ message: genericOptions })),
+    http.post(`${staffApi}.update_roles`, writes),
+  );
+  mount("CAS", ["roles"], ["generic", "reviewed"]);
+  fireEvent.change(await find("owner-staff-exact-account"), { target: { value: row().userId } });
+  fireEvent.click(get("owner-staff-generic-roles"));
+  fireEvent.click(await screen.findByRole("checkbox", { name: "Clinic Intake Clerk" }));
+  fireEvent.click(get("owner-staff-generic-review"));
+  fireEvent.click(get("owner-staff-generic-save"));
+  expect(await find(`owner-staff-generic-${failure}`)).toBeVisible();
+  expect(query("owner-staff-generic-save")).not.toBeInTheDocument();
+  expect(reviewedTargets).toHaveLength(0);
+  expect(writes).toHaveBeenCalledTimes(1);
 });
 
 it("links native Admin to the shared staff route when advertised", async () => {

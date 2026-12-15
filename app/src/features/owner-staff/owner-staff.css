@@ -116,6 +116,15 @@
   margin: 0;
 }
 
+.owner-staff-exact-title {
+  margin: 0;
+  font-size: var(--pc-fs-body);
+}
+
+.owner-staff-state.owner-staff-assignment > .pc-field {
+  max-inline-size: 34rem;
+}
+
 .owner-staff-memberships {
   margin: 0;
   padding-inline-start: var(--pc-sp-5);

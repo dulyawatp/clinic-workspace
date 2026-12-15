@@ -1,27 +1,32 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Link } from "react-router-dom";
 import { ROUTES } from "../../app/routes";
 import { useSession } from "../../app/SessionProvider";
 import { Badge, Button, Card, PageHeader } from "../../design/components";
 import { fromWire } from "../../domain/errors";
-import { STAFF_ACTIONS, type StaffAction } from "../../domain/session";
+import { STAFF_ACTIONS, type StaffAction, type StaffRoleMode } from "../../domain/session";
 import {
   canCloseUnusedOwnerReview,
   closeUnusedNativeOwnerRoleAssignment,
   listNativeOwnerStaff,
+  loadNativeGenericRoleOptions,
+  loadNativeOwnerRoleAssignment,
   OWNER_STAFF_PAGE_SIZE,
   type OwnerStaffPageData,
   type OwnerStaffRoleUpdate,
+  type OwnerStaffRoleOptions,
   reconcileNativeOwnerRoleAssignment,
   type RoleAssignmentResult,
+  updateNativeGenericRoles,
 } from "../../transport/native/owner-staff";
 import { StatePanel } from "../../ui/StatePanel";
-import { canViewOwnerStaff } from "./access";
+import { canViewOwnerStaff, staffRoleModesFor } from "./access";
 import { AddCashier } from "./AddCashier";
 import { AddDoctor } from "./AddDoctor";
 import { AddStaff } from "./AddStaffForm";
-import { StaffRoleEditor, StaffRoleReceipt } from "./StaffRoleEditor";
+import { GenericStaffRoleEditor } from "./GenericStaffRoleEditor";
+import { StaffRoleEditor, StaffRoleReceipt, type RoleOptionsFailure, type StaffIdentity } from "./StaffRoleEditor";
 import "./owner-staff.css";
 
 const reasonKeys: ReadonlyMap<string, string> = new Map([
@@ -33,7 +38,11 @@ const reasonKeys: ReadonlyMap<string, string> = new Map([
   ["staff_controls_unavailable", "ownerStaff.readOnly"],
 ]);
 
-type StaffIdentity = { userId: string; displayName: string };
+type GenericOptions = Awaited<ReturnType<typeof loadNativeGenericRoleOptions>>;
+type Editing = { staff: StaffIdentity; revision: number; failure: RoleOptionsFailure | null } & (
+  | { mode: "generic"; options: GenericOptions | null }
+  | { mode: "reviewed"; options: OwnerStaffRoleOptions | null }
+);
 const assignmentReviewKey = "clinic.ownerStaff.assignmentReview";
 
 function readPendingReview(key: string): string | null {
@@ -74,18 +83,28 @@ function StaffDenied() {
   );
 }
 
-function StaffWorkspace({ actions, reviewKey }: { actions: readonly StaffAction[]; reviewKey: string }) {
+function StaffWorkspace({ actions, roleModes, reviewKey, genericSaving, saveGeneric }: {
+  actions: readonly StaffAction[];
+  roleModes: readonly StaffRoleMode[];
+  reviewKey: string;
+  genericSaving: boolean;
+  saveGeneric: typeof updateNativeGenericRoles;
+}) {
   const { t } = useTranslation();
   const mayList = actions.includes("list");
   const mayCreate = actions.includes("create");
-  const mayGrant = actions.includes("roles");
+  const mayGrant = roleModes.includes("reviewed");
+  const mayEdit = roleModes.includes("generic");
   const mayDraft = actions.includes("practitioner");
   const maySchedule = actions.includes("schedule");
   const pageLabel = useRef<HTMLParagraphElement>(null);
   const editTrigger = useRef<HTMLButtonElement | null>(null);
   const reconciliationHeading = useRef<HTMLHeadingElement>(null);
-  const [editing, setEditing] = useState<StaffIdentity | null>(null);
-  const [pendingReview, setPendingReview] = useState(() => mayGrant ? readPendingReview(reviewKey) : null);
+  const [editing, setEditing] = useState<Editing | null>(null);
+  const [exactAccount, setExactAccount] = useState("");
+  const optionRequest = useRef<AbortController | null>(null);
+  const optionRevision = useRef(0);
+  const [pendingReview, setPendingReview] = useState(() => readPendingReview(reviewKey));
   const [reconciliation, setReconciliation] = useState<
     "checking" | "closing" | "unknown" | "close_unverified" | "applied" | "not_applied" | null
   >(null);
@@ -105,7 +124,10 @@ function StaffWorkspace({ actions, reviewKey }: { actions: readonly StaffAction[
 
   useLayoutEffect(() => {
     ownsReview.current = true;
-    return () => { ownsReview.current = false; };
+    return () => {
+      ownsReview.current = false;
+      optionRequest.current?.abort();
+    };
   }, []);
 
   useEffect(() => {
@@ -147,8 +169,45 @@ function StaffWorkspace({ actions, reviewKey }: { actions: readonly StaffAction[
   const previous = !editing && start > 0 && result.kind !== "loading";
   const next = !editing && page?.hasMore === true;
 
+  function openRoleOperation(mode: StaffRoleMode, staff: StaffIdentity, trigger?: HTMLButtonElement) {
+    if (!ownsReview.current || !roleModes.includes(mode) || genericSaving || readPendingReview(reviewKey) !== null) return;
+    if (trigger) editTrigger.current = trigger;
+    optionRequest.current?.abort();
+    const controller = new AbortController();
+    optionRequest.current = controller;
+    const revision = ++optionRevision.current;
+    const initial = { staff, revision, options: null, failure: null };
+    setEditing({ ...initial, mode });
+    setReceipt(null);
+    setReconciliation(null);
+    const fail = (error: unknown) => {
+      if (controller.signal.aborted) return;
+      const code = fromWire(error && typeof error === "object" && "code" in error ? error.code : undefined);
+      setEditing({
+        ...initial, mode,
+        failure: code === "FORBIDDEN" ? "denied" : code === "AUTH_EXPIRED" ? "expired" : "unavailable",
+      });
+    };
+    // Dispatch from the explicit operation button, never from effects or selection.
+    if (mode === "reviewed") {
+      void loadNativeOwnerRoleAssignment(staff.userId, controller.signal).then((options) => {
+        if (!controller.signal.aborted) setEditing({ ...initial, mode, options });
+      }, fail);
+    } else {
+      void loadNativeGenericRoleOptions(staff.userId, controller.signal).then((options) => {
+        if (!controller.signal.aborted) setEditing({ ...initial, mode, options });
+      }, fail);
+    }
+  }
+
+  function cancelRoleOperation() {
+    optionRequest.current?.abort();
+    setEditing(null);
+    editTrigger.current?.focus();
+  }
+
   function beginAssignment(reviewId: string) {
-    if (!mayGrant || pendingReview !== null) return false;
+    if (!ownsReview.current || !mayGrant || genericSaving || pendingReview !== null) return false;
     try {
       // Keep only the actor-bound receipt, never target/version/roles or a
       // payload that could be replayed. Persist before sending the POST.
@@ -170,14 +229,14 @@ function StaffWorkspace({ actions, reviewKey }: { actions: readonly StaffAction[
     }
     setPendingReview(null);
     if (outcome.kind === "saved" && editing) {
-      setReceipt({ staff: editing, update: outcome.update });
+      setReceipt({ staff: editing.staff, update: outcome.update });
       setEditing(null);
       loadAt(start);
     }
   }
 
   async function recoverAssignment(action: "check" | "close") {
-    if (!mayGrant || !pendingReview || recovering.current || readPendingReview(reviewKey) !== pendingReview) return;
+    if (!mayGrant || !pendingReview || genericSaving || recovering.current || readPendingReview(reviewKey) !== pendingReview) return;
     if (action === "close" && reconciliation !== "unknown") return;
     recovering.current = true;
     setReconciliation(action === "close" ? "closing" : "checking");
@@ -195,7 +254,12 @@ function StaffWorkspace({ actions, reviewKey }: { actions: readonly StaffAction[
     loadAt(start);
   }
 
-  const accounts = (mayCreate || mayList || mayGrant) ? (
+  const exactAccountId = useId();
+  const validExactAccount = exactAccount.length > 0 && exactAccount.length <= 140 &&
+    exactAccount === exactAccount.trim() && !/[\x00-\x1f\x7f]/.test(exactAccount);
+  const roleActionsBlocked = pendingReview !== null || genericSaving;
+  const exactButtonsBlocked = roleActionsBlocked || Boolean(editing) || !validExactAccount;
+  const accounts = (mayCreate || mayList || mayGrant || mayEdit) ? (
     <Card title={t(mayList ? "ownerStaff.directory" : "ownerStaff.accounts")} flush>
       {mayCreate && (
         <>
@@ -247,15 +311,71 @@ function StaffWorkspace({ actions, reviewKey }: { actions: readonly StaffAction[
         </div>
       </nav>}
 
-      {editing && mayGrant && (
+      {!mayList && (mayGrant || mayEdit) && (
+        <section className="owner-staff-state owner-staff-assignment" aria-labelledby={`${exactAccountId}-heading`}>
+          <h3 id={`${exactAccountId}-heading`} className="owner-staff-exact-title">{t("ownerStaff.exact.title")}</h3>
+          <div className="pc-field">
+            <label className="pc-field__label" htmlFor={exactAccountId}>{t("ownerStaff.exact.label")}</label>
+            <input
+              id={exactAccountId}
+              value={exactAccount}
+              disabled={roleActionsBlocked || Boolean(editing)}
+              maxLength={140}
+              autoComplete="off"
+              autoCapitalize="none"
+              spellCheck={false}
+              aria-describedby={`${exactAccountId}-hint`}
+              onChange={(event) => setExactAccount(event.currentTarget.value)}
+              data-testid="owner-staff-exact-account"
+            />
+          </div>
+          <p id={`${exactAccountId}-hint`} className="pc-field__hint">{t("ownerStaff.exact.hint")}</p>
+          <div className="owner-staff-page-buttons">
+            {roleModes.map((mode) => (
+              <Button
+                key={mode}
+                aria-disabled={exactButtonsBlocked}
+                data-testid={mode === "generic" ? "owner-staff-generic-roles" : "owner-staff-edit-roles"}
+                onClick={(event) => {
+                  if (exactButtonsBlocked) return;
+                  openRoleOperation(mode, { userId: exactAccount, displayName: exactAccount }, event.currentTarget);
+                  setExactAccount("");
+                }}
+              >
+                {t(mode === "generic" ? "ownerStaff.generic.open" : "ownerStaff.editRoles")}
+              </Button>
+            ))}
+          </div>
+        </section>
+      )}
+      {mayEdit && !mayGrant && pendingReview !== null &&
+        <p className="owner-staff-state" role="status">{t("ownerStaff.generic.pendingReviewed")}</p>}
+      {editing?.mode === "reviewed" && (
         <StaffRoleEditor
-          staff={editing}
-          onCancel={() => {
-            setEditing(null);
-            editTrigger.current?.focus();
-          }}
+          key={editing.revision}
+          staff={editing.staff}
+          options={editing.options}
+          loadFailure={editing.failure}
+          onReload={() => openRoleOperation("reviewed", editing.staff)}
+          onCancel={cancelRoleOperation}
           onConfirm={beginAssignment}
           onOutcome={assignmentOutcome}
+        />
+      )}
+      {editing?.mode === "generic" && (
+        <GenericStaffRoleEditor
+          key={editing.revision}
+          staff={editing.staff}
+          options={editing.options}
+          loadFailure={editing.failure}
+          onReload={() => openRoleOperation("generic", editing.staff)}
+          onCancel={cancelRoleOperation}
+          onSave={async (options, desired) => {
+            if (!ownsReview.current || !mayEdit || readPendingReview(reviewKey) !== null) return "validation";
+            const status = await saveGeneric(options, desired);
+            if (ownsReview.current && status === "saved") loadAt(start);
+            return status;
+          }}
         />
       )}
       {mayGrant && pendingReview !== null && !editing && (
@@ -280,7 +400,7 @@ function StaffWorkspace({ actions, reviewKey }: { actions: readonly StaffAction[
           <div className="owner-staff-page-buttons">
             <Button
               variant="primary"
-              disabled={reconciliation === "checking" || reconciliation === "closing"}
+              disabled={genericSaving || reconciliation === "checking" || reconciliation === "closing"}
               onClick={() => void recoverAssignment("check")}
               data-testid="owner-staff-role-reconcile"
             >
@@ -288,7 +408,7 @@ function StaffWorkspace({ actions, reviewKey }: { actions: readonly StaffAction[
             </Button>
             {showCloseUnused && (
               <Button
-                disabled={reconciliation === "closing"}
+                disabled={genericSaving || reconciliation === "closing"}
                 onClick={() => void recoverAssignment("close")}
                 aria-describedby="owner-staff-close-unused-hint"
                 data-testid="owner-staff-role-close-unused"
@@ -306,9 +426,6 @@ function StaffWorkspace({ actions, reviewKey }: { actions: readonly StaffAction[
       )}
       {receipt && <StaffRoleReceipt staff={receipt.staff} update={receipt.update} />}
 
-      {!mayList && mayGrant && pendingReview === null && (
-        <p className="owner-staff-state pc-note">{t("ownerStaff.targetUnavailable")}</p>
-      )}
       {mayList && (result.kind === "denied" ? <StaffDenied /> : result.kind === "expired" ? (
         <div className="owner-staff-state" data-testid="owner-staff-expired">
           <StatePanel kind="error" title={t("errors.AUTH_EXPIRED")} />
@@ -331,7 +448,8 @@ function StaffWorkspace({ actions, reviewKey }: { actions: readonly StaffAction[
             // explicit target preview is the authority for this editor.
             const canCheckEligibility = mayGrant && staff.enabled &&
               staff.protectedReason !== "self" && staff.protectedReason !== "protected_identity";
-            const canReview = canCheckEligibility && pendingReview === null;
+            const canInspect = mayEdit && staff.enabled &&
+              staff.protectedReason !== "self" && staff.protectedReason !== "protected_identity";
             const reasonKey = staff.protectedReason
               ? (reasonKeys.get(staff.protectedReason) ??
                 "ownerStaff.restricted")
@@ -368,23 +486,35 @@ function StaffWorkspace({ actions, reviewKey }: { actions: readonly StaffAction[
                   <div className="owner-staff-restriction">
                     <dt>{t("ownerStaff.restrictions")}</dt>
                     <dd>
-                      {t(canCheckEligibility ? "ownerStaff.assignmentEligibility" : reasonKey)}
-                      {canReview && (
-                        <div className="owner-staff-edit-trigger">
-                          <Button
-                            aria-label={t("ownerStaff.editRolesFor", { name: staff.displayName })}
-                            aria-disabled={editing?.userId === staff.userId}
-                            data-testid="owner-staff-edit-roles"
-                            onClick={(event) => {
-                              if (editing?.userId === staff.userId) return;
-                              editTrigger.current = event.currentTarget;
-                              setReceipt(null);
-                              setReconciliation(null);
-                              setEditing(staff);
-                            }}
-                          >
-                            {t("ownerStaff.editRoles")}
-                          </Button>
+                      {t(canCheckEligibility || canInspect ? "ownerStaff.assignmentEligibility" : reasonKey)}
+                      {(canInspect || canCheckEligibility) && pendingReview === null && (
+                        <div className="owner-staff-edit-trigger owner-staff-page-buttons">
+                          {canInspect && (
+                            <Button
+                              aria-label={t("ownerStaff.generic.openFor", { name: staff.displayName })}
+                              aria-disabled={roleActionsBlocked || (editing?.mode === "generic" && editing.staff.userId === staff.userId)}
+                              data-testid="owner-staff-generic-roles"
+                              onClick={(event) => {
+                                if (roleActionsBlocked || (editing?.mode === "generic" && editing.staff.userId === staff.userId)) return;
+                                openRoleOperation("generic", staff, event.currentTarget);
+                              }}
+                            >
+                              {t("ownerStaff.generic.open")}
+                            </Button>
+                          )}
+                          {canCheckEligibility && (
+                            <Button
+                              aria-label={t("ownerStaff.editRolesFor", { name: staff.displayName })}
+                              aria-disabled={roleActionsBlocked || (editing?.mode === "reviewed" && editing.staff.userId === staff.userId)}
+                              data-testid="owner-staff-edit-roles"
+                              onClick={(event) => {
+                                if (roleActionsBlocked || (editing?.mode === "reviewed" && editing.staff.userId === staff.userId)) return;
+                                openRoleOperation("reviewed", staff, event.currentTarget);
+                              }}
+                            >
+                              {t("ownerStaff.editRoles")}
+                            </Button>
+                          )}
                         </div>
                       )}
                     </dd>
@@ -441,7 +571,10 @@ export function OwnerStaffRoute() {
   const { session } = useSession();
   const allowed = session && canViewOwnerStaff(session);
   const actions = STAFF_ACTIONS.filter((action) => session?.staffActions?.includes(action));
+  const roleModes = allowed ? staffRoleModesFor(session) : [];
   const actorSession = JSON.stringify([session?.sessionEpoch, session?.user.id]);
+  const genericInFlight = useRef(new Set<string>());
+  const [, updateSaving] = useState(0);
 
   return (
     <div data-testid="owner-staff">
@@ -451,9 +584,22 @@ export function OwnerStaffRoute() {
       />
       <div className="pc-page__body">
         {allowed ? <StaffWorkspace
-          key={JSON.stringify([actorSession, session.user.roles[0], actions])}
+          key={JSON.stringify([actorSession, session.user.roles[0], actions, roleModes])}
           actions={actions}
+          roleModes={roleModes}
           reviewKey={`${assignmentReviewKey}:${actorSession}`}
+          genericSaving={genericInFlight.current.has(actorSession)}
+          saveGeneric={async (options, desired) => {
+            if (genericInFlight.current.has(actorSession)) return "validation";
+            genericInFlight.current.add(actorSession);
+            updateSaving((state) => state + 1);
+            try {
+              return await updateNativeGenericRoles(options, desired);
+            } finally {
+              genericInFlight.current.delete(actorSession);
+              updateSaving((state) => state + 1);
+            }
+          }}
         /> : <StaffDenied />}
       </div>
     </div>
