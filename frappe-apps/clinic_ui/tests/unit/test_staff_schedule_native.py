@@ -491,3 +491,77 @@ def test_schedule_calls_only_the_pinned_public_permission_wrapper(enrolled_sched
     assert (UNIT, "read", "Unit-1") in calls
     assert (DEPARTMENT, "read", "Dept-1") in calls
     assert (SCHEDULE, "read", "schedule-1") in calls
+
+
+def _conditional_write_fixture(value, *, write=1, if_owner=1):
+    """Native if_owner-only Write: generic Write false, exact owned draft true."""
+    f = value.frappe
+    actor = f.session.user
+    row = {**f.meta[PRACTITIONER].permissions[0], "write": write, "if_owner": if_owner}
+    f.meta[PRACTITIONER].permissions = [row]
+    f.evidence.standard[PRACTITIONER] = [dict(row)]
+    f.permission_rows.discard((PRACTITIONER, "write", None, None))
+    f.permission_rows.discard((PRACTITIONER, "write", "Draft-1", None))
+    f.documents[(PRACTITIONER, "Draft-1")]["owner"] = actor
+    f.documents[(PRACTITIONER, "Other-1")] = {
+        **f.documents[(PRACTITIONER, "Draft-1")], "name": "Other-1", "owner": "peer@example.test",
+    }
+    grant(f, PRACTITIONER, "read", doc="Other-1")
+    has_permission = f.has_permission
+
+    def conditional(doctype, ptype="read", doc=None, **kwargs):
+        if doctype == PRACTITIONER and ptype == "write" and doc is not None:
+            name = getattr(doc, "name", doc)
+            return f.documents[(PRACTITIONER, name)].get("owner") == actor
+        return has_permission(doctype, ptype, doc, **kwargs)
+
+    f.has_permission = conditional
+    return actor
+
+
+def test_schedule_own_draft_uses_level_zero_conditional_write_only_for_discovery(
+    enrolled_schedule,
+):
+    value = enrolled_schedule
+    f = value.frappe
+    actor = _conditional_write_fixture(value)
+    assert f.has_permission(PRACTITIONER, "write") is False
+    assert f.has_permission(PRACTITIONER, "write", doc="Draft-1") is True
+    assert f.has_permission(PRACTITIONER, "write", doc="Other-1") is False
+    assert session.bootstrap(value, workspace="REC")["staffActions"] == ["schedule"]
+    assert owner_doctor_hours.lookup(value)["practitioners"] == [
+        {"name": "Draft-1", "version": "v1"},
+    ]
+    assert owner_doctor_hours.stage(value, BODY, "csrf") == {
+        "practitioner": "Draft-1", "version": "v2", "schedule": "schedule-1",
+    }
+    assert (PRACTITIONER, "write", None, None) not in f.permission_rows
+    assert (PRACTITIONER, "write", "Draft-1", None) not in f.permission_rows
+    assert f.documents[(PRACTITIONER, "Draft-1")]["owner"] == actor
+    f.db.rollback.assert_not_called()
+
+
+def test_schedule_non_owned_draft_is_hidden_and_denied_without_grant(enrolled_schedule):
+    value = enrolled_schedule
+    f = value.frappe
+    _conditional_write_fixture(value)
+    result = owner_doctor_hours.lookup(value)
+    assert result["practitioners"] == [{"name": "Draft-1", "version": "v1"}]
+    with pytest.raises(PermissionError):
+        owner_doctor_hours.stage(value, {**BODY, "practitioner": "Other-1"}, "csrf")
+    value.owner_doctor_stage_schedule.assert_not_called()
+    assert f.inserts == []
+    f.db.rollback.assert_called_once_with()
+
+
+def test_schedule_without_conditional_or_plain_write_still_denies(enrolled_schedule):
+    value = enrolled_schedule
+    f = value.frappe
+    _conditional_write_fixture(value, write=0)
+    assert f.has_permission(PRACTITIONER, "write") is False
+    assert session.bootstrap(value, workspace="REC")["staffActions"] == []
+    with pytest.raises(PermissionError):
+        owner_doctor_hours.lookup(value)
+    with pytest.raises(PermissionError):
+        owner_doctor_hours.stage(value, BODY, "csrf")
+    assert f.inserts == []

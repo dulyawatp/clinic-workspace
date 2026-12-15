@@ -137,6 +137,35 @@ def create_available(gateway, view, role_map):
     )
 
 
+def _level_zero_write_potential(frappe, doctype, actor):
+    """Native Write, or a level-0 ``if_owner`` Write, without a target document.
+
+    Pinned Frappe returns generic Write false when Write is owner-conditional.
+    That is target-free potential only: the exact document checks in
+    ``staff_allowed`` and the locked fence still decide each target.
+    """
+    try:
+        if frappe.has_permission(doctype, ptype="write", user=actor) is True:
+            return True
+        rows = frappe.get_meta(doctype).permissions
+        if not isinstance(rows, (list, tuple)) or not rows:
+            return False
+        roles = set(frappe.get_roles(actor))
+        for row in rows:
+            if not isinstance(row, MutableMapping):
+                return False
+            role, level = row.get("role"), row.get("permlevel")
+            write, owner = row.get("write"), row.get("if_owner")
+            if (not isinstance(role, str) or not role or type(level) is not int or level < 0
+                    or type(write) not in (int, bool) or type(owner) not in (int, bool)):
+                return False
+            if role in roles and level == 0 and write and owner:
+                return True
+        return False
+    except Exception:
+        return False
+
+
 def staff_allowed(gateway, action: str, *, target=None, fields=(), roles=()) -> bool:
     """Authorize discovery or a specifically evidenced native operation."""
     if action not in {"list", "create", "edit", "roles", "activation", "reset",
@@ -239,12 +268,15 @@ def staff_allowed(gateway, action: str, *, target=None, fields=(), roles=()) -> 
         if action == "schedule":
             if fields or roles:
                 return False
-            if not all(frappe.has_permission(doctype, ptype=access, user=actor) is True
-                       for doctype, access in (
-                           ("Healthcare Practitioner", "read"), ("Healthcare Practitioner", "write"),
-                           ("Healthcare Service Unit", "read"), ("Practitioner Schedule", "read"),
-                           ("Practitioner Schedule", "create"),
-                       )):
+            if not (
+                _level_zero_write_potential(frappe, "Healthcare Practitioner", actor)
+                and all(frappe.has_permission(doctype, ptype=access, user=actor) is True
+                        for doctype, access in (
+                            ("Healthcare Practitioner", "read"),
+                            ("Healthcare Service Unit", "read"), ("Practitioner Schedule", "read"),
+                            ("Practitioner Schedule", "create"),
+                        ))
+            ):
                 return False
             doctor_hours.check_staging_field_authority(frappe)
             if target is None:
