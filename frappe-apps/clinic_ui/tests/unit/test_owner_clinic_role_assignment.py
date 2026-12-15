@@ -245,6 +245,8 @@ class OwnerClinicRoleAssignmentTest(unittest.TestCase):
         view = SimpleNamespace(user="custom@example.test", sid="session")
         gateway._frappe = SimpleNamespace(
             has_permission=Mock(return_value=True),
+            db=SimpleNamespace(get_all=lambda *args, **kwargs: []),
+            permissions=SimpleNamespace(get_user_permissions=lambda user: {}),
         )
         gateway.staff_role_fields_potential = Mock(return_value=True)
         with patch("clinic_ui.runtime.staff_access.role_actor_company", return_value="Clinic Co") as scope:

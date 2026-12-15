@@ -274,7 +274,7 @@ class OwnerAssignmentGatewayMixin:
         if not self.owner_assignment_receipt_actor_current(connection, actor, selection[3]):
             self.deny()
         try:
-            doc, current = self.owner_assignment_target(target, actor, role_map)
+            doc, current = self.owner_assignment_target(target, actor, role_map, lock=True)
         except Exception as exc:
             if self.is_native_permission_denial(exc):
                 raise
@@ -285,13 +285,15 @@ class OwnerAssignmentGatewayMixin:
             or set(current) != set(roles)
         ):
             return None
+        catalog_roles = {role for bundle in live_catalog.values() for role in bundle}
         native_profile = getattr(doc, "role_profile_name", None) or None
         if (
             native_profile != (profile or None)
             or list(getattr(doc, "role_profiles", None) or ())
-            or not self.owner_assignment_proposal_allowed(
-                doc, actor, {role for bundle in catalog.values() for role in bundle},
+            or not self.owner_assignment_receipt_roles_current(
+                connection, actor, set(current) | catalog_roles,
             )
+            or not self.owner_assignment_proposal_allowed(doc, actor, catalog_roles, lock=True)
         ):
             self.deny()
         if (
@@ -606,9 +608,11 @@ class OwnerAssignmentGatewayMixin:
                 or not self.owner_assignment_receipt_actor_current(connection, actor, capability[2][3])
             ):
                 return None
-            self.owner_assignment_target(review.target_user, actor, capability[0], lock=True)
+            _, current = self.owner_assignment_target(review.target_user, actor, capability[0], lock=True)
+            catalog_roles = {role for bundle in capability[1].values() for role in bundle}
             if (
-                self._assignment_capability(actor, write=True, csrf=csrf) != capability
+                not self.owner_assignment_receipt_roles_current(connection, actor, set(current) | catalog_roles)
+                or self._assignment_capability(actor, write=True, csrf=csrf) != capability
                 or connection is None or self.frappe.db._conn is not connection
             ):
                 return None

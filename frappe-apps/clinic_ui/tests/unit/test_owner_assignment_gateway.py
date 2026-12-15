@@ -367,6 +367,9 @@ class AssignmentGateway(OwnerAssignmentGatewayMixin):
     def owner_assignment_receipt_actor_current(self, connection, actor, company):
         return self.authorized and connection is self.frappe.db._conn and company == "Clinic Company"
 
+    def owner_assignment_receipt_roles_current(self, connection, actor, roles):
+        return self.authorized and connection is self.frappe.db._conn and bool(roles)
+
     def owner_assignment_lock_database_facts(
         self, *, actor, target, target_version, company, site_catalog,
     ):
@@ -576,7 +579,7 @@ class AssignmentGatewayTests(unittest.TestCase):
         review_id = self.issue()
         self.assertRegex(review_id, r"^[0-9a-f]{64}$")
         self.assertEqual(self.gateway.commits, 1)
-        self.assertEqual(self.gateway.target_calls, [(self.target, False)])
+        self.assertEqual(self.gateway.target_calls, [(self.target, True)])
         entry = self.gateway.store.records[
             (self.gateway.site, self.actor, review_id)
         ]
@@ -682,7 +685,7 @@ class AssignmentGatewayTests(unittest.TestCase):
         self.assertEqual(result["beforeProfile"], result["afterProfile"])
         self.assertEqual(result["version"], "v2")
         self.assertEqual(self.gateway.target_calls,
-                         [(self.target, False), (self.target, False),
+                         [(self.target, True), (self.target, False),
                           (self.target, True)])
         self.assertEqual(len(self.gateway.doc.save_calls), 1)
         self.assertEqual(self.gateway.doc.save_calls[0], ((), {}))

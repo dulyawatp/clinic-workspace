@@ -3,7 +3,7 @@
 import re
 from collections.abc import MutableMapping
 
-from clinic_ui.core.owner_clinic_role_assignment import native_permission_mapping
+from clinic_ui.core.owner_clinic_role_assignment import KNOWN_PERMISSION_FLAGS, native_permission_mapping
 from clinic_ui.core.policy import AUTOMATIC_FRAMEWORK_ROLES
 from clinic_ui.runtime.owner_assignment_freshness import (
     _fetch_dicts, _quoted, _require_repeatable_read_transaction, lock_bounded_primary_rows,
@@ -24,8 +24,9 @@ _PROTECTED_PARENTS = {
     "Property Setter", "Custom Field", "Client Script", "Web Form",
 }
 _MUTATIONS = ("write", "create", "delete", "share", "submit", "cancel", "amend")
-STAFF_ADMIN_PARENTS = _PROTECTED_PARENTS | {
-    "DocType", "Module Def", "Installed Application", "Workspace", "Dock",
+REVIEWED_ADMIN_PARENTS = _PROTECTED_PARENTS | {"DocType", "Module Def", "Installed Application"}
+STAFF_ADMIN_PARENTS = REVIEWED_ADMIN_PARENTS | {
+    "Workspace", "Dock",
     "Custom Sidebar", "Custom Workspace", "Custom HTML Block",
 }
 STAFF_ADMIN_RIGHTS = frozenset((*_MUTATIONS, "import", "set_user_permissions"))
@@ -175,6 +176,10 @@ def _lock_actor_roles(cursor, actor, native_roles, assigned, tables, *, role_fie
     names = tuple(sorted((native_roles - _IMPLICIT_ROLES).union(assigned)))
     if not names:
         return None
+    return _lock_exact_role_rows(cursor, roles, names, role_fields)
+
+
+def _lock_exact_role_rows(cursor, roles, names, role_fields):
     role_key = _lock_index(cursor, roles, "name")
     cursor.execute(
         f"SELECT name, {', '.join(role_fields)} FROM {_quoted(roles)} FORCE INDEX ({role_key}) "
@@ -187,11 +192,13 @@ def _lock_actor_roles(cursor, actor, native_roles, assigned, tables, *, role_fie
     return role_rows
 
 
-def _native_role_rows_match(frappe, role_rows):
+def _native_role_rows_match(frappe, role_rows, *, require_read=False):
     for name, row in role_rows.items():
         doc = frappe.get_doc("Role", name)
         if doc.name != name or any(getattr(doc, field) != value for field, value in row.items()):
             return False
+        if require_read:
+            doc.check_permission("read")
     return True
 
 
@@ -243,12 +250,12 @@ def _native_candidate_impersonation_safe(frappe, candidates, *, defined):
     )
 
 
-def _native_admin_effects_safe(meta, roles):
+def _native_admin_effects_safe(meta, roles, rights=STAFF_ADMIN_RIGHTS):
     for item in meta.permissions:
         row = native_permission_mapping(item)
         if row["role"] in roles and any(
             type(flag := row.get(right, 0)) not in (int, bool) or flag != 0
-            for right in STAFF_ADMIN_RIGHTS
+            for right in rights
         ):
             return False
     return True
@@ -282,8 +289,8 @@ def _locked_admin_flags_safe(rows):
     )
 
 
-def staff_role_locked_admin_effects_safe(frappe, cursor, roles, permission_rows):
-    """Screen current protected-parent effects using already-locked DocPerm rows."""
+def staff_reviewed_target_locked_effects_safe(frappe, cursor, roles, permission_rows):
+    """Apply reviewed target protection to already-locked effective DocPerms."""
     protected = {parent.casefold(): parent for parent in STAFF_ADMIN_PARENTS}
     observed = {role.casefold() for role in roles}
     standard, custom = {}, {}
@@ -303,7 +310,13 @@ def staff_role_locked_admin_effects_safe(frappe, cursor, roles, permission_rows)
             if index is None:
                 return False
         effective = custom.get(parent, standard.get(parent, ()))
-        if not _locked_admin_flags_safe(row for row in effective if row["role"].casefold() in observed):
+        screened = [row for row in effective if row["role"].casefold() in observed]
+        if not _locked_admin_flags_safe(screened):
+            return False
+        if parent in REVIEWED_ADMIN_PARENTS and any(
+            type(flag := row.get(right, 0)) is not int or flag != 0
+            for row in screened for right in KNOWN_PERMISSION_FLAGS
+        ):
             return False
     return True
 
@@ -342,12 +355,15 @@ def staff_reviewed_assignment_access_current(frappe, cursor, actor, company, fac
     )
 
 
-def staff_role_edit_native_effects_safe(frappe, roles):
+def staff_role_edit_native_effects_safe(frappe, roles, *, reviewed=False):
     """Check protected native Meta, not just the raw get_all_perms overlay."""
     try:
         for parent in sorted(STAFF_ADMIN_PARENTS):
             meta = frappe.get_meta(parent)
-            if not _native_admin_effects_safe(meta, roles):
+            rights = (
+                KNOWN_PERMISSION_FLAGS if reviewed and parent in REVIEWED_ADMIN_PARENTS else STAFF_ADMIN_RIGHTS
+            )
+            if not _native_admin_effects_safe(meta, roles, rights):
                 return False
             if frappe.db.exists("Custom DocPerm", {"parent": parent}):
                 if not _supports_custom_overlay(frappe, parent, meta):
@@ -931,13 +947,18 @@ def _current_user_permission_projection(frappe, cursor, rows, relevant):
     return projected
 
 
-def _user_permissions_current(frappe, cursor, actor, relevant, *, scopes=None):
+def _user_permissions_current(frappe, cursor, actor, relevant, *, scopes=None, reviewed=False):
     """Corroborate native rules against bounded snapshot, current and cached views."""
     index = _lock_index(cursor, "tabUser Permission", "user")
     snapshot, current = _paired_rows(
         cursor, "tabUser Permission", index, _USER_PERMISSION_FIELDS,
         "`user` = %s", (actor,), _MAX_USER_PERMISSION_ROWS,
     )
+    if reviewed:
+        from clinic_ui.runtime.staff_access import reviewed_user_rules_unrestricted
+
+        if not all(reviewed_user_rules_unrestricted(rows) for rows in (snapshot, current)):
+            return False
     return _user_permission_views_match(frappe, cursor, actor, relevant, snapshot, current, scopes=scopes)
 
 
@@ -1001,8 +1022,30 @@ def staff_reviewed_receipt_actor_current(gateway, connection, actor, company):
                 _company_scope_current(cursor, company)
                 and _share_evidence(cursor, actor, "Company", company)
                 and _user_permissions_current(
-                    frappe, cursor, actor, set().union(*scopes.values()), scopes=scopes,
+                    frappe, cursor, actor, set().union(*scopes.values()), scopes=scopes, reviewed=True,
                 )
+                and frappe.db._conn is connection
+            )
+        finally:
+            cursor.close()
+    except Exception:
+        return False
+
+
+def staff_reviewed_receipt_roles_current(frappe, connection, actor, roles):
+    """Fence exactly the current target and live catalog Role owners and shares."""
+    try:
+        if frappe.db._conn is not connection or frappe.session.user != actor:
+            return False
+        names = tuple(sorted(_role_set(tuple(roles))))
+        cursor = connection.cursor()
+        try:
+            _require_repeatable_read_transaction(cursor)
+            locked = _lock_exact_role_rows(cursor, TABLES[2], names, (*_ROLE_FIELDS, "owner"))
+            return (
+                locked is not None
+                and all(_share_evidence(cursor, actor, "Role", role) for role in names)
+                and _native_role_rows_match(frappe, locked, require_read=True)
                 and frappe.db._conn is connection
             )
         finally:

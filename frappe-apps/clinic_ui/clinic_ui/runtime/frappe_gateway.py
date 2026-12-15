@@ -497,6 +497,11 @@ class Gateway(OwnerAssignmentGatewayMixin):
 
         return staff_reviewed_receipt_actor_current(self, connection, actor, company)
 
+    def owner_assignment_receipt_roles_current(self, connection, actor, roles):
+        from clinic_ui.runtime.staff_creation_freshness import staff_reviewed_receipt_roles_current
+
+        return staff_reviewed_receipt_roles_current(self.frappe, connection, actor, roles)
+
     def owner_assignment_lock_database_facts(
         self, *, actor, target, target_version, site_catalog, company,
     ):
@@ -507,7 +512,7 @@ class Gateway(OwnerAssignmentGatewayMixin):
         """
         from clinic_ui.runtime import owner_assignment_freshness
         from clinic_ui.runtime.staff_creation_freshness import (
-            staff_reviewed_assignment_access_current, staff_role_locked_admin_effects_safe,
+            staff_reviewed_assignment_access_current, staff_reviewed_target_locked_effects_safe,
         )
 
         connection = getattr(self.frappe.db, "_conn", None)
@@ -524,7 +529,7 @@ class Gateway(OwnerAssignmentGatewayMixin):
             cursor = connection.cursor()
             try:
                 facts["database_facts_match"] = (
-                    staff_role_locked_admin_effects_safe(
+                    staff_reviewed_target_locked_effects_safe(
                         self.frappe, cursor, facts["target_roles"], facts["permission_rows"],
                     )
                     and staff_reviewed_assignment_access_current(
@@ -562,6 +567,9 @@ class Gateway(OwnerAssignmentGatewayMixin):
         from clinic_ui.runtime.staff_creation_freshness import (
             staff_reviewed_assignment_user_permissions_current,
         )
+        from clinic_ui.runtime.staff_access import (
+            reviewed_user_permission_cache_unrestricted, reviewed_user_rules_unrestricted,
+        )
 
         try:
             if (
@@ -578,8 +586,7 @@ class Gateway(OwnerAssignmentGatewayMixin):
             if (
                 policy["employee_linked"] or policy["portal_linked"]
                 or policy["role_fields_match"] is not True
-                or any(self._owner_assignment_user_rule_scoped(row)
-                       for row in policy["user_permission_rules"])
+                or not reviewed_user_rules_unrestricted(policy["user_permission_rules"])
                 or not self._owner_assignment_native_link_snapshot_safe(target)
             ):
                 return False
@@ -600,10 +607,7 @@ class Gateway(OwnerAssignmentGatewayMixin):
                 return False
 
             permissions = self.frappe.permissions
-            if any(
-                self._owner_assignment_user_rule_scoped(row)
-                for rows in permissions.get_user_permissions(actor).values() for row in rows
-            ):
+            if not reviewed_user_permission_cache_unrestricted(self.frappe, actor):
                 return False
 
             user_meta = self.frappe.get_meta("User")
@@ -721,12 +725,6 @@ class Gateway(OwnerAssignmentGatewayMixin):
              row.get("read"), row.get("write"))
             for row in rows if row.get("role") in roles
         )
-
-    @staticmethod
-    def _owner_assignment_user_rule_scoped(row):
-        # Reject all rules scoped globally or to User, even if a particular
-        # link is empty; strict User Permissions can include empty links.
-        return row.get("applicable_for") in (None, "", "User")
 
     def _owner_assignment_native_link_snapshot_safe(self, target):
         # Pinned ERPNext callbacks use ordinary, nonlocking reads. An existing
@@ -900,7 +898,7 @@ class Gateway(OwnerAssignmentGatewayMixin):
 
     def owner_assignment_actor_authorized(self, view):
         """Return scoped Company for target-free potential, not target authority."""
-        from clinic_ui.runtime.staff_access import role_actor_company
+        from clinic_ui.runtime.staff_access import reviewed_actor_rules_unrestricted, role_actor_company
 
         if self.staff_role_fields_potential(view.user, direct=True):
             try:
@@ -908,7 +906,7 @@ class Gateway(OwnerAssignmentGatewayMixin):
                     self.frappe.has_permission(
                         "Has Role", ptype=permission, user=view.user, parent_doctype="User",
                     ) is True for permission in ("read", "write")
-                ):
+                ) and reviewed_actor_rules_unrestricted(self.frappe, view.user):
                     return role_actor_company(self, view)
             except Exception:
                 pass
@@ -1025,16 +1023,11 @@ class Gateway(OwnerAssignmentGatewayMixin):
 
     def owner_assignment_target_effects_safe(self, roles):
         """Refuse targets with native site-administration effects, not MGR/ADM labels."""
-        protected_doctypes = {
-            "User", "Role", "Role Profile", "User Permission", "DocPerm",
-            "Custom DocPerm", "Server Script", "System Settings", "Customize Form",
-            "Property Setter", "Custom Field", "Client Script", "Web Form",
-            "DocType", "Module Def", "Installed Application",
-        }
         try:
             from clinic_ui.core import owner_clinic_role_assignment as assignment
             from clinic_ui.runtime.staff_creation_freshness import (
-                STAFF_ADMIN_PARENTS, STAFF_ADMIN_RIGHTS, staff_role_edit_native_effects_safe,
+                REVIEWED_ADMIN_PARENTS, STAFF_ADMIN_PARENTS, STAFF_ADMIN_RIGHTS,
+                staff_role_edit_native_effects_safe,
             )
 
             if not isinstance(roles, (tuple, list, set, frozenset)) or not roles:
@@ -1085,11 +1078,11 @@ class Gateway(OwnerAssignmentGatewayMixin):
                             grants.add(flag)
                     if (
                         "impersonate" in grants
-                        or (doctype in protected_doctypes and grants)
+                        or (doctype in REVIEWED_ADMIN_PARENTS and grants)
                         or (doctype in STAFF_ADMIN_PARENTS and grants.intersection(STAFF_ADMIN_RIGHTS))
                     ):
                         return False
-            return staff_role_edit_native_effects_safe(self.frappe, roles)
+            return staff_role_edit_native_effects_safe(self.frappe, roles, reviewed=True)
         except Exception:
             return False
 

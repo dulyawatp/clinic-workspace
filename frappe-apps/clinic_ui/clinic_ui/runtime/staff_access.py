@@ -1,6 +1,6 @@
 """Native, action-specific staff authority. Unknown or unverified paths deny."""
 
-from collections.abc import MutableMapping
+from collections.abc import Mapping, MutableMapping
 from copy import deepcopy
 
 from clinic_ui.core.owner_clinic_role_assignment import (
@@ -161,6 +161,35 @@ def role_actor_company(gateway, view):
     except Exception:
         pass
     return None
+
+
+def reviewed_user_rules_unrestricted(rows):
+    """Reviewed grants cannot proceed under global or User-scoped rules."""
+    return isinstance(rows, (tuple, list)) and all(
+        isinstance(row, Mapping)
+        and isinstance(scope := row.get("applicable_for"), str)
+        and bool(scope) and scope == scope.strip() and scope.casefold() != "user"
+        for row in rows
+    )
+
+
+def reviewed_user_permission_cache_unrestricted(frappe, actor):
+    cached = frappe.permissions.get_user_permissions(actor)
+    return isinstance(cached, Mapping) and all(
+        isinstance(allow, str) and bool(allow) and allow == allow.strip()
+        and reviewed_user_rules_unrestricted(rows)
+        for allow, rows in cached.items()
+    )
+
+
+def reviewed_actor_rules_unrestricted(frappe, actor):
+    rows = frappe.db.get_all(
+        "User Permission", filters={"user": actor}, fields=["applicable_for"], limit=129,
+    )
+    return (
+        reviewed_user_rules_unrestricted(rows) and len(rows) <= 128
+        and reviewed_user_permission_cache_unrestricted(frappe, actor)
+    )
 
 
 def role_edit_choices(gateway, role_map):
