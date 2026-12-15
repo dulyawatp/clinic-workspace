@@ -317,19 +317,23 @@ def staff_role_edit_current(gateway, connection, actor, doc, before, choices, co
                 for row in rows
             ) or _role_set([row["role"] for row in rows if row["user_grant"]]) != before:
                 return False
-            if not _company_scope_current(cursor, company) or not _share_evidence(cursor, actor, "Company", company):
+            scopes = {parent: _permission_doctypes(frappe, (parent,)) for parent in _ACL_PARENTS}
+            if (
+                not _company_scope_current(cursor, company)
+                or not _share_evidence(cursor, actor, "Company", company)
+                or not _user_permissions_current(
+                    frappe, cursor, actor, set().union(*scopes.values()), scopes=scopes,
+                )
+            ):
                 return False
         finally:
             cursor.close()
 
         policy = lock_assignment_native_policy_facts(connection, actor=actor, target=target)
-        # Until we can compare every custom permission type and User/Role link,
-        # do not authorize from policy/cache states outside this reviewed subset.
         if (
             policy["role_fields_match"] is not True
             or policy["employee_linked"] or policy["portal_linked"]
             or not gateway._owner_assignment_native_link_snapshot_safe(target)
-            or policy["user_permission_rules"] or frappe.permissions.get_user_permissions(actor)
             or policy["custom_permission_types"] not in ((), (("user_impersonate", "User", "impersonate", 0),))
             or frappe.permissions.get_doctype_ptype_map()
                 != ({"User": ["impersonate"]} if policy["custom_permission_types"] else {})
@@ -529,11 +533,11 @@ def _user_permission_projection(rows):
     return projected
 
 
-def _cached_user_permission_projection(frappe, actor, relevant):
-    cached = frappe.cache.hget("user_permissions", actor)
-    if cached is None:
-        # An empty cache is rebuilt from the fenced rows by the native check.
-        return None
+def _permission_scope_matches(allow, applicable, scopes):
+    return scopes is None or not applicable or allow in scopes.get(applicable, ())
+
+
+def _cached_user_permission_projection(cached, relevant, *, scopes=None):
     if not isinstance(cached, MutableMapping):
         raise ValueError("unreadable user permission cache")
     projected = set()
@@ -549,7 +553,8 @@ def _cached_user_permission_projection(frappe, actor, relevant):
                     or (applicable is not None and not isinstance(applicable, str))
                     or default not in (0, 1, None) or hidden not in (0, 1, None)):
                 raise ValueError("malformed user permission cache")
-            projected.add((allow, doc, applicable, int(default or 0), int(hidden or 0)))
+            if _permission_scope_matches(allow, applicable, scopes):
+                projected.add((allow, doc, applicable, int(default or 0), int(hidden or 0)))
     return projected
 
 
@@ -602,7 +607,7 @@ def _table_options(meta):
     return options
 
 
-def _schedule_evidence_doctypes(frappe, targets, *, extra_doctypes=()):
+def _permission_doctypes(frappe, doctypes):
     """Every User Permission DocType native consults for these documents.
 
     Native checks the exact document and every populated child row, so include
@@ -610,7 +615,7 @@ def _schedule_evidence_doctypes(frappe, targets, *, extra_doctypes=()):
     only: no unrelated or recursive doctype traversal.
     """
     relevant = set()
-    for doctype in dict.fromkeys((*[doctype for doctype, _ in targets], _SCHEDULE_DOCUMENT, *extra_doctypes)):
+    for doctype in dict.fromkeys(doctypes):
         relevant.add(doctype)
         meta = frappe.get_meta(doctype)
         relevant |= _link_options(meta)
@@ -690,7 +695,7 @@ def _descendant(row, root_lft, root_rgt):
 
 def _current_user_permission_projection(frappe, cursor, rows, relevant):
     projected = set()
-    for row in _user_permission_projection(rows):
+    for row in rows:
         allow, value, applicable, default, hidden = row
         if allow not in relevant:
             continue
@@ -702,22 +707,44 @@ def _current_user_permission_projection(frappe, cursor, rows, relevant):
     return projected
 
 
-def _schedule_sharing_current(gateway, cursor, actor, targets, *, extra_doctypes=()):
-    for doctype, name in targets:
-        if not _share_evidence(cursor, actor, doctype, name):
-            return False
-    relevant = _schedule_evidence_doctypes(gateway.frappe, targets, extra_doctypes=extra_doctypes)
+def _user_permissions_current(frappe, cursor, actor, relevant, *, scopes=None):
+    """Corroborate native rules against bounded snapshot, current and cached views."""
     index = _lock_index(cursor, "tabUser Permission", "user")
     snapshot, current = _paired_rows(
         cursor, "tabUser Permission", index, _USER_PERMISSION_FIELDS,
         "`user` = %s", (actor,), _MAX_USER_PERMISSION_ROWS,
     )
-    if _user_permission_projection(snapshot) != _user_permission_projection(current):
+    snapshot, current = map(_user_permission_projection, (snapshot, current))
+    if scopes is not None:
+        def scoped(rows):
+            return {row for row in rows if row[0] in relevant
+                    and _permission_scope_matches(row[0], row[2], scopes)}
+
+        snapshot, current = scoped(snapshot), scoped(current)
+    if snapshot != current:
         return False
-    frappe = gateway.frappe
     current_projection = _current_user_permission_projection(frappe, cursor, current, relevant)
-    cached = _cached_user_permission_projection(frappe, actor, relevant)
-    return cached is None or cached == current_projection
+    if scopes is None:
+        cached = frappe.cache.hget("user_permissions", actor)
+        if cached is None:
+            # An empty cache is rebuilt from the fenced rows by the native check.
+            return True
+    else:
+        # Materialize the same native request cache used by proposed-document
+        # checks. A cache miss is not itself proof of the effective permissions.
+        cached = frappe.permissions.get_user_permissions(actor)
+    return _cached_user_permission_projection(cached, relevant, scopes=scopes) == current_projection
+
+
+def _schedule_sharing_current(gateway, cursor, actor, targets, *, extra_doctypes=()):
+    for doctype, name in targets:
+        if not _share_evidence(cursor, actor, doctype, name):
+            return False
+    frappe = gateway.frappe
+    relevant = _permission_doctypes(
+        frappe, (*[doctype for doctype, _ in targets], _SCHEDULE_DOCUMENT, *extra_doctypes),
+    )
+    return _user_permissions_current(frappe, cursor, actor, relevant)
 
 
 def _company_scope_current(cursor, company):

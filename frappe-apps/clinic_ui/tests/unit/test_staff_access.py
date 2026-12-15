@@ -80,6 +80,13 @@ class Meta:
     def get_masked_fields(self, parenttype=None):
         return [SimpleNamespace(fieldname=name) for name in self.masked]
 
+    def get_table_fields(self, include_computed=False):
+        return [
+            self.get_field(name) for name in self.fields
+            if self.get_field(name).fieldtype == "Table"
+            or (include_computed and self.get_field(name).fieldtype == "Computed Table")
+        ]
+
 
 class FakeFrappe:
     """Provides framework-shaped APIs; tests run FrappeGateway's real adapters."""
@@ -189,6 +196,8 @@ class CurrentStaffEvidence:
         self.transaction = ("REPEATABLE-READ", 0, 1)
         self.lock_failure = False
         self.statements = []
+        self.user_permission_snapshot = []
+        self.user_permission_current = []
 
     def cursor(self):
         return self
@@ -210,15 +219,22 @@ class CurrentStaffEvidence:
                 "Non_unique": int(name != "PRIMARY"),
                 "Sub_part": 20 if self.prefix_index and column == "parent" else None,
                 "Index_type": "BTREE",
-            } for name, column in (("PRIMARY", "name"), ("parent", "parent"))
+            } for name, column in (("PRIMARY", "name"), ("parent", "parent"), ("user", "user"))
                 if (table, column) != self.index_missing]
             self.description = ()
         else:
-            assert ("FOR UPDATE" in sql or "LOCK IN SHARE MODE" in sql) and "FORCE INDEX" in sql
+            assert "FORCE INDEX" in sql
             if self.lock_failure:
                 raise RuntimeError("lock unavailable")
             table = re.search(r"FROM `([^`]+)`", sql)[1]
-            if table == "tabUser":
+            if table != "tabUser Permission":
+                assert "FOR UPDATE" in sql or "LOCK IN SHARE MODE" in sql
+            if table == "tabUser Permission":
+                if "LOCK IN SHARE MODE" in sql:
+                    self.rows = self.user_permission_current
+                else:
+                    self.rows = self.user_permission_snapshot
+            elif table == "tabUser":
                 self.rows = [self.accounts[params[0]]] if params[0] in self.accounts else []
             elif table == "tabHas Role":
                 if "AND parenttype = %s" in sql:
@@ -766,6 +782,9 @@ def test_generic_roles_rechecks_current_evidence_before_save(enrolled_role_edit,
 
 @pytest.mark.parametrize("drift", [
     None, "actor", "acl", "target role", "target version", "role", "active domain", "current domain",
+    "company restriction", "unrelated restriction", "unrelated doctype", "denied target",
+    "stale restriction cache", "stale rebuilt cache",
+    "revoked restriction", "proposed role denied", "stale computed child link",
 ])
 def test_generic_roles_writer_corroborates_current_acl_actor_and_target(enrolled_role_edit, drift, monkeypatch):
     value, _, events, body = enrolled_role_edit
@@ -781,9 +800,53 @@ def test_generic_roles_writer_corroborates_current_acl_actor_and_target(enrolled
     writer.grants[target] = [{"parent": target, "parenttype": "User",
                               "parentfield": "roles", "role": "Clinic Cashier"}]
     f.local.role_permissions = {}
-    f.permissions.get_user_permissions = lambda actor: {}
+    f.meta["Role"].fields["computed"] = ("Computed Table", "Role Scope")
+    f.meta["Role Scope"] = Meta({"location": ("Link", "Clinic Location")}, {})
+    f.meta["User"].fields["company"] = ("Link", "Company")
+    row["company"] = "Clinic"
+    actor_cache = {}
+    f.cache = SimpleNamespace(hget=lambda key, user: None if drift == "stale rebuilt cache" else actor_cache)
+    f.permissions.get_user_permissions = lambda actor: actor_cache
     f.permissions.get_doctype_ptype_map = lambda: {}
     f.db._conn = writer
+    checked_role_sets = []
+    original_permission = f.has_permission
+
+    def native_permission(doctype, ptype="read", doc=None, **kwargs):
+        if doctype == "User" and getattr(doc, "name", None) == target:
+            role_names = {row.role for row in doc.roles}
+            checked_role_sets.append(role_names)
+            links = {"User": {doc.name}, "Role": role_names, "Company": {doc.company}}
+            for allow, values in links.items():
+                allowed = {entry["doc"] for entry in actor_cache.get(allow, [])
+                           if entry["applicable_for"] in (None, "", "User")}
+                if allowed and not values.issubset(allowed):
+                    return False
+        return original_permission(doctype, ptype, doc, **kwargs)
+
+    f.has_permission = native_permission
+    restrictions = {
+        "company restriction": ("Company", "Clinic", None),
+        "unrelated restriction": ("Role", "Other", "Some Other DocType"),
+        "unrelated doctype": ("Unknown Independent DocType", "Other", None),
+        "denied target": ("User", "other@example.test", None),
+        "stale restriction cache": ("Company", "Clinic", None),
+        "stale rebuilt cache": ("Company", "Clinic", None),
+        "revoked restriction": ("Company", "Clinic", None),
+        "proposed role denied": ("Role", "Clinic Cashier", "User"),
+        "stale computed child link": ("Clinic Location", "Clinic", "Role"),
+    }
+    if drift in restrictions:
+        allow, document, applicable = restrictions[drift]
+        fields = {"applicable_for": applicable, "is_default": 0, "hide_descendants": 1}
+        rule = {"name": "permission", "allow": allow, "for_value": document, **fields}
+        writer.user_permission_snapshot = [rule]
+        writer.user_permission_current = [] if drift == "revoked restriction" else [rule]
+        actor_cache[allow] = [{"doc": "Different" if drift == "stale computed child link" else document, **fields}]
+        if drift in ("stale restriction cache", "stale rebuilt cache"):
+            # Native framework-shaped checks still authorize this cached list;
+            # evidence must deny a mismatched effective cached rule.
+            actor_cache[allow].append({"doc": "Different", **fields})
     monkeypatch.setattr(staff_creation_freshness, "staff_role_edit_current", staff_role_edit_current)
     monkeypatch.setattr(staff_creation_freshness, "_company_scope_current", lambda *args: True)
     monkeypatch.setattr(staff_creation_freshness, "_share_evidence", lambda *args: True)
@@ -791,7 +854,8 @@ def test_generic_roles_writer_corroborates_current_acl_actor_and_target(enrolled
     monkeypatch.setattr(owner_assignment_freshness, "lock_assignment_native_policy_facts",
                         lambda *args, **kwargs: {
                             "role_fields_match": True, "employee_linked": False, "portal_linked": False,
-                            "user_permission_rules": [], "custom_permission_types": (),
+                            "user_permission_rules": writer.user_permission_current,
+                            "custom_permission_types": (),
                         })
     if drift == "actor":
         writer.grants[actor] = []
@@ -809,16 +873,24 @@ def test_generic_roles_writer_corroborates_current_acl_actor_and_target(enrolled
         writer.domains = [{"parent": "Domain Settings", "domain": "Practice"}] if drift == "current domain" else []
         f.get_active_domains = lambda: ["Practice", ""]
 
-    if drift in (None, "current domain"):
+    if drift in (None, "current domain", "company restriction", "unrelated restriction", "unrelated doctype"):
         assert owner_staff.update_roles(value, body, "csrf")["afterRoles"] == [
             "Clinic Cashier", "Clinic Reception",
         ]
         assert events.count("commit") == 1
+        assert {"Clinic Cashier", "Clinic Reception"} in checked_role_sets
     else:
         with pytest.raises(PermissionError):
             owner_staff.update_roles(value, body, "csrf")
         assert events[-1:] == ["rollback"]
         assert "save" not in events and "commit" not in events
+    if drift == "proposed role denied":
+        assert {"Clinic Cashier", "Clinic Reception"} in checked_role_sets
+    if drift in restrictions and drift != "denied target":
+        queries = [sql for sql in writer.statements
+                   if sql.startswith("SELECT ") and "FROM `tabUser Permission`" in sql]
+        assert len(queries) == 2
+        assert "LOCK IN SHARE MODE" not in queries[0] and "LOCK IN SHARE MODE" in queries[1]
 
 
 @pytest.mark.parametrize("when", ["before save", "after save"])

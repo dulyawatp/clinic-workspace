@@ -770,19 +770,30 @@ class Gateway(OwnerAssignmentGatewayMixin):
                 or self.frappe.session.user != actor or self.frappe.session.sid != sid
             ):
                 self.deny()
-            # Establish that none of the pre-save checks ended the transaction
-            # that owns the evidence locks. Releasing a savepoint keeps the locks.
-            self.frappe.db.sql("RELEASE SAVEPOINT clinic_staff_role_edit")
             if expected == before:
                 self.rollback()
                 after = current
             else:
-                self.frappe.db.savepoint("clinic_staff_role_edit")
                 for row in list(current.roles):
                     if row.role in choices and row.role not in requested:
                         current.remove(row)
                 for role in sorted(requested - before):
                     current.append("roles", {"role": role})
+                # User Permission rules can constrain a newly proposed child
+                # Role link even when the current User is readable/writable.
+                if (
+                    not all(self.frappe.has_permission(
+                        "User", ptype=permission, user=actor, doc=current,
+                        ignore_share_permissions=True,
+                    ) is True for permission in ("read", "write"))
+                    or self.frappe.db._conn is not connection
+                    or (self.frappe.session.user, self.frappe.session.sid) != (actor, sid)
+                ):
+                    self.deny()
+                # Check transaction continuity after every pre-save check.
+                # Releasing the savepoint keeps the writer evidence locks.
+                self.frappe.db.sql("RELEASE SAVEPOINT clinic_staff_role_edit")
+                self.frappe.db.savepoint("clinic_staff_role_edit")
                 if self.frappe.db._conn is not connection:
                     self.deny()
                 started = True
