@@ -54,14 +54,17 @@ def _tree_index(cursor, doctype, column):
     return _verified_index(cursor, _tree_table(doctype), f"tab{doctype}", column)
 
 
-def _verified_index(cursor, table_sql, table_name, column):
+def _require_innodb(cursor, table_name):
     cursor.execute(
         "SELECT ENGINE FROM information_schema.tables "
         "WHERE table_schema = DATABASE() AND table_name = %s", (table_name,),
     )
-    engine = cursor.fetchone()
-    if engine != ("InnoDB",):
+    if cursor.fetchone() != ("InnoDB",):
         raise ValueError("unsupported staff evidence table")
+
+
+def _verified_index(cursor, table_sql, table_name, column):
+    _require_innodb(cursor, table_name)
     cursor.execute(f"SHOW INDEX FROM {table_sql}")
     rows = _fetch_dicts(cursor)
     if column == "name":
@@ -304,6 +307,7 @@ def _index_rows(cursor, table):
 
 def _compound_index(cursor, table, columns):
     """Return a verified BTREE index whose leading columns are ``columns``."""
+    _require_innodb(cursor, table)
     indexes = {}
     for row in _index_rows(cursor, table):
         indexes.setdefault(row["Key_name"], []).append(row)

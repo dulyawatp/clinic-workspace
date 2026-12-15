@@ -969,3 +969,18 @@ def test_schedule_fence_rejects_overflow_before_validating_range_rows(enrolled_s
     with pytest.raises(PermissionError):
         owner_doctor_hours.stage(value, BODY, "csrf")
     value.owner_doctor_stage_schedule.assert_not_called()
+
+
+@pytest.mark.parametrize("engine", ["MyISAM", None])
+def test_share_evidence_requires_innodb_before_reading(enrolled_schedule, engine):
+    value = enrolled_schedule
+    f = value.frappe
+    f.evidence.docshare_indexes = [dict(row) for row in DOCSHARE_INDEXES]
+    f.evidence.table_engines = {"tabDocShare": engine}
+    with pytest.raises(PermissionError):
+        owner_doctor_hours.stage(value, BODY, "csrf")
+    value.owner_doctor_stage_schedule.assert_not_called()
+    assert f.inserts == []
+    f.db.rollback.assert_called_once_with()
+    assert not any("SHOW INDEX FROM `tabDocShare`" in sql for sql in f.evidence.statements)
+    assert not any("FROM `tabDocShare` FORCE INDEX" in sql for sql in f.evidence.statements)
