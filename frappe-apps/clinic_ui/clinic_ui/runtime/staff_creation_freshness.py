@@ -4,11 +4,12 @@ import pickle
 import pickletools
 import re
 from collections.abc import Mapping, MutableMapping
+from datetime import datetime
 from io import BytesIO
 
 from clinic_ui.core.owner_clinic_role_assignment import KNOWN_PERMISSION_FLAGS, native_permission_mapping
 from clinic_ui.core.policy import AUTOMATIC_FRAMEWORK_ROLES
-from clinic_ui.core.text import is_valid_text
+from clinic_ui.core.text import is_valid_text, is_wire_safe_text
 from clinic_ui.runtime.owner_assignment_freshness import (
     _fetch_dicts, _quoted, _require_repeatable_read_transaction, lock_bounded_primary_rows,
 )
@@ -519,23 +520,38 @@ def staff_creation_current(gateway, connection, actor, assigned_roles, *, tables
 
 def staff_role_edit_current(gateway, connection, actor, doc, before, choices, company):
     """Corroborate native authority on the generic role writer, without User Create."""
-    return _staff_user_edit_current(gateway, connection, actor, doc, before, company, choices=choices)
+    return _staff_user_edit_current(
+        gateway, connection, actor, doc, before, company, operation="roles", choices=choices,
+    )
 
 
 def staff_profile_edit_current(gateway, connection, actor, doc, before, company):
     """Veto a name-only edit when current native evidence cannot be corroborated."""
-    return _staff_user_edit_current(gateway, connection, actor, doc, before, company, profile=True)
+    return _staff_user_edit_current(gateway, connection, actor, doc, before, company, operation="profile")
 
 
-def _profile_name_levels_current(gateway, meta, actor, acl, *, owns_target):
+def staff_activation_current(gateway, connection, actor, doc, before, company, *, enabled):
+    """Check unmodified User evidence; exact target and authorization are separate."""
+    return _staff_user_edit_current(
+        gateway, connection, actor, doc, before, company, operation="activation", enabled=enabled,
+    )
+
+
+def _user_edit_levels_current(gateway, meta, actor, acl, *, owns_target, operation):
     masked = gateway._staff_user_masked_fieldnames(meta)
     levels = {0}
     mask_levels = set()
-    for name in ("first_name", "last_name"):
+    fields = ("enabled",) if operation == "activation" else ("first_name", "last_name")
+    for name in fields:
         field = meta.get_field(name)
         if (field is None or field.fieldname != name or name in masked
                 or type(field.permlevel) is not int or field.permlevel < 0
                 or type(field.mask) not in (int, bool) or field.mask not in (0, 1)):
+            return False
+        if operation == "activation" and (
+            field.fieldtype != "Check" or field.options not in (None, "")
+            or type(field.read_only) not in (int, bool) or field.read_only != 1
+        ):
             return False
         levels.add(field.permlevel)
         if field.mask:
@@ -554,10 +570,18 @@ def _profile_name_levels_current(gateway, meta, actor, acl, *, owns_target):
                 or any(type(level) is not int or level < 0 for level in native)
                 or not required_levels.issubset(native)):
             return False
+        if operation == "activation" and permission == "write" and not any(
+            level > 0 and level in native and write and (not conditional or owns_target)
+            for _, level, conditional, _, _, write, *_ in acl
+        ):
+            # Pinned Desk unlocks enabled with elevated User write, not Has Role write.
+            return False
     return _existing_user_levels(acl, levels, owns_target=owns_target)
 
 
-def _staff_user_edit_current(gateway, connection, actor, doc, before, company, *, choices=(), profile=False):
+def _staff_user_edit_current(
+    gateway, connection, actor, doc, before, company, *, operation, choices=(), enabled=None,
+):
     from clinic_ui.runtime.owner_assignment_freshness import lock_assignment_native_policy_facts
 
     try:
@@ -565,13 +589,22 @@ def _staff_user_edit_current(gateway, connection, actor, doc, before, company, *
         target = doc.name
         if frappe.db._conn is not connection or frappe.session.user != actor or target == actor:
             return False
-        if profile and (doc.doctype != "User" or not is_valid_text(target) or doc.email != target):
+        if operation != "roles" and (doc.doctype != "User" or not is_valid_text(target) or doc.email != target):
             return False
+        if operation == "activation":
+            modified = str(doc.modified) if isinstance(doc.modified, datetime) else doc.modified
+            if (
+                type(enabled) is not bool or type(doc.enabled) is not int or doc.enabled != int(not enabled)
+                or not is_wire_safe_text(target, 140) or not is_valid_text(doc.owner)
+                or doc.user_type != "System User" or not is_wire_safe_text(modified, 64)
+                or _role_set([row.role for row in doc.roles]) != before
+            ):
+                return False
         native_roles = _role_set(frappe.get_roles(actor))
         if native_roles.intersection(AUTOMATIC_FRAMEWORK_ROLES) != _IMPLICIT_ROLES:
             return False
         evidence = _lock_evidence(
-            frappe, connection, actor, native_roles, set() if profile else _role_set(choices), TABLES,
+            frappe, connection, actor, native_roles, _role_set(choices) if operation == "roles" else set(), TABLES,
             observed=_role_set(tuple(before)),
         )
         if evidence is None:
@@ -586,7 +619,7 @@ def _staff_user_edit_current(gateway, connection, actor, doc, before, company, *
             native = [native_permission_mapping(row) for row in meta.permissions]
             if locked != _acl_projection(native, native_roles):
                 return False
-        if not profile and not existing_user_role_levels(acl["User"], owns_target=doc.owner == actor):
+        if operation == "roles" and not existing_user_role_levels(acl["User"], owns_target=doc.owner == actor):
             return False
         cursor = connection.cursor()
         try:
@@ -595,7 +628,7 @@ def _staff_user_edit_current(gateway, connection, actor, doc, before, company, *
                 return False
             user_key = _lock_index(cursor, TABLES[0], "name")
             fields = ("name", "email", "enabled", "user_type", "owner", "modified")
-            if profile:
+            if operation == "profile":
                 fields += ("first_name", "middle_name", "last_name", "full_name")
             cursor.execute(
                 f"SELECT {', '.join(fields)} FROM `tabUser` FORCE INDEX ({user_key}) "
@@ -604,8 +637,13 @@ def _staff_user_edit_current(gateway, connection, actor, doc, before, company, *
             locked_user = _fetch_dicts(cursor)
             if locked_user != [{field: getattr(doc, field) for field in fields}]:
                 return False
-            if profile and not _profile_name_levels_current(
-                gateway, user_meta, actor, acl["User"], owns_target=locked_user[0]["owner"] == actor,
+            if operation == "activation" and (
+                type(locked_user[0]["enabled"]) is not int or locked_user[0]["enabled"] != int(not enabled)
+            ):
+                return False
+            if operation != "roles" and not _user_edit_levels_current(
+                gateway, user_meta, actor, acl["User"],
+                owns_target=locked_user[0]["owner"] == actor, operation=operation,
             ):
                 return False
             rows = _parent_rows(
@@ -617,6 +655,7 @@ def _staff_user_edit_current(gateway, connection, actor, doc, before, company, *
                 row["user_grant"] not in (0, 1)
                 or bool(row["user_grant"]) != (row["parenttype"] == "User")
                 or (row["user_grant"] and row["parentfield"] != "roles")
+                or (operation == "activation" and row["parent"] != target)
                 for row in rows
             ) or _role_set([row["role"] for row in rows if row["user_grant"]]) != before:
                 return False
@@ -643,7 +682,7 @@ def _staff_user_edit_current(gateway, connection, actor, doc, before, company, *
             or frappe.permissions.get_doctype_ptype_map()
                 != ({"User": ["impersonate"]} if policy["custom_permission_types"] else {})
             or frappe.db._conn is not connection
-            or (profile and frappe.session.user != actor)
+            or (operation != "roles" and frappe.session.user != actor)
         ):
             return False
         return _refresh_staff_role_permission_cache(frappe, actor, acl)

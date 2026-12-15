@@ -4159,6 +4159,213 @@ def test_profile_freshness_requires_applicable_unmask_grant(profile_writer, fiel
     assert events == []
 
 
+@pytest.fixture
+def activation_writer(activation_read, monkeypatch):
+    value, target, record, events = activation_read
+    f = value.frappe
+    writer = CurrentStaffEvidence(f)
+    f.db._conn = writer
+    f.local.role_permissions = {}
+    f.cache = SimpleNamespace(hget=lambda key, user: {})
+    meta = f.meta["User"]
+    for rows in (writer.standard["User"], meta.permissions):
+        rows[0].update(create=0, write=1)
+        rows[1].update(permlevel=2, read=0)
+    meta.access[("write", None)] = (0, 2)
+    f.profile_current_meta.permissions = deepcopy(meta.permissions)
+    writer.accounts[target] = {field: record[field] for field in (
+        "name", "email", "enabled", "user_type", "owner", "modified",
+    )}
+    writer.grants[target] = [{"parent": target, "parenttype": "User",
+                              "parentfield": "roles", "role": "Clinic Cashier"}]
+    monkeypatch.setattr(owner_assignment_freshness, "lock_assignment_native_policy_facts",
+                        lambda *args, **kwargs: dict(
+                            role_fields_match=True, employee_linked=False, portal_linked=False,
+                            custom_permission_types=(),
+                        ))
+    monkeypatch.setattr(value, "_owner_assignment_native_link_snapshot_safe", lambda target: True)
+    return value, writer, target, record, events
+
+
+@pytest.mark.parametrize(("stored", "enabled"), [(0, True), (1, False)])
+def test_activation_freshness_accepts_reviewed_transition_without_other_write_authority(
+    activation_writer, stored, enabled,
+):
+    value, writer, target, record, events = activation_writer
+    f = value.frappe
+    writer.accounts[target]["enabled"] = record["enabled"] = stored
+    f.meta["User"].fields.pop("first_name")
+    f.meta["User"].masked.add("last_name")
+    assert ("User", "create", None, None) not in f.permission_rows
+    assert ("Has Role", "write", None, "User") not in f.permission_rows
+    assert 1 not in f.meta["User"].get_permlevel_access("write")
+    assert owner_staff._activation_options(value, target, enabled) == {
+        "userId": target, "enabled": bool(stored), "version": "target-v1",
+    }
+    assert staff_creation_freshness.staff_activation_current(
+        value, writer, f.session.user, f.profile_documents[0], {"Clinic Cashier"}, "Clinic",
+        enabled=enabled,
+    ) is True
+    assert record["enabled"] == writer.accounts[target]["enabled"] == stored
+    assert any("FROM `tabUser`" in sql and "FOR UPDATE" in sql for sql in writer.statements)
+    assert events == []
+
+
+@pytest.mark.parametrize(("stored", "locked", "enabled"), [
+    (1, 1, 0), (0, 0, 1), (1, 1, "false"), (1, 1, None),
+    (0, 0, False), (1, 1, True), (1, 0, False), (0, 1, True),
+    (0, False, True), (1, True, False), (False, 0, True), (True, 1, False),
+    ("1", "1", False), (1.0, 1.0, False), (2, 2, False), (None, None, True),
+])
+def test_activation_freshness_rejects_invalid_or_stale_state(activation_writer, stored, locked, enabled):
+    value, writer, target, record, events = activation_writer
+    f = value.frappe
+    record["enabled"] = stored
+    writer.accounts[target]["enabled"] = locked
+    assert staff_creation_freshness.staff_activation_current(
+        value, writer, f.session.user, f.get_doc("User", target), {"Clinic Cashier"}, "Clinic",
+        enabled=enabled,
+    ) is False
+    assert events == []
+
+
+@pytest.mark.parametrize("change", [
+    "missing user", "name", "email", "owner", "user_type", "modified", "absent version",
+    "duplicate roles", "missing roles", "changed roles", "wrong role parent", "role disabled",
+    "document roles", "actor disabled", "actor roles", "actor changed", "actor changed late",
+    "connection changed", "company changed", "wrong company", "scoped permission", "lock failure",
+])
+def test_activation_freshness_rejects_drift_in_locked_evidence(activation_writer, monkeypatch, change):
+    value, writer, target, record, events = activation_writer
+    f = value.frappe
+    actor = f.session.user
+    company = "Clinic"
+    roles = writer.grants[target]
+    if change == "missing user":
+        writer.accounts.pop(target)
+    elif change in ("name", "email", "owner", "user_type", "modified"):
+        writer.accounts[target][change] = "changed"
+    elif change == "absent version":
+        record["modified"] = writer.accounts[target]["modified"] = None
+    elif change == "duplicate roles":
+        roles.append(dict(roles[0]))
+    elif change == "missing roles":
+        roles.clear()
+    elif change == "changed roles":
+        roles[0]["role"] = "Clinic Reception"
+    elif change == "wrong role parent":
+        roles[0]["parent"] = target.upper()
+    elif change == "role disabled":
+        writer.role_docs["Clinic Cashier"]["disabled"] = 1
+    elif change == "document roles":
+        record["roles"] = [SimpleNamespace(role="Clinic Reception")]
+    elif change == "actor disabled":
+        writer.accounts[actor]["enabled"] = 0
+    elif change == "actor roles":
+        writer.grants[actor].clear()
+    elif change == "actor changed":
+        f.session.user = target
+    elif change == "actor changed late":
+        def change_actor(*args):
+            f.session.user = target
+            return True
+        monkeypatch.setattr(value, "_owner_assignment_native_link_snapshot_safe", change_actor)
+    elif change == "connection changed":
+        f.db._conn = object()
+    elif change == "company changed":
+        writer.companies.append({"name": "Other", "is_group": 0})
+    elif change == "wrong company":
+        company = "Other"
+    elif change == "scoped permission":
+        writer.user_permission_current = [{"name": "permission", "allow": "User", "for_value": target,
+                                           "applicable_for": "User", "is_default": 0, "hide_descendants": 1}]
+    elif change == "lock failure":
+        writer.lock_failure = True
+    assert staff_creation_freshness.staff_activation_current(
+        value, writer, actor, f.get_doc("User", target), {"Clinic Cashier"}, company, enabled=False,
+    ) is False
+    assert events == []
+
+
+@pytest.mark.parametrize(("change", "allowed"), [
+    ("level one", True), ("actual enabled level", True), ("base read missing", False),
+    ("base write missing", False), ("base native read missing", False), ("base native write missing", False),
+    ("field read missing", False), ("field write missing", False),
+    ("field native read missing", False), ("field native write missing", False),
+    ("no elevated", False), ("elevated mismatch", False), ("unrelated elevated role", False),
+    ("owner matched", True), ("owner unmatched", False), ("field owner unmatched", False),
+    ("acl drift after review", False), ("masked", False), ("stale mask list", False),
+    ("native unmask missing", False), ("owner unmask unmatched", False), ("unmask corroborated", True),
+    ("missing definition", False), ("wrong field name", False), ("wrong field type", False),
+    ("unexpected options", False), ("not read only", False), ("malformed read only", False),
+    ("malformed field level", False), ("malformed mask", False), ("malformed native levels", False),
+])
+def test_activation_freshness_requires_applicable_user_field_authority(activation_writer, change, allowed):
+    value, writer, target, record, events = activation_writer
+    f = value.frappe
+    actor = f.session.user
+    meta = f.meta["User"]
+    field = meta.get_field("enabled")
+    locked, native = writer.standard["User"], meta.permissions
+    if change == "level one":
+        locked[1]["permlevel"] = native[1]["permlevel"] = 1
+        meta.access[("write", None)] = (0, 1)
+    elif change in ("base read missing", "base write missing"):
+        permission = change.split()[1]
+        locked[0][permission] = native[0][permission] = 0
+    elif change in ("base native read missing", "base native write missing"):
+        meta.access[(change.split()[2], None)] = (2,)
+    elif change.startswith("field ") or change == "actual enabled level":
+        field.permlevel = 3
+        meta.access[("read", None)] = (0, 1) if change == "field native read missing" else (0, 1, 3)
+        meta.access[("write", None)] = (0, 2) if change == "field native write missing" else (0, 2, 3)
+        row = dict(locked[0], permlevel=3, read=int(change != "field read missing"),
+                   write=int(change != "field write missing"), if_owner=int(change == "field owner unmatched"))
+        locked.append(row)
+        native.append(dict(row))
+    elif change == "no elevated":
+        locked[1]["write"] = native[1]["write"] = 0
+        meta.access[("write", None)] = (0,)
+    elif change == "elevated mismatch":
+        meta.access[("write", None)] = (0, 3)
+    elif change == "unrelated elevated role":
+        locked[1]["role"] = native[1]["role"] = "Clinic Cashier"
+    elif change in ("owner matched", "owner unmatched"):
+        locked[1]["if_owner"] = native[1]["if_owner"] = 1
+        if change == "owner matched":
+            record["owner"] = writer.accounts[target]["owner"] = actor
+    elif change == "acl drift after review":
+        assert owner_staff._activation_options(value, target, False)["enabled"] is True
+        locked[1]["write"] = 0
+    elif change == "masked":
+        meta.masked.add("enabled")
+    elif change in ("stale mask list", "native unmask missing", "owner unmask unmatched", "unmask corroborated"):
+        field.mask = 1
+        locked[0]["mask"] = native[0]["mask"] = int(change != "stale mask list")
+        meta.access[("mask", None)] = () if change == "native unmask missing" else (0,)
+        if change == "owner unmask unmatched":
+            locked.append(dict(locked[0], read=0, write=0, if_owner=1))
+            native.append(dict(locked[-1]))
+            locked[0]["mask"] = native[0]["mask"] = 0
+    elif change == "missing definition":
+        meta.fields.pop("enabled")
+    elif change == "malformed native levels":
+        meta.access[("write", None)] = (0, 2, True)
+    else:
+        attribute, bad = {
+            "wrong field name": ("fieldname", "disabled"), "wrong field type": ("fieldtype", "Int"),
+            "unexpected options": ("options", "other"), "not read only": ("read_only", 0),
+            "malformed read only": ("read_only", "1"), "malformed field level": ("permlevel", True),
+            "malformed mask": ("mask", "0"),
+        }[change]
+        setattr(field, attribute, bad)
+    doc = f.profile_documents[0] if f.profile_documents else f.get_doc("User", target)
+    assert staff_creation_freshness.staff_activation_current(
+        value, writer, actor, doc, {"Clinic Cashier"}, "Clinic", enabled=False,
+    ) is allowed
+    assert events == []
+
+
 def test_profile_options_stays_internal(profile_read, monkeypatch):
     value, _, _, _ = profile_read
     f = value.frappe
