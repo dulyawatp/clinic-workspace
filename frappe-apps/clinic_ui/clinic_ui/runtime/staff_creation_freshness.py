@@ -655,7 +655,6 @@ def _staff_user_edit_current(
                 row["user_grant"] not in (0, 1)
                 or bool(row["user_grant"]) != (row["parenttype"] == "User")
                 or (row["user_grant"] and row["parentfield"] != "roles")
-                or (operation == "activation" and row["parent"] != target)
                 for row in rows
             ) or _role_set([row["role"] for row in rows if row["user_grant"]]) != before:
                 return False

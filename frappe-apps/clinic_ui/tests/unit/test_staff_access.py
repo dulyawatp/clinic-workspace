@@ -4170,9 +4170,11 @@ def activation_writer(activation_read, monkeypatch):
     meta = f.meta["User"]
     for rows in (writer.standard["User"], meta.permissions):
         rows[0].update(create=0, write=1)
-        rows[1].update(permlevel=2, read=0)
-    meta.access[("write", None)] = (0, 2)
+        rows[1]["write"] = 0
+        rows.append(dict(rows[1], permlevel=2, read=0, write=1))
+    meta.access.update({("read", None): (0, 1), ("write", None): (0, 2), ("create", None): ()})
     f.profile_current_meta.permissions = deepcopy(meta.permissions)
+    f.profile_current_meta.access = dict(meta.access)
     writer.accounts[target] = {field: record[field] for field in (
         "name", "email", "enabled", "user_type", "owner", "modified",
     )}
@@ -4198,7 +4200,17 @@ def test_activation_freshness_accepts_reviewed_transition_without_other_write_au
     f.meta["User"].masked.add("last_name")
     assert ("User", "create", None, None) not in f.permission_rows
     assert ("Has Role", "write", None, "User") not in f.permission_rows
-    assert 1 not in f.meta["User"].get_permlevel_access("write")
+    rows = writer.standard["User"]
+    assert {(row["role"], row["permlevel"], row["if_owner"]) for row in rows} == {
+        (f.role_rows[f.session.user][0], 0, 0), (f.role_rows[f.session.user][0], 1, 0),
+        (f.role_rows[f.session.user][0], 2, 0),
+    }
+    for meta in (f.meta["User"], f.profile_current_meta):
+        assert meta.permissions == rows
+        assert {meta.get_field(name).permlevel for name in ("roles", "user_type")} == {1}
+        for permission, expected in (("read", {0, 1}), ("write", {0, 2}), ("create", set())):
+            assert {row["permlevel"] for row in rows if row[permission]} == expected
+            assert set(meta.get_permlevel_access(permission, user=f.session.user)) == expected
     assert owner_staff._activation_options(value, target, enabled) == {
         "userId": target, "enabled": bool(stored), "version": "target-v1",
     }
@@ -4300,7 +4312,9 @@ def test_activation_freshness_rejects_drift_in_locked_evidence(activation_writer
     ("unexpected options", False), ("not read only", False), ("malformed read only", False),
     ("malformed field level", False), ("malformed mask", False), ("malformed native levels", False),
 ])
-def test_activation_freshness_requires_applicable_user_field_authority(activation_writer, change, allowed):
+def test_activation_freshness_requires_applicable_user_field_authority(
+    activation_writer, monkeypatch, change, allowed,
+):
     value, writer, target, record, events = activation_writer
     f = value.frappe
     actor = f.session.user
@@ -4308,13 +4322,16 @@ def test_activation_freshness_requires_applicable_user_field_authority(activatio
     field = meta.get_field("enabled")
     locked, native = writer.standard["User"], meta.permissions
     if change == "level one":
-        locked[1]["permlevel"] = native[1]["permlevel"] = 1
+        locked.pop()
+        native.pop()
+        locked[1]["write"] = native[1]["write"] = 1
         meta.access[("write", None)] = (0, 1)
     elif change in ("base read missing", "base write missing"):
         permission = change.split()[1]
         locked[0][permission] = native[0][permission] = 0
     elif change in ("base native read missing", "base native write missing"):
-        meta.access[(change.split()[2], None)] = (2,)
+        permission = change.split()[2]
+        meta.access[(permission, None)] = (1,) if permission == "read" else (2,)
     elif change.startswith("field ") or change == "actual enabled level":
         field.permlevel = 3
         meta.access[("read", None)] = (0, 1) if change == "field native read missing" else (0, 1, 3)
@@ -4324,19 +4341,26 @@ def test_activation_freshness_requires_applicable_user_field_authority(activatio
         locked.append(row)
         native.append(dict(row))
     elif change == "no elevated":
-        locked[1]["write"] = native[1]["write"] = 0
+        locked[2].update(read=1, write=0)
+        native[2].update(read=1, write=0)
+        meta.access[("read", None)] = (0, 1, 2)
         meta.access[("write", None)] = (0,)
     elif change == "elevated mismatch":
         meta.access[("write", None)] = (0, 3)
     elif change == "unrelated elevated role":
-        locked[1]["role"] = native[1]["role"] = "Clinic Cashier"
+        # Keep the stale native level hint; no applicable locked row supports it.
+        other_role = "Other Clerk"
+        locked.append(dict(locked[0], role=other_role, write=0))
+        native.append(dict(locked[-1]))
+        locked[2]["role"] = native[2]["role"] = other_role
     elif change in ("owner matched", "owner unmatched"):
-        locked[1]["if_owner"] = native[1]["if_owner"] = 1
+        locked[2]["if_owner"] = native[2]["if_owner"] = 1
         if change == "owner matched":
             record["owner"] = writer.accounts[target]["owner"] = actor
     elif change == "acl drift after review":
         assert owner_staff._activation_options(value, target, False)["enabled"] is True
-        locked[1]["write"] = 0
+        # Valid locked ACL change, without revoking any required grant.
+        locked[2]["read"] = 1
     elif change == "masked":
         meta.masked.add("enabled")
     elif change in ("stale mask list", "native unmask missing", "owner unmask unmatched", "unmask corroborated"):
@@ -4344,7 +4368,7 @@ def test_activation_freshness_requires_applicable_user_field_authority(activatio
         locked[0]["mask"] = native[0]["mask"] = int(change != "stale mask list")
         meta.access[("mask", None)] = () if change == "native unmask missing" else (0,)
         if change == "owner unmask unmatched":
-            locked.append(dict(locked[0], read=0, write=0, if_owner=1))
+            locked.append(dict(locked[0], write=0, if_owner=1))
             native.append(dict(locked[-1]))
             locked[0]["mask"] = native[0]["mask"] = 0
     elif change == "missing definition":
@@ -4359,10 +4383,30 @@ def test_activation_freshness_requires_applicable_user_field_authority(activatio
             "malformed mask": ("mask", "0"),
         }[change]
         setattr(field, attribute, bad)
+    if change in ("unrelated elevated role", "acl drift after review"):
+        write_checks = []
+        get_levels = meta.get_permlevel_access
+
+        def observe_levels(permission, *, user):
+            if permission == "write":
+                write_checks.append(user)
+            return get_levels(permission, user=user)
+
+        monkeypatch.setattr(meta, "get_permlevel_access", observe_levels)
     doc = f.profile_documents[0] if f.profile_documents else f.get_doc("User", target)
     assert staff_creation_freshness.staff_activation_current(
         value, writer, actor, doc, {"Clinic Cashier"}, "Clinic", enabled=False,
     ) is allowed
+    if change == "unrelated elevated role":
+        assert write_checks == [actor]
+    elif change == "acl drift after review":
+        assert write_checks == []
+        native[2]["read"] = 1
+        meta.access[("read", None)] = (0, 1, 2)
+        assert staff_creation_freshness.staff_activation_current(
+            value, writer, actor, doc, {"Clinic Cashier"}, "Clinic", enabled=False,
+        ) is True
+        assert write_checks == [actor]
     assert events == []
 
 
