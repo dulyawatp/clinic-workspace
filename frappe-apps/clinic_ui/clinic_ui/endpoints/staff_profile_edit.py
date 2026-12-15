@@ -183,12 +183,20 @@ def _require_readback(proposal, doc, *, reset_tables=frozenset()):
     """Require a fresh persisted readback after saving only a nonempty proposal."""
     if not proposal.changes:
         raise _UnexpectedProfileReadback
-    version, actual = _project(doc, _UnexpectedProfileReadback)
+    observed = _project(doc, _UnexpectedProfileReadback)
+    expected = _expected_with_readback_audit(proposal, observed, _UnexpectedProfileReadback, reset_tables)
+    if observed[1] != expected:
+        raise _UnexpectedProfileReadback
+
+
+def _expected_with_readback_audit(proposal, observed, error, reset_tables):
+    """Align only native save-generated audits; keep original audits on reset tables."""
+    version, actual = observed
     expected = deepcopy(proposal._expected)
 
     def accept_fresh_audit(row, old):
         if _version(row["modified"]) != version or row["modified_by"] != proposal._actor:
-            raise _UnexpectedProfileReadback
+            raise error
         old.update(modified=row["modified"], modified_by=row["modified_by"])
 
     accept_fresh_audit(actual, expected)
@@ -196,11 +204,12 @@ def _require_readback(proposal, doc, *, reset_tables=frozenset()):
         if isinstance(rows, list) and table not in reset_tables:
             current_rows = actual.get(table)
             if not isinstance(current_rows, list) or len(current_rows) != len(rows):
-                raise _UnexpectedProfileReadback
+                raise error
             for row, old in zip(current_rows, rows):
                 accept_fresh_audit(row, old)
-    if version == proposal._version or actual != expected:
-        raise _UnexpectedProfileReadback
+    if version == proposal._version:
+        raise error
+    return expected
 
 
 def _update_profile(gateway, body, csrf):
