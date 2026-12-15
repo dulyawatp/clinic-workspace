@@ -118,6 +118,8 @@ def transaction(monkeypatch):
                     db._cursor = object()
                 if state.fault == "session during insert":
                     local.session = SimpleNamespace(user=_ACTOR, sid="sid")
+                if state.fault == "auto commit during insert":
+                    db.auto_commit_on_many_writes = 1
                 cur.rowcount = 1
             else:
                 assert sql.startswith("UPDATE") and params[3:] == state.witness
@@ -388,6 +390,63 @@ def test_readiness_override_alone_cannot_qualify_contact(transaction, monkeypatc
     assert transaction.saved == transaction.commits == 0 and transaction.rolled_back == 1
 
 
+@pytest.mark.parametrize(("flag", "allowed"), [
+    (0, True), (False, True), (0.0, False), (None, False), (True, False), (1, False), ("missing", False),
+])
+def test_writer_requires_exact_disabled_auto_commit_flag_before_database_probe(qualified, flag, allowed):
+    db = qualified.gateway.frappe.db
+    if flag == "missing":
+        del db.auto_commit_on_many_writes
+    else:
+        db.auto_commit_on_many_writes = flag
+    cursor = db._conn.cursor
+    probes = []
+
+    def observe_cursor():
+        result = cursor()
+        execute = result.execute
+
+        def observe_execute(sql, params=()):
+            if sql == "SELECT DATABASE()":
+                probes.append(sql)
+            return execute(sql, params)
+
+        result.execute = observe_execute
+        return result
+
+    db._conn.cursor = observe_cursor
+    if allowed:
+        assert edit._update_profile(qualified.gateway, _body(), "csrf")["version"] == str(_BEFORE)
+        assert probes
+    else:
+        with pytest.raises(_Denied):
+            edit._update_profile(qualified.gateway, _body(), "csrf")
+        assert probes == qualified.events == []
+
+
+def test_writer_rechecks_auto_commit_flag_after_database_probe(qualified):
+    db = qualified.gateway.frappe.db
+    cursor = db._conn.cursor
+
+    def drift_cursor():
+        result = cursor()
+        fetchall = result.fetchall
+
+        def fetch_with_drift():
+            rows = fetchall()
+            db.auto_commit_on_many_writes = 0.0
+            return rows
+
+        result.fetchall = fetch_with_drift
+        return result
+
+    db._conn.cursor = drift_cursor
+    with pytest.raises(_Denied):
+        edit._update_profile(qualified.gateway, _body(), "csrf")
+    assert db.auto_commit_on_many_writes == 0.0 and type(db.auto_commit_on_many_writes) is float
+    assert qualified.events == []
+
+
 def test_first_enrollment_and_repeat_use_contact_first_and_one_commit_per_edit(qualified):
     gateway = qualified.gateway
     result = edit._update_profile(gateway, _body(firstName="Jo"), "csrf")
@@ -445,7 +504,7 @@ def test_contact_pre_mutation_veto_has_no_writes(qualified, fault):
 
 @pytest.mark.parametrize("fault", [
     "insert", "update", "registry readback", "lost during update", "session during insert",
-    "final registry drift", "final mapping drift",
+    "final registry drift", "final mapping drift", "auto commit during insert",
 ])
 def test_contact_possible_mutation_failure_rolls_back_both_surfaces(qualified, fault):
     qualified.fault = fault
@@ -457,7 +516,7 @@ def test_contact_possible_mutation_failure_rolls_back_both_surfaces(qualified, f
     assert qualified.commits == 0 and qualified.rows == qualified.committed_rows == []
     assert qualified.witness == qualified.committed_witness == _signed([])
     assert qualified.persisted["first_name"] == qualified.pending["first_name"] == "Jane"
-    if fault in {"insert", "session during insert"}:
+    if fault in {"insert", "session during insert", "auto commit during insert"}:
         assert "update" not in qualified.events
 
 

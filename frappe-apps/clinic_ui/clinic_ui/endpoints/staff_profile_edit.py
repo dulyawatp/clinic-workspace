@@ -256,11 +256,15 @@ def _update_profile(gateway, body, csrf):
                 and gateway.site == site and frappe.conf.get("db_name") == db_name
             )
 
+        def auto_commit_disabled():
+            flag = getattr(database, "auto_commit_on_many_writes", None)
+            return flag is False or (type(flag) is int and flag == 0)
+
         def writer_current():
             return (
-                bound() and database.auto_commit_on_many_writes is False
+                bound() and auto_commit_disabled()
                 and _selected_database_matches(connection, db_name) and bound()
-                and database.auto_commit_on_many_writes is False
+                and auto_commit_disabled()
             )
 
         def clean_counter():

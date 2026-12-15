@@ -4103,11 +4103,20 @@ def profile_writer(enrolled_role_edit, monkeypatch):
     "projected role mutation",
 ])
 def test_profile_transaction_with_locked_freshness(profile_writer, monkeypatch, scenario):
+    from clinic_ui.core.staff_contact_membership import _Evidence, _Keys
+    from clinic_ui.core.staff_contact_sync import _Binding
+    from clinic_ui.runtime.staff_contact_store import _ContactStore
+
+    from .test_staff_contact_store import (
+        _INSERT, _KEY, _KEY_VERSION, _ROWS, _SCOPE, _STATUS, _UPDATE, _WITNESS, _raw_row, _signed,
+    )
+
     value, writer, initial_doc, events, _, _ = profile_writer
     f, target = value.frappe, initial_doc.name
     f.local.db, f.local.session = f.db, f.session
     f.conf, f.flags = {"db_name": "offline", "db_type": "mariadb"}, {}
     f.db._cursor, f.db._disable_transaction_control, f.db.transaction_writes = object(), 0, 0
+    f.db.auto_commit_on_many_writes = 0
     for name in ("before_commit", "after_commit", "before_rollback", "after_rollback"):
         queue = deque()
         setattr(f.db, name, SimpleNamespace(_functions=queue, add=queue.append))
@@ -4169,18 +4178,74 @@ def test_profile_transaction_with_locked_freshness(profile_writer, monkeypatch, 
         record["roles"].append(deepcopy(record["roles"][0]))
     before = deepcopy(record)
     before_raw = dict(raw)
-    loads, observations = [], []
+    loads, observations, previews, registry_rows = [], [], [], []
+    witness, savepoint = _signed([]), None
+    keys = _Keys(b"u" * 32, b"e" * 32, b"c" * 32)
+    contact = SimpleNamespace(name="contact-1", creation="contact-created", child_name="child-1",
+                              child_creation="child-created", email=target)
     execute = writer.execute
 
     def observed_sql(sql, params=()):
+        nonlocal witness
         if sql == "SELECT DATABASE()":
             writer.rows = [("offline",)]
+            return
+        statement = " ".join(sql.split())
+        if statement == _STATUS:
+            writer.rows = [(int(savepoint is not None), 0)]
+            return
+        if statement == _WITNESS + " FOR UPDATE":
+            assert params == (_SCOPE,)
+            writer.rows = [witness]
+            return
+        if statement == _ROWS + " FOR UPDATE":
+            assert params == (_SCOPE, 1025)
+            writer.rows = list(registry_rows)
+            return
+        if statement == _INSERT:
+            assert not registry_rows and savepoint is not None
+            registry_rows.append(params)
+            writer.rowcount = 1
+            return
+        if statement == _UPDATE:
+            assert params[3:] == witness and savepoint is not None
+            witness = (*witness[:3], *params[:3])
+            writer.rowcount = 1
             return
         if "FROM `tabUser`" in sql and params == (target,):
             observations.append(raw["modified"])
         execute(sql, params)
 
     writer.execute = observed_sql
+
+    def create_savepoint(name):
+        nonlocal savepoint
+        assert savepoint is None
+        savepoint = name
+        events.append("savepoint")
+
+    def release_savepoint(statement):
+        nonlocal savepoint
+        assert savepoint is not None and statement == f"RELEASE SAVEPOINT {savepoint}"
+        savepoint = None
+        events.append(statement)
+
+    def read_mapping(identity):
+        assert identity == (record["name"], record["creation"], record["email"])
+        return keys, _Evidence(
+            _Binding(record["name"], record["creation"], contact.name, contact.creation),
+            record["email"], contact.email, contact.child_name, contact.child_creation,
+        )
+
+    def contact_provider(identity, *, connection, cursor, scope):
+        assert len(previews) == 1 and not loads and savepoint is not None
+        assert connection is writer and cursor is f.db._cursor and scope[2] == "Clinic"
+        events.append("contact ranges locked")
+        store = _ContactStore(writer, scope=_SCOPE, key_version=_KEY_VERSION, key=_KEY, continuity=True)
+        return store, read_mapping(identity), read_mapping
+
+    monkeypatch.setattr(value, "_staff_profile_contact_provider", contact_provider)
+    f.db.savepoint, f.db.sql = create_savepoint, release_savepoint
     if scenario == "role drift before":
         writer.grants[target][0]["role"] = "Clinic Reception"
 
@@ -4190,17 +4255,23 @@ def test_profile_transaction_with_locked_freshness(profile_writer, monkeypatch, 
         doc = get_doc(doctype, name, **kwargs)
         if (doctype, name) != ("User", target):
             return doc
-        assert kwargs == {"for_update": True}
+        assert kwargs in ({"for_update": False}, {"for_update": True})
         doc.meta = meta
         doc.get_permlevel_access = lambda permission="write": meta.get_permlevel_access(permission)
         doc.flags = {}
         doc.roles = deepcopy(doc.roles)
+        if not kwargs["for_update"]:
+            previews.append(doc)
+            return doc
+        assert len(previews) == 1 and doc is not previews[0]
         if scenario == "baseline audit drift" and loads:
             doc.roles[0].modified_by = "different@example.test"
         loads.append(doc)
 
         def save():
             events.append("profile save")
+            assert savepoint is not None
+            f.db.transaction_writes += 1
             record.update(first_name=doc.first_name, last_name=doc.last_name,
                           full_name=f"{doc.first_name} {doc.last_name}",
                           modified="target-v2", modified_by=f.session.user)
@@ -4229,13 +4300,19 @@ def test_profile_transaction_with_locked_freshness(profile_writer, monkeypatch, 
         return doc
 
     def rollback():
+        nonlocal witness, savepoint
         events.append("rollback")
         record.update(before)
         raw.update(before_raw)
+        registry_rows.clear()
+        witness, savepoint = _signed([]), None
+        f.db.transaction_writes = 0
         f.db.after_rollback._functions.popleft()()
 
     def commit():
         events.append("commit")
+        assert savepoint is None
+        f.db.transaction_writes = 0
         f.db.after_commit._functions.popleft()()
 
     f.get_doc, f.db.rollback, f.db.commit = load, rollback, commit
@@ -4273,6 +4350,8 @@ def test_profile_transaction_with_locked_freshness(profile_writer, monkeypatch, 
             assert "target-v2" in observations
     if scenario in {"save", "writable roles"}:
         assert events[-1] == "commit"
+        row = _raw_row(*read_mapping((target, before["creation"], target)))
+        assert registry_rows == [row] and witness == _signed([row], generation=5)
         assert record["first_name"] == "Jo" and record["roles"][0].role == "Clinic Cashier"
         assert record["defaults"][0].modified == record["modified"] == "target-v2"
         assert record["defaults"][0].modified_by == f.session.user
@@ -4282,6 +4361,7 @@ def test_profile_transaction_with_locked_freshness(profile_writer, monkeypatch, 
     else:
         assert "commit" not in events and events[-1] == "rollback"
         assert record == before
+        assert registry_rows == [] and witness == _signed([])
 
 
 @pytest.mark.parametrize(("change", "allowed"), [
