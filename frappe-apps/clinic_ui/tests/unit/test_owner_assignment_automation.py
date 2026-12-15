@@ -47,7 +47,7 @@ class RuleConnection:
             if " AS `linked_scope`" in sql:
                 keys = {key.casefold() for key in params}
                 self.rows = [
-                    (*row, int(self.collation_aliases.get(row[2], row[2]).casefold() in keys))
+                    (*row, int(row[2] is not None and self.collation_aliases.get(row[2], row[2]).casefold() in keys))
                     for row in self.rows
                 ]
         else:
@@ -237,6 +237,10 @@ def test_dispatcher_pins_are_lowercase_sha256():
 CachedValue = namedtuple("CachedValue", "value expiry size")
 
 
+class StockCacheRow(dict):
+    __getattr__ = dict.get
+
+
 class RawRuleCache:
     def __init__(self):
         self.values = {}
@@ -279,6 +283,7 @@ def linked_runtime(runtime, monkeypatch):
     runtime.frappe.cache = raw
     runtime.frappe.local = SimpleNamespace(cache={})
     runtime.frappe.session = SimpleNamespace(user="staff@example.test", sid="test-session")
+    runtime.frappe._dict = StockCacheRow
     wrapper = SimpleNamespace(RedisWrapper=RawRuleCache, ClientCache=WorkerCache, CachedValue=CachedValue)
     monkeypatch.setattr(runtime.policy.importlib, "import_module", lambda name: wrapper)
     runtime.linked_safe = lambda: runtime.policy.configured_linked_creation_automation_safe(
@@ -319,6 +324,61 @@ def test_linked_allows_unrelated_stock_frappe_dict_entry(linked_runtime):
         "656e74948c065375626d69749475680462612e"
     )
     assert r.linked_safe()
+
+
+@pytest.mark.parametrize("trigger,scope,expected", [
+    ("Scheduled", None, True),
+    ("Custom Event", None, True),
+    ("Manual", "", True),
+    ("Date Based", None, False),
+    ("Doc Created", None, False),
+    ("Unknown", None, False),
+])
+def test_linked_only_allows_unscoped_flows_proven_unrelated(linked_runtime, trigger, scope, expected):
+    r = linked_runtime
+    r.cn.snapshot["tabAutomation Flow"] = [("rule", 1, scope, trigger)]
+    assert r.linked_safe() is expected
+
+
+@pytest.mark.parametrize("scope,method", [
+    ("Has Role", "before_naming"),
+    ("Contact Email", "autoname"),
+    ("Contact Phone", "before_naming"),
+    ("Notification Type Preference", "before_naming"),
+])
+def test_linked_denies_child_naming_notification_rows(linked_runtime, scope, method):
+    r = linked_runtime
+    r.cn.snapshot["tabNotification"] = [("retained-child-rule", 1, scope, "Method", method)]
+    assert not r.linked_safe()
+
+
+@pytest.mark.parametrize("scope,method,expected", [
+    ("Has Role", "before_naming", False),
+    ("Contact Email", "autoname", False),
+    ("Contact Email", "on_submit", True),
+    ("Contact Phone", "on_update", True),
+])
+def test_linked_checks_child_naming_notifications_without_claiming_child_save(linked_runtime, scope, method, expected):
+    r = linked_runtime
+    r.frappe.local.cache[r.raw.make_key(f"notifications::{scope}")] = [
+        StockCacheRow(name="retained-child-rule", event="Method", method=method),
+    ]
+    assert r.linked_safe() is expected
+
+
+@pytest.mark.parametrize("key,row,expected", [
+    ("notifications::User", dict(name="old", event="Submit", method=None), False),
+    ("notifications::User", StockCacheRow(name="old", event="Submit", method=None), True),
+    ("automations::User", dict(name="old", trigger_type="Doc Submitted"), False),
+    ("automations::User", StockCacheRow(name="old", trigger_type="Scheduled"), False),
+    ("automations::User", StockCacheRow(name="old", trigger_type="Custom Event"), False),
+    ("automations::User", StockCacheRow(name="old", trigger_type="Date Based"), False),
+    ("automations::User", StockCacheRow(name="old", trigger_type="Doc Submitted"), True),
+])
+def test_linked_requires_native_dispatch_shape_for_nonapplicable_cache_rows(linked_runtime, key, row, expected):
+    r = linked_runtime
+    r.worker.cache[r.raw.make_key(key)] = CachedValue([row], monotonic() + 600, 128)
+    assert r.linked_safe() is expected
 
 
 @pytest.mark.parametrize("table,row", [

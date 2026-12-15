@@ -20,6 +20,7 @@ from clinic_ui.runtime.owner_assignment_site_policy import _hook_graph
 from clinic_ui.runtime.staff_creation_freshness import (
     _DiscardCacheDisassembly,
     _link_writer_matches,
+    _UserPermissionCacheDict,
     _UserPermissionCacheUnpickler,
 )
 
@@ -33,6 +34,13 @@ _SCOPES = ("User", *_NESTED)
 _SCOPE_KEYS = {name.casefold() for name in _SCOPES} | {"*", "all"}
 _LINKED_SCOPES = (*_SCOPES, "Healthcare Practitioner", "User Permission", "Contact")
 _LINKED_SCOPE_KEYS = {name.casefold() for name in _LINKED_SCOPES}
+# Tables of stock User, Notification Settings and Contact inserts.
+_LINKED_NAMING_SCOPES = (
+    "Has Role", "User Email", "Block Module", "DefaultValue", "User Social Login",
+    "User Role Profile", "User Session Display", "Notification Subscribed Document",
+    "Notification Type Preference", "Dynamic Link", "Contact Email", "Contact Phone",
+)
+_LINKED_NAMING_KEYS = {name.casefold() for name in _LINKED_NAMING_SCOPES}
 _WILDCARDS = ("*", "All", "all")
 _DOCTYPE_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_ -]{1,60}")
 _CACHE_BYTE_CAP = 1024 * 1024
@@ -70,7 +78,8 @@ _RULES = {
     "tabAutomation Flow": (1, ("enabled", "document_type", "trigger_type")),
 }
 _SAVE_METHODS = {"before_validate", "validate", "before_save", "on_update", "on_change"}
-_INSERT_METHODS = {"before_insert", "after_insert", "autoname", "before_naming"}
+_NAMING_METHODS = {"autoname", "before_naming"}
+_INSERT_METHODS = {"before_insert", "after_insert"} | _NAMING_METHODS
 _OTHER_LIFECYCLE_METHODS = {
     "before_submit", "on_submit", "before_cancel", "on_cancel", "on_trash", "after_delete",
     "before_rename", "after_rename", "before_discard", "on_discard", "before_print",
@@ -93,10 +102,12 @@ _NOTIFICATION_EVENTS = {
     "New", "Save", "Submit", "Cancel", "Days After", "Days Before",
     "Minutes After", "Minutes Before", "Value Change", "Method", "Custom",
 }
-_FLOW_TYPES = {
+_FLOW_DOC_TYPES = {
     "Doc Created", "Doc Updated", "Field Value Changed", "Doc Deleted",
-    "Doc Submitted", "Doc Cancelled", "Date Based", "Scheduled", "Custom Event", "Manual",
+    "Doc Submitted", "Doc Cancelled",
 }
+_FLOW_UNSCOPED_TYPES = {"Scheduled", "Custom Event", "Manual"}
+_FLOW_TYPES = _FLOW_DOC_TYPES | _FLOW_UNSCOPED_TYPES | {"Date Based"}
 
 
 def _pinned_runtime(frappe, *, doctype="User"):
@@ -171,6 +182,15 @@ def _linked_event_applies(table, scope, event, method=None):
             or (inserts and event in {"Before Insert", "After Insert"})
         )
     if table == "tabNotification":
+        if scope.casefold() in _LINKED_NAMING_KEYS:
+            # Child naming invokes notifications even though normal rule
+            # validation disallows child Method rules.
+            return event not in _NOTIFICATION_EVENTS or (
+                event == "Method" and (
+                    method in _NAMING_METHODS
+                    or method not in _SAVE_METHODS | _INSERT_METHODS | _OTHER_LIFECYCLE_METHODS
+                )
+            )
         if event == "Method":
             return (
                 method in _SAVE_METHODS or (inserts and method in _INSERT_METHODS)
@@ -209,6 +229,10 @@ def _safe_rows(table, rows, *, linked=False):
             if detail[0] not in {"Scheduler Event", "API", "Workflow Task"}:
                 return False
             continue
+        if linked and table == "tabAutomation Flow" and scope in (None, ""):
+            if detail[0] in _FLOW_UNSCOPED_TYPES:
+                continue
+            return False
         if not _text(scope) or scope.casefold() in {"*", "all"}:
             return False
         if linked and not _DOCTYPE_NAME.fullmatch(scope):
@@ -224,7 +248,10 @@ def _safe_rows(table, rows, *, linked=False):
         if table == "tabAutomation Flow" and detail[0] not in _FLOW_TYPES:
             return False
         if linked:
-            if not matches_native_scope and scope.casefold() not in _LINKED_SCOPE_KEYS:
+            scoped = scope.casefold() in _LINKED_SCOPE_KEYS or (
+                table == "tabNotification" and scope.casefold() in _LINKED_NAMING_KEYS
+            )
+            if not matches_native_scope and not scoped:
                 continue
             applies = _linked_event_applies
         elif scope.casefold() not in _SCOPE_KEYS:
@@ -366,8 +393,11 @@ def configured_user_automation_safe(frappe, connection) -> bool:
 
 
 def _linked_snapshot_safe(cursor):
-    slots = ", ".join("%s" for _ in _LINKED_SCOPES)
     for table, (_, fields) in _RULES.items():
+        scopes = _LINKED_SCOPES
+        if table == "tabNotification":
+            scopes = (*scopes, *_LINKED_NAMING_SCOPES)
+        slots = ", ".join("%s" for _ in scopes)
         columns = ("name", *fields)
         if not _schema_matches(cursor, table, columns):
             return False
@@ -376,7 +406,7 @@ def _linked_snapshot_safe(cursor):
         cursor.execute(
             f"SELECT {projection}, COALESCE(`{fields[1]}` IN ({slots}), 0) AS `linked_scope` "
             f"FROM `{table}` FORCE INDEX (PRIMARY) ORDER BY `name` LIMIT {_RULE_CAP + 1}",
-            _LINKED_SCOPES,
+            scopes,
         )
         if not _safe_rows(table, cursor.fetchall(), linked=True):
             return False
@@ -447,14 +477,15 @@ def _linked_global_cache_safe(key, value):
     return True
 
 
-def _linked_scoped_entries_safe(table, scope, entries):
+def _linked_scoped_entries_safe(table, scope, entries, row_type):
     if not isinstance(entries, (list, tuple)) or len(entries) > _RULE_CAP:
         return False
     if table is None or scope in _WILDCARDS:
         return not entries
     field = "event" if table == "tabNotification" else "trigger_type"
     return all(
-        isinstance(entry, dict) and _text(entry.get("name"))
+        type(entry) is row_type and _text(entry.get("name"))
+        and (table != "tabAutomation Flow" or entry.get(field) in _FLOW_DOC_TYPES)
         and not _linked_event_applies(table, scope, entry.get(field), entry.get("method"))
         for entry in entries
     )
@@ -481,16 +512,22 @@ def _linked_caches_safe(frappe):
             ):
                 raise ValueError("unrecognized automation worker cache entry")
             if cached.expiry > monotonic() and cached.value is not None:
-                yield cached.value
+                yield cached.value, frappe._dict
         if request.get(wire) is not None:
-            yield request[wire]
+            yield request[wire], frappe._dict
         # Raw reads surface transport failures and don't fill local caches.
         raw = client.execute_command("GETRANGE", wire, 0, _CACHE_BYTE_CAP)
         if raw != b"" or client.execute_command("EXISTS", wire) != 0:
-            yield _decode_linked_cache(raw)
+            yield _decode_linked_cache(raw), _UserPermissionCacheDict
 
     for key in ("server_script_map", "webhooks"):
-        if not all(_linked_global_cache_safe(key, value) for value in observations(key)):
+        if not all(_linked_global_cache_safe(key, value) for value, _ in observations(key)):
+            return False
+    for scope in _LINKED_NAMING_SCOPES:
+        if not all(
+            _linked_scoped_entries_safe("tabNotification", scope, value, row_type)
+            for value, row_type in observations(f"notifications::{scope}")
+        ):
             return False
     workflow_key = cache.make_key("workflow")
     local_workflow = request.get(workflow_key, {})
@@ -513,7 +550,10 @@ def _linked_caches_safe(frappe):
             ("tabNotification", f"notifications::{scope}"),
             ("tabAutomation Flow", f"automations::{scope}"),
         ):
-            if not all(_linked_scoped_entries_safe(table, scope, value) for value in observations(key)):
+            if not all(
+                _linked_scoped_entries_safe(table, scope, value, row_type)
+                for value, row_type in observations(key)
+            ):
                 return False
     return (
         frappe.cache is cache and frappe.client_cache is worker and worker.healthy is True
