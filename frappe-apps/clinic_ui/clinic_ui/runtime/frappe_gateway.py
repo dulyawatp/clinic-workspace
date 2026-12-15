@@ -3986,10 +3986,16 @@ class Gateway(OwnerAssignmentGatewayMixin):
         except Exception:
             return False
 
-    def staff_user_target(self, user, actor, role_map):
+    def staff_user_target(self, user, actor, role_map, *, doc=None):
         """Check existing staff-target protections without borrowing role-write authority."""
         try:
             if user == actor or user in ("Administrator", "Guest"):
+                return False
+            exact = doc is not None
+            if exact and (
+                doc.doctype != "User" or doc.name != user or doc.email != user
+                or actor != self.frappe.session.user
+            ):
                 return False
             meta = self.frappe.get_meta("User")
             if not self._fields_readable(
@@ -4001,9 +4007,15 @@ class Gateway(OwnerAssignmentGatewayMixin):
                 self.frappe.get_meta("User Social Login"), ("provider",), parenttype="User"
             ):
                 return False
-            doc = self.frappe.get_doc("User", user)
-            doc.check_permission("read")
-            doc.check_permission("write")
+            if not exact:
+                doc = self.frappe.get_doc("User", user)
+            for permission in ("read", "write"):
+                doc.check_permission(permission)
+                if exact and self.frappe.has_permission(
+                    "User", ptype=permission, user=actor, doc=doc,
+                    ignore_share_permissions=True, print_logs=False,
+                ) is not True:
+                    return False
             roles = [row.role for row in doc.roles or ()]
             if (
                 doc.name != user or doc.enabled != 1 or doc.user_type != "System User"
@@ -4017,6 +4029,11 @@ class Gateway(OwnerAssignmentGatewayMixin):
                 or any(set(roles).intersection(role_map.get(code, ())) for code in ("MGR", "ADM"))
             ):
                 return False
+            if exact:
+                from clinic_ui.core.owner_clinic_role_assignment import PROTECTED_ROLE_NAMES
+
+                if set(roles).intersection(PROTECTED_ROLE_NAMES) or not self.staff_role_edit_effects_safe(roles):
+                    return False
             return self.owner_roles_keep_desk(roles)
         except Exception:
             return False

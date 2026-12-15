@@ -295,14 +295,14 @@ def _level_zero_write_potential(frappe, doctype, actor):
         return False
 
 
-def staff_allowed(gateway, action: str, *, target=None, fields=(), roles=()) -> bool:
+def staff_allowed(gateway, action: str, *, target=None, fields=(), roles=(), target_doc=None) -> bool:
     """Authorize discovery or a specifically evidenced native operation."""
     if action not in {"list", "create", "edit", "roles", "activation", "reset",
                       "practitioner", "schedule"}:
         return False
     # No verified, separate reset/activation grant exists; role changes are
     # intentionally not a generic User/Has Role write capability.
-    if action in {"roles", "activation", "reset"}:
+    if action in {"roles", "activation", "reset"} or (target_doc is not None and action != "edit"):
         return False
     try:
         frappe = gateway.frappe
@@ -368,12 +368,14 @@ def staff_allowed(gateway, action: str, *, target=None, fields=(), roles=()) -> 
                 return False
             if not frappe.has_permission("User", ptype="write", user=actor):
                 return False
-            if not frappe.has_permission("User", ptype="write", user=actor, doc=target):
+            if target_doc is None and not frappe.has_permission(
+                "User", ptype="write", user=actor, doc=target
+            ):
                 return False
             role_map = gateway._staff_role_map()
             if role_map is None:
                 return False
-            if not gateway.staff_user_target(target, actor, role_map):
+            if not gateway.staff_user_target(target, actor, role_map, doc=target_doc):
                 return False
             return gateway._staff_fields_authorized(
                 "User", "write", fields, user=actor

@@ -188,6 +188,65 @@ def role_options(gateway, user_id):
         gateway.deny()
 
 
+def profile_options(gateway, user_id):
+    """Read only the exact editable identity for an already selected workspace."""
+    from datetime import datetime
+
+    from clinic_ui.core.text import is_valid_text, is_wire_safe_text
+
+    production = production_read.authorize_if_selected(
+        gateway, SUPPORTED_ROLE_CODES, strict_selection=True,
+    )
+    if production is None or not is_wire_safe_text(user_id, 140):
+        gateway.deny()
+    _, view, _ = production
+    fields = ("first_name", "last_name")
+    result = {}
+
+    def same_session():
+        session = gateway.frappe.session
+        return session.user == view.user and session.sid == view.sid
+
+    def read():
+        if not staff_access.role_actor_allowed(gateway, view) or user_id in (
+            view.user, "Administrator", "Guest",
+        ) or not same_session():
+            return False
+        frappe = gateway.frappe
+        doc = frappe.get_doc("User", user_id)
+        if doc is None or not same_session() or not staff_access.staff_allowed(
+            gateway, "edit", target=user_id, fields=fields, target_doc=doc,
+        ):
+            return False
+        meta = frappe.get_meta("User")
+        if not same_session() or not gateway._fields_readable(meta, fields):
+            return False
+        # Standard modified is readable with the exact document, like role_options.
+        # Respect stricter native field controls if metadata defines or masks it.
+        if any(field.fieldname == "modified" for field in meta.get_masked_fields() or ()):
+            return False
+        if meta.has_field("modified") and not gateway._fields_readable(meta, ("modified",)):
+            return False
+        first_name, last_name = doc.first_name, getattr(doc, "last_name", None)
+        modified = doc.modified
+        if isinstance(modified, datetime):
+            modified = str(modified)
+        if (
+            not is_valid_text(first_name, 140)
+            or (last_name not in (None, "") and not is_valid_text(last_name, 140))
+            or not is_wire_safe_text(modified, 64)
+            or not same_session()
+            or doc.doctype != "User" or doc.name != user_id or doc.email != user_id
+        ):
+            return False
+        result.update(userId=doc.name, firstName=first_name, lastName=last_name or "", version=modified)
+        return True
+
+    if not staff_access.safe_discovery_probe(gateway, read):
+        gateway.deny()
+    return result
+
+
 def update_roles(gateway, body, csrf):
     from clinic_ui.core.text import is_valid_text
 

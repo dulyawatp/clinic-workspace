@@ -3069,6 +3069,190 @@ def test_staff_edit_reuses_real_target_guards_and_requires_target_document_write
     assert not staff_allowed(value, "edit", target=actor, fields=("first_name",))
 
 
+@pytest.fixture
+def profile_read(enrolled_role_edit):
+    value, _, events, body = enrolled_role_edit
+    f = value.frappe
+    target = body["userId"]
+    value._site_config.pop("clinic_ui_owner_role_edit_enabled")
+    f.meta["User"].access[("write", None)] = (0,)
+    grant(f, "User", "write")
+    record = f.documents[("User", target)]
+    record.update(first_name="ชื่อ", last_name="Surname")
+    return value, target, record, events
+
+
+@pytest.mark.parametrize("surname", ["Surname", None])
+def test_profile_options_exact_projection_without_list_or_role_write(profile_read, surname):
+    value, target, record, events = profile_read
+    f = value.frappe
+    record["last_name"] = surname
+    fetched, checked = [], []
+    get_doc, has_permission = f.get_doc, f.has_permission
+
+    def fetch(doctype, name, **kwargs):
+        doc = get_doc(doctype, name, **kwargs)
+        if doctype == "User":
+            assert name == target and not kwargs
+            fetched.append(doc)
+        return doc
+
+    def check(doctype, ptype="read", doc=None, **kwargs):
+        if doctype == "User" and "ignore_share_permissions" in kwargs:
+            assert kwargs["user"] == f.session.user and kwargs["ignore_share_permissions"] is True
+            assert doc is fetched[0]
+            checked.append(ptype)
+        return has_permission(doctype, ptype, doc=doc, **kwargs)
+
+    f.get_doc, f.has_permission = fetch, check
+    assert not staff_allowed(value, "list", fields=DIRECTORY_FIELDS)
+    assert ("Has Role", "write", None, "User") not in f.permission_rows
+    assert owner_staff.profile_options(value, target) == {
+        "userId": target, "firstName": "ชื่อ", "lastName": surname or "", "version": "target-v1",
+    }
+    assert len(fetched) == 1
+    assert set(checked) == {"read", "write"}
+    assert events == []
+
+
+@pytest.mark.parametrize("issue", [
+    "name_read", "surname_write", "name_mask", "version_mask", "child_read",
+    "exact_read", "exact_write", "shared_only", "unknown", "self", "builtin",
+    "alias", "email_alias", "wrong_doctype", "profile", "protected", "role_effect",
+    "malformed_name", "malformed_surname", "malformed_version",
+    "missing_actor", "missing_sid", "company", "workspace", "legacy",
+    "changed_sid", "changed_actor",
+])
+def test_profile_options_denies_without_disclosing_target(profile_read, issue):
+    value, target, record, events = profile_read
+    f = value.frappe
+    meta = f.meta["User"]
+    if issue == "name_read":
+        meta.fields["first_name"].permlevel = 2
+    elif issue == "surname_write":
+        meta.fields["last_name"].permlevel = 1
+    elif issue == "name_mask":
+        meta.masked.add("first_name")
+    elif issue == "version_mask":
+        meta.masked.add("modified")
+    elif issue == "child_read":
+        f.meta["Has Role"].fields["role"].permlevel = 2
+    elif issue in {"exact_read", "exact_write"}:
+        f.permission_rows.remove(("User", issue.split("_")[1], target, None))
+    elif issue == "shared_only":
+        native_permission = f.has_permission
+
+        def check(doctype, ptype="read", doc=None, **kwargs):
+            if doctype == "User" and getattr(doc, "name", None) == target:
+                if kwargs.get("ignore_share_permissions"):
+                    return False
+            return native_permission(doctype, ptype, doc=doc, **kwargs)
+
+        f.has_permission = check
+    elif issue == "unknown":
+        target = "unknown@example.test"
+    elif issue == "self":
+        target = f.session.user
+    elif issue == "builtin":
+        target = "Administrator"
+    elif issue == "alias":
+        record["name"] = target.upper()
+    elif issue == "email_alias":
+        record["email"] = target.upper()
+    elif issue == "wrong_doctype":
+        get_doc = f.get_doc
+
+        def fetch(doctype, name, **kwargs):
+            doc = get_doc(doctype, name, **kwargs)
+            if doctype == "User":
+                doc.doctype = "Contact"
+            return doc
+
+        f.get_doc = fetch
+    elif issue == "profile":
+        record["role_profiles"] = [SimpleNamespace(role_profile="Managed")]
+    elif issue == "protected":
+        record["roles"].append(SimpleNamespace(role="Owner"))
+        f.documents[("Role", "Owner")] = {"name": "Owner", "disabled": 0, "desk_access": 1}
+        grant(f, "Role", "read", doc="Owner")
+    elif issue == "role_effect":
+        f.meta["User"].permissions.append({"role": "Clinic Cashier", "write": 1})
+    elif issue == "malformed_name":
+        record["first_name"] = ["Not a name"]
+    elif issue == "malformed_surname":
+        record["last_name"] = 7
+    elif issue == "malformed_version":
+        record["modified"] = None
+    elif issue == "missing_actor":
+        f.accounts.pop(f.session.user)
+    elif issue == "missing_sid":
+        f.session.sid = ""
+    elif issue == "company":
+        f.db.count = lambda doctype, filters: 2
+    elif issue == "workspace":
+        f.local.request.headers.pop("X-Clinic-Workspace")
+    elif issue == "legacy":
+        value._site_config.pop("clinic_ui_production_read_enabled")
+    elif issue in {"changed_sid", "changed_actor"}:
+        native_permission = f.has_permission
+
+        def check(doctype, ptype="read", doc=None, **kwargs):
+            allowed = native_permission(doctype, ptype, doc=doc, **kwargs)
+            if doctype == "Role" and ptype == "read":
+                if issue == "changed_sid":
+                    f.session.sid = "replacement-session"
+                else:
+                    f.session.user = "replacement@example.test"
+            return allowed
+
+        f.has_permission = check
+
+    with pytest.raises(PermissionError):
+        owner_staff.profile_options(value, target)
+    assert events == []
+
+
+@pytest.mark.parametrize("bad_id", [None, 17, "", "x" * 141, " peer", "peer\x00", "peer\u200b"])
+def test_profile_options_rejects_malformed_id_without_user_lookup(profile_read, bad_id):
+    value, _, _, events = profile_read
+    f = value.frappe
+    user_reads = []
+    get_doc = f.get_doc
+
+    def fetch(doctype, name, **kwargs):
+        if doctype == "User":
+            user_reads.append(name)
+        return get_doc(doctype, name, **kwargs)
+
+    f.get_doc = fetch
+    with pytest.raises(PermissionError):
+        owner_staff.profile_options(value, bad_id)
+    assert user_reads == []
+    assert events == []
+
+
+def test_profile_options_stays_internal(profile_read, monkeypatch):
+    value, _, _, _ = profile_read
+    f = value.frappe
+    whitelisted = []
+
+    def whitelist(**options):
+        def register(fn):
+            whitelisted.append(fn.__name__)
+            return fn
+        return register
+
+    f.whitelist = whitelist
+    monkeypatch.setitem(sys.modules, "frappe", f)
+    for module in ("clinic_ui.api.patients", "clinic_ui.api.owner_staff"):
+        monkeypatch.setitem(sys.modules, module, None)
+        sys.modules.pop(module)
+    rpc = importlib.import_module("clinic_ui.api.owner_staff")
+    assert not hasattr(rpc, "profile_options")
+    assert "profile_options" not in whitelisted
+    assert "role_options" in whitelisted
+
+
 def test_fresh_role_revocation_denies_while_account_remains_enabled():
     value = gateway()
     grant(value.frappe, "User", "create")
