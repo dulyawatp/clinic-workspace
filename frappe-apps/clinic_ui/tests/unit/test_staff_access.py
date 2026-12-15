@@ -86,7 +86,7 @@ class Meta:
     def get_table_fields(self, include_computed=False):
         return [
             self.get_field(name) for name in self.fields
-            if self.get_field(name).fieldtype == "Table"
+            if self.get_field(name).fieldtype in ("Table", "Table MultiSelect")
             or (include_computed and self.get_field(name).fieldtype == "Computed Table")
         ]
 
@@ -3519,7 +3519,7 @@ def test_profile_transaction_with_locked_freshness(profile_writer, monkeypatch, 
         user_emails=SimpleNamespace(fieldname="user_emails", fieldtype="Table", permlevel=1, options="User Email"),
         social_logins=SimpleNamespace(fieldname="social_logins", fieldtype="Table", permlevel=0,
                                       options="User Social Login"),
-        role_profiles=SimpleNamespace(fieldname="role_profiles", fieldtype="Table", permlevel=1,
+        role_profiles=SimpleNamespace(fieldname="role_profiles", fieldtype="Table MultiSelect", permlevel=1,
                                        options="User Role Profile"),
     )
     meta.access[("read", None)] = (0, 1)
