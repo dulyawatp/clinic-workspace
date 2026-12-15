@@ -169,7 +169,7 @@ def role_options(gateway, user_id):
     if not isinstance(user_id, str) or not user_id or len(user_id) > 140:
         return gateway.respond_write(422, {"code": "VALIDATION"})
     try:
-        doc, roles = gateway.owner_role_target(user_id, view.user, settings.as_role_map())
+        doc, roles = gateway.staff_role_edit_target(user_id, view.user, settings.as_role_map())
         return {
             "userId": doc.name,
             "version": str(doc.modified),

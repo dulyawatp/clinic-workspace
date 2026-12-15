@@ -27,6 +27,7 @@ from dataclasses import dataclass
 from datetime import date as _date, datetime as _datetime
 from decimal import Decimal, InvalidOperation
 from clinic_ui.endpoints.linked_encounter import LinkedEncounterError
+from clinic_ui.runtime.staff_creation_freshness import STAFF_ADMIN_PARENTS, STAFF_ADMIN_RIGHTS
 
 from clinic_ui.core import (
     admin_contract,
@@ -744,7 +745,7 @@ class Gateway(OwnerAssignmentGatewayMixin):
             ):
                 self.deny()
             self.frappe.db.savepoint("clinic_staff_role_edit")
-            doc, before = self.owner_role_target(user, actor, role_map, lock=True)
+            doc, before = self.staff_role_edit_target(user, actor, role_map, lock=True)
             if str(doc.modified) != version:
                 self.rollback()
                 return self.respond_write(409, {"code": "STALE_VERSION"})
@@ -761,7 +762,9 @@ class Gateway(OwnerAssignmentGatewayMixin):
             self.refresh_site_config()
             if not reauthorize() or single_company(self) != company:
                 self.deny()
-            current, roles = self.owner_role_target(user, actor, role_map, lock=True)
+            # Target and catalog were reauthorized after fencing the exact
+            # Role rows and shares. Native shared Read remains valid.
+            current, roles = self.staff_role_edit_target(user, actor, role_map, lock=True)
             other_fields = self._staff_role_other_fields(current)
             if (
                 str(current.modified) != version or set(roles) != before
@@ -11760,7 +11763,7 @@ class Gateway(OwnerAssignmentGatewayMixin):
         except write_fence.FenceError as exc:
             raise patient_write.WriteUncertain() from exc
 
-    def owner_role_choices(self, role_map, create=False):
+    def owner_role_choices(self, role_map, create=False, *, effective_edit=False):
         """Return explicitly approved staff roles, or None on any drift."""
         from clinic_ui.runtime.staff_creation_freshness import staff_role_catalog_impersonation_safe
 
@@ -11806,7 +11809,8 @@ class Gateway(OwnerAssignmentGatewayMixin):
                         or getattr(role_doc, "desk_access", None) != 1
                     ):
                         return None
-                    for doctype in ("DocPerm", "Custom DocPerm"):
+                    permission_tables = () if effective_edit and not create else ("DocPerm", "Custom DocPerm")
+                    for doctype in permission_tables:
                         targets = ("User", "Role", "Role Profile", "User Permission",
                                    "DocPerm", "Custom DocPerm", "Server Script")
                         if create:
@@ -12164,6 +12168,12 @@ class Gateway(OwnerAssignmentGatewayMixin):
             raise ValueError("protected user")
         if not self.owner_roles_keep_desk(roles):
             raise ValueError("unsupported role state")
+        return doc, roles
+
+    def staff_role_edit_target(self, user, actor, role_map, *, lock=False):
+        doc, roles = self.owner_role_target(user, actor, role_map, lock=lock)
+        if not self._staff_directory_roles_safe(roles):
+            raise ValueError("protected target role effects")
         return doc, roles
 
     def owner_roles_keep_desk(self, roles):
@@ -12524,17 +12534,6 @@ class Gateway(OwnerAssignmentGatewayMixin):
         """Classify native role effects without treating role names as authority."""
         from clinic_ui.core import owner_clinic_role_assignment as assignment
 
-        protected_doctypes = {
-            "User", "Role", "Role Profile", "User Permission", "DocPerm",
-            "Custom DocPerm", "Server Script", "System Settings", "Customize Form",
-            "Property Setter", "Custom Field", "Client Script", "Web Form",
-            "DocType", "Module Def", "Installed Application",
-            "Workspace", "Dock", "Custom Sidebar", "Custom Workspace", "Custom HTML Block",
-        }
-        administrative = {
-            "write", "create", "delete", "share", "import", "submit", "cancel",
-            "amend", "set_user_permissions",
-        }
         cache = {} if cache is None else cache
         bounded = budget is not None
         budget = [0, 0] if budget is None else budget
@@ -12608,7 +12607,7 @@ class Gateway(OwnerAssignmentGatewayMixin):
                             if flag not in rights:
                                 return False
                             grants.add(flag)
-                    restricted = grants.intersection(administrative)
+                    restricted = grants.intersection(STAFF_ADMIN_RIGHTS)
                     # These are the pinned stock Desk User personal-navigation
                     # grants; shared navigation remains gated by Workspace Manager.
                     if role == "Desk User" and automatic and values.get("permlevel", 0) == 0:
@@ -12622,7 +12621,7 @@ class Gateway(OwnerAssignmentGatewayMixin):
                         }
                         restricted = restricted.difference(personal.get(doctype, set()))
                     if "impersonate" in grants or (
-                        doctype in protected_doctypes and restricted
+                        doctype in STAFF_ADMIN_PARENTS and restricted
                     ):
                         return False
                 cache[role] = True

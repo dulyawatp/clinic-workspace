@@ -114,13 +114,13 @@ class FakeFrappe:
             get_all_perms=lambda role: (
                 [{"role": role, "parent": "Company", "read": 1},
                  {"role": role, "parent": "Sales Invoice", "read": 1}]
-                if role == "Clinic Cashier" else []
+                if role == "Clinic Cashier" else [{"role": role, "parent": "Patient", "read": 1}]
             ),
-            get_rights=lambda doctype: ("read", "write", "create", "delete"),
+            get_rights=lambda doctype: ("read", "write", "create", "delete", "import", "set_user_permissions"),
         )
 
     def _get_value(self, doctype, name, fields, *, as_dict=False, cache=True, **kwargs):
-        row = self.accounts.get(name) if doctype == "User" else None
+        row = self.accounts.get(name) if doctype == "User" else self.documents.get((doctype, name))
         if as_dict:
             return dict(row) if row else None
         if isinstance(fields, (list, tuple)):
@@ -182,6 +182,7 @@ class CurrentStaffEvidence:
                 "name": name, "disabled": 0, "desk_access": 1, "is_custom": 1,
             })
             doc.setdefault("restrict_to_domain", None)
+            doc.setdefault("owner", "Administrator")
             self.role_docs[name] = dict(doc)
         self.standard = {
             dt: [{"parent": dt, "role": actor_role, "permlevel": 0,
@@ -204,6 +205,8 @@ class CurrentStaffEvidence:
         self.user_permission_snapshot = []
         self.user_permission_current = []
         self.permission_types = list(frappe.permission_types)
+        self.share_snapshot = {}
+        self.share_current = {}
 
     def cursor(self):
         return self
@@ -228,12 +231,18 @@ class CurrentStaffEvidence:
             } for name, column in (("PRIMARY", "name"), ("parent", "parent"), ("user", "user"))
                 if (table, column) != self.index_missing]
             self.description = ()
+            if table == "tabDocShare":
+                self.rows.extend(
+                    {"Key_name": "share_lookup", "Column_name": column, "Seq_in_index": seq,
+                     "Non_unique": 1, "Sub_part": None, "Index_type": "BTREE"}
+                    for seq, column in enumerate(("share_doctype", "share_name"), 1)
+                )
         else:
             assert "FORCE INDEX" in sql
             if self.lock_failure:
                 raise RuntimeError("lock unavailable")
             table = re.search(r"FROM `([^`]+)`", sql)[1]
-            if table != "tabUser Permission":
+            if table not in ("tabUser Permission", "tabDocShare"):
                 assert "FOR UPDATE" in sql or "LOCK IN SHARE MODE" in sql
             if table == "tabUser Permission":
                 if "LOCK IN SHARE MODE" in sql:
@@ -242,6 +251,9 @@ class CurrentStaffEvidence:
                     self.rows = self.user_permission_snapshot
             elif table == "tabPermission Type":
                 self.rows = self.permission_types
+            elif table == "tabDocShare":
+                shares = self.share_current if "LOCK IN SHARE MODE" in sql else self.share_snapshot
+                self.rows = shares.get(tuple(params[1:]), [])
             elif table == "tabUser":
                 self.rows = [self.accounts[params[0]]] if params[0] in self.accounts else []
             elif table == "tabHas Role":
@@ -257,6 +269,8 @@ class CurrentStaffEvidence:
                 self.rows = rows[:int(re.search(r"LIMIT (\d+)", sql)[1])]
             elif table == "tabRole":
                 self.rows = [self.role_docs[name] for name in params if name in self.role_docs]
+                if "owner" not in sql.split(" FROM ")[0]:
+                    self.rows = [{key: value for key, value in row.items() if key != "owner"} for row in self.rows]
             elif table == "tabHas Domain":
                 self.rows = self.domains
             else:
@@ -264,7 +278,7 @@ class CurrentStaffEvidence:
                 self.rows = (self.standard if table == "tabDocPerm" else self.custom).get(params[-1], [])
                 columns = set(re.findall(r"`([^`]+)`", sql.split(" FROM ")[0]))
                 if sql.startswith("SELECT *, "):
-                    columns.update(("write", "create", "delete", "share", "submit", "cancel", "amend"))
+                    columns.update(("write", "create", "delete", "share", "submit", "cancel", "amend", "import"))
                 assigned = {name.casefold() for name in params[:-1]}
                 self.rows = [{
                     **{key: 0 for key in columns}, "parenttype": "DocType",
@@ -750,6 +764,26 @@ def test_generic_roles_rejects_unsafe_catalog_entries(enrolled_role_edit, candid
     assert "save" not in events and "commit" not in events
 
 
+@pytest.mark.parametrize("role,parent,flag", [
+    ("Clinic Reception", "Workspace", "write"),
+    ("Clinic Reception", "Module Def", "import"),
+    ("Clinic Cashier", "DocType", "create"),
+    ("Clinic Cashier", "Installed Application", "set_user_permissions"),
+])
+def test_generic_role_rpcs_deny_protected_native_effects(enrolled_role_edit, role, parent, flag):
+    value, _, events, body = enrolled_role_edit
+    permissions = value.frappe.permissions
+    existing = permissions.get_all_perms
+    permissions.get_all_perms = lambda name: (
+        [{"role": name, "parent": parent, flag: 1}] if name == role else existing(name)
+    )
+    with pytest.raises(PermissionError):
+        owner_staff.role_options(value, body["userId"])
+    with pytest.raises(PermissionError):
+        owner_staff.update_roles(value, body, "csrf")
+    assert "save" not in events and "commit" not in events
+
+
 def enable_user_impersonation(frappe):
     frappe.permission_types[:] = [{
         "name": "user_impersonate", "doc_type": "User", "perm_type": "impersonate", "docstatus": 0,
@@ -767,7 +801,8 @@ def test_generic_roles_checks_candidate_impersonation_in_picker_and_post(enrolle
     if flag not in ("missing", "absent definition"):
         row["impersonate"] = flag
     f.meta["User"].permissions.append(row)
-    f.permissions.get_all_perms = lambda role: [row] if role == row["role"] else []
+    existing = f.permissions.get_all_perms
+    f.permissions.get_all_perms = lambda role: [row] if role == row["role"] else existing(role)
     if flag in (0, "absent definition"):
         assert owner_staff.role_options(value, body["userId"])["choices"]
         assert owner_staff.update_roles(value, body, "csrf")["afterRoles"] == [
@@ -855,6 +890,8 @@ def test_generic_roles_rechecks_current_evidence_before_save(enrolled_role_edit,
     "revoked restriction", "proposed role denied", "stale computed child link",
     "locked impersonation override", "locked impersonation zero", "locked impersonation missing",
     "locked impersonation malformed", "locked impersonation definition drift",
+    "candidate workspace drift", "observed admin drift", "standard masked by override",
+    "valid role share", "revoked candidate share", "revoked observed share", "role owner drift",
 ])
 def test_generic_roles_writer_corroborates_current_acl_actor_and_target(enrolled_role_edit, drift, monkeypatch):
     value, _, events, body = enrolled_role_edit
@@ -918,7 +955,6 @@ def test_generic_roles_writer_corroborates_current_acl_actor_and_target(enrolled
             actor_cache[allow].append({"doc": "Different", **fields})
     monkeypatch.setattr(staff_creation_freshness, "staff_role_edit_current", staff_role_edit_current)
     monkeypatch.setattr(staff_creation_freshness, "_company_scope_current", lambda *args: True)
-    monkeypatch.setattr(staff_creation_freshness, "_share_evidence", lambda *args: True)
     monkeypatch.setattr(value, "_owner_assignment_native_link_snapshot_safe", lambda target: True)
     monkeypatch.setattr(owner_assignment_freshness, "lock_assignment_native_policy_facts",
                         lambda *args, **kwargs: {
@@ -944,6 +980,30 @@ def test_generic_roles_writer_corroborates_current_acl_actor_and_target(enrolled
         f.documents[("Role", "Clinic Reception")]["restrict_to_domain"] = "Practice"
         writer.domains = [{"parent": "Domain Settings", "domain": "Practice"}] if drift == "current domain" else []
         f.get_active_domains = lambda: ["Practice", ""]
+    elif drift in ("candidate workspace drift", "observed admin drift", "standard masked by override"):
+        assert owner_staff.role_options(value, target)["choices"]
+        if drift == "observed admin drift":
+            writer.custom["Module Def"] = [{"parent": "Module Def", "role": "Clinic Cashier", "import": 1}]
+        else:
+            writer.standard["Workspace"] = [{"parent": "Workspace", "role": "Clinic Reception", "write": 1}]
+            if drift == "standard masked by override":
+                writer.custom["Workspace"] = [{"parent": "Workspace", "role": "Workspace Editor"}]
+    elif drift in ("valid role share", "revoked candidate share", "revoked observed share", "role owner drift"):
+        name = "Clinic Cashier" if drift == "revoked observed share" else "Clinic Reception"
+        f.permission_rows.remove(("Role", "read", name, None))
+        share = {"name": "shared-role", "user": actor, "everyone": 0, "is_actor": 1,
+                 "read": 1, "write": 0, "share": 0, "submit": 0}
+        writer.share_snapshot["Role", name] = [share]
+        if drift in ("valid role share", "role owner drift"):
+            writer.share_current["Role", name] = [share]
+        original_role_permission = f.has_permission
+        def with_share(doctype, ptype="read", doc=None, **kwargs):
+            if doctype == "Role" and ptype == "read" and getattr(doc, "name", doc) == name:
+                return not kwargs.get("ignore_share_permissions") and bool(writer.share_snapshot["Role", name])
+            return original_role_permission(doctype, ptype, doc, **kwargs)
+        f.has_permission = with_share
+        if drift == "role owner drift":
+            writer.role_docs[name]["owner"] = "changed@example.test"
     elif drift and drift.startswith("locked impersonation"):
         enable_user_impersonation(f)
         writer.permission_types = list(f.permission_types)
@@ -957,7 +1017,8 @@ def test_generic_roles_writer_corroborates_current_acl_actor_and_target(enrolled
             "read": 0, "create": 0, "write": 0, "select": 0, "mask": 0, "if_owner": 0,
         }
         f.meta["User"].permissions.append(dict(candidate))
-        f.permissions.get_all_perms = lambda role: [candidate] if role == candidate["role"] else []
+        original_role_rows = f.permissions.get_all_perms
+        f.permissions.get_all_perms = lambda role: [candidate] if role == candidate["role"] else original_role_rows(role)
         assert owner_staff.role_options(value, target)["choices"]
         if drift == "locked impersonation definition drift":
             writer.permission_types = []
@@ -970,10 +1031,12 @@ def test_generic_roles_writer_corroborates_current_acl_actor_and_target(enrolled
                 del candidate["impersonate"]
             writer.custom["User"] = [*actor_rows, dict(candidate)]
             # The request's snapshot still sees the safe role.
-            f.permissions.get_all_perms = lambda role: [f.meta["User"].permissions[-1]]
+            f.permissions.get_all_perms = lambda role: (
+                [f.meta["User"].permissions[-1]] if role == candidate["role"] else original_role_rows(role)
+            )
 
     if drift in (None, "current domain", "company restriction", "unrelated restriction", "unrelated doctype",
-                 "locked impersonation zero"):
+                 "locked impersonation zero", "standard masked by override", "valid role share"):
         assert owner_staff.update_roles(value, body, "csrf")["afterRoles"] == [
             "Clinic Cashier", "Clinic Reception",
         ]

@@ -161,7 +161,7 @@ def role_actor_allowed(gateway, view):
 
 
 def role_edit_choices(gateway, role_map):
-    choices = gateway.owner_role_choices(role_map, create=False)
+    choices = gateway.owner_role_choices(role_map, create=False, effective_edit=True)
     if choices is None:
         return None
     # Leave supplemental roles and Cashier to their dedicated grant lanes.
@@ -170,11 +170,15 @@ def role_edit_choices(gateway, role_map):
     }
     reserved = {role.casefold() for role in reserved}
     mapped = [{role.casefold() for role in names} for names in role_map.values()]
-    return tuple(
+    choices = tuple(
         role for role in choices if role.casefold() not in reserved and eligible_role(role)
         and sum(role.casefold() in names for names in mapped) == 1
         and not any(role in role_map.get(code, ()) for code in ("MGR", "ADM"))
     )
+    try:
+        return choices if choices and gateway._staff_directory_roles_safe(choices) else None
+    except OverflowError:
+        return None
 
 
 def create_available(gateway, view, role_map):

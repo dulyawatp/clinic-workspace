@@ -24,6 +24,11 @@ _PROTECTED_PARENTS = {
     "Property Setter", "Custom Field", "Client Script", "Web Form",
 }
 _MUTATIONS = ("write", "create", "delete", "share", "submit", "cancel", "amend")
+STAFF_ADMIN_PARENTS = _PROTECTED_PARENTS | {
+    "DocType", "Module Def", "Installed Application", "Workspace", "Dock",
+    "Custom Sidebar", "Custom Workspace", "Custom HTML Block",
+}
+STAFF_ADMIN_RIGHTS = frozenset((*_MUTATIONS, "import", "set_user_permissions"))
 _ACL_FLAGS = ("if_owner", "read", "create", "write", "mask", "select")
 _PERMISSION_TYPE_FIELDS = ("name", "doc_type", "perm_type", "docstatus")
 _STOCK_IMPERSONATE = (("user_impersonate", "User", "impersonate", 0),)
@@ -133,7 +138,7 @@ def existing_user_role_levels(acl, *, owns_target):
     return True
 
 
-def _lock_actor_roles(cursor, actor, native_roles, assigned, tables):
+def _lock_actor_roles(cursor, actor, native_roles, assigned, tables, *, role_fields=_ROLE_FIELDS):
     user, grants, roles = tables[:3]
     user_key = _lock_index(cursor, user, "name")
     cursor.execute(
@@ -166,7 +171,7 @@ def _lock_actor_roles(cursor, actor, native_roles, assigned, tables):
         return None
     role_key = _lock_index(cursor, roles, "name")
     cursor.execute(
-        f"SELECT name, {', '.join(_ROLE_FIELDS)} FROM {_quoted(roles)} FORCE INDEX ({role_key}) "
+        f"SELECT name, {', '.join(role_fields)} FROM {_quoted(roles)} FORCE INDEX ({role_key}) "
         f"WHERE name IN ({', '.join(['%s'] * len(names))}) ORDER BY name LOCK IN SHARE MODE",
         names,
     )
@@ -179,7 +184,7 @@ def _lock_actor_roles(cursor, actor, native_roles, assigned, tables):
 def _native_role_rows_match(frappe, role_rows):
     for name, row in role_rows.items():
         doc = frappe.get_doc("Role", name)
-        if doc.name != name or any(getattr(doc, field) != row[field] for field in _ROLE_FIELDS):
+        if doc.name != name or any(getattr(doc, field) != value for field, value in row.items()):
             return False
     return True
 
@@ -232,31 +237,36 @@ def staff_role_catalog_impersonation_safe(frappe, candidates, *, snapshot=None):
         return False
 
 
-def _lock_evidence(frappe, connection, actor, native_roles, assigned, tables, *, observed=()):
+def _lock_evidence(frappe, connection, actor, native_roles, assigned, tables, *, observed=None):
     standard, custom, types = tables[3:]
+    edit = observed is not None
+    candidates = assigned.union(observed or ())
     cursor = connection.cursor()
     try:
         _require_repeatable_read_transaction(cursor)
-        role_rows = _lock_actor_roles(cursor, actor, native_roles, assigned.union(observed), tables)
+        role_rows = _lock_actor_roles(
+            cursor, actor, native_roles, candidates, tables,
+            role_fields=(*_ROLE_FIELDS, "owner") if edit else _ROLE_FIELDS,
+        )
         if role_rows is None:
             return None
 
         _lock_index(cursor, types, "name")
         defined = _impersonation_defined(frappe, lock_bounded_primary_rows(cursor, types, cap=128))
-        if not _native_candidate_impersonation_safe(frappe, assigned, defined=defined):
+        if not _native_candidate_impersonation_safe(frappe, candidates, defined=defined):
             return None
         indexes = {table: _lock_index(cursor, table, "parent") for table in (standard, custom)}
-        assigned = tuple(sorted(assigned))
+        assigned = tuple(sorted(candidates))
         requested = f"role IN ({', '.join(['%s'] * len(assigned))}) AS requested"
         fields = f"parent, role, permlevel, {requested}, " + ", ".join(
             _quoted(flag) for flag in sorted(set(_ACL_FLAGS) | set(_MUTATIONS))
         )
         acl = {}
-        for parent in sorted(_ACL_PARENTS | _PROTECTED_PARENTS):
-            if parent == "User":
+        protected = STAFF_ADMIN_PARENTS if edit else _PROTECTED_PARENTS
+        for parent in sorted(_ACL_PARENTS | protected):
+            if parent == "User" or (edit and parent in protected):
                 # Optional custom flags may exist even with no definition.
-                # Read the complete bounded User ranges; other parents keep
-                # their narrow projections.
+                # Read only bounded relevant parent ranges.
                 base = _parent_rows(cursor, standard, indexes[standard], parent,
                                     f"*, {requested}", field_params=assigned)
                 override = _parent_rows(cursor, custom, indexes[custom], parent,
@@ -266,22 +276,28 @@ def _lock_evidence(frappe, connection, actor, native_roles, assigned, tables, *,
                                     fields + ", parenttype, parentfield", field_params=assigned)
                 override = _parent_rows(cursor, custom, indexes[custom], parent,
                                         fields, field_params=assigned)
-            if parent in _PROTECTED_PARENTS and any(
+            if not edit and parent in protected and any(
                 row["requested"] is None
                 or (row["requested"] == 1 and any(row[flag] != 0 for flag in _MUTATIONS))
                 for row in (*base, *override)
             ):
                 return None
+            # Any Custom DocPerm for a parent replaces that whole set, even
+            # when none of its rows are for the candidates.
+            effective = override or [row for row in base if
+                                     (row["parenttype"], row["parentfield"]) == ("DocType", "permissions")]
+            screened = [row for row in effective if row["requested"]]
+            if parent == "User" and not _no_impersonation(screened, defined=defined):
+                return None
+            if edit and parent in protected and (
+                any(row["requested"] is None for row in effective)
+                or any(
+                    type(flag := row.get(right, 0) if right == "set_user_permissions" else row[right]) is not int
+                    or flag != 0 for row in screened for right in STAFF_ADMIN_RIGHTS
+                )
+            ):
+                return None
             if parent in _ACL_PARENTS:
-                # Standard permissions are children of DocType.permissions;
-                # any Custom DocPerm for the parent replaces that whole set.
-                standard_acl = [row for row in base if
-                                (row["parenttype"], row["parentfield"]) == ("DocType", "permissions")]
-                effective = override or standard_acl
-                if parent == "User" and not _no_impersonation(
-                    (row for row in effective if row["requested"]), defined=defined,
-                ):
-                    return None
                 acl[parent] = _acl_projection(effective, native_roles)
         return role_rows, acl
     finally:
@@ -389,6 +405,8 @@ def staff_role_edit_current(gateway, connection, actor, doc, before, choices, co
             if (
                 not _company_scope_current(cursor, company)
                 or not _share_evidence(cursor, actor, "Company", company)
+                or not all(_share_evidence(cursor, actor, "Role", role)
+                           for role in sorted(set(choices) | before))
                 or not _user_permissions_current(
                     frappe, cursor, actor, set().union(*scopes.values()), scopes=scopes,
                 )
