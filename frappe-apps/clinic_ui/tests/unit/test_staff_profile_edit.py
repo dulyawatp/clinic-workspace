@@ -224,16 +224,59 @@ def test_transaction_production_default_denied_even_if_role_writer_ready(transac
     assert transaction.locks == [] and transaction.saved == transaction.commits == 0
 
 
-def test_transaction_saves_once_without_role_write_and_corroborates_fresh_readback(qualified):
+def test_transaction_saves_once_without_role_write_and_corroborates_fresh_readback(qualified, monkeypatch):
+    gateway = qualified.gateway
+    native_save = gateway._staff_profile_save
+    dispatched = []
+
+    def observe(doc, user, **binding):
+        assert doc is qualified.locks[-1] and doc is not qualified.locks[0]
+        assert doc.first_name == "Jo" and doc.last_name == "Smith"
+        dispatched.append(doc)
+        return native_save(doc, user, **binding)
+
+    monkeypatch.setattr(gateway, "_staff_profile_save", observe)
     result = edit._update_profile(qualified.gateway, _body(firstName="Jo"), "csrf")
     assert result == {"userId": _USER, "firstName": "Jo", "lastName": "Smith", "version": str(_AFTER)}
     assert qualified.saved == qualified.commits == 1 and qualified.rolled_back == 0
+    assert len(dispatched) == 1 and dispatched[0] is not qualified.locks[-1]
     assert qualified.persisted["full_name"] == "Jo Anne Smith"
     assert qualified.persisted["roles"][0]["role"] == "Clinic Staff"
     assert qualified.corroborated[0] is qualified.locks[0]
     assert qualified.corroborated[-1] is qualified.locks[-1]
     assert qualified.corroborated[0] is not qualified.corroborated[-1]
     assert qualified.gateway.frappe.local.message_log == []
+
+
+@pytest.mark.parametrize("fault", [
+    "doctype", "email", "user", "session", "connection", "readiness", "doc bypass", "native bypass",
+])
+def test_transaction_native_adapter_denies_wrong_binding(qualified, monkeypatch, fault):
+    gateway = qualified.gateway
+    db = gateway.frappe.db
+    db.savepoint("test")
+    doc = gateway.frappe.get_doc("User", _USER, for_update=True)
+    user, sid, connection = _USER, "sid", db._conn
+    if fault == "doctype":
+        doc.doctype = "Contact"
+    elif fault == "email":
+        doc.email = "different@example.test"
+    elif fault == "user":
+        user = "different@example.test"
+    elif fault == "session":
+        sid = "different"
+    elif fault == "connection":
+        connection = object()
+    elif fault == "doc bypass":
+        qualified.fault = "bypass"
+    elif fault == "native bypass":
+        gateway.frappe.flags["ignore_permissions"] = True
+    else:
+        monkeypatch.setattr(gateway, "_staff_profile_edit_deployment_ready",
+                            Gateway._staff_profile_edit_deployment_ready.__get__(gateway))
+    with pytest.raises(_Denied, match="^denied$"):
+        gateway._staff_profile_save(doc, user, actor=_ACTOR, sid=sid, connection=connection)
+    assert qualified.saved == qualified.commits == 0
 
 
 @pytest.mark.parametrize("body,status,expected", [

@@ -260,7 +260,7 @@ def _update_profile(gateway, body, csrf):
             database.savepoint(_SAVEPOINT)
             require(writer_current())
             dispatched = True
-            current.save()
+            gateway._staff_profile_save(current, user, actor=actor, sid=sid, connection=connection)
             require(current_scope() == scope)
             after = frappe.get_doc("User", user, for_update=True)
             require(after is not current and after is not locked)

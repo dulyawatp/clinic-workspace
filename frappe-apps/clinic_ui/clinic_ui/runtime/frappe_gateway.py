@@ -748,6 +748,21 @@ class Gateway(OwnerAssignmentGatewayMixin):
         """Name changes can reach Contact and workers; neither is qualified."""
         return False
 
+    def _staff_profile_save(self, doc, user, *, actor, sid, connection):
+        """Save the exact User already checked by the private profile transaction."""
+        frappe = self.frappe
+        if (
+            connection is None
+            or self._staff_profile_edit_deployment_ready(connection) is not True
+            or frappe.db._conn is not connection
+            or (frappe.session.user, frappe.session.sid) != (actor, sid)
+            or user in (actor, "Administrator", "Guest")
+            or (doc.doctype, doc.name, doc.email) != ("User", user, user)
+            or doc.flags.get("ignore_permissions") or frappe.flags.get("ignore_permissions")
+        ):
+            self.deny()
+        doc.save()
+
     def staff_role_edit_deployment_ready(self, connection):
         """Attest generic User write deployment, independently of automation."""
         from clinic_ui.runtime.owner_assignment_site_policy import attest_user_write
