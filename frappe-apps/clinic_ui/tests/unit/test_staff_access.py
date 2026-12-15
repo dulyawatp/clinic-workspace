@@ -679,7 +679,7 @@ def enrolled_role_edit(delegated_create, monkeypatch):
     monkeypatch.setattr(staff_creation_freshness, "staff_role_edit_current",
                         lambda *args, **kwargs: True)
     return value, eligible, events, {"userId": target, "version": "target-v1",
-                                      "roles": ["Clinic Reception"]}
+                                      "expectedRoles": [], "roles": ["Clinic Reception"]}
 
 
 def test_generic_roles_reaches_exact_native_save_without_manager_or_create(enrolled_role_edit):
@@ -692,6 +692,110 @@ def test_generic_roles_reaches_exact_native_save_without_manager_or_create(enrol
     assert result["automaticAdded"] == result["automaticRemoved"] == []
     assert events.index("save") < events.index("commit")
     assert not any(call[1] == "create" for call in value.frappe.calls)
+
+
+def test_generic_checked_membership_options_advertises_contract(enrolled_role_edit):
+    value, _, _, body = enrolled_role_edit
+    options = owner_staff.role_options(value, body["userId"])
+    assert options["editContract"] == "checked-membership-v1"
+
+
+@pytest.fixture
+def checked_role_membership(enrolled_role_edit):
+    value, eligible, events, body = enrolled_role_edit
+    f = value.frappe
+    role = "Clinic Existing"
+    eligible.append(role)
+    value._site_config["clinic_ui_production_role_map"]["REC"].append(role)
+    f.documents[("Role", role)] = {"name": role, "disabled": 0, "desk_access": 1}
+    grant(f, "Role", "read", doc=role)
+    target = f.documents[("User", body["userId"])]
+    target["roles"].append(SimpleNamespace(role=role))
+    catalog = value._site_config["clinic_ui_owner_assignable_roles"]["REC"]
+    return value, events, body, target, catalog, role
+
+
+@pytest.mark.parametrize("drift", ["newly-editable", "formerly-editable", "stale-no-op"])
+def test_generic_checked_membership_rejects_catalog_drift(checked_role_membership, drift):
+    value, events, body, target, catalog, role = checked_role_membership
+    value.frappe.local.flags = SimpleNamespace()
+    if drift != "newly-editable":
+        catalog.append(role)
+    options = owner_staff.role_options(value, body["userId"])
+    assert options["roles"] == ([] if drift == "newly-editable" else [role])
+    body["expectedRoles"] = options["roles"]
+    assert target["modified"] == options["version"] == body["version"]
+    if drift == "newly-editable":
+        catalog.append(role)
+    else:
+        catalog.remove(role)
+        # Exercise both retention of the former role and a desired set that
+        # would look like a no-op against the current editable membership.
+        body["roles"] = [role] if drift == "formerly-editable" else []
+
+    assert owner_staff.update_roles(value, body, "csrf") == {"code": "STALE_VERSION"}
+    assert value.frappe.local.response["http_status_code"] == 409
+    assert value.frappe.local.flags.clinic_ui_write_error_code == "STALE_VERSION"
+    assert events == ["savepoint", "rollback"]
+    assert target["modified"] == body["version"]
+    assert [row.role for row in target["roles"]] == ["Clinic Cashier", role]
+
+
+@pytest.mark.parametrize("noop", [False, True])
+def test_generic_checked_membership_preserves_hidden_roles(checked_role_membership, noop):
+    value, events, body, _, catalog, role = checked_role_membership
+    catalog.append(role)
+    options = owner_staff.role_options(value, body["userId"])
+    assert options["roles"] == [role]
+    body["expectedRoles"] = options["roles"]
+    if noop:
+        body["roles"] = [role]
+
+    result = owner_staff.update_roles(value, body, "csrf")
+    assert result["beforeRoles"] == ["Clinic Cashier", role]
+    assert result["afterRoles"] == ["Clinic Cashier", role if noop else "Clinic Reception"]
+    assert result["version"] == ("target-v1" if noop else "target-v2")
+    if noop:
+        assert events == ["savepoint", "rollback"]
+    else:
+        assert events.count("save") == events.count("commit") == 1
+
+
+def test_generic_checked_membership_rechecks_catalog_before_save(checked_role_membership, monkeypatch):
+    value, events, body, target, catalog, role = checked_role_membership
+    options = owner_staff.role_options(value, body["userId"])
+    assert options["roles"] == body["expectedRoles"] == []
+    assert options["choices"] == [{"role": "Clinic Reception", "label": "Clinic Reception"}]
+
+    def evidence(*args, **kwargs):
+        catalog.append(role)
+        return True
+
+    monkeypatch.setattr(staff_creation_freshness, "staff_role_edit_current", evidence)
+    with pytest.raises(PermissionError):
+        owner_staff.update_roles(value, body, "csrf")
+    assert events == ["savepoint", "rollback"]
+    assert [row.role for row in target["roles"]] == ["Clinic Cashier", role]
+
+
+@pytest.mark.parametrize("patch", [
+    None, {"extra": True}, {"expectedRoles": None}, {"expectedRoles": "Clinic Reception"},
+    {"expectedRoles": [False]}, {"expectedRoles": [[]]}, {"expectedRoles": [""]},
+    {"expectedRoles": ["  "]}, {"expectedRoles": [" Clinic Reception"]},
+    {"expectedRoles": ["Clinic\nReception"]}, {"expectedRoles": ["x" * 141]},
+    {"expectedRoles": ["Clinic Reception"] * 2},
+    {"expectedRoles": [f"Clinic {index}" for index in range(129)]},
+    {"roles": ["Clinic Reception"] * 2},
+])
+def test_generic_checked_membership_rejects_malformed_payload(enrolled_role_edit, patch):
+    value, _, events, body = enrolled_role_edit
+    if patch is None:
+        del body["expectedRoles"]
+    else:
+        body.update(patch)
+    assert owner_staff.update_roles(value, body, "csrf") == {"code": "VALIDATION"}
+    assert value.frappe.local.response["http_status_code"] == 422
+    assert not events
 
 
 @pytest.mark.parametrize("scenario", ["allowed", "picker-denied", "combined-denied"])
@@ -784,7 +888,7 @@ def test_generic_roles_cannot_offer_or_grant_a_reserved_role(enrolled_role_edit,
     assert reviewed not in [choice["role"] for choice in owner_staff.role_options(value, body["userId"])["choices"]]
     body["roles"] = [reviewed]
     assert owner_staff.update_roles(value, body, "csrf") == {"code": "VALIDATION"}
-    assert not events
+    assert "save" not in events and "commit" not in events
 
 
 @pytest.mark.parametrize("candidate, code, also", [
@@ -936,6 +1040,15 @@ def bootstrap_role_modes(enrolled_role_edit, monkeypatch):
     return value, events, body["userId"]
 
 
+def test_bootstrap_generic_only_without_reviewed_has_role_write(bootstrap_role_modes):
+    value, events, _ = bootstrap_role_modes
+    value.frappe.permission_rows.remove(("Has Role", "write", None, "User"))
+    payload = session.bootstrap(value, workspace="REC")
+    assert payload["staffActions"] == ["roles"]
+    assert payload["staffRoleModes"] == ["generic"]
+    assert not events
+
+
 @pytest.mark.parametrize("generic, reviewed, modes", [
     (False, False, []),
     (True, False, ["generic"]),
@@ -1043,7 +1156,7 @@ def test_generic_role_update_rechecks_automation_after_bootstrap(bootstrap_role_
     monkeypatch.setattr(owner_assignment_automation, "configured_user_automation_safe", unsafe)
     with pytest.raises(PermissionError):
         owner_staff.update_roles(value, {
-            "userId": target, "version": "target-v1", "roles": ["Clinic Reception"],
+            "userId": target, "version": "target-v1", "expectedRoles": [], "roles": ["Clinic Reception"],
         }, "csrf")
     assert checks == [value.frappe.db._conn]
     assert events == ["rollback"]

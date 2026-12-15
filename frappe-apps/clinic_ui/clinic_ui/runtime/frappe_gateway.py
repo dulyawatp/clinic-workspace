@@ -796,21 +796,24 @@ class Gateway(OwnerAssignmentGatewayMixin):
         from clinic_ui.runtime.staff_creation_freshness import staff_role_edit_current
 
         user, version = body["userId"], body["version"]
+        expected_roles = set(body["expectedRoles"])
         requested = set(body["roles"])
         started = False
         try:
             connection = self.frappe.db._conn
-            if (
-                not requested.issubset(choices) or connection is None
-                or not self.staff_role_edit_runtime_ready(connection)
-            ):
+            if connection is None or not self.staff_role_edit_runtime_ready(connection):
                 self.deny()
             self.frappe.db.savepoint("clinic_staff_role_edit")
             doc, before = self.staff_role_edit_target(user, actor, role_map, lock=True)
-            if str(doc.modified) != version:
+            before = set(before)
+            # GET always shows existing catalog memberships; its proposal
+            # checks can hide only additions. Compare before deciding removals.
+            if str(doc.modified) != version or expected_roles != before.intersection(choices):
                 self.rollback()
                 return self.respond_write(409, {"code": "STALE_VERSION"})
-            before = set(before)
+            if not requested.issubset(choices):
+                self.rollback()
+                return self.respond_write(422, {"code": "VALIDATION"})
             expected = (before - set(choices)) | requested
             if not self.owner_roles_keep_desk(expected):
                 self.rollback()

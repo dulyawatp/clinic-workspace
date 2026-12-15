@@ -174,6 +174,7 @@ def role_options(gateway, user_id):
         return {
             "userId": doc.name,
             "version": str(doc.modified),
+            "editContract": "checked-membership-v1",
             "roles": sorted(set(roles).intersection(choices)),
             "choices": [{"role": name, "label": name} for name in choices],
         }
@@ -182,18 +183,22 @@ def role_options(gateway, user_id):
 
 
 def update_roles(gateway, body, csrf):
+    from clinic_ui.core.text import is_valid_text
+
     settings, view, workspace, choices = _role_gate(gateway, csrf, write=True)
     if (
         not isinstance(body, dict)
-        or set(body) != {"userId", "version", "roles"}
+        or set(body) != {"userId", "version", "expectedRoles", "roles"}
         or not isinstance(body["userId"], str)
         or not body["userId"] or len(body["userId"]) > 140
         or not isinstance(body["version"], str)
         or not body["version"] or len(body["version"]) > 64
-        or not isinstance(body["roles"], list)
-        or len(body["roles"]) > len(choices)
-        or any(not isinstance(item, str) or item not in choices for item in body["roles"])
-        or len(set(body["roles"])) != len(body["roles"])
+        or any(
+            not isinstance(roles, list) or len(roles) > 128
+            or any(not is_valid_text(role, 140) or role != role.strip() for role in roles)
+            or len(set(roles)) != len(roles)
+            for roles in (body["expectedRoles"], body["roles"])
+        )
     ):
         return gateway.respond_write(422, {"code": "VALIDATION"})
     role_map = settings.as_role_map()
