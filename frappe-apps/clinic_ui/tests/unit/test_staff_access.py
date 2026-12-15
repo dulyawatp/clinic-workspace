@@ -2502,6 +2502,69 @@ def test_enrolled_direct_create_as_custom_actor(native_create, monkeypatch, cash
     assert calls == [("native permission", "create"), "insert", "commit"]
 
 
+@pytest.mark.parametrize("surface", ["options", "create"])
+def test_generic_stock_manager_creation_does_not_bundle_batch_creator(
+    native_create, monkeypatch, surface,
+):
+    value, body, calls, _ = native_create
+    enroll_create(value, monkeypatch)
+    f = value.frappe
+    stock_role = "Stock Manager"
+    value._site_config["clinic_ui_receipt_batch_create_enabled"] = True
+    for key in ("clinic_ui_production_role_map", "clinic_ui_owner_assignable_roles"):
+        value._site_config[key]["REC"].append(stock_role)
+    sys.modules["frappe.core.doctype.user.user"].get_all_roles = lambda: [
+        "Clinic Reception", "Clinic Cashier", stock_role,
+    ]
+    role_doc = {
+        "name": stock_role, "disabled": 0, "desk_access": 1, "is_custom": 0,
+        "restrict_to_domain": None, "owner": "Administrator",
+    }
+    f.documents[("Role", stock_role)] = role_doc
+    f.db._conn.role_docs[stock_role] = dict(role_doc)
+    grant(f, "Role", "read", doc=stock_role)
+
+    if surface == "options":
+        choices = {row["role"] for row in owner_staff.create_options(value)["choices"]}
+        assert stock_role in choices
+        assert "Clinic Pharmacy Batch Creator" not in choices
+        assert calls == []
+    else:
+        grant(f, "User", "create", doc=body["email"])
+        body["roles"] = [stock_role]
+        result = owner_staff.create_staff(value, body, "csrf")
+        assert result["roles"] == [stock_role]
+        assert calls == [("native permission", "create"), "insert", "commit"]
+
+
+@pytest.mark.parametrize("roles", [
+    ["Clinic Pharmacy Batch Creator"], ["Stock Manager", "Clinic Pharmacy Batch Creator"],
+])
+@pytest.mark.parametrize("misconfigured", [False, True])
+def test_generic_batch_creator_request_does_not_reach_writer(
+    enrolled_create, monkeypatch, roles, misconfigured,
+):
+    value, eligible = enrolled_create
+    batch_role = "Clinic Pharmacy Batch Creator"
+    value._site_config["clinic_ui_receipt_batch_create_enabled"] = True
+    eligible.append(batch_role)
+    if misconfigured:
+        for key in ("clinic_ui_production_role_map", "clinic_ui_owner_assignable_roles"):
+            value._site_config[key]["REC"].append(batch_role)
+
+    def unexpected_write(*args, **kwargs):
+        pytest.fail("Generic create reached writer with a reserved role")
+
+    monkeypatch.setattr(value, "owner_staff_create", unexpected_write)
+    body = {"email": "new@example.test", "firstName": "New", "lastName": "Staff", "roles": roles}
+    if misconfigured:
+        with pytest.raises(PermissionError):
+            owner_staff.create_staff(value, body, "csrf")
+    else:
+        assert owner_staff.create_staff(value, body, "csrf") == {"code": "VALIDATION"}
+        assert value.frappe.local.response["http_status_code"] == 422
+
+
 @pytest.mark.parametrize("cashier", [False, True])
 def test_enrolled_create_refuses_visible_target_session(native_create, monkeypatch, cashier):
     value, body, calls, mutate = native_create
