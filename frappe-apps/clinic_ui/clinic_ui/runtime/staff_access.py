@@ -3,6 +3,8 @@
 from collections.abc import MutableMapping
 from copy import deepcopy
 
+from clinic_ui.core.owner_clinic_role_assignment import native_permission_mapping
+
 _DIRECTORY_FIELDS = (
     "full_name", "enabled", "user_type", "role_profile_name", "roles",
 )
@@ -152,14 +154,17 @@ def _level_zero_write_potential(frappe, doctype, actor):
             return False
         roles = set(frappe.get_roles(actor))
         for row in rows:
-            if not isinstance(row, MutableMapping):
+            # Meta custom rows and native standard children are Documents.
+            mapped = native_permission_mapping(row)
+            if mapped is None:
                 return False
-            role, level = row.get("role"), row.get("permlevel")
-            write, owner = row.get("write"), row.get("if_owner")
+            role, level = mapped.get("role"), mapped.get("permlevel")
+            write, owner = mapped.get("write", 0), mapped.get("if_owner", 0)
             if (not isinstance(role, str) or not role or type(level) is not int or level < 0
-                    or type(write) not in (int, bool) or type(owner) not in (int, bool)):
+                    or type(write) not in (int, bool) or write not in (0, 1)
+                    or type(owner) not in (int, bool) or owner not in (0, 1)):
                 return False
-            if role in roles and level == 0 and write and owner:
+            if role in roles and level == 0 and write == 1 and owner == 1:
                 return True
         return False
     except Exception:

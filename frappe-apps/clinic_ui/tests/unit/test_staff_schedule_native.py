@@ -707,3 +707,62 @@ def test_schedule_without_conditional_or_plain_write_still_denies(enrolled_sched
     with pytest.raises(PermissionError):
         owner_doctor_hours.stage(value, BODY, "csrf")
     assert f.inserts == []
+
+
+class NativePermissionRow:
+    """Pinned Meta custom rows are Documents, exposing ``as_dict`` on the class."""
+
+    def __init__(self, **values):
+        self.values = values
+
+    @classmethod
+    def as_dict(cls, row):
+        return dict(row.values)
+
+
+def test_conditional_write_accepts_native_document_permission_rows(enrolled_schedule):
+    value = enrolled_schedule
+    f = value.frappe
+    actor = _conditional_write_fixture(value)
+    f.meta[PRACTITIONER].permissions = [NativePermissionRow(
+        role="Custom Staff Clerk", permlevel=0, read=1, create=0, write=1,
+        select=0, mask=0, if_owner=1,
+    )]
+    assert not isinstance(f.meta[PRACTITIONER].permissions[0], dict)
+    assert session.bootstrap(value, workspace="REC")["staffActions"] == ["schedule"]
+    assert owner_doctor_hours.lookup(value)["practitioners"] == [
+        {"name": "Draft-1", "version": "v1"},
+    ]
+    assert owner_doctor_hours.stage(value, BODY, "csrf") == {
+        "practitioner": "Draft-1", "version": "v2", "schedule": "schedule-1",
+    }
+    assert (PRACTITIONER, "write", None, None) not in f.permission_rows
+    with pytest.raises(PermissionError):
+        owner_doctor_hours.stage(value, {**BODY, "practitioner": "Other-1"}, "csrf")
+    assert f.documents[(PRACTITIONER, "Draft-1")]["owner"] == actor
+    assert f.inserts == []
+
+
+@pytest.mark.parametrize("values", [
+    {"write": 0, "if_owner": 1},
+    {"write": 2, "if_owner": 1},
+    {"write": 1, "if_owner": 2},
+    {"write": 1, "if_owner": 1, "permlevel": 1},
+    {"write": 1, "if_owner": 1, "permlevel": None},
+    {"write": 1, "if_owner": 1, "role": ""},
+])
+def test_conditional_write_rejects_malformed_native_rows(enrolled_schedule, values):
+    value = enrolled_schedule
+    f = value.frappe
+    _conditional_write_fixture(value)
+    row = {
+        "role": "Custom Staff Clerk", "permlevel": 0, "read": 1, "create": 0,
+        "write": 0, "select": 0, "mask": 0, "if_owner": 0, **values,
+    }
+    f.meta[PRACTITIONER].permissions = [NativePermissionRow(**row)]
+    assert session.bootstrap(value, workspace="REC")["staffActions"] == []
+    with pytest.raises(PermissionError):
+        owner_doctor_hours.lookup(value)
+    with pytest.raises(PermissionError):
+        owner_doctor_hours.stage(value, BODY, "csrf")
+    assert f.inserts == []
