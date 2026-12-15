@@ -11811,11 +11811,11 @@ class Gateway(OwnerAssignmentGatewayMixin):
             if create and self.setting("clinic_ui_owner_staff_create_hooks_reviewed_site") != self.site:
                 return None
             mapping = self.setting("clinic_ui_owner_assignable_roles")
-            allowed_codes = {"REC", "CAS", "PHA"} if create else {"REC", "CAS"}
+            allowed_codes = {"REC", "CAS", "PHA"} if create or effective_edit else {"REC", "CAS"}
             if not isinstance(mapping, dict) or not mapping or not set(mapping) <= allowed_codes:
                 return None
             # Check assignable lanes before skipping the dedicated CAS entry.
-            if create and "PHA" in mapping and any(
+            if (create or effective_edit) and "PHA" in mapping and any(
                 isinstance(role, str) and role.casefold() == "stock manager"
                 for code, roles in mapping.items() if code != "PHA" and isinstance(roles, list)
                 for role in roles
@@ -11826,6 +11826,17 @@ class Gateway(OwnerAssignmentGatewayMixin):
                 if (not isinstance(roles, list) or not roles
                     or (code == "PHA" and roles != ["Stock Manager"])):
                     return None
+                if effective_edit and not create and code == "PHA":
+                    # Validate the create-only lane without requiring grant authority over it.
+                    if (
+                        len(mapping) == 1 or "Stock Manager" not in role_map.get("PHA", ())
+                        or sum(
+                            name.casefold() == "stock manager"
+                            for mapped in role_map.values() for name in mapped
+                        ) != 1
+                    ):
+                        return None
+                    continue
                 # Cashier is exposed only through the dedicated create path.
                 if create and code == "CAS":
                     continue

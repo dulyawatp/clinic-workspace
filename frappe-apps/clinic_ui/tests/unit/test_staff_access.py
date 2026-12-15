@@ -704,7 +704,129 @@ def test_generic_checked_membership_options_advertises_contract(enrolled_role_ed
 
 
 @pytest.fixture
-def checked_role_membership(enrolled_role_edit):
+def mixed_pharmacy_edit(enrolled_role_edit):
+    value, eligible, events, body = enrolled_role_edit
+    value._site_config["clinic_ui_production_role_map"]["PHA"] = ["Stock Manager"]
+    value._site_config["clinic_ui_owner_assignable_roles"].update({
+        "CAS": ["Clinic Cashier"], "PHA": ["Stock Manager"],
+    })
+    return value, eligible, events, body
+
+
+def test_mixed_pharmacy_edit_discovers_and_saves_only_reception(mixed_pharmacy_edit, monkeypatch):
+    from clinic_ui.runtime import owner_assignment_automation, owner_assignment_site_policy
+
+    value, eligible, events, body = mixed_pharmacy_edit
+    monkeypatch.setattr(owner_assignment_site_policy, "attest_user_write", lambda *args: True)
+    monkeypatch.setattr(owner_assignment_automation, "configured_user_automation_safe", lambda *args: True)
+    assert "Stock Manager" not in eligible
+    payload = session.bootstrap(value, workspace="REC")
+    assert payload["staffActions"] == ["roles"]
+    assert payload["staffRoleModes"] == ["generic"]
+    options = owner_staff.role_options(value, body["userId"])
+    assert options == {
+        "userId": body["userId"], "version": "target-v1", "editContract": "checked-membership-v1",
+        "roles": [], "choices": [{"role": "Clinic Reception", "label": "Clinic Reception"}],
+    }
+    value._site_config["clinic_ui_production_role_map"]["PHA"].append("Clinic Pharmacy Assistant")
+    body.update(version=options["version"], expectedRoles=options["roles"])
+    result = owner_staff.update_roles(value, body, "csrf")
+    assert result["beforeRoles"] == ["Clinic Cashier"]
+    assert result["afterRoles"] == ["Clinic Cashier", "Clinic Reception"]
+    assert result["automaticAdded"] == result["automaticRemoved"] == []
+    assert events.count("save") == events.count("commit") == 1
+    assert events.index("save") < events.index("commit")
+
+
+@pytest.mark.parametrize("drift", [
+    "tuple", "empty", "extra", "alias", "case-variant", "missing-production", "production-case-variant",
+    "assignable-rec-duplicate", "assignable-cas-alias", "production-cas-alias",
+    "production-pha-alias", "pha-only",
+])
+def test_mixed_pharmacy_edit_rejects_invalid_catalog(mixed_pharmacy_edit, drift):
+    value, _, events, body = mixed_pharmacy_edit
+    production = value._site_config["clinic_ui_production_role_map"]
+    assignable = value._site_config["clinic_ui_owner_assignable_roles"]
+    if drift == "tuple":
+        assignable["PHA"] = ("Stock Manager",)
+    elif drift == "empty":
+        assignable["PHA"] = []
+    elif drift == "extra":
+        assignable["PHA"].append("Clinic Pharmacy Assistant")
+    elif drift == "alias":
+        production["PHA"] = assignable["PHA"] = ["Clinic Pharmacy Assistant"]
+    elif drift == "case-variant":
+        production["PHA"] = assignable["PHA"] = ["stock manager"]
+    elif drift == "missing-production":
+        del production["PHA"]
+    elif drift == "production-case-variant":
+        production["PHA"] = ["stock manager"]
+    elif drift == "assignable-rec-duplicate":
+        assignable["REC"].append("Stock Manager")
+    elif drift == "assignable-cas-alias":
+        assignable["CAS"].append("sToCk MaNaGeR")
+    elif drift == "production-cas-alias":
+        production["CAS"].append("sToCk MaNaGeR")
+    elif drift == "production-pha-alias":
+        production["PHA"].append("sToCk MaNaGeR")
+    else:
+        del assignable["REC"], assignable["CAS"]
+
+    assert value.owner_role_choices(value._staff_role_map(), effective_edit=True) is None
+    with pytest.raises(PermissionError):
+        owner_staff.role_options(value, body["userId"])
+    with pytest.raises(PermissionError):
+        owner_staff.update_roles(value, body, "csrf")
+    assert events == []
+
+
+@pytest.mark.parametrize("attempt", ["grant-pharmacy", "remove-pharmacy", "grant-cashier"])
+def test_mixed_pharmacy_edit_direct_post_cannot_change_dedicated_roles(
+    mixed_pharmacy_edit, monkeypatch, attempt,
+):
+    value, _, events, body = mixed_pharmacy_edit
+    f = value.frappe
+    target = f.documents[("User", body["userId"])]
+    if attempt == "remove-pharmacy":
+        f.documents[("Role", "Stock Manager")] = {"name": "Stock Manager", "disabled": 0, "desk_access": 1}
+        grant(f, "Role", "read", doc="Stock Manager")
+        target["roles"].append(SimpleNamespace(role="Stock Manager"))
+        with pytest.raises(PermissionError):
+            owner_staff.role_options(value, body["userId"])
+    elif attempt == "grant-cashier":
+        target["roles"].clear()
+        target["roles"].append(SimpleNamespace(role="Clinic Reception"))
+        body["expectedRoles"] = ["Clinic Reception"]
+        body["roles"].append("Clinic Cashier")
+    else:
+        body["roles"].append("Stock Manager")
+    before = [row.role for row in target["roles"]]
+
+    f.local.request.method = "POST"
+    f.local.request.path = "/api/method/clinic_ui.api.owner_staff.update_roles"
+    f.local.form_dict = SimpleNamespace(cmd="clinic_ui.api.owner_staff.update_roles")
+    f.whitelist = lambda **options: lambda fn: fn
+    monkeypatch.setitem(sys.modules, "frappe", f)
+    for module in ("clinic_ui.api.patients", "clinic_ui.api.owner_staff"):
+        monkeypatch.setitem(sys.modules, module, None)
+        sys.modules.pop(module)
+    api = importlib.import_module("clinic_ui.api.owner_staff")
+    monkeypatch.setattr(api, "Gateway", lambda: value)
+    if attempt == "remove-pharmacy":
+        with pytest.raises(PermissionError):
+            api.update_roles(**body, csrf_token="csrf")
+    else:
+        assert api.update_roles(**body, csrf_token="csrf") == {"code": "VALIDATION"}
+        assert f.local.response["http_status_code"] == 422
+    assert events == ["savepoint", "rollback"]
+    assert target["modified"] == "target-v1"
+    assert [row.role for row in target["roles"]] == before
+
+
+@pytest.fixture(params=["generic", "mixed-pharmacy"])
+def checked_role_membership(enrolled_role_edit, request):
+    if request.param == "mixed-pharmacy":
+        enrolled_role_edit = request.getfixturevalue("mixed_pharmacy_edit")
     value, eligible, events, body = enrolled_role_edit
     f = value.frappe
     role = "Clinic Existing"
@@ -775,7 +897,11 @@ def test_generic_checked_membership_rechecks_catalog_before_save(checked_role_me
     assert options["choices"] == [{"role": "Clinic Reception", "label": "Clinic Reception"}]
 
     def evidence(*args, **kwargs):
-        catalog.append(role)
+        assignable = value._site_config["clinic_ui_owner_assignable_roles"]
+        if "PHA" in assignable:
+            assignable["PHA"].append("Clinic Pharmacy Assistant")
+        else:
+            catalog.append(role)
         return True
 
     monkeypatch.setattr(staff_creation_freshness, "staff_role_edit_current", evidence)
@@ -2744,13 +2870,11 @@ def test_stock_manager_create_choice_does_not_expand_generic_role_edit(mixed_pha
         "clinic_ui_owner_role_edit_site": value.site,
     })
     assignable = value._site_config["clinic_ui_owner_assignable_roles"]
-    pharmacy = assignable.pop("PHA")
-    assert "Clinic Reception" in value.owner_role_choices(
-        value._staff_role_map(), create=False, effective_edit=True,
-    )
-    assignable["PHA"] = pharmacy
     assert "Stock Manager" in value.owner_role_choices(value._staff_role_map(), create=True)
-    assert value.owner_role_choices(value._staff_role_map(), create=False, effective_edit=True) is None
+    # The effective-edit endpoint tests cover CAS filtering with all lanes present.
+    del assignable["CAS"]
+    assert value.owner_role_choices(value._staff_role_map(), effective_edit=True) == ("Clinic Reception",)
+    assert value.owner_role_choices(value._staff_role_map()) is None
 
 
 @pytest.mark.parametrize("cashier", [False, True])
