@@ -172,6 +172,11 @@ def _reset_fields_read_allowed(gateway, doc, actor):
     return _exact_user_fields_read_allowed(gateway, doc, actor, operation="reset")
 
 
+def _reset_fields_write_allowed(gateway, doc, actor):
+    """Veto missing reset field evidence; caller still needs exact target eligibility."""
+    return _exact_user_fields_read_allowed(gateway, doc, actor, operation="reset_write")
+
+
 def _exact_user_fields_read_allowed(gateway, doc, actor, *, operation):
     from clinic_ui.runtime.staff_creation_freshness import (
         _acl_projection, _IMPLICIT_ROLES, _role_set, _supports_custom_overlay,
@@ -181,11 +186,11 @@ def _exact_user_fields_read_allowed(gateway, doc, actor, *, operation):
         write_fields = _PROFILE_FIELDS
     elif operation == "activation":
         write_fields = _ACTIVATION_FIELDS
-    elif operation == "reset":
+    elif operation in {"reset", "reset_write"}:
         write_fields = ()
     else:
         return False
-    read_fields = ("enabled", "email", "modified") if operation == "reset" else (
+    read_fields = ("enabled", "email", "modified") if operation in {"reset", "reset_write"} else (
         *write_fields, "email", "modified",
     )
 
@@ -243,6 +248,32 @@ def _exact_user_fields_read_allowed(gateway, doc, actor, *, operation):
                 required["write"].add(level)
             if field.mask:
                 required["mask"].add(level)
+
+        if operation == "reset_write":
+            # Same snapshot as R2 disclosure. Inspect only definitions and add
+            # Write, never Read or Mask, at each field's actual level.
+            for name, fieldtype in (
+                ("reset_password_key", "Data"),
+                ("last_reset_password_key_generated_on", "Datetime"),
+            ):
+                field, observed = meta.get_field(name), current.get_field(name)
+                if name in masked:
+                    return False
+                for definition in (field, observed):
+                    if (definition is None or definition.fieldname != name
+                            or definition.fieldtype != fieldtype or definition.options not in (None, "")
+                            or type(definition.permlevel) is not int or definition.permlevel < 0
+                            or any(
+                                type(flag) not in (int, bool) or flag != expected
+                                for flag, expected in (
+                                    (definition.hidden, 1), (definition.read_only, 1),
+                                    (definition.mask, 0), (definition.is_virtual, 0),
+                                )
+                            )):
+                        return False
+                if field.permlevel != observed.permlevel:
+                    return False
+                required["write"].add(field.permlevel)
 
         available = {permission: set() for permission in required}
         for _, level, if_owner, read, _, write, mask, _ in acl:

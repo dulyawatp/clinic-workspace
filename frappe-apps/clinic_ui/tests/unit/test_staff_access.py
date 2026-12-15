@@ -14,7 +14,7 @@ import pytest
 from clinic_ui.core import production_enrollment
 from clinic_ui.core.epoch import session_epoch
 from clinic_ui.endpoints import owner_staff, session, staff_profile_edit
-from clinic_ui.runtime import owner_assignment_freshness, staff_creation_freshness
+from clinic_ui.runtime import owner_assignment_freshness, staff_access, staff_creation_freshness
 from clinic_ui.runtime.frappe_gateway import Gateway
 from clinic_ui.runtime.staff_access import staff_allowed
 from clinic_ui.runtime.staff_creation_freshness import staff_role_edit_current
@@ -3321,6 +3321,118 @@ def activation_read(profile_read):
     )
     current.fields["enabled"] = deepcopy(meta.fields["enabled"])
     return profile_read
+
+
+@pytest.mark.parametrize(("issue", "allowed"), [
+    ("stock levels", True), ("different levels", True),
+    ("no field write", False), ("native missing key level", False),
+    ("native missing timestamp level", False), ("wrong level", False),
+    ("owner", True), ("nonowner", False), ("owner case mismatch", False),
+    ("unrelated role", False), ("stale ACL", False), ("malformed ACL", False),
+    ("cached mask", False), ("ordinary mask", False), ("fresh mask", False),
+    ("virtual", False), ("visible", False), ("editable", False),
+    ("wrong fieldname", False), ("wrong type", False), ("options", False),
+    ("malformed flag", False), ("malformed level", False),
+    ("level disagreement", False), ("missing ordinary", False), ("missing fresh", False),
+    ("same snapshot", False), ("R2 disclosure denied", False),
+])
+def test_reset_field_write_veto_is_private_metadata_only(activation_read, issue, allowed):
+    value, target, record, events = activation_read
+    f = value.frappe
+    meta, current = f.meta["User"], f.profile_current_meta
+    key, timestamp = "reset_password_key", "last_reset_password_key_generated_on"
+    split = issue in {"different levels", "native missing key level", "native missing timestamp level"}
+    for name, fieldtype, level in ((key, "Data", 1), (timestamp, "Datetime", 2 if split else 1)):
+        meta.fields[name] = SimpleNamespace(
+            fieldname=name, fieldtype=fieldtype, permlevel=level,
+            hidden=1, read_only=1, options=None, mask=0, is_virtual=0,
+        )
+        current.fields[name] = deepcopy(meta.fields[name])
+
+    # Give R2 its target safety reads on a separate level, without reset field read.
+    for name in ("roles", "user_type"):
+        meta.fields[name].permlevel = current.fields[name].permlevel = 4
+    for snapshot in (meta, current):
+        base = next(row for row in snapshot.permissions if row["permlevel"] == 0 and row["write"])
+        elevated = dict(base, permlevel=1, read=0)
+        snapshot.permissions = [row for row in snapshot.permissions if row["permlevel"] == 0]
+        snapshot.permissions.append(dict(base, permlevel=4, write=0))
+        if issue != "no field write":
+            snapshot.permissions.append(elevated)
+        if split or issue == "wrong level":
+            snapshot.permissions.append(dict(elevated, permlevel=2))
+        if issue == "wrong level":
+            snapshot.permissions.remove(elevated)
+        elif issue in {"owner", "nonowner", "owner case mismatch"}:
+            elevated["if_owner"] = 1
+    meta.access[("read", None)] = (0, 4)
+    meta.access[("write", None)] = {
+        "no field write": (0,), "wrong level": (0, 2),
+        "different levels": (0, 1, 2), "native missing key level": (0, 2),
+        "native missing timestamp level": (0, 1),
+    }.get(issue, (0, 1))
+
+    if issue == "owner":
+        record["owner"] = f.session.user
+    elif issue == "owner case mismatch":
+        record["owner"] = f.session.user.upper()
+    elif issue == "unrelated role":
+        elevated = current.permissions[-1]
+        other_base = dict(elevated, role="Unrelated Staff", permlevel=0, read=1)
+        current.permissions.extend((other_base, dict(elevated, role="Unrelated Staff")))
+        current.permissions.remove(elevated)
+    elif issue == "stale ACL":
+        current.permissions[-1].update(read=1, write=0)
+    elif issue == "cached mask":
+        meta.masked.add(key)
+    elif issue == "ordinary mask":
+        meta.fields[key].mask = 1
+    elif issue == "fresh mask":
+        current.fields[timestamp].mask = 1
+    elif issue == "missing ordinary":
+        del meta.fields[key]
+    elif issue == "missing fresh":
+        del current.fields[timestamp]
+    elif issue in {
+        "virtual", "visible", "editable", "wrong fieldname", "wrong type", "options",
+        "malformed flag", "malformed level", "level disagreement",
+    }:
+        attribute, bad = {
+            "virtual": ("is_virtual", 1), "visible": ("hidden", 0),
+            "editable": ("read_only", 0), "wrong fieldname": ("fieldname", "another_field"),
+            "wrong type": ("fieldtype", "Data"), "options": ("options", "Email"),
+            "malformed flag": ("is_virtual", 0.0), "malformed level": ("permlevel", True),
+            "level disagreement": ("permlevel", 2),
+        }[issue]
+        setattr(current.fields[timestamp], attribute, bad)
+
+    assert owner_staff._reset_options(value, target) == {"userId": target, "version": "target-v1"}
+    if issue == "malformed ACL":
+        current.permissions[-1]["write"] = "1"
+    elif issue == "same snapshot":
+        f.profile_current_meta = meta
+    elif issue == "R2 disclosure denied":
+        meta.masked.add("email")
+
+    class MetadataOnlyTarget:
+        def __getattribute__(self, name):
+            if name == "doctype":
+                return "User"
+            if name == "owner":
+                return record["owner"]
+            events.append("unexpected document access")
+            raise AssertionError("field evidence must not inspect User values")
+
+    f.profile_meta_snapshots.clear()
+    f.calls.clear()
+    doc = MetadataOnlyTarget()
+    result = staff_access._reset_fields_write_allowed(value, doc, f.session.user)
+    assert result is allowed
+    assert f.profile_meta_snapshots == [f.profile_current_meta]
+    assert not f.profile_meta_publications
+    assert not staff_allowed(value, "reset", target=target, target_doc=doc)
+    assert f.target_doc_reads == [{}]
+    assert events == []
 
 
 @pytest.mark.parametrize("owner_only", [False, True])
