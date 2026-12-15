@@ -299,16 +299,28 @@ test.describe("fixture role matrix (synthetic accounts, not native sign-in)", ()
     await loginAs(page, "PHA");
     const nav = page.locator("nav.shell-nav--bottom");
     const details = nav.locator("details");
-    const destination = nav.locator(`a[href="${ROUTES.pharmacyMovements}"]`);
+    const summary = details.locator("summary");
+    const destination = details.locator(`a[href="${ROUTES.pharmacyMovements}"]`);
     await expect(destination).toBeHidden();
-    await details.locator("summary").focus();
+    await summary.focus();
     await page.keyboard.press("Enter");
+    await expect(details).toHaveAttribute("open", "");
     await expect(destination).toBeVisible();
-    await page.keyboard.press("Tab");
-    await expect(destination).toBeFocused();
+    for (const route of [
+      ROUTES.pharmacyBatches,
+      ROUTES.pharmacyReceive,
+      ROUTES.pharmacyBalances,
+      ROUTES.pharmacyMovements,
+    ]) {
+      await page.keyboard.press("Tab");
+      await expect(details.locator(`a[href="${route}"]`)).toBeFocused();
+    }
     await page.keyboard.press("Enter");
     await expect(page).toHaveURL(endsWith(ROUTES.pharmacyMovements));
     await expect(destination).toHaveAttribute("aria-current", "page");
+    await expect(details).not.toHaveAttribute("open", "");
+    await expect(destination).toBeHidden();
+    await expect(summary).toBeFocused();
   });
 
   test("fixture REC: read-only capability state disables the queue write gate", async ({
