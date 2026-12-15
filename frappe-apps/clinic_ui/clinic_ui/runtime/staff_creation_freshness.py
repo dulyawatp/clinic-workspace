@@ -83,7 +83,7 @@ def _require_innodb(cursor, table_name):
         raise ValueError("unsupported staff evidence table")
 
 
-def _verified_index(cursor, table_sql, table_name, column):
+def _verified_index(cursor, table_sql, table_name, column, *, single_column=False, missing_ok=False):
     _require_innodb(cursor, table_name)
     cursor.execute(f"SHOW INDEX FROM {table_sql}")
     rows = _fetch_dicts(cursor)
@@ -96,8 +96,11 @@ def _verified_index(cursor, table_sql, table_name, column):
             row["Column_name"] == column and row["Seq_in_index"] == 1
             and row["Sub_part"] is None and row["Index_type"] == "BTREE"
             and row.get("Ignored", "NO") == "NO"
+            and (not single_column or sum(other["Key_name"] == row["Key_name"] for other in rows) == 1)
         ):
             return _quoted(row["Key_name"])
+    if missing_ok:
+        return None
     raise ValueError("staff evidence index unavailable")
 
 
@@ -629,7 +632,7 @@ def _staff_user_edit_current(
             user_key = _lock_index(cursor, TABLES[0], "name")
             fields = ("name", "email", "enabled", "user_type", "owner", "modified")
             if operation == "profile":
-                fields += ("first_name", "middle_name", "last_name", "full_name")
+                fields += ("first_name", "middle_name", "last_name", "full_name", "creation")
             cursor.execute(
                 f"SELECT {', '.join(fields)} FROM `tabUser` FORCE INDEX ({user_key}) "
                 "WHERE name = %s FOR UPDATE", (target,),

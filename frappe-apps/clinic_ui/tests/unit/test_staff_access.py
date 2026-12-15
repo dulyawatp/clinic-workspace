@@ -4080,11 +4080,21 @@ def profile_writer(enrolled_role_edit, monkeypatch):
     value._site_config.pop("clinic_ui_owner_role_edit_enabled")
     value._site_config.pop("clinic_ui_owner_assignable_roles")
     record = f.documents["User", target]
-    record.update(first_name="ชื่อ", middle_name=None, last_name="Surname", full_name="ชื่อ Surname")
+    record.update(first_name="ชื่อ", middle_name=None, last_name="Surname", full_name="ชื่อ Surname",
+                  creation="2026-12-14 10:00:00.123456")
     writer.accounts[target] = {field: record[field] for field in (
-        "name", "email", "enabled", "user_type", "owner", "modified",
+        "name", "email", "enabled", "user_type", "owner", "modified", "creation",
         "first_name", "middle_name", "last_name", "full_name",
     )}
+    execute = writer.execute
+
+    def project_target(sql, params=()):
+        execute(sql, params)
+        if "FROM `tabUser` FORCE INDEX" in sql and params == (target,):
+            fields = sql.split(" FROM ")[0].removeprefix("SELECT ").split(", ")
+            writer.rows = [{field: row[field] for field in fields} for row in writer.rows]
+
+    writer.execute = project_target
     writer.grants[target] = [{"parent": target, "parenttype": "User",
                               "parentfield": "roles", "role": "Clinic Cashier"}]
     policy = dict(role_fields_match=True, employee_linked=False, portal_linked=False,
@@ -4164,7 +4174,7 @@ def test_profile_transaction_with_locked_freshness(profile_writer, monkeypatch, 
     raw = writer.accounts[target]
     record = f.documents["User", target]
     record.update(
-        doctype="User", creation="created", modified_by=target, social_logins=[],
+        doctype="User", modified_by=target, social_logins=[],
         roles=[SimpleNamespace(
             role="Clinic Cashier", parent=target, parenttype="User", parentfield="roles",
             modified="target-v1", modified_by=target,
@@ -4375,6 +4385,7 @@ def test_profile_transaction_with_locked_freshness(profile_writer, monkeypatch, 
     ("actor disabled", False), ("actor roles", False), ("connection", False), ("session", False),
     ("target roles", False), ("role drift", False), ("acl drift", False),
     ("name", False), ("email", False), ("owner", False), ("modified", False),
+    ("creation", False),
     ("enabled", False), ("user_type", False), ("first_name", False), ("middle_name", False),
     ("last_name", False), ("full_name", False), ("alias", False),
     ("company", False), ("company share", False), ("role share", False), ("scoped permission", False),
@@ -4436,6 +4447,8 @@ def test_profile_freshness_corroborates_locked_evidence(profile_writer, change, 
         writer.role_docs["Clinic Cashier"]["disabled"] = 1
     elif change == "acl drift":
         writer.standard["User"][0]["mask"] = 1
+    elif change == "creation":
+        target["creation"] = "2026-12-14 10:00:00.123457"
     elif change in ("name", "email", "owner", "modified", "first_name", "middle_name", "last_name", "full_name"):
         target[change] = "different"
     elif change == "enabled":

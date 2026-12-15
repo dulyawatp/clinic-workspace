@@ -749,12 +749,16 @@ class Gateway(OwnerAssignmentGatewayMixin):
         return False
 
     def _staff_profile_contact_provider(self, identity, *, connection, cursor, scope):
-        """Supply locked Contact evidence only on a separately qualified writer.
+        """The request scope is not installation identity or continuity."""
+        from clinic_ui.runtime.staff_contact_mapping import _contact_provider
 
-        A qualified provider would return the pinned v2 store, the initial
-        (keys, evidence), and a reader deriving it again from locked facts.
-        Contact parent, children and applicable policy ranges must already be
-        locked until outer cleanup. No installed provider is qualified.
+        return _contact_provider(self, identity, connection=connection, cursor=cursor)
+
+    def _staff_profile_contact_trust(self, *, connection, cursor):
+        """Installation scope, continuity, key version, key and qualified token derivation.
+
+        None until deployment qualifies independent provenance, restore continuity,
+        and derivation in the installed User/Contact/email comparison domains.
         """
         return None
 
