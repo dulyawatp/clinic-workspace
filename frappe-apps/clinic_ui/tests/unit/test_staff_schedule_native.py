@@ -9,7 +9,7 @@ from clinic_ui.core import doctor_hours
 from clinic_ui.endpoints import owner_doctor_hours, session
 from clinic_ui.runtime.staff_access import staff_allowed
 
-from .test_staff_access import CurrentStaffEvidence, grant
+from .test_staff_access import CurrentStaffEvidence, Meta, grant
 from .test_staff_practitioner_native import enrolled_practitioner
 
 PRACTITIONER = "Healthcare Practitioner"
@@ -123,6 +123,24 @@ COMPANY_INDEXES = [_index("PRIMARY", "name", 1)]
 
 
 
+def _with_table_fields(meta):
+    """Fake the native ``Meta.get_table_fields(include_computed=...)`` API."""
+    def get_table_fields(include_computed=False):
+        values = meta.fields.values() if isinstance(meta.fields, dict) else meta.fields
+        children = []
+        for field in values:
+            if isinstance(field, tuple):
+                fieldtype, options = field
+            else:
+                fieldtype, options = getattr(field, "fieldtype", None), getattr(field, "options", None)
+            if fieldtype == "Table":
+                children.append(SimpleNamespace(options=options))
+        return children
+
+    meta.get_table_fields = get_table_fields
+    return meta
+
+
 def _share(user, doctype, name, **rights):
     row = {"name": "share-1", "user": user, "everyone": 0, "share_doctype": doctype,
            "share_name": name, "read": 0, "write": 0, "share": 0, "submit": 0}
@@ -162,6 +180,8 @@ def enrolled_schedule(enrolled_practitioner):
     f.evidence.tree_indexes = {}
     f.cached_user_permissions = None
     f.cache = SimpleNamespace(hget=lambda doctype, user: f.cached_user_permissions)
+    for meta in f.meta.values():
+        _with_table_fields(meta)
     for doctype in (COMPANY, PRACTITIONER, DEPARTMENT, UNIT):
         f.meta[doctype].is_nested_set = lambda: False
     for doctype, create, write in (
@@ -984,3 +1004,69 @@ def test_share_evidence_requires_innodb_before_reading(enrolled_schedule, engine
     f.db.rollback.assert_called_once_with()
     assert not any("SHOW INDEX FROM `tabDocShare`" in sql for sql in f.evidence.statements)
     assert not any("FROM `tabDocShare` FORCE INDEX" in sql for sql in f.evidence.statements)
+
+
+def _cached_key(doctype, *names):
+    return {doctype: [
+        {"doc": name, "applicable_for": None, "is_default": 0, "hide_descendants": 0}
+        for name in names
+    ]}
+
+
+def test_schedule_fence_includes_custom_schedule_link_cache(enrolled_schedule):
+    value = enrolled_schedule
+    f = value.frappe
+    f.meta[SCHEDULE].fields["clinic_location"] = SimpleNamespace(
+        fieldname="clinic_location", fieldtype="Link", options="Clinic Location",
+        permlevel=0, read_only=False,
+    )
+    assert owner_doctor_hours.stage(value, BODY, "csrf")["schedule"] == "schedule-1"
+    f.cached_user_permissions = _cached_key("Clinic Location", "loc-1")
+    with pytest.raises(PermissionError):
+        owner_doctor_hours.stage(value, BODY, "csrf")
+    value.owner_doctor_stage_schedule.assert_called_once()
+    assert f.inserts == []
+
+
+def test_schedule_fence_includes_additional_child_link_cache(enrolled_schedule):
+    value = enrolled_schedule
+    f = value.frappe
+    f.meta[SCHEDULE].fields["custom_slots"] = SimpleNamespace(
+        fieldname="custom_slots", fieldtype="Table", options="Custom Slot Extension",
+        permlevel=0, read_only=False,
+    )
+    f.meta["Custom Slot Extension"] = _with_table_fields(Meta({
+        "clinic_location": SimpleNamespace(
+            fieldname="clinic_location", fieldtype="Link", options="Clinic Location",
+            permlevel=0, read_only=False,
+        ),
+    }, {("read", "Practitioner Schedule"): (0,)}))
+    assert owner_doctor_hours.stage(value, BODY, "csrf")["schedule"] == "schedule-1"
+    f.cached_user_permissions = _cached_key("Clinic Location", "loc-1")
+    with pytest.raises(PermissionError):
+        owner_doctor_hours.stage(value, BODY, "csrf")
+    value.owner_doctor_stage_schedule.assert_called_once()
+    f.db.rollback.assert_called_once_with()
+    assert f.inserts == []
+
+
+def test_schedule_fence_rejects_equal_root_expansion_drift(enrolled_schedule):
+    value = enrolled_schedule
+    f = value.frappe
+    _nested_department(
+        value,
+        [_tree_row("Dept-1", 1, 6), _tree_row("Child-A", 2, 3)],
+        [_tree_row("Dept-1", 1, 6), _tree_row("Child-B", 2, 3)],
+    )
+    f.evidence.snapshot_user_permissions = [_user_permission(allow=DEPARTMENT, for_value="Dept-1")]
+    f.evidence.live_user_permissions = [_user_permission(allow=DEPARTMENT, for_value="Dept-1")]
+    f.cached_user_permissions = _cached_department("Dept-1", "Child-A")
+    with pytest.raises(PermissionError):
+        owner_doctor_hours.stage(value, BODY, "csrf")
+    value.owner_doctor_stage_schedule.assert_not_called()
+    assert f.inserts == []
+    ranges = [sql for sql in f.evidence.statements
+              if "FROM `tabMedical Department` FORCE INDEX (`lft`)" in sql]
+    assert ranges
+    for sql in ranges:
+        assert "`lft` > %s AND `lft` < %s" in sql

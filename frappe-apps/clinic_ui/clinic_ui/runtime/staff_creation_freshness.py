@@ -415,27 +415,30 @@ def _cached_user_permission_projection(frappe, actor, relevant):
     return projected
 
 
-_SCHEDULE_CHILD_DOCTYPES = (
-    "Practitioner Service Unit Schedule", "Healthcare Schedule Time Slot",
-)
+_SCHEDULE_DOCUMENT = "Practitioner Schedule"
+
+
+def _field_values(meta):
+    fields = meta.fields
+    if isinstance(fields, MutableMapping):
+        return list(fields.values())
+    if isinstance(fields, (list, tuple)):
+        return list(fields)
+    raise ValueError("unreadable doctype metadata")
+
+
+def _field_definition(field):
+    if isinstance(field, MutableMapping):
+        return field.get("fieldtype"), field.get("options")
+    if isinstance(field, (list, tuple)) and len(field) == 2:
+        return field
+    return getattr(field, "fieldtype", None), getattr(field, "options", None)
 
 
 def _link_options(meta):
-    fields = meta.fields
-    if isinstance(fields, MutableMapping):
-        values = list(fields.values())
-    elif isinstance(fields, (list, tuple)):
-        values = list(fields)
-    else:
-        raise ValueError("unreadable doctype metadata")
     options = set()
-    for field in values:
-        if isinstance(field, MutableMapping):
-            fieldtype, target = field.get("fieldtype"), field.get("options")
-        elif isinstance(field, (list, tuple)) and len(field) == 2:
-            fieldtype, target = field
-        else:
-            fieldtype, target = getattr(field, "fieldtype", None), getattr(field, "options", None)
+    for field in _field_values(meta):
+        fieldtype, target = _field_definition(field)
         if fieldtype != "Link":
             continue
         if not isinstance(target, str) or not target:
@@ -444,12 +447,38 @@ def _link_options(meta):
     return options
 
 
+def _table_options(meta):
+    """Direct child tables from native metadata, including computed rows."""
+    getter = getattr(meta, "get_table_fields", None)
+    if not callable(getter):
+        raise ValueError("unreadable child metadata")
+    children = getter(include_computed=True)
+    if not isinstance(children, (list, tuple)):
+        raise ValueError("malformed child metadata")
+    options = set()
+    for field in children:
+        _, target = _field_definition(field)
+        if not isinstance(target, str) or not target:
+            raise ValueError("malformed child field")
+        options.add(target)
+    return options
+
+
 def _schedule_evidence_doctypes(frappe, targets):
-    """Every User Permission DocType native consults for these documents."""
-    relevant = {doctype for doctype, _ in targets}
-    for doctype in [doctype for doctype, _ in targets] + list(_SCHEDULE_CHILD_DOCTYPES):
+    """Every User Permission DocType native consults for these documents.
+
+    Native checks the exact document and every populated child row, so include
+    each parent's own Link fields and one level of its child schema. Metadata
+    only: no unrelated or recursive doctype traversal.
+    """
+    relevant = set()
+    for doctype in [doctype for doctype, _ in targets] + [_SCHEDULE_DOCUMENT]:
         relevant.add(doctype)
-        relevant |= _link_options(frappe.get_meta(doctype))
+        meta = frappe.get_meta(doctype)
+        relevant |= _link_options(meta)
+        for child in _table_options(meta):
+            relevant.add(child)
+            relevant |= _link_options(frappe.get_meta(child))
     return relevant
 
 
