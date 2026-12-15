@@ -748,13 +748,14 @@ class Gateway(OwnerAssignmentGatewayMixin):
         """Name changes can reach Contact and workers; neither is qualified."""
         return False
 
-    def _staff_profile_save(self, doc, user, *, actor, sid, connection):
+    def _staff_profile_save(self, doc, user, *, actor, sid, connection, cursor):
         """Save the exact User already checked by the private profile transaction."""
         frappe = self.frappe
         if (
-            connection is None
+            connection is None or cursor is None
             or self._staff_profile_edit_deployment_ready(connection) is not True
-            or frappe.db._conn is not connection
+            or frappe.db._conn is not connection or frappe.db._cursor is not cursor
+            or frappe.db._disable_transaction_control
             or (frappe.session.user, frappe.session.sid) != (actor, sid)
             or user in (actor, "Administrator", "Guest")
             or (doc.doctype, doc.name, doc.email) != ("User", user, user)

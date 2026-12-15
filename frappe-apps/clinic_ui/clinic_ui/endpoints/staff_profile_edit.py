@@ -53,8 +53,8 @@ def _version(value):
     return value if is_wire_safe_text(value, 64) else None
 
 
-def _project(doc, error, *, actor=None):
-    """Keep all projected persisted fields except checked per-save timestamps/actor."""
+def _project(doc, error):
+    """Detach persisted fields, including the original audit values."""
     snapshot = deepcopy(doc.as_dict(no_private_properties=True, ignore_computed_child_tables=True))
     if not _USER_FIELDS <= snapshot.keys() or not isinstance(snapshot["roles"], list):
         raise error
@@ -62,16 +62,11 @@ def _project(doc, error, *, actor=None):
     if version is None:
         raise error
 
-    def strip_audit(row):
-        if (
-            not {"modified", "modified_by"} <= row.keys()
-            or (actor is not None
-                and (_version(row["modified"]) != version or row["modified_by"] != actor))
-        ):
+    def check_audit(row):
+        if _version(row.get("modified")) is None or not is_wire_safe_text(row.get("modified_by"), 140):
             raise error
-        del row["modified"], row["modified_by"]
 
-    strip_audit(snapshot)
+    check_audit(snapshot)
     for table, rows in snapshot.items():
         if not isinstance(rows, list):
             continue
@@ -82,8 +77,57 @@ def _project(doc, error, *, actor=None):
                 != (snapshot["name"], "User", table)
             ):
                 raise error
-            strip_audit(row)
+            check_audit(row)
     return version, snapshot
+
+
+def _table_audit_policy(gateway, doc, actor, table_names):
+    """Match pinned User parent-table reset behavior to native and current Meta."""
+    def level_set(levels):
+        if (not isinstance(levels, (tuple, list))
+                or any(type(level) is not int or level < 0 for level in levels)
+                or len(set(levels)) != len(levels)):
+            raise _ProfileDenied
+        return frozenset(levels)
+
+    def layout(meta):
+        fields = {}
+        for table in meta.get_table_fields():
+            name, level = table.fieldname, table.permlevel
+            if (
+                not is_valid_text(name, 140) or name in fields
+                or table.fieldtype not in ("Table", "Table MultiSelect")
+                or not is_valid_text(table.options, 140)
+                or (level is not None and (type(level) is not int or level < 0))
+                or getattr(table, "mask_readonly", None)
+            ):
+                raise _ProfileDenied
+            fields[name] = (level or 0, table.fieldtype, table.options)
+        higher = [
+            (df.fieldname, (df.permlevel, df.fieldtype, df.options))
+            for df in meta.get_high_permlevel_fields() if df.fieldname in fields
+        ]
+        if (
+            meta.name != "User" or fields.keys() != table_names
+            or any(type(spec[0]) is not int or spec[0] <= 0 for _, spec in higher)
+            or len(dict(higher)) != len(higher)
+            or dict(higher) != {name: spec for name, spec in fields.items() if spec[0]}
+        ):
+            raise _ProfileDenied
+        return fields
+
+    meta = doc.meta
+    current = gateway._staff_user_meta_snapshot()
+    table_layout = layout(meta)
+    levels = level_set(doc.get_permlevel_access("write"))
+    if (
+        current is meta or doc.flags.get("ignore_permlevel_for_fields")
+        or table_layout != layout(current)
+        or levels != level_set(current.get_permlevel_access("write", user=actor))
+    ):
+        raise _ProfileDenied
+    reset = frozenset(name for name, (level, _, _) in table_layout.items() if level and level not in levels)
+    return table_layout, levels, reset
 
 
 def _check_body(body):
@@ -135,12 +179,27 @@ def _propose(doc, body, *, actor):
     return _Proposal(changes, version, actor, expected)
 
 
-def _require_readback(proposal, doc):
+def _require_readback(proposal, doc, *, reset_tables=frozenset()):
     """Require a fresh persisted readback after saving only a nonempty proposal."""
     if not proposal.changes:
         raise _UnexpectedProfileReadback
-    version, actual = _project(doc, _UnexpectedProfileReadback, actor=proposal._actor)
-    if version == proposal._version or actual != proposal._expected:
+    version, actual = _project(doc, _UnexpectedProfileReadback)
+    expected = deepcopy(proposal._expected)
+
+    def accept_fresh_audit(row, old):
+        if _version(row["modified"]) != version or row["modified_by"] != proposal._actor:
+            raise _UnexpectedProfileReadback
+        old.update(modified=row["modified"], modified_by=row["modified_by"])
+
+    accept_fresh_audit(actual, expected)
+    for table, rows in expected.items():
+        if isinstance(rows, list) and table not in reset_tables:
+            current_rows = actual.get(table)
+            if not isinstance(current_rows, list) or len(current_rows) != len(rows):
+                raise _UnexpectedProfileReadback
+            for row, old in zip(current_rows, rows):
+                accept_fresh_audit(row, old)
+    if version == proposal._version or actual != expected:
         raise _UnexpectedProfileReadback
 
 
@@ -150,6 +209,7 @@ def _update_profile(gateway, body, csrf):
     from clinic_ui.endpoints import production_read
     from clinic_ui.runtime import staff_access
     from clinic_ui.runtime.owner_assignment_site_policy import _selected_database_matches
+    from clinic_ui.runtime.patient_registration_transaction import commit_transaction, rollback_transaction
     from clinic_ui.runtime.staff_creation_freshness import staff_profile_edit_current
 
     transaction = dispatched = committed = abort_request = False
@@ -163,16 +223,23 @@ def _update_profile(gateway, body, csrf):
         frappe = gateway.frappe
         local, db_binding, session_binding = frappe.local, frappe.db, frappe.session
         database, session = local.db, local.session
-        site, connection = gateway.site, database._conn
+        site, connection, cursor = gateway.site, database._conn, database._cursor
         db_name = frappe.conf.get("db_name")
         actor, sid = session.user, session.sid
 
+        def transaction_current():
+            return (
+                connection is not None and cursor is not None and frappe.local is local
+                and frappe.db is db_binding and local.db is database
+                and database._conn is connection and db_binding._conn is connection
+                and database._cursor is cursor and db_binding._cursor is cursor
+                and not database._disable_transaction_control
+            )
+
         def bound():
             return (
-                connection is not None and frappe.local is local
-                and frappe.db is db_binding and frappe.session is session_binding
-                and local.db is database and local.session is session
-                and database._conn is connection and db_binding._conn is connection
+                transaction_current()
+                and frappe.session is session_binding and local.session is session
                 and (session.user, session.sid) == (session_binding.user, session_binding.sid)
                 == (actor, sid)
                 and gateway.site == site and frappe.conf.get("db_name") == db_name
@@ -183,6 +250,7 @@ def _update_profile(gateway, body, csrf):
 
         def current_scope():
             require(writer_current())
+            gateway.refresh_site_config()
             selected = production_read.authorize_if_selected(
                 gateway, SUPPORTED_ROLE_CODES, strict_selection=True,
             )
@@ -237,7 +305,6 @@ def _update_profile(gateway, body, csrf):
         require(len(role_set) == len(roles))
         corroborate(locked)  # Veto only; refreshes native permission caches.
         snapshot = _project(locked, _ProfileDenied)
-        gateway.refresh_site_config()
         require(current_scope() == scope)
 
         current = frappe.get_doc("User", user, for_update=True)
@@ -252,27 +319,35 @@ def _update_profile(gateway, body, csrf):
         proposal = _propose(current, body, actor=actor)
         after = current
         if proposal.changes:
+            tables = {key for key, val in snapshot[1].items() if isinstance(val, list)}
+            audit_policy = _table_audit_policy(gateway, current, actor, tables)
+            require(_table_audit_policy(gateway, locked, actor, tables) == audit_policy)
+            reset_tables = audit_policy[2]
             for fieldname, value in proposal.changes:
                 setattr(current, fieldname, value)
             authorize(current)
             require(current_scope() == scope)
+            require(_table_audit_policy(gateway, current, actor, tables) == audit_policy)
             # Releasing and rearming verifies continuity without dropping locks.
             database.sql(f"RELEASE SAVEPOINT {_SAVEPOINT}")
             require(bound())
             database.savepoint(_SAVEPOINT)
             require(writer_current())
             dispatched = True
-            gateway._staff_profile_save(current, user, actor=actor, sid=sid, connection=connection)
+            gateway._staff_profile_save(
+                current, user, actor=actor, sid=sid, connection=connection, cursor=cursor,
+            )
             require(current_scope() == scope)
             after = frappe.get_doc("User", user, for_update=True)
             require(after is not current and after is not locked)
             authorize(after)
-            _require_readback(proposal, after)
+            _require_readback(proposal, after, reset_tables=reset_tables)
             require(tuple(row.role for row in after.roles) == roles)
             corroborate(after)
             require(current_scope() == scope)
             authorize(after)  # Use the permissions renewed by corroboration.
-            _require_readback(proposal, after)
+            require(_table_audit_policy(gateway, after, actor, tables) == audit_policy)
+            _require_readback(proposal, after, reset_tables=reset_tables)
 
         result = {"userId": user, "firstName": after.first_name, "lastName": after.last_name or "",
                   "version": _version(after.modified)}
@@ -280,9 +355,8 @@ def _update_profile(gateway, body, csrf):
         database.sql(f"RELEASE SAVEPOINT {_SAVEPOINT}")
         require(bound())
         if dispatched:
-            gateway.commit()
+            require(commit_transaction(database) is True and bound() and database.transaction_writes == 0)
             committed = True
-            require(bound())
     except _StaleProfileEdit:
         status, code = (409, "WRITE_UNCERTAIN") if dispatched else (409, "STALE_VERSION")
     except _InvalidProfileEdit:
@@ -292,14 +366,12 @@ def _update_profile(gateway, body, csrf):
     finally:
         try:
             if transaction and not committed:
-                if (frappe.local is local and frappe.db is db_binding
-                        and local.db is database and database._conn is connection):
-                    database.rollback()
-                else:
-                    # Never roll back a replacement database/connection.
-                    connection.rollback()
-                    # Raw rollback cannot clear native after-commit callbacks.
-                    abort_request = dispatched
+                # Never issue rollback on a replacement surface or treat a
+                # suppressed/partial native rollback as safe request cleanup.
+                abort_request = not (
+                    transaction_current() and rollback_transaction(database) is True
+                    and transaction_current()
+                )
         except Exception:
             abort_request = True
         finally:

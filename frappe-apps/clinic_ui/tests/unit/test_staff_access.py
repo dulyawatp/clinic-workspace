@@ -4,6 +4,7 @@ import importlib
 import inspect
 import re
 import sys
+from collections import deque
 from copy import deepcopy
 from types import SimpleNamespace
 
@@ -3493,17 +3494,61 @@ def profile_writer(enrolled_role_edit, monkeypatch):
     return value, writer, f.get_doc("User", target), events, policy, link
 
 
-@pytest.mark.parametrize("scenario", ["save", "stale", "noop", "role drift before", "role drift after", "duplicate"])
+@pytest.mark.parametrize("scenario", [
+    "save", "stale", "noop", "role drift before", "role drift after", "duplicate",
+    "writable roles", "writable old", "reset restamped", "reset actor", "reset timestamp",
+    "normal actor", "normal timestamp", "baseline audit drift", "ambiguous table level", "stale high level",
+    "projected role mutation",
+])
 def test_profile_transaction_with_locked_freshness(profile_writer, monkeypatch, scenario):
     value, writer, initial_doc, events, _, _ = profile_writer
     f, target = value.frappe, initial_doc.name
     f.local.db, f.local.session = f.db, f.session
     f.conf, f.flags = {"db_name": "offline", "db_type": "mariadb"}, {}
+    f.db._cursor, f.db._disable_transaction_control, f.db.transaction_writes = object(), 0, 0
+    for name in ("before_commit", "after_commit", "before_rollback", "after_rollback"):
+        queue = deque()
+        setattr(f.db, name, SimpleNamespace(_functions=queue, add=queue.append))
     monkeypatch.setattr(value, "_staff_profile_edit_deployment_ready", lambda connection: connection is writer)
     grant(f, "User", "write")
     meta = f.meta["User"]
     meta.name, meta.fields["email"].mask = "User", 0
-    monkeypatch.setattr(value, "_staff_user_meta_snapshot", lambda: deepcopy(meta))
+    meta.fields.update(
+        roles=SimpleNamespace(fieldname="roles", fieldtype="Table", permlevel=1, options="Has Role"),
+        defaults=SimpleNamespace(fieldname="defaults", fieldtype="Table", permlevel=0, options="DefaultValue"),
+        user_emails=SimpleNamespace(fieldname="user_emails", fieldtype="Table", permlevel=1, options="User Email"),
+        social_logins=SimpleNamespace(fieldname="social_logins", fieldtype="Table", permlevel=0,
+                                      options="User Social Login"),
+        role_profiles=SimpleNamespace(fieldname="role_profiles", fieldtype="Table", permlevel=1,
+                                       options="User Role Profile"),
+    )
+    meta.access[("read", None)] = (0, 1)
+    for child in ("DefaultValue", "User Email", "User Role Profile"):
+        f.meta[child] = Meta({}, {}, istable=1)
+        writer.doctype_tables[child] = 1
+    writable = scenario in {"writable roles", "writable old"}
+    if writable:
+        meta.access[("write", None)] = (0, 1)
+        meta.permissions[1]["write"] = writer.standard["User"][1]["write"] = 1
+    def native_high_fields():
+        fields = [field for field in meta.get_table_fields() if field.permlevel]
+        if scenario == "stale high level":
+            fields = deepcopy(fields)
+            next(field for field in fields if field.fieldname == "roles").permlevel = 2
+        return fields
+
+    meta.get_high_permlevel_fields = native_high_fields
+
+    def fresh_meta():
+        current = deepcopy(meta)
+        if scenario == "ambiguous table level":
+            current.fields["roles"].permlevel = 2
+        current.get_high_permlevel_fields = (
+            lambda: [field for field in current.get_table_fields() if field.permlevel]
+        )
+        return current
+
+    monkeypatch.setattr(value, "_staff_user_meta_snapshot", fresh_meta)
 
     raw = writer.accounts[target]
     record = f.documents["User", target]
@@ -3512,6 +3557,10 @@ def test_profile_transaction_with_locked_freshness(profile_writer, monkeypatch, 
         roles=[SimpleNamespace(
             role="Clinic Cashier", parent=target, parenttype="User", parentfield="roles",
             modified="target-v1", modified_by=target,
+        )],
+        defaults=[SimpleNamespace(
+            defkey="Company", defvalue="Clinic", parent=target, parenttype="User", parentfield="defaults",
+            modified="older", modified_by=target,
         )],
     )
     if scenario == "duplicate":
@@ -3540,8 +3589,12 @@ def test_profile_transaction_with_locked_freshness(profile_writer, monkeypatch, 
         if (doctype, name) != ("User", target):
             return doc
         assert kwargs == {"for_update": True}
+        doc.meta = meta
+        doc.get_permlevel_access = lambda permission="write": meta.get_permlevel_access(permission)
         doc.flags = {}
         doc.roles = deepcopy(doc.roles)
+        if scenario == "baseline audit drift" and loads:
+            doc.roles[0].modified_by = "different@example.test"
         loads.append(doc)
 
         def save():
@@ -3549,8 +3602,23 @@ def test_profile_transaction_with_locked_freshness(profile_writer, monkeypatch, 
             record.update(first_name=doc.first_name, last_name=doc.last_name,
                           full_name=f"{doc.first_name} {doc.last_name}",
                           modified="target-v2", modified_by=f.session.user)
-            for row in record["roles"]:
+            for row in record["defaults"]:
                 row.modified, row.modified_by = record["modified"], record["modified_by"]
+            # Pinned save restores the whole level-1 table after stamping it
+            # if the actor lacks native write at that level.
+            role = record["roles"][0]
+            if scenario in {"writable roles", "reset restamped"}:
+                role.modified, role.modified_by = record["modified"], record["modified_by"]
+            if scenario == "reset actor":
+                role.modified_by = record["modified_by"]
+            if scenario == "reset timestamp":
+                role.modified = record["modified"]
+            if scenario == "normal actor":
+                record["defaults"][0].modified_by = target
+            if scenario == "normal timestamp":
+                record["defaults"][0].modified = before["defaults"][0].modified
+            if scenario == "projected role mutation":
+                role.role = "Clinic Reception"
             raw.update({key: record[key] for key in raw})
             if scenario == "role drift after":
                 writer.grants[target][0]["role"] = "Clinic Reception"
@@ -3562,14 +3630,21 @@ def test_profile_transaction_with_locked_freshness(profile_writer, monkeypatch, 
         events.append("rollback")
         record.update(before)
         raw.update(before_raw)
+        f.db.after_rollback._functions.popleft()()
 
-    f.get_doc, f.db.rollback = load, rollback
+    def commit():
+        events.append("commit")
+        f.db.after_commit._functions.popleft()()
+
+    f.get_doc, f.db.rollback, f.db.commit = load, rollback, commit
     body = {
         "userId": target, "version": "stale" if scenario == "stale" else "target-v1",
         "firstName": before["first_name"] if scenario == "noop" else "Jo",
         "lastName": before["last_name"],
     }
-    if scenario in {"role drift before", "duplicate"}:
+    if scenario in {
+        "role drift before", "duplicate", "baseline audit drift", "ambiguous table level", "stale high level",
+    }:
         with pytest.raises(PermissionError):
             staff_profile_edit._update_profile(value, body, "csrf")
         assert "profile save" not in events
@@ -3578,20 +3653,30 @@ def test_profile_transaction_with_locked_freshness(profile_writer, monkeypatch, 
     else:
         result = staff_profile_edit._update_profile(value, body, "csrf")
         assert "target-v1" in observations
-        if scenario in {"save", "role drift after"}:
-            assert events.count("profile save") == 1 and "target-v2" in observations
+        if scenario not in {"noop", "stale"}:
+            assert events.count("profile save") == 1
             assert loads[-1] is not loads[-2] and loads[-1].modified == "target-v2"
         else:
             assert "profile save" not in events and "target-v2" not in observations
-        if scenario == "role drift after":
+        if scenario in {
+            "role drift after", "writable old", "reset restamped", "reset actor", "reset timestamp",
+            "normal actor", "normal timestamp", "projected role mutation",
+        }:
             assert result == {"code": "WRITE_UNCERTAIN"}
         elif scenario == "stale":
             assert result == {"code": "STALE_VERSION"}
         else:
-            assert result == {**body, "version": "target-v2" if scenario == "save" else "target-v1"}
-    if scenario == "save":
+            assert result == {**body, "version": "target-v1" if scenario == "noop" else "target-v2"}
+        if scenario in {"save", "writable roles", "role drift after"}:
+            assert "target-v2" in observations
+    if scenario in {"save", "writable roles"}:
         assert events[-1] == "commit"
         assert record["first_name"] == "Jo" and record["roles"][0].role == "Clinic Cashier"
+        assert record["defaults"][0].modified == record["modified"] == "target-v2"
+        assert record["defaults"][0].modified_by == f.session.user
+        assert (record["roles"][0].modified, record["roles"][0].modified_by) == (
+            ("target-v2", f.session.user) if writable else ("target-v1", target)
+        )
     else:
         assert "commit" not in events and events[-1] == "rollback"
         assert record == before

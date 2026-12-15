@@ -1,3 +1,5 @@
+import json
+from collections import deque
 from copy import deepcopy
 from datetime import datetime
 from types import SimpleNamespace
@@ -88,30 +90,63 @@ def transaction(monkeypatch):
 
     def rollback():
         state.rolled_back += 1
+        if state.fault == "silent rollback":
+            return
         if state.fault == "rollback":
             raise RuntimeError("private rollback diagnostics")
+        db.before_commit._functions.clear()
+        db.after_commit._functions.clear()
         state.point = None
         state.pending = deepcopy(state.persisted)
+        db.transaction_writes = 0
+        run_callbacks(db.after_rollback)
 
     def commit():
         state.commits += 1
+        if state.fault == "silent commit":
+            return
         state.persisted = deepcopy(state.pending)
         if state.fault == "commit":
             raise RuntimeError("private native diagnostics")
+        db.transaction_writes = 0
+        run_callbacks(db.after_commit)
+
+    def run_callbacks(manager):
+        while manager._functions:
+            manager._functions.popleft()()
 
     connection = SimpleNamespace(rollback=rollback, cursor=cursor)
     db = local.db = SimpleNamespace(
         _conn=connection, savepoint=savepoint, sql=sql, rollback=rollback, commit=commit,
+        _cursor=object(), _disable_transaction_control=0, transaction_writes=0,
     )
+    for name in ("before_commit", "after_commit", "before_rollback", "after_rollback"):
+        pending = deque()
+        setattr(db, name, SimpleNamespace(_functions=pending, add=pending.append))
     frappe = SimpleNamespace(local=local, session=session, db=db, conf=conf, flags={})
     gateway = Gateway(frappe)
     gateway._site_config = conf.copy()
     state.gateway = gateway
+    tables = [
+        SimpleNamespace(fieldname=field, fieldtype="Table", permlevel=level, options=child)
+        for field, level, child in (("roles", 1, "Has Role"), ("defaults", 0, "DefaultValue"))
+    ]
+    meta = SimpleNamespace(
+        name="User", get_table_fields=lambda: tables, get_high_permlevel_fields=lambda: tables[:1],
+        get_permlevel_access=lambda *_args, **_kwargs: [0, 1],
+    )
+    monkeypatch.setattr(gateway, "_staff_user_meta_snapshot", lambda: deepcopy(meta))
 
     class User(_User):
+        def get_permlevel_access(self, permission):
+            assert permission == "write"
+            return [0, 1]
+
         def __getattr__(self, name):
             if name == "flags":
                 return {"ignore_permissions": state.fault == "bypass"}
+            if name == "meta":
+                return meta
             if name == "roles":
                 return [SimpleNamespace(**row) for row in self.data["roles"]]
             if name in self.data:
@@ -128,12 +163,13 @@ def transaction(monkeypatch):
             assert state.point is not None
             assert frappe.session.user == _ACTOR and db._conn is connection
             state.saved += 1
+            db.transaction_writes += 1
             _apply_native_effect(self, full_name="Jo Anne Smith")
             state.pending = deepcopy(self.data)
             local.message_log.append("private native diagnostics")
             if state.fault == "readback":
                 state.pending["defaults"][0]["defvalue"] = "Another Company"
-            if state.fault == "rollback":
+            if state.fault in {"rollback", "silent rollback"}:
                 raise RuntimeError("private save diagnostics")
             if state.fault == "role drift":
                 state.pending["roles"][0]["role"] = "Another Role"
@@ -143,6 +179,10 @@ def transaction(monkeypatch):
                 local.session = SimpleNamespace(user=_ACTOR, sid="sid")
             if state.fault == "connection after save":
                 db._conn = object()
+            if state.fault == "cursor after save":
+                db._cursor = object()
+            if state.fault == "disabled after save":
+                db._disable_transaction_control = 1
 
     def get_doc(doctype, user, *, for_update):
         assert doctype == "User" and user == _USER and for_update is True
@@ -158,7 +198,10 @@ def transaction(monkeypatch):
             return None
         shifted = (state.fault == "workspace" and state.refreshed) or state.fault == "late workspace"
         workspace = "other" if shifted else "reception"
-        return settings, SimpleNamespace(user=_ACTOR, sid="sid"), workspace
+        observed_settings = settings
+        if state.fault == "late config":
+            observed_settings = SimpleNamespace(as_role_map=lambda: gateway.setting("role_map"))
+        return observed_settings, SimpleNamespace(user=_ACTOR, sid="sid"), workspace
 
     def staff_allowed(value, action, *, target, fields, target_doc):
         assert value is gateway and action == "edit"
@@ -174,6 +217,8 @@ def transaction(monkeypatch):
             return False
         if state.fault == "workspace after readback" and len(state.corroborated) == 2:
             state.fault = "late workspace"
+        if state.fault == "late config" and len(state.corroborated) == 2:
+            state.change_config()
         return True
 
     def corroborate(value, writer, actor, doc, before, company):
@@ -185,13 +230,17 @@ def transaction(monkeypatch):
             db._conn = object()
         if state.fault == "local db":
             local.db = SimpleNamespace(_conn=connection)
+        if state.fault == "disabled before save":
+            db._disable_transaction_control = 1
+        if state.fault == "cursor before save":
+            db._cursor = object()
         if state.fault == "lost before save":
             state.point = None
         return state.fault != "corroboration"
 
     def refresh():
-        state.refreshed = True
-        if state.fault == "sid":
+        state.refreshed = bool(state.corroborated)
+        if state.fault == "sid" and state.refreshed:
             session.sid = "another"
 
     def deny():
@@ -249,14 +298,14 @@ def test_transaction_saves_once_without_role_write_and_corroborates_fresh_readba
 
 
 @pytest.mark.parametrize("fault", [
-    "doctype", "email", "user", "session", "connection", "readiness", "doc bypass", "native bypass",
+    "doctype", "email", "user", "session", "connection", "cursor", "readiness", "doc bypass", "native bypass",
 ])
 def test_transaction_native_adapter_denies_wrong_binding(qualified, monkeypatch, fault):
     gateway = qualified.gateway
     db = gateway.frappe.db
     db.savepoint("test")
     doc = gateway.frappe.get_doc("User", _USER, for_update=True)
-    user, sid, connection = _USER, "sid", db._conn
+    user, sid, connection, cursor = _USER, "sid", db._conn, db._cursor
     if fault == "doctype":
         doc.doctype = "Contact"
     elif fault == "email":
@@ -267,6 +316,8 @@ def test_transaction_native_adapter_denies_wrong_binding(qualified, monkeypatch,
         sid = "different"
     elif fault == "connection":
         connection = object()
+    elif fault == "cursor":
+        cursor = object()
     elif fault == "doc bypass":
         qualified.fault = "bypass"
     elif fault == "native bypass":
@@ -275,7 +326,7 @@ def test_transaction_native_adapter_denies_wrong_binding(qualified, monkeypatch,
         monkeypatch.setattr(gateway, "_staff_profile_edit_deployment_ready",
                             Gateway._staff_profile_edit_deployment_ready.__get__(gateway))
     with pytest.raises(_Denied, match="^denied$"):
-        gateway._staff_profile_save(doc, user, actor=_ACTOR, sid=sid, connection=connection)
+        gateway._staff_profile_save(doc, user, actor=_ACTOR, sid=sid, connection=connection, cursor=cursor)
     assert qualified.saved == qualified.commits == 0
 
 
@@ -294,8 +345,8 @@ def test_transaction_invalid_stale_and_noop_never_save(qualified, body, status, 
 
 
 @pytest.mark.parametrize("fault", [
-    "unselected", "protected", "corroboration", "revoked", "proposed", "connection",
-    "local db", "sid", "workspace", "lost before save", "csrf", "bypass",
+    "unselected", "protected", "corroboration", "revoked", "proposed", "sid", "workspace",
+    "lost before save", "csrf", "bypass",
 ])
 def test_transaction_pre_save_veto_never_dispatches(qualified, fault):
     qualified.fault = fault
@@ -351,15 +402,87 @@ def test_transaction_post_save_uncertainty_never_retries(qualified, fault):
     assert qualified.gateway.frappe.local.message_log == []
 
 
-@pytest.mark.parametrize("fault", ["rollback", "connection after save"])
+@pytest.mark.parametrize("fault", [
+    "rollback", "silent rollback", "connection after save", "cursor after save", "disabled after save",
+    "connection", "local db", "cursor before save", "disabled before save",
+])
 def test_transaction_failed_cleanup_must_abort_request_instead_of_returning(qualified, fault):
     qualified.fault = fault
     with pytest.raises(Exception) as error:
         edit._update_profile(qualified.gateway, _body(firstName="Jo"), "csrf")
     assert error.value.http_status_code == 409 and error.value.safe_code == "WRITE_UNCERTAIN"
     assert not str(error.value)
-    assert qualified.saved == qualified.rolled_back == 1 and qualified.commits == 0
+    assert qualified.saved == (fault in {
+        "rollback", "silent rollback", "connection after save", "cursor after save", "disabled after save",
+    })
+    assert qualified.rolled_back == (fault in {"rollback", "silent rollback"})
+    assert qualified.commits == 0
     assert qualified.gateway.frappe.local.message_log == []
+
+
+def test_transaction_silent_commit_is_uncertain_even_with_normal_return(qualified):
+    qualified.fault = "silent commit"
+    assert edit._update_profile(qualified.gateway, _body(firstName="Jo"), "csrf") == {
+        "code": "WRITE_UNCERTAIN",
+    }
+    assert qualified.saved == qualified.commits == qualified.rolled_back == 1
+    assert qualified.persisted["first_name"] == "Jane"
+
+
+def test_transaction_uses_marker_after_native_commit_callback(qualified):
+    callbacks = []
+    qualified.gateway.frappe.db.after_commit.add(lambda: callbacks.append("ran"))
+    result = edit._update_profile(qualified.gateway, _body(firstName="Jo"), "csrf")
+    assert result["version"] == str(_AFTER) and callbacks == ["ran"]
+    assert qualified.commits == 1 and qualified.rolled_back == 0
+
+
+def test_transaction_commit_callback_failure_is_uncertain_and_does_not_retry(qualified):
+    def fail():
+        raise RuntimeError("private native callback diagnostics")
+
+    qualified.gateway.frappe.db.after_commit.add(fail)
+    assert edit._update_profile(qualified.gateway, _body(firstName="Jo"), "csrf") == {
+        "code": "WRITE_UNCERTAIN",
+    }
+    assert qualified.saved == qualified.commits == qualified.rolled_back == 1
+    assert qualified.persisted["first_name"] == "Jo"
+
+
+def test_transaction_rollback_callback_writes_force_abort(qualified):
+    db = qualified.gateway.frappe.db
+
+    def write():
+        db.transaction_writes += 1
+
+    db.after_rollback.add(write)
+    with pytest.raises(Exception) as error:
+        edit._update_profile(qualified.gateway, _body(), "csrf")
+    assert error.value.http_status_code == 409 and error.value.safe_code == "WRITE_UNCERTAIN"
+    assert qualified.saved == qualified.commits == 0 and qualified.rolled_back == 1
+
+
+def test_transaction_reloads_file_backed_scope_at_final_gate(qualified, monkeypatch, tmp_path):
+    gateway = qualified.gateway
+    path = tmp_path / "synthetic-site-config.json"
+    path.write_text(json.dumps({"role_map": {"REC": ["Clinic Staff"]}}), encoding="utf-8")
+    qualified.fault = "late config"
+
+    def get_site_path(filename):
+        assert filename == "site_config.json"
+        return str(path)
+
+    def late_change():
+        assert gateway.setting("role_map") == {"REC": ["Clinic Staff"]}
+        path.write_text(json.dumps({"role_map": {"REC": ["Other Staff"]}}), encoding="utf-8")
+
+    qualified.change_config = late_change
+    gateway.frappe.get_site_path = get_site_path
+    gateway._site_config = None
+    monkeypatch.setattr(gateway, "refresh_site_config", Gateway.refresh_site_config.__get__(gateway))
+    assert edit._update_profile(gateway, _body(firstName="Jo"), "csrf") == {"code": "WRITE_UNCERTAIN"}
+    assert qualified.saved == qualified.rolled_back == 1 and qualified.commits == 0
+    assert qualified.persisted["first_name"] == "Jane"
 
 
 @pytest.mark.parametrize(
