@@ -16,22 +16,21 @@ class RoleAssignmentWriteUncertain(Exception):
 
 
 def _role_gate(gateway, csrf=None, write=False):
-    production = production_read.authorize_if_selected(gateway, contract.OWNER_ROLE_CODES)
+    production = production_read.authorize_if_selected(
+        gateway, SUPPORTED_ROLE_CODES, strict_selection=True,
+    )
     if production is None:
         gateway.deny()
-    settings, view, role = production
-    headers = gateway.frappe.local.request.headers
-    if headers.get("X-Clinic-Workspace") != "MGR" or not headers.get("X-Clinic-Session-Epoch"):
+    settings, view, workspace = production
+    if (
+        not staff_access.role_actor_allowed(gateway, view)
+        or (write and not gateway.csrf_token_valid(csrf))
+    ):
         gateway.deny()
-    fresh = gateway.fresh_user_roles(view.user)
-    if role != "MGR" or not isinstance(fresh, tuple) or "System Manager" not in fresh:
+    choices = staff_access.role_edit_choices(gateway, settings.as_role_map())
+    if not choices:
         gateway.deny()
-    if write and not gateway.csrf_token_valid(csrf):
-        gateway.deny()
-    choices = gateway.owner_role_choices(settings.as_role_map(), create=False)
-    if choices is None:
-        gateway.deny()
-    return settings, view, choices
+    return settings, view, workspace, choices
 
 
 def _create_gate(gateway, csrf=None, *, write=False):
@@ -166,7 +165,7 @@ def create_cashier(gateway, body, csrf):
 
 
 def role_options(gateway, user_id):
-    settings, view, choices = _role_gate(gateway)
+    settings, view, _, choices = _role_gate(gateway)
     if not isinstance(user_id, str) or not user_id or len(user_id) > 140:
         return gateway.respond_write(422, {"code": "VALIDATION"})
     try:
@@ -182,7 +181,7 @@ def role_options(gateway, user_id):
 
 
 def update_roles(gateway, body, csrf):
-    settings, view, choices = _role_gate(gateway, csrf, write=True)
+    settings, view, workspace, choices = _role_gate(gateway, csrf, write=True)
     if (
         not isinstance(body, dict)
         or set(body) != {"userId", "version", "roles"}
@@ -196,42 +195,20 @@ def update_roles(gateway, body, csrf):
         or len(set(body["roles"])) != len(body["roles"])
     ):
         return gateway.respond_write(422, {"code": "VALIDATION"})
-    try:
-        doc, before = gateway.owner_role_target(
-            body["userId"], view.user, settings.as_role_map(), lock=True
+    role_map = settings.as_role_map()
+
+    def reauthorize():
+        fresh_settings, fresh_view, fresh_workspace, fresh_choices = _role_gate(gateway, csrf, write=True)
+        return (
+            fresh_view.user == view.user and fresh_view.sid == view.sid
+            and fresh_workspace == workspace
+            and fresh_settings.as_role_map() == role_map and fresh_choices == choices
         )
-    except Exception:
-        gateway.deny()
-    if str(doc.modified) != body["version"]:
-        return gateway.respond_write(409, {"code": "STALE_VERSION"})
-    requested = set(body["roles"])
-    before_set = set(before)
-    expected = (before_set - set(choices)) | requested
-    if not gateway.owner_roles_keep_desk(expected):
-        return gateway.respond_write(422, {"code": "VALIDATION"})
-    before_type = doc.user_type
-    try:
-        gateway.owner_role_update(doc, choices, requested, before_set)
-        gateway.commit()
-        after_doc, after = gateway.owner_role_readback(body["userId"])
-        after_set = set(after)
-        result = {
-            "userId": after_doc.name,
-            "version": str(after_doc.modified),
-            "beforeRoles": sorted(before_set),
-            "afterRoles": sorted(after_set),
-            "automaticAdded": sorted(after_set - expected),
-            "automaticRemoved": sorted(expected - after_set),
-            "beforeUserType": before_type,
-            "afterUserType": after_doc.user_type,
-        }
-        gateway.strip_message_channels()
-        return result
-    except Exception:
-        # A native hook or commit may already have committed. Rollback prevents
-        # request-end commit of pending work, but does not establish outcome.
-        gateway.rollback()
-        return gateway.respond_write(409, {"code": "WRITE_UNCERTAIN"})
+
+    return gateway.owner_role_update(
+        body, view.user, sid=view.sid, role_map=role_map, choices=choices,
+        reauthorize=reauthorize,
+    )
 
 
 def _assignment_gate(gateway, csrf=None, write=False):

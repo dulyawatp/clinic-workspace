@@ -537,11 +537,24 @@ class OwnerClinicRoleAssignmentTest(unittest.TestCase):
                 )
                 user_meta = NativeMeta(user_fields)
                 child_meta = NativeMeta(("role",))
+                user_meta.fields["roles"] = SimpleNamespace(
+                    fieldtype="Table", options="Has Role", permlevel=1, read_only=True,
+                )
+                user_meta.get_permlevel_access = lambda *args, **kwargs: {0, 1}
+                user_meta.permissions = [
+                    {"role": "System Manager", "permlevel": level, "if_owner": 0,
+                     "read": 1, "write": 1, "create": 0, "mask": 0, "select": 0}
+                    for level in (0, 1)
+                ]
+                child_meta.fields["role"] = SimpleNamespace(
+                    fieldtype="Link", options="Role", permlevel=0, read_only=False,
+                )
+                child_meta.istable = 1
                 social_meta = NativeMeta(("provider",))
                 native_meta = {"User": user_meta, "Has Role": child_meta,
                                "User Social Login": social_meta}
                 target = SimpleNamespace(
-                    name="staff@example.test", enabled=1, user_type="System User",
+                    name="staff@example.test", enabled=1, user_type="System User", owner="Administrator",
                     role_profile_name=None, role_profiles=[], user_emails=[],
                     user_image=None, banner_image=None, social_logins=[],
                     roles=[SimpleNamespace(role=role)],
@@ -551,6 +564,7 @@ class OwnerClinicRoleAssignmentTest(unittest.TestCase):
                     session=SimpleNamespace(user="owner@example.test"),
                     local=SimpleNamespace(site="clinic-a"),
                     has_permission=Mock(return_value=True),
+                    get_roles=Mock(return_value=["System Manager"]),
                     get_meta=Mock(side_effect=lambda doctype: native_meta[doctype]),
                     get_doc=Mock(return_value=target),
                     get_all=Mock(),

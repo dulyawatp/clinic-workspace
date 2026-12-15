@@ -153,6 +153,37 @@ def test_approved_release_and_current_database_metadata_attest(site):
     assert "tabPatient" not in tables
 
 
+@pytest.mark.parametrize("drift", [None, "user trigger", "user engine", "hooks", "sources", "automation"])
+def test_generic_user_writer_attestation_without_supplemental_marker_or_table(site, drift, monkeypatch):
+    from clinic_ui.runtime.frappe_gateway import Gateway
+
+    site.marker.unlink()
+    monkeypatch.delenv("CLINIC_UI_OWNER_ASSIGNMENT_MARKER_PATH")
+    for key in list(site.conf):
+        if key.startswith(("clinic_ui_owner_role_assignment_", "clinic_ui_owner_assignment_")):
+            del site.conf[key]
+    site.conf["clinic_ui_production_role_map"] = {"REC": ["Clinic Reception"]}
+    site.connection.ddl = []
+    site.connection.triggers = [(schema.TABLE,)]
+    monkeypatch.setattr(site.policy, "_USER_WRITE_SOURCE_PINS", site.payload["source_sha256"], raising=False)
+    monkeypatch.setattr(site.policy, "_USER_PERMISSION_SOURCE_PINS", {})
+    gateway = Gateway(site.frappe)
+    monkeypatch.setattr(gateway, "_configuration", lambda: site.conf)
+    monkeypatch.setattr(gateway, "_assignment_user_automation_safe", lambda: drift != "automation")
+    if drift == "user trigger":
+        site.connection.triggers.append(("tabHas Role",))
+    elif drift == "user engine":
+        site.connection.bad_engine = "tabUser"
+    elif drift == "hooks":
+        site.events["User"]["on_update"].append("unknown.hook")
+    elif drift == "sources":
+        monkeypatch.setattr(site.policy, "_source_pins", lambda *args, **kwargs: {})
+
+    assert gateway.staff_role_edit_runtime_ready(site.connection) is (drift is None)
+    assert all(schema.TABLE not in values for _, values in site.connection.calls)
+    assert all(query != schema.SHOW_CREATE for query, _ in site.connection.calls)
+
+
 @pytest.mark.parametrize("reason", ["absent", "writable", "writable_mount", "wrong_site", "digest", "symlink"])
 def test_release_marker_cannot_be_replaced_by_operator_boolean(site, reason, monkeypatch):
     if reason == "absent":

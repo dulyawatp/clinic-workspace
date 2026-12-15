@@ -121,6 +121,16 @@ def _acl_projection(rows, native_roles):
     return sorted(projected)
 
 
+def existing_user_role_levels(acl, *, owns_target):
+    """Require applicable parent read/write grants at levels 0 and 1."""
+    for level in (0, 1):
+        grants = [(read, write) for _, permlevel, conditional, read, _, write, *_ in acl
+                  if permlevel == level and (not conditional or owns_target)]
+        if not any(read for read, _ in grants) or not any(write for _, write in grants):
+            return False
+    return True
+
+
 def _lock_actor_roles(cursor, actor, native_roles, assigned, tables):
     user, grants, roles = tables[:3]
     user_key = _lock_index(cursor, user, "name")
@@ -172,12 +182,12 @@ def _native_role_rows_match(frappe, role_rows):
     return True
 
 
-def _lock_evidence(connection, actor, native_roles, assigned, tables):
+def _lock_evidence(connection, actor, native_roles, assigned, tables, *, observed=()):
     standard, custom = tables[3:]
     cursor = connection.cursor()
     try:
         _require_repeatable_read_transaction(cursor)
-        role_rows = _lock_actor_roles(cursor, actor, native_roles, assigned, tables)
+        role_rows = _lock_actor_roles(cursor, actor, native_roles, assigned.union(observed), tables)
         if role_rows is None:
             return None
 
@@ -240,6 +250,98 @@ def staff_creation_current(gateway, connection, actor, assigned_roles, *, tables
                 parent == "User" and not any(create for _, create in base_grants)
             ):
                 return False
+        return True
+    except Exception:
+        return False
+
+
+def staff_role_edit_current(gateway, connection, actor, doc, before, choices, company):
+    """Corroborate native authority on the generic role writer, without User Create."""
+    from clinic_ui.runtime.owner_assignment_freshness import lock_assignment_native_policy_facts
+
+    try:
+        frappe = gateway.frappe
+        target = doc.name
+        if frappe.db._conn is not connection or frappe.session.user != actor or target == actor:
+            return False
+        native_roles = _role_set(frappe.get_roles(actor))
+        if native_roles.intersection(AUTOMATIC_FRAMEWORK_ROLES) != _IMPLICIT_ROLES:
+            return False
+        evidence = _lock_evidence(
+            connection, actor, native_roles, _role_set(choices), TABLES,
+            observed=_role_set(tuple(before)),
+        )
+        if evidence is None:
+            return False
+        roles, acl = evidence
+        if not _native_role_rows_match(frappe, roles):
+            return False
+        for parent, locked in acl.items():
+            native = [native_permission_mapping(row) for row in frappe.get_meta(parent).permissions]
+            if locked != _acl_projection(native, native_roles):
+                return False
+        if not existing_user_role_levels(acl["User"], owns_target=doc.owner == actor):
+            return False
+        cursor = connection.cursor()
+        try:
+            required_domains = {roles[name]["restrict_to_domain"] for name in choices} - {"", None}
+            if required_domains:
+                domains = _parent_rows(
+                    cursor, "tabHas Domain", _lock_index(cursor, "tabHas Domain", "parent"),
+                    "Domain Settings", "parent, domain",
+                )
+                current_domains = {row["domain"] for row in domains}
+                if (
+                    any(not isinstance(domain, str) or not domain for domain in current_domains)
+                    or not required_domains.issubset(current_domains)
+                    or current_domains | {""} != set(frappe.get_active_domains())
+                ):
+                    return False
+            user_key = _lock_index(cursor, TABLES[0], "name")
+            fields = ("name", "email", "enabled", "user_type", "owner", "modified")
+            cursor.execute(
+                f"SELECT {', '.join(fields)} FROM `tabUser` FORCE INDEX ({user_key}) "
+                "WHERE name = %s FOR UPDATE", (target,),
+            )
+            if _fetch_dicts(cursor) != [{field: getattr(doc, field) for field in fields}]:
+                return False
+            rows = _parent_rows(
+                cursor, TABLES[1], _lock_index(cursor, TABLES[1], "parent"), target,
+                "parent, parenttype, parentfield, role, parenttype = %s AS user_grant",
+                field_params=("User",),
+            )
+            if any(
+                row["user_grant"] not in (0, 1)
+                or bool(row["user_grant"]) != (row["parenttype"] == "User")
+                or (row["user_grant"] and row["parentfield"] != "roles")
+                for row in rows
+            ) or _role_set([row["role"] for row in rows if row["user_grant"]]) != before:
+                return False
+            if not _company_scope_current(cursor, company) or not _share_evidence(cursor, actor, "Company", company):
+                return False
+        finally:
+            cursor.close()
+
+        policy = lock_assignment_native_policy_facts(connection, actor=actor, target=target)
+        # Until we can compare every custom permission type and User/Role link,
+        # do not authorize from policy/cache states outside this reviewed subset.
+        if (
+            policy["role_fields_match"] is not True
+            or policy["employee_linked"] or policy["portal_linked"]
+            or not gateway._owner_assignment_native_link_snapshot_safe(target)
+            or policy["user_permission_rules"] or frappe.permissions.get_user_permissions(actor)
+            or policy["custom_permission_types"] not in ((), (("user_impersonate", "User", "impersonate", 0),))
+            or frappe.permissions.get_doctype_ptype_map()
+                != ({"User": ["impersonate"]} if policy["custom_permission_types"] else {})
+            or frappe.db._conn is not connection
+        ):
+            return False
+        cache = frappe.local.role_permissions
+        if not isinstance(cache, dict):
+            return False
+        for parent in acl:
+            for is_owner in (False, True):
+                cache.pop((parent, actor, is_owner), None)
         return True
     except Exception:
         return False

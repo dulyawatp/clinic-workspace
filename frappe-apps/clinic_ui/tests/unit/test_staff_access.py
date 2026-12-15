@@ -11,8 +11,10 @@ import pytest
 from clinic_ui.core import production_enrollment
 from clinic_ui.core.epoch import session_epoch
 from clinic_ui.endpoints import owner_staff, session
+from clinic_ui.runtime import owner_assignment_freshness, staff_creation_freshness
 from clinic_ui.runtime.frappe_gateway import Gateway
 from clinic_ui.runtime.staff_access import staff_allowed
+from clinic_ui.runtime.staff_creation_freshness import staff_role_edit_current
 
 from .fake_gateway import SECRET
 
@@ -231,6 +233,8 @@ class CurrentStaffEvidence:
                 self.rows = rows[:int(re.search(r"LIMIT (\d+)", sql)[1])]
             elif table == "tabRole":
                 self.rows = [self.role_docs[name] for name in params if name in self.role_docs]
+            elif table == "tabHas Domain":
+                self.rows = self.domains
             else:
                 assert table in ("tabDocPerm", "tabCustom DocPerm")
                 self.rows = (self.standard if table == "tabDocPerm" else self.custom).get(params[-1], [])
@@ -567,6 +571,274 @@ def enroll_create(value, monkeypatch):
     f.db.get_all = get_all
     monkeypatch.setattr(production_enrollment, "verify_production_enrollment", lambda *args: True)
     monkeypatch.setitem(sys.modules, "frappe.sessions", SimpleNamespace(get_csrf_token=lambda: "csrf"))
+
+
+@pytest.fixture
+def enrolled_role_edit(delegated_create, monkeypatch):
+    value, eligible = delegated_create
+    enroll_create(value, monkeypatch)
+    f = value.frappe
+    value._site_config.update({
+        "clinic_ui_owner_role_edit_enabled": True,
+        "clinic_ui_owner_role_edit_site": value.site,
+        "clinic_ui_owner_assignable_roles": {"REC": ["Clinic Reception"]},
+    })
+    f.permission_rows.remove(("User", "create", None, None))
+    f.meta["User"].access[("write", None)] = (0, 1)
+    f.cached_roles[f.session.user] += ("Guest",)
+    evidence = CurrentStaffEvidence(f)
+    evidence.standard["User"][0].update(create=0, write=1)
+    f.meta["User"].permissions[0].update(create=0, write=1)
+    target = "peer@example.test"
+    add_role_user_target(value, roles=("Clinic Cashier",), email=target, owner="peer@example.test")
+    original_get = f.get_doc
+    events = []
+
+    def get_doc(doctype, name, **kwargs):
+        doc = original_get(doctype, name, **kwargs)
+        if (doctype, name) != ("User", target):
+            return doc
+        doc.roles = list(doc.roles)
+        doc.remove = doc.roles.remove
+        doc.append = lambda field, row: getattr(doc, field).append(SimpleNamespace(**row))
+        doc.as_dict = lambda **kwargs: {
+            key: [vars(row) for row in rows] if isinstance(rows, list) else rows
+            for key, rows in vars(doc).items()
+            if key in f.documents[("User", target)]
+        }
+        def save():
+            events.append("save")
+            f.documents[("User", target)]["roles"] = list(doc.roles)
+            f.documents[("User", target)]["modified"] = "target-v2"
+            f.documents[("User", target)]["modified_by"] = f.session.user
+        doc.save = save
+        return doc
+
+    f.get_doc = get_doc
+    native_permission = f.has_permission
+    f.has_permission = lambda doctype, ptype="read", doc=None, **kwargs: native_permission(
+        doctype, ptype, doc=getattr(doc, "name", doc), **kwargs,
+    )
+    f.db._conn = object()
+    f.db.savepoint = lambda name: events.append("savepoint")
+    f.db.sql = lambda sql: events.append(sql)
+    value.commit = lambda: events.append("commit")
+    value.rollback = lambda: events.append("rollback")
+    value.strip_message_channels = lambda: None
+    monkeypatch.setattr(value, "refresh_site_config", lambda: None)
+    monkeypatch.setattr(value, "staff_role_edit_runtime_ready", lambda connection: True, raising=False)
+    monkeypatch.setattr(staff_creation_freshness, "staff_role_edit_current",
+                        lambda *args, **kwargs: True)
+    return value, eligible, events, {"userId": target, "version": "target-v1",
+                                      "roles": ["Clinic Reception"]}
+
+
+def test_generic_roles_reaches_exact_native_save_without_manager_or_create(enrolled_role_edit):
+    value, _, events, body = enrolled_role_edit
+    options = owner_staff.role_options(value, body["userId"])
+    assert options["roles"] == []
+    assert options["version"] == body["version"]
+    result = owner_staff.update_roles(value, body, "csrf")
+    assert result["afterRoles"] == ["Clinic Cashier", "Clinic Reception"]
+    assert result["automaticAdded"] == result["automaticRemoved"] == []
+    assert events.index("save") < events.index("commit")
+    assert not any(call[1] == "create" for call in value.frappe.calls)
+
+
+def test_named_manager_without_role_table_write_cannot_use_generic_rpc(enrolled_role_edit):
+    value, _, events, body = enrolled_role_edit
+    f = value.frappe
+    actor = f.session.user
+    f.role_rows[actor] = ["System Manager"]
+    f.cached_roles[actor] = ("System Manager", "All", "Guest", "Desk User")
+    value._site_config["clinic_ui_production_role_map"]["MGR"] = ["System Manager"]
+    f.local.request.headers["X-Clinic-Workspace"] = "MGR"
+    for row in f.meta["User"].permissions:
+        row["role"] = "System Manager"
+    assert owner_staff.role_options(value, body["userId"])["choices"]
+    f.meta["User"].access[("write", None)] = (0,)
+    with pytest.raises(PermissionError):
+        owner_staff.update_roles(value, body, "csrf")
+    assert "save" not in events
+    assert "commit" not in events
+
+
+@pytest.mark.parametrize("restriction", ["field", "read", "protected", "revoked", "epoch"])
+def test_direct_generic_roles_denied_before_save(enrolled_role_edit, restriction):
+    value, _, events, body = enrolled_role_edit
+    f = value.frappe
+    if restriction == "field":
+        f.meta["User"].access[("write", None)] = (0, 2)
+    elif restriction == "read":
+        f.permission_rows.remove(("User", "read", body["userId"], None))
+    elif restriction == "protected":
+        f.documents[("User", body["userId"])]["role_profile_name"] = "Protected"
+    elif restriction == "revoked":
+        f.role_rows[f.session.user] = []
+    else:
+        f.local.request.headers["X-Clinic-Session-Epoch"] = "stale"
+    with pytest.raises(PermissionError):
+        owner_staff.update_roles(value, body, "csrf")
+    assert "save" not in events
+    assert "commit" not in events
+
+
+@pytest.mark.parametrize("reviewed", ["Clinic Reception Patient Reader", "Owner"])
+def test_generic_roles_cannot_offer_or_grant_a_reserved_role(enrolled_role_edit, reviewed):
+    value, eligible, events, body = enrolled_role_edit
+    eligible.append(reviewed)
+    value._site_config["clinic_ui_owner_assignable_roles"]["REC"].append(reviewed)
+    value._site_config["clinic_ui_production_role_map"]["REC"].append(reviewed)
+    value.frappe.documents[("Role", reviewed)] = {"name": reviewed, "disabled": 0, "desk_access": 1}
+    grant(value.frappe, "Role", "read", doc=reviewed)
+    assert reviewed not in [choice["role"] for choice in owner_staff.role_options(value, body["userId"])["choices"]]
+    body["roles"] = [reviewed]
+    assert owner_staff.update_roles(value, body, "csrf") == {"code": "VALIDATION"}
+    assert not events
+
+
+def test_generic_roles_picker_requires_effective_write_to_the_target_field(enrolled_role_edit):
+    value, _, _, body = enrolled_role_edit
+    meta = value.frappe.meta["User"]
+    writer = next(row for row in meta.permissions if row["permlevel"] == 1)
+    writer["if_owner"] = 1
+    with pytest.raises(PermissionError):
+        owner_staff.role_options(value, body["userId"])
+    value.frappe.documents[("User", body["userId"])]["owner"] = value.frappe.session.user
+    assert owner_staff.role_options(value, body["userId"])["choices"]
+
+
+@pytest.mark.parametrize("drift", ["duplicate", "unrelated role", "user type", "actor", "connection", "unrelated field"])
+def test_generic_roles_rolls_back_readback_drift_before_commit(enrolled_role_edit, drift, monkeypatch):
+    value, _, events, body = enrolled_role_edit
+    readback = value.owner_role_readback
+
+    def drifted(user):
+        doc, roles = readback(user)
+        if drift == "duplicate":
+            roles = roles + [roles[0]]
+        elif drift == "unrelated role":
+            roles = roles + ["Unexpected"]
+        elif drift == "user type":
+            doc.user_type = "Website User"
+        elif drift == "actor":
+            value.frappe.session.sid = "switched"
+        elif drift == "unrelated field":
+            doc.full_name = "Unexpected"
+        else:
+            value.frappe.db._conn = object()
+        return doc, roles
+
+    monkeypatch.setattr(value, "owner_role_readback", drifted)
+    assert owner_staff.update_roles(value, body, "csrf") == {"code": "WRITE_UNCERTAIN"}
+    assert events.count("save") == events.count("rollback") == 1
+    assert "commit" not in events
+
+
+@pytest.mark.parametrize("drift", ["version", "authority", "catalog", "config", "writer", "target"])
+def test_generic_roles_rechecks_current_evidence_before_save(enrolled_role_edit, drift, monkeypatch):
+    value, eligible, events, body = enrolled_role_edit
+    def evidence(*args, **kwargs):
+        if drift == "authority":
+            value.frappe.meta["User"].access[("write", None)] = (0,)
+        if drift == "catalog":
+            eligible.remove("Clinic Reception")
+        if drift == "config":
+            monkeypatch.setattr(value, "refresh_site_config", lambda: value._site_config.update({
+                "clinic_ui_owner_role_edit_enabled": False,
+            }))
+        if drift == "writer":
+            value.frappe.db._conn = object()
+        if drift == "target":
+            value.frappe.documents[("User", body["userId"])]["modified"] = "target-v3"
+        return True
+
+    monkeypatch.setattr(staff_creation_freshness, "staff_role_edit_current", evidence)
+    if drift == "version":
+        body["version"] = "old"
+        assert owner_staff.update_roles(value, body, "csrf") == {"code": "STALE_VERSION"}
+    else:
+        with pytest.raises(PermissionError):
+            owner_staff.update_roles(value, body, "csrf")
+    assert events[-1:] == ["rollback"]
+    assert "save" not in events and "commit" not in events
+
+
+@pytest.mark.parametrize("drift", [
+    None, "actor", "acl", "target role", "target version", "role", "active domain", "current domain",
+])
+def test_generic_roles_writer_corroborates_current_acl_actor_and_target(enrolled_role_edit, drift, monkeypatch):
+    value, _, events, body = enrolled_role_edit
+    f, target = value.frappe, body["userId"]
+    actor = f.session.user
+    writer = CurrentStaffEvidence(f)
+    writer.standard["User"][0].update(create=0, write=1)
+    f.meta["User"].permissions[0].update(create=0, write=1)
+    row = f.documents[("User", target)]
+    writer.accounts[target] = {field: row[field] for field in (
+        "name", "email", "enabled", "user_type", "owner", "modified",
+    )}
+    writer.grants[target] = [{"parent": target, "parenttype": "User",
+                              "parentfield": "roles", "role": "Clinic Cashier"}]
+    f.local.role_permissions = {}
+    f.permissions.get_user_permissions = lambda actor: {}
+    f.permissions.get_doctype_ptype_map = lambda: {}
+    f.db._conn = writer
+    monkeypatch.setattr(staff_creation_freshness, "staff_role_edit_current", staff_role_edit_current)
+    monkeypatch.setattr(staff_creation_freshness, "_company_scope_current", lambda *args: True)
+    monkeypatch.setattr(staff_creation_freshness, "_share_evidence", lambda *args: True)
+    monkeypatch.setattr(value, "_owner_assignment_native_link_snapshot_safe", lambda target: True)
+    monkeypatch.setattr(owner_assignment_freshness, "lock_assignment_native_policy_facts",
+                        lambda *args, **kwargs: {
+                            "role_fields_match": True, "employee_linked": False, "portal_linked": False,
+                            "user_permission_rules": [], "custom_permission_types": (),
+                        })
+    if drift == "actor":
+        writer.grants[actor] = []
+    elif drift == "acl":
+        writer.standard["User"][1]["write"] = 0
+    elif drift == "target role":
+        writer.grants[target][0]["role"] = "Clinic Reception"
+    elif drift == "target version":
+        writer.accounts[target]["modified"] = "stale native snapshot"
+    elif drift == "role":
+        writer.role_docs["Clinic Reception"]["disabled"] = 1
+    elif drift in ("active domain", "current domain"):
+        writer.role_docs["Clinic Reception"]["restrict_to_domain"] = "Practice"
+        f.documents[("Role", "Clinic Reception")]["restrict_to_domain"] = "Practice"
+        writer.domains = [{"parent": "Domain Settings", "domain": "Practice"}] if drift == "current domain" else []
+        f.get_active_domains = lambda: ["Practice", ""]
+
+    if drift in (None, "current domain"):
+        assert owner_staff.update_roles(value, body, "csrf")["afterRoles"] == [
+            "Clinic Cashier", "Clinic Reception",
+        ]
+        assert events.count("commit") == 1
+    else:
+        with pytest.raises(PermissionError):
+            owner_staff.update_roles(value, body, "csrf")
+        assert events[-1:] == ["rollback"]
+        assert "save" not in events and "commit" not in events
+
+
+@pytest.mark.parametrize("when", ["before save", "after save"])
+def test_generic_roles_lost_savepoint_is_not_retried(enrolled_role_edit, when):
+    value, _, events, body = enrolled_role_edit
+
+    def release(sql):
+        if when == "before save" or "save" in events:
+            raise RuntimeError("SAVEPOINT does not exist")
+
+    value.frappe.db.sql = release
+    if when == "before save":
+        with pytest.raises(PermissionError):
+            owner_staff.update_roles(value, body, "csrf")
+        assert "save" not in events
+    else:
+        assert owner_staff.update_roles(value, body, "csrf") == {"code": "WRITE_UNCERTAIN"}
+        assert events.count("save") == 1
+    assert events[-1:] == ["rollback"]
+    assert "commit" not in events
 
 
 @pytest.fixture

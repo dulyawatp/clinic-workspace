@@ -43,6 +43,28 @@ _NATIVE_SOURCE_PINS = {
     "erpnext.portal.utils": "1ac75b44df39937d0774f1d29400d31149025f7f055e26aa80f11692c1a83a3d",
     "frappe.contacts.doctype.contact.contact": "0d2d444dbd4bee8b001bfec7b4eab92bdbbd720fdc8694daa17a6c4ba54f8674",
 }
+# Generic User edit has no assignment marker. Pin the same reviewed hook
+# closure directly: Frappe 2fcb9397, ERPNext ade850bb, Marley dda107b2.
+_USER_WRITE_SOURCE_PINS = {
+    **_NATIVE_SOURCE_PINS,
+    "erpnext.setup.doctype.transaction_deletion_record.transaction_deletion_record": "1945986d75525c4a151bd89ca85f09260725f95cb963faa3f3176e29c142b9eb",
+    "erpnext.support.doctype.service_level_agreement.service_level_agreement": "64490465bee6168e46af3a60ba8d4c04ec3fa9e8c6a35dda62ade09ad7fc869a",
+    "frappe.automation.doctype.assignment_rule.assignment_rule": "28501c963308e99248554f45f5a3e1ade77da6a9512cb3c2c1550a48c3f16a88",
+    "frappe.automation.doctype.milestone_tracker.milestone_tracker": "9393b4bcd85f7dd9c9bcf06cdbb0a3c1e59b2862ba5ef548392d32b4362afa27",
+    "frappe.core.doctype.file.utils": "e80de53319bb97b3ecdff1c1477d5280c6f8b86fcf98bacbad8f11ffba747488",
+    "frappe.core.doctype.permission_log.permission_log": "bc039754303f6d730ec7d28f1ad9f761b3d64160eeb282b0be28c68288bd3d00",
+    "frappe.core.doctype.user_type.user_type": "ab276c1ec53c04fe2689f82c7c899988452be08a0f9ddba78a4497e49dc9a3e9",
+    "frappe.desk.notifications": "03364493e2a28ad04156f049f2b8266c645566c5ae89589712e90a444151c59c",
+    "frappe.search.sqlite_search": "aa64860076734a5549736cd9b088c1553266005bd0ecc27b889bce9222db9f22",
+    "frappe.workflow.doctype.workflow_action.workflow_action": "276ac8f68512c92c521e34efe2a4928c20330fb0c8085af0ca1bc64e3141183c",
+    "healthcare.healthcare.doctype.patient_history_settings.patient_history_settings": "8e7014737bcc1ebe31565339fe8741d1e3ae77ce475d3511760a3dc9e225cac8",
+}
+_USER_PERMISSION_SOURCE_PINS = {
+    "frappe.permissions": "403a611e0c4d65b0a91eefe633b8700e8550e5ac6cd20ce2c53df6c15d9167cb",
+    "frappe.model.meta": "80c16cb2e4294589ad49c2e0ca286dcb304f9826179c54c52df557ce7d34b101",
+    "frappe.core.doctype.domain_settings.domain_settings": "01d275fed5f60127cb252d8a809edff13d59cd02a9f71aac57310a577cf68008",
+    "frappe.core.doctype.user_permission.user_permission": "79331ad9c35f82701975111eaad8dd572a31d6039876509f6b200b0c0cdf610d",
+}
 _DOC_EVENTS_SHA256 = "9b0a16e31c66773b6f353b0e34437ac96e890e219a159546ac5ea4ae2612afc2"
 _CLASS_HOOKS = ("override_doctype_class", "extend_doctype_class")
 _PERMISSION_HOOKS = {
@@ -61,20 +83,13 @@ _USER_CHILDREN = (
 # Native save synchronizes all nonvirtual User children, not only roles.
 # Includes direct conditional writes and known synchronous wildcard-hook
 # writes; caller must separately constrain which of those hooks can do work.
-_TABLES = (
-    schema.TABLE, "tabUser",
+_USER_WRITE_TABLES = (
+    "tabUser",
     *(f"tab{child}" for _, child, virtual in _USER_CHILDREN if not virtual),
     "tabDocShare", "tabComment", "tabNotification Settings",
     "tabNotification Subscribed Document", "tabVersion", "tabFile",
     "tabWorkflow Action", "tabWorkflow Action Permitted Role", "tabToDo",
     "tabPermission Log", "tabUser Permission", "tabMilestone",
-)
-_TABLE_FILTER = (
-    "BINARY TABLE_SCHEMA = BINARY DATABASE() AND BINARY TABLE_NAME IN ("
-    + ", ".join("BINARY %s" for _ in _TABLES) + ")"
-)
-_TRIGGER_FILTER = _TABLE_FILTER.replace("TABLE_SCHEMA", "EVENT_OBJECT_SCHEMA").replace(
-    "TABLE_NAME", "EVENT_OBJECT_TABLE"
 )
 
 
@@ -189,24 +204,29 @@ def _source_pins(frappe, paths):
     }
 
 
-def _native_matches(frappe, marker):
+def _native_matches(frappe, marker=None):
     apps = frappe.get_installed_apps()
     if not isinstance(apps, (list, tuple)) or len(apps) != len(_APPS) or set(apps) != _APPS:
         return False
     graph = _hook_graph(frappe)
-    if graph is None or _canonical_digest(graph) != marker["hooks_sha256"]:
+    if graph is None or (marker is not None and _canonical_digest(graph) != marker["hooks_sha256"]):
         return False
     paths = {
         path for events in graph["doc_events"].values()
         for handlers in events.values() for path in handlers
     } | set(_PERMISSION_HOOKS.values())
-    pins = marker["source_sha256"]
+    pins = _USER_WRITE_SOURCE_PINS if marker is None else marker["source_sha256"]
     if (
         not isinstance(pins, dict)
         or set(pins) != set(_NATIVE_SOURCE_PINS) | {path.rsplit(".", 1)[0] for path in paths}
         or any(not isinstance(pin, str) or _SHA256.fullmatch(pin) is None for pin in pins.values())
         or any(pins.get(name) != digest for name, digest in _NATIVE_SOURCE_PINS.items())
         or _source_pins(frappe, paths) != pins
+    ):
+        return False
+    if marker is None and any(
+        hashlib.sha256(Path(importlib.import_module(module).__file__).read_bytes()).hexdigest() != digest
+        for module, digest in _USER_PERMISSION_SOURCE_PINS.items()
     ):
         return False
     meta = frappe.get_meta("User")
@@ -217,7 +237,15 @@ def _native_matches(frappe, marker):
     return not meta.is_virtual and sorted(children) == sorted(_USER_CHILDREN)
 
 
-def _database_matches(connection, db_name):
+def _database_matches(connection, db_name, *, receipt=True):
+    tables = (schema.TABLE, *_USER_WRITE_TABLES) if receipt else _USER_WRITE_TABLES
+    table_filter = (
+        "BINARY TABLE_SCHEMA = BINARY DATABASE() AND BINARY TABLE_NAME IN ("
+        + ", ".join("BINARY %s" for _ in tables) + ")"
+    )
+    trigger_filter = table_filter.replace("TABLE_SCHEMA", "EVENT_OBJECT_SCHEMA").replace(
+        "TABLE_NAME", "EVENT_OBJECT_TABLE"
+    )
     cursor = connection.cursor()
     try:
         cursor.execute("SELECT DATABASE(), CURRENT_USER()")
@@ -244,20 +272,42 @@ def _database_matches(connection, db_name):
             return False
         cursor.execute(
             "SELECT TABLE_NAME, TABLE_TYPE, ENGINE FROM information_schema.TABLES WHERE "
-            + _TABLE_FILTER, _TABLES,
+            + table_filter, tables,
         )
-        if set(cursor.fetchall()) != {(table, "BASE TABLE", "InnoDB") for table in _TABLES}:
+        if set(cursor.fetchall()) != {(table, "BASE TABLE", "InnoDB") for table in tables}:
             return False
         cursor.execute(
             "SELECT EVENT_OBJECT_TABLE FROM information_schema.TRIGGERS WHERE "
-            + _TRIGGER_FILTER + " LIMIT 1", _TABLES,
+            + trigger_filter + " LIMIT 1", tables,
         )
         if cursor.fetchall():
             return False
+        if not receipt:
+            return True
         cursor.execute(schema.SHOW_CREATE)
         return schema.reviewed_definition(cursor.fetchall())
     finally:
         cursor.close()
+
+
+def attest_user_write(frappe, site, conf, connection):
+    """Verify reviewed User save deployment without any assignment enrollment."""
+    try:
+        db_name = conf.get("db_name")
+        return (
+            connection is not None and frappe.db._conn is connection
+            and not getattr(frappe, "in_test", False)
+            and not getattr(getattr(frappe, "flags", None), "in_install", False)
+            and frappe.conf.get("db_type") == "mariadb"
+            and isinstance(db_name, str) and bool(db_name) and frappe.conf.get("db_name") == db_name
+            and enrolled(frappe, site, conf)
+            and _native_matches(frappe)
+            and frappe.db._conn is connection
+            and _database_matches(connection, db_name, receipt=False)
+            and frappe.db._conn is connection
+        )
+    except Exception:
+        return False
 
 
 def attest_site_policy(frappe, site, conf, connection) -> bool:

@@ -3,7 +3,9 @@
 from collections.abc import MutableMapping
 from copy import deepcopy
 
-from clinic_ui.core.owner_clinic_role_assignment import native_permission_mapping
+from clinic_ui.core.owner_clinic_role_assignment import (
+    PROTECTED_ROLE_NAMES, REVIEWED_CATALOG, native_permission_mapping,
+)
 
 _DIRECTORY_FIELDS = (
     "full_name", "enabled", "user_type", "role_profile_name", "roles",
@@ -144,6 +146,33 @@ def eligible_role(role):
         )
     except Exception:
         return False
+
+
+def role_actor_allowed(gateway, view):
+    """Bind an existing-user request to current staff and one readable company."""
+    try:
+        session = gateway.frappe.session
+        return (
+            session.user == view.user and session.sid == view.sid
+            and gateway._staff_active_actor() and directory_company_scoped(gateway)
+        )
+    except Exception:
+        return False
+
+
+def role_edit_choices(gateway, role_map):
+    choices = gateway.owner_role_choices(role_map, create=False)
+    if choices is None:
+        return None
+    # Never offer a reviewed supplemental role through the generic editor,
+    # even if misconfigured as a desk role in the generic site catalog.
+    reserved = PROTECTED_ROLE_NAMES | {
+        definition["role"] for definition in REVIEWED_CATALOG.values() if definition
+    }
+    return tuple(
+        role for role in choices if role not in reserved and eligible_role(role)
+        and not any(role in role_map.get(code, ()) for code in ("MGR", "ADM"))
+    )
 
 
 def create_available(gateway, view, role_map):

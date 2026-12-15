@@ -706,13 +706,124 @@ class Gateway(OwnerAssignmentGatewayMixin):
             for row in self.frappe.get_doc("Contact", contact).links
         )
 
-    def owner_role_update(self, doc, choices, requested, before):
-        for row in list(doc.roles):
-            if row.role in choices and row.role not in requested:
-                doc.remove(row)
-        for role in sorted(requested - before):
-            doc.append("roles", {"role": role})
-        doc.save()
+    def staff_role_edit_runtime_ready(self, connection):
+        """Require reviewed User write runtime and deployment, not its enrolled actor."""
+        from clinic_ui.runtime.owner_assignment_site_policy import attest_user_write
+
+        self.refresh_site_config()
+        return (
+            attest_user_write(self.frappe, self.site, self._configuration(), connection)
+            and self.frappe.db._conn is connection
+            and self._assignment_user_automation_safe()
+        )
+
+    @staticmethod
+    def _staff_role_other_fields(doc):
+        """Take an independent projection of User contents outside the role table."""
+        def clean(row):
+            return {key: value for key, value in row.items()
+                    if key not in {"modified", "modified_by"}}
+        return {
+            key: [clean(row) for row in value] if isinstance(value, list) else value
+            for key, value in clean(doc.as_dict(ignore_computed_child_tables=True)).items()
+            if key != "roles"
+        }
+
+    def owner_role_update(self, body, actor, *, sid, role_map, choices, reauthorize):
+        from clinic_ui.runtime.staff_access import single_company
+        from clinic_ui.runtime.staff_creation_freshness import staff_role_edit_current
+
+        user, version = body["userId"], body["version"]
+        requested = set(body["roles"])
+        started = False
+        try:
+            connection = self.frappe.db._conn
+            if (
+                not requested.issubset(choices) or connection is None
+                or not self.staff_role_edit_runtime_ready(connection)
+            ):
+                self.deny()
+            self.frappe.db.savepoint("clinic_staff_role_edit")
+            doc, before = self.owner_role_target(user, actor, role_map, lock=True)
+            if str(doc.modified) != version:
+                self.rollback()
+                return self.respond_write(409, {"code": "STALE_VERSION"})
+            before = set(before)
+            expected = (before - set(choices)) | requested
+            if not self.owner_roles_keep_desk(expected):
+                self.rollback()
+                return self.respond_write(422, {"code": "VALIDATION"})
+            company = single_company(self)
+            if not company or not staff_role_edit_current(
+                self, connection, actor, doc, before, choices, company,
+            ):
+                self.deny()
+            self.refresh_site_config()
+            if not reauthorize() or single_company(self) != company:
+                self.deny()
+            current, roles = self.owner_role_target(user, actor, role_map, lock=True)
+            other_fields = self._staff_role_other_fields(current)
+            if (
+                str(current.modified) != version or set(roles) != before
+                or other_fields != self._staff_role_other_fields(doc)
+                or self.frappe.db._conn is not connection
+                or self.frappe.session.user != actor or self.frappe.session.sid != sid
+            ):
+                self.deny()
+            # Establish that none of the pre-save checks ended the transaction
+            # that owns the evidence locks. Releasing a savepoint keeps the locks.
+            self.frappe.db.sql("RELEASE SAVEPOINT clinic_staff_role_edit")
+            if expected == before:
+                self.rollback()
+                after = current
+            else:
+                self.frappe.db.savepoint("clinic_staff_role_edit")
+                for row in list(current.roles):
+                    if row.role in choices and row.role not in requested:
+                        current.remove(row)
+                for role in sorted(requested - before):
+                    current.append("roles", {"role": role})
+                if self.frappe.db._conn is not connection:
+                    self.deny()
+                started = True
+                current.save()
+                if (
+                    self.frappe.db._conn is not connection
+                    or self.frappe.session.user != actor or self.frappe.session.sid != sid
+                ):
+                    raise ValueError("writer session changed")
+                after, persisted = self.owner_role_readback(user)
+                if (
+                    after.name != user or after.enabled != 1 or after.user_type != "System User"
+                    or self.frappe.has_permission(
+                        "User", ptype="read", user=actor, doc=after, ignore_share_permissions=True,
+                    ) is not True
+                    or str(after.modified) == version or after.modified_by != actor
+                    or len(persisted) != len(expected) or set(persisted) != expected
+                    or self._staff_role_other_fields(after) != other_fields
+                    or self.frappe.db._conn is not connection
+                    or self.frappe.session.user != actor or self.frappe.session.sid != sid
+                ):
+                    raise ValueError("unexpected native User state")
+                # Savepoint disappearing means a native callback ended the transaction.
+                self.frappe.db.sql("RELEASE SAVEPOINT clinic_staff_role_edit")
+                if self.frappe.db._conn is not connection:
+                    raise ValueError("writer connection changed")
+                self.commit()
+            self.strip_message_channels()
+            return {
+                "userId": after.name, "version": str(after.modified),
+                "beforeRoles": sorted(before), "afterRoles": sorted(expected),
+                "automaticAdded": [], "automaticRemoved": [],
+                "beforeUserType": doc.user_type, "afterUserType": after.user_type,
+            }
+        except Exception as exc:
+            self.rollback()
+            if started:
+                return self.respond_write(409, {"code": "WRITE_UNCERTAIN"})
+            if self.is_native_permission_denial(exc):
+                raise
+            self.deny()
 
     def owner_assignment_actor_authorized(self, actor, workspace, role_map):
         """Read-only gate for the specifically enrolled Owner in the MGR lane."""
@@ -851,37 +962,7 @@ class Gateway(OwnerAssignmentGatewayMixin):
                 or not self.frappe.has_permission("User", ptype="write", user=actor)
             ):
                 raise ValueError("assignment authority denied")
-            meta = self.frappe.get_meta("User")
-            child_meta = self.frappe.get_meta("Has Role")
-            user_fields = (
-                "roles", "enabled", "user_type", "role_profile_name",
-                "role_profiles", "social_logins", "user_emails", "user_image", "banner_image",
-            )
-            if (not self._fields_readable(meta, user_fields)
-                    or not self._fields_readable(
-                        child_meta, ("role",), parenttype="User"
-                    )
-                    or not self._fields_readable(
-                        self.frappe.get_meta("User Social Login"),
-                        ("provider",), parenttype="User",
-                    )):
-                raise ValueError("target read fields unavailable")
-            for target_meta, field, parent in (
-                (meta, "roles", None), (child_meta, "role", "User"),
-            ):
-                definition = target_meta.get_field(field)
-                levels = target_meta.get_permlevel_access(
-                    "write", parenttype=parent, user=actor
-                )
-                if (definition is None or definition.permlevel not in levels
-                        or (parent is not None and definition.read_only)):
-                    raise ValueError("target role fields are not writable")
-            doc = (
-                self.frappe.get_doc("User", user, for_update=True)
-                if lock else self.frappe.get_doc("User", user)
-            )
-            doc.check_permission("read")
-            doc.check_permission("write")
+            doc = self._staff_role_document(user, actor, lock=lock)
             roles = [row.role for row in doc.roles]
             if (
                 doc.name != user or doc.enabled != 1 or doc.user_type != "System User"
@@ -11986,12 +12067,29 @@ class Gateway(OwnerAssignmentGatewayMixin):
             raise ValueError("invalid role readback")
         return doc, roles
 
-    def owner_role_target(self, user, actor, role_map, lock=False):
-        """Resolve eligible User under native read and write authority."""
-        if user == actor or user in ("Administrator", "Guest"):
+    def _staff_role_document(self, user, actor, *, lock):
+        """Exact existing User authority common to generic and reviewed grants."""
+        from clinic_ui.core.owner_clinic_role_assignment import native_permission_mapping
+        from clinic_ui.runtime.staff_creation_freshness import _acl_projection, existing_user_role_levels
+
+        if (
+            not isinstance(user, str) or not user or user != user.strip()
+            or user in (actor, "Administrator", "Guest")
+            or actor != self.frappe.session.user
+        ):
             raise ValueError("protected")
         meta = self.frappe.get_meta("User")
         child_meta = self.frappe.get_meta("Has Role")
+        table = meta.get_field("roles")
+        role = child_meta.get_field("role")
+        if (
+            (table.fieldtype, table.options, table.permlevel, table.read_only)
+            != ("Table", "Has Role", 1, 1)
+            or child_meta.istable != 1
+            or (role.fieldtype, role.options, role.permlevel, role.read_only)
+            != ("Link", "Role", 0, 0)
+        ):
+            raise ValueError("unsupported role field shape")
         if not self._fields_readable(
             meta, ("roles", "enabled", "user_type", "role_profile_name", "role_profiles",
                    "social_logins", "user_emails", "user_image", "banner_image")
@@ -12011,11 +12109,28 @@ class Gateway(OwnerAssignmentGatewayMixin):
             ):
                 raise ValueError("field write denied")
         doc = self.frappe.get_doc("User", user, for_update=True) if lock else self.frappe.get_doc("User", user)
-        doc.check_permission("read")
-        doc.check_permission("write")
+        grants = _acl_projection(
+            [native_permission_mapping(row) for row in meta.permissions],
+            set(self.frappe.get_roles(actor)),
+        )
+        if not existing_user_role_levels(grants, owns_target=doc.owner == actor):
+            raise ValueError("target role fields are not writable and readable")
+        for permission in ("read", "write"):
+            doc.check_permission(permission)
+            if self.frappe.has_permission(
+                "User", ptype=permission, user=actor, doc=doc, ignore_share_permissions=True,
+            ) is not True:
+                raise ValueError("direct User permission denied")
+        return doc
+
+    def owner_role_target(self, user, actor, role_map, lock=False):
+        """Resolve eligible User under native read and write authority."""
+        from clinic_ui.core.owner_clinic_role_assignment import PROTECTED_ROLE_NAMES
+
+        doc = self._staff_role_document(user, actor, lock=lock)
         roles = [row.role for row in doc.roles]
         if (
-            doc.name != user or doc.enabled != 1 or doc.user_type != "System User"
+            doc.name != user or doc.email != user or doc.enabled != 1 or doc.user_type != "System User"
             or doc.role_profile_name or doc.role_profiles
             # Frappe inserts its own provider for regular users. Only linked
             # external providers make this account ineligible for this editor.
@@ -12023,6 +12138,7 @@ class Gateway(OwnerAssignmentGatewayMixin):
             or doc.user_emails or doc.user_image or doc.banner_image
             or any(not isinstance(role, str) or not role for role in roles)
             or len(set(roles)) != len(roles)
+            or set(roles).intersection(PROTECTED_ROLE_NAMES)
             or any(any(word in role.casefold() for word in ("admin", "manager")) for role in roles)
             or any(set(roles).intersection(role_map.get(code, ())) for code in ("MGR", "ADM"))
         ):
