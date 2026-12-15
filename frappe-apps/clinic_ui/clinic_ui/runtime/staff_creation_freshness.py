@@ -545,7 +545,7 @@ def _descendant(row, root_lft, root_rgt):
     if (not isinstance(name, str) or not name
             or type(node_lft) is not int or type(node_rgt) is not int
             or not root_lft < node_lft < root_rgt
-            or not node_lft < node_rgt <= root_rgt):
+            or not node_lft < node_rgt < root_rgt):
         raise ValueError("malformed descendant")
     return name
 

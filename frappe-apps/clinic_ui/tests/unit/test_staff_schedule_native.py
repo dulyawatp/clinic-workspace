@@ -958,6 +958,7 @@ def test_schedule_fence_tree_range_uses_bounded_lft_window(enrolled_schedule):
     ([_tree_row("Twin", 2, 3), _tree_row("Twin", 4, 5)], ("Dept-1", "Twin")),
     ([{"name": "Odd", "lft": 2, "rgt": "3"}], ("Dept-1", "Odd")),
     ([{"name": "Odd", "lft": 2, "rgt": True}], ("Dept-1", "Odd")),
+    ([_tree_row("Edge", 2, 6)], ("Dept-1", "Edge")),
 ])
 def test_schedule_fence_rejects_descendants_that_do_not_fit_parent(
     enrolled_schedule, descendants, cached,
