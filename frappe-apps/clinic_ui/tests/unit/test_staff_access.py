@@ -3324,8 +3324,9 @@ def activation_read(profile_read):
 
 
 @pytest.mark.parametrize("owner_only", [False, True])
+@pytest.mark.parametrize("explicit_modified", [False, True], ids=["standard-modified", "explicit-modified"])
 def test_reset_review_returns_only_exact_identity_and_version_without_other_authority(
-    activation_read, owner_only, monkeypatch,
+    activation_read, owner_only, explicit_modified, monkeypatch,
 ):
     value, target, record, events = activation_read
     f = value.frappe
@@ -3335,13 +3336,17 @@ def test_reset_review_returns_only_exact_identity_and_version_without_other_auth
         record["owner"] = f.session.user
     record["modified"] = datetime(2026, 12, 14, 1, 2, 3)
     # Disclosure can be elevated even when the only writable level is zero.
-    for field, level in (("email", 2), ("enabled", 3), ("modified", 4)):
-        if field == "modified":
-            meta.fields[field] = SimpleNamespace(fieldname=field, mask=0)
+    fields = [("email", 2), ("enabled", 3)]
+    if explicit_modified:
+        meta.fields["modified"] = SimpleNamespace(fieldname="modified", mask=0)
+        fields.append(("modified", 4))
+    else:
+        assert meta.get_field("modified") is current.get_field("modified") is None
+    for field, level in fields:
         meta.fields[field].permlevel = level
         current.fields[field] = deepcopy(meta.fields[field])
         current.permissions.append(dict(current.permissions[0], permlevel=level, write=0))
-    meta.access[("read", None)] = (0, 1, 2, 3, 4)
+    meta.access[("read", None)] = (0, 1, *(level for _, level in fields))
     meta.fields.pop("first_name")
     meta.masked.add("last_name")
     f.permission_rows.remove(("User", "write", None, None))
@@ -3383,7 +3388,7 @@ def test_reset_review_returns_only_exact_identity_and_version_without_other_auth
     "fresh email mask", "field drift", "malformed field", "enabled type", "email read", "enabled read",
     "modified read", "missing enabled field", "bad ID", "missing", "self",
     "standard user", "protected role", "website user", "alias", "email mismatch",
-    "disabled", "bool enabled", "text enabled", "bad version", "workspace", "epoch",
+    "disabled", "bool enabled", "text enabled", "bad version", "workspace", "epoch", "both headers",
     "company drift", "sid drift", "actor drift", "actor disabled",
 ])
 def test_reset_review_denies_without_disclosure(activation_read, issue):
@@ -3448,9 +3453,18 @@ def test_reset_review_denies_without_disclosure(activation_read, issue):
         record["enabled"] = {"disabled": 0, "bool enabled": True, "text enabled": "1"}[issue]
     elif issue == "bad version":
         record["modified"] = "target-v1\x00"
-    elif issue in {"workspace", "epoch"}:
-        header = "X-Clinic-Workspace" if issue == "workspace" else "X-Clinic-Session-Epoch"
-        f.local.request.headers.pop(header)
+    elif issue in {"workspace", "epoch", "both headers"}:
+        headers = f.local.request.headers
+        if issue != "epoch":
+            headers.pop("X-Clinic-Workspace")
+        if issue != "workspace":
+            headers.pop("X-Clinic-Session-Epoch")
+        if issue == "both headers":
+            from clinic_ui.endpoints import production_read
+
+            # Non-strict selection accepts absent headers only with one eligible workspace.
+            _, _, workspace = production_read.authorize_if_selected(value, ("REC",))
+            assert workspace == "REC"
     elif issue in {"company drift", "sid drift", "actor drift", "actor disabled"}:
         check = meta.get_permlevel_access
 
@@ -3472,7 +3486,7 @@ def test_reset_review_denies_without_disclosure(activation_read, issue):
     with pytest.raises(PermissionError) as denied:
         owner_staff._reset_options(value, target)
     assert denied.value.args == ("Not permitted",)
-    if issue in {"bad ID", "self", "standard user", "workspace", "epoch"}:
+    if issue in {"bad ID", "self", "standard user", "workspace", "epoch", "both headers"}:
         assert not f.target_doc_reads
     if issue == "share only":
         assert f.profile_user_checks == [("read", True)]
