@@ -11811,11 +11811,13 @@ class Gateway(OwnerAssignmentGatewayMixin):
             if create and self.setting("clinic_ui_owner_staff_create_hooks_reviewed_site") != self.site:
                 return None
             mapping = self.setting("clinic_ui_owner_assignable_roles")
-            if not isinstance(mapping, dict) or not mapping or not set(mapping) <= {"REC", "CAS"}:
+            allowed_codes = {"REC", "CAS", "PHA"} if create else {"REC", "CAS"}
+            if not isinstance(mapping, dict) or not mapping or not set(mapping) <= allowed_codes:
                 return None
             names = []
             for code, roles in mapping.items():
-                if not isinstance(roles, list) or not roles:
+                if (not isinstance(roles, list) or not roles
+                    or (code == "PHA" and roles != ["Stock Manager"])):
                     return None
                 # Cashier is exposed only through the dedicated create path.
                 if create and code == "CAS":
@@ -11823,15 +11825,21 @@ class Gateway(OwnerAssignmentGatewayMixin):
                 for role in roles:
                     if create and role in ("Accounts User", "Clinic Cashier"):
                         continue
+                    pha_stock_manager = create and code == "PHA" and role == "Stock Manager"
                     if (
                         not isinstance(role, str) or not is_valid_text(role, 140)
                         or role != role.strip()
                         or role not in role_map.get(code, ())
                         or (create and any(role in roles for other, roles in role_map.items() if other != code))
+                        or (pha_stock_manager and sum(
+                            name.casefold() == role.casefold()
+                            for mapped in role_map.values() for name in mapped
+                        ) != 1)
                         or role in names
                         or role.casefold() in ("all", "guest", "desk user", "healthcare administrator")
-                        or any(word in role.casefold() for word in
-                               ("admin", "manager", "system"))
+                        or (not pha_stock_manager and any(
+                            word in role.casefold() for word in ("admin", "manager", "system")
+                        ))
                     ):
                         return None
                     role_doc = self.frappe.get_doc("Role", role)

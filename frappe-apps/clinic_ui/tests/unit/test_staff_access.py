@@ -2502,67 +2502,214 @@ def test_enrolled_direct_create_as_custom_actor(native_create, monkeypatch, cash
     assert calls == [("native permission", "create"), "insert", "commit"]
 
 
-@pytest.mark.parametrize("surface", ["options", "create"])
-def test_generic_stock_manager_creation_does_not_bundle_batch_creator(
-    native_create, monkeypatch, surface,
-):
+@pytest.fixture
+def enrolled_pharmacy_create(native_create, monkeypatch):
     value, body, calls, _ = native_create
     enroll_create(value, monkeypatch)
     f = value.frappe
-    stock_role = "Stock Manager"
     value._site_config["clinic_ui_receipt_batch_create_enabled"] = True
-    for key in ("clinic_ui_production_role_map", "clinic_ui_owner_assignable_roles"):
-        value._site_config[key]["REC"].append(stock_role)
-    sys.modules["frappe.core.doctype.user.user"].get_all_roles = lambda: [
-        "Clinic Reception", "Clinic Cashier", stock_role,
-    ]
-    role_doc = {
-        "name": stock_role, "disabled": 0, "desk_access": 1, "is_custom": 0,
-        "restrict_to_domain": None, "owner": "Administrator",
-    }
-    f.documents[("Role", stock_role)] = role_doc
-    f.db._conn.role_docs[stock_role] = dict(role_doc)
-    grant(f, "Role", "read", doc=stock_role)
+    catalog = sys.modules["frappe.core.doctype.user.user"]
+    added_roles = ["Stock Manager", "Clinic Pharmacy Batch Creator", "Clinic Front Desk", "Purchase Manager"]
+    roles = catalog.get_all_roles() + added_roles
+    monkeypatch.setattr(catalog, "get_all_roles", lambda: roles)
+    for role in added_roles:
+        doc = {
+            "name": role, "disabled": 0, "desk_access": 1, "is_custom": int(role != "Stock Manager"),
+            "restrict_to_domain": None, "owner": "Administrator",
+        }
+        f.documents[("Role", role)] = doc
+        f.db._conn.role_docs[role] = dict(doc)
+        grant(f, "Role", "read", doc=role)
+    grant(f, "User", "create", doc=body["email"])
+    return value, body, calls
+
+
+@pytest.fixture
+def mixed_pharmacy_create(enrolled_pharmacy_create):
+    value, body, calls = enrolled_pharmacy_create
+    value._site_config["clinic_ui_production_role_map"]["PHA"] = ["Stock Manager"]
+    value._site_config["clinic_ui_owner_assignable_roles"]["PHA"] = ["Stock Manager"]
+    return value, body, calls
+
+
+@pytest.mark.parametrize("config, workspace, role", [
+    ("pha-only", "PHA", "Stock Manager"),
+    ("mixed", "PHA", "Stock Manager"),
+    ("mixed", "REC", "Clinic Reception"),
+    ("rec-control", "REC", "Clinic Reception"),
+])
+@pytest.mark.parametrize("surface", ["options", "create"])
+def test_generic_creation_keeps_reviewed_role_without_bundling_batch_creator(
+    enrolled_pharmacy_create, config, workspace, role, surface,
+):
+    value, body, calls = enrolled_pharmacy_create
+    production, assignable = {}, {}
+    if config != "pha-only":
+        production["REC"] = ["Clinic Reception"]
+        assignable["REC"] = ["Clinic Reception"]
+    if config != "rec-control":
+        production["PHA"] = ["Stock Manager"]
+        assignable["PHA"] = ["Stock Manager"]
+    production[workspace].append("Custom Staff Clerk")
+    value._site_config["clinic_ui_production_role_map"] = production
+    value._site_config["clinic_ui_owner_assignable_roles"] = assignable
+    value.frappe.local.request.headers["X-Clinic-Workspace"] = workspace
 
     if surface == "options":
         choices = {row["role"] for row in owner_staff.create_options(value)["choices"]}
-        assert stock_role in choices
+        assert role in choices
         assert "Clinic Pharmacy Batch Creator" not in choices
+        assert "Custom Staff Clerk" not in choices
         assert calls == []
     else:
-        grant(f, "User", "create", doc=body["email"])
-        body["roles"] = [stock_role]
+        body["roles"] = [role]
         result = owner_staff.create_staff(value, body, "csrf")
-        assert result["roles"] == [stock_role]
+        assert result["roles"] == [role]
         assert calls == [("native permission", "create"), "insert", "commit"]
 
 
 @pytest.mark.parametrize("roles", [
-    ["Clinic Pharmacy Batch Creator"], ["Stock Manager", "Clinic Pharmacy Batch Creator"],
+    ["Clinic Pharmacy Batch Creator"],
+    ["Clinic Pharmacy Batch Creator", "Clinic Reception"],
+    ["Clinic Pharmacy Batch Creator", "Stock Manager"],
 ])
-@pytest.mark.parametrize("misconfigured", [False, True])
+@pytest.mark.parametrize("map_drift", ["none", "production", "assignable-rec"])
 def test_generic_batch_creator_request_does_not_reach_writer(
-    enrolled_create, monkeypatch, roles, misconfigured,
+    mixed_pharmacy_create, monkeypatch, roles, map_drift,
 ):
-    value, eligible = enrolled_create
+    value, body, calls = mixed_pharmacy_create
     batch_role = "Clinic Pharmacy Batch Creator"
-    value._site_config["clinic_ui_receipt_batch_create_enabled"] = True
-    eligible.append(batch_role)
-    if misconfigured:
-        for key in ("clinic_ui_production_role_map", "clinic_ui_owner_assignable_roles"):
-            value._site_config[key]["REC"].append(batch_role)
+    production = value._site_config["clinic_ui_production_role_map"]
+    assignable = value._site_config["clinic_ui_owner_assignable_roles"]
+    assert {row["role"] for row in owner_staff.create_options(value)["choices"]} == {
+        "Clinic Reception", "Stock Manager",
+    }
 
     def unexpected_write(*args, **kwargs):
         pytest.fail("Generic create reached writer with a reserved role")
 
     monkeypatch.setattr(value, "owner_staff_create", unexpected_write)
-    body = {"email": "new@example.test", "firstName": "New", "lastName": "Staff", "roles": roles}
-    if misconfigured:
-        with pytest.raises(PermissionError):
-            owner_staff.create_staff(value, body, "csrf")
-    else:
+    body["roles"] = roles
+    if map_drift == "none":
         assert owner_staff.create_staff(value, body, "csrf") == {"code": "VALIDATION"}
         assert value.frappe.local.response["http_status_code"] == 422
+    else:
+        assignable["REC"].append(batch_role)
+        if map_drift == "production":
+            production["REC"].append(batch_role)
+        with pytest.raises(PermissionError):
+            owner_staff.create_options(value)
+        with pytest.raises(PermissionError):
+            owner_staff.create_staff(value, body, "csrf")
+    assert calls == []
+
+
+def test_mixed_catalog_keeps_cashier_creation(mixed_pharmacy_create):
+    value, body, calls = mixed_pharmacy_create
+    assert owner_staff.cashier_create_options(value)["choices"] == [
+        {"role": "Clinic Cashier", "label": "Clinic Cashier"},
+    ]
+    body.pop("roles")
+    assert owner_staff.create_cashier(value, body, "csrf")["roles"] == ["Clinic Cashier"]
+    assert calls == [("native permission", "create"), "insert", "commit"]
+
+
+def test_mixed_catalog_rejects_combining_stock_manager_with_another_grant(mixed_pharmacy_create):
+    value, body, calls = mixed_pharmacy_create
+    assert {row["role"] for row in owner_staff.create_options(value)["choices"]} == {
+        "Clinic Reception", "Stock Manager",
+    }
+    body["roles"] = ["Clinic Reception", "Stock Manager"]
+    assert all(staff_allowed(value, "create", fields=CREATE_FIELDS, roles=[role])
+               for role in body["roles"])
+    assert not staff_allowed(value, "create", fields=CREATE_FIELDS, roles=body["roles"])
+    with pytest.raises(PermissionError):
+        owner_staff.create_staff(value, body, "csrf")
+    assert calls == []
+
+
+@pytest.mark.parametrize("drift", [
+    "native create grant", "delegation field grant", "catalog eligibility",
+    "disabled role", "sensitive DocPerm", "locked sensitive DocPerm",
+])
+def test_stock_manager_creation_keeps_native_guards(mixed_pharmacy_create, monkeypatch, drift):
+    value, body, calls = mixed_pharmacy_create
+    f = value.frappe
+    stock = "Stock Manager"
+    body["roles"] = [stock]
+    assert stock in {row["role"] for row in owner_staff.create_options(value)["choices"]}
+    if drift == "native create grant":
+        f.permission_rows.remove(("User", "create", None, None))
+    elif drift == "delegation field grant":
+        f.meta["User"].access[("write", None)] = (0,)
+    elif drift == "catalog eligibility":
+        catalog = sys.modules["frappe.core.doctype.user.user"]
+        roles = [role for role in catalog.get_all_roles() if role != stock]
+        monkeypatch.setattr(catalog, "get_all_roles", lambda: roles)
+    elif drift == "disabled role":
+        f.documents[("Role", stock)]["disabled"] = 1
+    elif drift == "sensitive DocPerm":
+        f.db.exists = lambda doctype, filters: (
+            doctype == "DocPerm" and filters == {"role": stock, "parent": "System Settings", "write": 1}
+        )
+    else:
+        f.db._conn.custom["System Settings"] = [{
+            "parent": "System Settings", "role": stock, "write": 1,
+        }]
+    if drift == "catalog eligibility":
+        assert owner_staff.create_staff(value, body, "csrf") == {"code": "VALIDATION"}
+    else:
+        with pytest.raises(PermissionError):
+            owner_staff.create_staff(value, body, "csrf")
+    assert calls == ([("native permission", "create")] if drift == "locked sensitive DocPerm" else [])
+
+
+@pytest.mark.parametrize("drift", [
+    "rec stock", "pha alias", "pha other manager", "pha extra assignable",
+    "pha missing stock", "stock mapped twice", "stock alias mapped twice",
+])
+def test_generic_stock_manager_requires_exact_unique_pharmacy_mapping(mixed_pharmacy_create, drift):
+    value, body, calls = mixed_pharmacy_create
+    production = value._site_config["clinic_ui_production_role_map"]
+    assignable = value._site_config["clinic_ui_owner_assignable_roles"]
+    role = "Stock Manager"
+    if drift == "rec stock":
+        for mapping in (production, assignable):
+            mapping["REC"].extend(mapping.pop("PHA"))
+    elif drift in ("pha alias", "pha other manager"):
+        role = "Clinic Front Desk" if drift == "pha alias" else "Purchase Manager"
+        production["PHA"] = assignable["PHA"] = [role]
+    elif drift == "pha extra assignable":
+        for mapping in (production, assignable):
+            mapping["PHA"].append("Clinic Front Desk")
+    elif drift == "pha missing stock":
+        production["PHA"] = ["Clinic Front Desk"]
+    elif drift == "stock alias mapped twice":
+        production["REC"].append(role.lower())
+    else:
+        production["REC"].append(role)
+    body["roles"] = [role]
+    with pytest.raises(PermissionError):
+        owner_staff.create_options(value)
+    with pytest.raises(PermissionError):
+        owner_staff.create_staff(value, body, "csrf")
+    assert calls == []
+
+
+def test_stock_manager_create_choice_does_not_expand_generic_role_edit(mixed_pharmacy_create):
+    value, _, _ = mixed_pharmacy_create
+    value._site_config.update({
+        "clinic_ui_owner_role_edit_enabled": True,
+        "clinic_ui_owner_role_edit_site": value.site,
+    })
+    assignable = value._site_config["clinic_ui_owner_assignable_roles"]
+    pharmacy = assignable.pop("PHA")
+    assert "Clinic Reception" in value.owner_role_choices(
+        value._staff_role_map(), create=False, effective_edit=True,
+    )
+    assignable["PHA"] = pharmacy
+    assert "Stock Manager" in value.owner_role_choices(value._staff_role_map(), create=True)
+    assert value.owner_role_choices(value._staff_role_map(), create=False, effective_edit=True) is None
 
 
 @pytest.mark.parametrize("cashier", [False, True])

@@ -335,6 +335,7 @@ def staff_allowed(gateway, action: str, *, target=None, fields=(), roles=()) -> 
                 not isinstance(roles, (list, tuple)) or not roles
                 or any(not isinstance(role, str) or not role for role in roles)
                 or len(roles) != len(set(roles))
+                or (len(roles) != 1 and "Stock Manager" in roles)
                 or not gateway.owner_staff_create_authorized(actor)
                 or not gateway._staff_create_fields_authorized(fields, user=actor)
                 or not directory_company_scoped(gateway)
