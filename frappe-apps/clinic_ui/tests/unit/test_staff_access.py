@@ -642,8 +642,11 @@ def enrolled_role_edit(delegated_create, monkeypatch):
     add_role_user_target(value, roles=("Clinic Cashier",), email=target, owner="peer@example.test")
     original_get = f.get_doc
     events = []
+    f.target_doc_reads = []
 
     def get_doc(doctype, name, **kwargs):
+        if (doctype, name) == ("User", target):
+            f.target_doc_reads.append(kwargs)
         doc = original_get(doctype, name, **kwargs)
         if (doctype, name) != ("User", target):
             return doc
@@ -722,6 +725,8 @@ def test_generic_checked_membership_rejects_catalog_drift(checked_role_membershi
     if drift != "newly-editable":
         catalog.append(role)
     options = owner_staff.role_options(value, body["userId"])
+    option_reads = len(value.frappe.target_doc_reads)
+    assert option_reads > 0
     assert options["roles"] == ([] if drift == "newly-editable" else [role])
     body["expectedRoles"] = options["roles"]
     assert target["modified"] == options["version"] == body["version"]
@@ -734,6 +739,8 @@ def test_generic_checked_membership_rejects_catalog_drift(checked_role_membershi
         body["roles"] = [role] if drift == "formerly-editable" else []
 
     assert owner_staff.update_roles(value, body, "csrf") == {"code": "STALE_VERSION"}
+    post_reads = value.frappe.target_doc_reads[option_reads:]
+    assert post_reads and post_reads[0].get("for_update") is True
     assert value.frappe.local.response["http_status_code"] == 409
     assert value.frappe.local.flags.clinic_ui_write_error_code == "STALE_VERSION"
     assert events == ["savepoint", "rollback"]
@@ -2231,6 +2238,8 @@ def native_create(delegated_create, stock_create_sources, monkeypatch):
 
         def insert():
             calls.append("insert")
+            if getattr(f, "insert_error", None) is not None:
+                raise f.insert_error
             f.documents[("User", user)] = dict(
                 doctype, name=user, owner=f.session.user,
                 roles=[SimpleNamespace(**row) for row in doctype["roles"]]
@@ -2491,6 +2500,51 @@ def test_enrolled_direct_create_as_custom_actor(native_create, monkeypatch, cash
         "roles": ["Clinic Cashier" if cashier else "Clinic Reception"],
     }
     assert calls == [("native permission", "create"), "insert", "commit"]
+
+
+@pytest.mark.parametrize("cashier", [False, True])
+def test_enrolled_create_refuses_visible_target_session(native_create, monkeypatch, cashier):
+    value, body, calls, mutate = native_create
+    enroll_create(value, monkeypatch)
+    f = value.frappe
+    target = body["email"]
+    grant(f, "User", "create", doc=target)
+    body["email"] = f"  {target.upper()}  "
+    create = owner_staff.create_staff
+    if cashier:
+        body.pop("roles")
+        create = owner_staff.create_cashier
+    before = set(f.documents)
+
+    def sql(query, params=()):
+        if "`tabSessions`" in query:
+            calls.append(("session lookup", params))
+            if "where user = %s" in query.lower() and params == (target,):
+                return [(1,)]
+        return []
+
+    f.db.sql = sql
+    with pytest.raises(PermissionError):
+        mutate(lambda: create(value, body, "csrf"))
+    assert calls == [("native permission", "create"), ("session lookup", (target,))]
+    assert set(f.documents) == before
+
+
+@pytest.mark.parametrize("cashier", [False, True])
+def test_enrolled_create_duplicate_rolls_back_without_retry(native_create, monkeypatch, cashier):
+    value, body, calls, mutate = native_create
+    enroll_create(value, monkeypatch)
+    f = value.frappe
+    grant(f, "User", "create", doc=body["email"])
+    f.insert_error = f.DuplicateEntryError("User", body["email"])
+    create = owner_staff.create_staff
+    if cashier:
+        body.pop("roles")
+        create = owner_staff.create_cashier
+
+    assert mutate(lambda: create(value, body, "csrf")) == {"code": "EMAIL_IN_USE"}
+    assert f.local.response["http_status_code"] == 409
+    assert calls == [("native permission", "create"), "insert", "rollback"]
 
 
 @pytest.mark.parametrize("roles", [

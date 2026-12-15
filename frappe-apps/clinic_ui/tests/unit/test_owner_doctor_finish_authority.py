@@ -199,6 +199,7 @@ class DoctorFinishMutationTests(unittest.TestCase):
             self.gateway, self.gateway.frappe.db._conn, "owner", ("Doctor",))
         self.gateway.owner_doctor_finish_insert_user.assert_called_once_with(self.user)
         self.gateway.commit.assert_called_once()
+        self.gateway.rollback.assert_not_called()
 
     def test_revoked_actor_evidence_denies_before_mutation(self):
         finish.staff_creation_current.return_value = False
@@ -237,6 +238,40 @@ class DoctorFinishMutationTests(unittest.TestCase):
         self.gateway.owner_doctor_finish_insert_user.assert_not_called()
         self.gateway.commit.assert_not_called()
 
+    def assert_visible_target_session_denies_finish(self, body):
+        target = "doctor@example.test"
+        session_queries = []
+
+        def sql(query, params=()):
+            if "`tabSessions`" in query:
+                session_queries.append(params)
+                if "where user = %s" in query.lower() and params == (target,):
+                    return [(1,)]
+            return []
+
+        self.gateway.frappe.db.sql.side_effect = sql
+        result = finish.finish(self.gateway, {**body, "email": "  DOCTOR@EXAMPLE.TEST  "}, "csrf")
+
+        self.assertEqual(session_queries, [(target,)])
+        self.assertEqual(result, (422, {"code": "VALIDATION"}))
+        self.gateway.rollback.assert_called_once_with()
+        self.gateway.owner_doctor_finish_insert_user.assert_not_called()
+        self.gateway.owner_doctor_finish_propose.assert_not_called()
+        self.gateway.owner_doctor_finish_publish.assert_not_called()
+        self.gateway.owner_doctor_finish_save_practitioner.assert_not_called()
+        self.gateway.commit.assert_not_called()
+
+    def test_visible_target_session_denies_reuse_finish_before_mutation(self):
+        self.assert_visible_target_session_denies_finish(self.body)
+
+    def test_visible_target_session_denies_draft_finish_before_mutation(self):
+        body = {key: value for key, value in self.body.items() if key not in {"mode", "serviceUnit"}}
+        body["slotDigest"] = finish._slot_digest("schedule", "unit", self.slots)
+        with mock.patch.object(finish, "_draft", return_value=(
+            self.doc, self.source, SimpleNamespace(name="unit"), self.slots,
+        )):
+            self.assert_visible_target_session_denies_finish(body)
+
     def test_unexpected_role_readback_is_uncertain_without_commit(self):
         for roles in (["Doctor", "Nurse"], ["Doctor", "Doctor"], []):
             with self.subTest(roles=roles):
@@ -244,11 +279,17 @@ class DoctorFinishMutationTests(unittest.TestCase):
                 self.doc.practitioner_schedules = []
                 self.doc.user_id, self.doc.status, self.doc.modified = None, "Disabled", "p1"
                 self.gateway.owner_doctor_finish_insert_user.reset_mock()
+                self.gateway.owner_doctor_finish_save_practitioner.reset_mock()
+                self.gateway.owner_role_readback.reset_mock()
+                self.gateway.rollback.reset_mock()
                 self.gateway.commit.reset_mock()
                 self.gateway.owner_role_readback.return_value = (self.saved_user, roles)
                 self.assertEqual(finish.finish(self.gateway, self.body, "csrf"),
                                  (409, {"code": "WRITE_UNCERTAIN"}))
                 self.gateway.owner_doctor_finish_insert_user.assert_called_once()
+                self.gateway.owner_doctor_finish_save_practitioner.assert_called_once_with(self.doc)
+                self.gateway.owner_role_readback.assert_called_once_with("doctor@example.test")
+                self.gateway.rollback.assert_called_once_with()
                 self.gateway.commit.assert_not_called()
 
     def test_uncertain_insert_is_not_retried(self):
@@ -265,6 +306,8 @@ class DoctorFinishMutationTests(unittest.TestCase):
         self.assertEqual(finish.finish(self.gateway, self.body, "csrf"),
                          (409, {"code": "EMAIL_IN_USE"}))
         self.gateway.owner_doctor_finish_insert_user.assert_called_once()
+        self.gateway.owner_doctor_finish_save_practitioner.assert_not_called()
+        self.gateway.rollback.assert_called_once_with()
         self.gateway.commit.assert_not_called()
 
 
