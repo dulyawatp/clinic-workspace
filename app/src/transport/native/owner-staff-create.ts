@@ -5,7 +5,7 @@ import { nativeCsrfToken } from "./session";
 const text = z.string().min(1);
 const choicesEnvelope = z.object({
   message: z.object({
-    choices: z.array(z.object({ role: text, label: text })),
+    choices: z.array(z.object({ role: text, label: text, exclusive: z.boolean().optional() })),
   }),
 });
 const createdEnvelope = z.object({

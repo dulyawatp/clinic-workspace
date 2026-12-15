@@ -215,6 +215,21 @@
   margin-block-start: var(--pc-sp-2);
 }
 
+.owner-staff-add-choice-label {
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
+}
+
+.owner-staff-add-choice-note {
+  display: block;
+  color: var(--pc-muted);
+  font-size: 0.875rem;
+}
+
+.owner-staff-add .owner-staff-choice:has(input[disabled]) {
+  color: var(--pc-muted);
+}
+
 .owner-staff-add-status:not(:empty) {
   margin-block-start: var(--pc-sp-3);
 }

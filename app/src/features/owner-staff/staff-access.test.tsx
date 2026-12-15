@@ -1,5 +1,6 @@
 import { StrictMode } from "react";
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { http, HttpResponse } from "msw";
 import { Link, useLocation } from "react-router-dom";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
@@ -168,6 +169,103 @@ it("offers create-only staff choices without loading any directory records", asy
   expect(otherRequests).toContain("create");
   expect(otherRequests).not.toContain("schedule");
   expect(otherRequests).not.toContain("practitioner");
+});
+
+const createChoices = [
+  { role: "intake-ops", label: "Intake desk" },
+  { role: "archive-ops", label: "Archive desk", exclusive: false },
+  { role: "safety-ops", label: "Safety review", exclusive: true },
+  { role: "stock-ops", label: "Stock review", exclusive: true },
+];
+
+function serveCreateOptions(choices: unknown) {
+  server.use(http.get(`${staffApi}.create_options`, () => HttpResponse.json({ message: { choices } })));
+}
+
+async function openCreateForm() {
+  mount("ADM", ["create"]);
+  return within(await find("owner-staff-add-form"));
+}
+
+it("disables other choices after a standalone role is picked, without moving focus", async () => {
+  serveCreateOptions(createChoices);
+  const form = await openCreateForm();
+  const user = userEvent.setup();
+  const safety = form.getByRole("checkbox", { name: /Safety review/ });
+  const intake = form.getByRole("checkbox", { name: "Intake desk" });
+  const stock = form.getByRole("checkbox", { name: /Stock review/ });
+  safety.focus();
+  await user.keyboard(" ");
+  expect(safety).toBeChecked();
+  expect(safety).toHaveFocus();
+  expect(intake).toBeDisabled();
+  expect(stock).toBeDisabled();
+  await user.click(intake);
+  expect(intake).not.toBeChecked();
+  expect(safety).toBeChecked();
+  safety.focus();
+  await user.keyboard(" ");
+  expect(safety).not.toBeChecked();
+  expect(intake).toBeEnabled();
+  expect(stock).toBeEnabled();
+});
+
+it("keeps standalone choices unavailable until all ordinary choices are cleared", async () => {
+  serveCreateOptions(createChoices);
+  const form = await openCreateForm();
+  const user = userEvent.setup();
+  const intake = form.getByRole("checkbox", { name: "Intake desk" });
+  const archive = form.getByRole("checkbox", { name: "Archive desk" });
+  const safety = form.getByRole("checkbox", { name: /Safety review/ });
+  await user.click(intake);
+  expect(safety).toBeDisabled();
+  await user.click(safety);
+  expect(safety).not.toBeChecked();
+  expect(intake).toBeChecked();
+  expect(archive).toBeEnabled();
+  await user.click(archive);
+  expect(archive).toBeChecked();
+  await user.click(intake);
+  expect(safety).toBeDisabled();
+  await user.click(archive);
+  expect(safety).toBeEnabled();
+  await user.click(safety);
+  expect(safety).toBeChecked();
+});
+
+it.each([
+  { selected: [/Safety review/], roles: ["safety-ops"] },
+  { selected: [/Intake desk/, /Archive desk/], roles: ["intake-ops", "archive-ops"] },
+])("sends only the selected role IDs for $roles", async ({ selected, roles }) => {
+  const identity = { firstName: "Nisa", lastName: "Tan", email: "nisa@example.test" };
+  const writes: unknown[] = [];
+  serveCreateOptions(createChoices);
+  server.use(http.post(`${staffApi}.create_staff`, async ({ request }) => {
+    writes.push(await request.json());
+    return HttpResponse.json({ message: { ...identity, userId: identity.email, enabled: true, roles } });
+  }));
+  const form = await openCreateForm();
+  fireEvent.change(form.getByRole("textbox", { name: "First name" }), { target: { value: identity.firstName } });
+  fireEvent.change(form.getByRole("textbox", { name: "Last name" }), { target: { value: identity.lastName } });
+  fireEvent.change(form.getByRole("textbox", { name: "Email address" }), { target: { value: identity.email } });
+  for (const name of selected) fireEvent.click(form.getByRole("checkbox", { name }));
+  fireEvent.click(form.getByRole("button", { name: "Create staff account" }));
+  expect(await find("owner-staff-add-created")).toBeVisible();
+  expect(writes).toEqual([{ ...identity, roles }]);
+});
+
+it.each(["true", 1, null])("rejects create options containing nonboolean exclusive metadata (%j)", async (exclusive) => {
+  serveCreateOptions([createChoices[0], { ...createChoices[2], exclusive }]);
+  mount("ADM", ["create"]);
+  expect(await screen.findByText(/Staff creation options are unavailable/)).toBeVisible();
+  expect(query("owner-staff-add-form")).not.toBeInTheDocument();
+});
+
+it("explains standalone choices in Thai", async () => {
+  localStorage.setItem(LOCALE_KEY, "th");
+  serveCreateOptions(createChoices);
+  const form = await openCreateForm();
+  expect(form.getByRole("checkbox", { name: /Safety review.*ต้องเลือกเพียงบทบาทเดียว/ })).toBeVisible();
 });
 
 it("does not probe schedules just because practitioner drafts are advertised", async () => {

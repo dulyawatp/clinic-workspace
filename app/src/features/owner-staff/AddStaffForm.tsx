@@ -100,6 +100,7 @@ function AddStaffForm({ choices, state, onSubmit, onReload }: AddStaffFormProps)
   const form = useRef<HTMLFormElement>(null);
   const focusNext = useRef<FieldName | undefined>(undefined);
   const [identity, setIdentity] = useState({ firstName: "", lastName: "", email: "" });
+  const [selectedRoles, setSelectedRoles] = useState<string[]>([]);
   const [errors, setErrors] = useState<FieldErrors>({});
   const [submittedEmail, setSubmittedEmail] = useState("");
   const pending = state.kind === "pending";
@@ -111,8 +112,16 @@ function AddStaffForm({ choices, state, onSubmit, onReload }: AddStaffFormProps)
   const duplicate = state.kind === "duplicate" &&
     identity.email.trim().toLowerCase() === submittedEmail.toLowerCase();
   const receipt = state.kind === "created" ? state.account : null;
+  const selectedChoices = choices.filter(({ role }) => selectedRoles.includes(role));
+  const hasExclusiveChoice = choices.some(({ exclusive }) => exclusive);
+  const exclusiveSelected = selectedChoices.some(({ exclusive }) => exclusive);
+  const regularSelected = selectedChoices.some(({ exclusive }) => !exclusive);
   const rolesInvalid = Boolean(errors.roles);
-  const rolesHelp = rolesInvalid ? "rolesRequired" : "rolesHint";
+  const rolesHelp = errors.roles ?? (
+    !hasExclusiveChoice ? "rolesHint" :
+      exclusiveSelected ? "rolesExclusiveSelected" :
+        regularSelected ? "rolesRegularSelected" : "rolesExclusiveHint"
+  );
 
   useEffect(() => {
     if (!focusNext.current) return;
@@ -132,16 +141,14 @@ function AddStaffForm({ choices, state, onSubmit, onReload }: AddStaffFormProps)
     const lastName = identity.lastName.trim();
     const email = identity.email.trim();
     const emailInput = event.currentTarget.elements.namedItem("email") as HTMLInputElement;
-    const selected = new FormData(event.currentTarget).getAll("roles");
-    const roles = choices
-      .filter(({ role }) => selected.includes(role))
-      .map(({ role }) => role);
+    const roles = selectedChoices.map(({ role }) => role);
     const next: FieldErrors = {};
     if (!firstName) next.firstName = "firstNameRequired";
     if (!lastName) next.lastName = "lastNameRequired";
     if (!email) next.email = "emailRequired";
     else if (emailInput.validity.typeMismatch) next.email = "emailInvalid";
     if (!roles.length) next.roles = "rolesRequired";
+    else if (exclusiveSelected && roles.length > 1) next.roles = "rolesExclusiveRequired";
     const firstInvalid = fieldOrder.find((name) => next[name]);
     if (firstInvalid) {
       focusNext.current = firstInvalid;
@@ -210,24 +217,42 @@ function AddStaffForm({ choices, state, onSubmit, onReload }: AddStaffFormProps)
               <p
                 id={`${id}-roles-help`}
                 className={rolesInvalid ? "pc-error" : "pc-field__hint"}
-                role={rolesInvalid ? "alert" : undefined}
+                role={rolesInvalid ? "alert" : hasExclusiveChoice ? "status" : undefined}
                 data-testid="owner-staff-add-roles-help"
               >
                 {t(`ownerStaff.add.${rolesHelp}`)}
               </p>
               <div className="owner-staff-choice-grid">
-                {choices.map(({ role, label }) => (
-                  <label className="owner-staff-choice" key={role}>
-                    <input
-                      type="checkbox"
-                      name="roles"
-                      value={role}
-                      aria-describedby={rolesInvalid ? `${id}-roles-help` : undefined}
-                      onChange={() => clearError("roles")}
-                    />
-                    <bdi>{label}</bdi>
-                  </label>
-                ))}
+                {choices.map(({ role, label, exclusive }) => {
+                  const checked = selectedRoles.includes(role);
+                  const incompatible = !checked && (exclusiveSelected || (exclusive === true && regularSelected));
+                  return (
+                    <label className="owner-staff-choice" key={role}>
+                      <input
+                        type="checkbox"
+                        name="roles"
+                        value={role}
+                        checked={checked}
+                        disabled={incompatible}
+                        aria-describedby={rolesInvalid ? `${id}-roles-help` : undefined}
+                        onChange={(event) => {
+                          if (locked || incompatible) return;
+                          const nextChecked = event.currentTarget.checked;
+                          setSelectedRoles((current) => nextChecked
+                            ? [...current, role]
+                            : current.filter((selected) => selected !== role));
+                          clearError("roles");
+                        }}
+                      />
+                      <span className="owner-staff-add-choice-label">
+                        <bdi>{label}</bdi>
+                        {exclusive && (
+                          <span className="owner-staff-add-choice-note">{t("ownerStaff.add.roleChooseAlone")}</span>
+                        )}
+                      </span>
+                    </label>
+                  );
+                })}
               </div>
             </fieldset>
           </fieldset>
