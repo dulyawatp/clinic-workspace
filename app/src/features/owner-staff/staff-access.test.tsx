@@ -187,6 +187,43 @@ async function openCreateForm() {
   return within(await find("owner-staff-add-form"));
 }
 
+it("keeps the initial hint when the only create choice is standalone", async () => {
+  serveCreateOptions([createChoices[2]]);
+  const form = await openCreateForm();
+  const hint = form.getByTestId("owner-staff-add-roles-help");
+  const initialHint = hint.textContent;
+  expect(initialHint).toContain("cannot be combined");
+  const safety = form.getByRole("checkbox", { name: /Safety review/ });
+
+  fireEvent.click(safety);
+
+  expect(safety).toBeChecked();
+  expect(hint.textContent).toBe(initialHint);
+});
+
+it.each([
+  ["actor", "replacement@example.test", "same-epoch"],
+  ["epoch", "actor@example.test", "new-epoch"],
+])("keeps the sole standalone role after invalid submission, then clears it on %s replacement", async (_, actor, epoch) => {
+  serveCreateOptions([createChoices[2]]);
+  const form = await openCreateForm();
+  const oldForm = get("owner-staff-add-form");
+  const safety = form.getByRole("checkbox", { name: /Safety review/ });
+  fireEvent.click(safety);
+  fireEvent.click(form.getByRole("button", { name: "Create staff account" }));
+
+  expect(form.getByTestId("owner-staff-add-error-firstName")).toBeVisible();
+  expect(safety).toBeChecked();
+
+  server.use(http.get(NATIVE_BOOTSTRAP, () => serve("ADM", ["create"], actor, roles, epoch)));
+  fireEvent.click(screen.getByRole("button", { name: "Refresh session" }));
+  await waitFor(() => expect(oldForm).not.toBeInTheDocument());
+  const replacement = within(await find("owner-staff-add-form"));
+
+  expect(replacement.getByRole("checkbox", { name: /Safety review/ })).not.toBeChecked();
+  expect(replacement.queryByTestId("owner-staff-add-error-firstName")).not.toBeInTheDocument();
+});
+
 it("disables other choices after a standalone role is picked, without moving focus", async () => {
   serveCreateOptions(createChoices);
   const form = await openCreateForm();

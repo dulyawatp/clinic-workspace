@@ -119,7 +119,7 @@ function AddStaffForm({ choices, state, onSubmit, onReload }: AddStaffFormProps)
   const rolesInvalid = Boolean(errors.roles);
   const rolesHelp = errors.roles ?? (
     !hasExclusiveChoice ? "rolesHint" :
-      exclusiveSelected ? "rolesExclusiveSelected" :
+      exclusiveSelected && choices.length > 1 ? "rolesExclusiveSelected" :
         regularSelected ? "rolesRegularSelected" : "rolesExclusiveHint"
   );
 
