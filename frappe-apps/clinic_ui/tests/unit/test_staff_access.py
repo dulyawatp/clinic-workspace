@@ -3313,6 +3313,8 @@ def profile_writer(enrolled_role_edit, monkeypatch):
     value, _, events, body = enrolled_role_edit
     f, target = value.frappe, body["userId"]
     meta = f.meta["User"]
+    for field in ("first_name", "last_name"):
+        meta.fields[field].mask = 0
     writer = CurrentStaffEvidence(f)
     f.db._conn = writer
     f.local.role_permissions = {}
@@ -3368,7 +3370,8 @@ def test_profile_freshness_corroborates_locked_evidence(profile_writer, change, 
         "first name native read", "last name native write", "first name locked write", "last name locked read",
     }:
         for field, level in (("first_name", 2), ("last_name", 3)):
-            meta.fields[field] = SimpleNamespace(fieldname=field, fieldtype="Data", options=None, permlevel=level)
+            meta.fields[field] = SimpleNamespace(fieldname=field, fieldtype="Data", options=None,
+                                                 permlevel=level, mask=0)
             row = dict(writer.standard["User"][0], role=role, permlevel=level,
                        if_owner=int(change.startswith("conditional") and field == "last_name"))
             if (change, field) == ("first name locked write", "first_name"):
@@ -3389,7 +3392,8 @@ def test_profile_freshness_corroborates_locked_evidence(profile_writer, change, 
     elif change == "missing metadata":
         meta.fields.pop("first_name")
     elif change == "malformed level":
-        meta.fields["last_name"] = SimpleNamespace(fieldname="last_name", fieldtype="Data", options=None, permlevel=False)
+        meta.fields["last_name"] = SimpleNamespace(fieldname="last_name", fieldtype="Data", options=None,
+                                                   permlevel=False, mask=0)
     elif change == "malformed native levels":
         meta.access[("write", None)] = (False, 0)
     elif change == "unavailable mask list":
@@ -3435,6 +3439,57 @@ def test_profile_freshness_corroborates_locked_evidence(profile_writer, change, 
         policy["role_fields_match"] = False
     elif change == "lock unavailable":
         writer.lock_failure = True
+
+    assert staff_creation_freshness.staff_profile_edit_current(
+        value, writer, actor, doc, {"Clinic Cashier"}, "Clinic",
+    ) is allowed
+    assert events == []
+
+
+@pytest.mark.parametrize(("field", "level"), [("first_name", 0), ("last_name", 2)])
+@pytest.mark.parametrize(("change", "allowed"), [
+    ("stale empty list", False), ("owner only nonowner", False), ("owner only owner", True),
+    ("native revoked", False), ("locked revoked", False), ("unrelated level", False),
+    ("unrelated role", False), ("malformed field flag", False), ("missing field flag", False),
+    ("malformed locked flag", False), ("malformed native levels", False),
+    ("list still masks field", False), ("proven grant", True), ("ordinary unmasked", True),
+])
+def test_profile_freshness_requires_applicable_unmask_grant(profile_writer, field, level, change, allowed):
+    value, writer, doc, events, _, _ = profile_writer
+    f = value.frappe
+    actor = f.session.user
+    meta = f.meta["User"]
+    definition = SimpleNamespace(fieldname=field, fieldtype="Data", options=None, permlevel=level,
+                                 mask={"ordinary unmasked": 0, "malformed field flag": "1"}.get(change, 1))
+    if change == "missing field flag":
+        del definition.mask
+    meta.fields[field] = definition
+    if level:
+        row = dict(writer.standard["User"][0], permlevel=level)
+        writer.standard["User"].append(row)
+        meta.permissions.append(dict(row))
+        meta.access[("read", None)] = (0, 1, level)
+        meta.access[("write", None)] = (0, level)
+    grant_level = 1 if change == "unrelated level" else level
+    if change not in ("stale empty list", "ordinary unmasked"):
+        grant_row = dict(
+            writer.standard["User"][0], permlevel=grant_level, read=0, write=0,
+            role="Other Clerk" if change == "unrelated role" else f.role_rows[actor][0],
+            if_owner=int(change.startswith("owner only")),
+            mask="1" if change == "malformed locked flag" else 1,
+        )
+        meta.permissions.append(dict(grant_row))
+        writer.standard["User"].append(
+            dict(grant_row, mask=0) if change == "locked revoked" else grant_row,
+        )
+    meta.access[("mask", None)] = {
+        "stale empty list": (), "native revoked": (), "ordinary unmasked": (),
+        "unrelated level": (grant_level,), "malformed native levels": (level, "1"),
+    }.get(change, (level,))
+    if change == "owner only owner":
+        doc.owner = writer.accounts[doc.name]["owner"] = actor
+    elif change == "list still masks field":
+        meta.masked.add(field)
 
     assert staff_creation_freshness.staff_profile_edit_current(
         value, writer, actor, doc, {"Clinic Cashier"}, "Clinic",

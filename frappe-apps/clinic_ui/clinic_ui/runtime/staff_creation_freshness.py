@@ -530,17 +530,29 @@ def staff_profile_edit_current(gateway, connection, actor, doc, before, company)
 def _profile_name_levels_current(gateway, meta, actor, acl, *, owns_target):
     masked = gateway._staff_user_masked_fieldnames(meta)
     levels = {0}
+    mask_levels = set()
     for name in ("first_name", "last_name"):
         field = meta.get_field(name)
         if (field is None or field.fieldname != name or name in masked
-                or type(field.permlevel) is not int or field.permlevel < 0):
+                or type(field.permlevel) is not int or field.permlevel < 0
+                or type(field.mask) not in (int, bool) or field.mask not in (0, 1)):
             return False
         levels.add(field.permlevel)
-    for permission in ("read", "write"):
+        if field.mask:
+            mask_levels.add(field.permlevel)
+    required = {"read": levels, "write": levels}
+    if mask_levels:
+        # The native mask list can be cached, and native levels omit if_owner.
+        locked_unmask = {level for _, level, conditional, _, _, _, mask, _ in acl
+                         if mask and (not conditional or owns_target)}
+        if not mask_levels.issubset(locked_unmask):
+            return False
+        required["mask"] = mask_levels
+    for permission, required_levels in required.items():
         native = meta.get_permlevel_access(permission, user=actor)
         if (not isinstance(native, (list, tuple, set))
                 or any(type(level) is not int or level < 0 for level in native)
-                or not levels.issubset(native)):
+                or not required_levels.issubset(native)):
             return False
     return _existing_user_levels(acl, levels, owns_target=owns_target)
 
