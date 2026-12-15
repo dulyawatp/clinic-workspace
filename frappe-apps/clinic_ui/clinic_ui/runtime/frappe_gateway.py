@@ -11814,6 +11814,13 @@ class Gateway(OwnerAssignmentGatewayMixin):
             allowed_codes = {"REC", "CAS", "PHA"} if create else {"REC", "CAS"}
             if not isinstance(mapping, dict) or not mapping or not set(mapping) <= allowed_codes:
                 return None
+            # Check assignable lanes before skipping the dedicated CAS entry.
+            if create and "PHA" in mapping and any(
+                isinstance(role, str) and role.casefold() == "stock manager"
+                for code, roles in mapping.items() if code != "PHA" and isinstance(roles, list)
+                for role in roles
+            ):
+                return None
             names = []
             for code, roles in mapping.items():
                 if (not isinstance(roles, list) or not roles

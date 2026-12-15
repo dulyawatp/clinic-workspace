@@ -2696,6 +2696,40 @@ def test_generic_stock_manager_requires_exact_unique_pharmacy_mapping(mixed_phar
     assert calls == []
 
 
+@pytest.mark.parametrize("order", [("CAS", "PHA"), ("PHA", "CAS")], ids=["cas-first", "pha-first"])
+@pytest.mark.parametrize("duplicate", [None, "Stock Manager", "sToCk mAnAgEr"], ids=[
+    "valid", "exact", "casefolded",
+])
+@pytest.mark.parametrize("surface", ["options", "create"])
+def test_generic_stock_manager_requires_unique_assignable_mapping(
+    mixed_pharmacy_create, order, duplicate, surface,
+):
+    value, body, calls = mixed_pharmacy_create
+    mapping = value._site_config["clinic_ui_owner_assignable_roles"]
+    value._site_config["clinic_ui_owner_assignable_roles"] = {
+        code: mapping[code] for code in ("REC", *order)
+    }
+    if duplicate is not None:
+        mapping["CAS"].append(duplicate)
+    body["roles"] = ["Stock Manager"]
+
+    def request():
+        if surface == "options":
+            return owner_staff.create_options(value)
+        return owner_staff.create_staff(value, body, "csrf")
+
+    if duplicate is not None:
+        with pytest.raises(PermissionError):
+            request()
+        assert calls == []
+    elif surface == "options":
+        assert {row["role"] for row in request()["choices"]} == {"Clinic Reception", "Stock Manager"}
+        assert calls == []
+    else:
+        assert request()["roles"] == ["Stock Manager"]
+        assert calls == [("native permission", "create"), "insert", "commit"]
+
+
 def test_stock_manager_create_choice_does_not_expand_generic_role_edit(mixed_pharmacy_create):
     value, _, _ = mixed_pharmacy_create
     value._site_config.update({
