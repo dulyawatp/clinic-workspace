@@ -54,13 +54,17 @@ class ReuseFinishTests(unittest.TestCase):
         self.slots = [{"day": "Monday", "from_time": "09:00:00", "to_time": "10:00:00",
                        "duration": 30.0, "maximum_appointments": 2}]
         self.review = {"slots": self.slots}
-        self.gate = mock.patch.object(finish, "_gate", return_value=("company", "Doctor", "owner"))
+        self.gate = mock.patch.object(
+            finish, "_gate", side_effect=[("company", "Doctor", "owner")] * 2)
+        self.current = mock.patch.object(finish, "staff_creation_current", return_value=True)
         self.prepare = mock.patch.object(finish.owner_doctor_reuse, "prepare_review", return_value=self.review)
         self.normalized = mock.patch.object(finish.owner_doctor_reuse, "normalized_slots", return_value=self.slots)
         self.gate.start()
+        self.current.start()
         self.prepare.start()
         self.normalized.start()
         self.addCleanup(self.gate.stop)
+        self.addCleanup(self.current.stop)
         self.addCleanup(self.prepare.stop)
         self.addCleanup(self.normalized.stop)
         self.gateway.owner_doctor_finish_link.side_effect = self.link
@@ -81,7 +85,8 @@ class ReuseFinishTests(unittest.TestCase):
         self.assertEqual(result, {"practitioner": "doc", "userId": "doctor@example.test",
                                   "schedule": "schedule", "serviceUnit": "unit",
                                   "slots": self.slots, "enabled": True})
-        finish._gate.assert_called_once_with(self.gateway, "csrf", write=True, reuse=True)
+        self.assertEqual(finish._gate.call_args_list,
+                         [mock.call(self.gateway, "csrf", write=True, reuse=True)] * 2)
         finish.owner_doctor_reuse.prepare_review.assert_called_once_with(
             self.gateway.frappe, "doc", "schedule", "unit", "company", lock=True,
             practitioner_version="p1", schedule_version="s1", slot_digest="a" * 64)

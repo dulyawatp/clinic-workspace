@@ -40,10 +40,12 @@ class OwnerDoctorOnboardingTests(unittest.TestCase):
         for endpoint in (owner_doctor_finish, owner_doctor_invitation):
             with self.subTest(endpoint=endpoint.__name__):
                 gateway = self.gateway()
-                with mock.patch.object(owner_doctor_finish.owner_doctor_access, "owner_context") as context:
+                with mock.patch.object(
+                    owner_doctor_finish.owner_doctor_access, "practitioner_scope",
+                ) as scope:
                     with self.assertRaises(PermissionDenied):
                         endpoint._gate(gateway)
-                    context.assert_not_called()
+                    scope.assert_not_called()
 
     def test_finish_rejects_changed_slot_digest_before_writes(self):
         gateway = self.gateway()

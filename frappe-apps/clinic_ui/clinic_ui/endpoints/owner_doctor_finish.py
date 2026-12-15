@@ -1,7 +1,8 @@
 """Bounded practitioner-first Finish; enabled source schedules are unsupported.
 
-Finish requires a site-bound reviewed-hooks marker and an enrolled Owner;
-company and the one native DOC role come from the verified site context.
+Finish requires a site-bound reviewed-hooks marker. The caller is the current
+member of the strictly selected workspace; company and the one native DOC role
+come from that verified context and each caller's own native authority.
 """
 
 import hashlib
@@ -11,6 +12,8 @@ from decimal import Decimal
 
 from clinic_ui.core import doctor_hours, owner_doctor_profile
 from clinic_ui.endpoints import owner_doctor_access, owner_doctor_reuse
+from clinic_ui.runtime import staff_access
+from clinic_ui.runtime.staff_creation_freshness import staff_creation_current
 
 
 def _reuse_qualified(gateway):
@@ -28,8 +31,10 @@ def _gate(gateway, csrf=None, write=False, reuse=False, allow_unqualified=False)
         gateway.deny()
     if reuse and not allow_unqualified and not _reuse_qualified(gateway):
         gateway.deny()
-    _, view, role_map = owner_doctor_access.owner_context(gateway, csrf, write)
-    company = owner_doctor_access.company(gateway)
+    view, company = owner_doctor_access.practitioner_scope(gateway, csrf, write=write)
+    role_map = gateway._staff_role_map()
+    if not isinstance(role_map, dict):
+        gateway.deny()
     doc_roles = role_map.get("DOC", ())
     if not isinstance(doc_roles, (tuple, list)) or len(doc_roles) != 1:
         gateway.deny()
@@ -46,6 +51,10 @@ def _gate(gateway, csrf=None, write=False, reuse=False, allow_unqualified=False)
         native_role.check_permission("read")
         if (not gateway._fields_readable(gateway.frappe.get_meta("Role"), ("disabled", "desk_access"))
                 or native_role.disabled != 0 or native_role.desk_access != 1):
+            gateway.deny()
+        # Stock eligibility is role metadata: active domain, enabled and not
+        # automatic. It narrows the configured role; it never authorizes a grant.
+        if not staff_access.eligible_role(role):
             gateway.deny()
         for doctype in ("DocPerm", "Custom DocPerm"):
             for target in ("User", "Role", "Role Profile", "User Permission", "DocPerm",
@@ -323,19 +332,22 @@ def finish(gateway, body, csrf):
                 or frappe.db.exists("Contact Email", {"email_id": email})):
             gateway.rollback()
             return gateway.respond_write(422, {"code": "VALIDATION"})
-        for meta, fields, parent in (
-            (frappe.get_meta("User"), ("email", "first_name", "last_name", "enabled", "user_type",
-                                       "send_welcome_email", "roles"), None),
-            (frappe.get_meta("Has Role"), ("role",), "User"),
-        ):
-            levels = meta.get_permlevel_access("write", parenttype=parent, user=actor)
-            if any(meta.get_field(field) is None or meta.get_field(field).permlevel not in levels for field in fields):
-                raise frappe.PermissionError
+        # The reviewed stock insert path preserves higher-permlevel parent
+        # fields by exact write level; reuse that field authority instead of
+        # a generic level-zero write loop.
+        if not gateway._staff_create_fields_authorized(staff_access.CREATE_FIELDS, user=actor):
+            raise frappe.PermissionError
         user = frappe.get_doc({"doctype": "User", "email": email, "first_name": doc.first_name.strip(),
                                "last_name": (doc.last_name or "").strip(), "enabled": 1,
                                "user_type": "System User", "send_welcome_email": 0,
                                "roles": [{"role": role}]})
         user.check_permission("create")
+        connection = frappe.db._conn
+        if not staff_creation_current(gateway, connection, actor, (role,)):
+            raise frappe.PermissionError
+        current = _gate(gateway, csrf, write=True, reuse=reuse)
+        if current != (company, role, actor) or frappe.db._conn is not connection:
+            raise frappe.PermissionError
         dispatched = True
         try:
             gateway.owner_doctor_finish_insert_user(user)
@@ -359,7 +371,7 @@ def finish(gateway, body, csrf):
         permissions = frappe.get_list("User Permission", filters={"user": email, "allow": "Healthcare Practitioner",
                                                                    "for_value": doc.name}, fields=["name"], page_length=2)
         if (saved_user.enabled != 1 or saved_user.user_type != "System User" or saved_user.email != email
-                or set(roles) != {role} or after.user_id != email or after.status != "Active"
+                or len(roles) != 1 or roles[0] != role or after.user_id != email or after.status != "Active"
                 or after.show_in_portal or len(after.practitioner_schedules) != 1
                 or after.practitioner_schedules[0].schedule != published_name
                 or after.practitioner_schedules[0].service_unit != unit_name

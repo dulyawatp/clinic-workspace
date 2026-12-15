@@ -127,6 +127,25 @@ def create_choices(gateway, role_map):
     )
 
 
+def eligible_role(role):
+    """Return True only when the stock role catalog still offers this role.
+
+    Stock eligibility is role metadata (active domain, enabled, not
+    automatic). It narrows a configured role; it never authorizes a grant.
+    """
+    try:
+        from frappe.core.doctype.user.user import get_all_roles
+
+        eligible = get_all_roles()
+        return (
+            isinstance(eligible, list) and bool(eligible)
+            and all(isinstance(name, str) and name for name in eligible)
+            and role in eligible
+        )
+    except Exception:
+        return False
+
+
 def create_available(gateway, view, role_map):
     return (
         gateway.frappe.session.user == view.user

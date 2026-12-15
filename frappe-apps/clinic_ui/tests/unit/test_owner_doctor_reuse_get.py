@@ -1,5 +1,6 @@
 """Read-only reuse GET contract."""
 
+import sys
 import unittest
 from types import SimpleNamespace
 from unittest import mock
@@ -190,21 +191,28 @@ class ReuseGateTests(unittest.TestCase):
         }.get(key)
         gateway.owner_staff_create_authorized.return_value = True
         gateway._fields_readable.return_value = True
+        gateway._staff_role_map.return_value = {"DOC": ("Doctor",)}
         gateway.frappe.local.request.headers = {"X-Clinic-Workspace": "MGR", "X-Clinic-Session-Epoch": "epoch"}
         gateway.frappe.db.exists.return_value = False
         gateway.frappe.get_doc.return_value = SimpleNamespace(disabled=0, desk_access=1, check_permission=mock.Mock())
         gateway.frappe.has_permission.side_effect = lambda doctype, access, **kw: not (
             doctype == "Practitioner Schedule" and access in ("create", "write"))
-        settings = mock.Mock()
-        settings.as_role_map.return_value = {"DOC": ("Doctor",)}
-        view = SimpleNamespace(user="owner")
-        with mock.patch.object(finish.owner_doctor_access, "owner_context",
-                               return_value=(settings, view, {"DOC": ("Doctor",)})), \
-                mock.patch.object(finish.owner_doctor_access, "company", return_value="company"), \
-                mock.patch.object(finish.doctor_hours, "check_field_authority") as fields, \
-                mock.patch.object(finish.doctor_hours, "_check_fields"), \
-                mock.patch.object(finish.owner_doctor_profile, "check_field_authority"):
+        view = SimpleNamespace(user="owner", sid="sid")
+        eligible = SimpleNamespace(get_all_roles=lambda: ["Doctor"])
+        with mock.patch.dict(
+            sys.modules, {"frappe.core.doctype.user.user": eligible},
+        ), mock.patch.object(
+            finish.owner_doctor_access, "practitioner_scope",
+            return_value=(view, "company"),
+        ) as scope, mock.patch.object(
+            finish.doctor_hours, "check_field_authority",
+        ) as fields, mock.patch.object(
+            finish.doctor_hours, "_check_fields",
+        ), mock.patch.object(
+            finish.owner_doctor_profile, "check_field_authority",
+        ):
             self.assertEqual(finish._gate(gateway, reuse=True), ("company", "Doctor", "owner"))
+            scope.assert_called_once_with(gateway, None, write=False)
             fields.assert_called_once_with(gateway.frappe, write=False)
             original_setting = gateway.setting.side_effect
             for key, replacement in (("clinic_ui_owner_doctor_finish_reuse_enabled", False),
@@ -222,6 +230,9 @@ class ReuseGateTests(unittest.TestCase):
             gateway.frappe.has_permission.side_effect = None
             gateway.frappe.has_permission.return_value = True
             self.assertEqual(finish._gate(gateway), ("company", "Doctor", "owner"))
+            gateway._staff_role_map.return_value = None
+            with self.assertRaises(Denied):
+                finish._gate(gateway)
 
     def test_unqualified_reuse_denied_even_when_legacy_attestation_is_valid(self):
         gateway = mock.Mock()
