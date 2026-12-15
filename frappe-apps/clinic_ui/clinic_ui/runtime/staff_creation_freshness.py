@@ -1,5 +1,6 @@
 """Current, bounded database corroboration for native staff creation."""
 
+import re
 from collections.abc import MutableMapping
 
 from clinic_ui.core.owner_clinic_role_assignment import native_permission_mapping
@@ -29,19 +30,39 @@ _MAX_PARENT_ROWS = 256
 _MAX_SHARE_ROWS = 64
 _MAX_USER_PERMISSION_ROWS = 128
 _MAX_COMPANY_ROWS = 256
+_MAX_TREE_ROWS = 256
 _USER_PERMISSION_FIELDS = "name, allow, for_value, applicable_for, is_default, hide_descendants"
 _SHARE_RIGHTS = ("read", "write", "share", "submit")
 
 
+_TREE_TABLE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*(?: [A-Za-z0-9_]+)*$")
+
+
+def _tree_table(doctype):
+    """Quote a doctype table name; doctype names may contain single spaces."""
+    if (not isinstance(doctype, str) or _TREE_TABLE.fullmatch(doctype) is None
+            or doctype != doctype.strip()):
+        raise ValueError("unsafe table identifier")
+    return f"`tab{doctype}`"
+
+
 def _lock_index(cursor, table, column):
+    return _verified_index(cursor, _quoted(table), table, column)
+
+
+def _tree_index(cursor, doctype, column):
+    return _verified_index(cursor, _tree_table(doctype), f"tab{doctype}", column)
+
+
+def _verified_index(cursor, table_sql, table_name, column):
     cursor.execute(
         "SELECT ENGINE FROM information_schema.tables "
-        "WHERE table_schema = DATABASE() AND table_name = %s", (table,),
+        "WHERE table_schema = DATABASE() AND table_name = %s", (table_name,),
     )
     engine = cursor.fetchone()
     if engine != ("InnoDB",):
         raise ValueError("unsupported staff evidence table")
-    cursor.execute(f"SHOW INDEX FROM {_quoted(table)}")
+    cursor.execute(f"SHOW INDEX FROM {table_sql}")
     rows = _fetch_dicts(cursor)
     if column == "name":
         rows = [row for row in rows if row["Key_name"] == "PRIMARY"]
@@ -390,7 +411,101 @@ def _cached_user_permission_projection(frappe, actor, relevant):
     return projected
 
 
-def _current_user_permission_projection(frappe, rows, relevant):
+_SCHEDULE_CHILD_DOCTYPES = (
+    "Practitioner Service Unit Schedule", "Healthcare Schedule Time Slot",
+)
+
+
+def _link_options(meta):
+    fields = meta.fields
+    if isinstance(fields, MutableMapping):
+        values = list(fields.values())
+    elif isinstance(fields, (list, tuple)):
+        values = list(fields)
+    else:
+        raise ValueError("unreadable doctype metadata")
+    options = set()
+    for field in values:
+        if isinstance(field, MutableMapping):
+            fieldtype, target = field.get("fieldtype"), field.get("options")
+        elif isinstance(field, (list, tuple)) and len(field) == 2:
+            fieldtype, target = field
+        else:
+            fieldtype, target = getattr(field, "fieldtype", None), getattr(field, "options", None)
+        if fieldtype != "Link":
+            continue
+        if not isinstance(target, str) or not target:
+            raise ValueError("malformed link field")
+        options.add(target)
+    return options
+
+
+def _schedule_evidence_doctypes(frappe, targets):
+    """Every User Permission DocType native consults for these documents."""
+    relevant = {doctype for doctype, _ in targets}
+    for doctype in [doctype for doctype, _ in targets] + list(_SCHEDULE_CHILD_DOCTYPES):
+        relevant.add(doctype)
+        relevant |= _link_options(frappe.get_meta(doctype))
+    return relevant
+
+
+def _tree_root(rows):
+    if len(rows) != 1:
+        raise ValueError("tree root unavailable")
+    row = rows[0]
+    lft, rgt = row["lft"], row["rgt"]
+    if (not isinstance(row["name"], str) or not row["name"]
+            or type(lft) is not int or type(rgt) is not int or lft < 1 or rgt <= lft):
+        raise ValueError("malformed tree root")
+    return lft, rgt
+
+
+def _tree_descendants(frappe, cursor, doctype, name):
+    """Bounded, same-transaction proof of one nested-set expansion."""
+    meta = frappe.get_meta(doctype)
+    nested = getattr(meta, "is_nested_set", None)
+    if not callable(nested) or not isinstance(nested(), bool):
+        raise ValueError("unproven nesting")
+    if not nested():
+        return []
+    table = _tree_table(doctype)
+    primary = _tree_index(cursor, doctype, "name")
+    range_index = _tree_index(cursor, doctype, "lft")
+    root_query = (
+        f"SELECT name, lft, rgt FROM {table} FORCE INDEX ({primary}) "
+        "WHERE name = %s LIMIT 2"
+    )
+    cursor.execute(root_query, (name,))
+    snapshot = _fetch_dicts(cursor)
+    cursor.execute(root_query + " LOCK IN SHARE MODE", (name,))
+    current = _fetch_dicts(cursor)
+    if snapshot != current:
+        raise ValueError("tree root changed")
+    lft, rgt = _tree_root(current)
+    if rgt - lft <= 1:
+        # Pinned get_descendants_of returns [] for a leaf.
+        return []
+    range_query = (
+        f"SELECT name FROM {table} FORCE INDEX ({range_index}) "
+        f"WHERE `lft` > %s AND `rgt` < %s ORDER BY `lft` DESC LIMIT {_MAX_TREE_ROWS + 1}"
+    )
+    cursor.execute(range_query, (lft, rgt))
+    snapshot = _fetch_dicts(cursor)
+    cursor.execute(range_query + " LOCK IN SHARE MODE", (lft, rgt))
+    current = _fetch_dicts(cursor)
+    if len(snapshot) > _MAX_TREE_ROWS or len(current) > _MAX_TREE_ROWS:
+        raise ValueError("tree range unavailable")
+    if snapshot != current:
+        raise ValueError("tree range changed")
+    names = []
+    for row in current:
+        if not isinstance(row["name"], str) or not row["name"]:
+            raise ValueError("malformed descendant")
+        names.append(row["name"])
+    return names
+
+
+def _current_user_permission_projection(frappe, cursor, rows, relevant):
     projected = set()
     for row in _user_permission_projection(rows):
         allow, value, applicable, default, hidden = row
@@ -399,18 +514,7 @@ def _current_user_permission_projection(frappe, rows, relevant):
         projected.add(row)
         if hidden:
             continue
-        meta = frappe.get_meta(allow)
-        nested = getattr(meta, "is_nested_set", None)
-        if not callable(nested) or not isinstance(nested(), bool):
-            raise ValueError("unproven nesting")
-        if not nested():
-            continue
-        descendants = frappe.db.get_descendants(allow, value)
-        if not isinstance(descendants, (list, tuple)) or len(descendants) > _MAX_USER_PERMISSION_ROWS:
-            raise ValueError("user permission descendants unavailable")
-        for doc in descendants:
-            if not isinstance(doc, str) or not doc:
-                raise ValueError("malformed descendant")
+        for doc in _tree_descendants(frappe, cursor, allow, value):
             projected.add((allow, doc, applicable, 0, 0))
     return projected
 
@@ -419,7 +523,7 @@ def _schedule_sharing_current(gateway, cursor, actor, targets):
     for doctype, name in targets:
         if not _share_evidence(cursor, actor, doctype, name):
             return False
-    relevant = {doctype for doctype, _ in targets}
+    relevant = _schedule_evidence_doctypes(gateway.frappe, targets)
     index = _lock_index(cursor, "tabUser Permission", "user")
     snapshot, current = _paired_rows(
         cursor, "tabUser Permission", index, _USER_PERMISSION_FIELDS,
@@ -428,7 +532,7 @@ def _schedule_sharing_current(gateway, cursor, actor, targets):
     if _user_permission_projection(snapshot) != _user_permission_projection(current):
         return False
     frappe = gateway.frappe
-    current_projection = _current_user_permission_projection(frappe, current, relevant)
+    current_projection = _current_user_permission_projection(frappe, cursor, current, relevant)
     cached = _cached_user_permission_projection(frappe, actor, relevant)
     return cached is None or cached == current_projection
 

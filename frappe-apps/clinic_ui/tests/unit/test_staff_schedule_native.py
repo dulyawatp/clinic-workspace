@@ -33,17 +33,37 @@ class ScheduleEvidence(CurrentStaffEvidence):
             self.rows = [(self.table_engines.get(params[0], self.engine),)]
             return
         if sql.startswith("SHOW INDEX"):
+            table = sql.split("`")[1]
             listing = {
                 "tabDocShare": self.docshare_indexes,
                 "tabUser Permission": self.user_permission_indexes,
                 "tabCompany": self.company_indexes,
-            }.get(sql.split("`")[1])
+            }.get(table, self.tree_indexes.get(table))
             if listing is not None:
                 self.statements.append(sql)
                 self.description = ()
                 self.rows = [dict(row) for row in listing]
                 return
         table = re.search(r"FROM `([^`]+)`", sql)
+        if table and table[1] in self.tree_tables:
+            assert "FORCE INDEX" in sql
+            self.statements.append(sql)
+            source = self.tree_tables[table[1]]["live" if "LOCK IN SHARE MODE" in sql else "snapshot"]
+            if "WHERE name = %s" in sql:
+                rows = [dict(row) for row in source if row["name"] == params[0]][:2]
+                columns = ("name", "lft", "rgt")
+            else:
+                lft, rgt = params
+                rows = sorted(
+                    (dict(row) for row in source if row["lft"] > lft and row["rgt"] < rgt),
+                    key=lambda row: row["lft"], reverse=True,
+                )
+                columns = ("name",)
+            self.description = tuple((column,) for column in columns)
+            self.rows = [tuple(row[column] for column in columns) for row in rows][
+                :int(re.search(r"LIMIT (\d+)", sql)[1])
+            ]
+            return
         if table and table[1] in ("tabDocShare", "tabUser Permission", "tabCompany"):
             assert "FORCE INDEX" in sql
             self.statements.append(sql)
@@ -136,6 +156,8 @@ def enrolled_schedule(enrolled_practitioner):
     f.evidence.user_permission_indexes = [dict(row) for row in USER_PERMISSION_INDEXES]
     f.evidence.company_indexes = [dict(row) for row in COMPANY_INDEXES]
     f.evidence.table_engines = {}
+    f.evidence.tree_tables = {}
+    f.evidence.tree_indexes = {}
     f.cached_user_permissions = None
     f.cache = SimpleNamespace(hget=lambda doctype, user: f.cached_user_permissions)
     for doctype in (COMPANY, PRACTITIONER, DEPARTMENT, UNIT):
@@ -766,3 +788,122 @@ def test_conditional_write_rejects_malformed_native_rows(enrolled_schedule, valu
     with pytest.raises(PermissionError):
         owner_doctor_hours.stage(value, BODY, "csrf")
     assert f.inserts == []
+
+
+def _nested_department(value, snapshot, live=None):
+    f = value.frappe
+    f.meta[DEPARTMENT].is_nested_set = lambda: True
+    f.evidence.tree_indexes["tabMedical Department"] = [
+        _index("PRIMARY", "name", 1), _index("lft", "lft", 1),
+    ]
+    f.evidence.tree_tables["tabMedical Department"] = {
+        "snapshot": list(snapshot), "live": list(live if live is not None else snapshot),
+    }
+
+
+def _tree_row(name, lft, rgt):
+    return {"name": name, "lft": lft, "rgt": rgt}
+
+
+def _cached_department(*names):
+    return {DEPARTMENT: [
+        {"doc": name, "applicable_for": None, "is_default": 0, "hide_descendants": 0}
+        for name in names
+    ]}
+
+
+def test_schedule_fence_accepts_stable_tree_permission_evidence(enrolled_schedule):
+    value = enrolled_schedule
+    f = value.frappe
+    _nested_department(value, [
+        _tree_row("Dept-1", 1, 6), _tree_row("Child-A", 2, 3), _tree_row("Child-B", 4, 5),
+    ])
+    f.evidence.snapshot_user_permissions = [_user_permission(allow=DEPARTMENT, for_value="Dept-1")]
+    f.evidence.live_user_permissions = [_user_permission(allow=DEPARTMENT, for_value="Dept-1")]
+    f.cached_user_permissions = _cached_department("Dept-1", "Child-A", "Child-B")
+    assert owner_doctor_hours.stage(value, BODY, "csrf")["schedule"] == "schedule-1"
+    assert any("FROM `tabMedical Department` FORCE INDEX (`lft`)" in sql
+               for sql in f.evidence.statements)
+    f.db.rollback.assert_not_called()
+
+
+def test_schedule_fence_accepts_stable_leaf_permission(enrolled_schedule):
+    value = enrolled_schedule
+    f = value.frappe
+    _nested_department(value, [_tree_row("Dept-1", 1, 2)])
+    f.evidence.snapshot_user_permissions = [_user_permission(allow=DEPARTMENT, for_value="Dept-1")]
+    f.evidence.live_user_permissions = [_user_permission(allow=DEPARTMENT, for_value="Dept-1")]
+    f.cached_user_permissions = _cached_department("Dept-1")
+    assert owner_doctor_hours.stage(value, BODY, "csrf")["schedule"] == "schedule-1"
+
+
+def test_schedule_fence_rejects_stale_tree_despite_matching_old_cache(enrolled_schedule):
+    value = enrolled_schedule
+    f = value.frappe
+    _nested_department(value, [
+        _tree_row("Dept-1", 1, 6), _tree_row("Child-C", 2, 3),
+    ])
+    f.evidence.snapshot_user_permissions = [_user_permission(allow=DEPARTMENT, for_value="Dept-1")]
+    f.evidence.live_user_permissions = [_user_permission(allow=DEPARTMENT, for_value="Dept-1")]
+    f.cached_user_permissions = _cached_department("Dept-1", "Child-A", "Child-B")
+    with pytest.raises(PermissionError):
+        owner_doctor_hours.stage(value, BODY, "csrf")
+    value.owner_doctor_stage_schedule.assert_not_called()
+    assert f.inserts == []
+
+
+@pytest.mark.parametrize("cache", [
+    {"Practitioner Schedule": [
+        {"doc": "schedule-1", "applicable_for": None, "is_default": 0, "hide_descendants": 0},
+    ]},
+    {"Medical Department": [
+        {"doc": "Old dept", "applicable_for": None, "is_default": 0, "hide_descendants": 0},
+    ]},
+    {"Practitioner Service Unit Schedule": [
+        {"doc": "attach-1", "applicable_for": None, "is_default": 0, "hide_descendants": 0},
+    ]},
+])
+def test_schedule_fence_rejects_stale_linked_or_schedule_cache(enrolled_schedule, cache):
+    value = enrolled_schedule
+    f = value.frappe
+    _nested_department(value, [_tree_row("Dept-1", 1, 2)])
+    f.cached_user_permissions = cache
+    with pytest.raises(PermissionError):
+        owner_doctor_hours.stage(value, BODY, "csrf")
+    value.owner_doctor_stage_schedule.assert_not_called()
+    assert f.inserts == []
+
+
+@pytest.mark.parametrize("snapshot, live", [
+    ([_tree_row("Dept-1", 1, 6)], [_tree_row("Dept-1", 1, 8)]),
+    ([], []),
+    ([_tree_row("Dept-1", 1, 6), _tree_row("Dept-1", 1, 6)], [_tree_row("Dept-1", 1, 6)]),
+    ([_tree_row("Dept-1", 0, 6)], [_tree_row("Dept-1", 0, 6)]),
+])
+def test_schedule_fence_rejects_unproven_tree_boundaries(enrolled_schedule, snapshot, live):
+    value = enrolled_schedule
+    f = value.frappe
+    _nested_department(value, snapshot, live)
+    f.evidence.snapshot_user_permissions = [_user_permission(allow=DEPARTMENT, for_value="Dept-1")]
+    f.evidence.live_user_permissions = [_user_permission(allow=DEPARTMENT, for_value="Dept-1")]
+    f.cached_user_permissions = _cached_department("Dept-1")
+    with pytest.raises(PermissionError):
+        owner_doctor_hours.stage(value, BODY, "csrf")
+    value.owner_doctor_stage_schedule.assert_not_called()
+
+
+def test_schedule_fence_rejects_unindexed_or_oversized_tree_range(enrolled_schedule):
+    value = enrolled_schedule
+    f = value.frappe
+    _nested_department(value, [_tree_row("Dept-1", 1, len(range(260)) + 2)] + [
+        _tree_row(f"Child-{index:03d}", index + 2, index + 3) for index in range(257)
+    ])
+    f.evidence.snapshot_user_permissions = [_user_permission(allow=DEPARTMENT, for_value="Dept-1")]
+    f.evidence.live_user_permissions = [_user_permission(allow=DEPARTMENT, for_value="Dept-1")]
+    f.cached_user_permissions = _cached_department("Dept-1")
+    with pytest.raises(PermissionError):
+        owner_doctor_hours.stage(value, BODY, "csrf")
+    f.evidence.tree_indexes["tabMedical Department"] = [_index("PRIMARY", "name", 1)]
+    with pytest.raises(PermissionError):
+        owner_doctor_hours.stage(value, BODY, "csrf")
+    value.owner_doctor_stage_schedule.assert_not_called()
