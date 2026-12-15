@@ -3195,14 +3195,11 @@ def test_activation_target_requires_exact_opposite_native_state(profile_read, st
 
 
 @pytest.mark.parametrize("issue", [
-    "missing_doc", "missing_state", "missing_desired", "malformed_doc",
+    "missing_doc", "missing_desired", "malformed_doc",
     "empty_id", "malformed_id", "name", "email", "doctype", "actor", "self",
-    "Administrator", "Guest", "website", "profile", "profiles", "social", "protected",
-    "privileged", "role_bundle", "role_effect", "no_desk",
-    "mask", "field_read", "role_child_read", "social_child_read",
-    "read", "write", "share_only",
+    "Administrator", "Guest",
 ])
-def test_activation_target_reuses_exact_protections(profile_read, issue):
+def test_activation_target_rejects_invalid_identity_before_permissions(profile_read, issue):
     value, target, _, events = profile_read
     f = value.frappe
     doc = f.get_doc("User", target)
@@ -3211,8 +3208,6 @@ def test_activation_target_reuses_exact_protections(profile_read, issue):
     kwargs = {"doc": doc, "enabled": False}
     if issue == "missing_doc":
         del kwargs["doc"]
-    elif issue == "missing_state":
-        del doc.enabled
     elif issue == "missing_desired":
         del kwargs["enabled"]
     elif issue == "malformed_doc":
@@ -3224,6 +3219,28 @@ def test_activation_target_reuses_exact_protections(profile_read, issue):
         setattr(doc, issue, "not-exact")
     elif issue == "actor":
         actor = "other@example.test"
+
+    f.calls.clear()
+    assert value._staff_activation_target(target, actor, role_map, **kwargs) is False
+    assert f.calls == []
+    assert f.profile_user_checks == []
+    assert f.profile_documents == [doc]
+    assert events == []
+
+
+@pytest.mark.parametrize("issue", [
+    "missing_state", "website", "profile", "profiles", "social", "protected",
+    "privileged", "role_bundle", "role_effect", "no_desk",
+    "mask", "field_read", "role_child_read", "social_child_read",
+    "read", "write", "share_only",
+])
+def test_activation_target_reuses_exact_protections(profile_read, issue):
+    value, target, _, events = profile_read
+    f = value.frappe
+    doc = f.get_doc("User", target)
+    role_map = value._staff_role_map()
+    if issue == "missing_state":
+        del doc.enabled
     elif issue == "website":
         doc.user_type = "Website User"
     elif issue == "profile":
@@ -3256,7 +3273,9 @@ def test_activation_target_reuses_exact_protections(profile_read, issue):
     elif issue == "share_only":
         f.profile_share_only = True
 
-    assert value._staff_activation_target(target, actor, role_map, **kwargs) is False
+    assert value._staff_activation_target(
+        target, f.session.user, role_map, doc=doc, enabled=False,
+    ) is False
     assert f.profile_documents == [doc]
     assert events == []
 
