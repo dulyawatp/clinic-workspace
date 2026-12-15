@@ -4,6 +4,7 @@ import importlib
 import inspect
 import re
 import sys
+from copy import deepcopy
 from types import SimpleNamespace
 
 import pytest
@@ -3073,7 +3074,7 @@ def test_staff_edit_reuses_real_target_guards_and_requires_target_document_write
 
 
 @pytest.fixture
-def profile_read(enrolled_role_edit):
+def profile_read(enrolled_role_edit, monkeypatch):
     value, _, events, body = enrolled_role_edit
     f = value.frappe
     target = body["userId"]
@@ -3085,13 +3086,28 @@ def profile_read(enrolled_role_edit):
             row["write"] = 0
     for name in ("first_name", "last_name", "email"):
         meta.fields[name].mask = 0
-    current_meta = f.profile_current_meta = Meta(meta.fields, meta.access)
+    current_meta = f.profile_current_meta = Meta(deepcopy(meta.fields), dict(meta.access))
     meta.name = current_meta.name = "User"
     current_meta.permissions = [dict(row) for row in meta.permissions]
     get_meta = f.get_meta
-    f.get_meta = lambda doctype, cached=True: (
-        current_meta if doctype == "User" and not cached else get_meta(doctype)
-    )
+    f.profile_meta_publications = []
+    f.profile_meta_snapshots = []
+
+    def public_get_meta(doctype, cached=True):
+        if not cached:
+            assert doctype == "User"
+            f.profile_meta_publications.append(doctype)
+            return f.profile_current_meta
+        return get_meta(doctype)
+
+    def load_meta(doctype):
+        assert doctype == "User"
+        snapshot = f.profile_current_meta
+        f.profile_meta_snapshots.append(snapshot)
+        return snapshot
+
+    f.get_meta = public_get_meta
+    monkeypatch.setitem(sys.modules, "frappe.model.meta", SimpleNamespace(load_meta=load_meta))
     grant(f, "User", "write")
     record = f.documents[("User", target)]
     record.update(first_name="ชื่อ", last_name="Surname")
@@ -3166,6 +3182,10 @@ def test_profile_options_exact_projection_without_list_or_role_write(profile_rea
     assert len(f.profile_documents) == 1
     assert len(f.profile_company_checks) == 1
     assert f.profile_user_checks == [("read", True), ("write", True)]
+    assert f.profile_meta_publications == []
+    assert f.profile_meta_snapshots == [f.profile_current_meta]
+    assert f.profile_current_meta is not f.meta["User"]
+    assert f.profile_current_meta.fields["first_name"] is not f.meta["User"].fields["first_name"]
     assert events == []
 
 
@@ -3229,6 +3249,7 @@ def test_profile_options_requires_applicable_current_field_grants(profile_read, 
         fieldname=field, fieldtype="Data", options=None, permlevel=level,
         mask={"unmasked": 0, "owner read on nonowner": 0, "malformed field": "1"}.get(scenario, 1),
     )
+    current.fields[field] = deepcopy(meta.fields[field])
     owner_read = scenario == "owner read on nonowner"
     if level:
         read_write = dict(current.permissions[0], permlevel=level, if_owner=int(owner_read), write=int(is_name))
@@ -3285,12 +3306,50 @@ def test_profile_options_denies_stale_native_owner_only_write_to_name(profile_re
     meta.access[("read", None)] = (0, 1, 2)
     meta.access[("write", None)] = (0, 2)
     current = f.profile_current_meta
+    current.fields["last_name"].permlevel = 2
     current.permissions.extend([
         dict(current.permissions[0], permlevel=2, write=0),
         dict(current.permissions[0], permlevel=2, if_owner=1),
     ])
     with pytest.raises(PermissionError):
         owner_staff.profile_options(value, target)
+    assert events == []
+
+
+@pytest.mark.parametrize("issue", ["loader unavailable", "cached object"])
+def test_profile_options_denies_without_distinct_meta_snapshot(profile_read, monkeypatch, issue):
+    value, target, _, events = profile_read
+    f = value.frappe
+    if issue == "loader unavailable":
+        monkeypatch.setitem(sys.modules, "frappe.model.meta", None)
+    else:
+        f.profile_current_meta = f.meta["User"]
+    with pytest.raises(PermissionError):
+        owner_staff.profile_options(value, target)
+    assert f.profile_meta_publications == []
+    assert events == []
+
+
+@pytest.mark.parametrize("definition", ["mask", "permlevel"])
+@pytest.mark.parametrize("changed", ["cached", "current"])
+def test_profile_options_denies_conflicting_field_snapshots(profile_read, definition, changed):
+    value, target, _, events = profile_read
+    f = value.frappe
+    cached, current = f.meta["User"], f.profile_current_meta
+    changed_meta = cached if changed == "cached" else current
+    if definition == "mask":
+        changed_meta.fields["first_name"].mask = 1
+        cached.access[("mask", None)] = (0,)
+        current.permissions[0]["mask"] = cached.permissions[0]["mask"] = 1
+    else:
+        changed_meta.fields["first_name"].permlevel = 2
+        cached.access[("read", None)] = (0, 1, 2)
+        cached.access[("write", None)] = (0, 2)
+        for meta in (cached, current):
+            meta.permissions.append(dict(meta.permissions[0], permlevel=2))
+    with pytest.raises(PermissionError):
+        owner_staff.profile_options(value, target)
+    assert f.profile_meta_publications == []
     assert events == []
 
 

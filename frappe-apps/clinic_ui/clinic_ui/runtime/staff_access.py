@@ -175,10 +175,10 @@ def profile_fields_read_allowed(gateway, doc, actor):
 
         meta = frappe.get_meta("User")
         masked = gateway._staff_user_masked_fieldnames(meta)
-        # Pinned uncached Meta loads DocPerms and replaces them with any Custom
-        # DocPerm overlay. The separate native mask list may still be cached.
-        current = frappe.get_meta("User", cached=False)
-        if (meta.name != "User" or current.name != "User"
+        # Native Meta loads DocPerms and applies any Custom DocPerm overlay
+        # without replacing shared metadata. The native mask list may be cached.
+        current = gateway._staff_user_meta_snapshot()
+        if (current is meta or meta.name != "User" or current.name != "User"
                 or not _supports_custom_overlay(frappe, "User", current)
                 or not isinstance(current.permissions, (tuple, list))):
             return False

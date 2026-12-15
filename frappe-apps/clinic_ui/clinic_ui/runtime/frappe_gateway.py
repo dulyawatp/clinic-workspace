@@ -3836,6 +3836,12 @@ class Gateway(OwnerAssignmentGatewayMixin):
         except Exception:
             return True
 
+    def _staff_user_meta_snapshot(self):
+        """Load native User Meta without publishing it through get_meta."""
+        from frappe.model.meta import load_meta
+
+        return load_meta("User")
+
     def _staff_user_masked_fieldnames(self, meta):
         """Require the native DocField list before using User field data."""
         masked = meta.get_masked_fields()
