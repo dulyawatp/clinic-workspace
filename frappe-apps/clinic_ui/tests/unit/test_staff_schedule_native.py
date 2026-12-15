@@ -1,4 +1,5 @@
 import inspect
+import re
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -8,17 +9,78 @@ from clinic_ui.core import doctor_hours
 from clinic_ui.endpoints import owner_doctor_hours, session
 from clinic_ui.runtime.staff_access import staff_allowed
 
-from .test_staff_access import grant
+from .test_staff_access import CurrentStaffEvidence, grant
 from .test_staff_practitioner_native import enrolled_practitioner
 
 PRACTITIONER = "Healthcare Practitioner"
 DEPARTMENT = "Medical Department"
 UNIT = "Healthcare Service Unit"
 SCHEDULE = "Practitioner Schedule"
+COMPANY = "Company"
 BODY = {"practitioner": "Draft-1", "version": "v1", "serviceUnit": "Unit-1", "slots": [
     {"day": "Monday", "from_time": "09:00", "to_time": "10:00",
      "duration": 15, "maximum_appointments": 4},
 ]}
+
+
+class ScheduleEvidence(CurrentStaffEvidence):
+    """Writer evidence plus shares, user permissions and the company topology."""
+
+    def execute(self, sql, params=()):
+        if sql.startswith("SHOW INDEX"):
+            columns = {
+                "tabDocShare": ("name", "user", "share_doctype"),
+                "tabUser Permission": ("name", "user"),
+                "tabCompany": ("name",),
+            }.get(sql.split("`")[1])
+            if columns is not None:
+                self.statements.append(sql)
+                self.description = ()
+                self.rows = [{
+                    "Key_name": "PRIMARY" if column == "name" else column,
+                    "Column_name": column, "Seq_in_index": 1,
+                    "Non_unique": int(column != "name"), "Sub_part": None,
+                    "Index_type": "BTREE", "Ignored": "NO",
+                } for column in columns]
+                return
+        table = re.search(r"FROM `([^`]+)`", sql)
+        if table and table[1] in ("tabDocShare", "tabUser Permission", "tabCompany"):
+            assert "FORCE INDEX" in sql
+            self.statements.append(sql)
+            selected = sql.split("SELECT ", 1)[1].split(" FROM ")[0]
+            self.description = tuple(
+                (name.strip().strip("`"),) for name in selected.split(",")
+            )
+            locked = "LOCK IN SHARE MODE" in sql
+            if table[1] == "tabDocShare":
+                doctype, name = params
+                rows = [row for row in (self.live_shares if locked else self.snapshot_shares)
+                        if (row["share_doctype"], row["share_name"]) == (doctype, name)]
+            elif table[1] == "tabUser Permission":
+                rows = [row for row in (
+                    self.live_user_permissions if locked else self.snapshot_user_permissions
+                ) if row["user"] == params[0]]
+            else:
+                rows = list(self.companies) if locked else []
+            self.rows = rows[:int(re.search(r"LIMIT (\d+)", sql)[1])]
+            return
+        return super().execute(sql, params)
+
+
+def _share(user, doctype, name, **rights):
+    row = {"name": "share-1", "user": user, "everyone": 0, "share_doctype": doctype,
+           "share_name": name, "read": 0, "write": 0, "share": 0, "submit": 0}
+    row.update(rights)
+    return row
+
+
+def _user_permission(**values):
+    row = {"name": "up-1", "user": "delegate@example.test", "allow": COMPANY,
+           "for_value": "Clinic", "applicable_for": None, "is_default": 0,
+           "hide_descendants": 0}
+    row.update(values)
+    return row
+
 
 
 @pytest.fixture
@@ -32,6 +94,14 @@ def enrolled_schedule(enrolled_practitioner):
     f.meta["Healthcare Schedule Time Slot"].access[("write", SCHEDULE)] = ()
     f.meta["Healthcare Schedule Time Slot"].parent_metas[SCHEDULE] = f.meta[SCHEDULE]
     f.evidence = f.db._conn
+    f.evidence.__class__ = ScheduleEvidence
+    f.evidence.snapshot_shares, f.evidence.live_shares = [], []
+    f.evidence.snapshot_user_permissions, f.evidence.live_user_permissions = [], []
+    f.evidence.companies = [{"name": "Clinic", "is_group": 0}]
+    f.cached_user_permissions = None
+    f.cache = SimpleNamespace(hget=lambda doctype, user: f.cached_user_permissions)
+    for doctype in (COMPANY, PRACTITIONER, DEPARTMENT, UNIT):
+        f.meta[doctype].is_nested_set = lambda: False
     for doctype, create, write in (
         ("Company", 0, 0), (PRACTITIONER, 0, 1), (UNIT, 0, 0), (SCHEDULE, 1, 0)
     ):
@@ -109,6 +179,110 @@ def test_schedule_only_actor_has_silent_bootstrap_and_can_stage(enrolled_schedul
     assert not any("FROM `tabDocPerm`" in sql and "AS requested" in sql
                    for sql in f.evidence.statements)
     value.owner_doctor_stage_schedule.assert_called_once()
+    f.db.rollback.assert_not_called()
+
+
+def test_schedule_fence_rejects_share_revoked_while_waiting(enrolled_schedule):
+    value = enrolled_schedule
+    f = value.frappe
+    share = _share(f.session.user, DEPARTMENT, "Dept-1", read=1)
+    f.evidence.snapshot_shares = [share]
+    with pytest.raises(PermissionError):
+        owner_doctor_hours.stage(value, BODY, "csrf")
+    assert f.evidence.snapshot_shares == [share]
+    assert (DEPARTMENT, "read", "Dept-1", None) in f.permission_rows
+    value.owner_doctor_stage_schedule.assert_not_called()
+    assert f.inserts == [] and f.evidence.custom == {}
+    f.db.rollback.assert_called_once_with()
+
+
+def test_schedule_fence_rejects_current_user_permission_restriction(enrolled_schedule):
+    value = enrolled_schedule
+    f = value.frappe
+    f.evidence.live_user_permissions = [
+        _user_permission(allow=COMPANY, for_value="Other clinic"),
+    ]
+    with pytest.raises(PermissionError):
+        owner_doctor_hours.stage(value, BODY, "csrf")
+    value.owner_doctor_stage_schedule.assert_not_called()
+    assert f.inserts == []
+    f.db.rollback.assert_called_once_with()
+
+
+def test_schedule_fence_rejects_stale_user_permission_cache(enrolled_schedule):
+    value = enrolled_schedule
+    f = value.frappe
+    f.cached_user_permissions = {DEPARTMENT: [
+        {"doc": "Dept-1", "applicable_for": None, "is_default": 0, "hide_descendants": 0},
+    ]}
+    with pytest.raises(PermissionError):
+        owner_doctor_hours.stage(value, BODY, "csrf")
+    value.owner_doctor_stage_schedule.assert_not_called()
+    assert f.inserts == []
+
+
+def test_schedule_fence_rejects_unreadable_user_permission_cache(enrolled_schedule):
+    value = enrolled_schedule
+    f = value.frappe
+    f.cache.hget = Mock(side_effect=RuntimeError("cache unavailable"))
+    with pytest.raises(PermissionError):
+        owner_doctor_hours.stage(value, BODY, "csrf")
+    value.owner_doctor_stage_schedule.assert_not_called()
+
+
+@pytest.mark.parametrize("companies", [
+    [{"name": "Clinic", "is_group": 0}, {"name": "Second clinic", "is_group": 0}],
+    [{"name": "Renamed clinic", "is_group": 0}],
+    [{"name": "Group", "is_group": 1}],
+    [{"name": f"Clinic {index:04d}", "is_group": 0} for index in range(257)],
+])
+def test_schedule_fence_rejects_changed_company_topology(enrolled_schedule, companies):
+    value = enrolled_schedule
+    f = value.frappe
+    assert session.bootstrap(value, workspace="REC")["staffActions"] == ["schedule"]
+    f.evidence.companies = companies
+    with pytest.raises(PermissionError):
+        owner_doctor_hours.stage(value, BODY, "csrf")
+    value.owner_doctor_stage_schedule.assert_not_called()
+    assert f.inserts == []
+
+
+@pytest.mark.parametrize("evidence", ["shares", "user permissions"])
+def test_schedule_fence_rejects_unbounded_evidence_ranges(enrolled_schedule, evidence):
+    value = enrolled_schedule
+    f = value.frappe
+    if evidence == "shares":
+        rows = [_share(f.session.user, DEPARTMENT, "Dept-1", read=1) for _ in range(65)]
+        f.evidence.snapshot_shares = f.evidence.live_shares = rows
+    else:
+        rows = [_user_permission(name=f"up-{index}") for index in range(129)]
+        f.evidence.snapshot_user_permissions = f.evidence.live_user_permissions = rows
+    with pytest.raises(PermissionError):
+        owner_doctor_hours.stage(value, BODY, "csrf")
+    value.owner_doctor_stage_schedule.assert_not_called()
+
+
+def test_schedule_fence_allows_stable_share_only_department_access(enrolled_schedule):
+    value = enrolled_schedule
+    f = value.frappe
+    share = _share(f.session.user, DEPARTMENT, "Dept-1", read=1)
+    f.evidence.snapshot_shares = f.evidence.live_shares = [share]
+    f.permission_rows.discard((DEPARTMENT, "read", "Dept-1", None))
+    f.permission_rows.discard((DEPARTMENT, "read", None, None))
+    has_permission = f.has_permission
+
+    def shared_read(doctype, ptype="read", doc=None, **kwargs):
+        if doctype == DEPARTMENT and ptype == "read":
+            return bool(f.evidence.live_shares)
+        return has_permission(doctype, ptype, doc, **kwargs)
+
+    f.has_permission = shared_read
+    assert session.bootstrap(value, workspace="REC")["staffActions"] == ["schedule"]
+    assert owner_doctor_hours.stage(value, BODY, "csrf") == {
+        "practitioner": "Draft-1", "version": "v2", "schedule": "schedule-1",
+    }
+    assert any("FROM `tabDocShare` FORCE INDEX" in sql for sql in f.evidence.statements)
+    assert any("FROM `tabUser Permission` FORCE INDEX" in sql for sql in f.evidence.statements)
     f.db.rollback.assert_not_called()
 
 

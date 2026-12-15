@@ -1,5 +1,7 @@
 """Current, bounded database corroboration for native staff creation."""
 
+from collections.abc import MutableMapping
+
 from clinic_ui.core.owner_clinic_role_assignment import native_permission_mapping
 from clinic_ui.core.policy import AUTOMATIC_FRAMEWORK_ROLES
 from clinic_ui.runtime.owner_assignment_freshness import (
@@ -24,6 +26,11 @@ _ACL_FLAGS = ("if_owner", "read", "create", "write", "mask", "select")
 _ROLE_FIELDS = ("disabled", "desk_access", "is_custom", "restrict_to_domain")
 _MAX_ROLES = 128
 _MAX_PARENT_ROWS = 256
+_MAX_SHARE_ROWS = 64
+_MAX_USER_PERMISSION_ROWS = 128
+_MAX_COMPANY_ROWS = 256
+_USER_PERMISSION_FIELDS = "name, allow, for_value, applicable_for, is_default, hide_descendants"
+_SHARE_RIGHTS = ("read", "write", "share", "submit")
 
 
 def _lock_index(cursor, table, column):
@@ -220,9 +227,184 @@ def practitioner_creation_current(gateway, connection, actor):
     )
 
 
-def schedule_staging_current(gateway, connection, actor):
+def schedule_staging_current(gateway, connection, actor, *, practitioner, department, service_unit, company):
     """Fence schedule ACLs, without requiring User or practitioner Create."""
-    return _practitioner_permissions_current(gateway, connection, actor, _SCHEDULE_ACL_PARENTS)
+    if not _practitioner_permissions_current(gateway, connection, actor, _SCHEDULE_ACL_PARENTS):
+        return False
+    try:
+        cursor = connection.cursor()
+        try:
+            _require_repeatable_read_transaction(cursor)
+            targets = (
+                ("Healthcare Practitioner", practitioner),
+                ("Medical Department", department),
+                ("Healthcare Service Unit", service_unit),
+                ("Company", company),
+            )
+            return (
+                _schedule_sharing_current(gateway, cursor, actor, targets)
+                and _company_scope_current(cursor, company)
+                and gateway.frappe.db._conn is connection
+            )
+        finally:
+            cursor.close()
+    except Exception:
+        return False
+
+
+def _paired_rows(cursor, table, index, fields, where, params, cap):
+    """Compare the snapshot view with a locking read of the same bounded range."""
+    query = (
+        f"SELECT {fields} FROM {_quoted(table)} FORCE INDEX ({index}) "
+        f"WHERE {where} LIMIT {cap + 1}"
+    )
+    cursor.execute(query, params)
+    snapshot = _fetch_dicts(cursor)
+    cursor.execute(query + " LOCK IN SHARE MODE", params)
+    current = _fetch_dicts(cursor)
+    if len(snapshot) > cap or len(current) > cap:
+        raise ValueError("schedule evidence range unavailable")
+    return snapshot, current
+
+
+def _share_projection(rows, actor):
+    projected = []
+    for row in rows:
+        user, everyone = row["user"], row["everyone"]
+        if type(everyone) is not int or everyone not in (0, 1):
+            raise ValueError("malformed share")
+        if not isinstance(user, str) or not user:
+            raise ValueError("malformed share")
+        rights = tuple(row[right] for right in _SHARE_RIGHTS)
+        if any(type(right) is not int or right not in (0, 1) for right in rights):
+            raise ValueError("malformed share rights")
+        if user == actor or everyone == 1:
+            projected.append((user, everyone, *rights))
+    return sorted(projected)
+
+
+def _share_evidence(cursor, actor, doctype, name):
+    index = _lock_index(cursor, "tabDocShare", "share_doctype")
+    fields = "name, user, everyone, " + ", ".join(map(_quoted, _SHARE_RIGHTS))
+    snapshot, current = _paired_rows(
+        cursor, "tabDocShare", index, fields,
+        "share_doctype = %s AND share_name = %s", (doctype, name), _MAX_SHARE_ROWS,
+    )
+    return _share_projection(snapshot, actor) == _share_projection(current, actor)
+
+
+def _user_permission_projection(rows):
+    projected = set()
+    for row in rows:
+        allow, value, applicable = row["allow"], row["for_value"], row["applicable_for"]
+        default, hidden = row["is_default"], row["hide_descendants"]
+        if (not isinstance(allow, str) or not allow or not isinstance(value, str) or not value
+                or (applicable is not None and not isinstance(applicable, str))
+                or type(default) is not int or default not in (0, 1)
+                or type(hidden) is not int or hidden not in (0, 1)):
+            raise ValueError("malformed user permission")
+        projected.add((allow, value, applicable, default, hidden))
+    return projected
+
+
+def _cached_user_permission_projection(frappe, actor, relevant):
+    cached = frappe.cache.hget("user_permissions", actor)
+    if cached is None:
+        # An empty cache is rebuilt from the fenced rows by the native check.
+        return None
+    if not isinstance(cached, MutableMapping):
+        raise ValueError("unreadable user permission cache")
+    projected = set()
+    for allow, entries in cached.items():
+        if allow not in relevant or not entries:
+            continue
+        if not isinstance(entries, (list, tuple)):
+            raise ValueError("malformed user permission cache")
+        for entry in entries:
+            doc, applicable = entry.get("doc"), entry.get("applicable_for")
+            default, hidden = entry.get("is_default"), entry.get("hide_descendants")
+            if (not isinstance(doc, str) or not doc
+                    or (applicable is not None and not isinstance(applicable, str))
+                    or default not in (0, 1, None) or hidden not in (0, 1, None)):
+                raise ValueError("malformed user permission cache")
+            projected.add((allow, doc, applicable, int(default or 0), int(hidden or 0)))
+    return projected
+
+
+def _current_user_permission_projection(frappe, rows, relevant):
+    projected = set()
+    for row in _user_permission_projection(rows):
+        allow, value, applicable, default, hidden = row
+        if allow not in relevant:
+            continue
+        projected.add(row)
+        if hidden:
+            continue
+        meta = frappe.get_meta(allow)
+        nested = getattr(meta, "is_nested_set", None)
+        if not callable(nested) or not isinstance(nested(), bool):
+            raise ValueError("unproven nesting")
+        if not nested():
+            continue
+        descendants = frappe.db.get_descendants(allow, value)
+        if not isinstance(descendants, (list, tuple)) or len(descendants) > _MAX_USER_PERMISSION_ROWS:
+            raise ValueError("user permission descendants unavailable")
+        for doc in descendants:
+            if not isinstance(doc, str) or not doc:
+                raise ValueError("malformed descendant")
+            projected.add((allow, doc, applicable, 0, 0))
+    return projected
+
+
+def _schedule_sharing_current(gateway, cursor, actor, targets):
+    for doctype, name in targets:
+        if not _share_evidence(cursor, actor, doctype, name):
+            return False
+    relevant = {doctype for doctype, _ in targets}
+    index = _lock_index(cursor, "tabUser Permission", "user")
+    snapshot, current = _paired_rows(
+        cursor, "tabUser Permission", index, _USER_PERMISSION_FIELDS,
+        "`user` = %s", (actor,), _MAX_USER_PERMISSION_ROWS,
+    )
+    if _user_permission_projection(snapshot) != _user_permission_projection(current):
+        return False
+    frappe = gateway.frappe
+    current_projection = _current_user_permission_projection(frappe, current, relevant)
+    cached = _cached_user_permission_projection(frappe, actor, relevant)
+    return cached is None or cached == current_projection
+
+
+def _company_scope_current(cursor, company):
+    """Prove one non-group Company and that exact identifier on this connection."""
+    try:
+        index = _lock_index(cursor, "tabCompany", "is_group")
+    except ValueError:
+        index = None
+    if index is None:
+        # Bounded primary-key projection: reject overflow instead of filtering
+        # before LIMIT, which could hide a second visible company.
+        query = (
+            f"SELECT name, is_group FROM {_quoted('tabCompany')} FORCE INDEX (PRIMARY) "
+            f"ORDER BY name LIMIT {_MAX_COMPANY_ROWS + 1} LOCK IN SHARE MODE"
+        )
+        cursor.execute(query)
+    else:
+        query = (
+            f"SELECT name, is_group FROM {_quoted('tabCompany')} FORCE INDEX ({index}) "
+            f"WHERE is_group = 0 LIMIT {_MAX_COMPANY_ROWS + 1} LOCK IN SHARE MODE"
+        )
+        cursor.execute(query)
+    rows = _fetch_dicts(cursor)
+    if len(rows) > _MAX_COMPANY_ROWS:
+        raise ValueError("company topology range unavailable")
+    names = []
+    for row in rows:
+        if (not isinstance(row["name"], str) or not row["name"]
+                or type(row["is_group"]) is not int or row["is_group"] not in (0, 1)):
+            raise ValueError("malformed company row")
+        if row["is_group"] == 0:
+            names.append(row["name"])
+    return names == [company]
 
 
 def _practitioner_permissions_current(gateway, connection, actor, parents, *, practitioner_create=False):

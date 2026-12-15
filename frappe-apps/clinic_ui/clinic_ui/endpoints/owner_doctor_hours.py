@@ -62,8 +62,13 @@ def stage(gateway, body, csrf):
     except (ValueError, OverflowError):
         return gateway.respond_write(422, {"code": "VALIDATION"})
 
-    def recheck(connection):
-        if not schedule_staging_current(gateway, connection, view.user):
+    def recheck(connection, practitioner, unit):
+        department = practitioner.department
+        if not schedule_staging_current(
+            gateway, connection, view.user,
+            practitioner=practitioner.name, department=department,
+            service_unit=unit.name, company=company,
+        ):
             gateway.deny()
         current, current_company = _gate(gateway, csrf, write=True)
         if (current.user, current.sid, current_company) != (view.user, view.sid, company):

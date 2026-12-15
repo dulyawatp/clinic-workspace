@@ -225,7 +225,7 @@ def stage_hours(gateway, practitioner_name, expected_modified, service_unit_name
     actor = (frappe.session.user, frappe.session.sid)
     practitioner = exact_doc(frappe, "Healthcare Practitioner", practitioner_name, lock=True)
     unit = exact_doc(frappe, "Healthcare Service Unit", service_unit_name, lock=True)
-    recheck(connection)
+    recheck(connection, practitioner, unit)
     if not practitioner_stage_allowed(frappe, practitioner, lock=True) or not unit_read_allowed(frappe, unit):
         raise frappe.PermissionError
     if str(practitioner.modified) != expected_modified or not eligible_practitioner(practitioner):
