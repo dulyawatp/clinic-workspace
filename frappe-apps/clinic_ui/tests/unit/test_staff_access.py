@@ -3472,16 +3472,24 @@ def test_profile_freshness_requires_applicable_unmask_grant(profile_writer, fiel
         meta.access[("write", None)] = (0, level)
     grant_level = 1 if change == "unrelated level" else level
     if change not in ("stale empty list", "ordinary unmasked"):
-        grant_row = dict(
-            writer.standard["User"][0], permlevel=grant_level, read=0, write=0,
-            role="Other Clerk" if change == "unrelated role" else f.role_rows[actor][0],
-            if_owner=int(change.startswith("owner only")),
-            mask="1" if change == "malformed locked flag" else 1,
-        )
-        meta.permissions.append(dict(grant_row))
-        writer.standard["User"].append(
-            dict(grant_row, mask=0) if change == "locked revoked" else grant_row,
-        )
+        locked_rows = writer.standard["User"]
+        owner_only = change.startswith("owner only")
+        other_role = change == "unrelated role"
+        if owner_only or other_role:
+            locked = dict(locked_rows[0], permlevel=grant_level, read=1, write=0,
+                          role="Other Clerk" if other_role else f.role_rows[actor][0],
+                          if_owner=int(owner_only))
+            if other_role and grant_level:
+                locked_rows.append(dict(locked, permlevel=0))
+                meta.permissions.append(dict(locked, permlevel=0))
+            native = dict(locked)
+            locked_rows.append(locked)
+            meta.permissions.append(native)
+        else:
+            locked, native = next((locked, native) for locked, native in zip(locked_rows, meta.permissions)
+                                  if locked["permlevel"] == grant_level)
+        native["mask"] = "1" if change == "malformed locked flag" else 1
+        locked["mask"] = 0 if change == "locked revoked" else native["mask"]
     meta.access[("mask", None)] = {
         "stale empty list": (), "native revoked": (), "ordinary unmasked": (),
         "unrelated level": (grant_level,), "malformed native levels": (level, "1"),
