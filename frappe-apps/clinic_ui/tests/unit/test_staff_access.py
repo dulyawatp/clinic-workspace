@@ -6,6 +6,7 @@ import re
 import sys
 from collections import deque
 from copy import deepcopy
+from datetime import datetime
 from types import SimpleNamespace
 
 import pytest
@@ -3320,6 +3321,165 @@ def activation_read(profile_read):
     )
     current.fields["enabled"] = deepcopy(meta.fields["enabled"])
     return profile_read
+
+
+@pytest.mark.parametrize("owner_only", [False, True])
+def test_reset_review_returns_only_exact_identity_and_version_without_other_authority(
+    activation_read, owner_only, monkeypatch,
+):
+    value, target, record, events = activation_read
+    f = value.frappe
+    meta, current = f.meta["User"], f.profile_current_meta
+    current.permissions[0]["if_owner"] = int(owner_only)
+    if owner_only:
+        record["owner"] = f.session.user
+    record["modified"] = datetime(2026, 12, 14, 1, 2, 3)
+    # Disclosure can be elevated even when the only writable level is zero.
+    for field, level in (("email", 2), ("enabled", 3), ("modified", 4)):
+        if field == "modified":
+            meta.fields[field] = SimpleNamespace(fieldname=field, mask=0)
+        meta.fields[field].permlevel = level
+        current.fields[field] = deepcopy(meta.fields[field])
+        current.permissions.append(dict(current.permissions[0], permlevel=level, write=0))
+    meta.access[("read", None)] = (0, 1, 2, 3, 4)
+    meta.fields.pop("first_name")
+    meta.masked.add("last_name")
+    f.permission_rows.remove(("User", "write", None, None))
+    assert not staff_allowed(value, "list", fields=DIRECTORY_FIELDS)
+    assert not staff_allowed(value, "edit", target=target, fields=("first_name", "last_name"))
+    assert not staff_allowed(value, "roles", target=target)
+    assert not staff_allowed(value, "activation", target=target, fields=("enabled",))
+    assert ("Has Role", "write", None, "User") not in f.permission_rows
+
+    def forbidden(*args, **kwargs):
+        events.append("forbidden side effect")
+        raise AssertionError("reset review must not act")
+
+    for name in ("sendmail", "enqueue"):
+        monkeypatch.setattr(f, name, forbidden, raising=False)
+    for name in ("set_value", "commit", "rollback"):
+        monkeypatch.setattr(f.db, name, forbidden, raising=False)
+
+    before = deepcopy(record)
+    assert owner_staff._reset_options(value, target) == {
+        "userId": target, "version": "2026-12-14 01:02:03",
+    }
+    assert f.profile_user_checks == [("read", True), ("write", True)]
+    assert f.target_doc_reads == [{}]
+    assert f.profile_meta_snapshots == [current]
+    assert not f.profile_meta_publications
+    assert record == before
+    assert events == []
+    calls = list(f.calls)
+    assert not staff_allowed(value, "reset")
+    assert not staff_allowed(value, "reset", target=target, target_doc=f.profile_documents[0])
+    assert f.calls == calls
+
+
+@pytest.mark.parametrize("issue", [
+    "document read", "document write", "share only", "owner read", "owner write",
+    "native parent read", "native parent write", "wrong role", "stale roles", "stale meta",
+    "malformed ACL", "email mask", "enabled mask", "modified mask",
+    "fresh email mask", "field drift", "malformed field", "enabled type", "email read", "enabled read",
+    "modified read", "missing enabled field", "bad ID", "missing", "self",
+    "standard user", "protected role", "website user", "alias", "email mismatch",
+    "disabled", "bool enabled", "text enabled", "bad version", "workspace", "epoch",
+    "company drift", "sid drift", "actor drift", "actor disabled",
+])
+def test_reset_review_denies_without_disclosure(activation_read, issue):
+    value, target, record, events = activation_read
+    f = value.frappe
+    meta, current = f.meta["User"], f.profile_current_meta
+    if issue in {"document read", "document write"}:
+        f.permission_rows.remove(("User", issue.split()[1], target, None))
+    elif issue == "share only":
+        f.profile_share_only = True
+        f.local.flags = SimpleNamespace(has_permission_check_logs=[])
+    elif issue in {"owner read", "owner write"}:
+        permission = issue.split()[1]
+        current.permissions.append(dict(current.permissions[0], if_owner=1))
+        current.permissions[0][permission] = 0
+    elif issue in {"native parent read", "native parent write"}:
+        meta.access[(issue.split()[-1], None)] = (1,)
+    elif issue == "wrong role":
+        current.permissions[0]["role"] = "Another Role"
+    elif issue == "stale roles":
+        f.role_rows[f.session.user].append("Uncached Role")
+    elif issue == "stale meta":
+        f.profile_current_meta = meta
+    elif issue == "malformed ACL":
+        current.permissions[0]["write"] = "1"
+    elif issue in {"email mask", "enabled mask", "modified mask"}:
+        meta.masked.add(issue.split()[0])
+    elif issue == "fresh email mask":
+        current.fields["email"].mask = 1
+    elif issue == "field drift":
+        current.fields["enabled"].permlevel = 1
+    elif issue == "malformed field":
+        meta.fields["email"].permlevel = current.fields["email"].permlevel = True
+    elif issue == "enabled type":
+        meta.fields["enabled"].fieldtype = current.fields["enabled"].fieldtype = "Data"
+    elif issue in {"email read", "enabled read", "modified read"}:
+        field = issue.split()[0]
+        if field == "modified":
+            meta.fields[field] = SimpleNamespace(fieldname=field, mask=0)
+        meta.fields[field].permlevel = 2
+        current.fields[field] = deepcopy(meta.fields[field])
+        meta.access[("read", None)] = (0, 1, 2)
+    elif issue == "missing enabled field":
+        current.fields.pop("enabled")
+    elif issue == "bad ID":
+        target = " " + target
+    elif issue == "missing":
+        f.documents.pop(("User", target))
+    elif issue == "self":
+        target = f.session.user
+    elif issue == "standard user":
+        target = "Administrator"
+    elif issue == "protected role":
+        record["roles"].append(SimpleNamespace(role="Owner"))
+    elif issue == "website user":
+        record["user_type"] = "Website User"
+    elif issue == "alias":
+        record["name"] = target.upper()
+    elif issue == "email mismatch":
+        record["email"] = "other@example.test"
+    elif issue in {"disabled", "bool enabled", "text enabled"}:
+        record["enabled"] = {"disabled": 0, "bool enabled": True, "text enabled": "1"}[issue]
+    elif issue == "bad version":
+        record["modified"] = "target-v1\x00"
+    elif issue in {"workspace", "epoch"}:
+        header = "X-Clinic-Workspace" if issue == "workspace" else "X-Clinic-Session-Epoch"
+        f.local.request.headers.pop(header)
+    elif issue in {"company drift", "sid drift", "actor drift", "actor disabled"}:
+        check = meta.get_permlevel_access
+
+        def permlevel_access(permission_type="read", parenttype=None, user=None):
+            levels = check(permission_type, parenttype=parenttype, user=user)
+            if permission_type == "write":
+                if issue == "company drift":
+                    f.db.count = lambda doctype, filters: 2
+                elif issue == "sid drift":
+                    f.session.sid = "replacement-session"
+                elif issue == "actor drift":
+                    f.session.user = "replacement@example.test"
+                else:
+                    f.accounts[f.session.user]["enabled"] = 0
+            return levels
+
+        meta.get_permlevel_access = permlevel_access
+
+    with pytest.raises(PermissionError) as denied:
+        owner_staff._reset_options(value, target)
+    assert denied.value.args == ("Not permitted",)
+    if issue in {"bad ID", "self", "standard user", "workspace", "epoch"}:
+        assert not f.target_doc_reads
+    if issue == "share only":
+        assert f.profile_user_checks == [("read", True)]
+        assert f.local.flags.has_permission_check_logs == []
+        assert "_server_messages" not in f.local.response
+    assert not f.profile_meta_publications
+    assert events == []
 
 
 @pytest.mark.parametrize("stored, level, owner_only, owns_target, elevated", [
