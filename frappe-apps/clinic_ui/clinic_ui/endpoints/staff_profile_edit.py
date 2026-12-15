@@ -215,7 +215,7 @@ def _update_profile(gateway, body, csrf):
         def corroborate(doc):
             require(
                 writer_current() and staff_profile_edit_current(
-                    gateway, connection, actor, doc, roles, company,
+                    gateway, connection, actor, doc, role_set, company,
                 ) and writer_current()
             )
 
@@ -233,6 +233,8 @@ def _update_profile(gateway, body, csrf):
         locked = frappe.get_doc("User", user, for_update=True)
         authorize(locked)
         roles = tuple(row.role for row in locked.roles)
+        role_set = frozenset(roles)
+        require(len(role_set) == len(roles))
         corroborate(locked)  # Veto only; refreshes native permission caches.
         snapshot = _project(locked, _ProfileDenied)
         gateway.refresh_site_config()

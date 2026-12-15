@@ -178,7 +178,7 @@ def transaction(monkeypatch):
 
     def corroborate(value, writer, actor, doc, before, company):
         assert value is gateway and writer is connection and actor == _ACTOR and company == "Clinic"
-        assert before == ("Clinic Staff",)
+        assert isinstance(before, frozenset) and before == {"Clinic Staff"}
         assert any(doc is locked for locked in state.locks)
         state.corroborated.append(doc)
         if state.fault == "connection":
@@ -325,6 +325,14 @@ def test_transaction_denies_malformed_locked_identity_without_disclosure(qualifi
     qualified.pending["first_name"] = None
     with pytest.raises(_Denied, match="^denied$"):
         edit._update_profile(qualified.gateway, _body(), "csrf")
+    assert qualified.saved == qualified.commits == 0 and qualified.rolled_back == 1
+
+
+def test_transaction_denies_duplicate_roles_before_set_corroboration(qualified):
+    qualified.pending["roles"].append(deepcopy(qualified.pending["roles"][0]))
+    with pytest.raises(_Denied, match="^denied$"):
+        edit._update_profile(qualified.gateway, _body(firstName="Jo"), "csrf")
+    assert qualified.corroborated == []
     assert qualified.saved == qualified.commits == 0 and qualified.rolled_back == 1
 
 

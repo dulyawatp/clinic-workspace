@@ -11,7 +11,7 @@ import pytest
 
 from clinic_ui.core import production_enrollment
 from clinic_ui.core.epoch import session_epoch
-from clinic_ui.endpoints import owner_staff, session
+from clinic_ui.endpoints import owner_staff, session, staff_profile_edit
 from clinic_ui.runtime import owner_assignment_freshness, staff_creation_freshness
 from clinic_ui.runtime.frappe_gateway import Gateway
 from clinic_ui.runtime.staff_access import staff_allowed
@@ -3491,6 +3491,110 @@ def profile_writer(enrolled_role_edit, monkeypatch):
     link = {"safe": True}
     monkeypatch.setattr(value, "_owner_assignment_native_link_snapshot_safe", lambda target: link["safe"])
     return value, writer, f.get_doc("User", target), events, policy, link
+
+
+@pytest.mark.parametrize("scenario", ["save", "stale", "noop", "role drift before", "role drift after", "duplicate"])
+def test_profile_transaction_with_locked_freshness(profile_writer, monkeypatch, scenario):
+    value, writer, initial_doc, events, _, _ = profile_writer
+    f, target = value.frappe, initial_doc.name
+    f.local.db, f.local.session = f.db, f.session
+    f.conf, f.flags = {"db_name": "offline", "db_type": "mariadb"}, {}
+    monkeypatch.setattr(value, "_staff_profile_edit_deployment_ready", lambda connection: connection is writer)
+    grant(f, "User", "write")
+    meta = f.meta["User"]
+    meta.name, meta.fields["email"].mask = "User", 0
+    monkeypatch.setattr(value, "_staff_user_meta_snapshot", lambda: deepcopy(meta))
+
+    raw = writer.accounts[target]
+    record = f.documents["User", target]
+    record.update(
+        doctype="User", creation="created", modified_by=target, social_logins=[],
+        roles=[SimpleNamespace(
+            role="Clinic Cashier", parent=target, parenttype="User", parentfield="roles",
+            modified="target-v1", modified_by=target,
+        )],
+    )
+    if scenario == "duplicate":
+        record["roles"].append(deepcopy(record["roles"][0]))
+    before = deepcopy(record)
+    before_raw = dict(raw)
+    loads, observations = [], []
+    execute = writer.execute
+
+    def observed_sql(sql, params=()):
+        if sql == "SELECT DATABASE()":
+            writer.rows = [("offline",)]
+            return
+        if "FROM `tabUser`" in sql and params == (target,):
+            observations.append(raw["modified"])
+        execute(sql, params)
+
+    writer.execute = observed_sql
+    if scenario == "role drift before":
+        writer.grants[target][0]["role"] = "Clinic Reception"
+
+    get_doc = f.get_doc
+
+    def load(doctype, name, **kwargs):
+        doc = get_doc(doctype, name, **kwargs)
+        if (doctype, name) != ("User", target):
+            return doc
+        assert kwargs == {"for_update": True}
+        doc.flags = {}
+        doc.roles = deepcopy(doc.roles)
+        loads.append(doc)
+
+        def save():
+            events.append("profile save")
+            record.update(first_name=doc.first_name, last_name=doc.last_name,
+                          full_name=f"{doc.first_name} {doc.last_name}",
+                          modified="target-v2", modified_by=f.session.user)
+            for row in record["roles"]:
+                row.modified, row.modified_by = record["modified"], record["modified_by"]
+            raw.update({key: record[key] for key in raw})
+            if scenario == "role drift after":
+                writer.grants[target][0]["role"] = "Clinic Reception"
+
+        doc.save = save
+        return doc
+
+    def rollback():
+        events.append("rollback")
+        record.update(before)
+        raw.update(before_raw)
+
+    f.get_doc, f.db.rollback = load, rollback
+    body = {
+        "userId": target, "version": "stale" if scenario == "stale" else "target-v1",
+        "firstName": before["first_name"] if scenario == "noop" else "Jo",
+        "lastName": before["last_name"],
+    }
+    if scenario in {"role drift before", "duplicate"}:
+        with pytest.raises(PermissionError):
+            staff_profile_edit._update_profile(value, body, "csrf")
+        assert "profile save" not in events
+        if scenario == "role drift before":
+            assert "target-v1" in observations
+    else:
+        result = staff_profile_edit._update_profile(value, body, "csrf")
+        assert "target-v1" in observations
+        if scenario in {"save", "role drift after"}:
+            assert events.count("profile save") == 1 and "target-v2" in observations
+            assert loads[-1] is not loads[-2] and loads[-1].modified == "target-v2"
+        else:
+            assert "profile save" not in events and "target-v2" not in observations
+        if scenario == "role drift after":
+            assert result == {"code": "WRITE_UNCERTAIN"}
+        elif scenario == "stale":
+            assert result == {"code": "STALE_VERSION"}
+        else:
+            assert result == {**body, "version": "target-v2" if scenario == "save" else "target-v1"}
+    if scenario == "save":
+        assert events[-1] == "commit"
+        assert record["first_name"] == "Jo" and record["roles"][0].role == "Clinic Cashier"
+    else:
+        assert "commit" not in events and events[-1] == "rollback"
+        assert record == before
 
 
 @pytest.mark.parametrize(("change", "allowed"), [
