@@ -3836,30 +3836,43 @@ class Gateway(OwnerAssignmentGatewayMixin):
         except Exception:
             return True
 
-    def _fields_readable(self, meta, fields, parenttype=None):
+    def _staff_user_masked_fieldnames(self, meta):
+        """Require the native DocField list before using User field data."""
+        masked = meta.get_masked_fields()
+        if not isinstance(masked, list):
+            raise ValueError("User mask metadata unavailable")
+        names = {field.fieldname for field in masked}
+        if not all(is_valid_text(name) and name == name.strip() for name in names):
+            raise ValueError("User mask metadata malformed")
+        return names
+
+    def _fields_readable(self, meta, fields, parenttype=None, *, masked_fieldnames=None):
         """True when every named DocField is readable for the current user.
 
         Mirrors the verified v16 API: ``get_permlevel_access("read")`` for the
-        field's permlevel and ``get_masked_fields()`` for masking. A missing
-        field definition or an unreadable mask list fails closed.
+        field's permlevel and ``get_masked_fields()`` for masking. Callers may
+        supply fieldnames from a validated mask list.
         """
 
         try:
             user = self.frappe.session.user
             if parenttype is None:
                 accessible = set(meta.get_permlevel_access("read", user=user))
-                masked_fields = meta.get_masked_fields()
             else:
                 accessible = set(
                     meta.get_permlevel_access("read", parenttype=parenttype, user=user)
                 )
-                masked_fields = meta.get_masked_fields(parenttype=parenttype)
-            masked = {
-                getattr(masked, "fieldname", None)
-                for masked in (masked_fields or ())
-            }
+            if masked_fieldnames is None:
+                masked_fields = (
+                    meta.get_masked_fields() if parenttype is None
+                    else meta.get_masked_fields(parenttype=parenttype)
+                )
+                masked_fieldnames = {
+                    getattr(masked, "fieldname", None)
+                    for masked in (masked_fields or ())
+                }
             for field in fields:
-                if field in masked:
+                if field in masked_fieldnames:
                     return False
                 definition = meta.get_field(field)
                 if definition is None or definition.permlevel not in accessible:
@@ -4000,7 +4013,8 @@ class Gateway(OwnerAssignmentGatewayMixin):
             meta = self.frappe.get_meta("User")
             if not self._fields_readable(
                 meta, ("roles", "enabled", "user_type", "role_profile_name", "role_profiles",
-                       "social_logins", "user_emails", "user_image", "banner_image")
+                       "social_logins", "user_emails", "user_image", "banner_image"),
+                masked_fieldnames=self._staff_user_masked_fieldnames(meta) if exact else None,
             ) or not self._fields_readable(
                 self.frappe.get_meta("Has Role"), ("role",), parenttype="User"
             ) or not self._fields_readable(

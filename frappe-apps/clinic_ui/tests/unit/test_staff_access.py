@@ -3075,7 +3075,11 @@ def profile_read(enrolled_role_edit):
     f = value.frappe
     target = body["userId"]
     value._site_config.pop("clinic_ui_owner_role_edit_enabled")
-    f.meta["User"].access[("write", None)] = (0,)
+    meta = f.meta["User"]
+    meta.access[("write", None)] = (0,)
+    for row in meta.permissions:
+        if row["permlevel"] == 1:
+            row["write"] = 0
     grant(f, "User", "write")
     record = f.documents[("User", target)]
     record.update(first_name="ชื่อ", last_name="Surname")
@@ -3140,12 +3144,40 @@ def test_profile_options_exact_projection_without_list_or_role_write(profile_rea
     record["last_name"] = surname
     assert not staff_allowed(value, "list", fields=DIRECTORY_FIELDS)
     assert ("Has Role", "write", None, "User") not in f.permission_rows
+    assert [
+        row["permlevel"] for row in f.meta["User"].permissions if row["write"]
+    ] == [0]
+    assert f.meta["Has Role"].get_permlevel_access("write", parenttype="User") == [0]
     assert owner_staff.profile_options(value, target) == {
         "userId": target, "firstName": "ชื่อ", "lastName": surname or "", "version": "target-v1",
     }
     assert len(f.profile_documents) == 1
     assert len(f.profile_company_checks) == 1
     assert f.profile_user_checks == [("read", True), ("write", True)]
+    assert events == []
+
+
+@pytest.mark.parametrize("check", ["target", "projection"])
+@pytest.mark.parametrize("malformed", [
+    None, (), {}, [SimpleNamespace()], [SimpleNamespace(fieldname=0)],
+    [SimpleNamespace(fieldname="")],
+])
+def test_profile_options_denies_unproven_user_mask_evidence(profile_read, check, malformed):
+    value, target, _, events = profile_read
+    meta = value.frappe.meta["User"]
+    get_masked_fields = meta.get_masked_fields
+    mask_reads = 0
+
+    def get_masks(parenttype=None):
+        nonlocal mask_reads
+        mask_reads += 1
+        if mask_reads == (1 if check == "target" else 2):
+            return malformed
+        return get_masked_fields(parenttype=parenttype)
+
+    meta.get_masked_fields = get_masks
+    with pytest.raises(PermissionError):
+        owner_staff.profile_options(value, target)
     assert events == []
 
 
