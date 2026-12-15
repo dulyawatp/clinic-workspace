@@ -165,9 +165,10 @@ def _expected(base, queued, actor, trace):
         name = next(names)
         _require(name not in added)
         added.add(name)
+        # Native _set_defaults supplies the session owner before audit fallback.
         row = dict(
             name=name, parent=parent["name"], parenttype="Contact", parentfield="phone_nos", idx=len(phones) + 1,
-            owner=parent["owner"], creation=parent["creation"], docstatus=0, phone=number,
+            owner=actor, creation=parent["creation"], docstatus=0, phone=number,
             is_primary_phone=0, is_primary_mobile_no=0, **audit,
         )
         row[flag] = not any(previous[flag] == 1 for previous in phones)

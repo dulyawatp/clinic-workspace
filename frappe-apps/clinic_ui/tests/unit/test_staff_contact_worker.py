@@ -62,9 +62,9 @@ class _Fixture:
         if phones:
             draft = replace(draft, phones=(*draft.phones,
                 self.child("phone-2", "phone_nos", 2, "created-c", phone="202",
-                           is_primary_phone=False, is_primary_mobile_no=0),
+                           owner=_ACTOR, is_primary_phone=False, is_primary_mobile_no=0),
                 self.child("phone-3", "phone_nos", 3, "created-c", phone="303",
-                           is_primary_phone=0, is_primary_mobile_no=True),
+                           owner=_ACTOR, is_primary_phone=0, is_primary_mobile_no=True),
             ))
             for row in draft.phones[1:]:
                 row.update(docstatus=_NativeStatus(0), modified=_STAMP, modified_by=_ACTOR)
@@ -89,9 +89,9 @@ class _Fixture:
         )
 
     @staticmethod
-    def child(name, field, idx, creation, **fields):
+    def child(name, field, idx, creation, *, owner="owner", **fields):
         return dict(name=name, parent="c", parentfield=field, parenttype="Contact", idx=idx, docstatus=0,
-                    owner="owner", creation=creation, modified="old-stamp", modified_by="old-actor", **fields)
+                    owner=owner, creation=creation, modified="old-stamp", modified_by="old-actor", **fields)
 
     def read(self, name, result):
         if name in ("baseline", ("user", "u")):
@@ -236,7 +236,9 @@ def test_persisted_draft_requires_exact_integer_zero(worker, phase, table, statu
 
 
 @pytest.mark.parametrize("phase", ["draft", "validated", "persisted"])
-@pytest.mark.parametrize("fault", ["gender", "custom", "foreign-child", "delete", "reorder", "substitute", "flag", "audit"])
+@pytest.mark.parametrize("fault", [
+    "gender", "custom", "foreign-child", "delete", "reorder", "substitute", "flag", "audit", "phone-owner",
+])
 def test_only_pinned_phone_and_name_delta_is_allowed(worker, phase, fault):
     f = _Fixture(worker, phones=True)
     state = f.persisted if phase == "persisted" else getattr(f, phase).contact
@@ -248,6 +250,9 @@ def test_only_pinned_phone_and_name_delta_is_allowed(worker, phase, fault):
         else:
             setattr(f, phase, replace(getattr(f, phase), contact=state))
             f.live_draft = f.draft
+    elif fault == "phone-owner":
+        for row in state.phones[1:]:
+            row["owner"] = state.parent["owner"]
     else:
         row, field, value = {
             "gender": (state.parent, "gender", "unsupported"),
