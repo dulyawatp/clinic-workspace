@@ -49,6 +49,11 @@ def _snapshot(doc, error):
                 or type(value) is not int or value not in (0, 1)
             ):
                 raise error
+            if name in _DISABLE_PREFERENCES:
+                # Native Meta puts mask_readonly only on its actor-specific copies.
+                mask = getattr(definition, "mask", None)
+                if type(mask) not in (int, bool) or mask != 0:
+                    raise error
             checks[name] = value
 
         version, snapshot = _project(doc, error)

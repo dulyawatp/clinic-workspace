@@ -11,6 +11,17 @@ _AFTER = datetime(2026, 12, 14, 10, 1)
 _PREFERENCES = ("thread_notify", "send_me_a_copy", "allowed_in_mentions")
 
 
+def _check_projection(value):
+    """Pinned Check projection: 1 if cint(value) else 0."""
+    try:
+        return int(int(value) != 0)
+    except (TypeError, ValueError, OverflowError):
+        try:
+            return int(int(float(value)) != 0)
+        except (TypeError, ValueError, OverflowError):
+            return 0
+
+
 @pytest.fixture
 def activation():
     from clinic_ui.endpoints import staff_activation
@@ -35,7 +46,7 @@ class _User:
         }
         self.fields = {
             name: SimpleNamespace(
-                fieldname=name, fieldtype="Check", options=None, read_only=int(name == "enabled"),
+                fieldname=name, fieldtype="Check", options=None, read_only=int(name == "enabled"), mask=0,
             )
             for name in ("enabled", *_PREFERENCES)
         }
@@ -61,7 +72,7 @@ class _User:
         # Stock Check projection normalizes malformed and missing raw values.
         return {
             **self.data,
-            **{name: int(bool(self.data.get(name))) for name in ("enabled", *_PREFERENCES)},
+            **{name: _check_projection(self.data.get(name)) for name in ("enabled", *_PREFERENCES)},
         }
 
 
@@ -85,7 +96,7 @@ def _native_readback(before, *, enabled=0, reset_tables=()):
 def test_private_disable_proposes_only_enabled_and_accepts_native_zeroing():
     from clinic_ui.endpoints import staff_activation
 
-    doc = _User()
+    doc = _User(preferences=(1, 1, 1))
     before = deepcopy(doc.data)
     body = _body()
     proposal = staff_activation._propose(doc, body, actor=_ACTOR)
@@ -94,7 +105,11 @@ def test_private_disable_proposes_only_enabled_and_accepts_native_zeroing():
     assert doc.data == before
     assert body == _body()
     assert _USER not in repr(proposal) and _ACTOR not in repr(proposal)
-    staff_activation._require_readback(proposal, _native_readback(doc))
+    after = _native_readback(doc)
+    staff_activation._require_readback(proposal, after)
+    after.data["send_me_a_copy"] = 1
+    with pytest.raises(staff_activation._UnexpectedActivationReadback):
+        staff_activation._require_readback(proposal, after)
 
 
 @pytest.mark.parametrize("preferences", [(0, 0, 0), (0, 1, 0)])
@@ -147,11 +162,15 @@ def test_activation_requires_exact_baseline_identity_and_version(activation, fie
         activation._propose(doc, _body(), actor=_ACTOR)
 
 
-@pytest.mark.parametrize("stored", [True, False, "1", "0", 1.0, 0.0, 2, -1, None])
-def test_activation_checks_raw_native_state_before_check_serialization(activation, stored):
+@pytest.mark.parametrize("stored, projected", [
+    (True, 1), (False, 0), ("1", 1), ("0", 0), ("1.0", 1), ("bad", 0),
+    (1.0, 1), (0.0, 0), (2, 1), (-1, 1), (None, 0),
+])
+def test_activation_checks_raw_native_state_before_check_serialization(activation, stored, projected):
     doc = _User(enabled=stored)
+    assert doc.as_dict(no_private_properties=True, ignore_computed_child_tables=True)["enabled"] == projected
     with pytest.raises(activation._InvalidActivation):
-        activation._propose(doc, _body(enabled=not bool(stored)), actor=_ACTOR)
+        activation._propose(doc, _body(enabled=not projected), actor=_ACTOR)
 
 
 @pytest.mark.parametrize("name", ("enabled", *_PREFERENCES))
@@ -193,7 +212,29 @@ def test_both_sides_require_stock_check_evidence(activation, name, fault):
 
 
 @pytest.mark.parametrize("name", _PREFERENCES)
-@pytest.mark.parametrize("stored", [True, "1", 1.0, 2, None])
+@pytest.mark.parametrize("mask", [1, True, None, "", "0", 0.0, 2, ...])
+@pytest.mark.parametrize("stage", ["baseline", "readback"])
+def test_activation_requires_raw_unmasked_preference_evidence(activation, name, mask, stage):
+    before = _User()
+    proposal = activation._propose(before, _body(), actor=_ACTOR)
+    doc = before if stage == "baseline" else _native_readback(before)
+    field = doc.fields[name]
+    assert not hasattr(field, "mask_readonly")
+    if mask is ...:
+        del field.mask
+    else:
+        field.mask = mask
+
+    if stage == "baseline":
+        with pytest.raises(activation._InvalidActivation):
+            activation._propose(doc, _body(), actor=_ACTOR)
+    else:
+        with pytest.raises(activation._UnexpectedActivationReadback):
+            activation._require_readback(proposal, doc)
+
+
+@pytest.mark.parametrize("name", _PREFERENCES)
+@pytest.mark.parametrize("stored", [True, "1", "0", 1.0, 2, None])
 def test_activation_rejects_invalid_raw_preferences_for_both_transitions(activation, name, stored):
     for enabled in (0, 1):
         doc = _User(enabled=enabled)
@@ -231,7 +272,7 @@ def test_activation_rejects_reset_policy_not_bound_to_projected_tables(activatio
 
 @pytest.mark.parametrize("fields", [
     {"enabled": 1}, {"enabled": False}, {"enabled": "0"},
-    {"thread_notify": 1}, {"send_me_a_copy": False}, {"allowed_in_mentions": None},
+    {"thread_notify": 1}, {"thread_notify": "0"}, {"send_me_a_copy": False}, {"allowed_in_mentions": None},
     {"first_name": "Jo", "full_name": "Jo Anne Smith"}, {"middle_name": None},
     {"last_name": "Jones"}, {"email": "changed@example.test"}, {"name": "changed@example.test"},
     {"owner": "changed@example.test"}, {"user_type": "Website User"},
