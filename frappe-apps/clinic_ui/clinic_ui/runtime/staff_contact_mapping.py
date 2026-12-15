@@ -17,9 +17,9 @@ _CONTACT_FIELDS = (
     "pulled_from_google_contacts, sync_with_google_contacts, google_contacts, google_contacts_id, docstatus"
 )
 _CHILD_FIELDS = "name, creation, modified, parent, parenttype, parentfield, idx"
-_EMAIL_FIELDS = _CHILD_FIELDS + ", email_id, is_primary"
-_PHONE_FIELDS = _CHILD_FIELDS + ", phone, is_primary_phone, is_primary_mobile_no"
-_LINK_FIELDS = _CHILD_FIELDS + ", link_doctype, link_name"
+_EMAIL_FIELDS = _CHILD_FIELDS + ", email_id, is_primary, docstatus"
+_PHONE_FIELDS = _CHILD_FIELDS + ", phone, is_primary_phone, is_primary_mobile_no, docstatus"
+_LINK_FIELDS = _CHILD_FIELDS + ", link_doctype, link_name, docstatus"
 _UNAVAILABLE = "staff Contact mapping unavailable"
 
 
@@ -53,7 +53,8 @@ def _children(rows, parent, field):
         and all(type(value) is str for value in (owner, parenttype, parentfield))
         and (owner, parenttype, parentfield) == (parent, "Contact", field)
         and type(idx) is int and idx > 0
-        for name, created, revision, owner, parenttype, parentfield, idx, *_ in rows
+        and type(status) is int and status == 0
+        for name, created, revision, owner, parenttype, parentfield, idx, *_, status in rows
     ))
     _require(len({row[0] for row in rows}) == len({row[6] for row in rows}) == len(rows))
 
@@ -136,7 +137,7 @@ class _Mapping:
         # Match native email-child discovery, but admit no extra row, even a
         # foreign parenttype or orphan that native would skip.
         email_args = (
-            _EMAIL, self._index(_EMAIL, "email_id"), _EMAIL_FIELDS, " WHERE email_id = %s", (email,), 9,
+            _EMAIL, self._index(_EMAIL, "email_id"), _EMAIL_FIELDS, " WHERE email_id = %s", (email,), 10,
         )
         discovered = self._range(*email_args, cap=1)
         _require(len(discovered) == 1 and _present_text(discovered[0][3]))
@@ -160,7 +161,7 @@ class _Mapping:
         emails, phones, links = (
             self._pair(table, self._index(table, "parent"), fields, " WHERE parent = %s", (contact,), width)
             for table, fields, width in (
-                (_EMAIL, _EMAIL_FIELDS, 9), (_PHONE, _PHONE_FIELDS, 10), (_LINK, _LINK_FIELDS, 9),
+                (_EMAIL, _EMAIL_FIELDS, 10), (_PHONE, _PHONE_FIELDS, 11), (_LINK, _LINK_FIELDS, 10),
             )
         )
         competing = self._pair(*email_args, snapshot=discovered, cap=1)
@@ -191,7 +192,7 @@ class _Mapping:
         _require(all(_present_text(row[7]) and _flag(row[8]) and _flag(row[9]) for row in phones)
                  and all(sum(row[flag] for row in phones) <= 1 for flag in (8, 9)))
         _require(_same_rows(tuple(row for row in emails if row[7] == email or row[8] == 1), competing)
-                 and competing[0][7:] == (email, 1))
+                 and competing[0][7:9] == (email, 1))
         child = competing[0]
         evidence = _Evidence(
             _Binding(user, user_creation, contact, str(created)), email, child[7], child[0], str(child[1]),

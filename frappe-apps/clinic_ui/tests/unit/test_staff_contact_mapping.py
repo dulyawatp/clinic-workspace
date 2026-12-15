@@ -6,6 +6,7 @@ import pytest
 from clinic_ui.core.staff_contact_membership import _Evidence, _Keys
 from clinic_ui.core.staff_contact_sync import _Binding
 from clinic_ui.endpoints import staff_profile_edit as edit
+from clinic_ui.runtime.frappe_gateway import Gateway
 
 from .test_staff_contact_store import _KEY, _KEY_VERSION, _SCOPE, _raw_row, _signed
 from .test_staff_profile_edit import _BEFORE, _Denied, _USER, _body, transaction
@@ -16,6 +17,9 @@ _CREATED = datetime(2020, 1, 1, 1, 2, 3, 456789)
 _CHILD_CREATED = datetime(2020, 1, 1, 1, 2, 4, 123456)
 _REV = datetime(2026, 12, 13, 12, 30, 31, 999999)
 _EMAIL = ("email-1", _CHILD_CREATED, _REV, _CONTACT, "Contact", "email_ids", 1, _USER, 1)
+_SECONDARY_EMAIL = (
+    "email-2", _CHILD_CREATED, _REV, _CONTACT, "Contact", "email_ids", 2, "alternate@example.test", 0,
+)
 _PHONE = ("phone-1", _CHILD_CREATED, _REV, _CONTACT, "Contact", "phone_nos", 1, "012345678", 1, 0)
 _INDEX_COLUMNS = (
     "Table", "Non_unique", "Key_name", "Seq_in_index", "Column_name", "Sub_part", "Index_type", "Ignored",
@@ -31,6 +35,7 @@ def mapped(transaction, monkeypatch):
     db._cursor = cursor
     state.mapping_fault = None
     state.contact_docstatus = 0
+    state.child_statuses = {}
     state.token_inputs = []
 
     def tokens(writer, sql_cursor, identity):
@@ -74,6 +79,14 @@ def mapped(transaction, monkeypatch):
         locked = sql.endswith(" FOR UPDATE")
         query = sql.removesuffix(" FOR UPDATE")
         fields, tail = query.split(f" FROM `{table}` ")
+
+        def child_status(row):
+            status = state.child_statuses.get(row[0], 0)
+            if (row[0] == "email-2" and fault == "final child docstatus" and state.saved
+                    or row[0] == "phone-1" and fault == "child docstatus snapshot" and locked):
+                status = 2
+            return (*row, status)
+
         assert query.endswith("ORDER BY name LIMIT %s")
         assert params[-1] > 1
         index, _, where = tail.partition(" ORDER BY name LIMIT %s")
@@ -114,7 +127,9 @@ def mapped(transaction, monkeypatch):
                 event = "owner scan"
         else:
             if table == "tabContact Email":
-                assert fields == "SELECT name, creation, modified, parent, parenttype, parentfield, idx, email_id, is_primary"
+                assert fields == (
+                    "SELECT name, creation, modified, parent, parenttype, parentfield, idx, email_id, is_primary, docstatus"
+                )
                 email = list(_EMAIL)
                 if fault == "invalid parentfield":
                     email[5] = "other"
@@ -122,23 +137,35 @@ def mapped(transaction, monkeypatch):
                     email[1] = _BEFORE
                 if fault == "final child revision" and state.saved:
                     email[2] = _BEFORE
-                cursor.rows = [tuple(email)]
+                cursor.rows = [child_status(tuple(email))]
                 if "WHERE email_id" in index:
                     assert index == "FORCE INDEX (`ix_email`) WHERE email_id = %s"
                     assert params[:-1] == (_USER,)
                     if fault == "duplicate email":
-                        cursor.rows.append(("email-2", *_EMAIL[1:3], "orphan", "Other", "emails", 1, _USER.upper(), 1))
+                        cursor.rows.append(child_status((
+                            "orphan-email", *_EMAIL[1:3], "orphan", "Other", "emails", 1, _USER.upper(), 1,
+                        )))
                     event = "child email range"
                 else:
+                    cursor.rows.append(child_status(_SECONDARY_EMAIL))
                     event = "email children"
             elif table == "tabContact Phone":
-                assert fields == "SELECT name, creation, modified, parent, parenttype, parentfield, idx, phone, is_primary_phone, is_primary_mobile_no"
-                cursor.rows = [_PHONE] if fault != "snapshot" or locked else []
+                assert fields == (
+                    "SELECT name, creation, modified, parent, parenttype, parentfield, idx, "
+                    "phone, is_primary_phone, is_primary_mobile_no, docstatus"
+                )
+                cursor.rows = [child_status(_PHONE)] if fault != "snapshot" or locked else []
                 event = "phone children"
             else:
                 assert table == "tabDynamic Link"
-                assert fields == "SELECT name, creation, modified, parent, parenttype, parentfield, idx, link_doctype, link_name"
-                cursor.rows = [("link-1", _CREATED, _REV, _CONTACT, "Contact", "links", 1, "Customer", "customer")] if fault == "link" else []
+                assert fields == (
+                    "SELECT name, creation, modified, parent, parenttype, parentfield, idx, link_doctype, link_name, docstatus"
+                )
+                cursor.rows = []
+                if fault == "link":
+                    cursor.rows.append(child_status((
+                        "link-1", _CREATED, _REV, _CONTACT, "Contact", "links", 1, "Customer", "customer",
+                    )))
                 event = "dynamic links"
             if event != "child email range":
                 assert index == "FORCE INDEX (`ix_parent`) WHERE parent = %s"
@@ -151,6 +178,28 @@ def mapped(transaction, monkeypatch):
     cursor.fetchall = lambda: cursor.rows
     cursor.fetchone = lambda: cursor.rows[0]
     return state
+
+
+def test_real_mapping_default_trust_denies_after_preview_before_any_contact_query(mapped, monkeypatch):
+    gateway = mapped.gateway
+    db = gateway.frappe.db
+    trust = Gateway._staff_profile_contact_trust.__get__(gateway, Gateway)
+    assert trust(connection=db._conn, cursor=db._cursor) is None
+    monkeypatch.setattr(gateway, "_staff_profile_contact_trust", trust)
+    statements = []
+    execute = db._cursor.execute
+
+    def observe(sql, params=()):
+        statements.append(sql)
+        execute(sql, params)
+
+    monkeypatch.setattr(db._cursor, "execute", observe)
+    with pytest.raises(_Denied):
+        edit._update_profile(gateway, _body(firstName="Jo"), "csrf")
+    assert mapped.events == ["savepoint", "user preview", "preview authorization"]
+    assert statements == [] and mapped.locks == []
+    assert mapped.saved == mapped.commits == 0 and mapped.rolled_back == 1
+    assert mapped.rows == [] and mapped.witness == _signed([])
 
 
 @pytest.mark.parametrize("ownership", [None, "indexed owner"])
@@ -202,6 +251,7 @@ def test_real_mapping_stale_never_enrolls(mapped):
     ("missing index", "preview authorization"),
     ("cap", ("owner scan", False)),
     ("snapshot", ("phone children", True)),
+    ("child docstatus snapshot", ("phone children", True)),
     ("inactive", "preview authorization"),
     ("primary party", ("contact parent", True)),
     ("Google sync", ("contact parent", True)),
@@ -238,7 +288,22 @@ def test_real_mapping_rejects_non_draft_contact_before_dml(mapped, docstatus):
     assert mapped.saved == mapped.commits == 0 and mapped.rolled_back == 1 and mapped.rows == []
 
 
-@pytest.mark.parametrize("fault", ["final Contact revision", "final child revision", "final Contact docstatus"])
+@pytest.mark.parametrize("child", ["email-1", "email-2", "phone-1"])
+@pytest.mark.parametrize("status", [1, 2, False, 0.0, "0", None])
+def test_real_mapping_rejects_non_draft_children_of_draft_contact_before_dml(mapped, child, status):
+    mapped.child_statuses[child] = status
+    with pytest.raises(_Denied):
+        edit._update_profile(mapped.gateway, _body(firstName="Jo"), "csrf")
+    assert ("contact parent", True) in mapped.events
+    assert ("email children", True) in mapped.events and ("phone children", True) in mapped.events
+    assert "witness lock" not in mapped.events and "user lock" not in mapped.events
+    assert mapped.saved == mapped.commits == 0 and mapped.rolled_back == 1
+    assert mapped.rows == [] and mapped.witness == _signed([])
+
+
+@pytest.mark.parametrize("fault", [
+    "final Contact revision", "final child revision", "final Contact docstatus", "final child docstatus",
+])
 def test_real_mapping_post_save_drift_rolls_back_registry_and_user(mapped, fault):
     mapped.mapping_fault = fault
     assert edit._update_profile(mapped.gateway, _body(firstName="Jo"), "csrf") == {"code": "WRITE_UNCERTAIN"}
