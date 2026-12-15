@@ -744,6 +744,10 @@ class Gateway(OwnerAssignmentGatewayMixin):
             and self._assignment_user_automation_safe()
         )
 
+    def _staff_profile_edit_deployment_ready(self, connection):
+        """Name changes can reach Contact and workers; neither is qualified."""
+        return False
+
     def staff_role_edit_deployment_ready(self, connection):
         """Attest generic User write deployment, independently of automation."""
         from clinic_ui.runtime.owner_assignment_site_policy import attest_user_write

@@ -1,4 +1,4 @@
-"""Private name-only User change evidence; callers own authority and transactions."""
+"""Private name-only User change contract and transaction."""
 
 from copy import deepcopy
 from dataclasses import dataclass, field
@@ -8,6 +8,8 @@ from clinic_ui.core.text import is_valid_text, is_wire_safe_text
 
 
 _INPUT_KEYS = {"userId", "version", "firstName", "lastName"}
+_NAME_FIELDS = ("first_name", "last_name")
+_SAVEPOINT = "clinic_staff_profile_edit"
 _USER_FIELDS = {
     "doctype", "name", "email", "first_name", "middle_name", "last_name", "full_name",
     "owner", "creation", "enabled", "user_type", "roles",
@@ -24,6 +26,17 @@ class _StaleProfileEdit(ValueError):
 
 class _UnexpectedProfileReadback(ValueError):
     pass
+
+
+class _ProfileDenied(Exception):
+    pass
+
+
+class _ProfileWriteUncertain(Exception):
+    """A future request caller must abort if full native cleanup is unproven."""
+
+    http_status_code = 409
+    safe_code = "WRITE_UNCERTAIN"
 
 
 @dataclass(frozen=True)
@@ -73,16 +86,21 @@ def _project(doc, error, *, actor=None):
     return version, snapshot
 
 
+def _check_body(body):
+    if not (
+        isinstance(body, dict) and set(body) == _INPUT_KEYS
+        and is_wire_safe_text(body["userId"], 140)
+        and is_wire_safe_text(body["version"], 64)
+        and is_wire_safe_text(body["firstName"], 140)
+        and (body["lastName"] == "" or is_wire_safe_text(body["lastName"], 140))
+    ):
+        raise _InvalidProfileEdit
+
+
 def _propose(doc, body, *, actor):
     """Prepare exact field assignments on an already authorized, locked User."""
-    if (
-        not isinstance(body, dict) or set(body) != _INPUT_KEYS
-        or not is_wire_safe_text(body["userId"], 140)
-        or not is_wire_safe_text(body["version"], 64)
-        or not is_wire_safe_text(body["firstName"], 140)
-        or not (body["lastName"] == "" or is_wire_safe_text(body["lastName"], 140))
-        or not is_wire_safe_text(actor, 140)
-    ):
+    _check_body(body)
+    if not is_wire_safe_text(actor, 140):
         raise _InvalidProfileEdit
 
     version, expected = _project(doc, _InvalidProfileEdit)
@@ -124,3 +142,171 @@ def _require_readback(proposal, doc):
     version, actual = _project(doc, _UnexpectedProfileReadback, actor=proposal._actor)
     if version == proposal._version or actual != proposal._expected:
         raise _UnexpectedProfileReadback
+
+
+def _update_profile(gateway, body, csrf):
+    """Run an internal transaction; no RPC or deployment is qualified to call it."""
+    from clinic_ui.core.policy import SUPPORTED_ROLE_CODES
+    from clinic_ui.endpoints import production_read
+    from clinic_ui.runtime import staff_access
+    from clinic_ui.runtime.owner_assignment_site_policy import _selected_database_matches
+    from clinic_ui.runtime.staff_creation_freshness import staff_profile_edit_current
+
+    transaction = dispatched = committed = abort_request = False
+    status = code = None
+
+    def require(condition):
+        if not condition:
+            raise _ProfileDenied
+
+    try:
+        frappe = gateway.frappe
+        local, db_binding, session_binding = frappe.local, frappe.db, frappe.session
+        database, session = local.db, local.session
+        site, connection = gateway.site, database._conn
+        db_name = frappe.conf.get("db_name")
+        actor, sid = session.user, session.sid
+
+        def bound():
+            return (
+                connection is not None and frappe.local is local
+                and frappe.db is db_binding and frappe.session is session_binding
+                and local.db is database and local.session is session
+                and database._conn is connection and db_binding._conn is connection
+                and (session.user, session.sid) == (session_binding.user, session_binding.sid)
+                == (actor, sid)
+                and gateway.site == site and frappe.conf.get("db_name") == db_name
+            )
+
+        def writer_current():
+            return bound() and _selected_database_matches(connection, db_name) and bound()
+
+        def current_scope():
+            require(writer_current())
+            selected = production_read.authorize_if_selected(
+                gateway, SUPPORTED_ROLE_CODES, strict_selection=True,
+            )
+            require(selected is not None and gateway.csrf_token_valid(csrf))
+            settings, view, workspace = selected
+            require((view.user, view.sid) == (actor, sid))
+            company = staff_access.role_actor_company(gateway, view)
+            require(company and writer_current())
+            return workspace, deepcopy(settings.as_role_map()), company
+
+        def authorize(doc):
+            flag_names = (
+                "ignore_permissions", "ignore_validate", "ignore_links", "ignore_mandatory",
+                "ignore_validate_update_after_submit",
+            )
+            require(
+                writer_current() and doc is not None
+                and (doc.doctype, doc.name, doc.email) == ("User", user, user)
+                and isinstance(doc.flags, dict) and not any(doc.flags.get(flag) for flag in flag_names)
+                and not any(frappe.flags.get(flag) for flag in (
+                    "ignore_permissions", "in_install", "in_patch", "in_migrate", "in_import",
+                ))
+                and staff_access.staff_allowed(
+                    gateway, "edit", target=user, fields=_NAME_FIELDS, target_doc=doc,
+                )
+                and staff_access.profile_fields_read_allowed(gateway, doc, actor)
+                and writer_current()
+            )
+
+        def corroborate(doc):
+            require(
+                writer_current() and staff_profile_edit_current(
+                    gateway, connection, actor, doc, roles, company,
+                ) and writer_current()
+            )
+
+        require(bound() and gateway._staff_profile_edit_deployment_ready(connection) is True)
+        scope = current_scope()
+        _check_body(body)
+        body = dict(body)
+        user = body["userId"]
+        company = scope[2]
+        require(user not in (actor, "Administrator", "Guest"))
+
+        transaction = True
+        database.savepoint(_SAVEPOINT)
+        require(writer_current())
+        locked = frappe.get_doc("User", user, for_update=True)
+        authorize(locked)
+        roles = tuple(row.role for row in locked.roles)
+        corroborate(locked)  # Veto only; refreshes native permission caches.
+        snapshot = _project(locked, _ProfileDenied)
+        gateway.refresh_site_config()
+        require(current_scope() == scope)
+
+        current = frappe.get_doc("User", user, for_update=True)
+        require(current is not locked)
+        authorize(current)
+        require(
+            _project(current, _ProfileDenied) == snapshot
+            and is_valid_text(current.first_name, 140)
+            and (current.middle_name is None or isinstance(current.middle_name, str))
+            and (current.last_name in (None, "") or is_valid_text(current.last_name, 140))
+        )
+        proposal = _propose(current, body, actor=actor)
+        after = current
+        if proposal.changes:
+            for fieldname, value in proposal.changes:
+                setattr(current, fieldname, value)
+            authorize(current)
+            require(current_scope() == scope)
+            # Releasing and rearming verifies continuity without dropping locks.
+            database.sql(f"RELEASE SAVEPOINT {_SAVEPOINT}")
+            require(bound())
+            database.savepoint(_SAVEPOINT)
+            require(writer_current())
+            dispatched = True
+            current.save()
+            require(current_scope() == scope)
+            after = frappe.get_doc("User", user, for_update=True)
+            require(after is not current and after is not locked)
+            authorize(after)
+            _require_readback(proposal, after)
+            require(tuple(row.role for row in after.roles) == roles)
+            corroborate(after)
+            require(current_scope() == scope)
+            authorize(after)  # Use the permissions renewed by corroboration.
+            _require_readback(proposal, after)
+
+        result = {"userId": user, "firstName": after.first_name, "lastName": after.last_name or "",
+                  "version": _version(after.modified)}
+        require(current_scope() == scope)
+        database.sql(f"RELEASE SAVEPOINT {_SAVEPOINT}")
+        require(bound())
+        if dispatched:
+            gateway.commit()
+            committed = True
+            require(bound())
+    except _StaleProfileEdit:
+        status, code = (409, "WRITE_UNCERTAIN") if dispatched else (409, "STALE_VERSION")
+    except _InvalidProfileEdit:
+        status, code = (409, "WRITE_UNCERTAIN") if dispatched else (422, "VALIDATION")
+    except Exception:
+        status, code = (409, "WRITE_UNCERTAIN") if dispatched else (403, None)
+    finally:
+        try:
+            if transaction and not committed:
+                if (frappe.local is local and frappe.db is db_binding
+                        and local.db is database and database._conn is connection):
+                    database.rollback()
+                else:
+                    # Never roll back a replacement database/connection.
+                    connection.rollback()
+                    # Raw rollback cannot clear native after-commit callbacks.
+                    abort_request = dispatched
+        except Exception:
+            abort_request = True
+        finally:
+            gateway.strip_message_channels()
+
+    if abort_request:
+        raise _ProfileWriteUncertain
+    if status == 403:
+        gateway.deny()
+    if status is not None:
+        return gateway.respond_write(status, {"code": code})
+    return result

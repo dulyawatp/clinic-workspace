@@ -1,9 +1,13 @@
 from copy import deepcopy
 from datetime import datetime
+from types import SimpleNamespace
 
 import pytest
 
+from clinic_ui.endpoints import production_read
 from clinic_ui.endpoints import staff_profile_edit as edit
+from clinic_ui.runtime import staff_access, staff_creation_freshness
+from clinic_ui.runtime.frappe_gateway import Gateway
 
 
 _USER = "staff@example.test"
@@ -51,6 +55,260 @@ def _apply_native_effect(doc, *, modified=_AFTER, **names):
     for field in ("roles", "defaults"):
         for row in doc.data[field]:
             row.update(modified=modified, modified_by=_ACTOR)
+
+
+class _Denied(Exception):
+    pass
+
+
+@pytest.fixture
+def transaction(monkeypatch):
+    state = SimpleNamespace(
+        fault=None, pending=_User().data, persisted=_User().data, saved=0, commits=0,
+        rolled_back=0, locks=[], corroborated=[], point=None, refreshed=False,
+    )
+    session = SimpleNamespace(user=_ACTOR, sid="sid")
+    conf = {"db_name": "offline", "db_type": "mariadb"}
+    local = SimpleNamespace(session=session, site="clinic.test", response={}, message_log=[])
+    settings = SimpleNamespace(as_role_map=lambda: {"REC": ["Clinic Staff"]})
+
+    def cursor():
+        def execute(sql):
+            assert sql == "SELECT DATABASE()"
+        return SimpleNamespace(
+            execute=execute, fetchall=lambda: [("offline",)], close=lambda: None,
+        )
+
+    def savepoint(name):
+        state.point = name
+
+    def sql(statement):
+        assert statement == f"RELEASE SAVEPOINT {state.point}"
+        state.point = None
+
+    def rollback():
+        state.rolled_back += 1
+        if state.fault == "rollback":
+            raise RuntimeError("private rollback diagnostics")
+        state.point = None
+        state.pending = deepcopy(state.persisted)
+
+    def commit():
+        state.commits += 1
+        state.persisted = deepcopy(state.pending)
+        if state.fault == "commit":
+            raise RuntimeError("private native diagnostics")
+
+    connection = SimpleNamespace(rollback=rollback, cursor=cursor)
+    db = local.db = SimpleNamespace(
+        _conn=connection, savepoint=savepoint, sql=sql, rollback=rollback, commit=commit,
+    )
+    frappe = SimpleNamespace(local=local, session=session, db=db, conf=conf, flags={})
+    gateway = Gateway(frappe)
+    gateway._site_config = conf.copy()
+    state.gateway = gateway
+
+    class User(_User):
+        def __getattr__(self, name):
+            if name == "flags":
+                return {"ignore_permissions": state.fault == "bypass"}
+            if name == "roles":
+                return [SimpleNamespace(**row) for row in self.data["roles"]]
+            if name in self.data:
+                return self.data[name]
+            raise AttributeError(name)
+
+        def __setattr__(self, name, value):
+            if name == "data":
+                super().__setattr__(name, value)
+            else:
+                self.data[name] = value
+
+        def save(self):
+            assert state.point is not None
+            assert frappe.session.user == _ACTOR and db._conn is connection
+            state.saved += 1
+            _apply_native_effect(self, full_name="Jo Anne Smith")
+            state.pending = deepcopy(self.data)
+            local.message_log.append("private native diagnostics")
+            if state.fault == "readback":
+                state.pending["defaults"][0]["defvalue"] = "Another Company"
+            if state.fault == "rollback":
+                raise RuntimeError("private save diagnostics")
+            if state.fault == "role drift":
+                state.pending["roles"][0]["role"] = "Another Role"
+            if state.fault == "lost after save":
+                state.point = None
+            if state.fault == "session after save":
+                local.session = SimpleNamespace(user=_ACTOR, sid="sid")
+            if state.fault == "connection after save":
+                db._conn = object()
+
+    def get_doc(doctype, user, *, for_update):
+        assert doctype == "User" and user == _USER and for_update is True
+        assert state.point is not None
+        doc = User()
+        doc.data = deepcopy(state.pending)
+        state.locks.append(doc)
+        return doc
+
+    def selected(value, codes, *, strict_selection):
+        assert value is gateway and strict_selection is True and codes
+        if state.fault == "unselected":
+            return None
+        shifted = (state.fault == "workspace" and state.refreshed) or state.fault == "late workspace"
+        workspace = "other" if shifted else "reception"
+        return settings, SimpleNamespace(user=_ACTOR, sid="sid"), workspace
+
+    def staff_allowed(value, action, *, target, fields, target_doc):
+        assert value is gateway and action == "edit"
+        assert target == _USER and fields == ("first_name", "last_name")
+        assert any(target_doc is doc for doc in state.locks)
+        if state.fault == "protected":
+            return False
+        if state.fault == "revoked" and state.refreshed:
+            return False
+        if state.fault == "proposed" and target_doc.first_name == "Jo":
+            return False
+        if state.fault == "readback authority" and state.saved:
+            return False
+        if state.fault == "workspace after readback" and len(state.corroborated) == 2:
+            state.fault = "late workspace"
+        return True
+
+    def corroborate(value, writer, actor, doc, before, company):
+        assert value is gateway and writer is connection and actor == _ACTOR and company == "Clinic"
+        assert before == ("Clinic Staff",)
+        assert any(doc is locked for locked in state.locks)
+        state.corroborated.append(doc)
+        if state.fault == "connection":
+            db._conn = object()
+        if state.fault == "local db":
+            local.db = SimpleNamespace(_conn=connection)
+        if state.fault == "lost before save":
+            state.point = None
+        return state.fault != "corroboration"
+
+    def refresh():
+        state.refreshed = True
+        if state.fault == "sid":
+            session.sid = "another"
+
+    def deny():
+        raise _Denied("denied")
+
+    frappe.get_doc = get_doc
+    monkeypatch.setattr(gateway, "deny", deny)
+    monkeypatch.setattr(gateway, "refresh_site_config", refresh)
+    monkeypatch.setattr(gateway, "csrf_token_valid", lambda token: token == "csrf")
+    monkeypatch.setattr(production_read, "authorize_if_selected", selected)
+    monkeypatch.setattr(staff_access, "role_actor_company", lambda *_: "Clinic")
+    monkeypatch.setattr(staff_access, "staff_allowed", staff_allowed)
+    monkeypatch.setattr(staff_access, "profile_fields_read_allowed", lambda *_: True)
+    monkeypatch.setattr(staff_creation_freshness, "staff_profile_edit_current", corroborate)
+    return state
+
+
+@pytest.fixture
+def qualified(transaction, monkeypatch):
+    # No role-edit/list/grant enrollment is installed on this gateway.
+    monkeypatch.setattr(transaction.gateway, "_staff_profile_edit_deployment_ready", lambda _: True,
+                        raising=False)
+    return transaction
+
+
+def test_transaction_production_default_denied_even_if_role_writer_ready(transaction, monkeypatch):
+    monkeypatch.setattr(transaction.gateway, "staff_role_edit_runtime_ready", lambda _: True)
+    with pytest.raises(_Denied, match="^denied$"):
+        edit._update_profile(transaction.gateway, _body(firstName="Jo"), "csrf")
+    assert transaction.locks == [] and transaction.saved == transaction.commits == 0
+
+
+def test_transaction_saves_once_without_role_write_and_corroborates_fresh_readback(qualified):
+    result = edit._update_profile(qualified.gateway, _body(firstName="Jo"), "csrf")
+    assert result == {"userId": _USER, "firstName": "Jo", "lastName": "Smith", "version": str(_AFTER)}
+    assert qualified.saved == qualified.commits == 1 and qualified.rolled_back == 0
+    assert qualified.persisted["full_name"] == "Jo Anne Smith"
+    assert qualified.persisted["roles"][0]["role"] == "Clinic Staff"
+    assert qualified.corroborated[0] is qualified.locks[0]
+    assert qualified.corroborated[-1] is qualified.locks[-1]
+    assert qualified.corroborated[0] is not qualified.corroborated[-1]
+    assert qualified.gateway.frappe.local.message_log == []
+
+
+@pytest.mark.parametrize("body,status,expected", [
+    (_body(extra=True), 422, {"code": "VALIDATION"}),
+    (_body(firstName=" Jo"), 422, {"code": "VALIDATION"}),
+    (_body(version="old", firstName="Jo"), 409, {"code": "STALE_VERSION"}),
+    (_body(), None, {"userId": _USER, "firstName": "Jane", "lastName": "Smith", "version": str(_BEFORE)}),
+])
+def test_transaction_invalid_stale_and_noop_never_save(qualified, body, status, expected):
+    assert edit._update_profile(qualified.gateway, body, "csrf") == expected
+    assert qualified.gateway.frappe.local.response.get("http_status_code") == status
+    assert qualified.saved == qualified.commits == 0
+    assert bool(qualified.locks) == (status != 422)
+    assert qualified.rolled_back == (0 if status == 422 else 1)
+
+
+@pytest.mark.parametrize("fault", [
+    "unselected", "protected", "corroboration", "revoked", "proposed", "connection",
+    "local db", "sid", "workspace", "lost before save", "csrf", "bypass",
+])
+def test_transaction_pre_save_veto_never_dispatches(qualified, fault):
+    qualified.fault = fault
+    with pytest.raises(_Denied, match="^denied$"):
+        edit._update_profile(qualified.gateway, _body(firstName="Jo"), "bad" if fault == "csrf" else "csrf")
+    assert qualified.saved == qualified.commits == 0
+    if fault in {"unselected", "csrf"}:
+        assert qualified.locks == []
+    else:
+        assert qualified.rolled_back == 1
+
+
+@pytest.mark.parametrize("target", [_ACTOR, "Administrator", "Guest"])
+def test_transaction_denies_reserved_or_self_target_before_lock(qualified, target):
+    with pytest.raises(_Denied, match="^denied$"):
+        edit._update_profile(qualified.gateway, _body(userId=target), "csrf")
+    assert qualified.locks == [] and qualified.saved == qualified.commits == 0
+
+
+def test_transaction_does_not_return_validation_without_csrf(qualified):
+    with pytest.raises(_Denied, match="^denied$"):
+        edit._update_profile(qualified.gateway, {}, "bad")
+    assert qualified.locks == [] and qualified.saved == qualified.commits == 0
+
+
+def test_transaction_denies_malformed_locked_identity_without_disclosure(qualified):
+    qualified.pending["first_name"] = None
+    with pytest.raises(_Denied, match="^denied$"):
+        edit._update_profile(qualified.gateway, _body(), "csrf")
+    assert qualified.saved == qualified.commits == 0 and qualified.rolled_back == 1
+
+
+@pytest.mark.parametrize("fault", [
+    "readback", "role drift", "lost after save", "session after save", "readback authority", "commit",
+    "workspace after readback",
+])
+def test_transaction_post_save_uncertainty_never_retries(qualified, fault):
+    qualified.fault = fault
+    assert edit._update_profile(qualified.gateway, _body(firstName="Jo"), "csrf") == {
+        "code": "WRITE_UNCERTAIN",
+    }
+    assert qualified.saved == qualified.rolled_back == 1
+    assert qualified.commits == (1 if fault == "commit" else 0)
+    assert qualified.persisted["first_name"] == ("Jo" if fault == "commit" else "Jane")
+    assert qualified.gateway.frappe.local.message_log == []
+
+
+@pytest.mark.parametrize("fault", ["rollback", "connection after save"])
+def test_transaction_failed_cleanup_must_abort_request_instead_of_returning(qualified, fault):
+    qualified.fault = fault
+    with pytest.raises(Exception) as error:
+        edit._update_profile(qualified.gateway, _body(firstName="Jo"), "csrf")
+    assert error.value.http_status_code == 409 and error.value.safe_code == "WRITE_UNCERTAIN"
+    assert not str(error.value)
+    assert qualified.saved == qualified.rolled_back == 1 and qualified.commits == 0
+    assert qualified.gateway.frappe.local.message_log == []
 
 
 @pytest.mark.parametrize(
