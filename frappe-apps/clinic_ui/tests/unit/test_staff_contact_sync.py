@@ -110,6 +110,14 @@ def test_partial_conflicting_and_corrupt_hits_block(field, evidence):
     assert core._classify_scope(**inputs).scope is core._Scope.BLOCKED
 
 
+def test_identical_malformed_hits_block():
+    core = _core()
+    inputs = _scope_inputs(core)
+    malformed = replace(inputs["name_hit"], user_creation=None)
+    inputs.update(name_hit=malformed, email_hit=malformed, reverse_hit=malformed)
+    assert core._classify_scope(**inputs).scope is core._Scope.BLOCKED
+
+
 @pytest.mark.parametrize("unknown", [None, "tombstone", "ambiguous", "unavailable"])
 def test_nonmembership_is_not_inferred_from_missing_or_unresolved_reverse_evidence(unknown):
     core = _core()
@@ -117,12 +125,15 @@ def test_nonmembership_is_not_inferred_from_missing_or_unresolved_reverse_eviden
     assert core._classify_scope(**inputs).scope is core._Scope.BLOCKED
 
 
-@pytest.mark.parametrize("is_insert", [False, True])
-def test_healthy_serialized_misses_bypass(is_insert):
+@pytest.mark.parametrize(
+    ("is_insert", "candidate_creation"),
+    [(False, _CONTACT_CREATION), (True, None), (True, _CONTACT_CREATION)],
+)
+def test_healthy_serialized_misses_bypass(is_insert, candidate_creation):
     core = _core()
     inputs = _scope_inputs(
         core, name_hit=core._Lookup.MISS, email_hit=core._Lookup.MISS, reverse_hit=core._Lookup.MISS,
-        is_insert=is_insert, candidate_creation=None if is_insert else _CONTACT_CREATION,
+        is_insert=is_insert, candidate_creation=candidate_creation,
     )
     assert core._classify_scope(**inputs).scope is core._Scope.BYPASS
 
