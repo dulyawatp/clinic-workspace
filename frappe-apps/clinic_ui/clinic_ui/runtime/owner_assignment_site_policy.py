@@ -360,6 +360,17 @@ def _linked_scope_matches(frappe, site, conf, db_name):
     )
 
 
+def _selected_database_matches(connection, db_name):
+    # Native metadata cold loads can publish under the configured DB's cache
+    # prefix even when this connection has selected a different database.
+    cursor = connection.cursor()
+    try:
+        cursor.execute("SELECT DATABASE()")
+        return tuple(cursor.fetchall()) == ((db_name,),)
+    finally:
+        cursor.close()
+
+
 def _attest_user_storage(frappe, site, conf, connection, *, linked):
     try:
         db_name = conf.get("db_name")
@@ -371,6 +382,12 @@ def _attest_user_storage(frappe, site, conf, connection, *, linked):
             and frappe.conf.get("db_type") == "mariadb"
             and isinstance(db_name, str) and bool(db_name) and frappe.conf.get("db_name") == db_name
             and enrolled(frappe, site, conf)
+            and (not linked or (
+                frappe.db._conn is connection
+                and _selected_database_matches(connection, db_name)
+                and frappe.db._conn is connection
+                and _linked_scope_matches(frappe, site, conf, db_name)
+            ))
             and _native_matches(frappe)
             and frappe.db._conn is connection
             and (not linked or (

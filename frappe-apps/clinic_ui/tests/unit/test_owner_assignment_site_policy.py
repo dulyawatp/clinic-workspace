@@ -9,6 +9,9 @@ from clinic_ui.core import owner_clinic_role_assignment as assignment
 from clinic_ui.core import role_assignment_review_schema as schema
 
 
+_LINKED_DATABASE_PROBE = ("SELECT DATABASE()", ())
+
+
 def _digest(value):
     return hashlib.sha256(
         json.dumps(value, sort_keys=True, separators=(",", ":")).encode("ascii")
@@ -18,6 +21,7 @@ def _digest(value):
 class MetadataConnection:
     def __init__(self):
         self.database = "_test_site"
+        self.database_probe_rows = None
         self.grantee = "site_user@%"
         self.privilege = [("TRIGGER",)]
         self.triggers = []
@@ -26,6 +30,7 @@ class MetadataConnection:
         self.view = None
         self.ddl = [(schema.TABLE, schema.CREATE_DDL)]
         self.closed = False
+        self.close_count = 0
         self.calls = []
 
     def cursor(self):
@@ -33,7 +38,11 @@ class MetadataConnection:
 
     def execute(self, query, values=()):
         self.calls.append((query, values))
-        if query.startswith("SELECT DATABASE()"):
+        if query == _LINKED_DATABASE_PROBE[0]:
+            self.rows = (
+                [(self.database,)] if self.database_probe_rows is None else self.database_probe_rows
+            )
+        elif query == "SELECT DATABASE(), CURRENT_USER()":
             self.rows = [(self.database, self.grantee)]
         elif "information_schema.SCHEMA_PRIVILEGES" in query:
             self.rows = self.privilege
@@ -55,6 +64,7 @@ class MetadataConnection:
 
     def close(self):
         self.closed = True
+        self.close_count += 1
 
 
 @pytest.fixture
@@ -187,6 +197,7 @@ def test_generic_user_writer_attestation_without_supplemental_marker_or_table(si
     assert gateway.staff_role_edit_runtime_ready(site.connection) is (drift is None)
     assert all(schema.TABLE not in values for _, values in site.connection.calls)
     assert all(query != schema.SHOW_CREATE for query, _ in site.connection.calls)
+    assert _LINKED_DATABASE_PROBE not in site.connection.calls
 
 
 _LINKED_PARENT_FIELDS = {
@@ -256,7 +267,8 @@ def test_linked_storage_observes_exact_tables_once_without_receipt_or_writes(lin
     assert not linked.meta_cache
     assert linked.attest_linked()
     assert set(linked.meta_cache) == set(linked.metas)
-    identity, grants, tables, triggers = linked.connection.calls
+    probe, identity, grants, tables, triggers = linked.connection.calls
+    assert probe == _LINKED_DATABASE_PROBE
     assert identity == ("SELECT DATABASE(), CURRENT_USER()", ())
     assert "BINARY GRANTEE = BINARY %s" in grants[0]
     assert grants[1] == ("'site_user'@'%'",)
@@ -274,7 +286,71 @@ def test_linked_storage_observes_exact_tables_once_without_receipt_or_writes(lin
     assert len(tables[1]) == len(expected)
     assert set(tables[1]) == expected
     assert all("FOR UPDATE" not in query for query, _ in linked.connection.calls)
-    assert linked.connection.closed
+    assert linked.connection.close_count == 2
+
+
+@pytest.mark.parametrize("rows", [
+    [("_other_site",)], [], [(None,)], [("_test_site",), ("_test_site",)],
+    [("_test_site", "extra")], [(b"_test_site",)],
+])
+def test_linked_storage_denies_unproved_selected_database_before_native_reads(linked, rows, monkeypatch):
+    linked.connection.database_probe_rows = rows
+    native_calls = []
+    monkeypatch.setattr(linked.policy, "_native_matches", lambda *args: native_calls.append(args) or True)
+
+    assert not linked.attest_linked()
+    assert not native_calls
+    assert not linked.meta_cache
+    assert linked.connection.calls == [_LINKED_DATABASE_PROBE]
+    assert linked.connection.close_count == 1
+
+
+def test_linked_storage_closes_unreadable_database_probe_before_native_reads(linked):
+    def fetchall():
+        raise OSError("unreadable database result")
+
+    linked.connection.fetchall = fetchall
+    assert not linked.attest_linked()
+    assert not linked.meta_cache
+    assert linked.connection.calls == [_LINKED_DATABASE_PROBE]
+    assert linked.connection.close_count == 1
+
+
+@pytest.mark.parametrize("drift", ["writer", "site", "db name", "db type"])
+def test_linked_storage_rechecks_scope_after_database_probe_before_native_reads(linked, drift):
+    close = linked.connection.close
+
+    def change_scope():
+        close()
+        if drift == "writer":
+            linked.frappe.db._conn = object()
+        elif drift == "site":
+            linked.frappe.local.site = "other.example"
+        elif drift == "db name":
+            linked.frappe.conf = dict(linked.conf, db_name="_other_site")
+        else:
+            linked.frappe.conf = dict(linked.conf, db_type="postgres")
+
+    linked.connection.close = change_scope
+    assert not linked.attest_linked()
+    assert not linked.meta_cache
+    assert linked.connection.calls == [_LINKED_DATABASE_PROBE]
+    assert linked.connection.close_count == 1
+
+
+def test_linked_storage_rechecks_selected_database_after_native_metadata_reads(linked):
+    get_meta = linked.frappe.get_meta
+
+    def change_database(name):
+        linked.connection.database = "_other_site"
+        return get_meta(name)
+
+    linked.frappe.get_meta = change_database
+    assert not linked.attest_linked()
+    assert linked.connection.calls == [
+        _LINKED_DATABASE_PROBE, ("SELECT DATABASE(), CURRENT_USER()", ()),
+    ]
+    assert linked.connection.close_count == 2
 
 
 @pytest.mark.parametrize("name", (*_LINKED_PARENT_FIELDS, *_LINKED_CHILDREN))
@@ -283,7 +359,7 @@ def test_linked_storage_rejects_unexpected_computed_table_on_each_doctype(linked
         fieldname="extra", fieldtype="Table", options="Unreviewed", is_virtual=1, is_custom_field=0,
     ))
     assert not linked.attest_linked()
-    assert not linked.connection.calls
+    assert linked.connection.calls == [_LINKED_DATABASE_PROBE]
 
 
 @pytest.mark.parametrize(
@@ -309,7 +385,7 @@ def test_linked_storage_rejects_drift_of_each_pinned_field(linked, name, fieldna
         }[drift]
         setattr(field, attr, value)
     assert not linked.attest_linked()
-    assert not linked.connection.calls
+    assert linked.connection.calls == [_LINKED_DATABASE_PROBE]
 
 
 @pytest.mark.parametrize("name", ("Contact", "Contact Phone"))
@@ -326,14 +402,14 @@ def test_linked_storage_rejects_substituted_parent_or_child_meta(linked, name, d
     else:
         setattr(linked.metas[name], drift, 1 - getattr(linked.metas[name], drift))
     assert not linked.attest_linked()
-    assert not linked.connection.calls
+    assert linked.connection.calls == [_LINKED_DATABASE_PROBE]
 
 
 def test_linked_storage_rejects_inconsistent_physical_field_view(linked):
     meta = linked.metas["Contact"]
     meta.get_table_fields = lambda include_computed=False: meta.fields if include_computed else []
     assert not linked.attest_linked()
-    assert not linked.connection.calls
+    assert linked.connection.calls == [_LINKED_DATABASE_PROBE]
 
 
 @pytest.mark.parametrize("flag", ["issingle", "is_virtual", "custom", "istable", "field flag"])
@@ -344,7 +420,7 @@ def test_linked_storage_rejects_malformed_falsy_check_values(linked, flag):
     else:
         setattr(meta, flag, 0.0)
     assert not linked.attest_linked()
-    assert not linked.connection.calls
+    assert linked.connection.calls == [_LINKED_DATABASE_PROBE]
 
 
 @pytest.mark.parametrize("drift", [
@@ -390,6 +466,8 @@ def test_linked_storage_retains_native_scope_and_writer_checks(linked, drift, mo
 
         def change_scope():
             close()
+            if linked.connection.calls[-1] == _LINKED_DATABASE_PROBE:
+                return
             if drift == "writer during SQL":
                 linked.frappe.db._conn = object()
             else:
@@ -409,7 +487,12 @@ def test_linked_storage_retains_native_scope_and_writer_checks(linked, drift, mo
     elif drift == "user children":
         linked.metas["User"].get_table_fields = lambda include_computed=False: []
     assert not linked.attest_linked()
-    assert bool(linked.connection.calls) is drift.endswith("during SQL")
+    if drift.endswith("during SQL"):
+        assert linked.connection.close_count == 2
+    elif drift in ("site", "enrollment", "writer", "db type", "db name", "install", "test"):
+        assert not linked.connection.calls
+    else:
+        assert linked.connection.calls == [_LINKED_DATABASE_PROBE]
 
 
 def test_linked_storage_does_not_start_linked_metadata_reads_after_native_writer_drift(linked):
@@ -423,7 +506,7 @@ def test_linked_storage_does_not_start_linked_metadata_reads_after_native_writer
     linked.frappe.get_meta = replace_writer_on_user_read
     assert not linked.attest_linked()
     assert set(linked.meta_cache) == {"User"}
-    assert not linked.connection.calls
+    assert linked.connection.calls == [_LINKED_DATABASE_PROBE]
 
 
 def test_original_policies_do_not_require_linked_child_tables(linked):
@@ -432,6 +515,7 @@ def test_original_policies_do_not_require_linked_child_tables(linked):
     assert linked.policy.attest_user_write(
         linked.frappe, "test.example", linked.conf, linked.connection,
     )
+    assert _LINKED_DATABASE_PROBE not in linked.connection.calls
     assert not linked.attest_linked()
 
 
