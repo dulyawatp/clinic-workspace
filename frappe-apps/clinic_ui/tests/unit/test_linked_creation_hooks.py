@@ -16,6 +16,7 @@ GOOGLE = "frappe.integrations.doctype.google_contacts.google_contacts"
 CALL_LOG = "erpnext.telephony.doctype.call_log.call_log"
 CRM = "erpnext.crm.utils"
 ISSUE = "erpnext.support.doctype.issue.issue"
+NAMING = "frappe.model.naming"
 CONTROLLERS = {
     "User": (USER, "User"),
     "Contact": (CONTACT, "Contact"),
@@ -67,7 +68,7 @@ def observed(tmp_path, monkeypatch):
         doc_events[scope] = doc_events[("Item", "Item Group")]
     del doc_events[("Item", "Item Group")]
     document = "frappe.model.document"
-    sources = {document: "class Document: pass\n"}
+    sources = {document: "class Document: pass\n", NAMING: "# stock naming fixture\n"}
     for name, klass in CONTROLLERS.values():
         sources[name] = f"class {klass}(Document): pass\n"
     paths = {
@@ -111,8 +112,9 @@ def observed(tmp_path, monkeypatch):
     })
     monkeypatch.setattr(policy, "_LINKED_HOOK_SOURCE_PINS", {
         name: digest for name, digest in hashes.items()
-        if name not in policy._USER_WRITE_SOURCE_PINS
+        if name not in policy._USER_WRITE_SOURCE_PINS and name != NAMING
     }, raising=False)
+    monkeypatch.setattr(policy, "_LINKED_NAMING_SOURCE_PIN", hashes[NAMING], raising=False)
     imports, resolutions = [], []
 
     def import_module(name):
@@ -139,6 +141,7 @@ def observed(tmp_path, monkeypatch):
 
 def test_observes_standard_controllers_and_handlers_without_running_them(observed):
     assert policy._observe_linked_creation_hooks(observed.frappe) is True
+    assert set(observed.resolutions) == set(observed.resolved)
     assert observed.resolutions.index(f"{GOOGLE}.insert_contacts_to_google_contacts") < (
         observed.resolutions.index(f"{CALL_LOG}.link_existing_conversations")
     )
@@ -153,7 +156,7 @@ def test_rejects_replaced_controller(observed, doctype):
 
 @pytest.mark.parametrize("module", [
     "frappe.model.document", *[module for module, _ in CONTROLLERS.values()],
-    CONTACT_PERMS, GOOGLE, CALL_LOG, CRM, ISSUE, "frappe.desk.notifications",
+    CONTACT_PERMS, GOOGLE, CALL_LOG, CRM, ISSUE, NAMING, "frappe.desk.notifications",
 ])
 def test_rejects_source_drift(observed, module):
     with open(observed.modules[module].__file__, "a") as source:

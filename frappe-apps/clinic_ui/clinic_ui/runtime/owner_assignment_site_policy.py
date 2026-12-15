@@ -140,6 +140,8 @@ _LINKED_HOOK_SOURCE_PINS = {
     _CRM: "ef593d736c067baeead4b8f41ea1aa43e4f71a65bf308d0cf00a1d1e195b4f46",
     _ISSUE: "90dfa78debd44dc9eb09340dd25c7ddf24905f1daa670977512884537eb83122",
 }
+# Naming is used by the linked inserts but is not a controller or hook target.
+_LINKED_NAMING_SOURCE_PIN = "9cf7a22f359c975fec3e6fcd3b71fe056b1d2906675ea5487ce060829793572f"
 # Frappe then ERPNext append to Contact.after_insert in installed-app order.
 _CONTACT_DOC_EVENTS = {
     "validate": [f"{_CRM}.update_lead_phone_numbers"],
@@ -414,8 +416,9 @@ def _observe_linked_creation_hooks(frappe):
         # with frappe.get_attr. The job itself is not inspected or executed.
         paths[f"{_USER}.create_contact"] = None
 
-        pins = {**_USER_WRITE_SOURCE_PINS, **_LINKED_HOOK_SOURCE_PINS}
-        required = {_DOCUMENT, *(name for name, _ in _LINKED_CONTROLLERS.values())}
+        naming = "frappe.model.naming"
+        pins = {**_USER_WRITE_SOURCE_PINS, **_LINKED_HOOK_SOURCE_PINS, naming: _LINKED_NAMING_SOURCE_PIN}
+        required = {_DOCUMENT, naming, *(name for name, _ in _LINKED_CONTROLLERS.values())}
         if set(pins) != required | {path.rsplit(".", 1)[0] for path in paths}:
             return False
         modules = {name: importlib.import_module(name) for name in pins}

@@ -8,6 +8,13 @@ from unittest.mock import Mock
 
 import pytest
 
+from clinic_ui.runtime import owner_assignment_site_policy as site_policy
+from .test_linked_creation_hooks import observed
+from .test_owner_assignment_automation import CachedValue, RawRuleCache, linked_runtime, runtime
+from .test_owner_assignment_site_policy import linked, site
+
+
+_REAL_SOURCE_PINS = site_policy._source_pins
 
 PRACTITIONER = "Healthcare Practitioner"
 DEPARTMENT = "Medical Department"
@@ -225,6 +232,8 @@ def transaction(freshness, monkeypatch):
     gateway.staff_role_edit_effects_safe = lambda roles: True
     gateway.setting = lambda key: True if key.endswith("_enabled") else "test.site"
     gateway.refresh_site_config = lambda: None
+    f.conf = {"db_name": "_test_site", "db_type": "mariadb"}
+    gateway._site_config = f.conf.copy()
     gateway._fields_readable = Mock(return_value=True)
     gateway.deny = Mock(side_effect=PermissionError)
     f.in_test = False
@@ -425,7 +434,9 @@ def transaction(freshness, monkeypatch):
     select_attachments = cursor.fetchall.side_effect
 
     def cursor_sql(query, params=None):
-        if query.startswith("SELECT * FROM `tabHealthcare Practitioner`"):
+        if query == "SELECT DATABASE()":
+            raw = [dict(database="_test_site")]
+        elif query.startswith("SELECT * FROM `tabHealthcare Practitioner`"):
             doc = state.persisted
             row = {key: getattr(doc, key) for key in (
                 "name", "user_id", "modified", "modified_by", "owner", "status", "docstatus",
@@ -543,6 +554,199 @@ def create_link(transaction, *, version=VERSION):
     return transaction.gateway.owner_staff_create(
         transaction.body, ACTOR, sid="session", practitioner_link=intent,
     )
+
+
+@pytest.fixture
+def composition(transaction, freshness, linked, linked_runtime, observed, monkeypatch):
+    from clinic_ui.runtime import owner_assignment_automation as automation
+
+    f, gateway = transaction.f, transaction.gateway
+    del gateway.staff_practitioner_link_stock_ready
+    del gateway.deny
+    f.local.site, f.conf = linked.frappe.local.site, linked.conf
+    gateway.setting = lambda key: True if key.endswith("_enabled") else f.local.site
+    gateway._site_config = linked.conf | {
+        "clinic_ui_owner_doctor_finish_hooks_reviewed_site": f.local.site,
+        "clinic_ui_owner_doctor_finish_reuse_hooks_reviewed_site": f.local.site,
+    }
+    f.get_site_path = linked.frappe.get_site_path
+    for key in ("get_hooks", "get_doc_hooks", "get_installed_apps", "get_attr"):
+        setattr(f, key, getattr(observed.frappe, key))
+    f.cache, f.client_cache = linked_runtime.raw, linked_runtime.worker
+    f.client_cache.get_value = lambda key: None  # Existing insert-naming checks.
+    f._dict, f.local.cache = linked_runtime.frappe._dict, {}
+    import_native = site_policy.importlib.import_module
+    redis_wrapper = Doc(RedisWrapper=RawRuleCache, ClientCache=type(f.client_cache), CachedValue=CachedValue)
+    monkeypatch.setattr(site_policy.importlib, "import_module",
+                        lambda name: redis_wrapper if name == "frappe.utils.redis_wrapper" else import_native(name))
+    monkeypatch.setattr(site_policy, "_source_pins", _REAL_SOURCE_PINS)
+
+    phase, fault = [], Doc(stop=None, drift=None, generic=False)
+    native_meta = f.get_meta.side_effect
+    f.get_meta.side_effect = lambda dt: linked.frappe.get_meta(dt) if phase == ["storage"] else native_meta(dt)
+    gateway.staff_create_stock_ready = lambda: phase.append("generic stock") or fault.generic
+    native_cursor = freshness.cursor
+    fault.selected = f.conf["db_name"]
+    native_execute = native_cursor.execute.side_effect
+
+    def execute(query, params=None):
+        if query == "SELECT DATABASE()":
+            native_cursor.fetchall.side_effect = lambda: [(fault.selected,)]
+        else:
+            native_execute(query, params)
+
+    native_cursor.execute.side_effect = execute
+
+    def cursor():
+        if not phase or phase[-1] in ("storage", "hooks"):
+            linked.connection.database = fault.selected
+            return linked.connection
+        if phase[-1] == "automation" and not transaction.token:
+            linked_runtime.cn.database = fault.selected
+            return linked_runtime.cn
+        return native_cursor
+
+    freshness.connection.cursor.side_effect = cursor
+
+    def observe(label, check):
+        def run(*args, **kwargs):
+            phase.append(label)
+            if fault.stop == (label, "exception"):
+                f.local.response["_server_messages"] = "native detail"
+                f.local.message_log.append("native detail")
+                raise RuntimeError("native detail")
+            result = check(*args, **kwargs)
+            if fault.drift and fault.drift[0] == label:
+                fault.drift[1]()
+            return result
+        return run
+
+    monkeypatch.setattr(site_policy, "attest_linked_creation_storage",
+                        observe("storage", site_policy.attest_linked_creation_storage))
+    monkeypatch.setattr(site_policy, "_observe_linked_creation_hooks",
+                        observe("hooks", site_policy._observe_linked_creation_hooks))
+    monkeypatch.setattr(automation, "configured_linked_creation_automation_safe",
+                        observe("automation", automation.configured_linked_creation_automation_safe))
+    return Doc(tx=transaction, phase=phase, fault=fault, native=observed, storage=linked, rules=linked_runtime)
+
+
+def test_composition_observes_all_three_phases_on_writer_before_link_insert(composition):
+    assert create_link(composition.tx) == {"userId": EMAIL, "practitionerId": NAME}
+    assert composition.phase == ["storage", "hooks", "automation"]
+    assert composition.tx.events.count("insert") == composition.tx.events.count("commit") == 1
+
+
+@pytest.mark.parametrize("phase,mode", [
+    ("storage", "deny"), ("hooks", "deny"), ("automation", "deny"),
+    ("storage", "exception"), ("hooks", "exception"), ("automation", "exception"),
+])
+def test_composition_stops_on_phase_denial_or_exception(composition, phase, mode):
+    case = composition
+    case.fault.stop = (phase, mode)
+    if mode == "deny":
+        if phase == "storage":
+            case.storage.connection.triggers = [("tabContact",)]
+        elif phase == "hooks":
+            case.native.resolved.pop("frappe.core.doctype.user.user.create_contact")
+        else:
+            case.rules.cn.unsafe_engine = True
+    with pytest.raises(PermissionError, match="^Not permitted$"):
+        create_link(case.tx)
+    phases = ["storage", "hooks", "automation"]
+    assert case.phase == phases[:phases.index(phase) + 1]
+    assert all(event not in case.tx.events for event in ("insert", "save", "commit"))
+    assert "_server_messages" not in case.tx.f.local.response
+    assert case.tx.f.local.message_log == []
+    assert case.tx.f.local.flags.disable_traceback is True
+
+
+def test_composition_rejects_wrong_selected_db_before_any_cold_read(composition):
+    case = composition
+    case.fault.selected = "_unexpected"
+    with pytest.raises(PermissionError):
+        create_link(case.tx)
+    assert case.phase == ["storage"]
+    assert case.storage.meta_cache == {}
+    assert case.native.imports == []
+    assert "insert" not in case.tx.events
+
+
+@pytest.mark.parametrize("phase,kind", [
+    ("storage", "actor"), ("storage", "site"), ("hooks", "sid"), ("hooks", "connection"),
+    ("hooks", "selected_db"), ("automation", "db_name"), ("automation", "db_object"),
+    ("automation", "session"),
+])
+def test_composition_does_not_continue_on_phase_context_drift(composition, phase, kind):
+    case, f = composition, composition.tx.f
+    changes = {
+        "actor": lambda: setattr(f.session, "user", "other@example.test"),
+        "site": lambda: setattr(f.local, "site", "other.site"),
+        "sid": lambda: setattr(f.session, "sid", "other"),
+        "connection": lambda: setattr(f.db, "_conn", Mock()),
+        "selected_db": lambda: setattr(case.fault, "selected", "_unexpected"),
+        "db_name": lambda: f.conf.update(db_name="_unexpected"),
+        "db_object": lambda: setattr(f, "db", copy(f.db)),
+        "session": lambda: setattr(f, "session", copy(f.session)),
+    }
+    case.fault.drift = (phase, changes[kind])
+    with pytest.raises(PermissionError):
+        create_link(case.tx)
+    phases = ["storage", "hooks", "automation"]
+    assert case.phase == phases[:phases.index(phase) + 1]
+    assert "insert" not in case.tx.events
+
+
+@pytest.mark.parametrize("at", ["begin", "before_insert"])
+def test_composition_rechecks_database_selection_after_savepoint(composition, at):
+    case, f = composition, composition.tx.f
+    savepoint = f.db.savepoint
+
+    def renew(name):
+        if ("empty" in case.tx.events) == (at == "before_insert"):
+            case.fault.selected = "_unexpected"
+        savepoint(name)
+
+    f.db.savepoint = renew
+    with pytest.raises(PermissionError):
+        create_link(case.tx)
+    assert case.phase == ["storage", "hooks", "automation"]
+    assert "insert" not in case.tx.events
+    assert ("empty" in case.tx.events) == (at == "before_insert")
+
+
+def test_composition_checks_refreshed_file_database_before_insert(composition):
+    case, gateway = composition, composition.tx.gateway
+
+    def refresh():
+        if "empty" in case.tx.events:
+            gateway._site_config = gateway._site_config | {"db_name": "_unexpected"}
+
+    gateway.refresh_site_config = refresh
+    with pytest.raises(PermissionError):
+        create_link(case.tx)
+    assert "empty" in case.tx.events and "insert" not in case.tx.events
+
+
+def test_composition_does_not_substitute_for_deployment_qualification(composition):
+    del composition.tx.gateway.staff_practitioner_link_deployment_ready
+    with pytest.raises(PermissionError):
+        create_link(composition.tx)
+    assert composition.phase == []
+    assert "insert" not in composition.tx.events
+
+
+@pytest.mark.parametrize("cashier", [False, True])
+def test_composition_is_not_used_by_ordinary_or_cashier_creation(composition, cashier):
+    case = composition
+    case.fault.generic = True
+    roles = ("Clinic Cashier",) if cashier else None
+    if cashier:
+        case.tx.body["roles"] = list(roles)
+    assert case.tx.gateway.owner_staff_create(case.tx.body, ACTOR, sid="session", strict_roles=roles) == {
+        "userId": EMAIL, "email": EMAIL, "enabled": True, "roles": case.tx.body["roles"],
+    }
+    assert case.phase == ["generic stock"]
+    assert "insert" in case.tx.events and "commit" in case.tx.events
 
 
 def test_create_link_commits_only_after_exact_native_readbacks(transaction):

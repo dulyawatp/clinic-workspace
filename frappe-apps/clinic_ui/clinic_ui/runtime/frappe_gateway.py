@@ -12035,45 +12035,25 @@ class Gateway(OwnerAssignmentGatewayMixin):
         # practitioner save, grant insert, automation and change controls.
         return False
 
-    def staff_practitioner_link_stock_ready(self):
-        """Check reviewed source/dispatch overlap, not deployment qualification."""
-        from hashlib import sha256
-        from pathlib import Path
-
-        from frappe import permissions
-        from frappe.core.doctype.user_permission import user_permission
-        from frappe.model import naming
-        from frappe.model.document import get_controller
-        from healthcare.healthcare.doctype.healthcare_practitioner import healthcare_practitioner
-
-        from clinic_ui.runtime.owner_assignment_site_policy import _hook_graph
+    def staff_practitioner_link_stock_ready(self, site, conf, connection, *, actor, sid, writer_current):
+        """Compose this writer's observations, not deployment qualification."""
+        from clinic_ui.runtime.owner_assignment_automation import configured_linked_creation_automation_safe
+        from clinic_ui.runtime.owner_assignment_site_policy import (
+            _observe_linked_creation_hooks, attest_linked_creation_storage,
+        )
 
         f = self.frappe
-        site = self.site
-        if (
-            not is_valid_text(site) or site != site.strip()
-            or self.setting("clinic_ui_owner_doctor_finish_hooks_reviewed_site") != site
-            or self.setting("clinic_ui_owner_doctor_finish_reuse_hooks_reviewed_site") != site
-            or f.in_test or _hook_graph(f) is None
-        ):
-            return False
-        if any(sha256(Path(module.__file__).read_bytes()).hexdigest() != digest for module, digest in (
-            (healthcare_practitioner, "55f01ecd6a3dd1c2954a9e9c79cb6ecccf8e78add473fec907c126b02c18a0b2"),
-            (permissions, "403a611e0c4d65b0a91eefe633b8700e8550e5ac6cd20ce2c53df6c15d9167cb"),
-            (user_permission, "79331ad9c35f82701975111eaad8dd572a31d6039876509f6b200b0c0cdf610d"),
-            (naming, "9cf7a22f359c975fec3e6fcd3b71fe056b1d2906675ea5487ce060829793572f"),
-        )):
-            return False
-        scopes = ("Healthcare Practitioner", "User Permission")
-        if (get_controller(scopes[0]) is not healthcare_practitioner.HealthcarePractitioner
-                or get_controller(scopes[1]) is not user_permission.UserPermission):
-            return False
-        for hooks in (f.get_doc_hooks(), *(f.get_hooks(key, default={}) for key in (
-            "doc_events", "override_doctype_class", "extend_doctype_class", "has_permission",
-        ))):
-            if not isinstance(hooks, dict) or any(hooks.get(scope) for scope in scopes):
-                return False
-        return True
+        return (
+            is_valid_text(site) and site == site.strip()
+            and conf.get("clinic_ui_owner_doctor_finish_hooks_reviewed_site") == site
+            and conf.get("clinic_ui_owner_doctor_finish_reuse_hooks_reviewed_site") == site
+            and attest_linked_creation_storage(f, site, conf, connection)
+            and writer_current()
+            and _observe_linked_creation_hooks(f)
+            and writer_current()
+            and configured_linked_creation_automation_safe(f, connection, actor=actor, sid=sid)
+            and writer_current()
+        )
 
     def owner_staff_create(self, body, actor, *, sid, strict_roles=None, practitioner_link=None):
         """Create only against the reviewed stock native User insertion path."""
@@ -12118,18 +12098,44 @@ class Gateway(OwnerAssignmentGatewayMixin):
             return self.respond_write(status, {"code": code})
 
         try:
-            if not self.staff_create_stock_ready() or (
-                link and not self.staff_practitioner_link_deployment_ready()
-            ):
-                self.deny()
             if link:
+                from clinic_ui.runtime.owner_assignment_site_policy import (
+                    _linked_scope_matches, _selected_database_matches,
+                )
+
+                if not self.staff_practitioner_link_deployment_ready():
+                    self.deny()
+                f = self.frappe
+                site, database, session = self.site, f.db, f.session
+                writer, db_name = database._conn, f.conf.get("db_name")
                 self.refresh_site_config()
-                if not self.staff_practitioner_link_stock_ready():
+                conf = self._configuration()
+
+                def linked_scope_current():
+                    return (
+                        writer is not None and f.db is database and database._conn is writer
+                        and f.session is session and (session.user, session.sid) == (actor, sid)
+                        and _linked_scope_matches(f, site, self._configuration(), db_name)
+                    )
+
+                def linked_writer_current():
+                    return (
+                        linked_scope_current() and _selected_database_matches(writer, db_name)
+                        and linked_scope_current()
+                    )
+
+                if not linked_scope_current() or not self.staff_practitioner_link_stock_ready(
+                    site, conf, writer, actor=actor, sid=sid, writer_current=linked_writer_current,
+                ):
                     self.deny()
                 transaction = link.PractitionerLinkTransaction(
                     self, practitioner_link, actor=actor, sid=sid, email=email, roles=roles,
                 )
                 transaction.begin()
+                if not linked_writer_current():
+                    self.deny()
+            elif not self.staff_create_stock_ready():
+                self.deny()
             first_name, last_name = body["firstName"].strip(), body["lastName"].strip()
 
             def new_user_proposal():
@@ -12170,6 +12176,8 @@ class Gateway(OwnerAssignmentGatewayMixin):
                 link.require_insert_naming(self.frappe, "User")
                 link.require_grant_scope(self.frappe)
                 transaction.prepare(doc, require_authority)
+                if not linked_writer_current():
+                    self.deny()
             else:
                 require_authority()
             if self.frappe.db._conn is not connection:
