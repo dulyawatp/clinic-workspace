@@ -3083,6 +3083,15 @@ def profile_read(enrolled_role_edit):
     for row in meta.permissions:
         if row["permlevel"] == 1:
             row["write"] = 0
+    for name in ("first_name", "last_name", "email"):
+        meta.fields[name].mask = 0
+    current_meta = f.profile_current_meta = Meta(meta.fields, meta.access)
+    meta.name = current_meta.name = "User"
+    current_meta.permissions = [dict(row) for row in meta.permissions]
+    get_meta = f.get_meta
+    f.get_meta = lambda doctype, cached=True: (
+        current_meta if doctype == "User" and not cached else get_meta(doctype)
+    )
     grant(f, "User", "write")
     record = f.documents[("User", target)]
     record.update(first_name="ชื่อ", last_name="Surname")
@@ -3199,6 +3208,89 @@ def test_profile_options_rejects_share_only_without_leaking_diagnostics(profile_
     assert f.profile_user_checks == [("read", True)]
     assert f.local.flags.has_permission_check_logs == []
     assert "_server_messages" not in f.local.response
+    assert events == []
+
+
+@pytest.mark.parametrize(("field", "level"), [("first_name", 0), ("last_name", 2), ("email", 1), ("modified", 2)])
+@pytest.mark.parametrize(("scenario", "allowed"), [
+    ("unmasked", True), ("stale list", False), ("revoked unmask", False),
+    ("no native mask level", False), ("different level", False), ("different role", False),
+    ("owner grant on nonowner", False), ("owner grant on owner", True), ("applicable grant", True),
+    ("native list veto", False), ("malformed grant", False), ("malformed field", False),
+    ("owner read on nonowner", False),
+])
+def test_profile_options_requires_applicable_current_field_grants(profile_read, field, level, scenario, allowed):
+    value, target, record, events = profile_read
+    f = value.frappe
+    actor = f.session.user
+    meta, current = f.meta["User"], f.profile_current_meta
+    is_name = field in {"first_name", "last_name"}
+    meta.fields[field] = SimpleNamespace(
+        fieldname=field, fieldtype="Data", options=None, permlevel=level,
+        mask={"unmasked": 0, "owner read on nonowner": 0, "malformed field": "1"}.get(scenario, 1),
+    )
+    owner_read = scenario == "owner read on nonowner"
+    if level:
+        read_write = dict(current.permissions[0], permlevel=level, if_owner=int(owner_read), write=int(is_name))
+        current.permissions[:] = [row for row in current.permissions if row["permlevel"] != level]
+        current.permissions.append(read_write)
+        meta.access[("read", None)] = tuple(sorted({0, 1, level}))
+        meta.access[("write", None)] = (0, level) if is_name else (0,)
+    elif owner_read:
+        current.permissions[0]["if_owner"] = 1
+    if scenario not in {"unmasked", "stale list", "revoked unmask", "owner read on nonowner"}:
+        grant_level = level + 1 if scenario == "different level" else level
+        if scenario.startswith("owner grant") or scenario == "different role":
+            role = "Other Clerk" if scenario == "different role" else current.permissions[0]["role"]
+            mask_grant = dict(current.permissions[0], role=role, permlevel=grant_level,
+                              if_owner=int(scenario.startswith("owner grant")), write=0)
+            if role == "Other Clerk" and grant_level:
+                current.permissions.append(dict(mask_grant, permlevel=0))
+            current.permissions.append(mask_grant)
+        elif scenario == "different level" and not any(row["permlevel"] == grant_level
+                                                       for row in current.permissions):
+            mask_grant = dict(current.permissions[0], permlevel=grant_level, write=0)
+            current.permissions.append(mask_grant)
+        else:
+            mask_grant = next(row for row in current.permissions if row["permlevel"] == grant_level)
+        mask_grant["mask"] = "1" if scenario == "malformed grant" else 1
+    meta.permissions = [dict(row) for row in current.permissions]
+    if scenario in {"revoked unmask", "different level", "different role", "malformed grant"}:
+        cached_grant = next(row for row in meta.permissions if row["permlevel"] == level)
+        cached_grant["mask"] = 1
+    elif scenario == "no native mask level":
+        next(row for row in meta.permissions if row["permlevel"] == level)["mask"] = 0
+    meta.access[("mask", None)] = tuple({
+        row["permlevel"] for row in meta.permissions
+        if row["mask"] and row["role"] in f.get_roles(actor)
+    })
+    if scenario == "owner grant on owner":
+        record["owner"] = actor
+    if scenario == "native list veto":
+        meta.masked.add(field)
+
+    if allowed:
+        assert owner_staff.profile_options(value, target)["userId"] == target
+    else:
+        with pytest.raises(PermissionError):
+            owner_staff.profile_options(value, target)
+    assert events == []
+
+
+def test_profile_options_denies_stale_native_owner_only_write_to_name(profile_read):
+    value, target, _, events = profile_read
+    f = value.frappe
+    meta = f.meta["User"]
+    meta.fields["last_name"].permlevel = 2
+    meta.access[("read", None)] = (0, 1, 2)
+    meta.access[("write", None)] = (0, 2)
+    current = f.profile_current_meta
+    current.permissions.extend([
+        dict(current.permissions[0], permlevel=2, write=0),
+        dict(current.permissions[0], permlevel=2, if_owner=1),
+    ])
+    with pytest.raises(PermissionError):
+        owner_staff.profile_options(value, target)
     assert events == []
 
 

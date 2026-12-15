@@ -218,14 +218,7 @@ def profile_options(gateway, user_id):
             gateway, "edit", target=user_id, fields=fields, target_doc=doc,
         ):
             return False
-        meta = frappe.get_meta("User")
-        if not same_session():
-            return False
-        # Standard modified is readable with the exact document, like role_options.
-        # Respect stricter native field controls if metadata defines or masks it.
-        masked = gateway._staff_user_masked_fieldnames(meta)
-        readable = (*fields, "modified") if meta.has_field("modified") else fields
-        if "modified" in masked or not gateway._fields_readable(meta, readable, masked_fieldnames=masked):
+        if not same_session() or not staff_access.profile_fields_read_allowed(gateway, doc, view.user):
             return False
         first_name, last_name = doc.first_name, getattr(doc, "last_name", None)
         modified = doc.modified

@@ -6,6 +6,8 @@ from copy import deepcopy
 from clinic_ui.core.owner_clinic_role_assignment import (
     PROTECTED_ROLE_NAMES, REVIEWED_CATALOG, native_permission_mapping,
 )
+from clinic_ui.core.policy import AUTOMATIC_FRAMEWORK_ROLES
+from clinic_ui.core.text import is_valid_text
 
 _DIRECTORY_FIELDS = (
     "full_name", "enabled", "user_type", "role_profile_name", "roles",
@@ -152,6 +154,79 @@ def eligible_role(role):
 def role_actor_allowed(gateway, view):
     """Bind an existing-user request to current staff and one readable company."""
     return role_actor_company(gateway, view) is not None
+
+
+def profile_fields_read_allowed(gateway, doc, actor):
+    """Corroborate exact identity disclosure from an unlocked User ACL snapshot."""
+    from clinic_ui.runtime.staff_creation_freshness import (
+        _acl_projection, _IMPLICIT_ROLES, _role_set, _supports_custom_overlay,
+    )
+
+    try:
+        frappe = gateway.frappe
+        if frappe.session.user != actor or doc.doctype != "User" or not is_valid_text(doc.owner):
+            return False
+        native_roles = _role_set(frappe.get_roles(actor))
+        stored_roles = _role_set(gateway.fresh_user_roles(actor))
+        if native_roles.intersection(AUTOMATIC_FRAMEWORK_ROLES) != _IMPLICIT_ROLES or (
+            native_roles != stored_roles | _IMPLICIT_ROLES
+        ):
+            return False
+
+        meta = frappe.get_meta("User")
+        masked = gateway._staff_user_masked_fieldnames(meta)
+        # Pinned uncached Meta loads DocPerms and replaces them with any Custom
+        # DocPerm overlay. The separate native mask list may still be cached.
+        current = frappe.get_meta("User", cached=False)
+        if (meta.name != "User" or current.name != "User"
+                or not _supports_custom_overlay(frappe, "User", current)
+                or not isinstance(current.permissions, (tuple, list))):
+            return False
+        rows = [native_permission_mapping(row) for row in current.permissions]
+        if any(row is None or row.get("parent") != "User" for row in rows):
+            return False
+        acl = _acl_projection(rows, native_roles)
+        if not masked.isdisjoint((*_PROFILE_FIELDS, "email", "modified")):
+            return False
+
+        # Email is also identity evidence: name/email equality must not echo a
+        # masked email. Standard modified keeps its exact-document read rule.
+        required = {"read": {0}, "write": {0}, "mask": set()}
+        for name in (*_PROFILE_FIELDS, "email", "modified"):
+            field, observed = meta.get_field(name), current.get_field(name)
+            if name == "modified" and field is None and observed is None:
+                continue
+            for definition in (field, observed):
+                if (definition is None or definition.fieldname != name
+                        or type(definition.permlevel) is not int or definition.permlevel < 0
+                        or type(definition.mask) not in (int, bool) or definition.mask not in (0, 1)):
+                    return False
+            level = field.permlevel
+            if (level, field.mask) != (observed.permlevel, observed.mask):
+                return False
+            required["read"].add(level)
+            if name in _PROFILE_FIELDS:
+                required["write"].add(level)
+            if field.mask:
+                required["mask"].add(level)
+
+        available = {permission: set() for permission in required}
+        for _, level, if_owner, read, _, write, mask, _ in acl:
+            if not if_owner or doc.owner == actor:
+                for permission, granted in (("read", read), ("write", write), ("mask", mask)):
+                    if granted:
+                        available[permission].add(level)
+        for permission, levels in required.items():
+            if not levels:
+                continue
+            native = meta.get_permlevel_access(permission, user=actor)
+            if (not isinstance(native, (list, tuple, set))
+                    or any(type(level) is not int or level < 0 for level in native)
+                    or not levels.issubset(native) or not levels.issubset(available[permission])):
+                return False
+        return True
+    except Exception:
+        return False
 
 
 def role_actor_company(gateway, view):
