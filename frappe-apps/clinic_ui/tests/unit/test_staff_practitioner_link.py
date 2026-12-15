@@ -1,7 +1,8 @@
 """Offline tests of native preflight calls; no Frappe site or database."""
 
-from copy import copy
+from copy import copy, deepcopy
 from importlib import import_module
+import sys
 from types import SimpleNamespace as Doc
 from unittest.mock import Mock
 
@@ -205,6 +206,305 @@ def corroborate(case, **overrides):
     link = import_module("clinic_ui.endpoints.staff_practitioner_link")
     args = dict(actor=ACTOR, sid="session", connection=case.connection, company=COMPANY)
     return link.require_practitioner_link_current(case.gateway, case.lane.doc, **(args | overrides))
+
+
+@pytest.fixture
+def transaction(freshness, monkeypatch):
+    from clinic_ui.runtime import frappe_gateway, staff_access, staff_creation_freshness as evidence
+
+    f = freshness.lane.frappe
+    gateway = frappe_gateway.Gateway(f)
+    gateway.staff_create_stock_ready = lambda: True
+    gateway.staff_practitioner_link_stock_ready = Mock(return_value=True)
+    gateway.staff_practitioner_link_deployment_ready = lambda: True
+    gateway.owner_staff_create_authorized = Mock(return_value=True)
+    gateway._staff_create_fields_authorized = Mock(return_value=True)
+    gateway._staff_active_actor = lambda: True
+    gateway._staff_role_map = lambda: {"DOC": ("Attending Clinician",)}
+    gateway.staff_role_edit_effects_safe = lambda roles: True
+    gateway.setting = lambda key: True if key.endswith("_enabled") else "test.site"
+    gateway.refresh_site_config = lambda: None
+    gateway._fields_readable = Mock(return_value=True)
+    gateway.deny = Mock(side_effect=PermissionError)
+    f.in_test = False
+    f.get_doc_hooks = lambda: {}
+    f.client_cache = Doc(get_value=lambda key: None)
+    f.DuplicateEntryError = type("DuplicateEntryError", (Exception,), {})
+    f.local = Doc(site="test.site", response={}, flags=Doc(), message_log=[])
+    monkeypatch.setitem(sys.modules, "frappe.utils", f.utils)
+    monkeypatch.setattr(staff_access, "eligible_role", lambda role: role == "Attending Clinician")
+    monkeypatch.setattr(staff_access, "single_company", lambda gateway: COMPANY)
+    monkeypatch.setattr(evidence, "staff_creation_current", lambda *args: True)
+    monkeypatch.setattr(frappe_gateway, "staff_allowed", lambda *args, **kwargs: True)
+
+    events = []
+    state = Doc(f=f, gateway=gateway, events=events, user=None, grant=None,
+                failure=None, token=None, body={
+                    "email": EMAIL, "firstName": "New", "lastName": "Clinician",
+                    "roles": ["Attending Clinician"],
+                })
+    baseline = freshness.baseline
+    baseline.owner = "prior@example.test"
+    baseline.modified_by = baseline.owner
+    baseline.badge = "unchanged"
+    baseline.image = ""
+    baseline.practitioner_schedules[0].idx = 1
+    baseline.practitioner_schedules[0].owner = baseline.owner
+    baseline.practitioner_schedules[0].modified_by = baseline.owner
+    state.persisted = baseline
+    holder = Doc()
+    load = f.get_doc.side_effect
+    meta = f.get_meta.side_effect
+    freshness.lane.levels[GRANT, "read"] = [0]
+
+    def get_meta(dt):
+        if dt in ("User", "Has Role", "Role"):
+            return Doc(autoname=None, issingle=0, is_virtual=0, fields=[])
+        result = meta(dt)
+        fields = list(result.fields.values())
+        if dt == PRACTITIONER:
+            fields.append(Doc(fieldname="image", fieldtype="Attach Image",
+                              default="/files/default" if state.failure == "default attachment" else None))
+        if dt == GRANT and state.failure == "grant attachment":
+            fields.append(Doc(fieldname="image", fieldtype="Attach Image"))
+        return Doc(**(vars(result) | {"autoname": None, "issingle": 0, "fields": fields}))
+
+    f.get_meta.side_effect = get_meta
+
+    def permission(dt, name, action):
+        events.append(("native", dt, name, action))
+        if state.failure == "grant read" and dt == GRANT and action == "read":
+            raise PermissionError("native detail")
+
+    def make_doc(values):
+        doc = Doc(**values)
+        doc.get = lambda key, default=None: getattr(doc, key, default)
+        doc.as_dict = lambda **_: {
+            key: [entry.as_dict() for entry in value] if isinstance(value, list) else deepcopy(value)
+            for key, value in vars(doc).items() if key != "flags" and not callable(value)
+        }
+        doc.check_permission = lambda action: permission(doc.doctype, doc.name, action)
+        doc.is_new = lambda: doc.name is None
+        return doc
+
+    def insert(doc):
+        events.append("insert")
+        if state.failure in ("duplicate", "duplicate drift"):
+            if state.failure == "duplicate drift":
+                state.token = None
+            raise f.DuplicateEntryError("User", EMAIL)
+        doc.name = "wrong@example.test" if state.failure == "wrong user" else EMAIL
+        doc.owner = doc.modified_by = ACTOR
+        doc.docstatus = 0
+        doc.roles = [make_doc(dict(doctype="Has Role", name="role-row", role=doc.roles[0]["role"],
+                                  parent=EMAIL, parenttype="User", parentfield="roles",
+                                  owner=ACTOR, modified_by=ACTOR, flags={}))]
+        state.user = doc
+        if state.failure == "actor":
+            f.session.user = "changed@example.test"
+        if state.failure == "connection":
+            f.db._conn = Mock()
+        if state.failure == "transaction":
+            state.token = None
+        if state.failure == "mapping drift":
+            gateway._staff_role_map = lambda: {"DOC": ("Replacement Role",)}
+        if state.failure == "authority drift":
+            gateway._staff_create_fields_authorized.return_value = False
+        if state.failure == "grant naming drift":
+            f.client_cache.get_value = lambda key: ["rule"] if key.endswith("::User Permission") else None
+
+    def save(doc):
+        events.append("save")
+        f.local.response["_server_messages"] = "native detail"
+        f.local.message_log.append("native detail")
+        assert doc is holder.proposed
+        doc.modified_by = ACTOR
+        doc.modified = "2026-12-14 14:30:02.123456"
+        for row in doc.practitioner_schedules:
+            row.modified_by = ACTOR
+            row.modified = doc.modified
+        if state.failure == "child drift":
+            doc.practitioner_schedules[0].idx = 2
+        if state.failure == "profile drift":
+            doc.badge = "changed"
+        state.persisted = doc
+        if state.failure == "late role drift":
+            state.user.roles[0].role = "Replacement Role"
+        state.grant = make_doc(dict(
+            doctype=GRANT, name="grant-returned-by-inverse", user=EMAIL,
+            allow=PRACTITIONER, for_value=NAME, is_default=0, applicable_for=None,
+            apply_to_all_doctypes=1, hide_descendants=int(state.failure == "grant fields"),
+            owner=ACTOR, modified_by=ACTOR, docstatus=0, flags={},
+        ))
+
+    def get_doc(dt, name=None, **kw):
+        if isinstance(dt, dict) and dt["doctype"] == "User":
+            doc = make_doc(dict(dt, name=None, flags={}, new_password=None, docstatus=0))
+            doc._set_defaults = lambda: None
+            doc.insert = lambda: insert(doc)
+            return doc
+        if (dt, name) == ("Role", "Attending Clinician"):
+            return make_doc(dict(doctype=dt, name=name, disabled=0, desk_access=1, flags={}))
+        if (dt, name) == (PRACTITIONER, NAME):
+            source = state.persisted
+            values = {key: val for key, val in vars(source).items() if not callable(val)}
+            values["practitioner_schedules"] = [
+                make_doc({key: val for key, val in vars(row).items() if not callable(val)})
+                for row in source.practitioner_schedules
+            ]
+            doc = make_doc(values)
+            doc.save = lambda: save(doc)
+            if not hasattr(holder, "proposed"):
+                holder.proposed = doc
+            return doc
+        if (dt, name) == ("User", EMAIL) and state.user:
+            values = {key: val for key, val in vars(state.user).items() if not callable(val)}
+            return make_doc(values)
+        if (dt, name) == (GRANT, "grant-returned-by-inverse") and state.grant:
+            return state.grant
+        return load(dt, name, **kw)
+
+    def inverse(*_, email):
+        events.append("empty")
+        assert email == EMAIL
+        return state.failure != "orphan" and not (state.user and state.failure == "midflight orphan")
+
+    def saved(*_, email, practitioner):
+        events.append("inverse saved")
+        assert email == EMAIL and practitioner == NAME
+        return state.grant.name if state.grant and state.failure != "missing grant" else None
+
+    statement = "RELEASE SAVEPOINT clinic_staff_practitioner_link"
+    def sql(query, params=None):
+        if query == statement:
+            if state.token != "clinic_staff_practitioner_link":
+                raise RuntimeError("native detail")
+            state.token = None
+        if "`__Auth`" in query and state.user and state.failure == "credential":
+            return [(1,)]
+        return []
+
+    cursor = freshness.cursor
+    select_attachments = cursor.fetchall.side_effect
+
+    def cursor_sql(query, params=None):
+        if query.startswith("SELECT * FROM `tabHealthcare Practitioner`"):
+            doc = state.persisted
+            row = {key: getattr(doc, key) for key in (
+                "name", "user_id", "modified", "modified_by", "owner", "status", "docstatus",
+            )}
+            row["other_column"] = "drift" if doc.user_id and state.failure == "raw parent drift" else "same"
+            raw = [row]
+        elif query.startswith("SELECT * FROM `tabPractitioner Service Unit Schedule`"):
+            raw = [
+                {key: getattr(row, key, None) for key in (
+                    "name", "parent", "parenttype", "parentfield", "idx", "modified", "modified_by",
+                )}
+                | {"other_column": "drift" if state.persisted.user_id and state.failure == "raw child drift"
+                   else "same"}
+                for row in state.persisted.practitioner_schedules
+            ]
+        else:
+            if query.startswith("SELECT name, parent"):
+                cursor.description = [(key,) for key in (
+                    "name", "parent", "parenttype", "parentfield", "schedule", "service_unit",
+                )]
+            cursor.fetchall.side_effect = select_attachments
+            return
+        cursor.description = [(key,) for key in raw[0]]
+        cursor.fetchall.side_effect = lambda: [tuple(row.values()) for row in raw]
+
+    f.get_doc.side_effect = get_doc
+    cursor.execute.side_effect = cursor_sql
+    original_db = f.db
+    f.db = Doc(_conn=freshness.connection, sql=sql, exists=lambda dt, key: None,
+               savepoint=lambda name: setattr(state, "token", name),
+               commit=lambda: events.append("commit"),
+               rollback=lambda: events.append("rollback"))
+    monkeypatch.setattr(evidence, "practitioner_link_empty_current", inverse)
+    monkeypatch.setattr(evidence, "practitioner_link_saved_permission_current", saved)
+    try:
+        yield state
+    finally:
+        f.db = original_db
+
+
+def create_link(transaction, *, version=VERSION):
+    link = import_module("clinic_ui.endpoints.staff_practitioner_link")
+    intent = getattr(link, "PractitionerLinkIntent", lambda *values: values)(NAME, version)
+    return transaction.gateway.owner_staff_create(
+        transaction.body, ACTOR, sid="session", practitioner_link=intent,
+    )
+
+
+def test_create_link_commits_only_after_exact_native_readbacks(transaction):
+    assert create_link(transaction) == {"userId": EMAIL, "practitionerId": NAME}
+    events = transaction.events
+    assert [event for event in events if isinstance(event, str)] == [
+        "empty", "insert", "empty", "save", "inverse saved", "commit",
+    ]
+    after = events[events.index("save") + 1:]
+    assert ("native", "User", EMAIL, "read") in after
+    assert ("native", PRACTITIONER, NAME, "read") in after
+    assert ("native", GRANT, "grant-returned-by-inverse", "read") in after
+    assert "_server_messages" not in transaction.f.local.response
+    assert transaction.f.local.message_log == []
+
+
+def test_create_link_body_cannot_request_link(transaction):
+    transaction.body.update(practitionerId=NAME, practitionerVersion=VERSION)
+    transaction.gateway.owner_staff_create(transaction.body, ACTOR, sid="session")
+    assert "insert" in transaction.events and "commit" in transaction.events
+    assert "save" not in transaction.events and "empty" not in transaction.events
+
+
+def test_create_link_fails_closed_without_exact_deployment_qualification(transaction):
+    del transaction.gateway.staff_practitioner_link_deployment_ready
+    with pytest.raises(PermissionError):
+        create_link(transaction)
+    assert "insert" not in transaction.events and "save" not in transaction.events
+
+
+@pytest.mark.parametrize("failure", [
+    "stale", "forbidden", "roles", "orphan", "unsupported", "populated attachment", "cached naming",
+    "default attachment", "grant attachment",
+])
+def test_create_link_vetoes_before_native_insert(transaction, freshness, failure):
+    transaction.failure = failure
+    if failure == "roles":
+        transaction.body["roles"] = ["Wrong Role"]
+    if failure == "forbidden":
+        freshness.lane.denied.add((PRACTITIONER, "write", EMAIL))
+    if failure == "unsupported":
+        transaction.gateway.staff_practitioner_link_stock_ready.return_value = False
+    if failure == "populated attachment":
+        transaction.persisted.image = "/files/photo"
+    if failure == "cached naming":
+        transaction.f.client_cache.get_value = lambda key: ["rule"] if key.endswith("::User Permission") else None
+    with pytest.raises(PermissionError):
+        create_link(transaction, version="stale" if failure == "stale" else VERSION)
+    assert not {"insert", "save", "commit"}.intersection(e for e in transaction.events if isinstance(e, str))
+
+
+@pytest.mark.parametrize("failure", [
+    "actor", "connection", "transaction", "wrong user", "midflight orphan", "credential",
+    "duplicate", "duplicate drift",
+    "mapping drift", "authority drift", "late role drift", "grant read", "grant fields", "missing grant",
+    "child drift", "profile drift", "raw parent drift", "raw child drift", "grant naming drift",
+])
+def test_create_link_rolls_back_once_instead_of_retrying(transaction, failure):
+    transaction.failure = failure
+    assert create_link(transaction) == {"code": "EMAIL_IN_USE" if failure == "duplicate" else "WRITE_UNCERTAIN"}
+    assert transaction.events.count("insert") == 1
+    assert transaction.events.count("rollback") == 1
+    assert "commit" not in transaction.events
+    late = failure in (
+        "grant read", "grant fields", "missing grant", "child drift", "profile drift",
+        "late role drift", "raw parent drift", "raw child drift",
+    )
+    assert transaction.events.count("save") == int(late)
+    assert "_server_messages" not in transaction.f.local.response
+    assert transaction.f.local.message_log == []
 
 
 @pytest.mark.parametrize("count", [0, 1, 3])

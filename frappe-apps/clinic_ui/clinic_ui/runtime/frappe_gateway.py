@@ -12029,11 +12029,28 @@ class Gateway(OwnerAssignmentGatewayMixin):
         except Exception:
             return False
 
-    def owner_staff_create(self, body, actor, *, sid, strict_roles=None):
+    def staff_practitioner_link_deployment_ready(self):
+        """Block this distinct write closure until independently qualified."""
+        # Existing per-site reviews do not cover the full User insert plus
+        # practitioner save, grant insert, automation and change controls.
+        return False
+
+    def staff_practitioner_link_stock_ready(self):
+        from clinic_ui.endpoints.staff_practitioner_link import stock_link_runtime
+
+        return stock_link_runtime(self)
+
+    def owner_staff_create(self, body, actor, *, sid, strict_roles=None, practitioner_link=None):
         """Create only against the reviewed stock native User insertion path."""
         from clinic_ui.runtime.staff_creation_freshness import staff_creation_current
         from frappe.utils import validate_email_address
 
+        link = None
+        if practitioner_link is not None:
+            from clinic_ui.endpoints import staff_practitioner_link as link
+
+            if type(practitioner_link) is not link.PractitionerLinkIntent or strict_roles is not None:
+                return self.respond_write(422, {"code": "VALIDATION"})
         roles = body.get("roles") if isinstance(body, dict) else None
         if not self.owner_staff_cashier_assignment_allowed(roles, strict_roles):
             return self.respond_write(422, {"code": "VALIDATION"})
@@ -12046,15 +12063,38 @@ class Gateway(OwnerAssignmentGatewayMixin):
             return self.respond_write(422, {"code": "VALIDATION"})
 
         def require_authority():
+            if link:
+                link.require_create_authority(self, actor, sid, roles)
+                return
             if (
                 self.frappe.session.user != actor or self.frappe.session.sid != sid
                 or not staff_allowed(self, "create", fields=_STAFF_CREATE_FIELDS, roles=roles)
             ):
                 self.deny()
 
+        transaction = None
+
+        def veto(status, code):
+            if transaction is not None:
+                try:
+                    self.rollback()
+                finally:
+                    self.strip_message_channels()
+            return self.respond_write(status, {"code": code})
+
         try:
-            if not self.staff_create_stock_ready():
+            if not self.staff_create_stock_ready() or (
+                link and not self.staff_practitioner_link_deployment_ready()
+            ):
                 self.deny()
+            if link:
+                self.refresh_site_config()
+                if not self.staff_practitioner_link_stock_ready():
+                    self.deny()
+                transaction = link.PractitionerLinkTransaction(
+                    self, practitioner_link, actor=actor, sid=sid, email=email, roles=roles,
+                )
+                transaction.begin()
             doc = self.frappe.get_doc({
                 "doctype": "User", "email": email,
                 "first_name": body["firstName"].strip(),
@@ -12065,7 +12105,7 @@ class Gateway(OwnerAssignmentGatewayMixin):
             doc.check_permission("create")
             require_authority()
             if self.frappe.db.exists("User", email):
-                return self.respond_write(409, {"code": "EMAIL_IN_USE"})
+                return veto(409, "EMAIL_IN_USE")
             if (
                 self.frappe.db.exists("Notification Settings", email)
                 or self.frappe.db.sql("select 1 from `tabSessions` where user = %s limit 1", (email,))
@@ -12080,34 +12120,60 @@ class Gateway(OwnerAssignmentGatewayMixin):
                 or self.frappe.db.exists("Contact", {"user": email})
                 or self.frappe.db.exists("Contact Email", {"email_id": email})
             ):
-                return self.respond_write(422, {"code": "VALIDATION"})
-            connection = self.frappe.db._conn
+                return veto(422, "VALIDATION")
+            connection = transaction.connection if transaction is not None else self.frappe.db._conn
             if not staff_creation_current(self, connection, actor, roles):
                 self.deny()
+            if transaction is not None:
+                link.require_user_proposal(self.frappe, doc, email, roles)
+                link.require_insert_naming(self.frappe, "User")
+                link.require_grant_scope(self.frappe)
             require_authority()
             if self.frappe.db._conn is not connection:
                 self.deny()
+            if transaction is not None:
+                doc.check_permission("create")
+                transaction.prepare()
         except Exception as exc:
+            if link:
+                try:
+                    if transaction is not None:
+                        self.rollback()
+                finally:
+                    self.strip_message_channels()
+                self.deny()
             if self.is_native_permission_denial(exc):
                 raise
             self.deny()
+        failure_code = "WRITE_UNCERTAIN"
         try:
             try:
                 doc.insert()
             except self.frappe.DuplicateEntryError as exc:
+                if transaction is not None:
+                    if exc.args[:2] == ("User", email):
+                        transaction.confirm_duplicate()
+                        failure_code = "EMAIL_IN_USE"
+                    raise
                 self.rollback()
                 if exc.args[:2] == ("User", email):
-                    return self.respond_write(409, {"code": "EMAIL_IN_USE"})
-                return self.respond_write(409, {"code": "WRITE_UNCERTAIN"})
-            after, persisted_roles = self.owner_role_readback(email)
-            if not self.owner_staff_creation_matches(
-                after, email, persisted_roles, strict_roles=roles
-            ):
-                raise ValueError("unexpected native User state")
+                    return veto(409, "EMAIL_IN_USE")
+                return veto(409, "WRITE_UNCERTAIN")
+            if transaction is not None:
+                result = transaction.save_and_confirm(doc, require_authority)
+            else:
+                after, persisted_roles = self.owner_role_readback(email)
+                if not self.owner_staff_creation_matches(
+                    after, email, persisted_roles, strict_roles=roles
+                ):
+                    raise ValueError("unexpected native User state")
+                result = {"userId": after.name, "email": after.email, "enabled": True, "roles": sorted(roles)}
             self.commit()
             self.strip_message_channels()
-            return {"userId": after.name, "email": after.email, "enabled": True, "roles": sorted(roles)}
+            return result
         except Exception:
+            if transaction is not None:
+                return veto(409, failure_code)
             self.rollback()
             return self.respond_write(409, {"code": "WRITE_UNCERTAIN"})
 
