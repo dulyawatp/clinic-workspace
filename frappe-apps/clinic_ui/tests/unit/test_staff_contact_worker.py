@@ -4,14 +4,17 @@ from importlib.util import find_spec
 
 import pytest
 
-from clinic_ui.core.staff_contact_membership import _Keys
-from clinic_ui.core.staff_contact_sync import _METHOD, _Protection, _Scope, _UserSnapshot
+from clinic_ui.core.staff_contact_membership import _Evidence, _Keys
+from clinic_ui.core.staff_contact_sync import _METHOD, _Binding, _Protection, _Scope, _UserSnapshot
 from .test_staff_contact_store import (
-    _EVIDENCE, _KEY, _KEY_VERSION, _KEYS, _ROW, _SCOPE, _Connection, _raw_row, _reads, _signed,
+    _KEY, _KEY_VERSION, _KEYS, _SCOPE, _Connection, _raw_row, _reads, _signed,
 )
 
 
-_USER = _UserSnapshot("u", "a@invalid", "created-u", "user-revision", "New", "Name", None, None, None)
+_EMAIL = "worker@example.invalid"
+_USER = _UserSnapshot("u", _EMAIL, "created-u", "user-revision", "New", "Name", None, None, None)
+_EVIDENCE = _Evidence(_Binding("u", "created-u", "c", "created-c"), _EMAIL, _EMAIL, "child", "then")
+_ROW = _raw_row(_KEYS, _EVIDENCE)
 _ACTOR = "actor-not-user"
 _STAMP = "save-stamp"
 
@@ -43,14 +46,14 @@ class _Fixture:
         self.registry = (_SCOPE, _KEY_VERSION, _KEY, keys, evidence, True)
         self.base = worker._Contact(
             dict(name="c", creation="created-c", modified="contact-revision", owner="owner",
-                 modified_by="old-actor", docstatus=0, user="u", email_id="a@invalid",
+                 modified_by="old-actor", docstatus=0, user="u", email_id=_EMAIL,
                  first_name="Old" if phones else "New", middle_name=" M ", last_name="Name", gender=None,
                  full_name="Old M Name" if phones else "New M Name", company_name=None, phone="101",
                  mobile_no="", is_primary_contact=0, pulled_from_google_contacts=0,
                  sync_with_google_contacts=0, google_contacts=None, google_contacts_id=None,
                  custom_marker="unchanged"),
-            (self.child("child", "email_ids", 1, "then", email_id="a@invalid", is_primary=1),
-             self.child("secondary", "email_ids", 2, "then", email_id="b@invalid", is_primary=0)),
+            (self.child("child", "email_ids", 1, "then", email_id=_EMAIL, is_primary=1),
+             self.child("secondary", "email_ids", 2, "then", email_id="secondary@example.invalid", is_primary=0)),
             (self.child("phone-1", "phone_nos", 1, "then", phone="101",
                         is_primary_phone=1, is_primary_mobile_no=0),),
             (),
@@ -123,7 +126,7 @@ def test_exact_pending_sync_passes_three_checkpoints(worker, lazy, phones):
     assert f.pre() is _Scope.PROTECTED
     assert f.save() is _Scope.PROTECTED
     assert f.post() is _Scope.PROTECTED
-    assert f.calls == ["candidate", ("registry", ("u", "a@invalid", "c")), "baseline",
+    assert f.calls == ["candidate", ("registry", ("u", _EMAIL, "c")), "baseline",
                        ("user", "u"), "draft", "draft", "readback"]
     assert f.db.pending == [] and f.db.rollbacks == 0
     _denied(worker, f.post)
@@ -131,28 +134,49 @@ def test_exact_pending_sync_passes_three_checkpoints(worker, lazy, phones):
     assert f.calls.count("readback") == 1
 
 
+@pytest.mark.parametrize("skip_save", [False, True])
 @pytest.mark.parametrize("changes", [
     dict(native_job=False, method="synthetic.unrelated", actor=None, queued=None),
     dict(protection=_Protection.NEVER_ENROLLED),
 ])
-def test_independent_unrelated_or_never_enrolled_bypasses_without_registry(worker, changes):
+def test_independent_unrelated_or_never_enrolled_bypasses_without_registry(worker, changes, skip_save):
     f = _Fixture(worker)
     f.frame = replace(f.frame, **changes)
     f.registry = None
     assert f.pre() is _Scope.BYPASS
-    assert f.save() is _Scope.BYPASS
+    if not skip_save:
+        assert f.save() is _Scope.BYPASS
     assert f.post() is _Scope.BYPASS
     assert f.calls == f.db.calls == []
 
 
-def test_insert_with_actual_reverse_key_and_signed_triple_miss_bypasses(worker):
+@pytest.mark.parametrize("skip_save", [False, True])
+def test_insert_with_actual_reverse_key_and_signed_triple_miss_bypasses(worker, skip_save):
     f = _Fixture(worker, rows=(), evidence=None)
     f.candidate = worker._Candidate("new-contact", None, True)
     f.base = f.live_draft = f.current = None
     assert f.pre() is _Scope.BYPASS
-    assert f.save() is _Scope.BYPASS
+    if not skip_save:
+        assert f.save() is _Scope.BYPASS
+    f.candidate = worker._Candidate("new-contact", "newly-persisted", False)
     assert f.post() is _Scope.BYPASS
-    assert f.calls == ["candidate", ("registry", ("u", "a@invalid", "new-contact"))]
+    assert f.calls == ["candidate", ("registry", ("u", _EMAIL, "new-contact"))] + ["candidate"] * (1 if skip_save else 2)
+    assert len(f.db.calls) == 4
+
+
+@pytest.mark.parametrize("phase", ["save", "post", "post-without-save"])
+@pytest.mark.parametrize("name", ["different-contact", None])
+def test_triply_absent_candidate_name_cannot_change_on_same_document(worker, phase, name):
+    f = _Fixture(worker, rows=(), evidence=None)
+    assert f.pre() is _Scope.BYPASS
+    if phase == "post":
+        assert f.save() is _Scope.BYPASS
+    f.candidate = replace(f.candidate, name=name)
+    _denied(worker, f.save if phase == "save" else f.post)
+    # Failed fence poisons attempt, not a second membership read or retry.
+    f.candidate = replace(f.candidate, name="c")
+    _denied(worker, f.post)
+    assert f.calls.count(("registry", ("u", _EMAIL, "c"))) == 1
     assert len(f.db.calls) == 4
 
 
@@ -167,7 +191,7 @@ def test_restore_continuity_is_required_before_any_registry_sql(worker, rows, pr
     f.registry = (scope, version, key, keys, evidence, *proof)
     _denied(worker, f.pre)
     assert f.db.calls == []
-    assert f.calls == ["candidate", ("registry", ("u", "a@invalid", f.candidate.name))]
+    assert f.calls == ["candidate", ("registry", ("u", _EMAIL, f.candidate.name))]
 
 
 @pytest.mark.parametrize("case", ["reverse", "insert-hit", "missing-key", "bad-mac", "no-evidence", "missing-registry"])
@@ -209,7 +233,7 @@ def test_default_trust_unavailable_and_no_replay(worker):
 
 
 @pytest.mark.parametrize("field,value", [
-    ("name", "different"), ("email", "A@invalid"), ("creation", "another"), ("modified", "newer"),
+    ("name", "different"), ("email", "Worker@example.invalid"), ("creation", "another"), ("modified", "newer"),
     ("first_name", "Else"), ("last_name", ""), ("gender", ""), ("phone", ""), ("mobile_no", ""),
 ])
 def test_any_stale_current_user_scalar_denies(worker, field, value):

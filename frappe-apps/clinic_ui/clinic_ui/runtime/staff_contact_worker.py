@@ -200,6 +200,8 @@ class _WorkerAttempt:
     not merely a session transaction flag. The slot must route nested callbacks
     through this same gate. No default path supplies any of these proofs.
 
+    Candidate reader observes the actual Contact name on the supplied document
+    at each enrolled miss checkpoint, including after an insert becomes stored.
     Registry trust reader derives all three DB-equivalent tokens from supplied
     exact identities and returns scope/version/key/keys/locked C2 evidence and
     independent registry restore continuity. Baseline
@@ -226,7 +228,7 @@ class _WorkerAttempt:
         self._native_status_type = native_status_type
         self._phase = 0
         self._busy = False
-        self._pinned = self._decision = self._write = self._audit = None
+        self._pinned = self._decision = self._miss_name = self._write = self._audit = None
 
     def _before_validate(self, document):
         return self._step(0, document)
@@ -287,6 +289,8 @@ class _WorkerAttempt:
             candidate_name=candidate.name, candidate_creation=candidate.creation, is_insert=candidate.is_insert,
             name_hit=name_hit, email_hit=email_hit, reverse_hit=reverse_hit,
         )
+        if decision.scope is _Scope.BYPASS:
+            self._miss_name = candidate.name
         if decision.scope is not _Scope.PROTECTED:
             return decision
         base = _baseline(self._baseline(decision.binding), decision, evidence)
@@ -308,7 +312,10 @@ class _WorkerAttempt:
         return decision
 
     def _step(self, phase, document):
-        if not self._busy and self._phase == phase:
+        previous = self._phase
+        # Native ignore_validate can skip before_save; admit that only for bypasses.
+        skip_save = phase == 2 and previous == 1 and self._decision.scope is _Scope.BYPASS
+        if not self._busy and (previous == phase or skip_save):
             self._busy = True
             try:
                 if phase == 0:
@@ -326,10 +333,14 @@ class _WorkerAttempt:
                         else:
                             persisted = self._readback(self._decision.binding)
                             _require(_same_contact(_copy_contact(persisted, int), self._write[1]))
+                    elif self._miss_name is not None:
+                        candidate = self._candidate(document)
+                        _require(type(candidate) is _Candidate and _present_text(candidate.name)
+                                 and candidate.name == self._miss_name and type(candidate.is_insert) is bool)
                 self._fence(document)
-                _require(self._phase == phase)
+                _require(self._phase == previous)
                 scope = self._decision.scope
-                self._phase += 1
+                self._phase = phase + 1
                 self._busy = False
                 if phase == 2:
                     self._clear()
@@ -342,4 +353,4 @@ class _WorkerAttempt:
 
     def _clear(self):
         self._phase = -1
-        self._pinned = self._decision = self._write = self._audit = None
+        self._pinned = self._decision = self._miss_name = self._write = self._audit = None
