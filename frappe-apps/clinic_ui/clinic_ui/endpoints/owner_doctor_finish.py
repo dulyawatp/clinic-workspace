@@ -115,7 +115,7 @@ def _gate(gateway, csrf=None, write=False, reuse=False, allow_unqualified=False)
     return company, role, view.user
 
 
-def _check_permission_insert(frappe, email, practitioner, actor):
+def _permission_insert_proposal(frappe, email, practitioner, actor):
     # Match the stock User Permission constructed by the practitioner hook.
     doctor_hours._check_fields(frappe, "User Permission", _PERMISSION_FIELDS, "write", staging=True, insert=True)
     fields = {"user": email, "allow": "Healthcare Practitioner", "for_value": practitioner,
@@ -128,6 +128,11 @@ def _check_permission_insert(frappe, email, practitioner, actor):
     if (doc.name or not doc.is_new() or doc.owner != actor or doc.applicable_for not in (None, "")
             or any(getattr(doc, key) != value for key, value in fields.items())):
         raise frappe.PermissionError
+    return doc
+
+
+def _check_permission_insert(frappe, email, practitioner, actor):
+    doc = _permission_insert_proposal(frappe, email, practitioner, actor)
     doc.check_permission("create")
 
 
