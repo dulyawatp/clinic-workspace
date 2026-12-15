@@ -442,9 +442,15 @@ def test_writer_requires_exact_disabled_auto_commit_flag_before_database_probe(q
         assert probes == qualified.events == []
 
 
-def test_writer_rechecks_auto_commit_flag_after_database_probe(qualified):
+def test_writer_rechecks_auto_commit_flag_after_database_probe(qualified, monkeypatch):
     db = qualified.gateway.frappe.db
     cursor = db._conn.cursor
+    refresh = qualified.gateway.refresh_site_config
+    refresh_calls = []
+
+    def observe_refresh():
+        refresh_calls.append("refresh")
+        return refresh()
 
     def drift_cursor():
         result = cursor()
@@ -458,11 +464,13 @@ def test_writer_rechecks_auto_commit_flag_after_database_probe(qualified):
         result.fetchall = fetch_with_drift
         return result
 
+    monkeypatch.setattr(qualified.gateway, "refresh_site_config", observe_refresh)
     db._conn.cursor = drift_cursor
     with pytest.raises(_Denied):
         edit._update_profile(qualified.gateway, _body(), "csrf")
     assert db.auto_commit_on_many_writes == 0.0 and type(db.auto_commit_on_many_writes) is float
     assert qualified.events == []
+    assert refresh_calls == []
 
 
 def test_first_enrollment_and_repeat_use_contact_first_and_one_commit_per_edit(qualified):
