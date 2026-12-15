@@ -1009,11 +1009,21 @@ class Gateway(OwnerAssignmentGatewayMixin):
     def owner_doctor_finish_insert_user(self, user):
         user.insert()
 
-    def owner_doctor_finish_link(self, practitioner, email, schedule, unit):
-        practitioner.append("practitioner_schedules", {"schedule": schedule, "service_unit": unit})
+    def owner_doctor_finish_propose(self, practitioner, email, schedule, unit, *, reuse):
+        """Keep original fields and children; check the same document later saved."""
+        if reuse:
+            practitioner.append("practitioner_schedules", {"schedule": schedule, "service_unit": unit})
+        else:
+            practitioner.practitioner_schedules[0].schedule = schedule
         practitioner.user_id = email
         practitioner.status = "Active"
-        practitioner.save()
+        practitioner._set_defaults()
+        practitioner._restore_masked_fields_from_db()
+        rows = practitioner.practitioner_schedules
+        if (practitioner.user_id != email or practitioner.status != "Active" or len(rows) != 1
+                or rows[0].schedule != schedule or rows[0].service_unit != unit):
+            self.deny()
+        practitioner.check_permission("write", "save")
 
     def owner_doctor_finish_prepare_schedule(self, slots):
         from uuid import uuid4
@@ -1034,12 +1044,48 @@ class Gateway(OwnerAssignmentGatewayMixin):
             self.deny()
         return published
 
-    def owner_doctor_finish_publish(self, practitioner, email, published):
+    def _doctor_finish_stock_schedule(self, published):
+        import hashlib
+        import inspect
+
+        from healthcare.healthcare.doctype.practitioner_schedule.practitioner_schedule import PractitionerSchedule
+
+        if type(published) is not PractitionerSchedule:
+            return False
+        with open(inspect.getfile(PractitionerSchedule), "rb") as source:
+            return hashlib.sha256(source.read()).hexdigest() == (
+                "cdf33bc7ea991d19eea2fbba4e43169606896cdd8ea73bf185f15c315bc5548f"
+            )
+
+    def owner_doctor_finish_schedule_name(self, published):
+        """Predict only the reviewed native name, without running naming code."""
+        frappe = self.frappe
+        doctype = "Practitioner Schedule"
+        meta = frappe.get_meta(doctype)
+        if (meta.autoname != "field:schedule_name" or meta.issingle or meta.is_virtual
+                or published.flags.name_set or published.get("amended_from")
+                or not self._doctor_finish_stock_schedule(published)):
+            self.deny()
+        hooks = frappe.get_doc_hooks()
+        if any(hooks.get(target, {}).get(event) for target in (doctype, "*")
+               for event in ("before_insert", "before_naming", "autoname")):
+            self.deny()
+        rules = {"document_type": doctype, "disabled": 0}
+        if (frappe.db.exists("Document Naming Rule", rules)
+                or frappe.cache_manager.get_doctype_map(
+                    "Document Naming Rule", doctype, filters=rules, order_by="priority desc",
+                )
+                or frappe.db.exists("Server Script", {
+                    "reference_doctype": doctype, "script_type": "DocType Event",
+                    "doctype_event": "Before Insert", "disabled": 0,
+                })):
+            self.deny()
+        return published.schedule_name
+
+    def owner_doctor_finish_publish(self, published, expected_name):
         published.insert()
-        practitioner.practitioner_schedules[0].schedule = published.name
-        practitioner.user_id = email
-        practitioner.status = "Active"
-        practitioner.save()
+        if published.name != expected_name or published.schedule_name != expected_name:
+            raise ValueError("Native schedule name mismatch")
 
     def owner_doctor_invitation_native(self):
         import hashlib

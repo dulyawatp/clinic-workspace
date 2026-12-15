@@ -58,6 +58,8 @@ def lane(request, monkeypatch):
             ) else [0],
         )
     metas = {doctype: native_meta(doctype, shape) for doctype, shape in shapes.items()}
+    schedule_meta = metas["Practitioner Schedule"]
+    schedule_meta.autoname, schedule_meta.issingle, schedule_meta.is_virtual = "field:schedule_name", 0, 0
     metas["Has Role"].istable = 1
     metas["User"].get_field("roles").permlevel = 1
     user_write_levels = [1]
@@ -90,6 +92,9 @@ def lane(request, monkeypatch):
     permission = document(user="new@example.test", allow="Healthcare Practitioner", for_value="doctor",
                           apply_to_all_doctypes=1, is_default=0, applicable_for=None, hide_descendants=0)
     permission_probe = mock.Mock()
+    user = document(name=None)
+    gateway.owner_doctor_finish_insert_user.side_effect = lambda doc: setattr(doc, "name", permission.user)
+
     def compose(values):
         return Doc(name=None, _set_defaults=mock.Mock(), set_user_and_timestamp=mock.Mock(),
                    set_docstatus=mock.Mock(), is_new=lambda: True, check_permission=permission_probe, **values)
@@ -97,31 +102,37 @@ def lane(request, monkeypatch):
             "Role": role, "User Permission": permission}
     frappe.get_doc.side_effect = lambda dt, name=None, **kw: (
         compose(dt) if isinstance(dt, dict) and dt["doctype"] == "User Permission" else
-        document() if isinstance(dt, dict) else
-        {"source": source, "published": published}[name] if dt == "Practitioner Schedule" else docs[dt])
+        user if isinstance(dt, dict) else
+        (source if name == "source" else published) if dt == "Practitioner Schedule" else docs[dt])
     frappe.get_list.side_effect = lambda dt, **kw: [Doc(name={
         "Healthcare Service Unit": "unit", "Practitioner Schedule": "source", "User Permission": "permission",
     }[dt])]
     gateway.owner_role_readback.return_value = (Doc(enabled=1, user_type="System User", email=permission.user), ["Doctor"])
 
-    def activate(*args):
-        doc.user_id, doc.status = permission.user, "Active"
-        doc.practitioner_schedules = [Doc(schedule="source" if reuse else "published", service_unit="unit")]
-        return published
+    def insert_schedule():
+        prepared.name = published.name = published.schedule_name = prepared.schedule_name
 
-    gateway.owner_doctor_finish_link.side_effect = activate
-    def publish(practitioner, email, schedule):
-        assert schedule is prepared
-        schedule.name = published.name
-        Gateway.owner_doctor_finish_publish(gateway, practitioner, email, schedule)
-
-    gateway.owner_doctor_finish_publish.side_effect = publish
-    schedule_insert = mock.Mock()
+    schedule_insert = mock.Mock(side_effect=insert_schedule)
     prepared = Doc(name=None, owner=frappe.session.user, is_new=lambda: True,
                    _set_defaults=mock.Mock(), check_permission=mock.Mock(),
                    set_user_and_timestamp=mock.Mock(), set_docstatus=mock.Mock(),
-                   append=mock.Mock(), insert=schedule_insert)
+                   append=mock.Mock(), insert=schedule_insert, flags=Doc(name_set=False), get=lambda key: None)
     doc.save = mock.Mock()
+    doc._set_defaults = mock.Mock()
+    doc._restore_masked_fields_from_db = mock.Mock()
+    doc.append = mock.Mock(side_effect=lambda key, values: getattr(doc, key).append(Doc(**values)))
+    gateway.owner_doctor_finish_propose.side_effect = (
+        lambda *args, **kwargs: Gateway.owner_doctor_finish_propose(gateway, *args, **kwargs)
+    )
+    gateway.owner_doctor_finish_publish.side_effect = (
+        lambda *args: Gateway.owner_doctor_finish_publish(gateway, *args)
+    )
+    frappe.get_doc_hooks.return_value = {}
+    frappe.cache_manager.get_doctype_map.return_value = []
+    gateway._doctor_finish_stock_schedule.return_value = True
+    gateway.owner_doctor_finish_schedule_name.side_effect = (
+        lambda schedule: Gateway.owner_doctor_finish_schedule_name(gateway, schedule)
+    )
     frappe.new_doc.return_value = prepared
     gateway.owner_doctor_finish_prepare_schedule.side_effect = (
         lambda slots: Gateway.owner_doctor_finish_prepare_schedule(gateway, slots)
@@ -142,14 +153,23 @@ def lane(request, monkeypatch):
 
 
 def test_finish_with_readable_department(lane):
+    original_rows = lane.doc.practitioner_schedules[:]
+    other_child = Doc(name="untouched-child")
+    lane.doc.other_children = [other_child]
     result = finish.finish(lane.gateway, lane.body, "csrf")
-    assert result["schedule"] == ("source" if lane.reuse else "published")
+    assert result["schedule"] == ("source" if lane.reuse else lane.prepared.schedule_name)
     lane.gateway.owner_doctor_finish_insert_user.assert_called_once()
     lane.permission_probe.assert_called_once_with("create")
-    if not lane.reuse:
+    if lane.reuse:
+        lane.doc.append.assert_called_once()
+    else:
+        lane.doc.append.assert_not_called()
+        assert lane.doc.practitioner_schedules[0] is original_rows[0]
         lane.prepared.check_permission.assert_called_once_with("create")
         lane.prepared.insert.assert_called_once_with()
         lane.prepared._set_defaults.assert_called_once_with()
+    assert lane.doc.other_children == [other_child]
+    lane.doc.save.assert_called_once_with()
     lane.gateway.commit.assert_called_once()
 
 
@@ -307,3 +327,103 @@ def test_finish_rejects_nonexact_locked_document(lane, target):
         finish.finish(lane.gateway, lane.body, "csrf")
     lane.gateway.owner_doctor_finish_insert_user.assert_not_called()
     lane.gateway.rollback.assert_called_once()
+
+
+@pytest.mark.parametrize("restricted", ["user", "schedule"])
+def test_proposed_practitioner_links_require_native_write_before_dispatch(lane, restricted):
+    checked = []
+
+    def check(access, *args):
+        if access == "write":
+            state = (lane.doc.status, lane.doc.user_id, tuple(
+                (row.schedule, row.service_unit) for row in lane.doc.practitioner_schedules
+            ))
+            checked.append(state)
+            if restricted == "user" and state[1] == lane.body["email"]:
+                raise PermissionError
+            if restricted == "schedule" and state[0] == "Active" and state[2]:
+                raise PermissionError
+
+    lane.doc.check_permission.side_effect = check
+    with pytest.raises(PermissionError):
+        finish.finish(lane.gateway, lane.body, "csrf")
+    assert checked[0][0] == "Disabled" and checked[0][1] is None
+    assert checked[-1][0:2] == ("Active", lane.body["email"])
+    assert checked[-1][2] == ((
+        lane.body["schedule"] if lane.reuse else lane.prepared.schedule_name, "unit",
+    ),)
+    lane.gateway.owner_doctor_finish_insert_user.assert_not_called()
+    lane.doc.save.assert_not_called()
+    lane.gateway.rollback.assert_called_once()
+
+
+@pytest.mark.parametrize("lane", [True], ids=["reuse"], indirect=True)
+@pytest.mark.parametrize("target", ["Healthcare Practitioner", "Practitioner Schedule", "Healthcare Service Unit"])
+def test_missing_reviewed_reuse_target_is_stale_not_permission_denial(lane, target):
+    get_doc = lane.frappe.get_doc.side_effect
+
+    def missing(dt, *args, **kwargs):
+        if dt == target:
+            raise LookupError("no longer present")
+        return get_doc(dt, *args, **kwargs)
+
+    lane.frappe.get_doc.side_effect = missing
+    assert finish.finish(lane.gateway, lane.body, "csrf") == (409, {"code": "STALE_VERSION"})
+    lane.gateway.owner_doctor_finish_insert_user.assert_not_called()
+    lane.gateway.rollback.assert_called_once()
+
+
+@pytest.mark.parametrize("change", ["company", "practitioner version", "schedule version"])
+def test_changed_locked_target_is_stale_in_both_lanes(lane, change):
+    if change == "company":
+        lane.unit.company = "Other"
+    elif change == "practitioner version":
+        lane.doc.modified = "p2"
+    else:
+        lane.source.modified = "s2"
+    assert finish.finish(lane.gateway, lane.body, "csrf") == (409, {"code": "STALE_VERSION"})
+    lane.gateway.owner_doctor_finish_insert_user.assert_not_called()
+    lane.gateway.rollback.assert_called_once()
+
+
+@pytest.mark.parametrize("failure", ["duplicate role", "uncertain insert"])
+def test_uncertain_completion_never_commits_or_retries(lane, failure):
+    if failure == "duplicate role":
+        lane.gateway.owner_role_readback.return_value[1].append("Doctor")
+    else:
+        lane.gateway.owner_doctor_finish_insert_user.side_effect = RuntimeError("uncertain")
+    assert finish.finish(lane.gateway, lane.body, "csrf") == (409, {"code": "WRITE_UNCERTAIN"})
+    lane.gateway.owner_doctor_finish_insert_user.assert_called_once()
+    lane.gateway.rollback.assert_called_once()
+    lane.gateway.commit.assert_not_called()
+
+
+@pytest.mark.parametrize("lane", [False], ids=["publish"], indirect=True)
+@pytest.mark.parametrize("override", ["metadata", "controller", "naming rule", "cached naming rule", "hook", "server script"])
+def test_publish_denies_unverified_naming_before_dispatch(lane, override):
+    if override == "metadata":
+        lane.metas["Practitioner Schedule"].autoname = "naming_series:"
+    elif override == "controller":
+        lane.gateway._doctor_finish_stock_schedule.return_value = False
+    elif override == "cached naming rule":
+        lane.frappe.cache_manager.get_doctype_map.return_value = [Doc(name="cached")]
+    elif override == "hook":
+        lane.frappe.get_doc_hooks.return_value = {"*": {"before_naming": ["hook"]}}
+    else:
+        target = "Document Naming Rule" if override == "naming rule" else "Server Script"
+        lane.frappe.db.exists.side_effect = lambda dt, *a: dt == target
+    with pytest.raises(PermissionError):
+        finish.finish(lane.gateway, lane.body, "csrf")
+    lane.gateway.owner_doctor_finish_insert_user.assert_not_called()
+    lane.gateway.rollback.assert_called_once()
+
+
+@pytest.mark.parametrize("lane", [False], ids=["publish"], indirect=True)
+def test_unexpected_native_schedule_name_rolls_back_before_practitioner_save(lane):
+    lane.prepared.insert.side_effect = lambda: setattr(lane.prepared, "name", "different")
+    assert finish.finish(lane.gateway, lane.body, "csrf") == (409, {"code": "WRITE_UNCERTAIN"})
+    lane.gateway.owner_doctor_finish_insert_user.assert_called_once()
+    lane.prepared.insert.assert_called_once_with()
+    lane.doc.save.assert_not_called()
+    lane.gateway.rollback.assert_called_once()
+    lane.gateway.commit.assert_not_called()

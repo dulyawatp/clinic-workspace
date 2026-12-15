@@ -325,12 +325,9 @@ def finish(gateway, body, csrf):
                     raise ValueError("Stale review") from exc
                 except (TypeError, AttributeError, ArithmeticError) as exc:
                     raise ValueError("Unsupported review") from exc
-                try:
-                    doc = frappe.get_doc("Healthcare Practitioner", body["practitioner"], for_update=True)
-                except frappe.PermissionError:
-                    raise
-                except frappe.DoesNotExistError as exc:
-                    raise ValueError("Stale practitioner") from exc
+                doc = owner_doctor_reuse.review_doc(
+                    frappe, "Healthcare Practitioner", body["practitioner"], lock=True,
+                )
                 doc.check_permission("read")
                 doc.check_permission("write")
                 if (doc.name != body["practitioner"] or str(doc.modified) != body["practitionerVersion"]
@@ -378,15 +375,18 @@ def finish(gateway, body, csrf):
             raise frappe.PermissionError
         doc.check_permission("read")
         doc.check_permission("write")
-        for doctype, name in (
-            ("Healthcare Service Unit", unit_name), ("Practitioner Schedule", body["schedule"]),
-        ):
-            doctor_hours.exact_doc(frappe, doctype, name, lock=True).check_permission("read")
+        exact_doc = owner_doctor_reuse.review_doc if reuse else doctor_hours.exact_doc
+        exact_doc(frappe, "Healthcare Service Unit", unit_name, lock=True).check_permission("read")
+        exact_doc(frappe, "Practitioner Schedule", body["schedule"], lock=True).check_permission("read")
         user.check_permission("create")
         _check_permission_insert(frappe, email, doc.name, actor)
-        if not reuse:
+        if reuse:
+            published_name = body["schedule"]
+        else:
             published = gateway.owner_doctor_finish_prepare_schedule(slots)
             published.check_permission("create")
+            published_name = gateway.owner_doctor_finish_schedule_name(published)
+        gateway.owner_doctor_finish_propose(doc, email, published_name, unit_name, reuse=reuse)
         if (owner_doctor_access.require_practitioner_department(frappe, doc, lock=True) != department
                 or (frappe.session.user, frappe.session.sid) != (actor, sid)
                 or frappe.db._conn is not connection):
@@ -400,12 +400,11 @@ def finish(gateway, body, csrf):
             if exc.args[:2] == ("User", email):
                 return gateway.respond_write(409, {"code": "EMAIL_IN_USE"})
             return gateway.respond_write(409, {"code": "WRITE_UNCERTAIN"})
-        if reuse:
-            gateway.owner_doctor_finish_link(doc, email, body["schedule"], unit_name)
-            published_name = body["schedule"]
-        else:
-            gateway.owner_doctor_finish_publish(doc, email, published)
-            published_name = published.name
+        if user.name != email:
+            raise ValueError("Native User name mismatch")
+        if not reuse:
+            gateway.owner_doctor_finish_publish(published, published_name)
+        doc.save()
         after = frappe.get_doc("Healthcare Practitioner", doc.name, for_update=True)
         after.check_permission("read")
         actual = doctor_hours.exact_doc(frappe, "Practitioner Schedule", published_name, lock=True)
@@ -422,7 +421,8 @@ def finish(gateway, body, csrf):
                 or actual.disabled != 0 or actual.allow_video_conferencing != 0
                 or (reuse and (actual.name != published_name or str(actual.modified) != body["scheduleVersion"]
                                or owner_doctor_reuse.normalized_slots(actual) != slots))
-                or (not reuse and _slots(actual) != slots) or len(permissions) != 1):
+                or (not reuse and (actual.schedule_name != published_name or _slots(actual) != slots))
+                or len(permissions) != 1):
             raise ValueError("Native readback mismatch")
         permission = frappe.get_doc("User Permission", permissions[0].name)
         permission.check_permission("read")
@@ -435,6 +435,10 @@ def finish(gateway, body, csrf):
         gateway.strip_message_channels()
         return {"practitioner": doc.name, "userId": email, "schedule": published_name,
                 "serviceUnit": unit_name, "slots": slots, "enabled": True}
+    except owner_doctor_reuse.StaleReview:
+        gateway.rollback()
+        gateway.strip_message_channels()
+        return gateway.respond_write(409, {"code": "WRITE_UNCERTAIN" if dispatched else "STALE_VERSION"})
     except frappe.PermissionError:
         gateway.rollback()
         if dispatched:

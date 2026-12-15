@@ -139,7 +139,8 @@ class DoctorFinishMutationTests(unittest.TestCase):
         meta.get_field.return_value = SimpleNamespace(permlevel=0, fieldtype="Link", options="Medical Department")
         self.doc = SimpleNamespace(
             name="doc", modified="p1", first_name="A", last_name="", status="Disabled",
-            user_id=None, show_in_portal=0, department="dept", practitioner_schedules=[], check_permission=mock.Mock())
+            user_id=None, show_in_portal=0, department="dept", practitioner_schedules=[],
+            check_permission=mock.Mock(), save=mock.Mock())
         self.source = SimpleNamespace(
             name="schedule", modified="s1", disabled=0, allow_video_conferencing=0,
             check_permission=mock.Mock(), save=mock.Mock(), insert=mock.Mock())
@@ -147,6 +148,7 @@ class DoctorFinishMutationTests(unittest.TestCase):
             user="doctor@example.test", allow="Healthcare Practitioner", for_value="doc",
             apply_to_all_doctypes=1, is_default=0, applicable_for=None, hide_descendants=0, check_permission=mock.Mock())
         self.user = mock.Mock()
+        self.user.name = self.permission.user
         self.saved_user = SimpleNamespace(enabled=1, user_type="System User", email="doctor@example.test")
         self.gateway.owner_role_readback.return_value = (self.saved_user, ["Doctor"])
         self.gateway.frappe.get_list.return_value = [SimpleNamespace(name="permission")]
@@ -172,7 +174,7 @@ class DoctorFinishMutationTests(unittest.TestCase):
         for patch in (self.gate, self.prepare, self.normalized, self.current, self.target_current, self.preflight):
             patch.start()
             self.addCleanup(patch.stop)
-        self.gateway.owner_doctor_finish_link.side_effect = self.link
+        self.gateway.owner_doctor_finish_propose.side_effect = self.propose
 
     def get_doc(self, kind, *args, **kwargs):
         if isinstance(kind, dict):
@@ -181,7 +183,7 @@ class DoctorFinishMutationTests(unittest.TestCase):
                 "User Permission": self.permission, "Medical Department": SimpleNamespace(name="dept"),
                 "Healthcare Service Unit": SimpleNamespace(name="unit", check_permission=mock.Mock())}[kind]
 
-    def link(self, doc, email, schedule, unit):
+    def propose(self, doc, email, schedule, unit, *, reuse):
         doc.user_id = email
         doc.status = "Active"
         doc.practitioner_schedules.append(SimpleNamespace(schedule=schedule, service_unit=unit))
@@ -202,7 +204,7 @@ class DoctorFinishMutationTests(unittest.TestCase):
         with self.assertRaises(PermissionDenied):
             finish.finish(self.gateway, self.body, "csrf")
         self.gateway.owner_doctor_finish_insert_user.assert_not_called()
-        self.gateway.owner_doctor_finish_link.assert_not_called()
+        self.gateway.owner_doctor_finish_propose.assert_not_called()
         self.gateway.commit.assert_not_called()
 
     def test_second_gate_with_other_company_denies_before_mutation(self):
@@ -253,7 +255,7 @@ class DoctorFinishMutationTests(unittest.TestCase):
         self.assertEqual(finish.finish(self.gateway, self.body, "csrf"),
                          (409, {"code": "WRITE_UNCERTAIN"}))
         self.gateway.owner_doctor_finish_insert_user.assert_called_once()
-        self.gateway.owner_doctor_finish_link.assert_not_called()
+        self.doc.save.assert_not_called()
         self.gateway.commit.assert_not_called()
 
     def test_duplicate_entry_reports_the_existing_account(self):

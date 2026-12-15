@@ -14,6 +14,22 @@ from clinic_ui.endpoints import owner_doctor_access
 _TIME = re.compile(r"^(?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:\.0+)?)?$")
 
 
+class StaleReview(ValueError):
+    pass
+
+
+def review_doc(frappe, doctype, name, *, lock):
+    try:
+        doc = frappe.get_doc(doctype, name, for_update=lock)
+    except frappe.DoesNotExistError as exc:
+        if lock:
+            raise StaleReview("Missing reviewed document") from exc
+        raise frappe.PermissionError from exc
+    if doc.name != name:
+        raise frappe.PermissionError
+    return doc
+
+
 def _time(value):
     if isinstance(value, str) and not _TIME.fullmatch(value):
         raise ValueError("Unsupported time")
@@ -67,7 +83,7 @@ def prepare_review(frappe, practitioner, schedule, service_unit, company, lock=F
         {key: owner_doctor_profile._PRACTITIONER[key] for key in ("first_name", "last_name", "show_in_portal")},
         "read",
     )
-    doc = doctor_hours.exact_doc(frappe, "Healthcare Practitioner", practitioner, lock=lock)
+    doc = review_doc(frappe, "Healthcare Practitioner", practitioner, lock=lock)
     doc.check_permission("read")
     owner_doctor_access.require_practitioner_department(frappe, doc, lock=lock)
     if (not owner_doctor_profile.eligible_practitioner(doc) or doc.practitioner_schedules
@@ -78,11 +94,11 @@ def prepare_review(frappe, practitioner, schedule, service_unit, company, lock=F
         "scope": doc.name, "status": "Active", "docstatus": 1,
     }):
         raise ValueError("Practitioner availability override")
-    unit = doctor_hours.exact_doc(frappe, "Healthcare Service Unit", service_unit, lock=lock)
+    unit = review_doc(frappe, "Healthcare Service Unit", service_unit, lock=lock)
     unit.check_permission("read")
     if not doctor_hours.eligible_unit(unit, company):
         raise ValueError("Unsupported unit")
-    source = doctor_hours.exact_doc(frappe, "Practitioner Schedule", schedule, lock=lock)
+    source = review_doc(frappe, "Practitioner Schedule", schedule, lock=lock)
     source.check_permission("read")
     if source.disabled != 0 or source.allow_video_conferencing != 0:
         raise ValueError("Unsupported schedule")

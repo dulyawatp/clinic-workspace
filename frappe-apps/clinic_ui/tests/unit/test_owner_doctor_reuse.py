@@ -40,13 +40,15 @@ class ReuseFinishTests(unittest.TestCase):
         meta.get_field.return_value = SimpleNamespace(permlevel=0, fieldtype="Link", options="Medical Department")
         self.doc = SimpleNamespace(name="doc", modified="p1", first_name="A", last_name="", status="Disabled",
                                    user_id=None, show_in_portal=0, department="dept", practitioner_schedules=[],
-                                   check_permission=mock.Mock())
+                                   check_permission=mock.Mock(), save=mock.Mock())
         self.source = SimpleNamespace(name="schedule", modified="s1", disabled=0, allow_video_conferencing=0,
-                                      check_permission=mock.Mock(), save=mock.Mock(), insert=mock.Mock())
+                                      schedule_name="schedule", check_permission=mock.Mock(),
+                                      save=mock.Mock(), insert=mock.Mock())
         self.permission = SimpleNamespace(user="doctor@example.test", allow="Healthcare Practitioner",
                                           for_value="doc", apply_to_all_doctypes=1, is_default=0,
                                           applicable_for=None, hide_descendants=0, check_permission=mock.Mock())
         self.user = mock.Mock()
+        self.user.name = self.permission.user
         self.saved_user = SimpleNamespace(enabled=1, user_type="System User", email="doctor@example.test")
         self.gateway.owner_role_readback.return_value = (self.saved_user, ["Doctor"])
         self.gateway.frappe.get_list.return_value = [SimpleNamespace(name="permission")]
@@ -76,7 +78,7 @@ class ReuseFinishTests(unittest.TestCase):
         self.addCleanup(self.preflight.stop)
         self.addCleanup(self.prepare.stop)
         self.addCleanup(self.normalized.stop)
-        self.gateway.owner_doctor_finish_link.side_effect = self.link
+        self.gateway.owner_doctor_finish_propose.side_effect = self.propose
 
     def get_doc(self, kind, *args, **kwargs):
         if isinstance(kind, dict):
@@ -85,10 +87,13 @@ class ReuseFinishTests(unittest.TestCase):
                 "User Permission": self.permission, "Medical Department": SimpleNamespace(name="dept"),
                 "Healthcare Service Unit": SimpleNamespace(name="unit", check_permission=mock.Mock())}[kind]
 
-    def link(self, doc, email, schedule, unit):
+    def propose(self, doc, email, schedule, unit, *, reuse):
         doc.user_id = email
         doc.status = "Active"
-        doc.practitioner_schedules.append(SimpleNamespace(schedule=schedule, service_unit=unit))
+        if reuse:
+            doc.practitioner_schedules.append(SimpleNamespace(schedule=schedule, service_unit=unit))
+        else:
+            doc.practitioner_schedules[0].schedule = schedule
 
     def test_reuse_links_reviewed_source_without_publishing(self):
         result = finish.finish(self.gateway, self.body, "csrf")
@@ -101,8 +106,9 @@ class ReuseFinishTests(unittest.TestCase):
             self.gateway.frappe, "doc", "schedule", "unit", "company", lock=True,
             practitioner_version="p1", schedule_version="s1", slot_digest="a" * 64)
         self.doc.check_permission.assert_any_call("write")
-        self.gateway.owner_doctor_finish_link.assert_called_once_with(
-            self.doc, "doctor@example.test", "schedule", "unit")
+        self.gateway.owner_doctor_finish_propose.assert_called_once_with(
+            self.doc, "doctor@example.test", "schedule", "unit", reuse=True)
+        self.doc.save.assert_called_once_with()
         self.gateway.owner_doctor_finish_publish.assert_not_called()
         self.source.save.assert_not_called()
         self.source.insert.assert_not_called()
@@ -113,7 +119,7 @@ class ReuseFinishTests(unittest.TestCase):
         finish.owner_doctor_reuse.prepare_review.side_effect = ValueError("stale or attached")
         self.assertEqual(finish.finish(self.gateway, self.body, "csrf"), (409, {"code": "STALE_VERSION"}))
         self.gateway.owner_doctor_finish_insert_user.assert_not_called()
-        self.gateway.owner_doctor_finish_link.assert_not_called()
+        self.gateway.owner_doctor_finish_propose.assert_not_called()
 
     def test_missing_review_document_is_stale_before_insert(self):
         finish.owner_doctor_reuse.prepare_review.side_effect = MissingDocument("missing")
@@ -138,7 +144,7 @@ class ReuseFinishTests(unittest.TestCase):
                 mock.patch.object(finish.doctor_hours, "_check_fields"):
             self.assertEqual(finish.finish(self.gateway, self.body, "csrf"), (409, {"code": "STALE_VERSION"}))
         self.gateway.owner_doctor_finish_insert_user.assert_not_called()
-        self.gateway.owner_doctor_finish_link.assert_not_called()
+        self.gateway.owner_doctor_finish_propose.assert_not_called()
 
     def test_changed_second_practitioner_read_rejected_before_insert(self):
         self.doc.modified = "p2"
@@ -170,7 +176,7 @@ class ReuseFinishTests(unittest.TestCase):
         self.gateway.commit.side_effect = RuntimeError("commit result unknown")
         self.assertEqual(finish.finish(self.gateway, self.body, "csrf"), (409, {"code": "WRITE_UNCERTAIN"}))
         self.gateway.owner_doctor_finish_insert_user.assert_called_once()
-        self.gateway.owner_doctor_finish_link.assert_called_once()
+        self.doc.save.assert_called_once_with()
 
     def test_changed_native_slots_after_link_is_uncertain(self):
         finish.owner_doctor_reuse.normalized_slots.return_value = []
@@ -192,21 +198,24 @@ class ReuseFinishTests(unittest.TestCase):
         body["slotDigest"] = finish._slot_digest("schedule", "unit", self.slots)
         self.source.check_permission.reset_mock()
         self.gateway.owner_doctor_finish_prepare_schedule.return_value = self.source
-        def publish(doc, email, schedule):
-            doc.user_id, doc.status = email, "Active"
-        self.gateway.owner_doctor_finish_publish.side_effect = publish
+        self.gateway.owner_doctor_finish_schedule_name.return_value = self.source.name
         with mock.patch.object(finish, "_draft", return_value=(self.doc, self.source, unit, self.slots)), \
                 mock.patch.object(finish, "_slots", return_value=self.slots):
             result = finish.finish(self.gateway, body, "csrf")
         self.assertEqual(result["schedule"], "schedule")
         self.gateway.owner_doctor_finish_prepare_schedule.assert_called_once_with(self.slots)
-        self.gateway.owner_doctor_finish_publish.assert_called_once_with(self.doc, "doctor@example.test", self.source)
-        self.gateway.owner_doctor_finish_link.assert_not_called()
+        self.gateway.owner_doctor_finish_publish.assert_called_once_with(self.source, "schedule")
+        self.doc.save.assert_called_once_with()
 
-    def test_gateway_appends_one_child_and_saves_only_practitioner(self):
+    def test_gateway_appends_one_child_without_saving(self):
         practitioner = mock.Mock()
-        Gateway.owner_doctor_finish_link(None, practitioner, "doctor@example.test", "schedule", "unit")
+        practitioner.practitioner_schedules = []
+        practitioner.append.side_effect = (
+            lambda field, row: practitioner.practitioner_schedules.append(SimpleNamespace(**row))
+        )
+        Gateway.owner_doctor_finish_propose(None, practitioner, "doctor@example.test", "schedule", "unit", reuse=True)
         practitioner.append.assert_called_once_with(
             "practitioner_schedules", {"schedule": "schedule", "service_unit": "unit"})
         self.assertEqual((practitioner.user_id, practitioner.status), ("doctor@example.test", "Active"))
-        practitioner.save.assert_called_once_with()
+        practitioner.check_permission.assert_called_once_with("write", "save")
+        practitioner.save.assert_not_called()
