@@ -10,6 +10,10 @@ TABLES = ("tabUser", "tabHas Role", "tabRole", "tabDocPerm", "tabCustom DocPerm"
 _IMPLICIT_ROLES = {"All", "Guest", "Desk User"}
 _ACL_PARENTS = {"User", "Role", "Company"}
 _PRACTITIONER_ACL_PARENTS = ("Healthcare Practitioner", "Medical Department")
+_SCHEDULE_ACL_PARENTS = (
+    "Company", "Healthcare Practitioner", "Healthcare Service Unit", "Medical Department",
+    "Practitioner Schedule",
+)
 _PROTECTED_PARENTS = {
     "User", "Role", "Role Profile", "User Permission", "DocPerm",
     "Custom DocPerm", "Server Script", "System Settings", "Customize Form",
@@ -211,6 +215,17 @@ def staff_creation_current(gateway, connection, actor, assigned_roles, *, tables
 
 def practitioner_creation_current(gateway, connection, actor):
     """Fence current actor and draft ACL evidence on the native write transaction."""
+    return _practitioner_permissions_current(
+        gateway, connection, actor, _PRACTITIONER_ACL_PARENTS, practitioner_create=True,
+    )
+
+
+def schedule_staging_current(gateway, connection, actor):
+    """Fence schedule ACLs, without requiring User or practitioner Create."""
+    return _practitioner_permissions_current(gateway, connection, actor, _SCHEDULE_ACL_PARENTS)
+
+
+def _practitioner_permissions_current(gateway, connection, actor, parents, *, practitioner_create=False):
     try:
         frappe = gateway.frappe
         if frappe.db._conn is not connection or frappe.session.user != actor:
@@ -232,7 +247,7 @@ def practitioner_creation_current(gateway, connection, actor):
             custom_index = _lock_index(cursor, custom, "parent")
             fields = "parent, role, permlevel, " + ", ".join(map(_quoted, _ACL_FLAGS))
             acl = {}
-            for parent in _PRACTITIONER_ACL_PARENTS:
+            for parent in parents:
                 base = _parent_rows(
                     cursor, standard, standard_index, parent, fields + ", parenttype, parentfield",
                 )
@@ -251,7 +266,7 @@ def practitioner_creation_current(gateway, connection, actor):
                 return False
             # Department Read can come from a share. Final native document
             # permission decides it for the exact target; shares cannot grant Create.
-            if parent == "Healthcare Practitioner":
+            if practitioner_create and parent == "Healthcare Practitioner":
                 base_grants = [(read, create) for _, level, _, read, create, *_ in locked if level == 0]
                 if not any(read for read, _ in base_grants) or not any(create for _, create in base_grants):
                     return False
@@ -261,7 +276,7 @@ def practitioner_creation_current(gateway, connection, actor):
         cache = frappe.local.role_permissions
         if not isinstance(cache, dict):
             return False
-        for parent in _PRACTITIONER_ACL_PARENTS:
+        for parent in parents:
             for is_owner in (False, True):
                 cache.pop((parent, actor, is_owner), None)
         return True

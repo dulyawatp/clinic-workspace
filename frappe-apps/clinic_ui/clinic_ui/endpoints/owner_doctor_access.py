@@ -18,7 +18,7 @@ def practitioner_session_matches(gateway, view):
     return getattr(native, "user", None) == view.user and getattr(native, "sid", None) == view.sid
 
 
-def practitioner_context(gateway, csrf=None, *, write=False):
+def practitioner_scope(gateway, csrf=None, *, write=False):
     production = production_read.authorize_if_selected(
         gateway, SUPPORTED_ROLE_CODES, strict_selection=True,
     )
@@ -29,10 +29,16 @@ def practitioner_context(gateway, csrf=None, *, write=False):
         not practitioner_session_matches(gateway, view)
         or (write and not gateway.csrf_token_valid(csrf))
         or not gateway._staff_active_actor()
-        or not staff_access.directory_company_scoped(gateway)
     ):
         gateway.deny()
-    return view
+    scoped_company = staff_access.single_company(gateway)
+    if scoped_company is None:
+        gateway.deny()
+    return view, scoped_company
+
+
+def practitioner_context(gateway, csrf=None, *, write=False):
+    return practitioner_scope(gateway, csrf, write=write)[0]
 
 
 def company(gateway):

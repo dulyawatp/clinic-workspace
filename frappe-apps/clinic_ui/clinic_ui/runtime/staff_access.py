@@ -55,31 +55,37 @@ def safe_discovery_probe(gateway, probe):
         return False
 
 
-def directory_company_scoped(gateway):
-    """Allow unscoped records only on a provably single-company site."""
+def single_company(gateway):
+    """Return the exact readable company only on a provably single-company site."""
     try:
         frappe = gateway.frappe
         count = frappe.db.count("Company", {"is_group": 0})
         if type(count) is not int or count != 1:
-            return False
+            return None
         if not gateway._fields_readable(frappe.get_meta("Company"), ("is_group",)):
-            return False
+            return None
         rows = frappe.get_list(
             "Company", filters={"is_group": 0}, fields=["name"], page_length=2,
         )
         if (not isinstance(rows, (list, tuple)) or len(rows) != 1
                 or not isinstance(rows[0].name, str) or not rows[0].name):
-            return False
+            return None
         doc = frappe.get_doc("Company", rows[0].name)
-        return (
+        if (
             doc.name == rows[0].name and doc.is_group == 0
             and frappe.permissions.has_permission(
                 "Company", ptype="read", doc=doc, user=frappe.session.user,
                 print_logs=False,
             ) is True
-        )
+        ):
+            return doc.name
     except Exception:
-        return False
+        pass
+    return None
+
+
+def directory_company_scoped(gateway):
+    return single_company(gateway) is not None
 
 
 def directory_read_allowed(gateway, view):
@@ -231,29 +237,32 @@ def staff_allowed(gateway, action: str, *, target=None, fields=(), roles=()) -> 
             return target is None or gateway.staff_target("Medical Department", target) is True
 
         if action == "schedule":
-            if (not isinstance(target, dict)
-                    or set(target) != {"practitioner", "service_unit"}
-                    or not all(isinstance(target[key], str) and target[key]
-                               for key in ("practitioner", "service_unit"))
-                    or fields or roles):
+            if fields or roles:
                 return False
-            practitioner, service_unit = target["practitioner"], target["service_unit"]
-            if not (
-                frappe.has_permission("Practitioner Schedule", ptype="create", user=actor)
-                and frappe.has_permission(
-                    "Healthcare Practitioner", ptype="write", user=actor, doc=practitioner
-                )
-                and frappe.has_permission(
-                    "Healthcare Service Unit", ptype="read", user=actor, doc=service_unit
-                )
-            ):
+            if not all(frappe.has_permission(doctype, ptype=access, user=actor, print_logs=False) is True
+                       for doctype, access in (
+                           ("Healthcare Practitioner", "read"), ("Healthcare Practitioner", "write"),
+                           ("Healthcare Service Unit", "read"), ("Practitioner Schedule", "read"),
+                           ("Practitioner Schedule", "create"),
+                       )):
                 return False
-            if not gateway.staff_target("Healthcare Practitioner", practitioner):
+            doctor_hours.check_staging_field_authority(frappe)
+            if target is None:
+                return True
+            if (not isinstance(target, dict) or set(target) != {"practitioner", "service_unit"}
+                    or not all(isinstance(name, str) and name for name in target.values())):
                 return False
-            if not gateway.staff_target("Healthcare Service Unit", service_unit):
+            company = single_company(gateway)
+            if company is None:
                 return False
-            doctor_hours.check_field_authority(frappe, write=True)
-            return True
+            practitioner = doctor_hours.exact_doc(frappe, "Healthcare Practitioner", target["practitioner"])
+            unit = doctor_hours.exact_doc(frappe, "Healthcare Service Unit", target["service_unit"])
+            return (
+                doctor_hours.practitioner_stage_allowed(frappe, practitioner)
+                and doctor_hours.unit_read_allowed(frappe, unit)
+                and doctor_hours.eligible_practitioner(practitioner)
+                and doctor_hours.eligible_unit(unit, company)
+            )
         return False
     except Exception:
         return False

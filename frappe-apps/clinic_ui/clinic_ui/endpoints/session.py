@@ -549,7 +549,7 @@ def bootstrap(gateway, workspace=None):
                 ),
             )
             result["eligibleWorkspaces"] = eligible
-            from clinic_ui.endpoints import owner_doctor_profile, owner_staff
+            from clinic_ui.endpoints import owner_doctor_hours, owner_doctor_profile, owner_staff
             from clinic_ui.runtime import staff_access
             result["staffActions"] = (
                 ["list"] if staff_access.safe_discovery_probe(
@@ -566,6 +566,10 @@ def bootstrap(gateway, workspace=None):
                 gateway, lambda: owner_doctor_profile.practitioner_available(gateway, view)
             ):
                 result["staffActions"].append("practitioner")
+            if staff_access.safe_discovery_probe(
+                gateway, lambda: owner_doctor_hours.schedule_available(gateway, view)
+            ):
+                result["staffActions"].append("schedule")
             if write_payment_receive:
                 result["paymentSettlement"] = "full_balance_v1"
             return result

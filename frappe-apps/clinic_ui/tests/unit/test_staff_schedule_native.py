@@ -1,0 +1,274 @@
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+
+from clinic_ui.core import doctor_hours
+from clinic_ui.endpoints import owner_doctor_hours, session
+from clinic_ui.runtime.staff_access import staff_allowed
+
+from .test_staff_access import grant
+from .test_staff_practitioner_native import enrolled_practitioner
+
+PRACTITIONER = "Healthcare Practitioner"
+DEPARTMENT = "Medical Department"
+UNIT = "Healthcare Service Unit"
+SCHEDULE = "Practitioner Schedule"
+BODY = {"practitioner": "Draft-1", "version": "v1", "serviceUnit": "Unit-1", "slots": [
+    {"day": "Monday", "from_time": "09:00", "to_time": "10:00",
+     "duration": 15, "maximum_appointments": 4},
+]}
+
+
+@pytest.fixture
+def enrolled_schedule(enrolled_practitioner):
+    value = enrolled_practitioner
+    f = value.frappe
+    f.DoesNotExistError = KeyError
+    f.permission_rows.remove((PRACTITIONER, "create", None, None))
+    f.meta[PRACTITIONER].access[("write", None)] = (0,)
+    f.meta[SCHEDULE].access[("write", None)] = ()
+    f.meta["Healthcare Schedule Time Slot"].access[("write", SCHEDULE)] = ()
+    f.meta["Healthcare Schedule Time Slot"].parent_metas[SCHEDULE] = f.meta[SCHEDULE]
+    f.evidence = f.db._conn
+    for doctype, create, write in (
+        ("Company", 0, 0), (PRACTITIONER, 0, 1), (UNIT, 0, 0), (SCHEDULE, 1, 0)
+    ):
+        row = {**f.evidence.standard["Company"][0], "parent": doctype,
+               "create": create, "write": write}
+        f.evidence.standard[doctype] = [row]
+        f.meta[doctype].permissions = [dict(row)]
+    f.documents[(PRACTITIONER, "Draft-1")]["practitioner_schedules"] = []
+    f.documents[(UNIT, "Unit-1")] = {
+        "name": "Unit-1", "company": "Clinic", "is_group": 0, "allow_appointments": 1,
+    }
+    for doctype, ptype, doc in (
+        (PRACTITIONER, "write", None), (PRACTITIONER, "write", "Draft-1"),
+        (UNIT, "read", None), (UNIT, "read", "Unit-1"),
+        (SCHEDULE, "read", None), (SCHEDULE, "create", None),
+        (SCHEDULE, "read", "schedule-1"),
+    ):
+        grant(f, doctype, ptype, doc=doc)
+    get_doc = f.get_doc
+    f.doc_loads = []
+
+    def native_doc(doctype, name, **kwargs):
+        f.doc_loads.append((doctype, name, kwargs.get("for_update", False)))
+        doc = get_doc(doctype, name)
+        doc.check_permission = lambda ptype: (
+            None if f.has_permission(doctype, ptype, doc=doc.name) else value.deny()
+        )
+        return doc
+
+    f.get_doc = native_doc
+
+    def native_list(doctype, filters=None, fields=None, start=0, page_length=100, **kwargs):
+        assert doctype != "User"
+        f.lists.append(doctype)
+        names = sorted(name for (dt, name), row in f.documents.items()
+                       if dt == doctype and all(row.get(k) == v for k, v in (filters or {}).items()))
+        return [SimpleNamespace(name=name) for name in names[start:start + page_length]]
+
+    f.get_list = native_list
+
+    def persist(practitioner, unit, slots):
+        f.documents[(SCHEDULE, "schedule-1")] = {
+            "name": "schedule-1", "schedule_name": "schedule-1", "disabled": 1,
+            "allow_video_conferencing": 0, "time_slots": [SimpleNamespace(**s) for s in slots],
+        }
+        f.documents[(PRACTITIONER, practitioner.name)].update(
+            modified="v2", practitioner_schedules=[
+                SimpleNamespace(schedule="schedule-1", service_unit=unit.name),
+            ],
+        )
+        return SimpleNamespace(name="schedule-1")
+
+    value.owner_doctor_stage_schedule = Mock(side_effect=persist)
+    return value
+
+
+def test_schedule_only_actor_has_silent_bootstrap_and_can_stage(enrolled_schedule):
+    value = enrolled_schedule
+    f = value.frappe
+    payload = session.bootstrap(value, workspace="REC")
+    assert payload["staffActions"] == ["schedule"]
+    assert "Draft-1" not in repr(payload) and "Unit-1" not in repr(payload)
+    assert PRACTITIONER not in f.lists and UNIT not in f.lists
+    assert owner_doctor_hours.lookup(value) == {
+        "practitioners": [{"name": "Draft-1", "version": "v1"}],
+        "serviceUnits": [{"name": "Unit-1"}],
+    }
+    assert owner_doctor_hours.stage(value, BODY, "csrf") == {
+        "practitioner": "Draft-1", "version": "v2", "schedule": "schedule-1",
+    }
+    assert (PRACTITIONER, "Draft-1", True) in f.doc_loads
+    assert (UNIT, "Unit-1", True) in f.doc_loads
+    assert (SCHEDULE, "schedule-1", True) in f.doc_loads
+    assert f.documents[(PRACTITIONER, "Draft-1")]["status"] == "Disabled"
+    assert not any("FROM `tabDocPerm`" in sql and "AS requested" in sql
+                   for sql in f.evidence.statements)
+    value.owner_doctor_stage_schedule.assert_called_once()
+    f.db.rollback.assert_not_called()
+
+
+def test_schedule_department_exact_read_and_pagination(enrolled_schedule):
+    value = enrolled_schedule
+    f = value.frappe
+    f.permission_rows.remove((DEPARTMENT, "read", None, None))
+    f.meta[DEPARTMENT].access[("read", None)] = ()
+    f.meta[DEPARTMENT].permissions = [
+        {**f.meta[DEPARTMENT].permissions[0], "role": "Department Reader"},
+    ]
+    f.evidence.standard[DEPARTMENT] = f.meta[DEPARTMENT].permissions
+    for index in range(101):
+        name = f"A-hidden-{index:03d}"
+        f.documents[(PRACTITIONER, name)] = {
+            **f.documents[(PRACTITIONER, "Draft-1")], "name": name, "department": "private",
+        }
+        grant(f, PRACTITIONER, "read", doc=name)
+        grant(f, PRACTITIONER, "write", doc=name)
+    f.documents[(DEPARTMENT, "private")] = {"name": "private"}
+    assert owner_doctor_hours.lookup(value)["practitioners"] == [{"name": "Draft-1", "version": "v1"}]
+    with pytest.raises(PermissionError):
+        owner_doctor_hours.stage(value, {**BODY, "practitioner": "A-hidden-000"}, "csrf")
+    value.owner_doctor_stage_schedule.assert_not_called()
+    assert owner_doctor_hours.stage(value, BODY, "csrf")["schedule"] == "schedule-1"
+
+
+def test_target_policy_requires_exact_scope_and_create_not_write(enrolled_schedule):
+    value = enrolled_schedule
+    f = value.frappe
+    target = {"practitioner": "Draft-1", "service_unit": "Unit-1"}
+    assert staff_allowed(value, "schedule", target=target)
+    f.permission_rows.remove((UNIT, "read", "Unit-1", None))
+    assert not staff_allowed(value, "schedule", target=target)
+    grant(f, UNIT, "read", doc="Unit-1")
+    f.permission_rows.remove((SCHEDULE, "create", None, None))
+    grant(f, SCHEDULE, "write")
+    assert not staff_allowed(value, "schedule", target=target)
+
+
+@pytest.mark.parametrize("failure", [
+    "company count", "wrong epoch", "wrong sid", "csrf", "department mask", "department elevated",
+    "not writable", "no create", "no schedule read", "membership revoked", "changed ACL",
+    "locked practitioner denied", "locked unit denied", "locked department denied", "wrong unit name",
+    "sid changes during target check", "connection changes during target check",
+])
+def test_direct_schedule_denials_do_not_write(enrolled_schedule, failure):
+    value = enrolled_schedule
+    f = value.frappe
+    if failure == "company count":
+        f.db.count = lambda *args: 2
+    elif failure == "wrong epoch":
+        f.local.request.headers["X-Clinic-Session-Epoch"] = "stale"
+    elif failure == "wrong sid":
+        f.local.request.cookies["sid"] = "stale"
+    elif failure == "csrf":
+        value.csrf_token_valid = lambda _: False
+    elif failure == "department mask":
+        f.meta[PRACTITIONER].masked.add("department")
+    elif failure == "department elevated":
+        f.meta[PRACTITIONER].fields["department"].permlevel = 1
+    elif failure == "not writable":
+        f.permission_rows.remove((PRACTITIONER, "write", "Draft-1", None))
+    elif failure == "no create":
+        f.permission_rows.remove((SCHEDULE, "create", None, None))
+    elif failure == "no schedule read":
+        f.permission_rows.remove((SCHEDULE, "read", None, None))
+    elif failure == "membership revoked":
+        f.evidence.grants[f.session.user] = []
+    elif failure == "changed ACL":
+        f.evidence.custom[UNIT] = [{**f.evidence.standard[UNIT][0], "read": 0}]
+    elif failure == "wrong unit name":
+        f.documents[(UNIT, "Unit-1")]["name"] = "unit-1"
+    elif failure.endswith("during target check"):
+        has_permission = f.has_permission
+
+        def switch_context(doctype, ptype="read", doc=None, **kwargs):
+            if doctype == DEPARTMENT and getattr(doc, "name", None) == "Dept-1":
+                if failure.startswith("sid"):
+                    f.session.sid = "new-session"
+                else:
+                    f.db._conn = object()
+            return has_permission(doctype, ptype, doc, **kwargs)
+
+        f.has_permission = switch_context
+    else:
+        doctype, name, ptype = {
+            "locked practitioner denied": (PRACTITIONER, "Draft-1", "write"),
+            "locked unit denied": (UNIT, "Unit-1", "read"),
+            "locked department denied": (DEPARTMENT, "Dept-1", "read"),
+        }[failure]
+        get_doc = f.get_doc
+
+        def revoke_on_lock(dt, key, **kwargs):
+            if dt == doctype and key == name and kwargs.get("for_update"):
+                f.permission_rows.discard((dt, ptype, key, None))
+            return get_doc(dt, key, **kwargs)
+
+        f.get_doc = revoke_on_lock
+    with pytest.raises(PermissionError):
+        owner_doctor_hours.stage(value, BODY, "csrf")
+    value.owner_doctor_stage_schedule.assert_not_called()
+
+
+def test_schedule_create_requires_elevated_write_but_existing_consumer_still_needs_all_write(
+    enrolled_schedule,
+):
+    value = enrolled_schedule
+    f = value.frappe
+    meta = f.meta[SCHEDULE]
+    field = meta.fields["disabled"]
+    field.permlevel = 2
+    meta.access[("read", None)] = (0, 2)
+    meta.access[("write", None)] = (1,)
+    assert not staff_allowed(value, "schedule")
+    meta.access[("write", None)] = (2,)
+    assert staff_allowed(value, "schedule")
+    with pytest.raises(PermissionError):
+        doctor_hours.check_field_authority(f, write=True)
+    f.meta["Practitioner Service Unit Schedule"].access[("write", PRACTITIONER)] = ()
+    assert not staff_allowed(value, "schedule")
+
+
+@pytest.mark.parametrize("failure, status, code", [
+    ("stale version", 409, "STALE_VERSION"), ("wrong company", 422, "VALIDATION"),
+    ("bad slots", 422, "VALIDATION"), ("readback mismatch", 409, "WRITE_UNCERTAIN"),
+    ("native save failure", 409, "WRITE_UNCERTAIN"),
+])
+def test_schedule_preserves_conflict_and_uncertain_write_contract(enrolled_schedule, failure, status, code):
+    value = enrolled_schedule
+    f = value.frappe
+    body = BODY
+    persist = value.owner_doctor_stage_schedule.side_effect
+    if failure == "stale version":
+        body = {**BODY, "version": "stale"}
+    elif failure == "wrong company":
+        f.documents[(UNIT, "Unit-1")]["company"] = "Other"
+    elif failure == "bad slots":
+        body = {**BODY, "slots": []}
+    else:
+        def failed_write(*args):
+            result = persist(*args)
+            if failure == "native save failure":
+                raise RuntimeError("attachment save failed")
+            f.documents[(SCHEDULE, result.name)]["disabled"] = 0
+            return result
+
+        value.owner_doctor_stage_schedule.side_effect = failed_write
+    assert owner_doctor_hours.stage(value, body, "csrf") == {"code": code}
+    assert f.local.response["http_status_code"] == status
+    assert value.owner_doctor_stage_schedule.call_count == int(failure in {
+        "readback mismatch", "native save failure",
+    })
+    assert f.db.rollback.call_count == int(failure != "bad slots")
+
+
+def test_staged_schedule_requires_exact_native_read_permission(enrolled_schedule):
+    value = enrolled_schedule
+    f = value.frappe
+    f.permission_rows.remove((SCHEDULE, "read", "schedule-1", None))
+    with pytest.raises(PermissionError):
+        owner_doctor_hours.stage(value, BODY, "csrf")
+    value.owner_doctor_stage_schedule.assert_called_once()
+    f.db.rollback.assert_called_once()

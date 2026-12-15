@@ -24,12 +24,16 @@ class OwnerDoctorOnboardingTests(unittest.TestCase):
         gateway.frappe.DoesNotExistError = LookupError
         return gateway
 
-    def test_hours_use_enrolled_owner_without_feature_switches(self):
+    def test_hours_use_enrolled_native_schedule_scope_without_owner_gate(self):
         gateway = self.gateway()
-        with mock.patch.object(owner_doctor_hours.owner_doctor_access, "owner_context") as context, \
-                mock.patch.object(owner_doctor_hours.owner_doctor_access, "company", return_value="Clinic"):
-            self.assertEqual(owner_doctor_hours._gate(gateway), "Clinic")
-        context.assert_called_once_with(gateway, None, False)
+        view = types.SimpleNamespace(user="delegate@example.test")
+        with mock.patch.object(owner_doctor_hours.owner_doctor_access, "owner_context") as owner, \
+                mock.patch.object(owner_doctor_hours.owner_doctor_access, "practitioner_scope",
+                                  return_value=(view, "Clinic")) as scope, \
+                mock.patch.object(owner_doctor_hours.staff_access, "staff_allowed", return_value=True):
+            self.assertEqual(owner_doctor_hours._gate(gateway), (view, "Clinic"))
+        scope.assert_called_once_with(gateway, None, write=False)
+        owner.assert_not_called()
         gateway.setting.assert_not_called()
 
     def test_finish_and_invitation_gates_remain_default_off_without_review(self):

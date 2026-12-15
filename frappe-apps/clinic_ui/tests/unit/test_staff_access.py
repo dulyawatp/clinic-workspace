@@ -1216,7 +1216,7 @@ def test_roles_fail_before_native_reads_and_privileged_targets_reject_with_contr
     assert staff_allowed(value, "edit", target="peer@example.test", fields=("first_name",))
 
 
-def test_practitioner_draft_and_schedule_staging_use_exact_native_create_checks():
+def test_practitioner_draft_uses_exact_native_create_checks():
     value = gateway()
     for doctype, ptype in (
         ("Healthcare Practitioner", "read"),
@@ -1232,24 +1232,3 @@ def test_practitioner_draft_and_schedule_staging_use_exact_native_create_checks(
     assert staff_allowed(value, "practitioner", target="D-1")
     grant(value.frappe, "Medical Department", "read", doc="D-missing")
     assert not staff_allowed(value, "practitioner", target="D-missing")
-    practitioner = {
-        "name": "P-1", "status": "Disabled", "user_id": None,
-        "practitioner_schedules": [], "modified": "p1",
-    }
-    value.frappe.documents[("Healthcare Practitioner", "P-1")] = practitioner
-    value.frappe.documents[("Healthcare Service Unit", "U-1")] = {
-        "name": "U-1", "company": "C-1", "is_group": 0, "allow_appointments": 1,
-    }
-    for ptype in ("read", "write"):
-        grant(value.frappe, "Healthcare Practitioner", ptype, doc="P-1")
-    grant(value.frappe, "Healthcare Service Unit", "read", doc="U-1")
-    grant(value.frappe, "Practitioner Schedule", "create")
-    grant(value.frappe, "Healthcare Service Unit", "read")
-    target = {"practitioner": "P-1", "service_unit": "U-1"}
-    assert staff_allowed(value, "schedule", target=target)
-    value.frappe.permission_rows.remove(("Healthcare Service Unit", "read", "U-1", None))
-    assert not staff_allowed(value, "schedule", target=target)
-    grant(value.frappe, "Healthcare Service Unit", "read", doc="U-1")
-    value.frappe.permission_rows.remove(("Practitioner Schedule", "create", None, None))
-    grant(value.frappe, "Practitioner Schedule", "write")
-    assert not staff_allowed(value, "schedule", target=target)
