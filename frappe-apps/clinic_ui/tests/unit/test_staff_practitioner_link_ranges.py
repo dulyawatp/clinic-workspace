@@ -1,5 +1,6 @@
 """Offline tests of inverse link evidence on the active writer."""
 import pickle
+import pickletools
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -20,6 +21,21 @@ GRANT = dict(name=PERMISSION, user=EMAIL, allow=PRACTITIONER, for_value=NAME, do
              is_default=0, hide_descendants=0, apply_to_all_doctypes=1, applicable_for=None)
 CACHE = {PRACTITIONER: [dict(doc=NAME, applicable_for=None, is_default=0, hide_descendants=0)]}
 INDEX = dict(Key_name="range_index", Seq_in_index=1, Sub_part=None, Index_type="BTREE", Ignored="NO")
+# Protocol 5 for pinned Frappe _dict (__getstate__ returns self), with nested _dict.
+NATIVE_EMPTY_CACHE = (
+    b"\x80\x05\x95+\x00\x00\x00\x00\x00\x00\x00\x8c\x17frappe.types.frappedict"
+    b"\x94\x8c\x05_dict\x94\x93\x94)\x81\x94h\x03b."
+)
+NATIVE_LINK_CACHE = (
+    b"\x80\x05\x95\x98\x00\x00\x00\x00\x00\x00\x00\x8c\x17frappe.types.frappedict"
+    b"\x94\x8c\x05_dict\x94\x93\x94)\x81\x94\x8c\x17Healthcare Practitioner\x94]\x94"
+    b"h\x02)\x81\x94(\x8c\x03doc\x94\x8c\x06HP-001\x94\x8c\x0eapplicable_for\x94N"
+    b"\x8c\nis_default\x94K\x00\x8c\x10hide_descendants\x94K\x00uh\x06bash\x03b."
+)
+
+
+class _UnexpectedCacheDict(dict):
+    """Inert class; an unapproved wire global even when its mapping is empty."""
 
 
 @pytest.fixture
@@ -210,6 +226,39 @@ def test_local_cache_does_not_hide_contradictory_redis_value(evidence):
     evidence.frappe.local.cache[KEY] = {EMAIL: CACHE}
     evidence.frappe.cache.execute_command.return_value = pickle.dumps({})
     assert evidence.saved() is None
+
+
+def test_stock_frappe_cache_wire_is_accepted_without_populating_cache(evidence):
+    evidence.frappe.cache.execute_command.return_value = NATIVE_EMPTY_CACHE
+    assert evidence.empty() is True
+    evidence.linked()
+    evidence.frappe.cache.execute_command.return_value = NATIVE_LINK_CACHE
+    assert evidence.saved() == PERMISSION
+    assert evidence.frappe.local.cache == {}
+
+
+def test_other_inert_mapping_global_is_rejected(evidence):
+    evidence.frappe.cache.execute_command.return_value = pickle.dumps(_UnexpectedCacheDict(), protocol=5)
+    assert evidence.empty() is False
+
+
+@pytest.mark.parametrize("wire", [
+    b"\x80\x05}",                       # Missing STOP.
+    b"\x80\x05}.junk",                  # Bytes after STOP.
+    b"\x80\x05\x95\x06" + b"\0" * 7 + b"}.junk",  # Bytes after STOP inside FRAME.
+])
+def test_incomplete_or_trailing_cache_data_denies(evidence, wire):
+    evidence.frappe.cache.execute_command.return_value = wire
+    assert evidence.empty() is False
+
+
+def test_oversized_cache_is_rejected_before_opcode_decode(evidence, monkeypatch):
+    parse = Mock(side_effect=AssertionError("oversized cache reached opcode parser"))
+    monkeypatch.setattr(pickletools, "genops", parse)
+    # Valid serialization of an empty dict, padded with redundant MEMOIZE opcodes.
+    evidence.frappe.cache.execute_command.return_value = b"\x80\x05}" + b"\x94" * 8192 + b"."
+    assert evidence.empty() is False
+    parse.assert_not_called()
 
 
 def test_malformed_local_cache_bucket_denies(evidence):

@@ -1,8 +1,10 @@
 """Current, bounded database corroboration for native staff creation."""
 
 import pickle
+import pickletools
 import re
 from collections.abc import Mapping, MutableMapping
+from io import BytesIO
 
 from clinic_ui.core.owner_clinic_role_assignment import KNOWN_PERMISSION_FLAGS, native_permission_mapping
 from clinic_ui.core.policy import AUTOMATIC_FRAMEWORK_ROLES
@@ -1105,6 +1107,37 @@ def _practitioner_link_inverse_rows(cursor, table, column, fields, email, cap):
     return current
 
 
+class _UserPermissionCacheDict(dict):
+    def __setstate__(self, state):
+        # Pinned Frappe _dict.__getstate__ returns self; entries are already loaded.
+        if state is not self:
+            raise pickle.UnpicklingError("invalid user permission cache state")
+
+
+class _UserPermissionCacheUnpickler(pickle.Unpickler):
+    def find_class(self, module, name):
+        if (module, name) == ("frappe.types.frappedict", "_dict"):
+            return _UserPermissionCacheDict
+        raise pickle.UnpicklingError("unexpected user permission cache global")
+
+
+def _decode_practitioner_link_cache(raw):
+    # This lane expects only an empty mapping or one short permission entry.
+    if type(raw) is not bytes or len(raw) > 4096 or raw[:2] not in (b"\x80\x04", b"\x80\x05"):
+        raise ValueError("invalid user permission cache payload")
+    # Limit to the stock container/scalar wire operations and _dict construction.
+    # No REDUCE, extension registry lookup, persistent ID or external buffers.
+    allowed = {
+        "PROTO", "FRAME", "MEMOIZE", "BINGET", "SHORT_BINUNICODE", "BINUNICODE", "NONE", "BININT1",
+        "EMPTY_TUPLE", "EMPTY_DICT", "EMPTY_LIST", "MARK", "SETITEM", "SETITEMS", "APPEND",
+        "STACK_GLOBAL", "NEWOBJ", "BUILD", "STOP",
+    }
+    for opcode, _, position in pickletools.genops(raw):
+        if opcode.name not in allowed or (opcode.name == "STOP" and position != len(raw) - 1):
+            raise ValueError("invalid user permission cache opcode")
+    return _UserPermissionCacheUnpickler(BytesIO(raw), fix_imports=False).load()
+
+
 def _practitioner_link_cache_matches(frappe, email, practitioner):
     # Native hget memoizes in frappe.local.cache; native get_user_permissions
     # can also populate Redis from this writer's uncommitted view.
@@ -1116,7 +1149,7 @@ def _practitioner_link_cache_matches(frappe, email, practitioner):
     observed = [local[email]] if email in local else []
     raw = cache.execute_command("HGET", key, email)
     if raw is not None:
-        observed.append(pickle.loads(raw))  # Same trusted site cache encoding as native hget.
+        observed.append(_decode_practitioner_link_cache(raw))
     for cached in observed:
         if not isinstance(cached, Mapping):
             return False
