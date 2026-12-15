@@ -124,17 +124,23 @@ COMPANY_INDEXES = [_index("PRIMARY", "name", 1)]
 
 
 def _with_table_fields(meta):
-    """Fake the native ``Meta.get_table_fields(include_computed=...)`` API."""
+    """Fake the native ``Meta.get_table_fields(include_computed=...)`` API.
+
+    Pinned ``meta.py:244-245,525-528`` hides virtual (computed) tables unless
+    ``include_computed`` is set, so the fake must hide them too.
+    """
     def get_table_fields(include_computed=False):
         values = meta.fields.values() if isinstance(meta.fields, dict) else meta.fields
         children = []
         for field in values:
             if isinstance(field, tuple):
-                fieldtype, options = field
+                fieldtype, options, virtual = field[0], field[1], 0
             else:
                 fieldtype, options = getattr(field, "fieldtype", None), getattr(field, "options", None)
-            if fieldtype == "Table":
-                children.append(SimpleNamespace(options=options))
+                virtual = getattr(field, "is_virtual", 0)
+            if fieldtype != "Table" or (virtual and not include_computed):
+                continue
+            children.append(SimpleNamespace(options=options))
         return children
 
     meta.get_table_fields = get_table_fields
@@ -1071,3 +1077,31 @@ def test_schedule_fence_rejects_equal_root_expansion_drift(enrolled_schedule):
     assert ranges
     for sql in ranges:
         assert "`lft` > %s AND `lft` < %s" in sql
+
+
+def test_schedule_fence_detects_computed_only_child_link(enrolled_schedule):
+    value = enrolled_schedule
+    f = value.frappe
+    f.meta[SCHEDULE].fields["computed_slots"] = SimpleNamespace(
+        fieldname="computed_slots", fieldtype="Table", options="Computed Slot Extension",
+        permlevel=0, read_only=False, is_virtual=1,
+    )
+    f.meta["Computed Slot Extension"] = _with_table_fields(Meta({
+        "computed_location": SimpleNamespace(
+            fieldname="computed_location", fieldtype="Link", options="Computed Location",
+            permlevel=0, read_only=False,
+        ),
+    }, {("read", "Practitioner Schedule"): (0,)}))
+    assert "Computed Slot Extension" not in [
+        field.options for field in f.meta[SCHEDULE].get_table_fields()
+    ]
+    assert "Computed Slot Extension" in [
+        field.options for field in f.meta[SCHEDULE].get_table_fields(include_computed=True)
+    ]
+    assert owner_doctor_hours.stage(value, BODY, "csrf")["schedule"] == "schedule-1"
+    f.cached_user_permissions = _cached_key("Computed Location", "loc-9")
+    with pytest.raises(PermissionError):
+        owner_doctor_hours.stage(value, BODY, "csrf")
+    value.owner_doctor_stage_schedule.assert_called_once()
+    f.db.rollback.assert_called_once_with()
+    assert f.inserts == []
