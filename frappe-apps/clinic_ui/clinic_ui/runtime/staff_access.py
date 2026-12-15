@@ -176,7 +176,7 @@ def role_edit_choices(gateway, role_map):
         and not any(role in role_map.get(code, ()) for code in ("MGR", "ADM"))
     )
     try:
-        return choices if choices and gateway._staff_directory_roles_safe(choices) else None
+        return choices if choices and gateway.staff_role_edit_effects_safe(choices) else None
     except OverflowError:
         return None
 

@@ -121,6 +121,8 @@ class FakeFrappe:
 
     def _get_value(self, doctype, name, fields, *, as_dict=False, cache=True, **kwargs):
         row = self.accounts.get(name) if doctype == "User" else self.documents.get((doctype, name))
+        if doctype == "DocType" and name in self.meta:
+            row = {"name": name, "istable": self.meta[name].istable}
         if as_dict:
             return dict(row) if row else None
         if isinstance(fields, (list, tuple)):
@@ -205,6 +207,7 @@ class CurrentStaffEvidence:
         self.user_permission_snapshot = []
         self.user_permission_current = []
         self.permission_types = list(frappe.permission_types)
+        self.doctype_tables = {name: meta.istable for name, meta in frappe.meta.items()}
         self.share_snapshot = {}
         self.share_current = {}
 
@@ -251,6 +254,9 @@ class CurrentStaffEvidence:
                     self.rows = self.user_permission_snapshot
             elif table == "tabPermission Type":
                 self.rows = self.permission_types
+            elif table == "tabDocType":
+                name = params[0]
+                self.rows = [{"name": name, "istable": self.doctype_tables[name]}]
             elif table == "tabDocShare":
                 shares = self.share_current if "LOCK IN SHARE MODE" in sql else self.share_snapshot
                 self.rows = shares.get(tuple(params[1:]), [])
@@ -618,6 +624,8 @@ def enrolled_role_edit(delegated_create, monkeypatch):
     value, eligible = delegated_create
     enroll_create(value, monkeypatch)
     f = value.frappe
+    for parent in staff_creation_freshness.STAFF_ADMIN_PARENTS:
+        f.meta.setdefault(parent, Meta({}, {}, istable=int(parent in {"Installed Application", "DocPerm", "Custom DocPerm"})))
     value._site_config.update({
         "clinic_ui_owner_role_edit_enabled": True,
         "clinic_ui_owner_role_edit_site": value.site,
@@ -811,18 +819,45 @@ def test_generic_roles_rejects_unsafe_catalog_entries(enrolled_role_edit, candid
     ("Clinic Cashier", "DocType", "create"),
     ("Clinic Cashier", "Installed Application", "set_user_permissions"),
 ])
-def test_generic_role_rpcs_deny_protected_native_effects(enrolled_role_edit, role, parent, flag):
+@pytest.mark.parametrize("source", ["snapshot", "native"])
+def test_generic_role_rpcs_deny_protected_native_effects(enrolled_role_edit, role, parent, flag, source):
     value, _, events, body = enrolled_role_edit
-    permissions = value.frappe.permissions
-    existing = permissions.get_all_perms
-    permissions.get_all_perms = lambda name: (
-        [{"role": name, "parent": parent, flag: 1}] if name == role else existing(name)
-    )
+    f = value.frappe
+    row = {"role": role, "parent": parent, flag: 1}
+    if source == "native":
+        class NativePermission:
+            def as_dict(self):
+                return row
+
+        f.meta[parent].permissions.append(NativePermission())
+    else:
+        existing = f.permissions.get_all_perms
+        f.permissions.get_all_perms = lambda name: [row] if name == role else existing(name)
     with pytest.raises(PermissionError):
         owner_staff.role_options(value, body["userId"])
     with pytest.raises(PermissionError):
         owner_staff.update_roles(value, body, "csrf")
     assert "save" not in events and "commit" not in events
+
+
+@pytest.mark.parametrize("parent", ["DocType", "Module Def", "Installed Application", "Workspace"])
+def test_generic_role_rpcs_check_custom_permission_overlay_support(enrolled_role_edit, parent):
+    value, _, events, body = enrolled_role_edit
+    f = value.frappe
+    f.db.exists = lambda doctype, filters: doctype == "Custom DocPerm" and filters == {"parent": parent}
+    # Discovery's effective role rows and current cache can both miss the
+    # standard grant if the overlay model is wrong.
+    if parent == "Workspace":
+        assert owner_staff.role_options(value, body["userId"])["choices"]
+        assert owner_staff.update_roles(value, body, "csrf")["afterRoles"] == [
+            "Clinic Cashier", "Clinic Reception",
+        ]
+    else:
+        with pytest.raises(PermissionError):
+            owner_staff.role_options(value, body["userId"])
+        with pytest.raises(PermissionError):
+            owner_staff.update_roles(value, body, "csrf")
+        assert "save" not in events and "commit" not in events
 
 
 def enable_user_impersonation(frappe):
@@ -933,6 +968,9 @@ def test_generic_roles_rechecks_current_evidence_before_save(enrolled_role_edit,
     "locked impersonation malformed", "locked impersonation definition drift",
     "candidate workspace drift", "observed admin drift", "standard masked by override",
     "valid role share", "revoked candidate share", "revoked observed share", "role owner drift",
+    "native candidate workspace", "native observed user",
+    "exempt doctype overlay", "exempt module overlay", "exempt table overlay",
+    "stale table shape",
 ])
 def test_generic_roles_writer_corroborates_current_acl_actor_and_target(enrolled_role_edit, drift, monkeypatch):
     value, _, events, body = enrolled_role_edit
@@ -1006,7 +1044,33 @@ def test_generic_roles_writer_corroborates_current_acl_actor_and_target(enrolled
                                 for row in writer.permission_types
                             ),
                         })
-    if drift == "actor":
+    if drift in ("native candidate workspace", "native observed user"):
+        parent, role = (
+            ("Workspace", "Clinic Reception") if drift == "native candidate workspace" else ("User", "Clinic Cashier")
+        )
+        # The snapshot/native permission check before the writer can still
+        # pass; the locked guard must independently check the later native view.
+        original_guard = staff_creation_freshness.staff_role_edit_current
+        def drift_before_writer(*args, **kwargs):
+            f.meta[parent].permissions.append({
+                "parent": parent, "role": role, "permlevel": 0, "write": 1,
+            })
+            allowed = original_guard(*args, **kwargs)
+            assert allowed is False
+            return allowed
+        monkeypatch.setattr(staff_creation_freshness, "staff_role_edit_current", drift_before_writer)
+    elif drift in ("exempt doctype overlay", "exempt module overlay", "exempt table overlay", "stale table shape"):
+        parent, role = {
+            "exempt doctype overlay": ("DocType", "Clinic Reception"),
+            "exempt module overlay": ("Module Def", "Clinic Cashier"),
+            "exempt table overlay": ("Installed Application", "Clinic Reception"),
+            "stale table shape": ("Workspace", "Clinic Cashier"),
+        }[drift]
+        writer.standard[parent] = [{"parent": parent, "role": role, "write": 1}]
+        writer.custom[parent] = [{"parent": parent, "role": "Other Clerk"}]
+        if drift == "stale table shape":
+            writer.doctype_tables[parent] = 1
+    elif drift == "actor":
         writer.grants[actor] = []
     elif drift == "acl":
         writer.standard["User"][1]["write"] = 0

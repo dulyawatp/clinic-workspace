@@ -29,6 +29,12 @@ STAFF_ADMIN_PARENTS = _PROTECTED_PARENTS | {
     "Custom Sidebar", "Custom Workspace", "Custom HTML Block",
 }
 STAFF_ADMIN_RIGHTS = frozenset((*_MUTATIONS, "import", "set_user_permissions"))
+# Stock Meta.process skips special doctypes; Meta.set_custom_permissions
+# separately skips the remaining exemptions and all child tables.
+_NO_CUSTOM_OVERLAY = {
+    "DocType", "DocField", "DocPerm", "Custom DocPerm", "Module Def",
+    "DocType Action", "DocType Link", "DocType State",
+}
 _ACL_FLAGS = ("if_owner", "read", "create", "write", "mask", "select")
 _PERMISSION_TYPE_FIELDS = ("name", "doc_type", "perm_type", "docstatus")
 _STOCK_IMPERSONATE = (("user_impersonate", "User", "impersonate", 0),)
@@ -212,6 +218,44 @@ def _native_candidate_impersonation_safe(frappe, candidates, *, defined):
     )
 
 
+def _native_admin_effects_safe(meta, roles):
+    for item in meta.permissions:
+        row = native_permission_mapping(item)
+        if row["role"] in roles and any(
+            type(flag := row.get(right, 0)) not in (int, bool) or flag != 0
+            for right in STAFF_ADMIN_RIGHTS
+        ):
+            return False
+    return True
+
+
+def _supports_custom_overlay(frappe, parent, meta):
+    flags = getattr(frappe, "flags", None)
+    return (
+        parent not in _NO_CUSTOM_OVERLAY
+        and type(meta.istable) in (int, bool) and meta.istable == 0
+        and not getattr(flags, "in_patch", False) and not getattr(flags, "in_install", False)
+    )
+
+
+def staff_role_edit_native_effects_safe(frappe, roles):
+    """Check protected native Meta, not just the raw get_all_perms overlay."""
+    try:
+        for parent in sorted(STAFF_ADMIN_PARENTS):
+            meta = frappe.get_meta(parent)
+            if not _native_admin_effects_safe(meta, roles):
+                return False
+            if frappe.db.exists("Custom DocPerm", {"parent": parent}):
+                if not _supports_custom_overlay(frappe, parent, meta):
+                    return False
+                istable = frappe.db.get_value("DocType", parent, "istable", cache=False)
+                if type(istable) not in (int, bool) or istable != 0:
+                    return False
+        return True
+    except Exception:
+        return False
+
+
 def staff_role_catalog_impersonation_safe(frappe, candidates, *, snapshot=None):
     """Refuse unsafe candidate grants in both snapshot rows and native metadata."""
     try:
@@ -262,6 +306,7 @@ def _lock_evidence(frappe, connection, actor, native_roles, assigned, tables, *,
             _quoted(flag) for flag in sorted(set(_ACL_FLAGS) | set(_MUTATIONS))
         )
         acl = {}
+        doctype_index = None
         protected = STAFF_ADMIN_PARENTS if edit else _PROTECTED_PARENTS
         for parent in sorted(_ACL_PARENTS | protected):
             if parent == "User" or (edit and parent in protected):
@@ -282,8 +327,22 @@ def _lock_evidence(frappe, connection, actor, native_roles, assigned, tables, *,
                 for row in (*base, *override)
             ):
                 return None
+            if edit and parent in protected:
+                meta = frappe.get_meta(parent)
+                if not _native_admin_effects_safe(meta, candidates):
+                    return None
+                if override:
+                    if not _supports_custom_overlay(frappe, parent, meta):
+                        return None
+                    doctype_index = doctype_index or _lock_index(cursor, "tabDocType", "name")
+                    cursor.execute(
+                        f"SELECT name, istable FROM `tabDocType` FORCE INDEX ({doctype_index}) "
+                        "WHERE name = %s LOCK IN SHARE MODE", (parent,),
+                    )
+                    if _fetch_dicts(cursor) != [{"name": parent, "istable": 0}]:
+                        return None
             # Any Custom DocPerm for a parent replaces that whole set, even
-            # when none of its rows are for the candidates.
+            # when none of its rows are for the candidates, on supported Meta.
             effective = override or [row for row in base if
                                      (row["parenttype"], row["parentfield"]) == ("DocType", "permissions")]
             screened = [row for row in effective if row["requested"]]

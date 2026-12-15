@@ -12197,9 +12197,17 @@ class Gateway(OwnerAssignmentGatewayMixin):
             raise ValueError("unsupported role state")
         return doc, roles
 
+    def staff_role_edit_effects_safe(self, roles):
+        from clinic_ui.runtime.staff_creation_freshness import staff_role_edit_native_effects_safe
+
+        return (
+            staff_role_edit_native_effects_safe(self.frappe, roles)
+            and self._staff_directory_roles_safe(roles)
+        )
+
     def staff_role_edit_target(self, user, actor, role_map, *, lock=False):
         doc, roles = self.owner_role_target(user, actor, role_map, lock=lock)
-        if not self._staff_directory_roles_safe(roles):
+        if not self.staff_role_edit_effects_safe(roles):
             raise ValueError("protected target role effects")
         return doc, roles
 
