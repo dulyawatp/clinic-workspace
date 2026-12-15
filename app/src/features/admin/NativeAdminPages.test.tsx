@@ -6,6 +6,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { RequireSession } from "../../app/guards";
 import { ROUTES } from "../../app/routes";
 import type { CapabilityMap } from "../../domain/capability";
+import type { StaffAction } from "../../domain/session";
 import { LOCALE_KEY } from "../../i18n/locale-storage";
 import { server } from "../../test/msw/server";
 import { NATIVE_BOOTSTRAP, nativeSession } from "../../test/network-spy";
@@ -29,8 +30,8 @@ afterEach(() => {
   localStorage.removeItem(LOCALE_KEY);
 });
 
-function open(page: ReactElement, path: string, caps: CapabilityMap = {}) {
-  server.use(http.get(NATIVE_BOOTSTRAP, () => nativeSession("ADM", caps)));
+function open(page: ReactElement, path: string, caps: CapabilityMap = {}, staffActions?: StaffAction[]) {
+  server.use(http.get(NATIVE_BOOTSTRAP, () => nativeSession("ADM", caps, staffActions)));
   const warehouseRead = path.split("?")[0] === ROUTES.adminSettings;
   if (warehouseRead) {
     server.use(http.get("/api/resource/Warehouse", () => HttpResponse.json({ data: [] })));
@@ -49,6 +50,13 @@ function open(page: ReactElement, path: string, caps: CapabilityMap = {}) {
     ]);
   };
 }
+
+it("distinguishes shared staff and legacy user setup in the Admin workspace", async () => {
+  const expectRequests = open(<AdminHomePage />, ROUTES.admin, {}, ["create"]);
+  expect(await screen.findByRole("link", { name: "Staff & roles" })).toHaveAttribute("href", ROUTES.ownerStaff);
+  expect(screen.getByRole("link", { name: "User setup" })).toHaveAttribute("href", ROUTES.adminUsers);
+  expectRequests();
+});
 
 async function expectNoSampleData(title: string, warehouseRead = false) {
   expect(

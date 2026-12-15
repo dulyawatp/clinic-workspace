@@ -33,19 +33,26 @@ const available = {
   schedules: [{ name: schedule }], serviceUnits: [{ name: unit }],
 };
 
-// Keep Finish strictly offline. The bulk suite has occasionally let this
-// relative write bypass the network interceptor and reach localhost instead.
-// Reads still use MSW; inspect the real write's fetch arguments and body here.
-function serveFinish(respond: (request: Request) => Response | Promise<Response>) {
+// Keep the profile reload and Finish strictly offline. Bulk runs have
+// intermittently missed these relative requests at the MSW boundary.
+// Other reads still use MSW, and the real Finish fetch arguments are checked.
+function serveDoctorFetch(finish?: (request: Request) => Response | Promise<Response>) {
   const fetch = globalThis.fetch;
   vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
     const url = new URL(String(input), api);
+    if (url.href === `${api}.owner_doctor_profile.lookup`) {
+      expect(init?.method).toBe("GET");
+      return HttpResponse.json({
+        message: { departments: [], practitioners: [{ name: practitioner, displayName: "Ari Test", version }] },
+      });
+    }
     if (url.href !== `${finishApi}.finish`) return fetch(input, init);
     const request = new Request(url, init);
     expect(request.method).toBe("POST");
     expect(request.headers.get("X-Frappe-CSRF-Token")).toBe("test-csrf");
     expect(request.credentials).toBe("same-origin");
-    return respond(request);
+    if (!finish) throw new Error("Unexpected Finish request");
+    return finish(request);
   });
 }
 
@@ -67,19 +74,20 @@ async function pickSchedule() {
   return reviewButton;
 }
 
-async function openDoctor() {
-  server.use(
-    http.get(`${api}.owner_doctor_profile.lookup`, () => HttpResponse.json({
-      message: { departments: [], practitioners: [{ name: practitioner, displayName: "Ari Test", version }] },
-    })),
-    http.get(`${api}.owner_doctor_hours.lookup`, () => new HttpResponse(null, { status: 404 })),
-  );
+async function openDoctor(finish?: Parameters<typeof serveDoctorFetch>[0]) {
+  serveDoctorFetch(finish);
+  server.use(http.get(`${api}.owner_doctor_hours.lookup`, () => new HttpResponse(null, { status: 404 })));
   const onFinished = vi.fn();
   render(<LocaleProvider initial="en"><AddDoctor mayDraft maySchedule onFinished={onFinished} /></LocaleProvider>);
+  await selectDraft();
+  return onFinished;
+}
+
+async function selectDraft() {
+  await waitFor(() => expect(get("owner-doctor-start")).toHaveAttribute("aria-disabled", "false"));
   fireEvent.click(await find("owner-doctor-start"));
   fireEvent.change(get("owner-doctor-existing"), { target: { value: practitioner } });
   fireEvent.click(get("owner-doctor-continue"));
-  return onFinished;
 }
 
 it("requires both deliberate choices and reviews preserved native hours before sending reuse Finish", async () => {
@@ -104,7 +112,7 @@ it("requires both deliberate choices and reviews preserved native hours before s
       return HttpResponse.json({ message: { status: "not_queued" } });
     }),
   );
-  serveFinish(async (request) => {
+  const onFinished = await openDoctor(async (request) => {
     write(await request.json());
     return write.mock.calls.length === 1
       ? HttpResponse.json({ message: { code: "STALE_VERSION" } }, { status: 409 })
@@ -112,7 +120,6 @@ it("requires both deliberate choices and reviews preserved native hours before s
         message: { practitioner, userId: "ari@example.test", schedule, serviceUnit: unit, slots: nativeSlots, enabled: true },
       });
   });
-  const onFinished = await openDoctor();
   const reviewButton = await pickSchedule();
   expect(read).not.toHaveBeenCalled();
   fireEvent.click(reviewButton);
@@ -133,10 +140,7 @@ it("requires both deliberate choices and reviews preserved native hours before s
     slotDigest: digest, email: "ari@example.test", mode: "reuse", serviceUnit: unit,
   });
   fireEvent.click(get("owner-doctor-close"));
-  fireEvent.click(await find("owner-doctor-start"));
-  await waitFor(() => expect(get("owner-doctor-existing")).toBeEnabled());
-  fireEvent.change(get("owner-doctor-existing"), { target: { value: practitioner } });
-  fireEvent.click(get("owner-doctor-continue"));
+  await selectDraft();
   fireEvent.click(await find("owner-doctor-finish-check"));
   expect(await find("owner-doctor-reuse-warning")).toBeVisible();
   expect(read).toHaveBeenLastCalledWith({ practitioner, schedule, service_unit: unit });
@@ -196,11 +200,10 @@ it("keeps uncertain reuse Finish locked across close and reopen even when schedu
       return HttpResponse.json({ message: { ...review, mode: "reuse", slots: nativeSlots } });
     }),
   );
-  serveFinish(() => {
+  const onFinished = await openDoctor(() => {
     write();
     throw new TypeError("Simulated lost Finish response");
   });
-  const onFinished = await openDoctor();
   fireEvent.click(await pickSchedule());
   expect(await find("owner-doctor-reuse-warning")).toBeVisible();
   fireEvent.change(get("owner-doctor-finish-email"), { target: { value: "ari@example.test" } });
@@ -215,10 +218,7 @@ it("keeps uncertain reuse Finish locked across close and reopen even when schedu
   }
   await expectLocked();
   fireEvent.click(get("owner-doctor-close"));
-  fireEvent.click(await find("owner-doctor-start"));
-  await waitFor(() => expect(get("owner-doctor-existing")).toBeEnabled());
-  fireEvent.change(get("owner-doctor-existing"), { target: { value: practitioner } });
-  fireEvent.click(get("owner-doctor-continue"));
+  await selectDraft();
   await expectLocked();
   expect(read).toHaveBeenCalledTimes(1);
   expect(privateReview).not.toHaveBeenCalled();
@@ -238,11 +238,10 @@ it("keeps the private review and payload unchanged when opening a saved private 
       return HttpResponse.json({ message: available });
     }),
   );
-  serveFinish(async (request) => {
+  await openDoctor(async (request) => {
     write(await request.json());
     return new HttpResponse(null, { status: 422 });
   });
-  await openDoctor();
   expect(await find("owner-doctor-reviewed-hours")).toBeVisible();
   expect(query("owner-doctor-reuse-start")).not.toBeInTheDocument();
   expect(reuseOptions).not.toHaveBeenCalled();

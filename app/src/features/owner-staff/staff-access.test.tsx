@@ -1,4 +1,4 @@
-import { fireEvent, screen } from "@testing-library/react";
+import { fireEvent, screen, waitFor } from "@testing-library/react";
 import { http, HttpResponse } from "msw";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { RequireSession } from "../../app/guards";
@@ -10,6 +10,7 @@ import { server } from "../../test/msw/server";
 import { NATIVE_BOOTSTRAP } from "../../test/network-spy";
 import { renderWithFixtures } from "../../test/render";
 import { installViewport } from "../../test/setup";
+import { frappeRequest } from "../../transport/native/frappe";
 import { AdminUsersPage } from "../admin/AdminUsersPage";
 import { AppShell } from "../shell/AppShell";
 import { OwnerStaffRoute } from "./OwnerStaffPage";
@@ -24,12 +25,18 @@ const get = screen.getByTestId;
 const find = screen.findByTestId;
 const query = screen.queryByTestId;
 
-function serve(role: RoleCode, staffActions?: unknown, userId = "actor@example.test") {
+function serve(
+  role: RoleCode | null,
+  staffActions?: unknown,
+  userId = "actor@example.test",
+  eligibleWorkspaces = roles,
+  sessionEpoch = "same-epoch",
+) {
   return HttpResponse.json({ message: {
-    mode: "live", sessionEpoch: "same-epoch", csrfToken: "native-csrf",
-    user: { id: userId, displayName: userId, roles: [role] },
-    eligibleWorkspaces: roles,
-    capabilities: { "write.owner.staff": "enabled" },
+    mode: "live", sessionEpoch, csrfToken: "native-csrf",
+    user: { id: userId, displayName: userId, roles: role ? [role] : [] },
+    eligibleWorkspaces,
+    capabilities: role ? { "write.owner.staff": "enabled" } : {},
     staffActions,
   } });
 }
@@ -51,6 +58,10 @@ function StaffUnderTest() {
   return (
     <AppShell>
       <button onClick={() => void refresh()}>Refresh session</button>
+      <label>Unrelated draft<input /></label>
+      <button onClick={() => void frappeRequest("clinic_ui.api.test_permission").catch(() => {})}>
+        Check unrelated permission
+      </button>
       <OwnerStaffRoute />
     </AppShell>
   );
@@ -58,6 +69,10 @@ function StaffUnderTest() {
 
 function mount(role: RoleCode, staffActions?: unknown) {
   server.use(http.get(NATIVE_BOOTSTRAP, () => serve(role, staffActions)));
+  return mountStaff(role);
+}
+
+function mountStaff(role: RoleCode) {
   return renderWithFixtures(<RequireSession><StaffUnderTest /></RequireSession>, {
     role, path: ROUTES.ownerStaff,
   });
@@ -104,6 +119,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.restoreAllMocks();
   vi.unstubAllEnvs();
   localStorage.removeItem(LOCALE_KEY);
   sessionStorage.clear();
@@ -180,6 +196,48 @@ it("shows unavailable doctor setup without opening a draft form after a denied l
   expect(listRequests).toHaveLength(0);
 });
 
+it("opens an existing doctor draft without promising or looking up working hours", async () => {
+  const finishOptions = vi.fn(() => new HttpResponse(null, { status: 404 }));
+  const reuseOptions = vi.fn(() => new HttpResponse(null, { status: 404 }));
+  server.use(
+    http.get(`${api}.owner_doctor_finish.options`, finishOptions),
+    http.get(`${api}.owner_doctor_finish.reuse_options`, reuseOptions),
+  );
+  mount("NUR", ["practitioner"]);
+  fireEvent.click(await find("owner-doctor-start"));
+  fireEvent.change(get("owner-doctor-existing"), { target: { value: "HP-1" } });
+  const open = get("owner-doctor-continue");
+  expect(open).toHaveAccessibleName("Open draft");
+  fireEvent.click(open);
+  expect(await find("owner-doctor-profile-summary")).toHaveTextContent("Draft doctor");
+  await waitFor(() => expect(reuseOptions).toHaveBeenCalledTimes(1));
+  expect(finishOptions).toHaveBeenCalledTimes(1);
+  expect(otherRequests).toEqual(["practitioner"]);
+  expect(query("owner-hours-form")).not.toBeInTheDocument();
+  expect(query("owner-doctor-finish")).not.toBeInTheDocument();
+});
+
+it("saves a new practitioner-only doctor draft without staging hours or checking completion", async () => {
+  const complete = vi.fn(() => new HttpResponse(null, { status: 404 }));
+  server.use(
+    http.post(`${api}.owner_doctor_profile.create`, () => HttpResponse.json({
+      message: { name: "HP-2", displayName: "New doctor draft", version: "v2" },
+    })),
+    http.get(`${api}.owner_doctor_finish.options`, complete),
+    http.get(`${api}.owner_doctor_finish.reuse_options`, complete),
+  );
+  mount("NUR", ["practitioner"]);
+  fireEvent.click(await find("owner-doctor-start"));
+  fireEvent.click(get("owner-doctor-new-mode"));
+  fireEvent.change(get("owner-doctor-first-name"), { target: { value: "New" } });
+  fireEvent.change(get("owner-doctor-department"), { target: { value: "DEP" } });
+  fireEvent.submit(get("owner-doctor-create-form"));
+  expect(await find("owner-doctor-profile-summary")).toHaveTextContent("New doctor draft");
+  expect(otherRequests).toEqual(["practitioner"]);
+  expect(complete).not.toHaveBeenCalled();
+  expect(query("owner-doctor-finish")).not.toBeInTheDocument();
+});
+
 it("clears a pending reviewed write and previous rows when the actor changes even at the same epoch", async () => {
   server.use(http.post(`${staffApi}.confirm_role_assignment`, () => HttpResponse.error()));
   mount("ADM", ["list", "roles"]);
@@ -218,6 +276,74 @@ it.each([
   expect(screen.queryByRole("checkbox", { name: "Clinic Receptionist" })).not.toBeInTheDocument();
   expect(listRequests).toHaveLength(1);
   expect(reviewedTargets).toHaveLength(1);
+});
+
+it.each([
+  ["single workspace on focus", false, "focus"],
+  ["negotiated workspace on 403", true, "403"],
+] as const)("clears staff records and review without unmounting unrelated work: %s", async (_, multiple, trigger) => {
+  let actions = ["list", "roles"];
+  const bootstrapWorkspaces: (string | null)[] = [];
+  const denied = vi.fn(() => new HttpResponse(null, { status: 403 }));
+  const eligible: RoleCode[] = multiple ? ["ADM", "REC"] : ["ADM"];
+  if (multiple) sessionStorage.setItem("clinic.workspace", "same-epoch:ADM");
+  server.use(
+    http.get(NATIVE_BOOTSTRAP, ({ request }) => {
+      const workspace = new URL(request.url).searchParams.get("workspace");
+      bootstrapWorkspaces.push(workspace);
+      return multiple && !workspace ? serve(null, [], undefined, eligible) : serve("ADM", actions, undefined, eligible);
+    }),
+    http.get(`${api}.test_permission`, denied),
+  );
+  mountStaff("ADM");
+  expect(await find("owner-staff-list")).toBeVisible();
+  fireEvent.click(get("owner-staff-edit-roles"));
+  expect(await screen.findByRole("checkbox", { name: "Clinic Receptionist" })).toBeVisible();
+  fireEvent.click(get("owner-staff-role-review"));
+  const draft = screen.getByRole("textbox", { name: "Unrelated draft" });
+  fireEvent.change(draft, { target: { value: "Keep this entry" } });
+  expect(draft).toHaveValue("Keep this entry");
+  actions = ["create"];
+  if (trigger === "focus") {
+    vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+    fireEvent.focus(window);
+  } else {
+    fireEvent.click(screen.getByRole("button", { name: "Check unrelated permission" }));
+  }
+  expect(await find("owner-staff-add-form")).toBeVisible();
+  expect(query("owner-staff-list")).not.toBeInTheDocument();
+  expect(query("owner-staff-role-editor")).not.toBeInTheDocument();
+  expect(screen.getByRole("textbox", { name: "Unrelated draft" })).toBe(draft);
+  expect(draft).toHaveValue("Keep this entry");
+  expect(bootstrapWorkspaces).toEqual(multiple ? [null, "ADM", null, "ADM"] : [null, null]);
+  expect(denied).toHaveBeenCalledTimes(trigger === "403" ? 1 : 0);
+  expect(listRequests).toHaveLength(1);
+  expect(reviewedTargets).toEqual(["old@example.test"]);
+});
+
+it("drops previous rows and unresolved review after an epoch-only replacement is detected on focus", async () => {
+  const writes = vi.fn(() => HttpResponse.error());
+  server.use(http.post(`${staffApi}.confirm_role_assignment`, writes));
+  mount("ADM", ["list", "roles"]);
+  expect(await find("owner-staff-list")).toBeVisible();
+  fireEvent.click(get("owner-staff-edit-roles"));
+  fireEvent.click(await screen.findByRole("checkbox", { name: "Clinic Receptionist" }));
+  fireEvent.click(get("owner-staff-role-review"));
+  fireEvent.click(get("owner-staff-role-save"));
+  expect(await find("owner-staff-role-reconcile")).toBeVisible();
+  server.use(
+    http.get(NATIVE_BOOTSTRAP, () => serve("ADM", ["list", "roles"], undefined, roles, "changed-epoch")),
+    http.get(`${staffApi}.list_staff`, () => list([])),
+  );
+  vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+  fireEvent.focus(window);
+  const retry = await screen.findByRole("button", { name: "Retry session check" });
+  expect(query("owner-staff-list")).not.toBeInTheDocument();
+  expect(query("owner-staff-role-reconcile")).not.toBeInTheDocument();
+  fireEvent.click(retry);
+  expect(await find("owner-staff-empty")).toBeVisible();
+  expect(query("owner-staff-role-reconcile")).not.toBeInTheDocument();
+  expect(writes).toHaveBeenCalledTimes(1);
 });
 
 it("does not enumerate staff or issue a role review without a directory target", async () => {

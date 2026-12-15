@@ -262,9 +262,9 @@ export async function fetchNativeSession(workspace?: RoleCode): Promise<SessionD
   return fetchValidatedNativeSession(false, workspace);
 }
 
-/** Revocation check only: never picks a workspace or replaces CSRF state. */
-export async function inspectNativeSession(): Promise<SessionDTO | null> {
-  return (await loadBootstrap())?.session ?? null;
+/** Read-only revocation check; may inspect the already selected workspace. */
+export async function inspectNativeSession(workspace?: RoleCode): Promise<SessionDTO | null> {
+  return (await loadBootstrap(workspace))?.session ?? null;
 }
 
 async function fetchValidatedNativeSession(requireClinicIdentity: boolean, workspace?: RoleCode): Promise<SessionDTO | null> {

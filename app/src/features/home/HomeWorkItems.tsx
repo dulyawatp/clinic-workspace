@@ -22,7 +22,7 @@ export function HomeWorkItems() {
   const query = useWorkItems();
   const { marks, markRead, dismiss } = useWorkItemMarks(session?.user.id);
   const destinations = new Set(
-    navFor(session?.user.roles ?? [], caps).map((item) => item.routeKey),
+    navFor(session?.user.roles ?? [], caps, session).map((item) => item.routeKey),
   );
 
   const visible = (query.data?.items ?? []).filter((item) => {

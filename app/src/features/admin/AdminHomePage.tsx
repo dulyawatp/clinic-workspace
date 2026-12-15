@@ -1,6 +1,7 @@
 import { useTranslation } from "react-i18next";
 import { Link } from "react-router-dom";
 import { ROUTES } from "../../app/routes";
+import { useSession } from "../../app/SessionProvider";
 import {
   Badge,
   Card,
@@ -19,6 +20,7 @@ import {
   systemChecks,
 } from "../operations/system-gates";
 import { OpsNote, SourceNote } from "../operations/ops-ui";
+import { canViewOwnerStaff } from "../owner-staff/access";
 import { NativeAdminPage } from "./NativeAdminPage";
 
 export function AdminHomePage() {
@@ -34,6 +36,11 @@ const ADMIN_LINKS = [
 
 function NativeAdminHome() {
   const { t } = useTranslation();
+  const { session } = useSession();
+  const showStaff = session && canViewOwnerStaff(session);
+  const links = showStaff
+    ? [{ to: ROUTES.ownerStaff, label: "nav.staff", icon: "users" } as const, ...ADMIN_LINKS]
+    : ADMIN_LINKS;
 
   return (
     <NativeAdminPage
@@ -42,12 +49,12 @@ function NativeAdminHome() {
       unavailableTitle="ops.v3.a41c7bdd18"
     >
       <nav className="pc-tilegrid" aria-label={t("surface.ADM-01")}>
-        {ADMIN_LINKS.map(({ to, label, icon }) => (
+        {links.map(({ to, label, icon }) => (
           <Link className="pc-tile" to={to} key={to}>
             <span className="pc-tile__icon">
               <SurfaceIcon name={icon} />
             </span>
-            <span className="pc-tile__label">{t(label)}</span>
+            <span className="pc-tile__label">{t(showStaff && to === ROUTES.adminUsers ? "nav.adminAccountSetup" : label)}</span>
           </Link>
         ))}
       </nav>

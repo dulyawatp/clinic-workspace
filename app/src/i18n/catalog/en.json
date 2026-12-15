@@ -1082,6 +1082,7 @@
   "ownerDoctor.noProfiles": "No eligible doctor drafts were found.",
   "ownerDoctor.noDepartments": "No departments are available for a new profile.",
   "ownerDoctor.continue": "Continue to working hours",
+  "ownerDoctor.openDraft": "Open draft",
   "ownerDoctor.saveProfile": "Save draft profile",
   "ownerDoctor.saving": "Saving draft profile…",
   "ownerDoctor.loading": "Checking for draft profiles…",

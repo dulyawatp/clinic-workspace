@@ -25,16 +25,19 @@ export function RoleHomePage() {
   const roles = session?.user.roles ?? [];
   const home = roleHomeSurface(roles);
   const spec = home ? surfaceFor(home) : undefined;
-  const shortcuts = spec
-    ? navFor(roles, caps)
+  const destinations = spec
+    ? navFor(roles, caps, session)
         .filter(
           (item) =>
             item.routeKey !== "home" &&
             item.routeKey !== "profile" &&
             item.routeKey !== spec.routeKey,
         )
-        .slice(0, 6)
     : [];
+  const shortcuts = destinations.slice(0, 6);
+  const staff = destinations.find((item) => item.routeKey === "ownerStaff");
+  // Keep shared Staff reachable without growing the six-tile shortcut group.
+  if (staff && !shortcuts.includes(staff)) shortcuts[shortcuts.length - 1] = staff;
   const roleNames =
     roles
       .map((role) => t(`role.${role.toLowerCase()}.short`))

@@ -546,9 +546,16 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       const check = { generation: current, checksHours };
       pending = check;
       const isCurrent = () => generation.current === current && pending === check;
+      const updateStaffAccess = (eligible: RoleCode[], staffActions: SessionDTO["staffActions"]) => {
+        if (!session.eligibleWorkspaces || !isCurrent()) return;
+        if (eligible.join("|") === session.eligibleWorkspaces.join("|") &&
+            (staffActions ?? []).join("|") === (session.staffActions ?? []).join("|")) return;
+        // Keep auth generation, request context, and other capabilities stable.
+        commit({ status: "authenticated", session: { ...session, eligibleWorkspaces: eligible, staffActions } });
+      };
       if (checksHours) reportHoursAuth("checking");
       void inspectNativeSession().then(
-        (latest) => {
+        async (latest) => {
           if (!isCurrent()) return;
           if (!latest || !sameNativeSession(session, latest)) {
             generation.current += 1;
@@ -567,14 +574,25 @@ export function SessionProvider({ children }: { children: ReactNode }) {
             savePreference(session.sessionEpoch, role);
             generation.current += 1;
             commit(workspaceChooser(latest, role, true));
-          } else {
-            if (session.eligibleWorkspaces && eligible.join("|") !== session.eligibleWorkspaces.join("|")) {
-              // The active role is still assigned. Update the menu without
-              // swapping context, unmounting forms, or changing capabilities.
-              commit({ status: "authenticated", session: { ...session, eligibleWorkspaces: eligible } });
-            }
-            if (checksHours) reportHoursAuth("confirmed");
+            return;
           }
+          if (checksHours) reportHoursAuth("confirmed");
+          if (!session.eligibleWorkspaces) return;
+          if (latest.user.roles[0] === role) {
+            updateStaffAccess(eligible, latest.staffActions);
+            return;
+          }
+          // The unselected bootstrap confirms identity and eligibility but
+          // carries no action discovery when multiple workspaces are assigned.
+          // Read the current choice without accepting a new CSRF credential.
+          const scoped = await inspectNativeSession(role).catch(() => undefined);
+          if (!isCurrent()) return;
+          if (scoped === null || (scoped && !sameNativeSession(session, scoped))) {
+            generation.current += 1;
+            commit(scoped ? CHECK_ERROR : ANONYMOUS);
+            return;
+          }
+          updateStaffAccess(scoped?.eligibleWorkspaces ?? eligible, scoped?.staffActions);
         },
         (cause: unknown) => {
           if (!isCurrent()) return;
@@ -582,6 +600,8 @@ export function SessionProvider({ children }: { children: ReactNode }) {
           if (session.eligibleWorkspaces && safeError(cause).code === "FORBIDDEN") {
             generation.current += 1;
             commit(CHECK_ERROR);
+          } else if (session.eligibleWorkspaces) {
+            updateStaffAccess(session.eligibleWorkspaces, undefined);
           }
         },
       ).finally(() => {

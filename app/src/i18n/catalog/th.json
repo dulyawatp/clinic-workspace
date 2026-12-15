@@ -1082,6 +1082,7 @@
   "ownerDoctor.noProfiles": "ไม่พบโปรไฟล์แพทย์ฉบับร่างที่เข้าเงื่อนไข",
   "ownerDoctor.noDepartments": "ไม่มีแผนกให้เลือกสำหรับโปรไฟล์ใหม่",
   "ownerDoctor.continue": "ไปที่เวลาทำงาน",
+  "ownerDoctor.openDraft": "เปิดฉบับร่าง",
   "ownerDoctor.saveProfile": "บันทึกโปรไฟล์ฉบับร่าง",
   "ownerDoctor.saving": "กำลังบันทึกโปรไฟล์ฉบับร่าง…",
   "ownerDoctor.loading": "กำลังตรวจสอบโปรไฟล์ฉบับร่าง…",

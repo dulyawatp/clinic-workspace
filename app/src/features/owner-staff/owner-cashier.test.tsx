@@ -2,15 +2,17 @@ import { fireEvent, render, screen, waitFor, within } from "@testing-library/rea
 import { http, HttpResponse } from "msw";
 import { MemoryRouter } from "react-router-dom";
 import { expect, it, vi } from "vitest";
+import type { StaffAction } from "../../domain/session";
 import { LocaleProvider } from "../../i18n/LocaleProvider";
 import { server } from "../../test/msw/server";
 import { OwnerStaffRoute } from "./OwnerStaffPage";
 
+let staffActions: StaffAction[] = ["list", "create"];
 vi.mock("../../app/SessionProvider", () => ({
   useSession: () => ({
     session: {
       mode: "live", sessionEpoch: "cashier-test", user: { id: "cashier-actor", roles: ["MGR"] },
-      capabilities: {}, eligibleWorkspaces: ["MGR"], staffActions: ["list", "create"],
+      capabilities: {}, eligibleWorkspaces: ["MGR"], staffActions,
     },
   }),
 }));
@@ -26,8 +28,9 @@ const cashier = { role: "Clinic Cashier", label: "Clinic Cashier" };
 const identity = { firstName: "Ari", lastName: "Test", email: "ari@example.test" };
 
 function openOwnerStaff({
-  choice = cashier, locale = "en",
-}: { choice?: typeof cashier; locale?: "en" | "th" } = {}) {
+  choice = cashier, locale = "en", mayList = true,
+}: { choice?: typeof cashier; locale?: "en" | "th"; mayList?: boolean } = {}) {
+  staffActions = mayList ? ["list", "create"] : ["create"];
   const list = vi.fn();
   const options = vi.fn();
   server.use(
@@ -53,22 +56,24 @@ function openOwnerStaff({
   return { ...page, list, options };
 }
 
-async function review() {
-  fireEvent.click(await screen.findByRole("button", { name: "Add cashier" }));
-  const section = screen.getByRole("region", { name: "Add cashier" });
+async function review(locale: "en" | "th" = "en") {
+  const th = locale === "th";
+  const title = th ? "เพิ่มแคชเชียร์" : "Add cashier";
+  fireEvent.click(await screen.findByRole("button", { name: title }));
+  const section = screen.getByRole("region", { name: title });
   const cashierForm = within(section);
   expect(section.querySelector('input[name="roles"], input[type="password"]')).toBeNull();
-  fireEvent.change(cashierForm.getByLabelText(/first name/i), {
+  fireEvent.change(cashierForm.getByLabelText(th ? "ชื่อ" : /first name/i), {
     target: { value: " Ari " },
   });
-  fireEvent.change(cashierForm.getByLabelText(/last name/i), {
+  fireEvent.change(cashierForm.getByLabelText(th ? "นามสกุล" : /last name/i), {
     target: { value: " Test " },
   });
-  fireEvent.change(cashierForm.getByLabelText(/email/i), {
+  fireEvent.change(cashierForm.getByLabelText(th ? "อีเมล" : /email/i), {
     target: { value: "ARI@EXAMPLE.TEST" },
   });
-  fireEvent.click(screen.getByRole("button", { name: "Review cashier details" }));
-  return screen.getByRole("button", { name: "Confirm cashier creation" });
+  fireEvent.click(screen.getByRole("button", { name: th ? "ตรวจสอบข้อมูลแคชเชียร์" : "Review cashier details" }));
+  return screen.getByRole("button", { name: th ? "ยืนยันการสร้างบัญชีแคชเชียร์" : "Confirm cashier creation" });
 }
 
 it("requires review and explicit confirmation before a single identity-only cashier write", async () => {
@@ -136,6 +141,27 @@ it("returns focus to the email field when Frappe reports that the address is alr
   expect(reviewButton).toBeEnabled();
   expect(writes).toHaveBeenCalledTimes(1);
   expect(list).toHaveBeenCalledTimes(1);
+});
+
+it.each([
+  ["en", "duplicate", /enter a different email/i],
+  ["en", "uncertain", /ask an administrator to check this email/i],
+  ["th", "duplicate", /ใช้อีเมลอื่น/],
+  ["th", "uncertain", /โปรดให้ผู้ดูแลระบบตรวจสอบอีเมลนี้/],
+] as const)("gives %s create-only cashier recovery for %s without directory access", async (locale, outcome, help) => {
+  const write = vi.fn(() => outcome === "duplicate"
+    ? HttpResponse.json({ code: "EMAIL_IN_USE" }, { status: 409 })
+    : HttpResponse.json({ message: { ...identity, roles: ["wrong receipt role"] } }));
+  server.use(http.post(`${api}.create_cashier`, write));
+  const { list } = openOwnerStaff({ locale, mayList: false });
+  fireEvent.click(await review(locale));
+  const section = within(screen.getByRole("region", { name: locale === "th" ? "เพิ่มแคชเชียร์" : "Add cashier" }));
+  const alert = await section.findByRole("alert");
+  expect(alert).toHaveTextContent(help);
+  expect(alert).not.toHaveTextContent(/staff directory|รายชื่อพนักงาน/);
+  expect(section.queryByRole("button", { name: /Refresh staff directory|โหลดรายชื่อพนักงานใหม่/ })).not.toBeInTheDocument();
+  expect(list).not.toHaveBeenCalled();
+  expect(write).toHaveBeenCalledTimes(1);
 });
 
 it("keeps ordinary staff available if the options endpoint does not attest Clinic Cashier", async () => {

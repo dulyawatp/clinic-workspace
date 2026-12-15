@@ -259,7 +259,7 @@ export function AddDoctor({ mayDraft, maySchedule, onFinished }: {
                               </select>
                             </label>
                             <Button variant="primary" type="submit" disabled={refreshing || !existing} data-testid="owner-doctor-continue">
-                              {t("ownerDoctor.continue")}
+                              {t(maySchedule ? "ownerDoctor.continue" : "ownerDoctor.openDraft")}
                             </Button>
                           </form>
                         ) : !refreshing && <p role="status">{t("ownerDoctor.noProfiles")}</p>

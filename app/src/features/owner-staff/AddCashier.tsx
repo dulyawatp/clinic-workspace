@@ -23,6 +23,7 @@ const copy = {
     created: "Cashier account created.",
     setup: "Sign-in is not set up here.",
     duplicate: "This email address is already in use. Check the staff directory or enter a different email address.",
+    duplicateNoDirectory: "This email address is already in use. Enter a different email address.",
     validation: "The account details were not accepted. Check them before confirming again.",
     uncertain: "Could not verify whether the cashier account was created. Check the staff directory for this email. If you don’t find it, ask an administrator to verify the account before submitting again.",
     uncertainNoDirectory: "Could not verify whether the cashier account was created. Ask an administrator to check this email before submitting again.",
@@ -43,6 +44,7 @@ const copy = {
     created: "สร้างบัญชีแคชเชียร์แล้ว",
     setup: "หน้านี้ไม่ได้ตั้งค่าการเข้าสู่ระบบให้บัญชีนี้",
     duplicate: "อีเมลนี้ถูกใช้แล้ว ตรวจสอบรายชื่อพนักงานหรือใช้อีเมลอื่น",
+    duplicateNoDirectory: "อีเมลนี้ถูกใช้แล้ว กรุณาใช้อีเมลอื่น",
     validation: "ระบบไม่รับข้อมูลบัญชีนี้ ตรวจสอบข้อมูลก่อนยืนยันอีกครั้ง",
     uncertain: "ยืนยันไม่ได้ว่าสร้างบัญชีแคชเชียร์สำเร็จหรือไม่ ตรวจสอบอีเมลนี้ในรายชื่อพนักงาน หากไม่พบ ให้ผู้ดูแลระบบตรวจสอบบัญชีก่อนส่งอีกครั้ง",
     uncertainNoDirectory: "ยืนยันไม่ได้ว่าสร้างบัญชีแคชเชียร์สำเร็จหรือไม่ โปรดให้ผู้ดูแลระบบตรวจสอบอีเมลนี้ก่อนส่งอีกครั้ง",
@@ -177,7 +179,9 @@ export function AddCashier({ onReload }: { onReload?: () => void }) {
             })}
           </div>
           {invalid && <p className="owner-staff-edit-alert" role="alert">{text.invalid}</p>}
-          {duplicate && <p id={`${id}-duplicate`} className="owner-staff-edit-alert" role="alert">{text.duplicate}</p>}
+          {duplicate && <p id={`${id}-duplicate`} className="owner-staff-edit-alert" role="alert">
+            {onReload ? text.duplicate : text.duplicateNoDirectory}
+          </p>}
           {step === "validation" && <p className="owner-staff-edit-alert" role="alert">{text.validation}</p>}
           <div className="owner-staff-page-buttons">
             <Button variant="primary" type="submit" disabled={duplicate}>{text.review}</Button>
@@ -218,7 +222,7 @@ export function AddCashier({ onReload }: { onReload?: () => void }) {
       </div>
       {(step === "uncertain" || step === "expired" || step === "denied") && (
         <div className="owner-staff-edit-alert" role="alert">
-          <p>{text[step]}</p>
+          <p>{step === "uncertain" && !onReload ? text.uncertainNoDirectory : text[step]}</p>
           {step === "uncertain" && <p><bdi>{identity.email}</bdi></p>}
         </div>
       )}
