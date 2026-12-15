@@ -91,6 +91,29 @@ _USER_WRITE_TABLES = (
     "tabWorkflow Action", "tabWorkflow Action Permitted Role", "tabToDo",
     "tabPermission Log", "tabUser Permission", "tabMilestone",
 )
+# Pinned effective table fields (including both Notification Settings
+# MultiSelects). All linked-operation additions here are physical.
+_LINKED_PARENT_FIELDS = {
+    "Healthcare Practitioner": (
+        ("practitioner_schedules", "Table", "Practitioner Service Unit Schedule"),
+        ("accounts", "Table", "Party Account"),
+    ),
+    "Contact": (
+        ("links", "Table", "Dynamic Link"),
+        ("email_ids", "Table", "Contact Email"),
+        ("phone_nos", "Table", "Contact Phone"),
+    ),
+    "User Permission": (),
+    "Notification Settings": (
+        ("subscribed_documents", "Table MultiSelect", "Notification Subscribed Document"),
+        ("email_notification_types", "Table MultiSelect", "Notification Type Preference"),
+    ),
+}
+_LINKED_CHILDREN = tuple(child for fields in _LINKED_PARENT_FIELDS.values() for _, _, child in fields)
+_LINKED_WRITE_TABLES = tuple(dict.fromkeys((
+    *_USER_WRITE_TABLES,
+    *(f"tab{name}" for name in (*_LINKED_PARENT_FIELDS, *_LINKED_CHILDREN)),
+)))
 
 
 def _canonical_digest(value):
@@ -237,8 +260,38 @@ def _native_matches(frappe, marker=None):
     return not meta.is_virtual and sorted(children) == sorted(_USER_CHILDREN)
 
 
-def _database_matches(connection, db_name, *, receipt=True):
-    tables = (schema.TABLE, *_USER_WRITE_TABLES) if receipt else _USER_WRITE_TABLES
+def _check_matches(value, expected=0):
+    return type(value) in (int, bool) and value == expected
+
+
+def _linked_meta_matches(frappe):
+    for name in (*_LINKED_PARENT_FIELDS, *_LINKED_CHILDREN):
+        meta = frappe.get_meta(name)
+        if (
+            meta.name != name
+            or not all(_check_matches(flag) for flag in (meta.issingle, meta.is_virtual, meta.custom))
+            or not _check_matches(meta.istable, name in _LINKED_CHILDREN)
+        ):
+            return False
+        expected = sorted(_LINKED_PARENT_FIELDS.get(name, ()))
+        for include_computed in (True, False):
+            fields = meta.get_table_fields(include_computed=include_computed)
+            if (
+                not isinstance(fields, (list, tuple))
+                or not all(
+                    _check_matches(field.is_virtual)
+                    and _check_matches(getattr(field, "is_custom_field", 0))
+                    for field in fields
+                )
+                or sorted((field.fieldname, field.fieldtype, field.options) for field in fields)
+                != expected
+            ):
+                return False
+    return True
+
+
+def _database_matches(connection, db_name, *, receipt=True, write_tables=_USER_WRITE_TABLES):
+    tables = (schema.TABLE, *write_tables) if receipt else write_tables
     table_filter = (
         "BINARY TABLE_SCHEMA = BINARY DATABASE() AND BINARY TABLE_NAME IN ("
         + ", ".join("BINARY %s" for _ in tables) + ")"
@@ -292,8 +345,25 @@ def _database_matches(connection, db_name, *, receipt=True):
 
 def attest_user_write(frappe, site, conf, connection):
     """Verify reviewed User save deployment without any assignment enrollment."""
+    return _attest_user_storage(frappe, site, conf, connection, linked=False)
+
+
+def attest_linked_creation_storage(frappe, site, conf, connection):
+    """Corroborate linked creation storage only; not behavioral safety or approval."""
+    return _attest_user_storage(frappe, site, conf, connection, linked=True)
+
+
+def _linked_scope_matches(frappe, site, conf, db_name):
+    return (
+        frappe.local.site == site and conf.get("db_name") == db_name
+        and frappe.conf.get("db_name") == db_name and frappe.conf.get("db_type") == "mariadb"
+    )
+
+
+def _attest_user_storage(frappe, site, conf, connection, *, linked):
     try:
         db_name = conf.get("db_name")
+        tables = _LINKED_WRITE_TABLES if linked else _USER_WRITE_TABLES
         return (
             connection is not None and frappe.db._conn is connection
             and not getattr(frappe, "in_test", False)
@@ -303,8 +373,15 @@ def attest_user_write(frappe, site, conf, connection):
             and enrolled(frappe, site, conf)
             and _native_matches(frappe)
             and frappe.db._conn is connection
-            and _database_matches(connection, db_name, receipt=False)
+            and (not linked or (
+                _linked_scope_matches(frappe, site, conf, db_name)
+                and _linked_meta_matches(frappe)
+                and frappe.db._conn is connection
+                and _linked_scope_matches(frappe, site, conf, db_name)
+            ))
+            and _database_matches(connection, db_name, receipt=False, write_tables=tables)
             and frappe.db._conn is connection
+            and (not linked or _linked_scope_matches(frappe, site, conf, db_name))
         )
     except Exception:
         return False

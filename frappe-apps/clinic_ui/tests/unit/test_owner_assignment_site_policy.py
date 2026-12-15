@@ -22,6 +22,8 @@ class MetadataConnection:
         self.privilege = [("TRIGGER",)]
         self.triggers = []
         self.bad_engine = None
+        self.missing_table = None
+        self.view = None
         self.ddl = [(schema.TABLE, schema.CREATE_DDL)]
         self.closed = False
         self.calls = []
@@ -36,8 +38,11 @@ class MetadataConnection:
         elif "information_schema.SCHEMA_PRIVILEGES" in query:
             self.rows = self.privilege
         elif "information_schema.TABLES" in query:
-            self.rows = [(name, "BASE TABLE", "MyISAM" if name == self.bad_engine else "InnoDB")
-                         for name in values]
+            self.rows = [
+                (name, "VIEW" if name == self.view else "BASE TABLE",
+                 "MyISAM" if name == self.bad_engine else "InnoDB")
+                for name in values if name != self.missing_table
+            ]
         elif "information_schema.TRIGGERS" in query:
             self.rows = [row for row in self.triggers if row[0] in values]
         elif query == schema.SHOW_CREATE:
@@ -182,6 +187,252 @@ def test_generic_user_writer_attestation_without_supplemental_marker_or_table(si
     assert gateway.staff_role_edit_runtime_ready(site.connection) is (drift is None)
     assert all(schema.TABLE not in values for _, values in site.connection.calls)
     assert all(query != schema.SHOW_CREATE for query, _ in site.connection.calls)
+
+
+_LINKED_PARENT_FIELDS = {
+    "Healthcare Practitioner": (
+        ("practitioner_schedules", "Table", "Practitioner Service Unit Schedule"),
+        ("accounts", "Table", "Party Account"),
+    ),
+    "Contact": (
+        ("links", "Table", "Dynamic Link"),
+        ("email_ids", "Table", "Contact Email"),
+        ("phone_nos", "Table", "Contact Phone"),
+    ),
+    "User Permission": (),
+    "Notification Settings": (
+        ("subscribed_documents", "Table MultiSelect", "Notification Subscribed Document"),
+        ("email_notification_types", "Table MultiSelect", "Notification Type Preference"),
+    ),
+}
+_LINKED_CHILDREN = tuple(child for fields in _LINKED_PARENT_FIELDS.values() for _, _, child in fields)
+
+
+@pytest.fixture
+def linked(site, monkeypatch):
+    def field(fieldname, fieldtype, child, *, virtual=0):
+        return SimpleNamespace(
+            fieldname=fieldname, fieldtype=fieldtype, options=child,
+            is_virtual=virtual, is_custom_field=0,
+        )
+
+    def meta(name, fields, *, child=0):
+        return SimpleNamespace(
+            name=name, is_virtual=0, issingle=0, custom=0, istable=child,
+            fields=fields, get_table_fields=lambda include_computed=False: [
+                f for f in fields if include_computed or not f.is_virtual
+            ],
+        )
+
+    metas = {
+        name: meta(name, [field(*f) for f in fields])
+        for name, fields in _LINKED_PARENT_FIELDS.items()
+    }
+    metas.update({name: meta(name, [], child=1) for name in _LINKED_CHILDREN})
+    metas["User"] = site.frappe.get_meta("User")
+    monkeypatch.setattr(site.policy, "_USER_WRITE_SOURCE_PINS", site.payload["source_sha256"])
+    monkeypatch.setattr(site.policy, "_USER_PERMISSION_SOURCE_PINS", {})
+    # Unwarmed native getter fixture: the first lookup supplies normal effective
+    # metadata; callers must not require populated caches or force a refresh.
+    cache = {}
+    site.frappe.get_meta = lambda name: cache.setdefault(name, metas[name])
+    site.meta_cache = cache
+    site.metas = metas
+    site.attest_linked = lambda: site.policy.attest_linked_creation_storage(
+        site.frappe, "test.example", site.conf, site.connection,
+    )
+    return site
+
+
+def test_linked_storage_observes_exact_tables_once_without_receipt_or_writes(linked, monkeypatch):
+    monkeypatch.delenv("CLINIC_UI_OWNER_ASSIGNMENT_MARKER_PATH")
+    for key in tuple(linked.conf):
+        if key.startswith(("clinic_ui_owner_role_assignment_", "clinic_ui_owner_assignment_")):
+            del linked.conf[key]
+    linked.conf["clinic_ui_production_role_map"] = {"REC": ["Clinic Reception"]}
+    linked.connection.ddl = []
+    linked.connection.triggers = [(schema.TABLE,), ("tabUnrelated",)]
+
+    assert not linked.meta_cache
+    assert linked.attest_linked()
+    assert set(linked.meta_cache) == set(linked.metas)
+    identity, grants, tables, triggers = linked.connection.calls
+    assert identity == ("SELECT DATABASE(), CURRENT_USER()", ())
+    assert "BINARY GRANTEE = BINARY %s" in grants[0]
+    assert grants[1] == ("'site_user'@'%'",)
+    assert tables[0].startswith("SELECT TABLE_NAME, TABLE_TYPE, ENGINE FROM information_schema.TABLES")
+    assert triggers[0].startswith("SELECT EVENT_OBJECT_TABLE FROM information_schema.TRIGGERS")
+    assert all("BINARY DATABASE()" in query for query, _ in (grants, tables, triggers))
+    assert tables[1] == triggers[1]
+    expected = {
+        "tabUser", "tabHas Role", "tabUser Email", "tabBlock Module", "tabDefaultValue",
+        "tabUser Social Login", "tabUser Role Profile", "tabDocShare", "tabComment", "tabVersion",
+        "tabFile", "tabWorkflow Action", "tabWorkflow Action Permitted Role", "tabToDo",
+        "tabPermission Log", "tabMilestone",
+        *(f"tab{name}" for name in (*_LINKED_PARENT_FIELDS, *_LINKED_CHILDREN)),
+    }
+    assert len(tables[1]) == len(expected)
+    assert set(tables[1]) == expected
+    assert all("FOR UPDATE" not in query for query, _ in linked.connection.calls)
+    assert linked.connection.closed
+
+
+@pytest.mark.parametrize("name", (*_LINKED_PARENT_FIELDS, *_LINKED_CHILDREN))
+def test_linked_storage_rejects_unexpected_computed_table_on_each_doctype(linked, name):
+    linked.metas[name].fields.append(SimpleNamespace(
+        fieldname="extra", fieldtype="Table", options="Unreviewed", is_virtual=1, is_custom_field=0,
+    ))
+    assert not linked.attest_linked()
+    assert not linked.connection.calls
+
+
+@pytest.mark.parametrize(
+    "name,fieldname",
+    [(name, fieldname) for name, fields in _LINKED_PARENT_FIELDS.items()
+     for fieldname, _, _ in fields],
+)
+@pytest.mark.parametrize("drift", ["missing", "duplicate", "name", "type", "options", "virtual", "custom"])
+def test_linked_storage_rejects_drift_of_each_pinned_field(linked, name, fieldname, drift):
+    fields = linked.metas[name].fields
+    field = next(f for f in fields if f.fieldname == fieldname)
+    if drift == "missing":
+        fields.remove(field)
+    elif drift == "duplicate":
+        fields.append(field)
+    else:
+        attr, value = {
+            "name": ("fieldname", "substituted"),
+            "type": ("fieldtype", "Table MultiSelect" if field.fieldtype == "Table" else "Table"),
+            "options": ("options", "Different Child"),
+            "virtual": ("is_virtual", 1),
+            "custom": ("is_custom_field", 1),
+        }[drift]
+        setattr(field, attr, value)
+    assert not linked.attest_linked()
+    assert not linked.connection.calls
+
+
+@pytest.mark.parametrize("name", ("Contact", "Contact Phone"))
+@pytest.mark.parametrize("drift", [
+    "name", "is_virtual", "issingle", "custom", "istable", "unavailable", "malformed",
+])
+def test_linked_storage_rejects_substituted_parent_or_child_meta(linked, name, drift):
+    if drift == "name":
+        linked.metas[name].name = "Other"
+    elif drift == "unavailable":
+        del linked.metas[name]
+    elif drift == "malformed":
+        linked.metas[name].get_table_fields = lambda include_computed=False: None
+    else:
+        setattr(linked.metas[name], drift, 1 - getattr(linked.metas[name], drift))
+    assert not linked.attest_linked()
+    assert not linked.connection.calls
+
+
+def test_linked_storage_rejects_inconsistent_physical_field_view(linked):
+    meta = linked.metas["Contact"]
+    meta.get_table_fields = lambda include_computed=False: meta.fields if include_computed else []
+    assert not linked.attest_linked()
+    assert not linked.connection.calls
+
+
+@pytest.mark.parametrize("flag", ["issingle", "is_virtual", "custom", "istable", "field flag"])
+def test_linked_storage_rejects_malformed_falsy_check_values(linked, flag):
+    meta = linked.metas["Contact"]
+    if flag == "field flag":
+        meta.fields[0].is_virtual = ""
+    else:
+        setattr(meta, flag, 0.0)
+    assert not linked.attest_linked()
+    assert not linked.connection.calls
+
+
+@pytest.mark.parametrize("drift", [
+    ("missing_table", "tabParty Account"),
+    ("bad_engine", "tabNotification Type Preference"),
+    ("view", "tabUser Permission"),
+    ("triggers", [("tabContact",)]),
+    ("triggers", [("tabContact Phone",)]),
+    ("privilege", []),
+    ("database", "_other_site"),
+])
+def test_linked_storage_denies_unproved_database_storage(linked, drift):
+    setattr(linked.connection, *drift)
+    assert not linked.attest_linked()
+    assert linked.connection.closed
+
+
+@pytest.mark.parametrize("drift", [
+    "site", "enrollment", "writer", "writer during metadata", "writer during SQL",
+    "site during metadata", "db name during SQL", "db type", "db name",
+    "install", "test", "native source", "user children",
+])
+def test_linked_storage_retains_native_scope_and_writer_checks(linked, drift, monkeypatch):
+    if drift == "site":
+        linked.frappe.local.site = "other.example"
+    elif drift == "enrollment":
+        monkeypatch.delenv("CLINIC_UI_PRODUCTION_MARKER_PATH")
+    elif drift == "writer":
+        linked.frappe.db._conn = object()
+    elif drift in ("writer during metadata", "site during metadata"):
+        get_meta = linked.frappe.get_meta
+
+        def change_scope(name):
+            if drift == "writer during metadata":
+                linked.frappe.db._conn = object()
+            else:
+                linked.frappe.local.site = "other.example"
+            return get_meta(name)
+
+        linked.frappe.get_meta = change_scope
+    elif drift in ("writer during SQL", "db name during SQL"):
+        close = linked.connection.close
+
+        def change_scope():
+            close()
+            if drift == "writer during SQL":
+                linked.frappe.db._conn = object()
+            else:
+                linked.frappe.conf = dict(linked.conf, db_name="_other_site")
+
+        linked.connection.close = change_scope
+    elif drift == "db type":
+        linked.conf["db_type"] = "postgres"
+    elif drift == "db name":
+        linked.frappe.conf = dict(linked.conf, db_name="_other_site")
+    elif drift == "install":
+        linked.frappe.flags = SimpleNamespace(in_install=True)
+    elif drift == "test":
+        linked.frappe.in_test = True
+    elif drift == "native source":
+        monkeypatch.setattr(linked.policy, "_source_pins", lambda *args: {})
+    elif drift == "user children":
+        linked.metas["User"].get_table_fields = lambda include_computed=False: []
+    assert not linked.attest_linked()
+    assert bool(linked.connection.calls) is drift.endswith("during SQL")
+
+
+def test_linked_storage_does_not_start_linked_metadata_reads_after_native_writer_drift(linked):
+    get_meta = linked.frappe.get_meta
+
+    def replace_writer_on_user_read(name):
+        if name == "User":
+            linked.frappe.db._conn = object()
+        return get_meta(name)
+
+    linked.frappe.get_meta = replace_writer_on_user_read
+    assert not linked.attest_linked()
+    assert set(linked.meta_cache) == {"User"}
+    assert not linked.connection.calls
+
+
+def test_original_policies_do_not_require_linked_child_tables(linked):
+    linked.connection.missing_table = "tabContact Phone"
+    assert linked.attest()
+    assert linked.policy.attest_user_write(
+        linked.frappe, "test.example", linked.conf, linked.connection,
+    )
+    assert not linked.attest_linked()
 
 
 @pytest.mark.parametrize("reason", ["absent", "writable", "writable_mount", "wrong_site", "digest", "symlink"])
