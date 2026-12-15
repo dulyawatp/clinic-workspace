@@ -73,9 +73,12 @@ def require_create_authority(gateway, actor, sid, roles):
 
 def require_user_proposal(frappe, user, email, roles):
     _require_normal_doc(frappe, user, "User")
+    if not user.is_new():
+        raise frappe.PermissionError
     user._set_defaults()
     if (
-        user.name or user.flags.get("name_set") or user.email != email or user.get("amended_from")
+        not user.is_new() or user.name or user.flags.get("name_set")
+        or user.email != email or user.get("amended_from")
         or user.get("enabled") != 1 or user.get("user_type") != "System User"
         or user.get("new_password") or user.get("send_welcome_email") != 0
         or user.get("is_admin") or user.get("is_guest")

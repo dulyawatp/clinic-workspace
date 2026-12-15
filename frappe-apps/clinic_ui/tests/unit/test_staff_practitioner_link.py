@@ -293,6 +293,12 @@ def transaction(freshness, monkeypatch):
             if state.failure == "duplicate drift":
                 state.token = None
             raise f.DuplicateEntryError("User", EMAIL)
+        setattr(doc, "__islocal", True)
+        doc._set_defaults()
+        state.inserted = doc
+        state.auth_effect = bool(doc.new_password)
+        doc.new_password = ""
+        delattr(doc, "__islocal")
         doc.name = "wrong@example.test" if state.failure == "wrong user" else EMAIL
         doc.owner = doc.modified_by = ACTOR
         doc.docstatus = 0
@@ -340,7 +346,25 @@ def transaction(freshness, monkeypatch):
     def get_doc(dt, name=None, **kw):
         if isinstance(dt, dict) and dt["doctype"] == "User":
             doc = make_doc(dict(dt, name=None, flags={}, new_password=None, docstatus=0))
-            doc._set_defaults = lambda: None
+            state.initial_user_draft = dt.copy()
+            if state.failure == "non-new user proposal":
+                setattr(doc, "__islocal", False)
+            doc.is_new = lambda: bool(doc.get("__islocal"))
+
+            def set_defaults():
+                if not doc.is_new():
+                    return
+                if not hasattr(state, "first_defaulted"):
+                    state.first_defaulted = doc
+                    state.defaulted_before_insert = "insert" not in events
+                if state.failure == "password default":
+                    doc.new_password = object()
+                if state.failure == "role profile default":
+                    doc.role_profile_name = "Unexpected Profile"
+                if state.failure == "role profile table default":
+                    doc.role_profiles = [Doc(role_profile="Unexpected Profile")]
+
+            doc._set_defaults = set_defaults
             doc.insert = lambda: insert(doc)
             return doc
         if (dt, name) == ("Role", "Attending Clinician"):
@@ -380,7 +404,7 @@ def transaction(freshness, monkeypatch):
             if state.token != "clinic_staff_practitioner_link":
                 raise RuntimeError("native detail")
             state.token = None
-        if "`__Auth`" in query and state.user and state.failure == "credential":
+        if "`__Auth`" in query and state.user and (state.auth_effect or state.failure == "credential"):
             return [(1,)]
         return []
 
@@ -470,6 +494,8 @@ def test_create_link_commits_only_after_exact_native_readbacks(transaction):
     assert ("native", GRANT, "grant-returned-by-inverse", "read") in after
     assert "_server_messages" not in transaction.f.local.response
     assert transaction.f.local.message_log == []
+    assert transaction.defaulted_before_insert is True
+    assert transaction.first_defaulted is transaction.inserted
 
 
 def test_create_link_reads_bounded_current_full_target_role_range(transaction, freshness):
@@ -488,6 +514,8 @@ def test_create_link_body_cannot_request_link(transaction):
     transaction.gateway.owner_staff_create(transaction.body, ACTOR, sid="session")
     assert "insert" in transaction.events and "commit" in transaction.events
     assert "save" not in transaction.events and "empty" not in transaction.events
+    assert "__islocal" not in transaction.initial_user_draft
+    assert transaction.defaulted_before_insert is False
 
 
 def test_create_link_fails_closed_without_exact_deployment_qualification(transaction):
@@ -501,6 +529,7 @@ def test_create_link_fails_closed_without_exact_deployment_qualification(transac
     "stale", "forbidden", "roles", "orphan", "unsupported", "populated attachment", "cached naming",
     "default attachment", "grant attachment",
     "orphan raw role", "ambiguous raw parenttype", "ambiguous raw parent", "overfull raw roles",
+    "password default", "role profile default", "role profile table default", "non-new user proposal",
 ])
 def test_create_link_vetoes_before_native_insert(transaction, freshness, failure):
     transaction.failure = failure
@@ -517,6 +546,8 @@ def test_create_link_vetoes_before_native_insert(transaction, freshness, failure
     with pytest.raises(PermissionError):
         create_link(transaction, version="stale" if failure == "stale" else VERSION)
     assert not {"insert", "save", "commit"}.intersection(e for e in transaction.events if isinstance(e, str))
+    assert "_server_messages" not in transaction.f.local.response
+    assert transaction.f.local.message_log == []
 
 
 @pytest.mark.parametrize("failure", [

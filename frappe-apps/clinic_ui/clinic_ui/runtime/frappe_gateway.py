@@ -12130,13 +12130,16 @@ class Gateway(OwnerAssignmentGatewayMixin):
                     self, practitioner_link, actor=actor, sid=sid, email=email, roles=roles,
                 )
                 transaction.begin()
-            doc = self.frappe.get_doc({
+            values = {
                 "doctype": "User", "email": email,
                 "first_name": body["firstName"].strip(),
                 "last_name": body["lastName"].strip(),
                 "enabled": 1, "user_type": "System User", "send_welcome_email": 0,
                 "roles": [{"role": role} for role in sorted(roles)],
-            })
+            }
+            if link:
+                values["__islocal"] = True
+            doc = self.frappe.get_doc(values)
             doc.check_permission("create")
             require_authority()
             if self.frappe.db.exists("User", email):
