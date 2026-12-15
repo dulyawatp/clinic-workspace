@@ -182,6 +182,8 @@ def require_practitioner_link_current(gateway, doc, *, actor, sid, connection, c
         *((doctype, target) for _, _, _, _, schedule, unit in attachments
           for doctype, target in (("Practitioner Schedule", schedule), ("Healthcare Service Unit", unit))),
     ))
+    # Take the current exact row before the topology share lock; no lock upgrade.
+    company_doc = doctor_hours.exact_doc(frappe, "Company", company, lock=True)
     if not staff_creation_freshness.practitioner_link_current(
         gateway, connection, actor, sid, targets=targets, company=company, attached=bool(attachments),
     ):
@@ -208,15 +210,15 @@ def require_practitioner_link_current(gateway, doc, *, actor, sid, connection, c
         for row in doc.practitioner_schedules:
             _require_native(frappe, _CHILD, row, "read")
     doctor_hours._check_fields(frappe, "Company", {"is_group": ("Check", None)}, "read", staging=True)
+    _require_native(frappe, "Company", company_doc, "read")
+    if getattr(company_doc, "is_group", None) != 0:
+        raise frappe.PermissionError
     for doctype, target in targets:
-        if doctype in (_PRACTITIONER, "Medical Department"):
+        if doctype in (_PRACTITIONER, "Medical Department", "Company"):
             continue
-        linked = doctor_hours.exact_doc(frappe, doctype, target, lock=doctype != "Company")
+        linked = doctor_hours.exact_doc(frappe, doctype, target, lock=True)
         _require_native(frappe, doctype, linked, "read")
-        if (
-            (doctype == "Healthcare Service Unit" and getattr(linked, "company", None) != company)
-            or (doctype == "Company" and getattr(linked, "is_group", None) != 0)
-        ):
+        if doctype == "Healthcare Service Unit" and getattr(linked, "company", None) != company:
             raise frappe.PermissionError
     grant = owner_doctor_finish._permission_insert_proposal(frappe, email, name, actor)
     _require_native(frappe, "User Permission", grant, "create")

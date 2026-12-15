@@ -142,6 +142,7 @@ def freshness(lane, monkeypatch):
                                     allow_appointments=0),
         ("Company", COMPANY): Doc(doctype="Company", flags={}, name=COMPANY, is_group=0),
     }
+    company_snapshot = copy(targets["Company", COMPANY])
     shapes = {
         PRACTITIONER: {"practitioner_schedules": ("Table", ATTACHMENT)},
         ATTACHMENT: {"schedule": ("Link", SCHEDULE), "service_unit": ("Link", UNIT)},
@@ -169,6 +170,8 @@ def freshness(lane, monkeypatch):
     def load(dt, name=None, **kwargs):
         if isinstance(dt, dict):
             return get_doc(dt, name, **kwargs)
+        if (dt, name) == ("Company", COMPANY) and not kwargs.get("for_update"):
+            return company_snapshot
         if (dt, name) not in targets:
             raise LookupError
         return targets[dt, name]
@@ -184,7 +187,7 @@ def freshness(lane, monkeypatch):
     for name, check in checks.items():
         monkeypatch.setattr(runtime, name, check)
     yield Doc(lane=lane, gateway=gateway, connection=connection, cursor=cursor,
-              targets=targets, baseline=baseline, **checks)
+              targets=targets, baseline=baseline, company_snapshot=company_snapshot, **checks)
     assert all(call.args[0].startswith("SELECT ") for call in cursor.execute.call_args_list)
     connection.commit.assert_not_called()
     connection.rollback.assert_not_called()
@@ -327,6 +330,45 @@ def test_raw_parent_tuple_cannot_be_normalized_into_valid_evidence(freshness):
     ]
     with pytest.raises(PermissionError):
         corroborate(freshness)
+
+
+@pytest.mark.parametrize("current_readable", [False, True])
+def test_company_native_read_uses_locked_current_doc_after_topology(freshness, current_readable):
+    case = freshness
+    frappe = case.lane.frappe
+    current = case.targets["Company", COMPANY]
+    current.owner = ACTOR if current_readable else "other@example.test"
+    case.company_snapshot.owner = "other@example.test" if current_readable else ACTOR
+    steps = []
+
+    load = frappe.get_doc.side_effect
+    native_permission = frappe.has_permission.side_effect
+
+    def load_with_trace(dt, name=None, **kwargs):
+        if (dt, name) == ("Company", COMPANY):
+            steps.append(("load", kwargs.get("for_update")))
+        return load(dt, name, **kwargs)
+
+    def topology(*_):
+        steps.append(("topology", COMPANY))
+        return True
+
+    def owner_read(dt, access, *, doc, user):
+        if dt == "Company" and access == "read":
+            steps.append(("native", doc.owner))
+            return doc.owner == user
+        return native_permission(dt, access, doc=doc, user=user)
+
+    frappe.get_doc.side_effect = load_with_trace
+    frappe.has_permission.side_effect = owner_read
+    case._company_scope_current.side_effect = topology
+
+    if current_readable:
+        corroborate(case)
+    else:
+        with pytest.raises(PermissionError):
+            corroborate(case)
+    assert steps == [("load", True), ("topology", COMPANY), ("native", current.owner)]
 
 
 def test_proposes_only_user_id_on_the_exact_locked_instance(lane):
