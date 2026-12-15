@@ -7,8 +7,8 @@ from enum import Enum
 
 from .staff_contact_sync import _Binding, _Lookup, _present_text, _valid_binding
 
-_DOMAIN = b"clinic_ui.staff_contact_membership.v1/"
-_SCHEMA_VERSION = 1
+_DOMAIN = b"clinic_ui.staff_contact_membership.v2/"
+_SCHEMA_VERSION = 2
 _LIMIT = 1024
 _MAX_GENERATION = 2**64 - 1
 _UNAVAILABLE = (None, None, None)
@@ -33,6 +33,7 @@ class _Row:
     user_exact: bytes
     contact_exact: bytes
     child_exact: bytes
+    email_exact: bytes
 
 
 @dataclass(frozen=True, repr=False)
@@ -79,7 +80,9 @@ def _set_mac(key, witness, rows):
     for row in rows:
         if (
             type(row) is not _Row or not _valid_keys(row.keys) or row.state is not _State.BOUND
-            or not all(_fixed(value) for value in (row.user_exact, row.contact_exact, row.child_exact))
+            or not all(_fixed(value) for value in (
+                row.user_exact, row.contact_exact, row.child_exact, row.email_exact,
+            ))
             or (previous is not None and previous >= row.keys.user)
         ):
             return None
@@ -90,7 +93,7 @@ def _set_mac(key, witness, rows):
                 return None
             values.add(value)
         tag.update(row.keys.user + row.keys.email + row.keys.contact + row.state.value)
-        tag.update(row.user_exact + row.contact_exact + row.child_exact)
+        tag.update(row.user_exact + row.contact_exact + row.child_exact + row.email_exact)
     return tag.digest()
 
 
@@ -124,7 +127,8 @@ def _fingerprints(key, witness, evidence):
     exact = (
         (b"user", (binding.user_name, binding.user_creation)),
         (b"contact", (binding.contact_name, binding.contact_creation)),
-        (b"email-child", (evidence.child_name, evidence.child_creation, evidence.child_email)),
+        (b"email-child", (evidence.child_name, evidence.child_creation)),
+        (b"email-spelling", (evidence.child_email,)),
     )
     fingerprints = []
     for domain, fields in exact:
@@ -163,7 +167,7 @@ def _resolve(*, rows, witness, scope, key_version, key, continuity, keys, eviden
         return _UNAVAILABLE
     exact = _fingerprints(key, witness, evidence)
     if exact is None or not hmac.compare_digest(
-        b"".join(exact), user.user_exact + user.contact_exact + user.child_exact,
+        b"".join(exact), user.user_exact + user.contact_exact + user.child_exact + user.email_exact,
     ):
         return _UNAVAILABLE
     return (evidence.binding,) * 3

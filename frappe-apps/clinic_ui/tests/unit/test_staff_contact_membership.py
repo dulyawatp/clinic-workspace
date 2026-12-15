@@ -11,7 +11,8 @@ from clinic_ui.core import staff_contact_sync as sync
 _KEY = b"k" * 32
 _SITE = b"s" * 32
 _MAX_GENERATION = 2**64 - 1
-_DOMAIN = b"clinic_ui.staff_contact_membership.v1/"
+_DOMAIN = b"clinic_ui.staff_contact_membership.v2/"
+_OLD_DOMAIN = b"clinic_ui.staff_contact_membership.v1/"
 
 
 @pytest.fixture
@@ -30,13 +31,13 @@ def core():
     return staff_contact_membership
 
 
-def _mac(domain, data):
-    return hmac.digest(_KEY, _DOMAIN + domain + b"\x00" + data, "sha256")
+def _mac(domain, data, *, version_domain=_DOMAIN):
+    return hmac.digest(_KEY, version_domain + domain + b"\x00" + data, "sha256")
 
 
-def _exact(domain, *fields):
+def _exact(domain, *fields, version_domain=_DOMAIN):
     framed = b"".join(struct.pack(">Q", len(part)) + part for part in map(str.encode, fields))
-    return _mac(domain, _SITE + struct.pack(">Q", 7) + framed)
+    return _mac(domain, _SITE + struct.pack(">Q", 7) + framed, version_domain=version_domain)
 
 
 def _keys(core, value):
@@ -52,25 +53,26 @@ def _candidate(core, value=1):
     )
 
 
-def _row(core, value=1):
-    exact = _candidate(core, value)
+def _row(core, value=1, *, evidence=None):
+    exact = evidence if evidence is not None else _candidate(core, value)
     binding = exact.binding
     return core._Row(
         _keys(core, value), core._State.BOUND,
         _exact(b"user", binding.user_name, binding.user_creation),
         _exact(b"contact", binding.contact_name, binding.contact_creation),
-        _exact(b"email-child", exact.child_name, exact.child_creation, exact.child_email),
+        _exact(b"email-child", exact.child_name, exact.child_creation),
+        _exact(b"email-spelling", exact.child_email),
     )
 
 
-def _witness(core, rows, *, scope=_SITE, schema=1, key_version=7, generation=9, count=None):
+def _witness(core, rows, *, scope=_SITE, schema=2, key_version=7, generation=9, count=None):
     if count is None:
         count = len(rows)
     data = scope + struct.pack(">BQQQ", schema, key_version, generation, count)
     for row in rows:
         data += (
             row.keys.user + row.keys.email + row.keys.contact + b"\x01" +
-            row.user_exact + row.contact_exact + row.child_exact
+            row.user_exact + row.contact_exact + row.child_exact + row.email_exact
         )
     return core._Witness(scope, schema, key_version, generation, count, _mac(b"witness", data))
 
@@ -122,8 +124,10 @@ def test_only_independently_authenticated_empty_set_yields_negatives(core):
     assert core._resolve(**{**_inputs(core), "rows": ()}, keys=keys) == (None,) * 3
 
 
-@pytest.mark.parametrize("damage", ["partial", "substitution", "reordered", "fingerprint", "identity",
-                                    "generation", "count", "mac"])
+@pytest.mark.parametrize("damage", [
+    "partial", "substitution", "reordered", "fingerprint", "spelling", "identity",
+    "generation", "count", "mac",
+])
 def test_authenticated_snapshot_cannot_be_partially_restored_or_modified(core, damage):
     first, second = _row(core), _row(core, 2)
     inputs = _inputs(core, rows=(first, second))
@@ -136,6 +140,8 @@ def test_authenticated_snapshot_cannot_be_partially_restored_or_modified(core, d
         inputs["rows"] = (second, first)
     elif damage == "fingerprint":
         inputs["rows"] = (first, replace(second, child_exact=b"x" * 32))
+    elif damage == "spelling":
+        inputs["rows"] = (first, replace(second, email_exact=b"x" * 32))
     elif damage == "identity":
         inputs["rows"] = (first, replace(second, keys=replace(second.keys, email=b"x" * 32)))
     elif damage == "generation":
@@ -150,7 +156,7 @@ def test_authenticated_snapshot_cannot_be_partially_restored_or_modified(core, d
 @pytest.mark.parametrize("override", ["scope", "schema", "key_version", "generation", "count"])
 def test_even_signed_witness_must_match_scope_schema_versions_and_bounds(core, override):
     rows = (_row(core),)
-    wrong = {"scope": b"t" * 32, "schema": 2, "key_version": 8, "generation": 0, "count": 2}
+    wrong = {"scope": b"t" * 32, "schema": 3, "key_version": 8, "generation": 0, "count": 2}
     witness = _witness(core, rows, **{override: wrong[override]})
     assert core._resolve(**_inputs(core, rows, witness=witness), keys=_keys(core, 3)) == (None,) * 3
 
@@ -179,7 +185,7 @@ def test_signed_set_still_rejects_reordered_rows(core):
 
 @pytest.mark.parametrize("field,value", [
     ("state", 1), ("user_exact", b"short"), ("contact_exact", bytearray(32)),
-    ("child_exact", None), ("keys", None),
+    ("child_exact", None), ("email_exact", b"short"), ("keys", None),
 ])
 def test_malformed_row_is_unavailable(core, field, value):
     inputs = _inputs(core)
@@ -272,6 +278,58 @@ def test_conflicting_exact_incarnation_cannot_be_bound_to_fresh_keys(core, field
     assert core._add(**_inputs(core), keys=_keys(core, 2), evidence=exact) is None
     duplicate = replace(_row(core, 2), **{field: getattr(_row(core), field)})
     assert core._resolve(**_inputs(core, (_row(core), duplicate)), keys=_keys(core, 3)) == (None,) * 3
+
+
+def _reparented_child_with_changed_email(core):
+    old, new = _candidate(core), _candidate(core, 2)
+    return replace(new, child_name=old.child_name, child_creation=old.child_creation)
+
+
+def test_add_rejects_same_child_even_after_reparenting_and_email_change(core):
+    exact = _reparented_child_with_changed_email(core)
+    added = core._add(**_inputs(core), keys=_keys(core, 2), evidence=exact)
+    assert added is None, "must not enroll an already-bound child with new keys and email"
+
+
+def test_authenticated_duplicate_child_is_unavailable_even_with_distinct_spellings(core):
+    exact = _reparented_child_with_changed_email(core)
+    rows = (_row(core), _row(core, 2, evidence=exact))
+    hits = core._resolve(**_inputs(core, rows), keys=_keys(core, 3))
+    assert all(hit is None for hit in hits), "duplicate child must not produce authenticated misses"
+
+
+@pytest.mark.parametrize("schema,nonempty", [(1, False), (1, True), (2, False), (2, True)])
+def test_old_authenticated_format_is_unavailable(core, schema, nonempty):
+    row_bytes = b""
+    version_domain = _DOMAIN if schema == 2 and nonempty else _OLD_DOMAIN
+    if nonempty:
+        keys, evidence = _keys(core, 1), _candidate(core)
+        binding = evidence.binding
+        row_bytes = (
+            keys.user + keys.email + keys.contact + b"\x01"
+            + _exact(b"user", binding.user_name, binding.user_creation, version_domain=version_domain)
+            + _exact(b"contact", binding.contact_name, binding.contact_creation, version_domain=version_domain)
+            + _exact(b"email-child", evidence.child_name, evidence.child_creation, evidence.child_email,
+                     version_domain=version_domain)
+        )
+    payload = _SITE + struct.pack(">BQQQ", schema, 7, 9, int(nonempty)) + row_bytes
+    witness = core._Witness(
+        _SITE, schema, 7, 9, int(nonempty), _mac(b"witness", payload, version_domain=version_domain),
+    )
+    inputs = _inputs(core, (_row(core),) if nonempty else (), witness=witness)
+    hits = core._resolve(**inputs, keys=_keys(core, 3))
+    assert all(hit is None for hit in hits), "legacy authentication must never prove v2 membership"
+    assert core._add(**inputs, keys=_keys(core, 3), evidence=_candidate(core, 3)) is None
+
+
+def test_same_child_name_with_distinct_creation_is_a_different_incarnation(core):
+    keys = _keys(core, 2)
+    evidence = replace(_reparented_child_with_changed_email(core), child_creation="other-creation")
+    rows, witness = core._add(**_inputs(core), keys=keys, evidence=evidence)
+    assert rows == (_row(core), _row(core, 2, evidence=evidence))
+    assert core._resolve(**_inputs(core, rows, witness=witness), keys=keys, evidence=evidence) == (
+        evidence.binding,
+    ) * 3
 
 
 def test_full_set_verifies_but_cannot_grow_and_over_cap_set_is_unavailable(core):
