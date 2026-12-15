@@ -22,6 +22,7 @@ class OwnerDoctorOnboardingTests(unittest.TestCase):
         gateway.respond_write.side_effect = lambda status, body: (status, body)
         gateway.frappe.PermissionError = PermissionDenied
         gateway.frappe.DoesNotExistError = LookupError
+        gateway.frappe.session = types.SimpleNamespace(user="owner", sid="sid")
         return gateway
 
     def test_hours_use_enrolled_native_schedule_scope_without_owner_gate(self):

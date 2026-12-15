@@ -16,6 +16,8 @@ class ReuseGetTests(unittest.TestCase):
     def setUp(self):
         self.gateway = mock.Mock()
         self.gateway.frappe.PermissionError = Denied
+        self.gateway.frappe.DoesNotExistError = LookupError
+        self.gateway.frappe.has_permission.return_value = True
         self.gateway.setting.side_effect = lambda key: {
             "clinic_ui_owner_doctor_finish_reuse_enabled": True,
             "clinic_ui_owner_doctor_finish_reuse_site": "site",
@@ -27,7 +29,7 @@ class ReuseGetTests(unittest.TestCase):
         self.gate = mock.patch.object(finish, "_gate", return_value=("company", "Doctor", "owner"))
         self.gate.start()
         self.addCleanup(self.gate.stop)
-        self.doc = SimpleNamespace(name="doc", modified="p1", status="Disabled", user_id=None,
+        self.doc = SimpleNamespace(name="doc", modified="p1", status="Disabled", user_id=None, department="dept",
                                    show_in_portal=0, practitioner_schedules=[], first_name="A", last_name="",
                                    check_permission=mock.Mock())
         self.unit = SimpleNamespace(name="unit", company="company", is_group=0, allow_appointments=1,
@@ -39,7 +41,7 @@ class ReuseGetTests(unittest.TestCase):
         self.gateway.frappe.db.exists.return_value = False
         self.gateway.frappe.get_doc.side_effect = lambda kind, name, **kw: {
             "Healthcare Practitioner": self.doc, "Healthcare Service Unit": self.unit,
-            "Practitioner Schedule": self.schedule}[kind]
+            "Practitioner Schedule": self.schedule, "Medical Department": SimpleNamespace(name="dept")}[kind]
         self.gateway.frappe.get_list.side_effect = lambda kind, **kw: [SimpleNamespace(name={
             "Healthcare Service Unit": "unit", "Practitioner Schedule": "schedule"}[kind])]
         self.fields = mock.patch.object(finish.doctor_hours, "check_field_authority")

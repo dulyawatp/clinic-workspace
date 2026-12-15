@@ -125,6 +125,8 @@ class DoctorFinishMutationTests(unittest.TestCase):
         self.gateway.frappe.PermissionError = PermissionDenied
         self.gateway.frappe.DuplicateEntryError = DuplicateEntry
         self.gateway.frappe.DoesNotExistError = MissingDocument
+        self.gateway.frappe.session = SimpleNamespace(user="owner", sid="sid")
+        self.gateway.frappe.has_permission.return_value = True
         self.gateway.deny.side_effect = PermissionDenied
         self.gateway.respond_write.side_effect = lambda status, body: (status, body)
         self.gateway.owner_doctor_finish_email_valid.return_value = True
@@ -134,10 +136,11 @@ class DoctorFinishMutationTests(unittest.TestCase):
         self.gateway._staff_create_fields_authorized.return_value = True
         meta = self.gateway.frappe.get_meta.return_value
         meta.get_permlevel_access.return_value = [0]
-        meta.get_field.return_value.permlevel = 0
+        meta.get_masked_fields.return_value = []
+        meta.get_field.return_value = SimpleNamespace(permlevel=0, fieldtype="Link", options="Medical Department")
         self.doc = SimpleNamespace(
             name="doc", modified="p1", first_name="A", last_name="", status="Disabled",
-            user_id=None, show_in_portal=0, practitioner_schedules=[], check_permission=mock.Mock())
+            user_id=None, show_in_portal=0, department="dept", practitioner_schedules=[], check_permission=mock.Mock())
         self.source = SimpleNamespace(
             name="schedule", modified="s1", disabled=0, allow_video_conferencing=0,
             check_permission=mock.Mock(), save=mock.Mock(), insert=mock.Mock())
@@ -174,7 +177,7 @@ class DoctorFinishMutationTests(unittest.TestCase):
         if isinstance(kind, dict):
             return self.user
         return {"Healthcare Practitioner": self.doc, "Practitioner Schedule": self.source,
-                "User Permission": self.permission}[kind]
+                "User Permission": self.permission, "Medical Department": SimpleNamespace(name="dept")}[kind]
 
     def link(self, doc, email, schedule, unit):
         doc.user_id = email

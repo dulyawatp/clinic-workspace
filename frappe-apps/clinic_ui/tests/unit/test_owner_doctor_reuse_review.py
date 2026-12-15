@@ -14,9 +14,11 @@ def document(**values):
 class ReviewTests(unittest.TestCase):
     def setUp(self):
         self.frappe = mock.Mock()
+        self.frappe.DoesNotExistError = LookupError
+        self.frappe.has_permission.return_value = True
         self.frappe.db.exists.return_value = False
         self.practitioner = document(name="doc", modified="p1", status="Disabled", user_id=None,
-                                     show_in_portal=0, practitioner_schedules=[], first_name="A", last_name="")
+                                      show_in_portal=0, department="dept", practitioner_schedules=[], first_name="A", last_name="")
         self.unit = document(name="unit", company="company", is_group=0, allow_appointments=1)
         self.source = document(name="schedule", modified="s1", disabled=0, allow_video_conferencing=0,
                                time_slots=[SimpleNamespace(day="Tuesday", from_time="09:00:01",
@@ -24,7 +26,7 @@ class ReviewTests(unittest.TestCase):
                                    SimpleNamespace(day="Monday", from_time="09:00:00",
                                    to_time="10:00:00", duration=30, maximum_appointments=0)])
         docs = {"Healthcare Practitioner": self.practitioner, "Healthcare Service Unit": self.unit,
-                "Practitioner Schedule": self.source}
+                 "Practitioner Schedule": self.source, "Medical Department": document(name="dept")}
         self.frappe.get_doc.side_effect = lambda kind, name, **kwargs: docs[kind]
         self.authority = mock.patch.object(owner_doctor_reuse.doctor_hours, "check_field_authority")
         self.profile = mock.patch.object(owner_doctor_reuse.doctor_hours, "_check_fields")
@@ -45,7 +47,8 @@ class ReviewTests(unittest.TestCase):
         self.assertEqual(result["slots"][1]["maximum_appointments"], 0)
         self.assertEqual(len(result["slotDigest"]), 64)
         self.assertEqual(self.frappe.get_doc.call_args_list, [
-            mock.call("Healthcare Practitioner", "doc", for_update=True),
+             mock.call("Healthcare Practitioner", "doc", for_update=True),
+             mock.call("Medical Department", "dept", for_update=True),
             mock.call("Healthcare Service Unit", "unit", for_update=True),
             mock.call("Practitioner Schedule", "schedule", for_update=True)])
         for doc in (self.practitioner, self.unit, self.source):
@@ -64,7 +67,7 @@ class ReviewTests(unittest.TestCase):
         self.review(practitioner_version="p1", schedule_version="s1", slot_digest=result["slotDigest"])
 
     def test_permission_revocation_stops_before_later_reads(self):
-        for doc, expected in ((self.practitioner, 1), (self.unit, 2), (self.source, 3)):
+        for doc, expected in ((self.practitioner, 1), (self.unit, 3), (self.source, 4)):
             self.frappe.get_doc.reset_mock()
             doc.check_permission.side_effect = PermissionError("revoked")
             with self.subTest(expected=expected), self.assertRaises(PermissionError):
@@ -75,7 +78,7 @@ class ReviewTests(unittest.TestCase):
     def test_native_read_field_checks_are_requested(self):
         self.review()
         owner_doctor_reuse.doctor_hours.check_field_authority.assert_called_once_with(self.frappe)
-        call = owner_doctor_reuse.doctor_hours._check_fields.call_args
+        call = owner_doctor_reuse.doctor_hours._check_fields.call_args_list[0]
         self.assertEqual(call.args[1], "Healthcare Practitioner")
         self.assertEqual(set(call.args[2]), {"first_name", "last_name", "show_in_portal"})
         self.assertEqual(call.args[3], "read")

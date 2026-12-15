@@ -136,9 +136,10 @@ def _slot_digest(schedule, unit, slots):
 
 
 def _draft(frappe, name, company, lock=False):
-    practitioner = frappe.get_doc("Healthcare Practitioner", name, for_update=lock)
+    practitioner = doctor_hours.exact_doc(frappe, "Healthcare Practitioner", name, lock=lock)
     practitioner.check_permission("read")
     practitioner.check_permission("write")
+    owner_doctor_access.require_practitioner_department(frappe, practitioner, lock=lock)
     if (not owner_doctor_profile.eligible_practitioner(practitioner)
             or len(practitioner.practitioner_schedules) != 1
             or not practitioner.first_name or not practitioner.first_name.strip()
@@ -190,9 +191,10 @@ def reuse_options(gateway, practitioner):
         return gateway.respond_write(422, {"code": "VALIDATION"})
     frappe = gateway.frappe
     try:
-        doc = frappe.get_doc("Healthcare Practitioner", practitioner)
+        doc = doctor_hours.exact_doc(frappe, "Healthcare Practitioner", practitioner)
         doc.check_permission("read")
         doc.check_permission("write")
+        owner_doctor_access.require_practitioner_department(frappe, doc)
         result = {"practitioner": doc.name, "practitionerVersion": str(doc.modified),
                   "schedules": [], "serviceUnits": []}
         if (not _reuse_qualified(gateway)
@@ -280,6 +282,10 @@ def finish(gateway, body, csrf):
     frappe = gateway.frappe
     dispatched = False
     try:
+        sid = frappe.session.sid
+        connection = frappe.db._conn
+        if frappe.session.user != actor or not isinstance(sid, str) or not sid:
+            raise frappe.PermissionError
         if not gateway.owner_doctor_finish_native_user_supported():
             raise frappe.PermissionError
         try:
@@ -304,7 +310,7 @@ def finish(gateway, body, csrf):
                     raise ValueError("Stale practitioner") from exc
                 doc.check_permission("read")
                 doc.check_permission("write")
-                if (str(doc.modified) != body["practitionerVersion"]
+                if (doc.name != body["practitioner"] or str(doc.modified) != body["practitionerVersion"]
                         or not owner_doctor_profile.eligible_practitioner(doc)
                         or doc.practitioner_schedules):
                     raise ValueError("Stale practitioner")
@@ -313,6 +319,7 @@ def finish(gateway, body, csrf):
             else:
                 doc, source, unit, slots = _draft(frappe, body["practitioner"], company, lock=True)
                 unit_name = unit.name
+            department = doc.department
         except (ValueError, OverflowError):
             gateway.rollback()
             return gateway.respond_write(409, {"code": "STALE_VERSION"})
@@ -342,11 +349,14 @@ def finish(gateway, body, csrf):
                                "user_type": "System User", "send_welcome_email": 0,
                                "roles": [{"role": role}]})
         user.check_permission("create")
-        connection = frappe.db._conn
         if not staff_creation_current(gateway, connection, actor, (role,)):
             raise frappe.PermissionError
         current = _gate(gateway, csrf, write=True, reuse=reuse)
-        if current != (company, role, actor) or frappe.db._conn is not connection:
+        if current != (company, role, actor):
+            raise frappe.PermissionError
+        if (owner_doctor_access.require_practitioner_department(frappe, doc, lock=True) != department
+                or (frappe.session.user, frappe.session.sid) != (actor, sid)
+                or frappe.db._conn is not connection):
             raise frappe.PermissionError
         dispatched = True
         try:
@@ -372,6 +382,7 @@ def finish(gateway, body, csrf):
                                                                    "for_value": doc.name}, fields=["name"], page_length=2)
         if (saved_user.enabled != 1 or saved_user.user_type != "System User" or saved_user.email != email
                 or len(roles) != 1 or roles[0] != role or after.user_id != email or after.status != "Active"
+                or after.name != doc.name or after.department != department
                 or after.show_in_portal or len(after.practitioner_schedules) != 1
                 or after.practitioner_schedules[0].schedule != published_name
                 or after.practitioner_schedules[0].service_unit != unit_name

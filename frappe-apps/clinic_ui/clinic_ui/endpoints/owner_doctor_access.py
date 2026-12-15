@@ -1,6 +1,8 @@
 """Shared authorization and native company scope for Owner doctor workflows."""
 
+from clinic_ui.core import doctor_hours
 from clinic_ui.core.policy import SUPPORTED_ROLE_CODES
+from clinic_ui.core.text import is_valid_identifier
 from clinic_ui.endpoints import owner_staff, production_read
 from clinic_ui.runtime import staff_access
 
@@ -39,6 +41,20 @@ def practitioner_scope(gateway, csrf=None, *, write=False):
 
 def practitioner_context(gateway, csrf=None, *, write=False):
     return practitioner_scope(gateway, csrf, write=write)[0]
+
+
+def require_practitioner_department(frappe, practitioner, *, lock=False):
+    """Native practitioner permission does not scope its department link."""
+    doctor_hours._check_fields(
+        frappe, "Healthcare Practitioner", doctor_hours._DEPARTMENT_LINK, "read", staging=True,
+    )
+    name = getattr(practitioner, "department", None)
+    if not is_valid_identifier(name) or name != name.strip():
+        raise frappe.PermissionError
+    department = doctor_hours.exact_doc(frappe, "Medical Department", name, lock=lock)
+    if not doctor_hours._native_allowed(frappe, "Medical Department", "read", department):
+        raise frappe.PermissionError
+    return name
 
 
 def company(gateway):

@@ -8,6 +8,7 @@ import re
 from decimal import Decimal
 
 from clinic_ui.core import doctor_hours, owner_doctor_profile
+from clinic_ui.endpoints import owner_doctor_access
 
 
 _TIME = re.compile(r"^(?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:\.0+)?)?$")
@@ -66,8 +67,9 @@ def prepare_review(frappe, practitioner, schedule, service_unit, company, lock=F
         {key: owner_doctor_profile._PRACTITIONER[key] for key in ("first_name", "last_name", "show_in_portal")},
         "read",
     )
-    doc = frappe.get_doc("Healthcare Practitioner", practitioner, for_update=lock)
+    doc = doctor_hours.exact_doc(frappe, "Healthcare Practitioner", practitioner, lock=lock)
     doc.check_permission("read")
+    owner_doctor_access.require_practitioner_department(frappe, doc, lock=lock)
     if (not owner_doctor_profile.eligible_practitioner(doc) or doc.practitioner_schedules
             or not isinstance(doc.first_name, str) or not doc.first_name.strip()
             or not isinstance(doc.last_name or "", str)):
