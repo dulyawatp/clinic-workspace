@@ -209,6 +209,7 @@ class CurrentStaffEvidence:
         self.user_permission_current = []
         self.permission_types = list(frappe.permission_types)
         self.doctype_tables = {name: meta.istable for name, meta in frappe.meta.items()}
+        self.companies = [{"name": "Clinic", "is_group": 0}]
         self.share_snapshot = {}
         self.share_current = {}
 
@@ -263,6 +264,8 @@ class CurrentStaffEvidence:
                 self.rows = shares.get(tuple(params[1:]), [])
             elif table == "tabUser":
                 self.rows = [self.accounts[params[0]]] if params[0] in self.accounts else []
+            elif table == "tabCompany":
+                self.rows = self.companies
             elif table == "tabHas Role":
                 if "AND parenttype = %s" in sql:
                     parent, parenttype = params
@@ -3305,6 +3308,140 @@ def test_profile_options_rejects_malformed_id_without_user_lookup(profile_read, 
     assert events == []
 
 
+@pytest.fixture
+def profile_writer(enrolled_role_edit, monkeypatch):
+    value, _, events, body = enrolled_role_edit
+    f, target = value.frappe, body["userId"]
+    meta = f.meta["User"]
+    writer = CurrentStaffEvidence(f)
+    f.db._conn = writer
+    f.local.role_permissions = {}
+    f.cache = SimpleNamespace(hget=lambda key, user: {})
+    for rows in (writer.standard["User"], meta.permissions):
+        rows[0].update(create=0, write=1)
+        rows[1]["write"] = 0
+    meta.access[("write", None)] = (0,)
+    value._site_config.pop("clinic_ui_owner_role_edit_enabled")
+    value._site_config.pop("clinic_ui_owner_assignable_roles")
+    record = f.documents["User", target]
+    record.update(first_name="ชื่อ", middle_name=None, last_name="Surname", full_name="ชื่อ Surname")
+    writer.accounts[target] = {field: record[field] for field in (
+        "name", "email", "enabled", "user_type", "owner", "modified",
+        "first_name", "middle_name", "last_name", "full_name",
+    )}
+    writer.grants[target] = [{"parent": target, "parenttype": "User",
+                              "parentfield": "roles", "role": "Clinic Cashier"}]
+    policy = dict(role_fields_match=True, employee_linked=False, portal_linked=False,
+                  custom_permission_types=())
+    monkeypatch.setattr(owner_assignment_freshness, "lock_assignment_native_policy_facts",
+                        lambda *args, **kwargs: policy)
+    link = {"safe": True}
+    monkeypatch.setattr(value, "_owner_assignment_native_link_snapshot_safe", lambda target: link["safe"])
+    return value, writer, f.get_doc("User", target), events, policy, link
+
+
+@pytest.mark.parametrize(("change", "allowed"), [
+    ("no role write", True), ("independent name levels", True), ("conditional owner", True),
+    ("conditional nonowner", False), ("conditional parent nonowner", False),
+    ("parent read", False), ("parent write", False), ("first name native read", False),
+    ("last name native write", False), ("first name locked write", False),
+    ("last name locked read", False), ("first name masked", False), ("last name masked", False),
+    ("missing metadata", False), ("malformed level", False), ("malformed native levels", False),
+    ("unavailable mask list", False), ("role cache unavailable", False),
+    ("actor disabled", False), ("actor roles", False), ("connection", False), ("session", False),
+    ("target roles", False), ("role drift", False), ("acl drift", False),
+    ("name", False), ("email", False), ("owner", False), ("modified", False),
+    ("enabled", False), ("user_type", False), ("first_name", False), ("middle_name", False),
+    ("last_name", False), ("full_name", False), ("alias", False),
+    ("company", False), ("company share", False), ("role share", False), ("scoped permission", False),
+    ("employee_linked", False), ("portal_linked", False), ("snapshot link", False),
+    ("role field shape", False), ("lock unavailable", False),
+])
+def test_profile_freshness_corroborates_locked_evidence(profile_writer, change, allowed):
+    value, writer, doc, events, policy, link = profile_writer
+    f, actor = value.frappe, value.frappe.session.user
+    meta = f.meta["User"]
+    target = writer.accounts[doc.name]
+    role = f.role_rows[actor][0]
+    if change in {
+        "independent name levels", "conditional owner", "conditional nonowner",
+        "first name native read", "last name native write", "first name locked write", "last name locked read",
+    }:
+        for field, level in (("first_name", 2), ("last_name", 3)):
+            meta.fields[field] = SimpleNamespace(fieldname=field, fieldtype="Data", options=None, permlevel=level)
+            row = dict(writer.standard["User"][0], role=role, permlevel=level,
+                       if_owner=int(change.startswith("conditional") and field == "last_name"))
+            if (change, field) == ("first name locked write", "first_name"):
+                row["write"] = 0
+            if (change, field) == ("last name locked read", "last_name"):
+                row["read"] = 0
+            writer.standard["User"].append(row)
+            meta.permissions.append(dict(row))
+        meta.access[("read", None)] = (0, 1, 3) if change == "first name native read" else (0, 1, 2, 3)
+        meta.access[("write", None)] = (0, 2) if change == "last name native write" else (0, 2, 3)
+    if change == "conditional owner":
+        doc.owner = target["owner"] = actor
+    elif change in ("conditional parent nonowner", "parent read", "parent write"):
+        flag = {"conditional parent nonowner": "if_owner", "parent read": "read", "parent write": "write"}[change]
+        writer.standard["User"][0][flag] = meta.permissions[0][flag] = int(flag == "if_owner")
+    elif change.endswith(" masked"):
+        meta.masked.add(change.removesuffix(" masked").replace(" ", "_"))
+    elif change == "missing metadata":
+        meta.fields.pop("first_name")
+    elif change == "malformed level":
+        meta.fields["last_name"] = SimpleNamespace(fieldname="last_name", fieldtype="Data", options=None, permlevel=False)
+    elif change == "malformed native levels":
+        meta.access[("write", None)] = (False, 0)
+    elif change == "unavailable mask list":
+        meta.get_masked_fields = lambda: None
+    elif change == "role cache unavailable":
+        f.local.role_permissions = None
+    elif change == "actor disabled":
+        writer.accounts[actor]["enabled"] = 0
+    elif change == "actor roles":
+        writer.grants[actor] = []
+    elif change == "connection":
+        f.db._conn = object()
+    elif change == "session":
+        f.session.user = doc.name
+    elif change == "target roles":
+        writer.grants[doc.name][0]["role"] = "Clinic Reception"
+    elif change == "role drift":
+        writer.role_docs["Clinic Cashier"]["disabled"] = 1
+    elif change == "acl drift":
+        writer.standard["User"][0]["mask"] = 1
+    elif change in ("name", "email", "owner", "modified", "first_name", "middle_name", "last_name", "full_name"):
+        target[change] = "different"
+    elif change == "enabled":
+        target["enabled"] = 0
+    elif change == "user_type":
+        target["user_type"] = "Website User"
+    elif change == "alias":
+        doc.email = target["email"] = "alias@example.test"
+    elif change == "company":
+        writer.companies.append({"name": "Other", "is_group": 0})
+    elif change in ("company share", "role share"):
+        key = ("Company", "Clinic") if change == "company share" else ("Role", "Clinic Cashier")
+        writer.share_snapshot[key] = [{"name": "share", "user": actor, "everyone": 0, "is_actor": 1,
+                                       "read": 1, "write": 0, "share": 0, "submit": 0}]
+    elif change == "scoped permission":
+        writer.user_permission_current = [{"name": "permission", "allow": "User", "for_value": doc.name,
+                                           "applicable_for": "User", "is_default": 0, "hide_descendants": 1}]
+    elif change in ("employee_linked", "portal_linked"):
+        policy[change] = True
+    elif change == "snapshot link":
+        link["safe"] = False
+    elif change == "role field shape":
+        policy["role_fields_match"] = False
+    elif change == "lock unavailable":
+        writer.lock_failure = True
+
+    assert staff_creation_freshness.staff_profile_edit_current(
+        value, writer, actor, doc, {"Clinic Cashier"}, "Clinic",
+    ) is allowed
+    assert events == []
+
+
 def test_profile_options_stays_internal(profile_read, monkeypatch):
     value, _, _, _ = profile_read
     f = value.frappe
@@ -3323,7 +3460,9 @@ def test_profile_options_stays_internal(profile_read, monkeypatch):
         sys.modules.pop(module)
     rpc = importlib.import_module("clinic_ui.api.owner_staff")
     assert not hasattr(rpc, "profile_options")
+    assert not hasattr(rpc, "staff_profile_edit_current")
     assert "profile_options" not in whitelisted
+    assert "staff_profile_edit_current" not in whitelisted
     assert "role_options" in whitelisted
 
 
