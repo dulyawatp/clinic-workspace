@@ -191,8 +191,10 @@ def exact_doc(frappe, doctype, name, *, lock=False):
 
 
 def _native_allowed(frappe, doctype, access, doc):
+    # The public wrapper is silent by default (throw=False); it has no
+    # print_logs keyword, which only the underlying permissions function takes.
     return frappe.has_permission(
-        doctype, access, doc=doc, user=frappe.session.user, print_logs=False,
+        doctype, access, doc=doc, user=frappe.session.user,
     ) is True
 
 

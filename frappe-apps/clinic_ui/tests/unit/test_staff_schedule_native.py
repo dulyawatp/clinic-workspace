@@ -1,3 +1,4 @@
+import inspect
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -272,3 +273,47 @@ def test_staged_schedule_requires_exact_native_read_permission(enrolled_schedule
         owner_doctor_hours.stage(value, BODY, "csrf")
     value.owner_doctor_stage_schedule.assert_called_once()
     f.db.rollback.assert_called_once()
+
+
+def _pinned_public_has_permission(frappe, calls):
+    """Mirror Frappe 16's public wrapper exactly: silent, no ``print_logs``."""
+    def has_permission(
+        doctype=None, ptype="read", doc=None, user=None, throw=False, *,
+        parent_doctype=None, debug=False, ignore_share_permissions=False,
+    ):
+        calls.append((doctype, ptype, getattr(doc, "name", doc)))
+        return frappe.permissions.has_permission(
+            doctype, ptype, doc=doc, user=user, print_logs=throw,
+            parent_doctype=parent_doctype, debug=debug,
+            ignore_share_permissions=ignore_share_permissions,
+        )
+
+    return has_permission
+
+
+def test_schedule_calls_only_the_pinned_public_permission_wrapper(enrolled_schedule):
+    value = enrolled_schedule
+    f = value.frappe
+    calls = []
+    has_permission = _pinned_public_has_permission(f, calls)
+    parameters = inspect.signature(has_permission).parameters
+    assert list(parameters) == [
+        "doctype", "ptype", "doc", "user", "throw",
+        "parent_doctype", "debug", "ignore_share_permissions",
+    ]
+    assert not any(
+        parameter.kind is inspect.Parameter.VAR_KEYWORD for parameter in parameters.values()
+    )
+    f.has_permission = has_permission
+    assert session.bootstrap(value, workspace="REC")["staffActions"] == ["schedule"]
+    assert owner_doctor_hours.lookup(value)["practitioners"] == [
+        {"name": "Draft-1", "version": "v1"},
+    ]
+    assert owner_doctor_hours.stage(value, BODY, "csrf") == {
+        "practitioner": "Draft-1", "version": "v2", "schedule": "schedule-1",
+    }
+    assert (SCHEDULE, "create", None) in calls
+    assert (PRACTITIONER, "write", "Draft-1") in calls
+    assert (UNIT, "read", "Unit-1") in calls
+    assert (DEPARTMENT, "read", "Dept-1") in calls
+    assert (SCHEDULE, "read", "schedule-1") in calls

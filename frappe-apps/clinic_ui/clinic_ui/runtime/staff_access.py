@@ -239,7 +239,7 @@ def staff_allowed(gateway, action: str, *, target=None, fields=(), roles=()) -> 
         if action == "schedule":
             if fields or roles:
                 return False
-            if not all(frappe.has_permission(doctype, ptype=access, user=actor, print_logs=False) is True
+            if not all(frappe.has_permission(doctype, ptype=access, user=actor) is True
                        for doctype, access in (
                            ("Healthcare Practitioner", "read"), ("Healthcare Practitioner", "write"),
                            ("Healthcare Service Unit", "read"), ("Practitioner Schedule", "read"),
