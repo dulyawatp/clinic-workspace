@@ -3353,7 +3353,9 @@ def test_activation_options_requires_applicable_elevated_write(
     assert not staff_allowed(value, "edit", target=target, fields=("first_name", "last_name"))
     assert ("Has Role", "write", None, "User") not in f.permission_rows
     if elevated:
-        assert owner_staff._activation_options(value, target, not bool(stored)) == {
+        result = owner_staff._activation_options(value, target, not bool(stored))
+        assert type(result["enabled"]) is bool
+        assert result == {
             "userId": target, "enabled": bool(stored), "version": "target-v1",
         }
     else:
