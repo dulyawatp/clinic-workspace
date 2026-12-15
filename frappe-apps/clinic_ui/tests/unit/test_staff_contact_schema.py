@@ -86,11 +86,28 @@ class FakeDB:
             self.reads.append("VERSION")
             return self.version
         match = re.fullmatch(
-            r"SELECT [A-Z0-9_, ]+ FROM INFORMATION_SCHEMA\.([A-Z_]+)"
+            r"SELECT ([A-Z0-9_, ]+) FROM INFORMATION_SCHEMA\.([A-Z_]+)"
             r" WHERE ([A-Z_]+) = DATABASE\(\) AND ([A-Z_]+) IN \(%S, %S\)", query,
         )
         assert match, query
-        relation, namespace, table = match.groups()
+        projection, relation, namespace, table = match.groups()
+        expected = {
+            "TABLES": "TABLE_NAME TABLE_TYPE ENGINE TABLE_COLLATION CREATE_OPTIONS",
+            "COLUMNS": (
+                "TABLE_NAME COLUMN_NAME ORDINAL_POSITION COLUMN_TYPE IS_NULLABLE "
+                "CHARACTER_SET_NAME COLLATION_NAME COLUMN_DEFAULT EXTRA IS_GENERATED"
+            ),
+            "STATISTICS": (
+                "TABLE_NAME INDEX_NAME NON_UNIQUE SEQ_IN_INDEX COLUMN_NAME SUB_PART "
+                "COLLATION INDEX_TYPE IGNORED"
+            ),
+            "TABLE_CONSTRAINTS": "TABLE_NAME CONSTRAINT_NAME CONSTRAINT_TYPE",
+            "KEY_COLUMN_USAGE": "1",
+            "TRIGGERS": "1",
+        }[relation]
+        assert [column.strip() for column in projection.split(",")] == expected.split(), (
+            f"wrong {relation} projection"
+        )
         assert (namespace, table) == {
             "TABLE_CONSTRAINTS": ("CONSTRAINT_SCHEMA", "TABLE_NAME"),
             "KEY_COLUMN_USAGE": ("REFERENCED_TABLE_SCHEMA", "REFERENCED_TABLE_NAME"),
@@ -102,6 +119,32 @@ class FakeDB:
 
     def sql_ddl(self, statement):
         self.ddl.append(statement)
+
+
+@pytest.mark.parametrize(
+    ("projection", "relation", "namespace", "table"),
+    [
+        ("TABLE_TYPE, TABLE_NAME, ENGINE, TABLE_COLLATION, CREATE_OPTIONS", "TABLES",
+         "TABLE_SCHEMA", "TABLE_NAME"),
+        ("COLUMN_NAME, TABLE_NAME, ORDINAL_POSITION, COLUMN_TYPE, IS_NULLABLE, "
+         "CHARACTER_SET_NAME, COLLATION_NAME, COLUMN_DEFAULT, EXTRA, IS_GENERATED", "COLUMNS",
+         "TABLE_SCHEMA", "TABLE_NAME"),
+        ("INDEX_NAME, TABLE_NAME, NON_UNIQUE, SEQ_IN_INDEX, COLUMN_NAME, SUB_PART, "
+         "COLLATION, INDEX_TYPE, IGNORED", "STATISTICS", "TABLE_SCHEMA", "TABLE_NAME"),
+        ("CONSTRAINT_NAME, TABLE_NAME, CONSTRAINT_TYPE", "TABLE_CONSTRAINTS",
+         "CONSTRAINT_SCHEMA", "TABLE_NAME"),
+        ("TABLE_NAME", "KEY_COLUMN_USAGE", "REFERENCED_TABLE_SCHEMA", "REFERENCED_TABLE_NAME"),
+        ("TRIGGER_NAME", "TRIGGERS", "EVENT_OBJECT_SCHEMA", "EVENT_OBJECT_TABLE"),
+    ],
+)
+def test_fake_rejects_wrong_metadata_projection(projection, relation, namespace, table):
+    db = FakeDB()
+    with pytest.raises(AssertionError, match=f"wrong {relation} projection"):
+        db.sql(
+            f"SELECT {projection} FROM information_schema.{relation}"
+            f" WHERE {namespace} = DATABASE() AND {table} IN (%s, %s)",
+            TABLES,
+        )
 
 
 def test_apply_emits_only_two_exact_innodb_declarations():
