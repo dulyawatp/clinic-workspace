@@ -975,6 +975,35 @@ def test_selected_bootstrap_role_modes_are_independent(
     assert events == []
 
 
+def test_bootstrap_role_map_failure_does_not_hide_reviewed_mode(bootstrap_role_modes, monkeypatch):
+    from clinic_ui.endpoints import production_read
+
+    value, _, _ = bootstrap_role_modes
+    authorize = production_read.authorize_if_selected
+    response = value.frappe.local.response
+
+    def bad_role_map(_settings):
+        response["_server_messages"] = ["private role map diagnostic"]
+        raise RuntimeError("unavailable role map")
+
+    def authorize_then_fail_role_map(*args, **kwargs):
+        production = authorize(*args, **kwargs)
+        monkeypatch.setattr(type(production[0]), "as_role_map", bad_role_map)
+        return production
+
+    def reviewed_site_ready():
+        assert "_server_messages" not in response
+        return True
+
+    monkeypatch.setattr(production_read, "authorize_if_selected", authorize_then_fail_role_map)
+    monkeypatch.setattr(value, "_assignment_site_policy_ready", reviewed_site_ready)
+
+    payload = session.bootstrap(value, workspace="REC")
+    assert payload["staffActions"] == ["roles"]
+    assert payload["staffRoleModes"] == ["reviewed"]
+    assert "_server_messages" not in response
+
+
 def test_bootstrap_role_modes_require_selection_when_multiple_workspaces(bootstrap_role_modes):
     value, _, _ = bootstrap_role_modes
     f = value.frappe

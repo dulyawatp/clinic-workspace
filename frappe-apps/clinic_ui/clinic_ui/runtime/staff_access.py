@@ -225,7 +225,7 @@ def create_available(gateway, view, role_map):
     )
 
 
-def role_modes_available(gateway, view, role_map):
+def role_modes_available(gateway, view, get_role_map):
     """Advertise target-free potential; neither path depends on directory access."""
     modes = []
     if not safe_discovery_probe(gateway, lambda: role_actor_allowed(gateway, view)):
@@ -239,7 +239,7 @@ def role_modes_available(gateway, view, role_map):
 
     if safe_discovery_probe(gateway, lambda: (
         gateway.staff_role_fields_potential(view.user)
-        and bool(role_edit_choices(gateway, role_map))
+        and bool(role_edit_choices(gateway, get_role_map()))
         and gateway.staff_role_edit_runtime_ready(gateway.frappe.db._conn)
     )):
         modes.append("generic")

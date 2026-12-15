@@ -562,7 +562,9 @@ def bootstrap(gateway, workspace=None):
                 gateway, lambda: staff_access.create_available(gateway, view, settings.as_role_map())
             ):
                 result["staffActions"].append("create")
-            role_modes = staff_access.role_modes_available(gateway, view, settings.as_role_map())
+            role_modes = staff_access.role_modes_available(
+                gateway, view, lambda: settings.as_role_map()
+            )
             if role_modes:
                 result["staffActions"].append("roles")
                 result["staffRoleModes"] = role_modes
