@@ -32,7 +32,7 @@ class _Frame:
     cursor: object
     epoch: object
     depth: int
-    actor: str
+    actor: str | None
     live_actor: str
     snapshot_kind: str
     queued: _UserSnapshot
@@ -249,8 +249,8 @@ class _WorkerAttempt:
             frame.native_job is True and type(frame.method) is str and frame.method == _METHOD
             and frame.job is not None and frame.connection is not None and frame.cursor is not None
             and frame.epoch is not None and _integer(frame.depth, 1)
-            and _present_text(frame.site) and _present_text(frame.actor)
-            and _present_text(frame.live_actor) and frame.actor == frame.live_actor
+            and _present_text(frame.site) and _present_text(frame.live_actor)
+            and (frame.actor is None or (_present_text(frame.actor) and frame.actor == frame.live_actor))
             and type(frame.snapshot_kind) is str and frame.snapshot_kind in ("ordinary", "lazy")
             and type(frame.queued) is _UserSnapshot and _present_text(frame.queued.name)
             and _present_text(frame.queued.email)
@@ -293,6 +293,8 @@ class _WorkerAttempt:
             self._miss_name = candidate.name
         if decision.scope is not _Scope.PROTECTED:
             return decision
+        # Native recursion can omit job.user. A live session is not its replacement.
+        _require(frame.actor is not None)
         base = _baseline(self._baseline(decision.binding), decision, evidence)
         self._fence(document)
         current = self._current_user(queued.name)

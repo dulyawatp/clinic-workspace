@@ -16,6 +16,8 @@ _USER = _UserSnapshot("u", _EMAIL, "created-u", "user-revision", "New", "Name", 
 _EVIDENCE = _Evidence(_Binding("u", "created-u", "c", "created-c"), _EMAIL, _EMAIL, "child", "then")
 _ROW = _raw_row(_KEYS, _EVIDENCE)
 _ACTOR = "actor-not-user"
+_NATIVE_DEFAULT = "Administrator"
+_UNRELATED_KEYS = _Keys(b"x" * 32, b"y" * 32, b"z" * 32)
 _STAMP = "save-stamp"
 
 
@@ -164,6 +166,54 @@ def test_insert_with_actual_reverse_key_and_signed_triple_miss_bypasses(worker, 
     assert len(f.db.calls) == 4
 
 
+def test_native_retry_never_enrolled_bypasses_without_registry_or_actor_fallback(worker):
+    f = _Fixture(worker)
+    f.frame = replace(f.frame, actor=None, live_actor=_NATIVE_DEFAULT, protection=_Protection.NEVER_ENROLLED)
+    f.registry = None
+    assert f.pre() is _Scope.BYPASS
+    assert f.post() is _Scope.BYPASS
+    assert f.calls == f.db.calls == []
+
+
+@pytest.mark.parametrize("insert", [False, True])
+@pytest.mark.parametrize("skip_save", [False, True])
+def test_native_retry_can_bypass_signed_unrelated_insert_or_update(worker, insert, skip_save):
+    f = _Fixture(worker, keys=_UNRELATED_KEYS, evidence=None)
+    f.frame = replace(f.frame, actor=None, live_actor=_NATIVE_DEFAULT)
+    f.candidate = worker._Candidate("unrelated-contact", None if insert else "existing", insert)
+    assert f.pre() is _Scope.BYPASS
+    if not skip_save:
+        assert f.save() is _Scope.BYPASS
+    f.candidate = replace(f.candidate, is_insert=False, creation="persisted" if insert else "existing")
+    assert f.post() is _Scope.BYPASS
+    assert f.calls == (
+        ["candidate", ("registry", ("u", _EMAIL, "unrelated-contact"))] + ["candidate"] * (1 if skip_save else 2)
+    )
+    assert len(f.db.calls) == 4
+
+
+def test_native_retry_with_exact_protected_hit_denies_before_baseline_or_user_read(worker):
+    f = _Fixture(worker)
+    f.frame = replace(f.frame, actor=None, live_actor=_NATIVE_DEFAULT)
+    _denied(worker, f.pre)
+    assert f.calls == ["candidate", ("registry", ("u", _EMAIL, "c"))]
+    assert len(f.db.calls) == 4
+    assert "LOCK IN SHARE MODE" in f.db.calls[1][0]
+
+
+@pytest.mark.parametrize("phase", ["save", "post"])
+@pytest.mark.parametrize("changes", [dict(actor=_NATIVE_DEFAULT), dict(live_actor="another-live-actor")])
+def test_native_retry_bypass_rejects_actor_drift(worker, phase, changes):
+    f = _Fixture(worker, keys=_UNRELATED_KEYS, evidence=None)
+    f.frame = replace(f.frame, actor=None, live_actor=_NATIVE_DEFAULT)
+    f.candidate = replace(f.candidate, name="unrelated-contact")
+    assert f.pre() is _Scope.BYPASS
+    f.frame = replace(f.frame, **changes)
+    _denied(worker, f.save if phase == "save" else f.post)
+    assert f.calls == ["candidate", ("registry", ("u", _EMAIL, "unrelated-contact"))]
+    assert len(f.db.calls) == 4
+
+
 @pytest.mark.parametrize("phase", ["save", "post", "post-without-save"])
 @pytest.mark.parametrize("name", ["different-contact", None])
 def test_triply_absent_candidate_name_cannot_change_on_same_document(worker, phase, name):
@@ -194,12 +244,20 @@ def test_restore_continuity_is_required_before_any_registry_sql(worker, rows, pr
     assert f.calls == ["candidate", ("registry", ("u", _EMAIL, f.candidate.name))]
 
 
-@pytest.mark.parametrize("case", ["reverse", "insert-hit", "missing-key", "bad-mac", "no-evidence", "missing-registry"])
-def test_membership_uncertainty_never_becomes_miss(worker, case):
+@pytest.mark.parametrize("retry", [False, True])
+@pytest.mark.parametrize("case", [
+    "reverse", "mixed", "insert-hit", "missing-key", "bad-mac", "no-evidence", "missing-registry",
+])
+def test_membership_uncertainty_never_becomes_miss(worker, case, retry):
     f = _Fixture(worker)
+    if retry:
+        f.frame = replace(f.frame, actor=None, live_actor=_NATIVE_DEFAULT)
     if case == "reverse":
         f.registry = (*f.registry[:3], _Keys(b"x" * 32, b"y" * 32, _KEYS.contact), None, True)
         f.candidate = worker._Candidate("c", None, True)
+    elif case == "mixed":
+        f.registry = (*f.registry[:3], _Keys(_KEYS.user, _KEYS.email, b"z" * 32), None, True)
+        f.candidate = replace(f.candidate, name="unrelated-contact")
     elif case == "insert-hit":
         f.candidate = worker._Candidate("c", None, True)
     elif case == "missing-key":
@@ -211,12 +269,17 @@ def test_membership_uncertainty_never_becomes_miss(worker, case):
     else:
         f.registry = None
     _denied(worker, f.pre)
-    assert ("user", "u") not in f.calls
+    assert "baseline" not in f.calls and ("user", "u") not in f.calls
+    assert f.calls[0] == "candidate"
+    if case not in ("missing-key", "missing-registry"):
+        assert len(f.db.calls) == 4
 
 
 @pytest.mark.parametrize("changes", [
     dict(native_job=False), dict(native_job=None), dict(method=None), dict(method="synthetic.other"),
-    dict(protection=None), dict(actor=None), dict(live_actor="Administrator"), dict(job=None), dict(queued=None),
+    dict(protection=None), dict(actor=""), dict(actor="  "), dict(actor=False), dict(actor=1),
+    dict(actor=None, live_actor=None), dict(actor=None, live_actor=""), dict(actor=None, live_actor=False),
+    dict(live_actor=_NATIVE_DEFAULT), dict(job=None), dict(queued=None),
     dict(snapshot_kind=None), dict(epoch=None), dict(depth=0), dict(depth=True), dict(depth=2),
 ])
 def test_conflicting_or_absent_native_context_denies_before_evidence(worker, changes):
