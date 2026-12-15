@@ -577,14 +577,14 @@ def staff_role_edit_current(gateway, connection, actor, doc, before, choices, co
 
 def practitioner_creation_current(gateway, connection, actor):
     """Fence current actor and draft ACL evidence on the native write transaction."""
-    return _practitioner_permissions_current(
+    return _staff_permissions_current(
         gateway, connection, actor, _PRACTITIONER_ACL_PARENTS, practitioner_create=True,
     )
 
 
 def schedule_staging_current(gateway, connection, actor, *, practitioner, department, service_unit, company):
     """Fence schedule ACLs, without requiring User or practitioner Create."""
-    if not _practitioner_permissions_current(gateway, connection, actor, _SCHEDULE_ACL_PARENTS):
+    if not _staff_permissions_current(gateway, connection, actor, _SCHEDULE_ACL_PARENTS):
         return False
     try:
         cursor = connection.cursor()
@@ -614,7 +614,7 @@ def doctor_finish_current(gateway, connection, actor, sid, *, practitioner, depa
     try:
         if (frappe.session.user, frappe.session.sid) != (actor, sid) or not sid:
             return False
-        if not _practitioner_permissions_current(
+        if not _staff_permissions_current(
             gateway, connection, actor, _SCHEDULE_ACL_PARENTS + _FINISH_ONLY_PARENTS,
         ):
             return False
@@ -980,6 +980,37 @@ def staff_reviewed_assignment_user_permissions_current(frappe, cursor, actor, lo
     )
 
 
+def staff_reviewed_receipt_actor_current(gateway, connection, actor, company):
+    """Fence the current actor and scoped authority before a receipt mutation."""
+    from clinic_ui.runtime.owner_assignment_freshness import _locked_native_role_fields_match
+
+    try:
+        if not _staff_permissions_current(
+            gateway, connection, actor, sorted(_ACL_PARENTS), active_roles=True,
+        ):
+            return False
+        frappe = gateway.frappe
+        cursor = connection.cursor()
+        try:
+            for table in ("tabDocField", "tabCustom Field", "tabProperty Setter"):
+                _require_innodb(cursor, table)
+            if not _locked_native_role_fields_match(cursor):
+                return False
+            scopes = {parent: _permission_doctypes(frappe, (parent,)) for parent in _ACL_PARENTS}
+            return (
+                _company_scope_current(cursor, company)
+                and _share_evidence(cursor, actor, "Company", company)
+                and _user_permissions_current(
+                    frappe, cursor, actor, set().union(*scopes.values()), scopes=scopes,
+                )
+                and frappe.db._conn is connection
+            )
+        finally:
+            cursor.close()
+    except Exception:
+        return False
+
+
 def _schedule_sharing_current(gateway, cursor, actor, targets, *, extra_doctypes=()):
     for doctype, name in targets:
         if not _share_evidence(cursor, actor, doctype, name):
@@ -1022,7 +1053,7 @@ def _company_scope_current(cursor, company):
     return names == [company]
 
 
-def _practitioner_permissions_current(gateway, connection, actor, parents, *, practitioner_create=False):
+def _staff_permissions_current(gateway, connection, actor, parents, *, practitioner_create=False, active_roles=False):
     try:
         frappe = gateway.frappe
         if frappe.db._conn is not connection or frappe.session.user != actor:
@@ -1039,6 +1070,10 @@ def _practitioner_permissions_current(gateway, connection, actor, parents, *, pr
             _require_repeatable_read_transaction(cursor)
             role_rows = _lock_actor_roles(cursor, actor, native_roles, (), TABLES)
             if role_rows is None:
+                return False
+            if active_roles and not _active_role_domains_current(
+                frappe, cursor, {row["restrict_to_domain"] for row in role_rows.values()} - {"", None},
+            ):
                 return False
             standard_index = _lock_index(cursor, standard, "parent")
             custom_index = _lock_index(cursor, custom, "parent")
@@ -1070,12 +1105,6 @@ def _practitioner_permissions_current(gateway, connection, actor, parents, *, pr
         if frappe.db._conn is not connection:
             return False
         # Pinned native permission cache is request-local and ownership-keyed.
-        cache = frappe.local.role_permissions
-        if not isinstance(cache, dict):
-            return False
-        for parent in parents:
-            for is_owner in (False, True):
-                cache.pop((parent, actor, is_owner), None)
-        return True
+        return _refresh_staff_role_permission_cache(frappe, actor, parents)
     except Exception:
         return False

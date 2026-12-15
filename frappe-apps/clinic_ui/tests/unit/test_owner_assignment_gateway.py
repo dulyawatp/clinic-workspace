@@ -11,7 +11,7 @@ isolated-site verification.
 import unittest
 from datetime import datetime, timedelta
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from clinic_ui.runtime import owner_assignment_writer as writer
 from clinic_ui.core import owner_clinic_role_assignment as assignment
@@ -363,6 +363,9 @@ class AssignmentGateway(OwnerAssignmentGatewayMixin):
 
     def owner_assignment_actor_authorized(self, view):
         return "Clinic Company" if self.authorized else None
+
+    def owner_assignment_receipt_actor_current(self, connection, actor, company):
+        return self.authorized and connection is self.frappe.db._conn and company == "Clinic Company"
 
     def owner_assignment_lock_database_facts(
         self, *, actor, target, target_version, company, site_catalog,
@@ -799,9 +802,24 @@ class AssignmentGatewayTests(unittest.TestCase):
         )
         self.gateway.directory_ready = True
         role_map = self.gateway.settings["clinic_ui_production_role_map"]
-        self.assertTrue(self.gateway.owner_role_assignment_directory_capable(
-            self.actor, "MGR", role_map,
-        ))
+        with patch("clinic_ui.runtime.owner_assignment_gateway.eligible_role", return_value=True):
+            self.assertTrue(self.gateway.owner_role_assignment_directory_capable(
+                self.actor, "MGR", role_map,
+            ))
+            self.gateway.catalog.pop("REC_PATIENT_READER")
+            self.assertFalse(self.gateway.owner_role_assignment_directory_capable(
+                self.actor, "MGR", role_map,
+            ))
+            self.gateway.catalog = dict(CATALOG)
+            with patch.object(self.gateway, "_assignment_user_automation_safe", return_value=False):
+                self.assertFalse(self.gateway.owner_role_assignment_directory_capable(
+                    self.actor, "MGR", role_map,
+                ))
+        with patch("clinic_ui.runtime.owner_assignment_gateway.eligible_role",
+                   side_effect=lambda role: role != "Clinic Reception Patient Reader"):
+            self.assertFalse(self.gateway.owner_role_assignment_directory_capable(
+                self.actor, "MGR", role_map,
+            ))
         self.assertEqual(self.gateway.store.writes, 0)
         self.assertEqual(self.gateway.target_calls, [])
         self.assertEqual(self.gateway.freshness_calls, [])
@@ -1369,8 +1387,10 @@ class GatewayCompositionTests(unittest.TestCase):
 
         gateway = AssignmentGateway()
         for value in (False, None, "enabled", True):
-            with self.subTest(value=value), patch.object(
-                gateway, "_assignment_site_policy_ready", return_value=value, create=True
+            with (
+                self.subTest(value=value),
+                patch.object(gateway, "_assignment_site_policy_ready", return_value=value, create=True),
+                patch("clinic_ui.runtime.owner_assignment_gateway.eligible_role", return_value=True),
             ):
                 self.assertEqual(
                     gateway.owner_assignment_catalog_ready(),

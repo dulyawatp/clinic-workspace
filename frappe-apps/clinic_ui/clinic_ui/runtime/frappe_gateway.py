@@ -492,6 +492,11 @@ def _install_patient_nickname_field():
 class Gateway(OwnerAssignmentGatewayMixin):
     """Adapter used by the whitelisted entry points."""
 
+    def owner_assignment_receipt_actor_current(self, connection, actor, company):
+        from clinic_ui.runtime.staff_creation_freshness import staff_reviewed_receipt_actor_current
+
+        return staff_reviewed_receipt_actor_current(self, connection, actor, company)
+
     def owner_assignment_lock_database_facts(
         self, *, actor, target, target_version, site_catalog, company,
     ):

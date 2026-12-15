@@ -26,6 +26,7 @@ from uuid import uuid4
 from clinic_ui.core import owner_clinic_role_assignment as assignment
 from clinic_ui.core.policy import SUPPORTED_ROLE_CODES
 from clinic_ui.endpoints import production_read
+from clinic_ui.runtime.staff_access import eligible_role
 from clinic_ui.runtime.owner_assignment_writer import (
     CLOSED,
     PENDING,
@@ -136,11 +137,12 @@ class OwnerAssignmentGatewayMixin:
             for key in assignment.OWNER_ASSIGNMENT_VERIFIED_KEYS
         }
         return (
-            isinstance(catalog, dict) and bool(catalog)
-            and set(catalog).issubset(approved)
+            isinstance(catalog, dict) and set(catalog) == set(approved)
             and all(isinstance(roles, (list, tuple)) and tuple(roles) == approved[key]
                     for key, roles in catalog.items())
             and self._assignment_site_policy_ready() is True
+            and self._assignment_user_automation_safe() is True
+            and all(eligible_role(role) for bundle in approved.values() for role in bundle)
         )
 
     def owner_role_assignment_directory_capable(self, actor, workspace, role_map):
@@ -269,6 +271,8 @@ class OwnerAssignmentGatewayMixin:
         store = self._assignment_ready()
         if store is None or connection is None or self.frappe.db._conn is not connection:
             return None
+        if not self.owner_assignment_receipt_actor_current(connection, actor, selection[3]):
+            self.deny()
         try:
             doc, current = self.owner_assignment_target(target, actor, role_map)
         except Exception as exc:
@@ -596,6 +600,11 @@ class OwnerAssignmentGatewayMixin:
         try:
             review = store.lock_review(site=self.site, actor=actor, review_id=review_id)
             if review is None:
+                return None
+            if (
+                connection is None or self.frappe.db._conn is not connection
+                or not self.owner_assignment_receipt_actor_current(connection, actor, capability[2][3])
+            ):
                 return None
             self.owner_assignment_target(review.target_user, actor, capability[0], lock=True)
             if (

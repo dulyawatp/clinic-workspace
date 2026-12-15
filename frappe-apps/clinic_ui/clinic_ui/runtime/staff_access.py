@@ -201,13 +201,9 @@ def roles_available(gateway, view, role_map):
     if not role_actor_allowed(gateway, view):
         return False
     def reviewed_available():
-        if not gateway.owner_assignment_actor_authorized(view):
-            return False
-        catalog = gateway.owner_assignment_role_choices()
         return (
-            bool(catalog) and gateway.owner_assignment_catalog_ready(catalog)
-            and all(eligible_role(role) for bundle in catalog.values() for role in bundle)
-            and gateway._assignment_user_automation_safe()
+            bool(gateway.owner_assignment_actor_authorized(view))
+            and gateway.owner_assignment_catalog_ready()
         )
 
     return safe_discovery_probe(gateway, lambda: (
