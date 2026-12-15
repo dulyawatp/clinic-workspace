@@ -1059,12 +1059,27 @@ class Gateway(OwnerAssignmentGatewayMixin):
 
     def owner_doctor_finish_schedule_name(self, published):
         """Predict only the reviewed native name, without running naming code."""
-        frappe = self.frappe
-        doctype = "Practitioner Schedule"
-        meta = frappe.get_meta(doctype)
-        if (meta.autoname != "field:schedule_name" or meta.issingle or meta.is_virtual
-                or published.flags.name_set or published.get("amended_from")
+        meta = self.frappe.get_meta("Practitioner Schedule")
+        if (meta.autoname != "field:schedule_name"
                 or not self._doctor_finish_stock_schedule(published)):
+            self.deny()
+        self._doctor_finish_require_native_naming(published, "Practitioner Schedule", meta)
+        return published.schedule_name
+
+    def owner_doctor_finish_require_user_name(self, user, email):
+        """Require the already-verified stock User controller to name by email."""
+        meta = self.frappe.get_meta("User")
+        if meta.autoname not in (None, ""):
+            self.deny()
+        user._set_defaults()
+        if user.email != email or user.get("is_admin") or user.get("is_guest"):
+            self.deny()
+        self._doctor_finish_require_native_naming(user, "User", meta)
+
+    def _doctor_finish_require_native_naming(self, doc, doctype, meta):
+        frappe = self.frappe
+        if (meta.issingle or meta.is_virtual or doc.name or doc.flags.name_set
+                or doc.get("amended_from")):
             self.deny()
         hooks = frappe.get_doc_hooks()
         if any(hooks.get(target, {}).get(event) for target in (doctype, "*")
@@ -1080,7 +1095,15 @@ class Gateway(OwnerAssignmentGatewayMixin):
                     "doctype_event": "Before Insert", "disabled": 0,
                 })):
             self.deny()
-        return published.schedule_name
+        # Pinned Before Insert dispatch uses this map and does not recheck a
+        # cached script's disabled flag. A cache miss rebuilds from live rows.
+        scripts = frappe.client_cache.get_value("server_script_map")
+        if scripts is not None:
+            if not isinstance(scripts, Mapping):
+                self.deny()
+            events = scripts.get(doctype, {})
+            if not isinstance(events, Mapping) or events.get("Before Insert"):
+                self.deny()
 
     def owner_doctor_finish_publish(self, published, expected_name):
         published.insert()

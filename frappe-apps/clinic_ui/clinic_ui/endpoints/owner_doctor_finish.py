@@ -362,7 +362,7 @@ def finish(gateway, body, csrf):
         user = frappe.get_doc({"doctype": "User", "email": email, "first_name": doc.first_name.strip(),
                                "last_name": (doc.last_name or "").strip(), "enabled": 1,
                                "user_type": "System User", "send_welcome_email": 0,
-                               "roles": [{"role": role}]})
+                               "roles": [{"role": role}], "__islocal": True})
         if not staff_creation_current(gateway, connection, actor, (role,)):
             raise frappe.PermissionError
         if not doctor_finish_current(
@@ -378,6 +378,7 @@ def finish(gateway, body, csrf):
         exact_doc = owner_doctor_reuse.review_doc if reuse else doctor_hours.exact_doc
         exact_doc(frappe, "Healthcare Service Unit", unit_name, lock=True).check_permission("read")
         exact_doc(frappe, "Practitioner Schedule", body["schedule"], lock=True).check_permission("read")
+        gateway.owner_doctor_finish_require_user_name(user, email)
         user.check_permission("create")
         _check_permission_insert(frappe, email, doc.name, actor)
         if reuse:

@@ -60,6 +60,7 @@ def lane(request, monkeypatch):
     metas = {doctype: native_meta(doctype, shape) for doctype, shape in shapes.items()}
     schedule_meta = metas["Practitioner Schedule"]
     schedule_meta.autoname, schedule_meta.issingle, schedule_meta.is_virtual = "field:schedule_name", 0, 0
+    metas["User"].autoname, metas["User"].issingle, metas["User"].is_virtual = None, 0, 0
     metas["Has Role"].istable = 1
     metas["User"].get_field("roles").permlevel = 1
     user_write_levels = [1]
@@ -92,7 +93,8 @@ def lane(request, monkeypatch):
     permission = document(user="new@example.test", allow="Healthcare Practitioner", for_value="doctor",
                           apply_to_all_doctypes=1, is_default=0, applicable_for=None, hide_descendants=0)
     permission_probe = mock.Mock()
-    user = document(name=None)
+    user = document(name=None, email=permission.user, flags=Doc(name_set=False),
+                    _set_defaults=mock.Mock(), get=lambda key: None)
     gateway.owner_doctor_finish_insert_user.side_effect = lambda doc: setattr(doc, "name", permission.user)
 
     def compose(values):
@@ -129,7 +131,14 @@ def lane(request, monkeypatch):
     )
     frappe.get_doc_hooks.return_value = {}
     frappe.cache_manager.get_doctype_map.return_value = []
+    frappe.client_cache.get_value.return_value = None
     gateway._doctor_finish_stock_schedule.return_value = True
+    gateway._doctor_finish_require_native_naming.side_effect = (
+        lambda *args: Gateway._doctor_finish_require_native_naming(gateway, *args)
+    )
+    gateway.owner_doctor_finish_require_user_name.side_effect = (
+        lambda *args: Gateway.owner_doctor_finish_require_user_name(gateway, *args)
+    )
     gateway.owner_doctor_finish_schedule_name.side_effect = (
         lambda schedule: Gateway.owner_doctor_finish_schedule_name(gateway, schedule)
     )
@@ -399,23 +408,82 @@ def test_uncertain_completion_never_commits_or_retries(lane, failure):
 
 
 @pytest.mark.parametrize("lane", [False], ids=["publish"], indirect=True)
-@pytest.mark.parametrize("override", ["metadata", "controller", "naming rule", "cached naming rule", "hook", "server script"])
+@pytest.mark.parametrize("override", [
+    "metadata", "controller", "naming rule", "cached naming rule", "hook", "server script", "cached server script",
+])
 def test_publish_denies_unverified_naming_before_dispatch(lane, override):
     if override == "metadata":
         lane.metas["Practitioner Schedule"].autoname = "naming_series:"
     elif override == "controller":
         lane.gateway._doctor_finish_stock_schedule.return_value = False
     elif override == "cached naming rule":
-        lane.frappe.cache_manager.get_doctype_map.return_value = [Doc(name="cached")]
+        lane.frappe.cache_manager.get_doctype_map.side_effect = lambda dt, target, **kw: (
+            [Doc(name="cached")] if target == "Practitioner Schedule" else []
+        )
     elif override == "hook":
-        lane.frappe.get_doc_hooks.return_value = {"*": {"before_naming": ["hook"]}}
+        lane.frappe.get_doc_hooks.return_value = {"Practitioner Schedule": {"before_naming": ["hook"]}}
+    elif override == "cached server script":
+        lane.frappe.client_cache.get_value.return_value = {"Practitioner Schedule": {"Before Insert": ["old-script"]}}
     else:
-        target = "Document Naming Rule" if override == "naming rule" else "Server Script"
-        lane.frappe.db.exists.side_effect = lambda dt, *a: dt == target
+        dt, field = ("Document Naming Rule", "document_type") if override == "naming rule" else (
+            "Server Script", "reference_doctype",
+        )
+        lane.frappe.db.exists.side_effect = lambda kind, filters=None: (
+            kind == dt and filters[field] == "Practitioner Schedule"
+        )
     with pytest.raises(PermissionError):
         finish.finish(lane.gateway, lane.body, "csrf")
     lane.gateway.owner_doctor_finish_insert_user.assert_not_called()
     lane.gateway.rollback.assert_called_once()
+
+
+@pytest.mark.parametrize("override", ["metadata", "naming rule", "cached naming rule", "hook", "server script", "cached server script"])
+def test_both_lanes_reject_user_naming_overrides_before_dispatch(lane, override):
+    if override == "metadata":
+        lane.metas["User"].autoname = "UUID"
+    elif override == "cached naming rule":
+        lane.frappe.cache_manager.get_doctype_map.side_effect = lambda dt, target, **kw: (
+            [Doc(name="cached")] if target == "User" else []
+        )
+    elif override == "hook":
+        lane.frappe.get_doc_hooks.return_value = {"User": {"before_insert": ["hook"]}}
+    elif override == "cached server script":
+        lane.frappe.client_cache.get_value.return_value = {"User": {"Before Insert": ["old-script"]}}
+    elif override == "naming rule":
+        lane.frappe.db.exists.side_effect = lambda dt, filters=None: (
+            dt == "Document Naming Rule" and filters["document_type"] == "User"
+        )
+    else:
+        lane.frappe.db.exists.side_effect = lambda dt, filters=None: (
+            dt == "Server Script" and filters["reference_doctype"] == "User" and filters["doctype_event"] == "Before Insert"
+        )
+    with pytest.raises(PermissionError):
+        finish.finish(lane.gateway, lane.body, "csrf")
+    lane.gateway.owner_doctor_finish_insert_user.assert_not_called()
+    lane.doc.save.assert_not_called()
+    lane.gateway.rollback.assert_called_once()
+
+
+def test_unrelated_cached_scripts_do_not_block_naming(lane):
+    lane.frappe.client_cache.get_value.return_value = {
+        "User": {"After Insert": ["user-script"]},
+        "Practitioner Schedule": {
+            "Before Insert" if lane.reuse else "Before Save": ["schedule-script"],
+        },
+        "Other": {"Before Insert": ["other-script"]},
+    }
+    assert finish.finish(lane.gateway, lane.body, "csrf")["enabled"] is True
+    lane.gateway.commit.assert_called_once()
+
+
+def test_unexpected_native_user_name_rolls_back_before_linking(lane):
+    lane.gateway.owner_doctor_finish_insert_user.side_effect = lambda user: setattr(user, "name", "unexpected")
+    assert finish.finish(lane.gateway, lane.body, "csrf") == (409, {"code": "WRITE_UNCERTAIN"})
+    lane.gateway.owner_doctor_finish_insert_user.assert_called_once()
+    lane.gateway.owner_doctor_finish_publish.assert_not_called()
+    lane.doc.save.assert_not_called()
+    lane.gateway.rollback.assert_called_once()
+    lane.gateway.commit.assert_not_called()
 
 
 @pytest.mark.parametrize("lane", [False], ids=["publish"], indirect=True)
