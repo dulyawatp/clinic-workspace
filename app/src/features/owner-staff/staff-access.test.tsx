@@ -1,6 +1,7 @@
 import { StrictMode } from "react";
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { http, HttpResponse } from "msw";
+import { Link, useLocation } from "react-router-dom";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { RequireSession } from "../../app/guards";
 import { ROUTES } from "../../app/routes";
@@ -57,15 +58,19 @@ function list(staff: ReturnType<typeof row>[] = [row()]) {
 }
 
 function StaffUnderTest() {
-  const { refresh } = useSession();
+  const { refresh, nativeHoursAuth } = useSession();
+  const { pathname } = useLocation();
   return (
     <AppShell>
       <button onClick={() => void refresh()}>Refresh session</button>
+      <output data-testid="native-hours-auth">{nativeHoursAuth}</output>
       <label>Unrelated draft<input /></label>
       <button onClick={() => void frappeRequest("clinic_ui.api.test_permission").catch(() => {})}>
         Check unrelated permission
       </button>
-      <OwnerStaffRoute />
+      <Link to={ROUTES.home}>Leave staff test route</Link>
+      <Link to={ROUTES.ownerStaff}>Return to staff test route</Link>
+      {pathname === ROUTES.ownerStaff && <OwnerStaffRoute />}
     </AppShell>
   );
 }
@@ -623,6 +628,73 @@ it("clears a pending options request after a mode-only refresh without issuing r
   expect(reviewedTargets).toHaveLength(0);
 });
 
+it("holds the generic write lock when staff route unmounts and remounts", async () => {
+  let finish!: (response: Response) => void;
+  const pending = new Promise<Response>((resolve) => { finish = resolve; });
+  const writes = vi.fn(() => pending);
+  const reads = vi.fn(() => HttpResponse.json({ message: genericOptions }));
+  server.use(http.get(`${staffApi}.role_options`, reads), http.post(`${staffApi}.update_roles`, writes));
+  mount("CAS", ["roles"], ["generic", "reviewed"]);
+  fireEvent.change(await find("owner-staff-exact-account"), { target: { value: row().userId } });
+  fireEvent.click(get("owner-staff-generic-roles"));
+  fireEvent.click(await screen.findByRole("checkbox", { name: "Clinic Intake Clerk" }));
+  fireEvent.click(get("owner-staff-generic-review"));
+  fireEvent.click(get("owner-staff-generic-save"));
+  await waitFor(() => expect(writes).toHaveBeenCalledTimes(1));
+  fireEvent.click(screen.getByRole("link", { name: "Leave staff test route" }));
+  expect(query("owner-staff")).not.toBeInTheDocument();
+  fireEvent.click(screen.getByRole("link", { name: "Return to staff test route" }));
+  try {
+    expect(await find("owner-staff-exact-account")).toBeDisabled();
+    fireEvent.click(get("owner-staff-edit-roles"));
+    fireEvent.click(get("owner-staff-generic-roles"));
+    expect(reads).toHaveBeenCalledTimes(1);
+    expect(reviewedTargets).toHaveLength(0);
+  } finally {
+    await act(async () => {
+      finish(HttpResponse.json({ message: { code: "STALE_VERSION" } }, { status: 409 }));
+      await pending;
+    });
+  }
+  await waitFor(() => expect(get("owner-staff-exact-account")).toBeEnabled());
+  expect(query("owner-staff-generic-stale")).not.toBeInTheDocument();
+  expect(writes).toHaveBeenCalledTimes(1);
+});
+
+it.each(["ADM", "DOC"] as const)("does not let an older delayed focus bootstrap swallow a revocation recheck after 403 (%s)", async (role) => {
+  let modes = ["generic", "reviewed"];
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  const bootstraps = vi.fn();
+  server.use(
+    http.get(NATIVE_BOOTSTRAP, async () => {
+      bootstraps();
+      const result = serve(role, ["roles"], undefined, [role], undefined, modes);
+      if (bootstraps.mock.calls.length === 2) await held;
+      return result;
+    }),
+    http.get(`${api}.test_permission`, () => new HttpResponse(null, { status: 403 })),
+  );
+  mountStaff(role);
+  expect(await find("owner-staff-generic-roles")).toBeVisible();
+  vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+  fireEvent.focus(window);
+  await waitFor(() => expect(bootstraps).toHaveBeenCalledTimes(2));
+  if (role === "DOC") expect(get("native-hours-auth")).toHaveTextContent("checking");
+  modes = ["reviewed"];
+  try {
+    fireEvent.click(screen.getByRole("button", { name: "Check unrelated permission" }));
+    await waitFor(() => expect(query("owner-staff-generic-roles")).not.toBeInTheDocument());
+    expect(get("owner-staff-edit-roles")).toBeVisible();
+    expect(get("native-hours-auth")).toHaveTextContent("confirmed");
+  } finally {
+    await act(async () => { release(); await held; });
+  }
+  expect(query("owner-staff-generic-roles")).not.toBeInTheDocument();
+  expect(bootstraps).toHaveBeenCalledTimes(3);
+  expect(reviewedTargets).toHaveLength(0);
+});
+
 it("keeps a reviewed recovery marker across a mode-only 403 recheck and does not replay", async () => {
   const marker = 'clinic.ownerStaff.assignmentReview:["same-epoch","actor@example.test"]';
   const fetch = globalThis.fetch;
@@ -669,6 +741,11 @@ it.each([
   { version: "" },
   { roles: ["unlisted role"] },
   { choices: [genericOptions.choices[0], genericOptions.choices[0]] },
+  { choices: [...genericOptions.choices, { role: "sYstEm MaNaGer", label: "sYstEm MaNaGer" }] },
+  {
+    roles: ["Owner"],
+    choices: [...genericOptions.choices, { role: "Owner", label: "Owner" }],
+  },
 ])("rejects inconsistent generic options without displaying roles: %j", async (override) => {
   server.use(http.get(`${staffApi}.role_options`, () => HttpResponse.json({ message: { ...genericOptions, ...override } })));
   mount("CAS", ["roles"], ["generic"]);

@@ -5,6 +5,7 @@ import { ROUTES } from "../../app/routes";
 import { Button } from "../../design/components";
 import {
   confirmNativeOwnerRoleAssignment,
+  isProtectedStaffRoleName,
   type OwnerStaffRoleOptions,
   type OwnerStaffRoleUpdate,
   type RoleAssignmentResult,
@@ -20,11 +21,6 @@ const knownKeys = new Set([
   "REC", "DOC", "PHA", "CAS", "MGR", "ADM",
   "PHA_BATCH_CREATOR", "PHA_PURCHASING", "CLINICAL_MASTER_MAINTAINER", "REC_PATIENT_READER",
 ]);
-const forbiddenNames = new Set([
-  "owner", "system manager", "administrator", "healthcare administrator",
-  "clinic owner practitioner editor", "clinic owner practitioner creator",
-]);
-
 function grantChoices({ allowedAdditions, currentRoles }: OwnerStaffRoleOptions) {
   const groups = new Map<string, typeof allowedAdditions>();
   for (const entry of allowedAdditions) {
@@ -36,7 +32,7 @@ function grantChoices({ allowedAdditions, currentRoles }: OwnerStaffRoleOptions)
   return [...groups].flatMap(([key, group]) => {
     // A key is atomic: never offer the innocuous half of a protected bundle.
     if (group.some(({ role, label }) =>
-      forbiddenNames.has(role.trim().toLowerCase()) || forbiddenNames.has(label.trim().toLowerCase())
+      isProtectedStaffRoleName(role) || isProtectedStaffRoleName(label)
     )) return [];
     const added = group.filter(({ role }) => !currentRoles.includes(role));
     return added.length > 0 ? [{ key, added }] : [];

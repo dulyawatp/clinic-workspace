@@ -48,6 +48,9 @@ export interface SessionContextValue {
   patientRegistration: PatientRegistrationScope | null;
   /** Resume verification gates doctor hours without unmounting the workspace. */
   nativeHoursAuth: NativeHoursAuth;
+  staffGenericWritePending: boolean;
+  hasPendingStaffGenericWrite: () => boolean;
+  beginStaffGenericWrite: () => (() => void) | null;
   refresh: () => Promise<SessionRefreshResult>;
   openWorkspaceChooser: () => Promise<void>;
   chooseWorkspace: (role: RoleCode) => Promise<void>;
@@ -266,6 +269,9 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   const markerOwner = useRef<string | undefined>(undefined);
   const lifetime = useRef(0);
   const [logoutFailure, setLogoutFailure] = useState<AppError | null>(null);
+  // Keep only actor/session keys until the POST settles, even across route remounts.
+  const staffGenericWrites = useRef(new Set<string>());
+  const [pendingStaffWrites, setPendingStaffWrites] = useState<ReadonlySet<string>>(() => new Set());
 
   const commit = useCallback(
     (state: SessionState, refreshing = false) => {
@@ -528,7 +534,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     if (!nativeTransportEnabled()) return;
-    let pending: { generation: number; checksHours: boolean } | undefined;
+    let pending: { generation: number; checksHours: boolean; fromForbidden: boolean } | undefined;
     const reportHoursAuth = (status: NativeHoursAuth) => {
       setHoursAuth({ generation: authGeneration.current, status });
     };
@@ -539,11 +545,15 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       if (before.status !== "authenticated" || !session || !role) return;
       // One-role native doctors need the same hours check on resume. Other
       // workspaces keep the existing negotiated-workspace revocation check.
-      const checksHours = onResume && role === "DOC";
-      if (!checksHours && !session.eligibleWorkspaces) return;
+      const resumeHours = onResume && role === "DOC";
+      if (!resumeHours && !session.eligibleWorkspaces) return;
       const current = generation.current;
-      if (pending?.generation === current && (!checksHours || pending.checksHours)) return;
-      const check = { generation: current, checksHours };
+      const previous = pending?.generation === current ? pending : undefined;
+      if (previous && (onResume ? !resumeHours || previous.checksHours : previous.fromForbidden)) return;
+      // A 403 is newer permission evidence than a pending focus check. Replace
+      // that check, carrying its doctor-hours obligation if it had one.
+      const checksHours = resumeHours || previous?.checksHours === true;
+      const check = { generation: current, checksHours, fromForbidden: !onResume };
       pending = check;
       const isCurrent = () => generation.current === current && pending === check;
       const updateStaffAccess = (
@@ -664,6 +674,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     };
   }, [refresh]);
 
+  const staffWriteOwner = nativeWriteMarkerOwner(snapshot.state.session);
   const value = useMemo<SessionContextValue>(
     () => ({
       status: snapshot.state.status,
@@ -673,6 +684,20 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       nativeHoursAuth: snapshot.state.session?.sessionEpoch === ambiguousHoursEpoch.current && ambiguousHoursEpoch.current !== null
         ? "unavailable"
         : hoursAuth?.generation === snapshot.authGeneration ? hoursAuth.status : "confirmed",
+      staffGenericWritePending: staffWriteOwner !== undefined && pendingStaffWrites.has(staffWriteOwner),
+      hasPendingStaffGenericWrite: () => staffWriteOwner !== undefined && staffGenericWrites.current.has(staffWriteOwner),
+      beginStaffGenericWrite: () => {
+        const current = stateRef.current;
+        if (staffWriteOwner === undefined || staffGenericWrites.current.has(staffWriteOwner) ||
+          current.status !== "authenticated" || current.session !== snapshot.state.session ||
+          !current.session?.staffActions?.includes("roles") || !current.session.staffRoleModes?.includes("generic")) return null;
+        staffGenericWrites.current.add(staffWriteOwner);
+        setPendingStaffWrites(new Set(staffGenericWrites.current));
+        return () => {
+          staffGenericWrites.current.delete(staffWriteOwner);
+          setPendingStaffWrites(new Set(staffGenericWrites.current));
+        };
+      },
       refresh,
       openWorkspaceChooser,
       chooseWorkspace,
@@ -684,7 +709,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       logoutFailure,
       clearLogoutFailure,
     }),
-    [snapshot, hoursAuth, refresh, openWorkspaceChooser, chooseWorkspace, workspaceHomePending,
+    [snapshot, hoursAuth, staffWriteOwner, pendingStaffWrites, refresh, openWorkspaceChooser, chooseWorkspace, workspaceHomePending,
       clearWorkspaceHomePending, logout, logoutFailure, clearLogoutFailure],
   );
 

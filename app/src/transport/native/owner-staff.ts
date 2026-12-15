@@ -7,6 +7,15 @@ import { classifyNativeForbidden, nativeCsrfToken } from "./session";
 
 export const OWNER_STAFF_PAGE_SIZE = 25;
 export const OWNER_ROLE_ASSIGNMENT_CAPABILITY = "write.owner.staff.role_assignment";
+const protectedRoleNames = new Set([
+  "owner", "system manager", "administrator", "healthcare administrator",
+  "clinic owner practitioner editor", "clinic owner practitioner creator",
+]);
+
+// Defense in depth for malformed payloads, never an allowlist or an authority check.
+export function isProtectedStaffRoleName(name: string) {
+  return protectedRoleNames.has(name.trim().toLowerCase());
+}
 
 const staffRow = z.object({
   userId: z.string().min(1),
@@ -185,7 +194,7 @@ export async function loadNativeGenericRoleOptions(userId: string, signal: Abort
     const choices = options.choices.map(({ role }) => role);
     if (options.userId === userId && cleanWireText(userId) && cleanWireText(options.version) &&
       validMembership(options.roles) && validMembership(choices) &&
-      options.choices.every(({ role, label }) => role === label) &&
+      options.choices.every(({ role, label }) => role === label && !isProtectedStaffRoleName(role)) &&
       options.roles.every((role) => choices.includes(role))) return options;
   }
   throw { code: "UPSTREAM_UNAVAILABLE", retryable: true } satisfies AppError;

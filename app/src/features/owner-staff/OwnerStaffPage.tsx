@@ -83,14 +83,13 @@ function StaffDenied() {
   );
 }
 
-function StaffWorkspace({ actions, roleModes, reviewKey, genericSaving, saveGeneric }: {
+function StaffWorkspace({ actions, roleModes, reviewKey }: {
   actions: readonly StaffAction[];
   roleModes: readonly StaffRoleMode[];
   reviewKey: string;
-  genericSaving: boolean;
-  saveGeneric: typeof updateNativeGenericRoles;
 }) {
   const { t } = useTranslation();
+  const { staffGenericWritePending: genericSaving, hasPendingStaffGenericWrite, beginStaffGenericWrite } = useSession();
   const mayList = actions.includes("list");
   const mayCreate = actions.includes("create");
   const mayGrant = roleModes.includes("reviewed");
@@ -170,7 +169,7 @@ function StaffWorkspace({ actions, roleModes, reviewKey, genericSaving, saveGene
   const next = !editing && page?.hasMore === true;
 
   function openRoleOperation(mode: StaffRoleMode, staff: StaffIdentity, trigger?: HTMLButtonElement) {
-    if (!ownsReview.current || !roleModes.includes(mode) || genericSaving || readPendingReview(reviewKey) !== null) return;
+    if (!ownsReview.current || !roleModes.includes(mode) || hasPendingStaffGenericWrite() || readPendingReview(reviewKey) !== null) return;
     if (trigger) editTrigger.current = trigger;
     optionRequest.current?.abort();
     const controller = new AbortController();
@@ -207,7 +206,7 @@ function StaffWorkspace({ actions, roleModes, reviewKey, genericSaving, saveGene
   }
 
   function beginAssignment(reviewId: string) {
-    if (!ownsReview.current || !mayGrant || genericSaving || pendingReview !== null) return false;
+    if (!ownsReview.current || !mayGrant || hasPendingStaffGenericWrite() || pendingReview !== null) return false;
     try {
       // Keep only the actor-bound receipt, never target/version/roles or a
       // payload that could be replayed. Persist before sending the POST.
@@ -236,7 +235,7 @@ function StaffWorkspace({ actions, roleModes, reviewKey, genericSaving, saveGene
   }
 
   async function recoverAssignment(action: "check" | "close") {
-    if (!mayGrant || !pendingReview || genericSaving || recovering.current || readPendingReview(reviewKey) !== pendingReview) return;
+    if (!mayGrant || !pendingReview || hasPendingStaffGenericWrite() || recovering.current || readPendingReview(reviewKey) !== pendingReview) return;
     if (action === "close" && reconciliation !== "unknown") return;
     recovering.current = true;
     setReconciliation(action === "close" ? "closing" : "checking");
@@ -372,9 +371,15 @@ function StaffWorkspace({ actions, roleModes, reviewKey, genericSaving, saveGene
           onCancel={cancelRoleOperation}
           onSave={async (options, desired) => {
             if (!ownsReview.current || !mayEdit || readPendingReview(reviewKey) !== null) return "validation";
-            const status = await saveGeneric(options, desired);
-            if (ownsReview.current && status === "saved") loadAt(start);
-            return status;
+            const release = beginStaffGenericWrite();
+            if (!release) return "validation";
+            try {
+              const status = await updateNativeGenericRoles(options, desired);
+              if (ownsReview.current && status === "saved") loadAt(start);
+              return status;
+            } finally {
+              release();
+            }
           }}
         />
       )}
@@ -573,8 +578,6 @@ export function OwnerStaffRoute() {
   const actions = STAFF_ACTIONS.filter((action) => session?.staffActions?.includes(action));
   const roleModes = allowed ? staffRoleModesFor(session) : [];
   const actorSession = JSON.stringify([session?.sessionEpoch, session?.user.id]);
-  const genericInFlight = useRef(new Set<string>());
-  const [, updateSaving] = useState(0);
 
   return (
     <div data-testid="owner-staff">
@@ -588,18 +591,6 @@ export function OwnerStaffRoute() {
           actions={actions}
           roleModes={roleModes}
           reviewKey={`${assignmentReviewKey}:${actorSession}`}
-          genericSaving={genericInFlight.current.has(actorSession)}
-          saveGeneric={async (options, desired) => {
-            if (genericInFlight.current.has(actorSession)) return "validation";
-            genericInFlight.current.add(actorSession);
-            updateSaving((state) => state + 1);
-            try {
-              return await updateNativeGenericRoles(options, desired);
-            } finally {
-              genericInFlight.current.delete(actorSession);
-              updateSaving((state) => state + 1);
-            }
-          }}
         /> : <StaffDenied />}
       </div>
     </div>
