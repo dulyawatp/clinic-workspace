@@ -3166,6 +3166,131 @@ def profile_read(enrolled_role_edit, monkeypatch):
     return value, target, record, events
 
 
+@pytest.mark.parametrize("stored, desired, allowed", [
+    (1, False, True), (0, True, True),
+    (1, True, False), (0, False, False),
+    (2, False, False), (-1, True, False), (None, True, False),
+    ("0", True, False), ("1", False, False),
+    (0.0, True, False), (1.0, False, False),
+    (False, True, False), (True, False, False),
+    (0, 1, False), (1, 0, False), (0, "true", False), (1, None, False),
+])
+def test_activation_target_requires_exact_opposite_native_state(profile_read, stored, desired, allowed):
+    value, target, record, events = profile_read
+    f = value.frappe
+    record["enabled"] = stored
+    doc = f.get_doc("User", target)
+    assert ("Has Role", "write", None, "User") not in f.permission_rows
+    assert [row["permlevel"] for row in f.meta["User"].permissions if row["write"]] == [0]
+    assert f.meta["User"].fields["roles"].permlevel == 1
+
+    assert value._staff_activation_target(
+        target, f.session.user, value._staff_role_map(), doc=doc, enabled=desired,
+    ) is allowed
+    assert f.profile_documents == [doc]
+    if allowed:
+        assert f.profile_user_checks == [("read", True), ("write", True)]
+    assert doc.enabled is stored and record["enabled"] is stored
+    assert events == []
+
+
+@pytest.mark.parametrize("issue", [
+    "missing_doc", "missing_state", "missing_desired", "malformed_doc",
+    "empty_id", "malformed_id", "name", "email", "doctype", "actor", "self",
+    "Administrator", "Guest", "website", "profile", "profiles", "social", "protected",
+    "privileged", "role_bundle", "role_effect", "no_desk",
+    "mask", "field_read", "role_child_read", "social_child_read",
+    "read", "write", "share_only",
+])
+def test_activation_target_reuses_exact_protections(profile_read, issue):
+    value, target, _, events = profile_read
+    f = value.frappe
+    doc = f.get_doc("User", target)
+    actor = f.session.user
+    role_map = value._staff_role_map()
+    kwargs = {"doc": doc, "enabled": False}
+    if issue == "missing_doc":
+        del kwargs["doc"]
+    elif issue == "missing_state":
+        del doc.enabled
+    elif issue == "missing_desired":
+        del kwargs["enabled"]
+    elif issue == "malformed_doc":
+        kwargs["doc"] = {}
+    elif issue in {"empty_id", "malformed_id", "self", "Administrator", "Guest"}:
+        target = {"empty_id": "", "malformed_id": " peer", "self": actor}.get(issue, issue)
+        doc.name = doc.email = target
+    elif issue in {"name", "email", "doctype"}:
+        setattr(doc, issue, "not-exact")
+    elif issue == "actor":
+        actor = "other@example.test"
+    elif issue == "website":
+        doc.user_type = "Website User"
+    elif issue == "profile":
+        doc.role_profile_name = "Managed"
+    elif issue == "profiles":
+        doc.role_profiles = [SimpleNamespace(role_profile="Managed")]
+    elif issue == "social":
+        doc.social_logins = [SimpleNamespace(provider="external")]
+    elif issue in {"protected", "privileged"}:
+        role = "Owner" if issue == "protected" else "Custom Manager"
+        doc.roles = [*doc.roles, SimpleNamespace(role=role)]
+        f.documents[("Role", role)] = {"name": role, "disabled": 0, "desk_access": 1}
+        grant(f, "Role", "read", doc=role)
+    elif issue == "role_bundle":
+        role_map["MGR"] = ["Clinic Cashier"]
+    elif issue == "role_effect":
+        f.meta["User"].permissions.append({"role": "Clinic Cashier", "write": 1})
+    elif issue == "no_desk":
+        f.documents[("Role", "Clinic Cashier")]["desk_access"] = 0
+    elif issue == "mask":
+        f.meta["User"].masked.add("enabled")
+    elif issue == "field_read":
+        f.meta["User"].fields["enabled"].permlevel = 2
+    elif issue == "role_child_read":
+        f.meta["Has Role"].fields["role"].permlevel = 2
+    elif issue == "social_child_read":
+        f.meta["User Social Login"].fields["provider"].permlevel = 2
+    elif issue in {"read", "write"}:
+        f.permission_rows.remove(("User", issue, target, None))
+    elif issue == "share_only":
+        f.profile_share_only = True
+
+    assert value._staff_activation_target(target, actor, role_map, **kwargs) is False
+    assert f.profile_documents == [doc]
+    assert events == []
+
+
+def test_disabled_activation_target_remains_ineligible_for_profile_edit(profile_read):
+    value, target, record, events = profile_read
+    record["enabled"] = 0
+    with pytest.raises(PermissionError):
+        owner_staff.profile_options(value, target)
+    f = value.frappe
+    doc, = f.profile_documents
+    assert not value.staff_user_target(target, f.session.user, value._staff_role_map(), doc=doc)
+    assert value._staff_activation_target(
+        target, f.session.user, value._staff_role_map(), doc=doc, enabled=True,
+    )
+    assert not staff_allowed(value, "edit", target=target, fields=("first_name",), target_doc=doc)
+    assert events == []
+
+
+def test_generic_activation_denies_before_reads_even_for_eligible_target(profile_read):
+    value, target, _, events = profile_read
+    f = value.frappe
+    doc = f.get_doc("User", target)
+    assert value._staff_activation_target(
+        target, f.session.user, value._staff_role_map(), doc=doc, enabled=False,
+    )
+    f.calls.clear()
+    assert not staff_allowed(value, "activation", target=target, fields=("enabled",))
+    assert not staff_allowed(value, "activation", target=target, fields=("enabled",), target_doc=doc)
+    assert f.calls == []
+    assert f.profile_documents == [doc]
+    assert events == []
+
+
 @pytest.mark.parametrize("surname", ["Surname", None])
 def test_profile_options_exact_projection_without_list_or_role_write(profile_read, surname):
     value, target, record, events = profile_read

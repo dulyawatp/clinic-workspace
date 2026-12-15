@@ -47,7 +47,7 @@ from clinic_ui.core import (
     stock_contract,
     write_fence,
 )
-from clinic_ui.core.text import is_valid_identifier, is_valid_text, normalize_identifier
+from clinic_ui.core.text import is_valid_identifier, is_valid_text, is_wire_safe_text, normalize_identifier
 from clinic_ui.runtime.owner_assignment_gateway import OwnerAssignmentGatewayMixin
 from clinic_ui.runtime.staff_access import CREATE_FIELDS as _STAFF_CREATE_FIELDS, staff_allowed
 from clinic_ui.runtime.traceback import UNSAFE_V1_KEYS, WRITE_ERROR_CODES
@@ -4027,6 +4027,17 @@ class Gateway(OwnerAssignmentGatewayMixin):
 
     def staff_user_target(self, user, actor, role_map, *, doc=None):
         """Check existing staff-target protections without borrowing role-write authority."""
+        return self._staff_user_target(user, actor, role_map, doc=doc)
+
+    def _staff_activation_target(self, user, actor, role_map, *, doc=None, enabled=None):
+        """Veto an ineligible activation target; does not authorize the action."""
+        if doc is None or type(enabled) is not bool or not is_wire_safe_text(user, 140):
+            return False
+        return self._staff_user_target(
+            user, actor, role_map, doc=doc, activation_state=enabled,
+        )
+
+    def _staff_user_target(self, user, actor, role_map, *, doc, activation_state=None):
         try:
             if user == actor or user in ("Administrator", "Guest"):
                 return False
@@ -4056,9 +4067,15 @@ class Gateway(OwnerAssignmentGatewayMixin):
                     ignore_share_permissions=True, throw=False,
                 ) is not True:
                     return False
+            enabled = doc.enabled
+            if activation_state is None:
+                if enabled != 1:
+                    return False
+            elif type(enabled) is not int or enabled != int(not activation_state):
+                return False
             roles = [row.role for row in doc.roles or ()]
             if (
-                doc.name != user or doc.enabled != 1 or doc.user_type != "System User"
+                doc.name != user or doc.user_type != "System User"
                 or doc.role_profile_name or doc.role_profiles
                 or any(row.provider != "frappe" for row in doc.social_logins or ())
                 or doc.user_emails or doc.user_image or doc.banner_image
