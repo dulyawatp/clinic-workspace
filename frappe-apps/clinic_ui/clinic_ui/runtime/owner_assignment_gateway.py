@@ -130,6 +130,13 @@ class OwnerAssignmentGatewayMixin:
 
     def owner_assignment_catalog_ready(self, catalog=None):
         """Prove target-independent reviewed deployment/catalog readiness."""
+        return (
+            self.owner_assignment_catalog_deployment_ready(catalog)
+            and self._assignment_user_automation_safe() is True
+        )
+
+    def owner_assignment_catalog_deployment_ready(self, catalog=None):
+        """Attest the complete reviewed catalog and deployment, without automation."""
         if catalog is None:
             catalog = self.owner_assignment_role_choices()
         approved = {
@@ -141,7 +148,6 @@ class OwnerAssignmentGatewayMixin:
             and all(isinstance(roles, (list, tuple)) and tuple(roles) == approved[key]
                     for key, roles in catalog.items())
             and self._assignment_site_policy_ready() is True
-            and self._assignment_user_automation_safe() is True
             and all(eligible_role(role) for bundle in approved.values() for role in bundle)
         )
 

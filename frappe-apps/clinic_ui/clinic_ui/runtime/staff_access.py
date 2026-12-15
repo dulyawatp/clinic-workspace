@@ -228,24 +228,38 @@ def create_available(gateway, view, role_map):
 def role_modes_available(gateway, view, get_role_map):
     """Advertise target-free potential; neither path depends on directory access."""
     modes = []
-    if not safe_discovery_probe(gateway, lambda: role_actor_allowed(gateway, view)):
-        return modes
 
     def reviewed_available():
         return (
             bool(gateway.owner_assignment_actor_authorized(view))
-            and gateway.owner_assignment_catalog_ready()
+            and gateway.owner_assignment_catalog_deployment_ready()
         )
 
-    if safe_discovery_probe(gateway, lambda: (
-        gateway.staff_role_fields_potential(view.user)
-        and bool(role_edit_choices(gateway, get_role_map()))
-        and gateway.staff_role_edit_runtime_ready(gateway.frappe.db._conn)
-    )):
-        modes.append("generic")
-    if safe_discovery_probe(gateway, reviewed_available):
-        modes.append("reviewed")
-    return modes
+    def discover():
+        connection = gateway.frappe.db._conn
+        if connection is None or not safe_discovery_probe(
+            gateway, lambda: role_actor_allowed(gateway, view)
+        ):
+            return False
+
+        if safe_discovery_probe(gateway, lambda: (
+            gateway.staff_role_fields_potential(view.user)
+            and bool(role_edit_choices(gateway, get_role_map()))
+            and gateway.staff_role_edit_deployment_ready(connection)
+        )):
+            modes.append("generic")
+        if gateway.frappe.db._conn is connection and safe_discovery_probe(gateway, reviewed_available):
+            modes.append("reviewed")
+
+        # Share only the identical automation proof on this bootstrap connection.
+        return (
+            bool(modes)
+            and gateway.frappe.db._conn is connection
+            and gateway._assignment_user_automation_safe() is True
+            and gateway.frappe.db._conn is connection
+        )
+
+    return modes if safe_discovery_probe(gateway, discover) else []
 
 
 def _level_zero_write_potential(frappe, doctype, actor):

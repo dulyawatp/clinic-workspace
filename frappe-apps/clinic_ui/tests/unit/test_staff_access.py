@@ -904,11 +904,10 @@ def test_generic_roles_picker_requires_effective_write_to_the_target_field(enrol
     assert owner_staff.role_options(value, body["userId"])["choices"]
 
 
-def test_bootstrap_role_potential_does_not_require_listing_or_target(enrolled_role_edit, monkeypatch):
+def test_bootstrap_role_potential_does_not_require_listing_or_target(bootstrap_role_modes, monkeypatch):
     from unittest.mock import Mock
 
-    value, _, _, _ = enrolled_role_edit
-    monkeypatch.setattr(value, "staff_role_edit_runtime_ready", lambda _: True)
+    value, _, _ = bootstrap_role_modes
     monkeypatch.setattr(value, "staff_role_edit_target", Mock(side_effect=AssertionError))
     actions = session.bootstrap(value, workspace="REC")["staffActions"]
     assert "roles" in actions and "list" not in actions
@@ -919,11 +918,15 @@ def test_bootstrap_role_potential_does_not_require_listing_or_target(enrolled_ro
 
 @pytest.fixture
 def bootstrap_role_modes(enrolled_role_edit, monkeypatch):
+    from clinic_ui.runtime import owner_assignment_automation, owner_assignment_site_policy
+
     value, eligible, events, body = enrolled_role_edit
     for permission in ("read", "write"):
         grant(value.frappe, "Has Role", permission, parent_doctype="User")
-    monkeypatch.setattr(value, "_assignment_site_policy_ready", lambda: True)
-    monkeypatch.setattr(value, "_assignment_user_automation_safe", lambda: True)
+    monkeypatch.delattr(value, "staff_role_edit_runtime_ready")
+    monkeypatch.setattr(owner_assignment_site_policy, "attest_user_write", lambda *args: True)
+    monkeypatch.setattr(owner_assignment_site_policy, "attest_site_policy", lambda *args: True)
+    monkeypatch.setattr(owner_assignment_automation, "configured_user_automation_safe", lambda *args: True)
     catalog = {
         "REC_PATIENT_READER": ("Clinic Reception Patient Reader",),
         "CLINICAL_MASTER_MAINTAINER": ("Clinic Clinical Master Maintainer",),
@@ -946,6 +949,8 @@ def test_selected_bootstrap_role_modes_are_independent(
 ):
     from unittest.mock import Mock
 
+    from clinic_ui.runtime import owner_assignment_automation, owner_assignment_site_policy
+
     value, events, target = bootstrap_role_modes
     f = value.frappe
     calls = []
@@ -958,8 +963,10 @@ def test_selected_bootstrap_role_modes_are_independent(
             raise RuntimeError("unavailable readiness probe")
         return state
 
-    monkeypatch.setattr(value, "staff_role_edit_runtime_ready", lambda _: probe("generic", generic))
-    monkeypatch.setattr(value, "_assignment_site_policy_ready", lambda: probe("reviewed", reviewed))
+    automation = Mock(return_value=True)
+    monkeypatch.setattr(owner_assignment_automation, "configured_user_automation_safe", automation)
+    monkeypatch.setattr(owner_assignment_site_policy, "attest_user_write", lambda *args: probe("generic", generic))
+    monkeypatch.setattr(owner_assignment_site_policy, "attest_site_policy", lambda *args: probe("reviewed", reviewed))
     get_doc = Mock(wraps=f.get_doc)
     monkeypatch.setattr(f, "get_doc", get_doc)
 
@@ -970,9 +977,76 @@ def test_selected_bootstrap_role_modes_are_independent(
     else:
         assert "staffRoleModes" not in payload
     assert calls == ["generic", "reviewed"]
+    if modes:
+        automation.assert_called_once_with(f, f.db._conn)
+    else:
+        automation.assert_not_called()
     assert "_server_messages" not in f.local.response
     assert not any(call.args[:2] == ("User", target) for call in get_doc.call_args_list)
     assert events == []
+
+
+@pytest.mark.parametrize("failure, calls", [
+    ("unsafe", 1), ("error", 1), ("deployment drift", 0), ("automation drift", 1),
+])
+def test_bootstrap_shared_automation_result_is_connection_and_request_bound(
+    bootstrap_role_modes, monkeypatch, failure, calls,
+):
+    from clinic_ui.runtime import owner_assignment_automation, owner_assignment_site_policy
+
+    value, _, _ = bootstrap_role_modes
+    f = value.frappe
+    first_connection = f.db._conn
+    checked_connections = []
+
+    def automation(frappe, connection):
+        checked_connections.append(connection)
+        f.local.response["_server_messages"] = ["private automation diagnostic"]
+        if failure == "error":
+            raise RuntimeError("unavailable automation proof")
+        if failure == "automation drift":
+            f.db._conn = object()
+        return failure != "unsafe"
+
+    def reviewed_site(*args):
+        if failure == "deployment drift":
+            f.db._conn = object()
+        return True
+
+    monkeypatch.setattr(owner_assignment_automation, "configured_user_automation_safe", automation)
+    monkeypatch.setattr(owner_assignment_site_policy, "attest_site_policy", reviewed_site)
+
+    payload = session.bootstrap(value, workspace="REC")
+    assert payload["staffActions"] == []
+    assert "staffRoleModes" not in payload
+    assert "_server_messages" not in f.local.response
+    assert checked_connections == [first_connection] * calls
+
+    failure = None
+    payload = session.bootstrap(value, workspace="REC")
+    assert payload["staffRoleModes"] == ["generic", "reviewed"]
+    assert checked_connections == [first_connection] * calls + [f.db._conn]
+
+
+def test_generic_role_update_rechecks_automation_after_bootstrap(bootstrap_role_modes, monkeypatch):
+    from clinic_ui.runtime import owner_assignment_automation
+
+    value, events, target = bootstrap_role_modes
+    assert session.bootstrap(value, workspace="REC")["staffRoleModes"] == ["generic", "reviewed"]
+
+    checks = []
+
+    def unsafe(frappe, connection):
+        checks.append(connection)
+        return False
+
+    monkeypatch.setattr(owner_assignment_automation, "configured_user_automation_safe", unsafe)
+    with pytest.raises(PermissionError):
+        owner_staff.update_roles(value, {
+            "userId": target, "version": "target-v1", "roles": ["Clinic Reception"],
+        }, "csrf")
+    assert checks == [value.frappe.db._conn]
+    assert events == ["rollback"]
 
 
 def test_bootstrap_role_map_failure_does_not_hide_reviewed_mode(bootstrap_role_modes, monkeypatch):
@@ -1290,6 +1364,24 @@ def test_reviewed_confirm_corroborates_locked_target_effects(reviewed_roles_rpc,
         assert result == {"code": "STALE_REVIEW"}
         assert store.writes == 1 and store.claims == 0
         assert not {"save", "commit"}.intersection(events)
+
+
+def test_reviewed_confirmation_rechecks_automation_after_bootstrap(reviewed_roles_rpc, monkeypatch):
+    value, store, events, target, use_rpc = reviewed_roles_rpc
+    monkeypatch.setattr(value, "_assignment_site_policy_ready", lambda: True)
+    assert "reviewed" in session.bootstrap(value, workspace="REC")["staffRoleModes"]
+    use_rpc("role_assignment_options")
+    preview = owner_staff.role_assignment_options(value, {"user_id": target}, "csrf")
+
+    monkeypatch.setattr(value, "_assignment_user_automation_safe", lambda: False)
+    use_rpc("confirm_role_assignment")
+    result = owner_staff.confirm_role_assignment(value, {
+        "reviewId": preview["reviewId"], "userId": target, "version": preview["version"],
+        "additions": ["REC_PATIENT_READER"],
+    }, "csrf")
+    assert result == {"code": "UNAVAILABLE"}
+    assert store.writes == 1 and store.claims == 0
+    assert not {"save", "commit"}.intersection(events)
 
 
 @pytest.mark.parametrize("drift", [

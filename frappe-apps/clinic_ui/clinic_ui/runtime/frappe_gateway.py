@@ -739,13 +739,19 @@ class Gateway(OwnerAssignmentGatewayMixin):
 
     def staff_role_edit_runtime_ready(self, connection):
         """Require reviewed User write runtime and deployment, not its enrolled actor."""
+        return (
+            self.staff_role_edit_deployment_ready(connection)
+            and self._assignment_user_automation_safe()
+        )
+
+    def staff_role_edit_deployment_ready(self, connection):
+        """Attest generic User write deployment, independently of automation."""
         from clinic_ui.runtime.owner_assignment_site_policy import attest_user_write
 
         self.refresh_site_config()
         return (
             attest_user_write(self.frappe, self.site, self._configuration(), connection)
             and self.frappe.db._conn is connection
-            and self._assignment_user_automation_safe()
         )
 
     @staticmethod
