@@ -3357,9 +3357,11 @@ def test_reset_field_write_veto_is_private_metadata_only(activation_read, issue,
         elevated = dict(base, permlevel=1, read=0)
         snapshot.permissions = [row for row in snapshot.permissions if row["permlevel"] == 0]
         snapshot.permissions.append(dict(base, permlevel=4, write=0))
-        if issue != "no field write":
+        if issue != "no field write" and not (snapshot is meta and issue == "native missing key level"):
             snapshot.permissions.append(elevated)
-        if split or issue == "wrong level":
+        if (split or issue == "wrong level") and not (
+            snapshot is meta and issue == "native missing timestamp level"
+        ):
             snapshot.permissions.append(dict(elevated, permlevel=2))
         if issue == "wrong level":
             snapshot.permissions.remove(elevated)
