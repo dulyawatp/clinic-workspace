@@ -84,17 +84,6 @@
   margin-block-start: var(--pc-sp-2);
 }
 
-.owner-staff-invitation {
-  display: grid;
-  grid-column: 1 / -1;
-  justify-items: start;
-  gap: var(--pc-sp-2);
-}
-
-.owner-staff-invitation > div {
-  inline-size: 100%;
-}
-
 .owner-staff-edit {
   padding: var(--pc-sp-5);
   border-block-end: 1px solid var(--pc-border);

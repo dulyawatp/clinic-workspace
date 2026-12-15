@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Link } from "react-router-dom";
 import { ROUTES } from "../../app/routes";
@@ -21,7 +21,6 @@ import { canViewOwnerStaff } from "./access";
 import { AddCashier } from "./AddCashier";
 import { AddDoctor } from "./AddDoctor";
 import { AddStaff } from "./AddStaffForm";
-import { DoctorInvitation } from "./DoctorInvitation";
 import { StaffRoleEditor, StaffRoleReceipt } from "./StaffRoleEditor";
 import "./owner-staff.css";
 
@@ -85,9 +84,6 @@ function StaffWorkspace({ actions, reviewKey }: { actions: readonly StaffAction[
   const pageLabel = useRef<HTMLParagraphElement>(null);
   const editTrigger = useRef<HTMLButtonElement | null>(null);
   const reconciliationHeading = useRef<HTMLHeadingElement>(null);
-  const invitePanelId = useId();
-  const [invitationUser, setInvitationUser] = useState<string | null>(null);
-  const [sendingInvitation, setSendingInvitation] = useState(false);
   const [editing, setEditing] = useState<StaffIdentity | null>(null);
   const [pendingReview, setPendingReview] = useState(() => mayGrant ? readPendingReview(reviewKey) : null);
   const [reconciliation, setReconciliation] = useState<
@@ -134,8 +130,6 @@ function StaffWorkspace({ actions, reviewKey }: { actions: readonly StaffAction[
 
   function loadAt(nextStart: number) {
     if (!mayList) return;
-    setInvitationUser(null);
-    setSendingInvitation(false);
     setResult({ kind: "loading" });
     setRequest({ start: nextStart });
   }
@@ -144,8 +138,8 @@ function StaffWorkspace({ actions, reviewKey }: { actions: readonly StaffAction[
   const showCloseUnused = pendingReview !== null && canCloseUnusedOwnerReview(pendingReview) &&
     (reconciliation === "unknown" || reconciliation === "closing");
   const size = page?.pageSize ?? OWNER_STAFF_PAGE_SIZE;
-  const previous = !editing && !sendingInvitation && start > 0 && result.kind !== "loading";
-  const next = !editing && !sendingInvitation && page?.hasMore === true;
+  const previous = !editing && start > 0 && result.kind !== "loading";
+  const next = !editing && page?.hasMore === true;
 
   function beginAssignment(reviewId: string) {
     if (!mayGrant || pendingReview !== null) return false;
@@ -329,9 +323,6 @@ function StaffWorkspace({ actions, reviewKey }: { actions: readonly StaffAction[
             const canCheckEligibility = mayGrant && staff.enabled &&
               staff.protectedReason !== "self" && staff.protectedReason !== "protected_identity";
             const canReview = canCheckEligibility && pendingReview === null;
-            // Directory roles are mapped codes, not proof of a linked practitioner.
-            const invitationCandidate = staff.enabled && staff.roles.length === 1 && staff.roles[0] === "DOC";
-            const invitationOpen = invitationUser === staff.userId;
             const reasonKey = staff.protectedReason
               ? (reasonKeys.get(staff.protectedReason) ??
                 "ownerStaff.restricted")
@@ -390,27 +381,6 @@ function StaffWorkspace({ actions, reviewKey }: { actions: readonly StaffAction[
                     </dd>
                   </div>
                 </dl>
-                {invitationCandidate && (
-                  <div className="owner-staff-invitation">
-                    <Button
-                      aria-expanded={invitationOpen}
-                      aria-controls={invitationOpen ? invitePanelId : undefined}
-                      aria-disabled={sendingInvitation}
-                      aria-label={t(invitationOpen ? "ownerDoctor.invitation.closeFor" : "ownerDoctor.invitation.openFor", { name: staff.displayName })}
-                      data-testid="owner-staff-open-doctor-invitation"
-                      onClick={() => {
-                        if (!sendingInvitation) setInvitationUser(invitationOpen ? null : staff.userId);
-                      }}
-                    >
-                      {t(invitationOpen ? "ownerDoctor.invitation.close" : "ownerDoctor.invitation.open")}
-                    </Button>
-                    {invitationOpen && (
-                      <div id={invitePanelId} data-testid="owner-staff-doctor-invitation-panel">
-                        <DoctorInvitation userId={staff.userId} onPendingChange={setSendingInvitation} />
-                      </div>
-                    )}
-                  </div>
-                )}
               </li>
             );
           })}

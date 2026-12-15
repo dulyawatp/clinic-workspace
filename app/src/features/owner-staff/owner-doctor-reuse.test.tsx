@@ -85,6 +85,7 @@ async function openDoctor() {
 it("requires both deliberate choices and reviews preserved native hours before sending reuse Finish", async () => {
   const read = vi.fn();
   const write = vi.fn();
+  const checkInvitation = vi.fn();
   server.use(
     http.get(`${finishApi}.options`, () => new HttpResponse(null, { status: 404 })),
     http.get(`${finishApi}.reuse_options`, ({ request }) => {
@@ -97,6 +98,10 @@ it("requires both deliberate choices and reviews preserved native hours before s
       return HttpResponse.json({
         message: { ...review, mode: "reuse", slots: nativeSlots, ...(renewed && { slotDigest: "b".repeat(64) }) },
       });
+    }),
+    http.get(`${api}.owner_doctor_invitation.status`, ({ request }) => {
+      checkInvitation(Object.fromEntries(new URL(request.url).searchParams));
+      return HttpResponse.json({ message: { status: "not_queued" } });
     }),
   );
   serveFinish(async (request) => {
@@ -118,6 +123,7 @@ it("requires both deliberate choices and reviews preserved native hours before s
   expect(query("owner-doctor-reviewed-hours")).not.toBeInTheDocument();
   expect(read).toHaveBeenCalledExactlyOnceWith({ practitioner, schedule, service_unit: unit });
   expect(write).not.toHaveBeenCalled();
+  expect(checkInvitation).not.toHaveBeenCalled();
   fireEvent.change(get("owner-doctor-finish-email"), { target: { value: "ari@example.test" } });
   fireEvent.click(get("owner-doctor-finish"));
   expect(await find("owner-doctor-finish-stale")).toBeVisible();
@@ -141,6 +147,8 @@ it("requires both deliberate choices and reviews preserved native hours before s
   expect(await find("owner-doctor-finish-receipt")).toBeVisible();
   expect(write).toHaveBeenLastCalledWith(expect.objectContaining({ slotDigest: "b".repeat(64), mode: "reuse" }));
   expect(onFinished).toHaveBeenCalledTimes(1);
+  expect(await find("owner-doctor-invitation-send")).toBeVisible();
+  expect(checkInvitation).toHaveBeenCalledExactlyOnceWith({ practitioner, user_id: "ari@example.test" });
 });
 
 it("waits for verified choices and blocks a review for the wrong service unit", async () => {

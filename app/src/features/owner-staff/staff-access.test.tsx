@@ -157,18 +157,18 @@ it("lets a schedule-only session look up hours without probing practitioner draf
   expect(listRequests).toHaveLength(0);
 });
 
-it("does not reuse directory read as permission to send a doctor invitation", async () => {
+it.each(["REC", "MGR"] as const)("does not show invitation lookup without separate authority in %s", async (role) => {
   const checks = vi.fn();
-  server.use(http.get(`${api}.owner_doctor_invitation.status`, ({ request }) => {
-    checks(new URL(request.url).searchParams.get("user_id"));
-    return new HttpResponse(null, { status: 403 });
+  server.use(http.get(`${api}.owner_doctor_invitation.status`, () => {
+    checks();
+    return HttpResponse.json({ message: { status: "not_queued", practitioner: "HP-1" } });
   }));
-  mount("DOC", ["list"]);
-  expect(await find("owner-staff-list")).toBeVisible();
+  mount(role, ["list", "roles", "invite"]);
+  expect(await find("owner-staff-list")).toHaveTextContent("Previous staff member");
+  expect(get("owner-staff-edit-roles")).toBeVisible();
+  expect(query("owner-staff-open-doctor-invitation")).not.toBeInTheDocument();
+  expect(query("owner-doctor-invitation-status")).not.toBeInTheDocument();
   expect(checks).not.toHaveBeenCalled();
-  fireEvent.click(get("owner-staff-open-doctor-invitation"));
-  expect(await screen.findByText("You don’t have permission to send this invitation.")).toBeVisible();
-  expect(checks).toHaveBeenCalledExactlyOnceWith("old@example.test");
   expect(query("owner-doctor-invitation-send")).not.toBeInTheDocument();
 });
 

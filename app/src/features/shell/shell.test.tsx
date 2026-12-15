@@ -565,6 +565,31 @@ describe("authenticated responsive shell", () => {
     expect(screen.getByRole("navigation")).toHaveClass("shell-nav--sidebar");
   });
 
+  it.each([
+    ["en", "More"],
+    ["th", "เพิ่มเติม"],
+  ] as const)("fits Reception into three primary links and usable More at 390px (%s)", async (locale, moreLabel) => {
+    width = 390;
+    renderShell({ locale });
+    const nav = await screen.findByRole("navigation");
+    const directLinks = [...nav.querySelectorAll(".shell-nav-primary > li > a")];
+    expect(directLinks.map((link) => link.getAttribute("href"))).toEqual([
+      ROUTES.home, ROUTES.reception, ROUTES.queue,
+    ]);
+    const trigger = within(nav).getByText(moreLabel);
+    const overflow = within(nav).getByRole("list", { name: moreLabel });
+    const links = within(overflow).getAllByRole("link");
+    expect(links.map((link) => link.getAttribute("href"))).toEqual(expect.arrayContaining([
+      ROUTES.appointments, ROUTES.patients, ROUTES.checkout, ROUTES.profile,
+    ]));
+    for (const link of links) expect(link).not.toBeVisible();
+    fireEvent.click(trigger);
+    for (const link of links) expect(link).toBeVisible();
+    fireEvent.click(links.find((link) => link.getAttribute("href") === ROUTES.appointments)!);
+    expect(window.location.pathname).toBe(ROUTES.appointments);
+    expect(trigger.closest("details")).not.toHaveAttribute("open");
+  });
+
   it("closes drawer on navigation and releases body scroll lock", async () => {
     width = 834;
     renderShell();

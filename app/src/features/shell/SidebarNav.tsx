@@ -30,6 +30,7 @@ const iconPaths: Record<string, string> = {
   settings: "M12 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6M4 12h2M18 12h2M12 4v2M12 18v2",
   activity: "M3 12h4l2.5-6 4 12 2.5-6h5",
   menu: "M3 6h18M3 12h18M3 18h18",
+  more: "M5 12h1m5.5 0h1M18 12h1",
   bell: "M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9M10 21h4",
   close: "m5 5 14 14M19 5 5 19",
 };
@@ -77,12 +78,23 @@ export function SidebarNav({
   onNavigate?: () => void;
 }) {
   const { t } = useTranslation();
+  const mobile = variant === "bottom";
+  const primaryCount = variant === "drawer" ? items.length : mobile ? 3 : 6;
   const link = (item: NavItem) => (
     <NavLink
       className="shell-nav-link"
       to={ROUTES[item.routeKey]}
       end={item.exact === true}
-      onClick={onNavigate}
+      onClick={(event) => {
+        if (mobile && event.button === 0 && !event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey) {
+          const overflow = event.currentTarget.closest("details");
+          if (overflow?.open) {
+            overflow.open = false;
+            overflow.querySelector("summary")?.focus();
+          }
+        }
+        onNavigate?.();
+      }}
     >
       <NavIcon name={item.icon} />
       <span>{t(item.labelKey)}</span>
@@ -98,15 +110,17 @@ export function SidebarNav({
         <p className="shell-nav-label">{t("nav.group.shared")}</p>
       )}
       <ul className="shell-nav-primary">
-        {(variant === "drawer" ? items : items.slice(0, 6)).map((item) => (
+        {items.slice(0, primaryCount).map((item) => (
           <li key={item.id}>{link(item)}</li>
         ))}
-        {variant !== "drawer" && items.length > 6 && (
+        {items.length > primaryCount && (
           <li className="shell-more">
             <details>
-              <summary>{t("nav.more")}</summary>
+              <summary>
+                {mobile ? <><NavIcon name="more" /><span>{t("nav.more")}</span></> : t("nav.more")}
+              </summary>
               <ul aria-label={t("nav.more")}>
-                {items.slice(6).map((item) => (
+                {items.slice(primaryCount).map((item) => (
                   <li key={item.id}>{link(item)}</li>
                 ))}
               </ul>
