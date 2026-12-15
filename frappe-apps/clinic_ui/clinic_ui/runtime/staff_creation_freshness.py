@@ -485,24 +485,36 @@ def _tree_descendants(frappe, cursor, doctype, name):
     if rgt - lft <= 1:
         # Pinned get_descendants_of returns [] for a leaf.
         return []
+    # Bound the scan on the verified ``lft`` index alone: filtering on ``rgt``
+    # would not stop the range scan and the LIMIT follows the filter.
     range_query = (
-        f"SELECT name FROM {table} FORCE INDEX ({range_index}) "
-        f"WHERE `lft` > %s AND `rgt` < %s ORDER BY `lft` DESC LIMIT {_MAX_TREE_ROWS + 1}"
+        f"SELECT name, lft, rgt FROM {table} FORCE INDEX ({range_index}) "
+        f"WHERE `lft` > %s AND `lft` < %s ORDER BY `lft` DESC LIMIT {_MAX_TREE_ROWS + 1}"
     )
     cursor.execute(range_query, (lft, rgt))
     snapshot = _fetch_dicts(cursor)
     cursor.execute(range_query + " LOCK IN SHARE MODE", (lft, rgt))
     current = _fetch_dicts(cursor)
+    # Cap the raw in-range rows before validating any of them.
     if len(snapshot) > _MAX_TREE_ROWS or len(current) > _MAX_TREE_ROWS:
         raise ValueError("tree range unavailable")
     if snapshot != current:
         raise ValueError("tree range changed")
-    names = []
-    for row in current:
-        if not isinstance(row["name"], str) or not row["name"]:
-            raise ValueError("malformed descendant")
-        names.append(row["name"])
+    names = [_descendant(row, lft, rgt) for row in current]
+    if len(set(names)) != len(names):
+        raise ValueError("ambiguous descendants")
     return names
+
+
+def _descendant(row, root_lft, root_rgt):
+    """A row inside the window must also fit the parent's closed boundary."""
+    name, node_lft, node_rgt = row["name"], row["lft"], row["rgt"]
+    if (not isinstance(name, str) or not name
+            or type(node_lft) is not int or type(node_rgt) is not int
+            or not root_lft < node_lft < root_rgt
+            or not node_lft < node_rgt <= root_rgt):
+        raise ValueError("malformed descendant")
+    return name
 
 
 def _current_user_permission_projection(frappe, cursor, rows, relevant):

@@ -53,12 +53,14 @@ class ScheduleEvidence(CurrentStaffEvidence):
                 rows = [dict(row) for row in source if row["name"] == params[0]][:2]
                 columns = ("name", "lft", "rgt")
             else:
-                lft, rgt = params
+                # Mirror a real ``lft`` index range scan: only the lft bounds
+                # restrict the scan, so production must validate rgt itself.
+                lower, upper = params
                 rows = sorted(
-                    (dict(row) for row in source if row["lft"] > lft and row["rgt"] < rgt),
+                    (dict(row) for row in source if lower < row["lft"] < upper),
                     key=lambda row: row["lft"], reverse=True,
                 )
-                columns = ("name",)
+                columns = ("name", "lft", "rgt")
             self.description = tuple((column,) for column in columns)
             self.rows = [tuple(row[column] for column in columns) for row in rows][
                 :int(re.search(r"LIMIT (\d+)", sql)[1])
@@ -904,6 +906,66 @@ def test_schedule_fence_rejects_unindexed_or_oversized_tree_range(enrolled_sched
     with pytest.raises(PermissionError):
         owner_doctor_hours.stage(value, BODY, "csrf")
     f.evidence.tree_indexes["tabMedical Department"] = [_index("PRIMARY", "name", 1)]
+    with pytest.raises(PermissionError):
+        owner_doctor_hours.stage(value, BODY, "csrf")
+    value.owner_doctor_stage_schedule.assert_not_called()
+
+
+def test_schedule_fence_tree_range_uses_bounded_lft_window(enrolled_schedule):
+    value = enrolled_schedule
+    f = value.frappe
+    _nested_department(value, [
+        _tree_row("Dept-1", 1, 6), _tree_row("Child-A", 2, 3), _tree_row("Child-B", 4, 5),
+        _tree_row("Other branch", 7, 10), _tree_row("Other child", 8, 9),
+    ])
+    f.evidence.snapshot_user_permissions = [_user_permission(allow=DEPARTMENT, for_value="Dept-1")]
+    f.evidence.live_user_permissions = [_user_permission(allow=DEPARTMENT, for_value="Dept-1")]
+    f.cached_user_permissions = _cached_department("Dept-1", "Child-A", "Child-B")
+    assert owner_doctor_hours.stage(value, BODY, "csrf")["schedule"] == "schedule-1"
+    ranges = [sql for sql in f.evidence.statements
+              if "FROM `tabMedical Department` FORCE INDEX (`lft`)" in sql]
+    assert len(ranges) == 2
+    for sql in ranges:
+        assert "`lft` > %s AND `lft` < %s" in sql
+        assert "`rgt`" not in sql.split("WHERE")[1]
+        assert "ORDER BY `lft` DESC" in sql
+        assert sql.endswith("LIMIT 257 LOCK IN SHARE MODE") or sql.endswith("LIMIT 257")
+
+
+@pytest.mark.parametrize("descendants, cached", [
+    ([_tree_row("Overlap", 2, 7)], ("Dept-1", "Overlap")),
+    ([_tree_row("Inverted", 2, 2)], ("Dept-1", "Inverted")),
+    ([_tree_row("Twin", 2, 3), _tree_row("Twin", 4, 5)], ("Dept-1", "Twin")),
+    ([{"name": "Odd", "lft": 2, "rgt": "3"}], ("Dept-1", "Odd")),
+    ([{"name": "Odd", "lft": 2, "rgt": True}], ("Dept-1", "Odd")),
+])
+def test_schedule_fence_rejects_descendants_that_do_not_fit_parent(
+    enrolled_schedule, descendants, cached,
+):
+    value = enrolled_schedule
+    f = value.frappe
+    _nested_department(value, [_tree_row("Dept-1", 1, 6)] + descendants)
+    f.evidence.snapshot_user_permissions = [_user_permission(allow=DEPARTMENT, for_value="Dept-1")]
+    f.evidence.live_user_permissions = [_user_permission(allow=DEPARTMENT, for_value="Dept-1")]
+    f.cached_user_permissions = _cached_department(*cached)
+    with pytest.raises(PermissionError):
+        owner_doctor_hours.stage(value, BODY, "csrf")
+    value.owner_doctor_stage_schedule.assert_not_called()
+    assert f.inserts == []
+    f.db.rollback.assert_called_once_with()
+
+
+def test_schedule_fence_rejects_overflow_before_validating_range_rows(enrolled_schedule):
+    value = enrolled_schedule
+    f = value.frappe
+    rows = [_tree_row("Dept-1", 1, 260)] + [
+        _tree_row(f"Child-{index:03d}", index + 2, index + 3) for index in range(257)
+    ]
+    rows.append({"name": "Malformed", "lft": 259, "rgt": "bad"})
+    _nested_department(value, rows)
+    f.evidence.snapshot_user_permissions = [_user_permission(allow=DEPARTMENT, for_value="Dept-1")]
+    f.evidence.live_user_permissions = [_user_permission(allow=DEPARTMENT, for_value="Dept-1")]
+    f.cached_user_permissions = _cached_department("Dept-1")
     with pytest.raises(PermissionError):
         owner_doctor_hours.stage(value, BODY, "csrf")
     value.owner_doctor_stage_schedule.assert_not_called()
