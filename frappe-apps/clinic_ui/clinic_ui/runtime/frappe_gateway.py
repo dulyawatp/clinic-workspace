@@ -12106,15 +12106,19 @@ class Gateway(OwnerAssignmentGatewayMixin):
                 if not self.staff_practitioner_link_deployment_ready():
                     self.deny()
                 f = self.frappe
-                site, database, session = self.site, f.db, f.session
+                site, db_binding, session_binding = self.site, f.db, f.session
+                # Frappe's module bindings can be stable proxies over changed targets.
+                database, session = f.local.db, f.local.session
                 writer, db_name = database._conn, f.conf.get("db_name")
                 self.refresh_site_config()
                 conf = self._configuration()
 
                 def linked_scope_current():
                     return (
-                        writer is not None and f.db is database and database._conn is writer
-                        and f.session is session and (session.user, session.sid) == (actor, sid)
+                        writer is not None and f.db is db_binding and f.session is session_binding
+                        and f.local.db is database and f.local.session is session
+                        and database._conn is writer and f.db._conn is writer
+                        and (session.user, session.sid) == (f.session.user, f.session.sid) == (actor, sid)
                         and _linked_scope_matches(f, site, self._configuration(), db_name)
                     )
 
@@ -12208,7 +12212,11 @@ class Gateway(OwnerAssignmentGatewayMixin):
                     return veto(409, "EMAIL_IN_USE")
                 return veto(409, "WRITE_UNCERTAIN")
             if transaction is not None:
-                result = transaction.save_and_confirm(doc, new_user_proposal, require_authority)
+                result = transaction.save_and_confirm(
+                    doc, new_user_proposal, require_authority, writer_current=linked_writer_current,
+                )
+                if not linked_writer_current():
+                    self.deny()
             else:
                 after, persisted_roles = self.owner_role_readback(email)
                 if not self.owner_staff_creation_matches(

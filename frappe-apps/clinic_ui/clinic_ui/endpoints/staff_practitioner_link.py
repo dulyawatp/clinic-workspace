@@ -356,8 +356,10 @@ class PractitionerLinkTransaction:
         ):
             raise f.PermissionError
 
-    def save_and_confirm(self, inserted, new_user_proposal, require_authority):
+    def save_and_confirm(self, inserted, new_user_proposal, require_authority, *, writer_current):
         self._fence(renew=True)
+        if not writer_current():
+            raise self.frappe.PermissionError
         if inserted.name != self.email or inserted.email != self.email:
             raise self.frappe.PermissionError
         if not staff_creation_freshness.staff_creation_current(
@@ -371,8 +373,12 @@ class PractitionerLinkTransaction:
         if self._unlinked_state() != self.baseline:
             raise self.frappe.PermissionError
         self._fence(renew=True)
+        if not writer_current():
+            raise self.frappe.PermissionError
         self.gateway.owner_doctor_finish_save_practitioner(self.proposal)
         self._fence(renew=True)
+        if not writer_current():
+            raise self.frappe.PermissionError
         name = staff_creation_freshness.practitioner_link_saved_permission_current(
             self.frappe, self.connection, self.actor, self.sid, email=self.email,
             practitioner=self.intent.practitioner_name,

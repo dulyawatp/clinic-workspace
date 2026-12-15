@@ -240,7 +240,7 @@ def transaction(freshness, monkeypatch):
     f.get_doc_hooks = lambda: {}
     f.client_cache = Doc(get_value=lambda key: None)
     f.DuplicateEntryError = type("DuplicateEntryError", (Exception,), {})
-    f.local = Doc(site="test.site", response={}, flags=Doc(), message_log=[])
+    f.local = Doc(site="test.site", session=f.session, response={}, flags=Doc(), message_log=[])
     monkeypatch.setitem(sys.modules, "frappe.utils", f.utils)
     monkeypatch.setattr(staff_access, "eligible_role", lambda role: role == "Attending Clinician")
     monkeypatch.setattr(staff_access, "single_company", lambda gateway: COMPANY)
@@ -540,6 +540,7 @@ def transaction(freshness, monkeypatch):
                savepoint=lambda name: setattr(state, "token", name),
                commit=lambda: events.append("commit"),
                rollback=lambda: events.append("rollback"))
+    f.local.db = f.db
     monkeypatch.setattr(evidence, "practitioner_link_empty_current", inverse)
     monkeypatch.setattr(evidence, "practitioner_link_saved_permission_current", saved)
     try:
@@ -556,11 +557,25 @@ def create_link(transaction, *, version=VERSION):
     )
 
 
+class LocalProxy:
+    """Keep module reference stable while resolving the current local target."""
+
+    def __init__(self, local, key):
+        object.__setattr__(self, "target", lambda: getattr(local, key))
+
+    def __getattr__(self, key):
+        return getattr(self.target(), key)
+
+    def __setattr__(self, key, value):
+        setattr(self.target(), key, value)
+
+
 @pytest.fixture
 def composition(transaction, freshness, linked, linked_runtime, observed, monkeypatch):
     from clinic_ui.runtime import owner_assignment_automation as automation
 
     f, gateway = transaction.f, transaction.gateway
+    f.db, f.session = LocalProxy(f.local, "db"), LocalProxy(f.local, "session")
     del gateway.staff_practitioner_link_stock_ready
     del gateway.deny
     f.local.site, f.conf = linked.frappe.local.site, linked.conf
@@ -673,11 +688,12 @@ def test_composition_rejects_wrong_selected_db_before_any_cold_read(composition)
 
 @pytest.mark.parametrize("phase,kind", [
     ("storage", "actor"), ("storage", "site"), ("hooks", "sid"), ("hooks", "connection"),
-    ("hooks", "selected_db"), ("automation", "db_name"), ("automation", "db_object"),
-    ("automation", "session"),
+    ("hooks", "selected_db"), ("automation", "db_name"), ("automation", "local_db"),
+    ("automation", "local_session"), ("automation", "db_binding"), ("automation", "session_binding"),
 ])
 def test_composition_does_not_continue_on_phase_context_drift(composition, phase, kind):
     case, f = composition, composition.tx.f
+    db_proxy, session_proxy = f.db, f.session
     changes = {
         "actor": lambda: setattr(f.session, "user", "other@example.test"),
         "site": lambda: setattr(f.local, "site", "other.site"),
@@ -685,14 +701,30 @@ def test_composition_does_not_continue_on_phase_context_drift(composition, phase
         "connection": lambda: setattr(f.db, "_conn", Mock()),
         "selected_db": lambda: setattr(case.fault, "selected", "_unexpected"),
         "db_name": lambda: f.conf.update(db_name="_unexpected"),
-        "db_object": lambda: setattr(f, "db", copy(f.db)),
-        "session": lambda: setattr(f, "session", copy(f.session)),
+        "local_db": lambda: setattr(f.local, "db", copy(f.local.db)),
+        "local_session": lambda: setattr(f.local, "session", copy(f.local.session)),
+        "db_binding": lambda: setattr(f, "db", LocalProxy(f.local, "db")),
+        "session_binding": lambda: setattr(f, "session", LocalProxy(f.local, "session")),
     }
     case.fault.drift = (phase, changes[kind])
     with pytest.raises(PermissionError):
         create_link(case.tx)
     phases = ["storage", "hooks", "automation"]
     assert case.phase == phases[:phases.index(phase) + 1]
+    if kind in ("local_db", "local_session"):
+        assert f.db is db_proxy and f.session is session_proxy
+    assert "insert" not in case.tx.events
+
+
+@pytest.mark.parametrize("unbound", ["db", "session"])
+def test_composition_requires_bound_local_targets(composition, unbound):
+    case, f = composition, composition.tx.f
+    # Module bindings still look usable; they must not replace missing local evidence.
+    setattr(f, unbound, getattr(f.local, unbound))
+    delattr(f.local, unbound)
+    with pytest.raises(PermissionError):
+        create_link(case.tx)
+    assert case.phase == []
     assert "insert" not in case.tx.events
 
 
@@ -725,6 +757,80 @@ def test_composition_checks_refreshed_file_database_before_insert(composition):
     with pytest.raises(PermissionError):
         create_link(case.tx)
     assert "empty" in case.tx.events and "insert" not in case.tx.events
+
+
+@pytest.mark.parametrize("boundary,empty_checks,saves,saved_checks", [
+    ("after_user_insert", 1, 0, 0),
+    ("before_practitioner_save", 2, 0, 0),
+    ("after_practitioner_save", 2, 1, 0),
+    ("before_commit", 2, 1, 1),
+])
+def test_composition_stops_post_insert_db_drift_on_same_writer(
+    composition, boundary, empty_checks, saves, saved_checks,
+):
+    case, f = composition, composition.tx.f
+    writer, database = f.db._conn, f.conf["db_name"]
+    events = case.tx.events
+
+    def switch_database():
+        case.fault.selected = "_unexpected"
+        f.local.response["_server_messages"] = "native detail"
+        f.local.message_log.append("native detail")
+
+    if boundary == "after_user_insert":
+        load = f.get_doc.side_effect
+
+        def get_doc(*args, **kwargs):
+            doc = load(*args, **kwargs)
+            if isinstance(args[0], dict) and args[0]["doctype"] == "User":
+                insert = doc.insert
+
+                def insert_then_switch():
+                    insert()
+                    switch_database()
+
+                doc.insert = insert_then_switch
+            return doc
+
+        f.get_doc.side_effect = get_doc
+    elif boundary == "before_practitioner_save":
+        savepoint = f.db.savepoint
+
+        def renew(name):
+            savepoint(name)
+            if case.tx.user and events.count("empty") == 2:
+                switch_database()
+
+        f.db.savepoint = renew
+    elif boundary == "after_practitioner_save":
+        save = case.tx.gateway.owner_doctor_finish_save_practitioner
+
+        def save_then_switch(proposal):
+            save(proposal)
+            switch_database()
+
+        case.tx.gateway.owner_doctor_finish_save_practitioner = save_then_switch
+    else:
+        sql = f.db.sql
+
+        def release_then_switch(query, params=None):
+            result = sql(query, params)
+            if query == "RELEASE SAVEPOINT clinic_staff_practitioner_link" and "inverse saved" in events:
+                switch_database()
+            return result
+
+        f.db.sql = release_then_switch
+
+    assert create_link(case.tx) == {"code": "WRITE_UNCERTAIN"}
+    assert f.db._conn is writer and f.conf["db_name"] == database
+    assert case.fault.selected == "_unexpected"
+    assert events.count("insert") == events.count("rollback") == 1
+    assert events.count("empty") == empty_checks
+    assert events.count("save") == saves
+    assert events.count("inverse saved") == saved_checks
+    assert "commit" not in events
+    assert f.local.response == {"http_status_code": 409}
+    assert f.local.message_log == []
 
 
 def test_composition_does_not_substitute_for_deployment_qualification(composition):
