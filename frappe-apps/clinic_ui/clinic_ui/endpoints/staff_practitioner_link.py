@@ -3,8 +3,6 @@
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime
-from hashlib import sha256
-from pathlib import Path
 
 from clinic_ui.core import doctor_hours, owner_doctor_profile
 from clinic_ui.core.text import is_valid_text
@@ -71,44 +69,6 @@ def require_create_authority(gateway, actor, sid, roles):
             or not gateway._fields_readable(frappe.get_meta("Role"), ("disabled", "desk_access"))):
         raise frappe.PermissionError
     _require_actor(frappe, actor, sid)
-
-
-def stock_link_runtime(gateway):
-    """Check reviewed source/dispatch overlap, not deployment qualification."""
-    from frappe import permissions
-    from frappe.core.doctype.user_permission import user_permission
-    from frappe.model.document import get_controller
-    from frappe.model import naming
-    from healthcare.healthcare.doctype.healthcare_practitioner import healthcare_practitioner
-
-    from clinic_ui.runtime.owner_assignment_site_policy import _hook_graph
-
-    f = gateway.frappe
-    site = gateway.site
-    if (
-        not _identifier(site)
-        or gateway.setting("clinic_ui_owner_doctor_finish_hooks_reviewed_site") != site
-        or gateway.setting("clinic_ui_owner_doctor_finish_reuse_hooks_reviewed_site") != site
-        or f.in_test or _hook_graph(f) is None
-    ):
-        return False
-    if any(sha256(Path(module.__file__).read_bytes()).hexdigest() != digest for module, digest in (
-        (healthcare_practitioner, "55f01ecd6a3dd1c2954a9e9c79cb6ecccf8e78add473fec907c126b02c18a0b2"),
-        (permissions, "403a611e0c4d65b0a91eefe633b8700e8550e5ac6cd20ce2c53df6c15d9167cb"),
-        (user_permission, "79331ad9c35f82701975111eaad8dd572a31d6039876509f6b200b0c0cdf610d"),
-        (naming, "9cf7a22f359c975fec3e6fcd3b71fe056b1d2906675ea5487ce060829793572f"),
-    )):
-        return False
-    if (get_controller(_PRACTITIONER) is not healthcare_practitioner.HealthcarePractitioner
-            or get_controller("User Permission") is not user_permission.UserPermission):
-        return False
-    scopes = (_PRACTITIONER, "User Permission")
-    for hooks in (f.get_doc_hooks(), *(f.get_hooks(key, default={}) for key in (
-        "doc_events", "override_doctype_class", "extend_doctype_class", "has_permission",
-    ))):
-        if not isinstance(hooks, dict) or any(hooks.get(scope) for scope in scopes):
-            return False
-    return True
 
 
 def require_user_proposal(frappe, user, email, roles):
@@ -395,7 +355,7 @@ class PractitionerLinkTransaction:
         if self._unlinked_state() != self.baseline:
             raise self.frappe.PermissionError
         self._fence(renew=True)
-        self.proposal.save()
+        self.gateway.owner_doctor_finish_save_practitioner(self.proposal)
         self._fence(renew=True)
         name = staff_creation_freshness.practitioner_link_saved_permission_current(
             self.frappe, self.connection, self.actor, self.sid, email=self.email,

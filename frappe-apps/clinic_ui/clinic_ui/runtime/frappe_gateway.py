@@ -12036,9 +12036,44 @@ class Gateway(OwnerAssignmentGatewayMixin):
         return False
 
     def staff_practitioner_link_stock_ready(self):
-        from clinic_ui.endpoints.staff_practitioner_link import stock_link_runtime
+        """Check reviewed source/dispatch overlap, not deployment qualification."""
+        from hashlib import sha256
+        from pathlib import Path
 
-        return stock_link_runtime(self)
+        from frappe import permissions
+        from frappe.core.doctype.user_permission import user_permission
+        from frappe.model import naming
+        from frappe.model.document import get_controller
+        from healthcare.healthcare.doctype.healthcare_practitioner import healthcare_practitioner
+
+        from clinic_ui.runtime.owner_assignment_site_policy import _hook_graph
+
+        f = self.frappe
+        site = self.site
+        if (
+            not is_valid_text(site) or site != site.strip()
+            or self.setting("clinic_ui_owner_doctor_finish_hooks_reviewed_site") != site
+            or self.setting("clinic_ui_owner_doctor_finish_reuse_hooks_reviewed_site") != site
+            or f.in_test or _hook_graph(f) is None
+        ):
+            return False
+        if any(sha256(Path(module.__file__).read_bytes()).hexdigest() != digest for module, digest in (
+            (healthcare_practitioner, "55f01ecd6a3dd1c2954a9e9c79cb6ecccf8e78add473fec907c126b02c18a0b2"),
+            (permissions, "403a611e0c4d65b0a91eefe633b8700e8550e5ac6cd20ce2c53df6c15d9167cb"),
+            (user_permission, "79331ad9c35f82701975111eaad8dd572a31d6039876509f6b200b0c0cdf610d"),
+            (naming, "9cf7a22f359c975fec3e6fcd3b71fe056b1d2906675ea5487ce060829793572f"),
+        )):
+            return False
+        scopes = ("Healthcare Practitioner", "User Permission")
+        if (get_controller(scopes[0]) is not healthcare_practitioner.HealthcarePractitioner
+                or get_controller(scopes[1]) is not user_permission.UserPermission):
+            return False
+        for hooks in (f.get_doc_hooks(), *(f.get_hooks(key, default={}) for key in (
+            "doc_events", "override_doctype_class", "extend_doctype_class", "has_permission",
+        ))):
+            if not isinstance(hooks, dict) or any(hooks.get(scope) for scope in scopes):
+                return False
+        return True
 
     def owner_staff_create(self, body, actor, *, sid, strict_roles=None, practitioner_link=None):
         """Create only against the reviewed stock native User insertion path."""
