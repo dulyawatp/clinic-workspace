@@ -225,21 +225,27 @@ def create_available(gateway, view, role_map):
     )
 
 
-def roles_available(gateway, view, role_map):
+def role_modes_available(gateway, view, role_map):
     """Advertise target-free potential; neither path depends on directory access."""
-    if not role_actor_allowed(gateway, view):
-        return False
+    modes = []
+    if not safe_discovery_probe(gateway, lambda: role_actor_allowed(gateway, view)):
+        return modes
+
     def reviewed_available():
         return (
             bool(gateway.owner_assignment_actor_authorized(view))
             and gateway.owner_assignment_catalog_ready()
         )
 
-    return safe_discovery_probe(gateway, lambda: (
+    if safe_discovery_probe(gateway, lambda: (
         gateway.staff_role_fields_potential(view.user)
         and bool(role_edit_choices(gateway, role_map))
         and gateway.staff_role_edit_runtime_ready(gateway.frappe.db._conn)
-    )) or safe_discovery_probe(gateway, reviewed_available)
+    )):
+        modes.append("generic")
+    if safe_discovery_probe(gateway, reviewed_available):
+        modes.append("reviewed")
+    return modes
 
 
 def _level_zero_write_potential(frappe, doctype, actor):

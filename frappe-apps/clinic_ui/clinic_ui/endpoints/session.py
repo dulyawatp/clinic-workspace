@@ -562,10 +562,10 @@ def bootstrap(gateway, workspace=None):
                 gateway, lambda: staff_access.create_available(gateway, view, settings.as_role_map())
             ):
                 result["staffActions"].append("create")
-            if staff_access.safe_discovery_probe(
-                gateway, lambda: staff_access.roles_available(gateway, view, settings.as_role_map())
-            ):
+            role_modes = staff_access.role_modes_available(gateway, view, settings.as_role_map())
+            if role_modes:
                 result["staffActions"].append("roles")
+                result["staffRoleModes"] = role_modes
             if staff_access.safe_discovery_probe(
                 gateway, lambda: owner_doctor_profile.practitioner_available(gateway, view)
             ):

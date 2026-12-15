@@ -917,6 +917,106 @@ def test_bootstrap_role_potential_does_not_require_listing_or_target(enrolled_ro
     assert "roles" not in session.bootstrap(value, workspace="REC")["staffActions"]
 
 
+@pytest.fixture
+def bootstrap_role_modes(enrolled_role_edit, monkeypatch):
+    value, eligible, events, body = enrolled_role_edit
+    for permission in ("read", "write"):
+        grant(value.frappe, "Has Role", permission, parent_doctype="User")
+    monkeypatch.setattr(value, "_assignment_site_policy_ready", lambda: True)
+    monkeypatch.setattr(value, "_assignment_user_automation_safe", lambda: True)
+    catalog = {
+        "REC_PATIENT_READER": ("Clinic Reception Patient Reader",),
+        "CLINICAL_MASTER_MAINTAINER": ("Clinic Clinical Master Maintainer",),
+    }
+    eligible.extend(role for (role,) in catalog.values())
+    monkeypatch.setattr(value, "owner_assignment_role_choices", lambda: dict(catalog))
+    return value, events, body["userId"]
+
+
+@pytest.mark.parametrize("generic, reviewed, modes", [
+    (False, False, []),
+    (True, False, ["generic"]),
+    (False, True, ["reviewed"]),
+    (True, True, ["generic", "reviewed"]),
+    ("error", True, ["reviewed"]),
+    (True, "error", ["generic"]),
+])
+def test_selected_bootstrap_role_modes_are_independent(
+    bootstrap_role_modes, monkeypatch, generic, reviewed, modes,
+):
+    from unittest.mock import Mock
+
+    value, events, target = bootstrap_role_modes
+    f = value.frappe
+    calls = []
+
+    def probe(name, state):
+        assert "_server_messages" not in f.local.response
+        calls.append(name)
+        f.local.response["_server_messages"] = ["private diagnostic"]
+        if state == "error":
+            raise RuntimeError("unavailable readiness probe")
+        return state
+
+    monkeypatch.setattr(value, "staff_role_edit_runtime_ready", lambda _: probe("generic", generic))
+    monkeypatch.setattr(value, "_assignment_site_policy_ready", lambda: probe("reviewed", reviewed))
+    get_doc = Mock(wraps=f.get_doc)
+    monkeypatch.setattr(f, "get_doc", get_doc)
+
+    payload = session.bootstrap(value, workspace="REC")
+    assert payload["staffActions"] == (["roles"] if modes else [])
+    if modes:
+        assert payload["staffRoleModes"] == modes
+    else:
+        assert "staffRoleModes" not in payload
+    assert calls == ["generic", "reviewed"]
+    assert "_server_messages" not in f.local.response
+    assert not any(call.args[:2] == ("User", target) for call in get_doc.call_args_list)
+    assert events == []
+
+
+def test_bootstrap_role_modes_require_selection_when_multiple_workspaces(bootstrap_role_modes):
+    value, _, _ = bootstrap_role_modes
+    f = value.frappe
+    f.role_rows[f.session.user].append("Clinic Cashier")
+    f.cached_roles[f.session.user] += ("Clinic Cashier",)
+    f.local.request.headers.clear()
+
+    payload = session.bootstrap(value)
+    assert payload["eligibleWorkspaces"] == ["CAS", "REC"]
+    assert payload["staffActions"] == []
+    assert "staffRoleModes" not in payload
+    assert session.bootstrap(value, workspace="REC")["staffRoleModes"] == ["generic", "reviewed"]
+
+
+@pytest.mark.parametrize("session_state", ["unknown", "guest"])
+def test_bootstrap_role_modes_do_not_leak_to_anonymous_sessions(bootstrap_role_modes, session_state):
+    value, _, _ = bootstrap_role_modes
+    if session_state == "unknown":
+        value.frappe.local.session = None
+    else:
+        value.frappe.session.user = "Guest"
+
+    assert session.bootstrap(value, workspace="REC") == {"code": "AUTH_EXPIRED"}
+    assert value.frappe.local.response["http_status_code"] == 401
+
+
+def test_bootstrap_role_modes_not_emitted_in_legacy_lane(bootstrap_role_modes, monkeypatch):
+    value, _, _ = bootstrap_role_modes
+    monkeypatch.delenv("CLINIC_UI_PRODUCTION_MARKER_PATH", raising=False)
+    value._site_config.update({
+        "clinic_ui_production_read_enabled": False,
+        "clinic_ui_enabled": True,
+        "clinic_ui_synthetic_site": value.site,
+        "clinic_ui_epoch_secret": SECRET,
+        "clinic_ui_role_map": {"REC": ["Custom Staff Clerk"]},
+        "clinic_ui_synthetic_patients": [],
+    })
+
+    payload = session.bootstrap(value, workspace="REC")
+    assert "staffRoleModes" not in payload
+
+
 def test_bootstrap_reviewed_potential_without_generic_role_options(enrolled_role_edit, monkeypatch):
     value, eligible, _, _ = enrolled_role_edit
     f = value.frappe
@@ -930,11 +1030,17 @@ def test_bootstrap_reviewed_potential_without_generic_role_options(enrolled_role
     }
     monkeypatch.setattr(value, "owner_assignment_role_choices", lambda: dict(catalog))
     eligible.append("Clinic Reception Patient Reader")
-    assert "roles" not in session.bootstrap(value, workspace="REC")["staffActions"]
+    payload = session.bootstrap(value, workspace="REC")
+    assert payload["staffActions"] == []
+    assert "staffRoleModes" not in payload
     catalog["CLINICAL_MASTER_MAINTAINER"] = ("Clinic Clinical Master Maintainer",)
-    assert "roles" not in session.bootstrap(value, workspace="REC")["staffActions"]
+    payload = session.bootstrap(value, workspace="REC")
+    assert payload["staffActions"] == []
+    assert "staffRoleModes" not in payload
     eligible.append("Clinic Clinical Master Maintainer")
-    assert session.bootstrap(value, workspace="REC")["staffActions"] == ["roles"]
+    payload = session.bootstrap(value, workspace="REC")
+    assert payload["staffActions"] == ["roles"]
+    assert payload["staffRoleModes"] == ["reviewed"]
 
 
 @pytest.mark.parametrize("failure", [
