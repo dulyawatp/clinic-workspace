@@ -48,7 +48,7 @@ class StatefulAdditiveGateway:
         self.receipt_issue_calls = []
 
     def owner_role_assignment_receipt_issue(
-        self, actor, target_id, version, catalog, roles, profile,
+        self, actor, target_id, version, catalog, roles, profile, *, csrf,
     ):
         self.receipt_issue_calls.append((actor, target_id, version, catalog, list(roles)))
         if target_id not in self.roles:
@@ -81,7 +81,7 @@ class StatefulAdditiveGateway:
         ), list(self.roles[target_id])
 
     def owner_role_additive_save(
-        self, actor, review_id, target_id, expected_version, additions, receipt,
+        self, actor, review_id, target_id, expected_version, additions, receipt, *, csrf,
     ):
         self.additive_save_calls.append((
             actor, review_id, target_id, expected_version, tuple(additions), dict(receipt),
@@ -255,9 +255,7 @@ class OwnerClinicRoleGrantConfirmationTests(unittest.TestCase):
         })
         self.gateway.owner_role_assignment_receipt_issue.assert_not_called()
         # Actor authority and eligible-target resolution are not relaxed.
-        self.gateway.owner_assignment_actor_authorized.assert_called_with(
-            "owner@example.test", "MGR", self.settings.as_role_map.return_value,
-        )
+        self.gateway.owner_assignment_actor_authorized.assert_called_with(self.view)
         self.gateway.owner_assignment_target.assert_called_once_with(
             "staff@example.test", "owner@example.test",
             self.settings.as_role_map.return_value,
@@ -360,7 +358,7 @@ class OwnerClinicRoleGrantConfirmationTests(unittest.TestCase):
             {"status": "not_applied", "reviewId": review_id},
         )
         self.gateway.owner_role_assignment_close_unused.assert_called_once_with(
-            "owner@example.test", review_id,
+            "owner@example.test", review_id, csrf="csrf",
         )
         self.gateway.owner_role_assignment_close_unused.reset_mock()
         self.gateway.csrf_token_valid.return_value = False
@@ -413,11 +411,9 @@ class OwnerClinicRoleGrantConfirmationTests(unittest.TestCase):
             "staff@example.test", "owner@example.test", self.settings.as_role_map.return_value
         )
         self.production_authorize.assert_called_with(
-            self.gateway, owner_staff.contract.OWNER_ROLE_CODES, strict_selection=True,
+            self.gateway, owner_staff.SUPPORTED_ROLE_CODES, strict_selection=True,
         )
-        self.gateway.owner_assignment_actor_authorized.assert_called_with(
-            "owner@example.test", "MGR", self.settings.as_role_map.return_value,
-        )
+        self.gateway.owner_assignment_actor_authorized.assert_called_with(self.view)
 
     def test_preview_rpc_requires_exact_user_id_body_and_csrf(self):
         self.gateway.csrf_token_valid.return_value = False
@@ -426,6 +422,7 @@ class OwnerClinicRoleGrantConfirmationTests(unittest.TestCase):
                 self.gateway, {"user_id": "staff@example.test"}, "bad-csrf",
             )
         self.gateway.owner_role_assignment_receipt_issue.assert_not_called()
+
         self.gateway.csrf_token_valid.return_value = True
         self.assertEqual(
             owner_staff.role_assignment_options(
@@ -435,6 +432,15 @@ class OwnerClinicRoleGrantConfirmationTests(unittest.TestCase):
             (422, {"code": "VALIDATION"}),
         )
         self.gateway.owner_role_assignment_receipt_issue.assert_not_called()
+
+    def test_review_preview_allows_selected_non_manager_with_native_authority(self):
+        settings, view, _ = self.production_authorize.return_value
+        self.production_authorize.return_value = (settings, view, "REC")
+        result = owner_staff.role_assignment_options(
+            self.gateway, {"user_id": "staff@example.test"}, "csrf",
+        )
+        self.assertEqual(result["reviewId"], "review-1")
+        self.assertEqual(len(result["allowedAdditions"]), 1)
 
     def test_duplicate_addition_is_idempotent_and_atomic_seam_makes_no_native_change(self):
         self.state.roles["staff@example.test"].append("Clinic Clinical Master Maintainer")
@@ -685,8 +691,8 @@ class OwnerClinicRoleGrantConfirmationTests(unittest.TestCase):
                 body = self.review_body()
                 writer = self.state.owner_role_additive_save
 
-                def write_then_corrupt(*args):
-                    evidence = writer(*args)
+                def write_then_corrupt(*args, **kwargs):
+                    evidence = writer(*args, **kwargs)
                     mutate(evidence)
                     return evidence
 

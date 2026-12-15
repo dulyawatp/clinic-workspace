@@ -903,6 +903,84 @@ def test_generic_roles_picker_requires_effective_write_to_the_target_field(enrol
     assert owner_staff.role_options(value, body["userId"])["choices"]
 
 
+def test_bootstrap_role_potential_does_not_require_listing_or_target(enrolled_role_edit, monkeypatch):
+    from unittest.mock import Mock
+
+    value, _, _, _ = enrolled_role_edit
+    monkeypatch.setattr(value, "staff_role_edit_runtime_ready", lambda _: True)
+    monkeypatch.setattr(value, "staff_role_edit_target", Mock(side_effect=AssertionError))
+    actions = session.bootstrap(value, workspace="REC")["staffActions"]
+    assert "roles" in actions and "list" not in actions
+    value.staff_role_edit_target.assert_not_called()
+    value.frappe.meta["User"].access[("write", None)] = (0,)
+    assert "roles" not in session.bootstrap(value, workspace="REC")["staffActions"]
+
+
+def test_bootstrap_reviewed_potential_without_generic_role_options(enrolled_role_edit, monkeypatch):
+    value, eligible, _, _ = enrolled_role_edit
+    f = value.frappe
+    value._site_config["clinic_ui_owner_role_edit_enabled"] = False
+    for permission in ("read", "write"):
+        grant(f, "Has Role", permission, parent_doctype="User")
+    monkeypatch.setattr(value, "_assignment_site_policy_ready", lambda: True)
+    monkeypatch.setattr(value, "_assignment_user_automation_safe", lambda: True)
+    monkeypatch.setattr(value, "owner_assignment_role_choices", lambda: {
+        "REC_PATIENT_READER": ("Clinic Reception Patient Reader",),
+    })
+    assert "roles" not in session.bootstrap(value, workspace="REC")["staffActions"]
+    eligible.append("Clinic Reception Patient Reader")
+    assert session.bootstrap(value, workspace="REC")["staffActions"] == ["roles"]
+
+
+@pytest.mark.parametrize("failure", [
+    None, "cookie", "epoch", "workspace", "csrf", "named actor without field",
+    "target read", "target write", "revoked",
+])
+def test_reviewed_preview_checks_strict_scope_and_native_target(enrolled_role_edit, monkeypatch, failure):
+    from unittest.mock import Mock
+
+    value, _, _, body = enrolled_role_edit
+    f = value.frappe
+    for permission in ("read", "write"):
+        grant(f, "Has Role", permission, parent_doctype="User")
+    issue = Mock(return_value="a" * 64)
+    monkeypatch.setattr(value, "owner_role_assignment_receipt_issue", issue)
+    monkeypatch.setattr(value, "owner_assignment_role_choices", lambda: {
+        "REC_PATIENT_READER": ("Clinic Reception Patient Reader",),
+    })
+    csrf = "csrf"
+    if failure == "cookie":
+        f.local.request.cookies["sid"] = "split-session"
+    elif failure == "epoch":
+        f.local.request.headers["X-Clinic-Session-Epoch"] = "stale"
+    elif failure == "workspace":
+        f.local.request.headers.pop("X-Clinic-Workspace")
+    elif failure == "csrf":
+        csrf = "wrong"
+    elif failure == "named actor without field":
+        actor = f.session.user
+        f.role_rows[actor] = ["System Manager"]
+        f.cached_roles[actor] = ("System Manager", "All", "Guest", "Desk User")
+        value._site_config["clinic_ui_production_role_map"]["MGR"] = ["System Manager"]
+        f.local.request.headers["X-Clinic-Workspace"] = "MGR"
+        for row in f.meta["User"].permissions:
+            row["role"] = "System Manager"
+        f.meta["User"].access[("write", None)] = (0,)
+    elif failure in ("target read", "target write"):
+        f.permission_rows.remove(("User", failure.split()[1], body["userId"], None))
+    elif failure == "revoked":
+        f.role_rows[f.session.user] = []
+
+    if failure is None:
+        result = owner_staff.role_assignment_options(value, {"user_id": body["userId"]}, csrf)
+        assert result["reviewId"] == "a" * 64
+        issue.assert_called_once()
+    else:
+        with pytest.raises(PermissionError):
+            owner_staff.role_assignment_options(value, {"user_id": body["userId"]}, csrf)
+        issue.assert_not_called()
+
+
 @pytest.mark.parametrize("drift", ["duplicate", "unrelated role", "user type", "actor", "connection", "unrelated field"])
 def test_generic_roles_rolls_back_readback_drift_before_commit(enrolled_role_edit, drift, monkeypatch):
     value, _, events, body = enrolled_role_edit

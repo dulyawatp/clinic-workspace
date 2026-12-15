@@ -58,11 +58,10 @@ def lock_assignment_database_facts(
     actor,
     target,
     target_version,
-    manager_roles,
     site_catalog,
     tables=TABLES,
 ):
-    """Lock and compare target, Owner, role and permission-table facts.
+    """Lock and compare target, signed-in actor, role and permission-table facts.
 
     The caller owns the active transaction and must commit or roll it back.
     Locks remain held until then. A matching result is still *not* complete
@@ -73,13 +72,7 @@ def lock_assignment_database_facts(
         or not isinstance(target, str) or not target or target != target.strip()
         or actor == target
         or not isinstance(target_version, str) or not target_version
-        or not isinstance(manager_roles, (tuple, list, set, frozenset))
-        or not manager_roles
-        or any(
-            not isinstance(role, str) or not role or role != role.strip()
-            for role in manager_roles
-        )
-        or len(manager_roles) != len(set(manager_roles))
+        or actor in ("Administrator", "Guest")
         or not isinstance(site_catalog, Mapping)
     ):
         raise AssignmentFreshnessUnavailable("assignment inputs are not reviewable")
@@ -137,13 +130,19 @@ def lock_assignment_database_facts(
         cursor.execute(
             f"SELECT parent, parentfield, role FROM {user_roles} "
             "WHERE parent IN (%s, %s) AND parenttype = %s "
-            "ORDER BY parent, role FOR UPDATE",
+            "ORDER BY parent, role LIMIT 257 FOR UPDATE",
             (*principals, "User"),
         )
         grants = _fetch_dicts(cursor)
+        if len(grants) > 256:
+            raise AssignmentFreshnessUnavailable("User role rows crossed the lock budget")
         principal_roles = {name: [] for name in principals}
         for grant in grants:
-            if grant["parent"] not in principal_roles or grant["parentfield"] != "roles":
+            if (
+                grant["parent"] not in principal_roles or grant["parentfield"] != "roles"
+                or not isinstance(grant["role"], str) or not grant["role"]
+                or grant["role"] != grant["role"].strip()
+            ):
                 raise AssignmentFreshnessUnavailable(
                     "unexpected User role row crossed the lock boundary"
                 )
@@ -159,20 +158,18 @@ def lock_assignment_database_facts(
             and assignment.target_eligible(actor, target, target_roles)
         )
 
-        owner_account = accounts[actor]
-        owner_roles = set(principal_roles[actor])
-        current_manager_roles = set(manager_roles)
-        owner_matches = (
-            owner_account["enabled"] == 1
-            and owner_account["user_type"] == "System User"
-            and "System Manager" in owner_roles
-            and bool(owner_roles.intersection(current_manager_roles))
+        actor_account = accounts[actor]
+        actor_roles = tuple(principal_roles[actor])
+        actor_matches = (
+            actor_account["enabled"] == 1
+            and actor_account["user_type"] == "System User"
+            and bool(actor_roles) and len(actor_roles) == len(set(actor_roles))
         )
 
         required_role_names = sorted(
             set(_PERMISSION_ROLE_NAMES)
-            | current_manager_roles
-            | {"System Manager"}
+            | set(actor_roles)
+            | set(target_roles)
         )
         cursor.execute(
             f"SELECT name, disabled, desk_access FROM {roles} "
@@ -217,14 +214,14 @@ def lock_assignment_database_facts(
                 for key in assignment.OWNER_ASSIGNMENT_VERIFIED_KEYS
             }
         )
-        matches = target_matches and owner_matches and catalog_matches
+        matches = target_matches and actor_matches and catalog_matches
         result = _result(
-            target_matches, owner_matches, catalog_matches, matches,
+            target_matches, actor_matches, catalog_matches, matches,
             target_roles, resolved_catalog, True,
         )
         user_permissions = tuple(row for row in custom_rows if row["parent"] == "User")
         result.update(
-            actor=actor, target=target, actor_roles=tuple(principal_roles[actor]),
+            actor=actor, target=target, actor_roles=actor_roles,
             user_permissions=user_permissions or tuple(
                 row for row in standard_rows if row["parent"] == "User"
             ),
@@ -409,11 +406,11 @@ def _resolved_verified_catalog(standard_rows, custom_rows):
     return resolved
 
 
-def _result(target_matches, owner_matches, catalog_matches, matches,
+def _result(target_matches, actor_matches, catalog_matches, matches,
             target_roles, catalog, catalog_serialized):
     return {
         "target_version_matches": target_matches,
-        "owner_authorized": owner_matches,
+        "actor_account_matches": actor_matches,
         "catalog_matches": catalog_matches,
         "catalog_serialized": catalog_serialized,
         "database_facts_match": matches,

@@ -493,7 +493,7 @@ class Gateway(OwnerAssignmentGatewayMixin):
     """Adapter used by the whitelisted entry points."""
 
     def owner_assignment_lock_database_facts(
-        self, *, actor, target, target_version, manager_roles, site_catalog,
+        self, *, actor, target, target_version, site_catalog, company,
     ):
         """Lock fresh DB facts on the request-owned confirmation connection.
 
@@ -501,18 +501,30 @@ class Gateway(OwnerAssignmentGatewayMixin):
         directory capability. The helper does not replace native ACL checks.
         """
         from clinic_ui.runtime import owner_assignment_freshness
+        from clinic_ui.runtime.staff_creation_freshness import (
+            _company_scope_current, _share_evidence,
+        )
 
         connection = getattr(self.frappe.db, "_conn", None)
         if connection is None:
             return None
-        return owner_assignment_freshness.lock_assignment_database_facts(
+        facts = owner_assignment_freshness.lock_assignment_database_facts(
             connection,
             actor=actor,
             target=target,
             target_version=target_version,
-            manager_roles=manager_roles,
             site_catalog=site_catalog,
         )
+        if facts["database_facts_match"]:
+            cursor = connection.cursor()
+            try:
+                facts["database_facts_match"] = (
+                    _company_scope_current(cursor, company)
+                    and _share_evidence(cursor, actor, "Company", company)
+                )
+            finally:
+                cursor.close()
+        return facts
 
     def owner_assignment_native_policy_attested(self, database_facts, *, actor, target):
         """Check the narrow native User ACL and linked-target eligibility.
@@ -866,59 +878,21 @@ class Gateway(OwnerAssignmentGatewayMixin):
                 raise
             self.deny()
 
-    def owner_assignment_actor_authorized(self, actor, workspace, role_map):
-        """Read-only gate for the specifically enrolled Owner in the MGR lane."""
-        from clinic_ui.core import owner_clinic_role_assignment as assignment
+    def owner_assignment_actor_authorized(self, view):
+        """Return scoped Company for target-free potential, not target authority."""
+        from clinic_ui.runtime.staff_access import role_actor_company
 
-        try:
-            if (
-                not isinstance(actor, str) or not actor or workspace != "MGR"
-                or self.frappe.session.user != actor
-                or self.setting("clinic_ui_owner_role_assignment_enabled") is not True
-                or not assignment.site_owner_identity_matches(
-                    actor,
-                    self.setting("clinic_ui_owner_role_assignment_owner_user"),
-                    self.site,
-                    self.setting("clinic_ui_owner_role_assignment_site"),
-                )
-                or not self.frappe.has_permission("User", ptype="read", user=actor)
-                or not self.frappe.has_permission(
-                    "Has Role", ptype="read", user=actor, parent_doctype="User"
-                )
-                # `name` and Has Role's parent columns are native system
-                # columns, not DocFields. Document/child read checks above
-                # authorize those; only actual business DocFields go here.
-                or not self._fields_readable(
-                    self.frappe.get_meta("User"), ("enabled", "user_type")
-                )
-                or not self._fields_readable(
-                    self.frappe.get_meta("Has Role"), ("role",), parenttype="User",
-                )
-            ):
-                return False
-            account = self.frappe.db.get_value(
-                "User", actor, ["name", "enabled", "user_type"], as_dict=True, cache=False
-            )
-            rows = self.frappe.db.get_values(
-                "Has Role", {"parent": actor, "parenttype": "User", "parentfield": "roles"},
-                "role", cache=False,
-            )
-            if (
-                not account or account.get("name") != actor or account.get("enabled") != 1
-                or account.get("user_type") != "System User"
-                or not isinstance(rows, (tuple, list))
-                or any(not isinstance(row, (tuple, list)) or len(row) != 1
-                       or not isinstance(row[0], str) for row in rows)
-            ):
-                return False
-            roles = {row[0] for row in rows}
-            mgr_roles = set(role_map.get("MGR", ())) if isinstance(role_map, dict) else set()
-            return (
-                "System Manager" in roles
-                and bool(roles.intersection(mgr_roles))
-            )
-        except Exception:
-            return False
+        if self.staff_role_fields_potential(view.user, direct=True):
+            try:
+                if all(
+                    self.frappe.has_permission(
+                        "Has Role", ptype=permission, user=view.user, parent_doctype="User",
+                    ) is True for permission in ("read", "write")
+                ):
+                    return role_actor_company(self, view)
+            except Exception:
+                pass
+        return None
 
     def owner_assignment_role_choices(self):
         """Resolve the complete release; drift in either native role refuses both."""
@@ -985,28 +959,35 @@ class Gateway(OwnerAssignmentGatewayMixin):
             doc.append("roles", {"role": role})
         doc.save()
 
+    def owner_assignment_proposal_allowed(self, doc, actor, roles, *, lock=False):
+        """Check the exact proposed role links without changing the original User."""
+        from clinic_ui.runtime.staff_access import eligible_role
+
+        try:
+            if not all(eligible_role(role) for role in roles):
+                return False
+            trial = self.frappe.get_doc("User", doc.name, for_update=lock)
+            if (
+                trial is doc or trial.name != doc.name or trial.modified != doc.modified
+                or self._staff_role_other_fields(trial) != self._staff_role_other_fields(doc)
+                or tuple(row.role for row in trial.roles) != tuple(row.role for row in doc.roles)
+            ):
+                return False
+            for role in sorted(roles - {row.role for row in trial.roles}):
+                trial.append("roles", {"role": role})
+            return self._staff_role_proposal_allowed(trial, actor)
+        except Exception:
+            return False
+
     def owner_assignment_target(self, user, actor, role_map, lock=False):
-        """Read-only existing-User eligibility for a future additive endpoint."""
+        """Exact existing-User authority and reviewed target eligibility."""
         from clinic_ui.core import owner_clinic_role_assignment as assignment
 
         try:
-            if (
-                not isinstance(user, str) or not user or user != user.strip()
-                or not self.owner_assignment_actor_authorized(actor, "MGR", role_map)
-                or not assignment.site_owner_identity_matches(
-                    actor,
-                    self.setting("clinic_ui_owner_role_assignment_owner_user"),
-                    self.site,
-                    self.setting("clinic_ui_owner_role_assignment_site"),
-                )
-                or not self.frappe.has_permission("User", ptype="read", user=actor)
-                or not self.frappe.has_permission("User", ptype="write", user=actor)
-            ):
-                raise ValueError("assignment authority denied")
             doc = self._staff_role_document(user, actor, lock=lock)
             roles = [row.role for row in doc.roles]
             if (
-                doc.name != user or doc.enabled != 1 or doc.user_type != "System User"
+                doc.name != user or doc.email != user or doc.enabled != 1 or doc.user_type != "System User"
                 or doc.role_profile_name or doc.role_profiles or doc.user_emails
                 or doc.user_image or doc.banner_image
                 or any(row.provider != "frappe" for row in doc.social_logins or ())
@@ -12117,17 +12098,11 @@ class Gateway(OwnerAssignmentGatewayMixin):
             raise ValueError("invalid role readback")
         return doc, roles
 
-    def _staff_role_document(self, user, actor, *, lock):
-        """Exact existing User authority common to generic and reviewed grants."""
+    def _staff_role_field_grants(self, actor):
+        """Resolve exact User.roles field shape, read/write levels and effective grants."""
         from clinic_ui.core.owner_clinic_role_assignment import native_permission_mapping
-        from clinic_ui.runtime.staff_creation_freshness import _acl_projection, existing_user_role_levels
+        from clinic_ui.runtime.staff_creation_freshness import _acl_projection
 
-        if (
-            not isinstance(user, str) or not user or user != user.strip()
-            or user in (actor, "Administrator", "Guest")
-            or actor != self.frappe.session.user
-        ):
-            raise ValueError("protected")
         meta = self.frappe.get_meta("User")
         child_meta = self.frappe.get_meta("Has Role")
         table = meta.get_field("roles")
@@ -12158,11 +12133,33 @@ class Gateway(OwnerAssignmentGatewayMixin):
                 or (parent is not None and definition.read_only)
             ):
                 raise ValueError("field write denied")
-        doc = self.frappe.get_doc("User", user, for_update=True) if lock else self.frappe.get_doc("User", user)
-        grants = _acl_projection(
+        return _acl_projection(
             [native_permission_mapping(row) for row in meta.permissions],
             set(self.frappe.get_roles(actor)),
         )
+
+    def staff_role_fields_potential(self, actor, *, direct=False):
+        from clinic_ui.runtime.staff_creation_freshness import existing_user_role_levels
+
+        try:
+            return existing_user_role_levels(
+                self._staff_role_field_grants(actor), owns_target=not direct,
+            )
+        except Exception:
+            return False
+
+    def _staff_role_document(self, user, actor, *, lock):
+        """Exact existing User authority common to generic and reviewed grants."""
+        from clinic_ui.runtime.staff_creation_freshness import existing_user_role_levels
+
+        if (
+            not isinstance(user, str) or not user or user != user.strip()
+            or user in (actor, "Administrator", "Guest")
+            or actor != self.frappe.session.user
+        ):
+            raise ValueError("protected")
+        grants = self._staff_role_field_grants(actor)
+        doc = self.frappe.get_doc("User", user, for_update=True) if lock else self.frappe.get_doc("User", user)
         if not existing_user_role_levels(grants, owns_target=doc.owner == actor):
             raise ValueError("target role fields are not writable and readable")
         for permission in ("read", "write"):

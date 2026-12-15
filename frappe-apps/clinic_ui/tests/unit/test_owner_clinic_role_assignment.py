@@ -238,72 +238,22 @@ class OwnerClinicRoleAssignmentTest(unittest.TestCase):
             "owner@example.test", "admin@example.test", ("Item Manager",)
         ))
 
-    def test_gateway_requires_site_bound_named_owner_plus_fresh_authority(self):
+    def test_reviewed_actor_potential_requires_native_role_field_authority_in_scope(self):
+        from unittest.mock import patch
+
         gateway = Gateway.__new__(Gateway)
-        native_meta = {
-            "User": NativeMeta(("enabled", "user_type")),
-            "Has Role": NativeMeta(("role",)),
-        }
-        self.assertIsNone(native_meta["User"].get_field("name"))
-        self.assertIsNone(native_meta["Has Role"].get_field("parent"))
-        self.assertIsNone(native_meta["Has Role"].get_field("parenttype"))
-        self.assertIsNone(native_meta["Has Role"].get_field("parentfield"))
+        view = SimpleNamespace(user="custom@example.test", sid="session")
         gateway._frappe = SimpleNamespace(
-            session=SimpleNamespace(user="owner@example.test"),
-            local=SimpleNamespace(site="clinic-a"),
             has_permission=Mock(return_value=True),
-            get_meta=Mock(side_effect=lambda doctype: native_meta[doctype]),
-            db=SimpleNamespace(
-                get_value=Mock(return_value={
-                    "name": "owner@example.test", "enabled": 1, "user_type": "System User",
-                }),
-                get_values=Mock(return_value=[
-                    ("System Manager",), ("Purchase User",),
-                ]),
-            ),
         )
-        gateway.setting = Mock(side_effect=lambda name: {
-            "clinic_ui_owner_role_assignment_enabled": True,
-            "clinic_ui_owner_role_assignment_site": "clinic-a",
-            "clinic_ui_owner_role_assignment_owner_user": "owner@example.test",
-        }.get(name))
-        self.assertTrue(gateway.owner_assignment_actor_authorized(
-            "owner@example.test", "MGR", {"MGR": ("Purchase User",)}
-        ))
-        gateway._frappe.has_permission.assert_any_call(
-            "Has Role", ptype="read", user="owner@example.test", parent_doctype="User"
-        )
-        gateway._frappe.session.user = "staff@example.test"
-        gateway._frappe.db.get_value.return_value = {
-            "name": "staff@example.test", "enabled": 1, "user_type": "System User",
-        }
-        gateway._frappe.db.get_values.return_value = [
-            ("Clinic Owner Practitioner Editor",), ("System Manager",), ("Purchase User",),
-        ]
-        self.assertFalse(gateway.owner_assignment_actor_authorized(
-            "staff@example.test", "MGR", {"MGR": ("Purchase User",)}
-        ))
-        gateway._frappe.session.user = "owner@example.test"
-        gateway._frappe.db.get_value.return_value = {
-            "name": "owner@example.test", "enabled": 1, "user_type": "System User",
-        }
-        gateway._frappe.db.get_values.return_value = [
-            ("Purchase User",),
-        ]
-        self.assertFalse(gateway.owner_assignment_actor_authorized(
-            "owner@example.test", "MGR", {"MGR": ("Purchase User",)}
-        ))
-        gateway._frappe.db.get_values.return_value = [
-            ("Clinic Owner Practitioner Editor",), ("System Manager",), ("Purchase User",),
-        ]
-        gateway.setting = Mock(side_effect=lambda name: {
-            "clinic_ui_owner_role_assignment_enabled": True,
-            "clinic_ui_owner_role_assignment_site": "other-site",
-            "clinic_ui_owner_role_assignment_owner_user": "owner@example.test",
-        }.get(name))
-        self.assertFalse(gateway.owner_assignment_actor_authorized(
-            "owner@example.test", "MGR", {"MGR": ("Purchase User",)}
-        ))
+        gateway.staff_role_fields_potential = Mock(return_value=True)
+        with patch("clinic_ui.runtime.staff_access.role_actor_company", return_value="Clinic Co") as scope:
+            self.assertEqual(gateway.owner_assignment_actor_authorized(view), "Clinic Co")
+            scope.return_value = None
+            self.assertIsNone(gateway.owner_assignment_actor_authorized(view))
+            scope.return_value = "Clinic Co"
+            gateway.staff_role_fields_potential.return_value = False
+            self.assertIsNone(gateway.owner_assignment_actor_authorized(view))
 
     def test_actor_gate_denies_when_native_business_field_is_missing(self):
         gateway = Gateway.__new__(Gateway)
@@ -328,8 +278,8 @@ class OwnerClinicRoleAssignmentTest(unittest.TestCase):
             "clinic_ui_owner_role_assignment_site": "clinic-a",
             "clinic_ui_owner_role_assignment_owner_user": "owner@example.test",
         }.get(name))
-        self.assertFalse(gateway.owner_assignment_actor_authorized(
-            "owner@example.test", "MGR", {"MGR": ("Purchase User",)}
+        self.assertIsNone(gateway.owner_assignment_actor_authorized(
+            SimpleNamespace(user="owner@example.test", sid="session")
         ))
 
     def test_gateway_catalog_resolution_uses_read_only_site_definition_hook(self):
@@ -554,7 +504,8 @@ class OwnerClinicRoleAssignmentTest(unittest.TestCase):
                 native_meta = {"User": user_meta, "Has Role": child_meta,
                                "User Social Login": social_meta}
                 target = SimpleNamespace(
-                    name="staff@example.test", enabled=1, user_type="System User", owner="Administrator",
+                    name="staff@example.test", email="staff@example.test",
+                    enabled=1, user_type="System User", owner="Administrator",
                     role_profile_name=None, role_profiles=[], user_emails=[],
                     user_image=None, banner_image=None, social_logins=[],
                     roles=[SimpleNamespace(role=role)],
@@ -569,7 +520,6 @@ class OwnerClinicRoleAssignmentTest(unittest.TestCase):
                     get_doc=Mock(return_value=target),
                     get_all=Mock(),
                 )
-                gateway.owner_assignment_actor_authorized = Mock(return_value=True)
                 gateway.owner_assignment_target_effects_safe = Mock(return_value=True)
                 gateway.owner_roles_keep_desk = Mock(return_value=True)
                 gateway.setting = Mock(side_effect=lambda name: {

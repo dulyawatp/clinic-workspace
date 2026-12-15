@@ -213,20 +213,19 @@ def update_roles(gateway, body, csrf):
 
 
 def _assignment_gate(gateway, csrf=None, write=False):
-    """Use the enrolled MGR browser lane plus the separately pinned Owner authority."""
+    """Require current staff authority in the strictly selected browser workspace."""
     production = production_read.authorize_if_selected(
-        gateway, contract.OWNER_ROLE_CODES, strict_selection=True,
+        gateway, SUPPORTED_ROLE_CODES, strict_selection=True,
     )
     if production is None:
         gateway.deny()
-    settings, view, workspace = production
-    if workspace != "MGR":
-        gateway.deny()
-    if write and not gateway.csrf_token_valid(csrf):
+    settings, view, _ = production
+    if (
+        (write and not gateway.csrf_token_valid(csrf))
+        or not gateway.owner_assignment_actor_authorized(view)
+    ):
         gateway.deny()
     role_map = settings.as_role_map()
-    if not gateway.owner_assignment_actor_authorized(view.user, workspace, role_map):
-        gateway.deny()
     choices = gateway.owner_assignment_role_choices()
     if not _valid_assignment_catalog(choices):
         return settings, view, role_map, None
@@ -251,7 +250,11 @@ def _valid_assignment_catalog(catalog):
     if not isinstance(catalog, dict):
         return False
     for key, bundle in catalog.items():
-        reviewed = assignment.REVIEWED_CATALOG.get(key) if isinstance(key, str) else None
+        reviewed = (
+            assignment.REVIEWED_CATALOG[key]
+            if isinstance(key, str) and key in assignment.OWNER_ASSIGNMENT_VERIFIED_KEYS
+            else None
+        )
         if (
             reviewed is None
             or not isinstance(bundle, (list, tuple)) or not bundle
@@ -370,7 +373,7 @@ def role_assignment_options(gateway, body, csrf):
         if catalog:
             receipt = issue(
                 view.user, doc.name, version, dict(catalog), list(roles),
-                getattr(doc, "role_profile_name", None),
+                getattr(doc, "role_profile_name", None), csrf=csrf,
             )
             if not isinstance(receipt, str) or not receipt or len(receipt) > 256:
                 return _assignment_unavailable(gateway)
@@ -391,7 +394,7 @@ def role_assignment_options(gateway, body, csrf):
 
 def confirm_role_assignment(gateway, body, csrf):
     """Confirm only catalog keys from a server-held review; never use replacement roles."""
-    _, view, role_map, catalog = _assignment_gate(gateway, csrf, write=True)
+    _, view, _, catalog = _assignment_gate(gateway, csrf, write=True)
     if catalog is None:
         return _assignment_unavailable(gateway)
     if (
@@ -431,11 +434,10 @@ def confirm_role_assignment(gateway, body, csrf):
         # This is intentionally a capability contract, not an implementation
         # through owner_role_update: the runtime must lock, re-authorize, compare
         # actor/session/CSRF, target eligibility, catalog and version, then
-        # perform the exact additive native lifecycle atomically. The deployed
-        # Gateway does not yet provide this capability, so it fails unavailable.
+        # perform the exact additive native lifecycle atomically.
         result = save(
             view.user, body["reviewId"], body["userId"], body["version"],
-            body["additions"], receipt,
+            body["additions"], receipt, csrf=csrf,
         )
         if isinstance(result, tuple) or result is None:
             return _writer_failure(gateway, result)
@@ -536,7 +538,7 @@ def close_unused_role_assignment(gateway, body, csrf):
     close = getattr(gateway, "owner_role_assignment_close_unused", None)
     if not callable(close):
         return {"status": "unknown", "reviewId": body["reviewId"]}
-    result = close(view.user, body["reviewId"])
+    result = close(view.user, body["reviewId"], csrf=csrf)
     if (
         isinstance(result, dict)
         and set(result) == {"status", "reviewId", "proof"}

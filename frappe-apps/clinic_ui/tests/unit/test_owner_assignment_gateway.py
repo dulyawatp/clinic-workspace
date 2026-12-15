@@ -9,7 +9,7 @@ isolated-site verification.
 """
 
 import unittest
-from datetime import datetime
+from datetime import datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -53,6 +53,7 @@ class UserDoc:
         self.name = name
         self.roles = [RoleRow(role) for role in roles]
         self.modified = modified
+        self.modified_by = "owner@example.test"
         self.enabled = enabled
         self.user_type = user_type
         self.role_profile_name = role_profile_name
@@ -211,18 +212,27 @@ class FakeDB:
         self.commits = 0
         self.rollbacks = 0
         self.pending_work = []
+        self.savepoints = set()
+
+    def savepoint(self, name):
+        self.savepoints.add(name)
+
+    def sql(self, command):
+        self.savepoints.remove(command.removeprefix("RELEASE SAVEPOINT "))
 
     def commit(self):
+        self.savepoints.clear()
         self.commits += 1
 
     def rollback(self):
+        self.savepoints.clear()
         self.rollbacks += 1
         self.pending_work.clear()
 
 
 class FakeFrappe:
     def __init__(self, user):
-        self.session = SimpleNamespace(user=user)
+        self.session = SimpleNamespace(user=user, sid="session")
         self.db = FakeDB()
         self.local = SimpleNamespace(
             request=SimpleNamespace(
@@ -250,10 +260,12 @@ class AssignmentGateway(OwnerAssignmentGatewayMixin):
         self.store = MemoryStore()
         self.frappe = FakeFrappe(actor)
         self.doc = UserDoc()
+        self.doc.modified_by = actor
         self.frappe.readback = self.doc
         self.catalog = dict(CATALOG)
         self.rpc_context = None
         self.directory_ready = False
+        self.workspace = "MGR"
         self.roles = ["Clinic Admin"]
         self.authorized = True
         self.database_facts_match = True
@@ -321,7 +333,7 @@ class AssignmentGateway(OwnerAssignmentGatewayMixin):
     def owner_assignment_rpc_context(self, method, command):
         return self.rpc_context == (method, command)
 
-    def _assignment_directory_ready(self):
+    def _assignment_site_policy_ready(self):
         return self.directory_ready
 
     # -- injected seams -------------------------------------------------
@@ -334,15 +346,29 @@ class AssignmentGateway(OwnerAssignmentGatewayMixin):
     def _assignment_now(self):
         return self.now
 
-    def owner_assignment_actor_authorized(self, actor, workspace, role_map):
-        self.authority_call = (actor, workspace, dict(role_map))
-        return self.authorized
+    def _assignment_selection(self):
+        raw = self.settings.get("clinic_ui_production_role_map", {})
+        if not raw.get(self.workspace):
+            return None
+        settings = SimpleNamespace(as_role_map=lambda: {
+            key: tuple(names) for key, names in raw.items()
+        })
+        return settings, self.frappe.session, self.workspace
+
+    def csrf_token_valid(self, csrf):
+        return csrf == "csrf"
+
+    def refresh_site_config(self):
+        pass
+
+    def owner_assignment_actor_authorized(self, view):
+        return "Clinic Company" if self.authorized else None
 
     def owner_assignment_lock_database_facts(
-        self, *, actor, target, target_version, manager_roles, site_catalog,
+        self, *, actor, target, target_version, company, site_catalog,
     ):
         self.freshness_calls.append(
-            (actor, target, target_version, tuple(manager_roles), site_catalog)
+            (actor, target, target_version, company, site_catalog)
         )
         return {
             "database_facts_match": self.database_facts_match and site_catalog == CONFIG_CATALOG,
@@ -359,6 +385,15 @@ class AssignmentGateway(OwnerAssignmentGatewayMixin):
         doc.save()
 
     def _assignment_user_automation_safe(self):
+        return True
+
+    def _staff_role_other_fields(self, doc):
+        return (doc.name, doc.enabled, doc.user_type, doc.role_profile_name, tuple(doc.role_profiles))
+
+    def _staff_role_proposal_allowed(self, doc, actor):
+        return True
+
+    def owner_assignment_proposal_allowed(self, doc, actor, roles, *, lock=False):
         return True
 
     def owner_assignment_role_choices(self):
@@ -390,6 +425,7 @@ class AssignmentGatewayTests(unittest.TestCase):
             "catalog": dict(CATALOG),
             "roles": ["Clinic Admin"],
             "profile": None,
+            "csrf": "csrf",
         }
         result = self.gateway.owner_role_assignment_receipt_issue(
             **(values | overrides)
@@ -398,11 +434,8 @@ class AssignmentGatewayTests(unittest.TestCase):
             self.gateway.framework_commit()
         return result
 
-    def test_issue_requires_the_named_owner_and_the_reviewed_table(self):
+    def test_issue_requires_selected_workspace_native_authority_and_reviewed_table(self):
         for overrides in (
-            {"clinic_ui_owner_role_assignment_enabled": False},
-            {"clinic_ui_owner_role_assignment_owner_user": "other@example.test"},
-            {"clinic_ui_owner_role_assignment_site": "other.example"},
             {"clinic_ui_production_role_map": {}},
             {"clinic_ui_production_role_map": {"MGR": []}},
         ):
@@ -449,6 +482,92 @@ class AssignmentGatewayTests(unittest.TestCase):
         with self.assertRaises(NativeDenied):
             self.issue()
         self.assertEqual(self.gateway.store.claims, 0)
+
+    def test_custom_actor_completes_review_with_different_enrolled_owner(self):
+        self.actor = "custom@example.test"
+        self.gateway = AssignmentGateway(actor=self.actor)
+        self.gateway.workspace = "REC"
+        self.gateway.settings["clinic_ui_production_role_map"] = {"REC": ["Custom Staff"]}
+        review_id = self.issue()
+        result = self.save(review_id)
+        self.assertEqual(result["status"], "applied")
+        self.gateway.framework_commit()
+        self.assertEqual(self.reconcile(review_id)["status"], "applied")
+
+    def test_lost_target_authority_hides_receipt_and_outcome(self):
+        review_id = self.issue()
+        self.assertEqual(self.save(review_id)["status"], "applied")
+        self.gateway.framework_commit()
+        self.gateway.target_error = NativeDenied("native denial")
+        self.assertIsNone(self.receipt(review_id))
+        self.assertIsNone(self.reconcile(review_id))
+
+    def test_equally_authorized_actor_cannot_read_confirm_reconcile_or_close_foreign_review(self):
+        review_id = self.issue()
+        receipt = self.receipt(review_id)
+        self.actor = "other@example.test"
+        self.gateway.frappe.session.user = self.actor
+        self.gateway.workspace = "REC"
+        self.gateway.settings["clinic_ui_production_role_map"] = {"REC": ["Custom Staff"]}
+        self.gateway.store.now = self.gateway.now + timedelta(hours=1)
+        self.assertIsNone(self.receipt(review_id))
+        self.assertEqual(self.save(review_id, receipt=receipt), (409, {"code": "STALE_REVIEW"}))
+        self.assertIsNone(self.reconcile(review_id))
+        self.set_rpc_context("POST", "clinic_ui.api.owner_staff.close_unused_role_assignment")
+        self.assertIsNone(self.gateway.owner_role_assignment_close_unused(
+            self.actor, review_id, csrf="csrf",
+        ))
+        self.assertEqual(self.gateway.store.writes, 1)
+        self.assertEqual(self.gateway.doc.save_calls, [])
+
+    def test_actor_revoked_after_database_locks_cannot_claim_review(self):
+        review_id = self.issue()
+        facts = self.gateway.owner_assignment_lock_database_facts
+
+        def revoke(**kwargs):
+            self.gateway.authorized = False
+            return facts(**kwargs)
+
+        self.gateway.owner_assignment_lock_database_facts = revoke
+        with self.assertRaises(Denied):
+            self.save(review_id)
+        self.assertEqual(self.gateway.store.claims, 0)
+        self.assertEqual(self.gateway.doc.save_calls, [])
+
+    def test_revoked_proposed_role_cannot_claim_review(self):
+        review_id = self.issue()
+        self.gateway.owner_assignment_proposal_allowed = lambda *args, **kwargs: False
+        self.assertEqual(self.save(review_id), (409, {"code": "STALE_REVIEW"}))
+        self.assertEqual(self.gateway.store.claims, 0)
+        self.assertEqual(self.gateway.doc.save_calls, [])
+
+    def test_wrong_writer_connection_before_claim_cannot_save(self):
+        review_id = self.issue()
+
+        def switch_connection(*args, **kwargs):
+            self.gateway.frappe.db._conn = object()
+            return True
+
+        self.gateway.owner_assignment_proposal_allowed = switch_connection
+        self.assertEqual(self.save(review_id), (409, {"code": "STALE_REVIEW"}))
+        self.assertEqual(self.gateway.store.claims, 0)
+        self.assertEqual(self.gateway.doc.save_calls, [])
+
+    def test_close_denies_when_target_or_actor_authority_is_revoked(self):
+        review_id = self.issue()
+        self.gateway.store.now = self.gateway.now + timedelta(hours=1)
+        self.set_rpc_context("POST", "clinic_ui.api.owner_staff.close_unused_role_assignment")
+        self.gateway.target_error = NativeDenied("native denial")
+        with self.assertRaises(Denied):
+            self.gateway.owner_role_assignment_close_unused(self.actor, review_id, csrf="bad")
+        self.assertIsNone(self.gateway.owner_role_assignment_close_unused(
+            self.actor, review_id, csrf="csrf",
+        ))
+        self.gateway.target_error = None
+        self.gateway.authorized = False
+        with self.assertRaises(Denied):
+            self.gateway.owner_role_assignment_close_unused(self.actor, review_id, csrf="csrf")
+        self.assertEqual(self.gateway.store.writes, 1)
 
     def test_issue_binds_target_roles_profile_and_catalog_once(self):
         review_id = self.issue()
@@ -524,6 +643,7 @@ class AssignmentGatewayTests(unittest.TestCase):
             "version": "v1",
             "additions": ["CLINICAL_MASTER_MAINTAINER"],
             "receipt": self.receipt(review_id),
+            "csrf": "csrf",
         }
         return self.gateway.owner_role_assignment_additive_save(
             **(values | overrides)
@@ -559,7 +679,8 @@ class AssignmentGatewayTests(unittest.TestCase):
         self.assertEqual(result["beforeProfile"], result["afterProfile"])
         self.assertEqual(result["version"], "v2")
         self.assertEqual(self.gateway.target_calls,
-                         [(self.target, False), (self.target, True)])
+                         [(self.target, False), (self.target, False),
+                          (self.target, True)])
         self.assertEqual(len(self.gateway.doc.save_calls), 1)
         self.assertEqual(self.gateway.doc.save_calls[0], ((), {}))
         self.assertEqual(self.gateway.commits, 1)
@@ -603,7 +724,7 @@ class AssignmentGatewayTests(unittest.TestCase):
         review_id = self.issue()
         logger = Mock()
         self.gateway.frappe.logger = Mock(return_value=logger)
-        self.gateway._assignment_capability = lambda actor: None
+        self.gateway._assignment_capability = lambda actor, **kwargs: None
         for _ in range(2):
             self.assertEqual(self.save(review_id), (503, {"code": "UNAVAILABLE"}))
         self.assertEqual(self.gateway.freshness_calls, [])
@@ -698,8 +819,8 @@ class AssignmentGatewayTests(unittest.TestCase):
         role_map = self.gateway.settings["clinic_ui_production_role_map"]
         with patch.object(
             AssignmentGateway,
-            "_assignment_directory_ready",
-            OwnerAssignmentGatewayMixin._assignment_directory_ready,
+            "_assignment_site_policy_ready",
+            OwnerAssignmentGatewayMixin._assignment_site_policy_ready,
         ):
             self.assertFalse(
                 self.gateway.owner_role_assignment_directory_capable(
@@ -766,7 +887,7 @@ class AssignmentGatewayTests(unittest.TestCase):
                     actor=self.actor, target=overrides.get("target", self.target),
                     version=overrides.get("version", "v1"),
                     additions=["CLINICAL_MASTER_MAINTAINER"],
-                    review_id=values["review_id"], receipt=values["receipt"],
+                    review_id=values["review_id"], receipt=values["receipt"], csrf="csrf",
                 )
                 self.assertEqual(result, (409, {"code": "STALE_REVIEW"}))
         self.assertEqual(self.gateway.store.claims, 0)
@@ -929,9 +1050,10 @@ class AssignmentGatewayTests(unittest.TestCase):
 
     def test_a_native_permission_denial_before_mutation_is_a_denial(self):
         review_id = self.issue()
+        receipt = self.receipt(review_id)
         self.gateway.target_error = NativeDenied("native denial")
         with self.assertRaises(NativeDenied):
-            self.save(review_id)
+            self.save(review_id, receipt=receipt)
         self.assertEqual(self.gateway.rollbacks, 0)
         self.assertEqual(self.gateway.store.claims, 0)
         self.assertEqual(self.gateway.doc.save_calls, [])
@@ -1080,13 +1202,13 @@ class AssignmentGatewayTests(unittest.TestCase):
             "POST", "clinic_ui.api.owner_staff.close_unused_role_assignment",
         )
         self.assertIsNone(self.gateway.owner_role_assignment_close_unused(
-            self.actor, review_id,
+            self.actor, review_id, csrf="csrf",
         ))
         self.assertEqual(self.gateway.store.writes, writes)
 
         self.gateway.store.now = review.expires_at
         closed = self.gateway.owner_role_assignment_close_unused(
-            self.actor, review_id,
+            self.actor, review_id, csrf="csrf",
         )
         self.assertEqual(closed, {
             "status": "closed", "reviewId": review_id, "proof": "closed",
@@ -1102,7 +1224,7 @@ class AssignmentGatewayTests(unittest.TestCase):
         )
         result = self.gateway.owner_role_assignment_additive_save(
             self.actor, review_id, self.target, "v1",
-            ["CLINICAL_MASTER_MAINTAINER"], receipt,
+            ["CLINICAL_MASTER_MAINTAINER"], receipt, csrf="csrf",
         )
         self.assertEqual(result, (409, {"code": "STALE_REVIEW"}))
         self.assertEqual(self.gateway.doc.save_calls, [])
@@ -1196,10 +1318,7 @@ class AssignmentGatewayTests(unittest.TestCase):
             self.reconcile(review_id)
         )
         self.setUp()
-        self.assertEqual(
-            self.reconcile("b" * 64),
-            {"status": "unknown", "reviewId": "b" * 64},
-        )
+        self.assertIsNone(self.reconcile("b" * 64))
         for review in ("short", None, 42):
             with self.subTest(review=review):
                 self.assertIsNone(
@@ -1254,7 +1373,7 @@ class GatewayCompositionTests(unittest.TestCase):
                 gateway, "_assignment_site_policy_ready", return_value=value, create=True
             ):
                 self.assertEqual(
-                    OwnerAssignmentGatewayMixin._assignment_directory_ready(gateway),
+                    gateway.owner_assignment_catalog_ready(),
                     value is True,
                 )
                 self.assertEqual(
@@ -1335,7 +1454,7 @@ class GatewayCompositionTests(unittest.TestCase):
             )
             self.assertIsNone(offline.owner_role_assignment_receipt_issue(
                 "owner@example.test", "staff@example.test", "v1", dict(CATALOG),
-                ["Clinic Admin"], None,
+                ["Clinic Admin"], None, csrf="csrf",
             ))
             offline.frappe.local.request.path = (
                 "/api/method/clinic_ui.api.owner_staff.confirm_role_assignment"
@@ -1346,7 +1465,7 @@ class GatewayCompositionTests(unittest.TestCase):
             self.assertEqual(
                 offline.owner_role_assignment_additive_save(
                     "owner@example.test", "a" * 64, "staff@example.test", "v1",
-                    ["CLINICAL_MASTER_MAINTAINER"], None,
+                    ["CLINICAL_MASTER_MAINTAINER"], None, csrf="csrf",
                 ),
                 (503, {"code": "UNAVAILABLE"}),
             )

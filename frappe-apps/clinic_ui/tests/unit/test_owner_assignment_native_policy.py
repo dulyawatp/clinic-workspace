@@ -6,8 +6,9 @@ from clinic_ui.runtime import owner_assignment_freshness
 from clinic_ui.runtime.frappe_gateway import Gateway
 
 
-ACTOR = "owner@example.test"
+ACTOR = "custom@example.test"
 TARGET = "worker@example.test"
+ACTOR_ROLE = "Custom Staff Editor"
 
 
 class _Meta:
@@ -24,12 +25,12 @@ class _Meta:
 
 class NativeOwnerAssignmentPolicyTests(unittest.TestCase):
     def setUp(self):
-        role = {"role": "System Manager", "permlevel": 0, "if_owner": 0,
+        role = {"role": ACTOR_ROLE, "permlevel": 0, "if_owner": 0,
                 "read": 1, "write": 1}
         field_grant = dict(role, permlevel=1)
         self.locked = {
             "database_facts_match": True, "actor": ACTOR, "target": TARGET,
-            "actor_roles": ("System Manager",), "target_roles": (),
+            "actor_roles": (ACTOR_ROLE,), "target_roles": (),
             "user_permissions": (role, field_grant),
         }
         self.policy = {
@@ -50,7 +51,7 @@ class NativeOwnerAssignmentPolicyTests(unittest.TestCase):
         )
         self.user_permissions = {}
         self.permission_types = {}
-        self.native_roles = ["System Manager", "All", "Guest", "Desk User"]
+        self.native_roles = [ACTOR_ROLE, "All", "Guest", "Desk User"]
         self.native_rights = {"read": 1, "write": 1}
         self.permission_calls = []
         self.share_only = False
@@ -167,7 +168,7 @@ class NativeOwnerAssignmentPolicyTests(unittest.TestCase):
         )
         self.assert_attested(True)
         original = self.locked["user_permissions"]
-        for role in ("System Manager", "Item Manager", "Clinic Reception Patient Reader"):
+        for role in (ACTOR_ROLE, "Item Manager", "Clinic Reception Patient Reader"):
             for value in (1, "0", None):
                 with self.subTest(role=role, value=value):
                     row = dict(original[0], role=role, impersonate=value)

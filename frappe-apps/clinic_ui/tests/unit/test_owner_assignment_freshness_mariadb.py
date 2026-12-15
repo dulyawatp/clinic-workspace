@@ -29,7 +29,6 @@ TABLE_NAMES = (
 USER = "owner@example.test"
 TARGET = "staff@example.test"
 TARGET_VERSION = "2026-12-09 09:00:00.000001"
-MANAGER_ROLES = ("Clinic Admin", "System Manager")
 
 
 def _connect():
@@ -214,7 +213,6 @@ class OwnerAssignmentFreshnessMariaDbTests(unittest.TestCase):
             actor=USER,
             target=TARGET,
             target_version=target_version,
-            manager_roles=MANAGER_ROLES,
             site_catalog=assignment.release_catalog_definition() if site_catalog is None else site_catalog,
             tables=TABLES,
         )
@@ -226,7 +224,6 @@ class OwnerAssignmentFreshnessMariaDbTests(unittest.TestCase):
             actor=USER,
             target=TARGET,
             target_version=TARGET_VERSION,
-            manager_roles=MANAGER_ROLES,
             site_catalog=assignment.release_catalog_definition(),
             tables=TABLES,
         )
@@ -362,19 +359,20 @@ class OwnerAssignmentFreshnessMariaDbTests(unittest.TestCase):
         self.assertFalse(report["target_version_matches"])
         self.assertFalse(report["database_facts_match"])
 
-    def test_owner_revocation_wins_and_confirmation_refuses(self):
+    def test_last_actor_role_revocation_wins_and_confirmation_refuses(self):
         cursor = self.connection.cursor()
         try:
             cursor.execute(
                 f"DELETE FROM `{TABLES.user_roles}` "
-                "WHERE parent = %s AND role = %s",
-                (USER, "System Manager"),
+                "WHERE parent = %s",
+                (USER,),
             )
         finally:
             cursor.close()
         self.connection.commit()
         report = self._verify()
-        self.assertFalse(report["owner_authorized"])
+        self.assertTrue(report["target_version_matches"])
+        self.assertFalse(report["actor_account_matches"])
         self.assertFalse(report["database_facts_match"])
 
     def test_confirmation_rechecks_warmed_owner_authority_after_independent_revocation(self):
@@ -393,7 +391,7 @@ class OwnerAssignmentFreshnessMariaDbTests(unittest.TestCase):
             site=gateway.site,
             actor=USER,
             target_user=TARGET,
-            target_version="v1",
+            target_version=TARGET_VERSION,
             catalog={
                 key: (assignment.REVIEWED_CATALOG[key]["role"],)
                 for key in assignment.OWNER_ASSIGNMENT_VERIFIED_KEYS
@@ -407,10 +405,7 @@ class OwnerAssignmentFreshnessMariaDbTests(unittest.TestCase):
         review_id = review.review_id
         self.assertTrue(review_id)
         gateway.framework_commit()
-        role_map = gateway._assignment_role_map()
-        self.assertTrue(
-            gateway.owner_assignment_actor_authorized(USER, "MGR", role_map)
-        )
+        self.assertTrue(gateway.owner_assignment_actor_authorized(gateway.frappe.session))
 
         connection = _connect()
         try:
@@ -419,8 +414,8 @@ class OwnerAssignmentFreshnessMariaDbTests(unittest.TestCase):
             try:
                 cursor.execute(
                     f"DELETE FROM `{TABLES.user_roles}` "
-                    "WHERE parent = %s AND role = %s",
-                    (USER, "System Manager"),
+                    "WHERE parent = %s",
+                    (USER,),
                 )
             finally:
                 cursor.close()
@@ -428,11 +423,12 @@ class OwnerAssignmentFreshnessMariaDbTests(unittest.TestCase):
         finally:
             connection.close()
 
-        gateway.owner_assignment_lock_database_facts = lambda **kwargs: (
-            freshness.lock_assignment_database_facts(
-                self.connection, tables=TABLES, **kwargs,
-            )
-        )
+        def locked_facts(*, company, **kwargs):
+            report = freshness.lock_assignment_database_facts(self.connection, tables=TABLES, **kwargs)
+            self.assertTrue(report["target_version_matches"])
+            self.assertFalse(report["actor_account_matches"])
+            return report
+        gateway.owner_assignment_lock_database_facts = locked_facts
         # The adapter's real policy gate remains closed; bypass only this
         # independent source gate so the test isolates fresh DB authority.
         gateway.owner_assignment_native_policy_attested = lambda facts, *, actor, target: True
@@ -446,9 +442,10 @@ class OwnerAssignmentFreshnessMariaDbTests(unittest.TestCase):
             actor=USER,
             review_id=review_id,
             target=TARGET,
-            version="v1",
+            version=TARGET_VERSION,
             additions=["CLINICAL_MASTER_MAINTAINER"],
             receipt=receipt,
+            csrf="csrf",
         )
         self.assertEqual(response, (409, {"code": "STALE_REVIEW"}))
         self.assertEqual(gateway.doc.save_calls, [])
@@ -705,7 +702,6 @@ class OwnerAssignmentFreshnessMariaDbTests(unittest.TestCase):
                 actor=USER,
                 target=TARGET,
                 target_version=TARGET_VERSION,
-                manager_roles=MANAGER_ROLES,
                 site_catalog=assignment.release_catalog_definition(),
                 tables=TABLES,
             )

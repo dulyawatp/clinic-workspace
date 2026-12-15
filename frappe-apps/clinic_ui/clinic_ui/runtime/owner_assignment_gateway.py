@@ -3,8 +3,8 @@
 Consumed only through ``Gateway`` composition by
 ``clinic_ui.endpoints.owner_staff``. Nothing here advertises a capability,
 installs DDL, or touches a site unless the endpoint has already
-passed its enrolled-production gate; every method rechecks the named Owner,
-the pinned MGR lane, the site-bound catalog and the reviewed receipt table.
+passed its enrolled-production gate; every method rechecks current staff
+authority, the site-bound catalog and the reviewed receipt table.
 
 The confirmation path locks the native target, rechecks authority, version,
 catalog and both profile representations, consumes the receipt exactly once,
@@ -23,8 +23,9 @@ they cannot prove rather than claiming it.
 from datetime import datetime, timedelta
 from uuid import uuid4
 
-from clinic_ui.core import config
 from clinic_ui.core import owner_clinic_role_assignment as assignment
+from clinic_ui.core.policy import SUPPORTED_ROLE_CODES
+from clinic_ui.endpoints import production_read
 from clinic_ui.runtime.owner_assignment_writer import (
     CLOSED,
     PENDING,
@@ -36,8 +37,6 @@ from clinic_ui.runtime.owner_assignment_writer import (
 
 
 REVIEW_LIFETIME = timedelta(minutes=10)
-# The single enrolled Owner staff lane; anything else is a denial.
-OWNER_WORKSPACE = "MGR"
 
 
 class OwnerAssignmentGatewayMixin:
@@ -45,20 +44,13 @@ class OwnerAssignmentGatewayMixin:
 
     # -- resolution ------------------------------------------------------
 
-    def _assignment_role_map(self):
-        """Rebuild the production role map exactly as the endpoint sees it."""
-        try:
-            parsed = config._role_map(
-                self.setting("clinic_ui_production_role_map")
-            )
-        except Exception:
-            return None
-        if not isinstance(parsed, tuple):
-            return None
-        return {code: tuple(names) for code, names in parsed}
+    def _assignment_selection(self):
+        return production_read.authorize_if_selected(
+            self, SUPPORTED_ROLE_CODES, strict_selection=True,
+        )
 
-    def _assignment_capability(self, actor):
-        """Named Owner authority and the live site catalog.
+    def _assignment_capability(self, actor, *, write=False, csrf=None):
+        """Current browser/staff authority and the separate live site catalog.
 
         Raises the framework denial for any identity or authority failure.
         Returns ``None`` only when the reviewed catalog itself is unusable,
@@ -66,25 +58,22 @@ class OwnerAssignmentGatewayMixin:
         """
         if not isinstance(actor, str) or actor != self.frappe.session.user:
             self.deny()
+        selected = self._assignment_selection()
+        if selected is None:
+            self.deny()
+        settings, view, workspace = selected
         if (
-            self.setting("clinic_ui_owner_role_assignment_enabled") is not True
-            or not assignment.site_owner_identity_matches(
-                actor,
-                self.setting("clinic_ui_owner_role_assignment_owner_user"),
-                self.site,
-                self.setting("clinic_ui_owner_role_assignment_site"),
-            )
+            view.user != actor
+            or (write and not self.csrf_token_valid(csrf))
         ):
             self.deny()
-        role_map = self._assignment_role_map()
-        if role_map is None or not self.owner_assignment_actor_authorized(
-            actor, OWNER_WORKSPACE, role_map
-        ):
+        company = self.owner_assignment_actor_authorized(view)
+        if not company:
             self.deny()
         catalog = self.owner_assignment_role_choices()
         if not isinstance(catalog, dict):
             return None
-        return role_map, catalog
+        return settings.as_role_map(), catalog, (view.user, view.sid, workspace, company)
 
     def _assignment_store(self):
         try:
@@ -138,66 +127,37 @@ class OwnerAssignmentGatewayMixin:
             "GET", "clinic_ui.api.owner_staff.list_staff",
         )
 
-    def _assignment_directory_ready(self):
-        """Prove readiness independent of a target or write transaction."""
-        return self._assignment_site_policy_ready() is True
+    def owner_assignment_catalog_ready(self, catalog=None):
+        """Prove target-independent reviewed deployment/catalog readiness."""
+        if catalog is None:
+            catalog = self.owner_assignment_role_choices()
+        approved = {
+            key: (assignment.REVIEWED_CATALOG[key]["role"],)
+            for key in assignment.OWNER_ASSIGNMENT_VERIFIED_KEYS
+        }
+        return (
+            isinstance(catalog, dict) and bool(catalog)
+            and set(catalog).issubset(approved)
+            and all(isinstance(roles, (list, tuple)) and tuple(roles) == approved[key]
+                    for key, roles in catalog.items())
+            and self._assignment_site_policy_ready() is True
+        )
 
     def owner_role_assignment_directory_capable(self, actor, workspace, role_map):
-        """Return read-only directory readiness, never a write authorization.
-
-        Deliberately does not issue a review or inspect a target. Current
-        runtime readiness is fail-closed because DDL alone cannot attest
-        triggers, native User/Employee/portal hooks, or serialized fresh
-        authorization/catalog state.
-        """
+        """Read-only readiness on the exact directory RPC, never target authority."""
         try:
-            if (
-                not self._assignment_directory_request()
-                or not isinstance(actor, str)
-                or actor != self.frappe.session.user
-                or workspace != OWNER_WORKSPACE
-                or not assignment.site_owner_identity_matches(
-                    actor,
-                    self.setting("clinic_ui_owner_role_assignment_owner_user"),
-                    self.site,
-                    self.setting("clinic_ui_owner_role_assignment_site"),
-                )
-                or self.setting("clinic_ui_owner_role_assignment_enabled") is not True
-                or not isinstance(role_map, dict)
-            ):
+            if not self._assignment_directory_request():
                 return False
-
-            live_role_map = self._assignment_role_map()
-            normalized_map = {
-                code: tuple(names)
-                for code, names in role_map.items()
-                if isinstance(code, str) and isinstance(names, (list, tuple))
-            }
-            if live_role_map is None or normalized_map != live_role_map:
+            capability = self._assignment_capability(actor)
+            if capability is None:
                 return False
-            if not self.owner_assignment_actor_authorized(
-                actor, OWNER_WORKSPACE, live_role_map
-            ):
-                return False
-
-            catalog = self.owner_assignment_role_choices()
-            if not isinstance(catalog, dict) or not catalog:
-                return False
-            approved = {
-                key: (assignment.REVIEWED_CATALOG[key]["role"],)
-                for key in assignment.OWNER_ASSIGNMENT_VERIFIED_KEYS
-            }
-            if (
-                not set(catalog).issubset(approved)
-                or any(
-                    not isinstance(roles, (list, tuple))
-                    or tuple(roles) != approved[key]
-                    for key, roles in catalog.items()
-                )
-            ):
-                return False
-
-            return self._assignment_directory_ready() is True
+            live_role_map, catalog, selection = capability
+            return (
+                selection[2] == workspace
+                and isinstance(role_map, dict)
+                and {code: tuple(roles) for code, roles in role_map.items()} == live_role_map
+                and self.owner_assignment_catalog_ready(catalog)
+            )
         except Exception:
             return False
 
@@ -286,16 +246,16 @@ class OwnerAssignmentGatewayMixin:
     # -- capabilities ----------------------------------------------------
 
     def owner_role_assignment_receipt_issue(self, actor, target, version,
-                                            catalog, roles, profile):
+                                            catalog, roles, profile, *, csrf):
         """Issue one durable, expiring, actor-bound review or return None."""
         if not self._assignment_rpc_context(
             "POST", "clinic_ui.api.owner_staff.role_assignment_options",
         ):
             self.deny()
-        capability = self._assignment_capability(actor)
+        capability = self._assignment_capability(actor, write=True, csrf=csrf)
         if capability is None:
             return None
-        role_map, live_catalog = capability
+        role_map, live_catalog, selection = capability
         if (
             not isinstance(catalog, dict) or dict(catalog) != live_catalog
             or not isinstance(roles, (list, tuple)) or not roles
@@ -305,8 +265,9 @@ class OwnerAssignmentGatewayMixin:
             return None
         if profile is not None and not isinstance(profile, str):
             self.deny()
+        connection = getattr(self.frappe.db, "_conn", None)
         store = self._assignment_ready()
-        if store is None:
+        if store is None or connection is None or self.frappe.db._conn is not connection:
             return None
         try:
             doc, current = self.owner_assignment_target(target, actor, role_map)
@@ -324,6 +285,14 @@ class OwnerAssignmentGatewayMixin:
         if (
             native_profile != (profile or None)
             or list(getattr(doc, "role_profiles", None) or ())
+            or not self.owner_assignment_proposal_allowed(
+                doc, actor, {role for bundle in catalog.values() for role in bundle},
+            )
+        ):
+            self.deny()
+        if (
+            self._assignment_capability(actor, write=True, csrf=csrf) != capability
+            or self.frappe.db._conn is not connection
         ):
             self.deny()
         now = self._assignment_now()
@@ -340,11 +309,17 @@ class OwnerAssignmentGatewayMixin:
             created_at=now,
             expires_at=now + REVIEW_LIFETIME,
         )
+        if (
+            self.frappe.db._conn is not connection
+            or (self.frappe.session.user, self.frappe.session.sid) != selection[:2]
+        ):
+            raise RuntimeError("assignment receipt session changed")
         return review.review_id
 
     def owner_role_assignment_receipt_read(self, actor, review_id):
         """Read only the exact actor-bound receipt; unavailable raises."""
-        if self._assignment_capability(actor) is None:
+        capability = self._assignment_capability(actor)
+        if capability is None:
             return None
         store = self._assignment_ready()
         if store is None:
@@ -355,9 +330,12 @@ class OwnerAssignmentGatewayMixin:
             review = store.read_review(
                 site=self.site, actor=actor, review_id=review_id
             )
+            if review is None:
+                return None
+            self.owner_assignment_target(review.target_user, actor, capability[0])
+            if self._assignment_capability(actor) != capability:
+                return None
         except Exception:
-            return None
-        if review is None:
             return None
         return self._assignment_receipt(review)
 
@@ -372,16 +350,17 @@ class OwnerAssignmentGatewayMixin:
         return (503, {"code": "UNAVAILABLE"})
 
     def owner_role_assignment_additive_save(self, actor, review_id, target,
-                                            version, additions, receipt):
+                                            version, additions, receipt, *, csrf):
         """Confirm one exact review through the native additive lifecycle."""
         if not self._assignment_rpc_context(
             "POST", "clinic_ui.api.owner_staff.confirm_role_assignment",
         ):
             self.deny()
-        capability = self._assignment_capability(actor)
+        capability = self._assignment_capability(actor, write=True, csrf=csrf)
         if capability is None:
             return self._assignment_confirmation_unavailable("confirm.capability_unavailable")
-        role_map, live_catalog = capability
+        role_map, live_catalog, selection = capability
+        _, sid, _, company = selection
         requested = (
             list(additions) if isinstance(additions, (list, tuple)) else None
         )
@@ -394,8 +373,9 @@ class OwnerAssignmentGatewayMixin:
             )
         ):
             return (422, {"code": "VALIDATION"})
+        connection = getattr(self.frappe.db, "_conn", None)
         store = self._assignment_ready()
-        if store is None:
+        if store is None or connection is None or self.frappe.db._conn is not connection:
             return self._assignment_confirmation_unavailable("confirm.store_unavailable")
         try:
             review = store.lock_review(
@@ -414,18 +394,23 @@ class OwnerAssignmentGatewayMixin:
         ):
             return (409, {"code": "STALE_REVIEW"})
         try:
+            self.frappe.db.savepoint("clinic_staff_assignment")
             database_facts = self.owner_assignment_lock_database_facts(
                 actor=actor,
                 target=target,
                 target_version=version,
-                manager_roles=tuple(role_map.get(OWNER_WORKSPACE, ())),
                 site_catalog=self.setting("clinic_ui_owner_role_assignment_catalog"),
+                company=company,
             )
         except Exception:
             return self._assignment_confirmation_unavailable("confirm.database_facts_error")
         if not isinstance(database_facts, dict):
             return self._assignment_confirmation_unavailable("confirm.database_facts_shape")
         if not database_facts.get("database_facts_match"):
+            return (409, {"code": "STALE_REVIEW"})
+        if self._assignment_ready() is None or self.frappe.db._conn is not connection:
+            return self._assignment_confirmation_unavailable("confirm.deployment_drift")
+        if self._assignment_capability(actor, write=True, csrf=csrf) != capability:
             return (409, {"code": "STALE_REVIEW"})
         # This is intentionally distinct from native ACL checks below. The
         # current Frappe permission caches/policy sources are not all
@@ -461,15 +446,38 @@ class OwnerAssignmentGatewayMixin:
         added = native - before_roles
         if added and not self._assignment_user_automation_safe():
             return self._assignment_confirmation_unavailable("confirm.user_automation_unavailable")
+        other_fields = self._staff_role_other_fields(doc)
+        if (
+            not self.owner_assignment_proposal_allowed(doc, actor, native, lock=True)
+            or self.frappe.db._conn is not connection
+            or (self.frappe.session.user, self.frappe.session.sid) != (actor, sid)
+        ):
+            return (409, {"code": "STALE_REVIEW"})
         request = RoleAssignmentRequest(
             site=review.site, actor=actor, review_id=review.review_id,
             target_user=target, target_version=version,
             catalog_digest=review.catalog_digest,
             additions=tuple(requested),
         )
+        self.frappe.db.sql("RELEASE SAVEPOINT clinic_staff_assignment")
+        self.frappe.db.savepoint("clinic_staff_assignment")
+        if self.frappe.db._conn is not connection:
+            return (409, {"code": "STALE_REVIEW"})
         now = self._assignment_now()
         if not store.claim(review, request, now=now):
             return (409, {"code": "STALE_REVIEW"})
+        if (
+            self.frappe.db._conn is not connection
+            or (self.frappe.session.user, self.frappe.session.sid) != (actor, sid)
+        ):
+            raise RuntimeError("assignment writer session changed")
+        self.frappe.db.sql("RELEASE SAVEPOINT clinic_staff_assignment")
+        self.frappe.db.savepoint("clinic_staff_assignment")
+        if (
+            self.frappe.db._conn is not connection
+            or (self.frappe.session.user, self.frappe.session.sid) != (actor, sid)
+        ):
+            raise RuntimeError("assignment writer connection changed")
         if not added:
             # Duplicate grant: nothing to save, so no native hook may run.
             outcome = self._assignment_outcome(
@@ -479,6 +487,12 @@ class OwnerAssignmentGatewayMixin:
                 review, request, outcome, now=self._assignment_now()
             ):
                 raise RuntimeError("assignment receipt finalization failed")
+            self.frappe.db.sql("RELEASE SAVEPOINT clinic_staff_assignment")
+            if (
+                self.frappe.db._conn is not connection
+                or (self.frappe.session.user, self.frappe.session.sid) != (actor, sid)
+            ):
+                raise RuntimeError("assignment writer session changed")
             return self._assignment_evidence(outcome)
         self.owner_assignment_save_user_roles(doc, sorted(added))
         after_doc = self.frappe.get_doc("User", target)
@@ -495,15 +509,33 @@ class OwnerAssignmentGatewayMixin:
             or after_doc.enabled != 1
             or after_doc.user_type != "System User"
             or after_version == version
+            or after_doc.modified_by != actor
+            or self._staff_role_other_fields(after_doc) != other_fields
+            or not self._staff_role_proposal_allowed(after_doc, actor)
+            or self.frappe.db._conn is not connection
+            or (self.frappe.session.user, self.frappe.session.sid) != (actor, sid)
         ):
             raise RuntimeError("native User save readback was not exact")
         outcome = self._assignment_outcome(
             review, requested, native, before_roles, after_version
         )
+        self.frappe.db.sql("RELEASE SAVEPOINT clinic_staff_assignment")
+        self.frappe.db.savepoint("clinic_staff_assignment")
+        if (
+            self.frappe.db._conn is not connection
+            or (self.frappe.session.user, self.frappe.session.sid) != (actor, sid)
+        ):
+            raise RuntimeError("assignment writer session changed")
         if not store.finalize_applied(
             review, request, outcome, now=self._assignment_now()
         ):
             raise RuntimeError("assignment receipt finalization failed")
+        self.frappe.db.sql("RELEASE SAVEPOINT clinic_staff_assignment")
+        if (
+            self.frappe.db._conn is not connection
+            or (self.frappe.session.user, self.frappe.session.sid) != (actor, sid)
+        ):
+            raise RuntimeError("assignment writer session changed")
         return self._assignment_evidence(outcome)
 
     def owner_role_assignment_reconcile(self, actor, review_id):
@@ -512,7 +544,8 @@ class OwnerAssignmentGatewayMixin:
             "GET", "clinic_ui.api.owner_staff.reconcile_role_assignment",
         ):
             self.deny()
-        if self._assignment_capability(actor) is None:
+        capability = self._assignment_capability(actor)
+        if capability is None:
             return None
         if (
             not isinstance(review_id, str)
@@ -523,6 +556,12 @@ class OwnerAssignmentGatewayMixin:
         if store is None:
             return None
         try:
+            review = store.read_review(site=self.site, actor=actor, review_id=review_id)
+            if review is None:
+                return None
+            self.owner_assignment_target(review.target_user, actor, capability[0])
+            if self._assignment_capability(actor) != capability:
+                return None
             progress = store.read_outcome(
                 site=self.site, actor=actor, review_id=review_id
             )
@@ -541,23 +580,45 @@ class OwnerAssignmentGatewayMixin:
             return {"status": "unknown", "reviewId": review_id}
         return self._assignment_evidence(progress.outcome)
 
-    def owner_role_assignment_close_unused(self, actor, review_id):
+    def owner_role_assignment_close_unused(self, actor, review_id, *, csrf):
         """Explicitly close one actor-bound, expired pending review only."""
         if not self._assignment_rpc_context(
             "POST", "clinic_ui.api.owner_staff.close_unused_role_assignment",
         ):
             self.deny()
-        if self._assignment_capability(actor) is None:
+        capability = self._assignment_capability(actor, write=True, csrf=csrf)
+        if capability is None:
             return None
+        connection = getattr(self.frappe.db, "_conn", None)
         store = self._assignment_ready()
         if store is None:
+            return None
+        try:
+            review = store.lock_review(site=self.site, actor=actor, review_id=review_id)
+            if review is None:
+                return None
+            self.owner_assignment_target(review.target_user, actor, capability[0], lock=True)
+            if (
+                self._assignment_capability(actor, write=True, csrf=csrf) != capability
+                or connection is None or self.frappe.db._conn is not connection
+            ):
+                return None
+        except Exception:
             return None
         try:
             review = store.close_unused_review(
                 site=self.site, actor=actor, review_id=review_id,
             )
-        except Exception:
-            return None
+            if (
+                self.frappe.db._conn is not connection
+                or (self.frappe.session.user, self.frappe.session.sid) != capability[2][:2]
+            ):
+                raise RuntimeError("assignment receipt session changed")
+        except Exception as exc:
+            # A failure may follow the receipt UPDATE. Force request rollback.
+            from clinic_ui.endpoints.owner_staff import RoleAssignmentWriteUncertain
+
+            raise RoleAssignmentWriteUncertain() from exc
         if review is not None and review.state == CLOSED:
             return {
                 "status": "closed",

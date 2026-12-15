@@ -150,14 +150,17 @@ def eligible_role(role):
 
 def role_actor_allowed(gateway, view):
     """Bind an existing-user request to current staff and one readable company."""
+    return role_actor_company(gateway, view) is not None
+
+
+def role_actor_company(gateway, view):
     try:
         session = gateway.frappe.session
-        return (
-            session.user == view.user and session.sid == view.sid
-            and gateway._staff_active_actor() and directory_company_scoped(gateway)
-        )
+        if session.user == view.user and session.sid == view.sid and gateway._staff_active_actor():
+            return single_company(gateway)
     except Exception:
-        return False
+        pass
+    return None
 
 
 def role_edit_choices(gateway, role_map):
@@ -191,6 +194,27 @@ def create_available(gateway, view, role_map):
             gateway, "create", fields=CREATE_FIELDS, roles=_CASHIER_ROLES,
         ))
     )
+
+
+def roles_available(gateway, view, role_map):
+    """Advertise target-free potential; neither path depends on directory access."""
+    if not role_actor_allowed(gateway, view):
+        return False
+    def reviewed_available():
+        if not gateway.owner_assignment_actor_authorized(view):
+            return False
+        catalog = gateway.owner_assignment_role_choices()
+        return (
+            bool(catalog) and gateway.owner_assignment_catalog_ready(catalog)
+            and all(eligible_role(role) for bundle in catalog.values() for role in bundle)
+            and gateway._assignment_user_automation_safe()
+        )
+
+    return safe_discovery_probe(gateway, lambda: (
+        gateway.staff_role_fields_potential(view.user)
+        and bool(role_edit_choices(gateway, role_map))
+        and gateway.staff_role_edit_runtime_ready(gateway.frappe.db._conn)
+    )) or safe_discovery_probe(gateway, reviewed_available)
 
 
 def _level_zero_write_potential(frappe, doctype, actor):
