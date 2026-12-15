@@ -252,6 +252,20 @@ def test_incomplete_or_trailing_cache_data_denies(evidence, wire):
     assert evidence.empty() is False
 
 
+@pytest.mark.parametrize("wire", [
+    b"\x80\x05N}.",  # Surplus root before the empty dict.
+    b"\x80\x05(}.",  # Unconsumed MARK below the empty dict.
+    b"\x80\x05(.",   # MARK is not a root value.
+])
+def test_malformed_stack_denies_before_decode(evidence, wire, monkeypatch, capsys):
+    decoder = Mock(wraps=runtime._UserPermissionCacheUnpickler)
+    monkeypatch.setattr(runtime, "_UserPermissionCacheUnpickler", decoder)
+    evidence.frappe.cache.execute_command.return_value = wire
+    assert evidence.empty() is False
+    decoder.assert_not_called()
+    assert capsys.readouterr() == ("", "")
+
+
 def test_oversized_cache_is_rejected_before_opcode_decode(evidence, monkeypatch):
     parse = Mock(side_effect=AssertionError("oversized cache reached opcode parser"))
     monkeypatch.setattr(pickletools, "genops", parse)

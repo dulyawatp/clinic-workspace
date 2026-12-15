@@ -1121,6 +1121,11 @@ class _UserPermissionCacheUnpickler(pickle.Unpickler):
         raise pickle.UnpicklingError("unexpected user permission cache global")
 
 
+class _DiscardCacheDisassembly:
+    def write(self, _text):
+        pass
+
+
 def _decode_practitioner_link_cache(raw):
     # This lane expects only an empty mapping or one short permission entry.
     if type(raw) is not bytes or len(raw) > 4096 or raw[:2] not in (b"\x80\x04", b"\x80\x05"):
@@ -1132,9 +1137,18 @@ def _decode_practitioner_link_cache(raw):
         "EMPTY_TUPLE", "EMPTY_DICT", "EMPTY_LIST", "MARK", "SETITEM", "SETITEMS", "APPEND",
         "STACK_GLOBAL", "NEWOBJ", "BUILD", "STOP",
     }
+    marks = 0
     for opcode, _, position in pickletools.genops(raw):
         if opcode.name not in allowed or (opcode.name == "STOP" and position != len(raw) - 1):
             raise ValueError("invalid user permission cache opcode")
+        if opcode.name == "MARK":
+            marks += 1
+        elif opcode.name == "SETITEMS":  # Only allowed operation that consumes a MARK.
+            marks -= 1
+    if marks:  # A bare MARK must not count as the root popped by STOP.
+        raise ValueError("unbalanced user permission cache marks")
+    # Symbolic stack/memo validation rejects surplus roots without reconstructing objects.
+    pickletools.dis(raw, out=_DiscardCacheDisassembly(), indentlevel=0)
     return _UserPermissionCacheUnpickler(BytesIO(raw), fix_imports=False).load()
 
 
