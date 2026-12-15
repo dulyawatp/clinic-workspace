@@ -11762,6 +11762,8 @@ class Gateway(OwnerAssignmentGatewayMixin):
 
     def owner_role_choices(self, role_map, create=False):
         """Return explicitly approved staff roles, or None on any drift."""
+        from clinic_ui.runtime.staff_creation_freshness import staff_role_catalog_impersonation_safe
+
         try:
             prefix = "clinic_ui_owner_staff_create" if create else "clinic_ui_owner_role_edit"
             if self.setting(prefix + "_enabled") is not True:
@@ -11798,7 +11800,11 @@ class Gateway(OwnerAssignmentGatewayMixin):
                     role_doc.check_permission("read")
                     if not self._fields_readable(self.frappe.get_meta("Role"), ("disabled", "desk_access")):
                         return None
-                    if getattr(role_doc, "disabled", None) != 0 or getattr(role_doc, "desk_access", None) != 1:
+                    if (
+                        getattr(role_doc, "name", None) != role
+                        or getattr(role_doc, "disabled", None) != 0
+                        or getattr(role_doc, "desk_access", None) != 1
+                    ):
                         return None
                     for doctype in ("DocPerm", "Custom DocPerm"):
                         targets = ("User", "Role", "Role Profile", "User Permission",
@@ -11814,12 +11820,14 @@ class Gateway(OwnerAssignmentGatewayMixin):
                                 ):
                                     return None
                     names.append(role)
-            return tuple(sorted(names))
+            return tuple(sorted(names)) if staff_role_catalog_impersonation_safe(self.frappe, names) else None
         except Exception:
             return None
 
     def owner_cashier_create_role(self, role_map):
         """Prove the exact dedicated CAS role is site-mapped and safely enabled."""
+        from clinic_ui.runtime.staff_creation_freshness import staff_role_catalog_impersonation_safe
+
         role = "Clinic Cashier"
         try:
             mapping = self.setting("clinic_ui_owner_assignable_roles")
@@ -11882,7 +11890,7 @@ class Gateway(OwnerAssignmentGatewayMixin):
 
             native_rows = []
             rows = self.frappe.permissions.get_all_perms(role)
-            if not isinstance(rows, (tuple, list)) or len(rows) > 1000:
+            if not staff_role_catalog_impersonation_safe(self.frappe, (role,), snapshot={role: rows}):
                 return None
             for row in rows:
                 values = assignment.native_permission_mapping(row)

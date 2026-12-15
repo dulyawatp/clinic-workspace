@@ -113,8 +113,8 @@ class StaffCreationFreshnessMariaDbTests(unittest.TestCase):
 
     def test_actual_writer_guard_denies_committed_revocation_against_stale_native_inputs(self):
         suffix = uuid4().hex
-        tables = tuple(f"scf_test_{key}_{suffix}" for key in ("user", "grant", "role", "std", "custom"))
-        users, grants, roles, standard, custom = tables
+        tables = tuple(f"scf_test_{key}_{suffix}" for key in ("user", "grant", "role", "std", "custom", "types"))
+        users, grants, roles, standard, custom, _ = tables
         actor = "staff-clerk@example.test"
         actor_role = "Custom Staff Clerk"
         candidate = "Clinic Cashier"
@@ -138,6 +138,7 @@ class StaffCreationFreshnessMariaDbTests(unittest.TestCase):
             "parenttype varchar(32) NOT NULL DEFAULT 'DocType', "
             "parentfield varchar(32) NOT NULL DEFAULT 'permissions', " + permission_schema,
             permission_schema,
+            "name varchar(140) PRIMARY KEY, doc_type varchar(140), perm_type varchar(140), docstatus tinyint",
         )
         metadata = {parent: [{
             **dict.fromkeys(acl_flags, 0), "read": 1, "create": int(parent == "User"),
@@ -183,6 +184,7 @@ class StaffCreationFreshnessMariaDbTests(unittest.TestCase):
             self.assertEqual(stored_roles, [actor_role])
             gateway = SimpleNamespace(frappe=SimpleNamespace(
                 get_roles=lambda _actor: ["All", "Guest", "Desk User", *stored_roles],
+                permissions=SimpleNamespace(get_doctype_ptype_map=lambda: {}),
                 get_meta=lambda parent: SimpleNamespace(permissions=metadata[parent]),
                 get_doc=lambda _, name: SimpleNamespace(
                     name=name, disabled=0, desk_access=1, is_custom=1, restrict_to_domain=None,

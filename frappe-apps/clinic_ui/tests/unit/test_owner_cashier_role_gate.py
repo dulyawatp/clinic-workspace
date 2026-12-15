@@ -24,6 +24,9 @@ def gateway():
     value.frappe.get_doc.return_value = role
     value._fields_readable = Mock(return_value=True)
     value.frappe.db.exists.return_value = False
+    value.frappe.db.get_all.return_value = []
+    value.frappe.get_meta.return_value = types.SimpleNamespace(permissions=[])
+    value.frappe.permissions.get_doctype_ptype_map.return_value = {}
     value.frappe.permissions.get_rights.return_value = (
         "read", "write", "create", "delete", "submit", "cancel", "amend",
         "report", "export", "import", "share", "print", "email", "select",
@@ -230,6 +233,7 @@ class OwnerCashierRoleGateTests(unittest.TestCase):
             )
         }
         value.frappe.get_doc.side_effect = lambda doctype, name: roles[name]
+        value.frappe.permissions.get_all_perms.return_value = []
         with patch.object(value, "_fields_readable", return_value=True):
             choices = value.owner_role_choices(
                 {"CAS": ("Accounts User", "Clinic Cashier"),

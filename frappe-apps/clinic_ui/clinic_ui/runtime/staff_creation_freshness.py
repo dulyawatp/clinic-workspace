@@ -6,10 +6,10 @@ from collections.abc import MutableMapping
 from clinic_ui.core.owner_clinic_role_assignment import native_permission_mapping
 from clinic_ui.core.policy import AUTOMATIC_FRAMEWORK_ROLES
 from clinic_ui.runtime.owner_assignment_freshness import (
-    _fetch_dicts, _quoted, _require_repeatable_read_transaction,
+    _fetch_dicts, _quoted, _require_repeatable_read_transaction, lock_bounded_primary_rows,
 )
 
-TABLES = ("tabUser", "tabHas Role", "tabRole", "tabDocPerm", "tabCustom DocPerm")
+TABLES = ("tabUser", "tabHas Role", "tabRole", "tabDocPerm", "tabCustom DocPerm", "tabPermission Type")
 _IMPLICIT_ROLES = {"All", "Guest", "Desk User"}
 _ACL_PARENTS = {"User", "Role", "Company"}
 _PRACTITIONER_ACL_PARENTS = ("Healthcare Practitioner", "Medical Department")
@@ -25,6 +25,8 @@ _PROTECTED_PARENTS = {
 }
 _MUTATIONS = ("write", "create", "delete", "share", "submit", "cancel", "amend")
 _ACL_FLAGS = ("if_owner", "read", "create", "write", "mask", "select")
+_PERMISSION_TYPE_FIELDS = ("name", "doc_type", "perm_type", "docstatus")
+_STOCK_IMPERSONATE = (("user_impersonate", "User", "impersonate", 0),)
 _ROLE_FIELDS = ("disabled", "desk_access", "is_custom", "restrict_to_domain")
 _MAX_ROLES = 128
 _MAX_PARENT_ROWS = 256
@@ -182,8 +184,56 @@ def _native_role_rows_match(frappe, role_rows):
     return True
 
 
-def _lock_evidence(connection, actor, native_roles, assigned, tables, *, observed=()):
-    standard, custom = tables[3:]
+def _impersonation_defined(frappe, rows):
+    definitions = tuple(tuple(row[field] for field in _PERMISSION_TYPE_FIELDS) for row in rows)
+    if definitions not in ((), _STOCK_IMPERSONATE):
+        raise ValueError("unsupported staff Permission Type")
+    defined = bool(definitions)
+    if frappe.permissions.get_doctype_ptype_map() != ({"User": ["impersonate"]} if defined else {}):
+        raise ValueError("stale staff Permission Type")
+    return defined
+
+
+def _no_impersonation(rows, *, defined):
+    missing = None if defined else 0
+    return all(type(flag := row.get("impersonate", missing)) is int and flag == 0 for row in rows)
+
+
+def _native_candidate_impersonation_safe(frappe, candidates, *, defined):
+    return _no_impersonation(
+        (row for item in frappe.get_meta("User").permissions
+         if (row := native_permission_mapping(item))["role"] in candidates),
+        defined=defined,
+    )
+
+
+def staff_role_catalog_impersonation_safe(frappe, candidates, *, snapshot=None):
+    """Refuse unsafe candidate grants in both snapshot rows and native metadata."""
+    try:
+        if not candidates:
+            return True
+        definitions = frappe.db.get_all(
+            "Permission Type", fields=list(_PERMISSION_TYPE_FIELDS), limit=129,
+        )
+        defined = _impersonation_defined(frappe, definitions)
+        if not _native_candidate_impersonation_safe(frappe, candidates, defined=defined):
+            return False
+        for role in candidates:
+            rows = frappe.permissions.get_all_perms(role) if snapshot is None else snapshot[role]
+            if not isinstance(rows, (list, tuple)) or len(rows) > 1000:
+                return False
+            mapped = [native_permission_mapping(row) for row in rows]
+            if any(row["role"] != role for row in mapped) or not _no_impersonation(
+                (row for row in mapped if row["parent"] == "User"), defined=defined,
+            ):
+                return False
+        return True
+    except Exception:
+        return False
+
+
+def _lock_evidence(frappe, connection, actor, native_roles, assigned, tables, *, observed=()):
+    standard, custom, types = tables[3:]
     cursor = connection.cursor()
     try:
         _require_repeatable_read_transaction(cursor)
@@ -191,6 +241,10 @@ def _lock_evidence(connection, actor, native_roles, assigned, tables, *, observe
         if role_rows is None:
             return None
 
+        _lock_index(cursor, types, "name")
+        defined = _impersonation_defined(frappe, lock_bounded_primary_rows(cursor, types, cap=128))
+        if not _native_candidate_impersonation_safe(frappe, assigned, defined=defined):
+            return None
         indexes = {table: _lock_index(cursor, table, "parent") for table in (standard, custom)}
         assigned = tuple(sorted(assigned))
         requested = f"role IN ({', '.join(['%s'] * len(assigned))}) AS requested"
@@ -199,10 +253,19 @@ def _lock_evidence(connection, actor, native_roles, assigned, tables, *, observe
         )
         acl = {}
         for parent in sorted(_ACL_PARENTS | _PROTECTED_PARENTS):
-            base = _parent_rows(cursor, standard, indexes[standard], parent,
-                                fields + ", parenttype, parentfield", field_params=assigned)
-            override = _parent_rows(cursor, custom, indexes[custom], parent,
-                                    fields, field_params=assigned)
+            if parent == "User":
+                # Optional custom flags may exist even with no definition.
+                # Read the complete bounded User ranges; other parents keep
+                # their narrow projections.
+                base = _parent_rows(cursor, standard, indexes[standard], parent,
+                                    f"*, {requested}", field_params=assigned)
+                override = _parent_rows(cursor, custom, indexes[custom], parent,
+                                        f"*, {requested}", field_params=assigned)
+            else:
+                base = _parent_rows(cursor, standard, indexes[standard], parent,
+                                    fields + ", parenttype, parentfield", field_params=assigned)
+                override = _parent_rows(cursor, custom, indexes[custom], parent,
+                                        fields, field_params=assigned)
             if parent in _PROTECTED_PARENTS and any(
                 row["requested"] is None
                 or (row["requested"] == 1 and any(row[flag] != 0 for flag in _MUTATIONS))
@@ -214,7 +277,12 @@ def _lock_evidence(connection, actor, native_roles, assigned, tables, *, observe
                 # any Custom DocPerm for the parent replaces that whole set.
                 standard_acl = [row for row in base if
                                 (row["parenttype"], row["parentfield"]) == ("DocType", "permissions")]
-                acl[parent] = _acl_projection(override or standard_acl, native_roles)
+                effective = override or standard_acl
+                if parent == "User" and not _no_impersonation(
+                    (row for row in effective if row["requested"]), defined=defined,
+                ):
+                    return None
+                acl[parent] = _acl_projection(effective, native_roles)
         return role_rows, acl
     finally:
         cursor.close()
@@ -230,7 +298,7 @@ def staff_creation_current(gateway, connection, actor, assigned_roles, *, tables
             or actor in ("Administrator", "Guest")
         ):
             return False
-        evidence = _lock_evidence(connection, actor, native_roles, _role_set(assigned_roles), tables)
+        evidence = _lock_evidence(frappe, connection, actor, native_roles, _role_set(assigned_roles), tables)
         if evidence is None:
             return False
         role_rows, acl = evidence
@@ -268,7 +336,7 @@ def staff_role_edit_current(gateway, connection, actor, doc, before, choices, co
         if native_roles.intersection(AUTOMATIC_FRAMEWORK_ROLES) != _IMPLICIT_ROLES:
             return False
         evidence = _lock_evidence(
-            connection, actor, native_roles, _role_set(choices), TABLES,
+            frappe, connection, actor, native_roles, _role_set(choices), TABLES,
             observed=_role_set(tuple(before)),
         )
         if evidence is None:
@@ -789,7 +857,7 @@ def _practitioner_permissions_current(gateway, connection, actor, parents, *, pr
             or actor in ("Administrator", "Guest")
         ):
             return False
-        standard, custom = TABLES[3:]
+        standard, custom = TABLES[3:5]
         cursor = connection.cursor()
         try:
             _require_repeatable_read_transaction(cursor)

@@ -56,6 +56,7 @@ class Meta:
         self.masked = set()
         self.istable = istable
         self.parent_metas = {}
+        self.permissions = []
 
     def get_field(self, name):
         definition = self.fields.get(name)
@@ -101,6 +102,7 @@ class FakeFrappe:
         self.role_rows = {actor: list(roles)}
         self.meta = {}
         self.calls = []
+        self.permission_types = []
         self.PermissionError = PermissionError
         self.db = SimpleNamespace(
             get_value=self._get_value,
@@ -108,6 +110,7 @@ class FakeFrappe:
             exists=lambda *args, **kwargs: False,
         )
         self.permissions = SimpleNamespace(
+            get_doctype_ptype_map=lambda: {"User": ["impersonate"]} if self.permission_types else {},
             get_all_perms=lambda role: (
                 [{"role": role, "parent": "Company", "read": 1},
                  {"role": role, "parent": "Sales Invoice", "read": 1}]
@@ -125,6 +128,8 @@ class FakeFrappe:
         return row.get(fields) if row else None
 
     def _get_all(self, doctype, *, filters=None, pluck=None, **kwargs):
+        if doctype == "Permission Type":
+            return self.permission_types
         if doctype == "Has Role":
             actor = (filters or {}).get("parent")
             rows = list(self.role_rows.get(actor, ()))
@@ -198,6 +203,7 @@ class CurrentStaffEvidence:
         self.statements = []
         self.user_permission_snapshot = []
         self.user_permission_current = []
+        self.permission_types = list(frappe.permission_types)
 
     def cursor(self):
         return self
@@ -234,6 +240,8 @@ class CurrentStaffEvidence:
                     self.rows = self.user_permission_current
                 else:
                     self.rows = self.user_permission_snapshot
+            elif table == "tabPermission Type":
+                self.rows = self.permission_types
             elif table == "tabUser":
                 self.rows = [self.accounts[params[0]]] if params[0] in self.accounts else []
             elif table == "tabHas Role":
@@ -255,6 +263,8 @@ class CurrentStaffEvidence:
                 assert table in ("tabDocPerm", "tabCustom DocPerm")
                 self.rows = (self.standard if table == "tabDocPerm" else self.custom).get(params[-1], [])
                 columns = set(re.findall(r"`([^`]+)`", sql.split(" FROM ")[0]))
+                if sql.startswith("SELECT *, "):
+                    columns.update(("write", "create", "delete", "share", "submit", "cancel", "amend"))
                 assigned = {name.casefold() for name in params[:-1]}
                 self.rows = [{
                     **{key: 0 for key in columns}, "parenttype": "DocType",
@@ -713,6 +723,64 @@ def test_generic_roles_cannot_offer_or_grant_a_reserved_role(enrolled_role_edit,
     assert not events
 
 
+@pytest.mark.parametrize("candidate, code, also", [
+    ("Accounts User", "CAS", None),
+    ("Front Desk Clinician", "REC", "DOC"),
+    ("Clinic Cashier", "CAS", None),
+])
+def test_generic_roles_rejects_unsafe_catalog_entries(enrolled_role_edit, candidate, code, also):
+    value, eligible, events, body = enrolled_role_edit
+    f = value.frappe
+    role_map = value._site_config["clinic_ui_production_role_map"]
+    if candidate not in role_map.setdefault(code, []):
+        role_map[code].append(candidate)
+    value._site_config["clinic_ui_owner_assignable_roles"].setdefault(code, []).append(candidate)
+    if also:
+        # Exact duplicates already fail production parsing; a database
+        # case alias must not turn a single mapped role into two.
+        role_map[also] = [candidate.lower()]
+    eligible.append(candidate)
+    f.documents[("Role", candidate)] = {"name": candidate, "disabled": 0, "desk_access": 1}
+    grant(f, "Role", "read", doc=candidate)
+
+    options = owner_staff.role_options(value, body["userId"])
+    assert [choice["role"] for choice in options["choices"]] == ["Clinic Reception"]
+    body["roles"] = [candidate]
+    assert owner_staff.update_roles(value, body, "csrf") == {"code": "VALIDATION"}
+    assert "save" not in events and "commit" not in events
+
+
+def enable_user_impersonation(frappe):
+    frappe.permission_types[:] = [{
+        "name": "user_impersonate", "doc_type": "User", "perm_type": "impersonate", "docstatus": 0,
+    }]
+
+
+@pytest.mark.parametrize("flag", [0, 1, "0", None, "missing", "absent definition"])
+def test_generic_roles_checks_candidate_impersonation_in_picker_and_post(enrolled_role_edit, flag):
+    value, _, events, body = enrolled_role_edit
+    f = value.frappe
+    if flag != "absent definition":
+        enable_user_impersonation(f)
+    row = {"role": "Clinic Reception", "parent": "User", "permlevel": 0,
+           "read": 0, "create": 0, "write": 0, "select": 0, "mask": 0, "if_owner": 0}
+    if flag not in ("missing", "absent definition"):
+        row["impersonate"] = flag
+    f.meta["User"].permissions.append(row)
+    f.permissions.get_all_perms = lambda role: [row] if role == row["role"] else []
+    if flag in (0, "absent definition"):
+        assert owner_staff.role_options(value, body["userId"])["choices"]
+        assert owner_staff.update_roles(value, body, "csrf")["afterRoles"] == [
+            "Clinic Cashier", "Clinic Reception",
+        ]
+    else:
+        with pytest.raises(PermissionError):
+            owner_staff.role_options(value, body["userId"])
+        with pytest.raises(PermissionError):
+            owner_staff.update_roles(value, body, "csrf")
+        assert "save" not in events and "commit" not in events
+
+
 def test_generic_roles_picker_requires_effective_write_to_the_target_field(enrolled_role_edit):
     value, _, _, body = enrolled_role_edit
     meta = value.frappe.meta["User"]
@@ -785,6 +853,8 @@ def test_generic_roles_rechecks_current_evidence_before_save(enrolled_role_edit,
     "company restriction", "unrelated restriction", "unrelated doctype", "denied target",
     "stale restriction cache", "stale rebuilt cache",
     "revoked restriction", "proposed role denied", "stale computed child link",
+    "locked impersonation override", "locked impersonation zero", "locked impersonation missing",
+    "locked impersonation malformed", "locked impersonation definition drift",
 ])
 def test_generic_roles_writer_corroborates_current_acl_actor_and_target(enrolled_role_edit, drift, monkeypatch):
     value, _, events, body = enrolled_role_edit
@@ -807,7 +877,6 @@ def test_generic_roles_writer_corroborates_current_acl_actor_and_target(enrolled
     actor_cache = {}
     f.cache = SimpleNamespace(hget=lambda key, user: None if drift == "stale rebuilt cache" else actor_cache)
     f.permissions.get_user_permissions = lambda actor: actor_cache
-    f.permissions.get_doctype_ptype_map = lambda: {}
     f.db._conn = writer
     checked_role_sets = []
     original_permission = f.has_permission
@@ -855,7 +924,10 @@ def test_generic_roles_writer_corroborates_current_acl_actor_and_target(enrolled
                         lambda *args, **kwargs: {
                             "role_fields_match": True, "employee_linked": False, "portal_linked": False,
                             "user_permission_rules": writer.user_permission_current,
-                            "custom_permission_types": (),
+                            "custom_permission_types": tuple(
+                                (row["name"], row["doc_type"], row["perm_type"], row["docstatus"])
+                                for row in writer.permission_types
+                            ),
                         })
     if drift == "actor":
         writer.grants[actor] = []
@@ -872,8 +944,36 @@ def test_generic_roles_writer_corroborates_current_acl_actor_and_target(enrolled
         f.documents[("Role", "Clinic Reception")]["restrict_to_domain"] = "Practice"
         writer.domains = [{"parent": "Domain Settings", "domain": "Practice"}] if drift == "current domain" else []
         f.get_active_domains = lambda: ["Practice", ""]
+    elif drift and drift.startswith("locked impersonation"):
+        enable_user_impersonation(f)
+        writer.permission_types = list(f.permission_types)
+        actor_rows = writer.standard["User"]
+        for acl in actor_rows:
+            acl["impersonate"] = 1
+        for acl in f.meta["User"].permissions:
+            acl["impersonate"] = 1
+        candidate = {
+            "role": "Clinic Reception", "parent": "User", "permlevel": 0, "impersonate": 0,
+            "read": 0, "create": 0, "write": 0, "select": 0, "mask": 0, "if_owner": 0,
+        }
+        f.meta["User"].permissions.append(dict(candidate))
+        f.permissions.get_all_perms = lambda role: [candidate] if role == candidate["role"] else []
+        assert owner_staff.role_options(value, target)["choices"]
+        if drift == "locked impersonation definition drift":
+            writer.permission_types = []
+        else:
+            if drift == "locked impersonation override":
+                candidate["impersonate"] = 1
+            if drift == "locked impersonation malformed":
+                candidate["impersonate"] = "0"
+            if drift == "locked impersonation missing":
+                del candidate["impersonate"]
+            writer.custom["User"] = [*actor_rows, dict(candidate)]
+            # The request's snapshot still sees the safe role.
+            f.permissions.get_all_perms = lambda role: [f.meta["User"].permissions[-1]]
 
-    if drift in (None, "current domain", "company restriction", "unrelated restriction", "unrelated doctype"):
+    if drift in (None, "current domain", "company restriction", "unrelated restriction", "unrelated doctype",
+                 "locked impersonation zero"):
         assert owner_staff.update_roles(value, body, "csrf")["afterRoles"] == [
             "Clinic Cashier", "Clinic Reception",
         ]
@@ -1122,6 +1222,32 @@ def native_create(delegated_create, stock_create_sources, monkeypatch):
         )
 
     return value, body, calls, mutate
+
+
+@pytest.mark.parametrize("cashier", [False, True])
+@pytest.mark.parametrize("source", ["picker", "writer"])
+def test_generic_and_cashier_creation_refuse_candidate_impersonation(native_create, cashier, source):
+    value, body, calls, mutate = native_create
+    f = value.frappe
+    candidate = "Clinic Cashier" if cashier else "Clinic Reception"
+    body["roles"] = [candidate]
+    grant(f, "User", "create", doc=body["email"])
+    enable_user_impersonation(f)
+    f.db._conn.permission_types = list(f.permission_types)
+    assert staff_allowed(value, "create", fields=CREATE_FIELDS, roles=body["roles"])
+    row = {"parent": "User", "role": candidate, "permlevel": 0, "impersonate": 1,
+           "read": 0, "create": 0, "write": 0, "select": 0, "mask": 0, "if_owner": 0}
+    if source == "picker":
+        f.meta["User"].permissions.append(row)
+        assert not staff_allowed(value, "create", fields=CREATE_FIELDS, roles=body["roles"])
+    else:
+        writer = f.db._conn
+        writer.custom["User"] = [*writer.standard["User"], row]
+        with pytest.raises(PermissionError):
+            mutate(lambda: value.owner_staff_create(
+                body, f.session.user, sid=f.session.sid, strict_roles=(candidate,) if cashier else None,
+            ))
+    assert "insert" not in calls and "commit" not in calls
 
 
 @pytest.mark.parametrize("issue", [
