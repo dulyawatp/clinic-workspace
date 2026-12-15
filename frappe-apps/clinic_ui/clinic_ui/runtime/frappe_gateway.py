@@ -730,6 +730,31 @@ class Gateway(OwnerAssignmentGatewayMixin):
             if key != "roles"
         }
 
+    def _staff_role_proposal_allowed(self, doc, actor):
+        return all(self.frappe.has_permission(
+            "User", ptype=permission, user=actor, doc=doc, ignore_share_permissions=True,
+        ) is True for permission in ("read", "write"))
+
+    def _staff_role_addition_allowed(self, doc, role, actor, *, lock=False):
+        # An independently loaded existing User keeps native child-link
+        # permission semantics without mutating the original User in memory.
+        trial = self.frappe.get_doc("User", doc.name, for_update=lock)
+        if (
+            trial is doc or trial.name != doc.name
+            or trial.modified != doc.modified or trial.owner != doc.owner
+            or tuple(row.role for row in trial.roles) != tuple(row.role for row in doc.roles)
+        ):
+            return False
+        trial.append("roles", {"role": role})
+        return self._staff_role_proposal_allowed(trial, actor)
+
+    def staff_role_edit_choices_for_target(self, doc, actor, existing, choices):
+        from clinic_ui.runtime.staff_access import safe_discovery_probe
+
+        return tuple(role for role in choices if role in existing or safe_discovery_probe(
+            self, lambda: self._staff_role_addition_allowed(doc, role, actor),
+        ))
+
     def owner_role_update(self, body, actor, *, sid, role_map, choices, reauthorize):
         from clinic_ui.runtime.staff_access import single_company
         from clinic_ui.runtime.staff_creation_freshness import staff_role_edit_current
@@ -777,6 +802,11 @@ class Gateway(OwnerAssignmentGatewayMixin):
                 self.rollback()
                 after = current
             else:
+                if not all(
+                    self._staff_role_addition_allowed(current, role, actor, lock=True)
+                    for role in sorted(requested - before)
+                ):
+                    self.deny()
                 for row in list(current.roles):
                     if row.role in choices and row.role not in requested:
                         current.remove(row)
@@ -785,10 +815,7 @@ class Gateway(OwnerAssignmentGatewayMixin):
                 # User Permission rules can constrain a newly proposed child
                 # Role link even when the current User is readable/writable.
                 if (
-                    not all(self.frappe.has_permission(
-                        "User", ptype=permission, user=actor, doc=current,
-                        ignore_share_permissions=True,
-                    ) is True for permission in ("read", "write"))
+                    not self._staff_role_proposal_allowed(current, actor)
                     or self.frappe.db._conn is not connection
                     or (self.frappe.session.user, self.frappe.session.sid) != (actor, sid)
                 ):

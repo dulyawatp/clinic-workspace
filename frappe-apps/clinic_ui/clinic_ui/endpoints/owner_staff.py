@@ -170,6 +170,7 @@ def role_options(gateway, user_id):
         return gateway.respond_write(422, {"code": "VALIDATION"})
     try:
         doc, roles = gateway.staff_role_edit_target(user_id, view.user, settings.as_role_map())
+        choices = gateway.staff_role_edit_choices_for_target(doc, view.user, roles, choices)
         return {
             "userId": doc.name,
             "version": str(doc.modified),

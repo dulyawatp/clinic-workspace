@@ -685,6 +685,47 @@ def test_generic_roles_reaches_exact_native_save_without_manager_or_create(enrol
     assert not any(call[1] == "create" for call in value.frappe.calls)
 
 
+@pytest.mark.parametrize("scenario", ["allowed", "picker-denied", "combined-denied"])
+def test_generic_role_options_trial_additions_independently(enrolled_role_edit, scenario):
+    value, eligible, events, body = enrolled_role_edit
+    f, target = value.frappe, body["userId"]
+    accepted, alternate, rejected = "Clinic Reception", "Clinic Second", "Clinic Restricted"
+    for name in (alternate, rejected):
+        eligible.append(name)
+        value._site_config["clinic_ui_owner_assignable_roles"]["REC"].append(name)
+        value._site_config["clinic_ui_production_role_map"]["REC"].append(name)
+        f.documents[("Role", name)] = {"name": name, "disabled": 0, "desk_access": 1}
+        grant(f, "Role", "read", doc=name)
+    before = f.has_permission
+    proposals = set()
+
+    def check(doctype, ptype="read", doc=None, **kwargs):
+        if doctype == "User" and getattr(doc, "name", None) == target:
+            roles = frozenset(row.role for row in doc.roles)
+            proposals.add(roles)
+            if rejected in roles or {accepted, alternate}.issubset(roles):
+                return False
+        return before(doctype, ptype, doc, **kwargs)
+
+    f.has_permission = check
+    assert owner_staff.role_options(value, target)["choices"] == [
+        {"role": accepted, "label": accepted}, {"role": alternate, "label": alternate},
+    ]
+    assert {
+        frozenset(("Clinic Cashier", choice)) for choice in (accepted, alternate, rejected)
+    } <= proposals
+    assert [row.role for row in f.documents[("User", target)]["roles"]] == ["Clinic Cashier"]
+    assert events == []
+
+    if scenario == "allowed":
+        assert owner_staff.update_roles(value, body, "csrf")["afterRoles"] == ["Clinic Cashier", accepted]
+    else:
+        body["roles"] = [rejected] if scenario == "picker-denied" else [accepted, alternate]
+        with pytest.raises(PermissionError):
+            owner_staff.update_roles(value, body, "csrf")
+        assert "save" not in events and "commit" not in events
+
+
 def test_named_manager_without_role_table_write_cannot_use_generic_rpc(enrolled_role_edit):
     value, _, events, body = enrolled_role_edit
     f = value.frappe
