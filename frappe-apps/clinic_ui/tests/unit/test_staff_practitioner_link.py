@@ -158,12 +158,19 @@ def freshness(lane, monkeypatch):
         lane.levels[dt, "read"] = [0]
         lane.masks.setdefault(dt, [])
 
+    field_calls = []
+    def field_access(dt, access, context):
+        field_calls.append(("permlevel", dt, access, context))
+        return lane.levels[dt, access]
+    def field_masks(dt, context):
+        field_calls.append(("mask", dt, context))
+        return lane.masks[dt]
     def meta(dt):
         fields = lane.fields[dt]
         return Doc(fields=fields, istable=int(dt == ATTACHMENT), is_virtual=0, get_field=fields.get,
                    get_table_fields=lambda **_: [df for df in fields.values() if df.fieldtype == "Table"],
-                   get_masked_fields=lambda **_: lane.masks[dt],
-                   get_permlevel_access=lambda access, **_: lane.levels[dt, access])
+                   get_masked_fields=lambda **context: field_masks(dt, context),
+                   get_permlevel_access=lambda access, **context: field_access(dt, access, context))
 
     get_doc = frappe.get_doc.side_effect
 
@@ -187,7 +194,8 @@ def freshness(lane, monkeypatch):
     for name, check in checks.items():
         monkeypatch.setattr(runtime, name, check)
     yield Doc(lane=lane, gateway=gateway, connection=connection, cursor=cursor,
-              targets=targets, baseline=baseline, company_snapshot=company_snapshot, **checks)
+              targets=targets, baseline=baseline, company_snapshot=company_snapshot,
+              field_calls=field_calls, **checks)
     assert all(call.args[0].startswith("SELECT ") for call in cursor.execute.call_args_list)
     connection.commit.assert_not_called()
     connection.rollback.assert_not_called()
@@ -235,6 +243,11 @@ def test_corroborates_real_preflight_proposal_without_mutation(freshness, count)
         assert lane.frappe.get_doc.call_args_list.count(((dt, name), {"for_update": True})) == expected_count
         assert shares.count((dt, name)) == expected_count
     assert sum(key[0] == ATTACHMENT for key, _, _ in lane.calls) == count
+    child_calls = [call for call in case.field_calls if call[1] == ATTACHMENT]
+    assert child_calls == ([
+        ("permlevel", ATTACHMENT, "read", {"user": ACTOR, "parenttype": PRACTITIONER}),
+        ("mask", ATTACHMENT, {"parenttype": PRACTITIONER}),
+    ] if count else [])
     if count == 0:
         assert not {ATTACHMENT, SCHEDULE, UNIT} & relevant
 

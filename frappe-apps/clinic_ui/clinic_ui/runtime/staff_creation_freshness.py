@@ -1,10 +1,12 @@
 """Current, bounded database corroboration for native staff creation."""
 
+import pickle
 import re
-from collections.abc import MutableMapping
+from collections.abc import Mapping, MutableMapping
 
 from clinic_ui.core.owner_clinic_role_assignment import KNOWN_PERMISSION_FLAGS, native_permission_mapping
 from clinic_ui.core.policy import AUTOMATIC_FRAMEWORK_ROLES
+from clinic_ui.core.text import is_valid_text
 from clinic_ui.runtime.owner_assignment_freshness import (
     _fetch_dicts, _quoted, _require_repeatable_read_transaction, lock_bounded_primary_rows,
 )
@@ -1090,6 +1092,118 @@ def practitioner_link_writer_current(frappe, connection, actor, sid):
         raise
     except Exception:
         return False
+
+
+def _practitioner_link_inverse_rows(cursor, table, column, fields, email, cap):
+    index = _lock_index(cursor, table, column)
+    snapshot, current = _paired_rows(cursor, table, index, fields, f"`{column}` = %s", (email,), cap)
+    if snapshot != current or any(
+        type(value) is not type(locked[key])
+        for row, locked in zip(snapshot, current, strict=True) for key, value in row.items()
+    ):
+        raise ValueError("practitioner link evidence changed")
+    return current
+
+
+def _practitioner_link_cache_matches(frappe, email, practitioner):
+    # Native hget memoizes in frappe.local.cache; native get_user_permissions
+    # can also populate Redis from this writer's uncommitted view.
+    cache = frappe.cache
+    key = cache.make_key("user_permissions")
+    local = frappe.local.cache.get(key, {})
+    if not isinstance(local, Mapping):
+        return False
+    observed = [local[email]] if email in local else []
+    raw = cache.execute_command("HGET", key, email)
+    if raw is not None:
+        observed.append(pickle.loads(raw))  # Same trusted site cache encoding as native hget.
+    for cached in observed:
+        if not isinstance(cached, Mapping):
+            return False
+        if practitioner is None:
+            if cached:
+                return False
+            continue
+        if set(cached) != {"Healthcare Practitioner"}:
+            return False
+        entries = cached["Healthcare Practitioner"]
+        if not isinstance(entries, list) or len(entries) != 1 or not isinstance(entries[0], Mapping):
+            return False
+        entry = entries[0]
+        if (
+            set(entry) != {"doc", "applicable_for", "is_default", "hide_descendants"}
+            or entry["doc"] != practitioner or entry["applicable_for"] not in (None, "")
+            or any(type(entry[field]) is not int or entry[field] != 0
+                   for field in ("is_default", "hide_descendants"))
+        ):
+            return False
+    return True
+
+
+def _practitioner_link_inverse_current(frappe, connection, actor, sid, email, practitioner):
+    try:
+        if (
+            not is_valid_text(actor) or actor.casefold() in ("administrator", "guest")
+            or not is_valid_text(sid) or not _link_writer_matches(frappe, connection, actor, sid)
+            or not is_valid_text(email, 140) or email != email.strip() or email != email.lower()
+            or email.count("@") != 1 or "," in email
+            or email.casefold() in (actor.casefold(), "administrator", "guest")
+            or frappe.utils.validate_email_address(email) != email
+        ):
+            return False
+        cursor = connection.cursor()
+        try:
+            _require_repeatable_read_transaction(cursor)
+            cap = 0 if practitioner is None else 1
+            links = _practitioner_link_inverse_rows(
+                cursor, "tabHealthcare Practitioner", "user_id", "name, user_id, status, docstatus", email, cap,
+            )
+            permissions = _practitioner_link_inverse_rows(
+                cursor, "tabUser Permission", "user",
+                "name, `user`, allow, for_value, docstatus, is_default, hide_descendants, "
+                "apply_to_all_doctypes, applicable_for", email, cap,
+            )
+            evidence = True
+            if practitioner is not None:
+                if len(links) != 1 or len(permissions) != 1:
+                    return False
+                link, permission = links[0], permissions[0]
+                if (
+                    link != dict(name=practitioner, user_id=email, status="Active", docstatus=0)
+                    or type(link["docstatus"]) is not int
+                    or (permission["user"], permission["allow"], permission["for_value"])
+                    != (email, "Healthcare Practitioner", practitioner)
+                    or permission["applicable_for"] not in (None, "")
+                    or any(type(permission[field]) is not int or permission[field] != expected
+                           for field, expected in (("docstatus", 0), ("is_default", 0),
+                                                   ("hide_descendants", 0), ("apply_to_all_doctypes", 1)))
+                ):
+                    return False
+                evidence = permission["name"]
+                if not is_valid_text(evidence, 140) or evidence != evidence.strip():
+                    return False
+            if not _practitioner_link_cache_matches(frappe, email, practitioner):
+                return False
+            _require_repeatable_read_transaction(cursor)
+            return evidence if _link_writer_matches(frappe, connection, actor, sid) else False
+        finally:
+            cursor.close()
+    except AssertionError:
+        raise
+    except Exception:
+        return False
+
+
+def practitioner_link_empty_current(frappe, connection, actor, sid, *, email):
+    """Require empty inverse ranges both before User insert and before practitioner save."""
+    return _practitioner_link_inverse_current(frappe, connection, actor, sid, email, None) is True
+
+
+def practitioner_link_saved_permission_current(frappe, connection, actor, sid, *, email, practitioner):
+    """Return the exact permission name for mandatory native readback, or None on denial."""
+    if not is_valid_text(practitioner, 140) or practitioner != practitioner.strip():
+        return None
+    return _practitioner_link_inverse_current(frappe, connection, actor, sid, email, practitioner) or None
 
 
 def practitioner_link_attachment_rows(connection, practitioner):
