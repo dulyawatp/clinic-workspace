@@ -1,5 +1,6 @@
 """Offline tests of native preflight calls; no Frappe site or database."""
 
+from copy import copy
 from importlib import import_module
 from types import SimpleNamespace as Doc
 from unittest.mock import Mock
@@ -14,6 +15,10 @@ ACTOR = "delegate@example.test"
 EMAIL = "new@example.test"
 NAME = "HP-001"
 VERSION = "2026-12-14 14:30:01.123456"
+ATTACHMENT = "Practitioner Service Unit Schedule"
+SCHEDULE = "Practitioner Schedule"
+UNIT = "Healthcare Service Unit"
+COMPANY = "Clinic Co"
 
 
 @pytest.fixture
@@ -94,6 +99,234 @@ def invoke(lane, **overrides):
     link = import_module("clinic_ui.endpoints.staff_practitioner_link")
     args = dict(practitioner_name=NAME, expected_modified=VERSION, email=EMAIL, actor=ACTOR, sid="session")
     return link.preflight_practitioner_link(lane.frappe, **(args | overrides))
+
+
+@pytest.mark.parametrize("native_email", ["", "rewritten@example.test"])
+def test_native_email_rejection_or_rewrite_denies_before_target_access(lane, native_email):
+    lane.frappe.utils.validate_email_address = Mock(return_value=native_email)
+    with pytest.raises(PermissionError):
+        invoke(lane)
+    lane.frappe.utils.validate_email_address.assert_called_once_with(EMAIL)
+    lane.frappe.get_doc.assert_not_called()
+
+
+@pytest.fixture
+def freshness(lane, monkeypatch):
+    runtime = import_module("clinic_ui.runtime.staff_creation_freshness")
+    frappe = lane.frappe
+    connection, cursor = Mock(name="writer"), Mock()
+    frappe.db._conn = connection
+    connection.cursor.return_value = cursor
+    cursor.fetchone.return_value = ("REPEATABLE-READ", 0, 1)
+    gateway = Doc(frappe=frappe)
+    lane.department.flags = {}
+    lane.row = Doc(doctype=ATTACHMENT, flags={}, name="row-1", parent=NAME,
+                   parenttype=PRACTITIONER, parentfield="practitioner_schedules",
+                   schedule="existing-schedule", service_unit="existing-unit")
+    lane.doc.practitioner_schedules[:] = [lane.row]
+    doc = invoke(lane)
+    baseline = copy(doc)
+    baseline.user_id = None
+    baseline.practitioner_schedules = [copy(lane.row)]
+    raw_fields = ("name", "parent", "parenttype", "parentfield", "schedule", "service_unit")
+    cursor.description = [(key,) for key in raw_fields]
+    cursor.fetchall.side_effect = lambda: [
+        tuple(getattr(row, key) for key in raw_fields) for row in baseline.practitioner_schedules
+    ]
+    monkeypatch.setattr(runtime, "_tree_index", Mock(return_value="`parent`"))
+    targets = {
+        (PRACTITIONER, NAME): baseline, (DEPARTMENT, "Dept-1"): lane.department,
+        (SCHEDULE, "existing-schedule"): Doc(doctype=SCHEDULE, flags={}, name="existing-schedule",
+                                               disabled=1, time_slots=[]),
+        (UNIT, "existing-unit"): Doc(doctype=UNIT, flags={}, name="existing-unit", company=COMPANY,
+                                    allow_appointments=0),
+        ("Company", COMPANY): Doc(doctype="Company", flags={}, name=COMPANY, is_group=0),
+    }
+    shapes = {
+        PRACTITIONER: {"practitioner_schedules": ("Table", ATTACHMENT)},
+        ATTACHMENT: {"schedule": ("Link", SCHEDULE), "service_unit": ("Link", UNIT)},
+        UNIT: {"company": ("Link", "Company")},
+        "Company": {"is_group": ("Check", None)},
+        SCHEDULE: {}, DEPARTMENT: {},
+    }
+    for dt, shape in shapes.items():
+        lane.fields.setdefault(dt, {}).update({
+            key: Doc(fieldname=key, fieldtype=kind, options=options, permlevel=0)
+            for key, (kind, options) in shape.items()
+        })
+        lane.levels[dt, "read"] = [0]
+        lane.masks.setdefault(dt, [])
+
+    def meta(dt):
+        fields = lane.fields[dt]
+        return Doc(fields=fields, istable=int(dt == ATTACHMENT), is_virtual=0, get_field=fields.get,
+                   get_table_fields=lambda **_: [df for df in fields.values() if df.fieldtype == "Table"],
+                   get_masked_fields=lambda **_: lane.masks[dt],
+                   get_permlevel_access=lambda access, **_: lane.levels[dt, access])
+
+    get_doc = frappe.get_doc.side_effect
+
+    def load(dt, name=None, **kwargs):
+        if isinstance(dt, dict):
+            return get_doc(dt, name, **kwargs)
+        if (dt, name) not in targets:
+            raise LookupError
+        return targets[dt, name]
+
+    frappe.get_meta.side_effect = meta
+    frappe.get_doc.side_effect = load
+    frappe.get_doc.reset_mock()
+    lane.calls.clear()
+    checks = {name: Mock(return_value=True) for name in (
+        "_staff_permissions_current", "_share_evidence", "_user_permissions_current",
+        "_company_scope_current",
+    )}
+    for name, check in checks.items():
+        monkeypatch.setattr(runtime, name, check)
+    yield Doc(lane=lane, gateway=gateway, connection=connection, cursor=cursor,
+              targets=targets, baseline=baseline, **checks)
+    assert all(call.args[0].startswith("SELECT ") for call in cursor.execute.call_args_list)
+    connection.commit.assert_not_called()
+    connection.rollback.assert_not_called()
+
+
+def corroborate(case, **overrides):
+    link = import_module("clinic_ui.endpoints.staff_practitioner_link")
+    args = dict(actor=ACTOR, sid="session", connection=case.connection, company=COMPANY)
+    return link.require_practitioner_link_current(case.gateway, case.lane.doc, **(args | overrides))
+
+
+@pytest.mark.parametrize("count", [0, 1, 3])
+def test_corroborates_real_preflight_proposal_without_mutation(freshness, count):
+    case = freshness
+    lane = case.lane
+    rows = [Doc(**(vars(lane.row) | {"name": f"row-{i}"})) for i in range(count)]
+    if count == 3:
+        rows[2].schedule = "second-schedule"
+        case.targets[SCHEDULE, "second-schedule"] = Doc(
+            doctype=SCHEDULE, flags={}, name="second-schedule", disabled=1,
+        )
+    lane.doc.practitioner_schedules[:] = rows
+    case.baseline.practitioner_schedules = [copy(row) for row in rows]
+    before = vars(lane.doc).copy(), [vars(row).copy() for row in rows]
+
+    corroborate(case)
+
+    assert (vars(lane.doc), [vars(row) for row in rows]) == before
+    check = case._staff_permissions_current.call_args
+    expected = {PRACTITIONER, DEPARTMENT, GRANT, "Company"}
+    assert set(check.args[3]) == (expected | {SCHEDULE, UNIT} if count else expected)
+    shares = [call.args[2:] for call in case._share_evidence.call_args_list]
+    relevant = case._user_permissions_current.call_args.args[3]
+    assert (PRACTITIONER, NAME) in shares and (DEPARTMENT, "Dept-1") in shares
+    assert GRANT in relevant and "Company" in relevant
+    assert any(call.args[1:] == ((NAME,),) and "WHERE parent = %s LIMIT" in call.args[0]
+               for call in case.cursor.execute.call_args_list)
+    case._company_scope_current.assert_called_once_with(case.cursor, COMPANY)
+    assert not any(key[1] in ("create", "write") for key, _, _ in lane.calls if key[0] in {
+        ATTACHMENT, SCHEDULE, UNIT, "Company",
+    })
+    for dt, name in ((SCHEDULE, "existing-schedule"), (UNIT, "existing-unit"),
+                     (SCHEDULE, "second-schedule")):
+        expected_count = int(bool(count) and (name != "second-schedule" or count == 3))
+        assert lane.frappe.get_doc.call_args_list.count(((dt, name), {"for_update": True})) == expected_count
+        assert shares.count((dt, name)) == expected_count
+    assert sum(key[0] == ATTACHMENT for key, _, _ in lane.calls) == count
+    if count == 0:
+        assert not {ATTACHMENT, SCHEDULE, UNIT} & relevant
+
+
+@pytest.mark.parametrize("field, value", [
+    ("parent", "other"), ("parenttype", "User"), ("parentfield", "other"),
+    ("schedule", None), ("service_unit", " existing-unit"), ("name", ""),
+    ("doctype", UNIT), ("flags", {"ignore_permissions": True}),
+])
+def test_malformed_persisted_attachment_denied(freshness, field, value):
+    setattr(freshness.lane.row, field, value)
+    setattr(freshness.baseline.practitioner_schedules[0], field, value)
+    with pytest.raises(PermissionError):
+        corroborate(freshness)
+
+
+@pytest.mark.parametrize("change", ["truncated", "unresolved", "wrong-name", "other-company",
+                                    "hidden-table", "hidden-link", "hidden-company"])
+def test_denies_inaccessible_or_changed_attachment_evidence(freshness, change):
+    case = freshness
+    lane = case.lane
+    if change == "truncated":
+        lane.doc.practitioner_schedules.clear()
+    elif change == "unresolved":
+        del case.targets[SCHEDULE, "existing-schedule"]
+    elif change == "wrong-name":
+        case.targets[SCHEDULE, "existing-schedule"].name = "other"
+    elif change == "other-company":
+        case.targets[UNIT, "existing-unit"].company = "Other Clinic"
+    else:
+        dt, field = {"hidden-table": (PRACTITIONER, "practitioner_schedules"),
+                     "hidden-link": (ATTACHMENT, "service_unit"),
+                     "hidden-company": (UNIT, "company")}[change]
+        lane.masks[dt].append(Doc(fieldname=field))
+    with pytest.raises(PermissionError):
+        corroborate(case)
+
+
+@pytest.mark.parametrize("dt, access, email", [
+    (PRACTITIONER, "write", None), (PRACTITIONER, "write", EMAIL),
+    (DEPARTMENT, "read", None), (ATTACHMENT, "read", None),
+    (SCHEDULE, "read", None), (UNIT, "read", None),
+    ("Company", "read", None), (GRANT, "create", None),
+])
+def test_native_denial_cannot_be_overridden_by_locked_evidence(freshness, dt, access, email):
+    target = (dt, access, email)
+    freshness.lane.denied.add(target)
+    with pytest.raises(PermissionError):
+        corroborate(freshness)
+    assert target in [key for key, _, _ in freshness.lane.calls]
+
+
+@pytest.mark.parametrize("evidence", ["_staff_permissions_current", "_share_evidence",
+                                     "_user_permissions_current", "_company_scope_current"])
+def test_locked_evidence_can_veto_native_authority(freshness, evidence):
+    check = getattr(freshness, evidence)
+    check.return_value = False
+    with pytest.raises(PermissionError):
+        corroborate(freshness)
+    check.assert_called()
+
+
+@pytest.mark.parametrize("stale", ["actor", "sid", "connection", "transaction"])
+def test_stale_writer_context_denies_before_target_access(freshness, stale):
+    frappe = freshness.lane.frappe
+    if stale in ("actor", "sid"):
+        setattr(frappe.session, "user" if stale == "actor" else "sid", "other")
+    elif stale == "connection":
+        frappe.db._conn = Mock()
+    else:
+        freshness.cursor.fetchone.return_value = ("REPEATABLE-READ", 0, 0)
+    with pytest.raises(PermissionError):
+        corroborate(freshness)
+    frappe.get_doc.assert_not_called()
+
+
+def test_connection_change_during_final_native_check_vetoes(freshness):
+    def switch(target, _):
+        if target == (GRANT, "create", None):
+            freshness.lane.frappe.db._conn = Mock()
+
+    freshness.lane.permission_side_effect = switch
+    with pytest.raises(PermissionError):
+        corroborate(freshness)
+    assert (GRANT, "create", None) in [key for key, _, _ in freshness.lane.calls]
+
+
+def test_raw_parent_tuple_cannot_be_normalized_into_valid_evidence(freshness):
+    cursor = freshness.cursor
+    cursor.fetchall.side_effect = None
+    cursor.fetchall.return_value = [
+        ("row-1", NAME, PRACTITIONER, "Practitioner_Schedules", "existing-schedule", "existing-unit"),
+    ]
+    with pytest.raises(PermissionError):
+        corroborate(freshness)
 
 
 def test_proposes_only_user_id_on_the_exact_locked_instance(lane):

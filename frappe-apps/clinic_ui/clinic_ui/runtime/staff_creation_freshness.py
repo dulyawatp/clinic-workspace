@@ -830,7 +830,7 @@ def _link_options(meta):
     return options
 
 
-def _table_options(meta):
+def _table_options(meta, *, omit_field=None):
     """Direct child tables from native metadata, including computed rows."""
     getter = getattr(meta, "get_table_fields", None)
     if not callable(getter):
@@ -840,6 +840,8 @@ def _table_options(meta):
         raise ValueError("malformed child metadata")
     options = set()
     for field in children:
+        if omit_field is not None and getattr(field, "fieldname", None) == omit_field:
+            continue
         _, target = _field_definition(field)
         if not isinstance(target, str) or not target:
             raise ValueError("malformed child field")
@@ -847,7 +849,7 @@ def _table_options(meta):
     return options
 
 
-def _permission_doctypes(frappe, doctypes):
+def _permission_doctypes(frappe, doctypes, *, omit_table=None):
     """Every User Permission DocType native consults for these documents.
 
     Native checks the exact document and every populated child row, so include
@@ -859,7 +861,8 @@ def _permission_doctypes(frappe, doctypes):
         relevant.add(doctype)
         meta = frappe.get_meta(doctype)
         relevant |= _link_options(meta)
-        for child in _table_options(meta):
+        omit_field = omit_table[1] if omit_table and omit_table[0] == doctype else None
+        for child in _table_options(meta, omit_field=omit_field):
             relevant.add(child)
             relevant |= _link_options(frappe.get_meta(child))
     return relevant
@@ -1063,6 +1066,81 @@ def _schedule_sharing_current(gateway, cursor, actor, targets, *, extra_doctypes
         frappe, (*[doctype for doctype, _ in targets], _SCHEDULE_DOCUMENT, *extra_doctypes),
     )
     return _user_permissions_current(frappe, cursor, actor, relevant)
+
+
+def _link_writer_matches(frappe, connection, actor, sid):
+    return (
+        bool(sid) and connection is not None and frappe.db._conn is connection
+        and (frappe.session.user, frappe.session.sid) == (actor, sid)
+    )
+
+
+def practitioner_link_writer_current(frappe, connection, actor, sid):
+    """Verify the supplied writer is still active; caller owns continuity."""
+    try:
+        if not _link_writer_matches(frappe, connection, actor, sid):
+            return False
+        cursor = connection.cursor()
+        try:
+            _require_repeatable_read_transaction(cursor)
+            return _link_writer_matches(frappe, connection, actor, sid)
+        finally:
+            cursor.close()
+    except AssertionError:
+        raise
+    except Exception:
+        return False
+
+
+def practitioner_link_attachment_rows(connection, practitioner):
+    """Read exact raw attachment tuples without native child normalization."""
+    child = "Practitioner Service Unit Schedule"
+    cursor = connection.cursor()
+    try:
+        index = _tree_index(cursor, child, "parent")
+        cursor.execute(
+            "SELECT name, parent, parenttype, parentfield, schedule, service_unit "
+            f"FROM {_tree_table(child)} FORCE INDEX ({index}) "
+            f"WHERE parent = %s LIMIT {_MAX_PARENT_ROWS + 1} LOCK IN SHARE MODE",
+            (practitioner,),
+        )
+        rows = _fetch_dicts(cursor)
+        if len(rows) > _MAX_PARENT_ROWS:
+            raise ValueError("practitioner attachment range unavailable")
+        return rows
+    finally:
+        cursor.close()
+
+
+def practitioner_link_current(gateway, connection, actor, sid, *, targets, company, attached):
+    """Corroborate scoped native decisions; never grant authority."""
+    frappe = gateway.frappe
+    try:
+        parents = tuple(dict.fromkeys((*[doctype for doctype, _ in targets], "User Permission")))
+        if not _link_writer_matches(frappe, connection, actor, sid) or not _staff_permissions_current(
+            gateway, connection, actor, parents,
+        ):
+            return False
+        cursor = connection.cursor()
+        try:
+            _require_repeatable_read_transaction(cursor)
+            omit = None if attached else ("Healthcare Practitioner", "practitioner_schedules")
+            scopes = {parent: _permission_doctypes(frappe, (parent,), omit_table=omit)
+                      for parent in parents}
+            return (
+                all(_share_evidence(cursor, actor, doctype, name) for doctype, name in targets)
+                and _user_permissions_current(
+                    frappe, cursor, actor, set().union(*scopes.values()), scopes=scopes,
+                )
+                and _company_scope_current(cursor, company)
+                and _link_writer_matches(frappe, connection, actor, sid)
+            )
+        finally:
+            cursor.close()
+    except AssertionError:
+        raise
+    except Exception:
+        return False
 
 
 def _company_scope_current(cursor, company):
