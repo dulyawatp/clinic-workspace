@@ -576,23 +576,36 @@ export function SessionProvider({ children }: { children: ReactNode }) {
             commit(workspaceChooser(latest, role, true));
             return;
           }
-          if (checksHours) reportHoursAuth("confirmed");
-          if (!session.eligibleWorkspaces) return;
-          if (latest.user.roles[0] === role) {
+          if (!session.eligibleWorkspaces || latest.user.roles[0] === role) {
+            if (checksHours) reportHoursAuth("confirmed");
             updateStaffAccess(eligible, latest.staffActions);
             return;
           }
           // The unselected bootstrap confirms identity and eligibility but
           // carries no action discovery when multiple workspaces are assigned.
           // Read the current choice without accepting a new CSRF credential.
-          const scoped = await inspectNativeSession(role).catch(() => undefined);
+          let scoped: SessionDTO | null;
+          try {
+            scoped = await inspectNativeSession(role);
+          } catch (cause) {
+            if (!isCurrent()) return;
+            if (safeError(cause).code === "FORBIDDEN") {
+              generation.current += 1;
+              commit(CHECK_ERROR);
+            } else {
+              if (checksHours) reportHoursAuth("unavailable");
+              updateStaffAccess(eligible, undefined);
+            }
+            return;
+          }
           if (!isCurrent()) return;
-          if (scoped === null || (scoped && !sameNativeSession(session, scoped))) {
+          if (!scoped || !sameNativeSession(session, scoped)) {
             generation.current += 1;
             commit(scoped ? CHECK_ERROR : ANONYMOUS);
             return;
           }
-          updateStaffAccess(scoped?.eligibleWorkspaces ?? eligible, scoped?.staffActions);
+          if (checksHours) reportHoursAuth("confirmed");
+          updateStaffAccess(scoped.eligibleWorkspaces ?? eligible, scoped.staffActions);
         },
         (cause: unknown) => {
           if (!isCurrent()) return;

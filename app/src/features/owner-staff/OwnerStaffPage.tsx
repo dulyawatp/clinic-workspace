@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Link } from "react-router-dom";
 import { ROUTES } from "../../app/routes";
@@ -90,6 +90,7 @@ function StaffWorkspace({ actions, reviewKey }: { actions: readonly StaffAction[
     "checking" | "closing" | "unknown" | "close_unverified" | "applied" | "not_applied" | null
   >(null);
   const recovering = useRef(false);
+  const ownsReview = useRef(false);
   const [receipt, setReceipt] = useState<{
     staff: StaffIdentity;
     update: OwnerStaffRoleUpdate;
@@ -101,6 +102,11 @@ function StaffWorkspace({ actions, reviewKey }: { actions: readonly StaffAction[
     | { kind: "denied" | "expired" | "error" }
   >({ kind: "loading" });
   const { start } = request;
+
+  useLayoutEffect(() => {
+    ownsReview.current = true;
+    return () => { ownsReview.current = false; };
+  }, []);
 
   useEffect(() => {
     if (mayGrant && pendingReview !== null && !editing) reconciliationHeading.current?.focus();
@@ -156,6 +162,8 @@ function StaffWorkspace({ actions, reviewKey }: { actions: readonly StaffAction[
   }
 
   function assignmentOutcome(reviewId: string, outcome: RoleAssignmentResult) {
+    // A replacement workspace owns recovery now. Leave its exact marker intact.
+    if (!ownsReview.current) return;
     if (outcome.kind === "uncertain" || !clearPendingReview(reviewKey, reviewId)) {
       setEditing(null);
       return;
@@ -176,6 +184,7 @@ function StaffWorkspace({ actions, reviewKey }: { actions: readonly StaffAction[
     const status = await (action === "close"
       ? closeUnusedNativeOwnerRoleAssignment(pendingReview)
       : reconcileNativeOwnerRoleAssignment(pendingReview));
+    if (!ownsReview.current) return;
     recovering.current = false;
     if (status === "unknown" || !clearPendingReview(reviewKey, pendingReview)) {
       setReconciliation(action === "close" ? "close_unverified" : "unknown");

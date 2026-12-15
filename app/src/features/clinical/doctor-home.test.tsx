@@ -2,6 +2,7 @@ import { act, fireEvent, screen, waitFor, within } from "@testing-library/react"
 import { http, HttpResponse } from "msw";
 import { Route, Routes } from "react-router-dom";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { RequireSession } from "../../app/guards";
 import { ROUTES } from "../../app/routes";
 import { useSession } from "../../app/SessionProvider";
 import { coreData } from "../../fixtures/data";
@@ -79,9 +80,10 @@ function mockAuthChannel() {
 
 function renderNativeDoctorHome(
   bootstrap: Parameters<typeof http.get>[1] = () => nativeSession("DOC"),
-  { locale = "en", showDefaultList = false }: {
+  { locale = "en", showDefaultList = false, guarded = false }: {
     locale?: "en" | "th";
     showDefaultList?: boolean;
+    guarded?: boolean;
   } = {},
 ) {
   vi.stubEnv("VITE_CLINIC_NATIVE", "1");
@@ -99,7 +101,9 @@ function renderNativeDoctorHome(
     );
   }
   return renderWithFixtures(
-    <LocaleProvider initial={locale}><TestPage /></LocaleProvider>,
+    <LocaleProvider initial={locale}>
+      {guarded ? <RequireSession><TestPage /></RequireSession> : <TestPage />}
+    </LocaleProvider>,
     { path: ROUTES.doctor, sessionMode: "live" },
   );
 }
@@ -702,6 +706,68 @@ it.each(["focus", "visibility"] as const)(
       expect(await card.findByText("No recurring working hours are set.")).toBeVisible();
       expect(bootstrap).toHaveBeenCalledTimes(3);
       expect(fetchHours).toHaveBeenCalledTimes(2);
+    } finally {
+      pending.resolve();
+    }
+  },
+);
+
+it.each(["active", "superseded"] as const)(
+  "keeps doctor hours hidden until negotiated selection is checked (%s selected 403)",
+  async (selection) => {
+    const pending = deferred();
+    const bootstrapWorkspaces: (string | null)[] = [];
+    let phase: "initial" | "revoked" | "replacement" = "initial";
+    vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+    const bootstrap = async ({ request }: { request: Request }) => {
+      const workspace = new URL(request.url).searchParams.get("workspace");
+      bootstrapWorkspaces.push(workspace);
+      if (workspace) {
+        await pending.promise;
+        return new HttpResponse(null, { status: 403 });
+      }
+      const { message } = await nativeSession("DOC").json();
+      message.eligibleWorkspaces = ["DOC", "REC"];
+      if (phase === "revoked") {
+        message.user.roles = [];
+        message.capabilities = {};
+        message.staffActions = [];
+      } else if (phase === "replacement") {
+        message.sessionEpoch = "replacement-epoch";
+      }
+      return HttpResponse.json({ message });
+    };
+    const fetchHours = vi.fn(({ request }: { request: Request }) => HttpResponse.json({
+      message: request.headers.get("X-Clinic-Session-Epoch") === "replacement-epoch" ? { state: "empty" } : READY,
+    }));
+    server.use(http.get(HOURS, fetchHours));
+    renderNativeDoctorHome(bootstrap, { guarded: true });
+    try {
+      expect(await screen.findByText("Consultation 4")).toBeVisible();
+      phase = "revoked";
+      fireEvent.focus(window);
+      await waitFor(() => expect(bootstrapWorkspaces).toEqual([null, null, "DOC"]));
+      expect(hoursCard().getByText("Loading your working hours…")).toBeVisible();
+      expect(screen.queryByTestId("doctor-hours-slot")).not.toBeInTheDocument();
+      expect(fetchHours).toHaveBeenCalledTimes(1);
+      if (selection === "superseded") {
+        phase = "replacement";
+        fireEvent.click(screen.getByRole("button", { name: "Refresh session" }));
+        expect(await screen.findByText("No recurring working hours are set.")).toBeVisible();
+        await act(async () => {
+          pending.resolve();
+          await pending.promise;
+        });
+        expect(hoursCard().getByText("No recurring working hours are set.")).toBeVisible();
+        expect(fetchHours).toHaveBeenCalledTimes(2);
+        expect(bootstrapWorkspaces).toEqual([null, null, "DOC", null]);
+      } else {
+        pending.resolve();
+        expect(await screen.findByRole("button", { name: "Retry session check" })).toBeVisible();
+        expect(screen.queryByTestId("doctor-home")).not.toBeInTheDocument();
+        expect(fetchHours).toHaveBeenCalledTimes(1);
+        expect(bootstrapWorkspaces).toEqual([null, null, "DOC"]);
+      }
     } finally {
       pending.resolve();
     }

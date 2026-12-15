@@ -1,4 +1,4 @@
-import { fireEvent, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, screen, waitFor } from "@testing-library/react";
 import { http, HttpResponse } from "msw";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { RequireSession } from "../../app/guards";
@@ -344,6 +344,82 @@ it("drops previous rows and unresolved review after an epoch-only replacement is
   expect(await find("owner-staff-empty")).toBeVisible();
   expect(query("owner-staff-role-reconcile")).not.toBeInTheDocument();
   expect(writes).toHaveBeenCalledTimes(1);
+});
+
+it.each([
+  ["confirmation", "confirm_role_assignment"],
+  ["reconciliation", "reconcile_role_assignment"],
+  ["close", "close_unused_role_assignment"],
+] as const)("keeps a review recoverable when late %s settles after an unrelated action refresh", async (operation, rpc) => {
+  const reviewId = operation === "confirmation" ? "review-for-old-target" : "a".repeat(64);
+  const marker = 'clinic.ownerStaff.assignmentReview:["same-epoch","actor@example.test"]';
+  if (operation !== "confirmation") sessionStorage.setItem(marker, reviewId);
+  const delayed = vi.fn();
+  const checks = vi.fn();
+  let inspectedOldReview = false;
+  let actions = ["list", "roles"];
+  let settle!: (response: Response) => void;
+  const pending = new Promise<Response>((resolve) => { settle = resolve; });
+  const fetch = globalThis.fetch;
+  vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+    const url = new URL(String(input), "http://localhost:5173");
+    if (url.pathname !== `${staffApi}.${rpc}` || delayed.mock.calls.length) return fetch(input, init);
+    delayed(url, init);
+    return pending;
+  });
+  server.use(
+    http.get(NATIVE_BOOTSTRAP, () => serve("ADM", actions, undefined, ["ADM"])),
+    http.get(`${staffApi}.reconcile_role_assignment`, ({ request }) => {
+      checks(new URL(request.url).searchParams.get("review_id"));
+      return HttpResponse.json({ message: operation === "close" && !inspectedOldReview
+        ? { status: "unknown" }
+        : { status: operation === "close" ? "not_applied" : "applied", reviewId } });
+    }),
+  );
+  mountStaff("ADM");
+  expect(await find("owner-staff-list")).toBeVisible();
+  if (operation === "confirmation") {
+    fireEvent.click(get("owner-staff-edit-roles"));
+    fireEvent.click(await screen.findByRole("checkbox", { name: "Clinic Receptionist" }));
+    fireEvent.click(get("owner-staff-role-review"));
+    fireEvent.click(get("owner-staff-role-save"));
+  } else {
+    fireEvent.click(await find("owner-staff-role-reconcile"));
+    if (operation === "close") {
+      fireEvent.click(await find("owner-staff-role-close-unused"));
+    }
+  }
+  await waitFor(() => expect(delayed).toHaveBeenCalledTimes(1));
+  expect(sessionStorage.getItem(marker)).toBe(reviewId);
+
+  vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+  actions = ["list", "roles", "create"];
+  fireEvent.focus(window);
+  expect(await find("owner-staff-add-form")).toBeVisible();
+  expect(await find("owner-staff-role-reconcile")).toBeEnabled();
+  expect(listRequests).toHaveLength(2);
+
+  await act(async () => {
+    settle(HttpResponse.json({ message: operation === "confirmation" ? {
+      userId: row().userId, afterRoles: ["Clinic Doctor", "Clinic Receptionist"],
+      added: ["Clinic Receptionist"], removed: [], profilePreserved: true,
+    } : { status: operation === "close" ? "not_applied" : "applied", reviewId } }));
+    await pending;
+  });
+  expect(sessionStorage.getItem(marker)).toBe(reviewId);
+  expect(query("owner-staff-role-applied")).not.toBeInTheDocument();
+  expect(query("owner-staff-role-not_applied")).not.toBeInTheDocument();
+  expect(checks).toHaveBeenCalledTimes(operation === "close" ? 1 : 0);
+  expect(listRequests).toHaveLength(2);
+  expect(reviewedTargets).toHaveLength(operation === "confirmation" ? 1 : 0);
+
+  inspectedOldReview = true;
+  fireEvent.click(get("owner-staff-role-reconcile"));
+  expect(await find(operation === "close" ? "owner-staff-role-not_applied" : "owner-staff-role-applied")).toBeVisible();
+  expect(checks).toHaveBeenLastCalledWith(reviewId);
+  expect(sessionStorage.getItem(marker)).toBeNull();
+  expect(delayed).toHaveBeenCalledTimes(1);
+  expect(await find("owner-staff-edit-roles")).toBeEnabled();
 });
 
 it("does not enumerate staff or issue a role review without a directory target", async () => {
