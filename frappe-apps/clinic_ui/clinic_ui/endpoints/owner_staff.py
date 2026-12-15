@@ -240,6 +240,57 @@ def profile_options(gateway, user_id):
     return result
 
 
+def _activation_options(gateway, user_id, enabled):
+    """Review one exact requested state transition without exposing or writing it."""
+    from datetime import datetime
+
+    from clinic_ui.core.text import is_wire_safe_text
+
+    production = production_read.authorize_if_selected(
+        gateway, SUPPORTED_ROLE_CODES, strict_selection=True,
+    )
+    if production is None or type(enabled) is not bool or not is_wire_safe_text(user_id, 140):
+        gateway.deny()
+    settings, view, _ = production
+    result = {}
+
+    def same_session():
+        session = gateway.frappe.session
+        return session.user == view.user and session.sid == view.sid
+
+    def read():
+        if user_id in (view.user, "Administrator", "Guest"):
+            return False
+        company = staff_access.role_actor_company(gateway, view)
+        if company is None or not same_session():
+            return False
+        doc = gateway.frappe.get_doc("User", user_id)
+        if not same_session() or not gateway._staff_activation_target(
+            user_id, view.user, settings.as_role_map(), doc=doc, enabled=enabled,
+        ):
+            return False
+        if not same_session() or not staff_access._activation_fields_read_allowed(gateway, doc, view.user):
+            return False
+        if not same_session() or staff_access.role_actor_company(gateway, view) != company:
+            return False
+        current, modified = doc.enabled, doc.modified
+        if isinstance(modified, datetime):
+            modified = str(modified)
+        if (
+            type(current) is not int or current != int(not enabled)
+            or not is_wire_safe_text(modified, 64)
+            or doc.doctype != "User" or doc.name != user_id or doc.email != user_id
+            or not same_session()
+        ):
+            return False
+        result.update(userId=user_id, enabled=bool(current), version=modified)
+        return True
+
+    if not staff_access.safe_discovery_probe(gateway, read):
+        gateway.deny()
+    return result
+
+
 def update_roles(gateway, body, csrf):
     from clinic_ui.core.text import is_valid_text
 

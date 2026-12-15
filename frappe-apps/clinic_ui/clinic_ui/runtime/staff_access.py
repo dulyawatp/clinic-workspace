@@ -13,6 +13,7 @@ _DIRECTORY_FIELDS = (
     "full_name", "enabled", "user_type", "role_profile_name", "roles",
 )
 _PROFILE_FIELDS = {"first_name", "last_name"}
+_ACTIVATION_FIELDS = {"enabled"}
 CREATE_FIELDS = (
     "email", "first_name", "last_name", "enabled", "user_type",
     "send_welcome_email", "roles",
@@ -158,6 +159,15 @@ def role_actor_allowed(gateway, view):
 
 def profile_fields_read_allowed(gateway, doc, actor):
     """Corroborate exact identity disclosure from an unlocked User ACL snapshot."""
+    return _exact_user_fields_read_allowed(gateway, doc, actor, activation=False)
+
+
+def _activation_fields_read_allowed(gateway, doc, actor):
+    """Corroborate exact status disclosure, not future mutation authority."""
+    return _exact_user_fields_read_allowed(gateway, doc, actor, activation=True)
+
+
+def _exact_user_fields_read_allowed(gateway, doc, actor, *, activation):
     from clinic_ui.runtime.staff_creation_freshness import (
         _acl_projection, _IMPLICIT_ROLES, _role_set, _supports_custom_overlay,
     )
@@ -186,13 +196,15 @@ def profile_fields_read_allowed(gateway, doc, actor):
         if any(row is None or row.get("parent") != "User" for row in rows):
             return False
         acl = _acl_projection(rows, native_roles)
-        if not masked.isdisjoint((*_PROFILE_FIELDS, "email", "modified")):
+        write_fields = _ACTIVATION_FIELDS if activation else _PROFILE_FIELDS
+        read_fields = (*write_fields, "email", "modified")
+        if not masked.isdisjoint(read_fields):
             return False
 
         # Email is also identity evidence: name/email equality must not echo a
         # masked email. Standard modified keeps its exact-document read rule.
         required = {"read": {0}, "write": {0}, "mask": set()}
-        for name in (*_PROFILE_FIELDS, "email", "modified"):
+        for name in read_fields:
             field, observed = meta.get_field(name), current.get_field(name)
             if name == "modified" and field is None and observed is None:
                 continue
@@ -201,11 +213,16 @@ def profile_fields_read_allowed(gateway, doc, actor):
                         or type(definition.permlevel) is not int or definition.permlevel < 0
                         or type(definition.mask) not in (int, bool) or definition.mask not in (0, 1)):
                     return False
+                if name == "enabled" and (
+                    definition.fieldtype != "Check" or definition.options not in (None, "")
+                    or type(definition.read_only) not in (int, bool) or definition.read_only != 1
+                ):
+                    return False
             level = field.permlevel
             if (level, field.mask) != (observed.permlevel, observed.mask):
                 return False
             required["read"].add(level)
-            if name in _PROFILE_FIELDS:
+            if name in write_fields:
                 required["write"].add(level)
             if field.mask:
                 required["mask"].add(level)
@@ -223,6 +240,12 @@ def profile_fields_read_allowed(gateway, doc, actor):
             if (not isinstance(native, (list, tuple, set))
                     or any(type(level) is not int or level < 0 for level in native)
                     or not levels.issubset(native) or not levels.issubset(available[permission])):
+                return False
+            # Desk unlocks the read-only Check for elevated User write, not
+            # necessarily at the roles field's level. Require matching evidence.
+            if activation and permission == "write" and not any(
+                level > 0 and level in available["write"] for level in native
+            ):
                 return False
         return True
     except Exception:

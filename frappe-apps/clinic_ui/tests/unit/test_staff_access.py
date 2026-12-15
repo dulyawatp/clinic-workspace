@@ -3310,6 +3310,174 @@ def test_generic_activation_denies_before_reads_even_for_eligible_target(profile
     assert events == []
 
 
+@pytest.fixture
+def activation_read(profile_read):
+    value, _, _, _ = profile_read
+    f = value.frappe
+    meta, current = f.meta["User"], f.profile_current_meta
+    meta.fields["enabled"] = SimpleNamespace(
+        fieldname="enabled", fieldtype="Check", options=None, permlevel=0, mask=0, read_only=1,
+    )
+    current.fields["enabled"] = deepcopy(meta.fields["enabled"])
+    return profile_read
+
+
+@pytest.mark.parametrize("stored, level, owner_only, owns_target, elevated", [
+    (0, 1, False, False, True),
+    (1, 2, False, False, True),
+    (0, 2, True, True, True),
+    (1, 2, True, False, False),
+    (1, 0, False, False, False),
+])
+def test_activation_options_requires_applicable_elevated_write(
+    activation_read, stored, level, owner_only, owns_target, elevated,
+):
+    value, target, record, events = activation_read
+    f = value.frappe
+    meta, current = f.meta["User"], f.profile_current_meta
+    record["enabled"] = stored
+    if owns_target:
+        record["owner"] = f.session.user
+    if level:
+        current.permissions.append(dict(
+            current.permissions[0], permlevel=level, if_owner=int(owner_only), write=1,
+        ))
+        meta.access[("write", None)] = (0, level)
+    # Names are outside this read: missing/masked fields and malformed values
+    # must not introduce a name-edit prerequisite.
+    meta.fields.pop("first_name")
+    meta.masked.add("last_name")
+    record["first_name"] = None
+    assert not staff_allowed(value, "list", fields=DIRECTORY_FIELDS)
+    assert not staff_allowed(value, "activation", target=target, fields=("enabled",))
+    assert not staff_allowed(value, "edit", target=target, fields=("first_name", "last_name"))
+    assert ("Has Role", "write", None, "User") not in f.permission_rows
+    if elevated:
+        assert owner_staff._activation_options(value, target, not bool(stored)) == {
+            "userId": target, "enabled": bool(stored), "version": "target-v1",
+        }
+    else:
+        with pytest.raises(PermissionError):
+            owner_staff._activation_options(value, target, not bool(stored))
+    assert record["enabled"] == stored
+    assert len(f.profile_documents) == 1
+    assert f.profile_user_checks == [("read", True), ("write", True)]
+    assert f.profile_meta_publications == []
+    assert f.profile_meta_snapshots == [current]
+    assert events == []
+
+
+@pytest.mark.parametrize("issue", [
+    "enabled read", "enabled write", "enabled fresh write", "enabled mask", "fresh mask",
+    "email mask", "modified read", "modified mask", "stale field", "stale type",
+    "editable Check", "Check options", "missing field", "stale roles", "stale meta",
+    "unrelated role", "native level mismatch", "protected", "alias", "missing",
+    "malformed state", "missing state", "malformed version", "no-op", "bad desired",
+    "bad ID", "self", "protected ID", "company drift", "sid drift", "actor drift",
+    "actor disabled", "workspace", "document write", "share only",
+])
+def test_activation_options_denies_without_disclosure(activation_read, issue):
+    value, target, record, events = activation_read
+    f = value.frappe
+    meta, current = f.meta["User"], f.profile_current_meta
+    elevated = dict(current.permissions[0], permlevel=2, write=1)
+    current.permissions.append(elevated)
+    meta.access[("write", None)] = (0, 2)
+    desired = False
+    if issue in {"enabled read", "enabled write", "enabled fresh write"}:
+        meta.fields["enabled"].permlevel = current.fields["enabled"].permlevel = 3
+        current.permissions.append(dict(
+            elevated, permlevel=3, read=1, write=int(issue != "enabled fresh write"),
+        ))
+        if issue != "enabled read":
+            meta.access[("read", None)] = (0, 1, 3)
+        if issue != "enabled write":
+            meta.access[("write", None)] += (3,)
+    elif issue in {"enabled mask", "email mask", "modified mask"}:
+        meta.masked.add(issue.split()[0])
+    elif issue == "fresh mask":
+        current.fields["enabled"].mask = 1
+    elif issue == "modified read":
+        definition = SimpleNamespace(fieldname="modified", permlevel=3, mask=0)
+        meta.fields["modified"], current.fields["modified"] = definition, deepcopy(definition)
+    elif issue == "stale field":
+        current.fields["enabled"].permlevel = 1
+    elif issue == "stale type":
+        current.fields["enabled"].fieldtype = "Data"
+    elif issue == "editable Check":
+        meta.fields["enabled"].read_only = current.fields["enabled"].read_only = 0
+    elif issue == "Check options":
+        meta.fields["enabled"].options = current.fields["enabled"].options = "1"
+    elif issue == "missing field":
+        current.fields.pop("enabled")
+    elif issue == "stale roles":
+        f.role_rows[f.session.user].append("Uncached Role")
+    elif issue == "stale meta":
+        f.profile_current_meta = meta
+    elif issue == "unrelated role":
+        elevated["role"] = "Other Role"
+    elif issue == "native level mismatch":
+        meta.access[("write", None)] = (0, 3)
+    elif issue == "protected":
+        record["roles"].append(SimpleNamespace(role="Owner"))
+    elif issue == "alias":
+        record["name"] = target.upper()
+    elif issue == "missing":
+        f.documents.pop(("User", target))
+    elif issue == "malformed state":
+        record["enabled"] = True
+    elif issue == "missing state":
+        record.pop("enabled")
+    elif issue == "malformed version":
+        record["modified"] = None
+    elif issue == "no-op":
+        desired = True
+    elif issue == "bad desired":
+        desired = 0
+    elif issue == "bad ID":
+        target = " " + target
+    elif issue == "self":
+        target = f.session.user
+    elif issue == "protected ID":
+        target = "Administrator"
+    elif issue in {"company drift", "sid drift", "actor drift", "actor disabled"}:
+        check = meta.get_permlevel_access
+
+        def permlevel_access(permission_type="read", parenttype=None, user=None):
+            levels = check(permission_type, parenttype=parenttype, user=user)
+            if permission_type == "write":
+                if issue == "company drift":
+                    f.db.count = lambda doctype, filters: 2
+                elif issue == "sid drift":
+                    f.session.sid = "replacement-session"
+                elif issue == "actor drift":
+                    f.session.user = "replacement@example.test"
+                else:
+                    f.accounts[f.session.user]["enabled"] = 0
+            return levels
+
+        meta.get_permlevel_access = permlevel_access
+    elif issue == "workspace":
+        f.local.request.headers.pop("X-Clinic-Workspace")
+    elif issue == "document write":
+        f.permission_rows.remove(("User", "write", target, None))
+    elif issue == "share only":
+        f.profile_share_only = True
+        f.local.flags = SimpleNamespace(has_permission_check_logs=[])
+
+    with pytest.raises(PermissionError) as denied:
+        owner_staff._activation_options(value, target, desired)
+    assert denied.value.args == ("Not permitted",)
+    if issue in {"bad ID", "bad desired", "self", "protected ID", "workspace"}:
+        assert not f.profile_documents
+    if issue == "share only":
+        assert f.profile_user_checks == [("read", True)]
+        assert f.local.flags.has_permission_check_logs == []
+        assert "_server_messages" not in f.local.response
+    assert not f.profile_meta_publications
+    assert events == []
+
+
 @pytest.mark.parametrize("surname", ["Surname", None])
 def test_profile_options_exact_projection_without_list_or_role_write(profile_read, surname):
     value, target, record, events = profile_read
@@ -4008,6 +4176,8 @@ def test_profile_options_stays_internal(profile_read, monkeypatch):
     rpc = importlib.import_module("clinic_ui.api.owner_staff")
     assert not hasattr(rpc, "profile_options")
     assert not hasattr(rpc, "staff_profile_edit_current")
+    assert not hasattr(rpc, "_activation_options")
+    assert not hasattr(rpc, "activation_options")
     assert "profile_options" not in whitelisted
     assert "staff_profile_edit_current" not in whitelisted
     assert "role_options" in whitelisted
