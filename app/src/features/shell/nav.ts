@@ -499,10 +499,11 @@ function navRank(roleList: readonly RoleCode[], id: string): number {
 export function navFor(
   roles: readonly RoleCode[],
   caps: CapabilityMap,
-  mode?: SessionDTO["mode"],
+  session?: SessionDTO | null,
 ): NavItem[] {
   const roleList = Array.isArray(roles) ? roles : [];
-  const destinations = canViewOwnerStaff(mode, roleList, caps)
+  const showStaff = session && canViewOwnerStaff(session);
+  const destinations = showStaff
     ? [...NAV_MANIFEST, OWNER_STAFF_NAV]
     : NAV_MANIFEST;
   return destinations.filter((item) => {
@@ -520,5 +521,7 @@ export function navFor(
       // (Infinity − Infinity = NaN, which is falsy), keeps manifest order.
       return rank || a.index - b.index;
     })
-    .map(({ item }) => item);
+    .map(({ item }) => item.id === "admin-users" && showStaff
+      ? { ...item, labelKey: "nav.adminAccountSetup" }
+      : item);
 }

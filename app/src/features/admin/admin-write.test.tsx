@@ -81,7 +81,8 @@ it("creates one user with a caller-supplied password and no acknowledgement", as
   });
   await screen.findByTestId("admin-users");
 
-  await user.click(screen.getByRole("button", { name: "สร้างผู้ใช้" }));
+  // ADM-02's static wrapper renders before the live capability bootstrap.
+  await user.click(await screen.findByRole("button", { name: "สร้างผู้ใช้" }));
   await user.type(screen.getByLabelText("อีเมล"), "sit.pha@example.invalid");
   await user.type(screen.getByLabelText("ชื่อเต็ม"), "SIT Pharmacist");
   await user.type(screen.getByLabelText("รหัสผ่าน"), "caller-supplied-secret");

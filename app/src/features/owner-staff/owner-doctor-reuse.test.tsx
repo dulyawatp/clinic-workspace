@@ -1,6 +1,6 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { http, HttpResponse } from "msw";
-import { expect, it, vi } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 import { LocaleProvider } from "../../i18n/LocaleProvider";
 import { server } from "../../test/msw/server";
 import { AddDoctor } from "./AddDoctor";
@@ -33,6 +33,24 @@ const available = {
   schedules: [{ name: schedule }], serviceUnits: [{ name: unit }],
 };
 
+// Keep Finish strictly offline. The bulk suite has occasionally let this
+// relative write bypass the network interceptor and reach localhost instead.
+// Reads still use MSW; inspect the real write's fetch arguments and body here.
+function serveFinish(respond: (request: Request) => Response | Promise<Response>) {
+  const fetch = globalThis.fetch;
+  vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+    const url = new URL(String(input), api);
+    if (url.href !== `${finishApi}.finish`) return fetch(input, init);
+    const request = new Request(url, init);
+    expect(request.method).toBe("POST");
+    expect(request.headers.get("X-Frappe-CSRF-Token")).toBe("test-csrf");
+    expect(request.credentials).toBe("same-origin");
+    return respond(request);
+  });
+}
+
+afterEach(() => vi.restoreAllMocks());
+
 async function pickSchedule() {
   fireEvent.click(await find("owner-doctor-reuse-start"));
   const scheduleInput = get("owner-doctor-reuse-schedule");
@@ -57,7 +75,7 @@ async function openDoctor() {
     http.get(`${api}.owner_doctor_hours.lookup`, () => new HttpResponse(null, { status: 404 })),
   );
   const onFinished = vi.fn();
-  render(<LocaleProvider initial="en"><AddDoctor onFinished={onFinished} /></LocaleProvider>);
+  render(<LocaleProvider initial="en"><AddDoctor mayDraft maySchedule onFinished={onFinished} /></LocaleProvider>);
   fireEvent.click(await find("owner-doctor-start"));
   fireEvent.change(get("owner-doctor-existing"), { target: { value: practitioner } });
   fireEvent.click(get("owner-doctor-continue"));
@@ -80,15 +98,15 @@ it("requires both deliberate choices and reviews preserved native hours before s
         message: { ...review, mode: "reuse", slots: nativeSlots, ...(renewed && { slotDigest: "b".repeat(64) }) },
       });
     }),
-    http.post(`${finishApi}.finish`, async ({ request }) => {
-      write(await request.json());
-      return write.mock.calls.length === 1
-        ? HttpResponse.json({ message: { code: "STALE_VERSION" } }, { status: 409 })
-        : HttpResponse.json({
-          message: { practitioner, userId: "ari@example.test", schedule, serviceUnit: unit, slots: nativeSlots, enabled: true },
-        });
-    }),
   );
+  serveFinish(async (request) => {
+    write(await request.json());
+    return write.mock.calls.length === 1
+      ? HttpResponse.json({ message: { code: "STALE_VERSION" } }, { status: 409 })
+      : HttpResponse.json({
+        message: { practitioner, userId: "ari@example.test", schedule, serviceUnit: unit, slots: nativeSlots, enabled: true },
+      });
+  });
   const onFinished = await openDoctor();
   const reviewButton = await pickSchedule();
   expect(read).not.toHaveBeenCalled();
@@ -169,11 +187,11 @@ it("keeps uncertain reuse Finish locked across close and reopen even when schedu
       read();
       return HttpResponse.json({ message: { ...review, mode: "reuse", slots: nativeSlots } });
     }),
-    http.post(`${finishApi}.finish`, () => {
-      write();
-      return HttpResponse.error();
-    }),
   );
+  serveFinish(() => {
+    write();
+    throw new TypeError("Simulated lost Finish response");
+  });
   const onFinished = await openDoctor();
   fireEvent.click(await pickSchedule());
   expect(await find("owner-doctor-reuse-warning")).toBeVisible();
@@ -211,11 +229,11 @@ it("keeps the private review and payload unchanged when opening a saved private 
       reuseOptions();
       return HttpResponse.json({ message: available });
     }),
-    http.post(`${finishApi}.finish`, async ({ request }) => {
-      write(await request.json());
-      return new HttpResponse(null, { status: 422 });
-    }),
   );
+  serveFinish(async (request) => {
+    write(await request.json());
+    return new HttpResponse(null, { status: 422 });
+  });
   await openDoctor();
   expect(await find("owner-doctor-reviewed-hours")).toBeVisible();
   expect(query("owner-doctor-reuse-start")).not.toBeInTheDocument();

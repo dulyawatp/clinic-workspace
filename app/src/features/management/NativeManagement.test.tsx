@@ -5,6 +5,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { RequireSession } from "../../app/guards";
 import { ROUTES } from "../../app/routes";
 import type { CapabilityMap } from "../../domain/capability";
+import type { StaffAction } from "../../domain/session";
 import { LOCALE_KEY } from "../../i18n/locale-storage";
 import { server } from "../../test/msw/server";
 import { NATIVE_BOOTSTRAP, nativeSession } from "../../test/network-spy";
@@ -25,8 +26,8 @@ afterEach(() => {
   localStorage.removeItem(LOCALE_KEY);
 });
 
-function open(page: ReactElement, path: string, caps: CapabilityMap) {
-  server.use(http.get(NATIVE_BOOTSTRAP, () => nativeSession("MGR", caps)));
+function open(page: ReactElement, path: string, caps: CapabilityMap, staffActions?: StaffAction[]) {
+  server.use(http.get(NATIVE_BOOTSTRAP, () => nativeSession("MGR", caps, staffActions)));
   const fetchSpy = vi.spyOn(globalThis, "fetch");
   renderWithFixtures(<RequireSession>{page}</RequireSession>, {
     path,
@@ -49,7 +50,7 @@ function expectNoSampleReport() {
 }
 
 it.each(["read_only", "enabled"] as const)(
-  "native MGR-01 replaces sample figures and preserves existing Owner staff gate (%s)",
+  "native MGR-01 replaces sample figures and ignores the legacy Owner marker (%s)",
   async (state) => {
     const expectNoRequests = open(<ManagementHomePage />, ROUTES.management, {
       "read.report": "enabled",
@@ -68,14 +69,21 @@ it.each(["read_only", "enabled"] as const)(
     expect(
       screen.getByRole("link", { name: "Balances & ledger" }),
     ).toHaveAttribute("href", ROUTES.pharmacyBalances);
-    const staff = screen.queryByRole("link", { name: "Staff & roles" });
-    if (state === "enabled")
-      expect(staff).toHaveAttribute("href", ROUTES.ownerStaff);
-    else expect(staff).not.toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: "Staff & roles" })).not.toBeInTheDocument();
     expectNoSampleReport();
     expectNoRequests();
   },
 );
+
+it("links the shared staff route from MGR-01 when a staff action is advertised", async () => {
+  // Invalid appointment filters keep this test focused on navigation and
+  // prevent the independent appointment report from sending a request.
+  const expectNoRequests = open(
+    <ManagementHomePage />, `${ROUTES.management}?period=invalid`, {}, ["create"],
+  );
+  expect(await screen.findByRole("link", { name: "Staff & roles" })).toHaveAttribute("href", ROUTES.ownerStaff);
+  expectNoRequests();
+});
 
 it("native MGR-02 does not offer report rows or export even on the former exports tab", async () => {
   const expectNoRequests = open(

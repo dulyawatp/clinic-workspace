@@ -139,19 +139,26 @@ function renderShell({
 }
 
 describe("shell navigation contract", () => {
-  it("gates Owner staff navigation to eligible single-role native live sessions", () => {
+  it("gates staff navigation to a selected native live session with recognized actions", () => {
     vi.stubEnv("VITE_CLINIC_NATIVE", "1");
     const enabled: CapabilityMap = { "write.owner.staff": "enabled" };
-    const hasStaff = (roles: RoleCode[], caps: CapabilityMap, mode: "live" | "fixture") =>
-      navFor(roles, caps, mode).some((item) => item.id === "owner-staff");
-    expect(hasStaff(["MGR"], enabled, "live")).toBe(true);
-    expect(hasStaff(["MGR"], enabled, "fixture")).toBe(false);
-    expect(hasStaff(["MGR"], {}, "live")).toBe(false);
-    expect(hasStaff(["MGR"], { "write.owner.staff": "denied" }, "live")).toBe(false);
-    expect(hasStaff(["ADM"], enabled, "live")).toBe(false);
-    expect(hasStaff(["MGR", "ADM"], enabled, "live")).toBe(false);
+    const hasStaff = (roles: RoleCode[], mode: "live" | "fixture", advertised = true, selected = true) =>
+      navFor(roles, enabled, {
+        mode, sessionEpoch: "epoch",
+        user: { id: "actor", displayName: "Actor", roles },
+        capabilities: enabled,
+        eligibleWorkspaces: selected ? ["MGR", "ADM"] : undefined,
+        staffActions: advertised ? ["list"] : [],
+      }).some((item) => item.id === "owner-staff");
+    expect(hasStaff(["MGR"], "live")).toBe(true);
+    expect(hasStaff(["ADM"], "live")).toBe(true);
+    expect(hasStaff(["MGR"], "fixture")).toBe(false);
+    expect(hasStaff(["MGR"], "live", false)).toBe(false);
+    expect(hasStaff(["MGR"], "live", true, false)).toBe(false);
+    expect(hasStaff([], "live")).toBe(false);
+    expect(hasStaff(["MGR", "ADM"], "live")).toBe(false);
     vi.stubEnv("VITE_CLINIC_NATIVE", "0");
-    expect(hasStaff(["MGR"], enabled, "live")).toBe(false);
+    expect(hasStaff(["MGR"], "live")).toBe(false);
     vi.unstubAllEnvs();
   });
   it("resolves only canonical route keys", () => {

@@ -1,5 +1,8 @@
 import type { CapabilityMap, RoleCode } from "./capability";
 
+export const STAFF_ACTIONS = ["list", "create", "roles", "practitioner", "schedule"] as const;
+export type StaffAction = (typeof STAFF_ACTIONS)[number];
+
 /**
  * Session shape shared with `GET /api/session`, plus explicitly negotiated
  * native bootstrap extensions.
@@ -19,6 +22,8 @@ export interface SessionDTO {
   eligibleWorkspaces?: RoleCode[];
   /** Set only by the native bootstrap mapper. */
   paymentSettlement?: "full_balance_v1";
+  /** Advertised availability only. Each native endpoint rechecks authority. */
+  staffActions?: readonly StaffAction[];
 }
 
 const ROLE_CODES: ReadonlySet<string> = new Set([
@@ -45,7 +50,7 @@ export function isRoleList(value: unknown): value is RoleCode[] {
 /**
  * Validate the shared session fields. Native extensions are mapped separately.
  */
-export function isSessionDTO(value: unknown): value is Omit<SessionDTO, "paymentSettlement"> {
+export function isSessionDTO(value: unknown): value is Omit<SessionDTO, "paymentSettlement" | "staffActions"> {
   if (!isRecord(value) || !isRecord(value.user)) {
     return false;
   }

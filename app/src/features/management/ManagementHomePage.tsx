@@ -51,9 +51,7 @@ function NativeManagementHome() {
   const { get } = useCapabilities();
   const canEdit = get("write.purchase_order.edit") === "enabled";
   const canSubmit = get("write.purchase_order.submit") === "enabled";
-  const showStaff =
-    session &&
-    canViewOwnerStaff(session.mode, session.user.roles, session.capabilities);
+  const showStaff = session && canViewOwnerStaff(session);
 
   return (
     <div data-surface="MGR-01" data-testid="management-page">

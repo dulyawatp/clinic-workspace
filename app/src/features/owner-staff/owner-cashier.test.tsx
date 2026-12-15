@@ -9,8 +9,8 @@ import { OwnerStaffRoute } from "./OwnerStaffPage";
 vi.mock("../../app/SessionProvider", () => ({
   useSession: () => ({
     session: {
-      mode: "live", sessionEpoch: "cashier-test", user: { roles: ["MGR"] },
-      capabilities: { "write.owner.staff": "enabled" },
+      mode: "live", sessionEpoch: "cashier-test", user: { id: "cashier-actor", roles: ["MGR"] },
+      capabilities: {}, eligibleWorkspaces: ["MGR"], staffActions: ["list", "create"],
     },
   }),
 }));

@@ -5,11 +5,11 @@ import { ROUTES } from "../../app/routes";
 import { useSession } from "../../app/SessionProvider";
 import { Badge, Button, Card, PageHeader } from "../../design/components";
 import { fromWire } from "../../domain/errors";
+import { STAFF_ACTIONS, type StaffAction } from "../../domain/session";
 import {
   canCloseUnusedOwnerReview,
   closeUnusedNativeOwnerRoleAssignment,
   listNativeOwnerStaff,
-  OWNER_ROLE_ASSIGNMENT_CAPABILITY,
   OWNER_STAFF_PAGE_SIZE,
   type OwnerStaffPageData,
   type OwnerStaffRoleUpdate,
@@ -37,20 +37,20 @@ const reasonKeys: ReadonlyMap<string, string> = new Map([
 type StaffIdentity = { userId: string; displayName: string };
 const assignmentReviewKey = "clinic.ownerStaff.assignmentReview";
 
-function readPendingReview(): string | null {
+function readPendingReview(key: string): string | null {
   try {
-    return sessionStorage.getItem(assignmentReviewKey);
+    return sessionStorage.getItem(key);
   } catch {
     return null; // Confirmation independently requires a durable marker.
   }
 }
 
-function clearPendingReview(reviewId: string) {
+function clearPendingReview(key: string, reviewId: string) {
   try {
-    const stored = sessionStorage.getItem(assignmentReviewKey);
+    const stored = sessionStorage.getItem(key);
     if (stored === null) return true;
     if (stored !== reviewId) return false;
-    sessionStorage.removeItem(assignmentReviewKey);
+    sessionStorage.removeItem(key);
     return true;
   } catch {
     return false;
@@ -75,8 +75,13 @@ function StaffDenied() {
   );
 }
 
-function StaffDirectory() {
+function StaffWorkspace({ actions, reviewKey }: { actions: readonly StaffAction[]; reviewKey: string }) {
   const { t } = useTranslation();
+  const mayList = actions.includes("list");
+  const mayCreate = actions.includes("create");
+  const mayGrant = actions.includes("roles");
+  const mayDraft = actions.includes("practitioner");
+  const maySchedule = actions.includes("schedule");
   const pageLabel = useRef<HTMLParagraphElement>(null);
   const editTrigger = useRef<HTMLButtonElement | null>(null);
   const reconciliationHeading = useRef<HTMLHeadingElement>(null);
@@ -84,7 +89,7 @@ function StaffDirectory() {
   const [invitationUser, setInvitationUser] = useState<string | null>(null);
   const [sendingInvitation, setSendingInvitation] = useState(false);
   const [editing, setEditing] = useState<StaffIdentity | null>(null);
-  const [pendingReview, setPendingReview] = useState(readPendingReview);
+  const [pendingReview, setPendingReview] = useState(() => mayGrant ? readPendingReview(reviewKey) : null);
   const [reconciliation, setReconciliation] = useState<
     "checking" | "closing" | "unknown" | "close_unverified" | "applied" | "not_applied" | null
   >(null);
@@ -100,14 +105,13 @@ function StaffDirectory() {
     | { kind: "denied" | "expired" | "error" }
   >({ kind: "loading" });
   const { start } = request;
-  const mayGrant = result.kind === "ready" &&
-    result.page.capabilities?.[OWNER_ROLE_ASSIGNMENT_CAPABILITY] === "enabled";
 
   useEffect(() => {
     if (mayGrant && pendingReview !== null && !editing) reconciliationHeading.current?.focus();
   }, [mayGrant, pendingReview, editing]);
 
   useEffect(() => {
+    if (!mayList) return;
     const controller = new AbortController();
     void listNativeOwnerStaff(request.start, controller.signal).then(
       (page) => {
@@ -126,30 +130,14 @@ function StaffDirectory() {
       },
     );
     return () => controller.abort();
-  }, [request]);
+  }, [mayList, request]);
 
   function loadAt(nextStart: number) {
+    if (!mayList) return;
     setInvitationUser(null);
     setSendingInvitation(false);
     setResult({ kind: "loading" });
     setRequest({ start: nextStart });
-  }
-
-  if (result.kind === "denied") return <StaffDenied />;
-  if (result.kind === "expired") {
-    return (
-      <div data-testid="owner-staff-expired">
-        <StatePanel kind="error" title={t("errors.AUTH_EXPIRED")} />
-        <p>
-          <Link
-            className="pc-button pc-button--secondary"
-            to={`${ROUTES.login}?reason=expired`}
-          >
-            {t("page.signin.title")}
-          </Link>
-        </p>
-      </div>
-    );
   }
 
   const page = result.kind === "ready" ? result.page : null;
@@ -164,8 +152,8 @@ function StaffDirectory() {
     try {
       // Keep only the actor-bound receipt, never target/version/roles or a
       // payload that could be replayed. Persist before sending the POST.
-      if (sessionStorage.getItem(assignmentReviewKey) !== null) return false;
-      sessionStorage.setItem(assignmentReviewKey, reviewId);
+      if (sessionStorage.getItem(reviewKey) !== null) return false;
+      sessionStorage.setItem(reviewKey, reviewId);
     } catch {
       return false;
     }
@@ -174,7 +162,7 @@ function StaffDirectory() {
   }
 
   function assignmentOutcome(reviewId: string, outcome: RoleAssignmentResult) {
-    if (outcome.kind === "uncertain" || !clearPendingReview(reviewId)) {
+    if (outcome.kind === "uncertain" || !clearPendingReview(reviewKey, reviewId)) {
       setEditing(null);
       return;
     }
@@ -187,7 +175,7 @@ function StaffDirectory() {
   }
 
   async function recoverAssignment(action: "check" | "close") {
-    if (!mayGrant || !pendingReview || recovering.current || readPendingReview() !== pendingReview) return;
+    if (!mayGrant || !pendingReview || recovering.current || readPendingReview(reviewKey) !== pendingReview) return;
     if (action === "close" && reconciliation !== "unknown") return;
     recovering.current = true;
     setReconciliation(action === "close" ? "closing" : "checking");
@@ -195,7 +183,7 @@ function StaffDirectory() {
       ? closeUnusedNativeOwnerRoleAssignment(pendingReview)
       : reconcileNativeOwnerRoleAssignment(pendingReview));
     recovering.current = false;
-    if (status === "unknown" || !clearPendingReview(pendingReview)) {
+    if (status === "unknown" || !clearPendingReview(reviewKey, pendingReview)) {
       setReconciliation(action === "close" ? "close_unverified" : "unknown");
       return;
     }
@@ -204,11 +192,15 @@ function StaffDirectory() {
     loadAt(start);
   }
 
-  return (
-    <Card title={t("ownerStaff.directory")} flush>
-      <AddStaff onReload={() => loadAt(start)} />
-      <AddCashier onReload={() => loadAt(0)} />
-      <nav
+  const accounts = (mayCreate || mayList || mayGrant) ? (
+    <Card title={t(mayList ? "ownerStaff.directory" : "ownerStaff.accounts")} flush>
+      {mayCreate && (
+        <>
+          <AddStaff onReload={mayList ? () => loadAt(start) : undefined} showUnavailable={!mayList} />
+          <AddCashier onReload={mayList ? () => loadAt(0) : undefined} />
+        </>
+      )}
+      {mayList && result.kind !== "denied" && result.kind !== "expired" && <nav
         className="owner-staff-pager"
         aria-label={t("ownerStaff.pagination")}
       >
@@ -250,7 +242,7 @@ function StaffDirectory() {
             {t("ownerStaff.next")}
           </Button>
         </div>
-      </nav>
+      </nav>}
 
       {editing && mayGrant && (
         <StaffRoleEditor
@@ -311,7 +303,17 @@ function StaffDirectory() {
       )}
       {receipt && <StaffRoleReceipt staff={receipt.staff} update={receipt.update} />}
 
-      {page && page.staff.length > 0 ? (
+      {!mayList && mayGrant && pendingReview === null && (
+        <p className="owner-staff-state pc-note">{t("ownerStaff.targetUnavailable")}</p>
+      )}
+      {mayList && (result.kind === "denied" ? <StaffDenied /> : result.kind === "expired" ? (
+        <div className="owner-staff-state" data-testid="owner-staff-expired">
+          <StatePanel kind="error" title={t("errors.AUTH_EXPIRED")} />
+          <Link className="pc-button pc-button--secondary" to={`${ROUTES.login}?reason=expired`}>
+            {t("page.signin.title")}
+          </Link>
+        </div>
+      ) : page && page.staff.length > 0 ? (
         <ul className="owner-staff-list" data-testid="owner-staff-list">
           {page.staff.map((staff) => {
             const accountStatus = staff.enabled
@@ -321,8 +323,9 @@ function StaffDirectory() {
               .map((role) => t(`role.${role.toLowerCase()}.short`))
               .join(", ");
             const editable = staff.editable && staff.protectedReason === null;
-            // `editable` describes the legacy replacement editor; this
-            // read-only entry point independently checks additive eligibility.
+            // Neither legacy `editable` nor the directory response's legacy
+            // capability proves that a reviewed grant is available. The
+            // explicit target preview is the authority for this editor.
             const canCheckEligibility = mayGrant && staff.enabled &&
               staff.protectedReason !== "self" && staff.protectedReason !== "protected_identity";
             const canReview = canCheckEligibility && pendingReview === null;
@@ -370,13 +373,13 @@ function StaffDirectory() {
                         <div className="owner-staff-edit-trigger">
                           <Button
                             aria-label={t("ownerStaff.editRolesFor", { name: staff.displayName })}
-                             aria-disabled={editing?.userId === staff.userId}
+                            aria-disabled={editing?.userId === staff.userId}
                             data-testid="owner-staff-edit-roles"
                             onClick={(event) => {
-                               if (editing?.userId === staff.userId) return;
-                               editTrigger.current = event.currentTarget;
-                               setReceipt(null);
-                               setReconciliation(null);
+                              if (editing?.userId === staff.userId) return;
+                              editTrigger.current = event.currentTarget;
+                              setReceipt(null);
+                              setReconciliation(null);
                               setEditing(staff);
                             }}
                           >
@@ -440,18 +443,26 @@ function StaffDirectory() {
             />
           )}
         </div>
-      )}
+      ))}
     </Card>
+  ) : null;
+
+  return (
+    <>
+      {(mayDraft || maySchedule) && (
+        <AddDoctor mayDraft={mayDraft} maySchedule={maySchedule} onFinished={() => loadAt(0)} />
+      )}
+      {accounts}
+    </>
   );
 }
 
 export function OwnerStaffRoute() {
   const { t } = useTranslation();
   const { session } = useSession();
-  const [directoryRevision, setDirectoryRevision] = useState(0);
-  const allowed =
-    session &&
-    canViewOwnerStaff(session.mode, session.user.roles, session.capabilities);
+  const allowed = session && canViewOwnerStaff(session);
+  const actions = STAFF_ACTIONS.filter((action) => session?.staffActions?.includes(action));
+  const actorSession = JSON.stringify([session?.sessionEpoch, session?.user.id]);
 
   return (
     <div data-testid="owner-staff">
@@ -460,15 +471,11 @@ export function OwnerStaffRoute() {
         subtitle={allowed ? t("ownerStaff.description") : undefined}
       />
       <div className="pc-page__body">
-        {allowed ? (
-          <>
-            <AddDoctor
-              key={session.sessionEpoch}
-              onFinished={() => setDirectoryRevision((revision) => revision + 1)}
-            />
-            <StaffDirectory key={`${session.sessionEpoch}:${directoryRevision}`} />
-          </>
-        ) : <StaffDenied />}
+        {allowed ? <StaffWorkspace
+          key={JSON.stringify([actorSession, session.user.roles[0], actions])}
+          actions={actions}
+          reviewKey={`${assignmentReviewKey}:${actorSession}`}
+        /> : <StaffDenied />}
       </div>
     </div>
   );

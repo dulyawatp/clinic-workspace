@@ -1,6 +1,7 @@
 import { Link } from "react-router-dom";
 import { useTranslation } from "react-i18next";
 import { ROUTES } from "../../app/routes";
+import { useSession } from "../../app/SessionProvider";
 import {
   Badge,
   Card,
@@ -14,6 +15,7 @@ import { useLocale } from "../../i18n/LocaleProvider";
 import { nativeTransportEnabled } from "../../transport/native/flag";
 import { useOpsCopy } from "../operations/ops-copy";
 import { OpsNote, SourceNote } from "../operations/ops-ui";
+import { canViewOwnerStaff } from "../owner-staff/access";
 import { AdminUserWriteForm } from "./admin-write";
 import { NativeAdminPage } from "./NativeAdminPage";
 
@@ -27,16 +29,29 @@ const RIGHTS = [
 ] as const;
 
 export function AdminUsersPage() {
-  return nativeTransportEnabled() ? (
+  return nativeTransportEnabled() ? <NativeAdminUsers /> : <FixtureAdminUsers />;
+}
+
+function NativeAdminUsers() {
+  const { session } = useSession();
+  const { t } = useTranslation();
+  const showStaff = session && canViewOwnerStaff(session);
+  return (
     <NativeAdminPage
       surface="ADM-02"
       testId="admin-users"
       unavailableTitle="ownerStaff.directory"
+      showUnavailable={!showStaff}
     >
+      {showStaff && (
+        <Card title={t("ownerStaff.directory")}>
+          <Link className="pc-button pc-button--secondary" to={ROUTES.ownerStaff}>
+            {t("nav.staff")}
+          </Link>
+        </Card>
+      )}
       <AdminUserWriteForm />
     </NativeAdminPage>
-  ) : (
-    <FixtureAdminUsers />
   );
 }
 

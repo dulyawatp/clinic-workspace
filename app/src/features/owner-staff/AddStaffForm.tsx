@@ -17,7 +17,7 @@ type AddStaffFormProps = {
   choices: OwnerStaffCreateChoices;
   state: AddStaffState;
   onSubmit: (input: OwnerStaffCreateInput) => void;
-  onReload: () => void;
+  onReload?: () => void;
 };
 
 const identityFields = [
@@ -30,12 +30,14 @@ type FieldName = IdentityField | "roles";
 type FieldErrors = Partial<Record<FieldName, string>>;
 const fieldOrder: FieldName[] = [...identityFields.map(({ name }) => name), "roles"];
 
-export function AddStaff({ onReload }: { onReload: () => void }) {
+export function AddStaff({ onReload, showUnavailable }: { onReload?: () => void; showUnavailable: boolean }) {
+  const { t } = useTranslation();
   const [options, setOptions] = useState<{
     choices: OwnerStaffCreateChoices;
     scope: AbortSignal;
     isCurrent: () => boolean;
   } | null>(null);
+  const [loading, setLoading] = useState(true);
   const [state, setState] = useState<AddStaffState>({ kind: "idle" });
   const writing = useRef(false);
 
@@ -53,11 +55,17 @@ export function AddStaff({ onReload }: { onReload: () => void }) {
       () => {
         // Without server-approved choices there is no creation form.
       },
-    );
+    ).finally(() => {
+      if (!scope.aborted && isCurrent()) setLoading(false);
+    });
     return () => controller.abort();
   }, []);
 
-  if (!options) return null;
+  if (!options) return showUnavailable ? (
+    <p role="status" className="owner-staff-state pc-note">
+      {t(loading ? "common.loading" : "ownerStaff.add.optionsUnavailable")}
+    </p>
+  ) : null;
   const { choices, scope, isCurrent } = options;
   return (
     <AddStaffForm
@@ -80,7 +88,7 @@ export function AddStaff({ onReload }: { onReload: () => void }) {
           return;
         }
         setState(result);
-        if (result.kind === "created") onReload();
+        if (result.kind === "created") onReload?.();
       }}
     />
   );
@@ -225,7 +233,7 @@ function AddStaffForm({ choices, state, onSubmit, onReload }: AddStaffFormProps)
           </fieldset>
           {failure && (
             <p className="owner-staff-edit-alert" role="alert" data-testid={`owner-staff-add-${failure}`}>
-              {t(`ownerStaff.add.${failure}`)}
+              {t(`ownerStaff.add.${failure === "uncertain" && !onReload ? "uncertainNoDirectory" : failure}`)}
             </p>
           )}
           <div className="owner-staff-page-buttons">
@@ -237,7 +245,7 @@ function AddStaffForm({ choices, state, onSubmit, onReload }: AddStaffFormProps)
             >
               {t("ownerStaff.add.submit")}
             </Button>
-            {failure === "uncertain" && (
+            {failure === "uncertain" && onReload && (
               <Button onClick={onReload} type="button" data-testid="owner-staff-add-reload">
                 {t("ownerStaff.reloadDirectory")}
               </Button>

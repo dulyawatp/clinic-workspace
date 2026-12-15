@@ -21,7 +21,11 @@ function choiceLabel({ name, displayName }: { name: string; displayName: string 
   return name === displayName ? displayName : `${displayName} — ${name}`;
 }
 
-export function AddDoctor({ onFinished }: { onFinished: () => void }) {
+export function AddDoctor({ mayDraft, maySchedule, onFinished }: {
+  mayDraft: boolean;
+  maySchedule: boolean;
+  onFinished: () => void;
+}) {
   const { t } = useTranslation();
   const region = useRef<HTMLDivElement>(null);
   const heading = useRef<HTMLHeadingElement>(null);
@@ -37,6 +41,7 @@ export function AddDoctor({ onFinished }: { onFinished: () => void }) {
     signal: AbortSignal;
   } | null>(null);
   const [revision, setRevision] = useState(0);
+  const [lookupDone, setLookupDone] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [open, setOpen] = useState(false);
   const [mode, setMode] = useState<"existing" | "new">("existing");
@@ -53,11 +58,13 @@ export function AddDoctor({ onFinished }: { onFinished: () => void }) {
   const createLocked = write !== "idle" && write !== "validation";
 
   useEffect(() => {
+    if (!mayDraft) return;
     const controller = new AbortController();
     const { signal } = controller;
     const isCurrent = captureClinicRequestContext();
     void lookupNativeOwnerDoctorProfiles(signal).catch(() => null).then((options) => {
       if (signal.aborted || !isCurrent()) return;
+      setLookupDone(true);
       setRefreshing(false);
       if (options) {
         setLookup({ options, signal, isCurrent });
@@ -68,7 +75,7 @@ export function AddDoctor({ onFinished }: { onFinished: () => void }) {
       }
     });
     return () => controller.abort();
-  }, [revision]);
+  }, [mayDraft, revision]);
 
   useEffect(() => {
     if (!checking || !profile || !lookup?.isCurrent()) return;
@@ -164,7 +171,7 @@ export function AddDoctor({ onFinished }: { onFinished: () => void }) {
 
   const options = lookup?.options;
   const error = write !== "idle" && write !== "pending" ? write : null;
-  const canCreate = options?.canCreate !== false && Boolean(options?.departments.length) && !createLocked;
+  const canCreate = options?.canCreate === true && Boolean(options.departments.length) && !createLocked;
   const displayNameCount = new Map<string, number>();
   for (const { displayName } of options?.practitioners ?? []) {
     displayNameCount.set(displayName, (displayNameCount.get(displayName) ?? 0) + 1);
@@ -172,6 +179,13 @@ export function AddDoctor({ onFinished }: { onFinished: () => void }) {
 
   return (
     <>
+      {mayDraft && !options && (
+        <Card title={t("ownerDoctor.title")} className="owner-doctor-card">
+          <p role="status" className="pc-note">
+            {t(lookupDone ? "ownerDoctor.draftsUnavailable" : "ownerDoctor.loading")}
+          </p>
+        </Card>
+      )}
       {options && (
         <div ref={region} data-testid="owner-doctor">
           <Card
@@ -197,12 +211,12 @@ export function AddDoctor({ onFinished }: { onFinished: () => void }) {
               <div className="owner-doctor-flow" data-testid="owner-doctor-flow">
                 <ol className="owner-doctor-steps" aria-label={t("ownerDoctor.steps")}>
                   <li aria-current={step === "profile" ? "step" : undefined}>{t("ownerDoctor.profile")}</li>
-                  <li aria-current={step === "hours" ? "step" : undefined}>{t("ownerDoctor.hours")}</li>
-                  <li aria-current={step === "review" || step === "finished" ? "step" : undefined}>{t("ownerDoctor.review")}</li>
+                  {maySchedule && <li aria-current={step === "hours" ? "step" : undefined}>{t("ownerDoctor.hours")}</li>}
+                  {review && <li aria-current="step">{t("ownerDoctor.review")}</li>}
                 </ol>
                 <div className="owner-doctor-step">
                   <h3 ref={heading} tabIndex={-1}>
-                    {t(`ownerDoctor.${step}`)}
+                    {t(step === "hours" && !maySchedule ? "ownerDoctor.draft" : `ownerDoctor.${step}`)}
                   </h3>
                   {profile ? !finished && (
                     <div className="owner-doctor-summary" data-testid="owner-doctor-profile-summary">
@@ -277,8 +291,8 @@ export function AddDoctor({ onFinished }: { onFinished: () => void }) {
                           </fieldset>
                         </form>
                       ) : <p role="status">{t("ownerDoctor.noDepartments")}</p>}
-                      {mode === "existing" && options.canCreate === false && <p className="pc-note">{t("ownerDoctor.denied")}</p>}
-                      {mode === "existing" && options.canCreate !== false && !options.departments.length && <p className="pc-note">{t("ownerDoctor.noDepartments")}</p>}
+                      {mode === "existing" && options.canCreate !== true && <p className="pc-note">{t("ownerDoctor.denied")}</p>}
+                      {mode === "existing" && options.canCreate === true && !options.departments.length && <p className="pc-note">{t("ownerDoctor.noDepartments")}</p>}
                       {pending && <p role="status">{t("ownerDoctor.saving")}</p>}
                       {refreshing && <p role="status">{t("ownerDoctor.loading")}</p>}
                       {error && (
@@ -295,7 +309,7 @@ export function AddDoctor({ onFinished }: { onFinished: () => void }) {
                     </>
                   )}
                   {checking && <p role="status" data-testid="owner-doctor-finish-loading">{t("ownerDoctor.finish.loading")}</p>}
-                  {step === "hours" && profile && !checking && (
+                  {step === "hours" && profile && !checking && (maySchedule || mode === "existing") && (
                     <DoctorScheduleReuse
                       key={profile.name}
                       practitioner={profile.name}
@@ -330,15 +344,15 @@ export function AddDoctor({ onFinished }: { onFinished: () => void }) {
                     />
                   )}
                 </div>
-                {!finished && <p className="owner-doctor-safety" data-testid="owner-doctor-safety">{t("ownerDoctor.safety")}</p>}
+                {!finished && <p className="owner-doctor-safety" data-testid="owner-doctor-safety">{t(review?.kind === "ready" ? "ownerDoctor.safety" : "ownerDoctor.draftSafety")}</p>}
               </div>
             ) : (
-              <p className="pc-note">{t("ownerDoctor.safety")}</p>
+              <p className="pc-note">{t("ownerDoctor.draftSafety")}</p>
             )}
           </Card>
         </div>
       )}
-      {step === "hours" && profile && !checking && (
+      {maySchedule && step === "hours" && profile && !checking && (
         <DraftWorkingHours
           key={profile.name}
           profile={profile}
@@ -347,7 +361,7 @@ export function AddDoctor({ onFinished }: { onFinished: () => void }) {
           onSaved={() => setChecking("saved")}
         />
       )}
-      <DraftWorkingHours hidden={open} onPendingChange={trackHoursPending} />
+      {maySchedule && <DraftWorkingHours hidden={open} onPendingChange={trackHoursPending} />}
     </>
   );
 }

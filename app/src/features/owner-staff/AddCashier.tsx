@@ -25,6 +25,7 @@ const copy = {
     duplicate: "This email address is already in use. Check the staff directory or enter a different email address.",
     validation: "The account details were not accepted. Check them before confirming again.",
     uncertain: "Could not verify whether the cashier account was created. Check the staff directory for this email. If you don’t find it, ask an administrator to verify the account before submitting again.",
+    uncertainNoDirectory: "Could not verify whether the cashier account was created. Ask an administrator to check this email before submitting again.",
     expired: "Your session expired. Sign in again before adding a cashier.",
     denied: "You no longer have access to create a cashier account here.",
     reload: "Refresh staff directory",
@@ -44,6 +45,7 @@ const copy = {
     duplicate: "อีเมลนี้ถูกใช้แล้ว ตรวจสอบรายชื่อพนักงานหรือใช้อีเมลอื่น",
     validation: "ระบบไม่รับข้อมูลบัญชีนี้ ตรวจสอบข้อมูลก่อนยืนยันอีกครั้ง",
     uncertain: "ยืนยันไม่ได้ว่าสร้างบัญชีแคชเชียร์สำเร็จหรือไม่ ตรวจสอบอีเมลนี้ในรายชื่อพนักงาน หากไม่พบ ให้ผู้ดูแลระบบตรวจสอบบัญชีก่อนส่งอีกครั้ง",
+    uncertainNoDirectory: "ยืนยันไม่ได้ว่าสร้างบัญชีแคชเชียร์สำเร็จหรือไม่ โปรดให้ผู้ดูแลระบบตรวจสอบอีเมลนี้ก่อนส่งอีกครั้ง",
     expired: "เซสชันหมดอายุ เข้าสู่ระบบอีกครั้งก่อนเพิ่มแคชเชียร์",
     denied: "คุณไม่มีสิทธิ์สร้างบัญชีแคชเชียร์จากหน้านี้แล้ว",
     reload: "โหลดรายชื่อพนักงานใหม่",
@@ -58,7 +60,7 @@ const fields = [
 const emptyIdentity: OwnerCashierIdentity = { firstName: "", lastName: "", email: "" };
 type Step = "closed" | "edit" | "review" | "pending" | OwnerCashierOutcome;
 
-export function AddCashier({ onReload }: { onReload: () => void }) {
+export function AddCashier({ onReload }: { onReload?: () => void }) {
   const { t, i18n } = useTranslation();
   const text = copy[i18n.language === "th" ? "th" : "en"];
   const id = useId();
@@ -133,7 +135,7 @@ export function AddCashier({ onReload }: { onReload: () => void }) {
     const outcome = scope.isCurrent() ? result : "uncertain";
     setStep(outcome);
     if (outcome === "duplicate") setDuplicateEmail(identity.email);
-    if (outcome === "created") onReload();
+    if (outcome === "created") onReload?.();
   }
 
   return (
@@ -220,7 +222,7 @@ export function AddCashier({ onReload }: { onReload: () => void }) {
           {step === "uncertain" && <p><bdi>{identity.email}</bdi></p>}
         </div>
       )}
-      {step === "uncertain" && <Button onClick={onReload}>{text.reload}</Button>}
+      {step === "uncertain" && onReload && <Button onClick={onReload}>{text.reload}</Button>}
     </section>
   );
 }

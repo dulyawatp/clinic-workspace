@@ -1,6 +1,7 @@
 import { type FormEvent, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Badge, Button, Card } from "../../design/components";
+import { captureClinicRequestContext } from "../../transport/native/frappe";
 import {
   lookupNativeOwnerHours,
   OWNER_HOURS_DAYS,
@@ -156,10 +157,12 @@ export function DraftWorkingHours({ profile, hidden, onPendingChange, onSaved }:
   const formRef = useRef<HTMLFormElement>(null);
   const feedbackRef = useRef<HTMLDivElement>(null);
   const newRowFocus = useRef<number>();
+  const lookupScope = useRef<{ signal: AbortSignal; isCurrent: () => boolean }>();
 
   useEffect(() => {
     if (request > 0) feedbackRef.current?.focus();
     const controller = new AbortController();
+    lookupScope.current = { signal: controller.signal, isCurrent: captureClinicRequestContext() };
     void lookupNativeOwnerHours(controller.signal).then(
       (result) => {
         if (!controller.signal.aborted) setLookup(result);
@@ -209,7 +212,8 @@ export function DraftWorkingHours({ profile, hidden, onPendingChange, onSaved }:
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (saveLocked.current || lookup.kind !== "ready" || !canEdit) return;
+    const scope = lookupScope.current;
+    if (!scope?.isCurrent() || scope.signal.aborted || saveLocked.current || lookup.kind !== "ready" || !canEdit) return;
     const selected = lookup.options.practitioners.find(({ name }) => name === practitioner);
     if (!selected || !lookup.options.serviceUnits.some(({ name }) => name === unit)) return;
     const prepared = prepareSlots(rows);
@@ -224,6 +228,12 @@ export function DraftWorkingHours({ profile, hidden, onPendingChange, onSaved }:
     const result = await stageNativeOwnerHours({
       practitioner, version: selected.version, serviceUnit: unit, slots: prepared.slots,
     });
+    if (scope.signal.aborted) return;
+    if (!scope.isCurrent()) {
+      setSave({ kind: "uncertain" });
+      onPendingChange?.(false);
+      return;
+    }
     // Only a definitive rejection permits resubmitting this same draft.
     if (result.kind === "validation") saveLocked.current = false;
     setSave(result);
@@ -231,7 +241,7 @@ export function DraftWorkingHours({ profile, hidden, onPendingChange, onSaved }:
     if (result.kind === "saved") onSaved?.();
   }
 
-  if (hidden || (!profile && (lookup.kind === "unavailable" || (lookup.kind === "loading" && request === 0)))) return null;
+  if (hidden) return null;
 
   const hasPractitioners = lookup.kind === "ready" && (profile
     ? lookup.options.practitioners.some(({ name }) => name === profile.name)

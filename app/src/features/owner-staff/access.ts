@@ -1,22 +1,14 @@
-import {
-  type CapabilityMap,
-  getCapability,
-  type RoleCode,
-} from "../../domain/capability";
-import type { SessionDTO } from "../../domain/session";
+import { STAFF_ACTIONS, type SessionDTO } from "../../domain/session";
 import { nativeTransportEnabled } from "../../transport/native/flag";
 
-/** Presentation gate only; native Frappe authorizes the directory read. */
-export function canViewOwnerStaff(
-  mode: SessionDTO["mode"],
-  activeRoles: readonly RoleCode[],
-  capabilities: CapabilityMap,
-): boolean {
+/** Presentation gate only; native Frappe authorizes each operation. */
+export function canViewOwnerStaff(session: SessionDTO): boolean {
   return (
     nativeTransportEnabled() &&
-    mode === "live" &&
-    activeRoles.length === 1 &&
-    activeRoles[0] === "MGR" &&
-    getCapability(capabilities, "write.owner.staff") === "enabled"
+    session.mode === "live" &&
+    session.user.roles.length === 1 &&
+    session.eligibleWorkspaces?.includes(session.user.roles[0]!) === true &&
+    Array.isArray(session.staffActions) &&
+    STAFF_ACTIONS.some((action) => session.staffActions?.includes(action))
   );
 }

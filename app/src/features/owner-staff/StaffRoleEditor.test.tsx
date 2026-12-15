@@ -14,7 +14,7 @@ import { StaffRoleReceipt } from "./StaffRoleEditor";
 
 const api = "http://localhost:5173/api/method/clinic_ui.api.owner_staff";
 const capability = "write.owner.staff.role_assignment";
-const marker = "clinic.ownerStaff.assignmentReview";
+const marker = 'clinic.ownerStaff.assignmentReview:["native-epoch","native|mgr"]';
 const staff = [
   { userId: "ari@example.test", displayName: "Ari", roles: ["ADM"], editable: false, protectedReason: "privileged_account" },
   { userId: "jo@example.test", displayName: "Jo", roles: ["MGR"], editable: true, protectedReason: null },
@@ -30,7 +30,6 @@ const query = screen.queryByTestId;
 beforeEach(() => {
   vi.stubEnv("VITE_CLINIC_NATIVE", "1");
   localStorage.setItem(LOCALE_KEY, "en");
-  server.use(http.get(NATIVE_BOOTSTRAP, () => nativeSession("MGR", { "write.owner.staff": "enabled" })));
 });
 
 afterEach(() => {
@@ -40,6 +39,9 @@ afterEach(() => {
 });
 
 function mount(state?: string) {
+  server.use(http.get(NATIVE_BOOTSTRAP, () => nativeSession(
+    "MGR", {}, state === "enabled" ? ["list", "roles"] : ["list"],
+  )));
   server.use(http.get(`${api}.list_staff`, () => HttpResponse.json({
     message: { staff, start: 0, pageSize: 25, hasMore: false, capabilities: state ? { [capability]: state } : {} },
   })));
@@ -127,7 +129,7 @@ it.each([[401, "AUTH_EXPIRED"], [403, "FORBIDDEN"], [503, "UPSTREAM_UNAVAILABLE"
 );
 
 it.each([undefined, "blocked_unverified", "read_only"])(
-  "does not give MGR a grant action with only legacy access and assignment capability %s",
+  "does not give MGR a grant action without the bootstrap roles action (list marker %s)",
   async (state) => {
     mount(state);
     expect(await find("owner-staff-list")).toBeVisible();
