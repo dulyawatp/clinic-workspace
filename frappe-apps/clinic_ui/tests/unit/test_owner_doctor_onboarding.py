@@ -104,6 +104,99 @@ class OwnerDoctorOnboardingTests(unittest.TestCase):
         gateway.owner_doctor_invitation_enqueue.assert_not_called()
         gateway.owner_doctor_invitation_retry.assert_not_called()
 
+    def invitation_queue(self):
+        gateway = self.gateway()
+        user_id = "doctor@example.test"
+        body = {"practitioner": "doctor-1", "userId": user_id}
+        user = mock.Mock(email=user_id, enabled=1, user_type="System User",
+                         roles=[types.SimpleNamespace(role="Doctor")])
+        user.name = user_id
+        doctor = mock.Mock(user_id=user_id, status="Active")
+        marker = mock.Mock(reference_doctype="User", reference_name=user_id,
+                           subject="Clinic UI doctor invitation", content="")
+        marker_name = owner_doctor_invitation._marker_name(user_id)
+        queue = types.SimpleNamespace(
+            name="q1", communication=marker_name, reference_doctype="User",
+            reference_name=user_id, recipients=[types.SimpleNamespace(recipient=user_id)],
+            status="Partially Sent", message="synthetic message", link="synthetic link",
+            error="synthetic error",
+        )
+        docs = {
+            ("User", user_id): user,
+            ("Healthcare Practitioner", "doctor-1"): doctor,
+            ("Communication", marker_name): marker,
+            ("Email Queue", queue.name): queue,
+        }
+        gateway._fields_readable.return_value = True
+        gateway.frappe.db.count.return_value = 1
+        gateway.frappe.db.exists.return_value = True
+        gateway.frappe.get_doc.side_effect = lambda doctype, name, **kwargs: docs[doctype, name]
+        gateway.frappe.get_all.return_value = [types.SimpleNamespace(name=queue.name)]
+        return gateway, body, user, marker, queue
+
+    def test_uncertain_invitation_queue_is_not_replayed(self):
+        for scenario, expected, reads_queue in (
+            ("partially sent", {"status": "unknown", "queueId": "q1"}, True),
+            ("duplicate rows", {"status": "unknown"}, False),
+            ("wrong reference", {"status": "unknown"}, True),
+            ("wrong recipient", {"status": "unknown"}, True),
+        ):
+            with self.subTest(scenario=scenario):
+                gateway, body, user, marker, queue = self.invitation_queue()
+                if scenario != "partially sent":
+                    queue.status = "Error"  # Only a correlated Error may be retried.
+                if scenario == "duplicate rows":
+                    gateway.frappe.get_all.return_value.append(types.SimpleNamespace(name="q2"))
+                elif scenario == "wrong reference":
+                    queue.reference_name = "other@example.test"
+                elif scenario == "wrong recipient":
+                    queue.recipients[0].recipient = "other@example.test"
+
+                with mock.patch.object(owner_doctor_invitation, "_gate", return_value="Doctor"):
+                    self.assertEqual(
+                        owner_doctor_invitation.status(gateway, body["practitioner"], body["userId"]),
+                        expected,
+                    )
+                    self.assertEqual(owner_doctor_invitation.send(gateway, body, "csrf"), expected)
+                    self.assertEqual(owner_doctor_invitation.send(
+                        gateway, {**body, "previousQueueId": queue.name}, "csrf"), expected)
+
+                lookup = mock.call("Email Queue", filters={"communication": queue.communication},
+                                   fields=["name"], limit_page_length=2)
+                self.assertEqual(gateway.frappe.get_all.call_args_list, [lookup] * 3)
+                queue_reads = [call for call in gateway.frappe.get_doc.call_args_list
+                               if call.args[0] == "Email Queue"]
+                self.assertEqual(queue_reads, [
+                    mock.call("Email Queue", queue.name, for_update=lock)
+                    for lock in (False, True, True)
+                ] if reads_queue else [])
+                self.assertEqual(gateway.rollback.call_args_list, [mock.call()] * 2)
+                gateway.strip_message_channels.assert_not_called()
+                gateway.commit.assert_not_called()
+                marker.insert.assert_not_called()
+                user._reset_password.assert_not_called()
+                gateway.frappe.sendmail.assert_not_called()
+                gateway.owner_doctor_invitation_enqueue.assert_not_called()
+                gateway.owner_doctor_invitation_retry.assert_not_called()
+
+    def test_invitation_status_distinguishes_exact_error_and_sent(self):
+        for state, expected in (("Error", "failed"), ("Sent", "sent")):
+            with self.subTest(state=state):
+                gateway, body, user, marker, queue = self.invitation_queue()
+                queue.status = state
+                with mock.patch.object(owner_doctor_invitation, "_gate", return_value="Doctor"):
+                    self.assertEqual(
+                        owner_doctor_invitation.status(gateway, body["practitioner"], body["userId"]),
+                        {"status": expected, "queueId": "q1"},
+                    )
+                gateway.rollback.assert_not_called()
+                gateway.commit.assert_not_called()
+                marker.insert.assert_not_called()
+                user._reset_password.assert_not_called()
+                gateway.frappe.sendmail.assert_not_called()
+                gateway.owner_doctor_invitation_enqueue.assert_not_called()
+                gateway.owner_doctor_invitation_retry.assert_not_called()
+
     def test_invitation_status_resolves_only_eligible_exact_user(self):
         gateway = self.gateway()
         user_id = "doctor@example.test"
