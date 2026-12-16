@@ -301,6 +301,11 @@ it.each([
 });
 
 it("reviews just one exact choice under a shared Clinic role, without guessing legacy annotations", async () => {
+  const writes: unknown[] = [];
+  server.use(http.post(`${staffApi}.create_staff`, async ({ request }) => {
+    writes.push(await request.json());
+    return HttpResponse.json({ message: { userId: "nisa@example.test", email: "nisa@example.test", enabled: true, roles: ["Intake B"] } });
+  }));
   serveCreateOptions([
     { role: "Intake A", label: "Intake A", clinicRole: "REC", permissionSummary: null },
     { role: "Intake B", label: "Intake B", clinicRole: "REC", permissionSummary: [] },
@@ -318,9 +323,12 @@ it("reviews just one exact choice under a shared Clinic role, without guessing l
   intake.focus();
   await user.keyboard(" ");
   expect(group.getByRole("checkbox", { name: "Intake B" })).not.toBeChecked();
-  fireEvent.click(form.getByTestId("owner-staff-add-submit"));
+  const email = form.getByRole("textbox", { name: "Email address" });
+  email.focus();
+  await user.keyboard("{Enter}");
   const review = within(form.getByTestId("owner-staff-add-review"));
   expect(review.getByRole("heading", { name: "Review staff account" })).toHaveFocus();
+  expect(writes).toEqual([]);
   expect(review.getByText("Permission details unavailable")).toBeVisible();
   expect(review.queryByText("Intake B")).not.toBeInTheDocument();
   fireEvent.click(form.getByRole("button", { name: /Change selection/ }));
@@ -329,17 +337,44 @@ it("reviews just one exact choice under a shared Clinic role, without guessing l
   fireEvent.click(form.getByRole("checkbox", { name: "Intake A" }));
   fireEvent.click(form.getByRole("checkbox", { name: "Intake B" }));
   fireEvent.click(form.getByTestId("owner-staff-add-submit"));
-  expect(form.getByText("No Read, Create, Edit, or Submit permissions listed")).toBeVisible();
-  const writes: unknown[] = [];
-  server.use(http.post(`${staffApi}.create_staff`, async ({ request }) => {
-    writes.push(await request.json());
-    return HttpResponse.json({ message: { userId: "nisa@example.test", email: "nisa@example.test", enabled: true, roles: ["Intake B"] } });
-  }));
+  const finalReview = within(form.getByTestId("owner-staff-add-review"));
+  fireEvent.click(intake);
+  fireEvent.change(email, { target: { value: "changed@example.test" } });
+  await user.keyboard("{Enter}");
+  const formElement = get("owner-staff-add-form");
+  fireEvent.submit(formElement);
+  fireEvent.submit(formElement);
+  expect(writes).toEqual([]);
+  expect(finalReview.getByText("Intake B")).toBeVisible();
+  expect(finalReview.getByText("No Read, Create, Edit, or Submit permissions listed")).toBeVisible();
+  expect(finalReview.queryByText("Intake A")).not.toBeInTheDocument();
+  expect(finalReview.getByText("nisa@example.test")).toBeVisible();
+  expect(intake).toBeDisabled();
+  expect(email).toBeDisabled();
   const confirm = form.getByTestId("owner-staff-add-confirm");
   fireEvent.click(confirm);
   fireEvent.click(confirm);
   expect(await find("owner-staff-add-created")).toBeVisible();
   expect(writes).toEqual([{ firstName: "Nisa", lastName: "Tan", email: "nisa@example.test", roles: ["Intake B"] }]);
+});
+
+it("shows a fresh review without the previous server validation alert after correction", async () => {
+  const writes = vi.fn(() => new HttpResponse(null, { status: 422 }));
+  server.use(http.post(`${staffApi}.create_staff`, writes));
+  serveCreateOptions([createChoices[0]]);
+  const form = await openCreateForm();
+  for (const [name, value] of [["First name", "Nisa"], ["Last name", "Tan"], ["Email address", "nisa@example.test"]]) {
+    fireEvent.change(form.getByRole("textbox", { name }), { target: { value } });
+  }
+  fireEvent.click(form.getByRole("checkbox", { name: "Intake desk" }));
+  fireEvent.click(form.getByTestId("owner-staff-add-submit"));
+  fireEvent.click(form.getByTestId("owner-staff-add-confirm"));
+  expect(await find("owner-staff-add-validation")).toBeVisible();
+  fireEvent.change(form.getByRole("textbox", { name: "Last name" }), { target: { value: "Lee" } });
+  fireEvent.click(form.getByTestId("owner-staff-add-submit"));
+  expect(form.getByTestId("owner-staff-add-review")).toHaveTextContent("Nisa Lee");
+  expect(form.queryByTestId("owner-staff-add-validation")).not.toBeInTheDocument();
+  expect(writes).toHaveBeenCalledTimes(1);
 });
 
 it.each(["true", 1, null])("rejects create options containing nonboolean exclusive metadata (%j)", async (exclusive) => {

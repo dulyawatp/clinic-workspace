@@ -118,6 +118,7 @@ function AddStaffForm({ choices, state, onSubmit, onReload }: AddStaffFormProps)
   const receipt = state.kind === "created" ? state.account : null;
   const reviewing = proposal !== null && !locked && !duplicate;
   const showReview = proposal !== null && (reviewing || pending);
+  const fieldsDisabled = locked || showReview;
   const selectedChoices = choices.filter(({ role }) => selectedRoles.includes(role));
   const hasExclusiveChoice = choices.some(({ exclusive }) => exclusive);
   const exclusiveSelected = selectedChoices.some(({ exclusive }) => exclusive);
@@ -187,11 +188,11 @@ function AddStaffForm({ choices, state, onSubmit, onReload }: AddStaffFormProps)
               <h4 ref={reviewHeading} tabIndex={-1} id={`${id}-review`}>{t("ownerStaff.add.review")}</h4>
               <p><bdi>{proposal.firstName} {proposal.lastName}</bdi> · <bdi>{proposal.email}</bdi></p>
               <p className="pc-field__hint">{t("ownerStaff.rolePreview.explanation")}</p>
-              <RoleGrantPreview choices={selectedChoices} />
+              <RoleGrantPreview choices={choices.filter(({ role }) => proposal.roles.includes(role))} />
             </section>
           )}
           {!showReview && <p id={`${id}-hint`}>{t("ownerStaff.add.hint")}</p>}
-          <fieldset hidden={showReview} className="owner-staff-add-fields" disabled={locked} aria-describedby={`${id}-hint`}>
+          <fieldset hidden={showReview} className="owner-staff-add-fields" disabled={fieldsDisabled} aria-describedby={`${id}-hint`}>
             <div className="owner-staff-add-identity">
               {identityFields.map(({ name, type, autoComplete }) => {
                 const inputId = `${id}-${name}`;
@@ -214,6 +215,7 @@ function AddStaffForm({ choices, state, onSubmit, onReload }: AddStaffFormProps)
                       aria-invalid={message ? true : undefined}
                       aria-describedby={message ? `${inputId}-error` : undefined}
                       onChange={(event) => {
+                        if (fieldsDisabled) return;
                         const value = event.currentTarget.value;
                         setIdentity((current) => ({ ...current, [name]: value }));
                         clearError(name);
@@ -250,7 +252,7 @@ function AddStaffForm({ choices, state, onSubmit, onReload }: AddStaffFormProps)
               <ClinicRoleChoices choices={choices} selected={selectedRoles} create
                 errorId={rolesInvalid ? `${id}-roles-help` : undefined}
                 onSelection={(role, checked) => {
-                  if (locked) return;
+                  if (fieldsDisabled) return;
                   setSelectedRoles((current) => checked
                     ? [...current, role]
                     : current.filter((selected) => selected !== role));
@@ -259,7 +261,7 @@ function AddStaffForm({ choices, state, onSubmit, onReload }: AddStaffFormProps)
               />
             </fieldset>
           </fieldset>
-          {failure && (
+          {failure && !(failure === "validation" && showReview) && (
             <p className="owner-staff-edit-alert" role="alert" data-testid={`owner-staff-add-${failure}`}>
               {t(`ownerStaff.add.${failure === "uncertain" && !onReload ? "uncertainNoDirectory" : failure}`)}
             </p>
