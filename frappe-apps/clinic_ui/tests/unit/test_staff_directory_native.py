@@ -111,7 +111,7 @@ def test_new_reader_without_native_authority_cannot_query():
     g.owner_staff_list.assert_not_called()
 
 
-def test_read_only_projection_excludes_protected_users_and_never_resolves_writes():
+def test_read_only_projection_includes_safe_profiles_without_exposing_names_or_resolving_writes():
     def doc(name, roles, **extra):
         return NS(name=name, roles=[NS(role=r) for r in roles], enabled=1,
                   user_type=extra.get("user_type", "System User"),
@@ -123,8 +123,8 @@ def test_read_only_projection_excludes_protected_users_and_never_resolves_writes
         "reader": doc("reader", ["Clinic Reception"]),
         "ordinary": doc("ordinary", ["Clinic Reception"]),
         "admin": doc("admin", ["System Manager", "Clinic Reception"]),
-        "profile": doc("profile", ["Clinic Reception"], profile="Privileged"),
-        "profiles": doc("profiles", ["Clinic Reception"], profiles=[NS(role_profile="Privileged")]),
+        "profile": doc("profile", ["Clinic Reception"], profile="Private Profile"),
+        "profiles": doc("profiles", ["Clinic Reception"], profiles=[NS(role_profile="Private Profile Row")]),
         "unmapped": doc("unmapped", ["Other"]),
         "web": doc("web", ["Clinic Reception"], user_type="Website User"),
     }
@@ -138,8 +138,14 @@ def test_read_only_projection_excludes_protected_users_and_never_resolves_writes
     g.owner_role_target = Mock(side_effect=AssertionError("write path"))
     result = g.owner_staff_list(0, 25, {"REC": ("Clinic Reception",)}, "reader",
                                 read_only=True)
-    assert [r["userId"] for r in result["staff"]] == ["ordinary"]
+    assert [r["userId"] for r in result["staff"]] == ["ordinary", "profile", "profiles"]
     assert result["staff"][0]["editable"] is False
+    assert result["staff"][1:] == [
+        {"userId": name, "displayName": name, "enabled": True, "roles": ["REC"],
+         "editable": False, "protectedReason": "role_profile",
+         "onboardingStatus": None, "version": "version"}
+        for name in ("profile", "profiles")
+    ]
     assert "capabilities" not in result
     g.owner_role_choices.assert_not_called()
     g.owner_role_target.assert_not_called()
@@ -326,6 +332,9 @@ def test_read_only_projection_uses_actual_role_effects_not_role_name():
         "hidden": doc("hidden", ["Stock Manager", "Unlabelled Role"]),
         "self": doc("self", ["Stock Manager"]),
         "profile": doc("profile", ["Stock Manager"], profile="Some Profile"),
+        "profile-unsafe": doc("profile-unsafe", ["Stock Manager", "Unlabelled Role"], profile="Unsafe"),
+        "profile-unmapped": doc("profile-unmapped", ["Purchase Master Manager"], profile="Unmapped"),
+        "profile-missing-role": doc("profile-missing-role", ["Missing Role"], profile="Missing"),
         "system": doc("system", ["Stock Manager", "System Manager"]),
         "mgr": doc("mgr", ["Clinic Manager"]),
     }
@@ -347,14 +356,17 @@ def test_read_only_projection_uses_actual_role_effects_not_role_name():
     )
     g = Gateway(f)
     g._fields_readable = Mock(return_value=True)
-    mapping = {"REC": ("Healthcare Administrator",), "PHA": ("Stock Manager",),
+    mapping = {"REC": ("Healthcare Administrator",), "PHA": ("Stock Manager", "Missing Role"),
                "MGR": ("Clinic Manager",)}
     first = g.owner_staff_list(0, 1, mapping, "self", read_only=True)
     assert [row["userId"] for row in first["staff"]] == ["health"]
     assert first["hasMore"] is True
     second = g.owner_staff_list(1, 1, mapping, "self", read_only=True)
     assert [row["userId"] for row in second["staff"]] == ["stock"]
-    assert second["hasMore"] is False
+    assert second["hasMore"] is True
+    third = g.owner_staff_list(2, 1, mapping, "self", read_only=True)
+    assert [row["userId"] for row in third["staff"]] == ["profile"]
+    assert third["hasMore"] is False
     assert not first["staff"][0]["editable"] and not second["staff"][0]["editable"]
 
 

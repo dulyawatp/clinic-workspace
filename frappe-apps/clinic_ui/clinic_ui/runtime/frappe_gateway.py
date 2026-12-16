@@ -13079,7 +13079,7 @@ class Gateway(OwnerAssignmentGatewayMixin):
                     codes = sorted(code for code, mapped in role_map.items()
                                    if set(roles).intersection(mapped))
                     if (name in (actor, "Administrator", "Guest")
-                            or doc.user_type != "System User" or doc.role_profile_name or doc.role_profiles
+                            or doc.user_type != "System User"
                             or not codes or set(codes).intersection({"MGR", "ADM"})
                             or not self._staff_directory_roles_safe(
                                 roles, cache=role_cache, budget=role_budget
@@ -13092,7 +13092,9 @@ class Gateway(OwnerAssignmentGatewayMixin):
                         rows.append({
                             "userId": name, "displayName": display,
                             "enabled": bool(doc.enabled), "roles": codes,
-                            "editable": False, "protectedReason": "staff_controls_unavailable",
+                            "editable": False,
+                            "protectedReason": "role_profile" if doc.role_profile_name or doc.role_profiles
+                            else "staff_controls_unavailable",
                             "onboardingStatus": None, "version": str(doc.modified),
                         })
                         if len(rows) > page_size:
