@@ -1126,7 +1126,9 @@ def test_direct_generic_roles_denied_before_save(enrolled_role_edit, restriction
     assert "commit" not in events
 
 
-@pytest.mark.parametrize("reviewed", ["Clinic Reception Patient Reader", "Owner"])
+@pytest.mark.parametrize("reviewed", [
+    "Clinic Reception Patient Reader", "Clinic Reception Patient Creator", "Owner",
+])
 def test_generic_roles_cannot_offer_or_grant_a_reserved_role(enrolled_role_edit, reviewed):
     value, eligible, events, body = enrolled_role_edit
     eligible.append(reviewed)
@@ -1134,9 +1136,16 @@ def test_generic_roles_cannot_offer_or_grant_a_reserved_role(enrolled_role_edit,
     value._site_config["clinic_ui_production_role_map"]["REC"].append(reviewed)
     value.frappe.documents[("Role", reviewed)] = {"name": reviewed, "disabled": 0, "desk_access": 1}
     grant(value.frappe, "Role", "read", doc=reviewed)
-    assert reviewed not in [choice["role"] for choice in owner_staff.role_options(value, body["userId"])["choices"]]
     body["roles"] = [reviewed]
-    assert owner_staff.update_roles(value, body, "csrf") == {"code": "VALIDATION"}
+    if reviewed == "Owner":
+        assert reviewed not in [choice["role"] for choice in owner_staff.role_options(value, body["userId"])["choices"]]
+        assert owner_staff.update_roles(value, body, "csrf") == {"code": "VALIDATION"}
+    else:
+        # Supplement-only roles invalidate the workspace map before discovery.
+        with pytest.raises(PermissionError):
+            owner_staff.role_options(value, body["userId"])
+        with pytest.raises(PermissionError):
+            owner_staff.update_roles(value, body, "csrf")
     assert "save" not in events and "commit" not in events
 
 
