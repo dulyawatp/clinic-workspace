@@ -38,7 +38,22 @@ from clinic_ui.core.policy import (
     SUPPORTED_ROLE_CODES,
 )
 from clinic_ui.endpoints import common
-from clinic_ui.runtime import sit_payment_slot
+from clinic_ui.runtime import lab_catalogue, sit_payment_slot
+
+
+def _lab_catalogue_read(gateway):
+    """Affirmative, server-discovered external Lab catalogue availability.
+
+    Discovery is a read-only native probe over the four documents and the
+    projected fields. It needs no named role, write capability or feature
+    switch, and any failed probe advertises nothing.
+    """
+
+    try:
+        return lab_catalogue.discovery_available(gateway) is True
+    except Exception:
+        return False
+
 
 def _patient_write_flags(gateway, settings, role):
     """Return ``(create, update)`` after the converted native write gate.
@@ -549,6 +564,8 @@ def bootstrap(gateway, workspace=None):
                 ),
             )
             result["eligibleWorkspaces"] = eligible
+            if _lab_catalogue_read(gateway):
+                result["labCatalogueRead"] = True
             from clinic_ui.endpoints import owner_doctor_hours, owner_doctor_profile, owner_staff
             from clinic_ui.runtime import staff_access
             result["staffActions"] = (
@@ -658,6 +675,8 @@ def bootstrap(gateway, workspace=None):
             capabilities=capabilities,
         )
         result["eligibleWorkspaces"] = [role]
+        if _lab_catalogue_read(gateway):
+            result["labCatalogueRead"] = True
         if write_payment_receive:
             result["paymentSettlement"] = "full_balance_v1"
         return result
