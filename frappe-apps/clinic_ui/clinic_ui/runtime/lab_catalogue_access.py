@@ -19,10 +19,12 @@ evidence are required before any match or detail may be disclosed:
   non-owner-conditional read grant for the caller's own roles at the field's own
   permlevel;
 - the native User Permission projection this request will rely on must still
-  describe the stored rules: every stored rule present, and any extra projected
-  rule exactly a current descendant of a stored, non-hidden nested-set root.
-  Link targets are included because native reads check them too. No cache is
-  cleared, published or otherwise mutated.
+  describe the stored rules: every stored rule present, with applicability
+  judged per parent, and any extra projected rule exactly a current descendant
+  of a stored, non-hidden nested-set root. Link targets — computed child tables
+  included — are part of that comparison because native reads check them too.
+  The native getter is only *read*; this module never writes or invalidates the
+  cache.
 """
 
 from collections.abc import Mapping
@@ -88,10 +90,16 @@ _USER_PERMISSION_FIELDS = (
     "allow", "for_value", "applicable_for", "is_default", "hide_descendants",
 )
 _MAX_USER_PERMISSIONS = 64
-# Native checks also consult link targets; the set of them stays deliberately
-# small so a surprising schema denies instead of scanning the site.
-_MAX_LINKED_DOCTYPES = 32
-_MAX_LINKED_CHILD_TABLES = 8
+# Headroom over the verified production schema — Item 8 child tables; Company +
+# Item + their children 28 unique non-ignored Link targets; Lab Test Template 4
+# child tables; Medical Department 0; 32 together — so an ordinary Custom Field
+# cannot refuse a caller while a surprising schema still fails closed.
+_MAX_LINKED_DOCTYPES = 64
+_MAX_LINKED_CHILD_TABLES = 16
+# Every extra projected rule must be proven individually, and each node's tree
+# window is read at most once, so the evidence stays bounded.
+_MAX_EXPANDED_RULES = 128
+_MAX_TREE_LOOKUPS = 256
 
 _ACL_READ = 3
 _ACL_IF_OWNER = 2
@@ -200,62 +208,88 @@ def _link_options(fields):
     return targets
 
 
-def _link_targets(gateway, doctypes):
-    """Doctypes whose User Permissions native reads consult for this surface.
+def _link_targets(gateway, doctype):
+    """Allowed names native read checks consult when ``doctype`` is read.
 
-    ``permissions.py`` checks every non-ignored link field of the parent and of
-    its child records against the same projection, and ``database/query.py``
-    applies the same restrictions to list filters, so a stale rule on a linked
-    doctype changes what this caller may read even though it is never queried
-    directly. ``None`` means the set could not be proven bounded.
+    Pinned ``get_doctype_link_fields`` prepends the doctype's own ``name`` and
+    then every non-ignored link field, and ``has_permission`` runs the same
+    check over the parent and every child row — computed table fields included
+    (``meta.get_table_fields(include_computed=True)``). ``None`` means the set
+    could not be proven bounded.
     """
 
-    targets = set()
     try:
-        for doctype in doctypes:
-            meta = _fresh_meta(doctype)
-            if getattr(meta, "name", None) != doctype:
+        meta = _fresh_meta(doctype)
+        if getattr(meta, "name", None) != doctype:
+            return None
+        link_fields = meta.get_link_fields()
+        table_fields = meta.get_table_fields(include_computed=True)
+        if not isinstance(link_fields, (list, tuple)):
+            return None
+        if not isinstance(table_fields, (list, tuple)):
+            return None
+        if len(table_fields) > _MAX_LINKED_CHILD_TABLES:
+            return None
+        names = {doctype}
+        names |= _link_options(link_fields)
+        for table in table_fields:
+            child = getattr(table, "options", None)
+            if not is_wire_safe_text(child):
                 return None
-            link_fields = meta.get_link_fields()
-            table_fields = meta.get_table_fields()
-            if not isinstance(link_fields, (list, tuple)):
+            child_fields = _fresh_meta(child).get_link_fields()
+            if not isinstance(child_fields, (list, tuple)):
                 return None
-            if not isinstance(table_fields, (list, tuple)):
-                return None
-            if len(table_fields) > _MAX_LINKED_CHILD_TABLES:
-                return None
-            targets |= _link_options(link_fields)
-            for table in table_fields:
-                child = getattr(table, "options", None)
-                if not is_wire_safe_text(child):
-                    return None
-                child_fields = _fresh_meta(child).get_link_fields()
-                if not isinstance(child_fields, (list, tuple)):
-                    return None
-                targets |= _link_options(child_fields)
+            names |= _link_options(child_fields)
     except Exception as exc:
         raise LookupUnavailable() from exc
-    if len(targets) > _MAX_LINKED_DOCTYPES:
+    if len(names) > _MAX_LINKED_DOCTYPES:
         return None
-    return targets
+    return frozenset(names)
 
 
-def _relevant_allows(gateway, requirements):
-    """Direct doctypes plus every link target they and their children consult."""
+def _relevant_scopes(gateway, requirements):
+    """Per-parent allowed names, because applicability is judged per parent.
 
-    direct = frozenset(doctype for doctype, _ in requirements)
-    targets = _link_targets(gateway, direct)
-    if targets is None:
+    Pinned ``filter_allowed_docs_for_doctype`` accepts a rule when
+    ``not applicable_for or applicable_for == doctype``, where ``doctype`` is the
+    document being read. A rule scoped to ``Item Price`` therefore restricts
+    price reads only: it must never be used to refuse a master read that happens
+    to share the same link target.
+    """
+
+    scopes = {}
+    for doctype, _fields in requirements:
+        names = _link_targets(gateway, doctype)
+        if names is None:
+            return None
+        scopes[doctype] = names
+    # Bound the aggregate too: per-parent sets could each be small while the
+    # whole surface still touches an unexpected number of doctypes.
+    if len(_scope_allows(scopes)) > _MAX_LINKED_DOCTYPES:
         return None
-    return direct | targets
+    return scopes
 
 
-def _cached_user_rules(cached, relevant):
-    if not isinstance(cached, Mapping):
+def _scope_allows(scopes):
+    return frozenset().union(*scopes.values())
+
+
+def _in_scope(rule, scopes, allows):
+    allow, _doc, applicable, _hidden = rule
+    if applicable is None:
+        return allow in allows
+    names = scopes.get(applicable)
+    return names is not None and allow in names
+
+
+def _projected_rules(projection, scopes, allows):
+    """Validated rules of one native projection that can affect this surface."""
+
+    if not isinstance(projection, Mapping):
         return None
     rules = set()
-    for allow, entries in cached.items():
-        if allow not in relevant:
+    for allow, entries in projection.items():
+        if allow not in allows:
             continue
         if not isinstance(entries, (list, tuple)):
             return None
@@ -266,11 +300,12 @@ def _cached_user_rules(cached, relevant):
                          entry.get("hide_descendants"))
             if rule is None:
                 return None
-            rules.add(rule)
+            if _in_scope(rule, scopes, allows):
+                rules.add(rule)
     return rules
 
 
-def _stored_user_rules(gateway, relevant):
+def _stored_user_rules(gateway, scopes, allows):
     """Bounded stored projection, proven complete against the same table."""
 
     frappe = gateway.frappe
@@ -295,12 +330,13 @@ def _stored_user_rules(gateway, relevant):
         if not isinstance(row, (list, tuple)) or len(row) != len(_USER_PERMISSION_FIELDS):
             return None
         allow, value, applicable, _default, hidden = row
-        if allow not in relevant:
+        if allow not in allows:
             continue
         rule = _rule(allow, value, applicable, hidden)
         if rule is None:
             return None
-        rules.add(rule)
+        if _in_scope(rule, scopes, allows):
+            rules.add(rule)
     return rules
 
 
@@ -318,13 +354,7 @@ def _nested_doctype(gateway, doctype):
     return value is True
 
 
-def _tree_bounds(gateway, doctype, name):
-    """Validated ``lft``/``rgt`` window for one node, or ``None``."""
-
-    try:
-        row = gateway.frappe.db.get_value(doctype, name, ["lft", "rgt"])
-    except Exception as exc:
-        raise LookupUnavailable() from exc
+def _window(row):
     if not isinstance(row, (list, tuple)) or len(row) != 2:
         return None
     left, right = row
@@ -333,14 +363,27 @@ def _tree_bounds(gateway, doctype, name):
     return (left, right)
 
 
-def _descends(gateway, doctype, doc, window):
-    node = _tree_bounds(gateway, doctype, doc)
+def _node_bounds(gateway, doctype, name, memo):
+    """Validated ``lft``/``rgt`` window for one node, fetched at most once."""
+
+    key = (doctype, name)
+    if key not in memo:
+        try:
+            row = gateway.frappe.db.get_value(doctype, name, ["lft", "rgt"])
+        except Exception as exc:
+            raise LookupUnavailable() from exc
+        memo[key] = _window(row)
+    return memo[key]
+
+
+def _descends(gateway, doctype, doc, window, memo):
+    node = _node_bounds(gateway, doctype, doc, memo)
     if node is None:
         return False
     return window[0] < node[0] and node[1] < window[1]
 
 
-def _root_windows(gateway, stored):
+def _root_windows(gateway, stored, memo):
     """Windows of the stored roots whose rule can expand natively.
 
     Pinned ``get_user_permissions`` adds descendants only for a stored rule of a
@@ -349,13 +392,16 @@ def _root_windows(gateway, stored):
     """
 
     windows = []
+    nested = {}
     for rule in stored:
         allow, doc, _applicable, hidden = rule
         if hidden:
             continue
-        if not _nested_doctype(gateway, allow):
+        if allow not in nested:
+            nested[allow] = _nested_doctype(gateway, allow)
+        if not nested[allow]:
             continue
-        window = _tree_bounds(gateway, allow, doc)
+        window = _node_bounds(gateway, allow, doc, memo)
         if window is None:
             return None
         windows.append((rule, window))
@@ -372,7 +418,10 @@ def _projection_current(gateway, projection, stored):
     extra = projection - stored
     if not extra:
         return True
-    windows = _root_windows(gateway, stored)
+    if len(extra) > _MAX_EXPANDED_RULES:
+        return False
+    memo = {}
+    windows = _root_windows(gateway, stored, memo)
     if windows is None:
         return False
     for allow, doc, applicable, hidden in extra:
@@ -382,49 +431,53 @@ def _projection_current(gateway, projection, stored):
         for (root, window) in windows:
             if root[0] != allow or root[2] != applicable:
                 continue
-            if _descends(gateway, allow, doc, window):
+            if _descends(gateway, allow, doc, window, memo):
                 proven = True
                 break
         if not proven:
+            return False
+        if len(memo) > _MAX_TREE_LOOKUPS:
             return False
     return True
 
 
 def user_permissions_current(gateway, requirements):
-    """Read-only corroboration of the cached native User Permission view.
+    """Corroborate the *native* User Permission projection against stored rules.
 
-    Pinned ``get_user_permissions`` serves whatever sits in
-    ``frappe.cache.hget("user_permissions", user)``, so a revoked, added or
-    re-scoped rule can stay invisible to every native list/has_permission call.
-    Both projections are therefore compared exactly: every stored rule must be
-    present with the same applicability and ``hide_descendants``, and any extra
-    projected rule must be a *current* descendant of a stored, non-hidden
-    nested-set root — never merely "somewhere in a nested doctype".
+    Pinned ``get_user_permissions`` returns the request cache when it is warm, so
+    a revoked, added or re-scoped rule can stay invisible to every native
+    list/has_permission call. The native getter is therefore called itself — a
+    read, whose ordinary cache population is native behaviour, never a direct
+    write or invalidation — and its result must equal the stored evidence:
+    every stored rule present with the same applicability and
+    ``hide_descendants``, and any extra projected rule exactly a *current*
+    descendant of a stored, non-hidden nested-set root.
 
-    A caller is never refused for having restrictions; only a demonstrably stale
-    projection fails. No write, lock or cache mutation is performed. On a cold
-    cache the native rebuild derives exactly the stored rows, so the comparison
-    runs against that bounded stored evidence instead of being skipped: the rows
-    must be readable, bounded and complete.
+    A warm cache is compared directly. A cold cache is rebuilt by that same
+    native call, which also covers the pinned partial-result path (a swallowed
+    ``SQLError`` returns an incomplete projection): anything the stored evidence
+    has and the projection lacks fails closed. A caller is never refused for
+    having restrictions, and an unrestricted caller compares two empty sets.
     """
 
     frappe = gateway.frappe
     actor = frappe.session.user
     if not is_wire_safe_text(actor):
         return False
-    relevant = _relevant_allows(gateway, requirements)
-    if relevant is None:
+    scopes = _relevant_scopes(gateway, requirements)
+    if scopes is None:
         return False
-    try:
-        cached = frappe.cache.hget("user_permissions", actor)
-    except Exception as exc:
-        raise LookupUnavailable() from exc
-    stored = _stored_user_rules(gateway, relevant)
+    allows = _scope_allows(scopes)
+    stored = _stored_user_rules(gateway, scopes, allows)
     if stored is None:
         return False
-    if cached is None:
-        return _projection_current(gateway, set(stored), stored)
-    return _projection_current(gateway, _cached_user_rules(cached, relevant), stored)
+    try:
+        projection = frappe.permissions.get_user_permissions(actor)
+    except Exception as exc:
+        raise LookupUnavailable() from exc
+    return _projection_current(
+        gateway, _projected_rules(projection, scopes, allows), stored
+    )
 
 
 def _masked_names(meta):
@@ -562,9 +615,11 @@ def master_scope(gateway):
     master scope still holds.
     """
 
+    # The mandatory native company authorization runs first, so the projection
+    # corroborated below is the one the rest of this request will use.
     return (
         roles_current(gateway)
-        and user_permissions_current(gateway, MASTER_REQUIREMENTS)
         and company(gateway) is not None
+        and user_permissions_current(gateway, MASTER_REQUIREMENTS)
         and documents_current(gateway, MASTER_REQUIREMENTS)
     )

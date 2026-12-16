@@ -129,7 +129,7 @@ class FakeMeta:
     """One Meta snapshot with its own definitions, masks and DocPerm list."""
 
     def __init__(self, doctype, definitions, masked, permissions, nested=False,
-                 link_fields=(), table_fields=()):
+                 link_fields=(), table_fields=(), computed_table_fields=()):
         self.name = doctype
         self.istable = 0
         self.permissions = permissions
@@ -138,12 +138,16 @@ class FakeMeta:
         self._nested = nested
         self._link_fields = tuple(link_fields)
         self._table_fields = tuple(table_fields)
+        self._computed_table_fields = tuple(computed_table_fields)
 
     def get_link_fields(self):
         return list(self._link_fields)
 
-    def get_table_fields(self):
-        return [SimpleNamespace(options=name) for name in self._table_fields]
+    def get_table_fields(self, include_computed=False):
+        names = self._table_fields
+        if include_computed:
+            names = names + self._computed_table_fields
+        return [SimpleNamespace(options=name) for name in names]
 
     def is_nested_set(self):
         return self._nested
@@ -246,6 +250,12 @@ class FakeFrappe:
             "Company": [_link("default_currency", "Currency")],
         }
         self.table_fields = {}
+        # Child tables that exist only as computed fields (pinned
+        # ``get_table_fields(include_computed=True)``).
+        self.computed_table_fields = {}
+        # Native ``get_user_permissions`` behaviour controls.
+        self.native_projection_error = None
+        self.native_projection_partial = False
         self.doc_permission_errors = set()
         self.permission_probe_error = None
         self.permission_probe_doctypes = set()
@@ -263,7 +273,10 @@ class FakeFrappe:
             set_value=self._forbidden_write,
             sql=self._forbidden_write,
         )
-        self.permissions = SimpleNamespace(has_permission=self._module_has_permission)
+        self.permissions = SimpleNamespace(
+            has_permission=self._module_has_permission,
+            get_user_permissions=self._get_user_permissions,
+        )
         self.get_list = self._get_list
         self.get_doc = self._get_doc
         self.get_meta = self._get_meta
@@ -332,6 +345,60 @@ class FakeFrappe:
             rows = rows[:limit]
         return [tuple(row.get(field) for field in fields) for row in rows]
 
+    def _get_user_permissions(self, user=None):
+        """Pinned ``user_permission.get_user_permissions``, faithfully.
+
+        Warm cache is served as-is (that is the staleness this surface has to
+        detect); a cold cache is rebuilt from stored rows plus the descendants
+        of stored, non-hidden nested-set roots, and then cached. A swallowed
+        SQL error returns the partial projection *without* caching it.
+        """
+
+        self.calls.append(("get_user_permissions", user))
+        if self.native_projection_error is not None:
+            raise self.native_projection_error
+        if self.user_permission_cache is not None:
+            return self.user_permission_cache
+        if self.native_projection_partial:
+            return self._rebuild_user_permissions(user, limit=1)
+        projection = self._rebuild_user_permissions(user)
+        self.user_permission_cache = projection
+        return projection
+
+    def _rebuild_user_permissions(self, user=None, limit=None):
+        projection = {}
+        rows = [
+            row for row in self.rows.get("User Permission", ())
+            if user is None or row.get("user") == user
+        ]
+        if limit is not None:
+            rows = rows[:limit]
+        for row in rows:
+            allow, value = row["allow"], row["for_value"]
+            applicable = row.get("applicable_for")
+            hidden = row.get("hide_descendants", 0)
+            projection.setdefault(allow, []).append({
+                "doc": value, "applicable_for": applicable,
+                "is_default": row.get("is_default", 0), "hide_descendants": hidden,
+            })
+            if hidden or allow not in self.nested:
+                continue
+            for name in self._tree_descendants(allow, value):
+                projection[allow].append({
+                    "doc": name, "applicable_for": applicable,
+                    "is_default": 0, "hide_descendants": False,
+                })
+        return projection
+
+    def _tree_descendants(self, doctype, name):
+        nodes = {row["name"]: (row["lft"], row["rgt"])
+                 for row in self.rows.get(doctype, ())}
+        if name not in nodes:
+            return []
+        left, right = nodes[name]
+        return [other for other, (node_left, node_right) in nodes.items()
+                if other != name and left < node_left and node_right < right]
+
     def _get_value(self, doctype, filters=None, fieldname="name", **query):
         self.calls.append(("get_value", doctype, filters, tuple(
             fieldname if isinstance(fieldname, (list, tuple)) else [fieldname]
@@ -390,7 +457,8 @@ class FakeFrappe:
         self.calls.append(("get_meta", doctype))
         return FakeMeta(doctype, self._definitions(doctype), self._masks(doctype),
                         self._permissions_for(doctype), doctype in self.nested,
-                        self._meta_links(doctype), self.table_fields.get(doctype, ()))
+                        self._meta_links(doctype), self.table_fields.get(doctype, ()),
+                        self.computed_table_fields.get(doctype, ()))
 
     def fresh_meta(self, doctype):
         """Stand-in for the non-publishing ``load_meta`` snapshot."""
@@ -399,7 +467,8 @@ class FakeFrappe:
                         self._masks(doctype, fresh=True),
                         self._permissions_for(doctype, fresh=True),
                         doctype in self.nested,
-                        self._meta_links(doctype), self.table_fields.get(doctype, ()))
+                        self._meta_links(doctype), self.table_fields.get(doctype, ()),
+                        self.computed_table_fields.get(doctype, ()))
 
     def _get_doc(self, doctype, name):
         self.calls.append(("get_doc", doctype, name))
@@ -1314,7 +1383,7 @@ class UserPermissionFreshnessTests(CatalogueTestCase):
     def test_cold_cache_still_reads_and_counts_the_stored_evidence(self):
         self._stored(("Company", "Clinic Co"))
         self.assertEqual(len(self.search("CBC")["items"]), 1)
-        self.assertIn(("cache_hget", "user_permissions", "staff@example.test"),
+        self.assertIn(("get_user_permissions", "staff@example.test"),
                       self.frappe.calls)
         self.assertIn(("get_values", "User Permission", {"user": "staff@example.test"},
                        ("allow", "for_value", "applicable_for", "is_default",
@@ -1345,6 +1414,139 @@ class UserPermissionFreshnessTests(CatalogueTestCase):
                 self.frappe.user_permission_cache = cached
                 with self.assertRaises(Denied):
                     self.search("CBC")
+
+    def test_cold_cache_partial_native_projection_denies(self):
+        # Pinned ``get_user_permissions`` swallows a mid-rebuild SQLError and
+        # returns what it had, without caching it.
+        self._stored(("Company", "Clinic Co"), ("Item", "LAB-CBC"))
+        self.frappe.native_projection_partial = True
+        with self.assertRaises(Denied):
+            self.search("CBC")
+        self.assertIsNone(self.frappe.user_permission_cache)
+
+    def test_native_projection_failure_is_unavailable(self):
+        self.frappe.native_projection_error = RuntimeError("boom")
+        self.assertEqual(self.search("CBC"), {"code": "UNAVAILABLE"})
+
+    def test_unrestricted_caller_compares_two_empty_projections(self):
+        self.assertEqual(self.frappe.rows.get("User Permission", []), [])
+        self.assertEqual(len(self.search("CBC")["items"]), 1)
+        self.assertIn(("get_user_permissions", "staff@example.test"),
+                      self.frappe.calls)
+        self.assertEqual(self.frappe.user_permission_cache, {})
+
+    def test_computed_child_table_link_is_part_of_the_proof(self):
+        # Pinned has_permission walks ``get_all_children(include_computed=True)``
+        # and meta.get_table_fields only reports computed tables when asked.
+        self.frappe.computed_table_fields["Item"] = ("Item Computed Child",)
+        self.frappe.link_fields["Item Computed Child"] = [_link("supplier", "Supplier")]
+        self._stored()
+        self._cached(("Supplier", "SUP-1"))
+        with self.assertRaises(Denied):
+            self.search("CBC")
+
+        self.frappe.computed_table_fields.clear()
+        self.frappe.link_fields.pop("Item Computed Child")
+        self.assertEqual(len(self.search("CBC")["items"]), 1)
+
+    def test_price_scoped_uom_rule_does_not_deny_the_master(self):
+        # ``applicable_for="Item Price"`` restricts Item Price reads only, even
+        # though UOM is also linked from Item.stock_uom.
+        self._stored(("UOM", "Unit", "Item Price", 0))
+        self._cached(("UOM", "Unit", "Item Price", 0))
+        self.assertEqual(len(self.search("CBC")["items"]), 1)
+        self.assertEqual(
+            self.detail("CBC")["referencePrice"], {"amount": 320.0, "currency": "THB"}
+        )
+
+        # The same rule, stale, still leaves the master readable and removes
+        # only the price.
+        self._stored()
+        result = self.detail("CBC")
+        self.assertEqual(result["itemCode"], "LAB-CBC")
+        self.assertIs(result["referencePrice"], None)
+
+    def test_multi_root_expansion_reads_each_node_once(self):
+        self._tree("Item Group", [
+            ("ROOT-A", 1, 4), ("ROOT-B", 5, 20), ("GROUP-CHILD", 6, 7),
+        ])
+        self._stored(("Item Group", "ROOT-A"), ("Item Group", "ROOT-B"))
+        self._cached(("Item Group", "ROOT-A"), ("Item Group", "ROOT-B"),
+                     ("Item Group", "GROUP-CHILD"))
+        self.assertEqual(len(self.search("CBC")["items"]), 1)
+        lookups = [call[2] for call in self.frappe.calls
+                   if call[0] == "get_value" and call[1] == "Item Group"]
+        self.assertEqual(sorted(lookups), sorted(set(lookups)))
+        self.assertEqual(sorted(lookups),
+                         ["GROUP-CHILD", "ROOT-A", "ROOT-B"])
+
+    def test_oversized_expansion_evidence_denies(self):
+        count = access._MAX_EXPANDED_RULES + 1
+        self._tree("Item Group", [("GROUP-ROOT", 1, 2 * count + 10)])
+        self.frappe.rows["Item Group"] += [
+            {"name": f"GROUP-{index}", "lft": 2 + 2 * index, "rgt": 3 + 2 * index}
+            for index in range(count)
+        ]
+        self._stored(("Item Group", "GROUP-ROOT"))
+        self._cached(("Item Group", "GROUP-ROOT"),
+                     *[("Item Group", f"GROUP-{index}") for index in range(count)])
+        with self.assertRaises(Denied):
+            self.search("CBC")
+
+    def test_verified_schema_sizes_are_accepted(self):
+        # Verified baseline: Item 8 child tables; Company + Item + children 28
+        # unique non-ignored Link targets; Lab Test Template 4 child tables;
+        # Medical Department 0 — 32 targets, 36 allowed names in total.
+        self.frappe.link_fields["Company"] = [
+            _link(f"company_link_{index}", f"Company-Target-{index}")
+            for index in range(6)
+        ]
+        self.frappe.link_fields["Item"] = [
+            _link("item_group", "Item Group"), _link("stock_uom", "UOM"),
+            _link("direct_0", "Item Direct 0"), _link("direct_1", "Item Direct 1"),
+        ]
+        self.frappe.table_fields["Item"] = tuple(
+            f"Item Child {index}" for index in range(8)
+        )
+        for index in range(8):
+            self.frappe.link_fields[f"Item Child {index}"] = [
+                _link(f"link_{slot}", f"Item Child {index} Target {slot}")
+                for slot in range(3)
+            ]
+        self.frappe.table_fields["Lab Test Template"] = tuple(
+            f"Template Child {index}" for index in range(4)
+        )
+        for index in range(4):
+            self.frappe.link_fields[f"Template Child {index}"] = [
+                _link("company", "Company-Target-0")
+            ]
+        self.assertGreaterEqual(access._MAX_LINKED_DOCTYPES, 36)
+        self.assertGreaterEqual(access._MAX_LINKED_CHILD_TABLES, 8)
+        self.assertEqual(len(self.search("CBC")["items"]), 1)
+
+        # Additive extension: 8 Custom Field link targets still fit the headroom.
+        self.frappe.link_fields["Company"] += [
+            _link(f"custom_link_{index}", f"Custom-Target-{index}")
+            for index in range(8)
+        ]
+        self.assertEqual(len(self.search("CBC")["items"]), 1)
+
+        # A schema past the bounded headroom fails closed instead.
+        self.frappe.link_fields["Company"] = [
+            _link(f"extra_{index}", f"Extra-Target-{index}") for index in range(40)
+        ]
+        with self.assertRaises(Denied):
+            self.search("CBC")
+
+    def test_child_tables_beyond_the_bounded_headroom_deny(self):
+        self.frappe.table_fields["Item"] = tuple(
+            f"Item Child {index}"
+            for index in range(access._MAX_LINKED_CHILD_TABLES + 1)
+        )
+        for name in self.frappe.table_fields["Item"]:
+            self.frappe.link_fields[name] = []
+        with self.assertRaises(Denied):
+            self.search("CBC")
 
     def test_unreadable_user_permission_table_is_unavailable(self):
         # Cold cache: the corroboration still has to read stored evidence.
