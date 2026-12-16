@@ -192,20 +192,41 @@ def _rule(allow, doc, applicable, hidden):
     return (allow, doc, scope, hidden)
 
 
-def _link_options(fields):
-    """Link targets native read checks also apply for one Meta snapshot."""
+def _field_mapping(fields, *, tables=False):
+    """Effective native Link or child-table mapping keyed by fieldname."""
 
-    targets = set()
+    if not isinstance(fields, (list, tuple)):
+        return None
+    mapping = {}
     for field in fields:
-        # A Dynamic Link stores a fieldname, not a doctype.
-        if getattr(field, "fieldtype", None) == "Dynamic Link":
-            continue
-        if getattr(field, "ignore_user_permissions", 0):
-            continue
+        name = getattr(field, "fieldname", None)
         options = getattr(field, "options", None)
-        if is_wire_safe_text(options):
-            targets.add(options)
-    return targets
+        if not is_wire_safe_text(name) or not is_wire_safe_text(options) or name in mapping:
+            return None
+        if tables:
+            mapping[name] = (options, field.fieldtype, bool(field.is_virtual))
+        else:
+            mapping[name] = (options, bool(field.ignore_user_permissions))
+    return mapping
+
+
+def _current_link_mapping(gateway, doctype, *, include_tables=False):
+    ordinary = gateway.frappe.get_meta(doctype)
+    fresh = _fresh_meta(doctype)
+    if ordinary is fresh or any(getattr(meta, "name", None) != doctype
+                                for meta in (ordinary, fresh)):
+        return None
+    links = _field_mapping(fresh.get_link_fields())
+    if links is None or links != _field_mapping(ordinary.get_link_fields()):
+        return None
+    tables = {}
+    if include_tables:
+        tables = _field_mapping(fresh.get_table_fields(include_computed=True), tables=True)
+        if (tables is None or len(tables) > _MAX_LINKED_CHILD_TABLES
+                or tables != _field_mapping(
+                    ordinary.get_table_fields(include_computed=True), tables=True)):
+            return None
+    return {target for target, ignored in links.values() if not ignored}, tables
 
 
 def _link_targets(gateway, doctype):
@@ -219,27 +240,16 @@ def _link_targets(gateway, doctype):
     """
 
     try:
-        meta = _fresh_meta(doctype)
-        if getattr(meta, "name", None) != doctype:
+        current = _current_link_mapping(gateway, doctype, include_tables=True)
+        if current is None:
             return None
-        link_fields = meta.get_link_fields()
-        table_fields = meta.get_table_fields(include_computed=True)
-        if not isinstance(link_fields, (list, tuple)):
-            return None
-        if not isinstance(table_fields, (list, tuple)):
-            return None
-        if len(table_fields) > _MAX_LINKED_CHILD_TABLES:
-            return None
-        names = {doctype}
-        names |= _link_options(link_fields)
-        for table in table_fields:
-            child = getattr(table, "options", None)
-            if not is_wire_safe_text(child):
+        names, tables = current
+        names.add(doctype)
+        for child in {options for options, _, _ in tables.values()}:
+            current = _current_link_mapping(gateway, child)
+            if current is None:
                 return None
-            child_fields = _fresh_meta(child).get_link_fields()
-            if not isinstance(child_fields, (list, tuple)):
-                return None
-            names |= _link_options(child_fields)
+            names.update(current[0])
     except Exception as exc:
         raise LookupUnavailable() from exc
     if len(names) > _MAX_LINKED_DOCTYPES:
@@ -282,7 +292,7 @@ def _in_scope(rule, scopes, allows):
     return names is not None and allow in names
 
 
-def _projected_rules(projection, scopes, allows):
+def _projected_rules(projection, scopes, allows, limit):
     """Validated rules of one native projection that can affect this surface."""
 
     if not isinstance(projection, Mapping):
@@ -302,6 +312,8 @@ def _projected_rules(projection, scopes, allows):
                 return None
             if _in_scope(rule, scopes, allows):
                 rules.add(rule)
+                if len(rules) > limit:
+                    return None
     return rules
 
 
@@ -476,7 +488,9 @@ def user_permissions_current(gateway, requirements):
     except Exception as exc:
         raise LookupUnavailable() from exc
     return _projection_current(
-        gateway, _projected_rules(projection, scopes, allows), stored
+        gateway,
+        _projected_rules(projection, scopes, allows, len(stored) + _MAX_EXPANDED_RULES),
+        stored,
     )
 
 

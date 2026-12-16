@@ -144,10 +144,14 @@ class FakeMeta:
         return list(self._link_fields)
 
     def get_table_fields(self, include_computed=False):
-        names = self._table_fields
+        definitions = [(name, 0) for name in self._table_fields]
         if include_computed:
-            names = names + self._computed_table_fields
-        return [SimpleNamespace(options=name) for name in names]
+            definitions += [(name, 1) for name in self._computed_table_fields]
+        return [
+            SimpleNamespace(fieldname=f"table_{index}", options=name,
+                            fieldtype="Table", is_virtual=virtual)
+            for index, (name, virtual) in enumerate(definitions)
+        ]
 
     def is_nested_set(self):
         return self._nested
@@ -467,8 +471,10 @@ class FakeFrappe:
                         self._masks(doctype, fresh=True),
                         self._permissions_for(doctype, fresh=True),
                         doctype in self.nested,
-                        self._meta_links(doctype), self.table_fields.get(doctype, ()),
-                        self.computed_table_fields.get(doctype, ()))
+                        getattr(self, "fresh_links", {}).get(doctype, self._meta_links(doctype)),
+                        self.table_fields.get(doctype, ()),
+                        getattr(self, "fresh_computed_tables", {}).get(
+                            doctype, self.computed_table_fields.get(doctype, ())))
 
     def _get_doc(self, doctype, name):
         self.calls.append(("get_doc", doctype, name))
@@ -789,6 +795,18 @@ class PaginationTests(CatalogueTestCase):
 
 
 class EligibilityTests(CatalogueTestCase):
+    def test_canonical_name_must_match_exactly(self):
+        row = self.frappe.rows["Lab Test Template"][0]
+        for label in ("cbc", "CBC Display", None):
+            with self.subTest(label=label):
+                row["lab_test_name"] = label
+                self.assertEqual(self.search("LAB-CBC")["items"], [])
+                with self.assertRaises(Denied):
+                    self.detail("CBC")
+        row["lab_test_name"] = "CBC"
+        self.assertEqual(len(self.search("LAB-CBC")["items"]), 1)
+        self.assertEqual(self.detail("CBC")["name"], "CBC")
+
     def test_unsupported_templates_are_never_listed(self):
         self.frappe.rows["Lab Test Template"] = [
             template("GROUPED", "LAB-G", kind="Group"),
@@ -1545,6 +1563,66 @@ class UserPermissionFreshnessTests(CatalogueTestCase):
         )
         for name in self.frappe.table_fields["Item"]:
             self.frappe.link_fields[name] = []
+        with self.assertRaises(Denied):
+            self.search("CBC")
+
+    def test_parent_link_drift_denies_even_when_rule_matches(self):
+        self._stored(("Item Group", "Lab"))
+        self._cached(("Item Group", "Lab"))
+        links = [_link("item_group", "Item Group"), _link("stock_uom", "UOM")]
+        self.frappe.link_fields["Item"] = links
+        for fresh in (
+            [_link("item_group", "Item Group", ignore=1), links[1]],
+            [_link("item_group", "UOM"), _link("stock_uom", "Item Group")],
+        ):
+            with self.subTest(fresh=fresh):
+                self.frappe.fresh_links = {"Item": fresh}
+                with self.assertRaises(Denied):
+                    self.search("CBC")
+        self.frappe.link_fields["Item"] = [
+            _link("item_group", "Item Group", ignore=1), links[1],
+        ]
+        self.frappe.fresh_links = {"Item": links}
+        with self.assertRaises(Denied):
+            self.detail("CBC")
+        self.frappe.link_fields["Item"] = links
+        self.assertEqual(len(self.search("CBC")["items"]), 1)
+
+    def test_computed_child_link_and_table_mapping_drift_deny(self):
+        self._stored(("Supplier", "SUP"))
+        self._cached(("Supplier", "SUP"))
+        self.frappe.computed_table_fields["Item"] = ("Computed A", "Computed B")
+        self.frappe.link_fields["Computed A"] = [_link("supplier", "Supplier", ignore=1)]
+        self.frappe.link_fields["Computed B"] = [_link("supplier", "Supplier")]
+        self.frappe.fresh_links = {"Computed A": [_link("supplier", "Supplier")]}
+        with self.assertRaises(Denied):
+            self.detail("CBC")
+        self.frappe.fresh_links.clear()
+        self.frappe.fresh_computed_tables = {"Item": ("Computed B", "Computed A")}
+        with self.assertRaises(Denied):
+            self.search("CBC")
+        self.frappe.fresh_computed_tables.clear()
+        self.assertEqual(self.detail("CBC")["name"], "CBC")
+
+    def test_price_only_link_drift_suppresses_price(self):
+        self.frappe.fresh_links = {"Item Price": [
+            _link("customer", "Customer", ignore=1),
+            *[field for field in self.frappe.link_fields["Item Price"]
+              if field.fieldname != "customer"],
+        ]}
+        self.assertEqual(len(self.search("CBC")["items"]), 1)
+        self.assertIsNone(self.detail("CBC")["referencePrice"])
+        self.frappe.fresh_links.clear()
+        self.assertIsNotNone(self.detail("CBC")["referencePrice"])
+
+    def test_oversized_projection_stops_before_trailing_entry(self):
+        class UnreadEntry(dict):
+            def get(self, *args):
+                raise AssertionError("traversed beyond projection budget")
+
+        self._cached(*[("Item", f"LAB-{index}")
+                       for index in range(access._MAX_EXPANDED_RULES + 1)])
+        self.frappe.user_permission_cache["Item"].append(UnreadEntry())
         with self.assertRaises(Denied):
             self.search("CBC")
 

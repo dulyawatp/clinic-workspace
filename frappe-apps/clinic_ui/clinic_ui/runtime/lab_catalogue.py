@@ -307,6 +307,7 @@ class Catalogue:
             item_name = row.get("item")
             if not (
                 is_wire_safe_text(name)
+                and row.get("lab_test_name") == name
                 and is_wire_safe_text(code)
                 and is_wire_safe_text(item_name)
             ):
@@ -363,6 +364,8 @@ class Catalogue:
         self._require_scope()
         doc = self._readable_doc(TEMPLATE_DOCTYPE, name, _TEMPLATE_FIELDS)
         if doc is None:
+            return None
+        if getattr(doc, "lab_test_name", None) != name:
             return None
         if getattr(doc, "lab_test_template_type", None) != SUPPORTED_TEMPLATE_TYPE:
             return None
