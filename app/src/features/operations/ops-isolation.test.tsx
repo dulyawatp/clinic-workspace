@@ -36,7 +36,6 @@ const surfaces: ReadonlyArray<{
 }> = [
   { name: "PHA-05", role: "PHA", testId: "pharmacy-receive", ui: () => <PharmacyReceivePage /> },
   { name: "PHA-07", role: "PHA", testId: "pharmacy-purchasing", ui: () => <PharmacyPurchasingPage /> },
-  { name: "CAS-01", role: "CAS", testId: "cashier-page", ui: () => <CashierPage /> },
   { name: "MGR-01", role: "MGR", testId: "management-page", ui: () => <ManagementHomePage /> },
   { name: "MGR-02", role: "MGR", testId: "management-reports", ui: () => <ManagementReportsPage /> },
   { name: "ADM-01", role: "ADM", testId: "admin-home", ui: () => <AdminHomePage /> },
@@ -68,6 +67,28 @@ describe("operations surfaces with no surface transport", () => {
       }
     },
   );
+});
+
+it("CAS-01 reads only the first appointment queue page after bootstrap and never posts on mount", async () => {
+  vi.stubEnv("VITE_CLINIC_NATIVE", "1");
+  const queue = "/api/method/clinic_ui.api.cashier_appointment_billing.queue";
+  server.use(
+    http.get(NATIVE_BOOTSTRAP, () => nativeSession("CAS")),
+    http.get(queue, () => HttpResponse.json({ message: { rows: [], next_offset: null } })),
+  );
+  const posts = postSpy();
+  const fetchSpy = vi.spyOn(globalThis, "fetch");
+  try {
+    renderWithFixtures(<CashierPage />, { role: "CAS" });
+    await screen.findByText(/No appointments returned\.|ระบบไม่ส่งรายการนัดกลับมา/);
+    expect(fetchSpy.mock.calls.map(([url, init]) => [String(url), init?.method ?? "GET"])).toEqual([
+      [NATIVE_BOOTSTRAP, "GET"],
+      [`${queue}?offset=0`, "GET"],
+    ]);
+    expect(posts.posts).toEqual([]);
+  } finally {
+    posts.stop();
+  }
 });
 
 it("ADM-04 reads only bounded Warehouse master records for ordinary ADM", async () => {

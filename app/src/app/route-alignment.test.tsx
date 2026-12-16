@@ -148,7 +148,7 @@ describe("APP-02 role home dispatch", () => {
       renderAt(ROUTES.home, <RoleHomePage />, { role });
       expect(await screen.findByTestId("role-home")).toBeVisible();
       expect(
-        screen.getByRole("heading", { name: ROLE_HOME_TITLE[role] }),
+        await screen.findByRole("heading", { name: ROLE_HOME_TITLE[role] }),
       ).toBeVisible();
       expect(screen.getByRole("link", { name: "เปิด" })).toHaveAttribute(
         "href",
