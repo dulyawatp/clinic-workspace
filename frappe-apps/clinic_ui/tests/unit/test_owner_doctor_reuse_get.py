@@ -196,6 +196,7 @@ class ReuseGateTests(unittest.TestCase):
         gateway._staff_role_map.return_value = {"DOC": ("Doctor",)}
         gateway.frappe.local.request.headers = {"X-Clinic-Workspace": "MGR", "X-Clinic-Session-Epoch": "epoch"}
         gateway.frappe.db.exists.return_value = False
+        gateway.frappe.get_meta.return_value = SimpleNamespace(permissions=[], is_submittable=True)
         gateway.frappe.get_doc.return_value = SimpleNamespace(disabled=0, desk_access=1, check_permission=mock.Mock())
         gateway.frappe.has_permission.side_effect = lambda doctype, ptype, **kw: not (
             doctype == "Practitioner Schedule" and ptype in ("create", "write"))
