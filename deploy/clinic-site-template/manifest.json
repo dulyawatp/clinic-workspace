@@ -82,6 +82,12 @@
       "desk_access": 0,
       "permlevel": 0,
       "permissions": {"Patient": {"read": true}}
+    },
+    "REC_PATIENT_CREATOR": {
+      "role": "Clinic Reception Patient Creator",
+      "desk_access": 0,
+      "permlevel": 0,
+      "permissions": {"Patient": {"create": true}}
     }
   },
   "selectors": {

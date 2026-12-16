@@ -391,11 +391,23 @@ uses the pinned Frappe `get_all_perms(role)` path across all DocTypes, which
 applies the installed Custom DocPerm-over-DocPerm selection; it compares every
 effective native right (including cancel/amend, print/email, report/import,
 export/share and user-permission flags), permission level and owner scope.
-`owner_assignment_catalog` is the full reviewed inventory. The runtime site
-setting and release marker each require exactly the complete definitions for
-`CLINICAL_MASTER_MAINTAINER` and `REC_PATIENT_READER`, not that inventory or a
-map of role names. Unknown rights, inaccessible metadata, or native grant
-drift in either verified role make the entire release unavailable.
+`owner_assignment_catalog` is the full inventory, not a site setting.
+The default release still contains only `CLINICAL_MASTER_MAINTAINER` and
+`REC_PATIENT_READER`. A site can opt in to a third entry, `REC_PATIENT_CREATOR`,
+after verifying all three installed definitions. The site setting and private
+read-only release marker must contain the same complete definitions, never
+just role names. Unknown rights, inaccessible metadata or grant drift in
+any required role make the release unavailable.
+
+Before switching catalogs, reconcile outstanding reviews and unresolved
+writes. Verify the supplemental roles are absent from workspace mappings.
+Keep the previous marker and matching settings together for rollback.
+Verify native hooks, source pins and enrollment before issuing a new marker.
+The marker is not a grant. Open the reviewed editor for the intended existing
+Reception account and explicitly select each addition. An account with only
+`Healthcare Administrator` uniquely mapped to REC and optional Patient
+supplements must not be offered Clinical Master Maintainer. Creator does not
+grant Read. Confirm exact saved memberships and recheck in a fresh session.
 Assignment preserves existing memberships and does not edit Role Profiles or
 DocPerms. The catalog does not authorize any site write by itself.
 
@@ -412,6 +424,7 @@ DocPerms. The catalog does not authorize any site write by itself.
 | `PHA_PURCHASING` | `Clinic Pharmacy Purchasing` | Site-specific only when enabled, desk access is off, and its complete grant is exactly Read/Create/Write/Submit on Purchase Order, Purchase Invoice, and Payment Entry at level 0. |
 | `CLINICAL_MASTER_MAINTAINER` | `Clinic Clinical Master Maintainer` | Site-specific only when the native definition matches the exact supplemental matrix above; no workspace. |
 | `REC_PATIENT_READER` | `Clinic Reception Patient Reader` | Site-specific only when enabled, desk access is off, and its complete grant is Patient Read only. |
+| `REC_PATIENT_CREATOR` | `Clinic Reception Patient Creator` | Opt-in Reception supplement only. Enabled, Desk off, unconditional level-zero Patient Create only. |
 
 Never include `Owner`, `System Manager`, `Administrator`, or any native role
 that directly or indirectly grants site administration. If any member of a

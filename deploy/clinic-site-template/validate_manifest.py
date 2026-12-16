@@ -69,6 +69,8 @@ EXPECTED = {
                                        }},
         "REC_PATIENT_READER": {"role": "Clinic Reception Patient Reader", "desk_access": 0, "permlevel": 0,
                                "permissions": {"Patient": {"read": True}}},
+        "REC_PATIENT_CREATOR": {"role": "Clinic Reception Patient Creator", "desk_access": 0, "permlevel": 0,
+                                "permissions": {"Patient": {"create": True}}},
     },
     "selectors": {
         name: {"type": doctype, "source": "operator_supplied", "required": True}

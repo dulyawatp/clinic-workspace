@@ -102,7 +102,11 @@ class ManifestTests(unittest.TestCase):
         catalog = self.manifest["owner_assignment_catalog"]
         self.assertEqual(set(catalog), {
             "PHA_BATCH_CREATOR", "PHA_PURCHASING",
-            "CLINICAL_MASTER_MAINTAINER", "REC_PATIENT_READER",
+            "CLINICAL_MASTER_MAINTAINER", "REC_PATIENT_READER", "REC_PATIENT_CREATOR",
+        })
+        self.assertEqual(catalog["REC_PATIENT_CREATOR"], {
+            "role": "Clinic Reception Patient Creator", "desk_access": 0,
+            "permlevel": 0, "permissions": {"Patient": {"create": True}},
         })
         for key in catalog:
             data = copy.deepcopy(self.manifest)
