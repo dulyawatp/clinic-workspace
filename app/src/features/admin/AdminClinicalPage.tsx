@@ -27,6 +27,7 @@ import {
 } from "../operations/ops-ui";
 import { AdminMasterWriteForm } from "./admin-write";
 import { ClinicalMasterForms } from "./ClinicalMasterForms";
+import { LabCatalogue, useLabCatalogueAccess } from "./LabCatalogue";
 import { NativeAdminPage } from "./NativeAdminPage";
 
 const TABS = [
@@ -43,8 +44,10 @@ const TABS = [
 type TabId = (typeof TABS)[number]["id"];
 
 export function AdminClinicalPage() {
+  const showCatalogue = useLabCatalogueAccess();
   return nativeTransportEnabled() ? (
-    <NativeAdminPage surface="ADM-03" testId="admin-clinical" unavailableTitle="clinicalMasters.listsTitle">
+    <NativeAdminPage surface="ADM-03" testId="admin-clinical" unavailableTitle="clinicalMasters.listsTitle" showUnavailable={!showCatalogue}>
+      {showCatalogue && <LabCatalogue />}
       <ClinicalMasterForms />
       <AdminMasterWriteForm masterType="procedure_template" />
       <AdminMasterWriteForm masterType="practitioner" />

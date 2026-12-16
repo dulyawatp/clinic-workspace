@@ -78,6 +78,7 @@ export const ROUTES = {
   management: "/clinic/management",
   managementReports: "/clinic/management/reports",
   ownerStaff: "/clinic/management/staff",
+  labCatalogue: "/clinic/management/labs",
 
   admin: "/clinic/admin",
   adminUsers: "/clinic/admin/users",

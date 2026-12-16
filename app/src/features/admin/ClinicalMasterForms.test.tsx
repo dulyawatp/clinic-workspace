@@ -1,14 +1,15 @@
-import { fireEvent, render, screen, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { http, HttpResponse } from "msw";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { RequireSession } from "../../app/guards";
+import { appRoutes } from "../../app/router";
 import { ROUTES } from "../../app/routes";
 import { LOCALE_KEY } from "../../i18n/locale-storage";
 import { server } from "../../test/msw/server";
 import { NATIVE_BOOTSTRAP } from "../../test/network-spy";
-import { renderWithFixtures } from "../../test/render";
+import { renderWithDataRouter, renderWithFixtures, setViewport } from "../../test/render";
 import { clearNativeCsrfToken } from "../../transport/native/session";
 import { AdminClinicalPage } from "./AdminClinicalPage";
 
@@ -227,6 +228,64 @@ it("locks an ambiguous lab write without showing success or submitting again", a
   fireEvent.submit(element);
   expect(writes).toHaveLength(1);
   expect(form.queryByText(/Created lab test template/)).not.toBeInTheDocument();
+});
+
+it("lets staff search after an uncertain lab create without proving or replaying that create", async () => {
+  let createCalls = 0;
+  record("create_lab", () => {
+    createCalls++;
+    return HttpResponse.json({ message: {} });
+  });
+  const match = { name: lab.name, itemCode: lab.item_code };
+  record("search_labs", () => HttpResponse.json({ message: { items: [match], hasNext: false } }));
+  record("lab_details", () => HttpResponse.json({
+    message: { ...match, department: lab.department, disabled: false, referencePrice: null },
+  }));
+  const user = userEvent.setup();
+  setViewport(1440);
+  sessionStorage.setItem("clinic.workspace", "native-epoch:ADM");
+  server.use(http.get(NATIVE_BOOTSTRAP, ({ request }) => {
+    const role = new URL(request.url).searchParams.get("workspace");
+    return HttpResponse.json({ message: {
+      mode: "live", sessionEpoch: "native-epoch", csrfToken: "native-csrf",
+      user: { id: "admin@example.test", displayName: "Admin", roles: role ? [role] : [] },
+      eligibleWorkspaces: ["ADM", "REC"], capabilities: {},
+      ...(role ? { labCatalogueRead: true } : {}),
+    } });
+  }));
+  const { router } = renderWithDataRouter(appRoutes, { role: "ADM", initialEntries: [ROUTES.adminClinical] });
+  const form = await fillLab(user);
+  const create = form.getByRole("button", { name: "Create lab test template" });
+  await user.click(create);
+  expect(await form.findByRole("alert")).toHaveTextContent(
+    "Couldn’t confirm the save. Don’t submit again. You can search separately, but a match doesn’t confirm this submission.",
+  );
+  const catalogue = within(screen.getByRole("region", { name: "Find external lab tests" }));
+  await user.type(catalogue.getByLabelText("Test name or item code"), "blood{Enter}");
+  await user.click(await catalogue.findByRole("button", { name: /EXT-PANEL/ }));
+  expect(await catalogue.findByText(lab.department)).toBeVisible();
+  expect(create).toBeDisabled();
+  fireEvent.submit(create.closest("form")!);
+  expect(createCalls).toBe(1);
+
+  await user.click(screen.getByRole("button", { name: "Account" }));
+  await user.click(screen.getByRole("button", { name: "Switch workspace" }));
+  await user.click(await screen.findByRole("button", { name: "Receptionist" }));
+  await user.click(await screen.findByText("More", { selector: "summary" }));
+  await user.click(await screen.findByRole("link", { name: "Find external lab tests" }));
+  expect(await screen.findByLabelText("Test name or item code")).toHaveValue("");
+  expect(screen.queryByText(lab.name)).not.toBeInTheDocument();
+  expect(screen.queryByRole("region", { name: "External lab test template" })).not.toBeInTheDocument();
+
+  await user.click(screen.getByRole("button", { name: "Account" }));
+  await user.click(screen.getByRole("button", { name: "Switch workspace" }));
+  await user.click(await screen.findByRole("button", { name: "Administrator" }));
+  await screen.findByTestId("admin-home");
+  await act(async () => { await router.navigate(ROUTES.adminClinical); });
+  const locked = await screen.findByRole("button", { name: "Create lab test template" });
+  expect(locked).toBeDisabled();
+  fireEvent.submit(locked.closest("form")!);
+  expect(createCalls).toBe(1);
 });
 
 it("does not treat an uncertain 409 as a safely reloadable practitioner conflict", async () => {

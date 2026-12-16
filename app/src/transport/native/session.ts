@@ -177,7 +177,8 @@ function parseBootstrap(body: unknown): {
 } {
   if (!isRecord(body) || !isRecord(body.message)) throw unavailable();
   const message = body.message;
-  const { csrfToken, paymentSettlement: marker, staffActions: advertisedActions, staffRoleModes: advertisedModes } = message;
+  const { csrfToken, paymentSettlement: marker, staffActions: advertisedActions, staffRoleModes: advertisedModes,
+    labCatalogueRead: advertisedCatalogue } = message;
 
   // Existing validator: roles/epoch/capability shape are unchanged here.
   if (!isSessionDTO(message)) throw unavailable();
@@ -213,6 +214,7 @@ function parseBootstrap(body: unknown): {
       capabilities: nativeCapabilities(message.capabilities),
       ...(eligible ? { eligibleWorkspaces: eligible } : {}),
       ...(marker === "full_balance_v1" ? { paymentSettlement: marker } : {}),
+      ...(roles.length === 1 && eligible && advertisedCatalogue === true ? { labCatalogueRead: true } : {}),
       ...(staffActions.length ? { staffActions } : {}),
       ...(Array.isArray(advertisedModes) && staffRoleModes.length && staffRoleModes.length === advertisedModes.length
         ? { staffRoleModes } : {}),

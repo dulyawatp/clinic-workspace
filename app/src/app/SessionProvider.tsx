@@ -556,16 +556,17 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       const check = { generation: current, checksHours, fromForbidden: !onResume };
       pending = check;
       const isCurrent = () => generation.current === current && pending === check;
-      const updateStaffAccess = (
+      const updateDiscovery = (
         eligible: RoleCode[],
-        { staffActions, staffRoleModes }: Pick<SessionDTO, "staffActions" | "staffRoleModes"> = {},
+        { staffActions, staffRoleModes, labCatalogueRead }: Pick<SessionDTO, "staffActions" | "staffRoleModes" | "labCatalogueRead"> = {},
       ) => {
         if (!session.eligibleWorkspaces || !isCurrent()) return;
         if (eligible.join("|") === session.eligibleWorkspaces.join("|") &&
             (staffActions ?? []).join("|") === (session.staffActions ?? []).join("|") &&
-            (staffRoleModes ?? []).join("|") === (session.staffRoleModes ?? []).join("|")) return;
+            (staffRoleModes ?? []).join("|") === (session.staffRoleModes ?? []).join("|") &&
+            labCatalogueRead === session.labCatalogueRead) return;
         // Keep auth generation, request context, and other capabilities stable.
-        commit({ status: "authenticated", session: { ...session, eligibleWorkspaces: eligible, staffActions, staffRoleModes } });
+        commit({ status: "authenticated", session: { ...session, eligibleWorkspaces: eligible, staffActions, staffRoleModes, labCatalogueRead } });
       };
       if (checksHours) reportHoursAuth("checking");
       void inspectNativeSession().then(
@@ -592,7 +593,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
           }
           if (!session.eligibleWorkspaces || latest.user.roles[0] === role) {
             if (checksHours) reportHoursAuth("confirmed");
-            updateStaffAccess(eligible, latest);
+            updateDiscovery(eligible, latest);
             return;
           }
           // The unselected bootstrap confirms identity and eligibility but
@@ -608,7 +609,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
               commit(CHECK_ERROR);
             } else {
               if (checksHours) reportHoursAuth("unavailable");
-              updateStaffAccess(eligible);
+              updateDiscovery(eligible);
             }
             return;
           }
@@ -619,7 +620,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
             return;
           }
           if (checksHours) reportHoursAuth("confirmed");
-          updateStaffAccess(scoped.eligibleWorkspaces ?? eligible, scoped);
+          updateDiscovery(scoped.eligibleWorkspaces ?? eligible, scoped);
         },
         (cause: unknown) => {
           if (!isCurrent()) return;
@@ -628,7 +629,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
             generation.current += 1;
             commit(CHECK_ERROR);
           } else if (session.eligibleWorkspaces) {
-            updateStaffAccess(session.eligibleWorkspaces);
+            updateDiscovery(session.eligibleWorkspaces);
           }
         },
       ).finally(() => {

@@ -8,6 +8,7 @@ import {
   RouterProvider,
 } from "react-router-dom";
 import { SignInPage } from "../features/auth/SignInPage";
+import { LabCatalogueRoute } from "../features/admin/LabCatalogue";
 import { VisitChargesPage } from "../features/clinical/VisitChargesPage";
 import { OwnerStaffRoute } from "../features/owner-staff/OwnerStaffPage";
 import { AppShell } from "../features/shell/AppShell";
@@ -63,6 +64,7 @@ export const appRoutes: RouteObject[] = [
           })),
           { path: ROUTES.visitChargesPath, element: <VisitChargesPage /> },
           { path: ROUTES.ownerStaff, element: <OwnerStaffRoute /> },
+          { path: ROUTES.labCatalogue, element: <LabCatalogueRoute /> },
           { path: ROUTES.legacyFinance, element: <FinanceRedirect /> },
           {
             // Legacy patient picker: gated as the PAT-04 clinician entry and

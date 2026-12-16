@@ -8,7 +8,8 @@ import {
   isRoleCode,
   type RoleCode,
 } from "../../domain/capability";
-import type { SessionDTO } from "../../domain/session";
+import { hasLabCatalogueRead, type SessionDTO } from "../../domain/session";
+import { nativeTransportEnabled } from "../../transport/native/flag";
 import { canViewOwnerStaff } from "../owner-staff/access";
 
 /**
@@ -408,6 +409,14 @@ const OWNER_STAFF_NAV: NavItem = {
   owner: "05",
 };
 
+const LAB_CATALOGUE_NAV: NavItem = {
+  id: "lab-catalogue",
+  labelKey: "labCatalogue.title",
+  routeKey: "labCatalogue",
+  icon: "clipboard",
+  owner: "05",
+};
+
 /**
  * Designed navigation order per role. The manifest is one list; each role reads
  * it in the order the design gives that role, so the first six links are the
@@ -503,9 +512,12 @@ export function navFor(
 ): NavItem[] {
   const roleList = Array.isArray(roles) ? roles : [];
   const showStaff = session && canViewOwnerStaff(session);
-  const destinations = showStaff
-    ? [...NAV_MANIFEST, OWNER_STAFF_NAV]
-    : NAV_MANIFEST;
+  const showCatalogue = nativeTransportEnabled() && hasLabCatalogueRead(session) && !roleList.includes("ADM");
+  const destinations = [
+    ...NAV_MANIFEST,
+    ...(showStaff ? [OWNER_STAFF_NAV] : []),
+    ...(showCatalogue ? [LAB_CATALOGUE_NAV] : []),
+  ];
   return destinations.filter((item) => {
     if (item.roles && !item.roles.some((role) => roleList.includes(role)))
       return false;

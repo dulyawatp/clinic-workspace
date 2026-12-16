@@ -2,6 +2,7 @@ import { type ComponentProps, type FormEvent, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { nativeWriteMarkerOwner, useSession } from "../../app/SessionProvider";
 import { Button, Card } from "../../design/components";
+import { hasLabCatalogueRead } from "../../domain/session";
 import {
   createExternalLabTemplate,
   loadPractitionerCharge,
@@ -180,6 +181,7 @@ function PractitionerForm() {
 
 function LabForm() {
   const { t } = useTranslation();
+  const { session } = useSession();
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | undefined>(() => readWriteLock(LAB_LOCK));
   const [saved, setSaved] = useState<string>();
@@ -227,7 +229,8 @@ function LabForm() {
           <Field label={t(`${COPY}resultFormat`)} value={t(`${COPY}noResult`)} readOnly />
         </div>
         <div><Button type="submit" disabled={disabled}>{t(`${COPY}${pending ? "creating" : "create"}`)}</Button></div>
-        <Message error={error && t(`${COPY}${error}`)} success={saved && t(`${COPY}created`, { name: saved })} />
+        <Message error={error && t(`${COPY}${error === "uncertain" && hasLabCatalogueRead(session) ? "labUncertain" : error}`)}
+          success={saved && t(`${COPY}created`, { name: saved })} />
       </form>
     </Card>
   );

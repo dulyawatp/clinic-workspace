@@ -27,3 +27,113 @@
 .clinical-master-form [role="status"]:empty {
   margin-top: calc(-1 * var(--pc-sp-4));
 }
+
+.lab-catalogue {
+  display: grid;
+  gap: var(--pc-sp-4);
+  max-width: 52rem;
+}
+
+.lab-catalogue__search {
+  column-gap: var(--pc-sp-3);
+  row-gap: var(--pc-sp-2);
+}
+
+.lab-catalogue__hint {
+  flex-basis: 100%;
+  margin: 0;
+}
+
+.lab-catalogue__results,
+.lab-catalogue__detail {
+  display: grid;
+  gap: var(--pc-sp-3);
+  border-top: 1px solid var(--pc-field-border);
+  padding-top: var(--pc-sp-4);
+  min-width: 0;
+}
+
+.lab-catalogue__results:not(:has(h3)) {
+  border: 0;
+  padding: 0;
+  margin-top: calc(-1 * var(--pc-sp-4));
+}
+
+.lab-catalogue h3,
+.lab-catalogue__status {
+  margin: 0;
+}
+
+.lab-catalogue__status:empty {
+  position: absolute;
+  inline-size: 1px;
+  block-size: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+
+.lab-catalogue__rows {
+  display: grid;
+  gap: var(--pc-sp-2);
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.lab-catalogue__rows button {
+  display: grid;
+  justify-content: stretch;
+  gap: var(--pc-sp-1);
+  width: 100%;
+  text-align: start;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.lab-catalogue__rows button[aria-expanded="true"] {
+  background: var(--pc-sage-deep);
+}
+
+.lab-catalogue__pager,
+.lab-catalogue__detail-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--pc-sp-3);
+}
+
+.lab-catalogue__pager button[aria-disabled="true"] {
+  opacity: .6;
+  cursor: wait;
+}
+
+.lab-catalogue__detail {
+  justify-items: start;
+  overflow-wrap: anywhere;
+}
+
+.lab-catalogue__detail dl {
+  display: grid;
+  gap: var(--pc-sp-3);
+  margin: 0;
+}
+
+.lab-catalogue__detail dt {
+  font-weight: 600;
+}
+
+.lab-catalogue__detail dd {
+  margin: 0;
+}
+
+@media (max-width: 36rem) {
+  .lab-catalogue__search,
+  .lab-catalogue__pager {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .lab-catalogue__hint {
+    grid-row: 2;
+  }
+}

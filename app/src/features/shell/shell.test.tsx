@@ -54,6 +54,19 @@ function session(role: RoleCode = "REC", caps: CapabilityMap = {}) {
   };
 }
 
+it("advertises the catalogue separately to authorized native staff without advertising Admin", () => {
+  vi.stubEnv("VITE_CLINIC_NATIVE", "1");
+  try {
+    const base = { ...session(), mode: "live" as const, eligibleWorkspaces: ["REC" as const] };
+    const authorized = navFor(["REC"], {}, { ...base, labCatalogueRead: true });
+    expect(authorized.map((item) => item.id)).toContain("lab-catalogue");
+    expect(authorized.map((item) => item.id)).not.toContain("admin-clinical");
+    expect(navFor(["REC"], {}, base).map((item) => item.id)).not.toContain("lab-catalogue");
+  } finally {
+    vi.unstubAllEnvs();
+  }
+});
+
 beforeEach(() => {
   width = 1440;
   mediaListeners.clear();

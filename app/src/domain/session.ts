@@ -27,6 +27,15 @@ export interface SessionDTO {
   /** Advertised availability only. Each native endpoint rechecks authority. */
   staffActions?: readonly StaffAction[];
   staffRoleModes?: readonly StaffRoleMode[];
+  /** Native discovery only; each catalogue request rechecks authority. */
+  labCatalogueRead?: true;
+}
+
+export function hasLabCatalogueRead(session: SessionDTO | null | undefined): boolean {
+  return session?.labCatalogueRead === true &&
+    session.mode === "live" &&
+    session.user.roles.length === 1 &&
+    session.eligibleWorkspaces?.includes(session.user.roles[0]!) === true;
 }
 
 const ROLE_CODES: ReadonlySet<string> = new Set([
@@ -53,7 +62,7 @@ export function isRoleList(value: unknown): value is RoleCode[] {
 /**
  * Validate the shared session fields. Native extensions are mapped separately.
  */
-export function isSessionDTO(value: unknown): value is Omit<SessionDTO, "paymentSettlement" | "staffActions" | "staffRoleModes"> {
+export function isSessionDTO(value: unknown): value is Omit<SessionDTO, "paymentSettlement" | "staffActions" | "staffRoleModes" | "labCatalogueRead"> {
   if (!isRecord(value) || !isRecord(value.user)) {
     return false;
   }
