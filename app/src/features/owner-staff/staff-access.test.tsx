@@ -695,7 +695,31 @@ const genericOptions = {
     { role: "Clinic Intake Clerk", label: "Clinic Intake Clerk" },
   ],
 };
-
+const healthcareAdministratorChoice = {
+  role: "Healthcare Administrator", label: "Healthcare Administrator", clinicRole: "REC",
+};
+it("shows exact REC Healthcare Administrator as checked in generic membership", async () => {
+  server.use(http.get(`${staffApi}.role_options`, () => HttpResponse.json({ message: {
+    ...genericOptions,
+    roles: [healthcareAdministratorChoice.role],
+    choices: [healthcareAdministratorChoice, ...genericOptions.choices],
+  } })));
+  mount("CAS", ["roles"], ["generic"]);
+  fireEvent.change(await find("owner-staff-exact-account"), { target: { value: row().userId } });
+  fireEvent.click(get("owner-staff-generic-roles"));
+  expect(await screen.findByRole("checkbox", { name: healthcareAdministratorChoice.role })).toBeChecked();
+});
+it("keeps Healthcare Administrator protected in reviewed assignment", async () => {
+  server.use(http.post(`${staffApi}.role_assignment_options`, () => HttpResponse.json({ message: {
+    userId: row().userId, version: "native-v1", reviewId: "review-protected-role", currentRoles: [],
+    allowedAdditions: [{ key: "REC", ...healthcareAdministratorChoice }],
+  } })));
+  mount("CAS", ["roles"], ["reviewed"]);
+  fireEvent.change(await find("owner-staff-exact-account"), { target: { value: row().userId } });
+  fireEvent.click(get("owner-staff-edit-roles"));
+  expect(await find("owner-staff-role-empty")).toBeVisible();
+  expect(screen.queryByRole("checkbox", { name: healthcareAdministratorChoice.role })).not.toBeInTheDocument();
+});
 it.each([
   [["roles"], null], [["roles"], "generic"], [["roles"], ["generic", "unknown"]],
   [["list"], ["generic", "reviewed"]], [["roles"], []],
@@ -1020,6 +1044,14 @@ it.each([
   { choices: [genericOptions.choices[0], genericOptions.choices[0]] },
   { choices: [{ ...genericOptions.choices[0], label: "Different label", clinicRole: "REC" }] },
   { choices: [...genericOptions.choices, { role: "sYstEm MaNaGer", label: "sYstEm MaNaGer" }] },
+  { choices: [...genericOptions.choices, { ...healthcareAdministratorChoice, clinicRole: undefined }] },
+  { choices: [...genericOptions.choices, { ...healthcareAdministratorChoice, clinicRole: "CAS" }] },
+  { choices: [...genericOptions.choices, { ...healthcareAdministratorChoice, label: "healthcare administrator" }] },
+  { choices: [...genericOptions.choices, {
+    ...healthcareAdministratorChoice, role: "healthcare administrator", label: "healthcare administrator",
+  }] },
+  { choices: [...genericOptions.choices, healthcareAdministratorChoice], editContract: undefined },
+  { choices: [...genericOptions.choices, healthcareAdministratorChoice], editContract: "unrecognized-v2" },
   {
     roles: ["Owner"],
     choices: [...genericOptions.choices, { role: "Owner", label: "Owner" }],

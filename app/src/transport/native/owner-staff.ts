@@ -209,7 +209,11 @@ export async function loadNativeGenericRoleOptions(userId: string, signal: Abort
     const choices = options.choices.map(({ role }) => role);
     if (options.userId === userId && cleanWireText(userId) && cleanWireText(options.version) &&
       validMembership(options.roles) && validMembership(choices) &&
-      options.choices.every(({ role, label }) => role === label && !isProtectedStaffRoleName(role)) &&
+      options.choices.every(({ role, label, clinicRole }) => role === label && (
+        !isProtectedStaffRoleName(role) ||
+        (options.editContract === "checked-membership-v1" &&
+          role === "Healthcare Administrator" && clinicRole === "REC")
+      )) &&
       options.roles.every((role) => choices.includes(role))) return options;
   }
   throw { code: "UPSTREAM_UNAVAILABLE", retryable: true } satisfies AppError;
