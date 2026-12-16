@@ -358,7 +358,7 @@ it("reviews just one exact choice under a shared Clinic role, without guessing l
   expect(writes).toEqual([{ firstName: "Nisa", lastName: "Tan", email: "nisa@example.test", roles: ["Intake B"] }]);
 });
 
-it("shows a fresh review without the previous server validation alert after correction", async () => {
+it("clears the previous server validation alert when corrected details pass local review", async () => {
   const writes = vi.fn(() => new HttpResponse(null, { status: 422 }));
   server.use(http.post(`${staffApi}.create_staff`, writes));
   serveCreateOptions([createChoices[0]]);
@@ -370,11 +370,22 @@ it("shows a fresh review without the previous server validation alert after corr
   fireEvent.click(form.getByTestId("owner-staff-add-submit"));
   fireEvent.click(form.getByTestId("owner-staff-add-confirm"));
   expect(await find("owner-staff-add-validation")).toBeVisible();
+  const lastName = form.getByRole("textbox", { name: "Last name" });
+  fireEvent.change(lastName, { target: { value: "" } });
+  fireEvent.click(form.getByTestId("owner-staff-add-submit"));
+  expect(form.getByTestId("owner-staff-add-validation")).toBeVisible();
   fireEvent.change(form.getByRole("textbox", { name: "Last name" }), { target: { value: "Lee" } });
   fireEvent.click(form.getByTestId("owner-staff-add-submit"));
   expect(form.getByTestId("owner-staff-add-review")).toHaveTextContent("Nisa Lee");
   expect(form.queryByTestId("owner-staff-add-validation")).not.toBeInTheDocument();
+  fireEvent.click(form.getByRole("button", { name: "Change selection" }));
+  expect(form.getByRole("textbox", { name: "Last name" })).toHaveValue("Lee");
+  expect(form.queryByTestId("owner-staff-add-validation")).not.toBeInTheDocument();
   expect(writes).toHaveBeenCalledTimes(1);
+  fireEvent.click(form.getByTestId("owner-staff-add-submit"));
+  fireEvent.click(form.getByTestId("owner-staff-add-confirm"));
+  expect(await find("owner-staff-add-validation")).toBeVisible();
+  expect(writes).toHaveBeenCalledTimes(2);
 });
 
 it.each(["true", 1, null])("rejects create options containing nonboolean exclusive metadata (%j)", async (exclusive) => {

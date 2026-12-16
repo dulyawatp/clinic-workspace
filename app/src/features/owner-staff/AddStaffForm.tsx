@@ -17,6 +17,7 @@ type AddStaffState = OwnerStaffCreateResult | { kind: "idle" | "pending" | "stal
 type AddStaffFormProps = {
   choices: OwnerStaffCreateChoices;
   state: AddStaffState;
+  onReviewAccepted: () => void;
   onSubmit: (input: OwnerStaffCreateInput) => void;
   onReload?: () => void;
 };
@@ -73,6 +74,9 @@ export function AddStaff({ onReload, showUnavailable }: { onReload?: () => void;
       choices={choices}
       state={state}
       onReload={onReload}
+      onReviewAccepted={() => {
+        setState((current) => current.kind === "validation" ? { kind: "idle" } : current);
+      }}
       onSubmit={async (input) => {
         if (writing.current || scope.aborted) return;
         if (!isCurrent()) {
@@ -95,7 +99,7 @@ export function AddStaff({ onReload, showUnavailable }: { onReload?: () => void;
   );
 }
 
-function AddStaffForm({ choices, state, onSubmit, onReload }: AddStaffFormProps) {
+function AddStaffForm({ choices, state, onReviewAccepted, onSubmit, onReload }: AddStaffFormProps) {
   const { t } = useTranslation();
   const id = useId();
   const form = useRef<HTMLFormElement>(null);
@@ -175,6 +179,7 @@ function AddStaffForm({ choices, state, onSubmit, onReload }: AddStaffFormProps)
       return;
     }
 
+    onReviewAccepted();
     setProposal({ email, firstName, lastName, roles });
   }
 
