@@ -268,6 +268,32 @@ def _cache_callback(callback, cache_code, cache_globals):
     )
 
 
+def _link_count_callback(callback):
+    module_name = "frappe.model.utils.link_count"
+    name = "flush_local_link_count"
+    if (
+        type(callback) is not FunctionType
+        or callback.__module__ != module_name
+        or callback.__name__ != name
+        or callback.__qualname__ != name
+    ):
+        return False
+
+    module = import_module(module_name)
+    code = callback.__code__
+    return (
+        callback is module.flush_local_link_count
+        and module.__name__ == module_name
+        and callback.__globals__ is module.__dict__
+        and code.co_filename == module.__file__
+        and code.co_name == name
+        and code.co_argcount == code.co_kwonlyargcount == 0
+        and callback.__closure__ is None
+        and "_link_count" in code.co_consts
+        and {"frappe", "local", "cache", "get_value", "set_value"}.issubset(code.co_names)
+    )
+
+
 def _valid_realtime_log(log):
     if type(log) is not list or len(log) > _MAX_REALTIME_EVENTS:
         return False
@@ -293,6 +319,7 @@ def commit_registration_write(frappe):
     closures for bounded named Patient/Customer/Contact documents. Known
     realtime flush/clear callbacks and their validated request-local event log
     are removed so no event can broadcast native identifiers after registration.
+    The native sampled link-count flush is removed so it cannot persist metadata.
     """
     try:
         database = frappe.db
@@ -312,13 +339,16 @@ def commit_registration_write(frappe):
 
         flush_count = 0
         clear_count = 0
+        link_count_flush = None
         for callback in after_commit:
             if callback is catalog["flush"]:
                 flush_count += 1
             elif not _cache_callback(
                 callback, catalog["cache_code"], catalog["cache_globals"]
             ):
-                return False
+                if link_count_flush is not None or not _link_count_callback(callback):
+                    return False
+                link_count_flush = callback
         for callback in after_rollback:
             if callback is catalog["clear"]:
                 clear_count += 1
@@ -348,6 +378,8 @@ def commit_registration_write(frappe):
             after_rollback.remove(catalog["clear"])
         if log is not missing:
             delattr(local, "_realtime_log")
+        if link_count_flush is not None:
+            after_commit.remove(link_count_flush)
         return _attempt(database, "commit", "after_commit", quiescent=False)
     except Exception:
         return False

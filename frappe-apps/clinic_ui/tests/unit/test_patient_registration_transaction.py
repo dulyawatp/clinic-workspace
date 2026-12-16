@@ -7,9 +7,9 @@ queue. No live Frappe import, site, driver, network or database is used.
 """
 
 import unittest
-from collections import deque
+from collections import defaultdict, deque
 from types import SimpleNamespace
-from types import FunctionType
+from types import FunctionType, ModuleType
 from unittest import mock
 
 _REGISTRATION_CACHE_SEEN = []
@@ -611,6 +611,93 @@ class RegistrationWriteFenceTests(TransactionTestCase):
                 SimpleNamespace(db=db, local=SimpleNamespace(_realtime_log=object()))
             ), False)
         self.assertEqual(db.commits, 0)
+
+    def _link_count_runtime(self, **local_attributes):
+        cache = {}
+        frappe = SimpleNamespace(
+            db=self.db,
+            local=SimpleNamespace(**local_attributes),
+            cache=SimpleNamespace(get_value=cache.get, set_value=cache.__setitem__),
+        )
+        link_count = ModuleType("frappe.model.utils.link_count")
+        link_count.__file__ = "/frappe/frappe/model/utils/link_count.py"
+        link_count.frappe = frappe
+        exec(compile(
+            "def flush_local_link_count():\n"
+            "    new_links = getattr(frappe.local, '_link_count', None)\n"
+            "    if new_links:\n"
+            "        counts = frappe.cache.get_value('_link_count') or {}\n"
+            "        counts.update(new_links)\n"
+            "        frappe.cache.set_value('_link_count', counts)\n"
+            "        new_links.clear()\n",
+            link_count.__file__,
+            "exec",
+        ), link_count.__dict__)
+        self.enterContext(mock.patch.dict("sys.modules", {link_count.__name__: link_count}))
+        self.enterContext(mock.patch.object(
+            self.transaction, "_registration_callback_catalog", return_value=self._catalog()
+        ))
+        return frappe, link_count, cache
+
+    def test_registration_commit_suppresses_native_link_count_cache_write(self):
+        unrelated = object()
+        frappe, link_count, cache = self._link_count_runtime(
+            _link_count=defaultdict(int, {("Patient", "PAT-1"): 1}),
+            unrelated=unrelated,
+        )
+        self.db.after_commit.add(link_count.flush_local_link_count)
+
+        self.assertIs(self.transaction.commit_registration_write(frappe), True)
+        self.assertEqual(self.db.commits, 1)
+        self.assertEqual(cache, {})
+        self.assertIs(frappe.local.unrelated, unrelated)
+
+    def test_registration_commit_refuses_ambiguous_link_count_callbacks(self):
+        for case in (
+            "duplicate", "before_commit", "before_rollback", "after_rollback",
+            "spoofed_identity", "spoofed_export", "malformed_export", "unknown",
+        ):
+            with self.subTest(case=case):
+                self.db = FakeDatabase()
+                self._assert_link_count_callback_veto(case)
+
+    def _assert_link_count_callback_veto(self, case):
+        frappe, link_count, cache = self._link_count_runtime(
+            _link_count=defaultdict(int, {("Patient", "PAT-1"): 1})
+        )
+        native = link_count.flush_local_link_count
+        after_commit = self.db.after_commit
+        if case in ("before_commit", "before_rollback", "after_rollback"):
+            getattr(self.db, case).add(native)
+        elif case == "spoofed_identity":
+            after_commit.add(FunctionType(native.__code__, native.__globals__))
+        elif case == "spoofed_export":
+            spoof = FunctionType(native.__code__, {"__name__": link_count.__name__})
+            link_count.flush_local_link_count = spoof
+            after_commit.add(spoof)
+        elif case == "malformed_export":
+            link_count.flush_local_link_count = None
+            after_commit.add(None)
+        else:
+            after_commit.add(native)
+            after_commit.add(native if case == "duplicate" else lambda: self.fail("unknown executed"))
+        snapshot = self.snapshot()
+
+        self.assertIs(self.transaction.commit_registration_write(frappe), False)
+        self.assert_untouched(self.db, snapshot)
+        self.assertEqual(cache, {})
+        self.assertEqual(frappe.local._link_count, {("Patient", "PAT-1"): 1})
+
+    def test_registration_commit_leaves_link_count_queued_on_invalid_realtime_log(self):
+        malformed_log = object()
+        frappe, link_count, cache = self._link_count_runtime(_realtime_log=malformed_log)
+        self.db.after_commit.add(link_count.flush_local_link_count)
+        snapshot = self.snapshot()
+
+        self.assertIs(self.transaction.commit_registration_write(frappe), False)
+        self.assert_untouched(self.db, snapshot)
+        self.assertIs(frappe.local._realtime_log, malformed_log)
+        self.assertEqual(cache, {})
 
 
 if __name__ == "__main__":
