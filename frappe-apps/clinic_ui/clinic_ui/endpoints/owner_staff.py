@@ -1,5 +1,6 @@
 """Production-only, permission-filtered Owner staff list."""
 
+from clinic_ui.core import owner_clinic_role_assignment as assignment
 from clinic_ui.core import owner_staff_contract as contract
 from clinic_ui.core.policy import SUPPORTED_ROLE_CODES
 from clinic_ui.endpoints import production_read
@@ -438,19 +439,16 @@ def _role_names(value):
 
 
 def _valid_assignment_catalog(catalog):
-    from clinic_ui.core import owner_clinic_role_assignment as assignment
-
     if not isinstance(catalog, dict):
         return False
+    legacy_keys = assignment.OWNER_ASSIGNMENT_VERIFIED_KEYS
+    keys = frozenset(catalog)
+    if not keys <= legacy_keys and keys != legacy_keys | {"REC_PATIENT_CREATOR"}:
+        return False
     for key, bundle in catalog.items():
-        reviewed = (
-            assignment.REVIEWED_CATALOG[key]
-            if isinstance(key, str) and key in assignment.OWNER_ASSIGNMENT_VERIFIED_KEYS
-            else None
-        )
+        reviewed = assignment.REVIEWED_CATALOG[key]
         if (
-            reviewed is None
-            or not isinstance(bundle, (list, tuple)) or not bundle
+            not isinstance(bundle, (list, tuple)) or not bundle
             or not all(isinstance(role, str) and role for role in bundle)
             or tuple(bundle) != (reviewed["role"],)
         ):
@@ -477,7 +475,7 @@ def _receipt_matches(receipt, actor, target_id, version, catalog, *, strict_cata
         and _role_names(receipt.get("roles"))
         and isinstance(allowed, (list, tuple, set, frozenset))
         and all(isinstance(key, str) for key in allowed)
-        and set(allowed) == set(snapshot)
+        and frozenset(allowed) == assignment.assignment_allowed_keys(receipt["roles"], snapshot)
         and (receipt.get("profile") is None or isinstance(receipt.get("profile"), str))
     )
 
@@ -552,18 +550,18 @@ def role_assignment_options(gateway, body, csrf):
     user_id = body["user_id"]
     if not isinstance(user_id, str) or not user_id or user_id != user_id.strip() or len(user_id) > 140:
         return gateway.respond_write(422, {"code": "VALIDATION"})
-    # An enrolled site with no assignable key is a valid read-only preview: it
-    # mints no receipt, so nothing is confirmable and no capability is assumed.
     issue = getattr(gateway, "owner_role_assignment_receipt_issue", None)
-    if catalog and not callable(issue):
-        return _assignment_unavailable(gateway)
     try:
         doc, roles = gateway.owner_assignment_target(user_id, view.user, role_map)
         if not _role_names(roles):
             return _assignment_unavailable(gateway)
         version = str(doc.modified)
+        allowed = assignment.assignment_allowed_keys(roles, catalog)
         receipt = None
-        if catalog:
+        # No permitted key means read-only preview; no receipt can be confirmed.
+        if allowed:
+            if not callable(issue):
+                return _assignment_unavailable(gateway)
             receipt = issue(
                 view.user, doc.name, version, dict(catalog), list(roles),
                 getattr(doc, "role_profile_name", None), csrf=csrf,
@@ -577,8 +575,8 @@ def role_assignment_options(gateway, body, csrf):
             "currentRoles": sorted(set(roles)),
             "allowedAdditions": [
                 {"key": key, "role": role, "label": role}
-                for key, native_roles in sorted(catalog.items())
-                for role in native_roles
+                for key in sorted(allowed)
+                for role in catalog[key]
             ],
         }
     except Exception:

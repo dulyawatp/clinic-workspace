@@ -261,6 +261,71 @@ class OwnerClinicRoleGrantConfirmationTests(unittest.TestCase):
             self.settings.as_role_map.return_value,
         )
 
+    def test_reception_preview_offers_only_supplements_but_issues_full_catalog(self):
+        catalog = self.catalog | {
+            "REC_PATIENT_READER": ("Clinic Reception Patient Reader",),
+            "REC_PATIENT_CREATOR": ("Clinic Reception Patient Creator",),
+        }
+        self.gateway.owner_assignment_role_choices.return_value = catalog
+        target = "staff@example.test"
+        roles = ["Healthcare Administrator", "Clinic Reception Patient Reader"]
+        self.state.roles[target] = roles
+        result = owner_staff.role_assignment_options(self.gateway, {"user_id": target}, "csrf")
+        self.assertEqual(
+            [option["key"] for option in result["allowedAdditions"]],
+            ["REC_PATIENT_CREATOR", "REC_PATIENT_READER"],
+        )
+        self.assertEqual(
+            self.state.receipt_issue_calls, [(self.view.user, target, "v1", catalog, roles)],
+        )
+
+    def test_confirmation_rejects_wrong_reception_receipt_keys(self):
+        catalog = self.catalog | {
+            "REC_PATIENT_READER": ("Clinic Reception Patient Reader",),
+            "REC_PATIENT_CREATOR": ("Clinic Reception Patient Creator",),
+        }
+        self.gateway.owner_assignment_role_choices.return_value = catalog
+        target = "staff@example.test"
+        roles = ["Healthcare Administrator"]
+        self.state.roles[target] = list(roles)
+        body = {
+            "userId": target, "version": "v1", "reviewId": "review-1",
+            "additions": ["REC_PATIENT_CREATOR"],
+        }
+        self.state.review["review-1"].update(
+            actor=self.view.user, catalog=catalog, roles=roles,
+            profile=self.state.profiles[target],
+        )
+        for allowed in (
+            tuple(catalog),
+            ("REC_PATIENT_CREATOR",),
+            ("REC_PATIENT_CREATOR", "CLINICAL_MASTER_MAINTAINER"),
+            ("REC_PATIENT_CREATOR", "REC_PATIENT_READER", "FORGED"),
+            None,
+        ):
+            with self.subTest(allowed=allowed):
+                self.state.review["review-1"]["allowedKeys"] = allowed
+                self.assertEqual(
+                    owner_staff.confirm_role_assignment(self.gateway, body, "csrf"),
+                    (409, {"code": "STALE_REVIEW"}),
+                )
+        self.gateway.owner_role_assignment_additive_save.assert_not_called()
+
+    def test_confirmation_rejects_mixed_reception_request_without_trimming(self):
+        catalog = self.catalog | {
+            "REC_PATIENT_READER": ("Clinic Reception Patient Reader",),
+            "REC_PATIENT_CREATOR": ("Clinic Reception Patient Creator",),
+        }
+        self.gateway.owner_assignment_role_choices.return_value = catalog
+        self.state.roles["staff@example.test"] = ["Healthcare Administrator"]
+        body = self.review_body(additions=["REC_PATIENT_CREATOR", "CLINICAL_MASTER_MAINTAINER"])
+        self.state.review["review-1"]["allowedKeys"] = ("REC_PATIENT_CREATOR", "REC_PATIENT_READER")
+        self.assertEqual(
+            owner_staff.confirm_role_assignment(self.gateway, body, "csrf"),
+            (409, {"code": "STALE_REVIEW"}),
+        )
+        self.gateway.owner_role_assignment_additive_save.assert_not_called()
+
     def test_empty_preview_receipt_cannot_be_confirmed_or_reconciled(self):
         self.gateway.owner_assignment_role_choices.return_value = {}
         preview = owner_staff.role_assignment_options(

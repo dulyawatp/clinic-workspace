@@ -36,6 +36,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
+from clinic_ui.core import owner_clinic_role_assignment as assignment
 from clinic_ui.core import role_assignment_review_schema as schema
 from clinic_ui.core.text import is_valid_text
 
@@ -276,6 +277,8 @@ class RoleAssignmentReview:
         roles = _roles(self.roles, MAX_EVENT_ROLES)
         profile = _profile(self.profile)
         allowed = _allowed_keys(self.allowed_keys, catalog)
+        if frozenset(allowed) != assignment.assignment_allowed_keys(roles, catalog):
+            _unavailable()
         if self.state not in STATES:
             _unavailable()
         _timestamp(self.expires_at)

@@ -139,14 +139,19 @@ class OwnerAssignmentGatewayMixin:
         """Attest the complete reviewed catalog and deployment, without automation."""
         if catalog is None:
             catalog = self.owner_assignment_role_choices()
+        if not isinstance(catalog, dict):
+            return False
+        legacy_keys = assignment.OWNER_ASSIGNMENT_VERIFIED_KEYS
+        keys = frozenset(catalog)
+        if keys not in (legacy_keys, legacy_keys | {"REC_PATIENT_CREATOR"}):
+            return False
         approved = {
             key: (assignment.REVIEWED_CATALOG[key]["role"],)
-            for key in assignment.OWNER_ASSIGNMENT_VERIFIED_KEYS
+            for key in keys
         }
         return (
-            isinstance(catalog, dict) and set(catalog) == set(approved)
-            and all(isinstance(roles, (list, tuple)) and tuple(roles) == approved[key]
-                    for key, roles in catalog.items())
+            all(isinstance(roles, (list, tuple)) and tuple(roles) == approved[key]
+                for key, roles in catalog.items())
             and self._assignment_site_policy_ready() is True
             and all(eligible_role(role) for bundle in approved.values() for role in bundle)
         )
@@ -227,7 +232,8 @@ class OwnerAssignmentGatewayMixin:
             and isinstance(receipt.get("roles"), (list, tuple))
             and set(receipt["roles"]) == set(review.roles)
             and isinstance(requested, (list, tuple, set, frozenset))
-            and set(requested) == set(review.allowed_keys)
+            and all(isinstance(key, str) for key in requested)
+            and frozenset(requested) == frozenset(review.allowed_keys)
             and receipt.get("profile")
             == self._assignment_profile_name(review.profile)
         )
@@ -267,8 +273,8 @@ class OwnerAssignmentGatewayMixin:
         if (
             not isinstance(catalog, dict) or dict(catalog) != live_catalog
             or not isinstance(roles, (list, tuple)) or not roles
-            or len(set(roles)) != len(roles)
             or any(not isinstance(role, str) or not role for role in roles)
+            or len(set(roles)) != len(roles)
         ):
             return None
         if profile is not None and not isinstance(profile, str):
@@ -291,7 +297,11 @@ class OwnerAssignmentGatewayMixin:
             or set(current) != set(roles)
         ):
             return None
+        allowed_keys = assignment.assignment_allowed_keys(current, live_catalog)
+        if not allowed_keys:
+            return None
         catalog_roles = {role for bundle in live_catalog.values() for role in bundle}
+        proposed_roles = {role for key in allowed_keys for role in live_catalog[key]}
         native_profile = getattr(doc, "role_profile_name", None) or None
         if (
             native_profile != (profile or None)
@@ -299,7 +309,7 @@ class OwnerAssignmentGatewayMixin:
             or not self.owner_assignment_receipt_roles_current(
                 connection, actor, set(current) | catalog_roles,
             )
-            or not self.owner_assignment_proposal_allowed(doc, actor, catalog_roles, lock=True)
+            or not self.owner_assignment_proposal_allowed(doc, actor, proposed_roles, lock=True)
         ):
             self.deny()
         if (
@@ -317,7 +327,7 @@ class OwnerAssignmentGatewayMixin:
             roles=list(current),
             profile={"role_profile_name": native_profile,
                      "role_profiles": ()},
-            allowed_keys=tuple(live_catalog),
+            allowed_keys=tuple(sorted(allowed_keys)),
             created_at=now,
             expires_at=now + REVIEW_LIFETIME,
         )
@@ -378,11 +388,11 @@ class OwnerAssignmentGatewayMixin:
         )
         if (
             not requested
-            or len(set(requested)) != len(requested)
             or any(
                 not isinstance(key, str) or key not in live_catalog
                 for key in requested
             )
+            or len(set(requested)) != len(requested)
         ):
             return (422, {"code": "VALIDATION"})
         connection = getattr(self.frappe.db, "_conn", None)
@@ -440,11 +450,14 @@ class OwnerAssignmentGatewayMixin:
                 raise
             return (409, {"code": "STALE_REVIEW"})
         before_roles = set(before)
+        allowed_keys = assignment.assignment_allowed_keys(before, live_catalog)
         profile_name = self._assignment_profile_name(review.profile)
         if (
             doc.name != target
             or str(doc.modified) != version
             or before_roles != set(review.roles)
+            or frozenset(review.allowed_keys) != allowed_keys
+            or not frozenset(requested) <= allowed_keys
             or list(getattr(doc, "role_profiles", None) or ())
             or (getattr(doc, "role_profile_name", None) or None) != profile_name
             or review.profile["role_profiles"]
@@ -452,9 +465,7 @@ class OwnerAssignmentGatewayMixin:
             or doc.user_type != "System User"
         ):
             return (409, {"code": "STALE_REVIEW"})
-        native = {
-            role for key in requested for role in review.catalog.get(key, ())
-        }
+        native = {role for key in requested for role in live_catalog[key]}
         added = native - before_roles
         if added and not self._assignment_user_automation_safe():
             return self._assignment_confirmation_unavailable("confirm.user_automation_unavailable")

@@ -368,6 +368,14 @@ class RoleAssignmentReviewStoreTests(unittest.TestCase):
                 self.setUp()
                 self.assertIsNone(self.read(rows=(row,)))
 
+    def test_issue_and_read_reject_missing_permitted_keys(self):
+        with self.assertRaises(self.api.RoleAssignmentReviewUnavailable):
+            self.issue(allowed_keys=("REC_PATIENT_READER",))
+        self.connection.cursor.assert_not_called()
+        self.assertIsNone(self.read(rows=(self.row(
+            allowed_keys_json=self.api.canonical_json(["REC_PATIENT_READER"]),
+        ),)))
+
     def test_an_empty_reviewed_catalog_is_an_inert_preview(self):
         record = self.issue(catalog={}, allowed_keys=())
         self.assertEqual(record.catalog, {})
