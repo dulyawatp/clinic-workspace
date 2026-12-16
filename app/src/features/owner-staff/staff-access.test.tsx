@@ -210,10 +210,16 @@ it.each([
   const oldForm = get("owner-staff-add-form");
   const safety = form.getByRole("checkbox", { name: /Safety review/ });
   fireEvent.click(safety);
-  fireEvent.click(form.getByRole("button", { name: "Create staff account" }));
+  fireEvent.click(form.getByTestId("owner-staff-add-submit"));
 
   expect(form.getByTestId("owner-staff-add-error-firstName")).toBeVisible();
   expect(safety).toBeChecked();
+  expect(form.getByRole("textbox", { name: "First name" })).toHaveFocus();
+  for (const [name, value] of [["First name", "Nisa"], ["Last name", "Tan"], ["Email address", "nisa@example.test"]]) {
+    fireEvent.change(form.getByRole("textbox", { name }), { target: { value } });
+  }
+  fireEvent.click(form.getByTestId("owner-staff-add-submit"));
+  expect(form.getByTestId("owner-staff-add-review")).toHaveTextContent("safety-ops");
 
   server.use(http.get(NATIVE_BOOTSTRAP, () => serve("ADM", ["create"], actor, roles, epoch)));
   fireEvent.click(screen.getByRole("button", { name: "Refresh session" }));
@@ -221,6 +227,7 @@ it.each([
   const replacement = within(await find("owner-staff-add-form"));
 
   expect(replacement.getByRole("checkbox", { name: /Safety review/ })).not.toBeChecked();
+  expect(replacement.queryByTestId("owner-staff-add-review")).not.toBeInTheDocument();
   expect(replacement.queryByTestId("owner-staff-add-error-firstName")).not.toBeInTheDocument();
 });
 
@@ -286,9 +293,53 @@ it.each([
   fireEvent.change(form.getByRole("textbox", { name: "Last name" }), { target: { value: identity.lastName } });
   fireEvent.change(form.getByRole("textbox", { name: "Email address" }), { target: { value: identity.email } });
   for (const name of selected) fireEvent.click(form.getByRole("checkbox", { name }));
-  fireEvent.click(form.getByRole("button", { name: "Create staff account" }));
+  fireEvent.click(form.getByTestId("owner-staff-add-submit"));
+  expect(writes).toEqual([]);
+  fireEvent.click(form.getByTestId("owner-staff-add-confirm"));
   expect(await find("owner-staff-add-created")).toBeVisible();
   expect(writes).toEqual([{ ...identity, roles }]);
+});
+
+it("reviews just one exact choice under a shared Clinic role, without guessing legacy annotations", async () => {
+  serveCreateOptions([
+    { role: "Intake A", label: "Intake A", clinicRole: "REC", permissionSummary: null },
+    { role: "Intake B", label: "Intake B", clinicRole: "REC", permissionSummary: [] },
+    { role: "CAS", label: "CAS" },
+  ]);
+  const form = await openCreateForm();
+  const group = within(form.getByRole("group", { name: "Receptionist" }));
+  expect(group.getAllByRole("checkbox")).toHaveLength(2);
+  expect(form.getByRole("group", { name: "Clinic role not shown" })).toHaveTextContent("CAS");
+  const user = userEvent.setup();
+  for (const [name, value] of [["First name", "Nisa"], ["Last name", "Tan"], ["Email address", "nisa@example.test"]]) {
+    fireEvent.change(form.getByRole("textbox", { name }), { target: { value } });
+  }
+  const intake = group.getByRole("checkbox", { name: "Intake A" });
+  intake.focus();
+  await user.keyboard(" ");
+  expect(group.getByRole("checkbox", { name: "Intake B" })).not.toBeChecked();
+  fireEvent.click(form.getByTestId("owner-staff-add-submit"));
+  const review = within(form.getByTestId("owner-staff-add-review"));
+  expect(review.getByRole("heading", { name: "Review staff account" })).toHaveFocus();
+  expect(review.getByText("Permission details unavailable")).toBeVisible();
+  expect(review.queryByText("Intake B")).not.toBeInTheDocument();
+  fireEvent.click(form.getByRole("button", { name: /Change selection/ }));
+  expect(form.getByRole("checkbox", { name: "Intake A" })).toBeChecked();
+  expect(form.getByRole("checkbox", { name: "Intake A" })).toHaveFocus();
+  fireEvent.click(form.getByRole("checkbox", { name: "Intake A" }));
+  fireEvent.click(form.getByRole("checkbox", { name: "Intake B" }));
+  fireEvent.click(form.getByTestId("owner-staff-add-submit"));
+  expect(form.getByText("No Read, Create, Edit, or Submit permissions listed")).toBeVisible();
+  const writes: unknown[] = [];
+  server.use(http.post(`${staffApi}.create_staff`, async ({ request }) => {
+    writes.push(await request.json());
+    return HttpResponse.json({ message: { userId: "nisa@example.test", email: "nisa@example.test", enabled: true, roles: ["Intake B"] } });
+  }));
+  const confirm = form.getByTestId("owner-staff-add-confirm");
+  fireEvent.click(confirm);
+  fireEvent.click(confirm);
+  expect(await find("owner-staff-add-created")).toBeVisible();
+  expect(writes).toEqual([{ firstName: "Nisa", lastName: "Tan", email: "nisa@example.test", roles: ["Intake B"] }]);
 });
 
 it.each(["true", 1, null])("rejects create options containing nonboolean exclusive metadata (%j)", async (exclusive) => {
@@ -649,7 +700,16 @@ it("reviews exact Thai generic changes for a no-list account and sends only chec
   server.use(
     http.get(`${staffApi}.role_options`, ({ request }) => {
       reads(new URL(request.url).searchParams.get("user_id"));
-      return HttpResponse.json({ message: genericOptions });
+      return HttpResponse.json({ message: {
+        ...genericOptions,
+        choices: [
+          { role: "Clinic Reception Clerk", label: "Clinic Reception Clerk", clinicRole: "REC" },
+          { role: "Clinic Intake Clerk", label: "Clinic Intake Clerk", clinicRole: "REC", permissionSummary: [
+            { doctype: "Intake Note", level: 2, ifOwner: true, actions: ["read", "write"] },
+          ] },
+          { role: "Unselected alternative", label: "Unselected alternative", clinicRole: "REC" },
+        ],
+      } });
     }),
     http.post(`${staffApi}.update_roles`, async ({ request }) => {
       writes(await request.json(), request.headers.get("X-Frappe-CSRF-Token"), request.headers.get("X-Clinic-Workspace"));
@@ -668,13 +728,24 @@ it("reviews exact Thai generic changes for a no-list account and sends only chec
   fireEvent.click(get("owner-staff-generic-roles"));
   fireEvent.click(await screen.findByRole("checkbox", { name: "Clinic Reception Clerk" }));
   fireEvent.click(screen.getByRole("checkbox", { name: "Clinic Intake Clerk" }));
+  expect(screen.getByRole("group", { name: "เจ้าหน้าที่ต้อนรับ" })).toBeVisible();
   fireEvent.click(get("owner-staff-generic-review"));
   const exact = get("owner-staff-generic-delta");
-  expect(exact).toHaveTextContent("ตรวจสอบการเปลี่ยนแปลง");
+  expect(within(exact).getByRole("heading", { name: "ตรวจสอบการเปลี่ยนแปลง" })).toHaveFocus();
   expect(within(exact).getByText(row().userId)).toBeVisible();
   expect(within(exact).getByText("Clinic Reception Clerk")).toBeVisible();
   expect(within(exact).getByText("Clinic Intake Clerk")).toBeVisible();
+  expect(within(exact).getByText("Intake Note")).toBeVisible();
+  expect(exact).toHaveTextContent("ระดับสิทธิ์ 2");
+  expect(exact).toHaveTextContent("เฉพาะเอกสารที่เป็นเจ้าของ");
+  expect(exact).toHaveTextContent("ไม่สามารถแสดงรายละเอียดสิทธิ์ได้");
+  expect(exact).not.toHaveTextContent("Unselected alternative");
   expect(writes).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole("button", { name: "เปลี่ยนรายการที่เลือก" }));
+  const intake = screen.getByRole("checkbox", { name: "Clinic Intake Clerk" });
+  expect(intake).toBeChecked();
+  expect(intake).toHaveFocus();
+  fireEvent.click(get("owner-staff-generic-review"));
   fireEvent.click(get("owner-staff-generic-save"));
   expect(await find("owner-staff-generic-saved")).toBeVisible();
   expect(get("owner-staff-generic-result")).toHaveTextContent("Clinic Intake Clerk");
@@ -725,6 +796,31 @@ it("ignores late generic options after cancel and inspection of a different exac
   expect(screen.getByRole("checkbox", { name: "New role" })).toBeVisible();
   expect(screen.queryByText("Clinic Reception Clerk")).not.toBeInTheDocument();
   expect(reads.mock.calls).toEqual([[row().userId], [second]]);
+});
+
+it("discards a reviewed native role proposal when switching exact accounts", async () => {
+  const second = "another@example.test";
+  server.use(http.get(`${staffApi}.role_options`, ({ request }) => {
+    const userId = new URL(request.url).searchParams.get("user_id");
+    return HttpResponse.json({ message: {
+      ...genericOptions, userId, roles: [],
+      choices: [{ role: "Intake Staff", label: "Intake Staff", clinicRole: userId === second ? "NUR" : "REC" }],
+    } });
+  }));
+  mount("CAS", ["roles"], ["generic"]);
+  const input = await find("owner-staff-exact-account");
+  fireEvent.change(input, { target: { value: row().userId } });
+  fireEvent.click(get("owner-staff-generic-roles"));
+  fireEvent.click(await screen.findByRole("checkbox", { name: "Intake Staff" }));
+  fireEvent.click(get("owner-staff-generic-review"));
+  expect(get("owner-staff-generic-delta")).toHaveTextContent("Receptionist");
+  fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+  fireEvent.change(input, { target: { value: second } });
+  fireEvent.click(get("owner-staff-generic-roles"));
+  expect(await screen.findByRole("checkbox", { name: "Intake Staff" })).not.toBeChecked();
+  expect(screen.getByRole("group", { name: "Nurse / assistant" })).toBeVisible();
+  expect(get("owner-staff-generic-review")).toBeDisabled();
+  expect(query("owner-staff-generic-delta")).not.toBeInTheDocument();
 });
 
 it.each([403, 404])("denies generic target lookup (%s) without revealing target details or starting a reviewed preview", async (status) => {
@@ -876,6 +972,7 @@ it.each([
   { version: "" },
   { roles: ["unlisted role"] },
   { choices: [genericOptions.choices[0], genericOptions.choices[0]] },
+  { choices: [{ ...genericOptions.choices[0], label: "Different label", clinicRole: "REC" }] },
   { choices: [...genericOptions.choices, { role: "sYstEm MaNaGer", label: "sYstEm MaNaGer" }] },
   {
     roles: ["Owner"],

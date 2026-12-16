@@ -1,11 +1,12 @@
 import { z } from "zod";
 import { FRAPPE_CSRF_HEADER, frappeRequest } from "./frappe";
+import { staffRoleAnnotations } from "./owner-staff";
 import { nativeCsrfToken } from "./session";
 
 const text = z.string().min(1);
 const choicesEnvelope = z.object({
   message: z.object({
-    choices: z.array(z.object({ role: text, label: text, exclusive: z.boolean().optional() })),
+    choices: z.array(z.object({ role: text, label: text, exclusive: z.boolean().optional(), ...staffRoleAnnotations })),
   }),
 });
 const createdEnvelope = z.object({

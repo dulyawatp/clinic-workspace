@@ -4,6 +4,7 @@ import { Link } from "react-router-dom";
 import { ROUTES } from "../../app/routes";
 import { Button } from "../../design/components";
 import type { GenericRoleResult, loadNativeGenericRoleOptions } from "../../transport/native/owner-staff";
+import { ClinicRoleChoices, RoleGrantPreview } from "./ClinicRoleChoices";
 import { MembershipList, type RoleOptionsFailure, type StaffIdentity } from "./StaffRoleEditor";
 
 type Options = Awaited<ReturnType<typeof loadNativeGenericRoleOptions>>;
@@ -20,6 +21,8 @@ export function GenericStaffRoleEditor({ staff, options, loadFailure, onReload, 
   const id = useId();
   const heading = useRef<HTMLHeadingElement>(null);
   const deltaHeading = useRef<HTMLHeadingElement>(null);
+  const choicesField = useRef<HTMLFieldSetElement>(null);
+  const restoreChoices = useRef(false);
   const outcome = useRef<HTMLParagraphElement>(null);
   const mounted = useRef(false);
   const sending = useRef(false);
@@ -39,7 +42,14 @@ export function GenericStaffRoleEditor({ staff, options, loadFailure, onReload, 
     return () => { mounted.current = false; };
   }, []);
   useEffect(() => { heading.current?.focus(); }, []);
-  useEffect(() => { if (reviewing) deltaHeading.current?.focus(); }, [reviewing]);
+  useEffect(() => {
+    if (reviewing) deltaHeading.current?.focus();
+    else if (restoreChoices.current) {
+      restoreChoices.current = false;
+      const field = choicesField.current;
+      (field?.querySelector<HTMLInputElement>("input:checked") ?? field?.querySelector<HTMLInputElement>("input"))?.focus();
+    }
+  }, [reviewing]);
   useEffect(() => { if (result || loadFailure) outcome.current?.focus(); }, [result, loadFailure]);
 
   async function confirm() {
@@ -67,25 +77,17 @@ export function GenericStaffRoleEditor({ staff, options, loadFailure, onReload, 
           {!editable && <p role="status" data-testid="owner-staff-generic-readonly">{t("ownerStaff.generic.readOnly")}</p>}
           {editable && !reviewing && (
             options.choices.length ? (
-              <fieldset className="owner-staff-choices">
+              <fieldset ref={choicesField} className="owner-staff-choices">
                 <legend>{t("ownerStaff.generic.after")}</legend>
-              <p className="pc-field__hint">{t("ownerStaff.generic.selectionHint")}</p>
-                <div className="owner-staff-choice-grid">
-                  {options.choices.map(({ role, label }) => (
-                    <label className="owner-staff-choice" key={role}>
-                      <input type="checkbox" checked={selection.includes(role)} onChange={(event) => {
-                        const checked = event.currentTarget.checked;
-                        setDesired((current) => {
-                          const next = new Set(current ?? original);
-                          if (checked) next.add(role);
-                          else next.delete(role);
-                          return options.choices.map((choice) => choice.role).filter((item) => next.has(item));
-                        });
-                      }} />
-                      <bdi>{label}</bdi>
-                    </label>
-                  ))}
-                </div>
+                <p className="pc-field__hint">{t("ownerStaff.generic.selectionHint")}</p>
+                <ClinicRoleChoices choices={options.choices} selected={selection} onSelection={(role, checked) => {
+                  setDesired((current) => {
+                    const next = new Set(current ?? original);
+                    if (checked) next.add(role);
+                    else next.delete(role);
+                    return options.choices.map((choice) => choice.role).filter((item) => next.has(item));
+                  });
+                }} />
               </fieldset>
             ) : <p>{t("ownerStaff.generic.none")}</p>
           )}
@@ -93,10 +95,11 @@ export function GenericStaffRoleEditor({ staff, options, loadFailure, onReload, 
             <section className="owner-staff-delta" aria-labelledby={`${id}-delta`} data-testid="owner-staff-generic-delta">
               <h4 ref={deltaHeading} tabIndex={-1} id={`${id}-delta`}>{t("ownerStaff.generic.review")}</h4>
               <p>{t("ownerStaff.exact.label")}: <bdi>{staff.userId}</bdi></p>
+              <p className="pc-field__hint">{t("ownerStaff.rolePreview.explanation")}</p>
               <h4>{t("ownerStaff.generic.add")}</h4>
-              <MembershipList roles={added} />
+              <RoleGrantPreview choices={options.choices.filter(({ role }) => added.includes(role))} />
               <h4>{t("ownerStaff.generic.remove")}</h4>
-              <MembershipList roles={removed} />
+              <RoleGrantPreview choices={options.choices.filter(({ role }) => removed.includes(role))} />
               <p>{t("ownerStaff.generic.preserve")}</p>
             </section>
           )}
@@ -121,7 +124,10 @@ export function GenericStaffRoleEditor({ staff, options, loadFailure, onReload, 
             <Button variant="primary" disabled={saving} onClick={() => void confirm()} data-testid="owner-staff-generic-save">
               {t("ownerStaff.generic.confirm")}
             </Button>
-            <Button disabled={saving} onClick={() => setReviewing(false)}>{t("ownerStaff.changeSelection")}</Button>
+            <Button disabled={saving} onClick={() => {
+              restoreChoices.current = true;
+              setReviewing(false);
+            }}>{t("ownerStaff.changeSelection")}</Button>
           </>
         ) : (
           <Button variant="primary" disabled={!(added.length || removed.length)} onClick={() => setReviewing(true)} data-testid="owner-staff-generic-review">

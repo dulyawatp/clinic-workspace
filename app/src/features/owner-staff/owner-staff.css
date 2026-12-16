@@ -211,8 +211,55 @@
   grid-column: 1 / -1;
 }
 
-.owner-staff-add .owner-staff-choice-grid:not(:empty) {
+.owner-staff-add-fields[hidden] {
+  display: none;
+}
+
+.owner-staff-role-groups,
+.owner-staff-role-group,
+.owner-staff-grant-list,
+.owner-staff-grant-rows {
+  display: grid;
+  min-inline-size: 0;
+  gap: var(--pc-sp-2);
+}
+
+.owner-staff-role-groups {
+  margin-block-start: var(--pc-sp-3);
+  gap: var(--pc-sp-4);
+}
+
+.owner-staff-role-group h4 {
+  overflow-wrap: anywhere;
+}
+
+.owner-staff-grant-list,
+.owner-staff-grant-rows {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.owner-staff-grant-list > li {
+  padding-block: var(--pc-sp-2);
+  border-block-start: 1px solid var(--pc-border);
+  overflow-wrap: anywhere;
+}
+
+.owner-staff-grant-rows {
   margin-block-start: var(--pc-sp-2);
+}
+
+.owner-staff-grant-rows > li {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 11rem), 1fr));
+  column-gap: var(--pc-sp-3);
+  padding-block: var(--pc-sp-1);
+  font-size: 0.875rem;
+}
+
+.owner-staff-grant-rows > li > span:last-child {
+  color: var(--pc-muted);
 }
 
 .owner-staff-add-choice-label {

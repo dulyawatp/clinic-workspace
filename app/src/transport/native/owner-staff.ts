@@ -75,12 +75,27 @@ const errorEnvelope = z.object({
 });
 const genericText = z.string().min(1).max(140);
 const genericVersion = z.string().min(1).max(64);
+const permissionSummary = z.array(z.object({
+  doctype: text,
+  level: z.number().int().nonnegative(),
+  ifOwner: z.boolean(),
+  actions: z.array(z.enum(["read", "create", "write", "submit"])),
+})).nullish().catch(null);
+// Annotations describe an authorized native choice; they never authorize one.
+export const staffRoleAnnotations = {
+  clinicRole: z.custom<RoleCode>(isRoleCode).nullish().catch(null),
+  permissionSummary,
+};
+export type StaffRoleAnnotations = {
+  clinicRole?: RoleCode | null;
+  permissionSummary?: z.infer<typeof permissionSummary>;
+};
 const genericOptionsEnvelope = z.object({
   message: z.object({
     userId: genericText,
     version: genericVersion,
     roles: z.array(genericText),
-    choices: z.array(z.object({ role: genericText, label: genericText })),
+    choices: z.array(z.object({ role: genericText, label: genericText, ...staffRoleAnnotations })),
     editContract: text.optional(),
   }),
 });
