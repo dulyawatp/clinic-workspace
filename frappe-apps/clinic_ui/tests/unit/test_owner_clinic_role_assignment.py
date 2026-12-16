@@ -30,6 +30,13 @@ class NativeMeta:
 
 
 class OwnerClinicRoleAssignmentTest(unittest.TestCase):
+    creator = {
+        "role": "Clinic Reception Patient Creator",
+        "desk_access": 0,
+        "permlevel": 0,
+        "permissions": {"Patient": {"create": True}},
+    }
+
     def setUp(self):
         self.site = {
             "CLINICAL_MASTER_MAINTAINER": {
@@ -81,6 +88,99 @@ class OwnerClinicRoleAssignmentTest(unittest.TestCase):
             set(assignment.site_catalog_definition()),
             {key for key, definition in assignment.REVIEWED_CATALOG.items()
              if definition is not None},
+        )
+
+    def test_release_catalog_opts_in_to_create_only_without_changing_legacy_keys(self):
+        legacy = assignment.release_catalog_definition()
+        self.assertEqual(set(legacy), {"CLINICAL_MASTER_MAINTAINER", "REC_PATIENT_READER"})
+        self.assertEqual(
+            assignment.release_catalog_definition(include_creator=True),
+            dict(legacy, REC_PATIENT_CREATOR=self.creator),
+        )
+
+    def test_exact_catalog_match_accepts_only_the_two_releases(self):
+        legacy = assignment.release_catalog_definition()
+        reception = dict(legacy, REC_PATIENT_CREATOR=self.creator)
+        self.assertTrue(assignment.release_catalog_matches(legacy))
+        self.assertTrue(assignment.release_catalog_matches(reception))
+        for catalog in (
+            {"REC_PATIENT_READER": legacy["REC_PATIENT_READER"]},
+            dict(reception, REC={}),
+            dict(legacy, REC_PATIENT_CREATOR=dict(self.creator, desk_access=False)),
+            dict(legacy, REC_PATIENT_CREATOR=dict(self.creator, permlevel=False)),
+            dict(legacy, REC_PATIENT_CREATOR=dict(self.creator, role="Patient Creator")),
+            dict(legacy, REC_PATIENT_CREATOR=dict(
+                self.creator, permissions={"Patient": {"create": 1}},
+            )),
+            dict(legacy, REC_PATIENT_CREATOR=dict(
+                self.creator, permissions={"Patient": {"create": True, "read": False}},
+            )),
+        ):
+            with self.subTest(catalog=catalog):
+                self.assertFalse(assignment.release_catalog_matches(catalog))
+
+    def test_catalog_resolves_creator_only_with_exact_native_create_effect(self):
+        role = self.creator["role"]
+        site = {"REC_PATIENT_CREATOR": self.creator}
+        effect = dict(self.creator, permissions={"Patient": {"create"}})
+        self.assertEqual(
+            assignment.resolved_catalog(site, {role}, {role: effect}),
+            {"REC_PATIENT_CREATOR": (role,)},
+        )
+        effect["permissions"]["Patient"].add("read")
+        self.assertEqual(assignment.resolved_catalog(site, {role}, {role: effect}), {})
+
+    def test_healthcare_administrator_only_gets_supplements_in_exact_opt_in(self):
+        legacy = assignment.release_catalog_definition()
+        reception = dict(legacy, REC_PATIENT_CREATOR=self.creator)
+        resolved = {key: (definition["role"],) for key, definition in reception.items()}
+        expected = frozenset({"REC_PATIENT_READER", "REC_PATIENT_CREATOR"})
+        for supplements in (
+            (),
+            ("Clinic Reception Patient Reader",),
+            ("Clinic Reception Patient Creator",),
+            ("Clinic Reception Patient Reader", "Clinic Reception Patient Creator"),
+        ):
+            roles = ("Healthcare Administrator", *supplements)
+            with self.subTest(roles=roles):
+                self.assertFalse(assignment.target_eligible("owner", "reception", roles))
+                for catalog in (reception, resolved):
+                    self.assertEqual(assignment.assignment_allowed_keys(roles, catalog), expected)
+                for catalog in (legacy, set(reception), dict(reception, REC=()),
+                                {key: resolved[key] for key in expected}):
+                    self.assertEqual(assignment.assignment_allowed_keys(roles, catalog), frozenset())
+
+    def test_role_policy_rejects_ha_aliases_and_unrelated_roles_on_ha(self):
+        reception = dict(assignment.release_catalog_definition(), REC_PATIENT_CREATOR=self.creator)
+        for roles in (
+            ("healthcare administrator",),
+            ("Healthcare Administrator ",),
+            ("Healthcare Administrator", "Healthcare Administrator"),
+            ("Healthcare Administrator", "healthcare administrator"),
+            ("Healthcare Administrator", "Physician"),
+            ("Healthcare Administrator", "clinic reception patient reader"),
+            ("Healthcare Administrator", "Clinic Reception Patient CreatoR"),
+            ("Healthcare Administrator", "System Manager"),
+            ("Healthcare Administrator", None),
+            ("System Manager",),
+        ):
+            with self.subTest(roles=roles):
+                self.assertEqual(assignment.assignment_allowed_keys(roles, reception), frozenset())
+
+    def test_ordinary_role_policy_keeps_legacy_keys_intersected_with_catalog(self):
+        legacy = assignment.release_catalog_definition()
+        roles = ("Physician",)
+        for catalog in (legacy, dict(legacy, REC_PATIENT_CREATOR=self.creator)):
+            self.assertEqual(
+                assignment.assignment_allowed_keys(roles, catalog),
+                frozenset({"CLINICAL_MASTER_MAINTAINER", "REC_PATIENT_READER"}),
+            )
+        self.assertEqual(
+            assignment.assignment_allowed_keys(roles, {
+                "REC_PATIENT_READER": ("Clinic Reception Patient Reader",),
+                "REC_PATIENT_CREATOR": ("Clinic Reception Patient Creator",),
+            }),
+            frozenset({"REC_PATIENT_READER"}),
         )
 
     def test_native_effect_builder_captures_all_known_flags_and_rejects_unknown_flags(self):

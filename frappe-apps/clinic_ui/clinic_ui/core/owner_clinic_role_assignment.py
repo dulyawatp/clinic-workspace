@@ -3,6 +3,11 @@
 from collections.abc import Mapping
 import json
 
+from clinic_ui.core.patient_registration_roles import (
+    ORDINARY_RECEPTION_CREATOR_ROLE,
+    ORDINARY_RECEPTION_READER_ROLE,
+)
+
 # Native grants and exact effective rights reviewed in the site template.
 # Standard workspace roles lack an approved exact effect boundary here and
 # therefore remain unavailable for assignment, despite observed UAT mappings.
@@ -43,10 +48,16 @@ REVIEWED_CATALOG = {
         },
     },
     "REC_PATIENT_READER": {
-        "role": "Clinic Reception Patient Reader",
+        "role": ORDINARY_RECEPTION_READER_ROLE,
         "desk_access": 0,
         "permlevel": 0,
         "permissions": {"Patient": {"read"}},
+    },
+    "REC_PATIENT_CREATOR": {
+        "role": ORDINARY_RECEPTION_CREATOR_ROLE,
+        "desk_access": 0,
+        "permlevel": 0,
+        "permissions": {"Patient": {"create"}},
     },
 }
 PROTECTED_ROLE_NAMES = frozenset({
@@ -60,6 +71,9 @@ OWNER_ASSIGNMENT_VERIFIED_KEYS = frozenset({
     "CLINICAL_MASTER_MAINTAINER",
     "REC_PATIENT_READER",
 })
+_RECEPTION_SUPPLEMENT_KEYS = frozenset({"REC_PATIENT_READER", "REC_PATIENT_CREATOR"})
+_RECEPTION_RELEASE_KEYS = OWNER_ASSIGNMENT_VERIFIED_KEYS | _RECEPTION_SUPPLEMENT_KEYS
+_HEALTHCARE_ADMINISTRATOR = "Healthcare Administrator"
 FORBIDDEN_RIGHTS = frozenset({
     "delete", "share", "export", "print", "email", "report", "impersonate",
 })
@@ -157,19 +171,26 @@ def site_catalog_definition():
     }
 
 
-def release_catalog_definition():
+def release_catalog_definition(*, include_creator=False):
     """Exact JSON definitions for the keys verified for Owner assignment."""
+    keys = _RECEPTION_RELEASE_KEYS if include_creator else OWNER_ASSIGNMENT_VERIFIED_KEYS
     return {
         key: definition for key, definition in site_catalog_definition().items()
-        if key in OWNER_ASSIGNMENT_VERIFIED_KEYS
+        if key in keys
     }
 
 
 def release_catalog_matches(catalog):
     """Compare JSON shapes without Python's bool/int equality alias."""
+    if not isinstance(catalog, Mapping):
+        return False
+    keys = set(catalog)
+    if keys not in (OWNER_ASSIGNMENT_VERIFIED_KEYS, _RECEPTION_RELEASE_KEYS):
+        return False
     try:
-        return json.dumps(catalog, sort_keys=True) == json.dumps(
-            release_catalog_definition(), sort_keys=True
+        return json.dumps(dict(catalog), sort_keys=True) == json.dumps(
+            release_catalog_definition(include_creator=keys == _RECEPTION_RELEASE_KEYS),
+            sort_keys=True,
         )
     except (TypeError, ValueError):
         return False
@@ -253,18 +274,46 @@ def native_permission_mapping(row):
     return None
 
 
+def _valid_target_roles(roles):
+    return (
+        isinstance(roles, (tuple, list, set, frozenset)) and bool(roles)
+        and all(isinstance(role, str) and role and role == role.strip() for role in roles)
+    )
+
+
+def _protected_target_role(role):
+    return (
+        role in PROTECTED_ROLE_NAMES
+        or "system manager" in role.casefold()
+        or "site administrator" in role.casefold()
+    )
+
+
+def assignment_allowed_keys(roles, catalog):
+    """Return keys for direct roles; callers verify release evidence and REC binding."""
+    if not isinstance(catalog, Mapping) or not _valid_target_roles(roles):
+        return frozenset()
+    if any(role.casefold() == _HEALTHCARE_ADMINISTRATOR.casefold() for role in roles):
+        role_names = set(roles)
+        if (
+            set(catalog) == _RECEPTION_RELEASE_KEYS
+            and _HEALTHCARE_ADMINISTRATOR in role_names
+            and len(role_names) == len(roles)
+            and role_names <= {
+                _HEALTHCARE_ADMINISTRATOR, ORDINARY_RECEPTION_READER_ROLE,
+                ORDINARY_RECEPTION_CREATOR_ROLE,
+            }
+        ):
+            return _RECEPTION_SUPPLEMENT_KEYS
+        return frozenset()
+    if any(_protected_target_role(role) for role in roles):
+        return frozenset()
+    return OWNER_ASSIGNMENT_VERIFIED_KEYS.intersection(catalog)
+
+
 def target_eligible(actor, target, roles):
     if (not isinstance(actor, str) or not actor or not isinstance(target, str) or not target
             or target != target.strip() or actor == target
             or target.casefold() in {"administrator", "guest"}):
         return False
-    if not isinstance(roles, (tuple, list, set, frozenset)) or not roles:
-        return False
-    if any(not isinstance(role, str) or not role or role != role.strip() for role in roles):
-        return False
-    return not any(
-        role in PROTECTED_ROLE_NAMES
-        or "system manager" in role.casefold()
-        or "site administrator" in role.casefold()
-        for role in roles
-    )
+    return _valid_target_roles(roles) and not any(_protected_target_role(role) for role in roles)
