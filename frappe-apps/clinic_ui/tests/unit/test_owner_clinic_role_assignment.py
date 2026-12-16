@@ -390,7 +390,7 @@ class OwnerClinicRoleAssignmentTest(unittest.TestCase):
         gateway._frappe = SimpleNamespace(
             db=SimpleNamespace(get_value=Mock(return_value=0)),
             get_doc=Mock(side_effect=lambda doctype, name: SimpleNamespace(
-                check_permission=Mock(), desk_access=0
+                name=name, check_permission=Mock(), desk_access=0
             )),
             get_all=Mock(side_effect=lambda doctype, filters, fields: [{
                 "parent": next(iter(filters.values())) if "parent" in filters else "",
@@ -425,10 +425,12 @@ class OwnerClinicRoleAssignmentTest(unittest.TestCase):
     def test_gateway_full_resolution_refuses_same_native_row_with_nonzero_mask(self):
         gateway = self._gateway_with_native_assignment_rows(mask=1)
         self.assertIsNone(gateway.owner_assignment_role_choices())
+        gateway.frappe.permissions.get_rights.assert_any_call("Patient")
 
     def test_gateway_full_resolution_refuses_enabled_impersonate_permission(self):
         gateway = self._gateway_with_native_assignment_rows(mask=0, impersonate=1)
         self.assertIsNone(gateway.owner_assignment_role_choices())
+        gateway.frappe.permissions.get_rights.assert_any_call("Patient")
 
     def test_target_effect_risk_allows_manager_rights_on_ordinary_doctypes(self):
         rights = (
@@ -567,10 +569,10 @@ class OwnerClinicRoleAssignmentTest(unittest.TestCase):
             db=SimpleNamespace(get_value=Mock(return_value=0)),
             permissions=SimpleNamespace(
                 get_all_perms=lambda role: role_rows[role],
-                get_rights=lambda doctype: list(all_rights),
+                get_rights=Mock(side_effect=lambda doctype: list(all_rights)),
             ),
             get_doc=lambda doctype, name: SimpleNamespace(
-                desk_access=0, check_permission=lambda permission: None
+                name=name, desk_access=0, check_permission=lambda permission: None
             ),
         )
         gateway = Gateway(fake_frappe)
