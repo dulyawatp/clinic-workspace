@@ -456,6 +456,20 @@ class BookedAppointmentDiscoveryTests(unittest.TestCase):
                 "appointment_time": "11:00:00",
                 "status": "Open",
             }
+        settings, _, _ = appointments_endpoint.common.authorize(
+            fake, appointments_endpoint.APPOINTMENT_ROLE_CODES
+        )
+        overflow_record = fake.appointment_receipt_records.pop()
+        self.assertEqual(
+            len(appointments_endpoint.discover_booked(fake, settings)),
+            appointments_endpoint.MAX_BOOK_RECEIPTS,
+        )
+        # The combined list has its own DTO bound, separate from discovery.
+        with self.assertRaises(Denied):
+            appointments_endpoint.synthetic_appointments(fake)
+        fake.appointment_receipt_records.append(overflow_record)
+        with self.assertRaises(appointment_write.AppointmentBudgetExhausted):
+            appointments_endpoint.discover_booked(fake, settings)
         with self.assertRaises(Denied):
             appointments_endpoint.synthetic_appointments(fake)
 

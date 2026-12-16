@@ -811,10 +811,13 @@ class EditMasterTests(unittest.TestCase):
         for index in range(15):
             committed_master(fake, f"admin-master-key-{index:04d}-01")
 
-        payload = admin_write.edit_master(fake, master_body(), CSRF)
+        payload = admin_write.edit_master(
+            fake, master_body(operation_key="admin-master-key-0015-01"), CSRF
+        )
 
         self.assertEqual(payload["status"], "created")
         self.assertEqual(len(fake.admin_fence_calls), 1)
+        self.assertEqual(fake.admin_fence_calls[0][2], "admin-master-key-0015-01")
 
     def test_native_create_authority_is_required_for_the_variant(self):
         fake = gateway()

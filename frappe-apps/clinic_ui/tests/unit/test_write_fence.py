@@ -1916,6 +1916,41 @@ class AppointmentKindTests(FenceTestCase):
             self.assertEqual(record.receipt, f"receipt-{kind}")
 
 
+class RepeatedFencedOperationsTests(FenceTestCase):
+    def test_acknowledged_keys_stay_locked_or_conflict_after_former_caps(self):
+        ledger = self.ledger()
+        for kind, count in (
+            ("admin_master", 16),
+            ("stock_receive", 2),
+            ("purchase_order_submit", 2),
+            ("purchase_receipt", 2),
+        ):
+            with self.subTest(kind=kind):
+                for number in range(1, count + 1):
+                    self.claim_and_commit(ledger, number, kind=kind)
+                    self.assertEqual(self.acknowledge(ledger, number, kind=kind), "acked")
+                before = self.events()
+                for digest, error in (
+                    (self.digest(count), OperationLocked),
+                    (self.digest(count + 100), OperationConflict),
+                ):
+                    with self.assertRaises(error):
+                        with ledger.fence(
+                            actor="doc@example.test",
+                            kind=kind,
+                            operation_key=self.operation_key(count),
+                            payload_digest=digest,
+                        ):
+                            self.fail("a committed operation must not dispatch twice")
+                self.assertEqual(self.events(), before)
+                record = ledger.lookup(
+                    actor="doc@example.test", kind=kind,
+                    operation_key=self.operation_key(count),
+                )
+                self.assertEqual(record.state, "COMMITTED")
+                self.assertEqual(record.receipt, "native-receipt-1")
+
+
 class AppointmentReceiptEnumerationTests(FenceTestCase):
     def commit_appointment(self, ledger, number, kind, receipt):
         key, _ = self.claim_and_commit(
