@@ -1,10 +1,11 @@
 """Offline tests for the read-only external Lab catalogue surface.
 
-The fake framework below is a small, explicit query emulator, not a Frappe
+The fake framework below is a small, explicit emulator, not a Frappe
 simulation: it evaluates the filters the production code sends (equality,
-``in``, ``<=``/``>=`` on dates and ``is not set``), applies the current native
-read/field decisions, and records every call. Nothing here opens a database,
-site, socket or write path.
+``in``, ``!=``, ``<=``/``>=``, ``<`` and ``is not set``), models native list
+visibility separately from document visibility, projects ordinary and fresh
+Meta snapshots with their own masks and permlevels, and records every call.
+Nothing here opens a database, site, socket or write path.
 """
 
 import ast
@@ -13,10 +14,12 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+from clinic_ui.core.config import Settings
 from clinic_ui.endpoints import lab_catalogue as endpoint
+from clinic_ui.runtime import lab_catalogue_access as access
 from clinic_ui.runtime.frappe_gateway import Gateway
 
-from .fake_gateway import FakeGateway, session_view, settings
+from .fake_gateway import SECRET, FakeGateway, session_view, settings
 
 APP_ROOT = Path(__file__).resolve().parents[2]
 PACKAGE_ROOT = APP_ROOT / "clinic_ui"
@@ -44,11 +47,14 @@ def _conditions(filters):
 
 def _matches(row, filters):
     for field, expected in _conditions(filters):
+        stored = row.get(field)
         if isinstance(expected, tuple):
             operator, value = expected
-            stored = row.get(field)
             if operator == "in":
                 if stored not in value:
+                    return False
+            elif operator == "!=":
+                if stored == value:
                     return False
             elif operator == "<=":
                 if stored in (None, "") or str(stored)[:10] > value:
@@ -56,8 +62,8 @@ def _matches(row, filters):
             elif operator == ">=":
                 if stored not in (None, "") and str(stored)[:10] < value:
                     return False
-            elif operator == "!=":
-                if stored == value:
+            elif operator == "<":
+                if stored in (None, "") or str(stored)[:10] >= value:
                     return False
             elif operator == "is":
                 if value == "not set" and stored not in (None, ""):
@@ -68,9 +74,62 @@ def _matches(row, filters):
                     raise AssertionError(f"unsupported operator: {expected}")
             else:
                 raise AssertionError(f"unsupported operator: {expected}")
-        elif row.get(field) != expected:
+        elif stored != expected:
             return False
     return True
+
+
+class Row(dict):
+    """A projected row with both mapping and attribute access (``frappe._dict``)."""
+
+    def __getattr__(self, name):
+        try:
+            return self[name]
+        except KeyError as error:
+            raise AttributeError(name) from error
+
+
+class FakeMeta:
+    """One Meta snapshot with its own definitions, masks and DocPerm list."""
+
+    def __init__(self, doctype, definitions, masked, permissions):
+        self.name = doctype
+        self.istable = 0
+        self.permissions = permissions
+        self._definitions = definitions
+        self._masked = masked
+
+    def get_field(self, name):
+        if name not in self._definitions:
+            return None
+        level, mask = self._definitions[name]
+        return SimpleNamespace(fieldname=name, permlevel=level, mask=mask)
+
+    def get_masked_fields(self, parenttype=None):
+        return [SimpleNamespace(fieldname=name) for name in self._masked]
+
+    def get_permlevel_access(self, permission_type="read", parenttype=None, *, user=None):
+        return {level for level, _ in self._definitions.values()}
+
+
+DEFAULT_FIELDS = {
+    "Lab Test Template": {
+        "lab_test_name", "lab_test_code", "department", "disabled",
+        "lab_test_template_type", "is_billable", "item",
+    },
+    "Item": {"item_code", "is_stock_item", "is_sales_item", "disabled", "stock_uom"},
+    "Item Price": {
+        "item_code", "price_list", "price_list_rate", "valid_from", "valid_upto",
+        "currency", "uom", "selling", "customer", "supplier", "batch_no",
+        "packing_unit",
+    },
+    "Price List": {"currency", "selling", "enabled"},
+    "Selling Settings": {"selling_price_list"},
+    "Company": {"is_group"},
+    "UOM": {"enabled"},
+    "Currency": {"symbol"},
+    "Medical Department": set(),
+}
 
 
 class FakeFrappe:
@@ -83,17 +142,28 @@ class FakeFrappe:
     def __init__(self):
         self.session = SimpleNamespace(user="staff@example.test")
         self.local = Mock()
-        self.rows = {
-            "Lab Test Template": [],
-            "Item": [],
-            "Item Price": [],
-            "Price List": [],
-            "Medical Department": [],
-        }
+        self.flags = SimpleNamespace()
+        self.rows = {doctype: [] for doctype in DEFAULT_FIELDS}
         self.denied_doctypes = set()
+        # Document-level refusals (``has_permission``).
         self.denied_documents = set()
+        # Rows the caller's own native list does not return (permission query
+        # conditions / user permissions). ``get_doc`` still finds them, so a
+        # document read alone must never be accepted as list proof.
+        self.hidden_documents = set()
+        # Ordinary cached roles versus the fresh stored ``Has Role`` rows.
+        self.session_roles = ("All", "Guest", "Desk User", "Clinic Reception")
+        self.stored_roles = ("Clinic Reception",)
+        self.session_roles_error = None
+        self.stored_roles_error = None
+        # Metadata evidence: masks and permlevels, per snapshot.
         self.masked = {}
-        self.declared_fields = {}
+        self.fresh_masked = {}
+        self.field_levels = {}
+        self.fresh_levels = {}
+        # DocPerm shape: doctypes with no ordinary read grant, or owner-only.
+        self.no_read_grant = set()
+        self.owner_only = set()
         self.today_value = "2026-12-16"
         self.selling_price_list = "Standard Selling"
         self.calls = []
@@ -102,12 +172,15 @@ class FakeFrappe:
         )
         self.db = SimpleNamespace(
             get_single_value=self._single_value,
+            count=self._count,
             set_value=self._forbidden_write,
             sql=self._forbidden_write,
         )
+        self.permissions = SimpleNamespace(has_permission=self._module_has_permission)
         self.get_list = self._get_list
         self.get_doc = self._get_doc
         self.get_meta = self._get_meta
+        self.get_roles = self._get_roles
         self.has_permission = self._has_permission
         self.throw = self._throw
 
@@ -124,38 +197,72 @@ class FakeFrappe:
             return self.selling_price_list
         return None
 
+    def _get_roles(self, user=None):
+        self.calls.append(("get_roles", user))
+        if self.session_roles_error is not None:
+            raise self.session_roles_error
+        return list(self.session_roles)
+
+    def stored_roles_for(self, user=None):
+        if self.stored_roles_error is not None:
+            raise self.stored_roles_error
+        return tuple(self.stored_roles)
+
     def _has_permission(self, doctype, ptype=None, doc=None, user=None):
         self.calls.append(("has_permission", doctype, ptype, doc))
         if doctype in self.denied_doctypes:
             return False
-        if doc is not None and (doctype, doc) in self.denied_documents:
+        name = doc if isinstance(doc, str) else getattr(doc, "name", None)
+        if name is not None and (doctype, name) in self.denied_documents:
             return False
         return True
 
+    def _module_has_permission(self, doctype, ptype=None, doc=None, user=None,
+                               print_logs=None):
+        return self._has_permission(doctype, ptype=ptype, doc=doc, user=user)
+
+    def _count(self, doctype, filters=None, debug=False, cache=False, distinct=True):
+        self.calls.append(("count", doctype, filters))
+        return len([row for row in self.rows.get(doctype, ()) if _matches(row, filters)])
+
+    def _permissions_for(self, doctype):
+        rows = []
+        for role in self.session_roles:
+            if role in ("All", "Guest", "Desk User"):
+                continue
+            rows.append({
+                "parent": doctype, "role": role, "permlevel": 0,
+                "if_owner": 1 if doctype in self.owner_only else 0,
+                "read": 0 if doctype in self.no_read_grant else 1,
+                "create": 0, "write": 0, "mask": 0, "select": 0,
+            })
+        return rows
+
+    def _definitions(self, doctype, fresh=False):
+        levels = dict(self.field_levels.get(doctype, {}))
+        if fresh:
+            levels.update(self.fresh_levels.get(doctype, {}))
+        return {
+            name: (levels.get(name, 0), 0)
+            for name in DEFAULT_FIELDS.get(doctype, set())
+        }
+
+    def _masks(self, doctype, fresh=False):
+        names = set(self.masked.get(doctype, ()))
+        if fresh:
+            names.update(self.fresh_masked.get(doctype, ()))
+        return tuple(sorted(names))
+
     def _get_meta(self, doctype):
-        fields = self.declared_fields.get(doctype)
-        if fields is None:
-            fields = {
-                "Lab Test Template": {
-                    "lab_test_name", "lab_test_code", "department", "disabled",
-                    "lab_test_template_type", "is_billable", "link_existing_item", "item",
-                },
-                "Item": {
-                    "item_code", "is_stock_item", "is_sales_item", "disabled", "stock_uom",
-                },
-                "Item Price": {
-                    "item_code", "price_list", "price_list_rate", "valid_from", "valid_upto",
-                    "currency", "uom", "selling", "customer", "supplier", "batch_no",
-                    "packing_unit",
-                },
-                "Price List": {"currency", "selling", "enabled"},
-            }.get(doctype, set())
-        masked = self.masked.get(doctype, ())
-        return SimpleNamespace(
-            get_field=lambda name: SimpleNamespace(permlevel=0) if name in fields else None,
-            get_permlevel_access=lambda ptype, user=None: {0},
-            get_masked_fields=lambda: [SimpleNamespace(fieldname=name) for name in masked],
-        )
+        self.calls.append(("get_meta", doctype))
+        return FakeMeta(doctype, self._definitions(doctype), self._masks(doctype),
+                        self._permissions_for(doctype))
+
+    def fresh_meta(self, doctype):
+        """Stand-in for the non-publishing ``load_meta`` snapshot."""
+
+        return FakeMeta(doctype, self._definitions(doctype, fresh=True),
+                        self._masks(doctype, fresh=True), self._permissions_for(doctype))
 
     def _get_doc(self, doctype, name):
         self.calls.append(("get_doc", doctype, name))
@@ -165,14 +272,20 @@ class FakeFrappe:
         raise Missing(name)
 
     def _get_list(self, doctype, filters=None, or_filters=None, fields=None,
-                  order_by=None, limit_start=0, limit_page_length=None):
+                  order_by=None, limit_start=0, limit_page_length=None,
+                  page_length=None):
+        if limit_page_length is None:
+            limit_page_length = page_length
         self.calls.append(
             ("get_list", doctype, filters, or_filters, tuple(fields or ()), limit_start,
              limit_page_length)
         )
+        if doctype in self.denied_doctypes:
+            raise Denied(f"no list permission for {doctype}")
         rows = [
             dict(row) for row in self.rows.get(doctype, ())
-            if _matches(row, filters)
+            if (doctype, row.get("name")) not in self.hidden_documents
+            and _matches(row, filters)
             and (not or_filters or any(_matches(row, [group]) for group in or_filters))
         ]
         if order_by:
@@ -186,15 +299,18 @@ class FakeFrappe:
         if limit_page_length is not None:
             rows = rows[:limit_page_length]
         if fields:
-            rows = [{field: row.get(field) for field in fields} for row in rows]
+            rows = [Row((field, row[field]) for field in fields if field in row)
+                    for row in rows]
+        else:
+            rows = [Row(row) for row in rows]
         return rows
 
 
 def template(name, code, *, kind="No Result", billable=1, link=0, item=None,
-             disabled=0, department="Pathology", template_name=None):
+             disabled=0, department="Pathology"):
     return {
         "name": name,
-        "lab_test_name": template_name if template_name is not None else name,
+        "lab_test_name": name,
         "lab_test_code": code,
         "lab_test_template_type": kind,
         "is_billable": billable,
@@ -218,8 +334,8 @@ def price(code, rate, *, uom="Unit", currency="THB", valid_from="2026-01-01",
         "name": f"IP-{code}-{rate}-{uom}", "item_code": code,
         "price_list": price_list, "price_list_rate": rate, "uom": uom,
         "currency": currency, "valid_from": valid_from, "valid_upto": valid_upto,
-        "selling": 1, "customer": None, "supplier": None, "batch_no": None,
-        "packing_unit": None,
+        "selling": 1, "docstatus": 1, "customer": None, "supplier": None,
+        "batch_no": None, "packing_unit": None,
     }
     row.update(extra)
     return row
@@ -229,24 +345,35 @@ PRICE_LIST = {
     "name": "Standard Selling", "currency": "THB", "selling": 1, "enabled": 1,
 }
 
+COMPANY = {"name": "Clinic Co", "is_group": 0}
+
 
 class CatalogueTestCase(unittest.TestCase):
     """Shared fixture: one permitted catalogue and a recorded call log."""
 
     def setUp(self):
         self.frappe = FakeFrappe()
+        self.frappe.rows["Company"] = [dict(COMPANY)]
         self.frappe.rows["Price List"] = [dict(PRICE_LIST)]
+        self.frappe.rows["UOM"] = [{"name": "Unit", "enabled": 1}]
+        self.frappe.rows["Currency"] = [{"name": "THB", "symbol": "฿"}]
         self.frappe.rows["Medical Department"] = [
             {"name": "Pathology"}, {"name": "Radiology"},
         ]
-        self.frappe.rows["Lab Test Template"] = [
-            template("CBC", "LAB-CBC"),
-        ]
+        self.frappe.rows["Lab Test Template"] = [template("CBC", "LAB-CBC")]
         self.frappe.rows["Item"] = [item("LAB-CBC")]
         self.frappe.rows["Item Price"] = [price("LAB-CBC", 320.0)]
+        self.frappe.rows["Selling Settings"] = [
+            {"name": "Selling Settings", "selling_price_list": "Standard Selling"},
+        ]
         self.gateway = Gateway(self.frappe)
         self.gateway.mark_no_store = Mock()
+        self.gateway.strip_message_channels = Mock()
         self.gateway.csrf_token_valid = lambda token: token == "token"
+        self.gateway.fresh_user_roles = self.frappe.stored_roles_for
+        self.meta = patch.object(access, "_fresh_meta", self.frappe.fresh_meta)
+        self.meta.start()
+        self.addCleanup(self.meta.stop)
         self.authorize = patch(
             "clinic_ui.endpoints.production_read.authorize_if_selected",
             return_value=(
@@ -256,7 +383,6 @@ class CatalogueTestCase(unittest.TestCase):
         )
         self.authorize.start()
         self.addCleanup(self.authorize.stop)
-        self.addCleanup(patch.stopall)
 
     # -- call helpers ------------------------------------------------
     def search(self, query, page=1, token="token"):
@@ -271,18 +397,20 @@ class CatalogueTestCase(unittest.TestCase):
             if call[0] == "get_list" and (doctype is None or call[1] == doctype)
         ]
 
+    def calls_since(self, marker, kind):
+        return [call for call in self.frappe.calls[marker:] if call[0] == kind]
+
 
 class SearchShapeTests(CatalogueTestCase):
     def test_exact_response_shape_and_literal_thai_substring(self):
-        self.frappe.rows["Lab Test Template"].append(
-            template("ตรวจเลือด", "LAB-TH")
-        )
+        self.frappe.rows["Lab Test Template"].append(template("ตรวจเลือด", "LAB-TH"))
         self.frappe.rows["Item"].append(item("LAB-TH"))
         result = self.search("ตรวจ")
         self.assertEqual(set(result), {"items", "hasNext"})
         self.assertEqual(result["items"], [{"name": "ตรวจเลือด", "itemCode": "LAB-TH"}])
         self.assertEqual(set(result["items"][0]), {"name", "itemCode"})
         self.assertIs(result["hasNext"], False)
+        self.gateway.strip_message_channels.assert_called_once()
 
     def test_empty_query_and_invalid_page_are_refused_without_a_read(self):
         for payload in (
@@ -327,6 +455,7 @@ class SearchShapeTests(CatalogueTestCase):
                 "disabled": False, "referencePrice": {"amount": 320.0, "currency": "THB"},
             },
         )
+        self.gateway.strip_message_channels.assert_called_once()
 
     def test_detail_rejects_extra_fields_and_bad_csrf(self):
         with self.assertRaises(Invalid):
@@ -335,6 +464,14 @@ class SearchShapeTests(CatalogueTestCase):
             endpoint.lab_details(self.gateway, {}, "token")
         with self.assertRaises(Denied):
             self.detail("CBC", token="wrong")
+
+    def test_search_name_is_accepted_by_detail_with_the_same_code(self):
+        found = self.search("CBC")["items"]
+        self.assertEqual(len(found), 1)
+        detail = self.detail(found[0]["name"])
+        self.assertEqual(
+            (detail["name"], detail["itemCode"]), (found[0]["name"], found[0]["itemCode"])
+        )
 
 
 class LiteralMatchingTests(CatalogueTestCase):
@@ -356,9 +493,7 @@ class LiteralMatchingTests(CatalogueTestCase):
                 self.assertEqual(self.search(query)["items"], expected)
 
     def test_item_code_search_is_literal_too(self):
-        self.frappe.rows["Lab Test Template"] = [
-            template("A", "X-1"), template("B", "X%1"),
-        ]
+        self.frappe.rows["Lab Test Template"] = [template("A", "X-1"), template("B", "X%1")]
         self.frappe.rows["Item"] = [item("X-1"), item("X%1")]
         self.assertEqual(self.search("X-1")["items"], [{"name": "A", "itemCode": "X-1"}])
         self.assertEqual(self.search("X%1")["items"], [{"name": "B", "itemCode": "X%1"}])
@@ -398,7 +533,6 @@ class PaginationTests(CatalogueTestCase):
                 row["lab_test_template_type"] = "Group"
             elif 40 <= index < 55:
                 self.frappe.denied_documents.add(("Item", f"LAB-{row['name']}"))
-        # Visible: 1..20 and 56..60.
         first = self.search("T-")
         self.assertEqual([entry["name"] for entry in first["items"]],
                          [f"T-{index:03d}" for index in range(1, 21)])
@@ -410,14 +544,20 @@ class PaginationTests(CatalogueTestCase):
         third = self.search("T-", page=3)
         self.assertEqual(third, {"items": [], "hasNext": False})
 
+    def test_list_hidden_records_consume_no_page_slot(self):
+        names = [f"T-{index:03d}" for index in range(1, 22)]
+        self._rows(names)
+        self.frappe.hidden_documents.add(("Lab Test Template", "T-001"))
+        first = self.search("T-")
+        self.assertEqual(len(first["items"]), 20)
+        self.assertEqual(first["items"][0]["name"], "T-002")
+        self.assertIs(first["hasNext"], False)
+
     def test_scan_exhaustion_returns_unavailable_rather_than_a_partial_page(self):
-        # Ten full batches of non-matching rows exhaust the bounded scan.
         self.frappe.rows["Lab Test Template"] = [
             template(f"Z-{index:05d}", f"LAB-Z-{index}") for index in range(1000)
         ]
-        self.frappe.rows["Item"] = [
-            item(f"LAB-Z-{index}") for index in range(1000)
-        ]
+        self.frappe.rows["Item"] = [item(f"LAB-Z-{index}") for index in range(1000)]
         result = self.search("no-such-match")
         self.assertEqual(result, {"code": "UNAVAILABLE"})
         self.assertEqual(len(self.list_calls("Lab Test Template")), 10)
@@ -431,28 +571,25 @@ class PaginationTests(CatalogueTestCase):
     def test_page_fetch_is_bounded_and_offset_ordered(self):
         self._rows([f"T-{index:03d}" for index in range(1, 46)])
         self.search("T-", page=2)
-        bounds = [
-            (call[5], call[6]) for call in self.list_calls("Lab Test Template")
-        ]
+        bounds = [(call[5], call[6]) for call in self.list_calls("Lab Test Template")]
         self.assertEqual(bounds[0], (0, 100))
         for start, length in bounds:
             self.assertLessEqual(length, 100)
             self.assertLess(start, 1000)
 
 
-class EligibilityAndRevocationTests(CatalogueTestCase):
+class EligibilityTests(CatalogueTestCase):
     def test_unsupported_templates_are_never_listed(self):
         self.frappe.rows["Lab Test Template"] = [
             template("GROUPED", "LAB-G", kind="Group"),
             template("UNBILLED", "LAB-U", billable=0),
-            template("LINKED", "LAB-L", link=1),
             template("STOCKED", "LAB-S"),
             template("NOTSALES", "LAB-N"),
             template("CODEMISMATCH", "LAB-M"),
             template("GOOD", "LAB-OK"),
         ]
         self.frappe.rows["Item"] = [
-            item("LAB-G"), item("LAB-U"), item("LAB-L"), item("LAB-S", stock=1),
+            item("LAB-G"), item("LAB-U"), item("LAB-S", stock=1),
             item("LAB-N", sales=0), dict(item("LAB-M"), item_code="LAB-OTHER"),
             item("LAB-OK"),
         ]
@@ -460,24 +597,66 @@ class EligibilityAndRevocationTests(CatalogueTestCase):
             self.search("LAB-")["items"], [{"name": "GOOD", "itemCode": "LAB-OK"}]
         )
 
+    def test_linked_existing_item_is_supported_configuration_not_provenance(self):
+        # ``link_existing_item`` only records which request created the item.
+        self.frappe.rows["Lab Test Template"] = [
+            template("LINKED", "LAB-L", link=1),
+        ]
+        self.frappe.rows["Item"] = [item("LAB-L")]
+        self.frappe.rows["Item Price"] = [price("LAB-L", 210.0)]
+        self.assertEqual(self.search("LINKED")["items"], [{"name": "LINKED", "itemCode": "LAB-L"}])
+        detail = self.detail("LINKED")
+        self.assertEqual(detail["itemCode"], "LAB-L")
+        self.assertEqual(detail["referencePrice"], {"amount": 210.0, "currency": "THB"})
+
+    def test_disabled_template_or_item_is_reported_as_disabled(self):
+        self.frappe.rows["Lab Test Template"][0]["disabled"] = 1
+        self.assertIs(self.detail("CBC")["disabled"], True)
+        self.frappe.rows["Lab Test Template"][0]["disabled"] = 0
+        self.frappe.rows["Item"][0]["disabled"] = 1
+        self.assertIs(self.detail("CBC")["disabled"], True)
+
+    def test_missing_department_is_reported_without_denying_detail(self):
+        self.frappe.rows["Lab Test Template"][0]["department"] = ""
+        result = self.detail("CBC")
+        self.assertEqual(result["department"], "")
+        self.assertEqual(result["referencePrice"], {"amount": 320.0, "currency": "THB"})
+
+
+class RevocationTests(CatalogueTestCase):
     def test_revoked_template_read_denies_detail_after_a_successful_search(self):
         self.assertEqual(self.search("CBC")["items"], [{"name": "CBC", "itemCode": "LAB-CBC"}])
-        before = len(self.frappe.calls)
+        marker = len(self.frappe.calls)
         self.frappe.denied_documents.add(("Lab Test Template", "CBC"))
         with self.assertRaises(Denied):
             self.detail("CBC")
-        after = [call for call in self.frappe.calls[before:] if call[0] == "get_list"]
-        self.assertEqual(after, [])
+        self.assertEqual(self.calls_since(marker, "get_list") and [
+            call for call in self.calls_since(marker, "get_list") if call[1] == "Item Price"
+        ], [])
 
-    def test_masked_field_between_search_and_detail_prevents_disclosure(self):
+    def test_masked_field_in_the_current_snapshot_prevents_disclosure(self):
         self.assertEqual(len(self.search("CBC")["items"]), 1)
-        before = len(self.frappe.calls)
+        marker = len(self.frappe.calls)
         self.frappe.masked["Lab Test Template"] = ("department",)
         with self.assertRaises(Denied):
             self.detail("CBC")
         self.assertEqual(
-            [call for call in self.frappe.calls[before:] if call[0] == "get_doc"], []
+            [call for call in self.calls_since(marker, "get_doc")
+             if call[1] == "Lab Test Template"],
+            [],
         )
+
+    def test_mask_appearing_only_in_the_fresh_snapshot_prevents_disclosure(self):
+        self.frappe.fresh_masked["Lab Test Template"] = ("department",)
+        with self.assertRaises(Denied):
+            self.search("CBC")
+        self.assertEqual(self.list_calls("Lab Test Template"), [])
+
+    def test_permlevel_drift_between_snapshots_is_refused(self):
+        self.frappe.fresh_levels["Item"] = {"is_sales_item": 2}
+        with self.assertRaises(Denied):
+            self.search("CBC")
+        self.assertEqual(self.list_calls("Lab Test Template"), [])
 
     def test_missing_and_inaccessible_detail_share_an_opaque_denial(self):
         with self.assertRaises(Denied):
@@ -490,17 +669,62 @@ class EligibilityAndRevocationTests(CatalogueTestCase):
         with self.assertRaises(Denied):
             self.detail("CBC")
 
-    def test_disabled_template_or_item_is_reported_as_disabled(self):
-        self.frappe.rows["Lab Test Template"][0]["disabled"] = 1
-        self.assertIs(self.detail("CBC")["disabled"], True)
-        self.frappe.rows["Lab Test Template"][0]["disabled"] = 0
-        self.frappe.rows["Item"][0]["disabled"] = 1
-        self.assertIs(self.detail("CBC")["disabled"], True)
+
+class ListProofTests(CatalogueTestCase):
+    def test_hidden_template_row_denies_without_loading_the_document(self):
+        self.frappe.hidden_documents.add(("Lab Test Template", "CBC"))
+        with self.assertRaises(Denied):
+            self.detail("CBC")
+        self.assertEqual(
+            [call for call in self.calls_since(0, "get_doc")
+             if call[1] == "Lab Test Template"],
+            [],
+        )
+
+    def test_hidden_item_row_denies_without_loading_the_item_or_its_price(self):
+        self.frappe.hidden_documents.add(("Item", "LAB-CBC"))
+        with self.assertRaises(Denied):
+            self.detail("CBC")
+        loaded = [call for call in self.calls_since(0, "get_doc") if call[1] == "Item"]
+        self.assertEqual(loaded, [])
+        self.assertEqual(self.list_calls("Item Price"), [])
+
+    def test_hidden_department_row_denies(self):
+        self.frappe.hidden_documents.add(("Medical Department", "Pathology"))
+        with self.assertRaises(Denied):
+            self.detail("CBC")
+
+    def test_list_visible_but_document_denied_stops_before_pricing(self):
+        self.frappe.denied_documents.add(("Item", "LAB-CBC"))
+        with self.assertRaises(Denied):
+            self.detail("CBC")
+        self.assertEqual(self.list_calls("Item Price"), [])
+        self.assertEqual(
+            [call for call in self.frappe.calls if call[0] == "get_single_value"], []
+        )
+
+    def test_search_uses_list_visibility_while_detail_uses_both(self):
+        self.frappe.hidden_documents.add(("Item", "LAB-CBC"))
+        self.assertEqual(self.search("CBC")["items"], [])
+        self.frappe.hidden_documents.clear()
+        self.frappe.denied_documents.add(("Lab Test Template", "CBC"))
+        self.assertEqual(self.search("CBC")["items"], [])
+        with self.assertRaises(Denied):
+            self.detail("CBC")
 
 
 class ReferencePriceTests(CatalogueTestCase):
     def test_ambiguous_overlapping_prices_return_null(self):
         self.frappe.rows["Item Price"] = [price("LAB-CBC", 320.0), price("LAB-CBC", 350.0)]
+        self.assertIs(self.detail("CBC")["referencePrice"], None)
+
+    def test_conditional_scope_rows_cannot_make_a_generic_row_look_unique(self):
+        # generic + customer + generic: two unconditional rows are candidates.
+        self.frappe.rows["Item Price"] = [
+            price("LAB-CBC", 320.0, name="IP-1"),
+            price("LAB-CBC", 900.0, name="IP-2", customer="CUST-1"),
+            price("LAB-CBC", 350.0, name="IP-3"),
+        ]
         self.assertIs(self.detail("CBC")["referencePrice"], None)
 
     def test_only_expired_prices_return_null(self):
@@ -521,13 +745,71 @@ class ReferencePriceTests(CatalogueTestCase):
                 self.frappe.rows["Item Price"] = [row]
                 self.assertIs(self.detail("CBC")["referencePrice"], None)
 
-    def test_unreadable_price_rows_and_price_list_return_null(self):
-        self.frappe.denied_doctypes.add("Item Price")
-        with self.assertRaises(Denied):
-            self.detail("CBC")
-        self.frappe.denied_doctypes.clear()
-        self.frappe.rows["Price List"][0]["selling"] = 0
+    def test_additional_active_row_hidden_from_the_list_returns_null(self):
+        # Two active generic rows exist; the caller can list only one.
+        self.frappe.rows["Item Price"] = [
+            price("LAB-CBC", 320.0, name="IP-1"),
+            price("LAB-CBC", 350.0, name="IP-2"),
+        ]
+        self.frappe.hidden_documents.add(("Item Price", "IP-2"))
         self.assertIs(self.detail("CBC")["referencePrice"], None)
+
+    def test_row_whose_document_read_is_refused_returns_null(self):
+        self.frappe.denied_documents.add(("Item Price", "IP-LAB-CBC-320.0-Unit"))
+        self.assertIs(self.detail("CBC")["referencePrice"], None)
+
+    def test_missing_projected_price_keys_are_not_treated_as_unset(self):
+        complete = price("LAB-CBC", 320.0)
+        for field in ("customer", "supplier", "batch_no", "packing_unit", "currency"):
+            with self.subTest(field=field):
+                partial = dict(complete)
+                partial.pop(field)
+                self.frappe.rows["Item Price"] = [partial]
+                # Projection always names every field, so a native row that
+                # omits one is unprovable rather than an unset conditional.
+                self.assertIs(self.detail("CBC")["referencePrice"], None)
+
+    def test_missing_price_authority_keeps_the_master_and_reports_null(self):
+        self.frappe.denied_doctypes.add("Item Price")
+        result = self.detail("CBC")
+        self.assertEqual(
+            (result["name"], result["itemCode"], result["department"]),
+            ("CBC", "LAB-CBC", "Pathology"),
+        )
+        self.assertIs(result["referencePrice"], None)
+        self.frappe.denied_doctypes.clear()
+        self.frappe.no_read_grant.add("Price List")
+        self.assertIs(self.detail("CBC")["referencePrice"], None)
+        self.frappe.no_read_grant.clear()
+        self.frappe.masked["Selling Settings"] = ("selling_price_list",)
+        self.assertIs(self.detail("CBC")["referencePrice"], None)
+
+    def test_owner_only_read_grant_is_not_price_authority(self):
+        self.frappe.owner_only.add("Item Price")
+        self.assertIs(self.detail("CBC")["referencePrice"], None)
+
+    def test_unreadable_or_invisible_references_return_null(self):
+        self.frappe.hidden_documents.add(("UOM", "Unit"))
+        self.assertIs(self.detail("CBC")["referencePrice"], None)
+        self.frappe.hidden_documents.clear()
+        self.frappe.hidden_documents.add(("Currency", "THB"))
+        self.assertIs(self.detail("CBC")["referencePrice"], None)
+        self.frappe.hidden_documents.clear()
+        self.frappe.denied_doctypes.add("Currency")
+        self.assertIs(self.detail("CBC")["referencePrice"], None)
+
+    def test_unreadable_price_list_document_or_missing_row_returns_null(self):
+        self.frappe.denied_doctypes.add("Price List")
+        self.assertIs(self.detail("CBC")["referencePrice"], None)
+        self.frappe.denied_doctypes.clear()
+        self.frappe.hidden_documents.add(("Price List", "Standard Selling"))
+        self.assertIs(self.detail("CBC")["referencePrice"], None)
+
+    def test_non_selling_or_disabled_price_list_returns_null(self):
+        for field, value in (("selling", 0), ("enabled", 0)):
+            with self.subTest(field=field):
+                self.frappe.rows["Price List"] = [dict(PRICE_LIST, **{field: value})]
+                self.assertIs(self.detail("CBC")["referencePrice"], None)
 
     def test_unique_effective_price_for_today_with_matching_currency_and_unit(self):
         self.frappe.rows["Item Price"] = [
@@ -538,12 +820,6 @@ class ReferencePriceTests(CatalogueTestCase):
         self.assertEqual(
             self.detail("CBC")["referencePrice"], {"amount": 320.0, "currency": "THB"}
         )
-
-    def test_missing_department_is_reported_without_denying_detail(self):
-        self.frappe.rows["Lab Test Template"][0]["department"] = ""
-        result = self.detail("CBC")
-        self.assertEqual(result["department"], "")
-        self.assertEqual(result["referencePrice"], {"amount": 320.0, "currency": "THB"})
 
     def test_decimal_price_is_reported_as_a_number(self):
         from decimal import Decimal
@@ -565,6 +841,16 @@ class ReferencePriceTests(CatalogueTestCase):
         self.frappe.selling_price_list = None
         self.assertIs(self.detail("CBC")["referencePrice"], None)
 
+    def test_price_query_filters_conditional_scope_natively(self):
+        self.detail("CBC")
+        query = self.list_calls("Item Price")[0]
+        filters = query[2]
+        for field in ("customer", "supplier", "batch_no", "packing_unit"):
+            self.assertEqual(filters[field], ("is", "not set"))
+        self.assertEqual(filters["selling"], 1)
+        self.assertEqual(filters["docstatus"], ("!=", 2))
+        self.assertEqual(query[6], 2)
+
 
 class AuthorityTests(CatalogueTestCase):
     def test_unsigned_legacy_session_is_denied_before_any_read(self):
@@ -584,9 +870,6 @@ class AuthorityTests(CatalogueTestCase):
         self.assertEqual(self.list_calls(), [])
 
     def test_custom_role_with_every_write_flag_off_can_still_read(self):
-        # No write switch, feature flag or named clinic role is consulted: the
-        # native read decisions are the whole authority.
-        self.frappe.calls.clear()
         result = self.search("CBC")
         self.assertEqual(result["items"], [{"name": "CBC", "itemCode": "LAB-CBC"}])
         self.assertEqual(self.detail("CBC")["itemCode"], "LAB-CBC")
@@ -596,22 +879,19 @@ class AuthorityTests(CatalogueTestCase):
         )
 
     def test_denied_admin_and_denied_clinic_admin_get_no_read(self):
-        # The framework's automatic Administrator session is refused by the
-        # shared authorization gate.
         with patch(
             "clinic_ui.endpoints.production_read.authorize_if_selected",
             side_effect=Denied("administrator"),
         ), self.assertRaises(Denied):
             self.search("CBC")
-        # An enrolled admin without native read authority is refused too.
         self.frappe.denied_doctypes.add("Lab Test Template")
         with self.assertRaises(Denied):
             self.search("CBC")
         with self.assertRaises(Denied):
             self.detail("CBC")
 
-    def test_request_scope_requires_every_document_and_field(self):
-        for doctype in ("Lab Test Template", "Item", "Item Price", "Medical Department"):
+    def test_request_scope_requires_every_master_document_and_field(self):
+        for doctype in ("Lab Test Template", "Item", "Medical Department"):
             with self.subTest(doctype=doctype):
                 self.frappe.denied_doctypes.add(doctype)
                 with self.assertRaises(Denied):
@@ -620,7 +900,6 @@ class AuthorityTests(CatalogueTestCase):
         for doctype, field in (
             ("Lab Test Template", "lab_test_code"),
             ("Item", "is_sales_item"),
-            ("Item Price", "price_list_rate"),
         ):
             with self.subTest(field=field):
                 self.frappe.masked[doctype] = (field,)
@@ -628,31 +907,159 @@ class AuthorityTests(CatalogueTestCase):
                     self.search("CBC")
                 self.frappe.masked.clear()
 
+    def test_stale_cached_roles_fail_closed_on_every_request(self):
+        self.frappe.stored_roles = ("Clinic Reception", "Clinic Manager")
+        with self.assertRaises(Denied):
+            self.search("CBC")
+        self.assertEqual(self.list_calls(), [])
+        self.frappe.stored_roles = ("Clinic Reception",)
+        self.frappe.session_roles = ("All", "Guest", "Desk User", "Clinic Reception",
+                                     "Clinic Manager")
+        with self.assertRaises(Denied):
+            self.detail("CBC")
+
+    def test_unreadable_stored_roles_is_a_sanitized_unavailable(self):
+        self.frappe.stored_roles_error = RuntimeError("role table unavailable")
+        self.assertEqual(self.search("CBC"), {"code": "UNAVAILABLE"})
+        self.assertEqual(self.list_calls(), [])
+
+    def test_revoked_read_grant_fails_closed(self):
+        self.frappe.no_read_grant.add("Lab Test Template")
+        with self.assertRaises(Denied):
+            self.search("CBC")
+        self.frappe.no_read_grant.clear()
+        self.frappe.no_read_grant.add("Item")
+        with self.assertRaises(Denied):
+            self.detail("CBC")
+        self.assertEqual(self.list_calls("Item Price"), [])
+
+    def test_company_scope_is_required_on_every_request(self):
+        self.frappe.hidden_documents.add(("Company", "Clinic Co"))
+        with self.assertRaises(Denied):
+            self.search("CBC")
+        self.frappe.hidden_documents.clear()
+        self.frappe.rows["Company"].append({"name": "Second Co", "is_group": 0})
+        with self.assertRaises(Denied):
+            self.detail("CBC")
+        self.frappe.rows["Company"] = [dict(COMPANY)]
+        self.frappe.denied_doctypes.add("Company")
+        with self.assertRaises(Denied):
+            self.search("CBC")
+        self.frappe.denied_doctypes.clear()
+        self.frappe.rows["Company"] = []
+        with self.assertRaises(Denied):
+            self.detail("CBC")
+
+    def test_company_revocation_between_search_and_detail_denies(self):
+        self.assertEqual(len(self.search("CBC")["items"]), 1)
+        marker = len(self.frappe.calls)
+        self.frappe.hidden_documents.add(("Company", "Clinic Co"))
+        with self.assertRaises(Denied):
+            self.detail("CBC")
+        self.assertEqual(self.calls_since(marker, "get_doc"), [])
+        self.assertEqual(
+            [call for call in self.calls_since(marker, "get_list") if call[1] == "Item Price"],
+            [],
+        )
+
+
+class TransientFailureTests(CatalogueTestCase):
+    def test_native_search_failure_is_a_sanitized_unavailable(self):
+        native = self.frappe.get_list
+
+        def explode(doctype, **kwargs):
+            if doctype == "Lab Test Template":
+                raise RuntimeError("database gone")
+            return native(doctype, **kwargs)
+
+        self.frappe.get_list = explode
+        result = self.search("CBC")
+        self.assertEqual(result, {"code": "UNAVAILABLE"})
+        self.gateway.strip_message_channels.assert_called_once()
+
+    def test_native_detail_failure_is_a_sanitized_unavailable(self):
+        native = self.frappe.get_doc
+
+        def explode(doctype, name):
+            if doctype == "Lab Test Template":
+                raise RuntimeError("database gone")
+            return native(doctype, name)
+
+        self.frappe.get_doc = explode
+        self.assertEqual(self.detail("CBC"), {"code": "UNAVAILABLE"})
+
+    def test_transient_role_probe_is_unavailable_not_a_denial(self):
+        self.frappe.session_roles_error = RuntimeError("roles unavailable")
+        self.assertEqual(self.search("CBC"), {"code": "UNAVAILABLE"})
+        self.gateway.deny = Mock(side_effect=AssertionError("must not deny"))
+        self.assertEqual(self.detail("CBC"), {"code": "UNAVAILABLE"})
+
 
 class SessionDiscoveryTests(unittest.TestCase):
     def legacy_gateway(self):
-        values = {
-            "site": "marley.test",
-            "settings": settings(),
-            "current_session": session_view(sid="sid-abc123"),
-            "csrf_token": "csrf-token-value",
-        }
-        return FakeGateway(**values)
+        return FakeGateway(
+            site="marley.test",
+            settings=settings(),
+            current_session=session_view(sid="sid-abc123"),
+            csrf_token="csrf-token-value",
+        )
 
-    def bootstrap(self, available):
+    def test_legacy_lane_never_advertises_catalogue_read(self):
         from clinic_ui.endpoints import session as session_endpoint
 
         fake = self.legacy_gateway()
         with patch(
             "clinic_ui.endpoints.production_read.authorize_if_selected", return_value=None
         ), patch(
-            "clinic_ui.runtime.lab_catalogue.discovery_available", return_value=available
+            "clinic_ui.runtime.lab_catalogue.discovery_available", return_value=True
         ):
-            return session_endpoint.bootstrap(fake)
+            payload = session_endpoint.bootstrap(fake)
+        self.assertNotIn("labCatalogueRead", payload)
+        self.assertEqual(payload["mode"], "live")
 
-    def test_catalogue_read_is_advertised_only_on_affirmative_discovery(self):
-        self.assertIs(self.bootstrap(True).get("labCatalogueRead"), True)
-        self.assertNotIn("labCatalogueRead", self.bootstrap(False))
+    def test_production_lane_advertises_only_on_affirmative_discovery(self):
+        from clinic_ui.endpoints import session as session_endpoint
+
+        fake = self.legacy_gateway()
+        enrolled = Settings(role_map=(), allowlist=(), epoch_secret=SECRET.encode())
+        for available, expected in ((True, True), (False, None)):
+            with self.subTest(available=available), patch(
+                "clinic_ui.endpoints.production_read.authorize_if_selected",
+                return_value=(enrolled, fake.current_session, "REC", ["REC"]),
+            ), patch(
+                "clinic_ui.endpoints.session._finance_write_flags", return_value=(False, False)
+            ), patch(
+                "clinic_ui.endpoints.session._production_procurement_workspace",
+                return_value=None,
+            ), patch(
+                "clinic_ui.endpoints.stock_write.enrolled_transfer_enabled",
+                return_value=False,
+            ), patch(
+                "clinic_ui.endpoints.session._lab_catalogue_read",
+                return_value=available,
+            ):
+                payload = session_endpoint.bootstrap(fake, workspace="REC")
+            self.assertEqual(payload.get("labCatalogueRead"), expected)
+
+    def test_session_helper_uses_the_safe_discovery_probe(self):
+        from unittest.mock import MagicMock
+
+        from clinic_ui.endpoints import session as session_endpoint
+
+        fake = SimpleNamespace(frappe=MagicMock(), setting=lambda key: None)
+        with patch(
+            "clinic_ui.runtime.lab_catalogue.discovery_available", return_value=True
+        ):
+            self.assertIs(session_endpoint._lab_catalogue_read(fake), True)
+        with patch(
+            "clinic_ui.runtime.lab_catalogue.discovery_available", return_value=False
+        ):
+            self.assertIs(session_endpoint._lab_catalogue_read(fake), False)
+        with patch(
+            "clinic_ui.runtime.lab_catalogue.discovery_available",
+            side_effect=RuntimeError("probe failed"),
+        ):
+            self.assertIs(session_endpoint._lab_catalogue_read(fake), False)
 
     def test_discovery_failure_never_breaks_the_session(self):
         from clinic_ui.endpoints import session as session_endpoint
@@ -668,19 +1075,32 @@ class SessionDiscoveryTests(unittest.TestCase):
         self.assertNotIn("labCatalogueRead", payload)
         self.assertEqual(payload["mode"], "live")
 
-    def test_discovery_requires_native_reads_and_fields(self):
+    def test_discovery_requires_company_roles_and_master_fields(self):
         from clinic_ui.runtime import lab_catalogue
 
         frappe = FakeFrappe()
+        frappe.rows["Company"] = [dict(COMPANY)]
+        frappe.rows["Medical Department"] = [{"name": "Pathology"}]
         gateway = Gateway(frappe)
-        self.assertIs(lab_catalogue.discovery_available(gateway), True)
-        frappe.denied_doctypes.add("Item Price")
-        self.assertIs(lab_catalogue.discovery_available(gateway), False)
-        frappe.denied_doctypes.clear()
-        frappe.masked["Item"] = ("stock_uom",)
-        self.assertIs(lab_catalogue.discovery_available(gateway), False)
-        frappe.masked.clear()
-        self.assertIs(lab_catalogue.discovery_available(SimpleNamespace()), False)
+        gateway.fresh_user_roles = frappe.stored_roles_for
+        with patch.object(access, "_fresh_meta", frappe.fresh_meta):
+            self.assertIs(lab_catalogue.discovery_available(gateway), True)
+            frappe.stored_roles = ("Clinic Reception", "Clinic Manager")
+            self.assertIs(lab_catalogue.discovery_available(gateway), False)
+            frappe.stored_roles = ("Clinic Reception",)
+            frappe.rows["Company"] = []
+            self.assertIs(lab_catalogue.discovery_available(gateway), False)
+            frappe.rows["Company"] = [dict(COMPANY)]
+            frappe.denied_doctypes.add("Item")
+            self.assertIs(lab_catalogue.discovery_available(gateway), False)
+            frappe.denied_doctypes.clear()
+            frappe.denied_doctypes.add("Item Price")
+            self.assertIs(lab_catalogue.discovery_available(gateway), True)
+            frappe.denied_doctypes.clear()
+            frappe.masked["Item"] = ("stock_uom",)
+            self.assertIs(lab_catalogue.discovery_available(gateway), False)
+            frappe.masked.clear()
+            self.assertIs(lab_catalogue.discovery_available(SimpleNamespace()), False)
 
 
 class StaticSurfaceTests(unittest.TestCase):
@@ -713,6 +1133,7 @@ class StaticSurfaceTests(unittest.TestCase):
         forbidden = {"insert", "save", "submit", "cancel", "delete", "set_value", "new_doc"}
         for relative in (
             "runtime/lab_catalogue.py",
+            "runtime/lab_catalogue_access.py",
             "endpoints/lab_catalogue.py",
             "api/clinical_master_forms.py",
         ):
@@ -740,6 +1161,16 @@ class StaticSurfaceTests(unittest.TestCase):
         self.assertTrue(expected.issubset(surface.EXPECTED_ENDPOINTS))
         for name in expected:
             self.assertEqual(surface.EXPECTED_METHODS[name], ["POST"])
+
+    def test_success_paths_strip_message_channels(self):
+        _, tree = self._tree("endpoints/lab_catalogue.py")
+        stripped = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "strip_message_channels"
+        ]
+        self.assertTrue(stripped)
 
 
 if __name__ == "__main__":

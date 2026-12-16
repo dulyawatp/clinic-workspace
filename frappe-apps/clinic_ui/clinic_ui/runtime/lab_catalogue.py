@@ -2,19 +2,32 @@
 
 Everything here reads through the installed framework with the caller's own
 permissions. There is no write, retry, cache, raw SQL or fallback to another
-Item, price list, currency or unit. A record is catalogued only when it proves
-the supported external Lab configuration: a billable ``No Result`` template
-whose linked Item is the same code, exists, is readable and is a non-stock
-sales Item. Eligibility is decided before a record may consume a page slot, so
-an unsupported or newly unreadable row can never shift the window or reveal
-another page.
+Item, price list, currency or unit.
 
-Native permissions are rechecked on every request and on every returned
-document: the earlier list filter is never authority. Pricing is reported only
-when exactly one effective selling price proves the current native date, the
-configured selling list, its currency and the Item's stock unit. Anything
-overlapping, expired, differently scoped, unreadable or unprovable yields
-``None`` rather than an invented amount or currency.
+Authority is re-established on every request through
+``lab_catalogue_access``: cached versus fresh stored roles, one proven company,
+and two independent Meta snapshots for every projected field (definitions,
+permlevels, masks, non-owner-conditional read grants). A document is only loaded
+after its native *list* membership has been proven, and the earlier list filter
+is never authority.
+
+A record is catalogued when it is a billable ``No Result`` template whose linked
+Item exists, is readable, matches the template code and is a non-stock sales
+Item. ``link_existing_item`` is a provenance hint, not a configuration
+requirement, so an otherwise supported linked Item is included.
+
+Pricing is optional: a missing or refused price authority keeps the authorized
+master detail and reports ``null``. A price is reported only when the complete
+active selling price population is provable for the current native date, the
+configured selling list, its currency, the Item's stock unit and the visible
+``UOM``/``Currency`` references: the raw candidate count, the rows this user can
+list, and every row's document read must agree on exactly one effective row.
+Anything overlapping, expired, differently scoped, hidden by permission,
+unreadable or unprovable yields ``None`` rather than an invented amount or
+currency.
+
+Absent or forbidden records are one opaque denial; a mandatory native lookup
+that fails transiently is a sanitized ``UNAVAILABLE``.
 """
 
 import math
@@ -22,31 +35,29 @@ import re
 from decimal import Decimal
 
 from clinic_ui.core.text import is_wire_safe_text
+from clinic_ui.runtime import lab_catalogue_access as access
 
-TEMPLATE_DOCTYPE = "Lab Test Template"
-ITEM_DOCTYPE = "Item"
-PRICE_DOCTYPE = "Item Price"
-DEPARTMENT_DOCTYPE = "Medical Department"
-PRICE_LIST_DOCTYPE = "Price List"
+TEMPLATE_DOCTYPE = access.TEMPLATE_DOCTYPE
+ITEM_DOCTYPE = access.ITEM_DOCTYPE
+PRICE_DOCTYPE = access.PRICE_DOCTYPE
+PRICE_LIST_DOCTYPE = access.PRICE_LIST_DOCTYPE
+DEPARTMENT_DOCTYPE = access.DEPARTMENT_DOCTYPE
+UOM_DOCTYPE = access.UOM_DOCTYPE
+CURRENCY_DOCTYPE = access.CURRENCY_DOCTYPE
+SETTINGS_DOCTYPE = access.SETTINGS_DOCTYPE
 
-SUPPORTED_TEMPLATE_TYPE = "No Result"
+SUPPORTED_TEMPLATE_TYPE = access.SUPPORTED_TEMPLATE_TYPE
+
+_TEMPLATE_FIELDS = access.TEMPLATE_FIELDS
+_ITEM_FIELDS = access.ITEM_FIELDS
+_PRICE_FIELDS = access.PRICE_FIELDS
+_PRICE_LIST_FIELDS = access.PRICE_LIST_FIELDS
 
 PAGE_SIZE = 20
 SCAN_BATCH = 100
 MAX_SCAN = 1000
 
-_TEMPLATE_FIELDS = (
-    "lab_test_name", "lab_test_code", "department", "disabled",
-    "lab_test_template_type", "is_billable", "link_existing_item", "item",
-)
-_ITEM_FIELDS = ("item_code", "is_stock_item", "is_sales_item", "disabled", "stock_uom")
-_PRICE_FIELDS = (
-    "item_code", "price_list", "price_list_rate", "valid_from", "valid_upto",
-    "currency", "uom", "selling", "customer", "supplier", "batch_no", "packing_unit",
-)
 _CONDITIONAL_PRICE_FIELDS = ("customer", "supplier", "batch_no", "packing_unit")
-_PRICE_LIST_FIELDS = ("name", "currency", "selling", "enabled")
-_PRICE_LIST_READ_FIELDS = ("currency", "selling", "enabled")
 _MAX_AMOUNT = 10**12
 _DAY = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 
@@ -55,48 +66,9 @@ class CatalogueUnavailable(Exception):
     """The bounded read could not prove a complete, trustworthy page."""
 
 
-def _fields_visible(gateway, doctype, fields):
-    """True only when every projected field is currently readable, unmasked."""
-
-    try:
-        meta = gateway.frappe.get_meta(doctype)
-        return gateway._fields_readable(meta, fields) is True
-    except Exception:
-        return False
-
-
-def _optional_text(value, max_length=140):
-    """A trimmed, control-free string that may be empty (e.g. an unset link)."""
-
-    if not isinstance(value, str) or value != value.strip() or len(value) > max_length:
-        return False
-    return not any(ord(char) < 32 or ord(char) == 127 for char in value)
-
-
 def _day(value):
     text = str(value)[:10] if value not in (None, "") else ""
     return text if _DAY.fullmatch(text) else None
-
-
-def discovery_available(gateway):
-    """Server-side discovery for the session bootstrap; never raises.
-
-    Affirmative means the caller can currently read all four documents and the
-    projected fields. It does not require a named role, a write capability or
-    any feature switch, and a failed probe advertises nothing.
-    """
-
-    try:
-        for doctype in (TEMPLATE_DOCTYPE, ITEM_DOCTYPE, PRICE_DOCTYPE, DEPARTMENT_DOCTYPE):
-            if gateway.native_doctype_can_read(doctype) is not True:
-                return False
-        return (
-            _fields_visible(gateway, TEMPLATE_DOCTYPE, _TEMPLATE_FIELDS)
-            and _fields_visible(gateway, ITEM_DOCTYPE, _ITEM_FIELDS)
-            and _fields_visible(gateway, PRICE_DOCTYPE, _PRICE_FIELDS)
-        )
-    except Exception:
-        return False
 
 
 def _amount(value):
@@ -124,6 +96,9 @@ def _text_matches(row, needle):
 
 
 def _price_row_effective(row, item_name, price_list_name, currency, uom, today):
+    # A missing projected key is never treated as an unset value.
+    if any(field not in row for field in _PRICE_FIELDS):
+        return False
     if row.get("item_code") != item_name or row.get("price_list") != price_list_name:
         return False
     if row.get("uom") != uom or row.get("currency") != currency:
@@ -138,6 +113,24 @@ def _price_row_effective(row, item_name, price_list_name, currency, uom, today):
     return all(row.get(field) in (None, "") for field in _CONDITIONAL_PRICE_FIELDS)
 
 
+def discovery_available(gateway):
+    """Server-side discovery for the session bootstrap; never raises.
+
+    Affirmative means current roles, one exact company and the master documents
+    and fields are all proven. Pricing and write capability are deliberately
+    excluded: the master lookup still works with an unavailable reference price.
+    It does not require a named role or a feature switch, and a failed probe
+    advertises nothing.
+    """
+
+    try:
+        if not access.roles_current(gateway):
+            return False
+        return access.master_scope(gateway) is True
+    except Exception:
+        return False
+
+
 class Catalogue:
     """One request's permissioned view of the catalogue."""
 
@@ -147,40 +140,90 @@ class Catalogue:
 
     # -- shared checks -------------------------------------------------
     def _require_scope(self):
-        if not discovery_available(self.gateway):
+        """Re-establish current authority, or refuse before any lookup."""
+
+        try:
+            authorised = (
+                access.roles_current(self.gateway)
+                and access.company(self.gateway) is not None
+                and access.documents_current(self.gateway, access.MASTER_REQUIREMENTS)
+            )
+        except access.LookupUnavailable as exc:
+            raise CatalogueUnavailable() from exc
+        if not authorised:
             self.gateway.deny()
 
-    def _readable_doc(self, doctype, name, fields):
+    def _native_list(self, doctype, **query):
+        """Permission-filtered list; ``None`` means this caller cannot list it."""
+
+        try:
+            rows = self.frappe.get_list(doctype, **query)
+        except self.frappe.PermissionError:
+            return None
+        except Exception as exc:
+            raise CatalogueUnavailable() from exc
+        if not isinstance(rows, (list, tuple)):
+            raise CatalogueUnavailable()
+        return rows
+
+    def _list_proven(self, doctype, name):
+        """True only when the caller's own native list proves this exact row."""
+
         if not is_wire_safe_text(name):
+            return False
+        rows = self._native_list(
+            doctype,
+            filters={"name": name},
+            fields=["name"],
+            order_by="name asc",
+            limit_page_length=2,
+        )
+        if rows is None:
+            return False
+        return (
+            len(rows) == 1
+            and isinstance(rows[0], dict)
+            and rows[0].get("name") == name
+        )
+
+    def _readable_doc(self, doctype, name, fields):
+        """List proof, then the document, then its current document/field read."""
+
+        if not self._list_proven(doctype, name):
             return None
         try:
             doc = self.frappe.get_doc(doctype, name)
-        except Exception:
+        except self.frappe.DoesNotExistError:
             return None
+        except Exception as exc:
+            raise CatalogueUnavailable() from exc
         if getattr(doc, "name", None) != name:
             return None
-        if self.gateway.native_doctype_can_read(doctype, name) is not True:
-            return None
-        if not _fields_visible(self.gateway, doctype, fields):
+        try:
+            if access.doctype_readable(self.gateway, doctype) is not True:
+                return None
+            if self.gateway.native_doctype_can_read(doctype, name) is not True:
+                return None
+            fields_ok = access.fields_current(self.gateway, doctype, fields)
+        except access.LookupUnavailable as exc:
+            raise CatalogueUnavailable() from exc
+        if not fields_ok:
             return None
         return doc
 
     # -- native batches ------------------------------------------------
     def _template_batch(self, limit, offset):
-        try:
-            rows = self.frappe.get_list(
-                TEMPLATE_DOCTYPE,
-                filters={},
-                fields=["name", *_TEMPLATE_FIELDS],
-                order_by="name asc",
-                limit_start=offset,
-                limit_page_length=limit,
-            )
-        except Exception as exc:
-            raise CatalogueUnavailable() from exc
-        if not isinstance(rows, (list, tuple)) or any(
-            not isinstance(row, dict) for row in rows
-        ):
+        rows = self._native_list(
+            TEMPLATE_DOCTYPE,
+            filters={},
+            fields=["name", *_TEMPLATE_FIELDS],
+            order_by="name asc",
+            limit_start=offset,
+            limit_page_length=limit,
+        )
+        if rows is None:
+            self.gateway.deny()
+        if len(rows) > limit or any(not isinstance(row, dict) for row in rows):
             raise CatalogueUnavailable()
         return list(rows)
 
@@ -190,17 +233,16 @@ class Catalogue:
         )
         if not names:
             return {}
-        try:
-            rows = self.frappe.get_list(
-                ITEM_DOCTYPE,
-                filters={"name": ("in", names)},
-                fields=["name", *_ITEM_FIELDS],
-                order_by="name asc",
-                limit_page_length=len(names) + 1,
-            )
-        except Exception as exc:
-            raise CatalogueUnavailable() from exc
-        if not isinstance(rows, (list, tuple)) or len(rows) > len(names):
+        rows = self._native_list(
+            ITEM_DOCTYPE,
+            filters={"name": ("in", names)},
+            fields=["name", *_ITEM_FIELDS],
+            order_by="name asc",
+            limit_page_length=len(names) + 1,
+        )
+        if rows is None:
+            self.gateway.deny()
+        if len(rows) > len(names):
             raise CatalogueUnavailable()
         items = {}
         for row in rows:
@@ -221,7 +263,7 @@ class Catalogue:
         for row in rows:
             if row.get("lab_test_template_type") != SUPPORTED_TEMPLATE_TYPE:
                 continue
-            if not row.get("is_billable") or row.get("link_existing_item"):
+            if not row.get("is_billable"):
                 continue
             name = row.get("name")
             code = row.get("lab_test_code")
@@ -259,8 +301,6 @@ class Catalogue:
         while offset < MAX_SCAN and len(verified) <= end:
             limit = min(SCAN_BATCH, MAX_SCAN - offset)
             rows = self._template_batch(limit, offset)
-            if len(rows) > limit:
-                raise CatalogueUnavailable()
             for entry in self._project(
                 [row for row in rows if _text_matches(row, needle)]
             ):
@@ -289,7 +329,7 @@ class Catalogue:
             return None
         if getattr(doc, "lab_test_template_type", None) != SUPPORTED_TEMPLATE_TYPE:
             return None
-        if not getattr(doc, "is_billable", 0) or getattr(doc, "link_existing_item", 0):
+        if not getattr(doc, "is_billable", 0):
             return None
         code = getattr(doc, "lab_test_code", None)
         item_name = getattr(doc, "item", None)
@@ -297,12 +337,13 @@ class Catalogue:
         if not (
             is_wire_safe_text(code)
             and is_wire_safe_text(item_name)
-            and _optional_text(department)
+            and isinstance(department, str)
+            and department == department.strip()
+            and len(department) <= 140
+            and not any(ord(char) < 32 or ord(char) == 127 for char in department)
         ):
             return None
-        if department and (
-            self.gateway.native_doctype_can_read(DEPARTMENT_DOCTYPE, department) is not True
-        ):
+        if department and not self._reference_visible(DEPARTMENT_DOCTYPE, department):
             return None
         item = self._readable_doc(ITEM_DOCTYPE, item_name, _ITEM_FIELDS)
         if item is None:
@@ -324,17 +365,47 @@ class Catalogue:
         }
 
     # -- pricing -------------------------------------------------------
-    def _reference_price(self, item):
-        """Verified unique effective selling price, or ``None``."""
+    def _reference_visible(self, doctype, name):
+        """List proof plus current document read for one referenced master."""
 
-        if not _fields_visible(self.gateway, PRICE_DOCTYPE, _PRICE_FIELDS):
+        try:
+            return (
+                access.doctype_readable(self.gateway, doctype) is True
+                and self.gateway.native_doctype_can_read(doctype, name) is True
+                and self._list_proven(doctype, name)
+            )
+        except access.LookupUnavailable as exc:
+            raise CatalogueUnavailable() from exc
+
+    def _price_authority(self):
+        """True only when both price documents and their fields are current."""
+
+        try:
+            return access.documents_current(self.gateway, access.PRICE_REQUIREMENTS)
+        except access.LookupUnavailable:
+            return False
+
+    def _reference_price(self, item):
+        """Verified unique effective selling price, or ``None``.
+
+        Missing or refused price authority is not an access failure for this
+        surface: the authorized master detail is still returned without a price.
+        """
+
+        try:
+            return self._proof_price(item)
+        except (CatalogueUnavailable, access.LookupUnavailable):
+            return None
+
+    def _proof_price(self, item):
+        if not self._price_authority():
             return None
         try:
             price_list_name = self.frappe.db.get_single_value(
-                "Selling Settings", "selling_price_list"
+                SETTINGS_DOCTYPE, "selling_price_list"
             )
-        except Exception:
-            return None
+        except Exception as exc:
+            raise access.LookupUnavailable() from exc
         if not is_wire_safe_text(price_list_name):
             return None
         price_list = self._readable_price_list(price_list_name)
@@ -347,10 +418,14 @@ class Catalogue:
         uom = getattr(item, "stock_uom", None)
         if not is_wire_safe_text(item_name) or not is_wire_safe_text(uom):
             return None
+        if not self._reference_visible(UOM_DOCTYPE, uom):
+            return None
+        if not self._reference_visible(CURRENCY_DOCTYPE, currency):
+            return None
         try:
             today = str(self.frappe.utils.nowdate())
-        except Exception:
-            return None
+        except Exception as exc:
+            raise access.LookupUnavailable() from exc
         if _day(today) is None:
             return None
         rows = self._effective_price_rows(item_name, price_list_name, uom, today)
@@ -368,39 +443,70 @@ class Catalogue:
         return {"amount": amount, "currency": currency}
 
     def _readable_price_list(self, name):
-        if not _fields_visible(self.gateway, PRICE_LIST_DOCTYPE, _PRICE_LIST_READ_FIELDS):
+        """List proof, field check, then the document read for one price list."""
+
+        if not self._list_proven(PRICE_LIST_DOCTYPE, name):
             return None
         try:
-            rows = self.frappe.get_list(
-                PRICE_LIST_DOCTYPE,
-                filters={"name": name},
-                fields=list(_PRICE_LIST_FIELDS),
-                order_by="name asc",
-                limit_page_length=2,
+            fields_ok = access.fields_current(
+                self.gateway, PRICE_LIST_DOCTYPE, _PRICE_LIST_FIELDS
             )
-        except Exception:
+        except access.LookupUnavailable as exc:
+            raise CatalogueUnavailable() from exc
+        if not fields_ok:
             return None
-        if not isinstance(rows, (list, tuple)) or len(rows) != 1:
+        rows = self._native_list(
+            PRICE_LIST_DOCTYPE,
+            filters={"name": name},
+            fields=["name", *_PRICE_LIST_FIELDS],
+            order_by="name asc",
+            limit_page_length=2,
+        )
+        if rows is None or len(rows) != 1:
             return None
         row = rows[0]
         if not isinstance(row, dict) or row.get("name") != name:
             return None
         if not row.get("selling") or not row.get("enabled"):
             return None
+        try:
+            if self.gateway.native_doctype_can_read(PRICE_LIST_DOCTYPE, name) is not True:
+                return None
+        except access.LookupUnavailable as exc:
+            raise CatalogueUnavailable() from exc
         return row
 
+    def _price_candidates(self, item_name, price_list_name, uom, today):
+        """The unconditional candidate filter, shared by list and count."""
+
+        filters = {
+            "item_code": item_name,
+            "price_list": price_list_name,
+            "uom": uom,
+            "selling": 1,
+            "docstatus": ("!=", 2),
+            "valid_from": ("<=", today),
+        }
+        for field in _CONDITIONAL_PRICE_FIELDS:
+            filters[field] = ("is", "not set")
+        return filters
+
     def _effective_price_rows(self, item_name, price_list_name, uom, today):
+        """Return the provably complete, readable effective price population.
+
+        All conditional scope is filtered natively, so the two-row window is
+        taken from the true candidate set: a generic + customer + generic set
+        can no longer look unique. The raw count of the active population (a
+        count only, the pattern the reviewed company probe uses) must equal the
+        rows this user can list, otherwise another active row is hidden by
+        permission and no price may be reported.
+        """
+
+        filters = self._price_candidates(item_name, price_list_name, uom, today)
         try:
             rows = self.frappe.get_list(
                 PRICE_DOCTYPE,
-                filters={
-                    "item_code": item_name,
-                    "price_list": price_list_name,
-                    "uom": uom,
-                    "selling": 1,
-                    "docstatus": ("!=", 2),
-                    "valid_from": ("<=", today),
-                },
+                filters=filters,
                 or_filters=[
                     ["valid_upto", "is", "not set"],
                     ["valid_upto", ">=", today],
@@ -409,10 +515,37 @@ class Catalogue:
                 order_by="name asc",
                 limit_page_length=2,
             )
-        except Exception:
+        except self.frappe.PermissionError:
             return None
-        if not isinstance(rows, (list, tuple)) or len(rows) > 2:
+        except Exception as exc:
+            raise CatalogueUnavailable() from exc
+        if (
+            not isinstance(rows, (list, tuple))
+            or len(rows) > 2
+            or any(not isinstance(row, dict) for row in rows)
+        ):
+            raise CatalogueUnavailable()
+        try:
+            active = self.frappe.db.count(PRICE_DOCTYPE, filters)
+            expired = self.frappe.db.count(
+                PRICE_DOCTYPE, {**filters, "valid_upto": ("<", today)}
+            )
+        except Exception as exc:
+            raise CatalogueUnavailable() from exc
+        if type(active) is not int or type(expired) is not int:
+            raise CatalogueUnavailable()
+        if active - expired != len(rows):
             return None
-        if any(not isinstance(row, dict) for row in rows):
-            return None
+        for row in rows:
+            if set(row) != {"name", *_PRICE_FIELDS}:
+                return None
+            if not is_wire_safe_text(row.get("name")):
+                return None
+            try:
+                if self.gateway.native_doctype_can_read(
+                    PRICE_DOCTYPE, row["name"]
+                ) is not True:
+                    return None
+            except access.LookupUnavailable as exc:
+                raise CatalogueUnavailable() from exc
         return list(rows)

@@ -44,15 +44,18 @@ from clinic_ui.runtime import lab_catalogue, sit_payment_slot
 def _lab_catalogue_read(gateway):
     """Affirmative, server-discovered external Lab catalogue availability.
 
-    Discovery is a read-only native probe over the four documents and the
-    projected fields. It needs no named role, write capability or feature
-    switch, and any failed probe advertises nothing.
+    Only the enrolled production lane advertises it, because that is the only
+    lane whose catalogue endpoints can authorize a request. Discovery is a
+    read-only native probe over one exact company and the master documents and
+    fields; it needs no named role, write capability or feature switch, and any
+    failed probe advertises nothing.
     """
 
-    try:
-        return lab_catalogue.discovery_available(gateway) is True
-    except Exception:
-        return False
+    from clinic_ui.runtime import staff_access
+
+    return staff_access.safe_discovery_probe(
+        gateway, lambda: lab_catalogue.discovery_available(gateway)
+    )
 
 
 def _patient_write_flags(gateway, settings, role):
@@ -675,8 +678,6 @@ def bootstrap(gateway, workspace=None):
             capabilities=capabilities,
         )
         result["eligibleWorkspaces"] = [role]
-        if _lab_catalogue_read(gateway):
-            result["labCatalogueRead"] = True
         if write_payment_receive:
             result["paymentSettlement"] = "full_balance_v1"
         return result

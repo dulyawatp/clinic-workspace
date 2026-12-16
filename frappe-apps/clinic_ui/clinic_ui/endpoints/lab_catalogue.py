@@ -2,9 +2,10 @@
 
 Both entry points are catalogue-only: they require the authenticated session,
 the selected workspace and the explicit same-session CSRF token, then the
-caller's own native document and field authority. No named role, write
-capability, feature switch or catalogue mutation is involved. Discovery in the
-session payload never grants access; every request rechecks it.
+caller's own current native authority. No named role, write capability, feature
+switch or catalogue mutation is involved, and no configuration value is
+authority on its own. Discovery in the session payload never grants access;
+every request re-establishes it.
 
 Outcomes are separated deliberately:
 
@@ -12,8 +13,10 @@ Outcomes are separated deliberately:
 - a lost or insufficient session/workspace/CSRF/native scope is the framework
   permission denial, identical for missing, unreadable and unsupported detail,
 - an empty result is ``{"items": [], "hasNext": false}``,
-- a bounded read that cannot prove a complete page reports ``UNAVAILABLE``
-  instead of a truncated page.
+- a mandatory native lookup that fails transiently, or a bounded read that
+  cannot prove a complete page, is a sanitized ``UNAVAILABLE`` (503),
+- every success clears the framework's message/debug channels first, so an
+  optional denied pricing probe or a native notice can never ride along.
 """
 
 from clinic_ui.core.policy import SUPPORTED_ROLE_CODES
@@ -24,6 +27,7 @@ from clinic_ui.runtime.lab_catalogue import Catalogue, CatalogueUnavailable
 MAX_QUERY_LENGTH = 140
 MAX_PAGE = 50
 MAX_NAME_LENGTH = 140
+UNAVAILABLE = {"code": "UNAVAILABLE"}
 
 
 def _authorize(gateway, csrf_token):
@@ -40,7 +44,14 @@ def _authorize(gateway, csrf_token):
 
 
 def _invalid(gateway):
-    gateway.frappe.throw("Invalid external lab catalogue fields.", gateway.frappe.ValidationError)
+    gateway.frappe.throw(
+        "Invalid external lab catalogue fields.", gateway.frappe.ValidationError
+    )
+
+
+def _unavailable(gateway):
+    gateway.strip_message_channels()
+    return gateway.respond_write(503, dict(UNAVAILABLE))
 
 
 def search_labs(gateway, payload, csrf_token):
@@ -55,9 +66,15 @@ def search_labs(gateway, payload, csrf_token):
     ):
         _invalid(gateway)
     try:
-        return Catalogue(gateway).search(payload["query"], payload["page"])
+        result = Catalogue(gateway).search(payload["query"], payload["page"])
     except CatalogueUnavailable:
-        return gateway.respond_write(503, {"code": "UNAVAILABLE"})
+        return _unavailable(gateway)
+    except gateway.frappe.PermissionError:
+        raise
+    except Exception:
+        return _unavailable(gateway)
+    gateway.strip_message_channels()
+    return result
 
 
 def lab_details(gateway, payload, csrf_token):
@@ -68,7 +85,15 @@ def lab_details(gateway, payload, csrf_token):
         or not is_wire_safe_text(payload.get("name"), MAX_NAME_LENGTH)
     ):
         _invalid(gateway)
-    result = Catalogue(gateway).detail(payload["name"])
+    try:
+        result = Catalogue(gateway).detail(payload["name"])
+    except CatalogueUnavailable:
+        return _unavailable(gateway)
+    except gateway.frappe.PermissionError:
+        raise
+    except Exception:
+        return _unavailable(gateway)
     if result is None:
         gateway.deny()
+    gateway.strip_message_channels()
     return result
