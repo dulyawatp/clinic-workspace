@@ -11892,7 +11892,9 @@ class Gateway(OwnerAssignmentGatewayMixin):
         from clinic_ui.runtime.staff_access import (
             REC_HEALTHCARE_ADMINISTRATOR, rec_healthcare_administrator_assignable,
         )
-        from clinic_ui.runtime.staff_creation_freshness import staff_role_catalog_impersonation_safe
+        from clinic_ui.runtime.staff_creation_freshness import (
+            staff_role_catalog_impersonation_safe, staff_role_edit_native_effects_safe,
+        )
 
         try:
             prefix = "clinic_ui_owner_staff_create" if create else "clinic_ui_owner_role_edit"
@@ -11988,13 +11990,17 @@ class Gateway(OwnerAssignmentGatewayMixin):
                                 ):
                                     return None
                     names.append(role)
+            if create and names and not staff_role_edit_native_effects_safe(self.frappe, names):
+                return None
             return tuple(sorted(names)) if staff_role_catalog_impersonation_safe(self.frappe, names) else None
         except Exception:
             return None
 
     def owner_cashier_create_role(self, role_map):
         """Prove the exact dedicated CAS role is site-mapped and safely enabled."""
-        from clinic_ui.runtime.staff_creation_freshness import staff_role_catalog_impersonation_safe
+        from clinic_ui.runtime.staff_creation_freshness import (
+            staff_role_catalog_impersonation_safe, staff_role_edit_native_effects_safe,
+        )
 
         role = "Clinic Cashier"
         try:
@@ -12058,7 +12064,10 @@ class Gateway(OwnerAssignmentGatewayMixin):
 
             native_rows = []
             rows = self.frappe.permissions.get_all_perms(role)
-            if not staff_role_catalog_impersonation_safe(self.frappe, (role,), snapshot={role: rows}):
+            if (
+                not staff_role_edit_native_effects_safe(self.frappe, (role,))
+                or not staff_role_catalog_impersonation_safe(self.frappe, (role,), snapshot={role: rows})
+            ):
                 return None
             for row in rows:
                 values = assignment.native_permission_mapping(row)
@@ -12184,7 +12193,8 @@ class Gateway(OwnerAssignmentGatewayMixin):
             and writer_current()
         )
 
-    def owner_staff_create(self, body, actor, *, sid, strict_roles=None, practitioner_link=None):
+    def owner_staff_create(self, body, actor, *, sid, strict_roles=None, practitioner_link=None,
+                           reauthorize=None):
         """Create only against the reviewed stock native User insertion path."""
         from clinic_ui.runtime.staff_creation_freshness import staff_creation_current
         from frappe.utils import validate_email_address
@@ -12312,8 +12322,9 @@ class Gateway(OwnerAssignmentGatewayMixin):
                 if not linked_writer_current():
                     self.deny()
             else:
-                if strict_roles is None:
-                    self.refresh_site_config()
+                self.refresh_site_config()
+                if reauthorize is not None and not reauthorize():
+                    self.deny()
                 require_authority()
             if self.frappe.db._conn is not connection:
                 self.deny()

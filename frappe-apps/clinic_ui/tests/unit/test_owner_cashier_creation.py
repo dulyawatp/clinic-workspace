@@ -1,6 +1,6 @@
 """Dedicated cashier creation through the real native authorization policy."""
 
-from unittest.mock import Mock
+from unittest.mock import ANY, Mock
 
 import pytest
 
@@ -42,8 +42,9 @@ def test_cashier_create_passes_only_server_owned_role_and_filters_response(cashi
     writer.assert_called_once_with(
         {**BODY, "roles": ["Clinic Cashier"], "send_welcome_email": 0},
         gateway.frappe.session.user, sid=gateway.frappe.session.sid,
-        strict_roles=("Clinic Cashier",),
+        strict_roles=("Clinic Cashier",), reauthorize=ANY,
     )
+    assert writer.call_args.kwargs["reauthorize"]()
 
 
 @pytest.mark.parametrize("fields", [

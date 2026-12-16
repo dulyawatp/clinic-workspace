@@ -435,13 +435,13 @@ def _lock_evidence(frappe, connection, actor, native_roles, assigned, tables, *,
         assigned = tuple(sorted(candidates))
         requested = f"role IN ({', '.join(['%s'] * len(assigned))}) AS requested"
         fields = f"parent, role, permlevel, {requested}, " + ", ".join(
-            _quoted(flag) for flag in sorted(set(_ACL_FLAGS) | set(_MUTATIONS))
+            _quoted(flag) for flag in sorted(_ACL_FLAGS)
         )
         acl = {}
         doctype_index = None
-        protected = STAFF_ADMIN_PARENTS if edit else _PROTECTED_PARENTS
+        protected = STAFF_ADMIN_PARENTS
         for parent in sorted(_ACL_PARENTS | protected):
-            if parent == "User" or (edit and parent in protected):
+            if parent in protected:
                 # Optional custom flags may exist even with no definition.
                 # Read only bounded relevant parent ranges.
                 base = _parent_rows(cursor, standard, indexes[standard], parent,
@@ -455,7 +455,7 @@ def _lock_evidence(frappe, connection, actor, native_roles, assigned, tables, *,
                                         fields, field_params=assigned)
             if not edit and parent in protected and any(
                 row["requested"] is None
-                or (row["requested"] == 1 and any(row[flag] != 0 for flag in _MUTATIONS))
+                or (row["requested"] == 1 and not _locked_admin_flags_safe((row,)))
                 for row in (*base, *override)
             ):
                 return None

@@ -336,6 +336,10 @@ def gateway(*, actor="manager@example.test", roles=("Manager",)):
         name: SimpleNamespace(fieldname=name, fieldtype="Check", options=None, permlevel=0, read_only=False)
         for name in ("disabled", "desk_access", "is_custom")
     }, {("read", None): (0,)})
+    for parent in staff_creation_freshness.STAFF_ADMIN_PARENTS:
+        frappe.meta.setdefault(parent, Meta({}, {}, istable=int(
+            parent in {"Installed Application", "DocPerm", "Custom DocPerm"},
+        )))
     frappe.meta["User Social Login"] = Meta({
         "provider": SimpleNamespace(fieldname="provider", fieldtype="Data", options=None,
                                     permlevel=0, read_only=False)
@@ -631,8 +635,6 @@ def enrolled_role_edit(delegated_create, monkeypatch):
     value, eligible = delegated_create
     enroll_create(value, monkeypatch)
     f = value.frappe
-    for parent in staff_creation_freshness.STAFF_ADMIN_PARENTS:
-        f.meta.setdefault(parent, Meta({}, {}, istable=int(parent in {"Installed Application", "DocPerm", "Custom DocPerm"})))
     value._site_config.update({
         "clinic_ui_owner_role_edit_enabled": True,
         "clinic_ui_owner_role_edit_site": value.site,
@@ -2818,6 +2820,64 @@ def test_generic_rec_create_rechecks_catalog_after_locked_evidence(native_create
     with pytest.raises(PermissionError):
         owner_staff.create_staff(value, body, "csrf")
     assert checked == ["locked", "refresh"]
+    assert calls == [("native permission", "create")]
+
+
+@pytest.mark.parametrize("parent, right", [
+    ("DocType", "write"), ("Module Def", "import"), ("Workspace", "set_user_permissions"),
+    ("User", "import"),
+])
+@pytest.mark.parametrize("source", ["native picker", "locked standard", "locked custom"])
+def test_generic_rec_create_rejects_staff_admin_effects(native_create, monkeypatch, source, parent, right):
+    value, body, calls, _ = native_create
+    enroll_create(value, monkeypatch)
+    f = value.frappe
+    role = "Clinic System Manager Assistant"
+    catalog = sys.modules["frappe.core.doctype.user.user"]
+    eligible = catalog.get_all_roles()
+    f.db._conn.role_docs[role] = dict(add_generic_rec_role(value, eligible, role))
+    monkeypatch.setattr(catalog, "get_all_roles", lambda: list(eligible))
+    grant(f, "User", "create", doc=body["email"])
+    body["roles"] = [role]
+    row = {"role": role, "parent": parent, "permlevel": 0, right: 1}
+
+    if source == "native picker":
+        f.meta[parent].permissions.append(row)
+        with pytest.raises(PermissionError):
+            owner_staff.create_options(value)
+    else:
+        assert role in {choice["role"] for choice in owner_staff.create_options(value)["choices"]}
+        table = f.db._conn.standard if source == "locked standard" else f.db._conn.custom
+        table.setdefault(parent, []).append(row)
+        with pytest.raises(PermissionError):
+            owner_staff.create_staff(value, body, "csrf")
+        assert ("native permission", "create") in calls
+    assert "insert" not in calls and "commit" not in calls
+
+
+@pytest.mark.parametrize("cashier", [False, True], ids=["generic", "cashier"])
+@pytest.mark.parametrize("field", ["workspace mapping", "enrollment", "epoch"])
+def test_staff_create_reauthorizes_production_after_refresh(native_create, monkeypatch, cashier, field):
+    value, body, calls, _ = native_create
+    enroll_create(value, monkeypatch)
+    f = value.frappe
+    grant(f, "User", "create", doc=body["email"])
+    fresh = deepcopy(value._site_config)
+    if field == "workspace mapping":
+        fresh["clinic_ui_production_role_map"]["REC"].remove("Custom Staff Clerk")
+    elif field == "enrollment":
+        fresh["clinic_ui_production_read_enabled"] = False
+    else:
+        fresh["clinic_ui_production_epoch_secret"] += "-rotated"
+    monkeypatch.setattr(value, "refresh_site_config", lambda: setattr(value, "_site_config", fresh))
+
+    if cashier:
+        body.pop("roles")
+        create = owner_staff.create_cashier
+    else:
+        create = owner_staff.create_staff
+    with pytest.raises(PermissionError):
+        create(value, body, "csrf")
     assert calls == [("native permission", "create")]
 
 

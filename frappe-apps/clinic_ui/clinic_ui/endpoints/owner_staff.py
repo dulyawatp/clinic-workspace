@@ -39,7 +39,7 @@ def _create_gate(gateway, csrf=None, *, write=False):
     )
     if production is None:
         gateway.deny()
-    settings, view, _ = production
+    settings, view, workspace = production
     native_session = getattr(gateway.frappe, "session", None)
     if (
         getattr(native_session, "user", None) != view.user
@@ -51,7 +51,15 @@ def _create_gate(gateway, csrf=None, *, write=False):
         ))
     ):
         gateway.deny()
-    return view, settings.as_role_map()
+    return view, settings.as_role_map(), workspace
+
+
+def _same_create_context(gateway, csrf, view, role_map, workspace):
+    fresh_view, fresh_role_map, fresh_workspace = _create_gate(gateway, csrf, write=True)
+    return (
+        (fresh_view.user, fresh_view.sid) == (view.user, view.sid)
+        and fresh_workspace == workspace and fresh_role_map == role_map
+    )
 
 
 def _generic_create_choices(gateway, role_map):
@@ -73,7 +81,7 @@ def _mapped_choices(choices, role_map):
 
 
 def create_options(gateway):
-    view, role_map = _create_gate(gateway)
+    view, role_map, _ = _create_gate(gateway)
     choices = _generic_create_choices(gateway, role_map)
     try:
         rows = _mapped_choices(choices, role_map)
@@ -86,7 +94,7 @@ def create_options(gateway):
 
 
 def create_staff(gateway, body, csrf):
-    view, role_map = _create_gate(gateway, csrf, write=True)
+    view, role_map, workspace = _create_gate(gateway, csrf, write=True)
     choices = _generic_create_choices(gateway, role_map)
     if (
         not isinstance(body, dict)
@@ -103,7 +111,10 @@ def create_staff(gateway, body, csrf):
         gateway, "create", fields=staff_access.CREATE_FIELDS, roles=body["roles"],
     ):
         gateway.deny()
-    return gateway.owner_staff_create(body, view.user, sid=view.sid)
+    return gateway.owner_staff_create(
+        body, view.user, sid=view.sid,
+        reauthorize=lambda: _same_create_context(gateway, csrf, view, role_map, workspace),
+    )
 
 
 def _cashier_create_role(gateway, role_map):
@@ -119,7 +130,7 @@ def _cashier_create_role(gateway, role_map):
 
 def cashier_create_options(gateway):
     """Offer one dedicated role only after live, site-bound native attestation."""
-    _, role_map = _create_gate(gateway)
+    _, role_map, _ = _create_gate(gateway)
     role = _cashier_create_role(gateway, role_map)
     if role is None:
         return _assignment_unavailable(gateway)
@@ -128,7 +139,7 @@ def cashier_create_options(gateway):
 
 def create_cashier(gateway, body, csrf):
     """Create a new cashier without accepting a role or invitation from the client."""
-    view, role_map = _create_gate(gateway, csrf, write=True)
+    view, role_map, workspace = _create_gate(gateway, csrf, write=True)
     if (
         not isinstance(body, dict)
         or set(body) != {"email", "firstName", "lastName"}
@@ -155,6 +166,7 @@ def create_cashier(gateway, body, csrf):
             view.user,
             sid=view.sid,
             strict_roles=(role,),
+            reauthorize=lambda: _same_create_context(gateway, csrf, view, role_map, workspace),
         )
     except Exception as exc:
         if gateway.is_native_permission_denial(exc):
