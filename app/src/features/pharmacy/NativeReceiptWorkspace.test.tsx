@@ -676,7 +676,7 @@ it.each(["lost", "duplicate", "confirmed", "signed native dates"] as const)("che
   } else {
     expect(details).not.toHaveBeenCalled();
   }
-  expect(await screen.findByRole("button", { name: "Save draft" })).toBeEnabled();
+  await waitFor(() => expect(screen.getByRole("button", { name: "Save draft" })).toBeEnabled());
   expect(exact).toHaveBeenCalledTimes(2);
   expect(exact).toHaveBeenLastCalledWith({ item_code: review.item_code, query: lotId, exact: true });
   expect(creates).toHaveBeenCalledExactlyOnceWith({

@@ -2641,7 +2641,9 @@ it("reads exact native names lazily, rechecks each note, renders safely and pagi
     expect(screen.queryByText("unsafe payload")).not.toBeInTheDocument();
     expect(document.querySelector('img[src="/unexpected-file"]')).toBeNull();
     expect(screen.queryByRole("textbox")).not.toBeInTheDocument();
-    expect(reads.mock.calls).toEqual(names.slice(0, 10).map((name) => [{ doctype: "Clinical Note", name }]));
+    // The first page's document reads run concurrently.
+    const firstPageReads = [...reads.mock.calls].sort(([left], [right]) => left.name.localeCompare(right.name));
+    expect(firstPageReads).toEqual(names.slice(0, 10).map((name) => [{ doctype: "Clinical Note", name }]));
     await user.click(screen.getByRole("button", { name: "Load more notes" }));
     expect(await screen.findByText(`Narrative ${names[10]}`)).toBeVisible();
     expect(screen.queryByRole("button", { name: "Load more notes" })).not.toBeInTheDocument();
