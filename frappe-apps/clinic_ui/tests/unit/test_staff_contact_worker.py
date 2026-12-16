@@ -18,6 +18,11 @@ _ROW = _raw_row(_KEYS, _EVIDENCE)
 _ACTOR = "actor-not-user"
 _NATIVE_DEFAULT = "Administrator"
 _UNRELATED_KEYS = _Keys(b"x" * 32, b"y" * 32, b"z" * 32)
+# Distinct identity whose reviewed tokens differ from the protected binding's.
+_UNRELATED = _UserSnapshot(
+    "unrelated-user", "unrelated@example.invalid", "created-other", "other-revision", "Other", "Person",
+    None, None, None,
+)
 _STAMP = "save-stamp"
 
 
@@ -34,7 +39,8 @@ def worker():
 
 
 class _Fixture:
-    def __init__(self, worker, *, phones=False, lazy=False, rows=(_ROW,), keys=_KEYS, evidence=_EVIDENCE):
+    def __init__(self, worker, *, phones=False, lazy=False, rows=(_ROW,), keys=_KEYS, evidence=_EVIDENCE,
+                 queued=None):
         self.worker = worker
         self.doc = object()
         self.db = _Connection(_reads([_signed(rows)], list(rows)))
@@ -42,7 +48,7 @@ class _Fixture:
         self.current = replace(_USER, phone="202", mobile_no="303") if phones else _USER
         self.frame = worker._Frame(
             True, _METHOD, _Protection.PROTECTED, object(), self.doc, "synthetic.invalid", self.db,
-            object(), object(), 1, _ACTOR, _ACTOR, "lazy" if lazy else "ordinary", self.current,
+            object(), object(), 1, _ACTOR, _ACTOR, "lazy" if lazy else "ordinary", self.current if queued is None else queued,
         )
         self.candidate = worker._Candidate("c", "created-c", False)
         self.registry = (_SCOPE, _KEY_VERSION, _KEY, keys, evidence, True)
@@ -178,7 +184,7 @@ def test_native_retry_never_enrolled_bypasses_without_registry_or_actor_fallback
 @pytest.mark.parametrize("insert", [False, True])
 @pytest.mark.parametrize("skip_save", [False, True])
 def test_native_retry_can_bypass_signed_unrelated_insert_or_update(worker, insert, skip_save):
-    f = _Fixture(worker, keys=_UNRELATED_KEYS, evidence=None)
+    f = _Fixture(worker, keys=_UNRELATED_KEYS, evidence=None, queued=_UNRELATED)
     f.frame = replace(f.frame, actor=None, live_actor=_NATIVE_DEFAULT)
     f.candidate = worker._Candidate("unrelated-contact", None if insert else "existing", insert)
     assert f.pre() is _Scope.BYPASS
@@ -187,7 +193,8 @@ def test_native_retry_can_bypass_signed_unrelated_insert_or_update(worker, inser
     f.candidate = replace(f.candidate, is_insert=False, creation="persisted" if insert else "existing")
     assert f.post() is _Scope.BYPASS
     assert f.calls == (
-        ["candidate", ("registry", ("u", _EMAIL, "unrelated-contact"))] + ["candidate"] * (1 if skip_save else 2)
+        ["candidate", ("registry", (_UNRELATED.name, _UNRELATED.email, "unrelated-contact"))]
+        + ["candidate"] * (1 if skip_save else 2)
     )
     assert len(f.db.calls) == 4
 
@@ -204,13 +211,13 @@ def test_native_retry_with_exact_protected_hit_denies_before_baseline_or_user_re
 @pytest.mark.parametrize("phase", ["save", "post"])
 @pytest.mark.parametrize("changes", [dict(actor=_NATIVE_DEFAULT), dict(live_actor="another-live-actor")])
 def test_native_retry_bypass_rejects_actor_drift(worker, phase, changes):
-    f = _Fixture(worker, keys=_UNRELATED_KEYS, evidence=None)
+    f = _Fixture(worker, keys=_UNRELATED_KEYS, evidence=None, queued=_UNRELATED)
     f.frame = replace(f.frame, actor=None, live_actor=_NATIVE_DEFAULT)
     f.candidate = replace(f.candidate, name="unrelated-contact")
     assert f.pre() is _Scope.BYPASS
     f.frame = replace(f.frame, **changes)
     _denied(worker, f.save if phase == "save" else f.post)
-    assert f.calls == ["candidate", ("registry", ("u", _EMAIL, "unrelated-contact"))]
+    assert f.calls == ["candidate", ("registry", (_UNRELATED.name, _UNRELATED.email, "unrelated-contact"))]
     assert len(f.db.calls) == 4
 
 
@@ -252,12 +259,16 @@ def test_membership_uncertainty_never_becomes_miss(worker, case, retry):
     f = _Fixture(worker)
     if retry:
         f.frame = replace(f.frame, actor=None, live_actor=_NATIVE_DEFAULT)
+    queued = _USER
     if case == "reverse":
+        # Only the actual reverse Contact token hits; queued identity is distinct.
+        queued = _UNRELATED
+        f.frame = replace(f.frame, queued=queued)
         f.registry = (*f.registry[:3], _Keys(b"x" * 32, b"y" * 32, _KEYS.contact), None, True)
         f.candidate = worker._Candidate("c", None, True)
     elif case == "mixed":
+        # Preserve the original identity: user/email tokens hit, reverse does not.
         f.registry = (*f.registry[:3], _Keys(_KEYS.user, _KEYS.email, b"z" * 32), None, True)
-        f.candidate = replace(f.candidate, name="unrelated-contact")
     elif case == "insert-hit":
         f.candidate = worker._Candidate("c", None, True)
     elif case == "missing-key":
@@ -269,8 +280,12 @@ def test_membership_uncertainty_never_becomes_miss(worker, case, retry):
     else:
         f.registry = None
     _denied(worker, f.pre)
-    assert "baseline" not in f.calls and ("user", "u") not in f.calls
-    assert f.calls[0] == "candidate"
+    if case == "missing-key":
+        assert f.calls == ["candidate"]
+    else:
+        assert f.calls[:2] == ["candidate", ("registry", (queued.name, queued.email, f.candidate.name))]
+    assert "baseline" not in f.calls
+    assert not any(type(call) is tuple and call[0] == "user" for call in f.calls)
     if case not in ("missing-key", "missing-registry"):
         assert len(f.db.calls) == 4
 
