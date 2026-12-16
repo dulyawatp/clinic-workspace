@@ -53,7 +53,7 @@ def options(monkeypatch):
 
     monkeypatch.setitem(sys.modules, REPORT_MODULE, SimpleNamespace(get_permissions=get_permissions))
     role_map = {"REC": [ROLE, ALTERNATE]}
-    monkeypatch.setattr(owner_staff, "_create_gate", lambda gateway: (view, role_map))
+    monkeypatch.setattr(owner_staff, "_create_gate", lambda gateway: (view, role_map, "REC"))
     monkeypatch.setattr(owner_staff, "_generic_create_choices", lambda gateway, role_map: (ROLE,))
     monkeypatch.setattr(owner_staff, "_role_gate", lambda gateway: (
         SimpleNamespace(as_role_map=lambda: role_map), view, "REC", (ROLE, ALTERNATE),
