@@ -89,6 +89,8 @@ class PharmacyPurchasingTests(unittest.TestCase):
                 provision.ENABLED,
             )
             self.assertEqual(rows[0]["permlevel"], 0)
+            self.assertNotIn("parenttype", rows[0])
+            self.assertNotIn("parentfield", rows[0])
         provision.install(fake)
         self.assertEqual(fake.rows, snapshot)
         self.assertEqual(sum(r["name"] == provision.ROLE for r in fake.rows["Role"]), 1)
@@ -101,6 +103,67 @@ class PharmacyPurchasingTests(unittest.TestCase):
         for callback in fake.after_commit:
             callback()
         self.assertEqual(fake.cache_events, ["clear"] * len(provision.DOCTYPES))
+
+    def _installed_standalone_permissions(self):
+        fake = FakeFrappe()
+        fake.rows["Role"] = [{"name": role} for role in provision.REQUIRED_ROLES[:-1]]
+        fake.rows["Role"].append({"name": provision.ROLE, **provision.METADATA})
+        fake.rows["Role Profile"] = [{
+            "name": provision.PROFILE,
+            "roles": [{"role": role} for role in provision.REQUIRED_ROLES],
+        }]
+        fake.rows["Custom DocPerm"] = [{
+            "parent": dt, "role": provision.ROLE, "permlevel": 0,
+            "if_owner": 0, "read": 1, "create": 1, "write": 1, "submit": 1,
+            "delete": 0, "share": 0,
+        } for dt in provision.DOCTYPES]
+        return fake
+
+    def test_reads_back_installed_standalone_permissions(self):
+        fake = self._installed_standalone_permissions()
+        snapshot = copy.deepcopy(fake.rows)
+        self.assertEqual(provision.install(fake)["status"], "ready")
+        self.assertEqual(provision.install(fake, apply=True)["status"], "ready")
+        self.assertEqual(fake.rows, snapshot)
+
+    def test_refuses_contradictory_child_metadata_when_supplied(self):
+        for field, value in (("parenttype", "Role"), ("parentfield", "roles")):
+            with self.subTest(field=field):
+                fake = self._installed_standalone_permissions()
+                fake.rows["Custom DocPerm"][0][field] = value
+                with self.assertRaisesRegex(ValueError, "Conflicting Pharmacy Purchasing permissions"):
+                    provision.install(fake)
+
+    def test_refuses_drift_in_stored_standalone_permission(self):
+        for field, value in (("submit", 0), ("share", 1), ("if_owner", 1)):
+            with self.subTest(field=field):
+                fake = self._installed_standalone_permissions()
+                fake.rows["Custom DocPerm"][0][field] = value
+                with self.assertRaisesRegex(ValueError, "Conflicting Pharmacy Purchasing permissions"):
+                    provision.install(fake)
+
+    def test_refuses_drift_in_effective_permissions_despite_matching_stored_rows(self):
+        for apply in (False, True):
+            for change in (None, ("submit", 0), ("share", 1), ("if_owner", 1)):
+                with self.subTest(apply=apply, change=change):
+                    fake = self._installed_standalone_permissions()
+                    for row in fake.rows["Custom DocPerm"]:
+                        row.update(parenttype="DocType", parentfield="permissions")
+                    get_meta = fake.get_meta
+
+                    def drift(dt, cached=False):
+                        meta = get_meta(dt, cached=cached)
+                        if dt == "Purchase Order":
+                            if change is None:
+                                meta.permissions.clear()
+                            else:
+                                field, value = change
+                                meta.permissions[0][field] = value
+                        return meta
+
+                    fake.get_meta = drift
+                    with self.assertRaisesRegex(ValueError, "Effective permissions changed unexpectedly"):
+                        provision.install(fake, apply=apply)
 
     def test_read_only_does_not_create_roles_or_profile(self):
         fake = FakeFrappe()

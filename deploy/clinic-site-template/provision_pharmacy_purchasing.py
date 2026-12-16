@@ -61,25 +61,35 @@ def install(frappe, *, apply=False):
         raise ValueError("Conflicting Pharmacy Purchasing permissions")
 
     planned = []
-    before = {}
+    expected_effective = {}
     for doctype in DOCTYPES:
         rights = _rights(frappe, doctype)
-        before[doctype] = _effective(frappe, doctype, rights)
         existing = frappe.get_all("Custom DocPerm",
                                   filters={"role": ROLE, "parent": doctype}, fields=["*"])
         if len(existing) > 1:
             raise ValueError("Conflicting Pharmacy Purchasing permissions")
+        # Custom DocPerm is standalone; only parent is persisted on Frappe 16.
         expected = {
-            "parent": doctype, "parenttype": "DocType", "parentfield": "permissions",
+            "parent": doctype,
             "role": ROLE, "permlevel": 0, "if_owner": 0,
             **{right: int(right in ENABLED) for right in rights},
         }
         if existing:
             row = existing[0]
-            if any(row.get(key) != value for key, value in expected.items()):
+            if (any(row.get(key) != value for key, value in expected.items())
+                    or row.get("parenttype", "DocType") != "DocType"
+                    or row.get("parentfield", "permissions") != "permissions"):
                 raise ValueError("Conflicting Pharmacy Purchasing permissions")
-        else:
+
+        effective = _effective(frappe, doctype, rights)
+        grant = (ROLE, 0, 0, tuple(right for right in rights if right in ENABLED))
+        role_grants = {entry: count for entry, count in effective.items() if entry[0] == ROLE}
+        if role_grants != ({grant: 1} if existing else {}):
+            raise ValueError("Effective permissions changed unexpectedly")
+        if not existing:
             planned.append(expected)
+            effective[grant] += 1
+        expected_effective[doctype] = effective
 
     status = "ready" if role_rows and not planned and profile_rows else "pending"
     if not apply:
@@ -109,10 +119,7 @@ def install(frappe, *, apply=False):
         changed = {row["parent"] for row in planned}
         for doctype in DOCTYPES:
             rights = _rights(frappe, doctype)
-            expected = before[doctype]
-            if doctype in changed:
-                expected[(ROLE, 0, 0, tuple(right for right in rights if right in ENABLED))] += 1
-            if _effective(frappe, doctype, rights) != expected:
+            if _effective(frappe, doctype, rights) != expected_effective[doctype]:
                 raise ValueError("Effective permissions changed unexpectedly")
             if doctype in changed:
                 frappe.db.after_commit.add(lambda dt=doctype: frappe.clear_cache(doctype=dt))
