@@ -1,4 +1,4 @@
-import { useId } from "react";
+import { useId, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Link } from "react-router-dom";
 import { useSession } from "../../app/SessionProvider";
@@ -9,7 +9,7 @@ import type { NativeAppointmentProjection } from "../../transport/native/appoint
 import { PageHeader } from "../../ui/PageHeader";
 import { StatePanel } from "../../ui/StatePanel";
 import { useCapabilities } from "../shell/CapabilityProvider";
-import { LiveCheckIn } from "./LiveCheckIn";
+import { type CheckInOutcome, LiveCheckIn } from "./LiveCheckIn";
 import { useLiveAppointments } from "./live-appointments";
 
 function LiveRows({
@@ -24,6 +24,10 @@ function LiveRows({
   const { t } = useTranslation();
   const { refresh } = useSession();
   const query = useLiveAppointments(projection);
+  // Rows unmount during refresh. Keep write state in this auth-scoped list.
+  const [checkins, setCheckins] = useState(
+    () => new Map<string, CheckInOutcome>(),
+  );
   if (query.isError) {
     if (query.error.code === "AUTH_EXPIRED")
       return (
@@ -116,7 +120,15 @@ function LiveRows({
               </td>
               {showCheckin && (
                 <td data-label={t("appointmentWrite.actions")}>
-                  <LiveCheckIn appointmentId={item.appointment_id} />
+                  <LiveCheckIn
+                    appointmentId={item.appointment_id}
+                    outcome={checkins.get(item.appointment_id)}
+                    onOutcome={(outcome) =>
+                      setCheckins((current) =>
+                        new Map(current).set(item.appointment_id, outcome),
+                      )
+                    }
+                  />
                 </td>
               )}
             </tr>
@@ -133,7 +145,7 @@ export function LiveAppointments({
   projection?: NativeAppointmentProjection;
 } = {}) {
   const { t } = useTranslation();
-  const { session } = useSession();
+  const { session, authGeneration } = useSession();
   const { caps } = useCapabilities();
   const titleId = useId();
   const title = t(
@@ -179,6 +191,7 @@ export function LiveAppointments({
             </p>
           )}
           <LiveRows
+            key={`${authGeneration}:${projection ?? "default"}`}
             checkinEnabled={checkinEnabled}
             projection={projection}
             title={title}

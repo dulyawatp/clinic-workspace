@@ -1,6 +1,8 @@
 import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { useQueryClient } from "@tanstack/react-query";
 import { HttpResponse, http } from "msw";
+import { useState } from "react";
 import { Route, Routes } from "react-router-dom";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { ROUTES } from "../../app/routes";
@@ -10,6 +12,7 @@ import { clearNativeCsrfToken } from "../../transport/native/session";
 import { AppointmentPage } from "./AppointmentPage";
 import { ReceptionHomePage } from "../reception/ReceptionHomePage";
 import { CalendarPage } from "./CalendarPage";
+import { type CheckInOutcome, LiveCheckIn } from "./LiveCheckIn";
 
 const BOOTSTRAP = "/api/method/clinic_ui.api.session.bootstrap";
 const LIST = "/api/method/clinic_ui.api.appointments.synthetic_appointments";
@@ -397,12 +400,62 @@ it("offers check-in only when the server detail flag is true", async () => {
   ).toBeVisible();
 });
 
-it("checks in an eligible row through an explicit confirmation", async () => {
+it.each([
+  {
+    outcome: "confirmed",
+    reply: () => writeSuccess("checked_in"),
+    notice: /รับเข้าตรวจแล้ว/,
+    canTryAgain: false,
+  },
+  {
+    outcome: "uncertain",
+    reply: () => HttpResponse.error(),
+    notice: /ยังไม่ยืนยันผลการนัดหมาย/,
+    canTryAgain: false,
+  },
+  {
+    outcome: "stale refusal",
+    reply: () =>
+      HttpResponse.json({ message: { code: "STALE_VERSION" } }, { status: 409 }),
+    notice: /นัดหมายนี้เปลี่ยนไปหลังจากโหลดข้อมูล/,
+    canTryAgain: true,
+  },
+])("keeps $outcome check-in feedback after a delayed list refetch", async ({
+  reply,
+  notice,
+  canTryAgain,
+}) => {
   serveBase({ "write.appointment.checkin": "enabled" });
+  const otherId = "appointment-alias-2";
+  let release!: () => void;
+  const pending = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let listRequests = 0;
   server.use(
-    http.get(VIEW, () =>
+    http.get(LIST, async () => {
+      if (++listRequests === 1)
+        return HttpResponse.json({ message: { items: [ROW] } });
+      await pending;
+      return HttpResponse.json({
+        message: {
+          items: [
+            { ...ROW, appointment_time: "10:15:00" },
+            { ...ROW, appointment_id: otherId },
+          ],
+        },
+      });
+    }),
+    http.get(VIEW, ({ request }) =>
       HttpResponse.json({
-        message: { ...DETAIL, can_reschedule: false, can_checkin: true },
+        message: {
+          ...DETAIL,
+          appointment_id: new URL(request.url).searchParams.get(
+            "workspace_appointment_id",
+          ),
+          can_reschedule: false,
+          can_checkin: true,
+        },
       }),
     ),
   );
@@ -410,7 +463,7 @@ it("checks in an eligible row through an explicit confirmation", async () => {
   server.use(
     http.post(CHECKIN, async ({ request }) => {
       checkin(await request.json());
-      return writeSuccess("checked_in");
+      return reply();
     }),
   );
   const user = userEvent.setup();
@@ -426,11 +479,187 @@ it("checks in an eligible row through an explicit confirmation", async () => {
     within(group).getByRole("button", { name: "รับเข้าตรวจ" }),
   );
 
-  expect(await screen.findByText("รับเข้าตรวจแล้ว")).toBeVisible();
-  expect(checkin).toHaveBeenCalledWith({
+  try {
+    await waitFor(() => expect(listRequests).toBe(2));
+    await waitFor(() =>
+      expect(screen.queryByRole("link", { name: ALIAS })).not.toBeInTheDocument(),
+    );
+    expect(screen.getByText("กำลังโหลด…")).toBeVisible();
+  } finally {
+    release();
+  }
+
+  const appointment = within(await screen.findByRole("row", { name: /10:15:00/ }));
+  expect(await appointment.findByText(notice)).toBeVisible();
+  if (canTryAgain) {
+    expect(
+      await appointment.findByRole("button", { name: "รับเข้าตรวจ" }),
+    ).toBeEnabled();
+  } else {
+    expect(
+      appointment.queryByRole("button", { name: "รับเข้าตรวจ" }),
+    ).not.toBeInTheDocument();
+  }
+  const otherAppointment = within(
+    screen.getByRole("row", { name: new RegExp(otherId) }),
+  );
+  expect(
+    await otherAppointment.findByRole("button", { name: "รับเข้าตรวจ" }),
+  ).toBeEnabled();
+  expect(otherAppointment.queryByText(notice)).not.toBeInTheDocument();
+  expect(checkin).toHaveBeenCalledExactlyOnceWith({
     operation_key: expect.any(String),
     workspace_appointment_id: ALIAS,
     base_modified: DETAIL.modified,
+  });
+});
+
+function MountedCheckInRow() {
+  const [outcome, setOutcome] = useState<CheckInOutcome>();
+  const queryClient = useQueryClient();
+  return (
+    <>
+      <table>
+        <tbody>
+          <tr>
+            <td>
+              <LiveCheckIn
+                appointmentId={ALIAS}
+                outcome={outcome}
+                onOutcome={setOutcome}
+              />
+            </td>
+          </tr>
+        </tbody>
+      </table>
+      <button
+        type="button"
+        onClick={() => {
+          void queryClient.invalidateQueries({ queryKey: ["live-appointment"] });
+        }}
+      >
+        Refresh check-in detail
+      </button>
+    </>
+  );
+}
+
+it.each([DETAIL.modified, "2026-11-20 09:10:00.000000"])(
+  "requires a fresh confirmation after a stale check-in refusal on a mounted row (refresh returns %s)",
+  async (refreshedVersion) => {
+    serveBase({ "write.appointment.checkin": "enabled" });
+    let refused = false;
+    const checkin = vi.fn();
+    server.use(
+      http.get(VIEW, () =>
+        HttpResponse.json({
+          message: {
+            ...DETAIL,
+            modified: refused ? refreshedVersion : DETAIL.modified,
+            can_reschedule: false,
+            can_checkin: true,
+          },
+        }),
+      ),
+      http.post(CHECKIN, async ({ request }) => {
+        checkin(await request.json());
+        if (refused) return writeSuccess("checked_in");
+        refused = true;
+        return HttpResponse.json(
+          { message: { code: "STALE_VERSION" } },
+          { status: 409 },
+        );
+      }),
+    );
+    const user = userEvent.setup();
+    renderWithFixtures(<MountedCheckInRow />, { path: ROUTES.appointments });
+
+    const row = screen.getByRole("row");
+    const button = { name: "รับเข้าตรวจ" };
+    const confirmation = { name: "ยืนยันการรับเข้าตรวจ" };
+    await user.click(await screen.findByRole("button", button));
+    await user.click(
+      within(screen.getByRole("group", confirmation)).getByRole("button", button),
+    );
+
+    expect(
+      await screen.findByText(/นัดหมายนี้เปลี่ยนไปหลังจากโหลดข้อมูล/),
+    ).toBeVisible();
+    expect(screen.getByRole("row")).toBe(row);
+    expect(screen.queryByRole("group", confirmation)).not.toBeInTheDocument();
+    expect(checkin).toHaveBeenCalledExactlyOnceWith({
+      operation_key: expect.any(String),
+      workspace_appointment_id: ALIAS,
+      base_modified: DETAIL.modified,
+    });
+
+    await user.click(screen.getByRole("button", button));
+    const group = screen.getByRole("group", confirmation);
+    expect(checkin).toHaveBeenCalledTimes(1);
+
+    await user.click(within(group).getByRole("button", button));
+    expect(await screen.findByText("รับเข้าตรวจแล้ว")).toBeVisible();
+    expect(checkin).toHaveBeenCalledTimes(2);
+    expect(checkin).toHaveBeenNthCalledWith(2, {
+      operation_key: expect.any(String),
+      workspace_appointment_id: ALIAS,
+      base_modified: refreshedVersion,
+    });
+  },
+);
+
+it("requires a fresh confirmation when the check-in detail version changes", async () => {
+  serveBase({ "write.appointment.checkin": "enabled" });
+  const refreshedVersion = "2026-11-20 09:20:00.000000";
+  let modified = DETAIL.modified;
+  let release!: () => void;
+  const pending = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const checkin = vi.fn();
+  server.use(
+    http.get(VIEW, async () => {
+      if (modified === refreshedVersion) await pending;
+      return HttpResponse.json({
+        message: { ...DETAIL, modified, can_reschedule: false, can_checkin: true },
+      });
+    }),
+    http.post(CHECKIN, async ({ request }) => {
+      checkin(await request.json());
+      return writeSuccess("checked_in");
+    }),
+  );
+  const user = userEvent.setup();
+  renderWithFixtures(<MountedCheckInRow />, { path: ROUTES.appointments });
+
+  const row = screen.getByRole("row");
+  const button = { name: "รับเข้าตรวจ" };
+  const confirmation = { name: "ยืนยันการรับเข้าตรวจ" };
+  await user.click(await screen.findByRole("button", button));
+  expect(screen.getByRole("group", confirmation)).toBeVisible();
+  modified = refreshedVersion;
+  try {
+    await user.click(
+      screen.getByRole("button", { name: "Refresh check-in detail" }),
+    );
+    expect(await screen.findByText("กำลังโหลด…")).toBeVisible();
+  } finally {
+    release();
+  }
+
+  const open = await screen.findByRole("button", button);
+  expect(screen.getByRole("row")).toBe(row);
+  expect(screen.queryByRole("group", confirmation)).not.toBeInTheDocument();
+  await user.click(open);
+  const group = screen.getByRole("group", confirmation);
+  expect(checkin).not.toHaveBeenCalled();
+
+  await user.click(within(group).getByRole("button", button));
+  expect(await screen.findByText("รับเข้าตรวจแล้ว")).toBeVisible();
+  expect(checkin).toHaveBeenCalledExactlyOnceWith({
+    operation_key: expect.any(String),
+    workspace_appointment_id: ALIAS,
+    base_modified: refreshedVersion,
   });
 });
 
