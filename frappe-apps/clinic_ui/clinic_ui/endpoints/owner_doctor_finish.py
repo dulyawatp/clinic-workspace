@@ -11,10 +11,16 @@ import json
 from decimal import Decimal
 
 from clinic_ui.core import doctor_hours, owner_doctor_profile
+from clinic_ui.core.owner_clinic_role_assignment import PROTECTED_ROLE_NAMES
 from clinic_ui.endpoints import owner_doctor_access, owner_doctor_reuse
 from clinic_ui.runtime import staff_access
 from clinic_ui.runtime.staff_creation_freshness import doctor_finish_current, staff_creation_current
 
+
+_PROTECTED_DOC_ROLES = frozenset(
+    role.casefold() for role in PROTECTED_ROLE_NAMES |
+    {"All", "Guest", "Desk User", "Workspace Manager", "Stock Manager"}
+)
 
 _PERMISSION_FIELDS = {
     "user": ("Link", "User"), "allow": ("Link", "DocType"), "for_value": ("Dynamic Link", "allow"),
@@ -50,8 +56,7 @@ def _gate(gateway, csrf=None, write=False, reuse=False, allow_unqualified=False)
         gateway.deny()
     if (role not in role_map.get("DOC", ())
             or any(role in roles for code, roles in role_map.items() if code != "DOC")
-            or role.casefold() in ("all", "guest", "desk user")
-            or any(word in role.casefold() for word in ("admin", "manager", "system"))):
+            or role.casefold() in _PROTECTED_DOC_ROLES):
         gateway.deny()
     try:
         native_role = gateway.frappe.get_doc("Role", role)

@@ -93,6 +93,22 @@ class DoctorFinishGateTests(unittest.TestCase):
                 with self.assertRaises(PermissionDenied):
                     self.gate(gateway)
 
+    def test_gate_accepts_eligible_doctor_role_without_sensitive_permissions(self):
+        role = "Clinic Doctor System Administration Manager"
+        gateway = self.gateway()
+        gateway._staff_role_map.return_value = {"DOC": (role,)}
+        result, _ = self.gate(gateway, eligible=_eligible(role), write=True)
+        self.assertEqual(result, ("Clinic", role, "nurse@example.test"))
+
+    def test_gate_denies_exact_protected_or_automatic_doctor_roles(self):
+        for role in ("Owner", "Healthcare Administrator", "system manager",
+                     "Workspace Manager", "Stock Manager", "Desk User", "All", "Guest"):
+            with self.subTest(role=role):
+                gateway = self.gateway()
+                gateway._staff_role_map.return_value = {"DOC": (role,)}
+                with self.assertRaises(PermissionDenied):
+                    self.gate(gateway, eligible=_eligible(role))
+
     def test_gate_denies_role_outside_native_eligibility(self):
         for eligible in (_eligible("Nurse"), _eligible(""), _eligible()):
             with self.subTest(eligible=eligible):
@@ -101,12 +117,18 @@ class DoctorFinishGateTests(unittest.TestCase):
                     self.gate(gateway, eligible=eligible)
 
     def test_gate_denies_sensitive_doctor_role_rights(self):
-        gateway = self.gateway()
-        gateway.frappe.db.exists.side_effect = lambda doctype, filters: (
-            doctype == "DocPerm" and filters.get("parent") == "User"
-        )
-        with self.assertRaises(PermissionDenied):
-            self.gate(gateway)
+        role = "Clinic Doctor Manager"
+        for source in ("DocPerm", "Custom DocPerm"):
+            with self.subTest(source=source):
+                gateway = self.gateway()
+                gateway._staff_role_map.return_value = {"DOC": (role,)}
+                permission = {"role": role, "parent": "User", "write": 1}
+                gateway.frappe.db.exists.side_effect = lambda doctype, filters: (
+                    doctype == source and filters == permission
+                )
+                with self.assertRaises(PermissionDenied):
+                    self.gate(gateway, eligible=_eligible(role))
+                gateway.frappe.db.exists.assert_any_call(source, permission)
 
     def test_gate_denies_generic_create_authority_alone(self):
         gateway = self.gateway()
