@@ -1,5 +1,6 @@
 """Offline finish and review tests using the real gate and target checks."""
 
+import json
 from types import SimpleNamespace as Doc
 from unittest import mock
 
@@ -53,6 +54,7 @@ def lane(request, monkeypatch):
                   for key, (kind, options) in shape.items()}
         return Doc(
             get_field=fields.get, get_masked_fields=mock.Mock(return_value=[]), is_submittable=True,
+            permissions=[],
             get_permlevel_access=lambda access, **kw: [] if access == "write" and doctype in (
                 "Practitioner Schedule", "Healthcare Schedule Time Slot", "User Permission",
             ) else [0],
@@ -69,7 +71,7 @@ def lane(request, monkeypatch):
         lambda fields, *, user: Gateway._staff_create_fields_authorized(gateway, fields, user=user)
     )
     meta = metas["Healthcare Practitioner"]
-    frappe.get_meta.side_effect = metas.__getitem__
+    frappe.get_meta.side_effect = lambda doctype: metas.get(doctype, Doc(permissions=[]))
     frappe.has_permission.side_effect = lambda dt, ptype, **kw: not (
         dt == "Practitioner Schedule" and (ptype == "write" or (reuse and ptype == "create"))
     )
@@ -280,6 +282,39 @@ def test_revoked_user_roles_field_at_final_gate_rolls_back(lane):
         finish.finish(lane.gateway, lane.body, "csrf")
     lane.gateway.owner_doctor_finish_insert_user.assert_not_called()
     lane.gateway.rollback.assert_called_once()
+
+
+@pytest.mark.parametrize("revoked", ["mapping", "hooks_review"])
+def test_finish_rereads_revoked_config_after_lock(lane, tmp_path, revoked):
+    path = tmp_path / "config.json"
+    role_key = "clinic_ui_production_role_map"
+    hooks_key = "clinic_ui_owner_doctor_finish_hooks_reviewed_site"
+    settings = {
+        role_key: {"DOC": ["Doctor"]},
+        hooks_key: "site",
+        "clinic_ui_owner_doctor_finish_reuse_enabled": True,
+        "clinic_ui_owner_doctor_finish_reuse_site": "site",
+        "clinic_ui_owner_doctor_finish_reuse_hooks_reviewed_site": "site",
+    }
+    path.write_text(json.dumps(settings), encoding="utf-8")
+    gateway = lane.gateway
+    gateway._site_config = None
+    lane.frappe.get_site_path.return_value = str(path)
+    for method in ("_configuration", "setting", "_staff_role_map", "refresh_site_config"):
+        getattr(gateway, method).side_effect = getattr(Gateway, method).__get__(gateway)
+
+    def revoke(*args, **kwargs):
+        settings.pop(role_key if revoked == "mapping" else hooks_key)
+        path.write_text(json.dumps(settings), encoding="utf-8")
+        return True
+
+    lane.target_current.side_effect = revoke
+    with pytest.raises(PermissionError):
+        finish.finish(gateway, lane.body, "csrf")
+    lane.target_current.assert_called_once()
+    gateway.owner_doctor_finish_insert_user.assert_not_called()
+    gateway.commit.assert_not_called()
+    gateway.rollback.assert_called_once()
 
 
 def test_finish_accepts_conditional_practitioner_write_with_exact_target_grant(lane):

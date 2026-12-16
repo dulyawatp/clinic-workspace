@@ -42,6 +42,7 @@ class DoctorFinishGateTests(unittest.TestCase):
         gateway.owner_staff_create_authorized.return_value = True
         gateway.frappe.has_permission.return_value = True
         gateway.frappe.db.exists.return_value = False
+        gateway.frappe.get_meta.return_value = SimpleNamespace(permissions=[], is_submittable=True)
         gateway.frappe.get_doc.return_value = SimpleNamespace(
             disabled=0, desk_access=1, check_permission=mock.Mock())
         return gateway
@@ -78,6 +79,7 @@ class DoctorFinishGateTests(unittest.TestCase):
             {"DOC": ("Doctor", "Nurse")},
             {"DOC": (), },
             {"DOC": ("Doctor",), "REC": ("Doctor",)},
+            {"DOC": ("Doctor",), "REC": ("dOCTOR",)},
         ):
             with self.subTest(role_map=role_map):
                 gateway = self.gateway()
@@ -97,6 +99,19 @@ class DoctorFinishGateTests(unittest.TestCase):
         role = "Clinic Doctor System Administration Manager"
         gateway = self.gateway()
         gateway._staff_role_map.return_value = {"DOC": (role,)}
+        workspace = SimpleNamespace(istable=0, permissions=[{"role": role, "read": 1}])
+        gateway.frappe.get_meta.side_effect = lambda parent: (
+            workspace if parent == "Workspace" else gateway.frappe.get_meta.return_value
+        )
+        gateway.frappe.flags = SimpleNamespace(in_patch=False, in_install=False)
+        gateway.frappe.db.get_value.return_value = 0
+
+        def exists(doctype, filters):
+            if doctype == "Custom DocPerm" and "set_user_permissions" in filters:
+                raise ValueError("Optional flag absent from native schema")
+            return doctype == "Custom DocPerm" and filters == {"parent": "Workspace"}
+
+        gateway.frappe.db.exists.side_effect = exists
         result, _ = self.gate(gateway, eligible=_eligible(role), write=True)
         self.assertEqual(result, ("Clinic", role, "nurse@example.test"))
 
@@ -118,17 +133,18 @@ class DoctorFinishGateTests(unittest.TestCase):
 
     def test_gate_denies_sensitive_doctor_role_rights(self):
         role = "Clinic Doctor Manager"
-        for source in ("DocPerm", "Custom DocPerm"):
-            with self.subTest(source=source):
+        for parent, right in (("User", "write"), ("DocType", "write"),
+                              ("Module Def", "write"), ("Workspace", "write"),
+                              ("User", "import"), ("User Permission", "set_user_permissions")):
+            with self.subTest(parent=parent, right=right):
                 gateway = self.gateway()
                 gateway._staff_role_map.return_value = {"DOC": (role,)}
-                permission = {"role": role, "parent": "User", "write": 1}
-                gateway.frappe.db.exists.side_effect = lambda doctype, filters: (
-                    doctype == source and filters == permission
+                restricted = SimpleNamespace(permissions=[{"role": role, right: 1}])
+                gateway.frappe.get_meta.side_effect = lambda doctype: (
+                    restricted if doctype == parent else gateway.frappe.get_meta.return_value
                 )
                 with self.assertRaises(PermissionDenied):
                     self.gate(gateway, eligible=_eligible(role))
-                gateway.frappe.db.exists.assert_any_call(source, permission)
 
     def test_gate_denies_generic_create_authority_alone(self):
         gateway = self.gateway()

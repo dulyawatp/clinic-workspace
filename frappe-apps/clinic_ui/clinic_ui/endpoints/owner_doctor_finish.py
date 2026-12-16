@@ -14,7 +14,9 @@ from clinic_ui.core import doctor_hours, owner_doctor_profile
 from clinic_ui.core.owner_clinic_role_assignment import PROTECTED_ROLE_NAMES
 from clinic_ui.endpoints import owner_doctor_access, owner_doctor_reuse
 from clinic_ui.runtime import staff_access
-from clinic_ui.runtime.staff_creation_freshness import doctor_finish_current, staff_creation_current
+from clinic_ui.runtime.staff_creation_freshness import (
+    doctor_finish_current, staff_creation_current, staff_role_edit_native_effects_safe,
+)
 
 
 _PROTECTED_DOC_ROLES = frozenset(
@@ -54,9 +56,9 @@ def _gate(gateway, csrf=None, write=False, reuse=False, allow_unqualified=False)
     role = doc_roles[0]
     if not isinstance(role, str) or not role or role != role.strip() or len(role) > 140:
         gateway.deny()
-    if (role not in role_map.get("DOC", ())
-            or any(role in roles for code, roles in role_map.items() if code != "DOC")
-            or role.casefold() in _PROTECTED_DOC_ROLES):
+    folded = role.casefold()
+    if (folded in _PROTECTED_DOC_ROLES
+            or sum(name.casefold() == folded for roles in role_map.values() for name in roles) != 1):
         gateway.deny()
     try:
         native_role = gateway.frappe.get_doc("Role", role)
@@ -68,13 +70,8 @@ def _gate(gateway, csrf=None, write=False, reuse=False, allow_unqualified=False)
         # automatic. It narrows the configured role; it never authorizes a grant.
         if not staff_access.eligible_role(role):
             gateway.deny()
-        for doctype in ("DocPerm", "Custom DocPerm"):
-            for target in ("User", "Role", "Role Profile", "User Permission", "DocPerm",
-                           "Custom DocPerm", "Server Script", "System Settings", "Customize Form",
-                           "Property Setter", "Custom Field", "Client Script", "Web Form"):
-                for permission in ("write", "create", "delete", "share", "submit", "cancel", "amend"):
-                    if gateway.frappe.db.exists(doctype, {"role": role, "parent": target, permission: 1}):
-                        gateway.deny()
+        if not staff_role_edit_native_effects_safe(gateway.frappe, (role,)):
+            gateway.deny()
         if (not gateway.owner_staff_create_authorized(view.user)
                 or not gateway._staff_create_fields_authorized(staff_access.CREATE_FIELDS, user=view.user)
                 or not staff_access._level_zero_write_potential(gateway.frappe, "Healthcare Practitioner", view.user)):
@@ -380,6 +377,7 @@ def finish(gateway, body, csrf):
             service_unit=unit_name, schedule=body["schedule"], company=company,
         ):
             raise frappe.PermissionError
+        gateway.refresh_site_config()
         current = _gate(gateway, csrf, write=True, reuse=reuse)
         if current != (company, role, actor):
             raise frappe.PermissionError
