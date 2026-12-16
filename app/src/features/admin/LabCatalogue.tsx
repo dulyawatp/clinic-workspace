@@ -51,7 +51,7 @@ export function LabCatalogue() {
 }
 
 type Results = LabCataloguePage & { number: number };
-type Notice = Exclude<LabCatalogueFailure, "expired" | "forbidden"> |
+type Notice = Exclude<LabCatalogueFailure, "expired" | "forbidden" | "recheck"> |
   "searching" | "loadingDetails" | "empty" | "found" | "detailDenied" | "searchAgain";
 type FocusTarget = { origin: Element | null; destination: "results" | "detail" };
 
@@ -84,8 +84,8 @@ function Lookup() {
     }
     setResults(undefined);
     setSelected(undefined);
-    setNotice((current) => (current || selected) ? "searchAgain" : undefined);
-  }, [labCatalogueReadGeneration, selected]);
+    setNotice((current) => (current || selected || results) ? "searchAgain" : undefined);
+  }, [labCatalogueReadGeneration, results, selected]);
   useLayoutEffect(() => {
     const target = restoreFocus.current;
     restoreFocus.current = undefined;
@@ -106,9 +106,11 @@ function Lookup() {
   }
 
   function showFailure(kind: LabCatalogueFailure, signal: AbortSignal, isDetail = false) {
-    if (kind === "expired") {
-      // Existing refresh/route guard removes unverified identity and opens login
-      // only when bootstrap confirms expiry.
+    if (kind === "expired" || kind === "recheck") {
+      // Neither expiry nor an ambiguous 400 can confirm the current scope.
+      // Drop local reads and recheck the session; never replay the request.
+      setResults(undefined);
+      setSelected(undefined);
       void refresh();
     } else if (kind === "forbidden") {
       // The response is current denial evidence. Don't let another result be

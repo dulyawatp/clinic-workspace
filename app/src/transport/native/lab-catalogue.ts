@@ -27,7 +27,7 @@ const detail = row.extend({
 
 export type LabCataloguePage = z.infer<typeof page>;
 export type LabCatalogueDetail = z.infer<typeof detail>;
-export type LabCatalogueFailure = "denied" | "expired" | "forbidden" | "invalid" | "unavailable";
+export type LabCatalogueFailure = "denied" | "expired" | "forbidden" | "invalid" | "recheck" | "unavailable";
 type Outcome<T> = { kind: "ready"; value: T } | { kind: LabCatalogueFailure };
 
 async function request<T>(
@@ -47,7 +47,10 @@ async function request<T>(
     });
     if (response.status === 401) return { kind: "expired" };
     if (response.status === 403) return { kind: "forbidden" };
-    if ([400, 417, 422].includes(response.status)) return { kind: "invalid" };
+    // Frappe can reject a stale CSRF token before validation. The sanitized
+    // 400 does not establish that the operator's input was invalid.
+    if (response.status === 400) return { kind: "recheck" };
+    if ([417, 422].includes(response.status)) return { kind: "invalid" };
     if (response.ok) {
       const result = z.strictObject({ message: schema }).safeParse(await response.json());
       if (result.success) return { kind: "ready", value: result.data.message };

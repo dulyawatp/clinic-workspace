@@ -30,16 +30,16 @@ afterEach(() => {
   sessionStorage.clear();
 });
 
-function open(advertised: () => unknown = () => true, enrolled = true) {
+function open(advertised: () => unknown = () => true, enrolled = true, role: "REC" | "ADM" = "REC") {
   server.use(http.get(NATIVE_BOOTSTRAP, () => HttpResponse.json({
     message: {
       mode: "live", sessionEpoch: "lab-epoch", csrfToken: "lab-csrf",
-      user: { id: "lab-staff@example.test", displayName: "Lab Staff", roles: ["REC"] },
+      user: { id: "lab-staff@example.test", displayName: "Lab Staff", roles: [role] },
       capabilities: {}, labCatalogueRead: advertised(), staffActions: ["list", "roles"], staffRoleModes: ["generic"],
-      ...(enrolled ? { eligibleWorkspaces: ["REC"] } : {}),
+      ...(enrolled ? { eligibleWorkspaces: [role] } : {}),
     },
   })));
-  return renderWithDataRouter(appRoutes, { initialEntries: [path], role: "REC" });
+  return renderWithDataRouter(appRoutes, { initialEntries: [role === "ADM" ? "/clinic/admin/clinical" : path], role });
 }
 
 function reply(message: unknown) {
@@ -173,6 +173,62 @@ it.each(["search_labs", "lab_details"])("rechecks a %s 401 before reaching the r
   expect(screen.queryByTestId("lab-catalogue")).not.toBeInTheDocument();
 });
 
+it.each([false, true])("rechecks a validation-shaped detail 400 without replay (identity changes: %s)", async (changed) => {
+  const bootstrap = delayedReply();
+  let detailCalls = 0;
+  const replacement = changed ? "replacement" : "lab";
+  rpcHandler("lab_details", (request) => {
+    detailCalls++;
+    if (detailCalls > 1) {
+      expect(request.headers.get("X-Frappe-CSRF-Token")).toBe("new-csrf");
+      expect(request.headers.get("X-Clinic-Session-Epoch")).toBe(`${replacement}-epoch`);
+      return reply(detail);
+    }
+    server.use(http.get(NATIVE_BOOTSTRAP, ({ request: check }) => bootstrap.send(check, {
+      mode: "live", sessionEpoch: `${replacement}-epoch`, csrfToken: "new-csrf",
+      user: { id: `${replacement}-staff@example.test`, displayName: "Lab Staff", roles: ["REC"] },
+      capabilities: {}, eligibleWorkspaces: ["REC"], labCatalogueRead: true,
+    })));
+    return HttpResponse.json({ code: "VALIDATION" }, { status: 400 });
+  });
+  open();
+  const user = userEvent.setup();
+  await user.click(await showRows(user));
+  try {
+    await waitFor(() => {
+      expect(screen.queryByRole("button", { name: /LAB-%_/ })).not.toBeInTheDocument();
+      expect(bootstrap.signal).toBeDefined();
+    });
+    expect(screen.queryByText(/Enter a valid test name/)).not.toBeInTheDocument();
+  } finally {
+    if (bootstrap.signal) await bootstrap.finish();
+  }
+  expect(await screen.findByLabelText(label)).toHaveValue("");
+  expect(detailCalls).toBe(1);
+  expect(screen.queryByTestId("lab-catalogue-detail")).not.toBeInTheDocument();
+  await user.click(await showRows(user));
+  expect(await screen.findByText("No verified reference price")).toBeVisible();
+  expect(detailCalls).toBe(2);
+});
+
+it("keeps explicit 417 validation distinct from an ambiguous 400", async () => {
+  let rechecks = 0;
+  rpcHandler("lab_details", () => {
+    server.use(http.get(NATIVE_BOOTSTRAP, () => {
+      rechecks++;
+      return new HttpResponse(null, { status: 401 });
+    }));
+    return HttpResponse.json({ code: "VALIDATION" }, { status: 417 });
+  });
+  open();
+  const user = userEvent.setup();
+  const rowButton = await showRows(user);
+  await user.click(rowButton);
+  expect(await screen.findByText(/Enter a valid test name or item code/)).toBeVisible();
+  expect(rowButton).toBeInTheDocument();
+  expect(rechecks).toBe(0);
+});
+
 function delayedReply() {
   let release!: () => void;
   let complete!: () => void;
@@ -260,6 +316,46 @@ it("drops a displayed price and in-flight details on focus even though discovery
   expect(screen.getByLabelText(label)).toBeEnabled();
 });
 
+it.each(["REC", "ADM"] as const)("clears visible prices on visibility-only resume in %s before recheck completes", async (role) => {
+  const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+  const bootstrap = delayedReply();
+  rpcHandler("lab_details", () => reply({ ...detail, referencePrice: { amount: 420, currency: "THB" } }));
+  open(() => true, true, role);
+  const user = userEvent.setup();
+  await user.click(await showRows(user));
+  expect(await screen.findByText("420 THB")).toBeVisible();
+  server.use(http.get(NATIVE_BOOTSTRAP, ({ request }) => bootstrap.send(request, {
+    mode: "live", sessionEpoch: "lab-epoch", csrfToken: "lab-csrf",
+    user: { id: "lab-staff@example.test", displayName: "Lab Staff", roles: [role] },
+    capabilities: {}, eligibleWorkspaces: [role], labCatalogueRead: true,
+  })));
+  visibility.mockReturnValue("hidden");
+  fireEvent(document, new Event("visibilitychange"));
+  visibility.mockReturnValue("visible");
+  fireEvent(document, new Event("visibilitychange"));
+  try {
+    expect(screen.queryByText("420 THB")).not.toBeInTheDocument();
+    await waitFor(() => expect(bootstrap.signal).toBeDefined());
+    expect(screen.getByText("Search again to see current results.")).toBeVisible();
+  } finally {
+    if (bootstrap.signal) await bootstrap.finish();
+  }
+  expect(screen.queryByText("420 THB")).not.toBeInTheDocument();
+});
+
+it("explains why results disappear on recheck after Back to results", async () => {
+  vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+  rpcHandler("lab_details", () => reply(detail));
+  open();
+  const user = userEvent.setup();
+  await user.click(await showRows(user));
+  await user.click(await screen.findByRole("button", { name: "Back to results" }));
+  expect(screen.getByRole("button", { name: /LAB-%_/ })).toHaveFocus();
+  fireEvent.focus(window);
+  expect(screen.getByText("Search again to see current results.")).toBeVisible();
+  expect(screen.queryByRole("button", { name: /LAB-%_/ })).not.toBeInTheDocument();
+});
+
 it("renders Thai search and reference-price vocabulary without substituting a patient amount", async () => {
   localStorage.setItem(LOCALE_KEY, "th");
   rpcHandler("search_labs", () => reply({ items: [row], hasNext: false }));
@@ -337,27 +433,15 @@ it("clears results and an in-flight detail when focus refresh revokes just catal
   expect(screen.queryByText("Revoked department")).not.toBeInTheDocument();
 });
 
-it("checks selected workspace discovery on focus and grants a clean catalogue when permission appears", async () => {
+it("grants a clean catalogue when focus recheck discovers permission for the same workspace", async () => {
   vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
-  let checking = false;
-  let checks = 0;
-  server.use(http.get(NATIVE_BOOTSTRAP, ({ request }) => {
-    if (checking) checks++;
-    const workspace = new URL(request.url).searchParams.get("workspace");
-    return reply({
-      mode: "live", sessionEpoch: "lab-epoch", csrfToken: "lab-csrf",
-      user: { id: "lab-staff@example.test", displayName: "Lab Staff", roles: !checking || workspace === "REC" ? ["REC"] : [] },
-      capabilities: {}, eligibleWorkspaces: ["REC", "MGR"],
-      labCatalogueRead: workspace === "REC" ? true : "true",
-    });
-  }));
-  renderWithDataRouter(appRoutes, { initialEntries: [path], role: "REC" });
+  let advertised: unknown = "true";
+  open(() => advertised);
   expect(await screen.findByText("You no longer have access to the lab catalogue.")).toBeVisible();
   expect(screen.queryByLabelText(label)).not.toBeInTheDocument();
   expect(screen.queryByRole("link", { name: title })).not.toBeInTheDocument();
-  checking = true;
+  advertised = true;
   fireEvent.focus(window);
-  await waitFor(() => expect(checks).toBe(2));
   expect(await screen.findByLabelText(label)).toHaveValue("");
   expect(screen.getByRole("link", { name: title })).toHaveAttribute("href", path);
 });

@@ -648,9 +648,10 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       if (document.visibilityState === "visible") recheckWorkspace(true);
     };
     const onVisibilityChange = () => {
+      const session = stateRef.current.session;
       if (document.visibilityState === "visible") {
-        if (stateRef.current.session?.user.roles[0] === "DOC") recheckWorkspace(true);
-      } else if (stateRef.current.session?.user.roles[0] === "DOC") {
+        if (session?.user.roles[0] === "DOC" || session?.labCatalogueRead) recheckWorkspace(true);
+      } else if (session?.user.roles[0] === "DOC") {
         // A check that started before hiding cannot confirm the next resume.
         if (pending?.checksHours) pending = undefined;
         reportHoursAuth("checking");
