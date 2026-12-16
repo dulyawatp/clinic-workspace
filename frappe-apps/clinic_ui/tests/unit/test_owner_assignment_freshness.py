@@ -24,9 +24,28 @@ class OwnerAssignmentFreshnessModuleTests(unittest.TestCase):
         ))
 
     def test_locked_facts_corroborate_custom_staff_without_manager_roles(self):
+        self._assert_locked_release()
+
+    def test_locked_opted_in_release_requires_current_creator_and_exact_target_roles(self):
+        for target_roles, drift, expected in (
+            (("Healthcare Administrator",), None, True),
+            (("Healthcare Administrator", "Clinic Reception Patient Reader"), None, True),
+            (("Healthcare Administrator", "Reception"), None, False),
+            (("healthcare administrator",), None, False),
+            (("Healthcare Administrator",), "disabled", False),
+            (("Healthcare Administrator",), "right", False),
+        ):
+            with self.subTest(target_roles=target_roles, drift=drift):
+                self._assert_locked_release(
+                    include_creator=True, target_roles=target_roles, drift=drift, expected=expected,
+                )
+
+    def _assert_locked_release(self, *, include_creator=False, target_roles=("Reception",),
+                               drift=None, expected=True):
         actor, target = "custom@example.test", "peer@example.test"
-        catalog = {key: (assignment.REVIEWED_CATALOG[key]["role"],)
-                   for key in assignment.OWNER_ASSIGNMENT_VERIFIED_KEYS}
+        catalog = assignment.release_catalog_definition(include_creator=include_creator)
+        creator = "Clinic Reception Patient Creator"
+        requested_roles = []
 
         class Cursor:
             def execute(self, sql, args):
@@ -36,11 +55,13 @@ class OwnerAssignmentFreshnessModuleTests(unittest.TestCase):
                     self.rows = [dict(name=name, modified="v1", enabled=1, user_type="System User")
                                  for name in (actor, target)]
                 elif "FROM `tabHas Role`" in sql:
-                    self.rows = [dict(parent=name, parentfield="roles", role=role)
-                                 for name, role in ((actor, "Custom Staff Editor"),
-                                                    (target, "Reception"))]
+                    self.rows = [dict(parent=actor, parentfield="roles", role="Custom Staff Editor")]
+                    self.rows.extend(dict(parent=target, parentfield="roles", role=role)
+                                     for role in target_roles)
                 elif "FROM `tabRole`" in sql:
-                    self.rows = [dict(name=role, disabled=0, desk_access=0, is_custom=1,
+                    requested_roles.extend(args)
+                    self.rows = [dict(name=role, disabled=int(role == creator and drift == "disabled"),
+                                      desk_access=0, is_custom=1,
                                       restrict_to_domain=None, owner="Administrator") for role in args]
                 else:
                     raise AssertionError(sql)
@@ -55,6 +76,14 @@ class OwnerAssignmentFreshnessModuleTests(unittest.TestCase):
             cursor = Cursor
 
         standard = [{"parent": "User", "role": "Custom Staff Editor"}]
+        standard.extend(
+            {"parent": parent, "role": definition["role"], **rights}
+            for definition in catalog.values() for parent, rights in definition["permissions"].items()
+        )
+        if drift == "right":
+            next(row for row in standard if row["role"] == creator)["read"] = 1
+        if not include_creator:
+            standard.append({"parent": "User", "role": creator, "impersonate": 1})
         custom = [{"parent": "Workspace", "role": "Reception"}]
         with (
             patch.object(freshness, "_require_repeatable_read_transaction"),
@@ -62,13 +91,13 @@ class OwnerAssignmentFreshnessModuleTests(unittest.TestCase):
             patch.object(freshness, "_require_primary"),
             patch.object(freshness, "_fetch_dicts", side_effect=lambda cursor: cursor.rows),
             patch.object(freshness, "lock_bounded_primary_rows", side_effect=(standard, custom)),
-            patch.object(freshness, "_resolved_verified_catalog", return_value=catalog),
         ):
             facts = freshness.lock_assignment_database_facts(
                 Connection(), actor=actor, target=target, target_version="v1",
-                site_catalog=assignment.release_catalog_definition(),
+                site_catalog=catalog,
             )
-        self.assertIs(facts["database_facts_match"], True)
+        self.assertIs(creator in requested_roles, include_creator)
+        self.assertIs(facts["database_facts_match"], expected)
         self.assertEqual(facts["actor_roles"], ("Custom Staff Editor",))
         self.assertEqual(facts["role_rows"]["Custom Staff Editor"]["owner"], "Administrator")
         self.assertEqual(facts["permission_rows"], (standard, custom))

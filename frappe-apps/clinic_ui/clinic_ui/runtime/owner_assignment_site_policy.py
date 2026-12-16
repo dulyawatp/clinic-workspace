@@ -207,7 +207,7 @@ def _settings_match(marker, site, conf):
     mgr_roles = marker["mgr_roles"]
     raw_map = conf.get("clinic_ui_production_role_map")
     role_map = dict(config._role_map(raw_map) or ())
-    catalog = _canonical_digest(assignment.release_catalog_definition())
+    catalog = conf.get("clinic_ui_owner_role_assignment_catalog")
     return (
         type(marker["version"]) is int and marker["version"] == 1
         and marker["site"] == site
@@ -220,8 +220,8 @@ def _settings_match(marker, site, conf):
         and owner == owner.strip() and len(owner) <= 140
         and isinstance(mgr_roles, list) and bool(mgr_roles)
         and raw_map.get("MGR") == mgr_roles and role_map.get("MGR") == tuple(mgr_roles)
-        and _canonical_digest(marker["catalog"]) == catalog
-        and _canonical_digest(conf.get("clinic_ui_owner_role_assignment_catalog")) == catalog
+        and assignment.release_catalog_matches(catalog)
+        and _canonical_digest(marker["catalog"]) == _canonical_digest(catalog)
     )
 
 

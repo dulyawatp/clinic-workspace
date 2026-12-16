@@ -9,6 +9,7 @@ from collections.abc import Mapping
 import re
 
 from clinic_ui.core import owner_clinic_role_assignment as assignment
+from clinic_ui.runtime.staff_access import REC_HEALTHCARE_ADMINISTRATOR
 
 
 class AssignmentFreshnessUnavailable(Exception):
@@ -46,10 +47,20 @@ UNPROVEN_SOURCES = (
     "native_frappe_user_callback_effects",
 )
 _IDENTIFIER = re.compile(r"^[A-Za-z][A-Za-z0-9 _]*$")
-_PERMISSION_ROLE_NAMES = tuple(
-    assignment.REVIEWED_CATALOG[key]["role"]
-    for key in sorted(assignment.OWNER_ASSIGNMENT_VERIFIED_KEYS)
-)
+
+
+def assignment_target_matches(actor, target, roles, site_catalog):
+    """Check direct roles only; gateway separately checks live REC mapping."""
+    if not any(isinstance(role, str) and role.casefold() == REC_HEALTHCARE_ADMINISTRATOR.casefold()
+               for role in roles):
+        return assignment.target_eligible(actor, target, roles)
+    return (
+        REC_HEALTHCARE_ADMINISTRATOR in roles
+        and isinstance(actor, str) and bool(actor)
+        and isinstance(target, str) and bool(target) and target == target.strip()
+        and actor != target and target.casefold() not in {"administrator", "guest"}
+        and bool(assignment.assignment_allowed_keys(roles, site_catalog))
+    )
 
 
 def lock_assignment_database_facts(
@@ -76,6 +87,11 @@ def lock_assignment_database_facts(
         or not isinstance(site_catalog, Mapping)
     ):
         raise AssignmentFreshnessUnavailable("assignment inputs are not reviewable")
+
+    site_catalog = dict(site_catalog)
+    if not assignment.release_catalog_matches(site_catalog):
+        return _result(False, False, False, False, (), {}, False)
+    permission_role_names = {definition["role"] for definition in site_catalog.values()}
 
     table_names = {
         key: getattr(tables, key, None)
@@ -155,7 +171,7 @@ def lock_assignment_database_facts(
             and target_account["enabled"] == 1
             and target_account["user_type"] == "System User"
             and len(target_roles) == len(set(target_roles))
-            and assignment.target_eligible(actor, target, target_roles)
+            and assignment_target_matches(actor, target, target_roles, site_catalog)
         )
 
         actor_account = accounts[actor]
@@ -167,7 +183,7 @@ def lock_assignment_database_facts(
         )
 
         required_role_names = sorted(
-            set(_PERMISSION_ROLE_NAMES)
+            permission_role_names
             | set(actor_roles)
             | set(target_roles)
         )
@@ -185,7 +201,7 @@ def lock_assignment_database_facts(
             )
         if any(
             row["disabled"] != 0 or (
-                row["name"] in _PERMISSION_ROLE_NAMES and row["desk_access"] != 0
+                row["name"] in permission_role_names and row["desk_access"] != 0
             )
             for row in role_rows
         ):
@@ -205,13 +221,11 @@ def lock_assignment_database_facts(
             cursor, table_names["custom_permissions"],
             cap=MAX_CUSTOM_DOCPERM_ROWS,
         )
-        resolved_catalog = _resolved_verified_catalog(standard_rows, custom_rows)
+        resolved_catalog = _resolved_verified_catalog(standard_rows, custom_rows, site_catalog)
         catalog_matches = bool(
-            assignment.release_catalog_matches(dict(site_catalog))
-            and role_catalog_matches
+            role_catalog_matches
             and resolved_catalog == {
-                key: (assignment.REVIEWED_CATALOG[key]["role"],)
-                for key in assignment.OWNER_ASSIGNMENT_VERIFIED_KEYS
+                key: (definition["role"],) for key, definition in site_catalog.items()
             }
         )
         matches = target_matches and actor_matches and catalog_matches
@@ -366,23 +380,23 @@ def lock_bounded_primary_rows(cursor, table, *, cap):
     return rows
 
 
-def _resolved_verified_catalog(standard_rows, custom_rows):
+def _resolved_verified_catalog(standard_rows, custom_rows, site_catalog):
     custom_doctypes = {
         row.get("parent") for row in custom_rows
         if isinstance(row.get("parent"), str)
     }
     resolved = {}
-    for key in sorted(assignment.OWNER_ASSIGNMENT_VERIFIED_KEYS):
+    for key in sorted(site_catalog):
         role = assignment.REVIEWED_CATALOG[key]["role"]
         expected_doctypes = set(
             assignment.REVIEWED_CATALOG[key]["permissions"]
         )
         role_rows = [
             row for row in (*standard_rows, *custom_rows)
-            if row.get("role") == role
+            if isinstance(row.get("role"), str) and row["role"].casefold() == role.casefold()
         ]
         if any(
-            not isinstance(row.get("parent"), str)
+            row["role"] != role or not isinstance(row.get("parent"), str)
             or row.get("parent") not in expected_doctypes
             for row in role_rows
         ):

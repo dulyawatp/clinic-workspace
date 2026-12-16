@@ -563,6 +563,19 @@ def test_matching_marker_cannot_enroll_extra_catalog_key(site):
     assert not site.connection.calls
 
 
+@pytest.mark.parametrize("marker_opted_in,site_opted_in", [
+    (True, True), (True, False), (False, True),
+])
+def test_marker_matches_exact_opted_in_catalog(site, marker_opted_in, site_opted_in):
+    site.payload["catalog"] = assignment.release_catalog_definition(include_creator=marker_opted_in)
+    site.conf["clinic_ui_owner_role_assignment_catalog"] = assignment.release_catalog_definition(
+        include_creator=site_opted_in,
+    )
+    site.write_marker()
+    assert site.attest() is (marker_opted_in == site_opted_in)
+    assert bool(site.connection.calls) is (marker_opted_in == site_opted_in)
+
+
 @pytest.mark.parametrize("reason", ["missing", "full_inventory", "rights_drift"])
 def test_matching_marker_and_config_still_require_exact_release_catalog(site, reason):
     catalog = assignment.release_catalog_definition()

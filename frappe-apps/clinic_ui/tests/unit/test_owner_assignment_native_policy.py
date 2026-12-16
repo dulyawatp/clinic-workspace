@@ -2,6 +2,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+from clinic_ui.core import owner_clinic_role_assignment as assignment
 from clinic_ui.runtime import owner_assignment_freshness, staff_creation_freshness
 from clinic_ui.runtime.frappe_gateway import Gateway
 
@@ -31,6 +32,8 @@ class NativeOwnerAssignmentPolicyTests(unittest.TestCase):
         self.locked = {
             "database_facts_match": True, "actor": ACTOR, "target": TARGET,
             "actor_roles": (ACTOR_ROLE,), "target_roles": (),
+            "catalog": {key: (definition["role"],)
+                        for key, definition in assignment.release_catalog_definition().items()},
             "user_permissions": (role, field_grant),
         }
         self.policy = {
@@ -193,6 +196,145 @@ class NativeOwnerAssignmentPolicyTests(unittest.TestCase):
         self.native_rights["impersonate"] = 0
         self.user_meta.permissions[0]["impersonate"] = 1
         self.assert_attested(False)
+
+    def test_screens_creator_for_impersonation_only_in_opted_in_release(self):
+        self._reviewed_impersonate_definition()
+        creator = "Clinic Reception Patient Creator"
+        self.user_meta.permissions += ({"role": creator, "impersonate": 1},)
+        self.assert_attested(True)
+        self.locked["catalog"]["REC_PATIENT_CREATOR"] = (creator,)
+        self.assert_attested(False)
+
+    def test_reception_target_requires_exact_mapping_and_safe_effects(self):
+        role = "Healthcare Administrator"
+        self.doc.roles = [SimpleNamespace(role=role)]
+        self.doc.enabled, self.doc.user_type = 1, "System User"
+        for field in ("role_profile_name", "role_profiles", "user_emails",
+                      "user_image", "banner_image", "social_logins"):
+            setattr(self.doc, field, None)
+        conf = {
+            "clinic_ui_owner_role_assignment_catalog": assignment.release_catalog_definition(include_creator=True),
+            "clinic_ui_production_role_map": {"REC": [role]},
+            "clinic_ui_owner_assignable_roles": {"REC": [role]},
+        }
+        rows = [{"role": role, "parent": "Patient", "read": 1}]
+        self.gateway.frappe.permissions.get_all_perms = lambda name: rows
+        self.gateway.frappe.permissions.get_rights = lambda doctype: ["read"]
+        with (
+            patch.object(self.gateway, "setting", side_effect=conf.get),
+            patch.object(self.gateway, "_staff_role_document", return_value=self.doc),
+            patch.object(self.gateway, "owner_roles_keep_desk", return_value=True),
+            patch.object(staff_creation_freshness, "staff_role_edit_native_effects_safe", return_value=True),
+        ):
+            role_map = {"REC": (role,)}
+            self.assertEqual(
+                self.gateway.owner_assignment_target(TARGET, ACTOR, role_map, lock=True),
+                (self.doc, [role]),
+            )
+            for mapping in (
+                {"REC": [role], "ADM": [role.lower()]},
+                {"REC": [role + " "]},
+                {"CAS": [role]},
+            ):
+                conf["clinic_ui_owner_assignable_roles"] = mapping
+                with self.assertRaises(ValueError):
+                    self.gateway.owner_assignment_target(TARGET, ACTOR, role_map, lock=True)
+            conf["clinic_ui_owner_assignable_roles"] = {"REC": [role]}
+            conf["clinic_ui_production_role_map"]["ADM"] = [role.lower()]
+            with self.assertRaises(ValueError):
+                self.gateway.owner_assignment_target(TARGET, ACTOR, role_map, lock=True)
+            conf["clinic_ui_production_role_map"].pop("ADM")
+            with self.assertRaises(ValueError):
+                self.gateway.owner_assignment_target(ACTOR, ACTOR, role_map, lock=True)
+            rows[0]["parent"] = "User Permission"
+            with self.assertRaises(ValueError):
+                self.gateway.owner_assignment_target(TARGET, ACTOR, role_map, lock=True)
+
+    def test_native_resolution_requires_exact_complete_release(self):
+        conf = {
+            "clinic_ui_owner_role_assignment_enabled": True,
+            "clinic_ui_owner_role_assignment_site": "test.example",
+            "clinic_ui_owner_role_assignment_owner_user": ACTOR,
+        }
+        self.gateway.frappe.local = SimpleNamespace(site="test.example")
+        role_queries = []
+        alias = None
+
+        def enabled(doctype, role, field):
+            self.assertEqual((doctype, field), ("Role", "disabled"))
+            role_queries.append(role)
+            return 0
+
+        def get_doc(doctype, role):
+            self.assertEqual(doctype, "Role")
+            return SimpleNamespace(name=role.lower() if role == alias else role, desk_access=0,
+                                   check_permission=lambda permission: None)
+
+        self.gateway.frappe.db.get_value = enabled
+        self.gateway.frappe.get_doc = get_doc
+        self.gateway.frappe.permissions.get_rights = lambda doctype: ["read", "write", "create"]
+        with patch.object(self.gateway, "setting", side_effect=conf.get):
+            for opt_in in (False, True):
+                catalog = assignment.release_catalog_definition(include_creator=opt_in)
+                conf["clinic_ui_owner_role_assignment_catalog"] = catalog
+                grants = {d["role"]: [{"parent": parent, "role": d["role"], **rights}
+                                      for parent, rights in d["permissions"].items()]
+                          for d in catalog.values()}
+                self.gateway.frappe.permissions.get_all_perms = grants.__getitem__
+                role_queries.clear()
+                self.assertEqual(self.gateway.owner_assignment_role_choices(), {
+                    k: (d["role"],) for k, d in catalog.items()
+                })
+                self.assertEqual(set(role_queries), set(grants))
+            alias = "Clinic Reception Patient Creator"
+            self.assertIsNone(self.gateway.owner_assignment_role_choices())
+
+    def test_locked_reception_target_rejects_mapping_drift(self):
+        role = "Healthcare Administrator"
+        conf = {
+            "clinic_ui_production_role_map": {"REC": [role]},
+            "clinic_ui_owner_assignable_roles": {"REC": [role]},
+        }
+
+        def snapshot(*args, **kwargs):
+            conf["clinic_ui_owner_assignable_roles"] = {"CAS": [role]}
+            return {"database_facts_match": True, "target_roles": (role,),
+                    "permission_rows": ((), ())}
+
+        with (
+            patch.object(self.gateway, "setting", side_effect=conf.get),
+            patch.object(owner_assignment_freshness, "lock_assignment_database_facts", side_effect=snapshot),
+            patch.object(staff_creation_freshness, "staff_reviewed_assignment_access_current",
+                         return_value=True),
+        ):
+            facts = self.gateway.owner_assignment_lock_database_facts(
+                actor=ACTOR, target=TARGET, target_version="v1", company="Clinic",
+                site_catalog=assignment.release_catalog_definition(include_creator=True),
+            )
+        self.assertIs(facts["database_facts_match"], False)
+
+    def test_generic_staff_creation_rejects_supplement_in_skipped_mapping(self):
+        self.gateway.frappe.local = SimpleNamespace(site="test.example")
+        conf = {
+            "clinic_ui_owner_staff_create_enabled": True,
+            "clinic_ui_owner_staff_create_site": "test.example",
+            "clinic_ui_owner_staff_create_hooks_reviewed_site": "test.example",
+            "clinic_ui_owner_assignable_roles": {"CAS": ["Clinic Reception Patient Creator"]},
+        }
+        with patch.object(self.gateway, "setting", side_effect=conf.get):
+            self.assertIsNone(self.gateway.owner_role_choices({}, create=True))
+
+    def test_reviewed_proposal_cannot_grant_healthcare_administrator(self):
+        from clinic_ui.runtime import staff_access
+
+        with (
+            patch.object(staff_access, "eligible_role", return_value=True),
+            patch.object(self.gateway.frappe, "get_doc", side_effect=AssertionError) as read,
+        ):
+            self.assertFalse(self.gateway.owner_assignment_proposal_allowed(
+                self.doc, ACTOR, {"Healthcare Administrator"},
+            ))
+        read.assert_not_called()
 
     def test_denies_unknown_or_noncanonical_impersonate_definition(self):
         self._reviewed_impersonate_definition()

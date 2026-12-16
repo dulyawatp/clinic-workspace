@@ -511,6 +511,7 @@ class Gateway(OwnerAssignmentGatewayMixin):
         directory capability. The helper does not replace native ACL checks.
         """
         from clinic_ui.runtime import owner_assignment_freshness
+        from clinic_ui.runtime.staff_access import REC_HEALTHCARE_ADMINISTRATOR
         from clinic_ui.runtime.staff_creation_freshness import (
             staff_reviewed_assignment_access_current, staff_reviewed_target_locked_effects_safe,
         )
@@ -529,7 +530,9 @@ class Gateway(OwnerAssignmentGatewayMixin):
             cursor = connection.cursor()
             try:
                 facts["database_facts_match"] = (
-                    staff_reviewed_target_locked_effects_safe(
+                    (REC_HEALTHCARE_ADMINISTRATOR not in facts["target_roles"]
+                     or self._owner_assignment_reception_target_mapped())
+                    and staff_reviewed_target_locked_effects_safe(
                         self.frappe, cursor, facts["target_roles"], facts["permission_rows"],
                     )
                     and staff_reviewed_assignment_access_current(
@@ -675,8 +678,6 @@ class Gateway(OwnerAssignmentGatewayMixin):
     def _owner_assignment_native_types_safe(
         self, definitions, database_facts, user_meta, *, actor, target, actor_roles,
     ):
-        from clinic_ui.core import owner_clinic_role_assignment as assignment
-
         permissions = self.frappe.permissions
         live = permissions.get_doctype_ptype_map()
         # Pinned Frappe installs a definition and zero-default permission
@@ -693,8 +694,7 @@ class Gateway(OwnerAssignmentGatewayMixin):
         if set(self.frappe.get_roles(target)) != target_roles:
             return False
         relevant_roles = actor_roles | target_roles | {
-            assignment.REVIEWED_CATALOG[key]["role"]
-            for key in assignment.OWNER_ASSIGNMENT_VERIFIED_KEYS
+            role for bundle in database_facts["catalog"].values() for role in bundle
         }
         # Freshness selected complete effective User permissions (a Custom
         # DocPerm parent override replaces the standard permissions as a set).
@@ -956,7 +956,7 @@ class Gateway(OwnerAssignmentGatewayMixin):
         return None
 
     def owner_assignment_role_choices(self):
-        """Resolve the complete release; drift in either native role refuses both."""
+        """Resolve the complete release; drift in any native role refuses all."""
         from clinic_ui.core import owner_clinic_role_assignment as assignment
 
         try:
@@ -978,7 +978,7 @@ class Gateway(OwnerAssignmentGatewayMixin):
                     continue
                 role_doc = self.frappe.get_doc("Role", name)
                 role_doc.check_permission("read")
-                if getattr(role_doc, "desk_access", None) != 0:
+                if role_doc.name != name or getattr(role_doc, "desk_access", None) != 0:
                     continue
                 rows = self.frappe.permissions.get_all_perms(name)
                 if not isinstance(rows, (tuple, list)):
@@ -1010,7 +1010,7 @@ class Gateway(OwnerAssignmentGatewayMixin):
                 }
                 installed.add(name)
             resolved = assignment.resolved_catalog(catalog, installed, effects)
-            return resolved if set(resolved) == assignment.OWNER_ASSIGNMENT_VERIFIED_KEYS else None
+            return resolved if set(resolved) == set(catalog) else None
         except Exception:
             return None
 
@@ -1022,10 +1022,11 @@ class Gateway(OwnerAssignmentGatewayMixin):
 
     def owner_assignment_proposal_allowed(self, doc, actor, roles, *, lock=False):
         """Check the exact proposed role links without changing the original User."""
-        from clinic_ui.runtime.staff_access import eligible_role
+        from clinic_ui.runtime.staff_access import REC_HEALTHCARE_ADMINISTRATOR, eligible_role
 
         try:
-            if not all(eligible_role(role) for role in roles):
+            if any(role.casefold() == REC_HEALTHCARE_ADMINISTRATOR.casefold()
+                   or not eligible_role(role) for role in roles):
                 return False
             trial = self.frappe.get_doc("User", doc.name, for_update=lock)
             if (
@@ -1040,21 +1041,51 @@ class Gateway(OwnerAssignmentGatewayMixin):
         except Exception:
             return False
 
+    def _owner_assignment_reception_target_mapped(self):
+        from clinic_ui.runtime.staff_access import rec_healthcare_administrator_assignable
+
+        raw_map = self.setting("clinic_ui_production_role_map")
+        assignable = self.setting("clinic_ui_owner_assignable_roles")
+        return (
+            config._role_map(raw_map) is not None
+            and all(
+                isinstance(mapping, Mapping)
+                and all(
+                    isinstance(names, (tuple, list))
+                    and all(isinstance(name, str) and name == name.strip() for name in names)
+                    for names in mapping.values()
+                )
+                for mapping in (raw_map, assignable)
+            )
+            and rec_healthcare_administrator_assignable(self, raw_map)
+        )
+
     def owner_assignment_target(self, user, actor, role_map, lock=False):
         """Exact existing-User authority and reviewed target eligibility."""
         from clinic_ui.core import owner_clinic_role_assignment as assignment
+        from clinic_ui.runtime.owner_assignment_freshness import assignment_target_matches
+        from clinic_ui.runtime.staff_access import (
+            REC_HEALTHCARE_ADMINISTRATOR, rec_healthcare_administrator_assignable,
+        )
 
         try:
             doc = self._staff_role_document(user, actor, lock=lock)
             roles = [row.role for row in doc.roles]
+            reception_target = REC_HEALTHCARE_ADMINISTRATOR in roles
+            catalog = self.setting("clinic_ui_owner_role_assignment_catalog") if reception_target else None
             if (
                 doc.name != user or doc.email != user or doc.enabled != 1 or doc.user_type != "System User"
                 or doc.role_profile_name or doc.role_profiles or doc.user_emails
                 or doc.user_image or doc.banner_image
                 or any(row.provider != "frappe" for row in doc.social_logins or ())
                 or len(roles) != len(set(roles))
-                or not assignment.target_eligible(actor, user, roles)
-                or not self.owner_assignment_target_effects_safe(roles)
+                or (reception_target and (
+                    not assignment.release_catalog_matches(catalog)
+                    or not self._owner_assignment_reception_target_mapped()
+                    or not rec_healthcare_administrator_assignable(self, role_map)
+                ))
+                or not assignment_target_matches(actor, user, roles, catalog)
+                or not self.owner_assignment_target_effects_safe(roles, reception_target=reception_target)
                 or not self.owner_roles_keep_desk(roles)
             ):
                 raise ValueError("ineligible target")
@@ -1064,10 +1095,11 @@ class Gateway(OwnerAssignmentGatewayMixin):
                 raise
             raise ValueError("ineligible target") from exc
 
-    def owner_assignment_target_effects_safe(self, roles):
+    def owner_assignment_target_effects_safe(self, roles, *, reception_target=False):
         """Refuse targets with native site-administration effects, not MGR/ADM labels."""
         try:
             from clinic_ui.core import owner_clinic_role_assignment as assignment
+            from clinic_ui.runtime.staff_access import REC_HEALTHCARE_ADMINISTRATOR
             from clinic_ui.runtime.staff_creation_freshness import (
                 REVIEWED_ADMIN_PARENTS, STAFF_ADMIN_PARENTS, STAFF_ADMIN_RIGHTS,
                 staff_role_edit_native_effects_safe,
@@ -1078,7 +1110,8 @@ class Gateway(OwnerAssignmentGatewayMixin):
             for role in roles:
                 if (
                     not isinstance(role, str) or not role or role != role.strip()
-                    or role in assignment.PROTECTED_ROLE_NAMES
+                    or (role in assignment.PROTECTED_ROLE_NAMES
+                        and not (reception_target and role == REC_HEALTHCARE_ADMINISTRATOR))
                     or "system manager" in role.casefold()
                     or "site administrator" in role.casefold()
                 ):
@@ -11889,6 +11922,9 @@ class Gateway(OwnerAssignmentGatewayMixin):
     def owner_role_choices(self, role_map, create=False, *, effective_edit=False):
         """Return explicitly approved staff roles, or None on any drift."""
         from clinic_ui.core.owner_clinic_role_assignment import PROTECTED_ROLE_NAMES
+        from clinic_ui.core.patient_registration_roles import (
+            ORDINARY_RECEPTION_CREATOR_ROLE, ORDINARY_RECEPTION_READER_ROLE,
+        )
         from clinic_ui.runtime.staff_access import (
             REC_HEALTHCARE_ADMINISTRATOR, rec_healthcare_administrator_assignable,
         )
@@ -11908,6 +11944,7 @@ class Gateway(OwnerAssignmentGatewayMixin):
             allowed_codes = {"REC", "CAS", "PHA"} if create or effective_edit else {"REC", "CAS"}
             if not isinstance(mapping, dict) or not mapping or not set(mapping) <= allowed_codes:
                 return None
+            supplements = {ORDINARY_RECEPTION_CREATOR_ROLE.casefold(), ORDINARY_RECEPTION_READER_ROLE.casefold()}
             generic = create or effective_edit
             blocked = {"all", "guest", "desk user", "healthcare administrator"}
             if generic:
@@ -11924,6 +11961,7 @@ class Gateway(OwnerAssignmentGatewayMixin):
             names = []
             for code, roles in mapping.items():
                 if (not isinstance(roles, list) or not roles
+                    or any(isinstance(role, str) and role.strip().casefold() in supplements for role in roles)
                     or (code == "PHA" and roles != ["Stock Manager"])):
                     return None
                 if effective_edit and not create and code == "PHA":
