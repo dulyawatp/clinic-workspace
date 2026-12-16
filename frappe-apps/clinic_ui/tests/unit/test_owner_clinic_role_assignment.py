@@ -43,6 +43,12 @@ class OwnerClinicRoleAssignmentTest(unittest.TestCase):
         "permlevel": 0,
         "permissions": {"Batch": {"create": True}},
     }
+    pharmacy_batch_reader = {
+        "role": "Clinic Pharmacy Batch Reader",
+        "desk_access": 0,
+        "permlevel": 0,
+        "permissions": {"Batch": {"read": True}},
+    }
     pharmacy_purchasing = {
         "role": "Clinic Pharmacy Purchasing",
         "desk_access": 0,
@@ -155,7 +161,12 @@ class OwnerClinicRoleAssignmentTest(unittest.TestCase):
         supplements = frozenset({"PHA_BATCH_CREATOR", "PHA_PURCHASING"})
         self.assertEqual(assignment.PHARMACY_SUPPLEMENT_KEYS, supplements)
         self.assertEqual(assignment.PHARMACY_RELEASE_KEYS, reception | supplements)
-        self.assertEqual(assignment.RELEASE_KEY_SETS, (legacy, reception, reception | supplements))
+        reader_supplements = supplements | {"PHA_BATCH_READER"}
+        self.assertEqual(assignment.PHARMACY_READER_SUPPLEMENT_KEYS, reader_supplements)
+        self.assertEqual(assignment.PHARMACY_READER_RELEASE_KEYS, reception | reader_supplements)
+        self.assertEqual(assignment.RELEASE_KEY_SETS, (
+            legacy, reception, reception | supplements, reception | reader_supplements,
+        ))
         with self.assertRaises(ValueError):
             assignment.release_catalog_definition(include_pharmacy=True)
 
@@ -181,6 +192,84 @@ class OwnerClinicRoleAssignmentTest(unittest.TestCase):
         ):
             with self.subTest(catalog=catalog):
                 self.assertFalse(assignment.release_catalog_matches(catalog))
+
+    def test_batch_reader_release_requires_both_earlier_opt_ins(self):
+        for flags in (
+            {},
+            {"include_creator": True},
+            {"include_pharmacy": True},
+        ):
+            with self.subTest(flags=flags), self.assertRaises(ValueError):
+                assignment.release_catalog_definition(include_batch_reader=True, **flags)
+
+    def test_exact_batch_reader_release_accepts_only_read_at_level_zero(self):
+        catalog = dict(self._pharmacy_catalog(), PHA_BATCH_READER=self.pharmacy_batch_reader)
+        self.assertTrue(assignment.release_catalog_matches(catalog))
+        self.assertEqual(assignment.release_catalog_definition(
+            include_creator=True, include_pharmacy=True, include_batch_reader=True,
+        ), catalog)
+        for key, value in (
+            ("role", "Stock Manager"),
+            ("desk_access", False),
+            ("desk_access", 1),
+            ("permlevel", 1),
+            ("permissions", {"Batch": {"read": 1}}),
+            ("permissions", {"Batch": {"read": True, "create": False}}),
+            ("permissions", {"Batch": {"read": True, "create": True}}),
+            ("permissions", {"Item": {"read": True}}),
+        ):
+            with self.subTest(key=key, value=value):
+                self.assertFalse(assignment.release_catalog_matches(dict(
+                    catalog, PHA_BATCH_READER=dict(self.pharmacy_batch_reader, **{key: value}),
+                )))
+        for other_key in self._pharmacy_catalog():
+            with self.subTest(missing=other_key):
+                self.assertFalse(assignment.release_catalog_matches({
+                    key: value for key, value in catalog.items() if key != other_key
+                }))
+
+    def test_batch_reader_targets_require_six_and_exact_pharmacy_roles(self):
+        pharmacy = self._pharmacy_catalog()
+        catalog = dict(pharmacy, PHA_BATCH_READER=self.pharmacy_batch_reader)
+        reader = self.pharmacy_batch_reader["role"]
+        batch = self.pharmacy_batch["role"]
+        purchasing = self.pharmacy_purchasing["role"]
+        pharmacy_keys = frozenset({"PHA_BATCH_READER", "PHA_BATCH_CREATOR", "PHA_PURCHASING"})
+        for supplements in ((), (reader,), (batch,), (purchasing,), (reader, batch),
+                            (reader, purchasing), (batch, purchasing), (reader, batch, purchasing)):
+            with self.subTest(supplements=supplements):
+                self.assertEqual(
+                    assignment.assignment_allowed_keys(("Stock Manager", *supplements), catalog),
+                    pharmacy_keys,
+                )
+        for roles in (
+            (reader,),
+            ("Physician", reader),
+            ("Healthcare Administrator", reader),
+            ("Stock Manager", reader.lower()),
+            ("Stock Manager", reader, reader),
+            ("Stock Manager", reader, self.creator["role"]),
+        ):
+            with self.subTest(roles=roles):
+                self.assertEqual(assignment.assignment_allowed_keys(roles, catalog), frozenset())
+        for roles in (("Stock Manager", reader), (reader,), (reader.lower(),)):
+            with self.subTest(roles=roles):
+                self.assertEqual(assignment.assignment_allowed_keys(roles, pharmacy), frozenset())
+        self.assertEqual(
+            assignment.assignment_allowed_keys(("Healthcare Administrator",), catalog),
+            frozenset({"REC_PATIENT_READER", "REC_PATIENT_CREATOR"}),
+        )
+        self.assertEqual(
+            assignment.assignment_allowed_keys(("Physician",), catalog),
+            frozenset({"CLINICAL_MASTER_MAINTAINER", "REC_PATIENT_READER"}),
+        )
+
+    def test_batch_reader_role_cannot_establish_a_workspace_role(self):
+        reader = self.pharmacy_batch_reader["role"]
+        self.assertTrue(policy.is_supplemental_only_role(f" {reader.lower()} "))
+        self.assertEqual(policy.PHARMACY_BATCH_READER_ROLE, reader)
+        view = policy.SessionView("session", "pharmacy@example.test", "Pharmacy", True, (reader,))
+        self.assertIsNone(policy.resolve_role(view, {"PHA": (reader,)}))
 
     def test_exact_pharmacy_release_keeps_target_assignment_families_separate(self):
         pharmacy = self._pharmacy_catalog()

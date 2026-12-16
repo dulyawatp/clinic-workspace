@@ -55,6 +55,12 @@
       "permlevel": 0,
       "permissions": {"Batch": {"create": true}}
     },
+    "PHA_BATCH_READER": {
+      "role": "Clinic Pharmacy Batch Reader",
+      "desk_access": 0,
+      "permlevel": 0,
+      "permissions": {"Batch": {"read": true}}
+    },
     "PHA_PURCHASING": {
       "role": "Clinic Pharmacy Purchasing",
       "desk_access": 0,

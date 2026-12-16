@@ -50,8 +50,12 @@ metadata, and still refuses `Purchase Master Manager` and other unapproved
 native roles. Where that contract does not apply (including sites requiring
 the additional `Purchase Master Manager` role), the approved native
 operator enrolls the exact staff member with the site's existing vetted
-native roles, then adds only the validated supplemental Role. The Owner
-editor remains restricted to REC/CAS.
+native roles, then adds only the validated supplemental Role.
+
+For separately approved Batch Read, use `--reader` with the Batch provisioning
+script below, first without `--apply`. This metadata-only mode never assigns
+users. The reviewed Owner editor can add `Clinic Pharmacy Batch Reader`
+independently of Creator. Neither role supplies the other's permission.
 
 ### Operator status, apply and exact UAT reconciliation
 
@@ -394,7 +398,12 @@ export/share and user-permission flags), permission level and owner scope.
 `owner_assignment_catalog` is the full inventory, not a site setting.
 The default release still contains only `CLINICAL_MASTER_MAINTAINER` and
 `REC_PATIENT_READER`. A site can opt in to a third entry, `REC_PATIENT_CREATOR`,
-after verifying all three installed definitions. The site setting and private
+after verifying all three installed definitions. The five-key release adds
+`PHA_PURCHASING` and `PHA_BATCH_CREATOR` together to that catalog. The six-key
+release adds `PHA_BATCH_READER`. Only the exact Stock Manager base uniquely
+mapped to PHA, with optional reviewed Pharmacy supplements, gets Pharmacy
+choices. Select each addition explicitly; do not attach a Role Profile.
+The site setting and private
 read-only release marker must contain the same complete definitions, never
 just role names. Unknown rights, inaccessible metadata or grant drift in
 any required role make the release unavailable.
@@ -422,6 +431,7 @@ DocPerms. The catalog does not authorize any site write by itself.
 | `CAS` | — | Unavailable: observed mapping does not establish an exact safe assignment boundary. |
 | `MGR` | — | Unavailable as a grant: `Purchase User` identifies the ordinary Manager workspace, not Owner authority; exact effects are not reviewed here. |
 | `ADM` | — | Unavailable as a grant: `Item Manager` mapping is not an exact permission-effect review. Ordinary ADM accounts remain eligible targets. |
+| `PHA_BATCH_READER` | `Clinic Pharmacy Batch Reader` | Enabled, no Desk access, unconditional Batch Read only at level 0. |
 | `PHA_BATCH_CREATOR` | `Clinic Pharmacy Batch Creator` | Site-specific only when enabled, desk access is off, and its complete grant is exactly Batch Create at level 0. |
 | `PHA_PURCHASING` | `Clinic Pharmacy Purchasing` | Site-specific only when enabled, desk access is off, and its complete grant is exactly Read/Create/Write/Submit on Purchase Order, Purchase Invoice, and Payment Entry at level 0. |
 | `CLINICAL_MASTER_MAINTAINER` | `Clinic Clinical Master Maintainer` | Site-specific only when the native definition matches the exact supplemental matrix above; no workspace. |

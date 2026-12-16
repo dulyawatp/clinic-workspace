@@ -10,6 +10,19 @@ from clinic_ui.runtime.frappe_gateway import Gateway
 ACTOR = "custom@example.test"
 TARGET = "worker@example.test"
 ACTOR_ROLE = "Custom Staff Editor"
+BATCH_READER = "Clinic Pharmacy Batch Reader"
+
+
+def _pharmacy_release(*, include_batch_reader):
+    release = assignment.release_catalog_definition(include_creator=True)
+    reviewed = assignment.site_catalog_definition()
+    release.update({key: reviewed[key] for key in ("PHA_BATCH_CREATOR", "PHA_PURCHASING")})
+    if include_batch_reader:
+        release["PHA_BATCH_READER"] = {
+            "role": BATCH_READER, "desk_access": 0, "permlevel": 0,
+            "permissions": {"Batch": {"read": True}},
+        }
+    return release
 
 
 class _Meta:
@@ -251,19 +264,25 @@ class NativeOwnerAssignmentPolicyTests(unittest.TestCase):
                 self.gateway.owner_assignment_target(TARGET, ACTOR, role_map, lock=True)
 
     def test_pharmacy_target_requires_exact_mappings_in_five_key_release(self):
+        self._assert_pharmacy_target_mappings(include_batch_reader=False)
+
+    def test_pharmacy_target_requires_exact_mappings_in_reader_release(self):
+        self._assert_pharmacy_target_mappings(include_batch_reader=True)
+
+    def _assert_pharmacy_target_mappings(self, *, include_batch_reader):
         role = "Stock Manager"
         supplement = "Clinic Pharmacy Batch Creator"
+        valid_roles = [role, supplement]
+        if include_batch_reader:
+            valid_roles.append(BATCH_READER)
         self.doc.enabled, self.doc.user_type = 1, "System User"
         for field in ("role_profile_name", "role_profiles", "user_emails",
                       "user_image", "banner_image", "social_logins"):
             setattr(self.doc, field, None)
-        release = assignment.release_catalog_definition(include_creator=True)
-        reviewed = assignment.site_catalog_definition()
-        release.update({key: reviewed[key] for key in ("PHA_BATCH_CREATOR", "PHA_PURCHASING")})
         production = "clinic_ui_production_role_map"
         assignable = "clinic_ui_owner_assignable_roles"
         conf = {
-            "clinic_ui_owner_role_assignment_catalog": release,
+            "clinic_ui_owner_role_assignment_catalog": _pharmacy_release(include_batch_reader=include_batch_reader),
             production: {"PHA": [role]},
             assignable: {"PHA": [role]},
         }
@@ -276,10 +295,10 @@ class NativeOwnerAssignmentPolicyTests(unittest.TestCase):
         ):
             for lock in (False, True):
                 with self.subTest(lock=lock):
-                    self.doc.roles = [SimpleNamespace(role=name) for name in (role, supplement)]
+                    self.doc.roles = [SimpleNamespace(role=name) for name in valid_roles]
                     self.assertEqual(
                         self.gateway.owner_assignment_target(TARGET, ACTOR, {"PHA": (role,)}, lock=lock),
-                        (self.doc, [role, supplement]),
+                        (self.doc, valid_roles),
                     )
                     for setting in (production, assignable, None):
                         for mapping in (
@@ -287,6 +306,8 @@ class NativeOwnerAssignmentPolicyTests(unittest.TestCase):
                             {"PHA": [role.lower()]},
                             {"PHA": [role], "CAS": [role.lower()]},
                             {"PHA": [role], "CAS": [supplement.lower()]},
+                            {"PHA": [role], "CAS": [BATCH_READER]},
+                            {"PHA": [role], "CAS": [BATCH_READER.lower()]},
                             {"PHA": [role, "Reception"]},
                         ):
                             with self.subTest(setting=setting, mapping=mapping):
@@ -299,7 +320,10 @@ class NativeOwnerAssignmentPolicyTests(unittest.TestCase):
                                     )
                                 if setting is not None:
                                     conf[setting] = {"PHA": [role]}
-                    for roles in ((role.lower(),), (role, "Reception"), (supplement,)):
+                    invalid_roles = [(role.lower(),), (role, "Reception"), (supplement,)]
+                    if include_batch_reader:
+                        invalid_roles.extend(((BATCH_READER,), (role, BATCH_READER.lower())))
+                    for roles in invalid_roles:
                         with self.subTest(roles=roles):
                             self.doc.roles = [SimpleNamespace(role=name) for name in roles]
                             with self.assertRaisesRegex(ValueError, "ineligible target"):
@@ -369,18 +393,23 @@ class NativeOwnerAssignmentPolicyTests(unittest.TestCase):
         self.assertIs(facts["database_facts_match"], False)
 
     def test_locked_pharmacy_target_rejects_live_mapping_drift(self):
+        self._assert_locked_pharmacy_target_mappings(include_batch_reader=False)
+
+    def test_locked_pharmacy_reader_target_rejects_live_mapping_drift(self):
+        self._assert_locked_pharmacy_target_mappings(include_batch_reader=True)
+
+    def _assert_locked_pharmacy_target_mappings(self, *, include_batch_reader):
         role = "Stock Manager"
-        release = assignment.release_catalog_definition(include_creator=True)
-        reviewed = assignment.site_catalog_definition()
-        release.update({key: reviewed[key] for key in ("PHA_BATCH_CREATOR", "PHA_PURCHASING")})
+        release = _pharmacy_release(include_batch_reader=include_batch_reader)
         production = "clinic_ui_production_role_map"
         assignable = "clinic_ui_owner_assignable_roles"
         conf = {production: {"PHA": [role]}, assignable: {"PHA": [role]}}
 
         def snapshot(*args, **kwargs):
             if drift:
-                conf[drift] = {"PHA": [role], "CAS": [role.lower()]}
-            return {"database_facts_match": True, "target_roles": (role,), "permission_rows": ((), ())}
+                conf[drift] = {"PHA": [role], "CAS": [BATCH_READER.lower() if include_batch_reader else role.lower()]}
+            roles = (role, BATCH_READER) if include_batch_reader else (role,)
+            return {"database_facts_match": True, "target_roles": roles, "permission_rows": ((), ())}
 
         with (
             patch.object(self.gateway, "setting", side_effect=conf.get),

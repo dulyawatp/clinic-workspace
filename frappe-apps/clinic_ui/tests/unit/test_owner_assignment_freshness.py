@@ -56,6 +56,22 @@ class OwnerAssignmentFreshnessModuleTests(unittest.TestCase):
                     target_roles=target_roles, expected=expected,
                 )
 
+    def test_pharmacy_reader_release_requires_exact_direct_target_roles(self):
+        for target_roles, expected in (
+            (("Stock Manager",), True),
+            (("Stock Manager", "Clinic Pharmacy Batch Reader"), True),
+            (("Stock Manager", "clinic pharmacy batch reader"), False),
+            (("Stock Manager", "Reception"), False),
+            (("Clinic Pharmacy Batch Reader",), False),
+            (("Reception", "Clinic Pharmacy Batch Reader"), False),
+            (("Reception",), True),
+        ):
+            with self.subTest(target_roles=target_roles):
+                self._assert_locked_release(
+                    include_creator=True, include_pharmacy=True, include_batch_reader=True,
+                    target_roles=target_roles, expected=expected,
+                )
+
     def test_pharmacy_target_match_rejects_mixed_direct_roles(self):
         catalog = assignment.release_catalog_definition(include_creator=True)
         reviewed = assignment.site_catalog_definition()
@@ -65,6 +81,7 @@ class OwnerAssignmentFreshnessModuleTests(unittest.TestCase):
         ))
 
     def _assert_locked_release(self, *, include_creator=False, include_pharmacy=False,
+                               include_batch_reader=False,
                                target_roles=("Reception",),
                                drift=None, expected=True):
         actor, target = "custom@example.test", "peer@example.test"
@@ -72,6 +89,11 @@ class OwnerAssignmentFreshnessModuleTests(unittest.TestCase):
         if include_pharmacy:
             reviewed = assignment.site_catalog_definition()
             catalog.update({key: reviewed[key] for key in ("PHA_BATCH_CREATOR", "PHA_PURCHASING")})
+        if include_batch_reader:
+            catalog["PHA_BATCH_READER"] = {
+                "role": "Clinic Pharmacy Batch Reader", "desk_access": 0, "permlevel": 0,
+                "permissions": {"Batch": {"read": True}},
+            }
         creator = "Clinic Reception Patient Creator"
         requested_roles = []
 

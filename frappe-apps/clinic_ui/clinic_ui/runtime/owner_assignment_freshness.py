@@ -54,7 +54,8 @@ def assignment_target_matches(actor, target, roles, site_catalog):
     if not any(isinstance(role, str) and role.casefold() == REC_HEALTHCARE_ADMINISTRATOR.casefold()
                for role in roles):
         return assignment.target_eligible(actor, target, roles) and (
-            not isinstance(site_catalog, Mapping) or set(site_catalog) != assignment.PHARMACY_RELEASE_KEYS
+            not isinstance(site_catalog, Mapping)
+            or set(site_catalog) not in (assignment.PHARMACY_RELEASE_KEYS, assignment.PHARMACY_READER_RELEASE_KEYS)
             or (
                 assignment.release_catalog_matches(site_catalog)
                 and bool(assignment.assignment_allowed_keys(roles, site_catalog))

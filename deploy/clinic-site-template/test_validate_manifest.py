@@ -101,7 +101,7 @@ class ManifestTests(unittest.TestCase):
     def test_assignment_catalog_has_exact_reviewed_supplemental_effects(self):
         catalog = self.manifest["owner_assignment_catalog"]
         self.assertEqual(set(catalog), {
-            "PHA_BATCH_CREATOR", "PHA_PURCHASING",
+            "PHA_BATCH_CREATOR", "PHA_BATCH_READER", "PHA_PURCHASING",
             "CLINICAL_MASTER_MAINTAINER", "REC_PATIENT_READER", "REC_PATIENT_CREATOR",
         })
         self.assertEqual(catalog["REC_PATIENT_CREATOR"], {
@@ -112,6 +112,22 @@ class ManifestTests(unittest.TestCase):
             data = copy.deepcopy(self.manifest)
             data["owner_assignment_catalog"][key]["permissions"] = {"System Settings": {"write": True}}
             self.reject(data)
+
+    def test_batch_reader_catalog_entry_is_inventory_only_and_exact(self):
+        key = "PHA_BATCH_READER"
+        role = "Clinic Pharmacy Batch Reader"
+        self.assertEqual(self.manifest["owner_assignment_catalog"][key], {
+            "role": role, "desk_access": 0, "permlevel": 0, "permissions": {"Batch": {"read": True}},
+        })
+        for section in ("role_mappings", "supplemental_native_roles"):
+            self.assertNotIn(role, repr(self.manifest[section]))
+        for field, value in (("desk_access", False), ("permlevel", 1),
+                             ("permissions", {"Batch": {"read": 1}}),
+                             ("permissions", {"Batch": {"read": True, "write": True}})):
+            with self.subTest(field=field, value=value):
+                data = copy.deepcopy(self.manifest)
+                data["owner_assignment_catalog"][key][field] = value
+                self.reject(data)
 
     def test_assignment_site_wiring_is_explicit_site_bound_and_closed(self):
         settings = self.manifest["settings"]

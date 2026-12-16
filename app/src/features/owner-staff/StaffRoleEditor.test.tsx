@@ -208,6 +208,39 @@ it.each([
   }]);
 });
 
+it("offers Batch Reader independently without resending existing Pharmacy grants", async () => {
+  const target = { ...staff[0]!, roles: ["PHA"] };
+  const roles = ["Stock Manager", "Clinic Pharmacy Batch Creator", "Clinic Pharmacy Purchasing"];
+  const batchReader = "Clinic Pharmacy Batch Reader";
+  options([
+    { key: "PHA_BATCH_CREATOR", role: roles[1]! },
+    { key: "PHA_PURCHASING", role: roles[2]! },
+    { key: "PHA_BATCH_READER", role: batchReader },
+  ].map(entry => ({ ...entry, label: entry.role })), undefined, roles);
+  const writes: unknown[] = [];
+  server.use(http.post(`${api}.confirm_role_assignment`, async ({ request }) => {
+    writes.push(await request.json());
+    return HttpResponse.json({ message: {
+      userId: target.userId, afterRoles: [...roles, batchReader], added: [batchReader], removed: [], profilePreserved: true,
+    } });
+  }));
+  mount("enabled", [target]);
+  await find("owner-staff-list");
+  openTarget();
+  const box = await screen.findByRole("checkbox", { name: batchReader });
+  expect(box).not.toBeChecked();
+  expect(screen.getAllByRole("checkbox")).toHaveLength(1);
+  fireEvent.click(box);
+  fireEvent.click(get("owner-staff-role-review"));
+  expect(within(get("owner-staff-role-delta")).getByRole("listitem")).toHaveTextContent(batchReader);
+  expect(writes).toEqual([]);
+  fireEvent.click(get("owner-staff-role-save"));
+  expect(await find("owner-staff-role-result")).toBeVisible();
+  expect(writes).toEqual([{
+    userId: target.userId, version: "v1", reviewId: "opaque-1", additions: ["PHA_BATCH_READER"],
+  }]);
+});
+
 it("clears a proposed delta when switching to a different target", async () => {
   options();
   mount("enabled");

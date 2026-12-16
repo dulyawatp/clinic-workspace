@@ -53,6 +53,9 @@ EXPECTED = {
         "PHA_BATCH_CREATOR": {"role": "Clinic Pharmacy Batch Creator", "desk_access": 0,
                               "permlevel": 0,
                               "permissions": {"Batch": {"create": True}}},
+        "PHA_BATCH_READER": {"role": "Clinic Pharmacy Batch Reader", "desk_access": 0,
+                             "permlevel": 0,
+                             "permissions": {"Batch": {"read": True}}},
         "PHA_PURCHASING": {"role": "Clinic Pharmacy Purchasing", "desk_access": 0, "permlevel": 0,
                            "permissions": {
                                "Purchase Order": {"read": True, "create": True, "write": True, "submit": True},

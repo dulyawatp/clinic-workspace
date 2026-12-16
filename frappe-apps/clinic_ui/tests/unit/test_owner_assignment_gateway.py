@@ -639,6 +639,29 @@ class AssignmentGatewayTests(unittest.TestCase):
                 self.assertEqual(set(result["afterRoles"]), {"Stock Manager"} | expected)
                 self.assertEqual(self.gateway.store.claims, 1)
 
+    def test_reader_confirmation_preserves_existing_pharmacy_roles(self):
+        catalog = OPTED_IN_CATALOG | {
+            "PHA_PURCHASING": ("Clinic Pharmacy Purchasing",),
+            "PHA_BATCH_CREATOR": ("Clinic Pharmacy Batch Creator",),
+            "PHA_BATCH_READER": ("Clinic Pharmacy Batch Reader",),
+        }
+        definitions = assignment.site_catalog_definition()
+        config = {key: definitions[key] for key in catalog}
+        self.gateway.catalog = catalog
+        self.gateway.database_catalog = config
+        self.gateway.settings["clinic_ui_owner_role_assignment_catalog"] = config
+        before = ["Stock Manager", "Clinic Pharmacy Purchasing", "Clinic Pharmacy Batch Creator"]
+        self.gateway.roles = list(before)
+        self.gateway.doc.roles = [RoleRow(role) for role in before]
+        review_id = self.issue(catalog=catalog, roles=before)
+        self.assertEqual(set(self.receipt(review_id)["allowedKeys"]), {
+            "PHA_PURCHASING", "PHA_BATCH_CREATOR", "PHA_BATCH_READER",
+        })
+        result = self.save(review_id, additions=["PHA_BATCH_READER"])
+        self.assertEqual(result["added"], ["Clinic Pharmacy Batch Reader"])
+        self.assertEqual(set(result["afterRoles"]), {*before, "Clinic Pharmacy Batch Reader"})
+        self.assertEqual(self.gateway.store.claims, 1)
+
     def test_issue_binds_reception_scope_and_keeps_full_catalog(self):
         self.opt_in()
         self.gateway.roles = ["Healthcare Administrator", "Clinic Reception Patient Reader"]

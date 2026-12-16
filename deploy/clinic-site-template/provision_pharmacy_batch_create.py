@@ -20,26 +20,26 @@ def _effective_batch(frappe, rights, *, cached=False):
     )
 
 
-def _role_status(frappe, apply):
-    if admin_contract.pharmacy_batch_creator_ready(frappe):
+def _role_status(frappe, role, apply):
+    if admin_contract.pharmacy_batch_role_ready(frappe, role):
         return "ready"
     if not apply:
         return "pending"
 
     rights = admin_contract.batch_permission_rights(frappe)
+    permission, metadata = admin_contract.pharmacy_batch_grant(role)
     expected = _effective_batch(frappe, rights)
-    expected[(ROLE, 0, 0, ("create",))] += 1
+    expected[(role, 0, 0, (permission,))] += 1
     try:
-        if not frappe.get_all("Role", filters={"name": ROLE}, fields=["name"]):
-            frappe.get_doc({"doctype": "Role", **admin_contract.PHARMACY_BATCH_CREATOR_METADATA}).insert()
+        if not frappe.get_all("Role", filters={"name": role}, fields=["name"]):
+            frappe.get_doc({"doctype": "Role", **metadata}).insert()
         # Native first-overlay setup preserves standard rows. Insert explicitly
         # because Custom DocPerm defaults Read to 1 if left unspecified.
         frappe.permissions.setup_custom_perms("Batch")
         frappe.get_doc({
-            "doctype": "Custom DocPerm", "parent": "Batch", "parenttype": "DocType",
-            "parentfield": "permissions",
-            "role": ROLE, "permlevel": 0, "if_owner": 0,
-            **{right: int(right == "create") for right in rights},
+            "doctype": "Custom DocPerm", "parent": "Batch",
+            "role": role, "permlevel": 0, "if_owner": 0,
+            **{right: int(right == permission) for right in rights},
         }).insert()
         # Validate effective rows without validate_permissions_for_doctype's
         # db_update of standard DocPerm rows.
@@ -47,7 +47,7 @@ def _role_status(frappe, apply):
             frappe.get_meta("Batch", cached=False)
         )
         if (
-            not admin_contract.pharmacy_batch_creator_ready(frappe)
+            not admin_contract.pharmacy_batch_role_ready(frappe, role)
             or _effective_batch(frappe, rights) != expected
         ):
             raise ValueError("Effective Batch permissions changed unexpectedly")
@@ -135,11 +135,19 @@ def reconcile(frappe, *, apply=False, target=None, before=None):
     """Report by default. Explicit apply changes only Role/Batch overlay rows."""
     if (apply and target is not None) or (before is not None and target is None):
         raise ValueError("Target reconciliation is always read-only")
-    status = _role_status(frappe, apply)
+    status = _role_status(frappe, ROLE, apply)
     site = frappe.local.site
     if target is None:
         return {"site": site, "status": status, "role": ROLE, "doctype": "Batch", "permission": "create"}
     return _target_report(frappe, site, target, before, status)
+
+
+def reconcile_reader(frappe, *, apply=False):
+    """Report or provision only the Reader Role and exact Batch Read grant."""
+    role = policy.PHARMACY_BATCH_READER_ROLE
+    status = _role_status(frappe, role, apply)
+    return {"site": frappe.local.site, "status": status, "role": role,
+            "doctype": "Batch", "permission": "read"}
 
 
 def main():
@@ -149,10 +157,13 @@ def main():
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--apply", action="store_true", help="Provision Role and Batch grant only")
     modes.add_argument("--target", help="Read-only exact enrolled Pharmacy user proposal/check")
+    parser.add_argument("--reader", action="store_true", help="Reconcile only Batch Reader metadata")
     parser.add_argument("--before", type=Path, help="Previously reviewed --target proposal JSON")
     args = parser.parse_args()
     if not is_valid_identifier(args.site) or args.site in {".", ".."} or any(c in args.site for c in "/\\"):
         parser.error("--site must be an exact site name")
+    if args.reader and (args.target is not None or args.before is not None):
+        parser.error("--reader cannot be used with --target or --before")
     if args.before and not args.target:
         parser.error("--before requires --target")
 
@@ -170,14 +181,18 @@ def main():
         if frappe.local.site != args.site:
             raise ValueError("Site does not match")
         frappe.connect()
-        report = reconcile(frappe, apply=args.apply, target=args.target, before=before)
+        if args.reader:
+            report = reconcile_reader(frappe, apply=args.apply)
+        else:
+            report = reconcile(frappe, apply=args.apply, target=args.target, before=before)
         if args.apply:
             frappe.db.commit()
         print(json.dumps(report, sort_keys=True))
         return 0
     except Exception:
         # Do not dump database errors, enrollment configuration or other site data.
-        parser.exit(1, "Refused: site, target, or Pharmacy Batch Creator validation failed\n")
+        label = "Reader" if args.reader else "Creator"
+        parser.exit(1, f"Refused: site, target, or Pharmacy Batch {label} validation failed\n")
     finally:
         frappe.destroy()
 

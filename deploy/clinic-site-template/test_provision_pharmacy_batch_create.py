@@ -1,7 +1,10 @@
 import copy
+import io
+import json
 from pathlib import Path
 import sys
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -12,6 +15,7 @@ with patch.object(sys, "path", [str(Path(__file__).resolve().parents[2] /
 
 
 ROLE = "Clinic Pharmacy Batch Creator"
+READER = "Clinic Pharmacy Batch Reader"
 TARGET = "pharmacy@example.invalid"
 CREATE = {"parent": "Batch", "role": ROLE, "permlevel": 0, "if_owner": 0, "create": 1}
 RIGHTS = ("create", "read", "select", "report", "write", "delete", "share")
@@ -147,7 +151,8 @@ class ProvisionTests(unittest.TestCase):
         self.assertEqual(fake.rows["Custom DocPerm"][:-1], before)
         row = fake.rows["Custom DocPerm"][-1]
         self.assertTrue(all(row[key] == value for key, value in CREATE.items()))
-        self.assertEqual((row.get("parenttype"), row.get("parentfield")), ("DocType", "permissions"))
+        self.assertNotIn("parenttype", row)
+        self.assertNotIn("parentfield", row)
         self.assertEqual({key for key in (*RIGHTS, "mask") if row[key]}, {"create"})
         self.assertEqual(fake.rows["DocPerm"], before)
         role = fake.rows["Role"][0]
@@ -215,6 +220,99 @@ class ProvisionTests(unittest.TestCase):
         self.assertEqual(fake.calls[-1], "rollback")
         self.assertEqual(fake.cache_events, [("clear", {"doctype": "Batch"})])
         self.assertEqual(fake.after_commit_callbacks, [])
+
+    def test_reader_is_read_only_batch_metadata_and_independent_of_creator(self):
+        for creator_first in (False, True):
+            with self.subTest(creator_first=creator_first):
+                fake = FakeFrappe()
+                if creator_first:
+                    provision.reconcile(fake, apply=True)
+                before = copy.deepcopy(fake.rows)
+                pending = {"site": "clinic.example", "status": "pending", "role": READER,
+                           "doctype": "Batch", "permission": "read"}
+                ready = {**pending, "status": "ready"}
+                self.assertEqual(provision.reconcile_reader(fake), pending)
+                self.assertEqual(fake.rows, before)
+                self.assertEqual(provision.reconcile_reader(fake, apply=True), ready)
+                row = fake.rows["Custom DocPerm"][-1]
+                self.assertEqual((row["parent"], row["role"], row["permlevel"], row["if_owner"]),
+                                 ("Batch", READER, 0, 0))
+                self.assertEqual({key for key in (*RIGHTS, "mask", "local_privilege") if row[key]},
+                                 {"read"})
+                self.assertNotIn("parenttype", row)
+                self.assertNotIn("parentfield", row)
+                self.assertEqual(fake.rows["Role"][-1]["desk_access"], 0)
+                self.assertEqual(fake.rows["Has Role"], before["Has Role"])
+                prior = before["Custom DocPerm"] or before["DocPerm"]
+                self.assertEqual(fake.rows["Custom DocPerm"][:-1], prior)
+                self.assertEqual(provision.reconcile_reader(fake), ready)
+                self.assertEqual(provision.reconcile_reader(fake, apply=True), ready)
+                if not creator_first:
+                    self.assertEqual(provision.reconcile(fake)["status"], "pending")
+                    self.assertEqual(provision.reconcile(fake, apply=True)["status"], "ready")
+                    self.assertEqual(provision.reconcile_reader(fake), ready)
+                fake.db.commit()
+                self.assertEqual(fake.cache_events.count(("clear", {"doctype": "Batch"})), 2)
+
+    def test_reader_refuses_foreign_references_and_dangling_assignments(self):
+        for table, row in (
+            ("Workflow Transition", {"allowed": READER}),
+            ("Has Role", {"role": READER, "parenttype": "Role Profile", "parentfield": "roles"}),
+            ("Has Role", {"role": READER, "parenttype": "User", "parentfield": "roles"}),
+        ):
+            with self.subTest(table=table, row=row):
+                fake = FakeFrappe()
+                fake.rows[table].append(row)
+                with self.assertRaises(ValueError):
+                    provision.reconcile_reader(fake, apply=True)
+                self.assertEqual(fake.calls, [])
+
+    def test_reader_refuses_conflicting_stored_and_effective_rights(self):
+        for field, value in (("create", 1), ("mask", 1), ("if_owner", 1), ("read", 0)):
+            for effective_only in (False, True):
+                with self.subTest(field=field, effective_only=effective_only):
+                    fake = FakeFrappe()
+                    provision.reconcile_reader(fake, apply=True)
+                    if effective_only:
+                        get_meta = fake.get_meta
+
+                        def drift(doctype, cached=False):
+                            meta = get_meta(doctype, cached=cached)
+                            if doctype == "Batch":
+                                meta.permissions[-1][field] = value
+                            return meta
+
+                        fake.get_meta = drift
+                    else:
+                        fake.rows["Custom DocPerm"][-1][field] = value
+                    with self.assertRaises(ValueError):
+                        provision.reconcile_reader(fake)
+
+    def test_reader_cli_rejects_creator_only_options_before_site_access(self):
+        for options in (("--target", TARGET), ("--before", "proposal.json"),
+                        ("--target", TARGET, "--before", "proposal.json")):
+            with self.subTest(options=options), patch.object(
+                sys, "argv", ["provision", "--site", "clinic.example", "--reader", *options]
+            ), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as exc:
+                provision.main()
+            self.assertEqual(exc.exception.code, 2)
+
+    def test_reader_cli_reports_metadata_and_commits_only_on_apply(self):
+        fake = FakeFrappe()
+        fake.__version__ = "16.54.0"
+        fake.init = fake.connect = fake.destroy = lambda **kwargs: None
+        modules = {"frappe": fake, "frappe.permissions": fake.permissions,
+                   "erpnext": SimpleNamespace(__version__="16.52.1")}
+        args = ["provision", "--site", "clinic.example", "--sites-path", str(Path(__file__).parent),
+                "--reader"]
+        with patch.dict(sys.modules, modules):
+            for options, expected in (([], "pending"), (["--apply"], "ready"), ([], "ready")):
+                with patch.object(sys, "argv", [*args, *options]), redirect_stdout(io.StringIO()) as out:
+                    self.assertEqual(provision.main(), 0)
+                self.assertEqual(json.loads(out.getvalue()),
+                                 {"site": "clinic.example", "status": expected, "role": READER,
+                                  "doctype": "Batch", "permission": "read"})
+        self.assertEqual(fake.cache_events, ["register", "commit", ("clear", {"doctype": "Batch"})])
 
     def test_exact_enrolled_target_read_only_proposal_and_verified_readback(self):
         fake = FakeFrappe()

@@ -35,7 +35,8 @@ from dataclasses import dataclass
 
 from clinic_ui.core import write_budgets
 from clinic_ui.core.policy import (
-    PHARMACY_BATCH_CREATOR_ROLE, SUPPORTED_ROLE_CODES, is_supplemental_only_role,
+    PHARMACY_BATCH_CREATOR_ROLE, PHARMACY_BATCH_READER_ROLE,
+    SUPPORTED_ROLE_CODES, is_supplemental_only_role,
 )
 from clinic_ui.core.text import is_valid_text
 
@@ -54,6 +55,12 @@ PHARMACY_BATCH_CREATOR_METADATA = {
     "two_factor_auth": 0,
     "home_page": None,
     "restrict_to_domain": None,
+}
+_PHARMACY_BATCH_GRANTS = {
+    PHARMACY_BATCH_CREATOR_ROLE: ("create", PHARMACY_BATCH_CREATOR_METADATA),
+    PHARMACY_BATCH_READER_ROLE: (
+        "read", {**PHARMACY_BATCH_CREATOR_METADATA, "role_name": PHARMACY_BATCH_READER_ROLE},
+    ),
 }
 # Review round 4: the installed User-roles child table is ``Has Role`` — the
 # ``User.roles`` field is a Table whose options are ``Has Role``, and every
@@ -415,9 +422,15 @@ def _has_foreign_role_references(frappe, role):
     return False
 
 
-def pharmacy_batch_creator_ready(frappe):
+def pharmacy_batch_grant(role):
+    """Return the reviewed permission and role metadata for a reserved Batch role."""
+    return _PHARMACY_BATCH_GRANTS[role]
+
+
+def pharmacy_batch_role_ready(frappe, role):
     """Validate reserved native metadata; raise on conflict, false if pending."""
-    role = PHARMACY_BATCH_CREATOR_ROLE
+    permission, metadata = pharmacy_batch_grant(role)
+    label = role.removeprefix("Clinic ")
     rights = batch_permission_rights(frappe)
     role_rows = frappe.get_all("Role", filters={"name": role}, fields=["*"])
     custom = frappe.get_all("Custom DocPerm", filters={"role": role}, fields=["*"])
@@ -430,33 +443,38 @@ def pharmacy_batch_creator_ready(frappe):
         or (not custom and assignments)
         or _has_foreign_role_references(frappe, role)
     ):
-        raise ValueError("Conflicting Pharmacy Batch Creator privileges")
+        raise ValueError(f"Conflicting {label} privileges")
     if role_rows:
         row = role_rows[0]
         if (
             row.get("name") != role
             or any((row.get(key) if value is not None else row.get(key) or None) != value
-                   for key, value in PHARMACY_BATCH_CREATOR_METADATA.items())
+                   for key, value in metadata.items())
             or any(row.get(field.get("fieldname")) for field in frappe.get_meta("Role", cached=False).fields
                    if field.get("is_custom_field"))
         ):
-            raise ValueError("Conflicting Pharmacy Batch Creator Role metadata")
-    if not custom:
-        return False
-    expected = (role, 0, 0, ("create",))
-    if (
+            raise ValueError(f"Conflicting {label} Role metadata")
+    expected = (role, 0, 0, (permission,))
+    if custom and (
         not role_rows or custom[0].get("parent") != "Batch"
+        or custom[0].get("parenttype", "DocType") != "DocType"
+        or custom[0].get("parentfield", "permissions") != "permissions"
         or batch_permission_signature(custom[0], rights) != expected
         or any(custom[0].get(field.get("fieldname"))
                for field in frappe.get_meta("Custom DocPerm", cached=False).fields
                if field.get("is_custom_field"))
     ):
-        raise ValueError("Conflicting Pharmacy Batch Creator permissions")
+        raise ValueError(f"Conflicting {label} permissions")
     native_rows = frappe.get_meta("Batch", cached=False).permissions
     if [batch_permission_signature(row, rights) for row in native_rows
-            if row.get("role") == role] != [expected]:
-        raise ValueError("Pharmacy Batch Creator is not effective as configured")
-    return True
+            if row.get("role") == role] != ([expected] if custom else []):
+        raise ValueError(f"{label} is not effective as configured")
+    return bool(custom)
+
+
+def pharmacy_batch_creator_ready(frappe):
+    """Validate the reserved Creator role and its exact Batch Create grant."""
+    return pharmacy_batch_role_ready(frappe, PHARMACY_BATCH_CREATOR_ROLE)
 
 
 # -- strict request bodies -------------------------------------------------
