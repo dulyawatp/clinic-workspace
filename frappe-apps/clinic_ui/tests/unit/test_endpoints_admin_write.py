@@ -806,15 +806,15 @@ class EditMasterTests(unittest.TestCase):
                 self.assertEqual(payload, {"code": "VALIDATION"})
                 self.assertEqual(fake.admin_fence_calls, [])
 
-    def test_an_exhausted_master_budget_is_refused_before_the_fence(self):
+    def test_master_operation_succeeds_after_former_budget(self):
         fake = gateway()
         for index in range(15):
             committed_master(fake, f"admin-master-key-{index:04d}-01")
 
         payload = admin_write.edit_master(fake, master_body(), CSRF)
 
-        self.assertEqual(payload, {"code": "WRITE_LOCKED"})
-        self.assertEqual(fake.admin_fence_calls, [])
+        self.assertEqual(payload["status"], "created")
+        self.assertEqual(len(fake.admin_fence_calls), 1)
 
     def test_native_create_authority_is_required_for_the_variant(self):
         fake = gateway()

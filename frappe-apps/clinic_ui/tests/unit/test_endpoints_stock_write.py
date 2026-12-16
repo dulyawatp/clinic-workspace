@@ -321,15 +321,15 @@ class ReceiveTests(unittest.TestCase):
             stock_write.receive(fake, receive_body(), CSRF)
         self.assertEqual(fake.stock_fence_calls, [])
 
-    def test_an_exhausted_budget_is_refused_before_the_fence(self):
+    def test_receive_succeeds_after_former_budget(self):
         fake = gateway()
         committed(fake, "stock_receive", "stock-receive-key-0000")
 
         payload = stock_write.receive(fake, receive_body(), CSRF)
 
-        self.assertEqual(payload, {"code": "WRITE_LOCKED"})
-        self.assertEqual(fake.stock_fence_calls, [])
-        self.assertEqual(fake.stock_receipt_calls, [])
+        self.assertEqual(payload["status"], "received")
+        self.assertEqual(len(fake.stock_fence_calls), 1)
+        self.assertEqual(len(fake.stock_receipt_calls), 1)
 
 
 class TransferTests(unittest.TestCase):

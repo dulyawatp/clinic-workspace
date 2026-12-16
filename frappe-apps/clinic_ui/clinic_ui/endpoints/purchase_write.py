@@ -11,9 +11,9 @@ The family now spans two lanes:
   the line-facing values the client never sends (``item_name`` and the default
   warehouse) during its own insert lifecycle. ``view`` and ``drafts`` are its
   bounded, permission-aware read/discovery surface for an unknown outcome;
-- the **fenced submit/receipt lane** is unchanged and stays closed: submit and
+- the **fenced submit/receipt lane** stays closed: submit and
   the PO-referenced receipt still need the pinned boundary, the deployment
-  marker, a ready fence store, the durable budget, the shared fence and the
+  marker, a ready fence store, the shared fence and the
   one-shot acknowledgement. An unresolved ledger entry keeps both surfaces
   disabled and blocks every fenced operation on the site.
 
@@ -32,8 +32,7 @@ like the stock family:
 4. every pre-fence refusal with a named line: unknown supplier/item/warehouse,
    a line without item/quantity/unit/rate, an empty itemization, a submit target
    that is not a draft, a receipt against an unknown or non-submitted purchase
-   order, over-receipt against the pending quantity, the batch rules and the
-   durable budget,
+   order, over-receipt against the pending quantity and the batch rules,
 5. the pre-fence Stock Ledger / Bin baseline used by the delta re-read,
 6. the persistent site-wide fence, then the same decisions again against
    current rows,
@@ -149,22 +148,6 @@ def _latch_or_raise(gateway, actor, kind, operation_key, reason):
             return
         except Exception as exc:
             raise ManualInvestigationRequired(reason) from exc
-
-
-def _budget_remaining(gateway, kind):
-    """Durable budget from committed receipts; an over-full page is exhausted."""
-
-    limit = purchase_contract.budget(kind)
-    try:
-        records = gateway.list_committed_purchase_receipts(limit, kind=kind)
-    except purchase_contract.PurchaseBudgetExhausted:
-        return False
-    return len(records) < limit
-
-
-def _require_budget(gateway, kind):
-    if not _budget_remaining(gateway, kind):
-        raise purchase_contract.PurchaseBudgetExhausted()
 
 
 def _shared_gate(gateway, csrf_token, allowed_codes):
@@ -540,14 +523,12 @@ def _perform(
             operation_key=payload["operation_key"],
             fields=_digest_fields(payload),
         )
-        budget_ok = _budget_remaining(gateway, kind)
-        if budget_ok:
-            baseline = gateway.native_purchase_baseline(
-                kind,
-                _baseline_warehouses(payload),
-                _baseline_item(payload),
-                payload.get("purchase_order"),
-            )
+        baseline = gateway.native_purchase_baseline(
+            kind,
+            _baseline_warehouses(payload),
+            _baseline_item(payload),
+            payload.get("purchase_order"),
+        )
     except purchase_contract.PurchaseContractError:
         return _respond_error(gateway, HTTP_UNPROCESSABLE, VALIDATION_CODE)
     except (
@@ -556,8 +537,6 @@ def _perform(
         patient_write.WriteLocked,
     ):
         return _locked_response(gateway)
-    if not budget_ok:
-        return _locked_response(gateway)
 
     reference = None
     try:
@@ -565,7 +544,6 @@ def _perform(
             actor, kind, payload["operation_key"], digest
         ) as claim:
             try:
-                _require_budget(gateway, kind)
                 gateway.reset_native_read_snapshot()
                 fence_settings, fence_view, fence_role = _shared_gate(
                     gateway, csrf_token, allowed_codes

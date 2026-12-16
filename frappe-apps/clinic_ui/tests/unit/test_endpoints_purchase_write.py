@@ -918,15 +918,15 @@ class GateTests(unittest.TestCase):
             )
         self.assertEqual(fake.purchase_fence_calls, [])
 
-    def test_an_exhausted_budget_is_refused_before_the_fence(self):
+    def test_receipt_succeeds_after_former_budget(self):
         fake = gateway()
         committed(fake, "purchase_receipt", "purchase-write-key-0000")
 
         payload = purchase_write.receive(fake, receipt_body(), CSRF)
 
-        self.assertEqual(payload, {"code": "WRITE_LOCKED"})
-        self.assertEqual(fake.purchase_fence_calls, [])
-        self.assertEqual(fake.purchase_receipt_calls, [])
+        self.assertEqual(payload["status"], "received")
+        self.assertEqual(len(fake.purchase_fence_calls), 1)
+        self.assertEqual(len(fake.purchase_receipt_calls), 1)
 
     def test_a_committed_receipt_does_not_block_the_draft_lane(self):
         fake = gateway()
@@ -937,15 +937,13 @@ class GateTests(unittest.TestCase):
         self.assertEqual(payload["status"], "created")
         self.assertEqual(fake.purchase_receipt_list_calls, [])
 
-    def test_the_fenced_receipt_still_has_its_own_budget(self):
+    def test_submit_succeeds_after_former_budget(self):
         fake = gateway()
-        committed(fake, "purchase_receipt", "purchase-write-key-0000")
+        committed(fake, "purchase_order_submit", "purchase-write-key-0000")
 
-        self.assertEqual(
-            purchase_write.receive(fake, receipt_body(), CSRF),
-            {"code": "WRITE_LOCKED"},
-        )
-        self.assertEqual(fake.purchase_fence_calls, [])
+        payload = purchase_write.submit_po(fake, submit_body(), CSRF)
+        self.assertEqual(payload["status"], "submitted")
+        self.assertEqual(len(fake.purchase_fence_calls), 1)
 
 
 class FenceAndUncertaintyTests(unittest.TestCase):

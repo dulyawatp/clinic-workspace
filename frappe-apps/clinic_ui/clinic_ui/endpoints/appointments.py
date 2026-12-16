@@ -30,7 +30,7 @@ from dataclasses import dataclass
 from datetime import datetime
 
 from clinic_ui.core import (
-    appointment_contract, appointment_write, dto, patient_alias, patient_write,
+    appointment_contract, appointment_write, dto, patient_alias, patient_write, write_fence,
 )
 from clinic_ui.core.policy import APPOINTMENT_ROLE_CODES
 from clinic_ui.core.text import is_valid_text
@@ -44,7 +44,7 @@ OPEN_STATUSES = frozenset({"Open", "Confirmed"})
 RESCHEDULE_STATUSES = frozenset({"Scheduled", "Open", "Confirmed"})
 # Read-only enumeration cap for the historical ledger. It is not a write budget:
 # the converted lane never consumes or checks one.
-MAX_BOOK_RECEIPTS = appointment_write.budget("book")
+MAX_BOOK_RECEIPTS = write_fence.MAX_RECEIPT_ENUMERATION
 # Hard bound on the permission-aware native discovery page.
 MAX_NATIVE_APPOINTMENTS = 200
 

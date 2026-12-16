@@ -13,7 +13,7 @@
    a missing, foreign or expired batch, insufficient stock at the source
    warehouse (the installed ``Insufficient Stock`` / ``Insufficient Stock for
    Batch`` titles), a missing or equal target warehouse, over-receipt against a
-   referenced purchase order and the durable budget,
+   referenced purchase order,
 5. the pre-fence Stock Ledger / Bin baseline used by the delta re-read,
 6. the persistent site-wide fence, then the same decisions again against
    current rows,
@@ -143,22 +143,6 @@ def _latch_or_raise(gateway, actor, kind, operation_key, reason):
             return
         except Exception as exc:
             raise ManualInvestigationRequired(reason) from exc
-
-
-def _budget_remaining(gateway, kind):
-    """Durable budget from committed receipts; an over-full page is exhausted."""
-
-    limit = stock_contract.budget(kind)
-    try:
-        records = gateway.list_committed_stock_receipts(limit, kind=kind)
-    except stock_contract.StockBudgetExhausted:
-        return False
-    return len(records) < limit
-
-
-def _require_budget(gateway, kind):
-    if not _budget_remaining(gateway, kind):
-        raise stock_contract.StockBudgetExhausted()
 
 
 def _shared_gate(gateway, csrf_token, allowed_codes):
@@ -300,7 +284,7 @@ def _finish_fence(gateway, claim, payload, reference):
     native write; the escape leaves the native transaction's state no longer
     established.
 
-    The named handlers (ineligible target, exhausted budget, locked,
+    The named handlers (ineligible target, locked,
     conflicting, unavailable, uncertain, unsafe side effect) mark nothing: they
     attempt the same rollback and re-raise, so their key stays ``DISPATCHED``
     unless its terminal append had already persisted ``COMMITTED`` before the
@@ -391,11 +375,9 @@ def _perform(
             operation_key=payload["operation_key"],
             fields=_digest_fields(payload),
         )
-        budget_ok = _budget_remaining(gateway, kind)
-        if budget_ok:
-            baseline = gateway.native_stock_baseline(
-                kind, tuple(expected_effects["bins"]), payload["item_code"]
-            )
+        baseline = gateway.native_stock_baseline(
+            kind, tuple(expected_effects["bins"]), payload["item_code"]
+        )
     except stock_contract.StockContractError:
         return _respond_error(gateway, HTTP_UNPROCESSABLE, VALIDATION_CODE)
     except (
@@ -404,8 +386,6 @@ def _perform(
         patient_write.WriteLocked,
     ):
         return _locked_response(gateway)
-    if not budget_ok:
-        return _locked_response(gateway)
 
     receipt = None
     try:
@@ -413,7 +393,6 @@ def _perform(
             actor, kind, payload["operation_key"], digest
         ) as claim:
             try:
-                _require_budget(gateway, kind)
                 gateway.reset_native_read_snapshot()
                 fence_settings, fence_view, fence_role = _shared_gate(
                     gateway, csrf_token, allowed_codes

@@ -297,6 +297,20 @@ class BookedAppointmentDiscoveryTests(unittest.TestCase):
                 FakeAppointmentReceipt("book", actor, key, receipt)
             )
 
+    def test_discovery_includes_third_booking(self):
+        fake = gateway(current_session=session_view(user=ACTOR, roles=("Clinic Reception",)))
+        entries = []
+        for i in range(3):
+            key = f"appointment-book-key-{i:04d}"
+            native = f"NATIVE-APPT-{i + 3}"
+            entries.append((key, native, build_alias(SECRET.encode(), SITE, ACTOR, key)))
+            fake.appointment_view_detail[native] = {
+                "patient": "PAT-1", "appointment_date": "2026-11-21",
+                "appointment_time": "11:00:00", "status": "Open",
+            }
+        self.receipts(fake, ACTOR, entries)
+        self.assertEqual(len(appointments_endpoint.synthetic_appointments(fake)["items"]), 5)
+
     def test_list_adds_newly_booked_rows_without_native_ids(self):
         fake = gateway(
             current_session=session_view(user=ACTOR, roles=("Clinic Reception",))
@@ -316,7 +330,10 @@ class BookedAppointmentDiscoveryTests(unittest.TestCase):
         )
         self.assertNotIn("NATIVE-APPT-3", repr(payload))
         self.assertNotIn("PAT-1", repr(payload))
-        self.assertEqual(fake.appointment_receipt_calls, [(2, "book", None)])
+        self.assertEqual(
+            fake.appointment_receipt_calls,
+            [(appointments_endpoint.MAX_BOOK_RECEIPTS, "book", None)],
+        )
 
     def test_ambiguous_or_malformed_receipts_fail_the_whole_list(self):
         from clinic_ui.core import appointment_write
@@ -418,9 +435,8 @@ class BookedAppointmentDiscoveryTests(unittest.TestCase):
 
     def test_an_over_full_discovery_page_denies(self):
         fake = gateway()
-        for index, key in enumerate(
-            (BOOK_KEY, OTHER_KEY, "appt-book-key-0003-012345")
-        ):
+        for index in range(appointments_endpoint.MAX_BOOK_RECEIPTS + 1):
+            key = f"appt-book-key-{index:04d}-012345"
             alias = build_alias(SECRET.encode(), SITE, ACTOR, key)
             fake.appointment_receipt_records.append(
                 FakeAppointmentReceipt(

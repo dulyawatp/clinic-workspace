@@ -23,7 +23,7 @@ them the order is still fixed and test-asserted:
 4. every pre-fence refusal with a named line: the assignable-role boundary
    (System Manager / Healthcare Administrator may never be assigned), missing
    installed roles, duplicate practitioner/master identifiers, an unknown
-   master variant and an exhausted budget,
+   master variant,
 5. the persistent site-wide fence, then the same decisions again against
    current rows,
 6. one native mutation (one master row with its bundled price/account child)
@@ -134,22 +134,6 @@ def _latch_or_raise(gateway, actor, kind, operation_key, reason):
             return
         except Exception as exc:
             raise ManualInvestigationRequired(reason) from exc
-
-
-def _budget_remaining(gateway, kind):
-    """Durable budget from committed receipts; an over-full page is exhausted."""
-
-    limit = admin_contract.budget(kind)
-    try:
-        records = gateway.list_committed_admin_receipts(limit, kind=kind)
-    except admin_contract.AdminBudgetExhausted:
-        return False
-    return len(records) < limit
-
-
-def _require_budget(gateway, kind):
-    if not _budget_remaining(gateway, kind):
-        raise admin_contract.AdminBudgetExhausted()
 
 
 def _shared_gate(gateway, csrf_token):
@@ -447,7 +431,6 @@ def edit_master(gateway, body, csrf_token=None):
             operation_key=payload["operation_key"],
             fields=_master_digest_fields(payload),
         )
-        budget_ok = _budget_remaining(gateway, kind)
     except admin_contract.AdminContractError:
         return _respond_error(gateway, HTTP_UNPROCESSABLE, VALIDATION_CODE)
     except (
@@ -455,8 +438,6 @@ def edit_master(gateway, body, csrf_token=None):
         patient_write.WriteUncertain,
         patient_write.WriteLocked,
     ):
-        return _locked_response(gateway)
-    if not budget_ok:
         return _locked_response(gateway)
 
     name = None
@@ -466,7 +447,6 @@ def edit_master(gateway, body, csrf_token=None):
             actor, kind, payload["operation_key"], digest
         ) as claim:
             try:
-                _require_budget(gateway, kind)
                 gateway.reset_native_read_snapshot()
                 fence_settings, fence_view, fence_role = _shared_gate(
                     gateway, csrf_token
