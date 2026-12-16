@@ -11888,6 +11888,10 @@ class Gateway(OwnerAssignmentGatewayMixin):
 
     def owner_role_choices(self, role_map, create=False, *, effective_edit=False):
         """Return explicitly approved staff roles, or None on any drift."""
+        from clinic_ui.core.owner_clinic_role_assignment import PROTECTED_ROLE_NAMES
+        from clinic_ui.runtime.staff_access import (
+            REC_HEALTHCARE_ADMINISTRATOR, rec_healthcare_administrator_assignable,
+        )
         from clinic_ui.runtime.staff_creation_freshness import staff_role_catalog_impersonation_safe
 
         try:
@@ -11902,6 +11906,12 @@ class Gateway(OwnerAssignmentGatewayMixin):
             allowed_codes = {"REC", "CAS", "PHA"} if create or effective_edit else {"REC", "CAS"}
             if not isinstance(mapping, dict) or not mapping or not set(mapping) <= allowed_codes:
                 return None
+            generic = create or effective_edit
+            blocked = {"all", "guest", "desk user", "healthcare administrator"}
+            if generic:
+                blocked.update({"system manager", "administrator", "workspace manager", "stock manager"})
+            if create:
+                blocked.update(role.casefold() for role in PROTECTED_ROLE_NAMES)
             # Check assignable lanes before skipping the dedicated CAS entry.
             if (create or effective_edit) and "PHA" in mapping and any(
                 isinstance(role, str) and role.casefold() == "stock manager"
@@ -11932,18 +11942,23 @@ class Gateway(OwnerAssignmentGatewayMixin):
                     if create and role in ("Accounts User", "Clinic Cashier"):
                         continue
                     pha_stock_manager = create and code == "PHA" and role == "Stock Manager"
+                    rec_healthcare_admin = (
+                        generic and code == "REC" and role == REC_HEALTHCARE_ADMINISTRATOR
+                        and rec_healthcare_administrator_assignable(self, role_map)
+                    )
                     if (
                         not isinstance(role, str) or not is_valid_text(role, 140)
                         or role != role.strip()
                         or role not in role_map.get(code, ())
-                        or (create and any(role in roles for other, roles in role_map.items() if other != code))
-                        or (pha_stock_manager and sum(
-                            name.casefold() == role.casefold()
-                            for mapped in role_map.values() for name in mapped
-                        ) != 1)
+                        or (create and any(
+                            sum(isinstance(name, str) and name.casefold() == role.casefold()
+                                for names in catalog.values() if isinstance(names, (tuple, list))
+                                for name in names) != 1
+                            for catalog in (mapping, role_map)
+                        ))
                         or role in names
-                        or role.casefold() in ("all", "guest", "desk user", "healthcare administrator")
-                        or (not pha_stock_manager and any(
+                        or (role.casefold() in blocked and not (pha_stock_manager or rec_healthcare_admin))
+                        or (not generic and any(
                             word in role.casefold() for word in ("admin", "manager", "system")
                         ))
                     ):
@@ -12297,6 +12312,8 @@ class Gateway(OwnerAssignmentGatewayMixin):
                 if not linked_writer_current():
                     self.deny()
             else:
+                if strict_roles is None:
+                    self.refresh_site_config()
                 require_authority()
             if self.frappe.db._conn is not connection:
                 self.deny()
@@ -12433,9 +12450,12 @@ class Gateway(OwnerAssignmentGatewayMixin):
                 raise ValueError("direct User permission denied")
         return doc
 
-    def owner_role_target(self, user, actor, role_map, lock=False):
+    def owner_role_target(self, user, actor, role_map, lock=False, *, effective_edit=False):
         """Resolve eligible User under native read and write authority."""
         from clinic_ui.core.owner_clinic_role_assignment import PROTECTED_ROLE_NAMES
+        from clinic_ui.runtime.staff_access import (
+            REC_HEALTHCARE_ADMINISTRATOR, eligible_role, rec_healthcare_administrator_assignable,
+        )
 
         doc = self._staff_role_document(user, actor, lock=lock)
         roles = [row.role for row in doc.roles]
@@ -12445,12 +12465,28 @@ class Gateway(OwnerAssignmentGatewayMixin):
             # Frappe inserts its own provider for regular users. Only linked
             # external providers make this account ineligible for this editor.
             or any(row.provider != "frappe" for row in doc.social_logins or ())
-            or doc.user_emails or doc.user_image or doc.banner_image
+            or doc.user_emails or (not effective_edit and (doc.user_image or doc.banner_image))
             or any(not isinstance(role, str) or not role for role in roles)
             or len(set(roles)) != len(roles)
-            or set(roles).intersection(PROTECTED_ROLE_NAMES)
-            or any(any(word in role.casefold() for word in ("admin", "manager")) for role in roles)
             or any(set(roles).intersection(role_map.get(code, ())) for code in ("MGR", "ADM"))
+        ):
+            raise ValueError("protected user")
+        if effective_edit:
+            protected = {role.casefold() for role in PROTECTED_ROLE_NAMES | {"Workspace Manager", "Stock Manager"}}
+            mapped = tuple(role for names in role_map.values() for role in names)
+            for role in roles:
+                folded = role.casefold()
+                if role == REC_HEALTHCARE_ADMINISTRATOR:
+                    if rec_healthcare_administrator_assignable(self, role_map) and eligible_role(role):
+                        continue
+                if folded in protected or (
+                    any(word in folded for word in ("admin", "manager"))
+                    and (role not in mapped or sum(name.casefold() == folded for name in mapped) != 1
+                         or not eligible_role(role))
+                ):
+                    raise ValueError("protected user")
+        elif set(roles).intersection(PROTECTED_ROLE_NAMES) or any(
+            any(word in role.casefold() for word in ("admin", "manager")) for role in roles
         ):
             raise ValueError("protected user")
         if not self.owner_roles_keep_desk(roles):
@@ -12466,7 +12502,7 @@ class Gateway(OwnerAssignmentGatewayMixin):
         )
 
     def staff_role_edit_target(self, user, actor, role_map, *, lock=False):
-        doc, roles = self.owner_role_target(user, actor, role_map, lock=lock)
+        doc, roles = self.owner_role_target(user, actor, role_map, lock=lock, effective_edit=True)
         if not self.staff_role_edit_effects_safe(roles):
             raise ValueError("protected target role effects")
         return doc, roles

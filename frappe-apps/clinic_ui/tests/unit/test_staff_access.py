@@ -703,6 +703,79 @@ def test_generic_roles_reaches_exact_native_save_without_manager_or_create(enrol
     assert not any(call[1] == "create" for call in value.frappe.calls)
 
 
+def add_generic_rec_role(value, eligible, role):
+    for key in ("clinic_ui_production_role_map", "clinic_ui_owner_assignable_roles"):
+        value._site_config[key]["REC"].append(role)
+    eligible.append(role)
+    doc = {"name": role, "disabled": 0, "desk_access": 1, "is_custom": 0,
+           "restrict_to_domain": None, "owner": "Administrator"}
+    value.frappe.documents[("Role", role)] = doc
+    grant(value.frappe, "Role", "read", doc=role)
+    return doc
+
+
+@pytest.mark.parametrize("role", ["Healthcare Administrator", "Clinic System Manager Assistant"])
+@pytest.mark.parametrize("existing", [False, True])
+def test_generic_rec_edits_exact_roles_with_existing_picture_and_banner(enrolled_role_edit, role, existing):
+    value, eligible, events, body = enrolled_role_edit
+    add_generic_rec_role(value, eligible, role)
+    target = value.frappe.documents[("User", body["userId"])]
+    target.update(user_image="/private/files/photo.png", banner_image="/private/files/banner.png")
+    if existing:
+        target["roles"].append(SimpleNamespace(role=role))
+    options = owner_staff.role_options(value, body["userId"])
+    assert {row["role"]: row["clinicRole"] for row in options["choices"]} == {
+        "Clinic Reception": "REC", role: "REC",
+    }
+    assert options["roles"] == ([role] if existing else [])
+    body.update(expectedRoles=options["roles"], roles=[] if existing else [role])
+    result = owner_staff.update_roles(value, body, "csrf")
+    assert result["afterRoles"] == sorted(["Clinic Cashier"] + ([] if existing else [role]))
+    assert target["user_image"] == "/private/files/photo.png"
+    assert target["banner_image"] == "/private/files/banner.png"
+    assert events.index("save") < events.index("commit")
+
+
+@pytest.mark.parametrize("issue", [
+    "not assignable", "production alias", "assignable alias", "not REC", "field", "profile", "MGR",
+])
+def test_generic_rec_target_needs_exact_current_role_eligibility(enrolled_role_edit, issue):
+    value, eligible, events, body = enrolled_role_edit
+    role = "Healthcare Administrator"
+    add_generic_rec_role(value, eligible, role)
+    target = value.frappe.documents[("User", body["userId"])]
+    target["roles"].append(SimpleNamespace(role=role))
+    production = value._site_config["clinic_ui_production_role_map"]
+    assignable = value._site_config["clinic_ui_owner_assignable_roles"]
+    if issue == "not assignable":
+        assignable["REC"].remove(role)
+    elif issue == "production alias":
+        production["CAS"].append(role.lower())
+    elif issue == "assignable alias":
+        assignable["CAS"] = [role.lower()]
+    elif issue == "not REC":
+        for mapping in (production, assignable):
+            mapping["REC"].remove(role)
+            mapping.setdefault("CAS", []).append(role)
+    elif issue == "field":
+        value.frappe.meta["User"].access[("write", None)] = (0,)
+    elif issue == "profile":
+        target["role_profiles"] = [SimpleNamespace(role_profile="Managed Roles")]
+    else:
+        production["MGR"] = ["Clinic Supervisor"]
+        target["roles"].append(SimpleNamespace(role="Clinic Supervisor"))
+        value.frappe.documents[("Role", "Clinic Supervisor")] = {
+            "name": "Clinic Supervisor", "disabled": 0, "desk_access": 1,
+        }
+        grant(value.frappe, "Role", "read", doc="Clinic Supervisor")
+    body.update(expectedRoles=[role], roles=[])
+    with pytest.raises(PermissionError):
+        owner_staff.role_options(value, body["userId"])
+    with pytest.raises(PermissionError):
+        owner_staff.update_roles(value, body, "csrf")
+    assert "save" not in events and "commit" not in events
+
+
 def test_generic_checked_membership_options_advertises_contract(enrolled_role_edit):
     value, _, _, body = enrolled_role_edit
     options = owner_staff.role_options(value, body["userId"])
@@ -1935,7 +2008,10 @@ def test_reviewed_discovery_and_rpc_share_actor_rule_veto(reviewed_roles_rpc, mo
         assert store.writes == 0
 
 
-@pytest.mark.parametrize("drift", ["duplicate", "unrelated role", "user type", "actor", "connection", "unrelated field"])
+@pytest.mark.parametrize("drift", [
+    "duplicate", "unrelated role", "user type", "actor", "connection", "unrelated field",
+    "user_image", "banner_image", "role_profile_name",
+])
 def test_generic_roles_rolls_back_readback_drift_before_commit(enrolled_role_edit, drift, monkeypatch):
     value, _, events, body = enrolled_role_edit
     readback = value.owner_role_readback
@@ -1952,6 +2028,8 @@ def test_generic_roles_rolls_back_readback_drift_before_commit(enrolled_role_edi
             value.frappe.session.sid = "switched"
         elif drift == "unrelated field":
             doc.full_name = "Unexpected"
+        elif drift in ("user_image", "banner_image", "role_profile_name"):
+            setattr(doc, drift, "Unexpected")
         else:
             value.frappe.db._conn = object()
         return doc, roles
@@ -2392,6 +2470,7 @@ def native_create(delegated_create, stock_create_sources, monkeypatch):
     f.db.sql = lambda *args: []
     f.db.commit = lambda: calls.append("commit")
     f.db.rollback = lambda: calls.append("rollback")
+    monkeypatch.setattr(value, "refresh_site_config", lambda: None)
     grant(f, "User", "read", doc=user)
     get_doc = f.get_doc
 
@@ -2670,6 +2749,76 @@ def test_enrolled_direct_create_as_custom_actor(native_create, monkeypatch, cash
         "roles": ["Clinic Cashier" if cashier else "Clinic Reception"],
     }
     assert calls == [("native permission", "create"), "insert", "commit"]
+
+
+@pytest.mark.parametrize("role", ["Healthcare Administrator", "Clinic System Manager Assistant"])
+def test_generic_rec_create_uses_exact_role_catalog(native_create, monkeypatch, role):
+    value, body, calls, _ = native_create
+    enroll_create(value, monkeypatch)
+    f = value.frappe
+    catalog = sys.modules["frappe.core.doctype.user.user"]
+    eligible = catalog.get_all_roles()
+    f.db._conn.role_docs[role] = dict(add_generic_rec_role(value, eligible, role))
+    monkeypatch.setattr(catalog, "get_all_roles", lambda: list(eligible))
+    grant(f, "User", "create", doc=body["email"])
+    body["roles"] = [role]
+    options = owner_staff.create_options(value)["choices"]
+    assert {row["role"]: row["clinicRole"] for row in options} == {
+        "Clinic Reception": "REC", role: "REC",
+    }
+    assert owner_staff.create_staff(value, body, "csrf")["roles"] == [role]
+    assert calls == [("native permission", "create"), "insert", "commit"]
+
+
+@pytest.mark.parametrize("key, code", [
+    ("clinic_ui_production_role_map", "ADM"),
+    ("clinic_ui_owner_assignable_roles", "CAS"),
+])
+def test_generic_rec_create_blocks_role_alias_in_another_lane(native_create, monkeypatch, key, code):
+    value, body, calls, _ = native_create
+    enroll_create(value, monkeypatch)
+    grant(value.frappe, "User", "create", doc=body["email"])
+    value._site_config[key].setdefault(code, []).append("clinic reception")
+    with pytest.raises(PermissionError):
+        owner_staff.create_options(value)
+    with pytest.raises(PermissionError):
+        owner_staff.create_staff(value, body, "csrf")
+    assert calls == []
+
+
+@pytest.mark.parametrize("role", ["Clinic Reception", "Healthcare Administrator"])
+def test_generic_rec_create_rechecks_catalog_after_locked_evidence(native_create, monkeypatch, role):
+    value, body, calls, _ = native_create
+    enroll_create(value, monkeypatch)
+    f = value.frappe
+    if role == "Healthcare Administrator":
+        catalog = sys.modules["frappe.core.doctype.user.user"]
+        eligible = catalog.get_all_roles()
+        f.db._conn.role_docs[role] = dict(add_generic_rec_role(value, eligible, role))
+        monkeypatch.setattr(catalog, "get_all_roles", lambda: list(eligible))
+    grant(f, "User", "create", doc=body["email"])
+    body["roles"] = [role]
+    fresh = deepcopy(value._site_config)
+    fresh["clinic_ui_owner_assignable_roles"]["REC"].remove(role)
+    current = staff_creation_freshness.staff_creation_current
+    checked = []
+
+    def locked(*args):
+        allowed = current(*args)
+        if allowed:
+            checked.append("locked")
+        return allowed
+
+    def refresh():
+        checked.append("refresh")
+        value._site_config = fresh
+
+    monkeypatch.setattr(staff_creation_freshness, "staff_creation_current", locked)
+    monkeypatch.setattr(value, "refresh_site_config", refresh)
+    with pytest.raises(PermissionError):
+        owner_staff.create_staff(value, body, "csrf")
+    assert checked == ["locked", "refresh"]
+    assert calls == [("native permission", "create")]
 
 
 @pytest.fixture

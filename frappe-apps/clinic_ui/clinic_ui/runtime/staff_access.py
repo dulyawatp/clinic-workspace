@@ -20,6 +20,7 @@ CREATE_FIELDS = (
 )
 _CASHIER_ROLES = ("Clinic Cashier",)
 EXCLUSIVE_CREATE_ROLES = frozenset({"Stock Manager"})
+REC_HEALTHCARE_ADMINISTRATOR = "Healthcare Administrator"
 
 
 def safe_discovery_probe(gateway, probe):
@@ -150,6 +151,20 @@ def eligible_role(role):
         )
     except Exception:
         return False
+
+
+def rec_healthcare_administrator_assignable(gateway, role_map):
+    """The protected name is an exception only in one exact REC lane."""
+    assignable = gateway.setting("clinic_ui_owner_assignable_roles")
+    role = REC_HEALTHCARE_ADMINISTRATOR
+    return all(
+        isinstance(mapping, Mapping)
+        and all(isinstance(names, (tuple, list)) for names in mapping.values())
+        and role in mapping.get("REC", ())
+        and sum(isinstance(name, str) and name.casefold() == role.casefold()
+                for names in mapping.values() for name in names) == 1
+        for mapping in (assignable, role_map)
+    )
 
 
 def role_actor_allowed(gateway, view):
@@ -347,6 +362,8 @@ def role_edit_choices(gateway, role_map):
     reserved = PROTECTED_ROLE_NAMES | {"Accounts User", "Clinic Cashier"} | {
         definition["role"] for definition in REVIEWED_CATALOG.values() if definition
     }
+    if rec_healthcare_administrator_assignable(gateway, role_map):
+        reserved = reserved - {REC_HEALTHCARE_ADMINISTRATOR}
     reserved = {role.casefold() for role in reserved}
     mapped = [{role.casefold() for role in names} for names in role_map.values()]
     choices = tuple(
