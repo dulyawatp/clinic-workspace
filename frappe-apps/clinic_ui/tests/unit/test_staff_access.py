@@ -728,6 +728,7 @@ def test_mapped_choices_annotates_only_authorized_native_names_in_choice_order()
     {"REC": ["Front A", "front b"]},
     {"REC": ["Front A", "Front B", "Front B"]},
     {"REC": ["Front A", "Front B"], "NUR": ["Front B"]},
+    {"REC": ["Front A"], "XYZ": ["Front B"]},
 ])
 def test_mapped_choices_rejects_proposal_with_missing_or_duplicate_mapping(role_map):
     with pytest.raises(ValueError):
