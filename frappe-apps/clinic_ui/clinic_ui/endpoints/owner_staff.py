@@ -61,16 +61,29 @@ def _generic_create_choices(gateway, role_map):
     return choices
 
 
+def _mapped_choices(choices, role_map):
+    """Annotate authorized native choices without expanding or shrinking the proposal."""
+    rows = []
+    for name in choices:
+        codes = [code for code, mapped in role_map.items() for role in mapped if role == name]
+        if len(codes) != 1 or codes[0] not in SUPPORTED_ROLE_CODES:
+            raise ValueError("Choice requires one exact Clinic role mapping")
+        rows.append({"role": name, "label": name, "clinicRole": codes[0]})
+    return rows
+
+
 def create_options(gateway):
     _, role_map = _create_gate(gateway)
     choices = _generic_create_choices(gateway, role_map)
-    rows = []
-    for name in choices:
-        row = {"role": name, "label": name}
-        if name in staff_access.EXCLUSIVE_CREATE_ROLES:
+    try:
+        rows = _mapped_choices(choices, role_map)
+    except ValueError:
+        gateway.deny()
+    for row in rows:
+        if row["role"] in staff_access.EXCLUSIVE_CREATE_ROLES:
             row["exclusive"] = True
-        rows.append(row)
     return {"choices": rows}
+
 
 def create_staff(gateway, body, csrf):
     view, role_map = _create_gate(gateway, csrf, write=True)
@@ -175,14 +188,15 @@ def role_options(gateway, user_id):
     if not isinstance(user_id, str) or not user_id or len(user_id) > 140:
         return gateway.respond_write(422, {"code": "VALIDATION"})
     try:
-        doc, roles = gateway.staff_role_edit_target(user_id, view.user, settings.as_role_map())
+        role_map = settings.as_role_map()
+        doc, roles = gateway.staff_role_edit_target(user_id, view.user, role_map)
         choices = gateway.staff_role_edit_choices_for_target(doc, view.user, roles, choices)
         return {
             "userId": doc.name,
             "version": str(doc.modified),
             "editContract": "checked-membership-v1",
             "roles": sorted(set(roles).intersection(choices)),
-            "choices": [{"role": name, "label": name} for name in choices],
+            "choices": _mapped_choices(choices, role_map),
         }
     except Exception:
         gateway.deny()

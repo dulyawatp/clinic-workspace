@@ -709,6 +709,31 @@ def test_generic_checked_membership_options_advertises_contract(enrolled_role_ed
     assert options["editContract"] == "checked-membership-v1"
 
 
+def test_mapped_choices_annotates_only_authorized_native_names_in_choice_order():
+    rows = owner_staff._mapped_choices(
+        ("Front A", "Front B"), {"REC": ["Front A", "Front B", "Read only"]},
+    )
+    assert [row["role"] for row in rows] == ["Front A", "Front B"]
+    assert {row["clinicRole"] for row in rows} == {"REC"}
+    assert rows == [
+        {"role": "Front A", "label": "Front A", "clinicRole": "REC"},
+        {"role": "Front B", "label": "Front B", "clinicRole": "REC"},
+    ]
+    assert owner_staff._mapped_choices(
+        ("Front B", "Front A"), {"REC": ["Front A", "Front B", "Read only"]},
+    ) == rows[::-1]
+
+
+@pytest.mark.parametrize("role_map", [
+    {"REC": ["Front A", "front b"]},
+    {"REC": ["Front A", "Front B", "Front B"]},
+    {"REC": ["Front A", "Front B"], "NUR": ["Front B"]},
+])
+def test_mapped_choices_rejects_proposal_with_missing_or_duplicate_mapping(role_map):
+    with pytest.raises(ValueError):
+        owner_staff._mapped_choices(("Front A", "Front B"), role_map)
+
+
 @pytest.fixture
 def mixed_pharmacy_edit(enrolled_role_edit):
     value, eligible, events, body = enrolled_role_edit
@@ -732,7 +757,8 @@ def test_mixed_pharmacy_edit_discovers_and_saves_only_reception(mixed_pharmacy_e
     options = owner_staff.role_options(value, body["userId"])
     assert options == {
         "userId": body["userId"], "version": "target-v1", "editContract": "checked-membership-v1",
-        "roles": [], "choices": [{"role": "Clinic Reception", "label": "Clinic Reception"}],
+        "roles": [],
+        "choices": [{"role": "Clinic Reception", "label": "Clinic Reception", "clinicRole": "REC"}],
     }
     value._site_config["clinic_ui_production_role_map"]["PHA"].append("Clinic Pharmacy Assistant")
     body.update(version=options["version"], expectedRoles=options["roles"])
@@ -856,6 +882,7 @@ def test_generic_checked_membership_rejects_catalog_drift(checked_role_membershi
     option_reads = len(value.frappe.target_doc_reads)
     assert option_reads > 0
     assert options["roles"] == ([] if drift == "newly-editable" else [role])
+    assert {row["clinicRole"] for row in options["choices"]} == {"REC"}
     body["expectedRoles"] = options["roles"]
     assert target["modified"] == options["version"] == body["version"]
     if drift == "newly-editable":
@@ -882,6 +909,7 @@ def test_generic_checked_membership_preserves_hidden_roles(checked_role_membersh
     catalog.append(role)
     options = owner_staff.role_options(value, body["userId"])
     assert options["roles"] == [role]
+    assert {row["role"] for row in options["choices"]} == {"Clinic Reception", role}
     body["expectedRoles"] = options["roles"]
     if noop:
         body["roles"] = [role]
@@ -900,7 +928,9 @@ def test_generic_checked_membership_rechecks_catalog_before_save(checked_role_me
     value, events, body, target, catalog, role = checked_role_membership
     options = owner_staff.role_options(value, body["userId"])
     assert options["roles"] == body["expectedRoles"] == []
-    assert options["choices"] == [{"role": "Clinic Reception", "label": "Clinic Reception"}]
+    assert options["choices"] == [
+        {"role": "Clinic Reception", "label": "Clinic Reception", "clinicRole": "REC"},
+    ]
 
     def evidence(*args, **kwargs):
         assignable = value._site_config["clinic_ui_owner_assignable_roles"]
@@ -961,7 +991,8 @@ def test_generic_role_options_trial_additions_independently(enrolled_role_edit, 
 
     f.has_permission = check
     assert owner_staff.role_options(value, target)["choices"] == [
-        {"role": accepted, "label": accepted}, {"role": alternate, "label": alternate},
+        {"role": accepted, "label": accepted, "clinicRole": "REC"},
+        {"role": alternate, "label": alternate, "clinicRole": "REC"},
     ]
     assert {
         frozenset(("Clinic Cashier", choice)) for choice in (accepted, alternate, rejected)
@@ -2248,7 +2279,7 @@ def test_directory_only_mask_denies_list_with_inherited_child_read(enrolled_crea
 def test_enrolled_create_options_filter_native_catalog_and_keep_cashier_separate(enrolled_create):
     value, eligible = enrolled_create
     assert owner_staff.create_options(value) == {
-        "choices": [{"role": "Clinic Reception", "label": "Clinic Reception"}],
+        "choices": [{"role": "Clinic Reception", "label": "Clinic Reception", "clinicRole": "REC"}],
     }
     assert owner_staff.cashier_create_options(value) == {
         "choices": [{"role": "Clinic Cashier", "label": "Clinic Cashier"}],
@@ -2691,10 +2722,9 @@ def test_generic_creation_keeps_reviewed_role_without_bundling_batch_creator(
         rows = owner_staff.create_options(value)["choices"]
         choices = {row["role"] for row in rows}
         for row in rows:
-            expected = {"role": row["role"], "label": row["role"]}
+            expected = {"role": row["role"], "label": row["role"], "clinicRole": "REC"}
             if row["role"] == "Stock Manager":
-                expected["exclusive"] = True
-                assert row.get("exclusive") is True
+                expected.update(clinicRole="PHA", exclusive=True)
             assert row == expected
         assert role in choices
         assert "Clinic Pharmacy Batch Creator" not in choices
@@ -2930,7 +2960,7 @@ def test_enrolled_create_duplicate_rolls_back_without_retry(native_create, monke
 
 @pytest.mark.parametrize("roles", [
     ["Clinic Reception", "Clinic Reception"], ["Unreviewed Custom Role"],
-    ["Clinic Reception", "System Manager"], ["Clinic Cashier"], ["Accounts User"],
+    ["Clinic Reception", "System Manager"], ["Clinic Cashier"], ["Accounts User"], ["REC"],
 ])
 def test_enrolled_direct_generic_create_never_inserts_unapproved_grants(native_create, monkeypatch, roles):
     value, body, calls, _ = native_create
