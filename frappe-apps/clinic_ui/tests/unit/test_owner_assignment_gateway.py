@@ -386,6 +386,7 @@ class AssignmentGateway(OwnerAssignmentGatewayMixin):
         )
         return {
             "database_facts_match": self.database_facts_match and site_catalog == self.database_catalog,
+            "catalog": {key: (value["role"],) for key, value in site_catalog.items()},
         }
 
     def owner_assignment_native_policy_attested(self, database_facts, *, actor, target):
@@ -606,6 +607,38 @@ class AssignmentGatewayTests(unittest.TestCase):
         self.assertEqual(entry["state"], "pending")
         self.assertTrue(record.expires_at > self.gateway.now)
 
+    def test_pharmacy_release_binds_full_catalog_but_applies_only_selected_grants(self):
+        pharmacy = {
+            "PHA_PURCHASING": ("Clinic Pharmacy Purchasing",),
+            "PHA_BATCH_CREATOR": ("Clinic Pharmacy Batch Creator",),
+        }
+        catalog = OPTED_IN_CATALOG | pharmacy
+        definitions = assignment.site_catalog_definition()
+        config = {key: definitions[key] for key in catalog}
+        for additions in (["PHA_PURCHASING"], ["PHA_BATCH_CREATOR"], sorted(pharmacy)):
+            with self.subTest(additions=additions):
+                self.setUp()
+                self.gateway.catalog = catalog
+                self.gateway.directory_ready = True
+                self.gateway.database_catalog = config
+                self.gateway.settings["clinic_ui_owner_role_assignment_catalog"] = config
+                self.gateway.roles = ["Stock Manager"]
+                self.gateway.doc.roles = [RoleRow("Stock Manager")]
+                with patch("clinic_ui.runtime.owner_assignment_gateway.eligible_role", return_value=True):
+                    self.assertTrue(self.gateway.owner_assignment_catalog_deployment_ready(catalog))
+                    self.assertFalse(self.gateway.owner_assignment_catalog_deployment_ready(
+                        OPTED_IN_CATALOG | {"PHA_PURCHASING": pharmacy["PHA_PURCHASING"]},
+                    ))
+                review_id = self.issue(catalog=catalog, roles=self.gateway.roles)
+                receipt = self.receipt(review_id)
+                self.assertEqual(receipt["catalog"], catalog)
+                self.assertEqual(set(receipt["allowedKeys"]), set(pharmacy))
+                result = self.save(review_id, additions=additions)
+                expected = {pharmacy[key][0] for key in additions}
+                self.assertEqual(set(result["added"]), expected)
+                self.assertEqual(set(result["afterRoles"]), {"Stock Manager"} | expected)
+                self.assertEqual(self.gateway.store.claims, 1)
+
     def test_issue_binds_reception_scope_and_keeps_full_catalog(self):
         self.opt_in()
         self.gateway.roles = ["Healthcare Administrator", "Clinic Reception Patient Reader"]
@@ -787,6 +820,14 @@ class AssignmentGatewayTests(unittest.TestCase):
                 self.assertEqual(set(result["afterRoles"]), {"Healthcare Administrator", role})
                 self.assertEqual(self.gateway.store.claims, 1)
                 self.assertIs(self.gateway.freshness_calls[0][-1], OPTED_IN_CONFIG)
+
+    def test_confirmation_refuses_different_locked_release_before_claim(self):
+        review_id = self.issue()
+        self.gateway.database_catalog = OPTED_IN_CONFIG
+        self.gateway.settings["clinic_ui_owner_role_assignment_catalog"] = OPTED_IN_CONFIG
+        self.assertEqual(self.save(review_id), (409, {"code": "STALE_REVIEW"}))
+        self.assertEqual(self.gateway.store.claims, 0)
+        self.assertEqual(self.gateway.doc.save_calls, [])
 
     def test_confirmation_rechecks_current_site_setting_not_resolved_choices(self):
         review_id = self.issue()

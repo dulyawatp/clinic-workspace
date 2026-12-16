@@ -50,10 +50,16 @@ _IDENTIFIER = re.compile(r"^[A-Za-z][A-Za-z0-9 _]*$")
 
 
 def assignment_target_matches(actor, target, roles, site_catalog):
-    """Check direct roles only; gateway separately checks live REC mapping."""
+    """Check direct roles only; gateway separately checks live workspace mappings."""
     if not any(isinstance(role, str) and role.casefold() == REC_HEALTHCARE_ADMINISTRATOR.casefold()
                for role in roles):
-        return assignment.target_eligible(actor, target, roles)
+        return assignment.target_eligible(actor, target, roles) and (
+            not isinstance(site_catalog, Mapping) or set(site_catalog) != assignment.PHARMACY_RELEASE_KEYS
+            or (
+                assignment.release_catalog_matches(site_catalog)
+                and bool(assignment.assignment_allowed_keys(roles, site_catalog))
+            )
+        )
     return (
         REC_HEALTHCARE_ADMINISTRATOR in roles
         and isinstance(actor, str) and bool(actor)

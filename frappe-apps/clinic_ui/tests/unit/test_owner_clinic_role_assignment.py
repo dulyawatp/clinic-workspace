@@ -5,6 +5,7 @@ from unittest.mock import Mock
 from pathlib import Path
 
 from clinic_ui.core import owner_clinic_role_assignment as assignment
+from clinic_ui.core import policy
 from clinic_ui.runtime.frappe_gateway import Gateway
 
 
@@ -36,6 +37,29 @@ class OwnerClinicRoleAssignmentTest(unittest.TestCase):
         "permlevel": 0,
         "permissions": {"Patient": {"create": True}},
     }
+    pharmacy_batch = {
+        "role": "Clinic Pharmacy Batch Creator",
+        "desk_access": 0,
+        "permlevel": 0,
+        "permissions": {"Batch": {"create": True}},
+    }
+    pharmacy_purchasing = {
+        "role": "Clinic Pharmacy Purchasing",
+        "desk_access": 0,
+        "permlevel": 0,
+        "permissions": {
+            doctype: {"read": True, "create": True, "write": True, "submit": True}
+            for doctype in ("Purchase Order", "Purchase Invoice", "Payment Entry")
+        },
+    }
+
+    def _pharmacy_catalog(self):
+        return dict(
+            assignment.release_catalog_definition(),
+            REC_PATIENT_CREATOR=self.creator,
+            PHA_BATCH_CREATOR=self.pharmacy_batch,
+            PHA_PURCHASING=self.pharmacy_purchasing,
+        )
 
     def setUp(self):
         self.site = {
@@ -98,7 +122,7 @@ class OwnerClinicRoleAssignmentTest(unittest.TestCase):
             dict(legacy, REC_PATIENT_CREATOR=self.creator),
         )
 
-    def test_exact_catalog_match_accepts_only_the_two_releases(self):
+    def test_exact_catalog_match_accepts_legacy_and_reception_releases(self):
         legacy = assignment.release_catalog_definition()
         reception = dict(legacy, REC_PATIENT_CREATOR=self.creator)
         self.assertTrue(assignment.release_catalog_matches(legacy))
@@ -118,6 +142,97 @@ class OwnerClinicRoleAssignmentTest(unittest.TestCase):
         ):
             with self.subTest(catalog=catalog):
                 self.assertFalse(assignment.release_catalog_matches(catalog))
+
+    def test_pharmacy_release_opts_in_to_both_exact_definitions(self):
+        pharmacy = self._pharmacy_catalog()
+        self.assertTrue(assignment.release_catalog_matches(pharmacy))
+        self.assertEqual(
+            assignment.release_catalog_definition(include_creator=True, include_pharmacy=True),
+            pharmacy,
+        )
+        legacy = frozenset({"CLINICAL_MASTER_MAINTAINER", "REC_PATIENT_READER"})
+        reception = legacy | {"REC_PATIENT_CREATOR"}
+        supplements = frozenset({"PHA_BATCH_CREATOR", "PHA_PURCHASING"})
+        self.assertEqual(assignment.PHARMACY_SUPPLEMENT_KEYS, supplements)
+        self.assertEqual(assignment.PHARMACY_RELEASE_KEYS, reception | supplements)
+        self.assertEqual(assignment.RELEASE_KEY_SETS, (legacy, reception, reception | supplements))
+        with self.assertRaises(ValueError):
+            assignment.release_catalog_definition(include_pharmacy=True)
+
+    def test_pharmacy_release_rejects_partial_and_drifted_definitions(self):
+        pharmacy = self._pharmacy_catalog()
+        for catalog in (
+            {key: value for key, value in pharmacy.items() if key != "REC_PATIENT_CREATOR"},
+            {key: value for key, value in pharmacy.items() if key != "PHA_BATCH_CREATOR"},
+            {key: value for key, value in pharmacy.items() if key != "PHA_PURCHASING"},
+            dict(pharmacy, PHA={}),
+            dict(pharmacy, PHA_BATCH_CREATOR=dict(self.pharmacy_batch, desk_access=False)),
+            dict(pharmacy, PHA_BATCH_CREATOR=dict(self.pharmacy_batch, role="Stock Manager")),
+            dict(pharmacy, PHA_BATCH_CREATOR=dict(
+                self.pharmacy_batch, permissions={"Batch": {"create": 1}},
+            )),
+            dict(pharmacy, PHA_PURCHASING=dict(self.pharmacy_purchasing, permlevel=False)),
+            dict(pharmacy, PHA_PURCHASING=dict(
+                self.pharmacy_purchasing,
+                permissions=dict(self.pharmacy_purchasing["permissions"], **{
+                    "Payment Entry": {"read": True, "create": True, "write": True, "submit": False},
+                }),
+            )),
+        ):
+            with self.subTest(catalog=catalog):
+                self.assertFalse(assignment.release_catalog_matches(catalog))
+
+    def test_exact_pharmacy_release_keeps_target_assignment_families_separate(self):
+        pharmacy = self._pharmacy_catalog()
+        resolved = {key: (definition["role"],) for key, definition in pharmacy.items()}
+        batch = self.pharmacy_batch["role"]
+        purchasing = self.pharmacy_purchasing["role"]
+        for catalog in (pharmacy, resolved):
+            for roles, expected in (
+                (("Stock Manager",), {"PHA_BATCH_CREATOR", "PHA_PURCHASING"}),
+                (("Stock Manager", batch), {"PHA_BATCH_CREATOR", "PHA_PURCHASING"}),
+                (("Stock Manager", purchasing), {"PHA_BATCH_CREATOR", "PHA_PURCHASING"}),
+                (("Stock Manager", batch, purchasing), {"PHA_BATCH_CREATOR", "PHA_PURCHASING"}),
+                (("Healthcare Administrator",), {"REC_PATIENT_READER", "REC_PATIENT_CREATOR"}),
+                (("Healthcare Administrator", self.creator["role"]),
+                 {"REC_PATIENT_READER", "REC_PATIENT_CREATOR"}),
+                (("Physician",), {"CLINICAL_MASTER_MAINTAINER", "REC_PATIENT_READER"}),
+                (("stock manager",), set()),
+                (("Stock Manager ",), set()),
+                (("Stock Manager", "stock manager"), set()),
+                (("Stock Manager", "Stock Manager"), set()),
+                (("Stock Manager", batch, batch), set()),
+                (("Stock Manager", purchasing.lower()), set()),
+                (("Stock Manager", "Physician"), set()),
+                (("Stock Manager", self.creator["role"]), set()),
+                (("Healthcare Administrator", "Stock Manager"), set()),
+                (("Healthcare Administrator", batch), set()),
+                ((batch,), set()),
+                (("Physician", purchasing.lower()), set()),
+            ):
+                with self.subTest(roles=roles):
+                    self.assertEqual(assignment.assignment_allowed_keys(roles, catalog), expected)
+
+    def test_legacy_and_reception_releases_keep_stock_manager_semantics(self):
+        legacy = assignment.release_catalog_definition()
+        for catalog in (legacy, dict(legacy, REC_PATIENT_CREATOR=self.creator)):
+            for roles in (("Stock Manager",), ("Stock Manager", self.pharmacy_batch["role"])):
+                with self.subTest(roles=roles):
+                    self.assertEqual(
+                        assignment.assignment_allowed_keys(roles, catalog),
+                        frozenset({"CLINICAL_MASTER_MAINTAINER", "REC_PATIENT_READER"}),
+                    )
+
+    def test_pharmacy_purchasing_is_supplemental_only(self):
+        for role in ("Clinic Pharmacy Purchasing", " clinic pharmacy purchasing "):
+            with self.subTest(role=role):
+                self.assertTrue(policy.is_supplemental_only_role(role))
+        self.assertFalse(policy.is_supplemental_only_role("Stock Manager"))
+
+    def test_pharmacy_purchasing_cannot_establish_a_workspace_role(self):
+        purchasing = self.pharmacy_purchasing["role"]
+        view = policy.SessionView("session", "pharmacy@example.test", "Pharmacy", True, (purchasing,))
+        self.assertIsNone(policy.resolve_role(view, {"PHA": (purchasing,)}))
 
     def test_catalog_resolves_creator_only_with_exact_native_create_effect(self):
         role = self.creator["role"]
@@ -505,7 +620,7 @@ class OwnerClinicRoleAssignmentTest(unittest.TestCase):
         key = "REC_PATIENT_READER"
         for bad in (
             {key: full[key]},
-            full,
+            dict(full, PHA={}),
             {"CLINICAL_MASTER_MAINTAINER": full["CLINICAL_MASTER_MAINTAINER"],
              key: dict(full[key], permissions={"Patient": {"read": 1}})},
         ):

@@ -576,13 +576,29 @@ def test_marker_matches_exact_opted_in_catalog(site, marker_opted_in, site_opted
     assert bool(site.connection.calls) is (marker_opted_in == site_opted_in)
 
 
-@pytest.mark.parametrize("reason", ["missing", "full_inventory", "rights_drift"])
+@pytest.mark.parametrize("marker_pharmacy,site_pharmacy", [
+    (True, True), (True, False), (False, True),
+])
+def test_pharmacy_release_requires_matching_marker_and_site(site, marker_pharmacy, site_pharmacy):
+    site.payload["catalog"] = assignment.release_catalog_definition(
+        include_creator=True, include_pharmacy=marker_pharmacy,
+    )
+    site.conf["clinic_ui_owner_role_assignment_catalog"] = assignment.release_catalog_definition(
+        include_creator=True, include_pharmacy=site_pharmacy,
+    )
+    site.write_marker()
+    assert site.attest() is (marker_pharmacy == site_pharmacy)
+    assert bool(site.connection.calls) is (marker_pharmacy == site_pharmacy)
+
+
+@pytest.mark.parametrize("reason", ["missing", "partial_pharmacy", "rights_drift"])
 def test_matching_marker_and_config_still_require_exact_release_catalog(site, reason):
     catalog = assignment.release_catalog_definition()
     if reason == "missing":
         catalog.pop("CLINICAL_MASTER_MAINTAINER")
-    elif reason == "full_inventory":
-        catalog = assignment.site_catalog_definition()
+    elif reason == "partial_pharmacy":
+        catalog = assignment.release_catalog_definition(include_creator=True, include_pharmacy=True)
+        catalog.pop("PHA_BATCH_CREATOR")
     else:
         catalog["REC_PATIENT_READER"]["permissions"]["Patient"]["read"] = 1
     site.payload["catalog"] = catalog

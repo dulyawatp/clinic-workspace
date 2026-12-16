@@ -510,6 +510,7 @@ class Gateway(OwnerAssignmentGatewayMixin):
         This write-only seam is deliberately not used by the target-independent
         directory capability. The helper does not replace native ACL checks.
         """
+        from clinic_ui.core import owner_clinic_role_assignment as assignment
         from clinic_ui.runtime import owner_assignment_freshness
         from clinic_ui.runtime.staff_access import REC_HEALTHCARE_ADMINISTRATOR
         from clinic_ui.runtime.staff_creation_freshness import (
@@ -531,7 +532,12 @@ class Gateway(OwnerAssignmentGatewayMixin):
             try:
                 facts["database_facts_match"] = (
                     (REC_HEALTHCARE_ADMINISTRATOR not in facts["target_roles"]
-                     or self._owner_assignment_reception_target_mapped())
+                      or self._owner_assignment_reception_target_mapped())
+                    and (
+                        assignment.assignment_allowed_keys(facts["target_roles"], site_catalog)
+                        != assignment.PHARMACY_SUPPLEMENT_KEYS
+                        or self._owner_assignment_pharmacy_target_mapped()
+                    )
                     and staff_reviewed_target_locked_effects_safe(
                         self.frappe, cursor, facts["target_roles"], facts["permission_rows"],
                     )
@@ -1060,6 +1066,32 @@ class Gateway(OwnerAssignmentGatewayMixin):
             and rec_healthcare_administrator_assignable(self, raw_map)
         )
 
+    def _owner_assignment_pharmacy_target_mapped(self, *role_maps):
+        from clinic_ui.core import owner_clinic_role_assignment as assignment
+
+        raw_map = self.setting("clinic_ui_production_role_map")
+        assignable = self.setting("clinic_ui_owner_assignable_roles")
+        role = "Stock Manager"
+        reserved = {role.casefold()} | {
+            assignment.REVIEWED_CATALOG[key]["role"].casefold()
+            for key in assignment.PHARMACY_SUPPLEMENT_KEYS
+        }
+        return config._role_map(raw_map) is not None and all(
+            isinstance(mapping, Mapping)
+            and isinstance(mapping.get("PHA"), (tuple, list))
+            and tuple(mapping["PHA"]) == (role,)
+            and all(
+                isinstance(names, (tuple, list))
+                and all(
+                    isinstance(name, str) and name == name.strip()
+                    and (code == "PHA" or name.casefold() not in reserved)
+                    for name in names
+                )
+                for code, names in mapping.items()
+            )
+            for mapping in (raw_map, assignable, *role_maps)
+        )
+
     def owner_assignment_target(self, user, actor, role_map, lock=False):
         """Exact existing-User authority and reviewed target eligibility."""
         from clinic_ui.core import owner_clinic_role_assignment as assignment
@@ -1072,7 +1104,7 @@ class Gateway(OwnerAssignmentGatewayMixin):
             doc = self._staff_role_document(user, actor, lock=lock)
             roles = [row.role for row in doc.roles]
             reception_target = REC_HEALTHCARE_ADMINISTRATOR in roles
-            catalog = self.setting("clinic_ui_owner_role_assignment_catalog") if reception_target else None
+            catalog = self.setting("clinic_ui_owner_role_assignment_catalog")
             if (
                 doc.name != user or doc.email != user or doc.enabled != 1 or doc.user_type != "System User"
                 or doc.role_profile_name or doc.role_profiles or doc.user_emails
@@ -1085,6 +1117,10 @@ class Gateway(OwnerAssignmentGatewayMixin):
                     or not rec_healthcare_administrator_assignable(self, role_map)
                 ))
                 or not assignment_target_matches(actor, user, roles, catalog)
+                or (
+                    assignment.assignment_allowed_keys(roles, catalog) == assignment.PHARMACY_SUPPLEMENT_KEYS
+                    and not self._owner_assignment_pharmacy_target_mapped(role_map)
+                )
                 or not self.owner_assignment_target_effects_safe(roles, reception_target=reception_target)
                 or not self.owner_roles_keep_desk(roles)
             ):

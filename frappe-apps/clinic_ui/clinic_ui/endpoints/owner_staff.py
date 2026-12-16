@@ -443,7 +443,7 @@ def _valid_assignment_catalog(catalog):
         return False
     legacy_keys = assignment.OWNER_ASSIGNMENT_VERIFIED_KEYS
     keys = frozenset(catalog)
-    if not keys <= legacy_keys and keys != legacy_keys | {"REC_PATIENT_CREATOR"}:
+    if not keys <= legacy_keys and keys not in assignment.RELEASE_KEY_SETS:
         return False
     for key, bundle in catalog.items():
         reviewed = assignment.REVIEWED_CATALOG[key]

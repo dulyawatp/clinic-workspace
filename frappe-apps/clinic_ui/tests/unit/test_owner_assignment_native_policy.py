@@ -250,6 +250,61 @@ class NativeOwnerAssignmentPolicyTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.gateway.owner_assignment_target(TARGET, ACTOR, role_map, lock=True)
 
+    def test_pharmacy_target_requires_exact_mappings_in_five_key_release(self):
+        role = "Stock Manager"
+        supplement = "Clinic Pharmacy Batch Creator"
+        self.doc.enabled, self.doc.user_type = 1, "System User"
+        for field in ("role_profile_name", "role_profiles", "user_emails",
+                      "user_image", "banner_image", "social_logins"):
+            setattr(self.doc, field, None)
+        release = assignment.release_catalog_definition(include_creator=True)
+        reviewed = assignment.site_catalog_definition()
+        release.update({key: reviewed[key] for key in ("PHA_BATCH_CREATOR", "PHA_PURCHASING")})
+        production = "clinic_ui_production_role_map"
+        assignable = "clinic_ui_owner_assignable_roles"
+        conf = {
+            "clinic_ui_owner_role_assignment_catalog": release,
+            production: {"PHA": [role]},
+            assignable: {"PHA": [role]},
+        }
+        self.gateway.frappe.permissions.get_all_perms = lambda name: []
+        with (
+            patch.object(self.gateway, "setting", side_effect=conf.get),
+            patch.object(self.gateway, "_staff_role_document", return_value=self.doc),
+            patch.object(self.gateway, "owner_roles_keep_desk", return_value=True),
+            patch.object(staff_creation_freshness, "staff_role_edit_native_effects_safe", return_value=True),
+        ):
+            for lock in (False, True):
+                with self.subTest(lock=lock):
+                    self.doc.roles = [SimpleNamespace(role=name) for name in (role, supplement)]
+                    self.assertEqual(
+                        self.gateway.owner_assignment_target(TARGET, ACTOR, {"PHA": (role,)}, lock=lock),
+                        (self.doc, [role, supplement]),
+                    )
+                    for setting in (production, assignable, None):
+                        for mapping in (
+                            {"CAS": [role]},
+                            {"PHA": [role.lower()]},
+                            {"PHA": [role], "CAS": [role.lower()]},
+                            {"PHA": [role], "CAS": [supplement.lower()]},
+                            {"PHA": [role, "Reception"]},
+                        ):
+                            with self.subTest(setting=setting, mapping=mapping):
+                                if setting is not None:
+                                    conf[setting] = mapping
+                                with self.assertRaisesRegex(ValueError, "ineligible target"):
+                                    self.gateway.owner_assignment_target(
+                                        TARGET, ACTOR, mapping if setting is None else {"PHA": (role,)},
+                                        lock=lock,
+                                    )
+                                if setting is not None:
+                                    conf[setting] = {"PHA": [role]}
+                    for roles in ((role.lower(),), (role, "Reception"), (supplement,)):
+                        with self.subTest(roles=roles):
+                            self.doc.roles = [SimpleNamespace(role=name) for name in roles]
+                            with self.assertRaisesRegex(ValueError, "ineligible target"):
+                                self.gateway.owner_assignment_target(TARGET, ACTOR, {"PHA": (role,)}, lock=lock)
+
     def test_native_resolution_requires_exact_complete_release(self):
         conf = {
             "clinic_ui_owner_role_assignment_enabled": True,
@@ -312,6 +367,38 @@ class NativeOwnerAssignmentPolicyTests(unittest.TestCase):
                 site_catalog=assignment.release_catalog_definition(include_creator=True),
             )
         self.assertIs(facts["database_facts_match"], False)
+
+    def test_locked_pharmacy_target_rejects_live_mapping_drift(self):
+        role = "Stock Manager"
+        release = assignment.release_catalog_definition(include_creator=True)
+        reviewed = assignment.site_catalog_definition()
+        release.update({key: reviewed[key] for key in ("PHA_BATCH_CREATOR", "PHA_PURCHASING")})
+        production = "clinic_ui_production_role_map"
+        assignable = "clinic_ui_owner_assignable_roles"
+        conf = {production: {"PHA": [role]}, assignable: {"PHA": [role]}}
+
+        def snapshot(*args, **kwargs):
+            if drift:
+                conf[drift] = {"PHA": [role], "CAS": [role.lower()]}
+            return {"database_facts_match": True, "target_roles": (role,), "permission_rows": ((), ())}
+
+        with (
+            patch.object(self.gateway, "setting", side_effect=conf.get),
+            patch.object(owner_assignment_freshness, "lock_assignment_database_facts", side_effect=snapshot),
+            patch.object(staff_creation_freshness, "staff_reviewed_target_locked_effects_safe",
+                         return_value=True),
+            patch.object(staff_creation_freshness, "staff_reviewed_assignment_access_current",
+                         return_value=True),
+        ):
+            for drift in (None, production, assignable):
+                with self.subTest(drift=drift):
+                    facts = self.gateway.owner_assignment_lock_database_facts(
+                        actor=ACTOR, target=TARGET, target_version="v1", company="Clinic",
+                        site_catalog=release,
+                    )
+                    self.assertIs(facts["database_facts_match"], drift is None)
+                    if drift:
+                        conf[drift] = {"PHA": [role]}
 
     def test_generic_staff_creation_rejects_supplement_in_skipped_mapping(self):
         self.gateway.frappe.local = SimpleNamespace(site="test.example")

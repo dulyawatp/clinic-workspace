@@ -141,9 +141,8 @@ class OwnerAssignmentGatewayMixin:
             catalog = self.owner_assignment_role_choices()
         if not isinstance(catalog, dict):
             return False
-        legacy_keys = assignment.OWNER_ASSIGNMENT_VERIFIED_KEYS
         keys = frozenset(catalog)
-        if keys not in (legacy_keys, legacy_keys | {"REC_PATIENT_CREATOR"}):
+        if keys not in assignment.RELEASE_KEY_SETS:
             return False
         approved = {
             key: (assignment.REVIEWED_CATALOG[key]["role"],)
@@ -428,7 +427,8 @@ class OwnerAssignmentGatewayMixin:
             return self._assignment_confirmation_unavailable("confirm.database_facts_error")
         if not isinstance(database_facts, dict):
             return self._assignment_confirmation_unavailable("confirm.database_facts_shape")
-        if not database_facts.get("database_facts_match"):
+        if (database_facts.get("database_facts_match") is not True
+                or database_facts.get("catalog") != review.catalog):
             return (409, {"code": "STALE_REVIEW"})
         if self._assignment_ready() is None or self.frappe.db._conn is not connection:
             return self._assignment_confirmation_unavailable("confirm.deployment_drift")

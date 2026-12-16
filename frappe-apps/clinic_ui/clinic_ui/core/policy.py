@@ -23,8 +23,10 @@ from clinic_ui.core.text import is_valid_text
 # itself never grants native authority.
 SUPPORTED_ROLE_CODES = frozenset({"DOC", "REC", "NUR", "PHA", "CAS", "MGR", "ADM"})
 PHARMACY_BATCH_CREATOR_ROLE = "Clinic Pharmacy Batch Creator"
+PHARMACY_PURCHASING_ROLE = "Clinic Pharmacy Purchasing"
 _SUPPLEMENTAL_ONLY = frozenset(role.casefold() for role in (
-    PHARMACY_BATCH_CREATOR_ROLE, ORDINARY_RECEPTION_CREATOR_ROLE, ORDINARY_RECEPTION_READER_ROLE,
+    PHARMACY_BATCH_CREATOR_ROLE, PHARMACY_PURCHASING_ROLE,
+    ORDINARY_RECEPTION_CREATOR_ROLE, ORDINARY_RECEPTION_READER_ROLE,
 ))
 
 

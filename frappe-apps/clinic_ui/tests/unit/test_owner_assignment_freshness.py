@@ -40,10 +40,38 @@ class OwnerAssignmentFreshnessModuleTests(unittest.TestCase):
                     include_creator=True, target_roles=target_roles, drift=drift, expected=expected,
                 )
 
-    def _assert_locked_release(self, *, include_creator=False, target_roles=("Reception",),
+    def test_locked_pharmacy_release_checks_exact_direct_target_roles(self):
+        for target_roles, expected in (
+            (("Stock Manager",), True),
+            (("Stock Manager", "Clinic Pharmacy Batch Creator", "Clinic Pharmacy Purchasing"), True),
+            (("stock manager",), False),
+            (("Stock Manager", "Reception"), False),
+            (("Clinic Pharmacy Purchasing",), False),
+            (("Reception", "clinic pharmacy batch creator"), False),
+            (("Reception",), True),
+        ):
+            with self.subTest(target_roles=target_roles):
+                self._assert_locked_release(
+                    include_creator=True, include_pharmacy=True,
+                    target_roles=target_roles, expected=expected,
+                )
+
+    def test_pharmacy_target_match_rejects_mixed_direct_roles(self):
+        catalog = assignment.release_catalog_definition(include_creator=True)
+        reviewed = assignment.site_catalog_definition()
+        catalog.update({key: reviewed[key] for key in ("PHA_BATCH_CREATOR", "PHA_PURCHASING")})
+        self.assertFalse(freshness.assignment_target_matches(
+            "owner@example.test", "worker@example.test", ("Stock Manager", "Reception"), catalog,
+        ))
+
+    def _assert_locked_release(self, *, include_creator=False, include_pharmacy=False,
+                               target_roles=("Reception",),
                                drift=None, expected=True):
         actor, target = "custom@example.test", "peer@example.test"
         catalog = assignment.release_catalog_definition(include_creator=include_creator)
+        if include_pharmacy:
+            reviewed = assignment.site_catalog_definition()
+            catalog.update({key: reviewed[key] for key in ("PHA_BATCH_CREATOR", "PHA_PURCHASING")})
         creator = "Clinic Reception Patient Creator"
         requested_roles = []
 

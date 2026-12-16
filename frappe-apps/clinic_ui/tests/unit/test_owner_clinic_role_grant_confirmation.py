@@ -261,6 +261,30 @@ class OwnerClinicRoleGrantConfirmationTests(unittest.TestCase):
             self.settings.as_role_map.return_value,
         )
 
+    def test_pharmacy_preview_scoped_to_stock_manager_on_complete_release(self):
+        catalog = self.catalog | {
+            "REC_PATIENT_READER": ("Clinic Reception Patient Reader",),
+            "REC_PATIENT_CREATOR": ("Clinic Reception Patient Creator",),
+            "PHA_BATCH_CREATOR": ("Clinic Pharmacy Batch Creator",),
+            "PHA_PURCHASING": ("Clinic Pharmacy Purchasing",),
+        }
+        self.gateway.owner_assignment_role_choices.return_value = catalog
+        target = "staff@example.test"
+        self.state.roles[target] = ["Stock Manager"]
+        result = owner_staff.role_assignment_options(self.gateway, {"user_id": target}, "csrf")
+        self.assertIsInstance(result, dict)
+        self.assertEqual(
+            [option["key"] for option in result["allowedAdditions"]],
+            ["PHA_BATCH_CREATOR", "PHA_PURCHASING"],
+        )
+        self.assertEqual(self.state.receipt_issue_calls, [
+            (self.view.user, target, "v1", catalog, ["Stock Manager"]),
+        ])
+        for key in ("PHA_BATCH_CREATOR", "PHA_PURCHASING", "REC_PATIENT_CREATOR"):
+            self.assertFalse(owner_staff._valid_assignment_catalog(
+                {k: roles for k, roles in catalog.items() if k != key},
+            ))
+
     def test_reception_preview_offers_only_supplements_but_issues_full_catalog(self):
         catalog = self.catalog | {
             "REC_PATIENT_READER": ("Clinic Reception Patient Reader",),

@@ -7,6 +7,7 @@ from clinic_ui.core.patient_registration_roles import (
     ORDINARY_RECEPTION_CREATOR_ROLE,
     ORDINARY_RECEPTION_READER_ROLE,
 )
+from clinic_ui.core.policy import PHARMACY_BATCH_CREATOR_ROLE, PHARMACY_PURCHASING_ROLE
 
 # Native grants and exact effective rights reviewed in the site template.
 # Standard workspace roles lack an approved exact effect boundary here and
@@ -20,13 +21,13 @@ REVIEWED_CATALOG = {
     "MGR": None,
     "ADM": None,
     "PHA_BATCH_CREATOR": {
-        "role": "Clinic Pharmacy Batch Creator",
+        "role": PHARMACY_BATCH_CREATOR_ROLE,
         "desk_access": 0,
         "permlevel": 0,
         "permissions": {"Batch": {"create"}},
     },
     "PHA_PURCHASING": {
-        "role": "Clinic Pharmacy Purchasing",
+        "role": PHARMACY_PURCHASING_ROLE,
         "desk_access": 0,
         "permlevel": 0,
         "permissions": {
@@ -73,7 +74,15 @@ OWNER_ASSIGNMENT_VERIFIED_KEYS = frozenset({
 })
 _RECEPTION_SUPPLEMENT_KEYS = frozenset({"REC_PATIENT_READER", "REC_PATIENT_CREATOR"})
 _RECEPTION_RELEASE_KEYS = OWNER_ASSIGNMENT_VERIFIED_KEYS | _RECEPTION_SUPPLEMENT_KEYS
+PHARMACY_SUPPLEMENT_KEYS = frozenset({"PHA_BATCH_CREATOR", "PHA_PURCHASING"})
+PHARMACY_RELEASE_KEYS = _RECEPTION_RELEASE_KEYS | PHARMACY_SUPPLEMENT_KEYS
+RELEASE_KEY_SETS = (OWNER_ASSIGNMENT_VERIFIED_KEYS, _RECEPTION_RELEASE_KEYS, PHARMACY_RELEASE_KEYS)
 _HEALTHCARE_ADMINISTRATOR = "Healthcare Administrator"
+_STOCK_MANAGER = "Stock Manager"
+_PHARMACY_TARGET_ROLES = frozenset({
+    _STOCK_MANAGER, PHARMACY_BATCH_CREATOR_ROLE, PHARMACY_PURCHASING_ROLE,
+})
+_PHARMACY_TARGET_NAMES = frozenset(role.casefold() for role in _PHARMACY_TARGET_ROLES)
 FORBIDDEN_RIGHTS = frozenset({
     "delete", "share", "export", "print", "email", "report", "impersonate",
 })
@@ -171,9 +180,13 @@ def site_catalog_definition():
     }
 
 
-def release_catalog_definition(*, include_creator=False):
+def release_catalog_definition(*, include_creator=False, include_pharmacy=False):
     """Exact JSON definitions for the keys verified for Owner assignment."""
-    keys = _RECEPTION_RELEASE_KEYS if include_creator else OWNER_ASSIGNMENT_VERIFIED_KEYS
+    if include_pharmacy and not include_creator:
+        raise ValueError("Pharmacy release requires the reception creator")
+    keys = OWNER_ASSIGNMENT_VERIFIED_KEYS
+    if include_creator:
+        keys = PHARMACY_RELEASE_KEYS if include_pharmacy else _RECEPTION_RELEASE_KEYS
     return {
         key: definition for key, definition in site_catalog_definition().items()
         if key in keys
@@ -185,11 +198,14 @@ def release_catalog_matches(catalog):
     if not isinstance(catalog, Mapping):
         return False
     keys = set(catalog)
-    if keys not in (OWNER_ASSIGNMENT_VERIFIED_KEYS, _RECEPTION_RELEASE_KEYS):
+    if keys not in RELEASE_KEY_SETS:
         return False
     try:
         return json.dumps(dict(catalog), sort_keys=True) == json.dumps(
-            release_catalog_definition(include_creator=keys == _RECEPTION_RELEASE_KEYS),
+            release_catalog_definition(
+                include_creator=keys != OWNER_ASSIGNMENT_VERIFIED_KEYS,
+                include_pharmacy=keys == PHARMACY_RELEASE_KEYS,
+            ),
             sort_keys=True,
         )
     except (TypeError, ValueError):
@@ -290,13 +306,14 @@ def _protected_target_role(role):
 
 
 def assignment_allowed_keys(roles, catalog):
-    """Return keys for direct roles; callers verify release evidence and REC binding."""
+    """Return keys for direct roles; callers verify release evidence and workspace binding."""
     if not isinstance(catalog, Mapping) or not _valid_target_roles(roles):
         return frozenset()
+    keys = set(catalog)
     if any(role.casefold() == _HEALTHCARE_ADMINISTRATOR.casefold() for role in roles):
         role_names = set(roles)
         if (
-            set(catalog) == _RECEPTION_RELEASE_KEYS
+            keys in (_RECEPTION_RELEASE_KEYS, PHARMACY_RELEASE_KEYS)
             and _HEALTHCARE_ADMINISTRATOR in role_names
             and len(role_names) == len(roles)
             and role_names <= {
@@ -305,6 +322,17 @@ def assignment_allowed_keys(roles, catalog):
             }
         ):
             return _RECEPTION_SUPPLEMENT_KEYS
+        return frozenset()
+    if keys == PHARMACY_RELEASE_KEYS and any(
+        role.casefold() in _PHARMACY_TARGET_NAMES for role in roles
+    ):
+        role_names = set(roles)
+        if (
+            _STOCK_MANAGER in role_names
+            and len(role_names) == len(roles)
+            and role_names <= _PHARMACY_TARGET_ROLES
+        ):
+            return PHARMACY_SUPPLEMENT_KEYS
         return frozenset()
     if any(_protected_target_role(role) for role in roles):
         return frozenset()
