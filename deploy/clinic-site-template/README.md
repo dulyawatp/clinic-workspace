@@ -400,7 +400,9 @@ just role names. Unknown rights, inaccessible metadata or grant drift in
 any required role make the release unavailable.
 
 Before switching catalogs, reconcile outstanding reviews and unresolved
-writes. Verify the supplemental roles are absent from workspace mappings.
+writes. This rollout is authorized only on the existing 18093 UAT site;
+the template does not authorize activation elsewhere. Verify the supplemental
+roles are absent from workspace mappings.
 Keep the previous marker and matching settings together for rollback.
 Verify native hooks, source pins and enrollment before issuing a new marker.
 The marker is not a grant. Open the reviewed editor for the intended existing
