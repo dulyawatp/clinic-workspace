@@ -758,7 +758,10 @@ def test_mixed_pharmacy_edit_discovers_and_saves_only_reception(mixed_pharmacy_e
     assert options == {
         "userId": body["userId"], "version": "target-v1", "editContract": "checked-membership-v1",
         "roles": [],
-        "choices": [{"role": "Clinic Reception", "label": "Clinic Reception", "clinicRole": "REC"}],
+        "choices": [{
+            "role": "Clinic Reception", "label": "Clinic Reception", "clinicRole": "REC",
+            "permissionSummary": None,
+        }],
     }
     value._site_config["clinic_ui_production_role_map"]["PHA"].append("Clinic Pharmacy Assistant")
     body.update(version=options["version"], expectedRoles=options["roles"])
@@ -929,7 +932,7 @@ def test_generic_checked_membership_rechecks_catalog_before_save(checked_role_me
     options = owner_staff.role_options(value, body["userId"])
     assert options["roles"] == body["expectedRoles"] == []
     assert options["choices"] == [
-        {"role": "Clinic Reception", "label": "Clinic Reception", "clinicRole": "REC"},
+        {"role": "Clinic Reception", "label": "Clinic Reception", "clinicRole": "REC", "permissionSummary": None},
     ]
 
     def evidence(*args, **kwargs):
@@ -991,8 +994,8 @@ def test_generic_role_options_trial_additions_independently(enrolled_role_edit, 
 
     f.has_permission = check
     assert owner_staff.role_options(value, target)["choices"] == [
-        {"role": accepted, "label": accepted, "clinicRole": "REC"},
-        {"role": alternate, "label": alternate, "clinicRole": "REC"},
+        {"role": accepted, "label": accepted, "clinicRole": "REC", "permissionSummary": None},
+        {"role": alternate, "label": alternate, "clinicRole": "REC", "permissionSummary": None},
     ]
     assert {
         frozenset(("Clinic Cashier", choice)) for choice in (accepted, alternate, rejected)
@@ -2279,7 +2282,10 @@ def test_directory_only_mask_denies_list_with_inherited_child_read(enrolled_crea
 def test_enrolled_create_options_filter_native_catalog_and_keep_cashier_separate(enrolled_create):
     value, eligible = enrolled_create
     assert owner_staff.create_options(value) == {
-        "choices": [{"role": "Clinic Reception", "label": "Clinic Reception", "clinicRole": "REC"}],
+        "choices": [{
+            "role": "Clinic Reception", "label": "Clinic Reception", "clinicRole": "REC",
+            "permissionSummary": None,
+        }],
     }
     assert owner_staff.cashier_create_options(value) == {
         "choices": [{"role": "Clinic Cashier", "label": "Clinic Cashier"}],
@@ -2722,7 +2728,9 @@ def test_generic_creation_keeps_reviewed_role_without_bundling_batch_creator(
         rows = owner_staff.create_options(value)["choices"]
         choices = {row["role"] for row in rows}
         for row in rows:
-            expected = {"role": row["role"], "label": row["role"], "clinicRole": "REC"}
+            expected = {
+                "role": row["role"], "label": row["role"], "clinicRole": "REC", "permissionSummary": None,
+            }
             if row["role"] == "Stock Manager":
                 expected.update(clinicRole="PHA", exclusive=True)
             assert row == expected

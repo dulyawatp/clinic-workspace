@@ -3,7 +3,7 @@
 from clinic_ui.core import owner_staff_contract as contract
 from clinic_ui.core.policy import SUPPORTED_ROLE_CODES
 from clinic_ui.endpoints import production_read
-from clinic_ui.runtime import staff_access
+from clinic_ui.runtime import staff_access, staff_role_summary
 
 ROLE_ASSIGNMENT_CAPABILITY = "write.owner.staff.role_assignment"
 
@@ -73,7 +73,7 @@ def _mapped_choices(choices, role_map):
 
 
 def create_options(gateway):
-    _, role_map = _create_gate(gateway)
+    view, role_map = _create_gate(gateway)
     choices = _generic_create_choices(gateway, role_map)
     try:
         rows = _mapped_choices(choices, role_map)
@@ -82,7 +82,7 @@ def create_options(gateway):
     for row in rows:
         if row["role"] in staff_access.EXCLUSIVE_CREATE_ROLES:
             row["exclusive"] = True
-    return {"choices": rows}
+    return {"choices": staff_role_summary.annotate_choices(gateway, view, rows)}
 
 
 def create_staff(gateway, body, csrf):
@@ -196,7 +196,9 @@ def role_options(gateway, user_id):
             "version": str(doc.modified),
             "editContract": "checked-membership-v1",
             "roles": sorted(set(roles).intersection(choices)),
-            "choices": _mapped_choices(choices, role_map),
+            "choices": staff_role_summary.annotate_choices(
+                gateway, view, _mapped_choices(choices, role_map),
+            ),
         }
     except Exception:
         gateway.deny()
