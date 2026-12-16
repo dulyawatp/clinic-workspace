@@ -38,13 +38,13 @@ afterEach(() => {
   sessionStorage.removeItem(marker);
 });
 
-function mount(state?: string) {
+function mount(state?: string, staffRows = staff) {
   server.use(http.get(NATIVE_BOOTSTRAP, () => nativeSession(
     "MGR", {}, state === "enabled" ? ["list", "roles"] : ["list"],
     state === "enabled" ? ["reviewed"] : undefined,
   )));
   server.use(http.get(`${api}.list_staff`, () => HttpResponse.json({
-    message: { staff, start: 0, pageSize: 25, hasMore: false, capabilities: state ? { [capability]: state } : {} },
+    message: { staff: staffRows, start: 0, pageSize: 25, hasMore: false, capabilities: state ? { [capability]: state } : {} },
   })));
   return renderWithFixtures(<RequireSession><OwnerStaffRoute /></RequireSession>, {
     path: ROUTES.ownerStaff,
@@ -56,13 +56,13 @@ function openTarget(index = 0) {
   fireEvent.click(within(screen.getAllByTestId("owner-staff-row")[index]!).getByTestId("owner-staff-edit-roles"));
 }
 
-function options(additions: unknown = [choice], receipt?: string | null) {
+function options(additions: unknown = [choice], receipt?: string | null, roles = currentRoles) {
   let reads = 0;
   server.use(http.post(`${api}.role_assignment_options`, async ({ request }) => {
     const body = await request.json() as { user_id: string };
     reads++;
     return HttpResponse.json({ message: {
-      userId: body.user_id, version: `v${reads}`, reviewId: receipt === undefined ? `opaque-${reads}` : receipt, currentRoles, allowedAdditions: additions,
+      userId: body.user_id, version: `v${reads}`, reviewId: receipt === undefined ? `opaque-${reads}` : receipt, currentRoles: roles, allowedAdditions: additions,
     } });
   }));
 }
@@ -167,6 +167,45 @@ it("reviews only additive changes for an ordinary ADM target and shows native-co
   expect(within(await find("owner-staff-role-result")).getAllByText(role)).toHaveLength(2);
   expect(writes).toEqual([{ userId: staff[0]?.userId, version: "v1", reviewId: "opaque-1", additions: [key] }]);
   expect(sessionStorage.getItem(marker)).toBeNull();
+});
+
+const reader = { key: "REC_PATIENT_READER", role: "Clinic Reception Patient Reader" };
+const creator = { key: "REC_PATIENT_CREATOR", role: "Clinic Reception Patient Creator" };
+
+it.each([
+  { name: "Reader only", selected: [reader] },
+  { name: "Creator only", selected: [creator] },
+  { name: "both", selected: [reader, creator] },
+])("confirms exactly the selected Reception grants ($name)", async ({ selected }) => {
+  const target = { ...staff[0]!, roles: ["REC"] };
+  const roles = ["Healthcare Administrator"];
+  options([reader, creator].map((entry) => ({ ...entry, label: entry.role })), undefined, roles);
+  const added = selected.map((entry) => entry.role);
+  const writes: unknown[] = [];
+  server.use(http.post(`${api}.confirm_role_assignment`, async ({ request }) => {
+    writes.push(await request.json());
+    return HttpResponse.json({ message: {
+      userId: target.userId, afterRoles: [...roles, ...added], added, removed: [], profilePreserved: true,
+    } });
+  }));
+  mount("enabled", [target]);
+  await find("owner-staff-list");
+  openTarget();
+  expect(await screen.findByRole("checkbox", { name: reader.role })).not.toBeChecked();
+  expect(screen.getByRole("checkbox", { name: creator.role })).not.toBeChecked();
+  expect(get("owner-staff-role-review")).toBeDisabled();
+  for (const entry of selected) fireEvent.click(screen.getByRole("checkbox", { name: entry.role }));
+  expect(query("owner-staff-role-save")).not.toBeInTheDocument();
+  expect(writes).toEqual([]);
+  fireEvent.click(get("owner-staff-role-review"));
+  const delta = within(get("owner-staff-role-delta"));
+  expect(delta.getAllByRole("listitem").map((item) => item.textContent)).toEqual(added);
+  expect(writes).toEqual([]);
+  fireEvent.click(get("owner-staff-role-save"));
+  expect(await find("owner-staff-role-result")).toBeVisible();
+  expect(writes).toEqual([{
+    userId: target.userId, version: "v1", reviewId: "opaque-1", additions: selected.map((entry) => entry.key),
+  }]);
 });
 
 it("clears a proposed delta when switching to a different target", async () => {
