@@ -35,7 +35,7 @@ function open(advertised: () => unknown = () => true, enrolled = true) {
     message: {
       mode: "live", sessionEpoch: "lab-epoch", csrfToken: "lab-csrf",
       user: { id: "lab-staff@example.test", displayName: "Lab Staff", roles: ["REC"] },
-      capabilities: {}, labCatalogueRead: advertised(),
+      capabilities: {}, labCatalogueRead: advertised(), staffActions: ["list", "roles"], staffRoleModes: ["generic"],
       ...(enrolled ? { eligibleWorkspaces: ["REC"] } : {}),
     },
   })));
@@ -111,6 +111,9 @@ it("uses a read-only route independent of Admin and shows current disabled state
   expect(screen.queryByRole("region", { name: "External lab test template" })).not.toBeInTheDocument();
   expect(screen.queryByRole("region", { name: "Practitioner consultation charge" })).not.toBeInTheDocument();
   expect(screen.queryByTestId("admin-clinical")).not.toBeInTheDocument();
+  expect(screen.queryByTestId("owner-staff")).not.toBeInTheDocument();
+  expect(screen.queryByTestId("owner-staff-edit-roles")).not.toBeInTheDocument();
+  expect(screen.queryByTestId("owner-staff-add-form")).not.toBeInTheDocument();
   expect(screen.queryByText(/sample clinical masters/i)).not.toBeInTheDocument();
   expect(router.state.location.search).toBe("");
 });
@@ -141,39 +144,149 @@ it("does not disclose mismatched details and preserves verified currency on retr
   expect(await screen.findByText("0 USD")).toBeVisible();
 });
 
-it.each([
-  [403, "This lab test is unavailable or you can’t view it."],
-  [401, "Your session expired. Sign in again to search."],
-] as const)("clears stale rows after a detail %s", async (status, message) => {
-  rpcHandler("lab_details", () => new HttpResponse(null, { status }));
+it("clears stale rows after a detail 403", async () => {
+  rpcHandler("lab_details", () => new HttpResponse(null, { status: 403 }));
   open();
   const user = userEvent.setup();
   await user.click(await showRows(user));
-  expect(await screen.findByText(message)).toBeVisible();
+  expect(await screen.findByText("This lab test is unavailable or you can’t view it.")).toBeVisible();
   expect(screen.queryByRole("button", { name: /LAB-%_/ })).not.toBeInTheDocument();
 });
 
-it("drops rows on a detail 403 even when the expiry probe is inconclusive", async () => {
-  // Let the provider's parallel refresh still confirm the workspace, but
-  // make the classification probe inconclusive. The 403 still invalidates
-  // the old catalogue rows.
-  let checks = 0;
-  let failProbe = false;
-  open(() => true);
+it.each(["search_labs", "lab_details"])("rechecks a %s 401 before reaching the real sign-in form", async (method) => {
+  rpcHandler(method, () => {
+    server.use(http.get(NATIVE_BOOTSTRAP, () => new HttpResponse(null, { status: 401 })));
+    return new HttpResponse(null, { status: 401 });
+  });
+  const { router } = open();
   const user = userEvent.setup();
-  const result = await showRows(user);
-  server.use(http.get(NATIVE_BOOTSTRAP, () => {
-    if (failProbe && ++checks === 2) return new HttpResponse(null, { status: 503 });
-    return reply({
+  if (method === "lab_details") {
+    await user.click(await showRows(user));
+  } else {
+    await typeQuery(user);
+    await user.keyboard("{Enter}");
+  }
+  expect(await screen.findByLabelText("Password")).toBeEnabled();
+  expect(screen.getByLabelText("Username")).toBeEnabled();
+  expect(router.state.location).toMatchObject({ pathname: "/clinic/login", search: "?reason=expired" });
+  expect(screen.queryByText(/You are already signed in/)).not.toBeInTheDocument();
+  expect(screen.queryByTestId("lab-catalogue")).not.toBeInTheDocument();
+});
+
+function delayedReply() {
+  let release!: () => void;
+  let complete!: () => void;
+  const pending = new Promise<void>((resolve) => { release = resolve; });
+  const completed = new Promise<void>((resolve) => { complete = resolve; });
+  let signal: AbortSignal | undefined;
+  return {
+    get signal() { return signal; },
+    async send(request: Request, payload: unknown) {
+      signal = request.signal;
+      await pending;
+      const response = reply(payload);
+      complete();
+      return response;
+    },
+    async finish() {
+      await act(async () => { release(); await completed; });
+    },
+  };
+}
+
+it("clears rows on a detail 403 before expiry checks finish, so a second row cannot supersede the denial", async () => {
+  const other = { name: "Another test", itemCode: "LAB-SECOND" };
+  const check = delayedReply();
+  let detailCalls = 0;
+  rpcHandler("search_labs", () => reply({ items: [row, other], hasNext: false }));
+  rpcHandler("lab_details", () => {
+    detailCalls++;
+    server.use(http.get(NATIVE_BOOTSTRAP, ({ request }) => check.send(request, {
       mode: "live", sessionEpoch: "lab-epoch", csrfToken: "lab-csrf",
       user: { id: "lab-staff@example.test", displayName: "Lab Staff", roles: ["REC"] },
       capabilities: {}, eligibleWorkspaces: ["REC"], labCatalogueRead: true,
-    });
-  }));
-  rpcHandler("lab_details", () => {
-    failProbe = true;
+    })));
     return new HttpResponse(null, { status: 403 });
   });
+  open();
+  const user = userEvent.setup();
+  await typeQuery(user);
+  await user.keyboard("{Enter}");
+  await user.click(await screen.findByRole("button", { name: /LAB-%_/ }));
+  try {
+    await waitFor(() => expect(check.signal).toBeDefined());
+    const second = screen.queryByRole("button", { name: /LAB-SECOND/ });
+    if (second) await user.click(second);
+    expect(detailCalls).toBe(1);
+    expect(screen.queryByRole("button", { name: /LAB-%_/ })).not.toBeInTheDocument();
+    expect(second).not.toBeInTheDocument();
+  } finally {
+    await check.finish();
+  }
+});
+
+it("drops a displayed price and in-flight details on focus even though discovery stays true", async () => {
+  vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+  const pending = delayedReply();
+  const other = { name: "Another test", itemCode: "LAB-SECOND" };
+  rpcHandler("search_labs", () => reply({ items: [row, other], hasNext: false }));
+  rpcHandler("lab_details", async (request) => {
+    const { name } = await request.clone().json() as { name: string };
+    const referencePrice = { amount: 420, currency: "THB" };
+    return name === row.name
+      ? reply({ ...detail, referencePrice })
+      : pending.send(request, { ...detail, ...other, referencePrice });
+  });
+  open();
+  const user = userEvent.setup();
+  await typeQuery(user);
+  await user.keyboard("{Enter}");
+  await user.click(await screen.findByRole("button", { name: /LAB-%_/ }));
+  expect(await screen.findByText("420 THB")).toBeVisible();
+  fireEvent.focus(window);
+  expect(screen.queryByText("420 THB")).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: /LAB-%_/ })).not.toBeInTheDocument();
+  expect(screen.getByText("Search again to see current results.")).toBeVisible();
+  expect(screen.getByLabelText(label)).toHaveValue("แล็บ%_\\");
+  expect(screen.getByLabelText(label)).toHaveFocus();
+  await user.keyboard("{Enter}");
+  await user.click(await screen.findByRole("button", { name: /LAB-SECOND/ }));
+  await waitFor(() => expect(pending.signal).toBeDefined());
+  fireEvent.focus(window);
+  expect(pending.signal?.aborted).toBe(true);
+  await pending.finish();
+  expect(screen.queryByText("420 THB")).not.toBeInTheDocument();
+  expect(screen.queryByTestId("lab-catalogue-detail")).not.toBeInTheDocument();
+  expect(screen.getByLabelText(label)).toBeEnabled();
+});
+
+it("renders Thai search and reference-price vocabulary without substituting a patient amount", async () => {
+  localStorage.setItem(LOCALE_KEY, "th");
+  rpcHandler("search_labs", () => reply({ items: [row], hasNext: false }));
+  rpcHandler("lab_details", () => reply(detail));
+  open();
+  const user = userEvent.setup();
+  const catalogue = within(await screen.findByRole("region", { name: "ค้นหาการตรวจแล็บภายนอก" }));
+  expect(catalogue.getByText("พิมพ์เพียงบางส่วนได้")).toBeVisible();
+  await user.type(catalogue.getByLabelText("ชื่อการตรวจหรือรหัสรายการ"), "แล็บ{Enter}");
+  await user.click(await catalogue.findByRole("button", { name: /LAB-%_/ }));
+  expect(await catalogue.findByText("ราคาอ้างอิง (ไม่ใช่ยอดเรียกเก็บผู้ป่วย)")).toBeVisible();
+  expect(catalogue.getByText("ไม่มีข้อมูลราคาอ้างอิงที่ยืนยันได้")).toBeVisible();
+});
+
+it("drops rows on a detail 403 even when the expiry probe is inconclusive", async () => {
+  // Only the expiry probe carries the detail AbortSignal. Distinguish it
+  // from the provider's parallel recheck without assuming their fetch order.
+  const fetchThroughMsw = globalThis.fetch;
+  vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => (
+    input === NATIVE_BOOTSTRAP && init?.signal
+      ? Promise.resolve(new Response(null, { status: 503 }))
+      : fetchThroughMsw(input, init)
+  ));
+  rpcHandler("lab_details", () => new HttpResponse(null, { status: 403 }));
+  open(() => true);
+  const user = userEvent.setup();
+  const result = await showRows(user);
   await user.click(result);
   expect(await screen.findByText(unavailable)).toBeVisible();
   expect(result).not.toBeInTheDocument();
@@ -193,42 +306,32 @@ it.each([
 });
 
 it("ignores a late search response after the query changes", async () => {
-  let release!: () => void;
-  let started = false;
-  const pending = new Promise<void>((resolve) => { release = resolve; });
-  rpcHandler("search_labs", async () => {
-    started = true;
-    await pending;
-    return reply({ items: [row], hasNext: false });
-  });
+  const pending = delayedReply();
+  rpcHandler("search_labs", (request) => pending.send(request, { items: [row], hasNext: false }));
   open();
   const user = userEvent.setup();
   const field = await typeQuery(user);
   await user.keyboard("{Enter}");
-  await waitFor(() => expect(started).toBe(true));
+  await waitFor(() => expect(pending.signal).toBeDefined());
   await user.clear(field);
-  await act(async () => { release(); await pending; });
+  expect(pending.signal?.aborted).toBe(true);
+  await pending.finish();
   expect(screen.queryByRole("button", { name: /LAB-%_/ })).not.toBeInTheDocument();
 });
 
 it("clears results and an in-flight detail when focus refresh revokes just catalogue discovery", async () => {
   let allowed: true | undefined = true;
-  let release!: () => void;
-  let started = false;
-  const pending = new Promise<void>((resolve) => { release = resolve; });
-  rpcHandler("lab_details", async () => {
-    started = true;
-    await pending;
-    return reply({ ...detail, department: "Revoked department" });
-  });
+  const pending = delayedReply();
+  rpcHandler("lab_details", (request) => pending.send(request, { ...detail, department: "Revoked department" }));
   open(() => allowed);
   const user = userEvent.setup();
   await user.click(await showRows(user));
-  await waitFor(() => expect(started).toBe(true));
+  await waitFor(() => expect(pending.signal).toBeDefined());
   allowed = undefined;
   fireEvent.focus(window);
   expect(await screen.findByText("You no longer have access to the lab catalogue.")).toBeVisible();
-  await act(async () => { release(); await pending; });
+  expect(pending.signal?.aborted).toBe(true);
+  await pending.finish();
   expect(screen.queryByLabelText(label)).not.toBeInTheDocument();
   expect(screen.queryByRole("link", { name: title })).not.toBeInTheDocument();
   expect(screen.queryByText("Revoked department")).not.toBeInTheDocument();
@@ -281,27 +384,24 @@ it("does not post an empty query and offers a way to search again", async () => 
 
 it("clears old detail and does not focus a stale response after selecting another row", async () => {
   const other = { name: "Another external test", itemCode: "EXT-SECOND" };
-  let release!: () => void;
-  let started = false;
-  const pending = new Promise<void>((resolve) => { release = resolve; });
+  const pending = delayedReply();
   rpcHandler("search_labs", () => reply({ items: [row, other], hasNext: false }));
   rpcHandler("lab_details", async (request) => {
     const { name } = await request.json() as { name: string };
     if (name === other.name) return reply({ ...detail, ...other });
-    started = true;
-    await pending;
-    return reply({ ...detail, department: "Late detail" });
+    return pending.send(request, { ...detail, department: "Late detail" });
   });
   open();
   const user = userEvent.setup();
   await typeQuery(user);
   await user.keyboard("{Enter}");
   await user.click(await screen.findByRole("button", { name: /LAB-%_/ }));
-  await waitFor(() => expect(started).toBe(true));
+  await waitFor(() => expect(pending.signal).toBeDefined());
   await user.click(screen.getByRole("button", { name: /EXT-SECOND/ }));
   const heading = await screen.findByRole("heading", { name: other.name });
   expect(heading).toHaveFocus();
-  await act(async () => { release(); await pending; });
+  expect(pending.signal?.aborted).toBe(true);
+  await pending.finish();
   expect(screen.queryByText("Late detail")).not.toBeInTheDocument();
   expect(heading).toHaveFocus();
 });

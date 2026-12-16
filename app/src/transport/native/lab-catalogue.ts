@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { FRAPPE_CSRF_HEADER, frappeRequest } from "./frappe";
-import { classifyNativeForbidden, nativeCsrfToken } from "./session";
+import { nativeCsrfToken } from "./session";
 
 export const LAB_CATALOGUE_MAX_TEXT = 140;
 export const LAB_CATALOGUE_MAX_PAGE = 50;
@@ -27,11 +27,8 @@ const detail = row.extend({
 
 export type LabCataloguePage = z.infer<typeof page>;
 export type LabCatalogueDetail = z.infer<typeof detail>;
-export type LabCatalogueFailure = "denied" | "expired" | "invalid" | "unavailable";
-type Outcome<T> = { kind: "ready"; value: T } | {
-  kind: LabCatalogueFailure;
-  discardResults?: true;
-};
+export type LabCatalogueFailure = "denied" | "expired" | "forbidden" | "invalid" | "unavailable";
+type Outcome<T> = { kind: "ready"; value: T } | { kind: LabCatalogueFailure };
 
 async function request<T>(
   method: "search_labs" | "lab_details",
@@ -49,15 +46,7 @@ async function request<T>(
       signal,
     });
     if (response.status === 401) return { kind: "expired" };
-    if (response.status === 403) {
-      try {
-        const reason = await classifyNativeForbidden(signal);
-        return { kind: reason.code === "AUTH_EXPIRED" ? "expired" : "denied" };
-      } catch {
-        // Even if the expiry check fails, the previous rows are no longer safe to show.
-        return { kind: "unavailable", discardResults: true };
-      }
-    }
+    if (response.status === 403) return { kind: "forbidden" };
     if ([400, 417, 422].includes(response.status)) return { kind: "invalid" };
     if (response.ok) {
       const result = z.strictObject({ message: schema }).safeParse(await response.json());

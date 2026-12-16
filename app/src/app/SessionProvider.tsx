@@ -48,6 +48,8 @@ export interface SessionContextValue {
   patientRegistration: PatientRegistrationScope | null;
   /** Resume verification gates doctor hours without unmounting the workspace. */
   nativeHoursAuth: NativeHoursAuth;
+  /** Catalogue discovery does not attest current record, field or price scope. */
+  labCatalogueReadGeneration: number;
   staffGenericWritePending: boolean;
   hasPendingStaffGenericWrite: () => boolean;
   beginStaffGenericWrite: () => (() => void) | null;
@@ -259,6 +261,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     generation: number;
     status: NativeHoursAuth;
   }>();
+  const [labCatalogueReadGeneration, setLabCatalogueReadGeneration] = useState(0);
   const stateRef = useRef<SessionState>(LOADING);
   const preference = useRef<{ epoch: string; role: RoleCode } | undefined>(undefined);
   const [workspaceHomePending, setWorkspaceHomePending] = useState<string | null>(null);
@@ -547,6 +550,11 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       // workspaces keep the existing negotiated-workspace revocation check.
       const resumeHours = onResume && role === "DOC";
       if (!resumeHours && !session.eligibleWorkspaces) return;
+      if (onResume && session.labCatalogueRead) {
+        // Refresh can confirm discovery without confirming any previous result.
+        // Invalidate only catalogue reads, never the session or write forms.
+        setLabCatalogueReadGeneration((value) => value + 1);
+      }
       const current = generation.current;
       const previous = pending?.generation === current ? pending : undefined;
       if (previous && (onResume ? !resumeHours || previous.checksHours : previous.fromForbidden)) return;
@@ -685,6 +693,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       nativeHoursAuth: snapshot.state.session?.sessionEpoch === ambiguousHoursEpoch.current && ambiguousHoursEpoch.current !== null
         ? "unavailable"
         : hoursAuth?.generation === snapshot.authGeneration ? hoursAuth.status : "confirmed",
+      labCatalogueReadGeneration,
       staffGenericWritePending: staffWriteOwner !== undefined && pendingStaffWrites.has(staffWriteOwner),
       hasPendingStaffGenericWrite: () => staffWriteOwner !== undefined && staffGenericWrites.current.has(staffWriteOwner),
       beginStaffGenericWrite: () => {
@@ -710,7 +719,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       logoutFailure,
       clearLogoutFailure,
     }),
-    [snapshot, hoursAuth, staffWriteOwner, pendingStaffWrites, refresh, openWorkspaceChooser, chooseWorkspace, workspaceHomePending,
+    [snapshot, hoursAuth, labCatalogueReadGeneration, staffWriteOwner, pendingStaffWrites, refresh, openWorkspaceChooser, chooseWorkspace, workspaceHomePending,
       clearWorkspaceHomePending, logout, logoutFailure, clearLogoutFailure],
   );
 

@@ -1,8 +1,6 @@
 import { type FormEvent, useId, useLayoutEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { Link } from "react-router-dom";
 import { useSession } from "../../app/SessionProvider";
-import { ROUTES } from "../../app/routes";
 import { Badge, Button, Card, PageHeader } from "../../design/components";
 import { hasLabCatalogueRead } from "../../domain/session";
 import { nativeTransportEnabled } from "../../transport/native/flag";
@@ -15,6 +13,7 @@ import {
   type LabCatalogueFailure,
   type LabCataloguePage,
 } from "../../transport/native/lab-catalogue";
+import { classifyNativeForbidden } from "../../transport/native/session";
 import "./clinical-master-forms.css";
 
 export function useLabCatalogueAccess() {
@@ -52,11 +51,13 @@ export function LabCatalogue() {
 }
 
 type Results = LabCataloguePage & { number: number };
-type Notice = LabCatalogueFailure | "searching" | "loadingDetails" | "empty" | "found" | "detailDenied";
+type Notice = Exclude<LabCatalogueFailure, "expired" | "forbidden"> |
+  "searching" | "loadingDetails" | "empty" | "found" | "detailDenied" | "searchAgain";
 type FocusTarget = { origin: Element | null; destination: "results" | "detail" };
 
 function Lookup() {
   const { t, i18n } = useTranslation();
+  const { refresh, labCatalogueReadGeneration } = useSession();
   const hintId = useId();
   const detailId = useId();
   const [query, setQuery] = useState("");
@@ -68,8 +69,23 @@ function Lookup() {
   const resultsHeading = useRef<HTMLHeadingElement>(null);
   const detailHeading = useRef<HTMLHeadingElement>(null);
   const restoreFocus = useRef<FocusTarget | undefined>(undefined);
+  const queryInput = useRef<HTMLInputElement>(null);
+  const readGeneration = useRef(labCatalogueReadGeneration);
 
   useLayoutEffect(() => () => request.current?.abort(), []);
+  useLayoutEffect(() => {
+    if (readGeneration.current === labCatalogueReadGeneration) return;
+    readGeneration.current = labCatalogueReadGeneration;
+    request.current?.abort();
+    restoreFocus.current = undefined;
+    rowButton.current = undefined;
+    if (document.activeElement?.closest(".lab-catalogue__results, .lab-catalogue__detail")) {
+      queryInput.current?.focus();
+    }
+    setResults(undefined);
+    setSelected(undefined);
+    setNotice((current) => (current || selected) ? "searchAgain" : undefined);
+  }, [labCatalogueReadGeneration, selected]);
   useLayoutEffect(() => {
     const target = restoreFocus.current;
     restoreFocus.current = undefined;
@@ -89,6 +105,29 @@ function Lookup() {
     return controller.signal;
   }
 
+  function showFailure(kind: LabCatalogueFailure, signal: AbortSignal, isDetail = false) {
+    if (kind === "expired") {
+      // Existing refresh/route guard removes unverified identity and opens login
+      // only when bootstrap confirms expiry.
+      void refresh();
+    } else if (kind === "forbidden") {
+      // The response is current denial evidence. Don't let another result be
+      // selected while the separate expiry check is outstanding.
+      setResults(undefined);
+      setNotice(isDetail ? "detailDenied" : "denied");
+      void classifyNativeForbidden(signal).then(
+        (reason) => {
+          if (!signal.aborted && reason.code === "AUTH_EXPIRED") void refresh();
+        },
+        () => {
+          if (!signal.aborted) setNotice("unavailable");
+        },
+      );
+    } else {
+      setNotice(isDetail && kind === "denied" ? "detailDenied" : kind);
+    }
+  }
+
   async function search(number: number, origin?: HTMLButtonElement, direction?: "previous" | "next") {
     const signal = begin("searching");
     // Keep focused pager controls mounted while waiting; don't keep their old rows.
@@ -106,13 +145,13 @@ function Lookup() {
     } else {
       if (origin) restoreFocus.current = { origin, destination: "results" };
       setResults(undefined);
-      setNotice(outcome.kind);
+      showFailure(outcome.kind, signal);
     }
   }
 
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (notice !== "expired") void search(1);
+    void search(1);
   }
 
   async function inspect(name: string, origin: HTMLButtonElement) {
@@ -130,16 +169,15 @@ function Lookup() {
       setNotice(undefined);
       setSelected(outcome.value);
     } else {
-      if (outcome.kind === "denied" || outcome.kind === "expired" || outcome.discardResults) {
+      if (outcome.kind === "denied" || outcome.kind === "expired" || outcome.kind === "forbidden") {
         restoreFocus.current = { origin: focused, destination: "results" };
         setResults(undefined);
       }
-      setNotice(outcome.kind === "denied" ? "detailDenied" : outcome.kind);
+      showFailure(outcome.kind, signal, true);
     }
   }
 
   const searching = notice === "searching";
-  const expired = notice === "expired";
   const price = selected?.referencePrice;
   return (
     <div className="lab-catalogue" data-testid="lab-catalogue">
@@ -147,7 +185,7 @@ function Lookup() {
         <label className="pc-field">
           <span className="pc-field__label">{t("labCatalogue.query")}</span>
           <input
-            type="search" value={query} autoComplete="off" required disabled={expired}
+            ref={queryInput} type="search" value={query} autoComplete="off" required
             aria-describedby={hintId}
             onChange={(event) => {
               request.current?.abort();
@@ -158,7 +196,7 @@ function Lookup() {
             }}
           />
         </label>
-        <Button type="submit" variant="primary" disabled={expired}>{t("labCatalogue.search")}</Button>
+        <Button type="submit" variant="primary">{t("labCatalogue.search")}</Button>
         <p id={hintId} className="pc-note lab-catalogue__hint">{t("labCatalogue.hint")}</p>
       </form>
 
@@ -167,7 +205,6 @@ function Lookup() {
         <p className="pc-note lab-catalogue__status" role="status">
           {notice && t(`labCatalogue.${notice}`, { count: results?.items.length ?? 0, limit: LAB_CATALOGUE_MAX_TEXT })}
         </p>
-        {expired && <Link to={`${ROUTES.login}?reason=expired`}>{t("labCatalogue.signIn")}</Link>}
         {results && (
           <>
             {results.items.length > 0 && (
