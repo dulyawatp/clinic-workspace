@@ -35,7 +35,7 @@ from dataclasses import dataclass
 
 from clinic_ui.core import write_budgets
 from clinic_ui.core.policy import (
-    PHARMACY_BATCH_CREATOR_ROLE, SUPPORTED_ROLE_CODES, is_pharmacy_batch_creator_role,
+    PHARMACY_BATCH_CREATOR_ROLE, SUPPORTED_ROLE_CODES, is_supplemental_only_role,
 )
 from clinic_ui.core.text import is_valid_text
 
@@ -343,7 +343,7 @@ def _mapped_roles(role_map, clinic_role_code):
         if not isinstance(role, str):
             return None
         name = role.strip()
-        if not name or name in roles or is_pharmacy_batch_creator_role(name):
+        if not name or name in roles or is_supplemental_only_role(name):
             return None
         roles.append(name)
     return tuple(roles)

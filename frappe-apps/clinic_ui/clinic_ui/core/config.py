@@ -68,7 +68,7 @@ Keys
 from dataclasses import dataclass
 from typing import Any
 
-from clinic_ui.core.policy import SUPPORTED_ROLE_CODES, is_pharmacy_batch_creator_role
+from clinic_ui.core.policy import SUPPORTED_ROLE_CODES, is_supplemental_only_role
 from clinic_ui.core.text import is_valid_identifier, normalize_identifier
 
 ENABLED_KEY = "clinic_ui_enabled"
@@ -241,7 +241,7 @@ def _role_map(raw: Any):
             name = role.strip()
             if not is_valid_identifier(name) or len(name) > MAX_ROLE_NAME_LENGTH:
                 return None
-            if is_pharmacy_batch_creator_role(name):
+            if is_supplemental_only_role(name):
                 return None
             if name in names or name in seen_role_names:
                 return None

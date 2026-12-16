@@ -12,6 +12,9 @@ depth so the policy is safe on its own.
 
 from dataclasses import dataclass
 
+from clinic_ui.core.patient_registration_roles import (
+    ORDINARY_RECEPTION_CREATOR_ROLE, ORDINARY_RECEPTION_READER_ROLE,
+)
 from clinic_ui.core.text import is_valid_text
 
 # Clinic role codes supported by the full write-contract wave. A configured
@@ -20,10 +23,13 @@ from clinic_ui.core.text import is_valid_text
 # itself never grants native authority.
 SUPPORTED_ROLE_CODES = frozenset({"DOC", "REC", "NUR", "PHA", "CAS", "MGR", "ADM"})
 PHARMACY_BATCH_CREATOR_ROLE = "Clinic Pharmacy Batch Creator"
+_SUPPLEMENTAL_ONLY = frozenset(role.casefold() for role in (
+    PHARMACY_BATCH_CREATOR_ROLE, ORDINARY_RECEPTION_CREATOR_ROLE, ORDINARY_RECEPTION_READER_ROLE,
+))
 
 
-def is_pharmacy_batch_creator_role(role):
-    return isinstance(role, str) and role.strip().casefold() == PHARMACY_BATCH_CREATOR_ROLE.casefold()
+def is_supplemental_only_role(role):
+    return isinstance(role, str) and role.strip().casefold() in _SUPPLEMENTAL_ONLY
 
 # The synthetic directory slice is readable by these roles only.
 DIRECTORY_ROLE_CODES = frozenset({"DOC", "REC", "NUR"})
@@ -152,7 +158,7 @@ def _matching_codes(native_roles, role_map):
         code
         for code, mapped in role_map.items()
         if code in SUPPORTED_ROLE_CODES
-        and not any(is_pharmacy_batch_creator_role(role) for role in mapped)
+        and not any(is_supplemental_only_role(role) for role in mapped)
         and native_roles.intersection(mapped)
     ]
 

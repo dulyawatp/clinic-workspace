@@ -10,7 +10,7 @@ a receipt, a digest or an error message.
 import unittest
 
 from clinic_ui.core import admin_contract as contract
-from clinic_ui.core import write_budgets
+from clinic_ui.core import config, policy, write_budgets
 
 
 def meta_fields(**overrides):
@@ -156,6 +156,16 @@ class InstallPreflightTests(unittest.TestCase):
 
 
 class RoleAllowlistTests(unittest.TestCase):
+    def test_reception_supplements_cannot_be_workspace_or_generic_grants(self):
+        for name in ("Clinic Reception Patient Reader", "Clinic Reception Patient Creator"):
+            for role in (name, f" {name.swapcase()} "):
+                with self.subTest(role=role):
+                    mapping = {"REC": [role]}
+                    self.assertIsNone(config._role_map(mapping))
+                    self.assertEqual(policy._matching_codes({role}, mapping), [])
+                    self.assertIsNone(contract._mapped_roles(mapping, "REC"))
+                    self.assertIsNone(contract.assignable_roles(mapping, "REC"))
+
     def test_pharmacy_batch_creator_is_not_a_mapping_or_generically_assignable(self):
         role = "Clinic Pharmacy Batch Creator"
         self.assertNotIn(role, contract.ASSIGNABLE_ROLES)
