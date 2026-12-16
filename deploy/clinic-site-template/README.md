@@ -343,6 +343,43 @@ definition when an assignee changes. Do not add Delete, Submit, Export,
 System Manager, or finance-posting authority. Test the same account after a
 fresh sign-in, and retain a separate ordinary denial control.
 
+### Staff creation and editing on an enrolled site
+
+Check the **workspace map** and the **assignable roles** separately. An
+existing receptionist being able to sign in proves only the former. For a
+site that uses `Healthcare Administrator` for Reception, review its actual
+native permissions before selecting it: this is a broad healthcare role,
+not a Reception-only permission set. Do not change existing memberships.
+
+For that mapping, retain all existing entries and check these individual
+settings in the private site configuration:
+
+| Setting | Expected value |
+| --- | --- |
+| `clinic_ui_production_role_map.REC` | Includes `Healthcare Administrator` exactly once, in no other workspace |
+| `clinic_ui_owner_assignable_roles.REC` | Includes that same exact name when explicitly authorized for delegation |
+| `clinic_ui_owner_assignable_roles.CAS` | `["Clinic Cashier"]` for the dedicated Cashier form |
+| `clinic_ui_owner_staff_create_enabled` | JSON `true` |
+| `clinic_ui_owner_staff_create_site` | Exact site name |
+| `clinic_ui_owner_staff_create_hooks_reviewed_site` | Exact site name after installed User hook review |
+| `clinic_ui_owner_role_edit_enabled` | JSON `true` |
+| `clinic_ui_owner_role_edit_site` | Exact site name |
+
+These are keys inside the two existing maps, not dotted keys to write
+literally. Do not copy the workspace map into the assignment catalog.
+Do not include `System Manager`. The reviewed supplemental catalog below
+is not a prerequisite for the generic form.
+
+Before accepting a release, sign in through Clinic UI as an authorized
+staff member. Verify Reception appears independently of Cashier, check
+the exact native role at review, submit once, and check the committed
+User and role membership. Verify first sign-in with the site's actual
+password setup path. On a disposable test account with another retained
+Desk role, add then remove Reception and check that other memberships
+survive. Confirm an unauthorized account cannot manage staff. A successful
+directory read alone is insufficient. If a result is uncertain, reconcile
+before any further write.
+
 ### Owner assignment-only role catalog
 
 Owner role assignment is a closed, site-reviewed add-only catalog; it is not
