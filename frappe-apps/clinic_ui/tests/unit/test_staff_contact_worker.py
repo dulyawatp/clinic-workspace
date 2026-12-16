@@ -267,8 +267,9 @@ def test_membership_uncertainty_never_becomes_miss(worker, case, retry):
         f.registry = (*f.registry[:3], _Keys(b"x" * 32, b"y" * 32, _KEYS.contact), None, True)
         f.candidate = worker._Candidate("c", None, True)
     elif case == "mixed":
-        # Preserve the original identity: user/email tokens hit, reverse does not.
+        # Preserve the original queued account; user/email tokens hit, reverse does not.
         f.registry = (*f.registry[:3], _Keys(_KEYS.user, _KEYS.email, b"z" * 32), None, True)
+        f.candidate = replace(f.candidate, name="unrelated-contact")
     elif case == "insert-hit":
         f.candidate = worker._Candidate("c", None, True)
     elif case == "missing-key":
@@ -283,7 +284,8 @@ def test_membership_uncertainty_never_becomes_miss(worker, case, retry):
     if case == "missing-key":
         assert f.calls == ["candidate"]
     else:
-        assert f.calls[:2] == ["candidate", ("registry", (queued.name, queued.email, f.candidate.name))]
+        expected_name = "unrelated-contact" if case == "mixed" else "c"
+        assert f.calls[:2] == ["candidate", ("registry", (queued.name, queued.email, expected_name))]
     assert "baseline" not in f.calls
     assert not any(type(call) is tuple and call[0] == "user" for call in f.calls)
     if case not in ("missing-key", "missing-registry"):
