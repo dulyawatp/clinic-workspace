@@ -45,6 +45,18 @@ def _conditions(filters):
     return [(item[0], (item[1], item[2])) for item in filters]
 
 
+# Pinned ``_null_filter_value`` (database/query.py): ``db_query_compat``
+# coalesces a nullable column to a type-specific fallback before a range
+# comparison, while ``db.count`` leaves it NULL and therefore unmatched.
+_DB_QUERY_NULL_FALLBACK = {
+    ("Item Price", "valid_from"): "0001-01-01",
+    ("Item Price", "valid_upto"): "0001-01-01",
+    ("Item Price", "packing_unit"): 0,
+    ("Item Price", "customer"): "",
+    ("Item Price", "supplier"): "",
+    ("Item Price", "batch_no"): "",
+}
+
 # Pinned ``IS_SET_EMPTY_VALUES``: numeric zero counts as empty for ``is``.
 _NUMERIC_UNSET_FIELDS = {("Item Price", "packing_unit")}
 
@@ -55,9 +67,7 @@ def _matches(row, filters, coalesce=False, doctype=None):
         if isinstance(expected, tuple):
             operator, value = expected
             if coalesce and stored is None and operator in ("<=", ">=", "<", ">"):
-                # Pinned ``db_query_compat`` coalesces a nullable column before
-                # a range comparison; ``db.count`` does not.
-                stored = ""
+                stored = _DB_QUERY_NULL_FALLBACK.get((doctype, field), "")
             if operator == "=":
                 if stored != value:
                     return False
@@ -68,13 +78,13 @@ def _matches(row, filters, coalesce=False, doctype=None):
                 if stored == value:
                     return False
             elif operator == "<=":
-                if stored in (None, "") or str(stored)[:10] > value:
+                if stored is None or str(stored)[:10] > value:
                     return False
             elif operator == ">=":
-                if stored not in (None, "") and str(stored)[:10] < value:
+                if stored is not None and str(stored)[:10] < value:
                     return False
             elif operator == "<":
-                if stored in (None, "") or str(stored)[:10] >= value:
+                if stored is None or str(stored)[:10] >= value:
                     return False
             elif operator == "is":
                 empty = stored is None or stored == ""
@@ -98,6 +108,13 @@ def _matches(row, filters, coalesce=False, doctype=None):
     return True
 
 
+def _link(fieldname, options, *, fieldtype="Link", ignore=0):
+    return SimpleNamespace(
+        fieldname=fieldname, options=options, fieldtype=fieldtype,
+        ignore_user_permissions=ignore,
+    )
+
+
 class Row(dict):
     """A projected row with both mapping and attribute access (``frappe._dict``)."""
 
@@ -111,13 +128,22 @@ class Row(dict):
 class FakeMeta:
     """One Meta snapshot with its own definitions, masks and DocPerm list."""
 
-    def __init__(self, doctype, definitions, masked, permissions, nested=False):
+    def __init__(self, doctype, definitions, masked, permissions, nested=False,
+                 link_fields=(), table_fields=()):
         self.name = doctype
         self.istable = 0
         self.permissions = permissions
         self._definitions = definitions
         self._masked = masked
         self._nested = nested
+        self._link_fields = tuple(link_fields)
+        self._table_fields = tuple(table_fields)
+
+    def get_link_fields(self):
+        return list(self._link_fields)
+
+    def get_table_fields(self):
+        return [SimpleNamespace(options=name) for name in self._table_fields]
 
     def is_nested_set(self):
         return self._nested
@@ -204,6 +230,22 @@ class FakeFrappe:
         self.field_masks = {}
         self.fresh_field_masks = {}
         self.nested = set()
+        # Link evidence native permission checks also consult (permissions.py).
+        self.link_fields = {
+            "Lab Test Template": [_link("department", "Medical Department"),
+                                  _link("item", "Item")],
+            "Item": [_link("item_group", "Item Group"),
+                     _link("stock_uom", "UOM"),
+                     _link("default_warehouse", "Warehouse", ignore=1)],
+            "Item Price": [_link("item_code", "Item"), _link("price_list", "Price List"),
+                           _link("uom", "UOM"), _link("currency", "Currency"),
+                           _link("customer", "Customer"), _link("supplier", "Supplier"),
+                           _link("batch_no", "Batch")],
+            "Price List": [_link("currency", "Currency")],
+            "Selling Settings": [_link("selling_price_list", "Price List")],
+            "Company": [_link("default_currency", "Currency")],
+        }
+        self.table_fields = {}
         self.doc_permission_errors = set()
         self.permission_probe_error = None
         self.permission_probe_doctypes = set()
@@ -217,6 +259,7 @@ class FakeFrappe:
             get_single_value=self._single_value,
             count=self._count,
             get_values=self._get_values,
+            get_value=self._get_value,
             set_value=self._forbidden_write,
             sql=self._forbidden_write,
         )
@@ -289,6 +332,18 @@ class FakeFrappe:
             rows = rows[:limit]
         return [tuple(row.get(field) for field in fields) for row in rows]
 
+    def _get_value(self, doctype, filters=None, fieldname="name", **query):
+        self.calls.append(("get_value", doctype, filters, tuple(
+            fieldname if isinstance(fieldname, (list, tuple)) else [fieldname]
+        )))
+        name = filters.get("name") if isinstance(filters, dict) else filters
+        for row in self.rows.get(doctype, ()):
+            if row.get("name") == name:
+                if isinstance(fieldname, (list, tuple)):
+                    return tuple(row.get(field) for field in fieldname)
+                return row.get(fieldname)
+        return None
+
     def _hget(self, key, user):
         self.calls.append(("cache_hget", key, user))
         return self.user_permission_cache
@@ -328,10 +383,14 @@ class FakeFrappe:
             names.update(self.fresh_masked.get(doctype, ()))
         return tuple(sorted(names))
 
+    def _meta_links(self, doctype):
+        return self.link_fields.get(doctype, ())
+
     def _get_meta(self, doctype):
         self.calls.append(("get_meta", doctype))
         return FakeMeta(doctype, self._definitions(doctype), self._masks(doctype),
-                        self._permissions_for(doctype), doctype in self.nested)
+                        self._permissions_for(doctype), doctype in self.nested,
+                        self._meta_links(doctype), self.table_fields.get(doctype, ()))
 
     def fresh_meta(self, doctype):
         """Stand-in for the non-publishing ``load_meta`` snapshot."""
@@ -339,7 +398,8 @@ class FakeFrappe:
         return FakeMeta(doctype, self._definitions(doctype, fresh=True),
                         self._masks(doctype, fresh=True),
                         self._permissions_for(doctype, fresh=True),
-                        doctype in self.nested)
+                        doctype in self.nested,
+                        self._meta_links(doctype), self.table_fields.get(doctype, ()))
 
     def _get_doc(self, doctype, name):
         self.calls.append(("get_doc", doctype, name))
@@ -1091,26 +1151,42 @@ class TransientFailureTests(CatalogueTestCase):
 
 
 class UserPermissionFreshnessTests(CatalogueTestCase):
-    """The native User Permission cache is corroborated read-only."""
+    """The native User Permission cache is corroborated read-only.
+
+    Native authorization is not limited to the doctype being read: every
+    non-ignored link field of the parent document and of its child records is
+    also checked against the same projection, so the freshness proof has to
+    cover those targets too.
+    """
 
     def _stored(self, *rules):
         self.frappe.rows["User Permission"] = [
             {
-                "name": f"UP-{index}", "user": "staff@example.test", "allow": allow,
-                "for_value": value, "applicable_for": None, "is_default": 0,
-                "hide_descendants": 0,
+                "name": f"UP-{index}", "user": "staff@example.test",
+                "allow": rule[0], "for_value": rule[1],
+                "applicable_for": rule[2] if len(rule) > 2 else None,
+                "is_default": 0,
+                "hide_descendants": rule[3] if len(rule) > 3 else 0,
             }
-            for index, (allow, value) in enumerate(rules)
+            for index, rule in enumerate(rules)
         ]
 
     def _cached(self, *rules):
         projection = {}
-        for allow, value in rules:
-            projection.setdefault(allow, []).append(
-                {"doc": value, "applicable_for": None, "is_default": 0,
-                 "hide_descendants": 0}
+        for rule in rules:
+            projection.setdefault(rule[0], []).append(
+                {"doc": rule[1],
+                 "applicable_for": rule[2] if len(rule) > 2 else None,
+                 "is_default": 0,
+                 "hide_descendants": rule[3] if len(rule) > 3 else 0}
             )
         self.frappe.user_permission_cache = projection
+
+    def _tree(self, doctype, nodes):
+        self.frappe.nested.add(doctype)
+        self.frappe.rows[doctype] = [
+            {"name": name, "lft": lft, "rgt": rgt} for name, lft, rgt in nodes
+        ]
 
     def test_absent_cache_is_current_and_scoped_users_are_not_refused(self):
         self._stored(("Company", "Clinic Co"))
@@ -1137,26 +1213,141 @@ class UserPermissionFreshnessTests(CatalogueTestCase):
         with self.assertRaises(Denied):
             self.detail("CBC")
 
-    def test_unrelated_rules_and_nested_expansion_are_not_stale(self):
+    def test_ignored_and_unrelated_cached_rules_are_not_stale(self):
         self._stored(("Company", "Clinic Co"))
         self._cached(("Company", "Clinic Co"))
-        self.frappe.user_permission_cache["Warehouse"] = [{"doc": "WH-1"}]
+        # ``Warehouse`` is only reached through an ignored link field.
+        self.frappe.user_permission_cache["Warehouse"] = [
+            {"doc": "WH-1", "applicable_for": None, "is_default": 0,
+             "hide_descendants": 0}
+        ]
         self.assertEqual(len(self.search("CBC")["items"]), 1)
-        self._stored(("Item", "LAB-CBC"))
-        self._cached(("Item", "LAB-CBC"), ("Item", "LAB-CHILD"))
-        self.frappe.nested.add("Item")
+
+    def test_nested_descendant_inside_a_current_root_is_current(self):
+        self._tree("Item Group", [("GROUP-ROOT", 1, 10), ("GROUP-CHILD", 2, 3)])
+        self._stored(("Item Group", "GROUP-ROOT"))
+        self._cached(("Item Group", "GROUP-ROOT"), ("Item Group", "GROUP-CHILD"))
         self.assertEqual(len(self.search("CBC")["items"]), 1)
-        self.frappe.nested.clear()
+
+    def test_descendant_moved_out_of_the_root_is_stale(self):
+        self._tree("Item Group", [("GROUP-ROOT", 1, 10), ("GROUP-CHILD", 12, 13)])
+        self._stored(("Item Group", "GROUP-ROOT"))
+        self._cached(("Item Group", "GROUP-ROOT"), ("Item Group", "GROUP-CHILD"))
         with self.assertRaises(Denied):
             self.search("CBC")
 
-    def test_malformed_cache_denies_and_unreadable_rows_are_unavailable(self):
-        self.frappe.user_permission_cache = ["not", "a", "mapping"]
+    def test_removed_root_leaves_its_cached_expansion_stale(self):
+        self._tree("Item Group", [("GROUP-ROOT", 1, 10), ("GROUP-CHILD", 2, 3)])
+        self._stored()
+        self._cached(("Item Group", "GROUP-ROOT"), ("Item Group", "GROUP-CHILD"))
         with self.assertRaises(Denied):
             self.search("CBC")
+
+    def test_changed_hide_descendants_makes_the_cached_expansion_stale(self):
+        self._tree("Item Group", [("GROUP-ROOT", 1, 10), ("GROUP-CHILD", 2, 3)])
+        self._stored(("Item Group", "GROUP-ROOT", None, 1))
+        self._cached(("Item Group", "GROUP-ROOT", None, 1),
+                     ("Item Group", "GROUP-CHILD"))
+        with self.assertRaises(Denied):
+            self.search("CBC")
+
+    def test_descendant_of_a_non_nested_doctype_is_stale(self):
+        self._stored(("Item Group", "GROUP-ROOT"))
+        self._cached(("Item Group", "GROUP-ROOT"), ("Item Group", "GROUP-CHILD"))
+        self.frappe.rows["Item Group"] = [
+            {"name": "GROUP-ROOT", "lft": 1, "rgt": 10},
+            {"name": "GROUP-CHILD", "lft": 2, "rgt": 3},
+        ]
+        with self.assertRaises(Denied):
+            self.search("CBC")
+
+    def test_stale_rule_on_a_linked_doctype_denies_the_master(self):
+        # ``Item.item_group`` is a live link: native reads consult Item Group.
+        self._stored()
+        self._cached(("Item Group", "GROUP-ROOT"))
+        with self.assertRaises(Denied):
+            self.search("CBC")
+
+    def test_stale_rule_reached_only_through_a_child_table_denies(self):
+        self.frappe.table_fields["Item"] = ("Item Default",)
+        self.frappe.link_fields["Item Default"] = [_link("supplier", "Supplier")]
+        self._stored()
+        self._cached(("Supplier", "SUP-1"))
+        with self.assertRaises(Denied):
+            self.search("CBC")
+
+        self.frappe.table_fields.clear()
+        self.frappe.link_fields.pop("Item Default")
+        self.assertEqual(len(self.search("CBC")["items"]), 1)
+
+    def test_price_only_rule_mismatch_keeps_the_master_and_drops_the_price(self):
+        # ``Price List`` is reached from Item Price only, never from the master.
+        self._stored()
+        self._cached(("Price List", "Standard Selling"))
+        self.assertEqual(len(self.search("CBC")["items"]), 1)
+        result = self.detail("CBC")
+        self.assertEqual(result["itemCode"], "LAB-CBC")
+        self.assertIs(result["referencePrice"], None)
+        # Control: the same rule set, matching, still yields the price, so the
+        # price really is what the price-only evidence gates.
+        self._stored(("Price List", "Standard Selling"))
+        self._cached(("Price List", "Standard Selling"))
+        self.assertEqual(
+            self.detail("CBC")["referencePrice"], {"amount": 320.0, "currency": "THB"}
+        )
+
+    def test_empty_string_applicable_for_is_unrestricted(self):
+        # Pinned permissions.py: ``not applicable_for`` covers ``None`` and ``""``.
+        self._stored(("Company", "Clinic Co", "", 0))
+        self._cached(("Company", "Clinic Co", None, 0))
+        self.assertEqual(len(self.search("CBC")["items"]), 1)
+        self._cached(("Company", "Clinic Co", "", 0))
+        self.assertEqual(len(self.search("CBC")["items"]), 1)
+
+    def test_scoped_rule_for_another_doctype_is_not_unrestricted_evidence(self):
+        # The rule applies to Item, so a different applicable_for is a mismatch.
+        self._stored(("Company", "Clinic Co", "Item", 0))
+        self._cached(("Company", "Clinic Co", None, 0))
+        with self.assertRaises(Denied):
+            self.search("CBC")
+
+    def test_cold_cache_still_reads_and_counts_the_stored_evidence(self):
+        self._stored(("Company", "Clinic Co"))
+        self.assertEqual(len(self.search("CBC")["items"]), 1)
+        self.assertIn(("cache_hget", "user_permissions", "staff@example.test"),
+                      self.frappe.calls)
+        self.assertIn(("get_values", "User Permission", {"user": "staff@example.test"},
+                       ("allow", "for_value", "applicable_for", "is_default",
+                        "hide_descendants")),
+                      self.frappe.calls)
+        counts = [call for call in self.frappe.calls
+                  if call[0] == "count" and call[1] == "User Permission"]
+        self.assertEqual(counts, [("count", "User Permission",
+                                   {"user": "staff@example.test"})])
+
+    def test_cold_cache_with_oversized_evidence_denies(self):
+        self._stored(*[("Company", f"Co-{index}") for index in range(65)])
+        self.assertIsNone(self.frappe.user_permission_cache)
+        with self.assertRaises(Denied):
+            self.search("CBC")
+
+    def test_cold_cache_with_a_malformed_row_denies(self):
+        self._stored(("Company", "Clinic Co", None, 2))
+        with self.assertRaises(Denied):
+            self.search("CBC")
+
+    def test_malformed_cache_denies(self):
+        for cached in (["not", "a", "mapping"],
+                       {"Company": [{"doc": "Clinic Co"}]},
+                       {"Company": [{"doc": "Clinic Co", "applicable_for": 7,
+                                     "is_default": 0, "hide_descendants": 0}]}):
+            with self.subTest(cached=cached):
+                self.frappe.user_permission_cache = cached
+                with self.assertRaises(Denied):
+                    self.search("CBC")
 
     def test_unreadable_user_permission_table_is_unavailable(self):
-        self.frappe.user_permission_cache = {"Company": [{"doc": "Clinic Co"}]}
+        # Cold cache: the corroboration still has to read stored evidence.
         self.frappe.db.get_values = Mock(side_effect=RuntimeError("gone"))
         self.assertEqual(self.search("CBC"), {"code": "UNAVAILABLE"})
 

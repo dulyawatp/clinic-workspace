@@ -59,6 +59,8 @@ MAX_SCAN = 1000
 
 _CONDITIONAL_PRICE_FIELDS = ("customer", "supplier", "batch_no", "packing_unit")
 # Pinned ``is not set`` treats numeric zero as empty on numeric fields only.
+# That the installed ``packing_unit`` is really a numeric column with no
+# non-zero default remains a deployment gate (see the task report).
 _CONDITIONAL_NUMERIC_FIELDS = ("packing_unit",)
 _MAX_AMOUNT = 10**12
 _DAY = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
@@ -412,10 +414,20 @@ class Catalogue:
             raise CatalogueUnavailable() from exc
 
     def _price_authority(self):
-        """True only when both price documents and their fields are current."""
+        """True only when the price documents, fields and rules are current.
+
+        Pricing is optional for this surface, so a stale rule on a price-only
+        doctype (Price List, UOM, Currency, an Item Price link) removes the
+        reference price instead of refusing the authorized master.
+        """
 
         try:
-            return access.documents_current(self.gateway, access.PRICE_REQUIREMENTS)
+            return (
+                access.documents_current(self.gateway, access.PRICE_REQUIREMENTS)
+                and access.user_permissions_current(
+                    self.gateway, access.PRICE_REQUIREMENTS
+                )
+            )
         except access.LookupUnavailable:
             return False
 
