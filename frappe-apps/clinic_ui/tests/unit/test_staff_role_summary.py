@@ -72,13 +72,15 @@ def test_native_standard_and_custom_rows_keep_levels_and_only_explicit_grants(op
     # Pinned report supplies effective source rows: custom replaces standard for
     # its parent; Clinic must not merge in standard rows or discard owner/level.
     options.reports[ROLE] = [
-        native_row("Visit", read=1, create=1, write=1, submit=1),
+        native_row("Visit", read=1, create=1, write=1, submit=1, is_submittable=1),
         native_row(read=1, permlevel=2, if_owner=1, creation="internal"),
+        native_row(read=1),
     ]
 
     assert owner_staff.create_options(options.gateway) == {"choices": [{
         "role": ROLE, "label": ROLE, "clinicRole": "REC",
         "permissionSummary": [
+            {"doctype": "Patient", "level": 0, "ifOwner": False, "actions": ["read"]},
             {"doctype": "Patient", "level": 2, "ifOwner": True, "actions": ["read"]},
             {"doctype": "Visit", "level": 0, "ifOwner": False, "actions": [
                 "read", "create", "write", "submit",
