@@ -45,12 +45,23 @@ def _conditions(filters):
     return [(item[0], (item[1], item[2])) for item in filters]
 
 
-def _matches(row, filters):
+# Pinned ``IS_SET_EMPTY_VALUES``: numeric zero counts as empty for ``is``.
+_NUMERIC_UNSET_FIELDS = {("Item Price", "packing_unit")}
+
+
+def _matches(row, filters, coalesce=False, doctype=None):
     for field, expected in _conditions(filters):
         stored = row.get(field)
         if isinstance(expected, tuple):
             operator, value = expected
-            if operator == "in":
+            if coalesce and stored is None and operator in ("<=", ">=", "<", ">"):
+                # Pinned ``db_query_compat`` coalesces a nullable column before
+                # a range comparison; ``db.count`` does not.
+                stored = ""
+            if operator == "=":
+                if stored != value:
+                    return False
+            elif operator == "in":
                 if stored not in value:
                     return False
             elif operator == "!=":
@@ -66,9 +77,17 @@ def _matches(row, filters):
                 if stored in (None, "") or str(stored)[:10] >= value:
                     return False
             elif operator == "is":
-                if value == "not set" and stored not in (None, ""):
+                empty = stored is None or stored == ""
+                if (
+                    (doctype, field) in _NUMERIC_UNSET_FIELDS
+                    and type(stored) in (int, float)
+                    and not isinstance(stored, bool)
+                    and stored == 0
+                ):
+                    empty = True
+                if value == "not set" and not empty:
                     return False
-                if value == "set" and stored in (None, ""):
+                if value == "set" and empty:
                     return False
                 if value not in ("not set", "set"):
                     raise AssertionError(f"unsupported operator: {expected}")
@@ -92,12 +111,16 @@ class Row(dict):
 class FakeMeta:
     """One Meta snapshot with its own definitions, masks and DocPerm list."""
 
-    def __init__(self, doctype, definitions, masked, permissions):
+    def __init__(self, doctype, definitions, masked, permissions, nested=False):
         self.name = doctype
         self.istable = 0
         self.permissions = permissions
         self._definitions = definitions
         self._masked = masked
+        self._nested = nested
+
+    def is_nested_set(self):
+        return self._nested
 
     def get_field(self, name):
         if name not in self._definitions:
@@ -106,7 +129,13 @@ class FakeMeta:
         return SimpleNamespace(fieldname=name, permlevel=level, mask=mask)
 
     def get_masked_fields(self, parenttype=None):
-        return [SimpleNamespace(fieldname=name) for name in self._masked]
+        definition_masks = {
+            name for name, (_level, mask) in self._definitions.items() if mask
+        }
+        return [
+            SimpleNamespace(fieldname=name)
+            for name in sorted(set(self._masked) | definition_masks)
+        ]
 
     def get_permlevel_access(self, permission_type="read", parenttype=None, *, user=None):
         return {level for level, _ in self._definitions.values()}
@@ -141,8 +170,11 @@ class FakeFrappe:
 
     def __init__(self):
         self.session = SimpleNamespace(user="staff@example.test")
-        self.local = Mock()
+        # Real message containers: the production strip helper must empty them.
+        self.local = SimpleNamespace(message_log=[], response={}, flags=SimpleNamespace())
         self.flags = SimpleNamespace()
+        self.user_permission_cache = None
+        self.cache = SimpleNamespace(hget=self._hget)
         self.rows = {doctype: [] for doctype in DEFAULT_FIELDS}
         self.denied_doctypes = set()
         # Document-level refusals (``has_permission``).
@@ -163,7 +195,18 @@ class FakeFrappe:
         self.fresh_levels = {}
         # DocPerm shape: doctypes with no ordinary read grant, or owner-only.
         self.no_read_grant = set()
+        # A read grant that the cached (ordinary) snapshot still shows but the
+        # fresh DocPerm rows no longer carry.
+        self.fresh_acl_missing = set()
         self.owner_only = set()
+        self.read_levels = {}
+        # Definition-level masks: both snapshots, or only the fresh one.
+        self.field_masks = {}
+        self.fresh_field_masks = {}
+        self.nested = set()
+        self.doc_permission_errors = set()
+        self.permission_probe_error = None
+        self.permission_probe_doctypes = set()
         self.today_value = "2026-12-16"
         self.selling_price_list = "Standard Selling"
         self.calls = []
@@ -173,6 +216,7 @@ class FakeFrappe:
         self.db = SimpleNamespace(
             get_single_value=self._single_value,
             count=self._count,
+            get_values=self._get_values,
             set_value=self._forbidden_write,
             sql=self._forbidden_write,
         )
@@ -210,6 +254,11 @@ class FakeFrappe:
 
     def _has_permission(self, doctype, ptype=None, doc=None, user=None):
         self.calls.append(("has_permission", doctype, ptype, doc))
+        if self.permission_probe_error is not None and (
+            not self.permission_probe_doctypes
+            or doctype in self.permission_probe_doctypes
+        ):
+            raise self.permission_probe_error
         if doctype in self.denied_doctypes:
             return False
         name = doc if isinstance(doc, str) else getattr(doc, "name", None)
@@ -223,17 +272,40 @@ class FakeFrappe:
 
     def _count(self, doctype, filters=None, debug=False, cache=False, distinct=True):
         self.calls.append(("count", doctype, filters))
-        return len([row for row in self.rows.get(doctype, ()) if _matches(row, filters)])
+        return len([
+            row for row in self.rows.get(doctype, ())
+            if _matches(row, filters, doctype=doctype)
+        ])
 
-    def _permissions_for(self, doctype):
+    def _get_values(self, doctype, filters=None, fieldname="name", **query):
+        fields = list(fieldname) if isinstance(fieldname, (list, tuple)) else [fieldname]
+        self.calls.append(("get_values", doctype, filters, tuple(fields)))
+        rows = [
+            row for row in self.rows.get(doctype, ())
+            if _matches(row, filters, doctype=doctype)
+        ]
+        limit = query.get("limit")
+        if limit is not None:
+            rows = rows[:limit]
+        return [tuple(row.get(field) for field in fields) for row in rows]
+
+    def _hget(self, key, user):
+        self.calls.append(("cache_hget", key, user))
+        return self.user_permission_cache
+
+    def _permissions_for(self, doctype, fresh=False):
         rows = []
+        revoked = doctype in self.no_read_grant or (
+            fresh and doctype in self.fresh_acl_missing
+        )
         for role in self.session_roles:
             if role in ("All", "Guest", "Desk User"):
                 continue
             rows.append({
-                "parent": doctype, "role": role, "permlevel": 0,
+                "parent": doctype, "role": role,
+                "permlevel": self.read_levels.get(doctype, 0),
                 "if_owner": 1 if doctype in self.owner_only else 0,
-                "read": 0 if doctype in self.no_read_grant else 1,
+                "read": 0 if revoked else 1,
                 "create": 0, "write": 0, "mask": 0, "select": 0,
             })
         return rows
@@ -242,8 +314,11 @@ class FakeFrappe:
         levels = dict(self.field_levels.get(doctype, {}))
         if fresh:
             levels.update(self.fresh_levels.get(doctype, {}))
+        masks = dict(self.field_masks.get(doctype, {}))
+        if fresh:
+            masks.update(self.fresh_field_masks.get(doctype, {}))
         return {
-            name: (levels.get(name, 0), 0)
+            name: (levels.get(name, 0), masks.get(name, 0))
             for name in DEFAULT_FIELDS.get(doctype, set())
         }
 
@@ -256,16 +331,20 @@ class FakeFrappe:
     def _get_meta(self, doctype):
         self.calls.append(("get_meta", doctype))
         return FakeMeta(doctype, self._definitions(doctype), self._masks(doctype),
-                        self._permissions_for(doctype))
+                        self._permissions_for(doctype), doctype in self.nested)
 
     def fresh_meta(self, doctype):
         """Stand-in for the non-publishing ``load_meta`` snapshot."""
 
         return FakeMeta(doctype, self._definitions(doctype, fresh=True),
-                        self._masks(doctype, fresh=True), self._permissions_for(doctype))
+                        self._masks(doctype, fresh=True),
+                        self._permissions_for(doctype, fresh=True),
+                        doctype in self.nested)
 
     def _get_doc(self, doctype, name):
         self.calls.append(("get_doc", doctype, name))
+        if (doctype, name) in self.doc_permission_errors:
+            raise Denied(f"no document permission for {name}")
         for row in self.rows.get(doctype, ()):
             if row.get("name") == name:
                 return SimpleNamespace(**row)
@@ -285,8 +364,10 @@ class FakeFrappe:
         rows = [
             dict(row) for row in self.rows.get(doctype, ())
             if (doctype, row.get("name")) not in self.hidden_documents
-            and _matches(row, filters)
-            and (not or_filters or any(_matches(row, [group]) for group in or_filters))
+            and _matches(row, filters, coalesce=True, doctype=doctype)
+            and (not or_filters
+                 or any(_matches(row, [group], coalesce=True, doctype=doctype)
+                        for group in or_filters))
         ]
         if order_by:
             for clause in reversed([part.strip() for part in order_by.split(",") if part.strip()]):
@@ -368,7 +449,6 @@ class CatalogueTestCase(unittest.TestCase):
         ]
         self.gateway = Gateway(self.frappe)
         self.gateway.mark_no_store = Mock()
-        self.gateway.strip_message_channels = Mock()
         self.gateway.csrf_token_valid = lambda token: token == "token"
         self.gateway.fresh_user_roles = self.frappe.stored_roles_for
         self.meta = patch.object(access, "_fresh_meta", self.frappe.fresh_meta)
@@ -410,7 +490,7 @@ class SearchShapeTests(CatalogueTestCase):
         self.assertEqual(result["items"], [{"name": "ตรวจเลือด", "itemCode": "LAB-TH"}])
         self.assertEqual(set(result["items"][0]), {"name", "itemCode"})
         self.assertIs(result["hasNext"], False)
-        self.gateway.strip_message_channels.assert_called_once()
+        self.assertEqual(self.frappe.local.message_log, [])
 
     def test_empty_query_and_invalid_page_are_refused_without_a_read(self):
         for payload in (
@@ -455,7 +535,8 @@ class SearchShapeTests(CatalogueTestCase):
                 "disabled": False, "referencePrice": {"amount": 320.0, "currency": "THB"},
             },
         )
-        self.gateway.strip_message_channels.assert_called_once()
+        self.assertEqual(self.frappe.local.message_log, [])
+        self.assertNotIn("_server_messages", self.frappe.local.response)
 
     def test_detail_rejects_extra_fields_and_bad_csrf(self):
         with self.assertRaises(Invalid):
@@ -841,15 +922,29 @@ class ReferencePriceTests(CatalogueTestCase):
         self.frappe.selling_price_list = None
         self.assertIs(self.detail("CBC")["referencePrice"], None)
 
-    def test_price_query_filters_conditional_scope_natively(self):
+    def test_price_query_filters_conditional_scope_natively_and_aligns_valid_from(self):
         self.detail("CBC")
         query = self.list_calls("Item Price")[0]
-        filters = query[2]
+        filters = [tuple(condition) for condition in query[2]]
         for field in ("customer", "supplier", "batch_no", "packing_unit"):
-            self.assertEqual(filters[field], ("is", "not set"))
-        self.assertEqual(filters["selling"], 1)
-        self.assertEqual(filters["docstatus"], ("!=", 2))
+            self.assertIn((field, "is", "not set"), filters)
+        self.assertIn(("selling", "=", 1), filters)
+        self.assertIn(("docstatus", "!=", 2), filters)
+        # The count has no db_query_compat, so the NULL start is excluded on
+        # both sides by an explicit predicate.
+        self.assertIn(("valid_from", "is", "set"), filters)
+        self.assertIn(("valid_from", "<=", "2026-12-16"), filters)
         self.assertEqual(query[6], 2)
+        counts = [
+            call for call in self.frappe.calls
+            if call[0] == "count" and call[1] == "Item Price"
+        ]
+        self.assertEqual(len(counts), 2)
+        self.assertEqual(counts[0][2], query[2])
+        self.assertEqual(
+            [tuple(condition) for condition in counts[1][2]],
+            filters + [("valid_upto", "<", "2026-12-16")],
+        )
 
 
 class AuthorityTests(CatalogueTestCase):
@@ -975,7 +1070,7 @@ class TransientFailureTests(CatalogueTestCase):
         self.frappe.get_list = explode
         result = self.search("CBC")
         self.assertEqual(result, {"code": "UNAVAILABLE"})
-        self.gateway.strip_message_channels.assert_called_once()
+        self.assertEqual(self.frappe.local.message_log, [])
 
     def test_native_detail_failure_is_a_sanitized_unavailable(self):
         native = self.frappe.get_doc
@@ -993,6 +1088,295 @@ class TransientFailureTests(CatalogueTestCase):
         self.assertEqual(self.search("CBC"), {"code": "UNAVAILABLE"})
         self.gateway.deny = Mock(side_effect=AssertionError("must not deny"))
         self.assertEqual(self.detail("CBC"), {"code": "UNAVAILABLE"})
+
+
+class UserPermissionFreshnessTests(CatalogueTestCase):
+    """The native User Permission cache is corroborated read-only."""
+
+    def _stored(self, *rules):
+        self.frappe.rows["User Permission"] = [
+            {
+                "name": f"UP-{index}", "user": "staff@example.test", "allow": allow,
+                "for_value": value, "applicable_for": None, "is_default": 0,
+                "hide_descendants": 0,
+            }
+            for index, (allow, value) in enumerate(rules)
+        ]
+
+    def _cached(self, *rules):
+        projection = {}
+        for allow, value in rules:
+            projection.setdefault(allow, []).append(
+                {"doc": value, "applicable_for": None, "is_default": 0,
+                 "hide_descendants": 0}
+            )
+        self.frappe.user_permission_cache = projection
+
+    def test_absent_cache_is_current_and_scoped_users_are_not_refused(self):
+        self._stored(("Company", "Clinic Co"))
+        self.assertIsNone(self.frappe.user_permission_cache)
+        self.assertEqual(
+            self.search("CBC")["items"], [{"name": "CBC", "itemCode": "LAB-CBC"}]
+        )
+
+    def test_matching_cache_is_current(self):
+        self._stored(("Company", "Clinic Co"))
+        self._cached(("Company", "Clinic Co"))
+        self.assertEqual(len(self.search("CBC")["items"]), 1)
+
+    def test_revoked_rule_still_cached_denies(self):
+        self._stored()
+        self._cached(("Company", "Clinic Co"))
+        with self.assertRaises(Denied):
+            self.search("CBC")
+        self.assertEqual(self.list_calls("Lab Test Template"), [])
+
+    def test_stored_rule_missing_from_the_cache_denies(self):
+        self._stored(("Item", "LAB-CBC"))
+        self._cached()
+        with self.assertRaises(Denied):
+            self.detail("CBC")
+
+    def test_unrelated_rules_and_nested_expansion_are_not_stale(self):
+        self._stored(("Company", "Clinic Co"))
+        self._cached(("Company", "Clinic Co"))
+        self.frappe.user_permission_cache["Warehouse"] = [{"doc": "WH-1"}]
+        self.assertEqual(len(self.search("CBC")["items"]), 1)
+        self._stored(("Item", "LAB-CBC"))
+        self._cached(("Item", "LAB-CBC"), ("Item", "LAB-CHILD"))
+        self.frappe.nested.add("Item")
+        self.assertEqual(len(self.search("CBC")["items"]), 1)
+        self.frappe.nested.clear()
+        with self.assertRaises(Denied):
+            self.search("CBC")
+
+    def test_malformed_cache_denies_and_unreadable_rows_are_unavailable(self):
+        self.frappe.user_permission_cache = ["not", "a", "mapping"]
+        with self.assertRaises(Denied):
+            self.search("CBC")
+
+    def test_unreadable_user_permission_table_is_unavailable(self):
+        self.frappe.user_permission_cache = {"Company": [{"doc": "Clinic Co"}]}
+        self.frappe.db.get_values = Mock(side_effect=RuntimeError("gone"))
+        self.assertEqual(self.search("CBC"), {"code": "UNAVAILABLE"})
+
+
+class CountListAlignmentTests(CatalogueTestCase):
+    """Raw count and visible list must agree on exactly one active row."""
+
+    def test_null_start_row_visible_only_through_list_compat_returns_null(self):
+        self.frappe.rows["Item Price"] = [
+            price("LAB-CBC", 320.0, name="IP-VALID", valid_from="2026-01-01"),
+            price("LAB-CBC", 999.0, name="IP-NULL", valid_from=None),
+            price("LAB-CBC", 350.0, name="IP-HIDDEN", valid_from="2026-02-01"),
+        ]
+        self.frappe.hidden_documents.add(("Item Price", "IP-HIDDEN"))
+        self.assertIs(self.detail("CBC")["referencePrice"], None)
+
+    def test_two_visible_active_rows_are_never_a_single_price(self):
+        self.frappe.rows["Item Price"] = [
+            price("LAB-CBC", 320.0, name="IP-1"),
+            price("LAB-CBC", 330.0, name="IP-2"),
+        ]
+        self.assertIs(self.detail("CBC")["referencePrice"], None)
+        counts = [
+            call for call in self.frappe.calls
+            if call[0] == "count" and call[1] == "Item Price"
+        ]
+        self.assertEqual(len(counts), 2)
+
+    def test_expired_rows_are_excluded_on_both_sides(self):
+        self.frappe.rows["Item Price"] = [
+            price("LAB-CBC", 300.0, valid_from="2025-01-01", valid_upto="2025-06-30"),
+            price("LAB-CBC", 320.0, valid_from="2026-01-01"),
+        ]
+        self.assertEqual(
+            self.detail("CBC")["referencePrice"], {"amount": 320.0, "currency": "THB"}
+        )
+
+    def test_numeric_zero_packing_unit_is_unset_but_zero_links_are_not(self):
+        # Pinned IS_SET_EMPTY_VALUES: numeric zero is "not set" for numeric fields.
+        self.frappe.rows["Item Price"] = [price("LAB-CBC", 320.0, packing_unit=0)]
+        self.assertEqual(
+            self.detail("CBC")["referencePrice"], {"amount": 320.0, "currency": "THB"}
+        )
+        for field in ("customer", "supplier", "batch_no"):
+            with self.subTest(field=field):
+                self.frappe.rows["Item Price"] = [price("LAB-CBC", 320.0, **{field: 0})]
+                self.assertIs(self.detail("CBC")["referencePrice"], None)
+
+
+class ExplicitEvidenceTests(CatalogueTestCase):
+    def test_missing_is_stock_item_is_not_non_stock_evidence(self):
+        self.frappe.rows["Item Price"] = [price("LAB-CBC", 320.0)]
+        eligible = dict(self.frappe.rows["Item"][0])
+        eligible.pop("is_stock_item")
+        self.frappe.rows["Item"] = [eligible]
+        self.assertEqual(self.search("CBC")["items"], [])
+        with self.assertRaises(Denied):
+            self.detail("CBC")
+
+    def test_missing_is_sales_item_is_not_sales_evidence(self):
+        self.frappe.rows["Item"] = [dict(item("LAB-CBC"), is_sales_item=None)]
+        self.assertEqual(self.search("CBC")["items"], [])
+        with self.assertRaises(Denied):
+            self.detail("CBC")
+
+    def test_missing_is_billable_is_not_billable_evidence(self):
+        row = self.frappe.rows["Lab Test Template"][0]
+        row.pop("is_billable")
+        self.assertEqual(self.search("CBC")["items"], [])
+
+    def test_masked_unit_suppresses_only_the_price(self):
+        self.frappe.field_masks["Item"] = {"stock_uom": 1}
+        self.assertEqual(len(self.search("CBC")["items"]), 1)
+        result = self.detail("CBC")
+        self.assertEqual(result["itemCode"], "LAB-CBC")
+        self.assertIs(result["referencePrice"], None)
+
+    def test_document_permission_error_is_a_denial_not_unavailable(self):
+        self.frappe.doc_permission_errors.add(("Lab Test Template", "CBC"))
+        with self.assertRaises(Denied):
+            self.detail("CBC")
+
+    def test_permission_probe_error_is_unavailable_not_an_empty_search(self):
+        self.frappe.permission_probe_error = RuntimeError("probe failed")
+        self.frappe.permission_probe_doctypes = {
+            "Lab Test Template", "Item", "Medical Department",
+        }
+        self.assertEqual(self.search("CBC"), {"code": "UNAVAILABLE"})
+        self.assertEqual(self.detail("CBC"), {"code": "UNAVAILABLE"})
+
+    def test_message_channels_are_cleared_after_success_and_after_unavailable(self):
+        native = self.frappe.get_list
+
+        def noisy(doctype, **kwargs):
+            self.frappe.local.message_log.append("noisy")
+            self.frappe.local.response["_server_messages"] = '["boom"]'
+            self.frappe.local.response["messages"] = '["boom"]'
+            self.frappe.local.response["errors"] = '["boom"]'
+            self.frappe.local.flags.error_message = "boom"
+            return native(doctype, **kwargs)
+
+        self.frappe.get_list = noisy
+        self.assertEqual(len(self.search("CBC")["items"]), 1)
+        self.assertEqual(self.frappe.local.message_log, [])
+        for key in ("_server_messages", "messages", "errors"):
+            self.assertNotIn(key, self.frappe.local.response)
+        self.assertIsNone(self.frappe.local.flags.error_message)
+
+        def broken(doctype, **kwargs):
+            if doctype == "Lab Test Template":
+                self.frappe.local.message_log.append("noisy")
+                self.frappe.local.response["_server_messages"] = '["boom"]'
+                raise RuntimeError("gone")
+            return native(doctype, **kwargs)
+
+        self.frappe.get_list = broken
+        self.assertEqual(self.search("CBC"), {"code": "UNAVAILABLE"})
+        self.assertEqual(self.frappe.local.message_log, [])
+        self.assertNotIn("_server_messages", self.frappe.local.response)
+
+
+class StaleEvidenceTests(CatalogueTestCase):
+    def test_cached_acl_grant_with_fresh_revocation_denies(self):
+        self.frappe.fresh_acl_missing.add("Lab Test Template")
+        self.assertIs(
+            self.frappe.has_permission("Lab Test Template", ptype="read"), True
+        )
+        with self.assertRaises(Denied):
+            self.search("CBC")
+        self.assertEqual(self.list_calls("Lab Test Template"), [])
+
+    def test_fresh_revocation_on_a_name_only_reference_denies(self):
+        for doctype in ("Medical Department", "Company"):
+            with self.subTest(doctype=doctype):
+                self.frappe.fresh_acl_missing.add(doctype)
+                with self.assertRaises(Denied):
+                    self.detail("CBC")
+                self.frappe.fresh_acl_missing.clear()
+
+    def test_fresh_revocation_on_price_references_only_removes_the_price(self):
+        for doctype in ("UOM", "Currency"):
+            with self.subTest(doctype=doctype):
+                self.frappe.fresh_acl_missing.add(doctype)
+                result = self.detail("CBC")
+                self.assertEqual(result["itemCode"], "LAB-CBC")
+                self.assertIs(result["referencePrice"], None)
+                self.frappe.fresh_acl_missing.clear()
+
+    def test_fresh_level0_authority_is_required_for_name_only_doctypes(self):
+        self.frappe.read_levels["Medical Department"] = 1
+        with self.assertRaises(Denied):
+            self.detail("CBC")
+        self.frappe.read_levels.clear()
+        self.frappe.read_levels["Company"] = 1
+        with self.assertRaises(Denied):
+            self.search("CBC")
+        self.frappe.read_levels.clear()
+        self.frappe.read_levels["UOM"] = 1
+        result = self.detail("CBC")
+        self.assertEqual(result["itemCode"], "LAB-CBC")
+        self.assertIs(result["referencePrice"], None)
+
+    def test_mask_only_in_the_fresh_field_definition_denies(self):
+        self.frappe.fresh_field_masks["Lab Test Template"] = {"department": 1}
+        with self.assertRaises(Denied):
+            self.detail("CBC")
+        self.assertEqual(
+            [call for call in self.frappe.calls if call[0] == "get_doc"
+             and call[1] == "Lab Test Template"],
+            [],
+        )
+
+    def test_company_is_group_freshness_is_required(self):
+        self.frappe.fresh_field_masks["Company"] = {"is_group": 1}
+        with self.assertRaises(Denied):
+            self.search("CBC")
+        self.frappe.fresh_field_masks.clear()
+        self.frappe.fresh_levels["Company"] = {"is_group": 2}
+        with self.assertRaises(Denied):
+            self.search("CBC")
+
+
+class ProductionAuthorizationTests(unittest.TestCase):
+    def gateway(self):
+        frappe = FakeFrappe()
+        frappe.rows["Company"] = [dict(COMPANY)]
+        frappe.rows["Medical Department"] = [{"name": "Pathology"}]
+        gateway = Gateway(frappe)
+        gateway.mark_no_store = Mock()
+        gateway.csrf_token_valid = lambda token: token == "token"
+        gateway.fresh_user_roles = frappe.stored_roles_for
+        return frappe, gateway
+
+    def test_real_production_gate_denies_an_unenrolled_caller(self):
+        frappe, gateway = self.gateway()
+        with patch.object(access, "_fresh_meta", frappe.fresh_meta), patch(
+            "clinic_ui.endpoints.production_read.ENABLED",
+            "clinic_ui_production_read_enabled",
+        ), patch.dict("os.environ", {}, clear=False):
+            import os
+
+            os.environ.pop("CLINIC_UI_PRODUCTION_MARKER_PATH", None)
+            with self.assertRaises(Denied):
+                endpoint.search_labs(gateway, {"query": "CBC", "page": 1}, "token")
+        self.assertEqual(
+            [call for call in frappe.calls if call[0] == "get_list"], []
+        )
+
+    def test_endpoint_requests_strict_workspace_selection(self):
+        frappe, gateway = self.gateway()
+        with patch.object(access, "_fresh_meta", frappe.fresh_meta), patch(
+            "clinic_ui.endpoints.production_read.authorize_if_selected",
+            return_value=None,
+        ) as authorize:
+            with self.assertRaises(Denied):
+                endpoint.search_labs(gateway, {"query": "CBC", "page": 1}, "token")
+        kwargs = authorize.call_args.kwargs
+        self.assertIs(kwargs["begun"], True)
+        self.assertIs(kwargs["strict_selection"], True)
+        self.assertIn("REC", authorize.call_args.args[1])
 
 
 class SessionDiscoveryTests(unittest.TestCase):
@@ -1097,9 +1481,12 @@ class SessionDiscoveryTests(unittest.TestCase):
             frappe.denied_doctypes.add("Item Price")
             self.assertIs(lab_catalogue.discovery_available(gateway), True)
             frappe.denied_doctypes.clear()
-            frappe.masked["Item"] = ("stock_uom",)
+            frappe.field_masks["Item"] = {"stock_uom": 1}
+            self.assertIs(lab_catalogue.discovery_available(gateway), True)
+            frappe.masked["Item"] = ("is_sales_item",)
             self.assertIs(lab_catalogue.discovery_available(gateway), False)
             frappe.masked.clear()
+            frappe.field_masks.clear()
             self.assertIs(lab_catalogue.discovery_available(SimpleNamespace()), False)
 
 

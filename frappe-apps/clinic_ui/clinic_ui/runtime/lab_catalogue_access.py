@@ -11,13 +11,16 @@ evidence are required before any match or detail may be disclosed:
 - one exact current company must be provable (the reviewed single-company
   probe), because company scope is what makes the native list and price
   evidence complete;
-- every projected field must be corroborated from two independent Meta
+- every projected field (and, for name-only references, level-0 authority)
+  must be corroborated from two independent Meta
   snapshots — the ordinary one this request already uses and a fresh,
   non-publishing ``load_meta`` — with identical fieldnames, permlevels and mask
   flags, a native permission list, no mask on any projected field and a
   non-owner-conditional read grant for the caller's own roles at the field's own
   permlevel. No cache is cleared, published or otherwise mutated.
 """
+
+from collections.abc import Mapping
 
 from clinic_ui.core.owner_clinic_role_assignment import native_permission_mapping
 from clinic_ui.core.policy import AUTOMATIC_FRAMEWORK_ROLES
@@ -38,6 +41,7 @@ DEPARTMENT_DOCTYPE = "Medical Department"
 UOM_DOCTYPE = "UOM"
 CURRENCY_DOCTYPE = "Currency"
 SETTINGS_DOCTYPE = "Selling Settings"
+COMPANY_DOCTYPE = "Company"
 
 SUPPORTED_TEMPLATE_TYPE = "No Result"
 
@@ -45,24 +49,40 @@ TEMPLATE_FIELDS = (
     "lab_test_name", "lab_test_code", "department", "disabled",
     "lab_test_template_type", "is_billable", "item",
 )
-ITEM_FIELDS = ("item_code", "is_stock_item", "is_sales_item", "disabled", "stock_uom")
+# Eligibility only: the unit serves pricing, so a masked/hidden unit must
+# suppress the price, never the authorized master record.
+ITEM_FIELDS = ("item_code", "is_stock_item", "is_sales_item", "disabled")
+ITEM_UOM_FIELDS = ("stock_uom",)
 PRICE_FIELDS = (
     "item_code", "price_list", "price_list_rate", "valid_from", "valid_upto",
     "currency", "uom", "selling", "customer", "supplier", "batch_no", "packing_unit",
 )
 PRICE_LIST_FIELDS = ("currency", "selling", "enabled")
 SETTINGS_FIELDS = ("selling_price_list",)
+COMPANY_FIELDS = ("is_group",)
 
+# Every document the response depends on, including the name-only references:
+# an empty projected field list still requires fresh level-0 read authority.
 MASTER_REQUIREMENTS = (
     (TEMPLATE_DOCTYPE, TEMPLATE_FIELDS),
     (ITEM_DOCTYPE, ITEM_FIELDS),
     (DEPARTMENT_DOCTYPE, ()),
+    (COMPANY_DOCTYPE, COMPANY_FIELDS),
 )
 PRICE_REQUIREMENTS = (
     (PRICE_DOCTYPE, PRICE_FIELDS),
     (PRICE_LIST_DOCTYPE, PRICE_LIST_FIELDS),
     (SETTINGS_DOCTYPE, SETTINGS_FIELDS),
+    (ITEM_DOCTYPE, ITEM_UOM_FIELDS),
+    (UOM_DOCTYPE, ()),
+    (CURRENCY_DOCTYPE, ()),
 )
+
+USER_PERMISSION_DOCTYPE = "User Permission"
+_USER_PERMISSION_FIELDS = (
+    "allow", "for_value", "applicable_for", "is_default", "hide_descendants",
+)
+_MAX_USER_PERMISSIONS = 64
 
 _ACL_READ = 3
 _ACL_IF_OWNER = 2
@@ -118,6 +138,111 @@ def roles_current(gateway):
     if native.intersection(AUTOMATIC_FRAMEWORK_ROLES) != _IMPLICIT_ROLES:
         return False
     return native == stored_roles | _IMPLICIT_ROLES
+
+
+def _relevant_allows():
+    return frozenset(
+        doctype for doctype, _ in (*MASTER_REQUIREMENTS, *PRICE_REQUIREMENTS)
+    )
+
+
+def _nested(gateway, doctype):
+    """True only when the allowed doctype proves a nested-set expansion."""
+
+    try:
+        meta = gateway.frappe.get_meta(doctype)
+        nested = getattr(meta, "is_nested_set", None)
+        if not callable(nested):
+            return False
+        return bool(nested())
+    except Exception as exc:
+        raise LookupUnavailable() from exc
+
+
+def _cached_user_rules(cached, relevant):
+    if not isinstance(cached, Mapping):
+        return None
+    rules = set()
+    for allow, entries in cached.items():
+        if allow not in relevant:
+            continue
+        if not isinstance(entries, (list, tuple)):
+            return None
+        for entry in entries:
+            if not isinstance(entry, Mapping):
+                return None
+            doc, applicable = entry.get("doc"), entry.get("applicable_for")
+            if not is_wire_safe_text(doc):
+                return None
+            if applicable is not None and not is_wire_safe_text(applicable):
+                return None
+            rules.add((allow, doc, applicable))
+    return rules
+
+
+def _stored_user_rules(gateway, relevant):
+    frappe = gateway.frappe
+    try:
+        rows = frappe.db.get_values(
+            USER_PERMISSION_DOCTYPE,
+            {"user": frappe.session.user},
+            list(_USER_PERMISSION_FIELDS),
+            limit=_MAX_USER_PERMISSIONS + 1,
+        )
+    except Exception as exc:
+        raise LookupUnavailable() from exc
+    if not isinstance(rows, (list, tuple)) or len(rows) > _MAX_USER_PERMISSIONS:
+        return None
+    rules = set()
+    for row in rows:
+        if not isinstance(row, (list, tuple)) or len(row) != len(_USER_PERMISSION_FIELDS):
+            return None
+        allow, value, applicable = row[0], row[1], row[2]
+        if allow not in relevant:
+            continue
+        if not is_wire_safe_text(allow) or not is_wire_safe_text(value):
+            return None
+        if applicable is not None and not is_wire_safe_text(applicable):
+            return None
+        rules.add((allow, value, applicable))
+    return rules
+
+
+def user_permissions_current(gateway):
+    """Read-only corroboration of the cached native User Permission view.
+
+    The pinned ``get_user_permissions`` returns whatever sits in
+    ``frappe.cache.hget("user_permissions", user)``, so a revoked or added rule
+    can stay invisible to every native list/has_permission call. The stored rows
+    are compared with that cached projection for the doctypes this surface reads:
+    every stored rule must be present, and a cached rule the table no longer has
+    fails unless its doctype can expand natively (nested set). A scoped user is
+    not refused for having restrictions — only a demonstrably stale cache is. No
+    write, lock or cache mutation is performed; an empty cache is current by
+    definition because the native check rebuilds it from the stored rows.
+    """
+
+    frappe = gateway.frappe
+    actor = frappe.session.user
+    if not is_wire_safe_text(actor):
+        return False
+    try:
+        cached = frappe.cache.hget("user_permissions", actor)
+    except Exception as exc:
+        raise LookupUnavailable() from exc
+    if cached is None:
+        return True
+    relevant = _relevant_allows()
+    cached_rules = _cached_user_rules(cached, relevant)
+    stored_rules = _stored_user_rules(gateway, relevant)
+    if cached_rules is None or stored_rules is None:
+        return False
+    if not stored_rules.issubset(cached_rules):
+        return False
+    for allow, _value, _applicable in cached_rules - stored_rules:
+        if not _nested(gateway, allow):
+            return False
+    return True
 
 
 def _masked_names(meta):
@@ -187,7 +312,9 @@ def fields_current(gateway, doctype, fields):
     except Exception as exc:
         raise LookupUnavailable() from exc
     levels = _read_levels(current.permissions, roles, doctype)
-    if not levels:
+    # Fresh level-0 authority is required even when nothing is projected: a
+    # name-only reference (Medical Department, UOM, Currency) is still a read.
+    if not levels or 0 not in levels:
         return False
     for name in fields:
         first, second = meta.get_field(name), current.get_field(name)
@@ -208,13 +335,31 @@ def fields_current(gateway, doctype, fields):
     return True
 
 
+def can_read(gateway, doctype, name=None):
+    """Local native read check that keeps denial and unavailable distinct.
+
+    ``frappe_gateway.native_doctype_can_read`` folds a failed probe into
+    ``False``; on a read surface that can silently produce a misleading empty
+    or partial result. Here a raised probe is ``LookupUnavailable`` (sanitized
+    503) and only a genuine native ``False`` is a denial.
+    """
+
+    try:
+        result = gateway.frappe.has_permission(
+            doctype,
+            ptype="read",
+            doc=name,
+            user=gateway.frappe.session.user,
+        )
+    except Exception as exc:
+        raise LookupUnavailable() from exc
+    return result is True or (type(result) is int and result == 1)
+
+
 def doctype_readable(gateway, doctype):
     """Current native role-level read authority for one document type."""
 
-    try:
-        return gateway.native_doctype_can_read(doctype) is True
-    except Exception as exc:
-        raise LookupUnavailable() from exc
+    return can_read(gateway, doctype)
 
 
 def documents_current(gateway, requirements):
@@ -223,15 +368,21 @@ def documents_current(gateway, requirements):
     for doctype, fields in requirements:
         if doctype_readable(gateway, doctype) is not True:
             return False
-        if fields and not fields_current(gateway, doctype, fields):
+        if not fields_current(gateway, doctype, fields):
             return False
     return True
 
 
 def master_scope(gateway):
-    """Company plus master documents; the price surface is deliberately extra."""
+    """Roles, user-permission freshness, company and master documents.
+
+    The price surface is deliberately extra: it can be unavailable while this
+    master scope still holds.
+    """
 
     return (
-        company(gateway) is not None
+        roles_current(gateway)
+        and user_permissions_current(gateway)
+        and company(gateway) is not None
         and documents_current(gateway, MASTER_REQUIREMENTS)
     )

@@ -58,6 +58,8 @@ SCAN_BATCH = 100
 MAX_SCAN = 1000
 
 _CONDITIONAL_PRICE_FIELDS = ("customer", "supplier", "batch_no", "packing_unit")
+# Pinned ``is not set`` treats numeric zero as empty on numeric fields only.
+_CONDITIONAL_NUMERIC_FIELDS = ("packing_unit",)
 _MAX_AMOUNT = 10**12
 _DAY = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 
@@ -87,6 +89,36 @@ def _amount(value):
     return value
 
 
+def _flag(value):
+    """A native 0/1 (or False/True) as a bool; anything else is unproven."""
+
+    if value is True or value is False:
+        return value
+    if type(value) is int and value in (0, 1):
+        return bool(value)
+    return None
+
+
+def _unscoped(row, field):
+    """True only for a proven-unset conditional field.
+
+    ``None`` and the empty string are unset for every field; the pinned
+    ``IS_SET_EMPTY_VALUES`` also counts numeric zero as unset on numeric fields,
+    so only ``packing_unit`` accepts an explicit zero. Links (customer,
+    supplier, batch_no) never do.
+    """
+
+    value = row.get(field)
+    if value is None or value == "":
+        return True
+    return (
+        field in _CONDITIONAL_NUMERIC_FIELDS
+        and type(value) in (int, float)
+        and not isinstance(value, bool)
+        and value == 0
+    )
+
+
 def _text_matches(row, needle):
     for field in ("lab_test_name", "lab_test_code"):
         value = row.get(field)
@@ -110,7 +142,7 @@ def _price_row_effective(row, item_name, price_list_name, currency, uom, today):
         closed = _day(row.get("valid_upto"))
         if closed is None or closed < today:
             return False
-    return all(row.get(field) in (None, "") for field in _CONDITIONAL_PRICE_FIELDS)
+    return all(_unscoped(row, field) for field in _CONDITIONAL_PRICE_FIELDS)
 
 
 def discovery_available(gateway):
@@ -124,11 +156,18 @@ def discovery_available(gateway):
     """
 
     try:
-        if not access.roles_current(gateway):
-            return False
         return access.master_scope(gateway) is True
     except Exception:
         return False
+
+
+def _non_stock_sales(item):
+    """True only with explicit non-stock and sales evidence on the linked Item."""
+
+    return (
+        _flag(item.get("is_stock_item")) is False
+        and _flag(item.get("is_sales_item")) is True
+    )
 
 
 class Catalogue:
@@ -143,11 +182,7 @@ class Catalogue:
         """Re-establish current authority, or refuse before any lookup."""
 
         try:
-            authorised = (
-                access.roles_current(self.gateway)
-                and access.company(self.gateway) is not None
-                and access.documents_current(self.gateway, access.MASTER_REQUIREMENTS)
-            )
+            authorised = access.master_scope(self.gateway)
         except access.LookupUnavailable as exc:
             raise CatalogueUnavailable() from exc
         if not authorised:
@@ -193,7 +228,7 @@ class Catalogue:
             return None
         try:
             doc = self.frappe.get_doc(doctype, name)
-        except self.frappe.DoesNotExistError:
+        except (self.frappe.DoesNotExistError, self.frappe.PermissionError):
             return None
         except Exception as exc:
             raise CatalogueUnavailable() from exc
@@ -202,7 +237,7 @@ class Catalogue:
         try:
             if access.doctype_readable(self.gateway, doctype) is not True:
                 return None
-            if self.gateway.native_doctype_can_read(doctype, name) is not True:
+            if access.can_read(self.gateway, doctype, name) is not True:
                 return None
             fields_ok = access.fields_current(self.gateway, doctype, fields)
         except access.LookupUnavailable as exc:
@@ -263,7 +298,7 @@ class Catalogue:
         for row in rows:
             if row.get("lab_test_template_type") != SUPPORTED_TEMPLATE_TYPE:
                 continue
-            if not row.get("is_billable"):
+            if _flag(row.get("is_billable")) is not True:
                 continue
             name = row.get("name")
             code = row.get("lab_test_code")
@@ -277,11 +312,11 @@ class Catalogue:
             item = items.get(item_name)
             if item is None or item.get("item_code") != code:
                 continue
-            if item.get("is_stock_item") or not item.get("is_sales_item"):
+            if not _non_stock_sales(item):
                 continue
-            if self.gateway.native_doctype_can_read(TEMPLATE_DOCTYPE, name) is not True:
+            if access.can_read(self.gateway, TEMPLATE_DOCTYPE, name) is not True:
                 continue
-            if self.gateway.native_doctype_can_read(ITEM_DOCTYPE, item_name) is not True:
+            if access.can_read(self.gateway, ITEM_DOCTYPE, item_name) is not True:
                 continue
             projected.append({"name": name, "itemCode": code})
         return projected
@@ -329,7 +364,7 @@ class Catalogue:
             return None
         if getattr(doc, "lab_test_template_type", None) != SUPPORTED_TEMPLATE_TYPE:
             return None
-        if not getattr(doc, "is_billable", 0):
+        if _flag(getattr(doc, "is_billable", None)) is not True:
             return None
         code = getattr(doc, "lab_test_code", None)
         item_name = getattr(doc, "item", None)
@@ -348,10 +383,9 @@ class Catalogue:
         item = self._readable_doc(ITEM_DOCTYPE, item_name, _ITEM_FIELDS)
         if item is None:
             return None
-        if (
-            getattr(item, "item_code", None) != code
-            or getattr(item, "is_stock_item", 1)
-            or not getattr(item, "is_sales_item", 0)
+        if getattr(item, "item_code", None) != code or not (
+            _flag(getattr(item, "is_stock_item", None)) is False
+            and _flag(getattr(item, "is_sales_item", None)) is True
         ):
             return None
         return {
@@ -371,8 +405,8 @@ class Catalogue:
         try:
             return (
                 access.doctype_readable(self.gateway, doctype) is True
-                and self.gateway.native_doctype_can_read(doctype, name) is True
                 and self._list_proven(doctype, name)
+                and access.can_read(self.gateway, doctype, name) is True
             )
         except access.LookupUnavailable as exc:
             raise CatalogueUnavailable() from exc
@@ -470,36 +504,44 @@ class Catalogue:
         if not row.get("selling") or not row.get("enabled"):
             return None
         try:
-            if self.gateway.native_doctype_can_read(PRICE_LIST_DOCTYPE, name) is not True:
+            if access.can_read(self.gateway, PRICE_LIST_DOCTYPE, name) is not True:
                 return None
         except access.LookupUnavailable as exc:
             raise CatalogueUnavailable() from exc
         return row
 
     def _price_candidates(self, item_name, price_list_name, uom, today):
-        """The unconditional candidate filter, shared by list and count."""
+        """Exact, ordered predicates shared by the native list and the counts.
 
-        filters = {
-            "item_code": item_name,
-            "price_list": price_list_name,
-            "uom": uom,
-            "selling": 1,
-            "docstatus": ("!=", 2),
-            "valid_from": ("<=", today),
-        }
+        ``frappe.get_list`` runs with ``db_query_compat`` (pinned
+        ``model/qb_query.py``), which coalesces a nullable date column so a NULL
+        ``valid_from`` can satisfy ``<= today``; ``frappe.db.count`` does not.
+        The explicit ``valid_from is set`` predicate makes both sides exclude
+        NULL identically, so a count/list disagreement can only mean a real
+        difference in what this caller may see.
+        """
+
+        filters = [
+            ["item_code", "=", item_name],
+            ["price_list", "=", price_list_name],
+            ["uom", "=", uom],
+            ["selling", "=", 1],
+            ["docstatus", "!=", 2],
+            ["valid_from", "is", "set"],
+            ["valid_from", "<=", today],
+        ]
         for field in _CONDITIONAL_PRICE_FIELDS:
-            filters[field] = ("is", "not set")
+            filters.append([field, "is", "not set"])
         return filters
 
     def _effective_price_rows(self, item_name, price_list_name, uom, today):
-        """Return the provably complete, readable effective price population.
+        """Return the one provably complete, readable effective price row.
 
-        All conditional scope is filtered natively, so the two-row window is
-        taken from the true candidate set: a generic + customer + generic set
-        can no longer look unique. The raw count of the active population (a
-        count only, the pattern the reviewed company probe uses) must equal the
-        rows this user can list, otherwise another active row is hidden by
-        permission and no price may be reported.
+        The raw active population must be exactly one row and must equal the
+        rows this user can list: a hidden active row, a NULL-start row that only
+        the native list coerces into range, or any other count/list difference
+        makes the price unprovable. Conditional scope is filtered natively, so a
+        generic + customer + generic set can never look unique.
         """
 
         filters = self._price_candidates(item_name, price_list_name, uom, today)
@@ -528,24 +570,22 @@ class Catalogue:
         try:
             active = self.frappe.db.count(PRICE_DOCTYPE, filters)
             expired = self.frappe.db.count(
-                PRICE_DOCTYPE, {**filters, "valid_upto": ("<", today)}
+                PRICE_DOCTYPE, [*filters, ["valid_upto", "<", today]]
             )
         except Exception as exc:
             raise CatalogueUnavailable() from exc
         if type(active) is not int or type(expired) is not int:
             raise CatalogueUnavailable()
-        if active - expired != len(rows):
+        if active - expired != 1 or len(rows) != 1:
             return None
-        for row in rows:
-            if set(row) != {"name", *_PRICE_FIELDS}:
+        row = rows[0]
+        if set(row) != {"name", *_PRICE_FIELDS}:
+            return None
+        if not is_wire_safe_text(row.get("name")):
+            return None
+        try:
+            if access.can_read(self.gateway, PRICE_DOCTYPE, row["name"]) is not True:
                 return None
-            if not is_wire_safe_text(row.get("name")):
-                return None
-            try:
-                if self.gateway.native_doctype_can_read(
-                    PRICE_DOCTYPE, row["name"]
-                ) is not True:
-                    return None
-            except access.LookupUnavailable as exc:
-                raise CatalogueUnavailable() from exc
-        return list(rows)
+        except access.LookupUnavailable as exc:
+            raise CatalogueUnavailable() from exc
+        return [row]
