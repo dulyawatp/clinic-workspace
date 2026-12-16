@@ -20,11 +20,15 @@ class FakeRow:
         self.__dict__.update(values)
 
 
+class NativeDocStatus(int):
+    """Frappe stores Document.docstatus as an int subclass."""
+
+
 class FakeOrder:
     def __init__(
         self,
         *,
-        docstatus=0,
+        docstatus=NativeDocStatus(0),
         modified=datetime(2026, 12, 1, 10, 0, 0, 123456),
     ):
         self.doctype = "Purchase Order"
@@ -70,7 +74,7 @@ class FakeOrder:
         self.submit_calls += 1
         if self.submit_error:
             raise self.submit_error
-        self.docstatus = 1
+        self.docstatus = NativeDocStatus(1)
         self.status = "To Receive and Bill"
         self.modified = datetime(2026, 12, 1, 10, 2, 0, 345678)
 
@@ -118,6 +122,18 @@ def prepared_gateway(order=None):
 
 
 class EnrolledReadTests(unittest.TestCase):
+    def test_draft_status_requires_integer_not_boolean_or_coercion(self):
+        for status in (False, 0.0, "0", None, NativeDocStatus(1)):
+            with self.subTest(status=status):
+                self.assertIsNone(purchase_order_actions._read_form(
+                    FakeOrder(docstatus=status), "PO-TEST-1",
+                ))
+        for status in (0, NativeDocStatus(0)):
+            with self.subTest(status=status):
+                self.assertIsNotNone(purchase_order_actions._read_form(
+                    FakeOrder(docstatus=status), "PO-TEST-1",
+                ))
+
     def test_form_returns_only_permission_checked_order_edit_fields(self):
         fake, order, docs = prepared_gateway()
         with mock.patch(

@@ -95,6 +95,12 @@ def _doc_identity(doc, name):
     )
 
 
+def _has_docstatus(doc, expected):
+    # Frappe's DocStatus subclasses int, as does bool.
+    value = getattr(doc, "docstatus", None)
+    return isinstance(value, int) and not isinstance(value, bool) and value == expected
+
+
 def _native_version(value):
     if isinstance(value, datetime):
         try:
@@ -118,14 +124,12 @@ def _read_form(doc, name):
     modified = _native_version(getattr(doc, "modified", None))
     supplier = getattr(doc, "supplier", None)
     rows = getattr(doc, "items", None)
-    docstatus = getattr(doc, "docstatus", None)
     if (
         not _doc_identity(doc, name)
         or not _text(modified, 40)
         or not _text(supplier)
         or supplier == MASKED
-        or type(docstatus) is not int
-        or docstatus != 0
+        or not _has_docstatus(doc, 0)
         or not isinstance(rows, (list, tuple))
         or not rows
         or len(rows) > purchase_contract.MAX_ROWS
@@ -253,8 +257,7 @@ def save(gateway, body, csrf_token=None):
     if not _doc_identity(doc, name):
         gateway.deny()
     if (
-        type(getattr(doc, "docstatus", None)) is not int
-        or getattr(doc, "docstatus", None) != 0
+        not _has_docstatus(doc, 0)
         or _native_version(getattr(doc, "modified", None)) != modified
     ):
         return _write_error(gateway, HTTP_CONFLICT, STALE_CODE)
@@ -330,8 +333,7 @@ def submit(gateway, body, csrf_token=None):
     if not _doc_identity(doc, name):
         gateway.deny()
     if (
-        type(getattr(doc, "docstatus", None)) is not int
-        or getattr(doc, "docstatus", None) != 0
+        not _has_docstatus(doc, 0)
         or _native_version(getattr(doc, "modified", None)) != modified
     ):
         return _write_error(gateway, HTTP_CONFLICT, STALE_CODE)
@@ -343,12 +345,10 @@ def submit(gateway, body, csrf_token=None):
             raise RuntimeError("native PO identity changed")
         readback.apply_fieldlevel_read_permissions()
         new_modified = _native_version(getattr(readback, "modified", None))
-        docstatus = getattr(readback, "docstatus", None)
         if (
             not _validate_version(new_modified)
             or new_modified == modified
-            or type(docstatus) is not int
-            or docstatus != 1
+            or not _has_docstatus(readback, 1)
         ):
             raise RuntimeError("native PO submit readback mismatch")
         result = {
