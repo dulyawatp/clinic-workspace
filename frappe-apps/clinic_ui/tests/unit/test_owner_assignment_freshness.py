@@ -72,6 +72,20 @@ class OwnerAssignmentFreshnessModuleTests(unittest.TestCase):
                     target_roles=target_roles, expected=expected,
                 )
 
+    def test_payment_method_selector_release_checks_locked_direct_roles(self):
+        selector = "Clinic Pharmacy Payment Method Selector"
+        for target_roles, expected in (
+            (("Stock Manager",), True),
+            (("Stock Manager", selector), True),
+            (("Stock Manager", selector.lower()), False),
+            ((selector,), False),
+        ):
+            with self.subTest(target_roles=target_roles):
+                self._assert_locked_release(
+                    include_creator=True, include_pharmacy=True, include_batch_reader=True,
+                    include_payment_method_selector=True, target_roles=target_roles, expected=expected,
+                )
+
     def test_pharmacy_target_match_rejects_mixed_direct_roles(self):
         catalog = assignment.release_catalog_definition(include_creator=True)
         reviewed = assignment.site_catalog_definition()
@@ -81,7 +95,7 @@ class OwnerAssignmentFreshnessModuleTests(unittest.TestCase):
         ))
 
     def _assert_locked_release(self, *, include_creator=False, include_pharmacy=False,
-                               include_batch_reader=False,
+                                include_batch_reader=False, include_payment_method_selector=False,
                                target_roles=("Reception",),
                                drift=None, expected=True):
         actor, target = "custom@example.test", "peer@example.test"
@@ -93,6 +107,11 @@ class OwnerAssignmentFreshnessModuleTests(unittest.TestCase):
             catalog["PHA_BATCH_READER"] = {
                 "role": "Clinic Pharmacy Batch Reader", "desk_access": 0, "permlevel": 0,
                 "permissions": {"Batch": {"read": True}},
+            }
+        if include_payment_method_selector:
+            catalog["PHA_PAYMENT_METHOD_SELECTOR"] = {
+                "role": "Clinic Pharmacy Payment Method Selector", "desk_access": 0, "permlevel": 0,
+                "permissions": {"Mode of Payment": {"select": True}},
             }
         creator = "Clinic Reception Patient Creator"
         requested_roles = []

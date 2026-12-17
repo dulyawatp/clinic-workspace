@@ -662,6 +662,38 @@ class AssignmentGatewayTests(unittest.TestCase):
         self.assertEqual(set(result["afterRoles"]), {*before, "Clinic Pharmacy Batch Reader"})
         self.assertEqual(self.gateway.store.claims, 1)
 
+    def test_payment_method_selector_is_granted_only_when_selected(self):
+        pharmacy = {
+            "PHA_PURCHASING": ("Clinic Pharmacy Purchasing",),
+            "PHA_BATCH_CREATOR": ("Clinic Pharmacy Batch Creator",),
+            "PHA_BATCH_READER": ("Clinic Pharmacy Batch Reader",),
+            "PHA_PAYMENT_METHOD_SELECTOR": ("Clinic Pharmacy Payment Method Selector",),
+        }
+        catalog = OPTED_IN_CATALOG | pharmacy
+        definitions = assignment.site_catalog_definition()
+        definitions["PHA_PAYMENT_METHOD_SELECTOR"] = {
+            "role": "Clinic Pharmacy Payment Method Selector", "desk_access": 0, "permlevel": 0,
+            "permissions": {"Mode of Payment": {"select": True}},
+        }
+        config = {key: definitions[key] for key in catalog}
+        for key in ("PHA_BATCH_READER", "PHA_PAYMENT_METHOD_SELECTOR"):
+            with self.subTest(key=key):
+                self.setUp()
+                self.gateway.catalog = catalog
+                self.gateway.database_catalog = config
+                self.gateway.settings["clinic_ui_owner_role_assignment_catalog"] = config
+                before = ["Stock Manager", "Clinic Pharmacy Purchasing"]
+                self.gateway.roles = list(before)
+                self.gateway.doc.roles = [RoleRow(role) for role in before]
+
+                review_id = self.issue(catalog=catalog, roles=before)
+                receipt = self.receipt(review_id)
+                self.assertEqual(receipt["catalog"], catalog)
+                self.assertEqual(set(receipt["allowedKeys"]), set(pharmacy))
+                result = self.save(review_id, additions=[key])
+                self.assertEqual(result["added"], list(pharmacy[key]))
+                self.assertEqual(set(result["afterRoles"]), {*before, *pharmacy[key]})
+
     def test_issue_binds_reception_scope_and_keeps_full_catalog(self):
         self.opt_in()
         self.gateway.roles = ["Healthcare Administrator", "Clinic Reception Patient Reader"]

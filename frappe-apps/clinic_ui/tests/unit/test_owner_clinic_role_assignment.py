@@ -3,6 +3,7 @@ import json
 from types import SimpleNamespace
 from unittest.mock import Mock
 from pathlib import Path
+from itertools import combinations
 
 from clinic_ui.core import owner_clinic_role_assignment as assignment
 from clinic_ui.core import policy
@@ -166,6 +167,7 @@ class OwnerClinicRoleAssignmentTest(unittest.TestCase):
         self.assertEqual(assignment.PHARMACY_READER_RELEASE_KEYS, reception | reader_supplements)
         self.assertEqual(assignment.RELEASE_KEY_SETS, (
             legacy, reception, reception | supplements, reception | reader_supplements,
+            reception | reader_supplements | {"PHA_PAYMENT_METHOD_SELECTOR"},
         ))
         with self.assertRaises(ValueError):
             assignment.release_catalog_definition(include_pharmacy=True)
@@ -270,6 +272,76 @@ class OwnerClinicRoleAssignmentTest(unittest.TestCase):
         self.assertEqual(policy.PHARMACY_BATCH_READER_ROLE, reader)
         view = policy.SessionView("session", "pharmacy@example.test", "Pharmacy", True, (reader,))
         self.assertIsNone(policy.resolve_role(view, {"PHA": (reader,)}))
+
+    def test_payment_method_selector_requires_complete_opt_in(self):
+        for flags in (
+            {},
+            {"include_creator": True, "include_pharmacy": True},
+            {"include_creator": True, "include_batch_reader": True},
+            {"include_pharmacy": True, "include_batch_reader": True},
+        ):
+            with self.subTest(flags=flags), self.assertRaises(ValueError):
+                assignment.release_catalog_definition(include_payment_method_selector=True, **flags)
+
+    def test_exact_payment_method_selector_release_is_select_only(self):
+        reader_release = dict(self._pharmacy_catalog(), PHA_BATCH_READER=self.pharmacy_batch_reader)
+        selector = {
+            "role": "Clinic Pharmacy Payment Method Selector", "desk_access": 0, "permlevel": 0,
+            "permissions": {"Mode of Payment": {"select": True}},
+        }
+        key = "PHA_PAYMENT_METHOD_SELECTOR"
+        catalog = dict(reader_release, **{key: selector})
+        self.assertTrue(assignment.release_catalog_matches(catalog))
+        self.assertEqual(assignment.release_catalog_definition(
+            include_creator=True, include_pharmacy=True, include_batch_reader=True,
+            include_payment_method_selector=True,
+        ), catalog)
+        for field, value in (
+            ("role", "Stock Manager"),
+            ("desk_access", 1),
+            ("permlevel", 1),
+            ("permissions", {"Mode of Payment": {"select": 1}}),
+            ("permissions", {"Mode of Payment": {"select": True, "read": True}}),
+            ("permissions", {"Mode of Payment": {"read": True}}),
+        ):
+            with self.subTest(field=field, value=value):
+                self.assertFalse(assignment.release_catalog_matches(dict(
+                    catalog, **{key: dict(selector, **{field: value})},
+                )))
+        for other_key in reader_release:
+            with self.subTest(missing=other_key):
+                self.assertFalse(assignment.release_catalog_matches({
+                    k: definition for k, definition in catalog.items() if k != other_key
+                }))
+
+    def test_payment_method_selector_is_pharmacy_supplement_only(self):
+        reader_release = dict(self._pharmacy_catalog(), PHA_BATCH_READER=self.pharmacy_batch_reader)
+        selector = "Clinic Pharmacy Payment Method Selector"
+        catalog = dict(reader_release, PHA_PAYMENT_METHOD_SELECTOR={
+            "role": selector, "desk_access": 0, "permlevel": 0,
+            "permissions": {"Mode of Payment": {"select": True}},
+        })
+        supplements = (
+            self.pharmacy_batch["role"], self.pharmacy_purchasing["role"],
+            self.pharmacy_batch_reader["role"], selector,
+        )
+        for length in range(len(supplements) + 1):
+            for roles in combinations(supplements, length):
+                with self.subTest(roles=roles):
+                    self.assertEqual(
+                        assignment.assignment_allowed_keys(("Stock Manager", *roles), catalog),
+                        {"PHA_BATCH_CREATOR", "PHA_PURCHASING", "PHA_BATCH_READER", "PHA_PAYMENT_METHOD_SELECTOR"},
+                    )
+        for roles in ((selector,), ("Physician", selector), ("Stock Manager", selector.lower()),
+                      ("Stock Manager", selector, selector), ("Stock Manager", selector, "Reception")):
+            with self.subTest(roles=roles):
+                self.assertEqual(assignment.assignment_allowed_keys(roles, catalog), frozenset())
+        self.assertEqual(
+            assignment.assignment_allowed_keys(("Stock Manager", selector), reader_release), frozenset(),
+        )
+        self.assertTrue(policy.is_supplemental_only_role(f" {selector.lower()} "))
+        view = policy.SessionView("session", "pharmacy@example.test", "Pharmacy", True, (selector,))
+        self.assertIsNone(policy.resolve_role(view, {"PHA": (selector,)}))
 
     def test_exact_pharmacy_release_keeps_target_assignment_families_separate(self):
         pharmacy = self._pharmacy_catalog()

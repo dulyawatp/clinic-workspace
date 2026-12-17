@@ -11,9 +11,10 @@ ACTOR = "custom@example.test"
 TARGET = "worker@example.test"
 ACTOR_ROLE = "Custom Staff Editor"
 BATCH_READER = "Clinic Pharmacy Batch Reader"
+PAYMENT_METHOD_SELECTOR = "Clinic Pharmacy Payment Method Selector"
 
 
-def _pharmacy_release(*, include_batch_reader):
+def _pharmacy_release(*, include_batch_reader, include_payment_method_selector=False):
     release = assignment.release_catalog_definition(include_creator=True)
     reviewed = assignment.site_catalog_definition()
     release.update({key: reviewed[key] for key in ("PHA_BATCH_CREATOR", "PHA_PURCHASING")})
@@ -21,6 +22,11 @@ def _pharmacy_release(*, include_batch_reader):
         release["PHA_BATCH_READER"] = {
             "role": BATCH_READER, "desk_access": 0, "permlevel": 0,
             "permissions": {"Batch": {"read": True}},
+        }
+    if include_payment_method_selector:
+        release["PHA_PAYMENT_METHOD_SELECTOR"] = {
+            "role": PAYMENT_METHOD_SELECTOR, "desk_access": 0, "permlevel": 0,
+            "permissions": {"Mode of Payment": {"select": True}},
         }
     return release
 
@@ -269,12 +275,17 @@ class NativeOwnerAssignmentPolicyTests(unittest.TestCase):
     def test_pharmacy_target_requires_exact_mappings_in_reader_release(self):
         self._assert_pharmacy_target_mappings(include_batch_reader=True)
 
-    def _assert_pharmacy_target_mappings(self, *, include_batch_reader):
+    def test_pharmacy_target_requires_exact_mappings_in_payment_method_selector_release(self):
+        self._assert_pharmacy_target_mappings(include_batch_reader=True, include_payment_method_selector=True)
+
+    def _assert_pharmacy_target_mappings(self, *, include_batch_reader, include_payment_method_selector=False):
         role = "Stock Manager"
         supplement = "Clinic Pharmacy Batch Creator"
         valid_roles = [role, supplement]
         if include_batch_reader:
             valid_roles.append(BATCH_READER)
+        if include_payment_method_selector:
+            valid_roles.append(PAYMENT_METHOD_SELECTOR)
         self.doc.enabled, self.doc.user_type = 1, "System User"
         for field in ("role_profile_name", "role_profiles", "user_emails",
                       "user_image", "banner_image", "social_logins"):
@@ -282,7 +293,10 @@ class NativeOwnerAssignmentPolicyTests(unittest.TestCase):
         production = "clinic_ui_production_role_map"
         assignable = "clinic_ui_owner_assignable_roles"
         conf = {
-            "clinic_ui_owner_role_assignment_catalog": _pharmacy_release(include_batch_reader=include_batch_reader),
+            "clinic_ui_owner_role_assignment_catalog": _pharmacy_release(
+                include_batch_reader=include_batch_reader,
+                include_payment_method_selector=include_payment_method_selector,
+            ),
             production: {"PHA": [role]},
             assignable: {"PHA": [role]},
         }
@@ -308,6 +322,8 @@ class NativeOwnerAssignmentPolicyTests(unittest.TestCase):
                             {"PHA": [role], "CAS": [supplement.lower()]},
                             {"PHA": [role], "CAS": [BATCH_READER]},
                             {"PHA": [role], "CAS": [BATCH_READER.lower()]},
+                            {"PHA": [role], "CAS": [PAYMENT_METHOD_SELECTOR.lower()]},
+                            {"PHA": [role, PAYMENT_METHOD_SELECTOR]},
                             {"PHA": [role, "Reception"]},
                         ):
                             with self.subTest(setting=setting, mapping=mapping):
@@ -398,17 +414,26 @@ class NativeOwnerAssignmentPolicyTests(unittest.TestCase):
     def test_locked_pharmacy_reader_target_rejects_live_mapping_drift(self):
         self._assert_locked_pharmacy_target_mappings(include_batch_reader=True)
 
-    def _assert_locked_pharmacy_target_mappings(self, *, include_batch_reader):
+    def test_locked_pharmacy_selector_target_rejects_live_mapping_drift(self):
+        self._assert_locked_pharmacy_target_mappings(
+            include_batch_reader=True, include_payment_method_selector=True,
+        )
+
+    def _assert_locked_pharmacy_target_mappings(self, *, include_batch_reader, include_payment_method_selector=False):
         role = "Stock Manager"
-        release = _pharmacy_release(include_batch_reader=include_batch_reader)
+        release = _pharmacy_release(
+            include_batch_reader=include_batch_reader,
+            include_payment_method_selector=include_payment_method_selector,
+        )
         production = "clinic_ui_production_role_map"
         assignable = "clinic_ui_owner_assignable_roles"
         conf = {production: {"PHA": [role]}, assignable: {"PHA": [role]}}
 
         def snapshot(*args, **kwargs):
+            supplement = PAYMENT_METHOD_SELECTOR if include_payment_method_selector else BATCH_READER
             if drift:
-                conf[drift] = {"PHA": [role], "CAS": [BATCH_READER.lower() if include_batch_reader else role.lower()]}
-            roles = (role, BATCH_READER) if include_batch_reader else (role,)
+                conf[drift] = {"PHA": [role], "CAS": [supplement.lower() if include_batch_reader else role.lower()]}
+            roles = (role, supplement) if include_batch_reader else (role,)
             return {"database_facts_match": True, "target_roles": roles, "permission_rows": ((), ())}
 
         with (

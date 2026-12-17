@@ -61,6 +61,12 @@
       "permlevel": 0,
       "permissions": {"Batch": {"read": true}}
     },
+    "PHA_PAYMENT_METHOD_SELECTOR": {
+      "role": "Clinic Pharmacy Payment Method Selector",
+      "desk_access": 0,
+      "permlevel": 0,
+      "permissions": {"Mode of Payment": {"select": true}}
+    },
     "PHA_PURCHASING": {
       "role": "Clinic Pharmacy Purchasing",
       "desk_access": 0,

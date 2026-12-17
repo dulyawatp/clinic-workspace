@@ -19,7 +19,7 @@ type Failure = Exclude<RoleAssignmentResult["kind"], "saved" | "uncertain"> | "u
 // Native role membership always comes from the server-selected catalog.
 const knownKeys = new Set([
   "REC", "DOC", "PHA", "CAS", "MGR", "ADM",
-  "PHA_BATCH_CREATOR", "PHA_BATCH_READER", "PHA_PURCHASING",
+  "PHA_BATCH_CREATOR", "PHA_BATCH_READER", "PHA_PURCHASING", "PHA_PAYMENT_METHOD_SELECTOR",
   "CLINICAL_MASTER_MAINTAINER", "REC_PATIENT_READER", "REC_PATIENT_CREATOR",
 ]);
 function grantChoices({ allowedAdditions, currentRoles }: OwnerStaffRoleOptions) {

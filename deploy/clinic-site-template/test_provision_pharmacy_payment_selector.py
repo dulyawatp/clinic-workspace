@@ -1,0 +1,216 @@
+import copy
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+
+
+SCRIPT = Path(__file__).with_name("provision_pharmacy_payment_selector.py")
+ROLE = "Clinic Pharmacy Payment Method Selector"
+DOCTYPE = "Mode of Payment"
+STOCK_ROLES = (
+    "Accounts Manager", "Accounts User", "HR User", "HR Manager", "Maintenance Manager",
+    "Maintenance User", "Purchase Manager", "Purchase User", "Sales Manager", "Sales User",
+)
+CHECKS = ("if_owner", "select", "read", "write", "create", "delete", "export", "mask")
+
+
+class FakeFrappe:
+    def __init__(self):
+        self.rows = {
+            "DocPerm": [
+                {"parent": DOCTYPE, "role": role, "permlevel": 0, "if_owner": 0,
+                 "read": int(index < 2), "select": int(index >= 2)}
+                for index, role in enumerate(STOCK_ROLES)
+            ],
+            "Role": [], "Custom DocPerm": [], "Has Role": [], "DocField": [], "Custom Field": [],
+        }
+        self.meta = {
+            table: SimpleNamespace(fields=[
+                {"fieldname": check, "fieldtype": "Check"} for check in CHECKS
+            ])
+            for table in ("DocPerm", "Custom DocPerm")
+        }
+        self.meta["Role"] = SimpleNamespace(fields=[])
+        self.clears = []
+        self.committed = copy.deepcopy(self.rows)
+        self.after_commit = []
+        self.after_rollback = []
+        self.db = SimpleNamespace(
+            table_exists=lambda doctype: doctype in self.rows,
+            after_commit=SimpleNamespace(add=self.after_commit.append),
+            after_rollback=SimpleNamespace(add=self.after_rollback.append),
+            commit=self.commit, rollback=self.rollback,
+        )
+        self.permissions = SimpleNamespace(
+            get_rights=self.get_rights, setup_custom_perms=self.setup_custom_perms,
+        )
+
+    def get_all(self, doctype, *, filters, fields):
+        return copy.deepcopy([
+            row for row in self.rows[doctype]
+            if all(row.get(key) == value for key, value in filters.items())
+        ])
+
+    def get_doc(self, row):
+        def insert():
+            row = payload.copy()
+            doctype = row.pop("doctype")
+            if doctype not in ("Role", "Custom DocPerm"):
+                raise AssertionError(f"Unexpected write: {doctype}")
+            if doctype == "Custom DocPerm":
+                row.setdefault("read", 1)
+                row.setdefault("export", 1)
+            else:
+                row["name"] = row["role_name"]
+            self.rows[doctype].append(row)
+
+        payload = row
+        return SimpleNamespace(insert=insert)
+
+    def get_meta(self, doctype, *, cached=False):
+        return self.meta[doctype]
+
+    def get_attr(self, path):
+        if path == "frappe.model.meta.Meta":
+            return lambda doctype: SimpleNamespace(permissions=copy.deepcopy(
+                self.rows["Custom DocPerm"] or self.rows["DocPerm"]))
+        raise AssertionError(f"Unexpected attribute lookup: {path}")
+
+    def get_rights(self, doctype):
+        if doctype != DOCTYPE:
+            raise AssertionError(f"Rights requested for {doctype}")
+        return ("select", "read", "write", "audit")
+
+    def setup_custom_perms(self, doctype):
+        if doctype != DOCTYPE:
+            raise AssertionError(f"Wrong overlay: {doctype}")
+        if not self.rows["Custom DocPerm"]:
+            self.rows["Custom DocPerm"] = copy.deepcopy(self.rows["DocPerm"])
+
+    def clear_cache(self, *, doctype):
+        self.clears.append(doctype)
+
+    def commit(self):
+        self.committed = copy.deepcopy(self.rows)
+        for clear in self.after_commit:
+            clear()
+        self.after_commit.clear()
+        self.after_rollback.clear()
+
+    def rollback(self):
+        self.rows = copy.deepcopy(self.committed)
+        for clear in self.after_rollback:
+            clear()
+        self.after_commit.clear()
+        self.after_rollback.clear()
+
+
+class PaymentSelectorTests(unittest.TestCase):
+    def setUp(self):
+        self.assertTrue(SCRIPT.is_file(), "Payment selector provisioner not implemented")
+        namespace = {}
+        exec(compile(SCRIPT.read_text(), str(SCRIPT), "exec"), namespace)
+        self.reconcile = namespace["reconcile"]
+        self.frappe = FakeFrappe()
+
+    def test_pending_is_read_only(self):
+        before = copy.deepcopy(self.frappe.rows)
+        self.assertEqual(self.reconcile(self.frappe), {"status": "pending"})
+        self.assertEqual(self.frappe.rows, before)
+        self.assertEqual(self.frappe.after_commit + self.frappe.after_rollback, [])
+
+    def test_first_overlay_preserves_ten_stock_rows_and_adds_only_select(self):
+        before = copy.deepcopy(self.frappe.rows)
+        self.assertEqual(self.reconcile(self.frappe, apply=True), {"status": "ready"})
+        self.assertEqual(self.frappe.rows["DocPerm"], before["DocPerm"])
+        self.assertEqual(self.frappe.rows["Custom DocPerm"][:-1], before["DocPerm"])
+        grant = self.frappe.rows["Custom DocPerm"][-1]
+        self.assertEqual(grant, {
+            "parent": DOCTYPE, "role": ROLE, "permlevel": 0, "if_owner": 0,
+            "select": 1, "read": 0, "write": 0, "create": 0, "delete": 0,
+            "export": 0, "mask": 0, "audit": 0,
+        })
+        role, = self.frappe.rows["Role"]
+        self.assertEqual((role["name"], role["desk_access"], role["disabled"]), (ROLE, 0, 0))
+        self.assertEqual(self.frappe.rows["Has Role"], [])
+        self.assertEqual(self.frappe.committed, before)
+        after = copy.deepcopy(self.frappe.rows)
+        self.assertEqual(self.reconcile(self.frappe), {"status": "ready"})
+        self.assertEqual(self.reconcile(self.frappe, apply=True), {"status": "ready"})
+        self.assertEqual(self.frappe.rows, after)
+        self.frappe.commit()
+        self.assertEqual(self.frappe.clears, [DOCTYPE])
+
+    def test_existing_overlay_preserved_even_when_different_from_stock(self):
+        overlay = [
+            {"name": "existing", "parent": DOCTYPE, "role": "Existing Role", "permlevel": 1,
+             "select": 0, "if_owner": 1, "read": 1, "mask": 1, "audit": 1},
+        ]
+        self.frappe.rows["Custom DocPerm"] = copy.deepcopy(overlay)
+        self.reconcile(self.frappe, apply=True)
+        self.assertEqual(self.frappe.rows["Custom DocPerm"][:-1], overlay)
+        self.frappe.rollback()
+        self.assertEqual(self.frappe.clears, [DOCTYPE])
+
+    def test_refuses_role_without_owned_grant(self):
+        self.reconcile(self.frappe, apply=True)
+        self.frappe.rows["Custom DocPerm"].pop()
+        before = copy.deepcopy(self.frappe.rows)
+        with self.assertRaises(ValueError):
+            self.reconcile(self.frappe, apply=True)
+        self.assertEqual(self.frappe.rows, before)
+
+    def test_refuses_conflicting_metadata_or_grant(self):
+        for doctype, drift in (
+            ("Role", {"desk_access": 1}),
+            ("Custom DocPerm", {"read": 1}),
+            ("Custom DocPerm", {"audit": 1}),
+            ("Custom DocPerm", {"mask": 1}),
+            ("Custom DocPerm", {"parent": "Batch"}),
+            ("Custom DocPerm", {"permlevel": 1}),
+            ("Custom DocPerm", {"if_owner": 1}),
+        ):
+            with self.subTest(drift=drift):
+                frappe = FakeFrappe()
+                self.reconcile(frappe, apply=True)
+                frappe.rows[doctype][-1].update(drift)
+                with self.assertRaises(ValueError):
+                    self.reconcile(frappe)
+
+    def test_refuses_foreign_references_but_preserves_exact_direct_user_membership(self):
+        self.reconcile(self.frappe, apply=True)
+        self.frappe.rows["Has Role"].append(
+            {"role": ROLE, "parenttype": "User", "parentfield": "roles", "parent": "pham@example.test"})
+        before = copy.deepcopy(self.frappe.rows)
+        self.assertEqual(self.reconcile(self.frappe, apply=True), {"status": "ready"})
+        self.assertEqual(self.frappe.rows, before)
+        for doctype, foreign in (
+            ("DocPerm", {"role": ROLE, "parent": "Batch"}),
+            ("Has Role", {"role": ROLE, "parenttype": "Role Profile", "parentfield": "roles"}),
+        ):
+            with self.subTest(doctype=doctype):
+                self.frappe.rows = copy.deepcopy(before)
+                self.frappe.rows[doctype].append(foreign)
+                with self.assertRaises(ValueError):
+                    self.reconcile(self.frappe, apply=True)
+        self.frappe.rows = before
+        self.frappe.rows["Custom Field"].append(
+            {"dt": "Page Role Link", "fieldname": "access_role", "fieldtype": "Link", "options": "Role"})
+        self.frappe.rows["Page Role Link"] = [{"name": "foreign", "access_role": ROLE}]
+        with self.assertRaises(ValueError):
+            self.reconcile(self.frappe, apply=True)
+
+    def test_refuses_effective_acl_drift_and_leaves_rollback_to_caller(self):
+        def drift(doctype):
+            self.frappe.setup_custom_perms(doctype)
+            self.frappe.rows["Custom DocPerm"][0]["audit"] = 1
+
+        self.frappe.permissions.setup_custom_perms = drift
+        before = copy.deepcopy(self.frappe.rows)
+        with self.assertRaises(ValueError):
+            self.reconcile(self.frappe, apply=True)
+        self.assertNotEqual(self.frappe.rows, before)
+        self.assertEqual(self.frappe.committed, before)
+        self.frappe.rollback()
+        self.assertEqual(self.frappe.rows, before)
+        self.assertEqual(self.frappe.clears, [DOCTYPE])

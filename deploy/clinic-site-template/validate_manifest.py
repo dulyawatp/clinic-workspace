@@ -56,6 +56,9 @@ EXPECTED = {
         "PHA_BATCH_READER": {"role": "Clinic Pharmacy Batch Reader", "desk_access": 0,
                              "permlevel": 0,
                              "permissions": {"Batch": {"read": True}}},
+        "PHA_PAYMENT_METHOD_SELECTOR": {"role": "Clinic Pharmacy Payment Method Selector", "desk_access": 0,
+                                         "permlevel": 0,
+                                         "permissions": {"Mode of Payment": {"select": True}}},
         "PHA_PURCHASING": {"role": "Clinic Pharmacy Purchasing", "desk_access": 0, "permlevel": 0,
                            "permissions": {
                                "Purchase Order": {"read": True, "create": True, "write": True, "submit": True},

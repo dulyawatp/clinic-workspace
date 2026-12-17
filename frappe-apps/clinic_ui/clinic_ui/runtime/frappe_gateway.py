@@ -535,7 +535,7 @@ class Gateway(OwnerAssignmentGatewayMixin):
                       or self._owner_assignment_reception_target_mapped())
                     and (
                         assignment.assignment_allowed_keys(facts["target_roles"], site_catalog)
-                        not in (assignment.PHARMACY_SUPPLEMENT_KEYS, assignment.PHARMACY_READER_SUPPLEMENT_KEYS)
+                         not in assignment.PHARMACY_SUPPLEMENT_KEY_SETS
                         or self._owner_assignment_pharmacy_target_mapped()
                     )
                     and staff_reviewed_target_locked_effects_safe(
@@ -1074,7 +1074,7 @@ class Gateway(OwnerAssignmentGatewayMixin):
         role = "Stock Manager"
         reserved = {role.casefold()} | {
             assignment.REVIEWED_CATALOG[key]["role"].casefold()
-            for key in assignment.PHARMACY_READER_SUPPLEMENT_KEYS
+            for key in assignment.PHARMACY_SELECTOR_SUPPLEMENT_KEYS
         }
         return config._role_map(raw_map) is not None and all(
             isinstance(mapping, Mapping)
@@ -1119,7 +1119,7 @@ class Gateway(OwnerAssignmentGatewayMixin):
                 or not assignment_target_matches(actor, user, roles, catalog)
                 or (
                     assignment.assignment_allowed_keys(roles, catalog)
-                    in (assignment.PHARMACY_SUPPLEMENT_KEYS, assignment.PHARMACY_READER_SUPPLEMENT_KEYS)
+                    in assignment.PHARMACY_SUPPLEMENT_KEY_SETS
                     and not self._owner_assignment_pharmacy_target_mapped(role_map)
                 )
                 or not self.owner_assignment_target_effects_safe(roles, reception_target=reception_target)

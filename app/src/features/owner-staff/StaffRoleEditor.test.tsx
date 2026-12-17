@@ -241,6 +241,41 @@ it("offers Batch Reader independently without resending existing Pharmacy grants
   }]);
 });
 
+it("offers Payment Method Selector independently without resending existing Pharmacy grants", async () => {
+  const target = { ...staff[0]!, roles: ["PHA"] };
+  const roles = ["Stock Manager", "Clinic Pharmacy Purchasing", "Clinic Pharmacy Batch Creator", "Clinic Pharmacy Batch Reader"];
+  const selector = "Clinic Pharmacy Payment Method Selector";
+  options([
+    { key: "PHA", role: roles[0]! },
+    { key: "PHA_PURCHASING", role: roles[1]! },
+    { key: "PHA_BATCH_CREATOR", role: roles[2]! },
+    { key: "PHA_BATCH_READER", role: roles[3]! },
+    { key: "PHA_PAYMENT_METHOD_SELECTOR", role: selector },
+  ].map(entry => ({ ...entry, label: entry.role })), undefined, roles);
+  const writes: unknown[] = [];
+  server.use(http.post(`${api}.confirm_role_assignment`, async ({ request }) => {
+    writes.push(await request.json());
+    return HttpResponse.json({ message: {
+      userId: target.userId, afterRoles: [...roles, selector], added: [selector], removed: [], profilePreserved: true,
+    } });
+  }));
+  mount("enabled", [target]);
+  await find("owner-staff-list");
+  openTarget();
+  const box = await screen.findByRole("checkbox", { name: selector });
+  expect(box).not.toBeChecked();
+  expect(screen.getAllByRole("checkbox")).toHaveLength(1);
+  expect(get("owner-staff-role-review")).toBeDisabled();
+  fireEvent.click(box);
+  fireEvent.click(get("owner-staff-role-review"));
+  expect(within(get("owner-staff-role-delta")).getByRole("listitem")).toHaveTextContent(selector);
+  expect(writes).toEqual([]);
+  fireEvent.click(get("owner-staff-role-save"));
+  expect(await find("owner-staff-role-result")).toBeVisible();
+  expect(writes).toEqual([{
+    userId: target.userId, version: "v1", reviewId: "opaque-1", additions: ["PHA_PAYMENT_METHOD_SELECTOR"],
+  }]);
+});
 it("clears a proposed delta when switching to a different target", async () => {
   options();
   mount("enabled");
