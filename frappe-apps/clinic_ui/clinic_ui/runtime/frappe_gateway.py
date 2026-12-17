@@ -1067,7 +1067,7 @@ class Gateway(OwnerAssignmentGatewayMixin):
     def _owner_assignment_target_mapped(self, keys, *role_maps):
         from clinic_ui.core import owner_clinic_role_assignment as assignment
 
-        if keys == assignment.CASHIER_SELECTOR_SUPPLEMENT_KEYS:
+        if keys in assignment.CASHIER_SUPPLEMENT_KEY_SETS:
             workspace, role = "CAS", "Clinic Cashier"
             supplements = keys
         elif keys in assignment.PHARMACY_SUPPLEMENT_KEY_SETS:

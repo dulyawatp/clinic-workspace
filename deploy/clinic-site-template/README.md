@@ -422,6 +422,13 @@ names in native link searches beyond the current visit, subject to existing
 native permissions. It grants neither Customer Read nor invoice or payment
 posting rights. Do not add this supplement to workspace mappings.
 
+The ten-key release adds `CAS_ITEM_READER` as an independent choice. Use
+`reconcile(frappe, item_reader=True)` to inspect it and add `apply=True` to
+provision only that role. Item Read applies to the native catalogue, not just
+items in a handoff. It can expose cost fields allowed by native permissions.
+It does not grant Item Price Read, stock writes, or billing permissions.
+Neither Cashier supplement implies the other.
+
 The site setting and private
 read-only release marker must contain the same complete definitions, never
 just role names. Unknown rights, inaccessible metadata or grant drift in
@@ -454,6 +461,7 @@ DocPerms. The catalog does not authorize any site write by itself.
 | `PHA_PAYMENT_METHOD_SELECTOR` | `Clinic Pharmacy Payment Method Selector` | Optional, Desk off, unconditional Mode of Payment Select only at level 0. |
 | `PHA_ACCOUNT_READER` | `Clinic Pharmacy Account Reader` | Optional, Desk off, unconditional Account Read only at level 0. |
 | `CAS_CUSTOMER_SELECTOR` | `Clinic Cashier Customer Selector` | Optional, Desk off, unconditional Customer Select only at level 0. |
+| `CAS_ITEM_READER` | `Clinic Cashier Item Reader` | Optional, Desk off, unconditional Item Read only at level 0. |
 | `PHA_BATCH_CREATOR` | `Clinic Pharmacy Batch Creator` | Site-specific only when enabled, desk access is off, and its complete grant is exactly Batch Create at level 0. |
 | `PHA_PURCHASING` | `Clinic Pharmacy Purchasing` | Site-specific only when enabled, desk access is off, and its complete grant is exactly Read/Create/Write/Submit on Purchase Order, Purchase Invoice, and Payment Entry at level 0. |
 | `CLINICAL_MASTER_MAINTAINER` | `Clinic Clinical Master Maintainer` | Site-specific only when the native definition matches the exact supplemental matrix above; no workspace. |

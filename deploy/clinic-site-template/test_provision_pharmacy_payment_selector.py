@@ -9,6 +9,7 @@ ROLE = "Clinic Pharmacy Payment Method Selector"
 DOCTYPE = "Mode of Payment"
 ACCOUNT_ROLE = "Clinic Pharmacy Account Reader"
 CUSTOMER_ROLE = "Clinic Cashier Customer Selector"
+ITEM_ROLE = "Clinic Cashier Item Reader"
 STOCK_ROLES = (
     "Accounts Manager", "Accounts User", "HR User", "HR Manager", "Maintenance Manager",
     "Maintenance User", "Purchase Manager", "Purchase User", "Sales Manager", "Sales User",
@@ -87,6 +88,7 @@ class FakeFrappe:
             DOCTYPE: ("select", "read", "write", "audit"),
             "Account": ("select", "read", "write", "share", "account_audit"),
             "Customer": ("select", "read", "write", "share"),
+            "Item": ("select", "read", "write", "share", "report"),
         }[doctype]
 
     def setup_custom_perms(self, doctype):
@@ -314,9 +316,65 @@ class PaymentSelectorTests(unittest.TestCase):
         self.frappe.rollback()
         self.assertEqual(self.frappe.clears, ["Customer"])
 
-    def test_rejects_both_optional_roles_without_writes(self):
+    def test_item_reader_first_overlay_preserves_nine_standard_rows_and_adds_only_read(self):
+        stock = [
+            {"parent": "Item", "role": role, "permlevel": int(index == 8),
+             "if_owner": int(index == 8), "read": 1, "select": int(index == 7),
+             "write": int(index < 4), "share": int(index == 0), "report": int(index == 1)}
+            for index, role in enumerate((
+                "Item Manager", "Stock Manager", "Stock User", "Purchase Manager",
+                "Purchase User", "Sales Manager", "Sales User", "Accounts User", "Item Manager",
+            ))
+        ]
+        self.frappe.rows["DocPerm"].extend(stock)
         before = copy.deepcopy(self.frappe.rows)
-        with self.assertRaises(ValueError):
-            self.reconcile(self.frappe, apply=True, account_reader=True, customer_selector=True)
+        reconcile = self.reconcile
+        self.assertEqual(reconcile(self.frappe, item_reader=True), {"status": "pending"})
         self.assertEqual(self.frappe.rows, before)
         self.assertEqual(self.frappe.after_commit + self.frappe.after_rollback, [])
+        self.assertEqual(reconcile(self.frappe, item_reader=True, apply=True), {"status": "ready"})
+        self.assertEqual(self.frappe.rows["DocPerm"], before["DocPerm"])
+        self.assertEqual(self.frappe.rows["Custom DocPerm"][:-1], stock)
+        self.assertEqual(self.frappe.rows["Custom DocPerm"][-1], {
+            "parent": "Item", "role": ITEM_ROLE, "permlevel": 0, "if_owner": 0,
+            "read": 1, "select": 0, "write": 0, "create": 0, "delete": 0,
+            "mask": 0, "export": 0, "share": 0, "report": 0,
+        })
+        role, = self.frappe.rows["Role"]
+        self.assertEqual((role["name"], role["desk_access"], role["disabled"]), (ITEM_ROLE, 0, 0))
+        self.assertEqual(self.frappe.rows["Has Role"], [])
+        after = copy.deepcopy(self.frappe.rows)
+        self.assertEqual(reconcile(self.frappe, item_reader=True), {"status": "ready"})
+        self.assertEqual(reconcile(self.frappe, item_reader=True, apply=True), {"status": "ready"})
+        self.assertEqual(reconcile(self.frappe, customer_selector=True), {"status": "pending"})
+        self.assertEqual(reconcile(self.frappe, account_reader=True), {"status": "pending"})
+        self.assertEqual(reconcile(self.frappe), {"status": "pending"})
+        self.assertEqual(self.frappe.rows, after)
+        self.frappe.commit()
+        self.assertEqual(self.frappe.clears, ["Item"])
+
+    def test_item_reader_preserves_existing_overlay_and_refuses_select_drift(self):
+        overlay = {"name": "existing", "parent": "Item", "role": "Stock User",
+                   "permlevel": 0, "if_owner": 1, "read": 1, "mask": 1}
+        self.frappe.rows["Custom DocPerm"].append(overlay.copy())
+        self.reconcile(self.frappe, item_reader=True, apply=True)
+        self.assertEqual(self.frappe.rows["Custom DocPerm"][:-1], [overlay])
+        self.frappe.rows["Custom DocPerm"][-1]["select"] = 1
+        with self.assertRaises(ValueError):
+            self.reconcile(self.frappe, item_reader=True)
+        self.frappe.rollback()
+        self.assertEqual(self.frappe.clears, ["Item"])
+
+    def test_rejects_multiple_optional_roles_without_writes(self):
+        before = copy.deepcopy(self.frappe.rows)
+        for options in (
+            {"account_reader": True, "customer_selector": True},
+            {"account_reader": True, "item_reader": True},
+            {"customer_selector": True, "item_reader": True},
+            {"account_reader": True, "customer_selector": True, "item_reader": True},
+        ):
+            with self.subTest(options=options):
+                with self.assertRaises(ValueError):
+                    self.reconcile(self.frappe, apply=True, **options)
+                self.assertEqual(self.frappe.rows, before)
+                self.assertEqual(self.frappe.after_commit + self.frappe.after_rollback, [])

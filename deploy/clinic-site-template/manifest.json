@@ -55,6 +55,12 @@
       "permlevel": 0,
       "permissions": {"Customer": {"select": true}}
     },
+    "CAS_ITEM_READER": {
+      "role": "Clinic Cashier Item Reader",
+      "desk_access": 0,
+      "permlevel": 0,
+      "permissions": {"Item": {"read": true}}
+    },
     "PHA_ACCOUNT_READER": {
       "role": "Clinic Pharmacy Account Reader",
       "desk_access": 0,

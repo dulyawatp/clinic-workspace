@@ -101,7 +101,7 @@ class ManifestTests(unittest.TestCase):
     def test_assignment_catalog_has_exact_reviewed_supplemental_effects(self):
         catalog = self.manifest["owner_assignment_catalog"]
         self.assertEqual(set(catalog), {
-            "CAS_CUSTOMER_SELECTOR",
+            "CAS_CUSTOMER_SELECTOR", "CAS_ITEM_READER",
             "PHA_ACCOUNT_READER", "PHA_BATCH_CREATOR", "PHA_BATCH_READER",
             "PHA_PAYMENT_METHOD_SELECTOR", "PHA_PURCHASING",
             "CLINICAL_MASTER_MAINTAINER", "REC_PATIENT_READER", "REC_PATIENT_CREATOR",
@@ -179,6 +179,29 @@ class ManifestTests(unittest.TestCase):
         for field, value in (("desk_access", 1), ("permlevel", 1),
                              ("permissions", {"Customer": {"select": 1}}),
                              ("permissions", {"Customer": {"select": True, "read": True}})):
+            with self.subTest(field=field, value=value):
+                data = copy.deepcopy(self.manifest)
+                data["owner_assignment_catalog"][key][field] = value
+                self.reject(data)
+        data = copy.deepcopy(self.manifest)
+        data["settings"][setting]["intended"]["keys"].append(key)
+        self.reject(data)
+
+    def test_item_reader_catalog_entry_is_inventory_only_and_exact(self):
+        key = "CAS_ITEM_READER"
+        role = "Clinic Cashier Item Reader"
+        self.assertEqual(self.manifest["owner_assignment_catalog"].get(key), {
+            "role": role, "desk_access": 0, "permlevel": 0,
+            "permissions": {"Item": {"read": True}},
+        })
+        for section in ("role_mappings", "supplemental_native_roles"):
+            self.assertNotIn(role, repr(self.manifest[section]))
+        setting = "clinic_ui_owner_role_assignment_catalog"
+        self.assertNotIn(key, self.manifest["settings"][setting]["intended"]["keys"])
+        for field, value in (("desk_access", 1), ("permlevel", 1),
+                             ("permissions", {"Item": {"read": 1}}),
+                             ("permissions", {"Item": {"select": True}}),
+                             ("permissions", {"Item": {"read": True, "write": True}})):
             with self.subTest(field=field, value=value):
                 data = copy.deepcopy(self.manifest)
                 data["owner_assignment_catalog"][key][field] = value

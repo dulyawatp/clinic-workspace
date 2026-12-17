@@ -8,7 +8,7 @@ from clinic_ui.core.patient_registration_roles import (
     ORDINARY_RECEPTION_READER_ROLE,
 )
 from clinic_ui.core.policy import (
-    CASHIER_CUSTOMER_SELECTOR_ROLE,
+    CASHIER_CUSTOMER_SELECTOR_ROLE, CASHIER_ITEM_READER_ROLE,
     PHARMACY_ACCOUNT_READER_ROLE,
     PHARMACY_BATCH_CREATOR_ROLE, PHARMACY_BATCH_READER_ROLE, PHARMACY_PURCHASING_ROLE,
     PHARMACY_PAYMENT_METHOD_SELECTOR_ROLE,
@@ -30,6 +30,12 @@ REVIEWED_CATALOG = {
         "desk_access": 0,
         "permlevel": 0,
         "permissions": {"Customer": {"select"}},
+    },
+    "CAS_ITEM_READER": {
+        "role": CASHIER_ITEM_READER_ROLE,
+        "desk_access": 0,
+        "permlevel": 0,
+        "permissions": {"Item": {"read"}},
     },
     "PHA_ACCOUNT_READER": {
         "role": PHARMACY_ACCOUNT_READER_ROLE,
@@ -113,9 +119,12 @@ PHARMACY_ACCOUNT_READER_SUPPLEMENT_KEYS = PHARMACY_SELECTOR_SUPPLEMENT_KEYS | {"
 PHARMACY_ACCOUNT_READER_RELEASE_KEYS = _RECEPTION_RELEASE_KEYS | PHARMACY_ACCOUNT_READER_SUPPLEMENT_KEYS
 CASHIER_SELECTOR_SUPPLEMENT_KEYS = frozenset({"CAS_CUSTOMER_SELECTOR"})
 CASHIER_SELECTOR_RELEASE_KEYS = PHARMACY_ACCOUNT_READER_RELEASE_KEYS | CASHIER_SELECTOR_SUPPLEMENT_KEYS
+CASHIER_ITEM_READER_SUPPLEMENT_KEYS = CASHIER_SELECTOR_SUPPLEMENT_KEYS | {"CAS_ITEM_READER"}
+CASHIER_ITEM_READER_RELEASE_KEYS = CASHIER_SELECTOR_RELEASE_KEYS | CASHIER_ITEM_READER_SUPPLEMENT_KEYS
+CASHIER_SUPPLEMENT_KEY_SETS = (CASHIER_SELECTOR_SUPPLEMENT_KEYS, CASHIER_ITEM_READER_SUPPLEMENT_KEYS)
 PHARMACY_RELEASE_KEY_SETS = (
     PHARMACY_RELEASE_KEYS, PHARMACY_READER_RELEASE_KEYS, PHARMACY_SELECTOR_RELEASE_KEYS,
-    PHARMACY_ACCOUNT_READER_RELEASE_KEYS, CASHIER_SELECTOR_RELEASE_KEYS,
+    PHARMACY_ACCOUNT_READER_RELEASE_KEYS, CASHIER_SELECTOR_RELEASE_KEYS, CASHIER_ITEM_READER_RELEASE_KEYS,
 )
 PHARMACY_SUPPLEMENT_KEY_SETS = (
     PHARMACY_SUPPLEMENT_KEYS, PHARMACY_READER_SUPPLEMENT_KEYS, PHARMACY_SELECTOR_SUPPLEMENT_KEYS,
@@ -125,8 +134,12 @@ RELEASE_KEY_SETS = (
     OWNER_ASSIGNMENT_VERIFIED_KEYS, _RECEPTION_RELEASE_KEYS, *PHARMACY_RELEASE_KEY_SETS,
 )
 _CLINIC_CASHIER = "Clinic Cashier"
-_CASHIER_TARGET_ROLES = frozenset({_CLINIC_CASHIER, CASHIER_CUSTOMER_SELECTOR_ROLE})
-_CASHIER_TARGET_NAMES = frozenset(role.casefold() for role in _CASHIER_TARGET_ROLES)
+_CASHIER_SELECTOR_TARGET_ROLES = frozenset({_CLINIC_CASHIER, CASHIER_CUSTOMER_SELECTOR_ROLE})
+_CASHIER_ITEM_READER_TARGET_ROLES = _CASHIER_SELECTOR_TARGET_ROLES | {CASHIER_ITEM_READER_ROLE}
+_CASHIER_SUPPLEMENT_NAMES = frozenset(
+    role.casefold() for role in _CASHIER_ITEM_READER_TARGET_ROLES if role != _CLINIC_CASHIER
+)
+_CASHIER_TARGET_NAMES = _CASHIER_SUPPLEMENT_NAMES | {_CLINIC_CASHIER.casefold()}
 _HEALTHCARE_ADMINISTRATOR = "Healthcare Administrator"
 _STOCK_MANAGER = "Stock Manager"
 _PHARMACY_TARGET_ROLES = frozenset({
@@ -236,9 +249,11 @@ def site_catalog_definition():
 def release_catalog_definition(
     *, include_creator=False, include_pharmacy=False, include_batch_reader=False,
     include_payment_method_selector=False, include_account_reader=False,
-    include_customer_selector=False,
+    include_customer_selector=False, include_item_reader=False,
 ):
     """Exact JSON definitions for the keys verified for Owner assignment."""
+    if include_item_reader and not include_customer_selector:
+        raise ValueError("Cashier Item Reader release requires the Customer Selector release")
     if include_customer_selector and not include_account_reader:
         raise ValueError("Cashier Customer Selector release requires the Account Reader release")
     if include_account_reader and not (
@@ -251,7 +266,9 @@ def release_catalog_definition(
         raise ValueError("Batch Reader release requires the reception creator and pharmacy")
     if include_pharmacy and not include_creator:
         raise ValueError("Pharmacy release requires the reception creator")
-    if include_customer_selector:
+    if include_item_reader:
+        keys = CASHIER_ITEM_READER_RELEASE_KEYS
+    elif include_customer_selector:
         keys = CASHIER_SELECTOR_RELEASE_KEYS
     elif include_account_reader:
         keys = PHARMACY_ACCOUNT_READER_RELEASE_KEYS
@@ -286,7 +303,8 @@ def release_catalog_matches(catalog):
                 include_batch_reader="PHA_BATCH_READER" in keys,
                 include_payment_method_selector="PHA_PAYMENT_METHOD_SELECTOR" in keys,
                 include_account_reader="PHA_ACCOUNT_READER" in keys,
-                include_customer_selector=keys == CASHIER_SELECTOR_RELEASE_KEYS,
+                include_customer_selector="CAS_CUSTOMER_SELECTOR" in keys,
+                include_item_reader=keys == CASHIER_ITEM_READER_RELEASE_KEYS,
             ),
             sort_keys=True,
         )
@@ -392,18 +410,22 @@ def assignment_allowed_keys(roles, catalog):
     if not isinstance(catalog, Mapping) or not _valid_target_roles(roles):
         return frozenset()
     keys = set(catalog)
-    if keys == CASHIER_SELECTOR_RELEASE_KEYS and any(
+    if keys in (CASHIER_SELECTOR_RELEASE_KEYS, CASHIER_ITEM_READER_RELEASE_KEYS) and any(
         role.casefold() in _CASHIER_TARGET_NAMES for role in roles
     ):
         role_names = set(roles)
+        allowed_roles = (
+            _CASHIER_ITEM_READER_TARGET_ROLES if keys == CASHIER_ITEM_READER_RELEASE_KEYS
+            else _CASHIER_SELECTOR_TARGET_ROLES
+        )
         if (
             _CLINIC_CASHIER in role_names
             and len(role_names) == len(roles)
-            and role_names <= _CASHIER_TARGET_ROLES
+            and role_names <= allowed_roles
         ):
-            return CASHIER_SELECTOR_SUPPLEMENT_KEYS
+            return CASHIER_ITEM_READER_SUPPLEMENT_KEYS.intersection(keys)
         return frozenset()
-    if any(role.casefold() == CASHIER_CUSTOMER_SELECTOR_ROLE.casefold() for role in roles):
+    if any(role.casefold() in _CASHIER_SUPPLEMENT_NAMES for role in roles):
         return frozenset()
     if any(role.casefold() == _HEALTHCARE_ADMINISTRATOR.casefold() for role in roles):
         role_names = set(roles)
@@ -422,7 +444,7 @@ def assignment_allowed_keys(roles, catalog):
         role.casefold() in _PHARMACY_TARGET_NAMES for role in roles
     ):
         role_names = set(roles)
-        if keys in (PHARMACY_ACCOUNT_READER_RELEASE_KEYS, CASHIER_SELECTOR_RELEASE_KEYS):
+        if "PHA_ACCOUNT_READER" in keys:
             allowed_roles = _PHARMACY_ACCOUNT_READER_TARGET_ROLES
         elif keys == PHARMACY_SELECTOR_RELEASE_KEYS:
             allowed_roles = _PHARMACY_SELECTOR_TARGET_ROLES

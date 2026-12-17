@@ -402,15 +402,19 @@ class NativeOwnerAssignmentPolicyTests(unittest.TestCase):
             alias = "Clinic Reception Patient Creator"
             self.assertIsNone(self.gateway.owner_assignment_role_choices())
 
-    def test_customer_selector_native_grant_requires_customer_select_only(self):
+    def _assert_cashier_native_grant(self, *, role, parent, right, drifts, include_item_reader=False):
         catalog = _pharmacy_release(
             include_batch_reader=True, include_payment_method_selector=True, include_account_reader=True,
         )
-        role = "Clinic Cashier Customer Selector"
         catalog["CAS_CUSTOMER_SELECTOR"] = {
-            "role": role, "desk_access": 0, "permlevel": 0,
+            "role": "Clinic Cashier Customer Selector", "desk_access": 0, "permlevel": 0,
             "permissions": {"Customer": {"select": True}},
         }
+        if include_item_reader:
+            catalog["CAS_ITEM_READER"] = {
+                "role": "Clinic Cashier Item Reader", "desk_access": 0, "permlevel": 0,
+                "permissions": {"Item": {"read": True}},
+            }
         conf = {
             "clinic_ui_owner_role_assignment_enabled": True,
             "clinic_ui_owner_role_assignment_site": "test.example",
@@ -431,10 +435,22 @@ class NativeOwnerAssignmentPolicyTests(unittest.TestCase):
             self.assertEqual(self.gateway.owner_assignment_role_choices(), {
                 key: (definition["role"],) for key, definition in catalog.items()
             })
-            for drift in ({"read": True}, {"permlevel": 1}, {"parent": "Supplier"}, {"select": False}):
+            for drift in drifts:
                 with self.subTest(drift=drift):
-                    grants[role] = [{"parent": "Customer", "role": role, "select": True, **drift}]
+                    grants[role] = [{"parent": parent, "role": role, right: True, **drift}]
                     self.assertIsNone(self.gateway.owner_assignment_role_choices())
+
+    def test_customer_selector_native_grant_requires_customer_select_only(self):
+        self._assert_cashier_native_grant(
+            role="Clinic Cashier Customer Selector", parent="Customer", right="select",
+            drifts=({"read": True}, {"permlevel": 1}, {"parent": "Supplier"}, {"select": False}),
+        )
+
+    def test_cashier_item_reader_native_grant_requires_item_read_only(self):
+        self._assert_cashier_native_grant(
+            role="Clinic Cashier Item Reader", parent="Item", right="read", include_item_reader=True,
+            drifts=({"select": True}, {"write": True}, {"permlevel": 1}, {"parent": "Item Group"}, {"read": False}),
+        )
 
     def test_locked_reception_target_rejects_mapping_drift(self):
         role = "Healthcare Administrator"
