@@ -12,10 +12,13 @@ def map_invoice(frappe, receipt, row):
     return mapper(receipt, args={"filtered_children": [row]})
 
 
-def bill_matches(frappe, key, *, lock=False):
-    # Include hidden/cancelled matches and rely on exact authorized readback
-    # for reconciliation. Collation matches alone can never authorize a result.
-    return frappe.db.get_values(INVOICE, key, "name", pluck=True, limit=2, for_update=lock)
+def locked_bill_exists(frappe, key):
+    # Hidden matches still block duplicate insertion, but not status reads.
+    return bool(frappe.db.get_values(INVOICE, key, "name", pluck=True, limit=1, for_update=True))
+
+
+def readable_bill_candidates(frappe, key):
+    return frappe.get_list(INVOICE, filters=key, fields=["name"], limit_page_length=0)
 
 
 def terms_supported(frappe, template):

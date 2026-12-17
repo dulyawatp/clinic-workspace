@@ -39,7 +39,6 @@ def lane(monkeypatch):
     frappe.permissions.get_user_permissions.return_value = {}
     frappe.permissions.get_role_permissions.return_value = {"read": 1, "if_owner": {}}
     frappe.get_hooks.return_value = {}
-    frappe.get_list.side_effect = lambda dt, filters, **kw: [Row(name=filters["name"])]
     frappe.db.exists.return_value = False
     frappe.db.get_single_value.return_value = 0
 
@@ -60,8 +59,14 @@ def lane(monkeypatch):
                                   purchase_order="PO-1", po_detail="POI-1")])
     docs = {(PR, "PR-1"): pr, (f"{PR} Item", "PRI-1"): pr_line, (PO, "PO-1"): po,
             (f"{PO} Item", "POI-1"): po_line}
-    events, matches, masks, effects = [], [], {}, {}
+    events, matches, masks, effects, hidden = [], [], {}, {}, set()
     changes = Mock()
+
+    def get_list(dt, filters, **kw):
+        if dt == PI:
+            events.append(("visible bills", filters, False))
+            return [Row(name=name) for name in matches if name not in hidden]
+        return [Row(name=filters["name"])]
 
     def get_doc(dt, name, *, for_update=False):
         events.append((dt, name, for_update))
@@ -108,6 +113,7 @@ def lane(monkeypatch):
         matches.append("PI-1")
 
     frappe.get_doc.side_effect = get_doc
+    frappe.get_list.side_effect = get_list
     frappe.get_meta.side_effect = meta
     frappe.get_attr.return_value = make
     frappe.db.get_value.side_effect = get_value
@@ -121,7 +127,7 @@ def lane(monkeypatch):
     return SimpleNamespace(ep=supplier_invoices, gateway=gateway, frappe=frappe,
                            mapped=mapped, docs=docs, events=events, auth=auth, pr=pr,
                            po=po, pr_line=pr_line, po_line=po_line, matches=matches,
-                           masks=masks, changes=changes, effects=effects)
+                           masks=masks, changes=changes, effects=effects, hidden=hidden)
 
 
 def invoke(lane, action, body=None, token="token"):
@@ -284,16 +290,47 @@ def test_changed_review_does_not_insert(lane, field, value):
 
 def test_hidden_collision_does_not_insert_or_disclose_invoice(lane):
     lane.matches.append("HIDDEN")
-    lane.docs[PI, "HIDDEN"] = RowDoc(name="HIDDEN", **BILL_KEY)
-    lane.frappe.permissions.has_user_permission.side_effect = (
-        lambda doc, **kw: doc.get("name") != "HIDDEN"
-    )
-    for action in ("save", "status"):
-        assert invoke(lane, action) == {"code": "OPERATION_CONFLICT"}
-        assert lane.frappe.local.response["http_status_code"] == 409
-        assert lane.frappe.local.flags.clinic_ui_write_error_code == "OPERATION_CONFLICT"
+    lane.hidden.add("HIDDEN")
+    assert invoke(lane, "status") is None
+    assert (PI, "HIDDEN", False) not in lane.events
+    assert ("visible bills", BILL_KEY, False) in lane.events
+    assert invoke(lane, "save") == {"code": "OPERATION_CONFLICT"}
+    assert lane.frappe.local.response["http_status_code"] == 409
+    assert lane.frappe.local.flags.clinic_ui_write_error_code == "OPERATION_CONFLICT"
+    assert (PI, BILL_KEY, True) in lane.events
     lane.frappe.get_attr.assert_not_called()
     assert not any(event[0] == "insert" for event in lane.events)
+
+
+@pytest.mark.parametrize("denial", ["doc", "field", "list"])
+def test_status_cannot_distinguish_native_denial_from_absence(lane, denial):
+    invoke(lane, "save")
+    if denial == "doc":
+        lane.frappe.permissions.has_user_permission.side_effect = (
+            lambda doc, **kw: doc.get("name") != "PI-1"
+        )
+    elif denial == "field":
+        lane.masks[PI] = {"bill_no"}
+    else:
+        lane.frappe.get_list.side_effect = Denied()
+    assert invoke(lane, "status") is None
+    assert lane.frappe.local.response == {}
+
+
+def test_status_counts_only_readable_collisions_and_does_not_require_owner(lane):
+    saved = invoke(lane, "save")
+    visible = lane.docs[PI, "PI-1"]
+    visible["owner"] = "another-actor"
+    other = deepcopy(visible)
+    other["name"] = other["items"][0]["parent"] = "PI-2"
+    lane.docs[PI, "PI-2"] = other
+    lane.matches.insert(0, "PI-2")
+    lane.frappe.permissions.has_user_permission.side_effect = (
+        lambda doc, **kw: doc.get("name") != "PI-2"
+    )
+    assert invoke(lane, "status") == saved
+    lane.frappe.permissions.has_user_permission.side_effect = None
+    assert invoke(lane, "status") == {"code": "OPERATION_CONFLICT"}
 
 
 def test_status_absent_never_remaps_or_locks(lane):
@@ -303,13 +340,16 @@ def test_status_absent_never_remaps_or_locks(lane):
     assert not any(event[-1] is True for event in lane.events)
 
 
-def test_status_reconciles_exact_posted_invoice_without_remapping_after_source_version_change(lane):
+@pytest.mark.parametrize("outstanding", [30, 12, 0])
+def test_status_reconciles_exact_posted_invoice_without_remapping_after_source_version_change(lane, outstanding):
     saved = invoke(lane, "save")
     lane.frappe.get_attr.reset_mock()
     lane.pr["modified"] = "changed-by-native-post"
     posted = lane.docs[PI, "PI-1"]
-    posted.update(docstatus=1, modified="posted", outstanding_amount=30)
+    posted.update(docstatus=1, modified="posted", outstanding_amount=outstanding)
     posted["items"][0]["docstatus"] = 1
+    assert invoke(lane, "status") == {**saved, "docstatus": 1, "modified": "posted"}
+    lane.masks[PI] = {"outstanding_amount", "rounded_total"}
     assert invoke(lane, "status") == {**saved, "docstatus": 1, "modified": "posted"}
     assert invoke(lane, "status", {**REVIEW, "grand_total": 31}) == {"code": "OPERATION_CONFLICT"}
     lane.frappe.get_attr.assert_not_called()

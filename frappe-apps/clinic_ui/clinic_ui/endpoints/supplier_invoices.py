@@ -138,13 +138,16 @@ def _review(gateway, doc, source, row, *, persisted=False, reconcile=False):
     if doc is None or doc.get("doctype") != INVOICE:
         _invalid(frappe)
     receipts._require_doc_permission(gateway, INVOICE, doc, "read")
+    posted = po._docstatus(doc, 1)
     fields = (*HEADER, "grand_total", "update_stock", "payment_terms_template", *UNSUPPORTED)
     if persisted:
         fields += BILL
     _visible(gateway, doc, INVOICE, fields, INVOICE_ITEM,
              (*LINE, "purchase_receipt", "pr_detail", "purchase_order", "po_detail"))
     lines = doc.get("items")
-    posted = po._docstatus(doc, 1)
+    if persisted and isinstance(lines, (list, tuple)) and len(lines) == 1:
+        if _child(lines[0], doc, INVOICE_ITEM):
+            receipts._require_doc_permission(gateway, INVOICE_ITEM, lines[0], "read")
     if (not (po._docstatus(doc, 0) or (reconcile and posted))
             or any(doc.get(field) != source[field] for field in (*PARTY, "currency"))
             or doc.get("update_stock") != 0
@@ -170,13 +173,9 @@ def _review(gateway, doc, source, row, *, persisted=False, reconcile=False):
         bill_no, bill_date = doc.get("bill_no"), str(doc.get("bill_date") or "")
         if (not receipts._text(name) or name.startswith("new-") or not modified
                 or not receipts._text(bill_no) or not _bill_date(bill_date)
-                or not po._owner_ok(frappe, doc) or not _child(line, doc, INVOICE_ITEM)):
+                or (not reconcile and not po._owner_ok(frappe, doc))
+                or not _child(line, doc, INVOICE_ITEM)):
             _invalid(frappe)
-        receipts._require_doc_permission(gateway, INVOICE_ITEM, line, "read")
-        if posted:
-            _visible(gateway, doc, INVOICE, ("outstanding_amount", "rounded_total"))
-            if doc.get("outstanding_amount") != (doc.get("rounded_total") or doc.get("grand_total")):
-                _invalid(frappe)
     elif doc.get("name") or doc.get("bill_no"):
         _invalid(frappe)
     return {**source, **{field: line.get(field) for field in ("qty", "rate", "uom")},
@@ -222,7 +221,7 @@ def save_draft(gateway, payload, csrf_token):
     # transaction snapshot points at a different version from the locked PR.
     if po._version(initial.get("modified")) != payload["receipt_modified"]:
         return po._stale(gateway)
-    if native.bill_matches(frappe, {field: payload[field] for field in BILL_KEY}, lock=True):
+    if native.locked_bill_exists(frappe, {field: payload[field] for field in BILL_KEY}):
         return po._conflict(gateway)
     doc, reviewed = _map(gateway, source, row)
     if any(reviewed[field] != payload[field] for field in AMOUNTS):
@@ -244,19 +243,22 @@ def status(gateway, payload, csrf_token):
     frappe = _authorize(gateway, csrf_token)
     _validate(frappe, payload, review=True)
     source, row = _source(gateway, payload, reconcile=True)
-    matches = native.bill_matches(frappe, {field: payload[field] for field in BILL_KEY})
-    if not matches:
-        gateway.strip_message_channels()
-        return None
-    if len(matches) != 1:
-        return po._conflict(gateway)
     try:
-        doc = _named(gateway, INVOICE, matches[0])
-        result = _review(gateway, doc, source, row, persisted=True, reconcile=True)
-    except (frappe.PermissionError, frappe.ValidationError):
-        gateway.strip_message_channels()
-        return po._conflict(gateway)
-    if any(result[field] != payload[field] for field in REVIEW):
-        return po._conflict(gateway)
+        matches = native.readable_bill_candidates(frappe, {field: payload[field] for field in BILL_KEY})
+    except frappe.PermissionError:
+        matches = ()
+    result = None
+    for match in matches:
+        try:
+            doc = _named(gateway, INVOICE, match["name"])
+            reviewed = _review(gateway, doc, source, row, persisted=True, reconcile=True)
+        except frappe.PermissionError:
+            continue
+        except frappe.ValidationError:
+            gateway.strip_message_channels()
+            return po._conflict(gateway)
+        if result is not None or any(reviewed[field] != payload[field] for field in REVIEW):
+            return po._conflict(gateway)
+        result = reviewed
     gateway.strip_message_channels()
     return result

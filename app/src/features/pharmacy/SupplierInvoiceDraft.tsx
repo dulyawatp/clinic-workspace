@@ -1,5 +1,7 @@
 import { useId, useLayoutEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { Link } from "react-router-dom";
+import { ROUTES } from "../../app/routes";
 import { Button } from "../../design/components";
 import { captureClinicRequestContext } from "../../transport/native/frappe";
 import {
@@ -149,6 +151,11 @@ export function SupplierInvoiceDraft({ source, onLock }: {
       {problem !== "session" && <>
         {recorded && <p role="status" className="pc-note">
           {t(submitted ? "supplierInvoice.submitted" : "supplierInvoice.saved")}
+        </p>}
+        {!submitted && recorded?.name && <p>
+          <Link to={`${ROUTES.pharmacyReceive}?invoice=${encodeURIComponent(recorded.name)}#supplier-settlement`}>
+            {t("supplierSettlement.open")}
+          </Link>
         </p>}
         {review && <h4 ref={reviewHeading} tabIndex={-1}>{t("supplierInvoice.reviewTitle")}</h4>}
         {facts && <dl className="receipt-draft-facts receipt-review-facts">

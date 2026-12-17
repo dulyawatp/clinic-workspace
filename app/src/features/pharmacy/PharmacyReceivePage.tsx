@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react";
-import { Link, useSearchParams } from "react-router-dom";
+import { Link, useLocation, useSearchParams } from "react-router-dom";
 import { useTranslation } from "react-i18next";
 import { ROUTES } from "../../app/routes";
 import { useSession } from "../../app/SessionProvider";
@@ -31,6 +31,7 @@ import { PurchaseReceiptForm } from "./purchase-write";
 import { NativeReceiptItems } from "./NativeReceiptItems";
 import { NativePoReceiptReview } from "./NativePoReceiptReview";
 import { NativeReceiptWorkspace } from "./NativeReceiptWorkspace";
+import { SupplierSettlement } from "./SupplierSettlement";
 
 export function PharmacyReceivePage() {
   return nativeTransportEnabled() ? (
@@ -45,8 +46,10 @@ function NativePharmacyReceivePage() {
   const copy = useOpsCopy();
   const { authGeneration, session, status } = useSession();
   const [params] = useSearchParams();
+  const location = useLocation();
   const pharmacy = status === "authenticated" && session?.mode === "live" && session.user.roles.includes("PHA");
   const enrolled = pharmacy && session.eligibleWorkspaces?.includes("PHA");
+  const settlementScope = enrolled ? JSON.stringify([authGeneration, "PHA", session.user.id, session.sessionEpoch]) : null;
 
   return (
     <div data-surface="PHA-05" data-testid="pharmacy-receive">
@@ -67,6 +70,11 @@ function NativePharmacyReceivePage() {
           </Card>
           <PurchaseReceiptForm />
         </>}
+        {settlementScope && (
+          <SupplierSettlement key={settlementScope} scope={settlementScope}
+            handoff={{ invoice: params.get("invoice"), visit: location.key }}
+          />
+        )}
       </div>
     </div>
   );

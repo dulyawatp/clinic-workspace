@@ -142,9 +142,9 @@ function confirmedConflictBody(value: unknown): boolean {
     CONFLICT_CODES.includes(value.code);
 }
 
-async function call(
+export async function requestSupplierDocument(
   kind: "read" | "write",
-  endpoint: "preview" | "save" | "status",
+  method: string,
   body: unknown,
   signal?: AbortSignal,
 ): Promise<unknown> {
@@ -156,7 +156,7 @@ async function call(
 
   let response: Response;
   try {
-    response = await frappeRequest(`clinic_ui.api.supplier_invoices.${endpoint}`, {
+    response = await frappeRequest(method, {
       method: "POST",
       mode: "same-origin",
       redirect: "error",
@@ -254,7 +254,7 @@ export async function previewSupplierInvoice(
     receipt_modified: source.receipt_modified,
   };
   if (!validSource(body)) throw new SupplierInvoiceError("rejected");
-  const message = await call("read", "preview", body, signal);
+  const message = await requestSupplierDocument("read", "clinic_ui.api.supplier_invoices.preview", body, signal);
   const invoice = invoiceShape(message);
   if (
     !invoice ||
@@ -273,7 +273,7 @@ export async function saveSupplierInvoice(
   input: SupplierInvoiceInput,
 ): Promise<SupplierInvoice> {
   const body = invoiceRequest(input);
-  const message = await call("write", "save", body);
+  const message = await requestSupplierDocument("write", "clinic_ui.api.supplier_invoices.save", body);
   const invoice = invoiceShape(message);
   if (
     !invoice ||
@@ -291,7 +291,7 @@ export async function readSupplierInvoice(
   signal?: AbortSignal,
 ): Promise<SupplierInvoice | null> {
   const body = invoiceRequest(input);
-  const message = await call("read", "status", body, signal);
+  const message = await requestSupplierDocument("read", "clinic_ui.api.supplier_invoices.status", body, signal);
   if (message === null) return null;
   const invoice = invoiceShape(message);
   if (

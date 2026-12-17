@@ -9689,6 +9689,14 @@ class Gateway(OwnerAssignmentGatewayMixin):
         """Run the native submit lifecycle on an already locked, authorized PO."""
         doc.submit()
 
+    def submit_supplier_invoice(self, doc):
+        doc.submit()
+
+    def post_supplier_payment(self, doc):
+        """Leave insert and submission in the same Frappe request transaction."""
+        doc.insert()
+        doc.submit()
+
     def native_purchase_order_draft_detail(self, payload):
         """Read the converted draft decision fields under native authority.
 

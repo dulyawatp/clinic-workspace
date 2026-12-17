@@ -962,6 +962,9 @@ it("records one mixed native draft and does not silently move rows to another co
   fireEvent.click(record);
   fireEvent.click(record);
   await screen.findByRole("heading", { name: "Receipt PR-7" });
+  // The heading appears before the exact status read finishes.
+  await waitFor(() => expect(screen.queryByText("Draft saved · Checking receipt…")).not.toBeInTheDocument());
+  expect(screen.queryByRole("button", { name: "Retry checking receipt" })).not.toBeInTheDocument();
   const unload = new Event("beforeunload", { cancelable: true });
   window.dispatchEvent(unload);
   expect(unload.defaultPrevented).toBe(false);
