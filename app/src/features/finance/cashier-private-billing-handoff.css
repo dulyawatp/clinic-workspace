@@ -1,0 +1,96 @@
+.cashier-handoff-review > h3 {
+  margin-block: var(--pc-sp-2) 0;
+}
+
+.cashier-handoff-appointment {
+  overflow-wrap: anywhere;
+}
+
+.cashier-handoff-lines .pc-data {
+  min-width: 0;
+}
+
+.cashier-handoff-lines .pc-data caption {
+  padding-inline: 0;
+  color: var(--pc-fg);
+  font-size: var(--pc-fs-small);
+  font-weight: 650;
+}
+
+.cashier-handoff-lines .pc-data :is(th, td) {
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+
+.cashier-handoff-lines .pc-data td {
+  vertical-align: top;
+}
+
+.cashier-handoff-status-note {
+  margin-block: var(--pc-sp-2) 0;
+}
+
+@media (max-width: 479px) {
+  .cashier-handoff-lines .pc-data,
+  .cashier-handoff-lines .pc-data caption,
+  .cashier-handoff-lines .pc-data tbody {
+    display: block;
+  }
+
+  .cashier-handoff-lines .pc-data thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+
+  .cashier-handoff-lines .pc-data tbody tr {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1.35fr);
+    gap: var(--pc-sp-1) var(--pc-sp-2);
+    padding: var(--pc-sp-3) 0;
+    border-block-start: 1px solid var(--pc-border);
+  }
+
+  .cashier-handoff-lines .pc-data td {
+    display: block;
+    padding: 0;
+    border: 0;
+  }
+
+  .cashier-handoff-lines .pc-data td:nth-child(-n + 2) {
+    grid-column: 1 / -1;
+  }
+
+  .cashier-handoff-lines .pc-data td:first-child,
+  .cashier-handoff-lines td.pc-num::before {
+    color: var(--pc-ink-2);
+    font-size: var(--pc-fs-small);
+  }
+
+  .cashier-handoff-lines .pc-data .pc-num {
+    text-align: start;
+    white-space: normal;
+  }
+
+  .cashier-handoff-lines td.pc-num::before {
+    content: attr(data-label) " ";
+  }
+
+  .cashier-handoff-lines .pc-data td:last-child {
+    justify-self: end;
+  }
+}
+
+@media (max-width: 767px) {
+  .cashier-handoff-queue .pc-stack > .pc-tablewrap .pc-data {
+    min-width: 0;
+  }
+
+  .cashier-handoff-queue .pc-stack > .pc-tablewrap .pc-data :is(th, td) {
+    padding: var(--pc-sp-2);
+    overflow-wrap: anywhere;
+    white-space: normal;
+  }
+}

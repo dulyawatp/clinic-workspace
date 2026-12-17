@@ -1,4 +1,4 @@
-import { act, screen, waitFor } from "@testing-library/react";
+import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { http, HttpResponse } from "msw";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
@@ -122,6 +122,39 @@ it("uses Thai lookup and snapshot labels while preserving the catalogue name", a
   expect(await screen.findByText("Complete Blood Count")).toBeVisible();
   expect(screen.getByText("รอดำเนินการ")).toBeVisible();
   expect(screen.getByText(/ไม่ใช่ใบแจ้งหนี้ปัจจุบันหรือยอดที่ต้องชำระ/)).toBeVisible();
+  expect(screen.getByText("ยังไม่ได้ยืนยันราคาและยอดรวม")).toBeVisible();
+});
+
+it("shows each source line in order and does not turn uncertainty into a charge decision", async () => {
+  const knownLab = snapshot().rows[0];
+  server.use(http.post(read, () => HttpResponse.json({ message: {
+    ...snapshot(),
+    rows: [
+      { kind: "consultation", service_display: "Clinic consultation", quantity: 1,
+        billing_status_at_snapshot: null, state: "unknown" },
+      knownLab,
+      { ...knownLab, service_display: null, quantity: null, state: "unknown" },
+      { ...knownLab, service_display: "Lipid Panel", billing_status_at_snapshot: "Partly Invoiced" },
+    ],
+  } })));
+  cashier();
+  const user = userEvent.setup();
+  await user.click(await screen.findByRole("button", { name: openQueue }));
+  await user.click(await screen.findByRole("button", { name: `Open handoff for ${number}` }));
+  const review = screen.getByRole("region", { name: "Handoff snapshot" });
+  const table = await within(review).findByRole("table", { name: "Billing source snapshot" });
+  const rows = within(table).getAllByRole("row").slice(1);
+  const contents = rows.map((row) => within(row).getAllByRole("cell").map((cell) => cell.textContent));
+  expect(contents).toEqual([
+    ["Consultation", "Clinic consultation", "1", "Unknown"],
+    ["Lab", "Complete Blood Count", "1", "Pending"],
+    ["Lab", "Unknown", "Unknown", "Unknown"],
+    ["Lab", "Lipid Panel", "1", "Partly invoiced"],
+  ]);
+  expect(within(review).getByText("Prices and total not confirmed")).toBeVisible();
+  expect(within(review).getByText(/unknown status does not mean there is no charge/i)).toBeVisible();
+  expect(within(review).queryByRole("button")).toBeNull();
+  expect(review).not.toHaveTextContent(/฿|THB|\b0\.00\b/);
 });
 
 it("does not render lookup or send finance calls for a non-Cashier session", async () => {

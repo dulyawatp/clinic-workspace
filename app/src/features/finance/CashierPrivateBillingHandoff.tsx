@@ -2,7 +2,7 @@ import { useEffect, useId, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import { ROUTES } from "../../app/routes";
 import { useSession } from "../../app/SessionProvider";
-import { Button, Card, DataTable, PageHeader } from "../../design/components";
+import { Badge, Button, Card, DataTable, PageHeader } from "../../design/components";
 import { useLocale } from "../../i18n/LocaleProvider";
 import {
   HandoffDenied,
@@ -11,6 +11,7 @@ import {
   type PrivateBillingSnapshot,
   readPrivateBillingHandoff,
 } from "../../transport/native/private-billing-handoff";
+import "./cashier-private-billing-handoff.css";
 
 export const PRIVATE_BILLING_HANDOFF_QUERY = "?view=billing-handoff";
 
@@ -118,6 +119,7 @@ function HandoffQueue() {
 
   return (
     <Card
+      className="cashier-handoff-queue"
       title={th ? "ข้อมูลที่ส่งต่อ" : "Available handoffs"}
       hint={th
         ? "เลือกเลขที่นัดเพื่อดูข้อมูลค่าตรวจแพทย์และ Lab ณ เวลาที่ส่ง ไม่ใช่รายการค้างชำระ"
@@ -154,17 +156,26 @@ function HandoffQueue() {
           />
         )}
         {selected && (
-          <section id={detailId} aria-labelledby={`${detailId}-heading`} className="pc-stack">
+          <section id={detailId} aria-labelledby={`${detailId}-heading`} className="pc-stack cashier-handoff-review">
             <h3 id={`${detailId}-heading`} ref={detailHeading} tabIndex={-1}>
               {th ? "ข้อมูล ณ เวลาที่ส่ง" : "Handoff snapshot"}
             </h3>
-            <p role="status" className="pc-note">
-              {typeof selected.state === "string" ? detailNotice[selected.state] : (
-                th
-                  ? "ข้อมูลค่าตรวจแพทย์และ Lab ณ เวลาที่ส่งเท่านั้น ไม่ใช่ใบแจ้งหนี้ปัจจุบันหรือยอดที่ต้องชำระ"
-                  : "Consultation and Lab snapshot only. This is not a current invoice or amount due."
+            {typeof selected.state !== "string" && (
+              <p className="pc-note cashier-handoff-appointment"><strong>{th ? "เลขที่นัด:" : "Appointment number:"}</strong>{" "}
+                <bdi className="ops-mono">{selected.state.appointment_number}</bdi></p>
+            )}
+            <div role="status">
+              {typeof selected.state === "string" ? <p className="pc-note">{detailNotice[selected.state]}</p> : (
+                <div className="pc-banner pc-banner--warn">
+                  <div className="pc-banner__body">
+                    <div className="pc-banner__title">{th ? "ยังไม่ได้ยืนยันราคาและยอดรวม" : "Prices and total not confirmed"}</div>
+                    <div>{th
+                      ? "ข้อมูลค่าตรวจแพทย์และ Lab ณ เวลาที่ส่งเท่านั้น ไม่ใช่ใบแจ้งหนี้ปัจจุบันหรือยอดที่ต้องชำระ"
+                      : "Consultation and Lab snapshot only. This is not a current invoice or amount due."}</div>
+                  </div>
+                </div>
               )}
-            </p>
+            </div>
             {typeof selected.state !== "string" && <Snapshot result={selected.state} />}
           </section>
         )}
@@ -183,26 +194,43 @@ function Snapshot({ result }: { result: PrivateBillingSnapshot }) {
     "Partly Invoiced": th ? "ออกใบแจ้งหนี้บางส่วนแล้ว" : "Partly invoiced",
     Invoiced: th ? "ออกใบแจ้งหนี้แล้ว" : "Invoiced",
   };
+  const hasUnknownStatus = result.rows.some((row) => row.state === "unknown" || row.billing_status_at_snapshot === null);
   return (
-    <>
-      <p><strong>{th ? "เลขที่นัด:" : "Appointment number:"}</strong>{" "}
-        <bdi className="ops-mono">{result.appointment_number}</bdi></p>
-      <DataTable
-        caption={th ? "ข้อมูลค่าบริการ ณ เวลาที่ส่ง" : "Billing source snapshot"}
-        columns={[
-          { key: "kind", label: th ? "ประเภท" : "Type" },
-          { key: "service", label: th ? "บริการ" : "Service" },
-          { key: "quantity", label: th ? "จำนวน" : "Quantity", align: "end" },
-          { key: "status", label: th ? "สถานะ ณ เวลาที่ส่ง" : "Status at time of handoff" },
-        ]}
-        rows={result.rows.map((row) => [
-          row.kind === "lab" ? "Lab" : (th ? "ค่าตรวจแพทย์" : "Consultation"),
-          row.service_display === null ? unknown : <bdi>{row.service_display}</bdi>,
-          row.quantity === null ? unknown : quantity.format(row.quantity),
-          row.state === "unknown" || row.billing_status_at_snapshot === null
-            ? unknown : billingStatus[row.billing_status_at_snapshot],
-        ])}
-      />
-    </>
+    <div className="cashier-handoff-lines">
+      <div className="pc-tablewrap">
+        {/* Explicit roles preserve table semantics when narrow rows use grid. */}
+        <table className="pc-data" role="table">
+          <caption>{th ? "ข้อมูลค่าบริการ ณ เวลาที่ส่ง" : "Billing source snapshot"}</caption>
+          <thead role="rowgroup">
+            <tr role="row">
+              <th role="columnheader" scope="col">{th ? "ประเภท" : "Type"}</th>
+              <th role="columnheader" scope="col">{th ? "บริการ" : "Service"}</th>
+              <th role="columnheader" scope="col" className="pc-num">{th ? "จำนวน" : "Qty"}</th>
+              <th role="columnheader" scope="col">{th ? "สถานะ ณ เวลาที่ส่ง" : "Status at handoff"}</th>
+            </tr>
+          </thead>
+          <tbody role="rowgroup">
+            {result.rows.map((row, index) => {
+              const status = row.state === "unknown" ? null : row.billing_status_at_snapshot;
+              return (
+                <tr role="row" key={index}>
+                  <td role="cell">{row.kind === "lab" ? "Lab" : (th ? "ค่าตรวจแพทย์" : "Consultation")}</td>
+                  <td role="cell">{row.service_display === null ? unknown : <strong><bdi>{row.service_display}</bdi></strong>}</td>
+                  <td role="cell" className="pc-num" data-label={th ? "จำนวน" : "Qty"}>{row.quantity === null ? unknown : quantity.format(row.quantity)}</td>
+                  <td role="cell">
+                    <Badge tone={status === "Pending" ? "warning" : status === null ? "neutral" : "info"}>
+                      {status === null ? unknown : billingStatus[status]}
+                    </Badge>
+                  </td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
+      {hasUnknownStatus && <p className="pc-note cashier-handoff-status-note">
+        {th ? "สถานะไม่ทราบไม่ได้หมายความว่าไม่มีค่าใช้จ่าย" : "Unknown status does not mean there is no charge."}
+      </p>}
+    </div>
   );
 }
