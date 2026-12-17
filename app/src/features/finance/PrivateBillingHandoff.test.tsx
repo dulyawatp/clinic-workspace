@@ -15,6 +15,7 @@ import { NativeCashierInvoicesPage } from "./NativeCashierInvoicesPage";
 const read = "/api/method/clinic_ui.api.cashier_billing_handoff.read";
 const queue = "/api/method/clinic_ui.api.cashier_billing_handoff.queue";
 const estimate = "/api/method/clinic_ui.api.cashier_billing_handoff.estimate";
+const preview = "/api/method/clinic_ui.api.cashier_billing_handoff.preview";
 const publish = "/api/method/clinic_ui.api.cashier_billing_handoff.publish";
 const invoices = "/api/resource/Sales%20Invoice";
 const number = "APT-011";
@@ -33,6 +34,13 @@ function pricedSnapshot(source = snapshot()) {
     ...source, currency: "THB",
     rows: source.rows.map((row) => ({ ...row, rate: "125.50", amount: "125.50" })),
     grand_total: "125.50",
+  };
+}
+function previewSnapshot() {
+  return {
+    ...pricedSnapshot(), basis: "native_mapping",
+    rows: snapshot().rows.map((row) => ({ ...row, rate: "130.00", amount: "130.00" })),
+    grand_total: "139.10",
   };
 }
 function queueReply(numbers: string[], truncated = false) {
@@ -161,7 +169,9 @@ it("shows each source line in order and does not turn uncertainty into a charge 
   ]);
   expect(within(review).getByText("Prices and total not confirmed")).toBeVisible();
   expect(within(review).getByText(/unknown status does not mean there is no charge/i)).toBeVisible();
-  expect(within(review).queryByRole("button", { name: /issue|invoice|payment|pay/i })).toBeNull();
+  expect(within(review).getAllByRole("button").map((button) => button.textContent)).toEqual([
+    "Review estimate", "Preview invoice",
+  ]);
   expect(review).not.toHaveTextContent(/฿|THB|\b0\.00\b/);
 });
 
@@ -213,7 +223,9 @@ it("requests one native estimate only on explicit action and displays each retur
   expect(within(review).getByText("375.49", { exact: false })).toBeVisible();
   expect(within(review).getByText(/not a current invoice or amount due/i)).toBeVisible();
   expect(within(review).queryByText("Prices and total not confirmed")).toBeNull();
-  expect(within(review).queryByRole("button", { name: /issue|invoice|payment|pay/i })).toBeNull();
+  expect(within(review).getAllByRole("button").map((button) => button.textContent)).toEqual([
+    "Review estimate", "Preview invoice",
+  ]);
   expect(fetch.mock.calls.map(([url, init]) => [url, init?.method ?? "GET"])).toEqual([
     [NATIVE_BOOTSTRAP, "GET"], [queue, "POST"], [read, "POST"], [estimate, "POST"],
   ]);
@@ -237,67 +249,143 @@ it("shows a Thai estimate without replacing the status at handoff", async () => 
   expect(screen.queryByText("ยังไม่ได้ยืนยันราคาและยอดรวม")).toBeNull();
 });
 
-it.each([200, 403, 503])("clears a prior estimate on a new request, does not retry, and bounds failures (%s)", async (status) => {
-  let calls = 0;
-  server.use(
-    http.post(read, () => HttpResponse.json({ message: snapshot() })),
-    http.post(estimate, () => HttpResponse.json({
-      message: ++calls === 1 ? pricedSnapshot() : { state: "unavailable" },
-    }, { status: calls === 1 ? 200 : status })),
-  );
-  cashier();
-  const user = userEvent.setup();
-  await user.click(await screen.findByRole("button", { name: openQueue }));
-  await user.click(await screen.findByRole("button", { name: `Open handoff for ${number}` }));
-  await user.click(await screen.findByRole("button", { name: "Review estimate" }));
-  expect(await screen.findByText("Estimate only")).toBeVisible();
-  await user.click(screen.getByRole("button", { name: "Review estimate" }));
-  expect(await screen.findByText(status === 403 ? "Handoff access not permitted." : "Estimate unavailable.")).toBeVisible();
-  expect(screen.queryByText("Estimate only")).toBeNull();
-  expect(screen.queryByText("125.50", { exact: false })).toBeNull();
-  expect(screen.queryByText("Complete Blood Count") === null).toBe(status === 403);
-  expect(calls).toBe(2);
-});
+const pricingActions = [
+  { path: estimate, action: "Review estimate", title: "Estimate only", total: "125.50", unavailable: "Estimate unavailable.", reply: pricedSnapshot },
+  { path: preview, action: "Preview invoice", title: "Unsaved invoice preview", total: "139.10", unavailable: "Invoice preview unavailable.", reply: previewSnapshot },
+];
 
-it.each(["appointment", "queue", "account"] as const)("aborts and ignores an estimate after changing %s", async (scope) => {
-  let signal: AbortSignal | undefined;
+it("shows a separate native invoice preview only on explicit action without issuing an invoice or taking payment", async () => {
+  const fetch = vi.spyOn(globalThis, "fetch");
+  const requests: unknown[] = [];
   let release!: () => void;
   const waiting = new Promise<void>((resolve) => { release = resolve; });
   server.use(
-    http.post(read, async ({ request }) => {
-      const { appointment_number } = await request.json() as { appointment_number: string };
-      return HttpResponse.json({ message: snapshot(appointment_number) });
-    }),
-    http.post(estimate, async ({ request }) => {
-      signal = request.signal;
+    http.post(read, () => HttpResponse.json({ message: snapshot() })),
+    http.post(estimate, () => HttpResponse.json({ message: pricedSnapshot() })),
+    http.post(preview, async ({ request }) => {
+      requests.push([await request.json(), request.headers.get("X-Clinic-Workspace"),
+        request.headers.get("X-Frappe-CSRF-Token")]);
       await waiting;
-      return HttpResponse.json({ message: pricedSnapshot() });
+      return HttpResponse.json({ message: previewSnapshot() });
     }),
   );
-  cashier(focused, scope === "account");
+  cashier();
   const user = userEvent.setup();
   try {
     await user.click(await screen.findByRole("button", { name: openQueue }));
     await user.click(await screen.findByRole("button", { name: `Open handoff for ${number}` }));
     await user.click(await screen.findByRole("button", { name: "Review estimate" }));
-    await waitFor(() => expect(signal).toBeDefined());
-    if (scope === "account") {
-      server.use(http.get(NATIVE_BOOTSTRAP, () => HttpResponse.json({ message: {
-        mode: "live", sessionEpoch: "next-cashier",
-        user: { id: "native|next-cas", displayName: "Next Cashier", roles: ["CAS"] },
-        capabilities: {}, csrfToken: "next-csrf",
-      } })));
-      await user.click(screen.getByRole("button", { name: "Refresh session" }));
-    } else {
-      await user.click(screen.getByRole("button", { name: scope === "queue" ? openQueue : `Open handoff for ${second}` }));
-    }
-    await waitFor(() => expect(signal?.aborted).toBe(true));
+    expect(await screen.findByText("Estimate only")).toBeVisible();
+    const action = screen.getByRole("button", { name: "Preview invoice" });
+    expect(fetch.mock.calls.map(([url]) => url)).toEqual([NATIVE_BOOTSTRAP, queue, read, estimate]);
+    await user.dblClick(action);
+    expect(await screen.findByText("Preparing invoice preview…")).toBeVisible();
+    expect(action).toHaveAttribute("aria-disabled", "true");
+    expect(action).toHaveFocus();
+    await waitFor(() => expect(requests).toEqual([[{ appointment_number: number }, "CAS", "native-csrf"]]));
   } finally {
     await act(async () => release());
   }
-  expect(screen.queryByText("Estimate only")).toBeNull();
-  expect(screen.queryByText("125.50", { exact: false })).toBeNull();
+  const result = await screen.findByRole("region", { name: "Unsaved invoice preview" });
+  expect(within(result).getByText(/ERPNext.*not a final validation/)).toBeVisible();
+  expect(within(result).getByText(/No invoice was issued.*not an amount due.*no payment was taken/i)).toBeVisible();
+  expect(within(result).getByText("Invoice preview total")).toBeVisible();
+  expect(within(result).getByText("139.10")).toBeVisible();
+  const lines = within(result).getByRole("table", { name: "Invoice preview lines" });
+  expect(within(lines).getAllByRole("cell").map((cell) => cell.textContent)).toEqual([
+    "Complete Blood Count", "1", "130.00", "130.00",
+  ]);
+  expect(screen.getByText("Estimate only")).toBeVisible();
+  expect(screen.getByText("Estimated total")).toBeVisible();
+  expect(fetch.mock.calls.map(([url, init]) => [url, init?.method ?? "GET"])).toEqual([
+    [NATIVE_BOOTSTRAP, "GET"], [queue, "POST"], [read, "POST"], [estimate, "POST"], [preview, "POST"],
+  ]);
 });
+
+it("labels the native draft and its total in Thai without replacing the handoff status", async () => {
+  localStorage.setItem(LOCALE_KEY, "th");
+  server.use(
+    http.post(read, () => HttpResponse.json({ message: snapshot() })),
+    http.post(preview, () => HttpResponse.json({ message: previewSnapshot() })),
+  );
+  cashier();
+  const user = userEvent.setup();
+  await user.click(await screen.findByRole("button", { name: "โหลดรายการส่งต่อค่าบริการ" }));
+  await user.click(await screen.findByRole("button", { name: `เปิดข้อมูลนัด ${number}` }));
+  await user.click(await screen.findByRole("button", { name: "ดูตัวอย่างใบแจ้งหนี้" }));
+  const result = await screen.findByRole("region", { name: "ตัวอย่างใบแจ้งหนี้ที่ยังไม่ได้บันทึก" });
+  expect(within(result).getByText("ยอดรวมในตัวอย่างใบแจ้งหนี้")).toBeVisible();
+  expect(within(result).getByText(/ยังไม่ได้ตรวจสอบขั้นสุดท้าย/)).toBeVisible();
+  expect(within(result).getByText(/ยังไม่ได้ออกใบแจ้งหนี้.*ไม่ใช่ยอดที่ต้องชำระ.*ยังไม่ได้รับชำระเงิน/)).toBeVisible();
+  expect(screen.getByText("รอดำเนินการ")).toBeVisible();
+});
+
+it.each(pricingActions.flatMap((pricing) => [200, 403, 503].map((status) => ({ ...pricing, status }))))(
+  "clears $action results on a new request, does not retry, and bounds failures ($status)",
+  async ({ path, action, title, total, unavailable, reply, status }) => {
+    let calls = 0;
+    server.use(
+      http.post(read, () => HttpResponse.json({ message: snapshot() })),
+      http.post(path, () => HttpResponse.json({
+        message: ++calls === 1 ? reply() : { state: "unavailable" },
+      }, { status: calls === 1 ? 200 : status })),
+    );
+    cashier();
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole("button", { name: openQueue }));
+    await user.click(await screen.findByRole("button", { name: `Open handoff for ${number}` }));
+    await user.click(await screen.findByRole("button", { name: action }));
+    expect(await screen.findByText(title)).toBeVisible();
+    await user.click(screen.getByRole("button", { name: action }));
+    expect(await screen.findByText(status === 403 ? "Handoff access not permitted." : unavailable)).toBeVisible();
+    expect(screen.queryByText(title)).toBeNull();
+    expect(screen.queryByText(total, { exact: false })).toBeNull();
+    expect(screen.queryByText("Complete Blood Count") === null).toBe(status === 403);
+    expect(calls).toBe(2);
+  },
+);
+
+it.each(pricingActions.flatMap((pricing) => ["appointment", "queue", "account"].map((scope) => ({ ...pricing, scope }))))(
+  "aborts and ignores $action after changing $scope", async ({ path, action, title, total, reply, scope }) => {
+    let signal: AbortSignal | undefined;
+    let release!: () => void;
+    const waiting = new Promise<void>((resolve) => { release = resolve; });
+    server.use(
+      http.post(read, async ({ request }) => {
+        const { appointment_number } = await request.json() as { appointment_number: string };
+        return HttpResponse.json({ message: snapshot(appointment_number) });
+      }),
+      http.post(path, async ({ request }) => {
+        signal = request.signal;
+        await waiting;
+        return HttpResponse.json({ message: reply() });
+      }),
+    );
+    cashier(focused, scope === "account");
+    const user = userEvent.setup();
+    try {
+      await user.click(await screen.findByRole("button", { name: openQueue }));
+      await user.click(await screen.findByRole("button", { name: `Open handoff for ${number}` }));
+      await user.click(await screen.findByRole("button", { name: action }));
+      await waitFor(() => expect(signal).toBeDefined());
+      if (scope === "account") {
+        server.use(http.get(NATIVE_BOOTSTRAP, () => HttpResponse.json({ message: {
+          mode: "live", sessionEpoch: "next-cashier",
+          user: { id: "native|next-cas", displayName: "Next Cashier", roles: ["CAS"] },
+          capabilities: {}, csrfToken: "next-csrf",
+        } })));
+        await user.click(screen.getByRole("button", { name: "Refresh session" }));
+      } else {
+        await user.click(screen.getByRole("button", { name: scope === "queue" ? openQueue : `Open handoff for ${second}` }));
+      }
+      await waitFor(() => expect(signal?.aborted).toBe(true));
+    } finally {
+      await act(async () => release());
+    }
+    expect(screen.queryByText(title)).toBeNull();
+    expect(screen.queryByText(total, { exact: false })).toBeNull();
+  },
+);
 
 it("does not render lookup or send finance calls for a non-Cashier session", async () => {
   const fetch = vi.spyOn(globalThis, "fetch");

@@ -295,8 +295,11 @@ class CashierBillingHandoffEstimateTests(unittest.TestCase):
         ))
         self.enterContext(patch.object(endpoint, "_store", return_value=self.store))
         self.price = Mock(return_value=((("5.00", "5.00"), ("0.50", "0.50")), "5.50"))
+        self.review_price = Mock(return_value=((("7.00", "7.00"), ("2.00", "2.00")), "9.00"))
         self.enterContext(patch.dict(sys.modules, {
-            "clinic_ui.runtime.cashier_estimate": types.SimpleNamespace(estimate_rows=self.price)
+            "clinic_ui.runtime.cashier_estimate": types.SimpleNamespace(
+                estimate_rows=self.price, review_invoice_rows=self.review_price,
+            )
         }))
 
     def test_estimate_returns_only_public_fields_in_exact_handoff_order(self):
@@ -325,12 +328,14 @@ class CashierBillingHandoffEstimateTests(unittest.TestCase):
         ])
         self.price.assert_called_once_with(self.cashier, self.handoff)
 
-    def test_estimate_rejects_bad_csrf_before_authorizing(self):
+    def test_pricing_rejects_bad_csrf_before_authorizing(self):
         self.cashier.csrf_token_valid.return_value = False
-        with self.assertRaises(PermissionError):
-            endpoint.estimate(self.cashier, self.body, "bad")
+        for price in (endpoint.estimate, endpoint.preview):
+            with self.subTest(endpoint=price.__name__), self.assertRaises(PermissionError):
+                price(self.cashier, self.body, "bad")
         self.selected.assert_not_called()
         self.price.assert_not_called()
+        self.review_price.assert_not_called()
 
     def test_estimate_rejects_price_or_scope_input(self):
         for extra in ("rate", "amount", "grand_total", "currency", "rows", "company"):
@@ -346,14 +351,16 @@ class CashierBillingHandoffEstimateTests(unittest.TestCase):
         self.selected.assert_not_called()
         self.price.assert_not_called()
 
-    def test_estimate_rejects_wrong_actor_before_lookup(self):
+    def test_pricing_rejects_wrong_workspace_before_lookup(self):
         doctor = gateway()
         self.selected.return_value = (object(), doctor.current_session, "DOC")
-        with self.assertRaises(PermissionError):
-            endpoint.estimate(doctor, self.body, "csrf")
+        for price in (endpoint.estimate, endpoint.preview):
+            with self.subTest(endpoint=price.__name__), self.assertRaises(PermissionError):
+                price(doctor, self.body, "csrf")
         self.recipient.assert_not_called()
         self.store.read_shared_visit.assert_not_called()
         self.price.assert_not_called()
+        self.review_price.assert_not_called()
 
     def test_estimate_revalidates_company_and_exact_visit_before_pricing(self):
         for field, invalid in (
@@ -412,6 +419,41 @@ class CashierBillingHandoffEstimateTests(unittest.TestCase):
         with self.assertRaisesRegex(PermissionError, "^denied$"):
             endpoint.estimate(self.cashier, self.body, "csrf")
         self.cashier.strip_message_channels.assert_called_once()
+
+    def test_preview_returns_only_public_fields_with_native_mapping_prices(self):
+        self.assertEqual(endpoint.preview(self.cashier, self.body, "csrf"), {
+            "state": "ready", "basis": "native_mapping",
+            "appointment_number": "APT-1", "currency": "THB",
+            "rows": [
+                {"kind": "consultation", "service_display": "Consultation", "quantity": 1,
+                 "billing_status_at_snapshot": None, "state": "unknown",
+                 "rate": "7.00", "amount": "7.00"},
+                {"kind": "lab", "service_display": "CBC", "quantity": 1,
+                 "billing_status_at_snapshot": "Pending", "state": "snapshot",
+                 "rate": "2.00", "amount": "2.00"},
+            ],
+            "grand_total": "9.00",
+        })
+        self.assertEqual(self.store.mock_calls, [
+            unittest.mock.call.read_shared_visit(self.scope, "APT-1")
+        ])
+        self.cashier.strip_message_channels.assert_called_once()
+        self.review_price.assert_called_once_with(self.cashier, self.handoff)
+        self.price.assert_not_called()
+
+    def test_preview_unavailable_has_no_basis_or_prices(self):
+        for result in (None, ((("7.00", "7.00"), ("2.00", "3.00")), "10.00")):
+            with self.subTest(result=result):
+                self.review_price.return_value = result
+                self.assertEqual(endpoint.preview(self.cashier, self.body, "csrf"), {
+                    "state": "unavailable",
+                })
+
+    def test_preview_rejects_mismatched_company_before_native_mapping(self):
+        self.handoff.company = "Other Clinic"
+        with self.assertRaises(PermissionError):
+            endpoint.preview(self.cashier, self.body, "csrf")
+        self.review_price.assert_not_called()
 
 
 if __name__ == "__main__":

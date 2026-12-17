@@ -4,6 +4,8 @@ import frappe
 
 from clinic_ui.api.patients import _body, _csrf_token
 from clinic_ui.endpoints import cashier_billing_handoff as endpoint
+from clinic_ui.endpoints import common
+from clinic_ui.runtime.cashier_review_transaction import invoice_review_transaction
 from clinic_ui.runtime.frappe_gateway import Gateway
 
 
@@ -20,6 +22,20 @@ def read(**form):
 @frappe.whitelist(methods=["POST"])
 def estimate(**form):
     return endpoint.estimate(Gateway(), _body(form), _csrf_token(form))
+
+
+@frappe.whitelist(methods=["POST"])
+def preview(**form):
+    """Map an unsaved invoice without validating or posting it."""
+    gateway = Gateway()
+    common.begin(gateway)
+    try:
+        with invoice_review_transaction(frappe):
+            return endpoint.preview(Gateway(), _body(form), _csrf_token(form))
+    except Exception:
+        gateway.deny()
+    finally:
+        gateway.strip_message_channels()
 
 
 @frappe.whitelist(methods=["POST"])

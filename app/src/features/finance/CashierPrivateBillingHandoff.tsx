@@ -7,6 +7,7 @@ import { useLocale } from "../../i18n/LocaleProvider";
 import {
   HandoffDenied,
   listPrivateBillingHandoffs,
+  previewPrivateBillingInvoice,
   type PrivateBillingQueue,
   type PrivateBillingSnapshot,
   readPrivateBillingHandoff,
@@ -46,6 +47,7 @@ export function CashierPrivateBillingHandoff() {
 type QueueState = "idle" | "loading" | "denied" | "error" | PrivateBillingQueue;
 type LookupState = "loading" | "missing" | "unavailable" | PrivateBillingSnapshot;
 type ReadyEstimate = Extract<Awaited<ReturnType<typeof reviewPrivateBillingEstimate>>, { state: "ready" }>;
+type ReadyPreview = Extract<Awaited<ReturnType<typeof previewPrivateBillingInvoice>>, { state: "ready" }>;
 
 function HandoffQueue() {
   const { locale } = useLocale();
@@ -53,15 +55,18 @@ function HandoffQueue() {
   const [queue, setQueue] = useState<QueueState>("idle");
   const [selected, setSelected] = useState<{ number: string; state: LookupState } | null>(null);
   const [estimate, setEstimate] = useState<"loading" | "unavailable" | ReadyEstimate | null>(null);
+  const [preview, setPreview] = useState<"loading" | "unavailable" | ReadyPreview | null>(null);
   const queueRequest = useRef<AbortController | null>(null);
   const detailRequest = useRef<AbortController | null>(null);
   const estimateRequest = useRef<AbortController | null>(null);
+  const previewRequest = useRef<AbortController | null>(null);
   const detailHeading = useRef<HTMLHeadingElement>(null);
   const detailId = useId();
   useEffect(() => () => {
     queueRequest.current?.abort();
     detailRequest.current?.abort();
     estimateRequest.current?.abort();
+    previewRequest.current?.abort();
   }, []);
   const selectedNumber = selected?.number;
   useEffect(() => {
@@ -83,15 +88,18 @@ function HandoffQueue() {
   };
   const readyEstimate = typeof estimate === "object" ? estimate : null;
 
-  function clearEstimate() {
+  function clearPricing() {
     estimateRequest.current?.abort();
     estimateRequest.current = null;
     setEstimate(null);
+    previewRequest.current?.abort();
+    previewRequest.current = null;
+    setPreview(null);
   }
 
   async function loadQueue() {
     if (queueRequest.current) return;
-    clearEstimate();
+    clearPricing();
     detailRequest.current?.abort();
     detailRequest.current = null;
     setSelected(null);
@@ -109,7 +117,7 @@ function HandoffQueue() {
   }
 
   async function openDetail(number: string) {
-    clearEstimate();
+    clearPricing();
     detailRequest.current?.abort();
     const request = new AbortController();
     detailRequest.current = request;
@@ -142,7 +150,7 @@ function HandoffQueue() {
     } catch (error) {
       if (!request.signal.aborted) {
         if (error instanceof HandoffDenied) {
-          setEstimate(null);
+          clearPricing();
           setSelected(null);
           setQueue("denied");
         } else {
@@ -151,6 +159,29 @@ function HandoffQueue() {
       }
     } finally {
       if (estimateRequest.current === request) estimateRequest.current = null;
+    }
+  }
+
+  async function showPreview() {
+    if (previewRequest.current || !selected || typeof selected.state === "string") return;
+    const request = new AbortController();
+    previewRequest.current = request;
+    setPreview("loading");
+    try {
+      const result = await previewPrivateBillingInvoice(selected.state, request.signal);
+      if (!request.signal.aborted) setPreview(result.state === "ready" ? result : "unavailable");
+    } catch (error) {
+      if (!request.signal.aborted) {
+        if (error instanceof HandoffDenied) {
+          clearPricing();
+          setSelected(null);
+          setQueue("denied");
+        } else {
+          setPreview("unavailable");
+        }
+      }
+    } finally {
+      if (previewRequest.current === request) previewRequest.current = null;
     }
   }
 
@@ -226,17 +257,84 @@ function HandoffQueue() {
                 <Button aria-disabled={estimate === "loading" ? true : undefined} onClick={() => void reviewEstimate()}>
                   {th ? "ตรวจราคาประเมิน" : "Review estimate"}
                 </Button>
+                <Button aria-disabled={preview === "loading" ? true : undefined} onClick={() => void showPreview()}>
+                  {th ? "ดูตัวอย่างใบแจ้งหนี้" : "Preview invoice"}
+                </Button>
                 <p className="pc-note" role="status">
                   {estimate === "loading" ? (th ? "กำลังตรวจราคาประเมิน…" : "Checking estimate…")
                     : estimate === "unavailable" ? (th ? "ไม่สามารถแสดงราคาประเมินได้" : "Estimate unavailable.") : ""}
                 </p>
+                <p className="pc-note" role="status">
+                  {preview === "loading" ? (th ? "กำลังเตรียมตัวอย่างใบแจ้งหนี้…" : "Preparing invoice preview…")
+                    : preview === "unavailable" ? (th ? "ไม่สามารถแสดงตัวอย่างใบแจ้งหนี้ได้" : "Invoice preview unavailable.")
+                    : preview ? (th ? "ตัวอย่างใบแจ้งหนี้พร้อมให้ดูแล้ว" : "Invoice preview ready.") : ""}
+                </p>
               </div>
               <Snapshot result={selected.state} estimate={readyEstimate} />
+              {preview && typeof preview === "object" && <InvoicePreview result={preview} />}
             </>}
           </section>
         )}
       </div>
     </Card>
+  );
+}
+
+function InvoicePreview({ result }: { result: ReadyPreview }) {
+  const { locale } = useLocale();
+  const th = locale === "th";
+  const headingId = useId();
+  const quantity = new Intl.NumberFormat(locale, { maximumFractionDigits: 20 });
+  const qtyLabel = th ? "จำนวน" : "Qty";
+  const rateLabel = th ? "ราคาต่อหน่วย (บาท)" : "Rate (THB)";
+  const amountLabel = th ? "จำนวนเงิน (บาท)" : "Amount (THB)";
+  return (
+    <section aria-labelledby={headingId} className="pc-stack">
+      <div className="pc-banner">
+        <div className="pc-banner__body">
+          <h4 id={headingId} className="pc-banner__title">
+            {th ? "ตัวอย่างใบแจ้งหนี้ที่ยังไม่ได้บันทึก" : "Unsaved invoice preview"}
+          </h4>
+          <div>{th
+            ? "ERPNext คำนวณตัวอย่างจากข้อมูลที่ส่งต่อโดยไม่บันทึกใบแจ้งหนี้ และยังไม่ได้ตรวจสอบขั้นสุดท้าย"
+            : "ERPNext calculated this preview from the handoff without saving an invoice. This is not a final validation."}</div>
+          <div>{th
+            ? "ยังไม่ได้ออกใบแจ้งหนี้ ตัวอย่างนี้ไม่ใช่ยอดที่ต้องชำระ และยังไม่ได้รับชำระเงิน"
+            : "No invoice was issued. This is not an amount due, and no payment was taken."}</div>
+        </div>
+      </div>
+      <div className="cashier-handoff-lines">
+        <div className="pc-tablewrap">
+          <table className="pc-data" role="table">
+            <caption>{th ? "รายการในตัวอย่างใบแจ้งหนี้" : "Invoice preview lines"}</caption>
+            <thead role="rowgroup">
+              <tr role="row">
+                <th role="columnheader" scope="col">{th ? "บริการ" : "Service"}</th>
+                <th role="columnheader" scope="col" className="pc-num">{qtyLabel}</th>
+                <th role="columnheader" scope="col" className="pc-num">{rateLabel}</th>
+                <th role="columnheader" scope="col" className="pc-num">{amountLabel}</th>
+              </tr>
+            </thead>
+            <tbody role="rowgroup">
+              {result.rows.map((row, index) => (
+                <tr role="row" key={index}>
+                  <td role="cell"><strong><bdi>{row.service_display}</bdi></strong></td>
+                  <td role="cell" className="pc-num" data-label={qtyLabel}>
+                    {row.quantity === null ? (th ? "ไม่ทราบ" : "Unknown") : quantity.format(row.quantity)}
+                  </td>
+                  <td role="cell" className="pc-num cashier-handoff-price" data-label={rateLabel}><bdi>{row.rate}</bdi></td>
+                  <td role="cell" className="pc-num cashier-handoff-price" data-label={amountLabel}><bdi>{row.amount}</bdi></td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+        <dl className="cashier-handoff-estimate-total">
+          <dt>{th ? "ยอดรวมในตัวอย่างใบแจ้งหนี้" : "Invoice preview total"}</dt>
+          <dd><bdi>{result.grand_total}</bdi>{" "}{th ? "บาท" : result.currency}</dd>
+        </dl>
+      </div>
+    </section>
   );
 }
 

@@ -1,4 +1,4 @@
-"""Ordinary-session Doctor publish and exact-visit Cashier read and estimate."""
+"""Ordinary-session Doctor publish and exact-visit Cashier read and pricing."""
 
 import re
 
@@ -129,14 +129,26 @@ def _positive_money(value):
 
 def estimate(gateway, body, csrf_token=None):
     """Price every row of the currently authorized shared snapshot, without writes."""
+    return _price_shared_handoff(gateway, body, csrf_token, native_mapping=False)
+
+
+def preview(gateway, body, csrf_token=None):
+    """Review native invoice prices for the authorized shared snapshot."""
+    return _price_shared_handoff(gateway, body, csrf_token, native_mapping=True)
+
+
+def _price_shared_handoff(gateway, body, csrf_token, *, native_mapping):
     try:
         handoff = _authorized_shared_handoff(gateway, body, csrf_token)
         if handoff is None:
             return {"state": "unavailable"}
 
-        from clinic_ui.runtime.cashier_estimate import estimate_rows
+        if native_mapping:
+            from clinic_ui.runtime.cashier_estimate import review_invoice_rows as price_rows
+        else:
+            from clinic_ui.runtime.cashier_estimate import estimate_rows as price_rows
 
-        result = estimate_rows(gateway, handoff)
+        result = price_rows(gateway, handoff)
         gateway.strip_message_channels()
         if not isinstance(result, tuple) or len(result) != 2:
             return {"state": "unavailable"}
@@ -159,7 +171,10 @@ def estimate(gateway, body, csrf_token=None):
             if row["quantity"] == 1 and rate != amount:
                 return {"state": "unavailable"}
             row.update(rate=rate, amount=amount)
-        return {"state": "ready", **projection, "currency": "THB", "grand_total": grand_total}
+        response = {"state": "ready", **projection, "currency": "THB", "grand_total": grand_total}
+        if native_mapping:
+            response["basis"] = "native_mapping"
+        return response
     except Exception as exc:
         gateway.strip_message_channels()
         if gateway.is_native_permission_denial(exc):
