@@ -694,6 +694,40 @@ class AssignmentGatewayTests(unittest.TestCase):
                 self.assertEqual(result["added"], list(pharmacy[key]))
                 self.assertEqual(set(result["afterRoles"]), {*before, *pharmacy[key]})
 
+    def test_account_reader_is_granted_only_when_selected(self):
+        pharmacy = {
+            "PHA_PURCHASING": ("Clinic Pharmacy Purchasing",),
+            "PHA_BATCH_CREATOR": ("Clinic Pharmacy Batch Creator",),
+            "PHA_BATCH_READER": ("Clinic Pharmacy Batch Reader",),
+            "PHA_PAYMENT_METHOD_SELECTOR": ("Clinic Pharmacy Payment Method Selector",),
+            "PHA_ACCOUNT_READER": ("Clinic Pharmacy Account Reader",),
+        }
+        catalog = OPTED_IN_CATALOG | pharmacy
+        definitions = assignment.release_catalog_definition(
+            include_creator=True, include_pharmacy=True, include_batch_reader=True,
+            include_payment_method_selector=True,
+        )
+        definitions["PHA_ACCOUNT_READER"] = {
+            "role": "Clinic Pharmacy Account Reader", "desk_access": 0, "permlevel": 0,
+            "permissions": {"Account": {"read": True}},
+        }
+        for key in ("PHA_PAYMENT_METHOD_SELECTOR", "PHA_ACCOUNT_READER"):
+            with self.subTest(key=key):
+                self.setUp()
+                self.gateway.catalog = catalog
+                self.gateway.database_catalog = definitions
+                self.gateway.settings["clinic_ui_owner_role_assignment_catalog"] = definitions
+                before = ["Stock Manager", "Clinic Pharmacy Purchasing"]
+                self.gateway.roles = list(before)
+                self.gateway.doc.roles = [RoleRow(role) for role in before]
+                review_id = self.issue(catalog=catalog, roles=before)
+                receipt = self.receipt(review_id)
+                self.assertEqual(receipt["catalog"], catalog)
+                self.assertEqual(set(receipt["allowedKeys"]), set(pharmacy))
+                result = self.save(review_id, additions=[key])
+                self.assertEqual(result["added"], list(pharmacy[key]))
+                self.assertEqual(set(result["afterRoles"]), {*before, *pharmacy[key]})
+
     def test_issue_binds_reception_scope_and_keeps_full_catalog(self):
         self.opt_in()
         self.gateway.roles = ["Healthcare Administrator", "Clinic Reception Patient Reader"]

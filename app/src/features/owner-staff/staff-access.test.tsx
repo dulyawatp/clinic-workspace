@@ -413,7 +413,7 @@ it("does not probe schedules just because practitioner drafts are advertised", a
 
 it("lets a schedule-only session look up hours without probing practitioner drafts", async () => {
   mount("NUR", ["schedule"]);
-  expect(await find("owner-hours")).toBeVisible();
+  expect(await find("owner-hours-empty")).toBeVisible();
   expect(otherRequests).toEqual(["schedule"]);
   expect(listRequests).toHaveLength(0);
 });

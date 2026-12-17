@@ -1074,7 +1074,7 @@ class Gateway(OwnerAssignmentGatewayMixin):
         role = "Stock Manager"
         reserved = {role.casefold()} | {
             assignment.REVIEWED_CATALOG[key]["role"].casefold()
-            for key in assignment.PHARMACY_SELECTOR_SUPPLEMENT_KEYS
+            for key in assignment.PHARMACY_ACCOUNT_READER_SUPPLEMENT_KEYS
         }
         return config._role_map(raw_map) is not None and all(
             isinstance(mapping, Mapping)

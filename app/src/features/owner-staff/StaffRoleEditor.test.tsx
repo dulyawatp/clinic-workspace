@@ -276,6 +276,45 @@ it("offers Payment Method Selector independently without resending existing Phar
     userId: target.userId, version: "v1", reviewId: "opaque-1", additions: ["PHA_PAYMENT_METHOD_SELECTOR"],
   }]);
 });
+it("offers Account Reader independently without resending existing Pharmacy grants", async () => {
+  const target = { ...staff[0]!, roles: ["PHA"] };
+  const existing = [
+    { key: "PHA", role: "Stock Manager" },
+    { key: "PHA_PURCHASING", role: "Clinic Pharmacy Purchasing" },
+    { key: "PHA_BATCH_CREATOR", role: "Clinic Pharmacy Batch Creator" },
+    { key: "PHA_BATCH_READER", role: "Clinic Pharmacy Batch Reader" },
+    { key: "PHA_PAYMENT_METHOD_SELECTOR", role: "Clinic Pharmacy Payment Method Selector" },
+  ];
+  const roles = existing.map(entry => entry.role);
+  const accountReader = "Clinic Pharmacy Account Reader";
+  options([
+    ...existing,
+    { key: "PHA_ACCOUNT_READER", role: accountReader },
+  ].map(entry => ({ ...entry, label: entry.role })), undefined, roles);
+  const writes: unknown[] = [];
+  server.use(http.post(`${api}.confirm_role_assignment`, async ({ request }) => {
+    writes.push(await request.json());
+    return HttpResponse.json({ message: {
+      userId: target.userId, afterRoles: [...roles, accountReader], added: [accountReader], removed: [], profilePreserved: true,
+    } });
+  }));
+  mount("enabled", [target]);
+  await find("owner-staff-list");
+  openTarget();
+  const box = await screen.findByRole("checkbox", { name: accountReader });
+  expect(box).not.toBeChecked();
+  expect(screen.getAllByRole("checkbox")).toHaveLength(1);
+  expect(get("owner-staff-role-review")).toBeDisabled();
+  fireEvent.click(box);
+  fireEvent.click(get("owner-staff-role-review"));
+  expect(within(get("owner-staff-role-delta")).getByRole("listitem")).toHaveTextContent(accountReader);
+  expect(writes).toEqual([]);
+  fireEvent.click(get("owner-staff-role-save"));
+  expect(await find("owner-staff-role-result")).toBeVisible();
+  expect(writes).toEqual([{
+    userId: target.userId, version: "v1", reviewId: "opaque-1", additions: ["PHA_ACCOUNT_READER"],
+  }]);
+});
 it("clears a proposed delta when switching to a different target", async () => {
   options();
   mount("enabled");

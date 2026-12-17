@@ -86,6 +86,24 @@ class OwnerAssignmentFreshnessModuleTests(unittest.TestCase):
                     include_payment_method_selector=True, target_roles=target_roles, expected=expected,
                 )
 
+    def test_account_reader_release_checks_locked_direct_roles(self):
+        reader = "Clinic Pharmacy Account Reader"
+        for roles, expected in (
+            (("Stock Manager", reader), True),
+            (("Stock Manager", reader.lower()), False),
+            (("Reception",), True),
+            ((reader,), False),
+        ):
+            with self.subTest(roles=roles):
+                self._assert_locked_release(
+                    include_creator=True, include_pharmacy=True, include_batch_reader=True,
+                    include_payment_method_selector=True, include_account_reader=True,
+                    target_roles=roles, expected=expected,
+                )
+
+    def test_locked_catalog_accepts_132_custom_permissions(self):
+        self._assert_locked_release(include_creator=True, custom_count=132)
+
     def test_pharmacy_target_match_rejects_mixed_direct_roles(self):
         catalog = assignment.release_catalog_definition(include_creator=True)
         reviewed = assignment.site_catalog_definition()
@@ -96,8 +114,9 @@ class OwnerAssignmentFreshnessModuleTests(unittest.TestCase):
 
     def _assert_locked_release(self, *, include_creator=False, include_pharmacy=False,
                                 include_batch_reader=False, include_payment_method_selector=False,
-                               target_roles=("Reception",),
-                               drift=None, expected=True):
+                                include_account_reader=False,
+                                target_roles=("Reception",),
+                                drift=None, expected=True, custom_count=1):
         actor, target = "custom@example.test", "peer@example.test"
         catalog = assignment.release_catalog_definition(include_creator=include_creator)
         if include_pharmacy:
@@ -113,11 +132,16 @@ class OwnerAssignmentFreshnessModuleTests(unittest.TestCase):
                 "role": "Clinic Pharmacy Payment Method Selector", "desk_access": 0, "permlevel": 0,
                 "permissions": {"Mode of Payment": {"select": True}},
             }
+        if include_account_reader:
+            catalog["PHA_ACCOUNT_READER"] = {
+                "role": "Clinic Pharmacy Account Reader", "desk_access": 0, "permlevel": 0,
+                "permissions": {"Account": {"read": True}},
+            }
         creator = "Clinic Reception Patient Creator"
         requested_roles = []
 
         class Cursor:
-            def execute(self, sql, args):
+            def execute(self, sql, args=None):
                 if "information_schema.tables" in sql:
                     return
                 if "FROM `tabUser`" in sql:
@@ -132,6 +156,10 @@ class OwnerAssignmentFreshnessModuleTests(unittest.TestCase):
                     self.rows = [dict(name=role, disabled=int(role == creator and drift == "disabled"),
                                       desk_access=0, is_custom=1,
                                       restrict_to_domain=None, owner="Administrator") for role in args]
+                elif "FROM `tabDocPerm`" in sql or "FROM `tabCustom DocPerm`" in sql:
+                    rows = custom if "FROM `tabCustom DocPerm`" in sql else standard
+                    limit = int(sql.split(" LIMIT ")[1].split()[0])
+                    self.rows = rows[:limit]
                 else:
                     raise AssertionError(sql)
 
@@ -153,13 +181,13 @@ class OwnerAssignmentFreshnessModuleTests(unittest.TestCase):
             next(row for row in standard if row["role"] == creator)["read"] = 1
         if not include_creator:
             standard.append({"parent": "User", "role": creator, "impersonate": 1})
-        custom = [{"parent": "Workspace", "role": "Reception"}]
+        custom = [{"parent": "Workspace", "role": "Reception", "name": f"custom-{idx:04d}"}
+                  for idx in range(custom_count)]
         with (
             patch.object(freshness, "_require_repeatable_read_transaction"),
             patch.object(freshness, "_require_index"),
             patch.object(freshness, "_require_primary"),
             patch.object(freshness, "_fetch_dicts", side_effect=lambda cursor: cursor.rows),
-            patch.object(freshness, "lock_bounded_primary_rows", side_effect=(standard, custom)),
         ):
             facts = freshness.lock_assignment_database_facts(
                 Connection(), actor=actor, target=target, target_version="v1",

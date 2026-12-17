@@ -168,6 +168,7 @@ class OwnerClinicRoleAssignmentTest(unittest.TestCase):
         self.assertEqual(assignment.RELEASE_KEY_SETS, (
             legacy, reception, reception | supplements, reception | reader_supplements,
             reception | reader_supplements | {"PHA_PAYMENT_METHOD_SELECTOR"},
+            reception | reader_supplements | {"PHA_PAYMENT_METHOD_SELECTOR", "PHA_ACCOUNT_READER"},
         ))
         with self.assertRaises(ValueError):
             assignment.release_catalog_definition(include_pharmacy=True)
@@ -342,6 +343,55 @@ class OwnerClinicRoleAssignmentTest(unittest.TestCase):
         self.assertTrue(policy.is_supplemental_only_role(f" {selector.lower()} "))
         view = policy.SessionView("session", "pharmacy@example.test", "Pharmacy", True, (selector,))
         self.assertIsNone(policy.resolve_role(view, {"PHA": (selector,)}))
+
+    def test_account_reader_requires_all_prior_release_flags(self):
+        flags = dict(include_creator=True, include_pharmacy=True, include_batch_reader=True,
+                     include_payment_method_selector=True)
+        for flag in flags:
+            with self.subTest(flag=flag), self.assertRaises(ValueError):
+                assignment.release_catalog_definition(include_account_reader=True, **dict(flags, **{flag: False}))
+
+    def test_account_reader_release_is_exact_and_preserves_target_families(self):
+        flags = dict(include_creator=True, include_pharmacy=True, include_batch_reader=True,
+                     include_payment_method_selector=True)
+        prior = assignment.release_catalog_definition(**flags)
+        key, role = "PHA_ACCOUNT_READER", "Clinic Pharmacy Account Reader"
+        reader = {"role": role, "desk_access": 0, "permlevel": 0,
+                  "permissions": {"Account": {"read": True}}}
+        catalog = dict(prior, **{key: reader})
+        self.assertTrue(assignment.release_catalog_matches(catalog))
+        self.assertEqual(assignment.release_catalog_definition(include_account_reader=True, **flags), catalog)
+        for field, value in (
+            ("desk_access", 1),
+            ("permlevel", 1),
+            ("permissions", {"Account": {"read": 1}}),
+            ("permissions", {"Account": {"select": True}}),
+            ("permissions", {"Account": {"read": True, "write": True}}),
+        ):
+            with self.subTest(field=field):
+                self.assertFalse(assignment.release_catalog_matches(dict(
+                    catalog, **{key: dict(reader, **{field: value})},
+                )))
+        for other in prior:
+            with self.subTest(missing=other):
+                self.assertFalse(assignment.release_catalog_matches({
+                    k: definition for k, definition in catalog.items() if k != other
+                }))
+        pharmacy = {"PHA_BATCH_CREATOR", "PHA_PURCHASING", "PHA_BATCH_READER", "PHA_PAYMENT_METHOD_SELECTOR", key}
+        all_supplements = tuple(catalog[k]["role"] for k in sorted(pharmacy))
+        for roles in (("Stock Manager",), ("Stock Manager", role), ("Stock Manager", *all_supplements)):
+            with self.subTest(roles=roles):
+                self.assertEqual(assignment.assignment_allowed_keys(roles, catalog), pharmacy)
+        for roles in ((role,), ("Physician", role), ("Stock Manager", role.lower()), ("Stock Manager", role, role)):
+            with self.subTest(roles=roles):
+                self.assertEqual(assignment.assignment_allowed_keys(roles, catalog), frozenset())
+        self.assertEqual(assignment.assignment_allowed_keys(("Stock Manager", role), prior), frozenset())
+        for roles in (("Physician",), ("Healthcare Administrator",)):
+            self.assertEqual(assignment.assignment_allowed_keys(roles, catalog),
+                             assignment.assignment_allowed_keys(roles, prior))
+        self.assertTrue(policy.is_supplemental_only_role(role.lower()))
+        view = policy.SessionView("session", "pharmacy@example.test", "Pharmacy", True, (role,))
+        self.assertIsNone(policy.resolve_role(view, {"PHA": (role,)}))
 
     def test_exact_pharmacy_release_keeps_target_assignment_families_separate(self):
         pharmacy = self._pharmacy_catalog()

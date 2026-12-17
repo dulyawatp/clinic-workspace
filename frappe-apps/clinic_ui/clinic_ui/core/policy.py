@@ -22,11 +22,13 @@ from clinic_ui.core.text import is_valid_text
 # configuration. The write families are gated by the frozensets below; the code
 # itself never grants native authority.
 SUPPORTED_ROLE_CODES = frozenset({"DOC", "REC", "NUR", "PHA", "CAS", "MGR", "ADM"})
+PHARMACY_ACCOUNT_READER_ROLE = "Clinic Pharmacy Account Reader"
 PHARMACY_BATCH_CREATOR_ROLE = "Clinic Pharmacy Batch Creator"
 PHARMACY_BATCH_READER_ROLE = "Clinic Pharmacy Batch Reader"
 PHARMACY_PAYMENT_METHOD_SELECTOR_ROLE = "Clinic Pharmacy Payment Method Selector"
 PHARMACY_PURCHASING_ROLE = "Clinic Pharmacy Purchasing"
 _SUPPLEMENTAL_ONLY = frozenset(role.casefold() for role in (
+    PHARMACY_ACCOUNT_READER_ROLE,
     PHARMACY_BATCH_CREATOR_ROLE, PHARMACY_BATCH_READER_ROLE, PHARMACY_PURCHASING_ROLE,
     PHARMACY_PAYMENT_METHOD_SELECTOR_ROLE,
     ORDINARY_RECEPTION_CREATOR_ROLE, ORDINARY_RECEPTION_READER_ROLE,

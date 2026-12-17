@@ -1,26 +1,26 @@
-"""Reconcile the native Pharmacy Payment Method Selector role and grant."""
+"""Reconcile native Pharmacy Payment Method Selector or Account Reader."""
 
 from collections import Counter
 
 
 ROLE = "Clinic Pharmacy Payment Method Selector"
 DOCTYPE = "Mode of Payment"
+ACCOUNT_READER_ROLE = "Clinic Pharmacy Account Reader"
 ROLE_METADATA = {
-    "role_name": ROLE, "is_custom": 1, "disabled": 0, "desk_access": 0,
+    "is_custom": 1, "disabled": 0, "desk_access": 0,
     "two_factor_auth": 0, "home_page": None, "restrict_to_domain": None,
 }
-GRANT = (ROLE, 0, 0, ("select",))
 
 
-def _rights(frappe):
+def _rights(frappe, doctype):
     standard, custom = (
-        {field.get("fieldname") for field in frappe.get_meta(doctype, cached=False).fields
+        {field.get("fieldname") for field in frappe.get_meta(table, cached=False).fields
          if field.get("fieldtype") == "Check"}
-        for doctype in ("DocPerm", "Custom DocPerm")
+        for table in ("DocPerm", "Custom DocPerm")
     )
     if not standard.issubset(custom):
         raise ValueError("Custom DocPerm cannot preserve all stock permission flags")
-    return tuple(sorted((custom | set(frappe.permissions.get_rights(DOCTYPE))) - {"if_owner"}))
+    return tuple(sorted((custom | set(frappe.permissions.get_rights(doctype))) - {"if_owner"}))
 
 
 def _signature(row, rights):
@@ -30,13 +30,13 @@ def _signature(row, rights):
     )
 
 
-def _effective(frappe, rights):
+def _effective(frappe, doctype, rights):
     # Read fresh metadata without publishing an uncommitted permission overlay.
-    meta = frappe.get_attr("frappe.model.meta.Meta")(DOCTYPE)
+    meta = frappe.get_attr("frappe.model.meta.Meta")(doctype)
     return Counter(_signature(row, rights) for row in meta.permissions)
 
 
-def _has_foreign_role_links(frappe):
+def _has_foreign_role_links(frappe, role):
     for source, parent in (("DocField", "parent"), ("Custom Field", "dt")):
         links = frappe.get_all(
             source, filters={"fieldtype": "Link", "options": "Role"}, fields=[parent, "fieldname"],
@@ -47,62 +47,69 @@ def _has_foreign_role_links(frappe):
                                     ("Has Role", "role")}:
                 continue
             if frappe.db.table_exists(doctype) and frappe.get_all(
-                    doctype, filters={field: ROLE}, fields=["name"]):
+                    doctype, filters={field: role}, fields=["name"]):
                 return True
     return False
 
 
-def _ready(frappe, rights, effective):
-    roles = frappe.get_all("Role", filters={"name": ROLE}, fields=["*"])
-    grants = frappe.get_all("Custom DocPerm", filters={"role": ROLE}, fields=["*"])
-    assignments = frappe.get_all("Has Role", filters={"role": ROLE}, fields=["parenttype", "parentfield"])
+def _ready(frappe, doctype, grant_signature, rights, effective):
+    role_name = grant_signature[0]
+    roles = frappe.get_all("Role", filters={"name": role_name}, fields=["*"])
+    grants = frappe.get_all("Custom DocPerm", filters={"role": role_name}, fields=["*"])
+    assignments = frappe.get_all(
+        "Has Role", filters={"role": role_name}, fields=["parenttype", "parentfield"],
+    )
     if (
         len(roles) != len(grants) or len(roles) > 1
-        or frappe.get_all("DocPerm", filters={"role": ROLE}, fields=["name"])
+        or frappe.get_all("DocPerm", filters={"role": role_name}, fields=["name"])
         or any(not grants or (row.get("parenttype"), row.get("parentfield")) != ("User", "roles")
                for row in assignments)
-        or _has_foreign_role_links(frappe)
+        or _has_foreign_role_links(frappe, role_name)
     ):
-        raise ValueError(f"Conflicting {ROLE} privileges")
+        raise ValueError(f"Conflicting {role_name} privileges")
     if roles:
         role, grant = roles[0], grants[0]
-        if role.get("name") != ROLE or any(
+        if (role.get("name"), role.get("role_name")) != (role_name, role_name) or any(
             (role.get(key) if value is not None else role.get(key) or None) != value
             for key, value in ROLE_METADATA.items()
         ):
-            raise ValueError(f"Conflicting {ROLE} metadata")
-        if grant.get("parent") != DOCTYPE or _signature(grant, rights) != GRANT:
-            raise ValueError(f"Conflicting {ROLE} permissions")
-    actual = {row: count for row, count in effective.items() if row[0] == ROLE}
-    if actual != ({GRANT: 1} if grants else {}):
-        raise ValueError(f"{ROLE} is not effective as configured")
+            raise ValueError(f"Conflicting {role_name} metadata")
+        if grant.get("parent") != doctype or _signature(grant, rights) != grant_signature:
+            raise ValueError(f"Conflicting {role_name} permissions")
+    actual = {row: count for row, count in effective.items() if row[0] == role_name}
+    if actual != ({grant_signature: 1} if grants else {}):
+        raise ValueError(f"{role_name} is not effective as configured")
     return bool(grants)
 
 
-def reconcile(frappe, *, apply=False):
-    """Report or install Role and Select grant only. Caller commits or rolls back."""
-    rights = _rights(frappe)
-    before = _effective(frappe, rights)
-    if _ready(frappe, rights, before):
+def reconcile(frappe, *, apply=False, account_reader=False):
+    """Report or install one Role and grant. Caller commits or rolls back."""
+    role, doctype, permission = (
+        (ACCOUNT_READER_ROLE, "Account", "read") if account_reader else (ROLE, DOCTYPE, "select")
+    )
+    grant = (role, 0, 0, (permission,))
+    rights = _rights(frappe, doctype)
+    before = _effective(frappe, doctype, rights)
+    if _ready(frappe, doctype, grant, rights, before):
         return {"status": "ready"}
     if not apply:
         return {"status": "pending"}
 
     def clear_cache():
-        frappe.clear_cache(doctype=DOCTYPE)
+        frappe.clear_cache(doctype=doctype)
 
     frappe.db.after_rollback.add(clear_cache)
-    frappe.get_doc({"doctype": "Role", **ROLE_METADATA}).insert()
-    frappe.permissions.setup_custom_perms(DOCTYPE)
+    frappe.get_doc({"doctype": "Role", "role_name": role, **ROLE_METADATA}).insert()
+    frappe.permissions.setup_custom_perms(doctype)
     frappe.get_doc({
-        "doctype": "Custom DocPerm", "parent": DOCTYPE, "role": ROLE,
+        "doctype": "Custom DocPerm", "parent": doctype, "role": role,
         "permlevel": 0, "if_owner": 0,
         # Custom DocPerm defaults Read and Export to 1.
-        **{right: int(right == "select") for right in rights},
+        **{right: int(right == permission) for right in rights},
     }).insert()
-    after = _effective(frappe, rights)
-    before[GRANT] += 1
-    if after != before or not _ready(frappe, rights, after):
-        raise ValueError(f"Effective {DOCTYPE} permissions changed unexpectedly")
+    after = _effective(frappe, doctype, rights)
+    before[grant] += 1
+    if after != before or not _ready(frappe, doctype, grant, rights, after):
+        raise ValueError(f"Effective {doctype} permissions changed unexpectedly")
     frappe.db.after_commit.add(clear_cache)
     return {"status": "ready"}

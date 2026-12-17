@@ -404,7 +404,13 @@ release adds `PHA_BATCH_READER`. The seven-key release adds
 `PHA_PAYMENT_METHOD_SELECTOR` as a separate choice. Provision its native
 role with `provision_pharmacy_payment_selector.py` before switching the
 catalog. Selecting a payment method does not grant access to edit methods
-or authorize a funding account. Only the exact Stock Manager base uniquely
+or authorize a funding account. The eight-key release adds the separate
+`PHA_ACCOUNT_READER` choice. Load the same provisioner and call
+`reconcile(frappe, account_reader=True)` to report Account Reader status, or
+pass `apply=True` to provision its native role and grant. The caller commits
+or rolls back. Omitting `account_reader` still targets only Payment Method
+Selector. Account Reader grants native Account Read, not Account Share,
+write rights, or per-document shares. Only the exact Stock Manager base uniquely
 mapped to PHA, with optional reviewed Pharmacy supplements, gets Pharmacy
 choices. Select each addition explicitly; do not attach a Role Profile.
 The site setting and private
@@ -437,6 +443,7 @@ DocPerms. The catalog does not authorize any site write by itself.
 | `ADM` | — | Unavailable as a grant: `Item Manager` mapping is not an exact permission-effect review. Ordinary ADM accounts remain eligible targets. |
 | `PHA_BATCH_READER` | `Clinic Pharmacy Batch Reader` | Enabled, no Desk access, unconditional Batch Read only at level 0. |
 | `PHA_PAYMENT_METHOD_SELECTOR` | `Clinic Pharmacy Payment Method Selector` | Optional, Desk off, unconditional Mode of Payment Select only at level 0. |
+| `PHA_ACCOUNT_READER` | `Clinic Pharmacy Account Reader` | Optional, Desk off, unconditional Account Read only at level 0. |
 | `PHA_BATCH_CREATOR` | `Clinic Pharmacy Batch Creator` | Site-specific only when enabled, desk access is off, and its complete grant is exactly Batch Create at level 0. |
 | `PHA_PURCHASING` | `Clinic Pharmacy Purchasing` | Site-specific only when enabled, desk access is off, and its complete grant is exactly Read/Create/Write/Submit on Purchase Order, Purchase Invoice, and Payment Entry at level 0. |
 | `CLINICAL_MASTER_MAINTAINER` | `Clinic Clinical Master Maintainer` | Site-specific only when the native definition matches the exact supplemental matrix above; no workspace. |

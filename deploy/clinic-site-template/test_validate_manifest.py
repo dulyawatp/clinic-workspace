@@ -101,7 +101,8 @@ class ManifestTests(unittest.TestCase):
     def test_assignment_catalog_has_exact_reviewed_supplemental_effects(self):
         catalog = self.manifest["owner_assignment_catalog"]
         self.assertEqual(set(catalog), {
-            "PHA_BATCH_CREATOR", "PHA_BATCH_READER", "PHA_PAYMENT_METHOD_SELECTOR", "PHA_PURCHASING",
+            "PHA_ACCOUNT_READER", "PHA_BATCH_CREATOR", "PHA_BATCH_READER",
+            "PHA_PAYMENT_METHOD_SELECTOR", "PHA_PURCHASING",
             "CLINICAL_MASTER_MAINTAINER", "REC_PATIENT_READER", "REC_PATIENT_CREATOR",
         })
         self.assertEqual(catalog["REC_PATIENT_CREATOR"], {
@@ -144,6 +145,23 @@ class ManifestTests(unittest.TestCase):
             with self.subTest(permissions=permissions):
                 data = copy.deepcopy(self.manifest)
                 data["owner_assignment_catalog"][key]["permissions"] = {"Mode of Payment": permissions}
+                self.reject(data)
+
+    def test_account_reader_catalog_entry_is_inventory_only_and_read_only(self):
+        key = "PHA_ACCOUNT_READER"
+        role = "Clinic Pharmacy Account Reader"
+        self.assertEqual(self.manifest["owner_assignment_catalog"].get(key), {
+            "role": role, "desk_access": 0, "permlevel": 0,
+            "permissions": {"Account": {"read": True}},
+        })
+        for section in ("role_mappings", "supplemental_native_roles"):
+            self.assertNotIn(role, repr(self.manifest[section]))
+        self.assertNotIn(key, self.manifest["settings"][
+            "clinic_ui_owner_role_assignment_catalog"]["intended"]["keys"])
+        for permissions in ({"read": 1}, {"read": True, "share": True}, {"select": True}):
+            with self.subTest(permissions=permissions):
+                data = copy.deepcopy(self.manifest)
+                data["owner_assignment_catalog"][key]["permissions"] = {"Account": permissions}
                 self.reject(data)
 
     def test_assignment_site_wiring_is_explicit_site_bound_and_closed(self):

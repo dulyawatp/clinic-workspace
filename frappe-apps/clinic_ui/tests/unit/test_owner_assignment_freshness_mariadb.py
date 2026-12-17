@@ -301,11 +301,7 @@ class OwnerAssignmentFreshnessMariaDbTests(unittest.TestCase):
         self.connection.begin()
         cursor = self.connection.cursor()
         try:
-            cap = (
-                freshness.MAX_DOCPERM_ROWS
-                if table == TABLES.permissions
-                else freshness.MAX_CUSTOM_DOCPERM_ROWS
-            )
+            cap = freshness.MAX_DOCPERM_ROWS
             rows = freshness.lock_bounded_primary_rows(cursor, table, cap=cap)
             self.assertLessEqual(len(rows), cap)
         finally:
@@ -664,10 +660,8 @@ class OwnerAssignmentFreshnessMariaDbTests(unittest.TestCase):
                 self._assert_primary_scan_write_waits(table, statement, values)
 
     def test_permission_scan_caps_refuse_oversized_tables(self):
-        for table, cap in (
-            (TABLES.permissions, freshness.MAX_DOCPERM_ROWS),
-            (TABLES.custom_permissions, freshness.MAX_CUSTOM_DOCPERM_ROWS),
-        ):
+        cap = freshness.MAX_DOCPERM_ROWS
+        for table in (TABLES.permissions, TABLES.custom_permissions):
             cursor = self.connection.cursor()
             try:
                 for idx in range(cap + 1):

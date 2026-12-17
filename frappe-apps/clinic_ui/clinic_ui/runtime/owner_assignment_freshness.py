@@ -37,7 +37,6 @@ class AssignmentFreshnessTables:
 
 TABLES = AssignmentFreshnessTables()
 MAX_DOCPERM_ROWS = 2048
-MAX_CUSTOM_DOCPERM_ROWS = 128
 UNPROVEN_SOURCES = (
     "site_config_cache_and_external_edits",
     "frappe_request_local_role_permission_cache",
@@ -219,14 +218,13 @@ def lock_assignment_database_facts(
         # Bound and shared-lock the entire primary index of both permission
         # tables. Under REPEATABLE READ, verified next-key locks cover existing
         # rows and insertion gaps, including a currently empty/supremum range.
-        # These caps are sized above the supplied UAT oracle (about 1,712
-        # DocPerm / 79 Custom DocPerm rows); oversized tables fail closed.
+        # Both scans use the same bound; oversized tables fail closed.
         standard_rows = lock_bounded_primary_rows(
             cursor, table_names["permissions"], cap=MAX_DOCPERM_ROWS,
         )
         custom_rows = lock_bounded_primary_rows(
             cursor, table_names["custom_permissions"],
-            cap=MAX_CUSTOM_DOCPERM_ROWS,
+            cap=MAX_DOCPERM_ROWS,
         )
         resolved_catalog = _resolved_verified_catalog(standard_rows, custom_rows, site_catalog)
         catalog_matches = bool(
@@ -361,18 +359,7 @@ def lock_bounded_primary_rows(cursor, table, *, cap):
     competing permission writes may wait for the full Owner request.
     """
     quoted = _quoted(table)
-    table_cap = (
-        MAX_CUSTOM_DOCPERM_ROWS
-        if (
-            table == TABLES.custom_permissions
-            or table.casefold().endswith("custom_docperm")
-            or table.casefold().endswith("custom docperm")
-        )
-        else MAX_DOCPERM_ROWS
-    )
-    if (
-        type(cap) is not int or cap <= 0 or cap > table_cap
-    ):
+    if type(cap) is not int or cap <= 0 or cap > MAX_DOCPERM_ROWS:
         raise AssignmentFreshnessUnavailable("permission scan cap is invalid")
     _require_repeatable_read_transaction(cursor)
     cursor.execute(

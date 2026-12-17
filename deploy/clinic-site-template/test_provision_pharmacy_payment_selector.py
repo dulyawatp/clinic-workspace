@@ -7,6 +7,7 @@ from types import SimpleNamespace
 SCRIPT = Path(__file__).with_name("provision_pharmacy_payment_selector.py")
 ROLE = "Clinic Pharmacy Payment Method Selector"
 DOCTYPE = "Mode of Payment"
+ACCOUNT_ROLE = "Clinic Pharmacy Account Reader"
 STOCK_ROLES = (
     "Accounts Manager", "Accounts User", "HR User", "HR Manager", "Maintenance Manager",
     "Maintenance User", "Purchase Manager", "Purchase User", "Sales Manager", "Sales User",
@@ -21,6 +22,9 @@ class FakeFrappe:
                 {"parent": DOCTYPE, "role": role, "permlevel": 0, "if_owner": 0,
                  "read": int(index < 2), "select": int(index >= 2)}
                 for index, role in enumerate(STOCK_ROLES)
+            ] + [
+                {"parent": "Account", "role": "Accounts Manager", "permlevel": 0,
+                 "if_owner": 0, "read": 1, "write": 1, "share": 1},
             ],
             "Role": [], "Custom DocPerm": [], "Has Role": [], "DocField": [], "Custom Field": [],
         }
@@ -72,20 +76,21 @@ class FakeFrappe:
 
     def get_attr(self, path):
         if path == "frappe.model.meta.Meta":
-            return lambda doctype: SimpleNamespace(permissions=copy.deepcopy(
-                self.rows["Custom DocPerm"] or self.rows["DocPerm"]))
+            return lambda doctype: SimpleNamespace(permissions=(
+                self.get_all("Custom DocPerm", filters={"parent": doctype}, fields=["*"])
+                or self.get_all("DocPerm", filters={"parent": doctype}, fields=["*"])))
         raise AssertionError(f"Unexpected attribute lookup: {path}")
 
     def get_rights(self, doctype):
-        if doctype != DOCTYPE:
-            raise AssertionError(f"Rights requested for {doctype}")
-        return ("select", "read", "write", "audit")
+        return {
+            DOCTYPE: ("select", "read", "write", "audit"),
+            "Account": ("select", "read", "write", "share", "account_audit"),
+        }[doctype]
 
     def setup_custom_perms(self, doctype):
-        if doctype != DOCTYPE:
-            raise AssertionError(f"Wrong overlay: {doctype}")
-        if not self.rows["Custom DocPerm"]:
-            self.rows["Custom DocPerm"] = copy.deepcopy(self.rows["DocPerm"])
+        if not self.get_all("Custom DocPerm", filters={"parent": doctype}, fields=["*"]):
+            self.rows["Custom DocPerm"].extend(
+                self.get_all("DocPerm", filters={"parent": doctype}, fields=["*"]))
 
     def clear_cache(self, *, doctype):
         self.clears.append(doctype)
@@ -123,7 +128,7 @@ class PaymentSelectorTests(unittest.TestCase):
         before = copy.deepcopy(self.frappe.rows)
         self.assertEqual(self.reconcile(self.frappe, apply=True), {"status": "ready"})
         self.assertEqual(self.frappe.rows["DocPerm"], before["DocPerm"])
-        self.assertEqual(self.frappe.rows["Custom DocPerm"][:-1], before["DocPerm"])
+        self.assertEqual(self.frappe.rows["Custom DocPerm"][:-1], before["DocPerm"][:10])
         grant = self.frappe.rows["Custom DocPerm"][-1]
         self.assertEqual(grant, {
             "parent": DOCTYPE, "role": ROLE, "permlevel": 0, "if_owner": 0,
@@ -214,3 +219,41 @@ class PaymentSelectorTests(unittest.TestCase):
         self.frappe.rollback()
         self.assertEqual(self.frappe.rows, before)
         self.assertEqual(self.frappe.clears, [DOCTYPE])
+
+    def test_account_reader_is_independent_optional_native_read(self):
+        before = copy.deepcopy(self.frappe.rows)
+        reconcile = self.reconcile
+        self.assertEqual(reconcile(self.frappe, account_reader=True), {"status": "pending"})
+        self.assertEqual(self.frappe.rows, before)
+        self.assertEqual(reconcile(self.frappe, account_reader=True, apply=True), {"status": "ready"})
+        self.assertEqual(self.frappe.rows["DocPerm"], before["DocPerm"])
+        self.assertEqual(self.frappe.rows["Custom DocPerm"][:-1], before["DocPerm"][10:])
+        self.assertEqual(self.frappe.rows["Custom DocPerm"][-1], {
+            "parent": "Account", "role": ACCOUNT_ROLE, "permlevel": 0, "if_owner": 0,
+            "read": 1, "select": 0, "write": 0, "create": 0, "delete": 0,
+            "mask": 0, "export": 0, "share": 0, "account_audit": 0,
+        })
+        role, = self.frappe.rows["Role"]
+        self.assertEqual((role["name"], role["desk_access"], role["disabled"]), (ACCOUNT_ROLE, 0, 0))
+        after = copy.deepcopy(self.frappe.rows)
+        self.assertEqual(reconcile(self.frappe), {"status": "pending"})
+        self.assertEqual(reconcile(self.frappe, account_reader=True, apply=True), {"status": "ready"})
+        self.assertEqual(self.frappe.rows, after)
+        self.assertEqual(reconcile(self.frappe, apply=True), {"status": "ready"})
+        self.assertEqual(self.frappe.rows["Custom DocPerm"][:2], after["Custom DocPerm"])
+        self.assertEqual(self.frappe.rows["Has Role"], [])
+        self.assertEqual(self.frappe.committed, before)
+        self.frappe.commit()
+        self.assertEqual(self.frappe.clears, ["Account", DOCTYPE])
+
+    def test_account_reader_preserves_prior_overlay_and_rejects_share_drift(self):
+        overlay = {"name": "existing", "parent": "Account", "role": "Accounts User",
+                   "permlevel": 0, "if_owner": 1, "read": 1, "mask": 1}
+        self.frappe.rows["Custom DocPerm"].append(overlay.copy())
+        self.reconcile(self.frappe, account_reader=True, apply=True)
+        self.assertEqual(self.frappe.rows["Custom DocPerm"][:-1], [overlay])
+        self.frappe.rows["Custom DocPerm"][-1]["share"] = 1
+        with self.assertRaises(ValueError):
+            self.reconcile(self.frappe, account_reader=True)
+        self.frappe.rollback()
+        self.assertEqual(self.frappe.clears, ["Account"])

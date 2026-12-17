@@ -8,6 +8,7 @@ from clinic_ui.core.patient_registration_roles import (
     ORDINARY_RECEPTION_READER_ROLE,
 )
 from clinic_ui.core.policy import (
+    PHARMACY_ACCOUNT_READER_ROLE,
     PHARMACY_BATCH_CREATOR_ROLE, PHARMACY_BATCH_READER_ROLE, PHARMACY_PURCHASING_ROLE,
     PHARMACY_PAYMENT_METHOD_SELECTOR_ROLE,
 )
@@ -23,6 +24,12 @@ REVIEWED_CATALOG = {
     "CAS": None,
     "MGR": None,
     "ADM": None,
+    "PHA_ACCOUNT_READER": {
+        "role": PHARMACY_ACCOUNT_READER_ROLE,
+        "desk_access": 0,
+        "permlevel": 0,
+        "permissions": {"Account": {"read"}},
+    },
     "PHA_BATCH_CREATOR": {
         "role": PHARMACY_BATCH_CREATOR_ROLE,
         "desk_access": 0,
@@ -95,11 +102,15 @@ PHARMACY_READER_SUPPLEMENT_KEYS = PHARMACY_SUPPLEMENT_KEYS | {"PHA_BATCH_READER"
 PHARMACY_READER_RELEASE_KEYS = _RECEPTION_RELEASE_KEYS | PHARMACY_READER_SUPPLEMENT_KEYS
 PHARMACY_SELECTOR_SUPPLEMENT_KEYS = PHARMACY_READER_SUPPLEMENT_KEYS | {"PHA_PAYMENT_METHOD_SELECTOR"}
 PHARMACY_SELECTOR_RELEASE_KEYS = _RECEPTION_RELEASE_KEYS | PHARMACY_SELECTOR_SUPPLEMENT_KEYS
+PHARMACY_ACCOUNT_READER_SUPPLEMENT_KEYS = PHARMACY_SELECTOR_SUPPLEMENT_KEYS | {"PHA_ACCOUNT_READER"}
+PHARMACY_ACCOUNT_READER_RELEASE_KEYS = _RECEPTION_RELEASE_KEYS | PHARMACY_ACCOUNT_READER_SUPPLEMENT_KEYS
 PHARMACY_RELEASE_KEY_SETS = (
     PHARMACY_RELEASE_KEYS, PHARMACY_READER_RELEASE_KEYS, PHARMACY_SELECTOR_RELEASE_KEYS,
+    PHARMACY_ACCOUNT_READER_RELEASE_KEYS,
 )
 PHARMACY_SUPPLEMENT_KEY_SETS = (
     PHARMACY_SUPPLEMENT_KEYS, PHARMACY_READER_SUPPLEMENT_KEYS, PHARMACY_SELECTOR_SUPPLEMENT_KEYS,
+    PHARMACY_ACCOUNT_READER_SUPPLEMENT_KEYS,
 )
 RELEASE_KEY_SETS = (
     OWNER_ASSIGNMENT_VERIFIED_KEYS, _RECEPTION_RELEASE_KEYS, *PHARMACY_RELEASE_KEY_SETS,
@@ -111,7 +122,8 @@ _PHARMACY_TARGET_ROLES = frozenset({
 })
 _PHARMACY_READER_TARGET_ROLES = _PHARMACY_TARGET_ROLES | {PHARMACY_BATCH_READER_ROLE}
 _PHARMACY_SELECTOR_TARGET_ROLES = _PHARMACY_READER_TARGET_ROLES | {PHARMACY_PAYMENT_METHOD_SELECTOR_ROLE}
-_PHARMACY_TARGET_NAMES = frozenset(role.casefold() for role in _PHARMACY_SELECTOR_TARGET_ROLES)
+_PHARMACY_ACCOUNT_READER_TARGET_ROLES = _PHARMACY_SELECTOR_TARGET_ROLES | {PHARMACY_ACCOUNT_READER_ROLE}
+_PHARMACY_TARGET_NAMES = frozenset(role.casefold() for role in _PHARMACY_ACCOUNT_READER_TARGET_ROLES)
 FORBIDDEN_RIGHTS = frozenset({
     "delete", "share", "export", "print", "email", "report", "impersonate",
 })
@@ -211,16 +223,22 @@ def site_catalog_definition():
 
 def release_catalog_definition(
     *, include_creator=False, include_pharmacy=False, include_batch_reader=False,
-    include_payment_method_selector=False,
+    include_payment_method_selector=False, include_account_reader=False,
 ):
     """Exact JSON definitions for the keys verified for Owner assignment."""
+    if include_account_reader and not (
+        include_creator and include_pharmacy and include_batch_reader and include_payment_method_selector
+    ):
+        raise ValueError("Account Reader release requires the Payment Method Selector release")
     if include_payment_method_selector and not (include_creator and include_pharmacy and include_batch_reader):
         raise ValueError("Payment Method Selector release requires the reception creator, pharmacy and Batch Reader")
     if include_batch_reader and not (include_creator and include_pharmacy):
         raise ValueError("Batch Reader release requires the reception creator and pharmacy")
     if include_pharmacy and not include_creator:
         raise ValueError("Pharmacy release requires the reception creator")
-    if include_payment_method_selector:
+    if include_account_reader:
+        keys = PHARMACY_ACCOUNT_READER_RELEASE_KEYS
+    elif include_payment_method_selector:
         keys = PHARMACY_SELECTOR_RELEASE_KEYS
     elif include_batch_reader:
         keys = PHARMACY_READER_RELEASE_KEYS
@@ -248,8 +266,9 @@ def release_catalog_matches(catalog):
             release_catalog_definition(
                 include_creator=keys != OWNER_ASSIGNMENT_VERIFIED_KEYS,
                 include_pharmacy=keys in PHARMACY_RELEASE_KEY_SETS,
-                include_batch_reader=keys in (PHARMACY_READER_RELEASE_KEYS, PHARMACY_SELECTOR_RELEASE_KEYS),
-                include_payment_method_selector=keys == PHARMACY_SELECTOR_RELEASE_KEYS,
+                include_batch_reader="PHA_BATCH_READER" in keys,
+                include_payment_method_selector="PHA_PAYMENT_METHOD_SELECTOR" in keys,
+                include_account_reader=keys == PHARMACY_ACCOUNT_READER_RELEASE_KEYS,
             ),
             sort_keys=True,
         )
@@ -372,7 +391,9 @@ def assignment_allowed_keys(roles, catalog):
         role.casefold() in _PHARMACY_TARGET_NAMES for role in roles
     ):
         role_names = set(roles)
-        if keys == PHARMACY_SELECTOR_RELEASE_KEYS:
+        if keys == PHARMACY_ACCOUNT_READER_RELEASE_KEYS:
+            allowed_roles = _PHARMACY_ACCOUNT_READER_TARGET_ROLES
+        elif keys == PHARMACY_SELECTOR_RELEASE_KEYS:
             allowed_roles = _PHARMACY_SELECTOR_TARGET_ROLES
         elif keys == PHARMACY_READER_RELEASE_KEYS:
             allowed_roles = _PHARMACY_READER_TARGET_ROLES
@@ -383,7 +404,7 @@ def assignment_allowed_keys(roles, catalog):
             and len(role_names) == len(roles)
             and role_names <= allowed_roles
         ):
-            return PHARMACY_SELECTOR_SUPPLEMENT_KEYS.intersection(keys)
+            return PHARMACY_ACCOUNT_READER_SUPPLEMENT_KEYS.intersection(keys)
         return frozenset()
     if any(_protected_target_role(role) for role in roles):
         return frozenset()

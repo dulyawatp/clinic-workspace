@@ -50,6 +50,9 @@ EXPECTED = {
         }},
     },
     "owner_assignment_catalog": {
+        "PHA_ACCOUNT_READER": {"role": "Clinic Pharmacy Account Reader", "desk_access": 0,
+                               "permlevel": 0,
+                               "permissions": {"Account": {"read": True}}},
         "PHA_BATCH_CREATOR": {"role": "Clinic Pharmacy Batch Creator", "desk_access": 0,
                               "permlevel": 0,
                               "permissions": {"Batch": {"create": True}}},
