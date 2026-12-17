@@ -16,7 +16,17 @@ class Cursor:
 
     def execute(self, sql, params):
         self.calls.append((sql, params))
+        if "FORCE INDEX (`parent`)" in sql:
+            parent, parenttype, parentfield, limit = params
+            self.result = [
+                (row[0], row[4]) for row in self.rows.values()
+                if row[1:4] == (parent, parenttype, parentfield)
+            ][:limit]
+            return
         self.row = self.rows.get(params[0])
+
+    def fetchall(self):
+        return self.result
 
     def fetchone(self):
         return self.row
@@ -34,7 +44,7 @@ class Connection:
 
 
 class SourceLockTests(unittest.TestCase):
-    def approved_case(self):
+    def approved_case(self, *, with_lab=True):
         appointment = {
             "company": "CO", "patient": "PAT", "practitioner": "PR",
             "docstatus": 0, "status": "Closed",
@@ -78,6 +88,8 @@ class SourceLockTests(unittest.TestCase):
             ("Service Request", "REQ", _revision_timestamp(request["modified"])),
             ("Lab Test Template", "TEMPLATE", _revision_timestamp(template["modified"])),
         ]
+        if not with_lab:
+            revision_rows = revision_rows[:3]
         revision = sha256("\0".join(
             "\0".join(part) for part in sorted(revision_rows)
         ).encode()).hexdigest()
@@ -119,6 +131,10 @@ class SourceLockTests(unittest.TestCase):
         )
         handoff.site = "SITE"
         handoff.company = "CO"
+        if not with_lab:
+            handoff.rows = handoff.rows[:1]
+            evidence = replace(evidence, invoice_lines=evidence.invoice_lines[:1])
+            del rows["CHILD"]
         return handoff, encounter, rows, evidence
 
     def test_approved_reprojection_locks_sources_in_primary_key_order(self):
@@ -129,11 +145,60 @@ class SourceLockTests(unittest.TestCase):
         self.assertEqual(
             [call[0].split("FROM `tab", 1)[1].split("`", 1)[0] for call in calls],
             ["Patient Appointment", "Patient Encounter", "Service Request",
-             "Lab Prescription", "Healthcare Practitioner", "Lab Test Template", "Patient"],
+             "Lab Prescription", "Lab Prescription", "Healthcare Practitioner",
+             "Lab Test Template", "Patient"],
         )
+        self.assertEqual(calls[3], (
+            "SELECT `name`, `service_request` FROM `tabLab Prescription` FORCE INDEX (`parent`) "
+            "WHERE `parent`=%s AND `parenttype`=%s AND `parentfield`=%s "
+            "LIMIT %s FOR UPDATE NOWAIT",
+            ("ENC", "Patient Encounter", "lab_test_prescription", 2),
+        ))
         self.assertTrue(all("FOR UPDATE NOWAIT" in sql and "FORCE INDEX (`PRIMARY`)" in sql
-                           for sql, _ in calls))
+                            for sql, _ in calls[:3] + calls[4:]))
         self.assertTrue(connection.cursor_value.closed)
+
+    def test_rejects_extra_child_even_without_service_request_link(self):
+        handoff, encounter, rows, evidence = self.approved_case()
+        rows["EXTRA"] = ("EXTRA", *rows["CHILD"][1:4], None, "TEMPLATE", None)
+        connection = Connection(rows)
+        with self.assertRaises(PostingDenied):
+            lock_visit_sources(connection, handoff, evidence, encounter, {"REQ": "CHILD"})
+        self.assertEqual(connection.cursor_value.calls[-1][1],
+                         ("ENC", "Patient Encounter", "lab_test_prescription", 2))
+        self.assertTrue(connection.cursor_value.closed)
+
+    def test_rejects_missing_or_swapped_membership_before_individual_child_lock(self):
+        for actual_link in (None, "OTHER"):
+            with self.subTest(actual_link=actual_link):
+                handoff, encounter, rows, evidence = self.approved_case()
+                if actual_link is None:
+                    del rows["CHILD"]
+                else:
+                    rows["CHILD"] = (*rows["CHILD"][:4], actual_link, *rows["CHILD"][5:])
+                connection = Connection(rows)
+                with self.assertRaises(PostingDenied):
+                    lock_visit_sources(connection, handoff, evidence, encounter, {"REQ": "CHILD"})
+                self.assertEqual(connection.cursor_value.calls[-1][1],
+                                 ("ENC", "Patient Encounter", "lab_test_prescription", 2))
+
+    def test_empty_membership_is_checked_and_accepted_when_no_children_exist(self):
+        handoff, encounter, rows, evidence = self.approved_case(with_lab=False)
+        connection = Connection(rows)
+        lock_visit_sources(connection, handoff, evidence, encounter, {})
+        self.assertEqual(connection.cursor_value.calls[2][1],
+                         ("ENC", "Patient Encounter", "lab_test_prescription", 1))
+
+    def test_rejects_child_added_to_empty_membership(self):
+        handoff, encounter, rows, evidence = self.approved_case(with_lab=False)
+        rows["EXTRA"] = (
+            "EXTRA", "ENC", "Patient Encounter", "lab_test_prescription", "REQ", "TEMPLATE", None,
+        )
+        connection = Connection(rows)
+        with self.assertRaises(PostingDenied):
+            lock_visit_sources(connection, handoff, evidence, encounter, {})
+        self.assertEqual(connection.cursor_value.calls[-1][1],
+                         ("ENC", "Patient Encounter", "lab_test_prescription", 1))
 
     def test_rejects_revision_drift(self):
         handoff, encounter, rows, evidence = self.approved_case()

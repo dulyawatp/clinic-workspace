@@ -185,6 +185,17 @@ def lock_visit_sources(connection, handoff, evidence, encounter, lab_children) -
         child_order = sorted((lab_children[request], request) for request in service_refs)
         if len({child_name for child_name, _ in child_order}) != len(child_order):
             _deny()
+        # Known child keys alone cannot detect new rows in the Encounter table field.
+        cursor.execute(
+            "SELECT `name`, `service_request` FROM `tabLab Prescription` FORCE INDEX (`parent`) "
+            "WHERE `parent`=%s AND `parenttype`=%s AND `parentfield`=%s "
+            "LIMIT %s FOR UPDATE NOWAIT",
+            (encounter, "Patient Encounter", "lab_test_prescription", len(child_order) + 1),
+        )
+        current_children = cursor.fetchall()
+        if len(current_children) != len(child_order) or set(current_children) != set(child_order):
+            _deny()
+
         for child_name, request_name in child_order:
             child = _lock(cursor, "Lab Prescription", child_name, (
                 "parent", "parenttype", "parentfield", "service_request",
