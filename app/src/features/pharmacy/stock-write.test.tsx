@@ -1,8 +1,9 @@
-import { screen, waitFor, within } from "@testing-library/react";
+import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { HttpResponse, http } from "msw";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { ROUTES } from "../../app/routes";
+import { LOCALE_KEY } from "../../i18n/locale-storage";
 import { server } from "../../test/msw/server";
 import { NATIVE_BOOTSTRAP, nativeSession, postSpy } from "../../test/network-spy";
 import { renderWithFixtures } from "../../test/render";
@@ -14,6 +15,8 @@ const RECEIVE = "/api/method/clinic_ui.api.stock_write.receive";
 const TRANSFER = "/api/method/clinic_ui.api.stock_write.transfer";
 const ADJUST = "/api/method/clinic_ui.api.stock_write.adjust";
 const ACK = "/api/method/clinic_ui.api.stock_write.ack";
+const ITEMS = "/api/resource/Item";
+const WAREHOUSES = "/api/resource/Warehouse";
 const TOKEN = "a".repeat(64);
 
 const ENABLED_STOCK = {
@@ -194,6 +197,212 @@ it("transfers between two warehouses and shows the native reference", async () =
   });
   expect(await screen.findByText("โอนย้ายแล้ว: STE-1")).toBeTruthy();
 });
+
+const catalogItem = { name: "ITEM-2", item_code: "ITEM-2", item_name: "Sterile Gauze", stock_uom: "Pack",
+  disabled: 0, is_stock_item: 1, has_batch_no: 0 };
+
+async function openTransferSearch() {
+  localStorage.setItem(LOCALE_KEY, "en");
+  serve({ ...ENABLED_STOCK, "read.inventory": "read_only" });
+  server.use(http.get(NATIVE_BOOTSTRAP, () => HttpResponse.json({ message: {
+    mode: "live", sessionEpoch: "transfer-epoch",
+    user: { id: "native|pha", displayName: "Pharmacy staff", roles: ["PHA"] },
+    eligibleWorkspaces: ["PHA", "ADM"],
+    capabilities: { ...ENABLED_STOCK, "read.inventory": "read_only" },
+    csrfToken: "native-csrf",
+  } })));
+  renderWithFixtures(<PharmacyMovementsPage />, {
+    role: "PHA", sessionMode: "live", path: ROUTES.pharmacyMovements,
+  });
+  const form = within(await screen.findByRole("region", { name: "Transfer stock between warehouses" }));
+  const user = userEvent.setup();
+  return { form, user };
+}
+
+it("looks up catalogue items only on request and copies only the explicitly chosen exact code", async () => {
+  const queries: URL[] = [];
+  server.use(http.get(ITEMS, ({ request }) => {
+    queries.push(new URL(request.url));
+    return HttpResponse.json({ data: [
+      catalogItem, { ...catalogItem, name: "ITEM-3", item_code: "ITEM-3", disabled: 1 },
+    ] });
+  }));
+  const { form, user } = await openTransferSearch();
+  const exact = form.getByRole("textbox", { name: /item code/i });
+  const batch = form.getByRole("textbox", { name: /batch/i });
+  await user.type(exact, "ITEM-1");
+  await user.type(batch, "BATCH-1");
+  await user.click(form.getByRole("button", { name: "Find stock item" }));
+  const query = form.getByRole("searchbox", { name: "Item name or code" });
+  expect(query).toHaveFocus();
+  await user.type(query, "gauze");
+  expect(queries).toHaveLength(0);
+  await user.keyboard("{Enter}");
+  const choice = await form.findByRole("button", { name: /Sterile Gauze.*ITEM-2/ });
+  expect(queries).toHaveLength(1);
+  expect(queries.map((url) => JSON.parse(url.searchParams.get("filters") ?? "null")))
+    .toEqual([{ is_stock_item: 1, disabled: 0 }]);
+  expect(exact).toHaveValue("ITEM-1");
+  expect(form.queryByRole("button", { name: /ITEM-3/ })).toBeNull();
+  await user.click(choice);
+  expect(exact).toHaveValue("ITEM-2");
+  expect(exact).toHaveFocus();
+  expect(batch).toHaveValue("");
+  expect(form.queryByRole("searchbox")).toBeNull();
+});
+
+it("finds Saline 0.9% by literal name and selects its exact item code", async () => {
+  server.use(http.get(ITEMS, ({ request }) => {
+    const params = new URL(request.url).searchParams;
+    const names: [string, string, string][] = JSON.parse(params.get("or_filters") ?? "[]");
+    const matchesName = names.some(([field, operator, value]) => field === "item_name" &&
+      ((operator === "=" && value === "Saline 0.9%") ||
+        (operator === "like" && value === "%Saline 0.9\\%%")));
+    return HttpResponse.json({ data: matchesName ? [{
+      ...catalogItem, name: "SALINE-009", item_code: "SALINE-009", item_name: "Saline 0.9%",
+    }] : [] });
+  }));
+  const { form, user } = await openTransferSearch();
+  await user.click(form.getByRole("button", { name: "Find stock item" }));
+  await user.type(form.getByRole("searchbox", { name: "Item name or code" }), "Saline 0.9%{Enter}");
+  const result = await form.findByRole("button", { name: "Saline 0.9% · SALINE-009" });
+  expect(form.getByRole("textbox", { name: "Item code" })).toHaveValue("");
+  await user.click(result);
+  expect(form.getByRole("textbox", { name: "Item code" })).toHaveValue("SALINE-009");
+});
+
+it.each([
+  [403, "You do not have access to search stock items."],
+  [503, "Could not search stock items. Try again or enter the exact code."],
+  [200, "No stock items found."],
+] as const)("keeps manual entry available when item search returns %s", async (status, message) => {
+  server.use(http.get(ITEMS, () => HttpResponse.json({ data: [] }, { status })));
+  const { form, user } = await openTransferSearch();
+  await user.click(form.getByRole("button", { name: "Find stock item" }));
+  await user.type(form.getByRole("searchbox", { name: "Item name or code" }), "gauze");
+  await user.click(form.getByRole("button", { name: "Search items" }));
+  expect(await form.findByText(message)).toBeVisible();
+  const exact = form.getByRole("textbox", { name: /item code/i });
+  await user.type(exact, "MANUAL");
+  expect(exact).toHaveValue("MANUAL");
+});
+
+it("discards an in-flight result as soon as its search term changes", async () => {
+  let signal: AbortSignal | undefined;
+  let finish!: () => void;
+  const pending = new Promise<void>((resolve) => { finish = resolve; });
+  server.use(http.get(ITEMS, async ({ request }) => {
+    if (request.url.includes("gauze")) {
+      signal = request.signal;
+      await pending;
+      return HttpResponse.json({ data: [catalogItem] });
+    }
+    return HttpResponse.json({ data: [{ ...catalogItem, item_name: "Syringe" }] });
+  }));
+  const { form, user } = await openTransferSearch();
+  try {
+    await user.click(form.getByRole("button", { name: "Find stock item" }));
+    const query = form.getByRole("searchbox");
+    await user.type(query, "gauze{Enter}");
+    await waitFor(() => expect(signal).toBeDefined());
+    await user.clear(query);
+    expect(signal?.aborted).toBe(true);
+    await user.type(query, "syringe{Enter}");
+    expect(await form.findByRole("button", { name: /Syringe/ })).toBeVisible();
+  } finally {
+    await act(async () => finish());
+  }
+  expect(form.queryByRole("button", { name: /Sterile Gauze/ })).toBeNull();
+});
+
+it("searches warehouse names only after company entry and applies each choice to its own field", async () => {
+  const companies: string[] = [];
+  server.use(http.get(WAREHOUSES, ({ request }) => {
+    const filters = new URL(request.url).searchParams.get("filters") ?? "";
+    companies.push(filters);
+    const name = filters.includes("Dispatch") ? "Dispatch Warehouse" : "Receiving Warehouse";
+    return HttpResponse.json({ data: [{ name, company: "Clinic A", disabled: 0 }] });
+  }));
+  const { form, user } = await openTransferSearch();
+  const sourceSearch = form.getByRole("button", { name: "Find source warehouse" });
+  const targetSearch = form.getByRole("button", { name: "Find destination warehouse" });
+  expect(sourceSearch).toBeDisabled();
+  expect(targetSearch).toBeDisabled();
+  expect(companies).toHaveLength(0);
+  await user.type(form.getByRole("textbox", { name: "Company" }), "Clinic A");
+  const source = form.getByRole("textbox", { name: "Source warehouse" });
+  const target = form.getByRole("textbox", { name: "Target warehouse" });
+  await user.type(source, "Unconfirmed Source");
+  await user.type(form.getByRole("textbox", { name: /batch/i }), "BATCH-1");
+  await user.click(form.getByRole("button", { name: "Find source warehouse" }));
+  await user.type(form.getByRole("searchbox", { name: "Warehouse name" }), "Dispatch{Enter}");
+  const sourceChoice = await form.findByRole("button", { name: "Dispatch Warehouse" });
+  expect(source).toHaveValue("Unconfirmed Source");
+  await user.click(sourceChoice);
+  expect(source).toHaveValue("Dispatch Warehouse");
+  expect(target).toHaveValue("");
+  expect(form.getByRole("textbox", { name: /batch/i })).toHaveValue("");
+  await user.click(form.getByRole("button", { name: "Find destination warehouse" }));
+  await user.type(form.getByRole("searchbox", { name: "Warehouse name" }), "Receiving{Enter}");
+  await user.click(await form.findByRole("button", { name: "Receiving Warehouse" }));
+  expect(target).toHaveValue("Receiving Warehouse");
+  expect(source).toHaveValue("Dispatch Warehouse");
+  expect(companies).toHaveLength(2);
+  expect(companies.every((filters) => filters.includes("Clinic A"))).toBe(true);
+});
+
+it("does not keep an old warehouse choice or an in-flight search after company change", async () => {
+  let signal: AbortSignal | undefined;
+  let finish!: () => void;
+  const pending = new Promise<void>((resolve) => { finish = resolve; });
+  server.use(http.get(WAREHOUSES, async ({ request }) => {
+    if (request.url.includes("Slow")) {
+      signal = request.signal;
+      await pending;
+    }
+    return HttpResponse.json({ data: [{ name: "Clinic A Warehouse", company: "Clinic A", disabled: 0 }] });
+  }));
+  const { form, user } = await openTransferSearch();
+  const company = form.getByRole("textbox", { name: "Company" });
+  await user.type(company, "Clinic A");
+  try {
+    await user.click(form.getByRole("button", { name: "Find source warehouse" }));
+    await user.type(form.getByRole("searchbox"), "Clinic{Enter}");
+    await user.click(await form.findByRole("button", { name: "Clinic A Warehouse" }));
+    await user.click(form.getByRole("button", { name: "Find destination warehouse" }));
+    await user.type(form.getByRole("searchbox"), "Slow{Enter}");
+    await waitFor(() => expect(signal).toBeDefined());
+    await user.clear(company);
+    await user.type(company, "Clinic B");
+    expect(signal?.aborted).toBe(true);
+    expect(form.getByRole("textbox", { name: "Source warehouse" })).toHaveValue("");
+    expect(form.queryByRole("searchbox")).toBeNull();
+  } finally {
+    await act(async () => finish());
+  }
+  expect(form.queryByRole("button", { name: "Clinic A Warehouse" })).toBeNull();
+});
+
+it("clears a previously entered batch when the exact item or source warehouse changes", async () => {
+  serve(ENABLED_STOCK);
+  renderWithFixtures(<PharmacyMovementsPage />, {
+    role: "PHA", sessionMode: "live", path: ROUTES.pharmacyMovements,
+  });
+  const form = within(await screen.findByRole("region", { name: "โอนย้ายสินค้าระหว่างคลัง" }));
+  const user = userEvent.setup();
+  const item = form.getByLabelText("รหัสสินค้า");
+  const source = form.getByLabelText("คลังต้นทาง");
+  const batch = form.getByLabelText("เลขล็อต");
+  await user.type(item, "ITEM");
+  await user.type(source, "WH-1");
+  await user.type(batch, "BATCH-1");
+  await user.type(item, "-2");
+  expect(batch).toHaveValue("");
+  await user.type(batch, "BATCH-2");
+  await user.type(source, "-2");
+  expect(batch).toHaveValue("");
+});
+
 it("shows an unknown transfer outcome for a malformed success without retrying", async () => {
   const user = userEvent.setup();
   serve(ENABLED_STOCK);

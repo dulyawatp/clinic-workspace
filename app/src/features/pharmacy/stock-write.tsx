@@ -1,6 +1,8 @@
 import { useId, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { useSession } from "../../app/SessionProvider";
 import { Button } from "../../design/components";
+import { useLocale } from "../../i18n/LocaleProvider";
 import { useCapabilities } from "../shell/CapabilityProvider";
 import {
   adjustNativeStock,
@@ -11,6 +13,7 @@ import {
   transferNativeStock,
   type NativeStockWriteError,
 } from "../../transport/native/stock-write";
+import { TransferLookup } from "./TransferLookup";
 
 /**
  * PHA-05 / PHA-06 / ADM-RECONCILE server writes.
@@ -266,8 +269,17 @@ export function ReceiveStockForm({ selectedItemCode, onSaving }: {
 }
 
 export function TransferStockForm() {
-  const { t } = useTranslation();
+  const { authGeneration, status, session } = useSession();
   const { get } = useCapabilities();
+  if (get("write.stock.transfer") !== "enabled") return null;
+  // Native catalogue reads are authorized by Frappe, not by bootstrap write capabilities.
+  const searchEnabled = status === "authenticated" && session?.mode === "live" && session.user.roles[0] === "PHA";
+  return <AuthorizedTransferStockForm key={authGeneration} searchEnabled={searchEnabled} />;
+}
+
+function AuthorizedTransferStockForm({ searchEnabled }: { searchEnabled: boolean }) {
+  const { t } = useTranslation();
+  const { locale } = useLocale();
   const id = useId();
   const [item, setItem] = useState("");
   const [company, setCompany] = useState("");
@@ -280,7 +292,23 @@ export function TransferStockForm() {
   const [stockEntryId, setStockEntryId] = useState("");
   const [error, setError] = useState<string | null>(null);
 
-  if (get("write.stock.transfer") !== "enabled") return null;
+  const companyScope = company.trim();
+  function changeCompany(value: string) {
+    if (companyScope !== value.trim()) {
+      setSource("");
+      setTarget("");
+      setBatch("");
+    }
+    setCompany(value);
+  }
+  function changeItem(value: string) {
+    if (item.trim() !== value.trim()) setBatch("");
+    setItem(value);
+  }
+  function changeSource(value: string) {
+    if (source.trim() !== value.trim()) setBatch("");
+    setSource(value);
+  }
 
   async function submit() {
     if (saving) return;
@@ -318,14 +346,17 @@ export function TransferStockForm() {
       error={error}
       saving={saving}
     >
-      <Field id={`${id}-company`} label={t("stockWrite.company")} value={company} required onChange={setCompany} />
-      <Field
-        id={`${id}-item`}
-        label={t("stockWrite.item")}
-        value={item}
-        required
-        onChange={setItem}
-      />
+      <div className="transfer-field">
+        <Field id={`${id}-company`} label={t("stockWrite.company")} value={company} required onChange={changeCompany} />
+        {searchEnabled && !companyScope && <p className="pc-note">{locale === "th"
+          ? "ระบุบริษัทก่อนค้นหาคลัง หรือกรอกชื่อคลังให้ตรง"
+          : "Enter the company before searching warehouses, or enter the exact warehouse names."}</p>}
+      </div>
+      <div className="transfer-field">
+        <Field id={`${id}-item`} label={t("stockWrite.item")} value={item} required onChange={changeItem} />
+        {searchEnabled && <TransferLookup kind="item" company="" fieldId={`${id}-item`}
+          disabled={saving} onChoose={changeItem} />}
+      </div>
       <Field
         id={`${id}-qty`}
         label={t("stockWrite.qty")}
@@ -334,20 +365,16 @@ export function TransferStockForm() {
         required
         onChange={setQty}
       />
-      <Field
-        id={`${id}-source`}
-        label={t("stockWrite.sourceWarehouse")}
-        value={source}
-        required
-        onChange={setSource}
-      />
-      <Field
-        id={`${id}-target`}
-        label={t("stockWrite.targetWarehouse")}
-        value={target}
-        required
-        onChange={setTarget}
-      />
+      <div className="transfer-field">
+        <Field id={`${id}-source`} label={t("stockWrite.sourceWarehouse")} value={source} required onChange={changeSource} />
+        {searchEnabled && <TransferLookup key={companyScope} kind="source" company={companyScope}
+          fieldId={`${id}-source`} disabled={saving} onChoose={changeSource} />}
+      </div>
+      <div className="transfer-field">
+        <Field id={`${id}-target`} label={t("stockWrite.targetWarehouse")} value={target} required onChange={setTarget} />
+        {searchEnabled && <TransferLookup key={companyScope} kind="target" company={companyScope}
+          fieldId={`${id}-target`} disabled={saving} onChoose={setTarget} />}
+      </div>
       <Field
         id={`${id}-batch`}
         label={t("stockWrite.batch")}

@@ -22,6 +22,10 @@ function isAbort(cause: unknown): boolean {
   return typeof cause === "object" && cause !== null && "name" in cause && cause.name === "AbortError";
 }
 
+function escapeLikeTerm(term: string): string {
+  return term.replace(/[\\%_]/g, "\\$&");
+}
+
 const resources = {
   items: { doctype: "Item", fields: ["name", "item_code", "item_name", "stock_uom", "disabled", "is_stock_item", "has_batch_no"], numbers: ["disabled", "is_stock_item", "has_batch_no"], filters: { is_stock_item: 1 } },
   batches: { doctype: "Batch", fields: ["name", "batch_id", "item", "expiry_date", "disabled"], numbers: ["disabled"], filters: {} },
@@ -81,9 +85,13 @@ export async function readNativeItemReorderLevels(itemCode: string, signal?: Abo
 
 export async function readNativeInventory<K extends InventoryResourceKind>(
   kind: K, offset: number, signal?: AbortSignal, itemSearch?: { term: string; exactCode?: boolean },
+  warehouseSearch?: { company: string; term: string },
 ): Promise<{ rows: InventoryRows[K][]; hasMore: boolean }> {
   const resource = resources[kind];
   if (!resource || !Number.isSafeInteger(offset) || offset < 0) throw new InventoryReadError("unavailable");
+  if (warehouseSearch && (!warehouseSearch.company.trim() || !warehouseSearch.term.trim())) {
+    return { rows: [], hasMore: false };
+  }
   const query = new URLSearchParams({
     fields: JSON.stringify(resource.fields),
     filters: JSON.stringify(resource.filters),
@@ -98,6 +106,12 @@ export async function readNativeInventory<K extends InventoryResourceKind>(
       const pattern = `%${term}%`;
       query.set("or_filters", JSON.stringify([["item_code", "like", pattern], ["item_name", "like", pattern]]));
     }
+  }
+  if (kind === "warehouses" && warehouseSearch) {
+    query.set("filters", JSON.stringify([
+      ["company", "=", warehouseSearch.company], ["disabled", "=", 0], ["is_group", "=", 0],
+      ["name", "like", `%${escapeLikeTerm(warehouseSearch.term.trim())}%`],
+    ]));
   }
   let response: Response;
   try {
@@ -126,6 +140,10 @@ export async function readNativeInventory<K extends InventoryResourceKind>(
         throw new InventoryReadError("unavailable");
       }
     }
+    if (kind === "warehouses" && warehouseSearch &&
+        (row.company !== warehouseSearch.company || row.disabled !== 0 || !row.name || row.name !== row.name.trim())) {
+      throw new InventoryReadError("unavailable");
+    }
   }
   return { rows: body.data.slice(0, 25) as InventoryRows[K][], hasMore: body.data.length > 25 };
 }
@@ -135,4 +153,14 @@ export async function searchReceivableItems(term: string, signal: AbortSignal, o
   const rows = page.rows.filter((row) => row.disabled === 0 && row.is_stock_item === 1 &&
     row.item_code.trim() && row.item_code === row.item_code.trim() && row.item_name.trim() && row.stock_uom.trim());
   return { ...page, rows };
+}
+
+export function searchTransferItems(term: string, signal: AbortSignal) {
+  return searchReceivableItems(escapeLikeTerm(term), signal);
+}
+
+export function searchTransferWarehouses(
+  company: string, term: string, signal: AbortSignal,
+): Promise<{ rows: InventoryRows["warehouses"][]; hasMore: boolean }> {
+  return readNativeInventory("warehouses", 0, signal, undefined, { company, term });
 }
