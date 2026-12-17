@@ -747,22 +747,31 @@ class AssignmentGatewayTests(unittest.TestCase):
         self.assertEqual(set(result["afterRoles"]), {"Clinic Cashier", "Clinic Cashier Customer Selector"})
 
     def test_item_reader_preserves_existing_customer_select(self):
+        self.assert_cashier_addition(["Clinic Cashier", "Clinic Cashier Customer Selector"],
+                                     "CAS_ITEM_READER", "Clinic Cashier Item Reader")
+
+    def test_account_selector_adds_no_pharmacy_account_reader(self):
+        self.assert_cashier_addition(
+            ["Clinic Cashier", "Clinic Cashier Customer Selector", "Clinic Cashier Item Reader"],
+            "CAS_ACCOUNT_SELECTOR", "Clinic Cashier Account Selector", include_account_selector=True,
+        )
+
+    def assert_cashier_addition(self, before, key, role, **options):
         definitions = assignment.release_catalog_definition(
             include_creator=True, include_pharmacy=True, include_batch_reader=True,
             include_payment_method_selector=True, include_account_reader=True,
-            include_customer_selector=True, include_item_reader=True,
+            include_customer_selector=True, include_item_reader=True, **options,
         )
         catalog = {key: (value["role"],) for key, value in definitions.items()}
         self.gateway.catalog = catalog
         self.gateway.database_catalog = definitions
         self.gateway.settings["clinic_ui_owner_role_assignment_catalog"] = definitions
-        before = ["Clinic Cashier", "Clinic Cashier Customer Selector"]
         self.gateway.roles = list(before)
-        self.gateway.doc.roles = [RoleRow(role) for role in before]
+        self.gateway.doc.roles = [RoleRow(name) for name in before]
         review_id = self.issue(catalog=catalog, roles=before)
-        result = self.save(review_id, additions=["CAS_ITEM_READER"])
-        self.assertEqual(result["added"], ["Clinic Cashier Item Reader"])
-        self.assertEqual(set(result["afterRoles"]), {*before, "Clinic Cashier Item Reader"})
+        result = self.save(review_id, additions=[key])
+        self.assertEqual(result["added"], [role])
+        self.assertEqual(set(result["afterRoles"]), {*before, role})
 
     def test_issue_binds_reception_scope_and_keeps_full_catalog(self):
         self.opt_in()

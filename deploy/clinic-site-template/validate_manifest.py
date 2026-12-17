@@ -50,6 +50,9 @@ EXPECTED = {
         }},
     },
     "owner_assignment_catalog": {
+        "CAS_ACCOUNT_SELECTOR": {"role": "Clinic Cashier Account Selector", "desk_access": 0,
+                                 "permlevel": 0,
+                                 "permissions": {"Account": {"select": True}}},
         "CAS_CUSTOMER_SELECTOR": {"role": "Clinic Cashier Customer Selector", "desk_access": 0,
                                   "permlevel": 0,
                                   "permissions": {"Customer": {"select": True}}},

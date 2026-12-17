@@ -405,6 +405,42 @@ it("confirms only Cashier Item Reader when the offered Customer Selector is alre
   }]);
 });
 
+it("confirms only Cashier Account Selector when both other offered supplements are already held", async () => {
+  const target = { ...staff[0]!, roles: ["CAS"] };
+  const itemReader = "Clinic Cashier Item Reader";
+  const accountSelector = "Clinic Cashier Account Selector";
+  const roles = ["Clinic Cashier", cashierSelector.role, itemReader];
+  options([
+    cashierSelector,
+    { key: "CAS_ITEM_READER", role: itemReader, label: itemReader },
+    { key: "CAS_ACCOUNT_SELECTOR", role: accountSelector, label: accountSelector },
+  ], undefined, roles);
+  const writes: unknown[] = [];
+  server.use(http.post(`${api}.confirm_role_assignment`, async ({ request }) => {
+    writes.push(await request.json());
+    return HttpResponse.json({ message: {
+      userId: target.userId, afterRoles: [...roles, accountSelector], added: [accountSelector], removed: [], profilePreserved: true,
+    } });
+  }));
+  mount("enabled", [target]);
+  await find("owner-staff-list");
+  openTarget();
+  const box = await screen.findByRole("checkbox", { name: accountSelector });
+  expect(box).not.toBeChecked();
+  expect(screen.getAllByRole("checkbox")).toEqual([box]);
+  expect(get("owner-staff-role-review")).toBeDisabled();
+  fireEvent.click(box);
+  expect(query("owner-staff-role-save")).not.toBeInTheDocument();
+  fireEvent.click(get("owner-staff-role-review"));
+  expect(within(get("owner-staff-role-delta")).getByRole("listitem")).toHaveTextContent(accountSelector);
+  expect(writes).toEqual([]);
+  fireEvent.click(get("owner-staff-role-save"));
+  expect(await find("owner-staff-role-result")).toBeVisible();
+  expect(writes).toEqual([{
+    userId: target.userId, version: "v1", reviewId: "opaque-1", additions: ["CAS_ACCOUNT_SELECTOR"],
+  }]);
+});
+
 it("clears a proposed delta when switching to a different target", async () => {
   options();
   mount("enabled");

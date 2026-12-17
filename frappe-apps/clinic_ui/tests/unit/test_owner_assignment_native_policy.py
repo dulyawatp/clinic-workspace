@@ -402,7 +402,9 @@ class NativeOwnerAssignmentPolicyTests(unittest.TestCase):
             alias = "Clinic Reception Patient Creator"
             self.assertIsNone(self.gateway.owner_assignment_role_choices())
 
-    def _assert_cashier_native_grant(self, *, role, parent, right, drifts, include_item_reader=False):
+    def _assert_cashier_native_grant(
+        self, *, role, parent, right, drifts, include_item_reader=False, include_account_selector=False,
+    ):
         catalog = _pharmacy_release(
             include_batch_reader=True, include_payment_method_selector=True, include_account_reader=True,
         )
@@ -414,6 +416,11 @@ class NativeOwnerAssignmentPolicyTests(unittest.TestCase):
             catalog["CAS_ITEM_READER"] = {
                 "role": "Clinic Cashier Item Reader", "desk_access": 0, "permlevel": 0,
                 "permissions": {"Item": {"read": True}},
+            }
+        if include_account_selector:
+            catalog["CAS_ACCOUNT_SELECTOR"] = {
+                "role": "Clinic Cashier Account Selector", "desk_access": 0, "permlevel": 0,
+                "permissions": {"Account": {"select": True}},
             }
         conf = {
             "clinic_ui_owner_role_assignment_enabled": True,
@@ -450,6 +457,13 @@ class NativeOwnerAssignmentPolicyTests(unittest.TestCase):
         self._assert_cashier_native_grant(
             role="Clinic Cashier Item Reader", parent="Item", right="read", include_item_reader=True,
             drifts=({"select": True}, {"write": True}, {"permlevel": 1}, {"parent": "Item Group"}, {"read": False}),
+        )
+
+    def test_cashier_account_selector_native_grant_requires_account_select_only(self):
+        self._assert_cashier_native_grant(
+            role="Clinic Cashier Account Selector", parent="Account", right="select",
+            include_item_reader=True, include_account_selector=True,
+            drifts=({"read": True}, {"permlevel": 1}, {"parent": "Customer"}, {"select": False}),
         )
 
     def test_locked_reception_target_rejects_mapping_drift(self):

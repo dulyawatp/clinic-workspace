@@ -6,6 +6,7 @@ from collections import Counter
 ROLE = "Clinic Pharmacy Payment Method Selector"
 DOCTYPE = "Mode of Payment"
 ACCOUNT_READER_ROLE = "Clinic Pharmacy Account Reader"
+ACCOUNT_SELECTOR_ROLE = "Clinic Cashier Account Selector"
 CUSTOMER_SELECTOR_ROLE = "Clinic Cashier Customer Selector"
 ITEM_READER_ROLE = "Clinic Cashier Item Reader"
 ROLE_METADATA = {
@@ -84,11 +85,16 @@ def _ready(frappe, doctype, grant_signature, rights, effective):
     return bool(grants)
 
 
-def reconcile(frappe, *, apply=False, account_reader=False, customer_selector=False, item_reader=False):
+def reconcile(
+    frappe, *, apply=False, account_reader=False, customer_selector=False, item_reader=False,
+    account_selector=False,
+):
     """Report or install one Role and grant. Caller commits or rolls back."""
-    if sum(map(bool, (account_reader, customer_selector, item_reader))) > 1:
+    if sum(map(bool, (account_reader, customer_selector, item_reader, account_selector))) > 1:
         raise ValueError("Choose only one role to reconcile")
-    if item_reader:
+    if account_selector:
+        role, doctype, permission = ACCOUNT_SELECTOR_ROLE, "Account", "select"
+    elif item_reader:
         role, doctype, permission = ITEM_READER_ROLE, "Item", "read"
     elif customer_selector:
         role, doctype, permission = CUSTOMER_SELECTOR_ROLE, "Customer", "select"

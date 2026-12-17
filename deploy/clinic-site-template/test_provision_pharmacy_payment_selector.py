@@ -8,6 +8,7 @@ SCRIPT = Path(__file__).with_name("provision_pharmacy_payment_selector.py")
 ROLE = "Clinic Pharmacy Payment Method Selector"
 DOCTYPE = "Mode of Payment"
 ACCOUNT_ROLE = "Clinic Pharmacy Account Reader"
+ACCOUNT_SELECTOR_ROLE = "Clinic Cashier Account Selector"
 CUSTOMER_ROLE = "Clinic Cashier Customer Selector"
 ITEM_ROLE = "Clinic Cashier Item Reader"
 STOCK_ROLES = (
@@ -365,6 +366,56 @@ class PaymentSelectorTests(unittest.TestCase):
         self.frappe.rollback()
         self.assertEqual(self.frappe.clears, ["Item"])
 
+    def test_account_selector_preserves_eighteen_overlay_rows_and_adds_only_select(self):
+        self.frappe.rows["DocPerm"].extend(
+            {"parent": "Account", "role": stock_role, "permlevel": level,
+             "if_owner": level, "read": 1, "select": level, "write": int(index < 4)}
+            for index, stock_role in enumerate(STOCK_ROLES[:8])
+            for level in (0, 1)
+        )
+        reconcile = self.reconcile
+        self.assertEqual(reconcile(self.frappe, account_reader=True, apply=True), {"status": "ready"})
+        self.frappe.rows["Has Role"].append(
+            {"role": ACCOUNT_ROLE, "parenttype": "User", "parentfield": "roles", "parent": "pham@example.test"})
+        self.frappe.commit()
+        self.frappe.clears.clear()
+        before = copy.deepcopy(self.frappe.rows)
+        self.assertEqual(len(before["Custom DocPerm"]), 18)
+        self.assertEqual(before["Custom DocPerm"][-1]["role"], ACCOUNT_ROLE)
+        self.assertEqual(reconcile(self.frappe, account_selector=True), {"status": "pending"})
+        self.assertEqual(self.frappe.rows, before)
+        self.assertEqual(self.frappe.after_commit + self.frappe.after_rollback, [])
+        self.assertEqual(reconcile(self.frappe, account_selector=True, apply=True), {"status": "ready"})
+        self.assertEqual(self.frappe.rows["DocPerm"], before["DocPerm"])
+        self.assertEqual(self.frappe.rows["Custom DocPerm"][:-1], before["Custom DocPerm"])
+        self.assertEqual(self.frappe.rows["Custom DocPerm"][-1], {
+            "parent": "Account", "role": ACCOUNT_SELECTOR_ROLE, "permlevel": 0, "if_owner": 0,
+            "select": 1, "read": 0, "write": 0, "create": 0, "delete": 0,
+            "mask": 0, "export": 0, "share": 0, "account_audit": 0,
+        })
+        self.assertEqual(self.frappe.rows["Role"][:-1], before["Role"])
+        role = self.frappe.rows["Role"][-1]
+        self.assertEqual((role["name"], role["desk_access"], role["disabled"]), (ACCOUNT_SELECTOR_ROLE, 0, 0))
+        self.assertEqual(self.frappe.rows["Has Role"], before["Has Role"])
+        after = copy.deepcopy(self.frappe.rows)
+        self.assertEqual(reconcile(self.frappe, account_selector=True, apply=True), {"status": "ready"})
+        self.assertEqual(reconcile(self.frappe, account_reader=True, apply=True), {"status": "ready"})
+        self.assertEqual(reconcile(self.frappe), {"status": "pending"})
+        self.assertEqual(self.frappe.rows, after)
+        self.frappe.commit()
+        self.assertEqual(self.frappe.clears, ["Account"])
+
+    def test_account_selector_rejects_read_drift_and_profile_membership(self):
+        self.reconcile(self.frappe, account_selector=True, apply=True)
+        self.frappe.rows["Custom DocPerm"][-1]["read"] = 1
+        with self.assertRaises(ValueError):
+            self.reconcile(self.frappe, account_selector=True)
+        self.frappe.rows["Custom DocPerm"][-1]["read"] = 0
+        self.frappe.rows["Has Role"].append(
+            {"role": ACCOUNT_SELECTOR_ROLE, "parenttype": "Role Profile", "parentfield": "roles"})
+        with self.assertRaises(ValueError):
+            self.reconcile(self.frappe, account_selector=True)
+
     def test_rejects_multiple_optional_roles_without_writes(self):
         before = copy.deepcopy(self.frappe.rows)
         for options in (
@@ -372,6 +423,9 @@ class PaymentSelectorTests(unittest.TestCase):
             {"account_reader": True, "item_reader": True},
             {"customer_selector": True, "item_reader": True},
             {"account_reader": True, "customer_selector": True, "item_reader": True},
+            {"account_reader": True, "account_selector": True},
+            {"customer_selector": True, "account_selector": True},
+            {"item_reader": True, "account_selector": True},
         ):
             with self.subTest(options=options):
                 with self.assertRaises(ValueError):

@@ -173,6 +173,8 @@ class OwnerClinicRoleAssignmentTest(unittest.TestCase):
                                               "CAS_CUSTOMER_SELECTOR"},
             reception | reader_supplements | {"PHA_PAYMENT_METHOD_SELECTOR", "PHA_ACCOUNT_READER",
                                               "CAS_CUSTOMER_SELECTOR", "CAS_ITEM_READER"},
+            reception | reader_supplements | {"PHA_PAYMENT_METHOD_SELECTOR", "PHA_ACCOUNT_READER",
+                                              "CAS_CUSTOMER_SELECTOR", "CAS_ITEM_READER", "CAS_ACCOUNT_SELECTOR"},
         ))
         with self.assertRaises(ValueError):
             assignment.release_catalog_definition(include_pharmacy=True)
@@ -496,7 +498,8 @@ class OwnerClinicRoleAssignmentTest(unittest.TestCase):
         self.assertEqual(assignment.CASHIER_ITEM_READER_RELEASE_KEYS, set(catalog))
         self.assertEqual(assignment.CASHIER_ITEM_READER_SUPPLEMENT_KEYS, {"CAS_CUSTOMER_SELECTOR", key})
         self.assertEqual(assignment.CASHIER_SUPPLEMENT_KEY_SETS,
-                         ({"CAS_CUSTOMER_SELECTOR"}, {"CAS_CUSTOMER_SELECTOR", key}))
+                         ({"CAS_CUSTOMER_SELECTOR"}, {"CAS_CUSTOMER_SELECTOR", key},
+                          {"CAS_CUSTOMER_SELECTOR", key, "CAS_ACCOUNT_SELECTOR"}))
         self.assertTrue(assignment.release_catalog_matches(catalog))
         self.assertTrue(assignment.release_catalog_matches(prior))
         for other in prior:
@@ -552,6 +555,85 @@ class OwnerClinicRoleAssignmentTest(unittest.TestCase):
 
     def test_cashier_item_reader_cannot_establish_a_workspace_role(self):
         role = "Clinic Cashier Item Reader"
+        self.assertTrue(policy.is_supplemental_only_role(f" {role.lower()} "))
+        view = policy.SessionView("session", "cashier@example.test", "Cashier", True, (role,))
+        self.assertIsNone(policy.resolve_role(view, {"CAS": (role,)}))
+
+    def test_cashier_account_selector_release_is_exact_and_requires_item_reader(self):
+        flags = dict(include_creator=True, include_pharmacy=True, include_batch_reader=True,
+                     include_payment_method_selector=True, include_account_reader=True,
+                     include_customer_selector=True)
+        with self.assertRaisesRegex(ValueError, "Item Reader"):
+            assignment.release_catalog_definition(include_account_selector=True, **flags)
+        prior = assignment.release_catalog_definition(include_item_reader=True, **flags)
+        key = "CAS_ACCOUNT_SELECTOR"
+        selector = {"role": "Clinic Cashier Account Selector", "desk_access": 0, "permlevel": 0,
+                    "permissions": {"Account": {"select": True}}}
+        catalog = dict(prior, **{key: selector})
+        self.assertEqual(assignment.release_catalog_definition(
+            include_item_reader=True, include_account_selector=True, **flags,
+        ), catalog)
+        self.assertEqual(assignment.CASHIER_ACCOUNT_SELECTOR_RELEASE_KEYS, set(catalog))
+        self.assertEqual(assignment.CASHIER_ACCOUNT_SELECTOR_SUPPLEMENT_KEYS,
+                         {"CAS_CUSTOMER_SELECTOR", "CAS_ITEM_READER", key})
+        self.assertTrue(assignment.release_catalog_matches(catalog))
+        self.assertTrue(assignment.release_catalog_matches(prior))
+        for other in prior:
+            with self.subTest(missing=other):
+                self.assertFalse(assignment.release_catalog_matches({
+                    k: definition for k, definition in catalog.items() if k != other
+                }))
+        for field, value in (
+            ("desk_access", 1), ("permlevel", 1),
+            ("permissions", {"Account": {"select": 1}}),
+            ("permissions", {"Account": {"read": True, "select": True}}),
+            ("permissions", {"Customer": {"select": True}}),
+        ):
+            with self.subTest(field=field, value=value):
+                self.assertFalse(assignment.release_catalog_matches(dict(
+                    catalog, **{key: dict(selector, **{field: value})},
+                )))
+
+    def test_cashier_account_selector_targets_allow_each_supplement_independently(self):
+        prior = assignment.release_catalog_definition(
+            include_creator=True, include_pharmacy=True, include_batch_reader=True,
+            include_payment_method_selector=True, include_account_reader=True,
+            include_customer_selector=True, include_item_reader=True,
+        )
+        cashier, account = "Clinic Cashier", "Clinic Cashier Account Selector"
+        catalog = dict(prior, CAS_ACCOUNT_SELECTOR={
+            "role": account, "desk_access": 0, "permlevel": 0, "permissions": {"Account": {"select": True}},
+        })
+        prior_cashier = {"CAS_CUSTOMER_SELECTOR", "CAS_ITEM_READER"}
+        all_cashier = prior_cashier | {"CAS_ACCOUNT_SELECTOR"}
+        roles = ("Clinic Cashier Customer Selector", "Clinic Cashier Item Reader", account)
+        pharmacy = {"PHA_BATCH_CREATOR", "PHA_PURCHASING", "PHA_BATCH_READER",
+                    "PHA_PAYMENT_METHOD_SELECTOR", "PHA_ACCOUNT_READER"}
+        all_pharmacy = tuple(prior[key]["role"] for key in sorted(pharmacy))
+        for release in (catalog, {k: (definition["role"],) for k, definition in catalog.items()}):
+            for length in range(len(roles) + 1):
+                for supplements in combinations(roles, length):
+                    with self.subTest(supplements=supplements):
+                        self.assertEqual(assignment.assignment_allowed_keys((cashier, *supplements), release),
+                                         all_cashier)
+            for target, expected in (
+                (("Stock Manager", *all_pharmacy), pharmacy),
+                (("Healthcare Administrator",), {"REC_PATIENT_READER", "REC_PATIENT_CREATOR"}),
+                (("Physician",), {"CLINICAL_MASTER_MAINTAINER", "REC_PATIENT_READER"}),
+                ((account,), set()),
+                ((cashier.lower(), account), set()),
+                ((cashier, account.lower()), set()),
+                ((cashier, account, account), set()),
+                ((cashier, account, "Stock Manager"), set()),
+                (("Stock Manager", account), set()),
+            ):
+                with self.subTest(target=target):
+                    self.assertEqual(assignment.assignment_allowed_keys(target, release), expected)
+        self.assertEqual(assignment.assignment_allowed_keys((cashier, account), prior), set())
+        self.assertEqual(assignment.assignment_allowed_keys((cashier,), prior), prior_cashier)
+
+    def test_cashier_account_selector_cannot_establish_a_workspace_role(self):
+        role = "Clinic Cashier Account Selector"
         self.assertTrue(policy.is_supplemental_only_role(f" {role.lower()} "))
         view = policy.SessionView("session", "cashier@example.test", "Cashier", True, (role,))
         self.assertIsNone(policy.resolve_role(view, {"CAS": (role,)}))
