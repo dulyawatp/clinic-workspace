@@ -1,5 +1,6 @@
 import "@testing-library/jest-dom/vitest";
 import { cleanup } from "@testing-library/react";
+import { Agent, getGlobalDispatcher, setGlobalDispatcher } from "undici";
 import { afterAll, afterEach, beforeAll } from "vitest";
 import { LOCALE_KEY } from "../i18n/locale-storage";
 import { resetFixtureHandlers, server } from "./msw/server";
@@ -51,7 +52,13 @@ const DEFAULT_VIEWPORT = 1024;
 
 installViewport(DEFAULT_VIEWPORT);
 
+// Do not reuse mock HTTP connections across aborted requests or handler resets.
+// Keep native fetch and MSW's unhandled-request checks in the request path.
+const previousDispatcher = getGlobalDispatcher();
+const testDispatcher = new Agent({ pipelining: 0 });
+
 beforeAll(() => {
+  setGlobalDispatcher(testDispatcher);
   server.listen({ onUnhandledFrame: guardUnhandledFrame });
 });
 
@@ -65,6 +72,11 @@ afterEach(() => {
   if (typeof localStorage !== "undefined") localStorage.removeItem(LOCALE_KEY);
 });
 
-afterAll(() => {
-  server.close();
+afterAll(async () => {
+  try {
+    await testDispatcher.destroy();
+  } finally {
+    setGlobalDispatcher(previousDispatcher);
+    server.close();
+  }
 });
