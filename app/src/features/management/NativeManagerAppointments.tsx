@@ -15,7 +15,8 @@ import {
   managerAppointmentStatuses,
   readNativeManagerAppointments,
 } from "../../transport/native/manager-appointments";
-import { Buckets, FilterBar, FilterField } from "../operations/ops-ui";
+import { FilterBar, FilterField } from "../operations/ops-ui";
+import "./native-manager-appointments.css";
 
 type ResolvedPeriod = { query: string; anchor: string };
 
@@ -186,6 +187,8 @@ function AppointmentResults({ detail, filters, query, onResolved }: {
   const { report } = current;
   const { rows, offset, limit, filtered_total: filtered, total } = report;
   const anchor = request.anchor ?? report.start;
+  const reportLink = (selectedStatus?: ManagerAppointmentStatus) =>
+    `${ROUTES.managementReports}?${managerAppointmentQuery({ period, anchor, status: selectedStatus })}`;
   const number = new Intl.NumberFormat(locale).format;
   const summary = status
     ? t("managerAppointments.filteredCount", { shown: number(filtered), total: number(total) })
@@ -218,16 +221,27 @@ function AppointmentResults({ detail, filters, query, onResolved }: {
       {total > 0 && (
         <div>
           <p className="pc-note">{t("managerAppointments.breakdown")}</p>
-          <Buckets label={t("managerAppointments.breakdown")} entries={report.status_counts.map((entry) => ({
-            key: entry.status,
-            label: t(`managerAppointments.status.${entry.status}`),
-            value: entry.count,
-          }))} />
+          <div
+            className={detail ? "ops-buckets" : "ops-buckets manager-appointment-buckets"}
+            role="group"
+            aria-label={t("managerAppointments.breakdown")}
+          >
+            {report.status_counts.map(({ status: bucketStatus, count }) => {
+              const label = t(`managerAppointments.status.${bucketStatus}`);
+              return !detail && bucketStatus !== "Other" && count > 0 ? (
+                <Link key={bucketStatus} to={reportLink(bucketStatus)}>
+                  <span>{label}</span>{" "}<strong>{number(count)}</strong>
+                </Link>
+              ) : (
+                <span key={bucketStatus}>{label}<strong>{number(count)}</strong></span>
+              );
+            })}
+          </div>
         </div>
       )}
       {!detail ? (
         <div>
-          <Link className="pc-button pc-button--secondary" to={`${ROUTES.managementReports}?${managerAppointmentQuery({ ...filters, anchor })}`}>
+          <Link className="pc-button pc-button--secondary" to={reportLink(status)}>
             {t("managerAppointments.drilldown")}
           </Link>
         </div>

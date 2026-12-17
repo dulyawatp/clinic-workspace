@@ -1,0 +1,35 @@
+.ops-buckets.manager-appointment-buckets {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 8rem), 1fr));
+}
+
+.manager-appointment-buckets > :is(a, span) {
+  min-width: 0;
+  padding: var(--pc-sp-2) var(--pc-sp-3);
+  border: 1px solid transparent;
+  border-radius: var(--pc-radius-m);
+  overflow-wrap: anywhere;
+}
+
+.manager-appointment-buckets > a {
+  border-color: var(--pc-border);
+  background: var(--pc-bg);
+  text-decoration: none;
+}
+
+.manager-appointment-buckets > a span {
+  color: var(--pc-primary);
+  text-decoration: underline;
+  text-underline-offset: 0.18em;
+}
+
+.manager-appointment-buckets > a:hover,
+.manager-appointment-buckets > a:active {
+  border-color: var(--pc-primary);
+  background: var(--pc-primary-wash);
+}
+
+.manager-appointment-buckets > a:focus-visible {
+  outline: 2px solid var(--pc-primary);
+  outline-offset: 2px;
+}
