@@ -289,6 +289,73 @@ class PoReceiptTest(unittest.TestCase):
         doc["items"][0].update(qty=remaining, stock_qty=remaining, received_qty=remaining)
         return doc
 
+    def test_mapped_received_zero_placeholder_allowed_but_persisted_zero_and_bad_types_rejected(self):
+        def with_received(value, quantity=5):
+            doc = self.new_mapped()
+            doc["items"][0].update(
+                qty=quantity, stock_qty=quantity, received_qty=value,
+            )
+            return doc
+
+        self.poi["received_qty"] = 0
+        with patch.object(
+            runtime_po, "map_receipt",
+            side_effect=lambda f, o, l: with_received(0.0),
+        ):
+            preview = po_receipts.preview(self.gateway, dict(BASE), "token")
+        self.assertEqual(preview["qty"], 5.0)
+
+        self.matching = []
+        with patch.object(
+            runtime_po, "map_receipt",
+            side_effect=lambda f, o, l: with_received(0),
+        ):
+            po_receipts.save_draft_from_order(self.gateway, dict(SAVE_INPUT), "token")
+        self.assertEqual(
+            self.insert_calls[-1]["items"][0]["received_qty"], 3,
+        )
+
+        self.poi["qty"] = 1
+        for bad in (True, False, "0", "1", 4, 0.5):
+            with self.subTest(bad=bad):
+                with patch.object(
+                    runtime_po, "map_receipt",
+                    side_effect=lambda f, o, l, bad=bad: with_received(bad, quantity=1),
+                ):
+                    with self.assertRaises(Invalid):
+                        po_receipts.preview(self.gateway, dict(BASE), "token")
+        self.poi["qty"] = 5
+
+        for value in (0, 0.0, 4):
+            with self.subTest(persisted=value):
+                doc = self.saved_doc()
+                doc["items"][0]["received_qty"] = value
+                self.matching = ["PR-1"]
+                with self.assertRaises(Invalid):
+                    po_receipts.status(
+                        self.gateway, {**BASE, "supplier_delivery_note": "DN-1"}, "token",
+                    )
+                with self.assertRaises(Invalid):
+                    po_receipts.submit_order_receipt(
+                        self.gateway, dict(SUBMIT_INPUT), "token",
+                    )
+        self.assertEqual(len(self.post_calls), 0)
+
+    def test_tiny_positive_quantity_with_zero_received_or_stock_is_rejected_exactly(self):
+        for status in (0, 1):
+            for field in ("received_qty", "stock_qty"):
+                with self.subTest(docstatus=status, field=field):
+                    doc = self.saved_doc()
+                    doc["docstatus"] = status
+                    line = doc["items"][0]
+                    line.update(qty=1e-10, stock_qty=1e-10, received_qty=1e-10)
+                    self.matching = ["PR-1"]
+                    query = {**BASE, "supplier_delivery_note": "DN-1"}
+                    self.assertEqual(po_receipts.status(self.gateway, query, "token")["qty"], 1e-10)
+                    line[field] = 0
+                    with self.assertRaises(Invalid):
+                        po_receipts.status(self.gateway, query, "token")
+
     def test_preview_requires_enrolled_current_actor_csrf_flag_and_native_reads(self):
         bad_auth = self.auth_mock
         bad_auth.return_value = None

@@ -370,10 +370,15 @@ def _mapped(gateway, doc, base, remaining, item, po, poi):
     if qty != remaining:
         _invalid(frappe)
     stock_qty = line.get("stock_qty")
-    if stock_qty is not None and not receipts._matches(line.get("qty"), stock_qty):
+    if stock_qty is not None and not (
+        receipts._positive(stock_qty) and stock_qty == line.get("qty")
+    ):
         _invalid(frappe)
     received_qty = line.get("received_qty")
-    if received_qty is not None and not receipts._matches(line.get("qty"), received_qty):
+    if received_qty is not None and not (
+        type(received_qty) in (int, float)
+        and received_qty in (0, line.get("qty"))
+    ):
         _invalid(frappe)
     receipts._require_choice(
         gateway, WAREHOUSE, line.get("warehouse"),
@@ -421,11 +426,14 @@ def _receipt_shape_ok(doc, base, *, posted=False):
         and receipts._text(line.get("uom"))
         and line.get("conversion_factor") in (None, 1)
         and receipts._positive(line.get("qty"))
-        and line.get("received_qty") is not None
-        and receipts._matches(line.get("qty"), line.get("received_qty"))
+        and receipts._positive(line.get("received_qty"))
+        and line.get("received_qty") == line.get("qty")
         and (
             line.get("stock_qty") is None
-            or receipts._matches(line.get("qty"), line.get("stock_qty"))
+            or (
+                receipts._positive(line.get("stock_qty"))
+                and line.get("stock_qty") == line.get("qty")
+            )
         )
         and not draft_batch
     )
