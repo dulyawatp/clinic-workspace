@@ -15,6 +15,8 @@ export interface NativeProcurementDraft {
 export interface PurchaseOrderReceiptSource {
   purchaseOrder: string;
   supplier: string;
+  company?: string;
+  modified?: string;
   items: readonly {
     lineId: string;
     itemCode: string;
@@ -183,6 +185,8 @@ export async function readPurchaseOrderReceiptSource(
   if (!current()) throw new NativeProcurementMappingError("unavailable");
   const document = record(responseBody) ? responseBody.message : undefined;
   const supplier = record(document) ? document.supplier : undefined;
+  const company = record(document) ? document.company : undefined;
+  const modified = record(document) ? document.modified : undefined;
   if (
     !record(document) ||
     document.doctype !== "Purchase Order" ||
@@ -190,6 +194,8 @@ export async function readPurchaseOrderReceiptSource(
     document.docstatus !== 1 ||
     typeof supplier !== "string" ||
     !identity(supplier) ||
+    (company !== undefined && (typeof company !== "string" || !identity(company))) ||
+    (modified !== undefined && (typeof modified !== "string" || !identity(modified))) ||
     !Array.isArray(document.items) ||
     document.items.length === 0
   ) {
@@ -218,7 +224,13 @@ export async function readPurchaseOrderReceiptSource(
     items.push(item);
   }
   if (!current()) throw new NativeProcurementMappingError("unavailable");
-  return { purchaseOrder, supplier, items };
+  return {
+    purchaseOrder,
+    supplier,
+    ...(typeof company === "string" ? { company } : {}),
+    ...(typeof modified === "string" ? { modified } : {}),
+    items,
+  };
 }
 
 export function mapPurchaseReceiptFromOrder(

@@ -98,6 +98,64 @@ describe("native ERPNext procurement mapping", () => {
     expect(init.headers).toMatchObject({ "X-Frappe-CSRF-Token": "csrf" });
   });
 
+  it("carries the optional document company and modified when the purchase order supplies them", async () => {
+    mocks.request.mockResolvedValue(result(200, {
+      doctype: "Purchase Order",
+      name: "PO-1",
+      docstatus: 1,
+      supplier: "SUP-1",
+      company: "CLINIC-A",
+      modified: "2026-12-07 10:00:00",
+      items: [{ name: "ROW-1", item_code: "MED-1" }],
+    }));
+
+    await expect(readPurchaseOrderReceiptSource("PO-1")).resolves.toEqual({
+      purchaseOrder: "PO-1",
+      supplier: "SUP-1",
+      company: "CLINIC-A",
+      modified: "2026-12-07 10:00:00",
+      items: [{ lineId: "ROW-1", itemCode: "MED-1" }],
+    });
+  });
+
+  it("omits company and modified when the purchase order does not provide them", async () => {
+    mocks.request.mockResolvedValue(result(200, {
+      doctype: "Purchase Order",
+      name: "PO-1",
+      docstatus: 1,
+      supplier: "SUP-1",
+      items: [{ name: "ROW-1", item_code: "MED-1" }],
+    }));
+
+    const source = await readPurchaseOrderReceiptSource("PO-1");
+    expect(source).toEqual({
+      purchaseOrder: "PO-1",
+      supplier: "SUP-1",
+      items: [{ lineId: "ROW-1", itemCode: "MED-1" }],
+    });
+    expect(source).not.toHaveProperty("company");
+    expect(source).not.toHaveProperty("modified");
+  });
+
+  it.each([
+    ["blank company", { company: " " }],
+    ["non-string company", { company: 7 }],
+    ["blank modified", { modified: "" }],
+    ["non-string modified", { modified: null }],
+  ])("refuses a purchase order with an invalid optional %s", async (_label, extra) => {
+    mocks.request.mockResolvedValue(result(200, {
+      doctype: "Purchase Order",
+      name: "PO-1",
+      docstatus: 1,
+      supplier: "SUP-1",
+      items: [{ name: "ROW-1", item_code: "MED-1" }],
+      ...extra,
+    }));
+    await expect(readPurchaseOrderReceiptSource("PO-1")).rejects.toBeInstanceOf(
+      NativeProcurementMappingError,
+    );
+  });
+
   it.each([
     ["wrong doctype", { doctype: "Purchase Receipt", name: "PO-1", docstatus: 1, supplier: "SUP-1", items: [] }],
     ["wrong name", { doctype: "Purchase Order", name: "PO-2", docstatus: 1, supplier: "SUP-1", items: [] }],

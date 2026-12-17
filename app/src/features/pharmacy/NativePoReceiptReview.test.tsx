@@ -19,6 +19,16 @@ import { PharmacyReceivePage } from "./PharmacyReceivePage";
 
 vi.mock("../../transport/native/native-procurement-mapping");
 vi.mock("../../transport/native/purchase-permission");
+const { preview, save, status, submit } = vi.hoisted(() => ({
+  preview: vi.fn(), save: vi.fn(), status: vi.fn(), submit: vi.fn(),
+}));
+vi.mock("../../transport/native/po-receipts", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../../transport/native/po-receipts")>(),
+  previewPoReceipt: preview,
+  savePoReceipt: save,
+  readPoReceipt: status,
+  submitPoReceipt: submit,
+}));
 vi.mock("./NativeReceiptWorkspace", () => ({
   NativeReceiptWorkspace: () => <h2>Existing receipt workspace</h2>,
 }));
@@ -40,6 +50,19 @@ const source = {
 };
 const title = "Prepare receipt from purchase order";
 const draft = { doctype: "Purchase Receipt", docstatus: 0 } as const;
+const base = {
+  purchase_order: "PO-1", purchase_order_item: "LINE-2", po_modified: "po-version",
+  company: "Clinic", supplier: "SUP-NATIVE", item_code: "GAUZE",
+};
+const availability = {
+  ...base, name: null, modified: null, supplier_delivery_note: null, docstatus: 0,
+  qty: 1.25, warehouse: "WH-NATIVE", uom: "Box", can_submit: false,
+};
+const saved = {
+  ...availability, name: "PR-1", modified: "draft-version", supplier_delivery_note: "DN-1",
+  qty: 0.5, can_submit: true,
+};
+const receiptInput = { ...base, supplier_delivery_note: "DN-1", qty: 0.5, warehouse: "WH-NATIVE" };
 
 beforeEach(() => {
   vi.stubEnv("VITE_CLINIC_NATIVE", "1");
@@ -76,7 +99,7 @@ function open({
     capabilities: {},
     csrfToken: "native-csrf",
   } })));
-  renderWithFixtures(<><SessionReady /><PharmacyReceivePage /></>, {
+  return renderWithFixtures(<><SessionReady /><PharmacyReceivePage /></>, {
     role,
     sessionMode: "live",
     path: ROUTES.pharmacyReceive + query,
@@ -135,6 +158,165 @@ it("does not call the mapper without an explicit native create allow", async () 
   expect(await panel.findByRole("alert")).toHaveTextContent("Could not confirm permission to prepare a purchase receipt.");
   expect(map).not.toHaveBeenCalled();
   expect(snapshot).not.toHaveBeenCalled();
+});
+
+async function findVersionedSource(user: ReturnType<typeof userEvent.setup>) {
+  const versioned = { ...source, company: "Clinic", modified: "po-version" };
+  read.mockResolvedValue(versioned);
+  preview.mockResolvedValue(availability);
+  save.mockResolvedValue(saved);
+  submit.mockResolvedValue({ ...saved, docstatus: 1, modified: "posted-version", can_submit: false });
+  open();
+  const panel = await findSource(user);
+  await user.selectOptions(panel.getByLabelText("Purchase order line"), "LINE-2");
+  return panel;
+}
+
+async function reviewPartialQuantity(user: ReturnType<typeof userEvent.setup>, panel: ReturnType<typeof within>) {
+  await user.click(panel.getByRole("button", { name: "Prepare review" }));
+  expect(await panel.findByText("WH-NATIVE")).toBeVisible();
+  expect(panel.getByText("1.25")).toBeVisible();
+  expect(panel.getByText("Box")).toBeVisible();
+  await user.type(panel.getByLabelText("Supplier delivery note"), " DN-1 ");
+  await user.type(panel.getByLabelText("Quantity received"), "0.5");
+  await user.click(panel.getByRole("button", { name: "Review draft" }));
+}
+
+it("saves the reviewed partial quantity for exactly the selected line, then posts only after separate confirmation", async () => {
+  const user = userEvent.setup();
+  const panel = await findVersionedSource(user);
+  expect(preview).not.toHaveBeenCalled();
+  expect(panel.queryByRole("button", { name: "Save draft" })).not.toBeInTheDocument();
+  await reviewPartialQuantity(user, panel);
+  expect(preview).toHaveBeenCalledExactlyOnceWith(base, expect.any(AbortSignal));
+  expect(map).not.toHaveBeenCalled();
+  expect(save).not.toHaveBeenCalled();
+  expect(panel.queryByLabelText(/batch/i)).not.toBeInTheDocument();
+  await user.click(panel.getByRole("button", { name: "Save draft" }));
+  expect(await panel.findByRole("status")).toHaveTextContent("Draft saved. Stock has not changed.");
+  expect(save).toHaveBeenCalledExactlyOnceWith(receiptInput);
+  expect(submit).not.toHaveBeenCalled();
+  await user.click(panel.getByRole("button", { name: "Review posting" }));
+  expect(submit).not.toHaveBeenCalled();
+  await user.click(panel.getByRole("button", { name: "Confirm and post receipt" }));
+  expect(await panel.findByRole("status")).toHaveTextContent("Receipt posted. Stock has been updated.");
+  expect(submit).toHaveBeenCalledExactlyOnceWith({ ...receiptInput, name: "PR-1", modified: "draft-version" });
+  expect(panel.queryByRole("button", { name: /save draft|review posting|confirm and post receipt/i })).not.toBeInTheDocument();
+});
+
+it("looks up a delivery note before preview, without creating or posting a receipt", async () => {
+  const user = userEvent.setup();
+  const panel = await findVersionedSource(user);
+  status.mockResolvedValue({ ...saved, can_submit: false });
+  await user.type(panel.getByLabelText("Supplier delivery note"), " DN-1 ");
+  await user.click(panel.getByRole("button", { name: "Check receipt status" }));
+  expect(await panel.findByText("PR-1")).toBeVisible();
+  expect(status).toHaveBeenCalledExactlyOnceWith({ ...base, supplier_delivery_note: "DN-1" }, expect.any(AbortSignal));
+  expect(preview).not.toHaveBeenCalled();
+  expect(save).not.toHaveBeenCalled();
+  expect(submit).not.toHaveBeenCalled();
+  expect(panel.queryByRole("button", { name: "Review posting" })).not.toBeInTheDocument();
+});
+
+it("locks source and dispatch during a save and keeps the same delivery note locked on an unknown result", async () => {
+  const user = userEvent.setup();
+  const panel = await findVersionedSource(user);
+  let fail!: (reason: unknown) => void;
+  save.mockImplementationOnce(() => new Promise((_, reject) => { fail = reject; }));
+  status.mockResolvedValueOnce(null)
+    .mockResolvedValueOnce({ ...saved, qty: 0.75 })
+    .mockResolvedValueOnce({ ...saved, warehouse: "WH-OTHER" })
+    .mockResolvedValueOnce({ ...saved, uom: "Pack" })
+    .mockResolvedValueOnce(saved);
+  await reviewPartialQuantity(user, panel);
+  const saveButton = panel.getByRole("button", { name: "Save draft" });
+  await user.dblClick(saveButton);
+  expect(save).toHaveBeenCalledTimes(1);
+  expect(saveButton).toBeDisabled();
+  expect(panel.getByLabelText("Purchase order number")).toBeDisabled();
+  expect(panel.getByLabelText("Purchase order line")).toBeDisabled();
+  await act(async () => fail(Object.assign(new Error("lost response"), { kind: "uncertain" })));
+  expect(await panel.findByRole("alert")).toHaveTextContent(/check receipt status/i);
+  expect(panel.getByLabelText("Supplier delivery note")).toBeDisabled();
+  for (const _ of ["missing", "quantity mismatch", "warehouse mismatch", "unit mismatch"]) {
+    await user.click(panel.getByRole("button", { name: "Check receipt status" }));
+    expect(await panel.findByRole("alert")).toHaveTextContent(/still unknown/i);
+    expect(panel.getByLabelText("Purchase order line")).toBeDisabled();
+    expect(panel.queryByText("PR-1")).not.toBeInTheDocument();
+  }
+  await user.click(panel.getByRole("button", { name: "Check receipt status" }));
+  expect(await panel.findByText("PR-1")).toBeVisible();
+  expect(save).toHaveBeenCalledTimes(1);
+  expect(submit).not.toHaveBeenCalled();
+});
+
+it("requires the same posted name and reviewed values after an unknown posting result", async () => {
+  const user = userEvent.setup();
+  const panel = await findVersionedSource(user);
+  const posted = { ...saved, docstatus: 1, modified: "posted-version", can_submit: false };
+  status.mockResolvedValueOnce(saved).mockResolvedValueOnce(saved)
+    .mockResolvedValueOnce({ ...posted, name: "PR-2" })
+    .mockResolvedValueOnce({ ...posted, qty: 0.75 })
+    .mockResolvedValueOnce({ ...posted, warehouse: "WH-OTHER" })
+    .mockResolvedValueOnce({ ...posted, uom: "Pack" })
+    .mockResolvedValueOnce(posted);
+  submit.mockRejectedValueOnce(new Error("lost response"));
+  await user.type(panel.getByLabelText("Supplier delivery note"), "DN-1");
+  await user.click(panel.getByRole("button", { name: "Check receipt status" }));
+  await user.click(await panel.findByRole("button", { name: "Review posting" }));
+  await user.click(panel.getByRole("button", { name: "Confirm and post receipt" }));
+  expect(await panel.findByRole("alert")).toHaveTextContent(/result unknown/i);
+  for (const _ of ["draft", "receipt mismatch", "quantity mismatch", "warehouse mismatch", "unit mismatch"]) {
+    await user.click(panel.getByRole("button", { name: "Check receipt status" }));
+    expect(await panel.findByRole("alert")).toHaveTextContent(/still unknown/i);
+    expect(panel.queryByRole("button", { name: "Review posting" })).not.toBeInTheDocument();
+    expect(panel.getByLabelText("Purchase order line")).toBeDisabled();
+  }
+  await user.click(panel.getByRole("button", { name: "Check receipt status" }));
+  expect(await panel.findByRole("status")).toHaveTextContent(/receipt posted/i);
+  expect(submit).toHaveBeenCalledTimes(1);
+});
+
+it("explains why an entered quantity greater than the available quantity cannot be reviewed", async () => {
+  const user = userEvent.setup();
+  const panel = await findVersionedSource(user);
+  await user.click(panel.getByRole("button", { name: "Prepare review" }));
+  const quantity = await panel.findByLabelText("Quantity received");
+  await user.type(panel.getByLabelText("Supplier delivery note"), "DN-1");
+  await user.type(quantity, "1.5");
+  expect(quantity).toHaveAccessibleDescription("Enter a quantity greater than zero and no more than 1.25.");
+  expect(panel.getByRole("button", { name: "Review draft" })).toBeDisabled();
+  expect(save).not.toHaveBeenCalled();
+});
+
+it("does not preview a versioned line without an explicit native create allow", async () => {
+  const user = userEvent.setup();
+  permission.mockResolvedValue(false);
+  const panel = await findVersionedSource(user);
+  await user.click(panel.getByRole("button", { name: "Prepare review" }));
+  expect(await panel.findByRole("alert")).toHaveTextContent(/permission/i);
+  expect(preview).not.toHaveBeenCalled();
+  expect(map).not.toHaveBeenCalled();
+});
+
+it("aborts an in-flight status lookup when its receipt scope unmounts", async () => {
+  const user = userEvent.setup();
+  const versioned = { ...source, company: "Clinic", modified: "po-version" };
+  read.mockResolvedValue(versioned);
+  let finish!: (result: typeof saved) => void;
+  status.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+  const { unmount } = open();
+  const panel = await findSource(user);
+  await user.selectOptions(panel.getByLabelText("Purchase order line"), "LINE-2");
+  await user.type(panel.getByLabelText("Supplier delivery note"), "DN-1");
+  await user.click(panel.getByRole("button", { name: "Check receipt status" }));
+  const signal: AbortSignal = status.mock.calls[0]?.[1];
+  expect(signal.aborted).toBe(false);
+  unmount();
+  expect(signal.aborted).toBe(true);
+  await act(async () => finish(saved));
+  expect(save).not.toHaveBeenCalled();
+  expect(submit).not.toHaveBeenCalled();
 });
 
 it("cancels a superseded exact search and only renders the latest response", async () => {

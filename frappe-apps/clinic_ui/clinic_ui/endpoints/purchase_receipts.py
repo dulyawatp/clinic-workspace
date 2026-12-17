@@ -141,8 +141,13 @@ def _masked_fields(meta, parenttype=None):
 
 
 def _purchase_settings_supported(frappe):
-    if frappe.db.get_single_value("Buying Settings", "po_required", cache=False) == "Yes":
-        return False
+    return (
+        frappe.db.get_single_value("Buying Settings", "po_required", cache=False) != "Yes"
+        and _item_price_safe(frappe)
+    )
+
+
+def _item_price_safe(frappe):
     if frappe.db.get_single_value(
         "Stock Settings", "auto_insert_price_list_rate_if_missing", cache=False,
     ) not in (1, "1"):
