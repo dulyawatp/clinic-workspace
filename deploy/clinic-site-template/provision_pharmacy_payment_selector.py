@@ -9,6 +9,9 @@ ACCOUNT_READER_ROLE = "Clinic Pharmacy Account Reader"
 ACCOUNT_SELECTOR_ROLE = "Clinic Cashier Account Selector"
 CUSTOMER_SELECTOR_ROLE = "Clinic Cashier Customer Selector"
 ITEM_READER_ROLE = "Clinic Cashier Item Reader"
+INVOICE_POSTER_ROLE = "Clinic Cashier Invoice Poster"
+PAYMENT_POSTER_ROLE = "Clinic Cashier Payment Poster"
+POSTING_RIGHTS = ("read", "create", "write", "submit")
 ROLE_METADATA = {
     "is_custom": 1, "disabled": 0, "desk_access": 0,
     "two_factor_auth": 0, "home_page": None, "restrict_to_domain": None,
@@ -87,22 +90,25 @@ def _ready(frappe, doctype, grant_signature, rights, effective):
 
 def reconcile(
     frappe, *, apply=False, account_reader=False, customer_selector=False, item_reader=False,
-    account_selector=False,
+    account_selector=False, invoice_poster=False, payment_poster=False,
 ):
     """Report or install one Role and grant. Caller commits or rolls back."""
-    if sum(map(bool, (account_reader, customer_selector, item_reader, account_selector))) > 1:
+    selected = [
+        (role, doctype, permissions)
+        for enabled, role, doctype, permissions in (
+            (account_reader, ACCOUNT_READER_ROLE, "Account", ("read",)),
+            (customer_selector, CUSTOMER_SELECTOR_ROLE, "Customer", ("select",)),
+            (item_reader, ITEM_READER_ROLE, "Item", ("read",)),
+            (account_selector, ACCOUNT_SELECTOR_ROLE, "Account", ("select",)),
+            (invoice_poster, INVOICE_POSTER_ROLE, "Sales Invoice", POSTING_RIGHTS),
+            (payment_poster, PAYMENT_POSTER_ROLE, "Payment Entry", POSTING_RIGHTS),
+        )
+        if enabled
+    ]
+    if len(selected) > 1:
         raise ValueError("Choose only one role to reconcile")
-    if account_selector:
-        role, doctype, permission = ACCOUNT_SELECTOR_ROLE, "Account", "select"
-    elif item_reader:
-        role, doctype, permission = ITEM_READER_ROLE, "Item", "read"
-    elif customer_selector:
-        role, doctype, permission = CUSTOMER_SELECTOR_ROLE, "Customer", "select"
-    elif account_reader:
-        role, doctype, permission = ACCOUNT_READER_ROLE, "Account", "read"
-    else:
-        role, doctype, permission = ROLE, DOCTYPE, "select"
-    grant = (role, 0, 0, (permission,))
+    role, doctype, permissions = selected[0] if selected else (ROLE, DOCTYPE, ("select",))
+    grant = (role, 0, 0, tuple(sorted(permissions)))
     rights = _rights(frappe, doctype)
     before = _effective(frappe, doctype, rights)
     if _ready(frappe, doctype, grant, rights, before):
@@ -120,7 +126,7 @@ def reconcile(
         "doctype": "Custom DocPerm", "parent": doctype, "role": role,
         "permlevel": 0, "if_owner": 0,
         # Custom DocPerm defaults Read and Export to 1.
-        **{right: int(right == permission) for right in rights},
+        **{right: int(right in permissions) for right in rights},
     }).insert()
     after = _effective(frappe, doctype, rights)
     before[grant] += 1

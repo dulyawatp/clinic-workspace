@@ -403,7 +403,8 @@ class NativeOwnerAssignmentPolicyTests(unittest.TestCase):
             self.assertIsNone(self.gateway.owner_assignment_role_choices())
 
     def _assert_cashier_native_grant(
-        self, *, role, parent, right, drifts, include_item_reader=False, include_account_selector=False,
+        self, *, role, drifts, include_item_reader=False, include_account_selector=False,
+        include_cashier_posting=False,
     ):
         catalog = _pharmacy_release(
             include_batch_reader=True, include_payment_method_selector=True, include_account_reader=True,
@@ -421,6 +422,16 @@ class NativeOwnerAssignmentPolicyTests(unittest.TestCase):
             catalog["CAS_ACCOUNT_SELECTOR"] = {
                 "role": "Clinic Cashier Account Selector", "desk_access": 0, "permlevel": 0,
                 "permissions": {"Account": {"select": True}},
+            }
+        if include_cashier_posting:
+            rights = {"read": True, "create": True, "write": True, "submit": True}
+            catalog["CAS_INVOICE_POSTER"] = {
+                "role": "Clinic Cashier Invoice Poster", "desk_access": 0, "permlevel": 0,
+                "permissions": {"Sales Invoice": rights},
+            }
+            catalog["CAS_PAYMENT_POSTER"] = {
+                "role": "Clinic Cashier Payment Poster", "desk_access": 0, "permlevel": 0,
+                "permissions": {"Payment Entry": rights},
             }
         conf = {
             "clinic_ui_owner_role_assignment_enabled": True,
@@ -442,29 +453,42 @@ class NativeOwnerAssignmentPolicyTests(unittest.TestCase):
             self.assertEqual(self.gateway.owner_assignment_role_choices(), {
                 key: (definition["role"],) for key, definition in catalog.items()
             })
+            row, = grants[role]
             for drift in drifts:
                 with self.subTest(drift=drift):
-                    grants[role] = [{"parent": parent, "role": role, right: True, **drift}]
+                    grants[role] = [dict(row, **drift)]
                     self.assertIsNone(self.gateway.owner_assignment_role_choices())
 
     def test_customer_selector_native_grant_requires_customer_select_only(self):
         self._assert_cashier_native_grant(
-            role="Clinic Cashier Customer Selector", parent="Customer", right="select",
+            role="Clinic Cashier Customer Selector",
             drifts=({"read": True}, {"permlevel": 1}, {"parent": "Supplier"}, {"select": False}),
         )
 
     def test_cashier_item_reader_native_grant_requires_item_read_only(self):
         self._assert_cashier_native_grant(
-            role="Clinic Cashier Item Reader", parent="Item", right="read", include_item_reader=True,
+            role="Clinic Cashier Item Reader", include_item_reader=True,
             drifts=({"select": True}, {"write": True}, {"permlevel": 1}, {"parent": "Item Group"}, {"read": False}),
         )
 
     def test_cashier_account_selector_native_grant_requires_account_select_only(self):
         self._assert_cashier_native_grant(
-            role="Clinic Cashier Account Selector", parent="Account", right="select",
+            role="Clinic Cashier Account Selector",
             include_item_reader=True, include_account_selector=True,
             drifts=({"read": True}, {"permlevel": 1}, {"parent": "Customer"}, {"select": False}),
         )
+
+    def test_cashier_posting_native_grants_require_exact_per_doctype_rights(self):
+        for role, wrong_parent in (
+            ("Clinic Cashier Invoice Poster", "Payment Entry"),
+            ("Clinic Cashier Payment Poster", "Sales Invoice"),
+        ):
+            with self.subTest(role=role):
+                self._assert_cashier_native_grant(
+                    role=role, include_item_reader=True, include_account_selector=True, include_cashier_posting=True,
+                    drifts=({"select": True}, {"permlevel": 1}, {"parent": wrong_parent},
+                            *({right: False} for right in ("read", "create", "write", "submit"))),
+                )
 
     def test_locked_reception_target_rejects_mapping_drift(self):
         role = "Healthcare Administrator"

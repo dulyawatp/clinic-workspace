@@ -61,11 +61,23 @@
       "permlevel": 0,
       "permissions": {"Customer": {"select": true}}
     },
+    "CAS_INVOICE_POSTER": {
+      "role": "Clinic Cashier Invoice Poster",
+      "desk_access": 0,
+      "permlevel": 0,
+      "permissions": {"Sales Invoice": {"read": true, "create": true, "write": true, "submit": true}}
+    },
     "CAS_ITEM_READER": {
       "role": "Clinic Cashier Item Reader",
       "desk_access": 0,
       "permlevel": 0,
       "permissions": {"Item": {"read": true}}
+    },
+    "CAS_PAYMENT_POSTER": {
+      "role": "Clinic Cashier Payment Poster",
+      "desk_access": 0,
+      "permlevel": 0,
+      "permissions": {"Payment Entry": {"read": true, "create": true, "write": true, "submit": true}}
     },
     "PHA_ACCOUNT_READER": {
       "role": "Clinic Pharmacy Account Reader",

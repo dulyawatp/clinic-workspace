@@ -90,6 +90,8 @@ class FakeFrappe:
             "Account": ("select", "read", "write", "share", "account_audit"),
             "Customer": ("select", "read", "write", "share"),
             "Item": ("select", "read", "write", "share", "report"),
+            "Sales Invoice": ("select", "read", "create", "write", "submit", "cancel", "amend"),
+            "Payment Entry": ("select", "read", "create", "write", "submit", "cancel", "amend"),
         }[doctype]
 
     def setup_custom_perms(self, doctype):
@@ -416,19 +418,61 @@ class PaymentSelectorTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.reconcile(self.frappe, account_selector=True)
 
-    def test_rejects_multiple_optional_roles_without_writes(self):
-        before = copy.deepcopy(self.frappe.rows)
-        for options in (
-            {"account_reader": True, "customer_selector": True},
-            {"account_reader": True, "item_reader": True},
-            {"customer_selector": True, "item_reader": True},
-            {"account_reader": True, "customer_selector": True, "item_reader": True},
-            {"account_reader": True, "account_selector": True},
-            {"customer_selector": True, "account_selector": True},
-            {"item_reader": True, "account_selector": True},
-        ):
-            with self.subTest(options=options):
-                with self.assertRaises(ValueError):
-                    self.reconcile(self.frappe, apply=True, **options)
+    def test_cashier_posters_preserve_both_overlays_and_add_only_the_four_posting_rights(self):
+        posters = (
+            ("invoice_poster", "Sales Invoice", "Clinic Cashier Invoice Poster", 5),
+            ("payment_poster", "Payment Entry", "Clinic Cashier Payment Poster", 4),
+        )
+        for _, doctype, _, count in posters:
+            self.frappe.rows["DocPerm"].append(
+                {"parent": doctype, "role": "Stock Role Not In Overlay", "permlevel": 0, "if_owner": 0, "read": 1})
+            self.frappe.rows["Custom DocPerm"].extend(
+                {"name": f"{doctype}-{index}", "parent": doctype, "role": stock_role,
+                 "permlevel": int(index == 0), "if_owner": int(index == 0),
+                 "read": 1, "cancel": int(index == 1), "amend": int(index == 2)}
+                for index, stock_role in enumerate(STOCK_ROLES[:count])
+            )
+        self.frappe.commit()
+        reconcile = self.reconcile
+        for option, doctype, role_name, _ in posters:
+            with self.subTest(option=option):
+                target = {option: True}
+                before = copy.deepcopy(self.frappe.rows)
+                self.assertEqual(reconcile(self.frappe, **target), {"status": "pending"})
                 self.assertEqual(self.frappe.rows, before)
                 self.assertEqual(self.frappe.after_commit + self.frappe.after_rollback, [])
+                self.assertEqual(reconcile(self.frappe, apply=True, **target), {"status": "ready"})
+                self.assertEqual(self.frappe.rows["DocPerm"], before["DocPerm"])
+                self.assertEqual(self.frappe.rows["Custom DocPerm"][:-1], before["Custom DocPerm"])
+                grant = self.frappe.rows["Custom DocPerm"][-1]
+                self.assertEqual(grant, {
+                    "parent": doctype, "role": role_name, "permlevel": 0, "if_owner": 0,
+                    "read": 1, "create": 1, "write": 1, "submit": 1, "select": 0, "delete": 0,
+                    "cancel": 0, "amend": 0, "export": 0, "mask": 0,
+                })
+                self.assertEqual(self.frappe.rows["Role"][:-1], before["Role"])
+                role = self.frappe.rows["Role"][-1]
+                self.assertEqual((role["name"], role["desk_access"], role["disabled"]), (role_name, 0, 0))
+                self.assertEqual(self.frappe.rows["Has Role"], before["Has Role"])
+                after = copy.deepcopy(self.frappe.rows)
+                self.assertEqual(reconcile(self.frappe, **target), {"status": "ready"})
+                self.assertEqual(reconcile(self.frappe, apply=True, **target), {"status": "ready"})
+                self.assertEqual(self.frappe.rows, after)
+                grant["cancel"] = 1
+                with self.assertRaises(ValueError):
+                    reconcile(self.frappe, **target)
+                grant["cancel"] = 0
+                self.frappe.commit()
+        self.assertEqual(self.frappe.clears, ["Sales Invoice", "Payment Entry"])
+
+    def test_rejects_multiple_optional_roles_without_writes(self):
+        before = copy.deepcopy(self.frappe.rows)
+        options = ("account_reader", "customer_selector", "item_reader", "account_selector",
+                   "invoice_poster", "payment_poster")
+        for index, first in enumerate(options):
+            for second in options[index + 1:]:
+                with self.subTest(first=first, second=second):
+                    with self.assertRaises(ValueError):
+                        self.reconcile(self.frappe, apply=True, **{first: True, second: True})
+                    self.assertEqual(self.frappe.rows, before)
+                    self.assertEqual(self.frappe.after_commit + self.frappe.after_rollback, [])

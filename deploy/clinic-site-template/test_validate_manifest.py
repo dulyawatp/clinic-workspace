@@ -102,6 +102,7 @@ class ManifestTests(unittest.TestCase):
         catalog = self.manifest["owner_assignment_catalog"]
         self.assertEqual(set(catalog), {
             "CAS_ACCOUNT_SELECTOR", "CAS_CUSTOMER_SELECTOR", "CAS_ITEM_READER",
+            "CAS_INVOICE_POSTER", "CAS_PAYMENT_POSTER",
             "PHA_ACCOUNT_READER", "PHA_BATCH_CREATOR", "PHA_BATCH_READER",
             "PHA_PAYMENT_METHOD_SELECTOR", "PHA_PURCHASING",
             "CLINICAL_MASTER_MAINTAINER", "REC_PATIENT_READER", "REC_PATIENT_CREATOR",
@@ -231,6 +232,31 @@ class ManifestTests(unittest.TestCase):
         data = copy.deepcopy(self.manifest)
         data["settings"][setting]["intended"]["keys"].append(key)
         self.reject(data)
+
+    def test_cashier_posters_are_inventory_only_and_exact(self):
+        setting = "clinic_ui_owner_role_assignment_catalog"
+        for key, role, doctype in (
+            ("CAS_INVOICE_POSTER", "Clinic Cashier Invoice Poster", "Sales Invoice"),
+            ("CAS_PAYMENT_POSTER", "Clinic Cashier Payment Poster", "Payment Entry"),
+        ):
+            with self.subTest(key=key):
+                self.assertEqual(self.manifest["owner_assignment_catalog"].get(key), {
+                    "role": role, "desk_access": 0, "permlevel": 0,
+                    "permissions": {doctype: {"read": True, "create": True, "write": True, "submit": True}},
+                })
+                for section in ("role_mappings", "supplemental_native_roles"):
+                    self.assertNotIn(role, repr(self.manifest[section]))
+                self.assertNotIn(key, self.manifest["settings"][setting]["intended"]["keys"])
+                for field, value in (("desk_access", 1), ("permlevel", 1), (
+                    "permissions", {doctype: {"read": True, "create": True, "write": True,
+                                              "submit": True, "cancel": True}},
+                ), ("permissions", {doctype: {"read": True, "create": True, "write": True}})):
+                    data = copy.deepcopy(self.manifest)
+                    data["owner_assignment_catalog"][key][field] = value
+                    self.reject(data)
+                data = copy.deepcopy(self.manifest)
+                data["settings"][setting]["intended"]["keys"].append(key)
+                self.reject(data)
 
     def test_assignment_site_wiring_is_explicit_site_bound_and_closed(self):
         settings = self.manifest["settings"]

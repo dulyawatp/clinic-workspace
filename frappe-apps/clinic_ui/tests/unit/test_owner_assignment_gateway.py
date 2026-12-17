@@ -757,6 +757,21 @@ class AssignmentGatewayTests(unittest.TestCase):
         )
 
     def assert_cashier_addition(self, before, key, role, **options):
+        self.assert_cashier_additions(before, {key: role}, **options)
+
+    def test_posting_roles_require_explicit_independent_selection(self):
+        before = ["Clinic Cashier", "Clinic Cashier Customer Selector",
+                  "Clinic Cashier Item Reader", "Clinic Cashier Account Selector"]
+        invoice = {"CAS_INVOICE_POSTER": "Clinic Cashier Invoice Poster"}
+        payment = {"CAS_PAYMENT_POSTER": "Clinic Cashier Payment Poster"}
+        for selected in (invoice, payment, invoice | payment):
+            with self.subTest(selected=selected):
+                self.setUp()
+                self.assert_cashier_additions(
+                    before, selected, include_account_selector=True, include_cashier_posting=True,
+                )
+
+    def assert_cashier_additions(self, before, selected, **options):
         definitions = assignment.release_catalog_definition(
             include_creator=True, include_pharmacy=True, include_batch_reader=True,
             include_payment_method_selector=True, include_account_reader=True,
@@ -769,9 +784,9 @@ class AssignmentGatewayTests(unittest.TestCase):
         self.gateway.roles = list(before)
         self.gateway.doc.roles = [RoleRow(name) for name in before]
         review_id = self.issue(catalog=catalog, roles=before)
-        result = self.save(review_id, additions=[key])
-        self.assertEqual(result["added"], [role])
-        self.assertEqual(set(result["afterRoles"]), {*before, role})
+        result = self.save(review_id, additions=list(selected))
+        self.assertCountEqual(result["added"], selected.values())
+        self.assertCountEqual(result["afterRoles"], [*before, *selected.values()])
 
     def test_issue_binds_reception_scope_and_keeps_full_catalog(self):
         self.opt_in()

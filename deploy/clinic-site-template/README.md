@@ -434,6 +434,16 @@ Account Reader grant without assigning it to Cashiers. Account Select does
 not confer Account Read, ledger access or posting rights. Each Cashier
 supplement is selected independently.
 
+The optional thirteen-key release adds two separate posting roles. Inspect
+each with `reconcile(frappe, invoice_poster=True)` or
+`reconcile(frappe, payment_poster=True)`. Add `apply=True` to provision the
+selected role, not its membership. Preserve all existing permission rows
+including Pharmacy Purchasing. In the Owner editor, select only the roles
+intended for the target user and verify the additions before confirming.
+These are native DocType permissions: they do not restrict invoices to a
+particular appointment or Payment Entries to Customer Receive. They do not
+grant cancel, amend, delete, export, share, or ledger access.
+
 The site setting and private
 read-only release marker must contain the same complete definitions, never
 just role names. Unknown rights, inaccessible metadata or grant drift in
@@ -468,6 +478,8 @@ DocPerms. The catalog does not authorize any site write by itself.
 | `CAS_CUSTOMER_SELECTOR` | `Clinic Cashier Customer Selector` | Optional, Desk off, unconditional Customer Select only at level 0. |
 | `CAS_ITEM_READER` | `Clinic Cashier Item Reader` | Optional, Desk off, unconditional Item Read only at level 0. |
 | `CAS_ACCOUNT_SELECTOR` | `Clinic Cashier Account Selector` | Optional, Desk off, unconditional Account Select only at level 0. |
+| `CAS_INVOICE_POSTER` | `Clinic Cashier Invoice Poster` | Optional, Desk off, Sales Invoice Read/Create/Write/Submit only at level 0. |
+| `CAS_PAYMENT_POSTER` | `Clinic Cashier Payment Poster` | Optional, Desk off, Payment Entry Read/Create/Write/Submit only at level 0. |
 | `PHA_BATCH_CREATOR` | `Clinic Pharmacy Batch Creator` | Site-specific only when enabled, desk access is off, and its complete grant is exactly Batch Create at level 0. |
 | `PHA_PURCHASING` | `Clinic Pharmacy Purchasing` | Site-specific only when enabled, desk access is off, and its complete grant is exactly Read/Create/Write/Submit on Purchase Order, Purchase Invoice, and Payment Entry at level 0. |
 | `CLINICAL_MASTER_MAINTAINER` | `Clinic Clinical Master Maintainer` | Site-specific only when the native definition matches the exact supplemental matrix above; no workspace. |

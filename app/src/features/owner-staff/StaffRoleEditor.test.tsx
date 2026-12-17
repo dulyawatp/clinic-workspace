@@ -441,6 +441,52 @@ it("confirms only Cashier Account Selector when both other offered supplements a
   }]);
 });
 
+const invoicePoster = { key: "CAS_INVOICE_POSTER", role: "Clinic Cashier Invoice Poster" };
+const paymentPoster = { key: "CAS_PAYMENT_POSTER", role: "Clinic Cashier Payment Poster" };
+
+it.each([
+  { name: "Invoice only", selected: [invoicePoster] },
+  { name: "Payment only", selected: [paymentPoster] },
+  { name: "both", selected: [invoicePoster, paymentPoster] },
+])("confirms only the selected Cashier posting grants ($name)", async ({ selected }) => {
+  const target = { ...staff[0]!, roles: ["CAS"] };
+  const held = [
+    cashierSelector,
+    { key: "CAS_ITEM_READER", role: "Clinic Cashier Item Reader" },
+    { key: "CAS_ACCOUNT_SELECTOR", role: "Clinic Cashier Account Selector" },
+  ];
+  const roles = ["Clinic Cashier", ...held.map(({ role }) => role)];
+  options([...held, invoicePoster, paymentPoster].map((entry) => ({ ...entry, label: entry.role })), undefined, roles);
+  const added = selected.map(({ role }) => role);
+  const writes: unknown[] = [];
+  server.use(http.post(`${api}.confirm_role_assignment`, async ({ request }) => {
+    writes.push(await request.json());
+    return HttpResponse.json({ message: {
+      userId: target.userId, afterRoles: [...roles, ...added], added, removed: [], profilePreserved: true,
+    } });
+  }));
+  mount("enabled", [target]);
+  await find("owner-staff-list");
+  openTarget();
+  const invoice = await screen.findByRole("checkbox", { name: invoicePoster.role });
+  const payment = screen.getByRole("checkbox", { name: paymentPoster.role });
+  expect(invoice).not.toBeChecked();
+  expect(payment).not.toBeChecked();
+  expect(screen.getAllByRole("checkbox")).toHaveLength(2);
+  expect(get("owner-staff-role-review")).toBeDisabled();
+  for (const entry of selected) fireEvent.click(screen.getByRole("checkbox", { name: entry.role }));
+  expect(query("owner-staff-role-save")).not.toBeInTheDocument();
+  fireEvent.click(get("owner-staff-role-review"));
+  const delta = within(get("owner-staff-role-delta"));
+  expect(delta.getAllByRole("listitem").map((item) => item.textContent)).toEqual(added);
+  expect(writes).toEqual([]);
+  fireEvent.click(get("owner-staff-role-save"));
+  expect(await find("owner-staff-role-result")).toBeVisible();
+  expect(writes).toEqual([{
+    userId: target.userId, version: "v1", reviewId: "opaque-1", additions: selected.map(({ key }) => key),
+  }]);
+});
+
 it("clears a proposed delta when switching to a different target", async () => {
   options();
   mount("enabled");

@@ -8,7 +8,8 @@ from clinic_ui.core.patient_registration_roles import (
     ORDINARY_RECEPTION_READER_ROLE,
 )
 from clinic_ui.core.policy import (
-    CASHIER_ACCOUNT_SELECTOR_ROLE, CASHIER_CUSTOMER_SELECTOR_ROLE, CASHIER_ITEM_READER_ROLE,
+    CASHIER_ACCOUNT_SELECTOR_ROLE, CASHIER_CUSTOMER_SELECTOR_ROLE, CASHIER_INVOICE_POSTER_ROLE,
+    CASHIER_ITEM_READER_ROLE, CASHIER_PAYMENT_POSTER_ROLE,
     PHARMACY_ACCOUNT_READER_ROLE,
     PHARMACY_BATCH_CREATOR_ROLE, PHARMACY_BATCH_READER_ROLE, PHARMACY_PURCHASING_ROLE,
     PHARMACY_PAYMENT_METHOD_SELECTOR_ROLE,
@@ -37,11 +38,23 @@ REVIEWED_CATALOG = {
         "permlevel": 0,
         "permissions": {"Customer": {"select"}},
     },
+    "CAS_INVOICE_POSTER": {
+        "role": CASHIER_INVOICE_POSTER_ROLE,
+        "desk_access": 0,
+        "permlevel": 0,
+        "permissions": {"Sales Invoice": {"read", "create", "write", "submit"}},
+    },
     "CAS_ITEM_READER": {
         "role": CASHIER_ITEM_READER_ROLE,
         "desk_access": 0,
         "permlevel": 0,
         "permissions": {"Item": {"read"}},
+    },
+    "CAS_PAYMENT_POSTER": {
+        "role": CASHIER_PAYMENT_POSTER_ROLE,
+        "desk_access": 0,
+        "permlevel": 0,
+        "permissions": {"Payment Entry": {"read", "create", "write", "submit"}},
     },
     "PHA_ACCOUNT_READER": {
         "role": PHARMACY_ACCOUNT_READER_ROLE,
@@ -129,13 +142,16 @@ CASHIER_ITEM_READER_SUPPLEMENT_KEYS = CASHIER_SELECTOR_SUPPLEMENT_KEYS | {"CAS_I
 CASHIER_ITEM_READER_RELEASE_KEYS = CASHIER_SELECTOR_RELEASE_KEYS | CASHIER_ITEM_READER_SUPPLEMENT_KEYS
 CASHIER_ACCOUNT_SELECTOR_SUPPLEMENT_KEYS = CASHIER_ITEM_READER_SUPPLEMENT_KEYS | {"CAS_ACCOUNT_SELECTOR"}
 CASHIER_ACCOUNT_SELECTOR_RELEASE_KEYS = CASHIER_ITEM_READER_RELEASE_KEYS | CASHIER_ACCOUNT_SELECTOR_SUPPLEMENT_KEYS
+CASHIER_POSTING_SUPPLEMENT_KEYS = CASHIER_ACCOUNT_SELECTOR_SUPPLEMENT_KEYS | {"CAS_INVOICE_POSTER", "CAS_PAYMENT_POSTER"}
+CASHIER_POSTING_RELEASE_KEYS = CASHIER_ACCOUNT_SELECTOR_RELEASE_KEYS | CASHIER_POSTING_SUPPLEMENT_KEYS
 CASHIER_SUPPLEMENT_KEY_SETS = (
     CASHIER_SELECTOR_SUPPLEMENT_KEYS, CASHIER_ITEM_READER_SUPPLEMENT_KEYS, CASHIER_ACCOUNT_SELECTOR_SUPPLEMENT_KEYS,
+    CASHIER_POSTING_SUPPLEMENT_KEYS,
 )
 PHARMACY_RELEASE_KEY_SETS = (
     PHARMACY_RELEASE_KEYS, PHARMACY_READER_RELEASE_KEYS, PHARMACY_SELECTOR_RELEASE_KEYS,
     PHARMACY_ACCOUNT_READER_RELEASE_KEYS, CASHIER_SELECTOR_RELEASE_KEYS, CASHIER_ITEM_READER_RELEASE_KEYS,
-    CASHIER_ACCOUNT_SELECTOR_RELEASE_KEYS,
+    CASHIER_ACCOUNT_SELECTOR_RELEASE_KEYS, CASHIER_POSTING_RELEASE_KEYS,
 )
 PHARMACY_SUPPLEMENT_KEY_SETS = (
     PHARMACY_SUPPLEMENT_KEYS, PHARMACY_READER_SUPPLEMENT_KEYS, PHARMACY_SELECTOR_SUPPLEMENT_KEYS,
@@ -146,7 +162,7 @@ RELEASE_KEY_SETS = (
 )
 _CLINIC_CASHIER = "Clinic Cashier"
 _CASHIER_SUPPLEMENT_NAMES = frozenset(
-    REVIEWED_CATALOG[key]["role"].casefold() for key in CASHIER_ACCOUNT_SELECTOR_SUPPLEMENT_KEYS
+    REVIEWED_CATALOG[key]["role"].casefold() for key in CASHIER_POSTING_SUPPLEMENT_KEYS
 )
 _CASHIER_TARGET_NAMES = _CASHIER_SUPPLEMENT_NAMES | {_CLINIC_CASHIER.casefold()}
 _HEALTHCARE_ADMINISTRATOR = "Healthcare Administrator"
@@ -259,8 +275,11 @@ def release_catalog_definition(
     *, include_creator=False, include_pharmacy=False, include_batch_reader=False,
     include_payment_method_selector=False, include_account_reader=False,
     include_customer_selector=False, include_item_reader=False, include_account_selector=False,
+    include_cashier_posting=False,
 ):
     """Exact JSON definitions for the keys verified for Owner assignment."""
+    if include_cashier_posting and not include_account_selector:
+        raise ValueError("Cashier Posting release requires the Account Selector release")
     if include_account_selector and not include_item_reader:
         raise ValueError("Cashier Account Selector release requires the Item Reader release")
     if include_item_reader and not include_customer_selector:
@@ -277,7 +296,9 @@ def release_catalog_definition(
         raise ValueError("Batch Reader release requires the reception creator and pharmacy")
     if include_pharmacy and not include_creator:
         raise ValueError("Pharmacy release requires the reception creator")
-    if include_account_selector:
+    if include_cashier_posting:
+        keys = CASHIER_POSTING_RELEASE_KEYS
+    elif include_account_selector:
         keys = CASHIER_ACCOUNT_SELECTOR_RELEASE_KEYS
     elif include_item_reader:
         keys = CASHIER_ITEM_READER_RELEASE_KEYS
@@ -318,7 +339,8 @@ def release_catalog_matches(catalog):
                 include_account_reader="PHA_ACCOUNT_READER" in keys,
                 include_customer_selector="CAS_CUSTOMER_SELECTOR" in keys,
                 include_item_reader="CAS_ITEM_READER" in keys,
-                include_account_selector=keys == CASHIER_ACCOUNT_SELECTOR_RELEASE_KEYS,
+                include_account_selector="CAS_ACCOUNT_SELECTOR" in keys,
+                include_cashier_posting=keys == CASHIER_POSTING_RELEASE_KEYS,
             ),
             sort_keys=True,
         )
@@ -424,7 +446,7 @@ def assignment_allowed_keys(roles, catalog):
     if not isinstance(catalog, Mapping) or not _valid_target_roles(roles):
         return frozenset()
     keys = set(catalog)
-    cashier_keys = CASHIER_ACCOUNT_SELECTOR_SUPPLEMENT_KEYS.intersection(keys)
+    cashier_keys = CASHIER_POSTING_SUPPLEMENT_KEYS.intersection(keys)
     if keys in RELEASE_KEY_SETS and cashier_keys and any(
         role.casefold() in _CASHIER_TARGET_NAMES for role in roles
     ):
