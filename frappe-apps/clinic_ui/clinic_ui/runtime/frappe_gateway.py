@@ -1924,6 +1924,24 @@ class Gateway(OwnerAssignmentGatewayMixin):
         """Unavailable: native item details can write Item Price before save."""
         return None
 
+    def new_cashier_estimate(self, *, company, patient, customer, today, price_list, lines):
+        """In-memory selling-price calculation only, not an invoice creation path."""
+        if not self._fields_readable(self.frappe.get_meta("Sales Invoice"), ("currency", "items", "grand_total")):
+            return None
+        if not self._fields_readable(
+            self.frappe.get_meta("Sales Invoice Item"), ("qty", "rate", "amount"), parenttype="Sales Invoice"
+        ):
+            return None
+        doc = self.frappe.new_doc("Sales Invoice")
+        doc.update({
+            "company": company, "patient": patient, "customer": customer, "posting_date": today,
+            "selling_price_list": price_list, "currency": "THB", "price_list_currency": "THB",
+            "conversion_rate": 1, "plc_conversion_rate": 1, "items": lines, "taxes": [],
+            "advances": [], "payments": [],
+        })
+        doc.check_permission("read")
+        return doc
+
     @property
     def frappe(self):
         if self._frappe is None:

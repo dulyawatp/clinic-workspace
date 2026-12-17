@@ -16,13 +16,14 @@ const number = z.string().refine(isHandoffAppointmentNumber);
 const catalogueLabel = z.string().refine((value) =>
   isHandoffIdentifier(value, 80) && value.split(/\s+/).length <= 8 &&
   /^[\p{L}\p{N} &()/.,-]+$/u.test(value));
-const row = z.strictObject({
+const rowFields = {
   kind: z.enum(["consultation", "lab"]),
   service_display: catalogueLabel.nullable(),
   quantity: z.literal(1).nullable(),
   billing_status_at_snapshot: z.enum(["Pending", "Partly Invoiced", "Invoiced"]).nullable(),
   state: z.enum(["snapshot", "unknown"]),
-}).refine((value) => value.state === "unknown" ||
+};
+const row = z.strictObject(rowFields).refine((value) => value.state === "unknown" ||
   (value.service_display !== null && value.quantity !== null && value.billing_status_at_snapshot !== null));
 const readResponse = z.object({ message: z.discriminatedUnion("state", [
   z.strictObject({ state: z.literal("unavailable") }),
@@ -30,6 +31,24 @@ const readResponse = z.object({ message: z.discriminatedUnion("state", [
     state: z.literal("ready"),
     appointment_number: number,
     rows: z.array(row).min(1).max(50),
+  }),
+]) });
+const money = z.string().refine((value) => /^(0|[1-9][0-9]*)\.[0-9]{2}$/.test(value) && value !== "0.00");
+const estimateResponse = z.object({ message: z.discriminatedUnion("state", [
+  z.strictObject({ state: z.literal("unavailable") }),
+  z.strictObject({
+    state: z.literal("ready"),
+    appointment_number: number,
+    currency: z.literal("THB"),
+    rows: z.array(z.strictObject({
+      ...rowFields,
+      service_display: catalogueLabel,
+      quantity: z.literal(1),
+      rate: money,
+      amount: money,
+    }).refine((value) => value.rate === value.amount &&
+      (value.state === "unknown" || value.billing_status_at_snapshot !== null))).min(1).max(50),
+    grand_total: money,
   }),
 ]) });
 const publishResponse = z.object({ message: z.strictObject({
@@ -49,7 +68,7 @@ export type PrivateBillingQueue = { numbers: string[]; truncated: boolean };
 export class HandoffDenied extends Error {}
 
 function post(
-  operation: "read" | "publish" | "queue",
+  operation: "read" | "estimate" | "publish" | "queue",
   body: { appointment_number?: string },
   signal: AbortSignal,
 ) {
@@ -82,6 +101,26 @@ export async function readPrivateBillingHandoff(appointmentNumber: string, signa
   if (!response.ok) throw new Error("Handoff unavailable");
   const { message } = readResponse.parse(await response.json());
   if (message.state === "ready" && message.appointment_number !== appointmentNumber) {
+    throw new Error("Handoff unavailable");
+  }
+  return message;
+}
+
+export async function reviewPrivateBillingEstimate(snapshot: PrivateBillingSnapshot, signal: AbortSignal) {
+  const response = await post("estimate", { appointment_number: snapshot.appointment_number }, signal);
+  if (response.status === 401 || response.status === 403) throw new HandoffDenied();
+  if (!response.ok) throw new Error("Handoff unavailable");
+  const { message } = estimateResponse.parse(await response.json());
+  if (message.state === "ready" && (
+    message.appointment_number !== snapshot.appointment_number ||
+    message.rows.length !== snapshot.rows.length ||
+    message.rows.some((actual, index) => {
+      const expected = snapshot.rows[index];
+      return !expected || actual.kind !== expected.kind ||
+        actual.service_display !== expected.service_display || actual.quantity !== expected.quantity ||
+        actual.billing_status_at_snapshot !== expected.billing_status_at_snapshot || actual.state !== expected.state;
+    })
+  )) {
     throw new Error("Handoff unavailable");
   }
   return message;

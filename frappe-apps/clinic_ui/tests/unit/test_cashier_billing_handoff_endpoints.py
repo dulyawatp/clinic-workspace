@@ -1,5 +1,6 @@
 """Ordinary-session POST publish and exact-visit Cashier handoff reads."""
 
+import sys
 import types
 import unittest
 from unittest.mock import Mock, patch
@@ -15,6 +16,7 @@ def gateway(user="doctor@example.test", csrf=True):
     value.frappe.db._conn = object()
     value.csrf_token_valid.return_value = csrf
     value.deny.side_effect = PermissionError("denied")
+    value.is_native_permission_denial.return_value = False
     return value
 
 
@@ -257,6 +259,159 @@ class CashierBillingHandoffEndpointTests(unittest.TestCase):
         ), patch.object(endpoint, "_store", return_value=store):
             with self.assertRaises(PermissionError):
                 endpoint.read(cashier, {"appointment_number": "APT-1"}, "csrf")
+
+
+class CashierBillingHandoffEstimateTests(unittest.TestCase):
+    def setUp(self):
+        self.cashier = gateway("cashier@example.test")
+        self.body = {"appointment_number": "APT-1"}
+        self.scope = {
+            "user": "cashier@example.test", "role_code": "CAS",
+            "site": "clinic.local", "company": "Clinic", "authorized": True,
+        }
+        self.handoff = types.SimpleNamespace(
+            site="clinic.local", company="Clinic", appointment_number="APT-1",
+            recipient_user="Clinic", recipient_role_code="CAS_SHARED",
+            rows=tuple(
+                types.SimpleNamespace(
+                    kind=kind, service_display=label, quantity=1,
+                    billing_status_at_snapshot=status, state=state,
+                    source_ref=f"private-{kind}",
+                )
+                for kind, label, status, state in (
+                    ("consultation", "Consultation", None, "unknown"),
+                    ("lab", "CBC", "Pending", "snapshot"),
+                )
+            ),
+        )
+        self.store = Mock()
+        self.store.read_shared_visit.return_value = self.handoff
+        self.selected = self.enterContext(patch.object(
+            endpoint.production_read, "authorize_if_selected",
+            return_value=(object(), self.cashier.current_session, "CAS"),
+        ))
+        self.recipient = self.enterContext(patch.object(
+            endpoint.source, "authorize_shared_handoff_scope", return_value=self.scope,
+        ))
+        self.enterContext(patch.object(endpoint, "_store", return_value=self.store))
+        self.price = Mock(return_value=((("5.00", "5.00"), ("0.50", "0.50")), "5.50"))
+        self.enterContext(patch.dict(sys.modules, {
+            "clinic_ui.runtime.cashier_estimate": types.SimpleNamespace(estimate_rows=self.price)
+        }))
+
+    def test_estimate_returns_only_public_fields_in_exact_handoff_order(self):
+        response = endpoint.estimate(self.cashier, self.body, "csrf")
+        self.assertEqual(response, {
+            "state": "ready", "appointment_number": "APT-1", "currency": "THB",
+            "rows": [
+                {"kind": "consultation", "service_display": "Consultation", "quantity": 1,
+                 "billing_status_at_snapshot": None, "state": "unknown",
+                 "rate": "5.00", "amount": "5.00"},
+                {"kind": "lab", "service_display": "CBC", "quantity": 1,
+                 "billing_status_at_snapshot": "Pending", "state": "snapshot",
+                 "rate": "0.50", "amount": "0.50"},
+            ],
+            "grand_total": "5.50",
+        })
+        self.cashier.mark_no_store.assert_called_once()
+        self.cashier.strip_message_channels.assert_called_once()
+        self.cashier.csrf_token_valid.assert_called_once_with("csrf")
+        self.selected.assert_called_once_with(
+            self.cashier, frozenset({"CAS"}), begun=True, strict_selection=True
+        )
+        self.recipient.assert_called_once_with(self.cashier, "cashier@example.test")
+        self.assertEqual(self.store.mock_calls, [
+            unittest.mock.call.read_shared_visit(self.scope, "APT-1")
+        ])
+        self.price.assert_called_once_with(self.cashier, self.handoff)
+
+    def test_estimate_rejects_bad_csrf_before_authorizing(self):
+        self.cashier.csrf_token_valid.return_value = False
+        with self.assertRaises(PermissionError):
+            endpoint.estimate(self.cashier, self.body, "bad")
+        self.selected.assert_not_called()
+        self.price.assert_not_called()
+
+    def test_estimate_rejects_price_or_scope_input(self):
+        for extra in ("rate", "amount", "grand_total", "currency", "rows", "company"):
+            with self.subTest(extra=extra), self.assertRaises(PermissionError):
+                endpoint.estimate(self.cashier, {**self.body, extra: "injected"}, "csrf")
+        self.selected.assert_not_called()
+        self.price.assert_not_called()
+
+    def test_estimate_requires_exact_appointment_number(self):
+        for body in (None, {}, {"appointment_number": 1}, {"appointment_number": " APT-1"}):
+            with self.subTest(body=body), self.assertRaises(PermissionError):
+                endpoint.estimate(self.cashier, body, "csrf")
+        self.selected.assert_not_called()
+        self.price.assert_not_called()
+
+    def test_estimate_rejects_wrong_actor_before_lookup(self):
+        doctor = gateway()
+        self.selected.return_value = (object(), doctor.current_session, "DOC")
+        with self.assertRaises(PermissionError):
+            endpoint.estimate(doctor, self.body, "csrf")
+        self.recipient.assert_not_called()
+        self.store.read_shared_visit.assert_not_called()
+        self.price.assert_not_called()
+
+    def test_estimate_revalidates_company_and_exact_visit_before_pricing(self):
+        for field, invalid in (
+            ("company", "Other Clinic"), ("recipient_user", "Other Clinic"),
+            ("site", "other.local"), ("appointment_number", "APT-2"),
+            ("recipient_role_code", "CAS"),
+        ):
+            with self.subTest(field=field), self.assertRaises(PermissionError):
+                self.store.read_shared_visit.return_value = types.SimpleNamespace(
+                    **{**vars(self.handoff), field: invalid}
+                )
+                endpoint.estimate(self.cashier, self.body, "csrf")
+        self.price.assert_not_called()
+
+    def test_estimate_unavailable_for_missing_handoff(self):
+        self.store.read_shared_visit.return_value = None
+        self.assertEqual(endpoint.estimate(self.cashier, self.body, "csrf"), {
+            "state": "unavailable"
+        })
+        self.price.assert_not_called()
+
+    def test_estimate_returns_no_partial_rows_for_unsupported_or_malformed_prices(self):
+        for result in (
+            None, (), ((("1.00", "1.00"),), "1.00"),
+            ((("1.00", "1.00"), ("2.00",)), "3.00"),
+            ((("1.00", "1.00"), ("00.50", "2.00")), "3.00"),
+            ((("1.00", "1.00"), ("+0.50", "2.00")), "3.00"),
+            ((("1.00", "1.00"), ("0.00", "0.00")), "1.00"),
+            ((("1.00", "1.00"), ("2.00", 4)), "5.00"),
+            ((("1.00", "1.00"), ("2.00", "2.00")), "private detail"),
+        ):
+            with self.subTest(result=result):
+                self.price.return_value = result
+                self.assertEqual(endpoint.estimate(self.cashier, self.body, "csrf"), {
+                    "state": "unavailable"
+                })
+
+    def test_estimate_rejects_unequal_rate_and_amount_for_quantity_one(self):
+        self.price.return_value = ((("5.00", "5.00"), ("0.50", "1.00")), "6.00")
+        self.assertEqual(endpoint.estimate(self.cashier, self.body, "csrf"), {
+            "state": "unavailable"
+        })
+
+    def test_estimate_preserves_native_permission_denial(self):
+        denied = PermissionError("framework denied")
+        self.cashier.is_native_permission_denial.return_value = True
+        self.price.side_effect = denied
+        with self.assertRaises(PermissionError) as raised:
+            endpoint.estimate(self.cashier, self.body, "csrf")
+        self.assertIs(raised.exception, denied)
+        self.cashier.strip_message_channels.assert_called_once()
+
+    def test_estimate_strips_message_channels_on_unexpected_failure(self):
+        self.cashier.is_native_permission_denial.return_value = False
+        self.price.side_effect = RuntimeError("private detail")
+        with self.assertRaisesRegex(PermissionError, "^denied$"):
+            endpoint.estimate(self.cashier, self.body, "csrf")
+        self.cashier.strip_message_channels.assert_called_once()
 
 
 if __name__ == "__main__":

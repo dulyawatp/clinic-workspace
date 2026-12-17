@@ -10,6 +10,7 @@ import {
   type PrivateBillingQueue,
   type PrivateBillingSnapshot,
   readPrivateBillingHandoff,
+  reviewPrivateBillingEstimate,
 } from "../../transport/native/private-billing-handoff";
 import "./cashier-private-billing-handoff.css";
 
@@ -44,19 +45,23 @@ export function CashierPrivateBillingHandoff() {
 
 type QueueState = "idle" | "loading" | "denied" | "error" | PrivateBillingQueue;
 type LookupState = "loading" | "missing" | "unavailable" | PrivateBillingSnapshot;
+type ReadyEstimate = Extract<Awaited<ReturnType<typeof reviewPrivateBillingEstimate>>, { state: "ready" }>;
 
 function HandoffQueue() {
   const { locale } = useLocale();
   const th = locale === "th";
   const [queue, setQueue] = useState<QueueState>("idle");
   const [selected, setSelected] = useState<{ number: string; state: LookupState } | null>(null);
+  const [estimate, setEstimate] = useState<"loading" | "unavailable" | ReadyEstimate | null>(null);
   const queueRequest = useRef<AbortController | null>(null);
   const detailRequest = useRef<AbortController | null>(null);
+  const estimateRequest = useRef<AbortController | null>(null);
   const detailHeading = useRef<HTMLHeadingElement>(null);
   const detailId = useId();
   useEffect(() => () => {
     queueRequest.current?.abort();
     detailRequest.current?.abort();
+    estimateRequest.current?.abort();
   }, []);
   const selectedNumber = selected?.number;
   useEffect(() => {
@@ -76,9 +81,17 @@ function HandoffQueue() {
     missing: th ? "ไม่พบข้อมูลที่เปิดได้สำหรับการค้นหานี้" : "No handoff is available for this lookup.",
     unavailable: th ? "ไม่สามารถเปิดข้อมูลได้ในขณะนี้" : "Could not load the handoff.",
   };
+  const readyEstimate = typeof estimate === "object" ? estimate : null;
+
+  function clearEstimate() {
+    estimateRequest.current?.abort();
+    estimateRequest.current = null;
+    setEstimate(null);
+  }
 
   async function loadQueue() {
     if (queueRequest.current) return;
+    clearEstimate();
     detailRequest.current?.abort();
     detailRequest.current = null;
     setSelected(null);
@@ -96,6 +109,7 @@ function HandoffQueue() {
   }
 
   async function openDetail(number: string) {
+    clearEstimate();
     detailRequest.current?.abort();
     const request = new AbortController();
     detailRequest.current = request;
@@ -114,6 +128,29 @@ function HandoffQueue() {
       }
     } finally {
       if (detailRequest.current === request) detailRequest.current = null;
+    }
+  }
+
+  async function reviewEstimate() {
+    if (estimateRequest.current || !selected || typeof selected.state === "string") return;
+    const request = new AbortController();
+    estimateRequest.current = request;
+    setEstimate("loading");
+    try {
+      const result = await reviewPrivateBillingEstimate(selected.state, request.signal);
+      if (!request.signal.aborted) setEstimate(result.state === "ready" ? result : "unavailable");
+    } catch (error) {
+      if (!request.signal.aborted) {
+        if (error instanceof HandoffDenied) {
+          setEstimate(null);
+          setSelected(null);
+          setQueue("denied");
+        } else {
+          setEstimate("unavailable");
+        }
+      }
+    } finally {
+      if (estimateRequest.current === request) estimateRequest.current = null;
     }
   }
 
@@ -166,17 +203,36 @@ function HandoffQueue() {
             )}
             <div role="status">
               {typeof selected.state === "string" ? <p className="pc-note">{detailNotice[selected.state]}</p> : (
-                <div className="pc-banner pc-banner--warn">
+                <div className={readyEstimate ? "pc-banner" : "pc-banner pc-banner--warn"}>
                   <div className="pc-banner__body">
-                    <div className="pc-banner__title">{th ? "ยังไม่ได้ยืนยันราคาและยอดรวม" : "Prices and total not confirmed"}</div>
-                    <div>{th
-                      ? "ข้อมูลค่าตรวจแพทย์และ Lab ณ เวลาที่ส่งเท่านั้น ไม่ใช่ใบแจ้งหนี้ปัจจุบันหรือยอดที่ต้องชำระ"
-                      : "Consultation and Lab snapshot only. This is not a current invoice or amount due."}</div>
+                    <div className="pc-banner__title">{readyEstimate
+                      ? (th ? "ราคาประเมินเท่านั้น" : "Estimate only")
+                      : (th ? "ยังไม่ได้ยืนยันราคาและยอดรวม" : "Prices and total not confirmed")}</div>
+                    {readyEstimate && <div>{th ? "ยอดประเมินตามราคาขายก่อนภาษีและส่วนลด"
+                      : "Estimated at selling prices before taxes and discounts."}</div>}
+                    <div>{readyEstimate
+                      ? (th
+                        ? "ไม่ใช่ใบแจ้งหนี้ปัจจุบันหรือยอดที่ต้องชำระ ยังไม่ได้ออกใบแจ้งหนี้หรือรับชำระเงินจากการตรวจราคานี้"
+                        : "This is not a current invoice or amount due. Reviewing the estimate does not issue an invoice or take payment.")
+                      : (th
+                        ? "ข้อมูลค่าตรวจแพทย์และ Lab ณ เวลาที่ส่งเท่านั้น ไม่ใช่ใบแจ้งหนี้ปัจจุบันหรือยอดที่ต้องชำระ"
+                        : "Consultation and Lab snapshot only. This is not a current invoice or amount due.")}</div>
                   </div>
                 </div>
               )}
             </div>
-            {typeof selected.state !== "string" && <Snapshot result={selected.state} />}
+            {typeof selected.state !== "string" && <>
+              <div className="cashier-handoff-estimate-action">
+                <Button aria-disabled={estimate === "loading" ? true : undefined} onClick={() => void reviewEstimate()}>
+                  {th ? "ตรวจราคาประเมิน" : "Review estimate"}
+                </Button>
+                <p className="pc-note" role="status">
+                  {estimate === "loading" ? (th ? "กำลังตรวจราคาประเมิน…" : "Checking estimate…")
+                    : estimate === "unavailable" ? (th ? "ไม่สามารถแสดงราคาประเมินได้" : "Estimate unavailable.") : ""}
+                </p>
+              </div>
+              <Snapshot result={selected.state} estimate={readyEstimate} />
+            </>}
           </section>
         )}
       </div>
@@ -184,11 +240,13 @@ function HandoffQueue() {
   );
 }
 
-function Snapshot({ result }: { result: PrivateBillingSnapshot }) {
+function Snapshot({ result, estimate }: { result: PrivateBillingSnapshot; estimate: ReadyEstimate | null }) {
   const { locale } = useLocale();
   const th = locale === "th";
   const quantity = new Intl.NumberFormat(locale, { maximumFractionDigits: 20 });
   const unknown = th ? "ไม่ทราบ" : "Unknown";
+  const rateLabel = th ? "ราคาต่อหน่วย (บาท)" : "Rate (THB)";
+  const amountLabel = th ? "จำนวนเงิน (บาท)" : "Amount (THB)";
   const billingStatus = {
     Pending: th ? "รอดำเนินการ" : "Pending",
     "Partly Invoiced": th ? "ออกใบแจ้งหนี้บางส่วนแล้ว" : "Partly invoiced",
@@ -207,27 +265,40 @@ function Snapshot({ result }: { result: PrivateBillingSnapshot }) {
               <th role="columnheader" scope="col">{th ? "บริการ" : "Service"}</th>
               <th role="columnheader" scope="col" className="pc-num">{th ? "จำนวน" : "Qty"}</th>
               <th role="columnheader" scope="col">{th ? "สถานะ ณ เวลาที่ส่ง" : "Status at handoff"}</th>
+              {estimate && <>
+                <th role="columnheader" scope="col" className="pc-num">{rateLabel}</th>
+                <th role="columnheader" scope="col" className="pc-num">{amountLabel}</th>
+              </>}
             </tr>
           </thead>
           <tbody role="rowgroup">
             {result.rows.map((row, index) => {
               const status = row.state === "unknown" ? null : row.billing_status_at_snapshot;
+              const prices = estimate?.rows[index];
               return (
                 <tr role="row" key={index}>
                   <td role="cell">{row.kind === "lab" ? "Lab" : (th ? "ค่าตรวจแพทย์" : "Consultation")}</td>
                   <td role="cell">{row.service_display === null ? unknown : <strong><bdi>{row.service_display}</bdi></strong>}</td>
                   <td role="cell" className="pc-num" data-label={th ? "จำนวน" : "Qty"}>{row.quantity === null ? unknown : quantity.format(row.quantity)}</td>
-                  <td role="cell">
+                  <td role="cell" className="cashier-handoff-line-status">
                     <Badge tone={status === "Pending" ? "warning" : status === null ? "neutral" : "info"}>
                       {status === null ? unknown : billingStatus[status]}
                     </Badge>
                   </td>
+                  {prices && <>
+                    <td role="cell" className="pc-num cashier-handoff-price" data-label={rateLabel}><bdi>{prices.rate}</bdi></td>
+                    <td role="cell" className="pc-num cashier-handoff-price" data-label={amountLabel}><bdi>{prices.amount}</bdi></td>
+                  </>}
                 </tr>
               );
             })}
           </tbody>
         </table>
       </div>
+      {estimate && <dl className="cashier-handoff-estimate-total">
+        <dt>{th ? "ยอดรวมโดยประมาณ" : "Estimated total"}</dt>
+        <dd><bdi>{estimate.grand_total}</bdi>{" "}{th ? "บาท" : estimate.currency}</dd>
+      </dl>}
       {hasUnknownStatus && <p className="pc-note cashier-handoff-status-note">
         {th ? "สถานะไม่ทราบไม่ได้หมายความว่าไม่มีค่าใช้จ่าย" : "Unknown status does not mean there is no charge."}
       </p>}

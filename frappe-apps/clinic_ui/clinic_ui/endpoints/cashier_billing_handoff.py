@@ -1,4 +1,6 @@
-"""Ordinary-session Doctor publish and exact-visit Cashier snapshot read."""
+"""Ordinary-session Doctor publish and exact-visit Cashier read and estimate."""
+
+import re
 
 from clinic_ui.core.text import is_valid_text
 from clinic_ui.endpoints import common, production_read
@@ -7,6 +9,7 @@ from clinic_ui.runtime import doctor_billing_handoff_source as source
 from clinic_ui.runtime.cashier_billing_handoff_store import BillingHandoffStore
 
 _MAX_IDENTIFIER_LENGTH = 140
+_MONEY = re.compile(r"(?:0|[1-9][0-9]*)\.[0-9]{2}")
 
 
 def _store(gateway):
@@ -64,8 +67,7 @@ def publish(gateway, body, csrf_token=None):
         return {"appointment_number": appointment_number, "state": "unavailable"}
 
 
-def read(gateway, body, csrf_token=None):
-    """Read one exact shared company snapshot for the current CAS scope."""
+def _authorized_shared_handoff(gateway, body, csrf_token):
     common.begin(gateway)
     if not gateway.csrf_token_valid(csrf_token):
         gateway.deny()
@@ -85,8 +87,8 @@ def read(gateway, body, csrf_token=None):
         recipient = source.authorize_shared_handoff_scope(gateway, current_user)
         handoff = _store(gateway).read_shared_visit(recipient, appointment_number)
         if handoff is None:
-            return {"state": "unavailable"}
-        if (
+            return None
+        mismatched = (
             handoff.site != gateway.site
             or handoff.appointment_number != appointment_number
             or handoff.recipient_user != recipient["company"]
@@ -96,15 +98,73 @@ def read(gateway, body, csrf_token=None):
             or recipient.get("site") != gateway.site
             or recipient.get("company") != handoff.company
             or recipient.get("authorized") is not True
-        ):
-            gateway.deny()
-        return {"state": "ready", **_shared_projection(handoff)}
-    except LinkedEncounterError:
+        )
+    except Exception as exc:
+        if gateway.is_native_permission_denial(exc):
+            raise
         gateway.deny()
+        return None
+    if mismatched:
+        gateway.deny()
+    return handoff
+
+
+def read(gateway, body, csrf_token=None):
+    """Read one exact shared company snapshot for the current CAS scope."""
+    handoff = _authorized_shared_handoff(gateway, body, csrf_token)
+    if handoff is None:
         return {"state": "unavailable"}
+    try:
+        return {"state": "ready", **_shared_projection(handoff)}
     except Exception:
         gateway.deny()
         return {"state": "unavailable"}
+
+
+def _positive_money(value):
+    return (
+        isinstance(value, str) and value != "0.00" and _MONEY.fullmatch(value) is not None
+    )
+
+
+def estimate(gateway, body, csrf_token=None):
+    """Price every row of the currently authorized shared snapshot, without writes."""
+    try:
+        handoff = _authorized_shared_handoff(gateway, body, csrf_token)
+        if handoff is None:
+            return {"state": "unavailable"}
+
+        from clinic_ui.runtime.cashier_estimate import estimate_rows
+
+        result = estimate_rows(gateway, handoff)
+        gateway.strip_message_channels()
+        if not isinstance(result, tuple) or len(result) != 2:
+            return {"state": "unavailable"}
+        prices, grand_total = result
+        if (
+            not isinstance(prices, tuple)
+            or not prices
+            or len(prices) != len(handoff.rows)
+            or not _positive_money(grand_total)
+            or any(
+                not isinstance(pair, tuple)
+                or len(pair) != 2
+                or not all(_positive_money(value) for value in pair)
+                for pair in prices
+            )
+        ):
+            return {"state": "unavailable"}
+        projection = _shared_projection(handoff)
+        for row, (rate, amount) in zip(projection["rows"], prices):
+            if row["quantity"] == 1 and rate != amount:
+                return {"state": "unavailable"}
+            row.update(rate=rate, amount=amount)
+        return {"state": "ready", **projection, "currency": "THB", "grand_total": grand_total}
+    except Exception as exc:
+        gateway.strip_message_channels()
+        if gateway.is_native_permission_denial(exc):
+            raise
+    gateway.deny()
 
 
 def _shared_projection(handoff):

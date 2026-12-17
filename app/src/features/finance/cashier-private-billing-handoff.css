@@ -6,6 +6,10 @@
   overflow-wrap: anywhere;
 }
 
+.cashier-handoff-lines {
+  container: cashier-lines / inline-size;
+}
+
 .cashier-handoff-lines .pc-data {
   min-width: 0;
 }
@@ -30,7 +34,39 @@
   margin-block: var(--pc-sp-2) 0;
 }
 
-@media (max-width: 479px) {
+.cashier-handoff-estimate-action {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--pc-sp-2) var(--pc-sp-3);
+}
+
+.cashier-handoff-estimate-action .pc-button[aria-disabled="true"] {
+  cursor: wait;
+  opacity: 0.65;
+}
+
+.cashier-handoff-estimate-total {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--pc-sp-2) var(--pc-sp-4);
+  margin: var(--pc-sp-2) 0 0;
+  padding: var(--pc-sp-3) var(--pc-sp-4);
+  border-block-start: var(--pc-hair);
+  background: var(--pc-sage);
+  font-weight: 650;
+}
+
+.cashier-handoff-estimate-total dd {
+  margin: 0;
+  font-size: var(--pc-fs-h3);
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+@container cashier-lines (max-width: 31rem) {
   .cashier-handoff-lines .pc-data,
   .cashier-handoff-lines .pc-data caption,
   .cashier-handoff-lines .pc-data tbody {
@@ -78,8 +114,20 @@
     content: attr(data-label) " ";
   }
 
-  .cashier-handoff-lines .pc-data td:last-child {
+  .cashier-handoff-lines .pc-data .cashier-handoff-line-status {
     justify-self: end;
+  }
+
+  .cashier-handoff-lines td.cashier-handoff-price::before {
+    display: block;
+  }
+
+  .cashier-handoff-lines td.cashier-handoff-price {
+    margin-block-start: var(--pc-sp-1);
+  }
+
+  .cashier-handoff-lines .cashier-handoff-price:last-child {
+    text-align: end;
   }
 }
 

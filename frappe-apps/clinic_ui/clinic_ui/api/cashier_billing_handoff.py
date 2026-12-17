@@ -18,5 +18,10 @@ def read(**form):
 
 
 @frappe.whitelist(methods=["POST"])
+def estimate(**form):
+    return endpoint.estimate(Gateway(), _body(form), _csrf_token(form))
+
+
+@frappe.whitelist(methods=["POST"])
 def queue(**form):
     return endpoint.queue(Gateway(), _body(form), _csrf_token(form))
