@@ -8,6 +8,7 @@ import { LOCALE_KEY } from "../../i18n/locale-storage";
 import { server } from "../../test/msw/server";
 import { NATIVE_BOOTSTRAP } from "../../test/network-spy";
 import { renderWithFixtures } from "../../test/render";
+import { setClinicRequestContext } from "../../transport/native/frappe";
 import {
   mapPurchaseReceiptFromOrder,
   readNativeProcurementDraft,
@@ -19,6 +20,13 @@ import { PharmacyReceivePage } from "./PharmacyReceivePage";
 
 vi.mock("../../transport/native/native-procurement-mapping");
 vi.mock("../../transport/native/purchase-permission");
+const invoice = vi.hoisted(() => ({ preview: vi.fn(), save: vi.fn(), read: vi.fn() }));
+vi.mock("../../transport/native/supplier-invoices", () => ({
+  previewSupplierInvoice: invoice.preview,
+  saveSupplierInvoice: invoice.save,
+  readSupplierInvoice: invoice.read,
+  SupplierInvoiceError: class extends Error {},
+}));
 const { preview, save, status, submit } = vi.hoisted(() => ({
   preview: vi.fn(), save: vi.fn(), status: vi.fn(), submit: vi.fn(),
 }));
@@ -360,4 +368,141 @@ it("does not mount on the fixture page", async () => {
   await screen.findByTestId("pharmacy-receive");
   expect(screen.queryByRole("region", { name: title })).not.toBeInTheDocument();
   expect(read).not.toHaveBeenCalled();
+});
+
+const invoiceSource = { receipt: "PR-1", receipt_modified: "posted-version" };
+const invoiceFacts = {
+  ...invoiceSource, receipt_item: "PRI-1", company: "Clinic", supplier: "SUP-NATIVE",
+  item_code: "GAUZE", qty: 0.5, rate: 80, grand_total: 40, currency: "THB",
+};
+const invoiceInput = { ...invoiceFacts, bill_no: "BILL-1", bill_date: "2026-12-16" };
+const invoiceDraft = { ...invoiceInput, uom: "Box", name: "PINV-1", modified: "invoice-version", docstatus: 0 };
+const invoiceTitle = "Supplier invoice draft";
+
+async function openInvoice(user: ReturnType<typeof userEvent.setup>) {
+  const panel = await findVersionedSource(user);
+  const posted = { ...saved, docstatus: 1, modified: "posted-version", can_submit: false };
+  status.mockResolvedValueOnce(saved).mockResolvedValueOnce(posted);
+  await user.type(panel.getByLabelText("Supplier delivery note"), "DN-1");
+  await user.click(panel.getByRole("button", { name: "Check receipt status" }));
+  await panel.findByText("PR-1");
+  expect(panel.queryByRole("region", { name: invoiceTitle })).not.toBeInTheDocument();
+  await user.click(panel.getByRole("button", { name: "Review posting" }));
+  await user.click(panel.getByRole("button", { name: "Confirm and post receipt" }));
+  return { panel, draft: within(await panel.findByRole("region", { name: invoiceTitle })) };
+}
+
+async function enterBill(user: ReturnType<typeof userEvent.setup>, draft: ReturnType<typeof within>) {
+  invoice.preview.mockResolvedValue({
+    ...invoiceFacts, uom: "Box", name: null, modified: null, docstatus: 0, bill_no: null, bill_date: null,
+  });
+  await user.click(draft.getByRole("button", { name: "Preview supplier invoice" }));
+  expect(invoice.preview).toHaveBeenCalledWith(invoiceSource, expect.any(AbortSignal));
+  await user.type(await draft.findByLabelText("Supplier bill number"), " BILL-1 ");
+  await user.type(draft.getByLabelText("Supplier bill date"), "2026-12-16");
+}
+
+it("shows native invoice facts and saves only after reviewing and confirming the unpaid draft", async () => {
+  const user = userEvent.setup();
+  const { draft } = await openInvoice(user);
+  invoice.save.mockResolvedValue(invoiceDraft);
+  await enterBill(user, draft);
+  for (const fact of ["PR-1", "THB", "SUP-NATIVE", "GAUZE", "Box", "0.5", "80", "40"]) {
+    expect(draft.getByText(fact)).toBeVisible();
+  }
+  expect(draft.queryByRole("button", { name: "Confirm and save draft" })).not.toBeInTheDocument();
+  await user.click(draft.getByRole("button", { name: "Review invoice draft" }));
+  expect(draft.getByRole("heading", { name: "Review bill details" })).toHaveFocus();
+  expect(invoice.save).not.toHaveBeenCalled();
+  expect(draft.getByText("BILL-1")).toBeVisible();
+  await user.click(draft.getByRole("button", { name: "Confirm and save draft" }));
+  expect(invoice.save).toHaveBeenCalledExactlyOnceWith(invoiceInput);
+  expect(await draft.findByText("PINV-1")).toBeVisible();
+  expect(draft.getByRole("status")).toHaveTextContent(/unpaid draft/i);
+  expect(draft.queryByRole("button", { name: /save draft|submit|pay invoice/i })).not.toBeInTheDocument();
+});
+
+it("locks receipt source and bill details across duplicate clicks and unresolved exact readback", async () => {
+  const user = userEvent.setup();
+  const { panel, draft } = await openInvoice(user);
+  let rejectSave!: (reason: unknown) => void;
+  invoice.save.mockImplementationOnce(() => new Promise((_, reject) => { rejectSave = reject; }));
+  invoice.read.mockResolvedValueOnce(null)
+    .mockResolvedValueOnce({ ...invoiceDraft, docstatus: 1, receipt: "PR-OTHER" })
+    .mockResolvedValueOnce({ ...invoiceDraft, bill_date: "2026-12-15" })
+    .mockResolvedValueOnce({ ...invoiceDraft, grand_total: 41 })
+    .mockResolvedValueOnce({ ...invoiceDraft, uom: "Pack" })
+    .mockResolvedValueOnce(invoiceDraft);
+  await enterBill(user, draft);
+  await user.click(draft.getByRole("button", { name: "Review invoice draft" }));
+  await user.dblClick(draft.getByRole("button", { name: "Confirm and save draft" }));
+  expect(invoice.save).toHaveBeenCalledTimes(1);
+  expect(panel.getByLabelText("Purchase order number")).toBeDisabled();
+  expect(panel.getByLabelText("Purchase order line")).toBeDisabled();
+  await act(async () => rejectSave(new Error("lost response")));
+  expect(await draft.findByRole("alert")).toHaveTextContent(/save result unknown/i);
+  for (let attempt = 0; attempt < 5; attempt++) {
+    await user.click(draft.getByRole("button", { name: "Check invoice status" }));
+    expect(await draft.findByRole("alert")).toHaveTextContent(/still unknown/i);
+    expect(panel.getByLabelText("Purchase order number")).toBeDisabled();
+    expect(draft.queryByRole("button", { name: /review invoice draft|confirm and save draft/i })).not.toBeInTheDocument();
+  }
+  await user.click(draft.getByRole("button", { name: "Check invoice status" }));
+  expect(await draft.findByText("PINV-1")).toBeVisible();
+  expect(invoice.read).toHaveBeenLastCalledWith(invoiceInput, expect.any(AbortSignal));
+  expect(invoice.save).toHaveBeenCalledTimes(1);
+  expect(panel.getByLabelText("Purchase order number")).toBeEnabled();
+});
+
+it("recovers the existing draft from the same posted receipt and bill after remount", async () => {
+  const user = userEvent.setup();
+  const { panel, draft } = await openInvoice(user);
+  invoice.save.mockResolvedValue(invoiceDraft);
+  invoice.read.mockResolvedValueOnce({ ...invoiceDraft, receipt_item: "PRI-OTHER" }).mockResolvedValueOnce(invoiceDraft);
+  await enterBill(user, draft);
+  await user.click(draft.getByRole("button", { name: "Review invoice draft" }));
+  await user.click(draft.getByRole("button", { name: "Confirm and save draft" }));
+  await draft.findByText("PINV-1");
+  const order = panel.getByLabelText("Purchase order number");
+  await user.clear(order);
+  expect(panel.queryByRole("region", { name: invoiceTitle })).not.toBeInTheDocument();
+  await user.type(order, "PO-1");
+  await user.click(panel.getByRole("button", { name: "Find purchase order" }));
+  await user.selectOptions(await panel.findByLabelText("Purchase order line"), "LINE-2");
+  status.mockResolvedValueOnce({ ...saved, docstatus: 1, modified: "posted-version", can_submit: false });
+  await user.type(panel.getByLabelText("Supplier delivery note"), "DN-1");
+  await user.click(panel.getByRole("button", { name: "Check receipt status" }));
+  const remounted = within(await panel.findByRole("region", { name: invoiceTitle }));
+  await enterBill(user, remounted);
+  await user.click(remounted.getByRole("button", { name: "Check invoice status" }));
+  expect(await remounted.findByRole("alert")).toHaveTextContent(/no matching/i);
+  await user.click(remounted.getByRole("button", { name: "Check invoice status" }));
+  expect(await remounted.findByText("PINV-1")).toBeVisible();
+  expect(invoice.read).toHaveBeenLastCalledWith(invoiceInput, expect.any(AbortSignal));
+  expect(invoice.save).toHaveBeenCalledTimes(1);
+});
+
+it("shows an exact submitted invoice on status lookup and prevents saving it again", async () => {
+  const user = userEvent.setup();
+  const { draft } = await openInvoice(user);
+  invoice.read.mockResolvedValue({ ...invoiceDraft, docstatus: 1 });
+  await enterBill(user, draft);
+  await user.click(draft.getByRole("button", { name: "Check invoice status" }));
+  expect(await draft.findByText("PINV-1")).toBeVisible();
+  expect(draft.getByRole("status")).toHaveTextContent(/already submitted/i);
+  expect(draft.getByRole("status")).not.toHaveTextContent(/draft saved|paid|amount owed/i);
+  expect(draft.queryByText("Grand total")).not.toBeInTheDocument();
+  expect(draft.queryByRole("button", { name: /review invoice draft|confirm and save draft|submit|payment/i })).not.toBeInTheDocument();
+  expect(invoice.save).not.toHaveBeenCalled();
+});
+
+it("will not save a reviewed invoice after the active session changes", async () => {
+  const user = userEvent.setup();
+  const { draft } = await openInvoice(user);
+  await enterBill(user, draft);
+  await user.click(draft.getByRole("button", { name: "Review invoice draft" }));
+  setClinicRequestContext({ workspace: "PHA", sessionEpoch: "changed" });
+  await user.click(draft.getByRole("button", { name: "Confirm and save draft" }));
+  expect(await draft.findByRole("alert")).toHaveTextContent(/session changed/i);
+  expect(invoice.save).not.toHaveBeenCalled();
 });

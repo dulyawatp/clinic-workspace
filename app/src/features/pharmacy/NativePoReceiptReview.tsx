@@ -19,6 +19,7 @@ import {
   type PoReceiptInput,
 } from "../../transport/native/po-receipts";
 import { readPurchasePermission } from "../../transport/native/purchase-permission";
+import { SupplierInvoiceDraft } from "./SupplierInvoiceDraft";
 
 type Stage = "search" | "prepare" | "lookup" | "save" | "submit";
 type Problem = Stage | "permission" | "denied" | "notFound" | "unknown" | "stillUnknown";
@@ -51,6 +52,8 @@ export function NativePoReceiptReview() {
   const [stage, setStage] = useState<Stage | null>(null);
   const [problem, setProblem] = useState<Problem | null>(null);
   const active = useRef<AbortController | null>(null);
+  const invoiceLock = useRef(false);
+  const [invoiceLocked, setInvoiceLocked] = useState(false);
   const quantityHint = useId();
 
   useLayoutEffect(() => {
@@ -90,10 +93,10 @@ export function NativePoReceiptReview() {
   const canPost = receipt?.docstatus === 0 && receipt.can_submit && !!receipt.name &&
     !!receipt.modified && !!receipt.supplier_delivery_note;
   // Search remains cancellable by editing the query, before any line is selected.
-  const lockSource = !!uncertain || (!!stage && stage !== "search");
+  const lockSource = invoiceLocked || !!uncertain || (!!stage && stage !== "search");
 
   async function run(action: Stage) {
-    if (active.current || !orderId || (uncertain && action !== "lookup")) return;
+    if (active.current || invoiceLock.current || !orderId || (uncertain && action !== "lookup")) return;
     if (action === "prepare" && (source?.purchaseOrder !== orderId || !line || receipt || draftReview)) return;
     if (action === "lookup" && (!base || !validNote || receipt)) return;
     if (action === "save" && (!draftReview || !preview || receipt)) return;
@@ -228,7 +231,7 @@ export function NativePoReceiptReview() {
                 required
                 disabled={lockSource}
                 onChange={(event) => {
-                  if (lockSource) return;
+                  if (lockSource || invoiceLock.current) return;
                   clearReview();
                   setInput(event.target.value);
                   setSource(null);
@@ -238,7 +241,7 @@ export function NativePoReceiptReview() {
             </label>
           </div>
           <div className="ops-form__actions">
-            <Button type="submit" disabled={!!stage || !!uncertain || !orderId}>
+            <Button type="submit" disabled={!!stage || lockSource || !orderId}>
               {t("poReceiptReview.find")}
             </Button>
           </div>
@@ -252,7 +255,7 @@ export function NativePoReceiptReview() {
               <label className="admin-write-field">
                 {t("poReceiptReview.lineField")}
                 <select value={lineId} disabled={lockSource} onChange={(event) => {
-                  if (lockSource) return;
+                  if (lockSource || invoiceLock.current) return;
                   clearReview();
                   setLineId(event.target.value);
                 }}>
@@ -351,6 +354,15 @@ export function NativePoReceiptReview() {
               onClick={() => setReviewPosting(true)}>{t("poReceiptReview.reviewPosting")}</Button>}
           </div>
         </>}
+        {receipt?.docstatus === 1 && receipt.name && receipt.modified && (
+          <SupplierInvoiceDraft key={JSON.stringify([receipt.name, receipt.modified])}
+            source={{ receipt: receipt.name, receipt_modified: receipt.modified }}
+            onLock={(locked) => {
+              invoiceLock.current = locked;
+              setInvoiceLocked(locked);
+            }}
+          />
+        )}
         {!receipt && !uncertain && (!base || !!preview) && <p className="pc-note">{t("poReceiptReview.notSaved")}</p>}
       </div>
     </Card>
