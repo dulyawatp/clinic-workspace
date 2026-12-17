@@ -66,7 +66,7 @@ def _price_line(frappe, row, customer, price_list, today):
     }
 
 
-def _review(gateway, handoff):
+def _priced_visit(gateway, handoff):
     frappe = gateway.frappe
     db = frappe.db
     sources = _sources(gateway, handoff)
@@ -90,12 +90,21 @@ def _review(gateway, handoff):
             return None
         line["practitioner"] = practitioner
         lines.append(line)
+    return {
+        "company": handoff.company, "patient": patient, "customer": customer, "today": today,
+        "price_list": price_lists[0].name, "lines": lines,
+    }
+
+
+def _review(gateway, handoff):
+    visit = _priced_visit(gateway, handoff)
+    if visit is None:
+        return None
+    lines = visit["lines"]
 
     # Catalogue estimate only, before tax and discounts. No invoice mapping,
     # set_missing_values, save or submit; this is not admission to posting.
-    doc = gateway.new_cashier_estimate(
-        company=handoff.company, patient=patient, customer=customer, today=today, price_list=price_lists[0].name, lines=lines,
-    )
+    doc = gateway.new_cashier_estimate(**visit)
     if doc is None or not doc.is_new() or doc.name:
         return None
     _calculate(doc)
@@ -123,6 +132,75 @@ def estimate_rows(gateway, handoff):
     db.savepoint(point)
     try:
         result = _review(gateway, handoff)
+        return result if db.transaction_writes == before else None
+    finally:
+        db.rollback(save_point=point)
+        db.release_savepoint(point)
+
+
+def _mapped_review(gateway, handoff):
+    visit = _priced_visit(gateway, handoff)
+    if visit is None:
+        return None
+    lines = visit.pop("lines")
+    doc = gateway.map_cashier_invoice(**visit, lines=[line.copy() for line in lines])
+    if doc is None or doc.doctype != "Sales Invoice" or not doc.is_new() or doc.name or doc.docstatus != 0:
+        return None
+    if (
+        any(getattr(doc, key) != visit[key] for key in ("company", "patient", "customer"))
+        or str(doc.posting_date) != visit["today"]
+        or doc.selling_price_list != visit["price_list"]
+        or doc.currency != "THB" or doc.price_list_currency != "THB"
+        or doc.conversion_rate != 1 or doc.plc_conversion_rate != 1
+        or len(doc.items) != len(lines)
+    ):
+        return None
+    if any(getattr(doc, key, None) for key in (
+        "taxes", "advances", "payments", "is_return", "is_pos", "update_stock", "redeem_loyalty_points",
+        "discount_amount", "base_discount_amount", "additional_discount_percentage", "write_off_amount",
+        "base_write_off_amount", "total_taxes_and_charges", "base_total_taxes_and_charges",
+        "rounding_adjustment", "base_rounding_adjustment",
+    )):
+        return None
+
+    result = []
+    for item, line in zip(doc.items, lines):
+        if any(getattr(item, key) != line[key] for key in (
+            "reference_dt", "reference_dn", "item_code", "qty", "uom", "stock_uom", "conversion_factor",
+        )):
+            return None
+        rules = getattr(item, "pricing_rules", None)
+        if (rules and rules not in ("[]", "null", "None")) or any(getattr(item, key, None) for key in (
+            "discount_percentage", "discount_amount", "margin_rate_or_amount", "is_free_item",
+        )):
+            return None
+        rate, amount = _money(item.rate), _money(item.amount)
+        if not rate or rate != _money(line["rate"]) or amount != rate:
+            return None
+        if any(_money(getattr(item, key)) != amount for key in ("net_amount", "base_amount", "base_net_amount")):
+            return None
+        result.append((rate, amount))
+
+    total = _money(doc.grand_total)
+    if not total or any(_money(getattr(doc, key)) != total for key in (
+        "total", "net_total", "base_total", "base_net_total", "base_grand_total",
+    )):
+        return None
+    for key in ("rounded_total", "base_rounded_total"):
+        value = getattr(doc, key, None)
+        if value and _money(value) != total:
+            return None
+    return tuple(result), total
+
+
+def review_invoice_rows(gateway, handoff):
+    """Internal native review; not evidence that a request can safely post."""
+    db = gateway.frappe.db
+    before = db.transaction_writes
+    point = "clinic_cashier_invoice_review"
+    db.savepoint(point)
+    try:
+        result = _mapped_review(gateway, handoff)
         return result if db.transaction_writes == before else None
     finally:
         db.rollback(save_point=point)

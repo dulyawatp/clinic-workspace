@@ -1946,6 +1946,20 @@ class Gateway(OwnerAssignmentGatewayMixin):
         doc.check_permission("read")
         return doc
 
+    def map_cashier_invoice(self, *, company, patient, customer, today, price_list, lines):
+        """Map healthcare sources onto an unsaved invoice for internal review."""
+        doc = self.new_cashier_estimate(
+            company=company, patient=patient, customer=customer, today=today, price_list=price_list, lines=[],
+        )
+        if doc is None:
+            return None
+        doc.set_healthcare_services([
+            {"dt": line["reference_dt"], "dn": line["reference_dn"], "item": line["item_code"], "qty": line["qty"]}
+            for line in lines
+        ])
+        doc.check_permission("read")
+        return doc
+
     @property
     def frappe(self):
         if self._frappe is None:
