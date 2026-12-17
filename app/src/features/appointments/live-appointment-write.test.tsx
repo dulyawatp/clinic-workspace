@@ -1,4 +1,4 @@
-import { fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { useQueryClient } from "@tanstack/react-query";
 import { HttpResponse, http } from "msw";
@@ -6,8 +6,10 @@ import { useState } from "react";
 import { Route, Routes } from "react-router-dom";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { ROUTES } from "../../app/routes";
+import { useSession } from "../../app/SessionProvider";
 import { server } from "../../test/msw/server";
 import { renderWithFixtures, setViewport } from "../../test/render";
+import * as appointmentWrite from "../../transport/native/appointment-write";
 import { clearNativeCsrfToken } from "../../transport/native/session";
 import { AppointmentPage } from "./AppointmentPage";
 import { ReceptionHomePage } from "../reception/ReceptionHomePage";
@@ -512,6 +514,96 @@ it.each([
     workspace_appointment_id: ALIAS,
     base_modified: DETAIL.modified,
   });
+});
+
+it("does not show or replay a pending check-in after the authenticated user changes", async () => {
+  const caps = { "write.appointment.checkin": "enabled" };
+  serveBase(caps);
+  let current = bootstrap(caps);
+  server.use(
+    http.get(BOOTSTRAP, () => HttpResponse.json({ message: current })),
+    http.get(VIEW, () =>
+      HttpResponse.json({
+        message: { ...DETAIL, can_reschedule: false, can_checkin: true },
+      }),
+    ),
+  );
+
+  let release!: () => void;
+  const pending = new Promise<Response>((resolve) => {
+    release = () => resolve(writeSuccess("checked_in"));
+  });
+  const checkin = vi.fn();
+  const write = vi.spyOn(appointmentWrite, "checkinNativeAppointment");
+  const fetch = globalThis.fetch;
+  vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+    if (String(input) !== CHECKIN || init?.method !== "POST")
+      return fetch(input, init);
+    checkin();
+    return pending;
+  });
+
+  function SessionControls() {
+    const { session, refresh } = useSession();
+    return (
+      <>
+        <p>{session?.user.displayName}</p>
+        <button type="button" onClick={() => void refresh()}>
+          Refresh session
+        </button>
+      </>
+    );
+  }
+
+  const user = userEvent.setup();
+  const button = { name: "รับเข้าตรวจ" };
+  const confirmation = { name: "ยืนยันการรับเข้าตรวจ" };
+  const rowName = { name: new RegExp(ALIAS) };
+  renderWithFixtures(
+    <>
+      <SessionControls />
+      <CalendarPage />
+    </>,
+    { path: ROUTES.appointments },
+  );
+
+  try {
+    await user.click(await screen.findByRole("button", button));
+    await user.click(
+      within(screen.getByRole("group", confirmation)).getByRole("button", button),
+    );
+    expect(checkin).toHaveBeenCalledTimes(1);
+    expect(write.mock.results[0]?.type).toBe("return");
+
+    current = {
+      ...current,
+      sessionEpoch: "native-epoch-2",
+      user: {
+        ...current.user,
+        id: "native|u2",
+        displayName: "Other Receptionist",
+      },
+    };
+    await user.click(screen.getByRole("button", { name: "Refresh session" }));
+    expect(await screen.findByText("Other Receptionist")).toBeVisible();
+    const row = within(await screen.findByRole("row", rowName));
+    expect(await row.findByRole("button", button)).toBeEnabled();
+  } finally {
+    await act(async () => {
+      release();
+      const result = write.mock.results[0];
+      // The scoped transport can reject a response from the prior session.
+      if (result?.type === "return")
+        await Promise.allSettled([result.value]);
+    });
+  }
+
+  const row = within(screen.getByRole("row", rowName));
+  expect(row.getByRole("button", button)).toBeEnabled();
+  expect(row.queryByRole("group", confirmation)).not.toBeInTheDocument();
+  expect(row.queryByRole("status")).not.toBeInTheDocument();
+  expect(row.queryByRole("alert")).not.toBeInTheDocument();
+  expect(checkin).toHaveBeenCalledTimes(1);
 });
 
 function MountedCheckInRow() {

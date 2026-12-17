@@ -4,7 +4,7 @@ import { HttpResponse, http } from "msw";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { ROUTES } from "../../app/routes";
 import { server } from "../../test/msw/server";
-import { NATIVE_BOOTSTRAP, nativeSession } from "../../test/network-spy";
+import { NATIVE_BOOTSTRAP, nativeSession, postSpy } from "../../test/network-spy";
 import { renderWithFixtures } from "../../test/render";
 import { clearNativeCsrfToken } from "../../transport/native/session";
 import { PharmacyMovementsPage } from "./PharmacyMovementsPage";
@@ -194,7 +194,48 @@ it("transfers between two warehouses and shows the native reference", async () =
   });
   expect(await screen.findByText("โอนย้ายแล้ว: STE-1")).toBeTruthy();
 });
-
+it("shows an unknown transfer outcome for a malformed success without retrying", async () => {
+  const user = userEvent.setup();
+  serve(ENABLED_STOCK);
+  server.use(
+    http.post(TRANSFER, () =>
+      HttpResponse.json({
+        message: {
+          status: "transferred",
+          stock_entry: { stock_entry_id: "STE-1" },
+        },
+      }),
+    ),
+  );
+  const { posts, stop } = postSpy();
+  try {
+    renderWithFixtures(<PharmacyMovementsPage />, {
+      role: "PHA",
+      sessionMode: "live",
+      path: ROUTES.pharmacyMovements,
+    });
+    const form = await screen.findByRole("region", {
+      name: "โอนย้ายสินค้าระหว่างคลัง",
+    });
+    await user.type(within(form).getByLabelText("บริษัท"), "Clinic");
+    await user.type(within(form).getByLabelText("รหัสสินค้า"), "ITEM-1");
+    await user.type(within(form).getByLabelText("จำนวน"), "2");
+    await user.type(within(form).getByLabelText("คลังต้นทาง"), "WH-1");
+    await user.type(within(form).getByLabelText("คลังปลายทาง"), "WH-2");
+    await user.click(
+      within(form).getByRole("button", { name: "ยืนยันโอนย้าย" }),
+    );
+    expect(
+      await within(form).findByText(
+        /ไม่ทราบผลการโอนย้าย ตรวจสอบรายการเคลื่อนไหวสต็อกก่อนส่งอีกครั้ง/,
+      ),
+    ).toBeVisible();
+    expect(screen.queryByText(/โอนย้ายแล้ว|STE-1/)).not.toBeInTheDocument();
+    expect(posts.map((url) => new URL(url).pathname)).toEqual([TRANSFER]);
+  } finally {
+    stop();
+  }
+});
 it("sends native reconciliation fields and shows server validation", async () => {
   const user = userEvent.setup();
   const bodies: Record<string, unknown>[] = [];
