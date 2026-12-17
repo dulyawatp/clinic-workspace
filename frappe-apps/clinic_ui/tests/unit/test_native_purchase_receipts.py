@@ -474,6 +474,45 @@ class PurchaseReceiptTest(unittest.TestCase):
         self.doc.insert.assert_called_once_with()
         self.frappe.db.commit.assert_not_called()
 
+    def test_auto_price_permits_receipt_when_native_price_write_is_denied(self):
+        self.auto_price = True
+        self.frappe.has_permission.side_effect = lambda doctype, ptype, **kw: (
+            (doctype, ptype) != ("Item Price", "write")
+        )
+        options = self.api.options(self.gateway, {}, "token")
+        self.assertTrue(options["can_create"])
+        self.assertTrue(options["can_assign_receipt_lots"])
+        draft = self.api.create_draft(self.gateway, PAYLOAD, "token")
+        self.assertEqual(draft["docstatus"], 0)
+        self.matching = ["PR-1"]
+        review = self.api.status(self.gateway, {"name": "PR-1"}, "token")
+        self.assertTrue(review["can_submit"])
+        posted = self.api.submit_receipt(
+            self.gateway, {"name": "PR-1", "version": review["version"]}, "token",
+        )
+        self.assertEqual(posted["docstatus"], 1)
+        self.doc.submit.assert_called_once_with()
+
+    def test_auto_price_rechecks_write_permission_after_preview(self):
+        self.auto_price = "1"
+        self.frappe.has_permission.side_effect = lambda doctype, ptype, **kw: doctype != "Item Price"
+        self.assertTrue(self.api.options(self.gateway, {}, "token")["can_create"])
+        review = self.api.status(self.gateway, {"name": "PR-1"}, "token")
+        self.frappe.has_permission.side_effect = None
+        with self.assertRaises(Invalid):
+            self.api.create_draft(self.gateway, PAYLOAD, "token")
+        with self.assertRaises(Invalid):
+            self.api.submit_receipt(self.gateway, {"name": "PR-1", "version": review["version"]}, "token")
+        self.doc.insert.assert_not_called()
+        self.doc.submit.assert_not_called()
+
+    def test_auto_price_unknown_write_authority_is_not_denial(self):
+        self.auto_price = 1
+        for answer in (None, 0, RuntimeError("unavailable")):
+            with self.subTest(answer=answer):
+                self.frappe.has_permission.side_effect = [answer]
+                self.assertFalse(self.api._purchase_settings_supported(self.frappe))
+
     def test_automatic_item_price_configuration_blocks_draft_and_reviewed_submit(self):
         review = self.api.status(self.gateway, {"name": "PR-1"}, "token")
         self.auto_price = True

@@ -141,12 +141,18 @@ def _masked_fields(meta, parenttype=None):
 
 
 def _purchase_settings_supported(frappe):
-    return (
-        frappe.db.get_single_value("Buying Settings", "po_required", cache=False) != "Yes"
-        and frappe.db.get_single_value(
-            "Stock Settings", "auto_insert_price_list_rate_if_missing", cache=False,
-        ) not in (1, "1")
-    )
+    if frappe.db.get_single_value("Buying Settings", "po_required", cache=False) == "Yes":
+        return False
+    if frappe.db.get_single_value(
+        "Stock Settings", "auto_insert_price_list_rate_if_missing", cache=False,
+    ) not in (1, "1"):
+        return True
+    # ERPNext insert_item_price checks this same current-user permission
+    # before inserting or updating a price. Unknown authority is not denial.
+    try:
+        return frappe.has_permission("Item Price", ptype="write") is False
+    except Exception:
+        return False
 
 
 def _lot_settings_supported(frappe):
