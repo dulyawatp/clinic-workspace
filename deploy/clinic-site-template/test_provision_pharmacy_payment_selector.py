@@ -8,6 +8,7 @@ SCRIPT = Path(__file__).with_name("provision_pharmacy_payment_selector.py")
 ROLE = "Clinic Pharmacy Payment Method Selector"
 DOCTYPE = "Mode of Payment"
 ACCOUNT_ROLE = "Clinic Pharmacy Account Reader"
+CUSTOMER_ROLE = "Clinic Cashier Customer Selector"
 STOCK_ROLES = (
     "Accounts Manager", "Accounts User", "HR User", "HR Manager", "Maintenance Manager",
     "Maintenance User", "Purchase Manager", "Purchase User", "Sales Manager", "Sales User",
@@ -85,6 +86,7 @@ class FakeFrappe:
         return {
             DOCTYPE: ("select", "read", "write", "audit"),
             "Account": ("select", "read", "write", "share", "account_audit"),
+            "Customer": ("select", "read", "write", "share"),
         }[doctype]
 
     def setup_custom_perms(self, doctype):
@@ -257,3 +259,64 @@ class PaymentSelectorTests(unittest.TestCase):
             self.reconcile(self.frappe, account_reader=True)
         self.frappe.rollback()
         self.assertEqual(self.frappe.clears, ["Account"])
+
+    def test_customer_selector_first_overlay_is_independent_and_adds_only_select(self):
+        stock = [
+            {"parent": "Customer", "role": "Sales User", "permlevel": 0, "if_owner": 0,
+             "read": 1, "write": 1, "share": 1},
+            {"parent": "Customer", "role": "Accounts User", "permlevel": 1, "if_owner": 1,
+             "select": 1, "mask": 1},
+        ]
+        self.frappe.rows["DocPerm"].extend(stock)
+        self.frappe.commit()
+        before = copy.deepcopy(self.frappe.rows)
+        reconcile = self.reconcile
+        self.assertEqual(reconcile(self.frappe, customer_selector=True), {"status": "pending"})
+        self.assertEqual(self.frappe.rows, before)
+        self.assertEqual(self.frappe.after_commit + self.frappe.after_rollback, [])
+        self.assertEqual(reconcile(self.frappe, customer_selector=True, apply=True), {"status": "ready"})
+        self.assertEqual(self.frappe.rows["DocPerm"], before["DocPerm"])
+        self.assertEqual(self.frappe.rows["Custom DocPerm"][:-1], stock)
+        self.assertEqual(self.frappe.rows["Custom DocPerm"][-1], {
+            "parent": "Customer", "role": CUSTOMER_ROLE, "permlevel": 0, "if_owner": 0,
+            "select": 1, "read": 0, "write": 0, "create": 0, "delete": 0,
+            "mask": 0, "export": 0, "share": 0,
+        })
+        self.assertEqual(self.frappe.rows["Role"], [{
+            "name": CUSTOMER_ROLE, "role_name": CUSTOMER_ROLE, "is_custom": 1,
+            "desk_access": 0, "disabled": 0, "two_factor_auth": 0,
+            "home_page": None, "restrict_to_domain": None,
+        }])
+        after = copy.deepcopy(self.frappe.rows)
+        self.assertEqual(reconcile(self.frappe, customer_selector=True, apply=True), {"status": "ready"})
+        self.assertEqual(reconcile(self.frappe, account_reader=True), {"status": "pending"})
+        self.assertEqual(reconcile(self.frappe), {"status": "pending"})
+        self.assertEqual(self.frappe.rows, after)
+        self.assertEqual(self.frappe.rows["Has Role"], [])
+        self.assertEqual(self.frappe.committed, before)
+        self.frappe.commit()
+        self.assertEqual(self.frappe.clears, ["Customer"])
+
+    def test_customer_selector_preserves_existing_overlay_and_refuses_drift(self):
+        overlay = {"name": "existing", "parent": "Customer", "role": "Sales User",
+                   "permlevel": 1, "if_owner": 1, "read": 1, "mask": 1}
+        self.frappe.rows["Custom DocPerm"].append(overlay.copy())
+        self.reconcile(self.frappe, customer_selector=True, apply=True)
+        self.assertEqual(self.frappe.rows["Custom DocPerm"][:-1], [overlay])
+        self.frappe.rows["Custom DocPerm"][-1]["read"] = 1
+        with self.assertRaises(ValueError):
+            self.reconcile(self.frappe, customer_selector=True)
+        self.frappe.rows["Custom DocPerm"][-1]["read"] = 0
+        self.frappe.rows["Has Role"].append(
+            {"role": CUSTOMER_ROLE, "parenttype": "Role Profile", "parentfield": "roles"})
+        with self.assertRaises(ValueError):
+            self.reconcile(self.frappe, customer_selector=True)
+        self.frappe.rollback()
+        self.assertEqual(self.frappe.clears, ["Customer"])
+
+    def test_rejects_both_optional_roles_without_writes(self):
+        before = copy.deepcopy(self.frappe.rows)
+        with self.assertRaises(ValueError):
+            self.reconcile(self.frappe, apply=True, account_reader=True, customer_selector=True)
+        self.assertEqual(self.frappe.rows, before)
+        self.assertEqual(self.frappe.after_commit + self.frappe.after_rollback, [])

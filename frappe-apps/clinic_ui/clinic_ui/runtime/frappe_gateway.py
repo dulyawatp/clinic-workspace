@@ -533,10 +533,8 @@ class Gateway(OwnerAssignmentGatewayMixin):
                 facts["database_facts_match"] = (
                     (REC_HEALTHCARE_ADMINISTRATOR not in facts["target_roles"]
                       or self._owner_assignment_reception_target_mapped())
-                    and (
+                    and self._owner_assignment_target_mapped(
                         assignment.assignment_allowed_keys(facts["target_roles"], site_catalog)
-                         not in assignment.PHARMACY_SUPPLEMENT_KEY_SETS
-                        or self._owner_assignment_pharmacy_target_mapped()
                     )
                     and staff_reviewed_target_locked_effects_safe(
                         self.frappe, cursor, facts["target_roles"], facts["permission_rows"],
@@ -1066,25 +1064,33 @@ class Gateway(OwnerAssignmentGatewayMixin):
             and rec_healthcare_administrator_assignable(self, raw_map)
         )
 
-    def _owner_assignment_pharmacy_target_mapped(self, *role_maps):
+    def _owner_assignment_target_mapped(self, keys, *role_maps):
         from clinic_ui.core import owner_clinic_role_assignment as assignment
 
+        if keys == assignment.CASHIER_SELECTOR_SUPPLEMENT_KEYS:
+            workspace, role = "CAS", "Clinic Cashier"
+            supplements = keys
+        elif keys in assignment.PHARMACY_SUPPLEMENT_KEY_SETS:
+            workspace, role = "PHA", "Stock Manager"
+            supplements = assignment.PHARMACY_ACCOUNT_READER_SUPPLEMENT_KEYS
+        else:
+            return True
         raw_map = self.setting("clinic_ui_production_role_map")
         assignable = self.setting("clinic_ui_owner_assignable_roles")
-        role = "Stock Manager"
         reserved = {role.casefold()} | {
             assignment.REVIEWED_CATALOG[key]["role"].casefold()
-            for key in assignment.PHARMACY_ACCOUNT_READER_SUPPLEMENT_KEYS
+            for key in supplements
         }
         return config._role_map(raw_map) is not None and all(
             isinstance(mapping, Mapping)
-            and isinstance(mapping.get("PHA"), (tuple, list))
-            and tuple(mapping["PHA"]) == (role,)
+            and isinstance(mapping.get(workspace), (tuple, list))
+            and (role in mapping[workspace] if workspace == "CAS" and mapping is not assignable
+                 else tuple(mapping[workspace]) == (role,))
             and all(
                 isinstance(names, (tuple, list))
                 and all(
                     isinstance(name, str) and name == name.strip()
-                    and (code == "PHA" or name.casefold() not in reserved)
+                    and (name.casefold() not in reserved or (code == workspace and name == role))
                     for name in names
                 )
                 for code, names in mapping.items()
@@ -1117,10 +1123,8 @@ class Gateway(OwnerAssignmentGatewayMixin):
                     or not rec_healthcare_administrator_assignable(self, role_map)
                 ))
                 or not assignment_target_matches(actor, user, roles, catalog)
-                or (
-                    assignment.assignment_allowed_keys(roles, catalog)
-                    in assignment.PHARMACY_SUPPLEMENT_KEY_SETS
-                    and not self._owner_assignment_pharmacy_target_mapped(role_map)
+                or not self._owner_assignment_target_mapped(
+                    assignment.assignment_allowed_keys(roles, catalog), role_map
                 )
                 or not self.owner_assignment_target_effects_safe(roles, reception_target=reception_target)
                 or not self.owner_roles_keep_desk(roles)

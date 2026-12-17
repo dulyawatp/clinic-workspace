@@ -409,10 +409,19 @@ or authorize a funding account. The eight-key release adds the separate
 `reconcile(frappe, account_reader=True)` to report Account Reader status, or
 pass `apply=True` to provision its native role and grant. The caller commits
 or rolls back. Omitting `account_reader` still targets only Payment Method
-Selector. Account Reader grants native Account Read, not Account Share,
+Selector when `customer_selector` is also omitted. Account Reader grants native Account Read, not Account Share,
 write rights, or per-document shares. Only the exact Stock Manager base uniquely
 mapped to PHA, with optional reviewed Pharmacy supplements, gets Pharmacy
 choices. Select each addition explicitly; do not attach a Role Profile.
+
+The optional nine-key release adds `CAS_CUSTOMER_SELECTOR` for the dedicated
+`Clinic Cashier` base. Run `reconcile(frappe, customer_selector=True)` to
+inspect the role, or add `apply=True` to provision it separately from Account
+Reader. Provisioning does not assign it. Customer Select can expose customer
+names in native link searches beyond the current visit, subject to existing
+native permissions. It grants neither Customer Read nor invoice or payment
+posting rights. Do not add this supplement to workspace mappings.
+
 The site setting and private
 read-only release marker must contain the same complete definitions, never
 just role names. Unknown rights, inaccessible metadata or grant drift in
@@ -444,6 +453,7 @@ DocPerms. The catalog does not authorize any site write by itself.
 | `PHA_BATCH_READER` | `Clinic Pharmacy Batch Reader` | Enabled, no Desk access, unconditional Batch Read only at level 0. |
 | `PHA_PAYMENT_METHOD_SELECTOR` | `Clinic Pharmacy Payment Method Selector` | Optional, Desk off, unconditional Mode of Payment Select only at level 0. |
 | `PHA_ACCOUNT_READER` | `Clinic Pharmacy Account Reader` | Optional, Desk off, unconditional Account Read only at level 0. |
+| `CAS_CUSTOMER_SELECTOR` | `Clinic Cashier Customer Selector` | Optional, Desk off, unconditional Customer Select only at level 0. |
 | `PHA_BATCH_CREATOR` | `Clinic Pharmacy Batch Creator` | Site-specific only when enabled, desk access is off, and its complete grant is exactly Batch Create at level 0. |
 | `PHA_PURCHASING` | `Clinic Pharmacy Purchasing` | Site-specific only when enabled, desk access is off, and its complete grant is exactly Read/Create/Write/Submit on Purchase Order, Purchase Invoice, and Payment Entry at level 0. |
 | `CLINICAL_MASTER_MAINTAINER` | `Clinic Clinical Master Maintainer` | Site-specific only when the native definition matches the exact supplemental matrix above; no workspace. |

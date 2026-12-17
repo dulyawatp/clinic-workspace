@@ -402,6 +402,40 @@ class NativeOwnerAssignmentPolicyTests(unittest.TestCase):
             alias = "Clinic Reception Patient Creator"
             self.assertIsNone(self.gateway.owner_assignment_role_choices())
 
+    def test_customer_selector_native_grant_requires_customer_select_only(self):
+        catalog = _pharmacy_release(
+            include_batch_reader=True, include_payment_method_selector=True, include_account_reader=True,
+        )
+        role = "Clinic Cashier Customer Selector"
+        catalog["CAS_CUSTOMER_SELECTOR"] = {
+            "role": role, "desk_access": 0, "permlevel": 0,
+            "permissions": {"Customer": {"select": True}},
+        }
+        conf = {
+            "clinic_ui_owner_role_assignment_enabled": True,
+            "clinic_ui_owner_role_assignment_site": "test.example",
+            "clinic_ui_owner_role_assignment_owner_user": ACTOR,
+            "clinic_ui_owner_role_assignment_catalog": catalog,
+        }
+        self.gateway.frappe.local = SimpleNamespace(site="test.example")
+        self.gateway.frappe.db.get_value = lambda *args: 0
+        self.gateway.frappe.get_doc = lambda doctype, name: SimpleNamespace(
+            name=name, desk_access=0, check_permission=lambda permission: None,
+        )
+        self.gateway.frappe.permissions.get_rights = lambda doctype: ["read", "write", "create", "submit", "select"]
+        grants = {d["role"]: [{"parent": parent, "role": d["role"], **rights}
+                              for parent, rights in d["permissions"].items()]
+                  for d in catalog.values()}
+        self.gateway.frappe.permissions.get_all_perms = grants.__getitem__
+        with patch.object(self.gateway, "setting", side_effect=conf.get):
+            self.assertEqual(self.gateway.owner_assignment_role_choices(), {
+                key: (definition["role"],) for key, definition in catalog.items()
+            })
+            for drift in ({"read": True}, {"permlevel": 1}, {"parent": "Supplier"}, {"select": False}):
+                with self.subTest(drift=drift):
+                    grants[role] = [{"parent": "Customer", "role": role, "select": True, **drift}]
+                    self.assertIsNone(self.gateway.owner_assignment_role_choices())
+
     def test_locked_reception_target_rejects_mapping_drift(self):
         role = "Healthcare Administrator"
         conf = {

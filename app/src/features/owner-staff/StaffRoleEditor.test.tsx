@@ -315,6 +315,62 @@ it("offers Account Reader independently without resending existing Pharmacy gran
     userId: target.userId, version: "v1", reviewId: "opaque-1", additions: ["PHA_ACCOUNT_READER"],
   }]);
 });
+const cashierSelector = {
+  key: "CAS_CUSTOMER_SELECTOR",
+  role: "Clinic Cashier Customer Selector",
+  label: "Clinic Cashier Customer Selector",
+};
+
+it.each([
+  { locale: "en", reviewLabel: "Review additions", deltaTitle: "Roles to add" },
+  { locale: "th", reviewLabel: "ตรวจสอบรายการ", deltaTitle: "บทบาทที่จะเพิ่ม" },
+])("confirms only the separate Cashier Customer Selector grant in $locale", async ({ locale, reviewLabel, deltaTitle }) => {
+  localStorage.setItem(LOCALE_KEY, locale);
+  const target = { ...staff[0]!, roles: ["CAS"] };
+  const roles = ["Clinic Cashier"];
+  options([{ key: "CAS", role: roles[0]!, label: roles[0]! }, cashierSelector], undefined, roles);
+  const writes: unknown[] = [];
+  server.use(http.post(`${api}.confirm_role_assignment`, async ({ request }) => {
+    writes.push(await request.json());
+    return HttpResponse.json({ message: {
+      userId: target.userId, afterRoles: [...roles, cashierSelector.role], added: [cashierSelector.role], removed: [], profilePreserved: true,
+    } });
+  }));
+  mount("enabled", [target]);
+  await find("owner-staff-list");
+  openTarget();
+  const box = await screen.findByRole("checkbox", { name: cashierSelector.role });
+  const reviewButton = screen.getByRole("button", { name: reviewLabel });
+  expect(box).not.toBeChecked();
+  expect(screen.getAllByRole("checkbox")).toEqual([box]);
+  expect(reviewButton).toBeDisabled();
+  fireEvent.click(box);
+  expect(query("owner-staff-role-save")).not.toBeInTheDocument();
+  fireEvent.click(reviewButton);
+  const delta = within(get("owner-staff-role-delta"));
+  expect(delta.getByRole("heading", { name: deltaTitle })).toBeVisible();
+  expect(delta.getByRole("listitem")).toHaveTextContent(cashierSelector.role);
+  expect(writes).toEqual([]);
+  fireEvent.click(get("owner-staff-role-save"));
+  expect(await find("owner-staff-role-result")).toBeVisible();
+  expect(writes).toEqual([{
+    userId: target.userId, version: "v1", reviewId: "opaque-1", additions: ["CAS_CUSTOMER_SELECTOR"],
+  }]);
+});
+
+it.each([
+  { name: "server withholds it for exact Cashier", existing: "Clinic Cashier", offered: false },
+  { name: "server withholds it for a similarly named role", existing: "Clinic Cashier Assistant", offered: false },
+  { name: "target already holds it", existing: cashierSelector.role, offered: true },
+])("does not offer Cashier Customer Selector when $name", async ({ existing, offered }) => {
+  options(offered ? [cashierSelector] : [], undefined, [existing]);
+  mount("enabled", [{ ...staff[0]!, roles: ["CAS"] }]);
+  await find("owner-staff-list");
+  openTarget();
+  expect(await find("owner-staff-role-empty")).toBeVisible();
+  expect(screen.queryByRole("checkbox")).not.toBeInTheDocument();
+});
+
 it("clears a proposed delta when switching to a different target", async () => {
   options();
   mount("enabled");

@@ -728,6 +728,24 @@ class AssignmentGatewayTests(unittest.TestCase):
                 self.assertEqual(result["added"], list(pharmacy[key]))
                 self.assertEqual(set(result["afterRoles"]), {*before, *pharmacy[key]})
 
+    def test_customer_selector_receipt_preserves_cashier_without_other_supplements(self):
+        definitions = assignment.release_catalog_definition(
+            include_creator=True, include_pharmacy=True, include_batch_reader=True,
+            include_payment_method_selector=True, include_account_reader=True,
+            include_customer_selector=True,
+        )
+        catalog = {key: (value["role"],) for key, value in definitions.items()}
+        self.gateway.catalog = catalog
+        self.gateway.database_catalog = definitions
+        self.gateway.settings["clinic_ui_owner_role_assignment_catalog"] = definitions
+        self.gateway.roles = ["Clinic Cashier"]
+        self.gateway.doc.roles = [RoleRow("Clinic Cashier")]
+        review_id = self.issue(catalog=catalog, roles=["Clinic Cashier"])
+        self.assertEqual(set(self.receipt(review_id)["allowedKeys"]), {"CAS_CUSTOMER_SELECTOR"})
+        result = self.save(review_id, additions=["CAS_CUSTOMER_SELECTOR"])
+        self.assertEqual(result["added"], ["Clinic Cashier Customer Selector"])
+        self.assertEqual(set(result["afterRoles"]), {"Clinic Cashier", "Clinic Cashier Customer Selector"})
+
     def test_issue_binds_reception_scope_and_keeps_full_catalog(self):
         self.opt_in()
         self.gateway.roles = ["Healthcare Administrator", "Clinic Reception Patient Reader"]
@@ -1606,6 +1624,22 @@ class AssignmentGatewayTests(unittest.TestCase):
 
 
 class GatewayCompositionTests(unittest.TestCase):
+    def test_selector_uses_dedicated_cashier_not_another_workspace_or_accounts_user(self):
+        from clinic_ui.runtime.frappe_gateway import Gateway
+
+        gateway = Gateway()
+        mapping = {"CAS": ["Accounts User", "Clinic Cashier"]}
+        settings = {
+            "clinic_ui_production_role_map": mapping,
+            "clinic_ui_owner_assignable_roles": {"CAS": ["Clinic Cashier"]},
+        }
+        gateway.setting = settings.get
+        keys = {"CAS_CUSTOMER_SELECTOR"}
+        self.assertTrue(gateway._owner_assignment_target_mapped(keys, mapping))
+        for invalid in ({"CAS": ["Accounts User"]}, mapping | {"REC": ["Clinic Cashier"]},
+                        mapping | {"PHA": ["Clinic Cashier Customer Selector"]}):
+            self.assertFalse(gateway._owner_assignment_target_mapped(keys, invalid))
+
     def test_store_and_directory_require_positive_site_policy_attestation(self):
         from unittest.mock import patch
 
