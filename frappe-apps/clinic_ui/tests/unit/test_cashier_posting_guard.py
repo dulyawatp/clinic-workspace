@@ -1,5 +1,6 @@
 import unittest
 from contextvars import copy_context
+from dataclasses import replace
 from types import SimpleNamespace
 
 from clinic_ui.runtime import cashier_posting_guard as guard
@@ -9,8 +10,8 @@ def row(**values):
     return SimpleNamespace(**values)
 
 
-def issue_evidence(scope):
-    return guard.ReviewedPosting(
+def issue_evidence(scope, **changes):
+    values = dict(
         appointment="A-1", customer="C-1", patient="P-1", company="Co-1",
         currency="USD", grand_total=20, debit_to="Debtors - Co",
         cost_center="Clinic - Co", posting_date="2026-12-12",
@@ -19,6 +20,8 @@ def issue_evidence(scope):
             guard.ReviewedLine("LAB", "Service Request", "SR-1", 2, 5, 10, "Income - Co", "Clinic - Co"),
         ), scope=guard.review_scope(**scope),
     )
+    values.update(changes)
+    return guard.ReviewedPosting(**values)
 
 
 def invoice(*, posted=False):
@@ -199,6 +202,60 @@ class CashierPostingGuardTests(unittest.TestCase):
         with self.assertRaises(guard.PostingDenied):
             with replay:
                 pass
+
+    def test_issue_allows_exact_absent_header_cost_center(self):
+        for absent in (None, ""):
+            doc = invoice()
+            doc.cost_center = absent
+            self.scope["request"] = row()
+            with self.subTest(cost_center=absent):
+                with self.context("issue", issue_evidence(self.scope, cost_center=absent)) as auth:
+                    auth.allow_invoice(doc, **self.live_check(auth))
+                    doc.docstatus = 1
+                    auth.allow_invoice(doc, **self.live_check(auth))
+
+    def test_issue_rejects_mismatched_absent_header_cost_center(self):
+        for reviewed, actual in (
+            (None, ""), ("", None), (None, "Clinic - Co"), ("Clinic - Co", None),
+            ("", "Clinic - Co"),
+        ):
+            doc = invoice()
+            doc.cost_center = actual
+            self.scope["request"] = row()
+            with self.subTest(reviewed=reviewed, actual=actual):
+                with self.context("issue", issue_evidence(self.scope, cost_center=reviewed)) as auth:
+                    with self.assertRaises(guard.PostingDenied):
+                        auth.allow_invoice(doc, **self.live_check(auth))
+
+    def test_issue_denies_absent_header_cost_center_changed_at_persistence(self):
+        doc = invoice()
+        doc.cost_center = None
+        with self.context("issue", issue_evidence(self.scope, cost_center=None)) as auth:
+            auth.allow_invoice(doc, **self.live_check(auth))
+            doc.cost_center = ""
+            doc.docstatus = 1
+            with self.assertRaises(guard.PostingDenied):
+                auth.allow_invoice(doc, **self.live_check(auth))
+
+    def test_issue_rejects_malformed_header_cost_center(self):
+        for malformed in (0, False, " ", ["Clinic - Co"]):
+            self.scope["request"] = row()
+            with self.subTest(cost_center=malformed):
+                with self.assertRaises(guard.PostingDenied):
+                    self.context("issue", issue_evidence(self.scope, cost_center=malformed))
+
+    def test_issue_requires_line_accounts_and_cost_centers(self):
+        consult = guard.ReviewedLine(
+            "CONSULT", "Patient Appointment", "A-1", 1, 10, 10, "Income - Co", "Clinic - Co",
+        )
+        lab = guard.ReviewedLine("LAB", "Service Request", "SR-1", 2, 5, 10, "Income - Co", "Clinic - Co")
+        for field in ("income_account", "cost_center"):
+            for absent in (None, ""):
+                self.scope["request"] = row()
+                with self.subTest(field=field, absent=absent), self.assertRaises(guard.PostingDenied):
+                    self.context("issue", issue_evidence(
+                        self.scope, invoice_lines=(consult, replace(lab, **{field: absent})),
+                    ))
 
     def test_invoice_requires_exact_appointment_source_and_total(self):
         for mutate in (

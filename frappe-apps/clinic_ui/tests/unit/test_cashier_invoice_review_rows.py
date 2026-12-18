@@ -1,8 +1,10 @@
+from decimal import Decimal
 from types import SimpleNamespace as NS
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
 from clinic_ui.runtime import cashier_estimate as pricing
+from clinic_ui.runtime import cashier_posting_guard as guard
 
 
 class InvoiceReviewRowsTests(TestCase):
@@ -137,3 +139,116 @@ class InvoiceReviewRowsTests(TestCase):
         self.db.rollback.assert_called_once()
         self.db.release_savepoint.assert_called_once()
         self.db.commit.assert_not_called()
+
+
+class MappedEvidenceTests(InvoiceReviewRowsTests):
+    def setUp(self):
+        super().setUp()
+        self.gateway.new_cashier_estimate.return_value = self.draft()
+        self.scope = guard.review_scope(
+            gateway=self.gateway, actor="cashier@example.test", site="site",
+            company="Clinic", request=NS(), transaction=NS(),
+        )
+
+    def accounted(self, parent_cost_center=None):
+        draft = self.draft()
+        draft.debit_to = "Debtors - C"
+        draft.cost_center = parent_cost_center
+        for item, (income, center) in zip(
+            draft.items, (("Consult - C", "Main - C"), ("Lab - C", "Main - C")),
+        ):
+            item.income_account, item.cost_center = income, center
+        return draft
+
+    def evidence(self, **kwargs):
+        return pricing.mapped_evidence(self.gateway, self.handoff, scope=kwargs.get("scope", self.scope))
+
+    def test_native_accounts_and_ordered_lines_become_exact_evidence(self):
+        self.gateway.map_cashier_invoice.side_effect = lambda **_: self.accounted()
+        evidence = self.evidence()
+        self.assertIsInstance(evidence, guard.ReviewedPosting)
+        self.assertEqual(
+            (evidence.appointment, evidence.customer, evidence.patient, evidence.company,
+             evidence.currency, evidence.debit_to, evidence.cost_center, evidence.posting_date),
+            ("APT", "Buyer", "Patient", "Clinic", "THB", "Debtors - C", None, "2026-12-17"),
+        )
+        self.assertIs(evidence.scope, self.scope)
+        self.assertEqual(evidence.invoice_lines, (
+            guard.ReviewedLine("VISIT", "Patient Appointment", "APT",
+                               Decimal("1"), Decimal("100.00"), Decimal("100.00"), "Consult - C", "Main - C"),
+            guard.ReviewedLine("LAB", "Service Request", "SR",
+                               Decimal("1"), Decimal("42.50"), Decimal("42.50"), "Lab - C", "Main - C"),
+        ))
+        self.assertEqual(evidence.grand_total, Decimal("142.50"))
+        self.assertIsInstance(evidence.grand_total, Decimal)
+        self.calculate.assert_not_called()
+        self.db.commit.assert_not_called()
+        self.db.rollback.assert_called_once()
+
+    def test_optional_parent_cost_center_is_preserved_exactly(self):
+        for parent in (None, ""):
+            with self.subTest(parent=parent):
+                self.gateway.map_cashier_invoice.side_effect = lambda **_: self.accounted(parent)
+                self.assertEqual(self.evidence().cost_center, parent)
+        for parent in ("   ", 0, ["Main - C"]):
+            with self.subTest(parent=parent):
+                self.gateway.map_cashier_invoice.side_effect = lambda **_: self.accounted(parent)
+                self.assertIsNone(self.evidence())
+
+    def test_foreign_or_missing_scope_never_maps(self):
+        for scope in (
+            None,
+            object(),
+            guard.review_scope(gateway=Mock(), actor="cashier@example.test", site="site",
+                               company="Clinic", request=NS(), transaction=NS()),
+            guard.review_scope(gateway=self.gateway, actor="cashier@example.test", site="site",
+                               company="Other", request=NS(), transaction=NS()),
+        ):
+            with self.subTest(scope=scope):
+                self.assertIsNone(self.evidence(scope=scope))
+        self.gateway.map_cashier_invoice.assert_not_called()
+
+    def test_reordered_or_missing_native_accounts_are_not_evidenced(self):
+        self.gateway.map_cashier_invoice.side_effect = lambda **_: self.accounted()
+        self.assertIsNotNone(self.evidence())
+        for change in (
+            lambda draft: draft.items.reverse(),
+            lambda draft: setattr(draft, "debit_to", ""),
+            lambda draft: delattr(draft, "debit_to"),
+            lambda draft: delattr(draft, "cost_center"),
+            lambda draft: setattr(draft.items[1], "income_account", ""),
+            lambda draft: delattr(draft.items[1], "income_account"),
+            lambda draft: setattr(draft.items[0], "cost_center", ""),
+            lambda draft: delattr(draft.items[0], "cost_center"),
+            lambda draft: setattr(draft.items[0], "cost_center", None),
+            lambda draft: setattr(draft.items[0], "income_account", 7),
+            lambda draft: setattr(draft, "grand_total", None),
+        ):
+            draft = self.accounted()
+            change(draft)
+            self.gateway.map_cashier_invoice.side_effect = lambda **_: draft
+            self.assertIsNone(self.evidence())
+
+    def test_native_write_or_mapper_failure_rolls_back_without_evidence(self):
+        def write(**_):
+            self.db.transaction_writes += 1
+            return self.accounted()
+        self.gateway.map_cashier_invoice.side_effect = write
+        self.assertIsNone(self.evidence())
+        self.db.rollback.assert_called_once()
+        self.db.release_savepoint.assert_called_once()
+        self.db.commit.assert_not_called()
+
+        self.db.reset_mock()
+        self.gateway.map_cashier_invoice.side_effect = RuntimeError("mapping failed")
+        with self.assertRaisesRegex(RuntimeError, "mapping failed"):
+            self.evidence()
+        self.db.rollback.assert_called_once()
+        self.db.release_savepoint.assert_called_once()
+        self.db.commit.assert_not_called()
+
+    def test_estimate_contract_is_unchanged_without_accounts(self):
+        self.assertEqual(pricing.estimate_rows(self.gateway, self.handoff),
+                         ((("100.00", "100.00"), ("42.50", "42.50")), "142.50"))
+        self.assertEqual(self.review(), ((("100.00", "100.00"), ("42.50", "42.50")), "142.50"))
+        self.assertIsNone(self.evidence())

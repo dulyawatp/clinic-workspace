@@ -50,7 +50,7 @@ class ReviewedPosting:
     currency: str
     grand_total: object
     debit_to: str
-    cost_center: str
+    cost_center: str | None
     posting_date: str
     invoice_lines: tuple
     scope: object
@@ -125,6 +125,11 @@ def _children(doc, field):
     if not isinstance(value, (list, tuple)):
         raise PostingDenied("missing document rows")
     return value
+
+
+def _header_cost_center(value):
+    if value is not None and (not isinstance(value, str) or (value and not value.strip())):
+        raise PostingDenied("invalid reviewed cost center")
 
 
 def _empty_rows(doc, field):
@@ -232,9 +237,10 @@ class PostingContext:
         if operation == "issue":
             if not evidence.appointment or not evidence.patient or not evidence.customer:
                 raise PostingDenied("incomplete invoice review")
+            _header_cost_center(evidence.cost_center)
             if (
                 _amount(evidence.grand_total) <= 0 or not evidence.currency
-                or not evidence.debit_to or not evidence.cost_center or not evidence.posting_date
+                or not evidence.debit_to or not evidence.posting_date
             ):
                 raise PostingDenied("incomplete reviewed invoice totals or accounts")
             self._lines = tuple(_line_values(line) for line in evidence.invoice_lines)

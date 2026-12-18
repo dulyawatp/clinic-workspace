@@ -199,7 +199,7 @@ def lock_visit_sources(connection, handoff, evidence, encounter, lab_children) -
         for child_name, request_name in child_order:
             child = _lock(cursor, "Lab Prescription", child_name, (
                 "parent", "parenttype", "parentfield", "service_request",
-                "lab_test_code", "observation_template",
+                "lab_test_code", "observation_template", "invoiced",
             ))
             request = requests[request_name]
             if (
@@ -209,6 +209,8 @@ def lock_visit_sources(connection, handoff, evidence, encounter, lab_children) -
                 or child["service_request"] != request_name
                 or child["lab_test_code"] != request["template_dn"]
                 or child["observation_template"] not in (None, "")
+                or type(child["invoiced"]) is not int
+                or child["invoiced"] != 0
             ):
                 _deny()
 

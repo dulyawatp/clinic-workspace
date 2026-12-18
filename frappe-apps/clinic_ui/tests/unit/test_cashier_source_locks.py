@@ -80,6 +80,7 @@ class SourceLockTests(unittest.TestCase):
             "parent": "ENC", "parenttype": "Patient Encounter",
             "parentfield": "lab_test_prescription", "service_request": "REQ",
             "lab_test_code": "TEMPLATE", "observation_template": None,
+            "invoiced": 0,
         }
         revision_rows = [
             ("Patient Appointment", "APT", _revision_timestamp(appointment["modified"])),
@@ -258,6 +259,17 @@ class SourceLockTests(unittest.TestCase):
         rows["CHILD"] = tuple(child)
         with self.assertRaises(PostingDenied):
             lock_visit_sources(Connection(rows), handoff, evidence, encounter, {"REQ": "CHILD"})
+
+    def test_rejects_stale_invoiced_child_even_when_rest_is_unchanged(self):
+        for value in (1, None, "0", 0.0):
+            with self.subTest(value=value):
+                handoff, encounter, rows, evidence = self.approved_case()
+                rows["CHILD"] = (*rows["CHILD"][:-1], value)
+                connection = Connection(rows)
+                with self.assertRaises(PostingDenied):
+                    lock_visit_sources(connection, handoff, evidence, encounter, {"REQ": "CHILD"})
+                self.assertIn("`invoiced`", connection.cursor_value.calls[-1][0])
+                self.assertTrue(connection.cursor_value.closed)
 
     def test_rejects_wrong_review_reference_type(self):
         handoff, encounter, rows, evidence = self.approved_case()

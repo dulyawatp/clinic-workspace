@@ -138,7 +138,8 @@ def estimate_rows(gateway, handoff):
         db.release_savepoint(point)
 
 
-def _mapped_review(gateway, handoff):
+def _mapped_invoice(gateway, handoff):
+    """One validated native draft, shared by review and internal evidence."""
     visit = _priced_visit(gateway, handoff)
     if visit is None:
         return None
@@ -190,18 +191,93 @@ def _mapped_review(gateway, handoff):
         value = getattr(doc, key, None)
         if value and _money(value) != total:
             return None
-    return tuple(result), total
+    return doc, tuple(result), total
 
 
-def review_invoice_rows(gateway, handoff):
-    """Internal native review; not evidence that a request can safely post."""
+def _read_mapping(gateway, point, read):
     db = gateway.frappe.db
     before = db.transaction_writes
-    point = "clinic_cashier_invoice_review"
     db.savepoint(point)
     try:
-        result = _mapped_review(gateway, handoff)
+        result = read()
         return result if db.transaction_writes == before else None
     finally:
         db.rollback(save_point=point)
         db.release_savepoint(point)
+
+
+def review_invoice_rows(gateway, handoff):
+    """Only prices leave the private mapping boundary."""
+    mapped = _read_mapping(gateway, "clinic_cashier_invoice_review", lambda: _mapped_invoice(gateway, handoff))
+    return None if mapped is None else mapped[1:]
+
+
+_MISSING = object()
+
+
+def _quantity(value):
+    if type(value) not in (int, float, Decimal):
+        return None
+    number = Decimal(str(value))
+    return number if number.is_finite() and number > 0 else None
+
+
+def _decimal(value):
+    wire = _money(value)
+    return Decimal(wire) if wire else None
+
+
+def _exact_cost_center(value):
+    if value is _MISSING:
+        return _MISSING
+    if value is None or value == "":
+        return value
+    if isinstance(value, str) and value.strip():
+        return value
+    return _MISSING
+
+
+def _evidence(gateway, handoff, scope):
+    from clinic_ui.runtime.cashier_posting_guard import ReviewedLine, ReviewedPosting, ReviewScope
+    if (
+        not isinstance(scope, ReviewScope) or scope.gateway is not gateway
+        or scope.company != handoff.company
+    ):
+        return None
+    mapped = _mapped_invoice(gateway, handoff)
+    if mapped is None:
+        return None
+    doc, _, total = mapped
+    debit_to = getattr(doc, "debit_to", _MISSING)
+    cost_center = _exact_cost_center(getattr(doc, "cost_center", _MISSING))
+    grand_total = Decimal(total)
+    if not isinstance(debit_to, str) or not debit_to.strip() or cost_center is _MISSING:
+        return None
+    lines, appointments = [], []
+    for item in doc.items:
+        income = getattr(item, "income_account", _MISSING)
+        center = getattr(item, "cost_center", _MISSING)
+        qty, rate, amount = _quantity(item.qty), _decimal(item.rate), _decimal(item.amount)
+        if (
+            not isinstance(income, str) or not income.strip()
+            or not isinstance(center, str) or not center.strip()
+            or not qty or not rate or not amount
+        ):
+            return None
+        if item.reference_dt == "Patient Appointment":
+            appointments.append(item.reference_dn)
+        lines.append(ReviewedLine(
+            item.item_code, item.reference_dt, item.reference_dn, qty, rate, amount, income, center,
+        ))
+    if len(appointments) != 1:
+        return None
+    return ReviewedPosting(
+        appointment=appointments[0], customer=doc.customer, patient=doc.patient, company=doc.company,
+        currency=doc.currency, grand_total=grand_total, debit_to=debit_to, cost_center=cost_center,
+        posting_date=str(doc.posting_date), invoice_lines=tuple(lines), scope=scope,
+    )
+
+
+def mapped_evidence(gateway, handoff, *, scope):
+    """Server-only native evidence; not admission to posting or read-only proof."""
+    return _read_mapping(gateway, "clinic_cashier_invoice_evidence", lambda: _evidence(gateway, handoff, scope))
