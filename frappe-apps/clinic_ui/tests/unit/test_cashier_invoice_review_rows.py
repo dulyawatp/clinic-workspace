@@ -9,7 +9,7 @@ from clinic_ui.runtime import cashier_posting_guard as guard
 
 class InvoiceReviewRowsTests(TestCase):
     def setUp(self):
-        self.handoff = NS(company="Clinic", rows=(
+        self.handoff = NS(site="site", company="Clinic", rows=(
             NS(kind="consultation", item_ref="VISIT", source_ref="APT", quantity=1, service_display="Visit"),
             NS(kind="lab", item_ref="LAB", source_ref="SR", quantity=1, service_display="Lab"),
         ))
@@ -194,6 +194,12 @@ class MappedEvidenceTests(InvoiceReviewRowsTests):
             with self.subTest(parent=parent):
                 self.gateway.map_cashier_invoice.side_effect = lambda **_: self.accounted(parent)
                 self.assertIsNone(self.evidence())
+
+    def test_same_company_handoff_from_another_site_cannot_supply_posting_evidence(self):
+        self.gateway.map_cashier_invoice.side_effect = lambda **_: self.accounted()
+        self.handoff.site = "other-site"
+        self.assertIsNone(self.evidence())
+        self.gateway.map_cashier_invoice.assert_not_called()
 
     def test_foreign_or_missing_scope_never_maps(self):
         for scope in (

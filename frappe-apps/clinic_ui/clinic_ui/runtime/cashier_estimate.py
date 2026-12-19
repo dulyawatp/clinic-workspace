@@ -241,7 +241,7 @@ def _evidence(gateway, handoff, scope):
     from clinic_ui.runtime.cashier_posting_guard import ReviewedLine, ReviewedPosting, ReviewScope
     if (
         not isinstance(scope, ReviewScope) or scope.gateway is not gateway
-        or scope.company != handoff.company
+        or scope.site != handoff.site or scope.company != handoff.company
     ):
         return None
     mapped = _mapped_invoice(gateway, handoff)
