@@ -37,7 +37,8 @@ _HASH = re.compile(r"^[0-9a-f]{64}$")
 def qualify(evidence):
     """Match required source bytes; behavioral qualification remains unreviewed."""
     reasons = set()
-    if not isinstance(SOURCE_MANIFEST, dict) or SOURCE_MANIFEST.get("kind") != "source-only":
+    manifest_available = isinstance(SOURCE_MANIFEST, dict) and SOURCE_MANIFEST.get("kind") == "source-only"
+    if not manifest_available:
         reasons.add("SOURCE_PIN_MANIFEST_UNAVAILABLE")
     if (
         not isinstance(evidence, dict)
@@ -50,13 +51,19 @@ def qualify(evidence):
         sources = evidence.get("source_bytes")
     pins = SOURCE_MANIFEST.get("files") if isinstance(SOURCE_MANIFEST, dict) else None
     source_matched = False
-    if not isinstance(sources, dict) or not isinstance(pins, dict) \
-            or not _REQUIRED_SOURCES or set(sources) != _REQUIRED_SOURCES:
+    if (
+        not isinstance(sources, dict)
+        or not isinstance(pins, dict)
+        or not _REQUIRED_SOURCES
+        or set(sources) != _REQUIRED_SOURCES
+        or set(pins) != _REQUIRED_SOURCES
+    ):
         reasons.add("SOURCE_INVENTORY_MISMATCH")
     elif any(
         not isinstance(entry, dict)
         or set(entry) != {"origin", "sha256"}
         or not isinstance(entry["origin"], str)
+        or not entry["origin"]
         or not isinstance(entry["sha256"], str)
         or not _HASH.fullmatch(entry["sha256"])
         or not isinstance(sources[path], bytes)
@@ -65,7 +72,7 @@ def qualify(evidence):
     ):
         reasons.add("SOURCE_BYTES_MISMATCH")
     else:
-        source_matched = True
+        source_matched = manifest_available
     reasons.add("BEHAVIORAL_EXPECTATIONS_NOT_REVIEWED")
     return {
         "source_matched": source_matched,

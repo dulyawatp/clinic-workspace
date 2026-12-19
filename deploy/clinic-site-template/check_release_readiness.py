@@ -100,12 +100,17 @@ def _expected_role(role):
                         for word in FORBIDDEN_ROLE_WORDS))
 
 
+def _same_config_value(left, right):
+    return type(left) is type(right) and left == right
+
+
 def _config_diff(expected, actual):
     if not isinstance(actual, dict):
         actual = {}
     return {
         key: {"current": actual.get(key), "desired": value}
-        for key, value in expected.items() if actual.get(key) != value
+        for key, value in expected.items()
+        if not _same_config_value(actual.get(key), value)
     }
 
 
@@ -423,10 +428,15 @@ def prepare_config_artifact(
         current_config = _decode_config(raw)
         actual_settings = observations.get("desired_settings", {})
         desired = desired_config(inputs)["settings"]
+        marker_key = FINISH_PREFIX + "_hooks_reviewed_site"
+        reviewed_site = observations.get("finish_hooks_reviewed_site")
         # Reconcile the file bytes with the read-only runtime observation for
         # target keys before proposing an artifact.
-        for key in desired:
-            if key in current_config and actual_settings.get(key) != current_config[key]:
+        observed_settings = {**actual_settings, marker_key: reviewed_site}
+        for key in (*desired, marker_key):
+            if key in current_config and not _same_config_value(
+                observed_settings.get(key), current_config[key],
+            ):
                 return _artifact_report("BLOCKED", ["RUNTIME_CONFIG_SNAPSHOT_STALE"])
 
         evaluation = _evaluate(inputs, observations)
@@ -454,16 +464,13 @@ def prepare_config_artifact(
                 source_digest=source_digest, change_keys=remediable_keys,
             )
 
-        if observations.get("finish_hooks_reviewed_site") != inputs["site"]:
-            remediable_keys.add(FINISH_PREFIX + "_hooks_reviewed_site")
         result = dict(current_config)
-        config_changes = {
-            key: value for key, value in desired.items()
-            if actual_settings.get(key) != value
-        }
-        result.update(config_changes)
-        marker_key = FINISH_PREFIX + "_hooks_reviewed_site"
-        if observations.get("finish_hooks_reviewed_site") != inputs["site"]:
+        result.update({
+            key: change["desired"]
+            for key, change in evaluation["config_change_set"]["settings"].items()
+        })
+        if reviewed_site != inputs["site"]:
+            remediable_keys.add(marker_key)
             result[marker_key] = inputs["site"]
         artifact_bytes = (
             json.dumps(result, sort_keys=True, indent=2, ensure_ascii=False) + "\n"

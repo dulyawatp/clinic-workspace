@@ -478,14 +478,69 @@ class ReleaseReadinessTests(unittest.TestCase):
             self.assertNotIn(INPUT["owner"], repr(result))
             self.assertNotIn(INPUT["service_unit"], repr(result))
 
+    def test_numeric_flags_are_replaced_with_json_booleans(self):
+        verifier = self.TrustedVerifier()
+        enabled_key = "clinic_ui_owner_doctor_profile_enabled"
+        disabled_key = "clinic_ui_owner_doctor_invitation_enabled"
+        current = {**CONFIG_BASE, enabled_key: 1, disabled_key: 0}
+        with tempfile.TemporaryDirectory() as directory:
+            source, output = self.artifact_paths(directory)
+            source.write_text(json.dumps(current))
+            result = self.prepare_artifact(source, output, current, verifier)
+            self.assertEqual(result["status"], "PLANNED")
+            artifact = json.loads(Path(result["artifact_path"]).read_text())
+            self.assertIs(artifact[enabled_key], True)
+            self.assertIs(artifact[disabled_key], False)
+            self.assertIn(enabled_key, result["change_keys"])
+            self.assertIn(disabled_key, result["change_keys"])
+
+    def test_numeric_boolean_snapshot_mismatch_blocks_before_proof(self):
+        cases = (
+            ("clinic_ui_owner_doctor_profile_enabled", 1, True),
+            ("clinic_ui_owner_doctor_invitation_enabled", False, 0),
+        )
+        for key, file_value, runtime_value in cases:
+            with self.subTest(key=key), tempfile.TemporaryDirectory() as directory:
+                verifier = self.TrustedVerifier()
+                current = {**CONFIG_BASE, key: file_value}
+                observations = self.artifact_observations(current)
+                observations["desired_settings"][key] = runtime_value
+                source, output = self.artifact_paths(directory)
+                source.write_text(json.dumps(current))
+                result = self.prepare_artifact(
+                    source, output, current, verifier, observations=observations)
+                self.assertEqual(result["status"], "BLOCKED")
+                self.assertEqual(result["blockers"], ["RUNTIME_CONFIG_SNAPSHOT_STALE"])
+                self.assertEqual(verifier.calls, 0)
+                self.assertEqual(list(output.iterdir()), [])
+
+    def test_reviewed_site_snapshot_mismatch_blocks_before_proof(self):
+        marker_key = "clinic_ui_owner_doctor_finish_hooks_reviewed_site"
+        verifier = self.TrustedVerifier()
+        observations = self.artifact_observations(CONFIG_BASE)
+        observations["finish_hooks_reviewed_site"] = INPUT["site"]
+        with tempfile.TemporaryDirectory() as directory:
+            source, output = self.artifact_paths(directory)
+            source.write_text(json.dumps(CONFIG_BASE))
+            result = self.prepare_artifact(
+                source, output, CONFIG_BASE, verifier, observations=observations)
+            self.assertEqual(result["status"], "BLOCKED")
+            self.assertEqual(result["blockers"], ["RUNTIME_CONFIG_SNAPSHOT_STALE"])
+            self.assertEqual(verifier.calls, 0)
+            self.assertEqual(list(output.iterdir()), [])
+            self.assertEqual(json.loads(source.read_text())[marker_key], "old-proof-site")
+
     def test_effective_inherited_settings_are_not_redundantly_written(self):
         verifier = self.TrustedVerifier()
         current = copy.deepcopy(CONFIG_BASE)
         current.pop("clinic_ui_owner_doctor_profile_enabled")
         current.pop("clinic_ui_owner_doctor_profile_site")
+        marker_key = "clinic_ui_owner_doctor_finish_hooks_reviewed_site"
+        current.pop(marker_key)
         observations = self.artifact_observations(current)
         observations["desired_settings"]["clinic_ui_owner_doctor_profile_enabled"] = True
         observations["desired_settings"]["clinic_ui_owner_doctor_profile_site"] = INPUT["site"]
+        observations["finish_hooks_reviewed_site"] = INPUT["site"]
         with tempfile.TemporaryDirectory() as directory:
             source, output = self.artifact_paths(directory)
             source.write_text(json.dumps(current))
@@ -495,6 +550,8 @@ class ReleaseReadinessTests(unittest.TestCase):
             artifact = json.loads(Path(result["artifact_path"]).read_text())
             self.assertNotIn("clinic_ui_owner_doctor_profile_enabled", artifact)
             self.assertNotIn("clinic_ui_owner_doctor_profile_site", artifact)
+            self.assertNotIn(marker_key, artifact)
+            self.assertNotIn(marker_key, result["change_keys"])
             self.assertEqual(artifact["clinic_ui_owner_doctor_hours_enabled"], True)
 
     def test_repeat_is_idempotent_and_stale_source_refuses_before_verification(self):

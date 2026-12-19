@@ -11,6 +11,16 @@ def sha(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def source_manifest(sources):
+    return {
+        "kind": "source-only",
+        "files": {
+            path: {"sha256": sha(data), "origin": "independent-test-fixture"}
+            for path, data in sources.items()
+        },
+    }
+
+
 class QualificationTests(unittest.TestCase):
     def complete_evidence(self):
         sources = {path: path.encode() for path in qualification._REQUIRED_SOURCES}
@@ -53,27 +63,17 @@ class QualificationTests(unittest.TestCase):
         self.assertIn("BEHAVIORAL_EXPECTATIONS_NOT_REVIEWED", result["reason_codes"])
 
     def test_public_qualifier_matches_independent_source_manifest_but_not_behavior(self):
-        evidence = self.complete_evidence()
-        manifest = {
-            "files": {
-                path: {"sha256": sha(data), "origin": "independent-test-fixture"}
-                for path, data in evidence["source_bytes"].items()
-            }
-        }
-        with patch.object(qualification, "SOURCE_MANIFEST", manifest):
+        evidence = {"source_bytes": self.complete_evidence()["source_bytes"]}
+        with patch.object(qualification, "SOURCE_MANIFEST", source_manifest(evidence["source_bytes"])):
             result = qualification.qualify(evidence)
         self.assertTrue(result["source_matched"])
+        self.assertEqual(result["status"], "source_matched")
         self.assertFalse(result["qualified"])
         self.assertIn("BEHAVIORAL_EXPECTATIONS_NOT_REVIEWED", result["reason_codes"])
 
     def test_public_source_match_rejects_altered_or_missing_source(self):
         evidence = self.complete_evidence()
-        manifest = {
-            "files": {
-                path: {"sha256": sha(data), "origin": "independent-test-fixture"}
-                for path, data in evidence["source_bytes"].items()
-            }
-        }
+        manifest = source_manifest(evidence["source_bytes"])
         with patch.object(qualification, "SOURCE_MANIFEST", manifest):
             altered = dict(evidence, source_bytes=dict(evidence["source_bytes"]))
             altered["source_bytes"][next(iter(altered["source_bytes"]))] = b"altered"
@@ -81,6 +81,60 @@ class QualificationTests(unittest.TestCase):
             missing = dict(evidence, source_bytes=dict(evidence["source_bytes"]))
             missing["source_bytes"].pop(next(iter(missing["source_bytes"])))
             self.assertFalse(qualification.qualify(missing)["source_matched"])
+
+    def test_reference_pin_inventory_must_have_exact_approved_sources(self):
+        evidence = self.complete_evidence()
+        manifest = source_manifest(evidence["source_bytes"])
+        pins = manifest["files"]
+        inventories = (
+            ("missing", None),
+            ("empty", {}),
+            ("partial", dict(list(pins.items())[1:])),
+            ("extra", {**pins, "extra.py": next(iter(pins.values()))}),
+            ("non-mapping", []),
+        )
+        for label, files in inventories:
+            with self.subTest(label=label):
+                with patch.object(qualification, "SOURCE_MANIFEST", dict(manifest, files=files)):
+                    result = qualification.qualify(evidence)
+                self.assertFalse(result["source_matched"])
+                self.assertFalse(result["qualified"])
+                self.assertEqual(result["status"], "not_ready")
+                self.assertIn("SOURCE_INVENTORY_MISMATCH", result["reason_codes"])
+
+    def test_reference_manifest_kind_must_be_source_only(self):
+        evidence = self.complete_evidence()
+        manifest = source_manifest(evidence["source_bytes"])
+        manifests = (
+            ("missing", None),
+            ("non-mapping", []),
+            ("missing-kind", {"files": manifest["files"]}),
+            ("wrong-kind", dict(manifest, kind="behavioral")),
+            ("non-string-kind", dict(manifest, kind=[])),
+        )
+        for label, invalid in manifests:
+            with self.subTest(label=label):
+                with patch.object(qualification, "SOURCE_MANIFEST", invalid):
+                    result = qualification.qualify(evidence)
+                self.assertFalse(result["source_matched"])
+                self.assertEqual(result["status"], "not_ready")
+                self.assertIn("SOURCE_PIN_MANIFEST_UNAVAILABLE", result["reason_codes"])
+
+    def test_malformed_reference_pin_entries_do_not_match(self):
+        evidence = self.complete_evidence()
+        manifest = source_manifest(evidence["source_bytes"])
+        pins = manifest["files"]
+        path, pin = next(iter(pins.items()))
+        for invalid in ([], {"sha256": pin["sha256"]}, dict(pin, origin=""),
+                        dict(pin, sha256=None), dict(pin, sha256="g" * 64),
+                        dict(pin, sha256=pin["sha256"] + "\n")):
+            with self.subTest(pin=invalid):
+                files = dict(pins)
+                files[path] = invalid
+                with patch.object(qualification, "SOURCE_MANIFEST", dict(manifest, files=files)):
+                    result = qualification.qualify(evidence)
+                self.assertFalse(result["source_matched"])
+                self.assertIn("SOURCE_BYTES_MISMATCH", result["reason_codes"])
 
     def test_single_file_pin_manifest_cannot_shrink_required_source_set(self):
         evidence = self.complete_evidence()
@@ -106,12 +160,7 @@ class QualificationTests(unittest.TestCase):
 
     def test_matching_source_never_attests_behavior(self):
         evidence = self.complete_evidence()
-        manifest = {
-            "files": {
-                path: {"sha256": sha(data), "origin": "independent-test-fixture"}
-                for path, data in evidence["source_bytes"].items()
-            }
-        }
+        manifest = source_manifest(evidence["source_bytes"])
         with patch.object(qualification, "SOURCE_MANIFEST", manifest):
             result = qualification.qualify(evidence)
         self.assertTrue(result["source_matched"])
@@ -129,35 +178,33 @@ class QualificationTests(unittest.TestCase):
             with self.subTest(inventory=inventory):
                 evidence = self.complete_evidence()
                 mutate(evidence["inventories"][inventory])
-                manifest = {
-                    "files": {
-                        path: {"sha256": sha(data), "origin": "independent-test-fixture"}
-                        for path, data in evidence["source_bytes"].items()
-                    }
-                }
+                manifest = source_manifest(evidence["source_bytes"])
                 with patch.object(qualification, "SOURCE_MANIFEST", manifest):
                     result = qualification.qualify(evidence)
                 self.assertFalse(result["qualified"])
 
     def test_incomplete_required_source_set_and_malformed_evidence_fail(self):
         evidence = self.complete_evidence()
-        evidence["source_bytes"]["extra.py"] = b"unreviewed"
-        result = qualification.qualify(evidence)
-        self.assertIn("SOURCE_INVENTORY_MISMATCH", result["reason_codes"])
-        for malformed in (None, {"source_bytes": [], "inventories": {}}):
-            result = qualification.qualify(malformed)
-            self.assertFalse(result["qualified"])
-            self.assertIn("EVIDENCE_MALFORMED", result["reason_codes"])
+        sources = evidence["source_bytes"]
+        with patch.object(qualification, "SOURCE_MANIFEST", source_manifest(sources)):
+            for invalid in ({}, {**sources, "extra.py": b"unreviewed"}):
+                result = qualification.qualify({"source_bytes": invalid})
+                self.assertFalse(result["source_matched"])
+                self.assertIn("SOURCE_INVENTORY_MISMATCH", result["reason_codes"])
+            for malformed in (None, {"source_bytes": [], "inventories": {}}):
+                result = qualification.qualify(malformed)
+                self.assertFalse(result["source_matched"])
+                self.assertFalse(result["qualified"])
+                self.assertIn("EVIDENCE_MALFORMED", result["reason_codes"])
+            sources_without_raw_bytes = {path: sha(data) for path, data in sources.items()}
+            result = qualification.qualify({"source_bytes": sources_without_raw_bytes})
+            self.assertFalse(result["source_matched"])
+            self.assertIn("SOURCE_BYTES_MISMATCH", result["reason_codes"])
 
     def test_child_related_doctypes_and_automation_applicability_are_exact(self):
         evidence = self.complete_evidence()
         evidence["inventories"]["metadata"]["doctypes"].append("Practitioner Schedule Slot")
-        manifest = {
-            "files": {
-                path: {"sha256": sha(data), "origin": "independent-test-fixture"}
-                for path, data in evidence["source_bytes"].items()
-            }
-        }
+        manifest = source_manifest(evidence["source_bytes"])
         with patch.object(qualification, "SOURCE_MANIFEST", manifest):
             result = qualification.qualify(evidence)
         self.assertFalse(result["qualified"])
