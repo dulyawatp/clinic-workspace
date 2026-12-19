@@ -1,6 +1,8 @@
 """Read-only THB estimates for a server-authorized company handoff, never posting."""
 from decimal import Decimal
 
+from clinic_ui.runtime.cashier_posting_guard import _canonical_posting_date
+
 
 def _sources(gateway, handoff):
     from clinic_ui.runtime.cashier_estimate_sources import resolve_sources
@@ -147,9 +149,10 @@ def _mapped_invoice(gateway, handoff):
     doc = gateway.map_cashier_invoice(**visit, lines=[line.copy() for line in lines])
     if doc is None or doc.doctype != "Sales Invoice" or not doc.is_new() or doc.name or doc.docstatus != 0:
         return None
+    posting_date = _canonical_posting_date(getattr(doc, "posting_date", None))
     if (
         any(getattr(doc, key) != visit[key] for key in ("company", "patient", "customer"))
-        or str(doc.posting_date) != visit["today"]
+        or posting_date is None or posting_date != visit["today"]
         or doc.selling_price_list != visit["price_list"]
         or doc.currency != "THB" or doc.price_list_currency != "THB"
         or doc.conversion_rate != 1 or doc.plc_conversion_rate != 1
@@ -191,7 +194,7 @@ def _mapped_invoice(gateway, handoff):
         value = getattr(doc, key, None)
         if value and _money(value) != total:
             return None
-    return doc, tuple(result), total
+    return doc, posting_date, tuple(result), total
 
 
 def _read_mapping(gateway, point, read):
@@ -209,7 +212,7 @@ def _read_mapping(gateway, point, read):
 def review_invoice_rows(gateway, handoff):
     """Only prices leave the private mapping boundary."""
     mapped = _read_mapping(gateway, "clinic_cashier_invoice_review", lambda: _mapped_invoice(gateway, handoff))
-    return None if mapped is None else mapped[1:]
+    return None if mapped is None else mapped[2:]
 
 
 _MISSING = object()
@@ -247,7 +250,7 @@ def _evidence(gateway, handoff, scope):
     mapped = _mapped_invoice(gateway, handoff)
     if mapped is None:
         return None
-    doc, _, total = mapped
+    doc, posting_date, _, total = mapped
     debit_to = getattr(doc, "debit_to", _MISSING)
     cost_center = _exact_cost_center(getattr(doc, "cost_center", _MISSING))
     grand_total = Decimal(total)
@@ -274,7 +277,7 @@ def _evidence(gateway, handoff, scope):
     return ReviewedPosting(
         appointment=appointments[0], customer=doc.customer, patient=doc.patient, company=doc.company,
         currency=doc.currency, grand_total=grand_total, debit_to=debit_to, cost_center=cost_center,
-        posting_date=str(doc.posting_date), invoice_lines=tuple(lines), scope=scope,
+        posting_date=posting_date, invoice_lines=tuple(lines), scope=scope,
     )
 
 

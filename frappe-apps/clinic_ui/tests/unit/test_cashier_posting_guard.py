@@ -1,9 +1,14 @@
 import unittest
 from contextvars import copy_context
 from dataclasses import replace
+from datetime import date, datetime
 from types import SimpleNamespace
 
 from clinic_ui.runtime import cashier_posting_guard as guard
+
+
+class StringSubclass(str):
+    pass
 
 
 def row(**values):
@@ -122,6 +127,45 @@ class CashierPostingGuardTests(unittest.TestCase):
             draft.docstatus = 1
             auth.allow_invoice(draft, **self.live_check(auth))
 
+    def test_issue_keeps_same_day_through_named_draft_and_submit(self):
+        for initial, reloaded in (
+            ("2026-12-12", date(2026, 12, 12)),
+            (date(2026, 12, 12), "2026-12-12"),
+        ):
+            with self.subTest(initial=initial):
+                self.scope["request"] = row()
+                doc = invoice()
+                doc.name = None
+                doc.posting_date = initial
+                with self.context("issue", issue_evidence(self.scope)) as auth:
+                    auth.allow_invoice(doc, **self.live_check(auth))
+                    doc.name = "SI-GENERATED"
+                    doc.posting_date = reloaded
+                    auth.record_invoice(doc, doc.name, **self.live_check(auth))
+                    doc.docstatus = 1
+                    doc.posting_date = initial
+                    auth.allow_invoice(doc, **self.live_check(auth))
+
+    def test_issue_rejects_invalid_or_changed_posting_date_at_submit(self):
+        with self.context("issue", issue_evidence(self.scope)) as auth:
+            doc = invoice()
+            auth.allow_invoice(doc, **self.live_check(auth))
+            auth.record_invoice(doc, doc.name, **self.live_check(auth))
+            doc.docstatus = 1
+            for value in (date(2026, 12, 13), StringSubclass("2026-12-12"),
+                          datetime(2026, 12, 12), "20261212", None):
+                with self.subTest(value=value), self.assertRaises(guard.PostingDenied):
+                    doc.posting_date = value
+                    auth.allow_invoice(doc, **self.live_check(auth))
+            del doc.posting_date
+            with self.assertRaises(guard.PostingDenied):
+                auth.allow_invoice(doc, **self.live_check(auth))
+
+    def test_issue_requires_canonical_iso_evidence_date(self):
+        for value in (date(2026, 12, 12), StringSubclass("2026-12-12"), "20261212"):
+            with self.subTest(value=value), self.assertRaises(guard.PostingDenied):
+                self.context("issue", issue_evidence(self.scope, posting_date=value))
+
     def test_failed_invoice_draft_does_not_advance_lifecycle(self):
         with self.context("issue", issue_evidence(self.scope)) as auth:
             failed = invoice()
@@ -159,6 +203,18 @@ class CashierPostingGuardTests(unittest.TestCase):
             auth.allow_payment(draft, invoice(posted=True), **self.live_check(auth))
             draft.docstatus = 1
             auth.allow_payment(draft, invoice(posted=True), **self.live_check(auth))
+
+    def test_receive_still_rejects_native_dates_against_iso_evidence(self):
+        with self.context("receive", posted_evidence(self.scope)) as auth:
+            posted = invoice(posted=True)
+            posted.posting_date = date(2026, 12, 12)
+            with self.assertRaises(guard.PostingDenied):
+                auth.allow_payment(payment(), posted, **self.live_check(auth))
+            posted.posting_date = "2026-12-12"
+            receipt = payment()
+            receipt.posting_date = date(2026, 12, 14)
+            with self.assertRaises(guard.PostingDenied):
+                auth.allow_payment(receipt, posted, **self.live_check(auth))
 
     def test_receive_is_separate_and_uses_fresh_posted_invoice_evidence(self):
         self.scope["request"] = row()

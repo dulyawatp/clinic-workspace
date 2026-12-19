@@ -1,3 +1,4 @@
+from datetime import date, datetime
 from decimal import Decimal
 from types import SimpleNamespace as NS
 from unittest import TestCase
@@ -5,6 +6,19 @@ from unittest.mock import Mock, patch
 
 from clinic_ui.runtime import cashier_estimate as pricing
 from clinic_ui.runtime import cashier_posting_guard as guard
+
+
+class DateSubclass(date):
+    pass
+
+
+class StringSubclass(str):
+    pass
+
+
+class DateLookalike:
+    def __str__(self):
+        return "2026-12-17"
 
 
 class InvoiceReviewRowsTests(TestCase):
@@ -74,6 +88,24 @@ class InvoiceReviewRowsTests(TestCase):
         self.sources.return_value = ("Patient", "Buyer", 101, "Doctor")
         self.assertIsNone(self.review())
         self.gateway.map_cashier_invoice.assert_not_called()
+
+    def test_review_rejects_invalid_or_changed_native_posting_dates(self):
+        for value in (
+            date(2026, 12, 18), datetime(2026, 12, 17), DateSubclass(2026, 12, 17),
+            StringSubclass("2026-12-17"), DateLookalike(), "20261217",
+            "2026-W51-4", "2026-02-30", " 2026-12-17", "", None,
+        ):
+            with self.subTest(value=value):
+                draft = self.draft()
+                draft.posting_date = value
+                self.gateway.map_cashier_invoice.side_effect = lambda **_: draft
+                self.assertIsNone(self.review())
+
+    def test_review_rejects_missing_native_posting_date(self):
+        draft = self.draft()
+        del draft.posting_date
+        self.gateway.map_cashier_invoice.side_effect = lambda **_: draft
+        self.assertIsNone(self.review())
 
     def test_rejects_rebound_or_adjusted_invoices_and_divergent_totals(self):
         for key, value in (
@@ -194,6 +226,14 @@ class MappedEvidenceTests(InvoiceReviewRowsTests):
             with self.subTest(parent=parent):
                 self.gateway.map_cashier_invoice.side_effect = lambda **_: self.accounted(parent)
                 self.assertIsNone(self.evidence())
+
+    def test_native_date_becomes_canonical_iso_evidence(self):
+        draft = self.accounted()
+        draft.posting_date = date(2026, 12, 17)
+        self.gateway.map_cashier_invoice.side_effect = lambda **_: draft
+        posting_date = self.evidence().posting_date
+        self.assertIs(type(posting_date), str)
+        self.assertEqual(posting_date, "2026-12-17")
 
     def test_same_company_handoff_from_another_site_cannot_supply_posting_evidence(self):
         self.gateway.map_cashier_invoice.side_effect = lambda **_: self.accounted()

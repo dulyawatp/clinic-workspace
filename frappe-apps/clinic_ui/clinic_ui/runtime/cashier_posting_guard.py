@@ -11,6 +11,7 @@ that check at that boundary.
 
 from contextvars import ContextVar
 from dataclasses import dataclass
+from datetime import date
 from decimal import Decimal, InvalidOperation
 
 
@@ -108,6 +109,18 @@ def _value(doc, key, default=_MISSING):
     return doc.get(key, default) if isinstance(doc, dict) else getattr(doc, key, default)
 
 
+def _canonical_posting_date(value):
+    if type(value) is date:
+        return value.isoformat()
+    if type(value) is not str:
+        return None
+    try:
+        canonical = date.fromisoformat(value).isoformat()
+    except ValueError:
+        return None
+    return canonical if canonical == value else None
+
+
 def _amount(value):
     if isinstance(value, bool) or value is _MISSING:
         raise PostingDenied("missing monetary evidence")
@@ -167,16 +180,19 @@ def _line_values(line):
             line.qty, line.rate, line.amount, line.income_account, line.cost_center)
 
 
-def _invoice_signature(doc):
+def _invoice_signature(doc, *, posting_date=_MISSING):
     return (
-        tuple(_value(doc, key) for key in (
-            "doctype", "customer", "company", "currency", "patient",
-            "is_return", "return_against", "discount_amount",
-            "apply_discount_on", "additional_discount_percentage",
-            "update_stock", "is_pos", "outstanding_amount", "grand_total",
-            "base_grand_total", "debit_to", "write_off_amount", "conversion_rate",
-            "posting_date", "cost_center",
-        )),
+        tuple(
+            posting_date if key == "posting_date" and posting_date is not _MISSING else _value(doc, key)
+            for key in (
+                "doctype", "customer", "company", "currency", "patient",
+                "is_return", "return_against", "discount_amount",
+                "apply_discount_on", "additional_discount_percentage",
+                "update_stock", "is_pos", "outstanding_amount", "grand_total",
+                "base_grand_total", "debit_to", "write_off_amount", "conversion_rate",
+                "posting_date", "cost_center",
+            )
+        ),
         tuple(tuple(_value(row, key) for key in (
             "item_code", "reference_dt", "reference_dn", "qty", "rate",
             "amount", "discount_percentage", "discount_amount", "income_account",
@@ -240,7 +256,8 @@ class PostingContext:
             _header_cost_center(evidence.cost_center)
             if (
                 _amount(evidence.grand_total) <= 0 or not evidence.currency
-                or not evidence.debit_to or not evidence.posting_date
+                or not evidence.debit_to or type(evidence.posting_date) is not str
+                or _canonical_posting_date(evidence.posting_date) is None
             ):
                 raise PostingDenied("incomplete reviewed invoice totals or accounts")
             self._lines = tuple(_line_values(line) for line in evidence.invoice_lines)
@@ -310,13 +327,14 @@ class PostingContext:
             raise PostingDenied("invoice document identity changed")
         _check_flags(doc)
         e = self.evidence
-        if any(_value(doc, key) != value for key, value in {
+        posting_date = _canonical_posting_date(_value(doc, "posting_date"))
+        if posting_date != e.posting_date or any(_value(doc, key) != value for key, value in {
             "doctype": "Sales Invoice", "customer": e.customer, "company": e.company,
             "currency": e.currency, "patient": e.patient,
             "is_return": 0, "return_against": None, "discount_amount": 0,
             "apply_discount_on": "Grand Total", "additional_discount_percentage": 0,
             "update_stock": 0, "is_pos": 0, "debit_to": e.debit_to,
-            "conversion_rate": 1, "posting_date": e.posting_date,
+            "conversion_rate": 1,
             "cost_center": e.cost_center,
         }.items()):
             raise PostingDenied("invoice scope, return, stock or POS mismatch")
@@ -380,7 +398,7 @@ class PostingContext:
             for _, kind, ref, *_ in actual
         ):
             raise PostingDenied("invoice appointment source is not exact")
-        signature = _invoice_signature(doc)
+        signature = _invoice_signature(doc, posting_date=posting_date)
         if self._signature is not None and signature != self._signature:
             raise PostingDenied("invoice changed during native lifecycle")
         self._signature = signature
