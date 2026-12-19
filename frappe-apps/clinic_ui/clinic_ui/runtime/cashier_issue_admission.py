@@ -159,3 +159,35 @@ def _issue_admission(
         binding._check_callback_state()
     finally:
         context._issue_admission = None
+
+
+@contextmanager
+def _mapped_issue_admission(
+    *, live_scope, check_authority, handoff_fingerprint, encounter, lab_children,
+):
+    """Unwired pairing only; do not use as a posting entry point.
+
+    Mapping runs after source locks but still uses plain reads, which may see an
+    earlier transaction snapshot. It does not satisfy the current-native-read
+    requirement of an issue caller.
+    """
+    from clinic_ui.runtime.cashier_estimate import _mapped_issue_pair
+
+    context = guard.current_context()
+    pair = None
+
+    def rereview(handoff):
+        nonlocal pair
+        pair = _mapped_issue_pair(context.gateway, handoff, scope=context.evidence.scope)
+        return None if pair is None else pair[0]
+
+    def prepare_document(fresh):
+        nonlocal pair
+        mapped, pair = pair, None
+        return mapped[1] if mapped is not None and fresh is mapped[0] else None
+
+    with _issue_admission(
+        live_scope=live_scope, check_authority=check_authority, handoff_fingerprint=handoff_fingerprint,
+        encounter=encounter, lab_children=lab_children, rereview=rereview, prepare_document=prepare_document,
+    ) as document:
+        yield document

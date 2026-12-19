@@ -3,9 +3,12 @@ from dataclasses import replace
 from unittest.mock import Mock, patch
 
 from clinic_ui.runtime import cashier_billing_handoff_store as store
+from clinic_ui.runtime import cashier_estimate as pricing
+from clinic_ui.runtime import cashier_issue_admission as admission
 from clinic_ui.runtime import cashier_posting_boundary as boundary
 from clinic_ui.runtime import cashier_posting_guard as guard
 from tests.unit.test_cashier_billing_handoff_store import make_handoff
+from tests.unit.test_cashier_invoice_review_rows import InvoiceMappingFixture
 from tests.unit.test_cashier_posting_guard import issue_evidence, invoice, row
 
 
@@ -274,3 +277,102 @@ class CashierIssueAdmissionTests(unittest.TestCase):
                     with self.assertRaises(guard.PostingDenied):
                         bridge.insert(self.insert)
         self.assertNotIn("insert", self.calls)
+
+
+class MappedIssueAdmissionTests(InvoiceMappingFixture, unittest.TestCase):
+    def setUp(self):
+        super().setUp()
+        self.handoff.payload_fingerprint = "fixture-fingerprint"
+        self.db._conn = object()
+        self.scope = dict(
+            gateway=self.gateway, actor="cashier@example.test", site=self.handoff.site,
+            company=self.handoff.company, request=row(), transaction=object(),
+        )
+        self.gateway.map_cashier_invoice.side_effect = lambda **_: self.accounted()
+        self.evidence = pricing.mapped_evidence(
+            self.gateway, self.handoff, scope=guard.review_scope(**self.scope),
+        )
+        self.calls = []
+        self.fresh_doc = self.accounted()
+        self.sources.side_effect = lambda *_: self.calls.append("sources") or self.sources.return_value
+        self.gateway.map_cashier_invoice.side_effect = self.map_invoice
+        self.gateway.map_cashier_invoice.reset_mock()
+        self.db.reset_mock()
+        self.db.rollback.side_effect = self.rollback
+        self.enterContext(patch(
+            "clinic_ui.runtime.doctor_billing_handoff_source.authorize_shared_handoff_scope",
+            return_value=dict(user=self.scope["actor"], site=self.scope["site"], company=self.scope["company"]),
+        ))
+        self.enterContext(patch.object(store.BillingHandoffStore, "read_shared_visit", return_value=self.handoff))
+        self.enterContext(patch(
+            "clinic_ui.runtime.cashier_source_locks.lock_visit_sources",
+            side_effect=lambda *_: self.calls.append("locks"),
+        ))
+
+    def map_invoice(self, **_):
+        self.calls.append("map")
+        return self.fresh_doc
+
+    def rollback(self, *, save_point):
+        self.calls.append("rollback")
+        self.db.transaction_writes = 0
+
+    def posting(self):
+        return guard.posting_context(operation="issue", evidence=self.evidence, **self.scope)
+
+    def admit(self):
+        return admission._mapped_issue_admission(
+            live_scope=lambda: dict(self.scope), check_authority=lambda *_: True,
+            handoff_fingerprint=self.handoff.payload_fingerprint, encounter="ENC",
+            lab_children={"SR": "LAB"},
+        )
+
+    def test_maps_once_after_locks_and_yields_exact_native_document(self):
+        with self.posting(), self.assertRaisesRegex(guard.PostingDenied, "must complete native insert and submit"):
+            with self.admit() as doc:
+                self.assertIs(doc, self.fresh_doc)
+                self.assertEqual(self.calls, ["locks", "sources", "map", "rollback"])
+                self.assertEqual(self.db.transaction_writes, 0)
+        self.gateway.map_cashier_invoice.assert_called_once()
+        self.db.commit.assert_not_called()
+
+    def test_mapping_with_changed_native_account_does_not_yield_document(self):
+        self.fresh_doc.items[1].income_account = "Other - C"
+        with self.posting(), self.assertRaisesRegex(guard.PostingDenied, "fresh native issue review changed"):
+            with self.admit():
+                self.fail("stale review yielded a document")
+        self.assertEqual(self.calls, ["locks", "sources", "map", "rollback"])
+
+    def test_scope_change_during_mapping_does_not_yield_document(self):
+        def map_stale(**kwargs):
+            self.scope["transaction"] = object()
+            return self.map_invoice(**kwargs)
+
+        self.gateway.map_cashier_invoice.side_effect = map_stale
+        with self.posting(), self.assertRaisesRegex(guard.PostingDenied, "issue admission scope changed"):
+            with self.admit():
+                self.fail("expired scope yielded a document")
+        self.assertEqual(self.calls, ["locks", "sources", "map", "rollback"])
+
+    def test_mapping_write_is_rolled_back_and_does_not_yield_document(self):
+        def map_write(**kwargs):
+            self.db.transaction_writes += 1
+            return self.map_invoice(**kwargs)
+
+        self.gateway.map_cashier_invoice.side_effect = map_write
+        with self.posting(), self.assertRaises(guard.PostingDenied), self.admit():
+            self.fail("mapping write yielded a document")
+        self.assertEqual(self.calls, ["locks", "sources", "map", "rollback"])
+        self.assertEqual(self.db.transaction_writes, 0)
+        self.db.commit.assert_not_called()
+
+    def test_dirty_writer_is_rejected_without_resetting_prior_work(self):
+        self.db.transaction_writes = 2
+        with self.posting(), self.assertRaises(guard.PostingDenied), self.admit():
+            self.fail("dirty transaction yielded a document")
+        self.assertNotIn("sources", self.calls)
+        self.gateway.map_cashier_invoice.assert_not_called()
+        self.db.savepoint.assert_not_called()
+        self.db.rollback.assert_not_called()
+        self.db.commit.assert_not_called()
+        self.assertEqual(self.db.transaction_writes, 2)

@@ -240,7 +240,7 @@ def _exact_cost_center(value):
     return _MISSING
 
 
-def _evidence(gateway, handoff, scope):
+def _build_issue_pair(gateway, handoff, scope):
     from clinic_ui.runtime.cashier_posting_guard import ReviewedLine, ReviewedPosting, ReviewScope
     if (
         not isinstance(scope, ReviewScope) or scope.gateway is not gateway
@@ -274,13 +274,25 @@ def _evidence(gateway, handoff, scope):
         ))
     if len(appointments) != 1:
         return None
-    return ReviewedPosting(
+    evidence = ReviewedPosting(
         appointment=appointments[0], customer=doc.customer, patient=doc.patient, company=doc.company,
         currency=doc.currency, grand_total=grand_total, debit_to=debit_to, cost_center=cost_center,
         posting_date=posting_date, invoice_lines=tuple(lines), scope=scope,
+    )
+    return evidence, doc
+
+
+def _mapped_issue_pair(gateway, handoff, *, scope):
+    """Pair mapped evidence with its exact unsaved draft, not a current-snapshot proof."""
+    # Native savepoint rollback resets the write counter even for earlier writes.
+    if gateway.frappe.db.transaction_writes != 0:
+        return None
+    return _read_mapping(
+        gateway, "clinic_cashier_invoice_evidence", lambda: _build_issue_pair(gateway, handoff, scope),
     )
 
 
 def mapped_evidence(gateway, handoff, *, scope):
     """Server-only native evidence; not admission to posting or read-only proof."""
-    return _read_mapping(gateway, "clinic_cashier_invoice_evidence", lambda: _evidence(gateway, handoff, scope))
+    pair = _mapped_issue_pair(gateway, handoff, scope=scope)
+    return None if pair is None else pair[0]

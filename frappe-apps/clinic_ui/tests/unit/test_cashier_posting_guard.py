@@ -2,6 +2,7 @@ import unittest
 from contextvars import copy_context
 from dataclasses import replace
 from datetime import date, datetime
+from decimal import Decimal
 from types import SimpleNamespace
 
 from clinic_ui.runtime import cashier_posting_guard as guard
@@ -166,6 +167,56 @@ class CashierPostingGuardTests(unittest.TestCase):
             with self.subTest(value=value), self.assertRaises(guard.PostingDenied):
                 self.context("issue", issue_evidence(self.scope, posting_date=value))
 
+    def test_issue_keeps_nullable_header_discounts_through_named_draft_and_submit(self):
+        zero = (0.0, Decimal("0.00"))
+        null = (None, None)
+        for initial, reloaded in ((null, zero), (zero, null)):
+            with self.subTest(initial=initial):
+                self.scope["request"] = row()
+                doc = invoice()
+                doc.name = None
+                doc.discount_amount, doc.additional_discount_percentage = initial
+                with self.context("issue", issue_evidence(self.scope)) as auth:
+                    auth.allow_invoice(doc, **self.live_check(auth))
+                    self.assertIs(doc.discount_amount, initial[0])
+                    self.assertIs(doc.additional_discount_percentage, initial[1])
+                    doc.name = "SI-GENERATED"
+                    doc.discount_amount, doc.additional_discount_percentage = reloaded
+                    auth.record_invoice(doc, doc.name, **self.live_check(auth))
+                    self.assertIs(doc.discount_amount, reloaded[0])
+                    self.assertIs(doc.additional_discount_percentage, reloaded[1])
+                    doc.docstatus = 1
+                    doc.discount_amount, doc.additional_discount_percentage = initial
+                    auth.allow_invoice(doc, **self.live_check(auth))
+                    self.assertIs(doc.discount_amount, initial[0])
+                    self.assertIs(doc.additional_discount_percentage, initial[1])
+
+    def test_issue_rejects_invalid_header_discounts_at_draft_and_submit(self):
+        with self.context("issue", issue_evidence(self.scope)) as auth:
+            doc = invoice()
+            for docstatus in (0, 1):
+                doc.docstatus = docstatus
+                for field in ("discount_amount", "additional_discount_percentage"):
+                    for value in (False, True, "", "0", "invalid", Decimal("NaN"),
+                                  Decimal("1E-400"), Decimal("-1E-400")):
+                        with self.subTest(docstatus=docstatus, field=field, value=value):
+                            setattr(doc, field, value)
+                            with self.assertRaises(guard.PostingDenied):
+                                auth.allow_invoice(doc, **self.live_check(auth))
+                    with self.subTest(docstatus=docstatus, field=field, missing=True):
+                        delattr(doc, field)
+                        with self.assertRaises(guard.PostingDenied):
+                            auth.allow_invoice(doc, **self.live_check(auth))
+                    setattr(doc, field, 0)
+                auth.allow_invoice(doc, **self.live_check(auth))
+
+    def test_issue_still_rejects_null_line_discount(self):
+        with self.context("issue", issue_evidence(self.scope)) as auth:
+            doc = invoice()
+            doc.items[0].discount_amount = None
+            with self.assertRaises(guard.PostingDenied):
+                auth.allow_invoice(doc, **self.live_check(auth))
+
     def test_failed_invoice_draft_does_not_advance_lifecycle(self):
         with self.context("issue", issue_evidence(self.scope)) as auth:
             failed = invoice()
@@ -215,6 +266,24 @@ class CashierPostingGuardTests(unittest.TestCase):
             receipt.posting_date = date(2026, 12, 14)
             with self.assertRaises(guard.PostingDenied):
                 auth.allow_payment(receipt, posted, **self.live_check(auth))
+
+    def test_receive_keeps_raw_header_discount_checks_and_signature(self):
+        with self.context("receive", posted_evidence(self.scope)) as auth:
+            posted = invoice(posted=True)
+            receipt = payment()
+            for field in ("discount_amount", "additional_discount_percentage"):
+                setattr(posted, field, None)
+                with self.assertRaises(guard.PostingDenied):
+                    auth.allow_payment(receipt, posted, **self.live_check(auth))
+                setattr(posted, field, 0)
+            auth.allow_payment(receipt, posted, **self.live_check(auth))
+            receipt.docstatus = 1
+            for field in ("discount_amount", "additional_discount_percentage"):
+                setattr(posted, field, "0")
+                with self.assertRaisesRegex(guard.PostingDenied, "posted invoice changed"):
+                    auth.allow_payment(receipt, posted, **self.live_check(auth))
+                setattr(posted, field, 0)
+            auth.allow_payment(receipt, posted, **self.live_check(auth))
 
     def test_receive_is_separate_and_uses_fresh_posted_invoice_evidence(self):
         self.scope["request"] = row()

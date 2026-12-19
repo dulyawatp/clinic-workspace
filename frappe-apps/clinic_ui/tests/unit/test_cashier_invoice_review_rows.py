@@ -21,13 +21,14 @@ class DateLookalike:
         return "2026-12-17"
 
 
-class InvoiceReviewRowsTests(TestCase):
+class InvoiceMappingFixture:
     def setUp(self):
         self.handoff = NS(site="site", company="Clinic", rows=(
             NS(kind="consultation", item_ref="VISIT", source_ref="APT", quantity=1, service_display="Visit"),
             NS(kind="lab", item_ref="LAB", source_ref="SR", quantity=1, service_display="Lab"),
         ))
         self.db = Mock(transaction_writes=0)
+        self.db.rollback.side_effect = lambda *, save_point: setattr(self.db, "transaction_writes", 0)
         self.db.get_value.side_effect = lambda dt, *_a, **_kw: (
             "THB" if dt == "Company" else NS(disabled=0, is_sales_item=1, is_stock_item=0, stock_uom="Unit")
         )
@@ -64,6 +65,18 @@ class InvoiceReviewRowsTests(TestCase):
             rounded_total=142.50, base_rounded_total=142.50, rounding_adjustment=0,
         )
 
+    def accounted(self, parent_cost_center=None):
+        draft = self.draft()
+        draft.debit_to = "Debtors - C"
+        draft.cost_center = parent_cost_center
+        for item, (income, center) in zip(
+            draft.items, (("Consult - C", "Main - C"), ("Lab - C", "Main - C")),
+        ):
+            item.income_account, item.cost_center = income, center
+        return draft
+
+
+class InvoiceReviewRowsTests(InvoiceMappingFixture, TestCase):
     def review(self):
         return pricing.review_invoice_rows(self.gateway, self.handoff)
 
@@ -182,18 +195,18 @@ class MappedEvidenceTests(InvoiceReviewRowsTests):
             company="Clinic", request=NS(), transaction=NS(),
         )
 
-    def accounted(self, parent_cost_center=None):
-        draft = self.draft()
-        draft.debit_to = "Debtors - C"
-        draft.cost_center = parent_cost_center
-        for item, (income, center) in zip(
-            draft.items, (("Consult - C", "Main - C"), ("Lab - C", "Main - C")),
-        ):
-            item.income_account, item.cost_center = income, center
-        return draft
-
     def evidence(self, **kwargs):
         return pricing.mapped_evidence(self.gateway, self.handoff, scope=kwargs.get("scope", self.scope))
+
+    def test_private_pair_keeps_exact_native_document_without_changing_review_results(self):
+        draft = self.accounted()
+        self.gateway.map_cashier_invoice.side_effect = lambda **_: draft
+        evidence, document = pricing._mapped_issue_pair(self.gateway, self.handoff, scope=self.scope)
+        self.assertIs(document, draft)
+        self.assertIs(evidence.scope, self.scope)
+        self.gateway.map_cashier_invoice.assert_called_once()
+        self.assertEqual(self.evidence(), evidence)
+        self.assertEqual(self.review(), ((("100.00", "100.00"), ("42.50", "42.50")), "142.50"))
 
     def test_native_accounts_and_ordered_lines_become_exact_evidence(self):
         self.gateway.map_cashier_invoice.side_effect = lambda **_: self.accounted()

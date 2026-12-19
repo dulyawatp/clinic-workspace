@@ -180,10 +180,10 @@ def _line_values(line):
             line.qty, line.rate, line.amount, line.income_account, line.cost_center)
 
 
-def _invoice_signature(doc, *, posting_date=_MISSING):
+def _invoice_signature(doc, **header_overrides):
     return (
         tuple(
-            posting_date if key == "posting_date" and posting_date is not _MISSING else _value(doc, key)
+            header_overrides[key] if key in header_overrides else _value(doc, key)
             for key in (
                 "doctype", "customer", "company", "currency", "patient",
                 "is_return", "return_against", "discount_amount",
@@ -331,13 +331,17 @@ class PostingContext:
         if posting_date != e.posting_date or any(_value(doc, key) != value for key, value in {
             "doctype": "Sales Invoice", "customer": e.customer, "company": e.company,
             "currency": e.currency, "patient": e.patient,
-            "is_return": 0, "return_against": None, "discount_amount": 0,
-            "apply_discount_on": "Grand Total", "additional_discount_percentage": 0,
+            "is_return": 0, "return_against": None, "apply_discount_on": "Grand Total",
             "update_stock": 0, "is_pos": 0, "debit_to": e.debit_to,
             "conversion_rate": 1,
             "cost_center": e.cost_center,
         }.items()):
             raise PostingDenied("invoice scope, return, stock or POS mismatch")
+        header_discounts = {"discount_amount": 0, "additional_discount_percentage": 0}
+        for key in header_discounts:
+            value = _value(doc, key)
+            if value is not None and (not isinstance(value, (int, float, Decimal)) or _amount(value) != 0):
+                raise PostingDenied("invoice discounts unsupported")
         if _value(doc, "docstatus") not in (0, 1):
             raise PostingDenied("invoice lifecycle mismatch")
         if first and _value(doc, "docstatus") != 0:
@@ -398,7 +402,7 @@ class PostingContext:
             for _, kind, ref, *_ in actual
         ):
             raise PostingDenied("invoice appointment source is not exact")
-        signature = _invoice_signature(doc, posting_date=posting_date)
+        signature = _invoice_signature(doc, posting_date=posting_date, **header_discounts)
         if self._signature is not None and signature != self._signature:
             raise PostingDenied("invoice changed during native lifecycle")
         self._signature = signature
