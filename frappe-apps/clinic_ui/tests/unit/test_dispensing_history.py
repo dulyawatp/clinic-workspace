@@ -49,10 +49,17 @@ def history(monkeypatch):
         permitted={"company", "medication", "medication_item", "status"},
         roles=("Pharmacy", "Doctor"), headers=headers,
     )
+    loaded_docs = {}
+
+    def get_doc(doctype, name):
+        doc = docs[doctype, name]
+        loaded_docs[doctype] = doc
+        return doc
 
     def has_permission(doctype, *, ptype, doc, user, print_logs):
         assert user == ACTOR and print_logs is False
         assert (doctype, ptype) in {("Medication Request", "read"), ("Company", "select")}
+        assert doc is loaded_docs[doctype]
         return (doctype, ptype) not in state.denied
 
     def get_users(doctype, name):
@@ -84,7 +91,7 @@ def history(monkeypatch):
             local=SimpleNamespace(site=SITE, request=SimpleNamespace(headers=headers, cookies={"sid": SID})),
             session=SimpleNamespace(user=ACTOR),
             get_site_path=lambda name: name,
-            get_doc=lambda doctype, name: docs[doctype, name],
+            get_doc=get_doc,
             get_meta={"Medication Request": meta}.__getitem__,
             permissions=SimpleNamespace(has_permission=has_permission),
         ),

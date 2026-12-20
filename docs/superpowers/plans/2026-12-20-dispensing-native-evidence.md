@@ -5,7 +5,8 @@ queue implementation.** Read-only observations on the existing 18093 site,
 Clinic `8ab67bb`, Frappe 16.54.0, ERPNext 16.52.1, Marley 16.6.1.
 Supported below means a field or controller path exists, not that a posting
 has succeeded. The subsequent approved metadata change is recorded separately
-below. No grant, share, business transaction or test visit was created.
+below. The `8ab67bb` baseline created no grant, share, business transaction
+or test visit. See the `a77478a` preflight below for the later submitted order.
 
 ## Doctor → Pharmacy
 
@@ -172,6 +173,34 @@ Test two separate properties before activation:
    arrival orders and fresh readback after both transactions finish.
    Do not retry, deduplicate or revoke on an ambiguous outcome.
 
+## Submitted synthetic order and release preflight (18093, a77478a)
+
+The Doctor UI submitted one saved prescription. The submit acknowledgement
+arrived, but the browser harness failed on a subsequent appointment-view
+request. No retry. Independent readback matched one Closed appointment,
+submitted Encounter and prescription child, and an active submitted
+Medication Request for the linked Item. The order quantity was one, invoiced
+quantity zero, and the Patient had a Customer link. The form was Tablet,
+the strength unit Milligram and the stock unit Nos. These are distinct;
+the trace does not establish a general pack conversion. Neither comment
+contained instructions and the request has no `patient_instruction` field.
+The Item had no stock. No handover or billing was attempted.
+
+On that exact request the Doctor had native Read and Share; Pharmacy and
+Cashier had neither. Authenticated Doctor preview showed the sole intended
+recipient, disclosure and retention warning. Fresh checks still found no
+Medication Request shares. This is **not** Pharmacy access proof.
+
+The named recipient had following disabled. `share.py:69–88,218–226` can
+select an existing row or construct a new one before saving. The installed
+`DocShare` validation hook protects photo targets, not Medication Requests
+(`clinic_photos/access/share.py:25–41,76–85`). The native `after_insert`
+adds a Shared comment even with `notify=0`. Check comments separately from
+email, notifications and followers. Only `name` was unique on `tabDocShare`;
+no existing duplicate named groups were observed. This is a snapshot, not
+a cross-writer guarantee. Neither a competing share nor a release write was
+run. Keep confirmation unavailable until the two properties above are proven.
+
 ## Pharmacy history: document versus field access
 
 On UAT `8ab67bb` the test Pharmacy user's ordinary Medication Request
@@ -201,7 +230,7 @@ read/select, not Patient, Medication Request or Sales Invoice. Cashier has
 Sales Invoice read/select/create/write/submit and Customer select, not
 Delivery Note, Medication Request or Patient. Both have ToDo read/create/write.
 These are DocType checks, **not** authenticated row-level or field-level proof.
-One company, zero Medication Requests, Delivery Notes and Sales Invoices:
+At the `8ab67bb` baseline, one company, zero Medication Requests, Delivery Notes and Sales Invoices:
 no eligible positive/negative fixture. `unrelated_records_visible == 0` is
 **untested**, not a pass. Do not open unrelated records or widen permissions.
 
