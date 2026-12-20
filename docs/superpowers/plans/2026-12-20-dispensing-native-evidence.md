@@ -204,6 +204,27 @@ a cross-writer guarantee. Neither a competing share nor a release write was
 run. Keep confirmation unavailable until preservation and handling of
 observed conflicts are proven, not pending a database uniqueness change.
 
+### Native share fields and side effects
+
+On this installation `DocShare.user`, `share_doctype` and `share_name`
+use `utf8mb4_unicode_ci`. A Python string comparison alone can miss a
+prior grant that the native SQL lookup would update. Use the database's
+matching semantics when checking both views and verify exact identities
+on the result. The installed `impersonate` permission must not be granted.
+Read-only preflight on the existing site returned no rows for the exact
+order. The same `user IN (...)` expression matched a synthetic account's
+own User share with the recipient uppercased. This verifies the ordinary
+query and collation only, not the locking query or a grant.
+
+The standard DocShare field `notify_by_email` defaults to 1. It is not
+the `notify` argument to `share.py:add_docshare`. The latter is passed to
+`notify_assignment`, which returns early for zero. Do not change the site
+default or mistake a stored default for proof that mail was sent or
+suppressed. The dedicated test recipient had following disabled, and the
+exact request had zero Document Follow, Shared comments, Notification Log
+and Communication rows before any release. Compare these separately after
+commit, including the expected native Shared comment per new grant.
+
 ## Pharmacy history: document versus field access
 
 On UAT `8ab67bb` the test Pharmacy user's ordinary Medication Request

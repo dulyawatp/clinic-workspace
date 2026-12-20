@@ -1,5 +1,4 @@
-import sys
-from types import ModuleType, SimpleNamespace
+from types import SimpleNamespace
 
 import pytest
 
@@ -20,7 +19,8 @@ SECRET = "s" * 40
 def share(user, name="MR-B", **overrides):
     return {
         "user": user, "share_doctype": "Medication Request", "share_name": name,
-        "read": 1, "write": 0, "submit": 0, "share": 0, "everyone": 0, **overrides,
+        "read": 1, "write": 0, "submit": 0, "share": 0, "everyone": 0,
+        "notify_by_email": 1, **overrides,
     }
 
 
@@ -47,7 +47,7 @@ def history(monkeypatch):
         request=docs["Medication Request", "MR-B"], company=docs["Company", "A"],
         shares=shares["MR-B"], denied=set(), masked=[], settings=settings,
         permitted={"company", "medication", "medication_item", "status"},
-        roles=("Pharmacy", "Doctor"), headers=headers,
+        roles=("Pharmacy", "Doctor"), headers=headers, share_reads=[], readable_request=None,
     )
     loaded_docs = {}
 
@@ -60,11 +60,23 @@ def history(monkeypatch):
         assert user == ACTOR and print_logs is False
         assert (doctype, ptype) in {("Medication Request", "read"), ("Company", "select")}
         assert doc is loaded_docs[doctype]
-        return (doctype, ptype) not in state.denied
+        allowed = (doctype, ptype) not in state.denied
+        if doctype == "Medication Request" and allowed:
+            state.readable_request = doc.name
+        return allowed
 
-    def get_users(doctype, name):
-        assert doctype == "Medication Request"
-        return shares[name]
+    def sql(query, params, *, as_dict):
+        state.share_reads.append(params)
+        doctype, name, actor = params
+        assert as_dict and (doctype, actor) == ("Medication Request", ACTOR)
+        assert name == state.readable_request
+        assert "FROM `tabDocShare` WHERE share_doctype = %s AND share_name = %s" in query
+        assert "AND (user = %s OR everyone != 0) LIMIT 2" in query
+        return [
+            row for row in shares[name]
+            if row["share_doctype"] == doctype and row["share_name"] == name
+            and ((row["user"] or "").lower() == actor.lower() or row["everyone"] != 0)
+        ][:2]
 
     def permitted_fieldnames(*, user, permission_type):
         assert user == ACTOR and permission_type == "read"
@@ -73,9 +85,6 @@ def history(monkeypatch):
     def deny():
         raise PermissionError("private permission detail")
 
-    native_share = ModuleType("frappe.share")
-    native_share.get_users = get_users
-    monkeypatch.setitem(sys.modules, "frappe.share", native_share)
     monkeypatch.setattr(production_read.production_enrollment, "verify_production_enrollment", lambda *args: True)
     monkeypatch.setattr(production_read, "patient_ref_key", lambda gateway: b"key")
     meta = SimpleNamespace(
@@ -94,6 +103,7 @@ def history(monkeypatch):
             get_doc=get_doc,
             get_meta={"Medication Request": meta}.__getitem__,
             permissions=SimpleNamespace(has_permission=has_permission),
+            db=SimpleNamespace(sql=sql),
         ),
     )
     return state
@@ -132,6 +142,8 @@ def test_requires_current_submitted_version(history, field, value):
 def test_requires_actor_record_access(history, permission):
     history.denied.add(permission)
     assert_unavailable(history)
+    if permission == ("Medication Request", "read"):
+        assert history.share_reads == []
 
 
 def test_requires_exact_company(history):
@@ -157,6 +169,7 @@ def test_requires_permitted_unmasked_fields(history, field, problem):
 
 @pytest.mark.parametrize("overrides", [
     {"read": 0}, {"read": "1"}, {"write": 1}, {"submit": 1}, {"share": 1}, {"everyone": 1},
+    {"impersonate": 1}, {"impersonate": None},
     {"write": None}, {"share_doctype": "Patient"}, {"share_name": "MR-A"}, {"user": ACTOR.upper()},
 ])
 def test_requires_exact_named_read_only_share(history, overrides):
@@ -164,9 +177,33 @@ def test_requires_exact_named_read_only_share(history, overrides):
     assert_unavailable(history)
 
 
-def test_duplicate_actor_share_is_unavailable(history):
-    history.shares.append(share(ACTOR, write=1))
+def test_history_accepts_explicitly_disabled_impersonation(history):
+    history.shares[0]["impersonate"] = 0
+    assert read_shared_request(history.gateway, "MR-B")["request"] == "MR-B"
+
+
+@pytest.mark.parametrize("write", [0, 1])
+@pytest.mark.parametrize("first", [False, True])
+def test_duplicate_actor_share_is_unavailable(history, write, first):
+    history.shares.insert(0 if first else len(history.shares), share(ACTOR, write=write))
+    before = [row.copy() for row in history.shares]
     assert_unavailable(history)
+    assert history.shares == before
+
+
+@pytest.mark.parametrize("first", [False, True])
+def test_collation_equivalent_stronger_duplicate_is_unavailable(history, first):
+    history.shares.insert(0 if first else len(history.shares), share(ACTOR.upper(), write=1))
+    before = [row.copy() for row in history.shares]
+    assert_unavailable(history)
+    assert history.shares == before
+
+
+def test_everyone_share_conflicting_with_named_share_is_unavailable(history):
+    history.shares.append(share(None, everyone=1))
+    before = [row.copy() for row in history.shares]
+    assert_unavailable(history)
+    assert history.shares == before
 
 
 @pytest.mark.parametrize("workspace", [None, "DOC"])

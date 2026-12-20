@@ -28,15 +28,19 @@ def read_shared_request(gateway, request_name):
         ):
             raise ValueError()
 
-        from frappe.share import get_users
-
-        shares = [row for row in get_users(doctype, request_name) if row.get("user") == actor]
+        # Count native-collation matches before requiring the exact named row.
+        shares = frappe.db.sql(
+            "SELECT * FROM `tabDocShare` WHERE share_doctype = %s AND share_name = %s "
+            "AND (user = %s OR everyone != 0) LIMIT 2",
+            (doctype, request_name, actor), as_dict=True,
+        )
         if len(shares) != 1:
             raise ValueError()
         share = shares[0]
         if (
-            share.get("share_doctype") != doctype or share.get("share_name") != request_name
-            or share.get("read") != 1
+            share.get("user") != actor or share.get("share_doctype") != doctype
+            or share.get("share_name") != request_name
+            or share.get("read") != 1 or share.get("impersonate", 0) != 0
             or any(share.get(flag) != 0 for flag in ("write", "submit", "share", "everyone"))
         ):
             raise ValueError()
