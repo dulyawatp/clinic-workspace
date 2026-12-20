@@ -122,6 +122,34 @@ Do not repeat the insert. Operator readback: `bash "$d/dispense-field.sh" after`
   mapping, one counter increment, stock, GL and payment behavior require
   separate native acceptance.
 
+## Named Pharmacy roster and release constraints
+
+The approved UAT User Group `Clinic Pharmacy` has one synthetic member.
+The similarly named Role Profile is not the group. The Doctor can read
+this group and select the member's User but not read the User profile.
+The member has Company Select, not Company Read. Fresh workspace mapping
+includes PHA. The private resolver at `1a101a4` requires an explicit
+company binding; none was configured at the time of this check. No other
+Stock Manager is implicitly included.
+
+Native `share.py:add_docshare` checks share permission, then calls
+`get_share_name` and saves either an existing or a new DocShare. An
+existing share can be modified. On this site the only unique index on
+DocShare is `name`, not the order/recipient combination. The Doctor does
+not have direct DocShare Create. Do not grant it or bypass permissions.
+With REPEATABLE READ, preview and ordinary reads alone do not establish
+exclusive creation. No concurrent share proof exists. Do not enable a
+write RPC or automatically repeat a confirmation.
+
+`service_request_controller.py:before_submit` can preserve on-hold or
+unknown states. `active-Medication Request Status` exists as a Code Value,
+not a separate DocType. Doctor field metadata permits reading the order,
+encounter and prescription linkage fields. A successful review would
+describe one share candidate only, not release, delivery or billing.
+The [retained access design](../specs/2026-12-20-dispensing-docshare-design.md)
+keeps Pharmacy reads after completion. Neither continued access nor a
+share row establishes that delivery is pending.
+
 ## Access evidence and reproducibility
 
 Native `has_permission` with explicit test users (no session change):
