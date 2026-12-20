@@ -1,0 +1,131 @@
+# Outpatient dispensing — native feasibility, 20 December 2026
+
+Task 1 of [the plan](2026-12-20-outpatient-dispensing.md). **Blocked before
+queue implementation.** Read-only observations on the existing 18093 site,
+Clinic `8ab67bb`, Frappe 16.54.0, ERPNext 16.52.1, Marley 16.6.1.
+Supported below means a field or controller path exists, not that a posting
+has succeeded. No grant, field, share, transaction or test visit was created.
+
+## Doctor → Pharmacy
+
+- **Supported (source):** Marley `patient_encounter.py:35–52,268–345`
+  creates and submits Medication Requests and writes the request name to
+  `Drug Prescription.medication_request` (Data). `order_group` points back
+  to the encounter. `submit_orders_on_save` can issue before encounter
+  submission. A request alone does not prove Doctor release. The native
+  controller's internal permission bypass is not authority for Clinic UI.
+- **Unverified (clinical meaning):** `drug_prescription.py:10–34` derives
+  quantity from dosage strengths, period and interval, falling back to one.
+  `service_request_controller.py:10–12,55–89` recalculates quantity when
+  dosage is present, multiplying summed strengths by duration days without
+  the prescription's interval divisor, then accounts for repeats. For example,
+  one unit over six days at a two-day interval can yield three at prescription
+  calculation and six at validation. This is a source-derived discrepancy,
+  not an observed patient result. Clinic currently rejects nonzero intervals
+  (`runtime/frappe_gateway.py:2351–2354`), so this example concerns orders
+  outside that path. With dosage and period but no interval, the first
+  calculation skips the duration multiplier; validation can still apply it.
+  Never silently choose either quantity.
+  The installed request has integer quantity, dosage, form and
+  period, not a stock UOM or `patient_instruction` field. Interval unit is
+  on the prescription. Do not treat a default quantity as proof of a pack
+  conversion or copy a free-text clinical comment into a Pharmacy queue.
+  Require explicit evidence that the linked item's stock unit, the prescribed
+  unit and the intended full quantity agree on the independent fixture.
+- **Blocked (scope):** `runtime/doctor_billing_handoff_source.py:241–282,821`
+  projects consultation and Lab, not a pharmacy release. The company-scoped
+  `CAS_SHARED` audience does not grant access to underlying records.
+  `runtime/cashier_posted_charges.py:242–268` checks request/encounter/item
+  provenance, not delivery.
+- **Supported (metadata only):** `Patient Encounter.patient` and
+  `Medication Request.patient` link to Patient; match `Patient.customer`
+  to `Delivery Note.customer`. `patient_name` is display data, not proof
+  of the recipient. Match `Drug Prescription.medication` and `drug_code`
+  to `Medication Request.medication` and `medication_item` and the
+  `Medication.linked_items` child `item` (Item Link), `item_code` (Data)
+  and `stock_uom` (UOM Link). Prescription and request expose `dosage`,
+  `dosage_form`, `period`, `comment`. Delivery Note `instructions` is
+  free text, not a verified instruction source. Recipient verification
+  and an authorized instruction projection remain unverified.
+
+## Delivery identity and recovery
+
+- **Blocked:** No Link to Medication Request or Dynamic Link on Delivery
+  Note Item. `dn_detail` is not a request ID. The request's reason link and
+  amendment chain do not represent fulfillment. Two orders for the same
+  item are indistinguishable by SKU. A separately approved
+  `Delivery Note Item.custom_medication_request` Link would supply identity
+  only. Check link search, direct reads, exports, print formats and returned
+  rows. Do not enable blanket request access to make a Link selectable.
+  A Link neither serializes simultaneous writers nor proves physical receipt.
+  **Approval requested for a separate UAT metadata change only:** add that
+  optional Link without grants or backfill. Delivery Note readers may see
+  the request ID on rows even without request read permission. Pharmacy must
+  be able to persist the authorized reference; Cashier needs to map only the
+  relevant delivery. Whether field permissions can hide IDs from unrelated
+  readers while preserving mapping is unresolved. Approval does not permit
+  automatic sharing, broader search access or live fulfillment.
+- **Blocked:** Frappe `desk/form/assign_to.py:106–118` can share the full
+  referenced document when assigning it. `desk/doctype/todo/todo.py:149–172`
+  has user/role-dependent visibility; general ToDo access is not a shared
+  company queue. Do not test assignment on a real order. A draft Delivery
+  Note can exist before handover and is not proof of delivery. Logout recovery
+  is untested; the native mechanism is unresolved. A durable way to distinguish
+  preparation from uncertain handover and supervisor resolution is required.
+
+## Pharmacy → Cashier
+
+- **Supported (source):** ERPNext `delivery_note.py:1001–1084` maps the
+  parent and row to `delivery_note` and `dn_detail`, with `update_stock=0`.
+  Sales Invoice Item also has `reference_dt/reference_dn`. The native
+  delivery mapping alone does not establish both pairs on one invoice row.
+- **Blocked for Cashier today:** `delivery_note.py:1071–1108` calls
+  `get_mapped_doc` with its default permissions. Frappe `model/mapper.py:89–98`
+  checks read on the actual source. Invoice create rights are insufficient;
+  prove exact document access without opening unrelated delivery notes.
+- **Blocked for automatic drug discovery:** Marley `healthcare/utils.py:1308–1311`
+  requests `Medication.is_billable`; installed metadata exposes that flag
+  on Medication Linked Item instead. This is a source/schema mismatch, not
+  evidence that every invoice path calls this helper. Do not append a second
+  drug line or patch Core.
+- `runtime/frappe_gateway.py:1997–2008` starts a fresh unsaved invoice
+  and passes all reviewed lines to `set_healthcare_services`. Marley
+  `custom_doctype/sales_invoice.py:14–16` appends one child per input.
+  Passing a drug there after delivery mapping risks a second row. No
+  combined path exists in this preview; actual drug re-addition, retention
+  of delivery links and deduplication remain unverified.
+- **Unverified:** `utils.py:1221–1227,1248–1251` checks billing status and
+  adjusts request quantity on submission/cancellation. `medication_request.py:61–90`
+  increments the loaded counter and checks the dispensable limit. This is
+  not evidence of concurrent safety. Combined consultation/Lab delivery
+  mapping, one counter increment, stock, GL and payment behavior require
+  separate native acceptance.
+
+## Access evidence and reproducibility
+
+Native `has_permission` with explicit test users (no session change):
+Pharmacy has Delivery Note read/select/create/write/submit and Customer
+read/select, not Patient, Medication Request or Sales Invoice. Cashier has
+Sales Invoice read/select/create/write/submit and Customer select, not
+Delivery Note, Medication Request or Patient. Both have ToDo read/create/write.
+These are DocType checks, **not** authenticated row-level or field-level proof.
+One company, zero Medication Requests, Delivery Notes and Sales Invoices:
+no eligible positive/negative fixture. `unrelated_records_visible == 0` is
+**untested**, not a pass. Do not open unrelated records or widen permissions.
+
+Operator-local commands from repository root, each exit 0:
+
+```sh
+d=.superpowers/sdd/2026-12-16-native-guard-remediation
+bash "$d/rx-site.sh" 8ab67bb product
+bash "$d/rx-readback.sh"
+bash "$d/dispense-check.sh"
+```
+
+Private probes stay outside Git. Reproduce by checking fresh metadata for
+the fields above, matching installed controller lines, checking the five
+native rights for the two test actors and comparing the same pre/post
+baseline. Operator checks `rx-site.sh` and `rx-readback.sh` separately
+reported unchanged grants, practitioner scope, catalog and ledger readback;
+the metadata probe alone cannot prove these. Do not start Tasks 2–5 until the dependent access, identity,
+recovery and mapping issues have approved, testable resolutions.
