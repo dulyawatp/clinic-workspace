@@ -1685,6 +1685,60 @@ class GatewayCompositionTests(unittest.TestCase):
                         mapping | {"PHA": ["Clinic Cashier Customer Selector"]}):
             self.assertFalse(gateway._owner_assignment_target_mapped(keys, invalid))
 
+    def test_medication_catalog_mapping_requires_exact_physician_and_pharmacy_lanes(self):
+        from clinic_ui.runtime.frappe_gateway import Gateway
+
+        def gateway(production, assignable):
+            instance = Gateway()
+            values = {
+                "clinic_ui_production_role_map": production,
+                "clinic_ui_owner_assignable_roles": assignable,
+            }
+            instance.setting = values.get
+            return instance
+
+        doctor_keys = set(assignment.DOCTOR_MEDICATION_SUPPLEMENT_KEYS)
+        pharmacy_keys = set(assignment.PHARMACY_MEDICATION_SUPPLEMENT_KEYS)
+        doctor_map = {"DOC": ["Physician"]}
+        pharmacy_map = {"PHA": ["Stock Manager"]}
+        production = doctor_map | pharmacy_map
+        assignable = dict(pharmacy_map)
+        self.assertTrue(gateway(production, assignable)._owner_assignment_target_mapped(
+            doctor_keys, {"DOC": ["Physician"]},
+        ))
+        self.assertTrue(gateway(production, assignable)._owner_assignment_target_mapped(
+            pharmacy_keys, {"PHA": ["Stock Manager"]},
+        ))
+        for production, assignable in (
+            (pharmacy_map, dict(pharmacy_map)),
+            ({"DOC": ["Physician", "Nurse"], **pharmacy_map}, dict(pharmacy_map)),
+            ({"DOC": ["physician"], **pharmacy_map}, dict(pharmacy_map)),
+            ({"DOC": ["Physician"], "REC": ["Clinic Doctor Medication Reader"], **pharmacy_map},
+             dict(pharmacy_map)),
+            ({"DOC": ["Physician"], "PHA": ["Clinic Doctor Item Reader"]}, dict(pharmacy_map)),
+            ({"DOC": ["Physician"], **pharmacy_map},
+             {"PHA": ["Stock Manager"], "DOC": ["Physician"]}),
+            ({"DOC": ["Physician"], **pharmacy_map}, {"PHA": ["Stock Manager"], "DOC": []}),
+        ):
+            with self.subTest(doctor=True, production=production, assignable=assignable):
+                self.assertFalse(gateway(production, assignable)._owner_assignment_target_mapped(
+                    doctor_keys, {"DOC": ["Physician"]},
+                ))
+        for production, assignable in (
+            (doctor_map, dict(pharmacy_map)),
+            (doctor_map, {"PHA": ["Stock Manager"], "DOC": ["Physician"]}),
+            ({"PHA": ["Pharmacist"], **doctor_map}, dict(pharmacy_map)),
+            ({"PHA": ["Stock Manager", "Clinic Pharmacy Medication Creator"], **doctor_map},
+             dict(pharmacy_map)),
+            ({"PHA": ["Stock Manager"], "DOC": ["Clinic Doctor Item Reader"]}, dict(pharmacy_map)),
+            (production, {"PHA": ["Stock Manager", "Clinic Pharmacy Purchasing"]}),
+            (production, {"PHA": ["Stock Manager"], "DOC": ["Clinic Pharmacy Medication Creator"]}),
+        ):
+            with self.subTest(doctor=False, production=production, assignable=assignable):
+                self.assertFalse(gateway(production, assignable)._owner_assignment_target_mapped(
+                    pharmacy_keys, {"PHA": ["Stock Manager"]},
+                ))
+
     def test_store_and_directory_require_positive_site_policy_attestation(self):
         from unittest.mock import patch
 

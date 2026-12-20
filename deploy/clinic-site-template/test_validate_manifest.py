@@ -10,6 +10,18 @@ import validate_manifest
 
 
 ROOT = Path(__file__).resolve().parent
+MEDICATION_CATALOG = {
+    "PHA_ITEM_CREATOR": ("Clinic Pharmacy Item Creator", "Item", "create"),
+    "PHA_ITEM_PRICE_CREATOR": ("Clinic Pharmacy Item Price Creator", "Item Price", "create"),
+    "PHA_PRICE_LIST_READER": ("Clinic Pharmacy Price List Reader", "Price List", "read"),
+    "PHA_MEDICATION_READER": ("Clinic Pharmacy Medication Reader", "Medication", "read"),
+    "PHA_MEDICATION_CREATOR": ("Clinic Pharmacy Medication Creator", "Medication", "create"),
+    "PHA_MEDICATION_WRITER": ("Clinic Pharmacy Medication Writer", "Medication", "write"),
+    "PHA_MEDICATION_CLASS_READER": ("Clinic Pharmacy Medication Class Reader", "Medication Class", "read"),
+    "PHA_DOSAGE_FORM_READER": ("Clinic Pharmacy Dosage Form Reader", "Dosage Form", "read"),
+    "DOC_MEDICATION_READER": ("Clinic Doctor Medication Reader", "Medication", "read"),
+    "DOC_ITEM_READER": ("Clinic Doctor Item Reader", "Item", "read"),
+}
 
 
 class ManifestTests(unittest.TestCase):
@@ -106,7 +118,12 @@ class ManifestTests(unittest.TestCase):
             "PHA_ACCOUNT_READER", "PHA_BATCH_CREATOR", "PHA_BATCH_READER",
             "PHA_PAYMENT_METHOD_SELECTOR", "PHA_PURCHASING",
             "CLINICAL_MASTER_MAINTAINER", "REC_PATIENT_READER", "REC_PATIENT_CREATOR",
+            "PHA_ITEM_CREATOR", "PHA_ITEM_PRICE_CREATOR", "PHA_PRICE_LIST_READER",
+            "PHA_MEDICATION_READER", "PHA_MEDICATION_CREATOR", "PHA_MEDICATION_WRITER",
+            "PHA_MEDICATION_CLASS_READER", "PHA_DOSAGE_FORM_READER",
+            "DOC_MEDICATION_READER", "DOC_ITEM_READER",
         })
+        self.assertEqual(len(catalog), 23)
         self.assertEqual(catalog["REC_PATIENT_CREATOR"], {
             "role": "Clinic Reception Patient Creator", "desk_access": 0,
             "permlevel": 0, "permissions": {"Patient": {"create": True}},
@@ -115,6 +132,42 @@ class ManifestTests(unittest.TestCase):
             data = copy.deepcopy(self.manifest)
             data["owner_assignment_catalog"][key]["permissions"] = {"System Settings": {"write": True}}
             self.reject(data)
+
+    def test_medication_catalog_entries_are_independent_single_right_grants(self):
+        catalog = self.manifest["owner_assignment_catalog"]
+        setting = "clinic_ui_owner_role_assignment_catalog"
+        for key, (role, doctype, right) in MEDICATION_CATALOG.items():
+            with self.subTest(key=key):
+                self.assertEqual(catalog.get(key), {
+                    "role": role, "desk_access": 0, "permlevel": 0,
+                    "permissions": {doctype: {right: True}},
+                })
+                self.assertEqual(set(catalog[key]["permissions"]), {doctype})
+                self.assertEqual(set(catalog[key]["permissions"][doctype]), {right})
+                for section in ("role_mappings", "supplemental_native_roles"):
+                    self.assertNotIn(role, repr(self.manifest[section]))
+                self.assertNotIn(key, self.manifest["settings"][setting]["intended"]["keys"])
+                for field, value in (
+                    ("desk_access", 1), ("desk_access", False), ("permlevel", 1),
+                    ("role", "SECRET_SENTINEL"),
+                    ("permissions", {doctype: {right: False}}),
+                    ("permissions", {doctype: {right: 1}}),
+                    ("permissions", {doctype: {right: True, "share": True}}),
+                ):
+                    with self.subTest(field=field, value=value):
+                        data = copy.deepcopy(self.manifest)
+                        data["owner_assignment_catalog"][key][field] = value
+                        self.reject(data)
+                if doctype != "Item":
+                    data = copy.deepcopy(self.manifest)
+                    data["owner_assignment_catalog"][key]["permissions"] = {"Item": {right: True}}
+                    self.reject(data)
+                data = copy.deepcopy(self.manifest)
+                del data["owner_assignment_catalog"][key]
+                self.reject(data)
+                data = copy.deepcopy(self.manifest)
+                data["settings"][setting]["intended"]["keys"].append(key)
+                self.reject(data)
 
     def test_batch_reader_catalog_entry_is_inventory_only_and_exact(self):
         key = "PHA_BATCH_READER"

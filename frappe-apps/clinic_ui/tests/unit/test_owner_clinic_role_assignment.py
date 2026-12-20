@@ -178,6 +178,10 @@ class OwnerClinicRoleAssignmentTest(unittest.TestCase):
             reception | reader_supplements | {"PHA_PAYMENT_METHOD_SELECTOR", "PHA_ACCOUNT_READER",
                                               "CAS_CUSTOMER_SELECTOR", "CAS_ITEM_READER", "CAS_ACCOUNT_SELECTOR",
                                               "CAS_INVOICE_POSTER", "CAS_PAYMENT_POSTER"},
+            reception | reader_supplements | {"PHA_PAYMENT_METHOD_SELECTOR", "PHA_ACCOUNT_READER",
+                                              "CAS_CUSTOMER_SELECTOR", "CAS_ITEM_READER", "CAS_ACCOUNT_SELECTOR",
+                                              "CAS_INVOICE_POSTER", "CAS_PAYMENT_POSTER"}
+            | set(self._MEDICATION_DEFINITIONS),
         ))
         with self.assertRaises(ValueError):
             assignment.release_catalog_definition(include_pharmacy=True)
@@ -727,6 +731,157 @@ class OwnerClinicRoleAssignmentTest(unittest.TestCase):
                 self.assertTrue(policy.is_supplemental_only_role(f" {role.lower()} "))
                 view = policy.SessionView("session", "cashier@example.test", "Cashier", True, (role,))
                 self.assertIsNone(policy.resolve_role(view, {"CAS": (role,)}))
+
+    _MEDICATION_DEFINITIONS = {
+        "PHA_ITEM_CREATOR": ("Clinic Pharmacy Item Creator", "Item", "create"),
+        "PHA_ITEM_PRICE_CREATOR": ("Clinic Pharmacy Item Price Creator", "Item Price", "create"),
+        "PHA_PRICE_LIST_READER": ("Clinic Pharmacy Price List Reader", "Price List", "read"),
+        "PHA_MEDICATION_READER": ("Clinic Pharmacy Medication Reader", "Medication", "read"),
+        "PHA_MEDICATION_CREATOR": ("Clinic Pharmacy Medication Creator", "Medication", "create"),
+        "PHA_MEDICATION_WRITER": ("Clinic Pharmacy Medication Writer", "Medication", "write"),
+        "PHA_MEDICATION_CLASS_READER": (
+            "Clinic Pharmacy Medication Class Reader", "Medication Class", "read",
+        ),
+        "PHA_DOSAGE_FORM_READER": (
+            "Clinic Pharmacy Dosage Form Reader", "Dosage Form", "read",
+        ),
+        "DOC_MEDICATION_READER": ("Clinic Doctor Medication Reader", "Medication", "read"),
+        "DOC_ITEM_READER": ("Clinic Doctor Item Reader", "Item", "read"),
+    }
+
+    def _medication_definitions(self):
+        return {
+            key: {"role": role, "desk_access": 0, "permlevel": 0,
+                  "permissions": {doctype: {right: True}}}
+            for key, (role, doctype, right) in self._MEDICATION_DEFINITIONS.items()
+        }
+
+    def _cashier_posting_flags(self):
+        return dict(include_creator=True, include_pharmacy=True, include_batch_reader=True,
+                    include_payment_method_selector=True, include_account_reader=True,
+                    include_customer_selector=True, include_item_reader=True,
+                    include_account_selector=True, include_cashier_posting=True)
+
+    def _medication_catalog(self):
+        prior = assignment.release_catalog_definition(**self._cashier_posting_flags())
+        return dict(prior, **self._medication_definitions())
+
+    def test_medication_catalog_release_requires_cashier_posting_and_exact_23_keys(self):
+        flags = self._cashier_posting_flags()
+        prior = assignment.release_catalog_definition(**flags)
+        catalog = self._medication_catalog()
+        with self.assertRaisesRegex(ValueError, "Cashier Posting"):
+            assignment.release_catalog_definition(include_medication_catalog=True)
+        self.assertEqual(
+            assignment.release_catalog_definition(include_medication_catalog=True, **flags),
+            catalog,
+        )
+        self.assertEqual(len(catalog), 23)
+        self.assertEqual(assignment.MEDICATION_RELEASE_KEYS, set(catalog))
+        self.assertEqual(assignment.MEDICATION_SUPPLEMENT_KEYS,
+                         set(self._MEDICATION_DEFINITIONS))
+        self.assertEqual(assignment.DOCTOR_MEDICATION_SUPPLEMENT_KEYS,
+                         {"DOC_MEDICATION_READER", "DOC_ITEM_READER"})
+        self.assertTrue(assignment.release_catalog_matches(catalog))
+        self.assertTrue(assignment.release_catalog_matches(prior))
+        self.assertEqual(assignment.release_catalog_definition(**flags), prior)
+        self.assertEqual(
+            assignment.release_catalog_definition(),
+            {key: assignment.site_catalog_definition()[key]
+             for key in ("CLINICAL_MASTER_MAINTAINER", "REC_PATIENT_READER")},
+        )
+        for key in catalog:
+            with self.subTest(missing=key):
+                self.assertFalse(assignment.release_catalog_matches({
+                    name: definition for name, definition in catalog.items() if name != key
+                }))
+        for key, (role, doctype, right) in self._MEDICATION_DEFINITIONS.items():
+            definition = catalog[key]
+            other = "read" if right != "read" else "write"
+            for drift in (
+                {"desk_access": 1}, {"permlevel": 1}, {"role": role + " "},
+                {"permissions": {doctype: {right: False}}},
+                {"permissions": {doctype: {right: True, other: True}}},
+                {"permissions": {doctype: {right: 1}}},
+                {"permissions": {"Patient": {right: True}}},
+            ):
+                with self.subTest(key=key, drift=drift):
+                    self.assertFalse(assignment.release_catalog_matches(
+                        dict(catalog, **{key: dict(definition, **drift)}),
+                    ))
+
+    def test_medication_catalog_targets_allow_each_supplement_independently(self):
+        catalog = self._medication_catalog()
+        resolved = {key: (definition["role"],) for key, definition in catalog.items()}
+        physician = "Physician"
+        doctor_roles = tuple(
+            catalog[key]["role"] for key in sorted(assignment.DOCTOR_MEDICATION_SUPPLEMENT_KEYS)
+        )
+        doctor_keys = set(assignment.DOCTOR_MEDICATION_SUPPLEMENT_KEYS)
+        pharmacy_keys = set(assignment.PHARMACY_MEDICATION_SUPPLEMENT_KEYS)
+        pharmacy_roles = tuple(catalog[key]["role"] for key in sorted(pharmacy_keys))
+        for release in (catalog, resolved):
+            for length in range(len(doctor_roles) + 1):
+                for supplements in combinations(doctor_roles, length):
+                    with self.subTest(target=(physician, *supplements)):
+                        self.assertEqual(
+                            assignment.assignment_allowed_keys((physician, *supplements), release),
+                            doctor_keys,
+                        )
+            self.assertEqual(
+                assignment.assignment_allowed_keys(("Stock Manager", *pharmacy_roles), release),
+                pharmacy_keys,
+            )
+            for target in (
+                (doctor_roles[0],),
+                ("physician",),
+                (physician, doctor_roles[0], doctor_roles[0]),
+                (physician, doctor_roles[0], doctor_roles[1].lower()),
+                (physician, doctor_roles[0], "Stock Manager"),
+                (physician, doctor_roles[0], catalog["PHA_MEDICATION_CREATOR"]["role"]),
+                (physician, doctor_roles[0], "Reception"),
+                ("Stock Manager", doctor_roles[0]),
+                ("Stock Manager", doctor_roles[0], "Clinic Pharmacy Medication Reader"),
+                ("Stock Manager", catalog["PHA_MEDICATION_CREATOR"]["role"],
+                 catalog["DOC_ITEM_READER"]["role"]),
+                ("Stock Manager", "Pharmacist"),
+                ("Stock Manager", "Stock Manager"),
+                (catalog["PHA_MEDICATION_CREATOR"]["role"],),
+                ("Clinic Pharmacy Purchasing", catalog["DOC_ITEM_READER"]["role"]),
+            ):
+                with self.subTest(target=target):
+                    self.assertEqual(assignment.assignment_allowed_keys(target, release), set())
+        legacy = assignment.release_catalog_definition(**self._cashier_posting_flags())
+        self.assertEqual(
+            assignment.assignment_allowed_keys(("Physician",), legacy),
+            {"CLINICAL_MASTER_MAINTAINER", "REC_PATIENT_READER"},
+        )
+        self.assertEqual(
+            assignment.assignment_allowed_keys(("Physician", doctor_roles[0]), legacy),
+            {"CLINICAL_MASTER_MAINTAINER", "REC_PATIENT_READER"},
+        )
+
+    def test_medication_catalog_roles_are_supplemental_only(self):
+        for definition in self._medication_definitions().values():
+            role = definition["role"]
+            with self.subTest(role=role):
+                self.assertTrue(policy.is_supplemental_only_role(role))
+                self.assertTrue(policy.is_supplemental_only_role(f" {role.lower()} "))
+                view = policy.SessionView("session", "staff@example.test", "Staff", True, (role,))
+                self.assertIsNone(policy.resolve_role(view, {"PHA": (role,), "DOC": (role,)}))
+
+    def test_medication_catalog_grants_no_practitioner_or_user_permission_rights(self):
+        catalog = self._medication_catalog()
+        for key in assignment.MEDICATION_SUPPLEMENT_KEYS:
+            _, doctype, right = self._MEDICATION_DEFINITIONS[key]
+            with self.subTest(key=key):
+                self.assertEqual(catalog[key]["permissions"], {doctype: {right: True}})
+                self.assertNotIn(doctype, {
+                    "Healthcare Practitioner", "User Permission", "Patient",
+                    "Patient Appointment", "Patient Encounter", "Clinical Procedure",
+                    "Sales Invoice", "Payment Entry", "User", "Role", "Has Role",
+                })
+                self.assertFalse({right}.intersection(assignment.FORBIDDEN_RIGHTS))
 
     def test_exact_pharmacy_release_keeps_target_assignment_families_separate(self):
         pharmacy = self._pharmacy_catalog()

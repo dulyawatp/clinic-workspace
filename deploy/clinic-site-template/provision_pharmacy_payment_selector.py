@@ -1,4 +1,4 @@
-"""Reconcile one native Pharmacy or Cashier supplemental role."""
+"""Reconcile one native Pharmacy, Cashier or medication-catalog supplemental role."""
 
 from collections import Counter
 
@@ -11,6 +11,20 @@ CUSTOMER_SELECTOR_ROLE = "Clinic Cashier Customer Selector"
 ITEM_READER_ROLE = "Clinic Cashier Item Reader"
 INVOICE_POSTER_ROLE = "Clinic Cashier Invoice Poster"
 PAYMENT_POSTER_ROLE = "Clinic Cashier Payment Poster"
+MEDICATION_CATALOG = {
+    "PHA_ITEM_CREATOR": ("Clinic Pharmacy Item Creator", "Item", ("create",)),
+    "PHA_ITEM_PRICE_CREATOR": ("Clinic Pharmacy Item Price Creator", "Item Price", ("create",)),
+    "PHA_PRICE_LIST_READER": ("Clinic Pharmacy Price List Reader", "Price List", ("read",)),
+    "PHA_MEDICATION_READER": ("Clinic Pharmacy Medication Reader", "Medication", ("read",)),
+    "PHA_MEDICATION_CREATOR": ("Clinic Pharmacy Medication Creator", "Medication", ("create",)),
+    "PHA_MEDICATION_WRITER": ("Clinic Pharmacy Medication Writer", "Medication", ("write",)),
+    "PHA_MEDICATION_CLASS_READER": (
+        "Clinic Pharmacy Medication Class Reader", "Medication Class", ("read",)),
+    "PHA_DOSAGE_FORM_READER": (
+        "Clinic Pharmacy Dosage Form Reader", "Dosage Form", ("read",)),
+    "DOC_MEDICATION_READER": ("Clinic Doctor Medication Reader", "Medication", ("read",)),
+    "DOC_ITEM_READER": ("Clinic Doctor Item Reader", "Item", ("read",)),
+}
 POSTING_RIGHTS = ("read", "create", "write", "submit")
 ROLE_METADATA = {
     "is_custom": 1, "disabled": 0, "desk_access": 0,
@@ -91,6 +105,7 @@ def _ready(frappe, doctype, grant_signature, rights, effective):
 def reconcile(
     frappe, *, apply=False, account_reader=False, customer_selector=False, item_reader=False,
     account_selector=False, invoice_poster=False, payment_poster=False,
+    medication_catalog_key=None,
 ):
     """Report or install one Role and grant. Caller commits or rolls back."""
     selected = [
@@ -105,6 +120,11 @@ def reconcile(
         )
         if enabled
     ]
+    if medication_catalog_key is not None:
+        if (not isinstance(medication_catalog_key, str)
+                or medication_catalog_key not in MEDICATION_CATALOG):
+            raise ValueError("Unknown medication catalog key")
+        selected.append(MEDICATION_CATALOG[medication_catalog_key])
     if len(selected) > 1:
         raise ValueError("Choose only one role to reconcile")
     role, doctype, permissions = selected[0] if selected else (ROLE, DOCTYPE, ("select",))

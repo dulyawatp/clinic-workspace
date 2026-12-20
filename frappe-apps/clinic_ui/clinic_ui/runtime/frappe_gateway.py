@@ -1070,9 +1070,16 @@ class Gateway(OwnerAssignmentGatewayMixin):
         if keys in assignment.CASHIER_SUPPLEMENT_KEY_SETS:
             workspace, role = "CAS", "Clinic Cashier"
             supplements = keys
+        elif keys and set(keys) <= assignment.DOCTOR_MEDICATION_SUPPLEMENT_KEYS:
+            return self._owner_assignment_doctor_target_mapped(keys, *role_maps)
         elif keys in assignment.PHARMACY_SUPPLEMENT_KEY_SETS:
             workspace, role = "PHA", "Stock Manager"
-            supplements = assignment.PHARMACY_ACCOUNT_READER_SUPPLEMENT_KEYS
+            supplements = (
+                assignment.PHARMACY_MEDICATION_SUPPLEMENT_KEYS
+                | assignment.DOCTOR_MEDICATION_SUPPLEMENT_KEYS
+                if keys == assignment.PHARMACY_MEDICATION_SUPPLEMENT_KEYS
+                else assignment.PHARMACY_ACCOUNT_READER_SUPPLEMENT_KEYS
+            )
         else:
             return True
         raw_map = self.setting("clinic_ui_production_role_map")
@@ -1096,6 +1103,47 @@ class Gateway(OwnerAssignmentGatewayMixin):
                 for code, names in mapping.items()
             )
             for mapping in (raw_map, assignable, *role_maps)
+        )
+
+    def _owner_assignment_doctor_target_mapped(self, keys, *role_maps):
+        """Doctor lane is the existing Physician mapping, never an assignable workspace."""
+        from clinic_ui.core import owner_clinic_role_assignment as assignment
+
+        raw_map = self.setting("clinic_ui_production_role_map")
+        assignable = self.setting("clinic_ui_owner_assignable_roles")
+        physician = assignment.DOCTOR_PRODUCTION_ROLE
+        reserved = {physician.casefold()} | {
+            assignment.REVIEWED_CATALOG[key]["role"].casefold()
+            for key in assignment.MEDICATION_SUPPLEMENT_KEYS
+        }
+
+        def shapes_safe(mapping):
+            return (
+                isinstance(mapping, Mapping)
+                and all(
+                    isinstance(names, (tuple, list))
+                    and all(
+                        isinstance(name, str) and name == name.strip()
+                        and (name.casefold() not in reserved
+                             or (code == "DOC" and name == physician))
+                        for name in names
+                    )
+                    for code, names in mapping.items()
+                )
+            )
+
+        def doctor_lane(mapping):
+            return (
+                shapes_safe(mapping)
+                and isinstance(mapping.get("DOC"), (tuple, list))
+                and tuple(mapping["DOC"]) == (physician,)
+            )
+
+        return (
+            config._role_map(raw_map) is not None
+            and shapes_safe(assignable)
+            and "DOC" not in assignable
+            and all(doctor_lane(mapping) for mapping in (raw_map, *role_maps))
         )
 
     def owner_assignment_target(self, user, actor, role_map, lock=False):

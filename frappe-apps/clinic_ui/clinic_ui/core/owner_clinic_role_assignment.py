@@ -10,9 +10,14 @@ from clinic_ui.core.patient_registration_roles import (
 from clinic_ui.core.policy import (
     CASHIER_ACCOUNT_SELECTOR_ROLE, CASHIER_CUSTOMER_SELECTOR_ROLE, CASHIER_INVOICE_POSTER_ROLE,
     CASHIER_ITEM_READER_ROLE, CASHIER_PAYMENT_POSTER_ROLE,
+    DOCTOR_ITEM_READER_ROLE, DOCTOR_MEDICATION_READER_ROLE,
     PHARMACY_ACCOUNT_READER_ROLE,
     PHARMACY_BATCH_CREATOR_ROLE, PHARMACY_BATCH_READER_ROLE, PHARMACY_PURCHASING_ROLE,
-    PHARMACY_PAYMENT_METHOD_SELECTOR_ROLE,
+    PHARMACY_DOSAGE_FORM_READER_ROLE, PHARMACY_ITEM_CREATOR_ROLE,
+    PHARMACY_ITEM_PRICE_CREATOR_ROLE, PHARMACY_MEDICATION_CLASS_READER_ROLE,
+    PHARMACY_MEDICATION_CREATOR_ROLE, PHARMACY_MEDICATION_READER_ROLE,
+    PHARMACY_MEDICATION_WRITER_ROLE, PHARMACY_PAYMENT_METHOD_SELECTOR_ROLE,
+    PHARMACY_PRICE_LIST_READER_ROLE,
 )
 
 # Native grants and exact effective rights reviewed in the site template.
@@ -114,6 +119,66 @@ REVIEWED_CATALOG = {
         "permlevel": 0,
         "permissions": {"Patient": {"create"}},
     },
+    "PHA_ITEM_CREATOR": {
+        "role": PHARMACY_ITEM_CREATOR_ROLE,
+        "desk_access": 0,
+        "permlevel": 0,
+        "permissions": {"Item": {"create"}},
+    },
+    "PHA_ITEM_PRICE_CREATOR": {
+        "role": PHARMACY_ITEM_PRICE_CREATOR_ROLE,
+        "desk_access": 0,
+        "permlevel": 0,
+        "permissions": {"Item Price": {"create"}},
+    },
+    "PHA_PRICE_LIST_READER": {
+        "role": PHARMACY_PRICE_LIST_READER_ROLE,
+        "desk_access": 0,
+        "permlevel": 0,
+        "permissions": {"Price List": {"read"}},
+    },
+    "PHA_MEDICATION_READER": {
+        "role": PHARMACY_MEDICATION_READER_ROLE,
+        "desk_access": 0,
+        "permlevel": 0,
+        "permissions": {"Medication": {"read"}},
+    },
+    "PHA_MEDICATION_CREATOR": {
+        "role": PHARMACY_MEDICATION_CREATOR_ROLE,
+        "desk_access": 0,
+        "permlevel": 0,
+        "permissions": {"Medication": {"create"}},
+    },
+    "PHA_MEDICATION_WRITER": {
+        "role": PHARMACY_MEDICATION_WRITER_ROLE,
+        "desk_access": 0,
+        "permlevel": 0,
+        "permissions": {"Medication": {"write"}},
+    },
+    "PHA_MEDICATION_CLASS_READER": {
+        "role": PHARMACY_MEDICATION_CLASS_READER_ROLE,
+        "desk_access": 0,
+        "permlevel": 0,
+        "permissions": {"Medication Class": {"read"}},
+    },
+    "PHA_DOSAGE_FORM_READER": {
+        "role": PHARMACY_DOSAGE_FORM_READER_ROLE,
+        "desk_access": 0,
+        "permlevel": 0,
+        "permissions": {"Dosage Form": {"read"}},
+    },
+    "DOC_MEDICATION_READER": {
+        "role": DOCTOR_MEDICATION_READER_ROLE,
+        "desk_access": 0,
+        "permlevel": 0,
+        "permissions": {"Medication": {"read"}},
+    },
+    "DOC_ITEM_READER": {
+        "role": DOCTOR_ITEM_READER_ROLE,
+        "desk_access": 0,
+        "permlevel": 0,
+        "permissions": {"Item": {"read"}},
+    },
 }
 PROTECTED_ROLE_NAMES = frozenset({
     "Owner", "Clinic Owner Practitioner Editor", "Clinic Owner Practitioner Creator",
@@ -144,6 +209,15 @@ CASHIER_ACCOUNT_SELECTOR_SUPPLEMENT_KEYS = CASHIER_ITEM_READER_SUPPLEMENT_KEYS |
 CASHIER_ACCOUNT_SELECTOR_RELEASE_KEYS = CASHIER_ITEM_READER_RELEASE_KEYS | CASHIER_ACCOUNT_SELECTOR_SUPPLEMENT_KEYS
 CASHIER_POSTING_SUPPLEMENT_KEYS = CASHIER_ACCOUNT_SELECTOR_SUPPLEMENT_KEYS | {"CAS_INVOICE_POSTER", "CAS_PAYMENT_POSTER"}
 CASHIER_POSTING_RELEASE_KEYS = CASHIER_ACCOUNT_SELECTOR_RELEASE_KEYS | CASHIER_POSTING_SUPPLEMENT_KEYS
+PHA_MEDICATION_SUPPLEMENT_KEYS = frozenset({
+    "PHA_ITEM_CREATOR", "PHA_ITEM_PRICE_CREATOR", "PHA_PRICE_LIST_READER",
+    "PHA_MEDICATION_READER", "PHA_MEDICATION_CREATOR", "PHA_MEDICATION_WRITER",
+    "PHA_MEDICATION_CLASS_READER", "PHA_DOSAGE_FORM_READER",
+})
+DOCTOR_MEDICATION_SUPPLEMENT_KEYS = frozenset({"DOC_MEDICATION_READER", "DOC_ITEM_READER"})
+MEDICATION_SUPPLEMENT_KEYS = PHA_MEDICATION_SUPPLEMENT_KEYS | DOCTOR_MEDICATION_SUPPLEMENT_KEYS
+PHARMACY_MEDICATION_SUPPLEMENT_KEYS = PHARMACY_ACCOUNT_READER_SUPPLEMENT_KEYS | PHA_MEDICATION_SUPPLEMENT_KEYS
+MEDICATION_RELEASE_KEYS = CASHIER_POSTING_RELEASE_KEYS | MEDICATION_SUPPLEMENT_KEYS
 CASHIER_SUPPLEMENT_KEY_SETS = (
     CASHIER_SELECTOR_SUPPLEMENT_KEYS, CASHIER_ITEM_READER_SUPPLEMENT_KEYS, CASHIER_ACCOUNT_SELECTOR_SUPPLEMENT_KEYS,
     CASHIER_POSTING_SUPPLEMENT_KEYS,
@@ -151,11 +225,11 @@ CASHIER_SUPPLEMENT_KEY_SETS = (
 PHARMACY_RELEASE_KEY_SETS = (
     PHARMACY_RELEASE_KEYS, PHARMACY_READER_RELEASE_KEYS, PHARMACY_SELECTOR_RELEASE_KEYS,
     PHARMACY_ACCOUNT_READER_RELEASE_KEYS, CASHIER_SELECTOR_RELEASE_KEYS, CASHIER_ITEM_READER_RELEASE_KEYS,
-    CASHIER_ACCOUNT_SELECTOR_RELEASE_KEYS, CASHIER_POSTING_RELEASE_KEYS,
+    CASHIER_ACCOUNT_SELECTOR_RELEASE_KEYS, CASHIER_POSTING_RELEASE_KEYS, MEDICATION_RELEASE_KEYS,
 )
 PHARMACY_SUPPLEMENT_KEY_SETS = (
     PHARMACY_SUPPLEMENT_KEYS, PHARMACY_READER_SUPPLEMENT_KEYS, PHARMACY_SELECTOR_SUPPLEMENT_KEYS,
-    PHARMACY_ACCOUNT_READER_SUPPLEMENT_KEYS,
+    PHARMACY_ACCOUNT_READER_SUPPLEMENT_KEYS, PHARMACY_MEDICATION_SUPPLEMENT_KEYS,
 )
 RELEASE_KEY_SETS = (
     OWNER_ASSIGNMENT_VERIFIED_KEYS, _RECEPTION_RELEASE_KEYS, *PHARMACY_RELEASE_KEY_SETS,
@@ -173,7 +247,16 @@ _PHARMACY_TARGET_ROLES = frozenset({
 _PHARMACY_READER_TARGET_ROLES = _PHARMACY_TARGET_ROLES | {PHARMACY_BATCH_READER_ROLE}
 _PHARMACY_SELECTOR_TARGET_ROLES = _PHARMACY_READER_TARGET_ROLES | {PHARMACY_PAYMENT_METHOD_SELECTOR_ROLE}
 _PHARMACY_ACCOUNT_READER_TARGET_ROLES = _PHARMACY_SELECTOR_TARGET_ROLES | {PHARMACY_ACCOUNT_READER_ROLE}
-_PHARMACY_TARGET_NAMES = frozenset(role.casefold() for role in _PHARMACY_ACCOUNT_READER_TARGET_ROLES)
+_PHARMACY_TARGET_NAMES = frozenset(role.casefold() for role in _PHARMACY_ACCOUNT_READER_TARGET_ROLES) | frozenset(
+    REVIEWED_CATALOG[key]["role"].casefold() for key in PHA_MEDICATION_SUPPLEMENT_KEYS
+)
+DOCTOR_PRODUCTION_ROLE = "Physician"
+_DOCTOR_TARGET_ROLES = frozenset({
+    DOCTOR_PRODUCTION_ROLE,
+    REVIEWED_CATALOG["DOC_MEDICATION_READER"]["role"],
+    REVIEWED_CATALOG["DOC_ITEM_READER"]["role"],
+})
+_DOCTOR_TARGET_NAMES = frozenset(role.casefold() for role in _DOCTOR_TARGET_ROLES)
 FORBIDDEN_RIGHTS = frozenset({
     "delete", "share", "export", "print", "email", "report", "impersonate",
 })
@@ -275,9 +358,11 @@ def release_catalog_definition(
     *, include_creator=False, include_pharmacy=False, include_batch_reader=False,
     include_payment_method_selector=False, include_account_reader=False,
     include_customer_selector=False, include_item_reader=False, include_account_selector=False,
-    include_cashier_posting=False,
+    include_cashier_posting=False, include_medication_catalog=False,
 ):
     """Exact JSON definitions for the keys verified for Owner assignment."""
+    if include_medication_catalog and not include_cashier_posting:
+        raise ValueError("Medication Catalog release requires the Cashier Posting release")
     if include_cashier_posting and not include_account_selector:
         raise ValueError("Cashier Posting release requires the Account Selector release")
     if include_account_selector and not include_item_reader:
@@ -296,7 +381,9 @@ def release_catalog_definition(
         raise ValueError("Batch Reader release requires the reception creator and pharmacy")
     if include_pharmacy and not include_creator:
         raise ValueError("Pharmacy release requires the reception creator")
-    if include_cashier_posting:
+    if include_medication_catalog:
+        keys = MEDICATION_RELEASE_KEYS
+    elif include_cashier_posting:
         keys = CASHIER_POSTING_RELEASE_KEYS
     elif include_account_selector:
         keys = CASHIER_ACCOUNT_SELECTOR_RELEASE_KEYS
@@ -340,7 +427,8 @@ def release_catalog_matches(catalog):
                 include_customer_selector="CAS_CUSTOMER_SELECTOR" in keys,
                 include_item_reader="CAS_ITEM_READER" in keys,
                 include_account_selector="CAS_ACCOUNT_SELECTOR" in keys,
-                include_cashier_posting=keys == CASHIER_POSTING_RELEASE_KEYS,
+                include_cashier_posting="CAS_INVOICE_POSTER" in keys,
+                include_medication_catalog="PHA_MEDICATION_CREATOR" in keys,
             ),
             sort_keys=True,
         )
@@ -486,12 +574,29 @@ def assignment_allowed_keys(roles, catalog):
             allowed_roles = _PHARMACY_READER_TARGET_ROLES
         else:
             allowed_roles = _PHARMACY_TARGET_ROLES
+        if PHA_MEDICATION_SUPPLEMENT_KEYS.intersection(keys):
+            allowed_roles = allowed_roles | {
+                REVIEWED_CATALOG[key]["role"] for key in PHA_MEDICATION_SUPPLEMENT_KEYS
+            }
         if (
             _STOCK_MANAGER in role_names
             and len(role_names) == len(roles)
             and role_names <= allowed_roles
         ):
-            return PHARMACY_ACCOUNT_READER_SUPPLEMENT_KEYS.intersection(keys)
+            return PHARMACY_MEDICATION_SUPPLEMENT_KEYS.intersection(keys)
+        return frozenset()
+    if (
+        keys in PHARMACY_RELEASE_KEY_SETS
+        and DOCTOR_MEDICATION_SUPPLEMENT_KEYS.intersection(keys)
+        and any(role.casefold() in _DOCTOR_TARGET_NAMES for role in roles)
+    ):
+        role_names = set(roles)
+        if (
+            DOCTOR_PRODUCTION_ROLE in role_names
+            and len(role_names) == len(roles)
+            and role_names <= _DOCTOR_TARGET_ROLES
+        ):
+            return DOCTOR_MEDICATION_SUPPLEMENT_KEYS.intersection(keys)
         return frozenset()
     if any(_protected_target_role(role) for role in roles):
         return frozenset()

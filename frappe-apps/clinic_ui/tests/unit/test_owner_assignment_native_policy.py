@@ -363,6 +363,170 @@ class NativeOwnerAssignmentPolicyTests(unittest.TestCase):
                             with self.assertRaisesRegex(ValueError, "ineligible target"):
                                 self.gateway.owner_assignment_target(TARGET, ACTOR, {"PHA": (role,)}, lock=lock)
 
+    def test_medication_catalog_pharmacy_target_keeps_exact_stock_manager_lane(self):
+        release = assignment.release_catalog_definition(
+            include_creator=True, include_pharmacy=True, include_batch_reader=True,
+            include_payment_method_selector=True, include_account_reader=True,
+            include_customer_selector=True, include_item_reader=True,
+            include_account_selector=True, include_cashier_posting=True,
+            include_medication_catalog=True,
+        )
+        role = "Stock Manager"
+        valid_roles = [
+            role, "Clinic Pharmacy Purchasing", "Clinic Pharmacy Medication Creator",
+            "Clinic Pharmacy Dosage Form Reader",
+        ]
+        self.doc.enabled, self.doc.user_type = 1, "System User"
+        for field in ("role_profile_name", "role_profiles", "user_emails",
+                      "user_image", "banner_image", "social_logins"):
+            setattr(self.doc, field, None)
+        production = "clinic_ui_production_role_map"
+        assignable = "clinic_ui_owner_assignable_roles"
+        conf = {
+            "clinic_ui_owner_role_assignment_catalog": release,
+            production: {"PHA": [role], "DOC": ["Physician"]},
+            assignable: {"PHA": [role]},
+        }
+        self.gateway.frappe.permissions.get_all_perms = lambda name: []
+        with (
+            patch.object(self.gateway, "setting", side_effect=conf.get),
+            patch.object(self.gateway, "_staff_role_document", return_value=self.doc),
+            patch.object(self.gateway, "owner_roles_keep_desk", return_value=True),
+            patch.object(staff_creation_freshness, "staff_role_edit_native_effects_safe", return_value=True),
+        ):
+            for lock in (False, True):
+                with self.subTest(lock=lock):
+                    self.doc.roles = [SimpleNamespace(role=name) for name in valid_roles]
+                    self.assertEqual(
+                        self.gateway.owner_assignment_target(TARGET, ACTOR, {"PHA": (role,)}, lock=lock),
+                        (self.doc, valid_roles),
+                    )
+                for setting in (production, assignable, None):
+                    for mapping in (
+                        {"PHA": [role], "DOC": ["Clinic Pharmacy Medication Creator"]},
+                        {"PHA": [role, "Clinic Pharmacy Medication Creator"]},
+                        {"DOC": ["Physician"], "CAS": ["Clinic Doctor Item Reader"]},
+                    ):
+                        with self.subTest(lock=lock, setting=setting, mapping=mapping):
+                            if setting is not None:
+                                conf[setting] = mapping
+                            with self.assertRaisesRegex(ValueError, "ineligible target"):
+                                self.gateway.owner_assignment_target(
+                                    TARGET, ACTOR,
+                                    mapping if setting is None else {"PHA": (role,)},
+                                    lock=lock,
+                                )
+                            if setting is not None:
+                                conf[setting] = (
+                                    {"PHA": [role], "DOC": ["Physician"]}
+                                    if setting == production else {"PHA": [role]}
+                                )
+                for target_roles in (
+                    (role, "Clinic Doctor Medication Reader"),
+                    (role, "Clinic Pharmacy Medication Creator", "Clinic Doctor Item Reader"),
+                    ("Clinic Pharmacy Medication Creator",),
+                    (role.lower(),),
+                ):
+                    with self.subTest(lock=lock, target_roles=target_roles):
+                        self.doc.roles = [SimpleNamespace(role=name) for name in target_roles]
+                        with self.assertRaisesRegex(ValueError, "ineligible target"):
+                            self.gateway.owner_assignment_target(
+                                TARGET, ACTOR, {"PHA": (role,)}, lock=lock,
+                            )
+
+    def test_medication_catalog_doctor_target_requires_exact_physician_mapping(self):
+        release = assignment.release_catalog_definition(
+            include_creator=True, include_pharmacy=True, include_batch_reader=True,
+            include_payment_method_selector=True, include_account_reader=True,
+            include_customer_selector=True, include_item_reader=True,
+            include_account_selector=True, include_cashier_posting=True,
+            include_medication_catalog=True,
+        )
+        physician = "Physician"
+        medication_reader = "Clinic Doctor Medication Reader"
+        item_reader = "Clinic Doctor Item Reader"
+        self.doc.enabled, self.doc.user_type = 1, "System User"
+        for field in ("role_profile_name", "role_profiles", "user_emails",
+                      "user_image", "banner_image", "social_logins"):
+            setattr(self.doc, field, None)
+        production = "clinic_ui_production_role_map"
+        assignable = "clinic_ui_owner_assignable_roles"
+        conf = {
+            "clinic_ui_owner_role_assignment_catalog": release,
+            production: {"DOC": [physician]},
+            assignable: {"PHA": ["Stock Manager"]},
+        }
+        self.gateway.frappe.permissions.get_all_perms = lambda name: []
+        with (
+            patch.object(self.gateway, "setting", side_effect=conf.get),
+            patch.object(self.gateway, "_staff_role_document", return_value=self.doc),
+            patch.object(self.gateway, "owner_roles_keep_desk", return_value=True),
+            patch.object(staff_creation_freshness, "staff_role_edit_native_effects_safe", return_value=True),
+        ):
+            for lock in (False, True):
+                for target_roles in (
+                    [physician], [physician, medication_reader],
+                    [physician, item_reader], [physician, medication_reader, item_reader],
+                ):
+                    with self.subTest(lock=lock, target_roles=target_roles):
+                        self.doc.roles = [SimpleNamespace(role=name) for name in target_roles]
+                        self.assertEqual(
+                            self.gateway.owner_assignment_target(
+                                TARGET, ACTOR, {"DOC": (physician,)}, lock=lock,
+                            ),
+                            (self.doc, target_roles),
+                        )
+                for setting in (production, assignable, None):
+                    for mapping in (
+                        {"DOC": [physician.lower()]},
+                        {"DOC": [physician, "Nurse"]},
+                        {"REC": [physician]},
+                        {"DOC": [physician], "REC": [medication_reader]},
+                        {"DOC": [physician], "PHA": [item_reader]},
+                        {"DOC": [medication_reader]},
+                        {"DOC": [physician], "PHA": ["Clinic Pharmacy Medication Creator"]},
+                    ):
+                        with self.subTest(lock=lock, setting=setting, mapping=mapping):
+                            if setting is not None:
+                                conf[setting] = mapping
+                            with self.assertRaisesRegex(ValueError, "ineligible target"):
+                                self.gateway.owner_assignment_target(
+                                    TARGET, ACTOR,
+                                    mapping if setting is None else {"DOC": (physician,)},
+                                    lock=lock,
+                                )
+                            if setting is not None:
+                                conf[setting] = (
+                                    {"DOC": [physician]} if setting == production
+                                    else {"PHA": ["Stock Manager"]}
+                                )
+                conf[production] = {"DOC": [physician], "PHA": ["Stock Manager"]}
+                for assignable_map in (
+                    {"PHA": ["Stock Manager"], "DOC": [physician]},
+                    {"PHA": ["Stock Manager"], "DOC": []},
+                ):
+                    with self.subTest(lock=lock, assignable=assignable_map):
+                        conf[assignable] = assignable_map
+                        with self.assertRaisesRegex(ValueError, "ineligible target"):
+                            self.gateway.owner_assignment_target(
+                                TARGET, ACTOR, {"DOC": (physician,)}, lock=lock,
+                            )
+                conf[production] = {"DOC": [physician]}
+                conf[assignable] = {"PHA": ["Stock Manager"]}
+                for target_roles in (
+                    (medication_reader,), ("physician",),
+                    (physician, medication_reader, item_reader, "Reception"),
+                    (physician, "Stock Manager"),
+                    (physician, "Clinic Pharmacy Medication Reader"),
+                    (physician, medication_reader, medication_reader),
+                ):
+                    with self.subTest(lock=lock, target_roles=target_roles):
+                        self.doc.roles = [SimpleNamespace(role=name) for name in target_roles]
+                        with self.assertRaisesRegex(ValueError, "ineligible target"):
+                            self.gateway.owner_assignment_target(
+                                TARGET, ACTOR, {"DOC": (physician,)}, lock=lock,
+                            )
+
     def test_native_resolution_requires_exact_complete_release(self):
         conf = {
             "clinic_ui_owner_role_assignment_enabled": True,
@@ -489,6 +653,55 @@ class NativeOwnerAssignmentPolicyTests(unittest.TestCase):
                     drifts=({"select": True}, {"permlevel": 1}, {"parent": wrong_parent},
                             *({right: False} for right in ("read", "create", "write", "submit"))),
                 )
+
+    def test_medication_catalog_native_grants_require_exact_definition(self):
+        catalog = assignment.release_catalog_definition(
+            include_creator=True, include_pharmacy=True, include_batch_reader=True,
+            include_payment_method_selector=True, include_account_reader=True,
+            include_customer_selector=True, include_item_reader=True,
+            include_account_selector=True, include_cashier_posting=True,
+            include_medication_catalog=True,
+        )
+        conf = {
+            "clinic_ui_owner_role_assignment_enabled": True,
+            "clinic_ui_owner_role_assignment_site": "test.example",
+            "clinic_ui_owner_role_assignment_owner_user": ACTOR,
+            "clinic_ui_owner_role_assignment_catalog": catalog,
+        }
+        self.gateway.frappe.local = SimpleNamespace(site="test.example")
+        self.gateway.frappe.db.get_value = lambda *args: 0
+        self.gateway.frappe.get_doc = lambda doctype, name: SimpleNamespace(
+            name=name, desk_access=0, check_permission=lambda permission: None,
+        )
+        self.gateway.frappe.permissions.get_rights = lambda doctype: [
+            "read", "write", "create", "submit", "select",
+        ]
+        grants = {d["role"]: [{"parent": parent, "role": d["role"], **enabled}
+                              for parent, enabled in d["permissions"].items()]
+                  for d in catalog.values()}
+        self.gateway.frappe.permissions.get_all_perms = grants.__getitem__
+        with patch.object(self.gateway, "setting", side_effect=conf.get):
+            self.assertEqual(self.gateway.owner_assignment_role_choices(), {
+                key: (definition["role"],) for key, definition in catalog.items()
+            })
+            for key, drift in (
+                ("PHA_ITEM_CREATOR", {"read": True}),
+                ("PHA_ITEM_PRICE_CREATOR", {"select": True}),
+                ("PHA_PRICE_LIST_READER", {"write": True}),
+                ("PHA_MEDICATION_READER", {"create": True}),
+                ("PHA_MEDICATION_CREATOR", {"read": True}),
+                ("PHA_MEDICATION_WRITER", {"create": True}),
+                ("PHA_MEDICATION_CLASS_READER", {"write": True}),
+                ("PHA_DOSAGE_FORM_READER", {"create": True}),
+                ("DOC_MEDICATION_READER", {"write": True}),
+                ("DOC_ITEM_READER", {"read": False}),
+            ):
+                role = catalog[key]["role"]
+                row, = grants[role]
+                with self.subTest(key=key, drift=drift):
+                    grants[role] = [dict(row, **drift)]
+                    self.assertIsNone(self.gateway.owner_assignment_role_choices())
+                grants[role] = [row]
 
     def test_locked_reception_target_rejects_mapping_drift(self):
         role = "Healthcare Administrator"

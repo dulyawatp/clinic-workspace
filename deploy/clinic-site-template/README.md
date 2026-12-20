@@ -444,6 +444,16 @@ These are native DocType permissions: they do not restrict invoices to a
 particular appointment or Payment Entries to Customer Receive. They do not
 grant cancel, amend, delete, export, share, or ledger access.
 
+The optional 23-key medication catalog release retains the thirteen keys
+above. It adds ten independent level-zero roles without Desk access. Use
+`reconcile(frappe, medication_catalog_key="PHA_ITEM_CREATOR")` to inspect
+one key, and `apply=True` only to provision its role and permission. Verify
+the existing effective permissions before and after each overlay. Provisioning
+does not assign a user. Select only the required additions in the Owner editor.
+Doctor supplements are for an existing Physician, not generic Doctor creation.
+These native grants are not limited to synthetic items. They do not authorize
+Pharmacy to read encounters or fulfill prescriptions.
+
 The site setting and private
 read-only release marker must contain the same complete definitions, never
 just role names. Unknown rights, inaccessible metadata or grant drift in
@@ -480,6 +490,16 @@ DocPerms. The catalog does not authorize any site write by itself.
 | `CAS_ACCOUNT_SELECTOR` | `Clinic Cashier Account Selector` | Optional, Desk off, unconditional Account Select only at level 0. |
 | `CAS_INVOICE_POSTER` | `Clinic Cashier Invoice Poster` | Optional, Desk off, Sales Invoice Read/Create/Write/Submit only at level 0. |
 | `CAS_PAYMENT_POSTER` | `Clinic Cashier Payment Poster` | Optional, Desk off, Payment Entry Read/Create/Write/Submit only at level 0. |
+| `PHA_ITEM_CREATOR` | `Clinic Pharmacy Item Creator` | Item Create |
+| `PHA_ITEM_PRICE_CREATOR` | `Clinic Pharmacy Item Price Creator` | Item Price Create |
+| `PHA_PRICE_LIST_READER` | `Clinic Pharmacy Price List Reader` | Price List Read |
+| `PHA_MEDICATION_READER` | `Clinic Pharmacy Medication Reader` | Medication Read |
+| `PHA_MEDICATION_CREATOR` | `Clinic Pharmacy Medication Creator` | Medication Create |
+| `PHA_MEDICATION_WRITER` | `Clinic Pharmacy Medication Writer` | Medication Write |
+| `PHA_MEDICATION_CLASS_READER` | `Clinic Pharmacy Medication Class Reader` | Medication Class Read |
+| `PHA_DOSAGE_FORM_READER` | `Clinic Pharmacy Dosage Form Reader` | Dosage Form Read |
+| `DOC_MEDICATION_READER` | `Clinic Doctor Medication Reader` | Medication Read |
+| `DOC_ITEM_READER` | `Clinic Doctor Item Reader` | Item Read |
 | `PHA_BATCH_CREATOR` | `Clinic Pharmacy Batch Creator` | Site-specific only when enabled, desk access is off, and its complete grant is exactly Batch Create at level 0. |
 | `PHA_PURCHASING` | `Clinic Pharmacy Purchasing` | Site-specific only when enabled, desk access is off, and its complete grant is exactly Read/Create/Write/Submit on Purchase Order, Purchase Invoice, and Payment Entry at level 0. |
 | `CLINICAL_MASTER_MAINTAINER` | `Clinic Clinical Master Maintainer` | Site-specific only when the native definition matches the exact supplemental matrix above; no workspace. |

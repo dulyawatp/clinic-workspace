@@ -702,3 +702,157 @@ it("accepts an exact native duplicate no-op without announcing a new grant", asy
   expect(receipt.queryByText(/roles added|confirmed additions/i)).not.toBeInTheDocument();
   expect(receipt.getByText(role)).toBeVisible();
 });
+
+const pharmacyCatalog = [
+  ["PHA_ITEM_CREATOR", "Item Creator"],
+  ["PHA_ITEM_PRICE_CREATOR", "Item Price Creator"],
+  ["PHA_PRICE_LIST_READER", "Price List Reader"],
+  ["PHA_MEDICATION_READER", "Medication Reader"],
+  ["PHA_MEDICATION_CREATOR", "Medication Creator"],
+  ["PHA_MEDICATION_WRITER", "Medication Writer"],
+  ["PHA_MEDICATION_CLASS_READER", "Medication Class Reader"],
+  ["PHA_DOSAGE_FORM_READER", "Dosage Form Reader"],
+].map(([key, suffix]) => ({ key: key!, role: `Clinic Pharmacy ${suffix}` }));
+const doctorCatalog = [
+  ["DOC_MEDICATION_READER", "Medication Reader"],
+  ["DOC_ITEM_READER", "Item Reader"],
+].map(([key, suffix]) => ({ key: key!, role: `Clinic Doctor ${suffix}` }));
+const medicationCatalog = [...pharmacyCatalog, ...doctorCatalog];
+
+it("offers the eight separate Pharmacy medication catalog grants with exact native roles and confirms only the chosen ones", async () => {
+  const target = { ...staff[0]!, roles: ["PHA"] };
+  const roles = ["Stock Manager", "Clinic Pharmacy Purchasing"];
+  options(pharmacyCatalog.map((entry) => ({ ...entry, label: entry.role })), undefined, roles);
+  const chosen = [pharmacyCatalog[5]!, pharmacyCatalog[7]!];
+  const added = chosen.map(({ role }) => role);
+  const writes: unknown[] = [];
+  server.use(http.post(`${api}.confirm_role_assignment`, async ({ request }) => {
+    writes.push(await request.json());
+    return HttpResponse.json({ message: {
+      userId: target.userId, afterRoles: [...roles, ...added], added, removed: [], profilePreserved: true,
+    } });
+  }));
+  mount("enabled", [target]);
+  await find("owner-staff-list");
+  openTarget();
+  const boxes = await screen.findAllByRole("checkbox");
+  expect(boxes).toHaveLength(8);
+  for (const entry of pharmacyCatalog) {
+    const box = screen.getByRole("checkbox", { name: entry.role });
+    expect(box).not.toBeChecked();
+    expect(within(box.closest("label")!).getByText(entry.role)).toBeVisible();
+  }
+  for (const entry of doctorCatalog) expect(screen.queryByRole("checkbox", { name: entry.role })).not.toBeInTheDocument();
+  expect(new Set(pharmacyCatalog.map(({ role }) => role)).size).toBe(8);
+  expect(get("owner-staff-role-review")).toBeDisabled();
+  for (const entry of chosen) fireEvent.click(screen.getByRole("checkbox", { name: entry.role }));
+  expect(get("owner-staff-role-review")).toBeEnabled();
+  expect(query("owner-staff-role-save")).not.toBeInTheDocument();
+  fireEvent.click(get("owner-staff-role-review"));
+  const delta = within(get("owner-staff-role-delta"));
+  expect(delta.getAllByRole("listitem").map((item) => item.textContent)).toEqual(added);
+  expect(writes).toEqual([]);
+  fireEvent.click(get("owner-staff-role-save"));
+  const receipt = within(await find("owner-staff-role-result"));
+  expect(receipt.getByRole("heading", { name: /confirmed additions/i })).toBeVisible();
+  expect(receipt.getAllByRole("listitem").map((item) => item.textContent)).toEqual([...added, ...roles, ...added]);
+  expect(writes).toEqual([{
+    userId: target.userId, version: "v1", reviewId: "opaque-1", additions: chosen.map(({ key }) => key),
+  }]);
+});
+
+it("offers the two separate Doctor medication catalog grants to the Physician without Pharmacy grants and confirms only the chosen one", async () => {
+  const target = { ...staff[0]!, roles: ["DOC"] };
+  const roles = ["Physician"];
+  options(doctorCatalog.map((entry) => ({ ...entry, label: entry.role })), undefined, roles);
+  const chosen = doctorCatalog[1]!;
+  const writes: unknown[] = [];
+  server.use(http.post(`${api}.confirm_role_assignment`, async ({ request }) => {
+    writes.push(await request.json());
+    return HttpResponse.json({ message: {
+      userId: target.userId, afterRoles: [...roles, chosen.role], added: [chosen.role], removed: [], profilePreserved: true,
+    } });
+  }));
+  mount("enabled", [target]);
+  await find("owner-staff-list");
+  openTarget();
+  const boxes = await screen.findAllByRole("checkbox");
+  expect(boxes).toHaveLength(2);
+  const medication = screen.getByRole("checkbox", { name: doctorCatalog[0]!.role });
+  const item = screen.getByRole("checkbox", { name: chosen.role });
+  expect(medication).not.toBeChecked();
+  expect(item).not.toBeChecked();
+  for (const entry of pharmacyCatalog) expect(screen.queryByRole("checkbox", { name: entry.role })).not.toBeInTheDocument();
+  expect(get("owner-staff-role-review")).toBeDisabled();
+  fireEvent.click(item);
+  expect(medication).not.toBeChecked();
+  fireEvent.click(get("owner-staff-role-review"));
+  expect(within(get("owner-staff-role-delta")).getAllByRole("listitem").map((node) => node.textContent)).toEqual([chosen.role]);
+  expect(writes).toEqual([]);
+  fireEvent.click(get("owner-staff-role-save"));
+  expect(await find("owner-staff-role-result")).toBeVisible();
+  expect(writes).toEqual([{
+    userId: target.userId, version: "v1", reviewId: "opaque-1", additions: [chosen.key],
+  }]);
+});
+
+it.each(medicationCatalog)("offers $key independently on its own target without implicit or cross-target additions", async (entry) => {
+  const doctor = entry.key.startsWith("DOC_");
+  const target = { ...staff[0]!, roles: [doctor ? "DOC" : "PHA"] };
+  const roles = doctor ? ["Physician"] : ["Stock Manager"];
+  options([{ ...entry, label: entry.role }], undefined, roles);
+  const writes: unknown[] = [];
+  server.use(http.post(`${api}.confirm_role_assignment`, async ({ request }) => {
+    writes.push(await request.json());
+    return HttpResponse.json({ message: {
+      userId: target.userId, afterRoles: [...roles, entry.role], added: [entry.role], removed: [], profilePreserved: true,
+    } });
+  }));
+  mount("enabled", [target]);
+  await find("owner-staff-list");
+  openTarget();
+  const box = await screen.findByRole("checkbox", { name: entry.role });
+  expect(box).not.toBeChecked();
+  expect(screen.getAllByRole("checkbox")).toEqual([box]);
+  expect(get("owner-staff-role-review")).toBeDisabled();
+  fireEvent.click(box);
+  fireEvent.click(get("owner-staff-role-review"));
+  expect(within(get("owner-staff-role-delta")).getAllByRole("listitem").map((item) => item.textContent)).toEqual([entry.role]);
+  expect(writes).toEqual([]);
+  fireEvent.click(get("owner-staff-role-save"));
+  expect(await find("owner-staff-role-result")).toBeVisible();
+  expect(writes).toEqual([{
+    userId: target.userId, version: "v1", reviewId: "opaque-1", additions: [entry.key],
+  }]);
+});
+
+it("keeps an already-held medication catalog role out of choices and preserves it", async () => {
+  const target = { ...staff[0]!, roles: ["PHA"] };
+  const held = medicationCatalog[3]!;
+  const offered = medicationCatalog[5]!;
+  const roles = ["Stock Manager", held.role];
+  options([held, offered].map((entry) => ({ ...entry, label: entry.role })), undefined, roles);
+  const writes: unknown[] = [];
+  server.use(http.post(`${api}.confirm_role_assignment`, async ({ request }) => {
+    writes.push(await request.json());
+    return HttpResponse.json({ message: {
+      userId: target.userId, afterRoles: [...roles, offered.role], added: [offered.role], removed: [], profilePreserved: true,
+    } });
+  }));
+  mount("enabled", [target]);
+  await find("owner-staff-list");
+  openTarget();
+  const box = await screen.findByRole("checkbox", { name: offered.role });
+  expect(screen.getAllByRole("checkbox")).toEqual([box]);
+  expect(box).not.toBeChecked();
+  fireEvent.click(box);
+  fireEvent.click(get("owner-staff-role-review"));
+  const delta = within(get("owner-staff-role-delta"));
+  expect(delta.getAllByRole("listitem").map((item) => item.textContent)).toEqual([offered.role]);
+  expect(delta.queryByText(held.role)).not.toBeInTheDocument();
+  fireEvent.click(get("owner-staff-role-save"));
+  expect(await find("owner-staff-role-result")).toBeVisible();
+  expect(writes).toEqual([{
+    userId: target.userId, version: "v1", reviewId: "opaque-1", additions: [offered.key],
+  }]);
+});

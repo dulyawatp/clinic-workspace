@@ -16,6 +16,18 @@ STOCK_ROLES = (
     "Maintenance User", "Purchase Manager", "Purchase User", "Sales Manager", "Sales User",
 )
 CHECKS = ("if_owner", "select", "read", "write", "create", "delete", "export", "mask")
+MEDICATION_CATALOG = {
+    "PHA_ITEM_CREATOR": ("Clinic Pharmacy Item Creator", "Item", "create"),
+    "PHA_ITEM_PRICE_CREATOR": ("Clinic Pharmacy Item Price Creator", "Item Price", "create"),
+    "PHA_PRICE_LIST_READER": ("Clinic Pharmacy Price List Reader", "Price List", "read"),
+    "PHA_MEDICATION_READER": ("Clinic Pharmacy Medication Reader", "Medication", "read"),
+    "PHA_MEDICATION_CREATOR": ("Clinic Pharmacy Medication Creator", "Medication", "create"),
+    "PHA_MEDICATION_WRITER": ("Clinic Pharmacy Medication Writer", "Medication", "write"),
+    "PHA_MEDICATION_CLASS_READER": ("Clinic Pharmacy Medication Class Reader", "Medication Class", "read"),
+    "PHA_DOSAGE_FORM_READER": ("Clinic Pharmacy Dosage Form Reader", "Dosage Form", "read"),
+    "DOC_MEDICATION_READER": ("Clinic Doctor Medication Reader", "Medication", "read"),
+    "DOC_ITEM_READER": ("Clinic Doctor Item Reader", "Item", "read"),
+}
 
 
 class FakeFrappe:
@@ -92,6 +104,11 @@ class FakeFrappe:
             "Item": ("select", "read", "write", "share", "report"),
             "Sales Invoice": ("select", "read", "create", "write", "submit", "cancel", "amend"),
             "Payment Entry": ("select", "read", "create", "write", "submit", "cancel", "amend"),
+            "Item Price": ("select", "read", "write", "create", "export"),
+            "Price List": ("select", "read", "write", "create", "delete", "share"),
+            "Medication": ("select", "read", "write", "create", "delete", "share"),
+            "Medication Class": ("select", "read", "write", "create", "delete"),
+            "Dosage Form": ("select", "read", "write", "create", "delete"),
         }[doctype]
 
     def setup_custom_perms(self, doctype):
@@ -476,3 +493,121 @@ class PaymentSelectorTests(unittest.TestCase):
                         self.reconcile(self.frappe, apply=True, **{first: True, second: True})
                     self.assertEqual(self.frappe.rows, before)
                     self.assertEqual(self.frappe.after_commit + self.frappe.after_rollback, [])
+
+
+class MedicationCatalogTests(unittest.TestCase):
+    def setUp(self):
+        self.assertTrue(SCRIPT.is_file(), "Payment selector provisioner not implemented")
+        namespace = {}
+        exec(compile(SCRIPT.read_text(), str(SCRIPT), "exec"), namespace)
+        self.reconcile = namespace["reconcile"]
+
+    def grant(self, frappe, doctype, role, right):
+        rights = sorted((set(CHECKS) - {"if_owner"}) | set(frappe.get_rights(doctype)))
+        return {"parent": doctype, "role": role, "permlevel": 0, "if_owner": 0,
+                **{name: int(name == right) for name in rights}}
+
+    def test_each_catalog_key_reports_pending_without_writes(self):
+        for key in MEDICATION_CATALOG:
+            with self.subTest(key=key):
+                frappe = FakeFrappe()
+                before = copy.deepcopy(frappe.rows)
+                self.assertEqual(
+                    self.reconcile(frappe, medication_catalog_key=key), {"status": "pending"})
+                self.assertEqual(frappe.rows, before)
+                self.assertEqual(frappe.after_commit + frappe.after_rollback, [])
+
+    def test_each_catalog_key_adds_only_its_single_grant(self):
+        for key, (role, doctype, right) in MEDICATION_CATALOG.items():
+            with self.subTest(key=key):
+                frappe = FakeFrappe()
+                stock = [
+                    {"parent": doctype, "role": stock_role, "permlevel": int(index == 1),
+                     "if_owner": int(index == 1), "read": 1, "select": int(index == 2)}
+                    for index, stock_role in enumerate(STOCK_ROLES[:4])
+                ]
+                overlay = {"name": "existing", "parent": doctype, "role": "Existing Role",
+                           "permlevel": 1, "if_owner": 1, "read": 1, "mask": 1}
+                frappe.rows["DocPerm"].extend(stock)
+                frappe.rows["Custom DocPerm"].append(overlay.copy())
+                frappe.commit()
+                before = copy.deepcopy(frappe.rows)
+                self.assertEqual(
+                    self.reconcile(frappe, medication_catalog_key=key, apply=True),
+                    {"status": "ready"})
+                self.assertEqual(frappe.rows["DocPerm"], before["DocPerm"])
+                self.assertEqual(frappe.rows["Custom DocPerm"][:-1], before["Custom DocPerm"])
+                self.assertEqual(
+                    frappe.rows["Custom DocPerm"][-1], self.grant(frappe, doctype, role, right))
+                self.assertEqual(frappe.rows["Role"], [{
+                    "name": role, "role_name": role, "is_custom": 1, "desk_access": 0,
+                    "disabled": 0, "two_factor_auth": 0, "home_page": None,
+                    "restrict_to_domain": None,
+                }])
+                self.assertEqual(frappe.rows["Has Role"], before["Has Role"])
+                after = copy.deepcopy(frappe.rows)
+                self.assertEqual(
+                    self.reconcile(frappe, medication_catalog_key=key), {"status": "ready"})
+                self.assertEqual(
+                    self.reconcile(frappe, medication_catalog_key=key, apply=True),
+                    {"status": "ready"})
+                self.assertEqual(frappe.rows, after)
+                self.assertEqual(self.reconcile(frappe), {"status": "pending"})
+                frappe.commit()
+                self.assertEqual(frappe.clears, [doctype])
+
+    def test_second_catalog_grant_preserves_first_and_refuses_drift(self):
+        frappe = FakeFrappe()
+        self.assertEqual(
+            self.reconcile(frappe, medication_catalog_key="PHA_MEDICATION_READER", apply=True),
+            {"status": "ready"})
+        first = copy.deepcopy(frappe.rows)
+        frappe.commit()
+        frappe.clears.clear()
+        self.assertEqual(
+            self.reconcile(frappe, medication_catalog_key="PHA_MEDICATION_WRITER", apply=True),
+            {"status": "ready"})
+        self.assertEqual(frappe.rows["DocPerm"], first["DocPerm"])
+        self.assertEqual(frappe.rows["Custom DocPerm"][:-1], first["Custom DocPerm"])
+        self.assertEqual(frappe.rows["Custom DocPerm"][-1], self.grant(
+            frappe, "Medication", "Clinic Pharmacy Medication Writer", "write"))
+        self.assertEqual(len(frappe.rows["Role"]), 2)
+        self.assertEqual(frappe.rows["Has Role"], [])
+        frappe.rows["Custom DocPerm"][-1]["read"] = 1
+        with self.assertRaises(ValueError):
+            self.reconcile(frappe, medication_catalog_key="PHA_MEDICATION_WRITER")
+        frappe.rollback()
+        self.assertEqual(frappe.clears, ["Medication"])
+
+    def test_rejects_unknown_or_combined_selection_without_writes(self):
+        for options in (
+            {"medication_catalog_key": "PHA_UNKNOWN"},
+            {"medication_catalog_key": ""},
+            {"medication_catalog_key": True},
+            {"medication_catalog_key": "PHA_ITEM_CREATOR", "item_reader": True},
+            {"medication_catalog_key": "DOC_ITEM_READER", "payment_poster": True},
+            {"medication_catalog_key": "PHA_MEDICATION_READER", "account_reader": True},
+        ):
+            with self.subTest(options=options):
+                frappe = FakeFrappe()
+                before = copy.deepcopy(frappe.rows)
+                with self.assertRaises(ValueError):
+                    self.reconcile(frappe, apply=True, **options)
+                self.assertEqual(frappe.rows, before)
+                self.assertEqual(frappe.after_commit + frappe.after_rollback, [])
+
+    def test_refuses_orphan_role_and_profile_membership(self):
+        frappe = FakeFrappe()
+        self.reconcile(frappe, medication_catalog_key="DOC_ITEM_READER", apply=True)
+        frappe.rows["Custom DocPerm"].pop()
+        before = copy.deepcopy(frappe.rows)
+        with self.assertRaises(ValueError):
+            self.reconcile(frappe, medication_catalog_key="DOC_ITEM_READER", apply=True)
+        self.assertEqual(frappe.rows, before)
+        frappe = FakeFrappe()
+        self.reconcile(frappe, medication_catalog_key="PHA_ITEM_CREATOR", apply=True)
+        frappe.rows["Has Role"].append({
+            "role": "Clinic Pharmacy Item Creator", "parenttype": "Role Profile",
+            "parentfield": "roles"})
+        with self.assertRaises(ValueError):
+            self.reconcile(frappe, medication_catalog_key="PHA_ITEM_CREATOR", apply=True)
