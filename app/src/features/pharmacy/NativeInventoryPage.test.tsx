@@ -1,5 +1,5 @@
 import { webcrypto } from "node:crypto";
-import { act, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { http, HttpResponse } from "msw";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
@@ -78,6 +78,7 @@ it.each([
   expect(await screen.findByRole("table", { name: caption })).toBeVisible();
   expect(screen.getByText("Demo data", { exact: true })).toBeVisible();
   expect(screen.queryByRole("button", { name: "Set up product" })).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: medicationAction })).not.toBeInTheDocument();
   expect(fetchSpy.mock.calls.map(([url, options]) => [String(url), options?.method ?? "GET"]))
     .toEqual([["/api/session", "GET"]]);
 });
@@ -139,6 +140,298 @@ it("exposes no setup action when unified create is denied", async () => {
   await waitFor(() => expect(checked).toHaveBeenCalledOnce());
   expect(screen.queryByRole("button", { name: "Set up product" })).not.toBeInTheDocument();
   expect(screen.queryByRole("button", { name: "New stock item" })).not.toBeInTheDocument();
+});
+
+const medicationOptions = {
+  price_list: "Clinic selling", currency: "THB", item_groups: ["Medicines"], uoms: ["Tablet", "mg"],
+  medication_classes: ["Synthetic class"], dosage_forms: ["Tablet"],
+};
+const medicationInput = {
+  code: "RX-TEST", name: "Fictional medicine", group: "Medicines", uom: "Tablet",
+  price_list: "Clinic selling", rate: 32.5, is_medication: true,
+  medication_class: "Synthetic class", strength: 10, strength_uom: "mg", dosage_form: "Tablet",
+};
+const medicationReceipt = { item_code: "RX-TEST", medication: "MED-TEST", item_price: "PRICE-TEST" };
+const medicationAction = "Set up medication";
+
+function mockMedicationOptions() {
+  rows("Item", []);
+  enrolledPharmacy();
+  server.use(http.get(`${productAPI}product_setup_options`, () => HttpResponse.json({ message: medicationOptions })));
+}
+
+async function fillMedication(user: ReturnType<typeof userEvent.setup>, drawer: ReturnType<typeof within>) {
+  await user.type(drawer.getByLabelText("Product code"), medicationInput.code);
+  await user.type(drawer.getByLabelText("Product name"), medicationInput.name);
+  await user.selectOptions(drawer.getByLabelText("Product group"), medicationInput.group);
+  await user.selectOptions(drawer.getByLabelText("Stock unit"), medicationInput.uom);
+  await user.type(drawer.getByLabelText("Selling price per stock unit"), "32.5");
+  await user.selectOptions(drawer.getByLabelText("Medication class"), medicationInput.medication_class);
+  await user.type(drawer.getByLabelText("Strength"), "10");
+  await user.selectOptions(drawer.getByLabelText("Strength unit"), medicationInput.strength_uom);
+  await user.selectOptions(drawer.getByLabelText("Dosage form"), medicationInput.dosage_form);
+}
+
+function mockStockOptions() {
+  server.use(http.post(`${productAPI}stock_item_setup_options`, () => HttpResponse.json({
+    message: { item_groups: ["Supplies"], uoms: ["Box"], can_create: true,
+      item_defaults: { is_stock_item: true, is_purchase_item: true, is_sales_item: false, has_batch_no: false,
+        has_expiry_date: false, shelf_life_in_days: 0 }, batch_tracking_available: false },
+  })));
+}
+
+afterEach(() => {
+  for (const key of Object.keys(localStorage).filter((key) => key.startsWith("clinic.product-setup.pending."))) {
+    localStorage.removeItem(key);
+  }
+});
+
+it("sets up an orderable medication beside the purchase-only stock action and restores focus", async () => {
+  const restore = installDialogMethods();
+  try {
+    mockMedicationOptions();
+    mockStockOptions();
+    const write = vi.fn();
+    let saved = false;
+    server.use(http.get("/api/resource/Item", () => HttpResponse.json({ data: saved ? [{
+      name: "RX-TEST", item_code: "RX-TEST", item_name: "Fictional medicine", stock_uom: "Tablet",
+      is_stock_item: 1, disabled: 0, has_batch_no: 0,
+    }] : [] })), http.post(`${productAPI}create_product`, async ({ request }) => {
+      write(await request.json(), request.headers.get("X-Clinic-Workspace"), request.headers.get("X-Frappe-CSRF-Token"));
+      saved = true;
+      return HttpResponse.json({ message: medicationReceipt });
+    }));
+    open(ROUTES.pharmacyItems);
+    const user = userEvent.setup();
+    const stock = await screen.findByRole("button", { name: "Set up product" });
+    const trigger = await screen.findByRole("button", { name: medicationAction });
+    await user.click(stock);
+    const stockDrawer = within(screen.getByRole("dialog", { name: "Set up product" }));
+    expect(stockDrawer.getByLabelText("Allow Purchase")).toBeChecked();
+    expect(stockDrawer.getByLabelText("Allow Sales")).not.toBeChecked();
+    await user.click(stockDrawer.getByRole("button", { name: "Close" }));
+    expect(stock).toHaveFocus();
+    await user.tab();
+    expect(trigger).toHaveFocus();
+    await user.keyboard("{Enter}");
+    const drawer = within(screen.getByRole("dialog", { name: medicationAction }));
+    expect(drawer.getByRole("button", { name: "Close" })).toHaveFocus();
+    await user.tab();
+    expect(drawer.getByLabelText("Product code")).toHaveFocus();
+    expect(drawer.queryByRole("checkbox")).not.toBeInTheDocument();
+    await fillMedication(user, drawer);
+    await user.click(drawer.getByRole("button", { name: "Create medication" }));
+    const confirmation = await drawer.findByRole("status");
+    expect(confirmation).toHaveTextContent(/MED-TEST.*RX-TEST/);
+    expect(confirmation).toHaveTextContent(/does not add stock/i);
+    expect(confirmation).toHaveFocus();
+    expect(write).toHaveBeenCalledExactlyOnceWith(medicationInput, "PHA", "native-csrf");
+    await user.click(drawer.getByRole("button", { name: "Close" }));
+    expect(trigger).toHaveFocus();
+    expect(await screen.findByRole("button", { name: "Edit item RX-TEST" })).toBeVisible();
+  } finally { restore(); }
+});
+
+it.each([
+  new HttpResponse(null, { status: 403 }),
+  new HttpResponse(null, { status: 503 }),
+  HttpResponse.json({ message: { ...medicationOptions, medication_classes: [] } }),
+  HttpResponse.json({ message: { ...medicationOptions, dosage_forms: [] } }),
+])("does not offer medication setup when native options are unavailable (%#)", async (options) => {
+  const checked = vi.fn();
+  const fetchSpy = vi.spyOn(globalThis, "fetch");
+  rows("Item", []);
+  enrolledPharmacy();
+  mockStockOptions();
+  server.use(http.get(`${productAPI}product_setup_options`, () => {
+    checked();
+    return options;
+  }));
+  open(ROUTES.pharmacyItems);
+  expect(await screen.findByRole("button", { name: "Set up product" })).toBeVisible();
+  await waitFor(() => expect(checked).toHaveBeenCalledOnce());
+  const optionsIndex = fetchSpy.mock.calls.findIndex(([url]) => url === `${productAPI}product_setup_options`);
+  await act(async () => { await fetchSpy.mock.results[optionsIndex]!.value; });
+  expect(screen.queryByRole("button", { name: medicationAction })).not.toBeInTheDocument();
+});
+
+it("uses Thai copy for the dedicated medication form", async () => {
+  const restore = installDialogMethods();
+  try {
+    localStorage.setItem(LOCALE_KEY, "th");
+    mockMedicationOptions();
+    open(ROUTES.pharmacyItems);
+    await userEvent.setup().click(await screen.findByRole("button", { name: "ตั้งค่ายา" }));
+    const drawer = within(screen.getByRole("dialog", { name: "ตั้งค่ายา" }));
+    expect(drawer.getByRole("group", { name: "รายละเอียดยา" })).toBeVisible();
+    expect(drawer.getByRole("button", { name: "สร้างรายการยา" })).toBeVisible();
+  } finally { restore(); }
+});
+
+it("aborts pending medication options on session renewal and ignores late availability", async () => {
+  let release!: () => void;
+  const delayed = new Promise<void>((resolve) => { release = resolve; });
+  try {
+    mockMedicationOptions();
+    let previousSignal: AbortSignal | undefined;
+    server.use(http.get(`${productAPI}product_setup_options`, async ({ request }) => {
+      previousSignal = request.signal;
+      await delayed;
+      return HttpResponse.json({ message: medicationOptions });
+    }));
+    open(ROUTES.pharmacyItems, true);
+    await waitFor(() => expect(previousSignal).toBeDefined());
+    expect(screen.queryByRole("button", { name: medicationAction })).not.toBeInTheDocument();
+    const checked = vi.fn();
+    server.use(http.get(NATIVE_BOOTSTRAP, async () => {
+      const { message } = await nativeSession("PHA").json();
+      return HttpResponse.json({ message: { ...message, sessionEpoch: "renewed-epoch", eligibleWorkspaces: ["PHA"] } });
+    }), http.get(`${productAPI}product_setup_options`, () => {
+      checked();
+      return HttpResponse.json({ message: { ...medicationOptions, dosage_forms: [] } });
+    }));
+    await userEvent.setup().click(screen.getByRole("button", { name: "Change session" }));
+    await waitFor(() => expect(checked).toHaveBeenCalledOnce());
+    expect(previousSignal?.aborted).toBe(true);
+    await act(async () => { release(); });
+    expect(screen.queryByRole("button", { name: medicationAction })).not.toBeInTheDocument();
+  } finally { release(); }
+});
+
+it.each(["duplicate", "lost", "item-only", "wrong-code"] as const)("never replays medication creation after %s", async (mode) => {
+  const restore = installDialogMethods();
+  try {
+    mockMedicationOptions();
+    const writes = vi.fn();
+    server.use(
+      http.get("/api/resource/Item", ({ request }) => HttpResponse.json({
+        data: new URL(request.url).searchParams.get("filters") === '{"item_code":"RX-TEST"}'
+          ? [{ item_code: "RX-TEST", item_name: "Existing item", stock_uom: "Tablet" }] : [],
+      })),
+      http.post(`${productAPI}create_product`, () => {
+        writes();
+        if (mode === "duplicate") return new HttpResponse(null, { status: 409 });
+        if (mode === "lost") return HttpResponse.error();
+        return HttpResponse.json({ message: mode === "item-only" ? { ...medicationReceipt, medication: null }
+          : { ...medicationReceipt, item_code: "DIFFERENT" } });
+      }),
+    );
+    open(ROUTES.pharmacyItems);
+    const user = userEvent.setup();
+    const trigger = await screen.findByRole("button", { name: medicationAction });
+    await user.click(trigger);
+    let drawer = within(screen.getByRole("dialog", { name: medicationAction }));
+    await fillMedication(user, drawer);
+    await user.click(drawer.getByRole("button", { name: "Create medication" }));
+    const alert = await drawer.findByRole("alert");
+    expect(alert).toHaveTextContent(mode === "duplicate" ? /code already exists/i : /couldn’t be confirmed/i);
+    expect(alert).toHaveFocus();
+    expect(drawer.getByRole("button", { name: "Create medication" })).toBeDisabled();
+    await user.click(drawer.getByRole("button", { name: "Check catalog" }));
+    expect(await drawer.findByRole("status")).toHaveTextContent(/does not confirm medication setup/i);
+    expect(drawer.queryByText(/MED-TEST/)).not.toBeInTheDocument();
+    if (mode !== "duplicate") {
+      await user.click(drawer.getByRole("button", { name: "Close" }));
+      await user.click(trigger);
+      drawer = within(screen.getByRole("dialog", { name: medicationAction }));
+      await fillMedication(user, drawer);
+      await user.click(drawer.getByRole("button", { name: "Create medication" }));
+      expect(await drawer.findByRole("alert")).toHaveTextContent(/do not submit this code again/i);
+    }
+    expect(writes).toHaveBeenCalledOnce();
+  } finally { restore(); }
+});
+
+it("does not publish a delayed duplicate lookup for code A after code B is submitted", async () => {
+  const restore = installDialogMethods();
+  let release!: () => void;
+  const delayed = new Promise<void>((resolve) => { release = resolve; });
+  const lookupA = '{"item_code":"RX-TEST"}';
+  try {
+    mockMedicationOptions();
+    const writes: string[] = [];
+    const started = vi.fn();
+    server.use(
+      http.post(`${productAPI}create_product`, async ({ request }) => {
+        const { code } = await request.json() as { code: string };
+        writes.push(code);
+        return new HttpResponse(null, { status: 409 });
+      }),
+      http.get("/api/resource/Item", async ({ request }) => {
+        const filter = new URL(request.url).searchParams.get("filters");
+        if (filter === lookupA) {
+          started();
+          await delayed;
+          return HttpResponse.json({ data: [{ item_code: "RX-TEST", item_name: "Existing item A", stock_uom: "Tablet" }] });
+        }
+        return HttpResponse.json({ data: filter === '{"item_code":"RX-OTHER"}'
+          ? [{ item_code: "RX-OTHER", item_name: "Existing item B", stock_uom: "Tablet" }] : [] });
+      }),
+    );
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+    open(ROUTES.pharmacyItems);
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole("button", { name: medicationAction }));
+    const drawer = within(screen.getByRole("dialog", { name: medicationAction }));
+    await fillMedication(user, drawer);
+    await user.click(drawer.getByRole("button", { name: "Create medication" }));
+    await user.click(await drawer.findByRole("button", { name: "Check catalog" }));
+    await waitFor(() => expect(started).toHaveBeenCalledOnce());
+    const lookupIndex = fetchSpy.mock.calls.findIndex(([url]) => String(url).includes(encodeURIComponent(lookupA)));
+    const pending = fetchSpy.mock.results[lookupIndex]!.value;
+    const code = drawer.getByLabelText("Product code");
+    await user.clear(code);
+    await user.type(code, "RX-OTHER");
+    await user.click(drawer.getByRole("button", { name: "Create medication" }));
+    expect(await drawer.findByRole("alert")).toHaveTextContent(/code already exists/i);
+    expect(writes).toEqual(["RX-TEST", "RX-OTHER"]);
+
+    await act(async () => {
+      release();
+      await Promise.allSettled([pending]);
+    });
+    expect(drawer.queryByText(/Existing item A/)).not.toBeInTheDocument();
+    await user.click(drawer.getByRole("button", { name: "Check catalog" }));
+    expect(await drawer.findByRole("status")).toHaveTextContent(/RX-OTHER.*Existing item B/);
+  } finally { release(); restore(); }
+});
+
+it("drops an in-flight medication result on actor change and never repeats the write", async () => {
+  const restore = installDialogMethods();
+  let release!: () => void;
+  const delayed = new Promise<void>((resolve) => { release = resolve; });
+  try {
+    mockMedicationOptions();
+    const writes = vi.fn();
+    const replacement = vi.fn();
+    server.use(http.post(`${productAPI}create_product`, async () => {
+      writes();
+      await delayed;
+      return HttpResponse.json({ message: medicationReceipt });
+    }));
+    open(ROUTES.pharmacyItems, true);
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole("button", { name: medicationAction }));
+    const drawer = within(screen.getByRole("dialog", { name: medicationAction }));
+    await fillMedication(user, drawer);
+    await user.click(drawer.getByRole("button", { name: "Create medication" }));
+    await waitFor(() => expect(writes).toHaveBeenCalledOnce());
+    server.use(http.get(NATIVE_BOOTSTRAP, async () => {
+      const { message } = await nativeSession("PHA").json();
+      return HttpResponse.json({ message: { ...message, sessionEpoch: "replacement-epoch",
+        eligibleWorkspaces: ["PHA"], user: { ...message.user, id: "pharmacy-replacement" } } });
+    }), http.get(`${productAPI}product_setup_options`, () => {
+      replacement();
+      return HttpResponse.json({ message: { ...medicationOptions, dosage_forms: [] } });
+    }));
+    fireEvent.click(screen.getByRole("button", { name: "Change session" }));
+    await waitFor(() => expect(replacement).toHaveBeenCalledOnce());
+    expect(screen.queryByRole("dialog", { name: medicationAction })).not.toBeInTheDocument();
+    await act(async () => { release(); });
+    expect(screen.queryByRole("button", { name: medicationAction })).not.toBeInTheDocument();
+    expect(screen.queryByText(/MED-TEST/)).not.toBeInTheDocument();
+    expect(writes).toHaveBeenCalledOnce();
+  } finally { release(); restore(); }
 });
 
 const product = { code: "TEST-SUPPLY", name: "Fictional supply", group: "Supplies", uom: "Box" };

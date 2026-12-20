@@ -212,6 +212,27 @@ class ProductSetupTest(unittest.TestCase):
                 self.endpoint.create_product(self.gateway, self.payload | change, "token")
         self.assertEqual(self.events, [])
 
+    def test_medication_failure_escapes_before_price_without_committing_item(self):
+        payload = dict(
+            self.payload, is_medication=True, medication_class="Example class",
+            dosage_form="Tablet", strength=0.25, strength_uom="mg",
+        )
+        for step, inserted in (("insert", ["Item"]), ("save", ["Item", "Medication"])):
+            with self.subTest(step=step):
+                self.events.clear()
+
+                def make_doc(fields):
+                    doc = self.make_doc(fields)
+                    if fields["doctype"] == "Medication":
+                        getattr(doc, step).side_effect = Invalid("native medication validation")
+                    return doc
+
+                self.frappe.get_doc.side_effect = make_doc
+                with self.assertRaisesRegex(Invalid, "native medication validation"):
+                    self.endpoint.create_product(self.gateway, payload, "token")
+                self.assertEqual([data["doctype"] for action, data in self.events if action == "insert"], inserted)
+                self.frappe.db.commit.assert_not_called()
+
     def test_price_write_failure_escapes_for_request_transaction_rollback(self):
         def make_doc(fields):
             doc = self.make_doc(fields)

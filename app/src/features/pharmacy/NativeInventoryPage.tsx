@@ -14,6 +14,7 @@ import {
 } from "../../transport/native/inventory-read";
 import { ProductEditor } from "./ProductEditor";
 import { NativeStockItemSetup, useStockItemSetupAuthority } from "./NativeStockItemSetup";
+import { ProductSetup, useMedicationSetupAuthority } from "./ProductSetup";
 
 const SURFACE = { items: "PHA-02", batches: "PHA-03", balances: "PHA-04", movements: "PHA-06" };
 const PAGE_SIZE = 25; // Visible page size of the native read adapter.
@@ -77,6 +78,8 @@ function InventoryView({ kind, stockRevision, stockTrigger }: {
   const { t } = useTranslation();
   const { session } = useSession();
   const canEdit = session?.mode === "live" && session.user.roles.includes("PHA");
+  const medicationAuthority = useMedicationSetupAuthority(kind === "items");
+  const [medicationSetup, setMedicationSetup] = useState<typeof medicationAuthority>();
   const [editCode, setEditCode] = useState<string>();
   const [catalogRevision, setCatalogRevision] = useState(0);
   const col = (key: string, align?: "end"): TableColumn => ({
@@ -95,7 +98,12 @@ function InventoryView({ kind, stockRevision, stockTrigger }: {
           <InventoryCard
             kind="items"
             revision={catalogRevision + stockRevision}
-            actions={stockTrigger}
+            actions={stockTrigger || medicationAuthority ? <>
+              {stockTrigger}
+              {medicationAuthority && <Button variant={stockTrigger ? "secondary" : "primary"} onClick={() => {
+                if (medicationAuthority.current()) setMedicationSetup(medicationAuthority);
+              }}>{t("productSetup.medicationAction")}</Button>}
+            </> : undefined}
             columns={[col("item"), col("unit"), col("batchTracked"), col("status")]}
             cells={(row) => [
               <span key="item">
@@ -113,6 +121,8 @@ function InventoryView({ kind, stockRevision, stockTrigger }: {
           />
           {canEdit && editCode && <ProductEditor key={editCode} code={editCode} close={() => setEditCode(undefined)}
             onSaved={() => setCatalogRevision((revision) => revision + 1)} />}
+          {medicationSetup && medicationSetup === medicationAuthority && <ProductSetup authority={medicationSetup}
+            close={() => setMedicationSetup(undefined)} onCreated={() => setCatalogRevision((revision) => revision + 1)} />}
         </>
       );
     case "batches":
