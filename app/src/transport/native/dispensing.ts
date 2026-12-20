@@ -32,6 +32,89 @@ const releaseResponse = z.object({
   }),
 });
 
+const authorizationIdentity = { appointment_number: identifier, request: identifier, version: displayText };
+const reviewToken = z.string().refine((value) => value.length === 64 && /^[a-f0-9]+$/u.test(value));
+const authorizationReviewResponse = z.object({
+  message: z.union([
+    z.strictObject({
+      ...authorizationIdentity,
+      state: z.literal("ready"),
+      medication: identifier,
+      item_code: identifier,
+      recipients: z.array(displayText).min(1).refine((names) =>
+        names.every((name, index) => index === 0 || precedesByCodePoint(names[index - 1]!, name))),
+      quantity: z.number().int().positive(),
+      dosage: identifier,
+      dosage_form: identifier,
+      period: identifier,
+      comment: z.union([z.string(), z.null()]),
+      review_token: reviewToken,
+    }),
+    z.strictObject({ ...authorizationIdentity, state: z.enum(["recorded", "manual_review"]) }),
+  ]),
+});
+const authorizationConfirmResponse = z.object({
+  message: z.strictObject({ ...authorizationIdentity, state: z.literal("submitted") }),
+});
+
+// Match the server's exact code-point ordering, not locale or UTF-16 ordering.
+function precedesByCodePoint(first: string, second: string) {
+  const a = Array.from(first);
+  const b = Array.from(second);
+  const different = a.findIndex((character, index) => character !== b[index]);
+  if (different < 0) return a.length < b.length;
+  const right = b[different];
+  return right !== undefined && a[different]!.codePointAt(0)! < right.codePointAt(0)!;
+}
+
+export async function reviewDispensingAuthorization(appointmentNumber: string, requestName: string, signal: AbortSignal) {
+  try {
+    if (!isWireIdentifier(appointmentNumber) || !isWireIdentifier(requestName)) return { state: "unavailable" } as const;
+    const response = await postAuthorization("review_authorization", {
+      appointment_number: appointmentNumber, request: requestName,
+    }, signal);
+    const { message } = authorizationReviewResponse.parse(await response.json());
+    if (!signal.aborted && message.appointment_number === appointmentNumber && message.request === requestName) return message;
+  } catch {
+    // Never surface native error text or unexpected fields.
+  }
+  return { state: "unavailable" } as const;
+}
+
+export async function confirmDispensingAuthorization(
+  { appointment_number, request, version, medication, item_code, recipients, review_token }:
+    ReleaseEvidence & { review_token: string },
+  signal: AbortSignal,
+) {
+  try {
+    const response = await postAuthorization("confirm_authorization",
+      { appointment_number, request, version, medication, item_code, recipients, review_token }, signal);
+    const { message } = authorizationConfirmResponse.parse(await response.json());
+    if (!signal.aborted && message.appointment_number === appointment_number &&
+        message.request === request && message.version === version) return message;
+  } catch {
+    // A dispatched write can be uncertain. No retry or implied success.
+  }
+  return { state: "unavailable" } as const;
+}
+
+async function postAuthorization(
+  method: "review_authorization" | "confirm_authorization",
+  evidence: Pick<ReleaseEvidence, "appointment_number" | "request"> | (ReleaseEvidence & { review_token: string }),
+  signal: AbortSignal,
+) {
+  const csrf = nativeCsrfToken();
+  if (signal.aborted || !csrf) throw new Error();
+  const response = await frappeRequest(`clinic_ui.api.dispensing.${method}`, {
+    method: "POST",
+    signal,
+    headers: { "content-type": "application/json", [FRAPPE_CSRF_HEADER]: csrf },
+    body: JSON.stringify(evidence),
+  });
+  if (!response.ok || signal.aborted) throw new Error();
+  return response;
+}
+
 export const SHARED_PRESCRIPTION_PAGE_SIZE = 20;
 const historyText = z.string().refine((value) => value.trim().length > 0);
 const sharedHistoryResponse = z.object({

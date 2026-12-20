@@ -1,9 +1,14 @@
 """Transport policy for Doctor dispensing release and Pharmacy shared history."""
 
+import re
+
 from clinic_ui.endpoints import common
 from clinic_ui.runtime import dispensing, dispensing_history, dispensing_status, production_linked
 
 _RELEASE_FIELDS = {"appointment_number", "request", "version", "medication", "item_code"}
+_AUTHORIZATION_EVIDENCE = _RELEASE_FIELDS | {"recipients", "review_token"}
+_AUTHORIZATION_REVIEW_IDS = ("appointment_number", "request")
+_AUTHORIZATION_DISPLAY_IDS = ("medication", "item_code", "dosage", "dosage_form", "period")
 
 
 def review_release(gateway, body, csrf):
@@ -94,6 +99,94 @@ def shared_history(gateway, body, csrf):
         return dispensing_history.shared_history(gateway, body["offset"])
     except Exception:
         pass
+    finally:
+        gateway.strip_message_channels()
+    gateway.deny()
+
+
+def _valid_review_token(value):
+    return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None
+
+
+def _valid_authorization_recipients(recipients):
+    return (
+        isinstance(recipients, (list, tuple)) and bool(recipients)
+        and all(production_linked._identity(user) for user in recipients)
+        and list(recipients) == sorted(set(recipients))
+    )
+
+
+def _authorization_review_response(preview, requested):
+    state = preview["state"]
+    if (
+        state not in ("ready", "recorded", "manual_review")
+        or any(preview[key] != requested[key] for key in _AUTHORIZATION_REVIEW_IDS)
+        or not production_linked._identity(preview["version"])
+    ):
+        raise ValueError()
+    response = _release_response(state, preview)
+    if state != "ready":
+        return response
+
+    recipients, quantity, comment, token = (
+        preview["recipients"], preview["quantity"], preview["comment"], preview["review_token"],
+    )
+    if (
+        not _valid_authorization_recipients(recipients) or type(quantity) is not int or quantity < 1
+        or not all(production_linked._identity(preview[key]) for key in _AUTHORIZATION_DISPLAY_IDS)
+        or (comment is not None and not isinstance(comment, str)) or not _valid_review_token(token)
+    ):
+        raise ValueError()
+    return {
+        **response,
+        **{key: preview[key] for key in _AUTHORIZATION_DISPLAY_IDS},
+        "recipients": list(recipients), "quantity": quantity, "comment": comment, "review_token": token,
+    }
+
+
+def review_authorization(gateway, body, csrf):
+    common.begin(gateway)
+    try:
+        if (
+            not gateway.csrf_token_valid(csrf) or gateway.frappe.session.data.get("impersonated_by")
+            or not isinstance(body, dict) or body.keys() != set(_AUTHORIZATION_REVIEW_IDS)
+            or not all(production_linked._identity(value) for value in body.values())
+        ):
+            raise ValueError()
+        from clinic_ui.runtime.dispensing_authorization import review_authorization as review
+
+        return _authorization_review_response(review(gateway, body["appointment_number"], body["request"]), body)
+    except Exception:
+        pass
+    finally:
+        gateway.strip_message_channels()
+    gateway.deny()
+
+
+def confirm_authorization(gateway, body, csrf):
+    common.begin(gateway)
+    attempted = False
+    try:
+        if (
+            not gateway.csrf_token_valid(csrf) or gateway.frappe.session.data.get("impersonated_by")
+            or not isinstance(body, dict) or body.keys() != _AUTHORIZATION_EVIDENCE
+            or not all(production_linked._identity(body[key]) for key in _RELEASE_FIELDS)
+            or not isinstance(body["recipients"], list) or not _valid_authorization_recipients(body["recipients"])
+            or not _valid_review_token(body["review_token"])
+        ):
+            raise ValueError()
+        from clinic_ui.runtime.dispensing_authorization import confirm_authorization as confirm
+
+        attempted = True
+        confirm(gateway, body.copy())
+        return _release_response("submitted", body)
+    except Exception:
+        if attempted:
+            try:
+                gateway.rollback()
+            except Exception:
+                # Still fail the native request if an explicit rollback fails.
+                pass
     finally:
         gateway.strip_message_channels()
     gateway.deny()

@@ -48,3 +48,13 @@ def release_status(**form):
 @frappe.whitelist(methods=["POST"])
 def shared_history(**form):
     return dispensing.shared_history(Gateway(), _exact_json_body(form), _registration_header_csrf())
+
+
+@frappe.whitelist(methods=["POST"])
+def review_authorization(**form):
+    return dispensing.review_authorization(Gateway(), _exact_json_body(form), _registration_header_csrf())
+
+
+@frappe.whitelist(methods=["POST"])
+def confirm_authorization(**form):
+    return dispensing.confirm_authorization(Gateway(), _exact_json_body(form), _registration_header_csrf())

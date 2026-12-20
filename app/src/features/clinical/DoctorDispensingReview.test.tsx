@@ -2,20 +2,25 @@ import { act, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, expect, it, vi } from "vitest";
 import { LocaleProvider } from "../../i18n/LocaleProvider";
-import { checkDispensingRelease, confirmDispensingRelease, reviewDispensingRelease } from "../../transport/native/dispensing";
+import { checkDispensingRelease, confirmDispensingAuthorization, confirmDispensingRelease, reviewDispensingAuthorization, reviewDispensingRelease } from "../../transport/native/dispensing";
 import type { LinkedMedications } from "../../transport/native/linked-encounter";
 import { DoctorDispensingReview } from "./DoctorDispensingReview";
 
 vi.mock("../../transport/native/dispensing", () => ({
   reviewDispensingRelease: vi.fn(), confirmDispensingRelease: vi.fn(), checkDispensingRelease: vi.fn(),
+  reviewDispensingAuthorization: vi.fn(), confirmDispensingAuthorization: vi.fn(),
 }));
 const read = vi.mocked(reviewDispensingRelease);
 const confirm = vi.mocked(confirmDispensingRelease);
 const check = vi.mocked(checkDispensingRelease);
+const readAuthorization = vi.mocked(reviewDispensingAuthorization);
+const confirmAuthorization = vi.mocked(confirmDispensingAuthorization);
 beforeEach(() => {
   read.mockReset();
   confirm.mockReset();
   check.mockReset();
+  readAuthorization.mockReset();
+  confirmAuthorization.mockReset();
   sessionStorage.clear();
 });
 
@@ -46,6 +51,7 @@ function setup(locale: "en" | "th" = "en", initial: Partial<typeof props> = {}) 
   return (updates: Partial<typeof props>) => rerender(renderReview(updates));
 }
 const review = (request = order.medication_request) => screen.getByRole("button", { name: `Review pharmacy access: ${request}` });
+const readAccessHint = /Choose Confirm read access to grant it to the listed users/;
 
 it("reads only the selected request on click and shows exact identities, full disclosure and retained access", async () => {
   read.mockResolvedValue(response);
@@ -61,7 +67,7 @@ it("reads only the selected request on click and shows exact identities, full di
   }
   expect(within(section).getByText(/entire medication request.*date of birth.*blood group.*phone.*email.*comments/i)).toBeVisible();
   expect(within(section).getByText(/keep read access after dispensing and billing/i)).toBeVisible();
-  expect(within(section).getByText("Opening the preview does not share the order. Confirming grants the listed users read access.")).toBeVisible();
+  expect(within(section).getByText(readAccessHint)).toBeVisible();
   expect(confirm).not.toHaveBeenCalled();
   expect(check).not.toHaveBeenCalled();
   expect(read).toHaveBeenCalledExactlyOnceWith("DEMO-APT-1", "DEMO-MR-1", expect.any(AbortSignal));
@@ -75,6 +81,155 @@ const identity = { appointment_number: ready.appointment_number, request: ready.
 const evidence = {
   ...identity, medication: ready.medication, item_code: ready.item_code, recipients: [...ready.recipients],
 };
+
+const authorization = {
+  ...response, quantity: 12, dosage: "DEMO-DOSE", dosage_form: "DEMO-FORM", period: "DEMO-PERIOD",
+  comment: "  Demo instructions\n<keep as text>  ", review_token: "a".repeat(64),
+};
+const authorizationReview = "Review dispensing authorization";
+const authorizationConfirm = "Confirm dispensing authorization";
+const authorizationStatus = "Check authorization status";
+
+function mockVerifiedAccess() {
+  read.mockResolvedValue(response);
+  check.mockResolvedValue({ ...identity, state: "access_present" });
+}
+
+it.each([
+  ["en", "Review pharmacy access", "Check current access", authorizationReview, authorizationConfirm, authorizationStatus,
+    "Prescribed quantity", "Pharmacy users with read access", "Authorization recorded. This does not confirm dispensing or delivery.",
+    readAccessHint, /If you already confirmed read access.*Check current access.*Do not confirm read access again/],
+  ["th", "ตรวจสอบสิทธิ์ห้องยา", "ตรวจสอบสิทธิ์ปัจจุบัน", "ตรวจสอบการอนุญาตจ่ายยา", "ยืนยันการอนุญาตจ่ายยา", "ตรวจสอบสถานะการอนุญาต",
+    "จำนวนที่สั่ง", "ผู้ใช้ในห้องยาที่มีสิทธิ์อ่านแล้ว", "บันทึกการอนุญาตแล้ว ไม่ได้ยืนยันว่าจ่ายยาหรือส่งมอบยาแล้ว",
+    /เลือก ยืนยันให้สิทธิ์อ่าน เพื่อให้สิทธิ์แก่ผู้ใช้ที่ระบุ/, /หากยืนยันสิทธิ์อ่านแล้ว.*ตรวจสอบสิทธิ์ปัจจุบัน.*อย่ายืนยันสิทธิ์อ่านซ้ำ/],
+] as const)("reviews exact order details and records only on separate fresh read in %s", async (
+  locale, shareReview, accessCheck, reviewLabel, confirmLabel, statusLabel, quantityLabel, existingRecipients, recorded, hint, recovery,
+) => {
+  mockVerifiedAccess();
+  readAuthorization.mockResolvedValueOnce(authorization)
+    .mockResolvedValueOnce({ ...identity, version: "new-version", state: "recorded" });
+  let finish!: () => void;
+  confirmAuthorization.mockImplementation(() => new Promise((resolve) => {
+    finish = () => resolve({ ...identity, state: "submitted" });
+  }));
+  setup(locale);
+  const user = userEvent.setup();
+  await user.click(screen.getByRole("button", { name: `${shareReview}: ${order.medication_request}` }));
+  expect(screen.queryByRole("button", { name: reviewLabel })).not.toBeInTheDocument();
+  await user.click(await screen.findByRole("button", { name: accessCheck }));
+  expect(readAuthorization).not.toHaveBeenCalled();
+  await user.click(await screen.findByRole("button", { name: reviewLabel }));
+  const button = await screen.findByRole<HTMLButtonElement>("button", { name: confirmLabel });
+  const panel = within(button.closest("section")!);
+  expect(panel.getByText(quantityLabel)).toBeVisible();
+  expect(panel.getByRole("heading", { name: existingRecipients })).toBeVisible();
+  for (const value of [12, authorization.dosage, authorization.dosage_form, authorization.period,
+    ready.medication, ready.item_code, ready.version, ready.request, ready.appointment_number, ...ready.recipients]) {
+    expect(panel.getByText(String(value))).toBeVisible();
+  }
+  expect(panel.getByText(/Demo instructions/).textContent).toBe("  Demo instructions\n<keep as text>  ");
+  expect(screen.queryByText(authorization.review_token)).not.toBeInTheDocument();
+  expect(confirmAuthorization).not.toHaveBeenCalled();
+  act(() => { button.click(); button.click(); });
+  expect(confirmAuthorization).toHaveBeenCalledExactlyOnceWith(
+    { ...evidence, review_token: authorization.review_token }, expect.any(AbortSignal),
+  );
+  await act(async () => finish());
+  expect(readAuthorization).toHaveBeenCalledTimes(1);
+  expect(screen.queryByText(recorded)).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: confirmLabel })).not.toBeInTheDocument();
+  expect(screen.getByText(hint)).toBeVisible();
+  expect(screen.getByText(recovery)).toBeVisible();
+  await user.click(screen.getByRole("button", { name: statusLabel }));
+  expect(await screen.findByText(recorded)).toBeVisible();
+  expect(readAuthorization).toHaveBeenLastCalledWith(ready.appointment_number, ready.request, expect.any(AbortSignal));
+  expect(confirm).not.toHaveBeenCalled();
+  expect(check).toHaveBeenCalledTimes(1);
+});
+
+it.each([
+  ["en", "Review pharmacy access", checkName, authorizationReview, "No instructions provided.", ""],
+  ["th", "ตรวจสอบสิทธิ์ห้องยา", "ตรวจสอบสิทธิ์ปัจจุบัน", "ตรวจสอบการอนุญาตจ่ายยา", "ไม่ได้ระบุคำแนะนำ", " \t\n\u00a0 "],
+] as const)("shows localized missing instructions for blank comment in %s", async (
+  locale, shareReview, accessCheck, reviewLabel, fallback, comment,
+) => {
+  mockVerifiedAccess();
+  readAuthorization.mockResolvedValue({ ...authorization, comment });
+  setup(locale);
+  const user = userEvent.setup();
+  await user.click(screen.getByRole("button", { name: `${shareReview}: ${order.medication_request}` }));
+  await user.click(await screen.findByRole("button", { name: accessCheck }));
+  await user.click(await screen.findByRole("button", { name: reviewLabel }));
+  expect(await screen.findByText(fallback)).toBeVisible();
+});
+
+it.each([
+  { version: "different-version" },
+  { medication: "Different medication" },
+  { item_code: "DIFFERENT-ITEM" },
+  { request: "DIFFERENT-REQUEST" },
+  { appointment_number: "DIFFERENT-APPOINTMENT" },
+  { recipients: [ready.recipients[0]] },
+])("does not disclose or confirm mismatched authorization evidence (%j)", async (changes) => {
+  mockVerifiedAccess();
+  readAuthorization.mockResolvedValue({ ...authorization, ...changes });
+  setup();
+  const user = userEvent.setup();
+  await user.click(review());
+  await user.click(await screen.findByRole("button", { name: checkName }));
+  await user.click(await screen.findByRole("button", { name: authorizationReview }));
+  expect(await screen.findByText(/could not review dispensing authorization/i)).toBeVisible();
+  expect(screen.queryByRole("button", { name: authorizationConfirm })).not.toBeInTheDocument();
+  expect(screen.queryByText(/Demo instructions/)).not.toBeInTheDocument();
+  expect(confirmAuthorization).not.toHaveBeenCalled();
+});
+
+it("keeps a lost authorization status-only across remount, without storing reviewed data", async () => {
+  mockVerifiedAccess();
+  readAuthorization.mockResolvedValue({ ...authorization, comment: null });
+  confirmAuthorization.mockResolvedValue({ state: "unavailable" });
+  const view = () => <LocaleProvider initial="en"><DoctorDispensingReview {...props} /></LocaleProvider>;
+  const first = render(view());
+  const user = userEvent.setup();
+  await user.click(review());
+  await user.click(await screen.findByRole("button", { name: checkName }));
+  await user.click(await screen.findByRole("button", { name: authorizationReview }));
+  expect(await screen.findByText("No instructions provided.")).toBeVisible();
+  await user.click(screen.getByRole("button", { name: authorizationConfirm }));
+  expect(await screen.findByText(/authorization outcome unknown/i)).toBeVisible();
+  const keys = Object.keys(sessionStorage).filter((item) => item.startsWith("clinic.dispensing.authorization."));
+  expect(keys).toHaveLength(1);
+  expect(keys[0]).toMatch(/^clinic\.dispensing\.authorization\.[0-9a-f]+$/);
+  expect(sessionStorage.getItem(keys[0]!)).toBe("pending");
+  first.unmount();
+  render(view());
+  await user.click(review());
+  const status = await screen.findByRole("button", { name: authorizationStatus });
+  expect(readAuthorization).toHaveBeenCalledTimes(1);
+  await user.click(status); // A fresh ready response cannot reopen confirmation.
+  expect(await screen.findByText(/verify authorization manually/i)).toBeVisible();
+  expect(screen.queryByRole("button", { name: authorizationConfirm })).not.toBeInTheDocument();
+  expect(confirmAuthorization).toHaveBeenCalledTimes(1);
+});
+
+it("does not display authorization from a previous appointment", async () => {
+  mockVerifiedAccess();
+  let finish!: () => void;
+  readAuthorization.mockImplementation(() => new Promise((resolve) => {
+    finish = () => resolve(authorization);
+  }));
+  const update = setup();
+  const user = userEvent.setup();
+  await user.click(review());
+  await user.click(await screen.findByRole("button", { name: checkName }));
+  await user.click(await screen.findByRole("button", { name: authorizationReview }));
+  const signal = readAuthorization.mock.calls[0]![2];
+  update({ appointmentNumber: "DEMO-APT-NEXT" });
+  expect(signal.aborted).toBe(true);
+  await act(async () => finish());
+  expect(screen.queryByRole("button", { name: authorizationConfirm })).not.toBeInTheDocument();
+  expect(screen.queryByText(/Demo instructions/)).not.toBeInTheDocument();
+});
 
 it("submits exact reviewed evidence once on rapid explicit clicks, then checks separately", async () => {
   read.mockResolvedValue(response);
@@ -94,7 +249,7 @@ it("submits exact reviewed evidence once on rapid explicit clicks, then checks s
   expect(check).not.toHaveBeenCalled();
   await act(async () => finish());
   expect(screen.getByRole("status")).toHaveTextContent("Confirmation submitted");
-  expect(screen.getByText("Opening the preview does not share the order. Confirming grants the listed users read access.")).toBeVisible();
+  expect(screen.getByText(readAccessHint)).toBeVisible();
   expect(screen.queryByRole("button", { name: confirmName })).not.toBeInTheDocument();
   await user.click(screen.getByRole("button", { name: checkName }));
   expect(check).toHaveBeenCalledExactlyOnceWith(evidence, expect.any(AbortSignal));
@@ -136,7 +291,7 @@ it("offers Thai status-only recovery in a fresh session without submitting", asy
   check.mockResolvedValue({ ...identity, state: "access_present" });
   setup("th");
   const user = userEvent.setup();
-  expect(screen.getByText(/หากเคยส่งคำยืนยันแล้วหรือไม่แน่ใจ/)).toBeVisible();
+  expect(screen.getByText(/หากยืนยันสิทธิ์อ่านแล้วหรือไม่แน่ใจว่าให้สิทธิ์สำเร็จหรือไม่/)).toBeVisible();
   await user.click(screen.getByRole("button", { name: /ตรวจสอบสิทธิ์ห้องยา.*DEMO-MR-1/ }));
   expect(await screen.findByRole("button", { name: "ยืนยันให้สิทธิ์อ่าน" })).toBeVisible();
   await user.click(screen.getByRole("button", { name: "ตรวจสอบสิทธิ์ปัจจุบัน" }));
@@ -255,7 +410,7 @@ it("explains the disclosure and no-share boundary in Thai", async () => {
   expect(await within(section).findByText(ready.recipients[0])).toBeVisible();
   expect(within(section).getByText(/ทั้งฉบับ.*วันเกิด.*กรุ๊ปเลือด.*เบอร์โทรศัพท์.*อีเมล.*หมายเหตุ/)).toBeVisible();
   expect(within(section).getByText(/ยังคง.*อ่าน.*หลังจ่ายยาและเรียกเก็บเงิน/)).toBeVisible();
-  expect(within(section).getByText("การเปิดดูตัวอย่างยังไม่แชร์ใบสั่งยา เมื่อยืนยัน ผู้ใช้ที่ระบุจะได้รับสิทธิ์อ่าน")).toBeVisible();
+  expect(within(section).getByText(/การเปิดตัวอย่างนี้ไม่ให้สิทธิ์อ่านคำสั่งยา/)).toBeVisible();
 });
 
 it("does not offer preview for restricted projections or rows missing any exact identity", () => {

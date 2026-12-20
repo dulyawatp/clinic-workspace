@@ -131,6 +131,37 @@ def _version_diff(data):
     return diff
 
 
+def _version_diffs(versions):
+    if not isinstance(versions, list) or len(versions) > 10:
+        raise ValueError(_INVALID)
+    names = set()
+    previous = None
+    for index, row in enumerate(versions):
+        if not isinstance(row, Mapping):
+            raise ValueError(_INVALID)
+        name, owner = row.get("name"), row.get("owner")
+        creation = _timestamp(row.get("creation"))
+        if (
+            not _text(name) or name in names or not _text(owner)
+            or (previous is not None and creation > previous)
+            or (index == 1 and creation == previous)
+        ):
+            raise ValueError(_INVALID)
+        names.add(name)
+        previous = creation
+        yield owner, creation, _version_diff(row.get("data"))
+
+
+def _touches_release_field(diff):
+    return any(change[0] == _FIELD for key in _DIFF_FIELDS for change in diff[key])
+
+
+def require_blank_release_history(versions):
+    """Reject conflicting marker evidence within the native Version window."""
+    if any(_touches_release_field(diff) for _, _, diff in _version_diffs(versions)):
+        raise ValueError(_INVALID)
+
+
 def verify_release_marker(request, shares, versions):
     """Require exact evidence in the native, scoped Version window."""
     try:
@@ -143,26 +174,11 @@ def verify_release_marker(request, shares, versions):
             _timestamp(prior) >= modified
             or request.modified_by != request.owner
             or marker != release_marker(request, shares, prior)
-            or not isinstance(versions, list) or not 1 <= len(versions) <= 10
+            or not versions
         ):
             raise ValueError(_INVALID)
 
-        names = set()
-        previous = None
-        for index, row in enumerate(versions):
-            if not isinstance(row, Mapping):
-                raise ValueError(_INVALID)
-            name, owner = row.get("name"), row.get("owner")
-            creation = _timestamp(row.get("creation"))
-            if (
-                not _text(name) or name in names or not _text(owner)
-                or (previous is not None and creation > previous)
-                or (index == 1 and creation == previous)
-            ):
-                raise ValueError(_INVALID)
-            names.add(name)
-            previous = creation
-            diff = _version_diff(row.get("data"))
+        for index, (owner, creation, diff) in enumerate(_version_diffs(versions)):
             changed = diff["changed"]
             if index == 0:
                 if (
@@ -171,7 +187,7 @@ def verify_release_marker(request, shares, versions):
                     or any(diff[key] for key in ("added", "removed", "row_changed"))
                 ):
                     raise ValueError(_INVALID)
-            elif any(change[0] == _FIELD for key in _DIFF_FIELDS for change in diff[key]):
+            elif _touches_release_field(diff):
                 raise ValueError(_INVALID)
     except (AttributeError, TypeError, ValueError, RecursionError):
         raise ValueError(_INVALID) from None

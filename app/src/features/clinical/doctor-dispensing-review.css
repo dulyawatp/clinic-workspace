@@ -93,3 +93,18 @@
 .doctor-dispensing-review__notice p + p {
   margin-block-start: 0.5rem;
 }
+.doctor-dispensing-review__authorization {
+  display: grid;
+  gap: 0.75rem;
+  border-block-start: 1px solid var(--pc-border);
+  padding-block-start: 0.875rem;
+}
+.doctor-dispensing-review__authorization > .doctor-dispensing-review__actions:empty {
+  display: none;
+}
+.doctor-dispensing-review__instructions {
+  grid-column: 1 / -1;
+}
+.doctor-dispensing-review__instructions dd {
+  white-space: pre-wrap;
+}

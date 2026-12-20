@@ -156,6 +156,8 @@ EXPECTED_ENDPOINTS = {
     "clinic_ui.api.dispensing.confirm_release",
     "clinic_ui.api.dispensing.release_status",
     "clinic_ui.api.dispensing.shared_history",
+    "clinic_ui.api.dispensing.review_authorization",
+    "clinic_ui.api.dispensing.confirm_authorization",
     "clinic_ui.api.patients.view",
     "clinic_ui.api.patients.genders",
     "clinic_ui.api.patients.create",
@@ -310,6 +312,8 @@ EXPECTED_METHODS = {
     "clinic_ui.api.dispensing.confirm_release": ["POST"],
     "clinic_ui.api.dispensing.release_status": ["POST"],
     "clinic_ui.api.dispensing.shared_history": ["POST"],
+    "clinic_ui.api.dispensing.review_authorization": ["POST"],
+    "clinic_ui.api.dispensing.confirm_authorization": ["POST"],
     "clinic_ui.api.patients.view": ["GET"],
     "clinic_ui.api.patients.genders": ["GET"],
     "clinic_ui.api.patients.create": ["POST"],
@@ -437,6 +441,7 @@ class WhitelistSurfaceTests(unittest.TestCase):
     def test_mutation_helpers_are_confined_to_runtime_adapter(self):
         adapter = PACKAGE_ROOT / "runtime" / "frappe_gateway.py"
         receipt_adapter = PACKAGE_ROOT / "runtime" / "purchase_receipts.py"
+        dispensing_adapter = PACKAGE_ROOT / "runtime" / "dispensing_authorization.py"
         for path in sorted(PACKAGE_ROOT.rglob("*.py")):
             tree = _tree_without_docstrings(path)
             for node in ast.walk(tree):
@@ -452,6 +457,9 @@ class WhitelistSurfaceTests(unittest.TestCase):
                     if func.attr in ("insert", "save", "submit", "cancel"):
                         if (path == receipt_adapter and ast.unparse(func) in (
                                 "doc.insert", "doc.save", "doc.submit", "bundle.save")
+                                and not node.args and not node.keywords):
+                            continue
+                        if (path == dispensing_adapter and ast.unparse(func) == "request.save"
                                 and not node.args and not node.keywords):
                             continue
                         self.fail(f"{path}: forbidden mutation call .{func.attr}")

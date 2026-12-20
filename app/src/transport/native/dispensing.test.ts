@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { checkDispensingRelease, confirmDispensingRelease, reviewDispensingRelease } from "./dispensing";
+import { checkDispensingRelease, confirmDispensingAuthorization, confirmDispensingRelease, reviewDispensingAuthorization, reviewDispensingRelease } from "./dispensing";
 import { setClinicRequestContext } from "./frappe";
 import { nativeCsrfToken } from "./session";
 
@@ -20,6 +20,66 @@ const evidence = {
   medication: ready.medication, item_code: ready.item_code, recipients: ready.recipients,
 };
 const identity = { appointment_number: ready.appointment_number, request: ready.request, version: ready.version };
+
+const authorization = {
+  ...ready, quantity: 12, dosage: "1 tablet", dosage_form: "Tablet", period: "5 days",
+  comment: "Line 1\nLine 2", review_token: "a".repeat(64),
+};
+
+it("reviews authorization with only appointment and request and confirms only the exact seven fields", async () => {
+  setClinicRequestContext({ workspace: "DOC", sessionEpoch: "epoch" });
+  const signal = new AbortController().signal;
+  const submitted = { ...identity, state: "submitted" };
+  const fetchMock = vi.spyOn(globalThis, "fetch")
+    .mockResolvedValueOnce(Response.json({ message: authorization }))
+    .mockResolvedValueOnce(Response.json({ message: submitted }));
+  await expect(reviewDispensingAuthorization("APPT-1", "MR-1", signal)).resolves.toEqual(authorization);
+  await expect(confirmDispensingAuthorization(authorization, signal)).resolves.toEqual(submitted);
+  expect(fetchMock).toHaveBeenCalledTimes(2);
+  for (const [index, method, body] of [
+    [1, "review_authorization", { appointment_number: "APPT-1", request: "MR-1" }],
+    [2, "confirm_authorization", { ...evidence, review_token: authorization.review_token }],
+  ] as const) {
+    expect(fetchMock).toHaveBeenNthCalledWith(index, `/api/method/clinic_ui.api.dispensing.${method}`,
+      expect.objectContaining({
+        method: "POST", signal, cache: "no-store", credentials: "same-origin",
+        body: JSON.stringify(body),
+        headers: expect.objectContaining({
+          "X-Frappe-CSRF-Token": "csrf", "X-Clinic-Workspace": "DOC", "X-Clinic-Session-Epoch": "epoch",
+        }),
+      }));
+  }
+});
+
+it.each([
+  { quantity: 0 },
+  { quantity: 1.5 },
+  { dosage: " dosage " },
+  { comment: { html: "wrong type" } },
+  { recipients: [ready.recipients[1], ready.recipients[0]] },
+  { recipients: [ready.recipients[0], ready.recipients[0]] },
+  { review_token: "A".repeat(64) },
+  { raw_marker: "hidden" },
+])("fails closed on malformed authorization details (%j)", async (changes) => {
+  const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(
+    Response.json({ message: { ...authorization, ...changes } }),
+  );
+  await expect(reviewDispensingAuthorization("APPT-1", "MR-1", new AbortController().signal)).resolves.toEqual(unavailable);
+  expect(fetchMock).toHaveBeenCalledTimes(1);
+});
+
+it("allows a newer version only from a fresh authenticated status read, not from a write acknowledgement", async () => {
+  const signal = new AbortController().signal;
+  const newer = { ...identity, version: "new-version" };
+  const recorded = { ...newer, state: "recorded" };
+  const fetchMock = vi.spyOn(globalThis, "fetch")
+    .mockResolvedValueOnce(Response.json({ message: { ...newer, state: "submitted" } }))
+    .mockResolvedValueOnce(Response.json({ message: recorded }));
+  await expect(confirmDispensingAuthorization(authorization, signal)).resolves.toEqual(unavailable);
+  expect(fetchMock).toHaveBeenCalledTimes(1);
+  await expect(reviewDispensingAuthorization("APPT-1", "MR-1", signal)).resolves.toEqual(recorded);
+  expect(fetchMock).toHaveBeenCalledTimes(2);
+});
 
 describe("dispensing confirmation and readback", () => {
   it.each([

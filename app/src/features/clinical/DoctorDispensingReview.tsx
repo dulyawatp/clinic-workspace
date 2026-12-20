@@ -1,7 +1,10 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Button, Card } from "../../design/components";
-import { checkDispensingRelease, confirmDispensingRelease, reviewDispensingRelease } from "../../transport/native/dispensing";
+import {
+  checkDispensingRelease, confirmDispensingAuthorization, confirmDispensingRelease,
+  reviewDispensingAuthorization, reviewDispensingRelease,
+} from "../../transport/native/dispensing";
 import type { LinkedMedications } from "../../transport/native/linked-encounter";
 import "./doctor-dispensing-review.css";
 
@@ -12,20 +15,20 @@ type ReleaseState = "submitting" | "submitted" | "uncertain" | "checking" | "acc
 
 // Same-tab marker, not authorization. Match the linked visit pattern, with
 // no stored identifiers, version, recipients, or clinical data.
-function pendingKey(appointmentNumber: string, request: string) {
+function pendingKey(appointmentNumber: string, request: string, action: "pending" | "authorization" = "pending") {
   const id = JSON.stringify([appointmentNumber, request]);
   let fingerprint = 0xcbf29ce484222325n;
   for (let i = 0; i < id.length; i++) {
     fingerprint = BigInt.asUintN(64, (fingerprint ^ BigInt(id.charCodeAt(i))) * 0x100000001b3n);
   }
-  return `clinic.dispensing.pending.${fingerprint.toString(16)}`;
+  return `clinic.dispensing.${action}.${fingerprint.toString(16)}`;
 }
 
 const unsavedMarkers = new Set<string>();
 
-function isStatusOnly(key: string) {
+function isStatusOnly(key: string, onStorageFailure = true) {
   try { return unsavedMarkers.has(key) || sessionStorage.getItem(key) !== null; }
-  catch { return true; }
+  catch { return onStorageFailure; }
 }
 
 export function DoctorDispensingReview({ appointmentNumber, visitScope, medications }: {
@@ -125,6 +128,7 @@ function ReviewList({ appointmentNumber, rows }: { appointmentNumber: string; ro
         const statusOnly = preview?.state === "ready" && isStatusOnly(pendingKey(appointmentNumber, row.medication_request));
         const busy = release === "submitting" || release === "checking";
         const checked = release === "accessPresent" || release === "manualReview";
+        const authorizationKey = pendingKey(appointmentNumber, row.medication_request, "authorization");
         return <li key={row.id}>
           <div className="doctor-dispensing-review__row">
             <div>
@@ -151,6 +155,9 @@ function ReviewList({ appointmentNumber, rows }: { appointmentNumber: string; ro
                 {t("dispensingReview.check")}
               </Button>
             </div>}
+            {(release === "accessPresent" || isStatusOnly(authorizationKey, false)) &&
+              <AuthorizationReview appointmentNumber={appointmentNumber} request={row.medication_request}
+                markerKey={authorizationKey} prior={release === "accessPresent" && preview.state === "ready" ? preview : null} />}
           </div>}
         </li>;
       })}
@@ -161,23 +168,143 @@ function ReviewList({ appointmentNumber, rows }: { appointmentNumber: string; ro
 function Disclosure({ preview }: { preview: Ready }) {
   const { t } = useTranslation();
   return <>
-    <dl className="doctor-dispensing-review__identifiers">
-      <div><dt>{t("dispensingReview.appointment")}</dt><dd><bdi>{preview.appointment_number}</bdi></dd></div>
-      <div><dt>{t("dispensingReview.request")}</dt><dd><bdi>{preview.request}</bdi></dd></div>
-      <div><dt>{t("dispensingReview.medication")}</dt><dd><bdi>{preview.medication}</bdi></dd></div>
-      <div><dt>{t("dispensingReview.itemCode")}</dt><dd><bdi>{preview.item_code}</bdi></dd></div>
-      <div><dt>{t("dispensingReview.version")}</dt><dd><bdi>{preview.version}</bdi></dd></div>
-    </dl>
-    <div>
-      <h3>{t("dispensingReview.recipients")}</h3>
-      <ul className="doctor-dispensing-review__recipients">
-        {preview.recipients.map((recipient) => <li key={recipient}><bdi>{recipient}</bdi></li>)}
-      </ul>
-    </div>
+    <OrderIdentities preview={preview} />
+    <Recipients title={t("dispensingReview.recipients")} recipients={preview.recipients} />
     <div className="doctor-dispensing-review__notice">
       <h3>{t("dispensingReview.disclosure")}</h3>
       <p>{t("dispensingReview.fullDocument")}</p>
       <p>{t("dispensingReview.history")}</p>
     </div>
   </>;
+}
+
+function OrderIdentities({ preview }: { preview: Ready }) {
+  const { t } = useTranslation();
+  return <dl className="doctor-dispensing-review__identifiers">
+    <div><dt>{t("dispensingReview.appointment")}</dt><dd><bdi>{preview.appointment_number}</bdi></dd></div>
+    <div><dt>{t("dispensingReview.request")}</dt><dd><bdi>{preview.request}</bdi></dd></div>
+    <div><dt>{t("dispensingReview.medication")}</dt><dd><bdi>{preview.medication}</bdi></dd></div>
+    <div><dt>{t("dispensingReview.itemCode")}</dt><dd><bdi>{preview.item_code}</bdi></dd></div>
+    <div><dt>{t("dispensingReview.version")}</dt><dd><bdi>{preview.version}</bdi></dd></div>
+  </dl>;
+}
+
+function Recipients({ title, recipients }: { title: string; recipients: string[] }) {
+  return <div>
+    <h3>{title}</h3>
+    <ul className="doctor-dispensing-review__recipients">
+      {recipients.map((recipient) => <li key={recipient}><bdi>{recipient}</bdi></li>)}
+    </ul>
+  </div>;
+}
+
+type AuthorizationReady = Extract<Awaited<ReturnType<typeof reviewDispensingAuthorization>>, { state: "ready" }>;
+type AuthorizationPhase = { stage: "ready"; facts: AuthorizationReady } | {
+  stage: "idle" | "reviewing" | "unavailable" | "submitting" | "submitted" |
+    "uncertain" | "checking" | "recorded" | "manualReview";
+};
+
+function AuthorizationReview({ appointmentNumber, request, markerKey, prior }: {
+  appointmentNumber: string; request: string; markerKey: string; prior: Ready | null;
+}) {
+  const { t } = useTranslation();
+  const [phase, setPhase] = useState<AuthorizationPhase>({ stage: "idle" });
+  const active = useRef<AbortController | null>(null);
+  const heading = useRef<HTMLHeadingElement>(null);
+  const id = useId();
+  const statusOnly = isStatusOnly(markerKey);
+  const stage = phase.stage === "idle" && statusOnly ? "statusOnly" : phase.stage;
+  useEffect(() => () => active.current?.abort(), []);
+  useEffect(() => {
+    if (stage === "ready" || stage === "submitted" || stage === "uncertain" || stage === "recorded") {
+      heading.current?.focus();
+    }
+  }, [stage]);
+
+  async function reviewAuthorization() {
+    if (active.current) return;
+    const status = isStatusOnly(markerKey);
+    if (!status && !prior) return;
+    const controller = new AbortController();
+    active.current = controller;
+    setPhase({ stage: status ? "checking" : "reviewing" });
+    try {
+      const result = await reviewDispensingAuthorization(appointmentNumber, request, controller.signal);
+      if (controller.signal.aborted) return;
+      const matchesOrder = result.state !== "unavailable" &&
+        result.appointment_number === appointmentNumber && result.request === request;
+      if (matchesOrder && result.state === "recorded") {
+        // A fresh status read can reflect the new version after the native save.
+        setPhase({ stage: "recorded" });
+      } else if (!status && !isStatusOnly(markerKey) && prior && matchesOrder && result.state === "ready" &&
+        result.version === prior.version && result.medication === prior.medication && result.item_code === prior.item_code &&
+        result.recipients.length === prior.recipients.length &&
+        result.recipients.every((recipient, index) => recipient === prior.recipients[index])) {
+        setPhase({ stage: "ready", facts: result });
+      } else {
+        setPhase({ stage: status || (matchesOrder && result.state === "manual_review") ? "manualReview" : "unavailable" });
+      }
+    } catch {
+      if (!controller.signal.aborted) setPhase({ stage: status ? "manualReview" : "unavailable" });
+    } finally {
+      if (active.current === controller) active.current = null;
+    }
+  }
+
+  async function confirmAuthorization() {
+    if (active.current || !prior || phase.stage !== "ready" || isStatusOnly(markerKey)) return;
+    const controller = new AbortController();
+    active.current = controller;
+    const { appointment_number, request, version, medication, item_code, recipients, review_token } = phase.facts;
+    try {
+      try { sessionStorage.setItem(markerKey, "pending"); }
+      catch {
+        unsavedMarkers.add(markerKey);
+        setPhase({ stage: "uncertain" });
+        return;
+      }
+      setPhase({ stage: "submitting" });
+      const result = await confirmDispensingAuthorization(
+        { appointment_number, request, version, medication, item_code, recipients, review_token }, controller.signal,
+      );
+      if (controller.signal.aborted) return;
+      const matches = result.state === "submitted" && result.appointment_number === appointment_number &&
+        result.request === request && result.version === version;
+      setPhase({ stage: matches ? "submitted" : "uncertain" });
+    } catch {
+      if (!controller.signal.aborted) setPhase({ stage: "uncertain" });
+    } finally {
+      if (active.current === controller) active.current = null;
+    }
+  }
+
+  return <section className="doctor-dispensing-review__authorization" aria-labelledby={id}>
+    <h3 id={id} ref={heading} tabIndex={-1}>{t("dispensingAuthorization.title")}</h3>
+    {stage === "idle" ? <p>{t("dispensingAuthorization.intro")}</p> :
+      <p className="pc-note" role="status">{t(`dispensingAuthorization.${stage}`)}</p>}
+    {phase.stage === "ready" && !statusOnly && <>
+      <OrderIdentities preview={phase.facts} />
+      <dl className="doctor-dispensing-review__identifiers">
+        <div><dt>{t("dispensingAuthorization.quantity")}</dt><dd>{phase.facts.quantity}</dd></div>
+        <div><dt>{t("dispensingAuthorization.dosage")}</dt><dd><bdi>{phase.facts.dosage}</bdi></dd></div>
+        <div><dt>{t("dispensingAuthorization.form")}</dt><dd><bdi>{phase.facts.dosage_form}</bdi></dd></div>
+        <div><dt>{t("dispensingAuthorization.period")}</dt><dd><bdi>{phase.facts.period}</bdi></dd></div>
+        <div className="doctor-dispensing-review__instructions">
+          <dt>{t("dispensingAuthorization.instructions")}</dt>
+          <dd><bdi>{phase.facts.comment?.trim() ? phase.facts.comment : t("dispensingAuthorization.noInstructions")}</bdi></dd>
+        </div>
+      </dl>
+      <Recipients title={t("dispensingAuthorization.recipients")} recipients={phase.facts.recipients} />
+    </>}
+    <div className="doctor-dispensing-review__actions">
+      {stage === "idle" && <Button variant="secondary" onClick={() => void reviewAuthorization()}>
+        {t("dispensingAuthorization.review")}
+      </Button>}
+      {stage === "ready" && !statusOnly && <Button variant="primary" onClick={() => void confirmAuthorization()}>
+        {t("dispensingAuthorization.confirm")}
+      </Button>}
+      {statusOnly && (stage === "statusOnly" || stage === "submitted" || stage === "uncertain" || stage === "manualReview") &&
+        <Button variant="secondary" onClick={() => void reviewAuthorization()}>{t("dispensingAuthorization.check")}</Button>}
+    </div>
+  </section>;
 }
