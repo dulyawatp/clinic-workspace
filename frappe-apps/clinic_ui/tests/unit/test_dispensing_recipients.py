@@ -1,3 +1,4 @@
+from copy import deepcopy
 from types import SimpleNamespace
 
 import pytest
@@ -46,11 +47,26 @@ def gateway():
     }
 
     def has_permission(doctype, *, ptype, doc, user, print_logs=False):
-        return doc is docs[(doctype, doc.name)] and (doctype, doc.name, ptype, user) in grants
+        return (
+            any(doc is source[doctype, doc.name] for source in (docs, current_docs))
+            and (doctype, doc.name, ptype, user) in grants
+        )
+
+    current_docs = deepcopy(docs)
+    current_roles = {user: [(role,) for role in names] for user, names in fresh_roles.items()}
+
+    def get_doc(doctype, name, *, for_update=False):
+        return (current_docs if for_update else docs)[doctype, name]
+
+    def sql(query, params):
+        assert "`tabHas Role`" in query and "parenttype = 'User'" in query
+        assert query.lower().rstrip().endswith("for update")
+        return current_roles[params[0]]
 
     frappe = SimpleNamespace(
         session=SimpleNamespace(user=actor),
-        get_doc=lambda doctype, name: docs[(doctype, name)],
+        get_doc=get_doc,
+        db=SimpleNamespace(sql=sql),
         get_meta=lambda doctype: doctype,
         get_roles=roles.__getitem__,
         permissions=SimpleNamespace(has_permission=has_permission),
@@ -67,6 +83,8 @@ def gateway():
         fields=fields,
         fresh_roles=fresh_roles,
         roles=roles,
+        current_docs=current_docs,
+        current_roles=current_roles,
     )
 
 
@@ -158,3 +176,64 @@ def test_stock_manager_does_not_replace_missing_pha_mapping(gateway):
     gateway.settings["clinic_ui_production_role_map"] = {"DOC": ["Physician"]}
     with pytest.raises(LinkedEncounterError):
         pharmacy_recipients(gateway, "A")
+
+
+def test_locked_roster_comes_from_current_group_children(gateway):
+    gateway.current_docs["User Group", "Pharmacy A"].user_group_members.append(
+        SimpleNamespace(user="other@example.test"),
+    )
+    assert pharmacy_recipients(gateway, "A") == ("pha@example.test",)
+    assert pharmacy_recipients(gateway, "A", for_update=True) == (
+        "other@example.test", "pha@example.test",
+    )
+
+
+def test_locked_roster_accepts_matching_multi_workspace_role_sets(gateway):
+    member = "pha@example.test"
+    gateway.roles[member] = ["All", "Physician", "Stock Manager", "Desk User"]
+    gateway.current_roles[member] = [("Stock Manager",), ("Physician",)]
+    assert pharmacy_recipients(gateway, "A", for_update=True) == (member,)
+
+
+@pytest.mark.parametrize("cause", [
+    "group_name", "empty_group", "duplicate_member", "user_name", "disabled", "user_type",
+    "revoked_role", "revoked_company_selector", "ambiguous_role", "company_name",
+    "company_select", "user_select", "group_read", "group_field", "child_field",
+])
+def test_locked_roster_refuses_entire_group_if_current_eligibility_fails(gateway, cause):
+    user = "pha@example.test"
+    doctor = "doctor@example.test"
+    group = gateway.current_docs["User Group", "Pharmacy A"]
+    account = gateway.current_docs["User", user]
+    if cause == "group_name":
+        group.name = "Pharmacy B"
+    elif cause == "empty_group":
+        group.user_group_members = []
+    elif cause == "duplicate_member":
+        group.user_group_members *= 2
+    elif cause == "user_name":
+        account.name = "PHA@example.test"
+    elif cause == "disabled":
+        account.enabled = 0
+    elif cause == "user_type":
+        account.user_type = "Website User"
+    elif cause == "revoked_role":
+        gateway.current_roles[user] = [("Physician",)]
+    elif cause == "revoked_company_selector":
+        gateway.roles[user].append("Company Selector")
+    elif cause == "ambiguous_role":
+        gateway.current_roles[user].append(())
+    elif cause == "company_name":
+        gateway.current_docs["Company", "A"].name = "B"
+    elif cause == "company_select":
+        gateway.grants.remove(("Company", "A", "select", user))
+    elif cause == "user_select":
+        gateway.grants.remove(("User", user, "select", doctor))
+    elif cause == "group_read":
+        gateway.grants.remove(("User Group", "Pharmacy A", "read", doctor))
+    elif cause == "group_field":
+        gateway.fields.remove(("User Group", ("user_group_members",), None))
+    else:
+        gateway.fields.remove(("User Group Member", ("user",), "User Group"))
+    with pytest.raises(LinkedEncounterError):
+        pharmacy_recipients(gateway, "A", for_update=True)
