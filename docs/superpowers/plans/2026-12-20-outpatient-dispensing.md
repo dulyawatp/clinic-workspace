@@ -10,6 +10,8 @@
 
 **Spec:** [Approved delivery-first design](../specs/2026-12-20-outpatient-dispensing-design.md)
 
+**Access refinement:** [Retained Pharmacy DocShare](../specs/2026-12-20-dispensing-docshare-design.md) supersedes any Pharmacy cleanup on completion. See [native evidence](2026-12-20-dispensing-native-evidence.md).
+
 ## Global Constraints
 
 - Only `http://127.0.0.1:18093/clinic`, a separate synthetic visit and approved stock. Never reuse either December 25 race visit.
@@ -41,7 +43,27 @@ Paths below use `C=frappe-apps/clinic_ui/clinic_ui`, `T=frappe-apps/clinic_ui/te
 - [ ] Verify the unchanged site with `bash "$d/rx-site.sh" 8ab67bb product` and `bash "$d/rx-readback.sh"` where `d` is the private directory above. Expect unchanged memberships, medication, prices and ledgers. Record exact commands and exit statuses without identifiers.
 - [ ] Review and commit `docs(pharmacy): record native dispensing feasibility`. If no safe native link exists, request approval for `Delivery Note Item.custom_medication_request` (Link → Medication Request) with exact access implications. Resolve access, durable recovery and mapper blockers before dependent implementation; do not silently substitute a custom ledger.
 
-### Task 2: Doctor release and Pharmacy read-only queue
+### Task 2a: Named recipients before release
+
+**Files:** Create `$C/runtime/dispensing_recipients.py` and `$T/test_dispensing_recipients.py`.
+
+**Interfaces:** `pharmacy_recipients(gateway, company: str) -> tuple[str, ...]`
+returns the exact ordered members of an explicitly enrolled company Pharmacy
+User Group, using native reads by the acting Doctor. No role-wide fallback.
+User Group has no company field: bind an exact group to the exact company
+in site configuration, never by substring or by assuming the only company.
+Use `clinic_ui_dispensing_pharmacy_groups` for the company-to-group mapping.
+Creation of the UAT roster is complete; linking it to a company is separate.
+On this site Doctor can read the group and member names but has only Select
+on the recipient User. Pharmacy has Select on the company. Do not require
+profile disclosure or broaden those rights for discovery.
+
+- [ ] Write `test_named_members_only`: `assert pharmacy_recipients(gateway, "A") == ("pha@example.test",)` even with another Stock Manager. Test missing binding, unreadable or empty group, disabled member, wrong workspace/company, duplicate and partial membership as unavailable, not granted.
+- [ ] Run `python3 -m pytest -q "$T/test_dispensing_recipients.py"`; expect missing module.
+- [ ] Implement native group and staff reads without a new permission engine. Keep the function private. Do not create a group, change site settings or populate membership without separate approval.
+- [ ] Repeat the focused command; expect green. Independently review and commit `feat(pharmacy): resolve named dispensing recipients`.
+
+### Task 2b: Doctor release and Pharmacy read-only queue
 
 **Files:** Integrate at `$C/runtime/doctor_billing_handoff_source.py:publish_shared_completed_encounter` after verifying submitted orders from `$C/runtime/production_linked_issue.py`; create `$C/runtime/dispensing.py`, `$C/endpoints/dispensing.py`, `$C/api/dispensing.py`, `$T/test_dispensing.py`; update `$T/test_whitelist_surface.py`.
 
@@ -50,6 +72,9 @@ Paths below use `C=frappe-apps/clinic_ui/clinic_ui`, `T=frappe-apps/clinic_ui/te
 - [ ] Write `test_exact_request` with `assert review(gateway, "MR-B")["request"] == "MR-B"` for same-item A/B. Test draft, wrong company, unreleased and inaccessible cases with `assert queue(gateway) == []`; verify no history or contact fields in responses.
 - [ ] Run `python3 -m pytest -q "$T/test_dispensing.py"`; expect missing implementation.
 - [ ] Implement the approved native release/read path. Use the live employee's native field and document access, not privilege escalation. No stock or billing writes.
+- [ ] Test explicit review of the named recipients and full-document disclosure. Re-read the submitted order and roster at confirmation; changed membership invalidates review. Assert no existing share is overwritten, no everyone/write/submit/share/notification flags, no retry on uncertainty and no new share for Patient, Encounter or User. Use native DocShare only after actual document share permission is established.
+- [ ] Confirm the exact submitted prescription child and `active-Medication Request Status` Code Value; submitted orders can also be on hold or unknown. Verify simultaneous release with an independent native share writer: `share.add` can update an existing share, and `(share_doctype, share_name)` is not unique. A stale pre-read alone is insufficient.
+- [ ] Test that completed orders leave pending work, remain readable after sign-in and cannot be dispensed again. Never infer pending status from DocShare alone. Removing a roster member stops future releases, not historical access; separately review departed staff. Never revoke Pharmacy on delivery or billing.
 - [ ] Repeat with `"$T/test_whitelist_surface.py"` included; expect both suites green. Commit `feat(pharmacy): show released medication orders`.
 
 ### Task 3: Handover and recovery
@@ -72,6 +97,7 @@ Paths below use `C=frappe-apps/clinic_ui/clinic_ui`, `T=frappe-apps/clinic_ui/te
 - [ ] Test `assert (line.delivery_note, line.dn_detail, line.reference_dt, line.reference_dn) == ("DN-1", "ROW-1", "Medication Request", "MR-B")` and `assert invoice.update_stock == 0`. Assert one drug line with unchanged consult/Lab lines. Test pending, inaccessible, unknown, explicitly nonbillable, cancelled and returned separately; pending or stale must not yield an issuable partial visit. No-order visits retain existing behavior.
 - [ ] Run `python3 -m pytest -q "$T/test_cashier_delivered_medication.py"`; expect failure. Add failing UI assertions for each disposition.
 - [ ] Integrate the approved native mapper once, preserving live rereview and existing Cashier issue boundaries. No second drug mapper or UI totals. Do not enable posting based on unit tests.
+- [ ] Separately verify named Cashier recipients for Delivery Note only. No Medication Request sharing to Cashier. Test preserving independent shares and never automate removal without durable attribution; do not reuse Pharmacy's retention policy for Cashier.
 - [ ] Repeat pytest and run `npx vitest run src/features/finance/CashierPrivateBillingHandoff.test.tsx`; expect green. Review and commit `feat(cashier): review delivered medication once`.
 
 ### Task 5: Separate UAT acceptance
