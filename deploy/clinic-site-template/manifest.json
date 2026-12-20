@@ -39,7 +39,7 @@
   "required_custom_docperms": {
     "DOC": {
       "role": "Physician",
-      "doctypes": ["Medication", "Item"],
+      "doctypes": ["Medication", "Item", "UOM"],
       "permlevel": 0,
       "permissions": ["read"]
     }

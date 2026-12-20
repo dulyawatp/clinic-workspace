@@ -41,7 +41,7 @@ EXPECTED = {
         "ADM": {"native_role": "Item Manager", "status": "observed_uat_assumption_only"},
     },
     "required_custom_docperms": {
-        "DOC": {"role": "Physician", "doctypes": ["Medication", "Item"],
+        "DOC": {"role": "Physician", "doctypes": ["Medication", "Item", "UOM"],
                 "permlevel": 0, "permissions": ["read"]},
     },
     "supplemental_native_roles": {

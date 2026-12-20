@@ -179,12 +179,13 @@ manifest, not the live site. Mapping `DOC` to `Physician` alone grants no reads.
 1. Before rollout, back up the site and review existing rules and Physician
    memberships. Item Read can expose non-medication items too.
 2. In Frappe Role Permission Manager, ensure `Physician` has level 0 Read on
-   both `Medication` and `Item`. Add only missing Read access. Do not add
+   `Medication`, `Item`, and `UOM`. Add only missing Read access. Do not add
    Export, Share or write privileges, replace existing rules, or change users.
 3. Verify the effective permissions using an ordinary Physician without
    supplemental Reader roles. Confirm a synthetic medication and linked item
-   can be selected in Clinic UI. Compare other permissions with the pre-deploy
-   snapshot and record the result for each site before sign-off.
+   can be selected in Clinic UI and the linked UOM can be read. Compare other
+   permissions with the pre-deploy snapshot and record the result for each site
+   before sign-off.
 
 ## Doctor review of Pharmacy recipients (read only)
 
