@@ -1063,6 +1063,7 @@
   "ownerStaff.rolesLoading": "Loading current roles and available additions…",
   "ownerStaff.currentRoles": "Current roles (read-only)",
   "ownerStaff.rolesHint": "Choose roles to add, then review your selection before confirming.",
+  "ownerStaff.dispensingLinkScope": "Lets staff view and edit prescription links on any Delivery Note they can already access.",
   "ownerStaff.roleChoices": "Roles you can add",
   "ownerStaff.noRoleChoices": "There are no additional approved roles for this account.",
   "ownerStaff.reviewAdditions": "Review additions",

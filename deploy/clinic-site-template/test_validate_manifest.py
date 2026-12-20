@@ -138,9 +138,9 @@ class ManifestTests(unittest.TestCase):
             "PHA_ITEM_CREATOR", "PHA_ITEM_PRICE_CREATOR", "PHA_PRICE_LIST_READER",
             "PHA_MEDICATION_READER", "PHA_MEDICATION_CREATOR", "PHA_MEDICATION_WRITER",
             "PHA_MEDICATION_CLASS_READER", "PHA_DOSAGE_FORM_READER",
-            "DOC_MEDICATION_READER", "DOC_ITEM_READER",
+            "DOC_MEDICATION_READER", "DOC_ITEM_READER", "PHA_DISPENSING_LINK",
         })
-        self.assertEqual(len(catalog), 23)
+        self.assertEqual(len(catalog), 24)
         self.assertEqual(catalog["REC_PATIENT_CREATOR"], {
             "role": "Clinic Reception Patient Creator", "desk_access": 0,
             "permlevel": 0, "permissions": {"Patient": {"create": True}},
@@ -149,6 +149,32 @@ class ManifestTests(unittest.TestCase):
             data = copy.deepcopy(self.manifest)
             data["owner_assignment_catalog"][key]["permissions"] = {"System Settings": {"write": True}}
             self.reject(data)
+
+    def test_dispensing_link_accepts_only_two_exact_delivery_note_rows(self):
+        key = "PHA_DISPENSING_LINK"
+        expected = {
+            "role": "Clinic Pharmacy Dispensing Link", "desk_access": 0,
+            "permlevel": 0, "if_owner": True, "permissions": {"Delivery Note": {"read": True}},
+            "additional_permissions": [
+                {"doctype": "Delivery Note", "permlevel": 2, "if_owner": False,
+                 "read": True, "write": True},
+            ],
+        }
+        self.assertEqual(self.manifest["owner_assignment_catalog"].get(key), expected)
+        for field, value in (
+            ("if_owner", False),
+            ("permissions", {"Delivery Note": {"read": True, "write": True}}),
+            ("additional_permissions", []),
+            ("additional_permissions", expected["additional_permissions"] * 2),
+            *(("additional_permissions", [{**expected["additional_permissions"][0], prop: val}])
+              for prop, val in (("permlevel", 1), ("if_owner", True), ("if_owner", 0),
+                                ("read", 1), ("write", False), ("export", True),
+                                ("doctype", "Delivery Note Item"))),
+        ):
+            with self.subTest(field=field, value=value):
+                data = copy.deepcopy(self.manifest)
+                data["owner_assignment_catalog"][key][field] = value
+                self.reject(data)
 
     def test_medication_catalog_entries_are_independent_single_right_grants(self):
         catalog = self.manifest["owner_assignment_catalog"]

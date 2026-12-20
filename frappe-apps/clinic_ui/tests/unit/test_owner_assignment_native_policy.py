@@ -3,6 +3,7 @@ import unittest
 from unittest.mock import patch
 
 from clinic_ui.core import owner_clinic_role_assignment as assignment
+from clinic_ui.core.policy import is_supplemental_only_role
 from clinic_ui.runtime import owner_assignment_freshness, staff_creation_freshness
 from clinic_ui.runtime.frappe_gateway import Gateway
 
@@ -13,6 +14,26 @@ ACTOR_ROLE = "Custom Staff Editor"
 BATCH_READER = "Clinic Pharmacy Batch Reader"
 PAYMENT_METHOD_SELECTOR = "Clinic Pharmacy Payment Method Selector"
 ACCOUNT_READER = "Clinic Pharmacy Account Reader"
+DISPENSING_KEY = "PHA_DISPENSING_LINK"
+DISPENSING_ROLE = "Clinic Pharmacy Dispensing Link"
+DISPENSING_DEFINITION = {
+    "role": DISPENSING_ROLE, "desk_access": 0, "permlevel": 0, "if_owner": True,
+    "permissions": {"Delivery Note": {"read": True}},
+    "additional_permissions": [{
+        "doctype": "Delivery Note", "permlevel": 2, "if_owner": False,
+        "read": True, "write": True,
+    }],
+}
+
+
+def _dispensing_release(**kwargs):
+    return assignment.release_catalog_definition(
+        include_creator=True, include_pharmacy=True, include_batch_reader=True,
+        include_payment_method_selector=True, include_account_reader=True,
+        include_customer_selector=True, include_item_reader=True,
+        include_account_selector=True, include_cashier_posting=True,
+        include_medication_catalog=True, **kwargs,
+    )
 
 
 def _pharmacy_release(*, include_batch_reader, include_payment_method_selector=False, include_account_reader=False):
@@ -653,6 +674,144 @@ class NativeOwnerAssignmentPolicyTests(unittest.TestCase):
                     drifts=({"select": True}, {"permlevel": 1}, {"parent": wrong_parent},
                             *({right: False} for right in ("read", "create", "write", "submit"))),
                 )
+
+    def test_dispensing_release_json_is_exact_and_opt_in(self):
+        prior = _dispensing_release()
+        self.assertEqual(len(prior), 23)
+        self.assertNotIn(DISPENSING_KEY, assignment.release_catalog_definition())
+        self.assertTrue(assignment.release_catalog_matches(prior))
+        self.assertTrue(assignment.release_catalog_matches(prior | {
+            DISPENSING_KEY: DISPENSING_DEFINITION,
+        }))
+        with self.assertRaisesRegex(ValueError, "Medication Catalog"):
+            assignment.release_catalog_definition(include_dispensing_link=True)
+        release = _dispensing_release(include_dispensing_link=True)
+        self.assertEqual(release, prior | {DISPENSING_KEY: DISPENSING_DEFINITION})
+        self.assertFalse(assignment.release_catalog_matches(release | {
+            DISPENSING_KEY: DISPENSING_DEFINITION | {"if_owner": 1},
+        }))
+
+    def test_dispensing_key_requires_exact_pharmacy_lane_with_mixed_roles(self):
+        self.assertTrue(is_supplemental_only_role(DISPENSING_ROLE))
+        prior = _dispensing_release()
+        release = prior | {DISPENSING_KEY: DISPENSING_DEFINITION}
+        roles = ["Stock Manager", "Clinic Pharmacy Purchasing", "Clinic Pharmacy Medication Creator"]
+        pharmacy_keys = assignment.assignment_allowed_keys(roles, prior)
+        self.assertTrue(pharmacy_keys)
+        self.assertEqual(assignment.assignment_allowed_keys(roles, release), pharmacy_keys | {DISPENSING_KEY})
+        retained = roles + [DISPENSING_ROLE]
+        self.assertEqual(assignment.assignment_allowed_keys(retained, release), pharmacy_keys | {DISPENSING_KEY})
+        self.assertFalse(assignment.assignment_allowed_keys(retained, prior))
+        for foreign_roles in (["Clinic Cashier"], ["Physician"], [DISPENSING_ROLE],
+                              roles + ["Clinic Cashier"]):
+            with self.subTest(roles=foreign_roles):
+                self.assertNotIn(DISPENSING_KEY, assignment.assignment_allowed_keys(foreign_roles, release))
+        keys = pharmacy_keys | {DISPENSING_KEY}
+        clean = {"PHA": ["Stock Manager"]}
+        injected = clean | {"CAS": [DISPENSING_ROLE]}
+        conf = {"clinic_ui_production_role_map": clean, "clinic_ui_owner_assignable_roles": clean}
+        with patch.object(self.gateway, "setting", side_effect=conf.get):
+            self.assertTrue(self.gateway._owner_assignment_target_mapped(keys, clean))
+            self.assertFalse(self.gateway._owner_assignment_target_mapped(keys, injected))
+            self.assertFalse(self.gateway._owner_assignment_target_mapped(pharmacy_keys, injected))
+
+    def test_dispensing_native_rows_are_exact_in_preview_and_locked_comparison(self):
+        catalog = _dispensing_release() | {DISPENSING_KEY: DISPENSING_DEFINITION}
+        conf = {
+            "clinic_ui_owner_role_assignment_enabled": True,
+            "clinic_ui_owner_role_assignment_site": "test.example",
+            "clinic_ui_owner_role_assignment_owner_user": ACTOR,
+            "clinic_ui_owner_role_assignment_catalog": catalog,
+        }
+        self.gateway.frappe.local = SimpleNamespace(site="test.example")
+        self.gateway.frappe.db.get_value = lambda *args: 0
+        self.gateway.frappe.get_doc = lambda doctype, name: SimpleNamespace(
+            name=name, desk_access=0, check_permission=lambda permission: None,
+        )
+        self.gateway.frappe.permissions.get_rights = lambda doctype: [
+            "read", "write", "create", "submit", "select",
+        ]
+        rows = {
+            definition["role"]: [
+                {"parent": parent, "role": definition["role"], **rights}
+                for parent, rights in definition["permissions"].items()
+            ]
+            for key, definition in catalog.items() if key != DISPENSING_KEY
+        }
+        previous_rows = [row for grants in rows.values() for row in grants]
+        base = {"role": DISPENSING_ROLE, "parent": "Delivery Note", "permlevel": 0,
+                "if_owner": 1, "read": 1, "mask": 0}
+        field = dict(base, permlevel=2, if_owner=0, write=1)
+        rows[DISPENSING_ROLE] = [field, base]
+        self.gateway.frappe.permissions.get_all_perms = rows.__getitem__
+        resolved = {key: (definition["role"],) for key, definition in catalog.items()}
+        with patch.object(self.gateway, "setting", side_effect=conf.get):
+            self.assertEqual(self.gateway.owner_assignment_role_choices(), resolved)
+            self.assertEqual(
+                owner_assignment_freshness._resolved_verified_catalog(previous_rows, [base, field], catalog),
+                resolved,
+            )
+            for invalid in (
+                [base], [field], [base, field, field],
+                [base, field, dict(field, parent="Medication Request")],
+                [base, field, dict(field, read=0, write=0)],
+                [base, dict(field, permlevel=1)], [base, dict(field, if_owner=1)],
+                [dict(base, if_owner=0), field], [dict(base, write=1), field],
+                [dict(base, mask=1), field], [base, dict(field, mask=1)],
+                [base, dict(field, create=1)], [base, dict(field, write=0)],
+                [base, {key: value for key, value in field.items() if key != "if_owner"}],
+            ):
+                with self.subTest(invalid=invalid):
+                    rows[DISPENSING_ROLE] = invalid
+                    self.assertIsNone(self.gateway.owner_assignment_role_choices())
+                    self.assertEqual(
+                        owner_assignment_freshness._resolved_verified_catalog(previous_rows, invalid, catalog),
+                        {},
+                    )
+
+    def test_dispensing_target_preview_accepts_retained_role_only_in_compatible_pharmacy_lane(self):
+        catalog = _dispensing_release(include_dispensing_link=True)
+        role = "Stock Manager"
+        pharmacy_roles = [
+            role, "Clinic Pharmacy Purchasing", "Clinic Pharmacy Medication Creator", DISPENSING_ROLE,
+        ]
+        role_map = {"PHA": (role,), "DOC": ("Physician",), "CAS": ("Clinic Cashier",)}
+        conf = {
+            "clinic_ui_owner_role_assignment_catalog": catalog,
+            "clinic_ui_production_role_map": role_map,
+            "clinic_ui_owner_assignable_roles": {"PHA": (role,)},
+        }
+        self.doc.enabled, self.doc.user_type = 1, "System User"
+        for field in ("role_profile_name", "role_profiles", "user_emails",
+                      "user_image", "banner_image", "social_logins"):
+            setattr(self.doc, field, None)
+        dispensing_rows = [
+            {"role": DISPENSING_ROLE, "parent": "Delivery Note", "permlevel": 0,
+             "if_owner": 1, "read": 1, "mask": 0},
+            {"role": DISPENSING_ROLE, "parent": "Delivery Note", "permlevel": 2,
+             "if_owner": 0, "read": 1, "write": 1, "mask": 0},
+        ]
+        self.gateway.frappe.permissions.get_all_perms = (
+            lambda name: dispensing_rows if name == DISPENSING_ROLE else []
+        )
+        self.gateway.frappe.permissions.get_rights = lambda parent: ["read", "write"]
+        with (
+            patch.object(self.gateway, "setting", side_effect=conf.get),
+            patch.object(self.gateway, "_staff_role_document", return_value=self.doc),
+            patch.object(self.gateway, "owner_roles_keep_desk", return_value=True),
+            patch.object(staff_creation_freshness, "staff_role_edit_native_effects_safe", return_value=True),
+        ):
+            self.doc.roles = [SimpleNamespace(role=name) for name in pharmacy_roles]
+            self.assertEqual(
+                self.gateway.owner_assignment_target(TARGET, ACTOR, role_map, lock=False),
+                (self.doc, pharmacy_roles),
+            )
+            for incompatible in ("Physician", "Clinic Cashier"):
+                for roles in ([incompatible, DISPENSING_ROLE], pharmacy_roles + [incompatible]):
+                    with self.subTest(roles=roles):
+                        self.doc.roles = [SimpleNamespace(role=name) for name in roles]
+                        with self.assertRaisesRegex(ValueError, "ineligible target"):
+                            self.gateway.owner_assignment_target(TARGET, ACTOR, role_map, lock=False)
 
     def test_medication_catalog_native_grants_require_exact_definition(self):
         catalog = assignment.release_catalog_definition(

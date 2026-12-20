@@ -507,6 +507,47 @@ them per user to satisfy the required Physician catalog reads above.
 These native grants are not limited to synthetic items. They do not authorize
 Pharmacy to read encounters or fulfill prescriptions.
 
+**Optional Pharmacy Dispensing Link (24-key release)**
+
+Keep PHA mapped to its reviewed native `Stock Manager` base in
+`clinic_ui_production_role_map`. Never put `Clinic Pharmacy Dispensing Link`
+in any workspace mapping or Role Profile. This helper does not change site
+settings, schema, or users. After separate approval, use all 23 previous
+definitions plus the exact `PHA_DISPENSING_LINK` entry from
+`manifest.json` in both the site catalog JSON and matching release marker.
+Do not auto-enable or assign it. Select only named Pharmacy staff through
+the reviewed Owner editor; no Cashier choice or Medication Request grant.
+
+Use a dedicated `bench --site "$REVIEWED_SITE" console` on pinned
+Frappe 16.54.0 / ERPNext 16.52.1 after approval. Do not run migrations or edit
+permissions or fields concurrently. Load the helper from the reviewed
+checkout, then run status only:
+
+```python
+from runpy import run_path
+import frappe
+import frappe.permissions
+
+reconcile_dispensing_link = run_path(
+    "/absolute/path/to/reviewed/checkout/deploy/clinic-site-template/provision_pharmacy_payment_selector.py"
+)["reconcile_dispensing_link"]
+reconcile_dispensing_link(frappe)
+```
+
+If status is `pending`, run `reconcile_dispensing_link(frappe, apply=True)`
+in a fresh dedicated transaction. Commit explicitly with `frappe.db.commit()`
+only after `ready`; on failure, roll back and investigate, never repair
+partial or conflicting rows automatically. Recheck `ready` in a fresh
+console after commit. The helper requires the six native level-zero roles,
+the Stock Manager level-one row, and exactly one level-two field across
+Delivery Note and its child tables:
+`Delivery Note Item.custom_medication_request` (Link to `Medication Request`).
+It copies standard rows through permission-checked inserts only when first
+creating the Custom DocPerm overlay and adds only owner-scoped level-zero
+Read and non-owner-scoped level-two
+Read/Write. With existing Stock Manager rights, this grants access to the
+prescription link across accessible Delivery Notes, not just one visit.
+
 The site setting and private
 read-only release marker must contain the same complete definitions, never
 just role names. Unknown rights, inaccessible metadata or grant drift in

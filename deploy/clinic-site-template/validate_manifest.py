@@ -121,7 +121,15 @@ EXPECTED = {
         "DOC_MEDICATION_READER": {"role": "Clinic Doctor Medication Reader", "desk_access": 0, "permlevel": 0,
                                   "permissions": {"Medication": {"read": True}}},
         "DOC_ITEM_READER": {"role": "Clinic Doctor Item Reader", "desk_access": 0, "permlevel": 0,
-                            "permissions": {"Item": {"read": True}}},
+                             "permissions": {"Item": {"read": True}}},
+        "PHA_DISPENSING_LINK": {
+            "role": "Clinic Pharmacy Dispensing Link", "desk_access": 0,
+            "permlevel": 0, "if_owner": True, "permissions": {"Delivery Note": {"read": True}},
+            "additional_permissions": [
+                {"doctype": "Delivery Note", "permlevel": 2, "if_owner": False,
+                 "read": True, "write": True},
+            ],
+        },
     },
     "selectors": {
         name: {"type": doctype, "source": "operator_supplied", "required": True}
@@ -186,6 +194,10 @@ def validate(data):
         if isinstance(expected, dict):
             return value.keys() == expected.keys() and all(
                 matches(value[key], item) for key, item in expected.items()
+            )
+        if isinstance(expected, list):
+            return len(value) == len(expected) and all(
+                matches(item, reviewed) for item, reviewed in zip(value, expected)
             )
         return value == expected
 

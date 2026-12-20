@@ -177,6 +177,13 @@
   accent-color: var(--pc-primary);
 }
 
+.owner-staff-choice-scope {
+  display: block;
+  margin-block-start: var(--pc-sp-1);
+  color: var(--pc-muted);
+  font-size: var(--pc-fs-small);
+}
+
 .owner-staff-choice:has(input:checked) {
   border-color: var(--pc-primary);
 }

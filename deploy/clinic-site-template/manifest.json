@@ -204,6 +204,16 @@
       "desk_access": 0,
       "permlevel": 0,
       "permissions": {"Item": {"read": true}}
+    },
+    "PHA_DISPENSING_LINK": {
+      "role": "Clinic Pharmacy Dispensing Link",
+      "desk_access": 0,
+      "permlevel": 0,
+      "if_owner": true,
+      "permissions": {"Delivery Note": {"read": true}},
+      "additional_permissions": [
+        {"doctype": "Delivery Note", "permlevel": 2, "if_owner": false, "read": true, "write": true}
+      ]
     }
   },
   "selectors": {

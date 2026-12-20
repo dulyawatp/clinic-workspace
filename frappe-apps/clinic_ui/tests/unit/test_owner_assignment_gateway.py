@@ -639,6 +639,42 @@ class AssignmentGatewayTests(unittest.TestCase):
                 self.assertEqual(set(result["afterRoles"]), {"Stock Manager"} | expected)
                 self.assertEqual(self.gateway.store.claims, 1)
 
+    def test_dispensing_confirmation_only_adds_selected_role_and_preserves_existing_roles(self):
+        config = assignment.release_catalog_definition(
+            include_creator=True, include_pharmacy=True, include_batch_reader=True,
+            include_payment_method_selector=True, include_account_reader=True,
+            include_customer_selector=True, include_item_reader=True, include_account_selector=True,
+            include_cashier_posting=True, include_medication_catalog=True, include_dispensing_link=True,
+        )
+        catalog = {key: (definition["role"],) for key, definition in config.items()}
+        self.gateway.catalog = catalog
+        self.gateway.database_catalog = config
+        self.gateway.settings["clinic_ui_owner_role_assignment_catalog"] = config
+        before = ["Stock Manager", "Clinic Pharmacy Purchasing", "Clinic Pharmacy Medication Creator"]
+        self.gateway.roles = list(before)
+        self.gateway.doc.roles = [RoleRow(role) for role in before]
+        self.gateway.directory_ready = True
+        with patch("clinic_ui.runtime.owner_assignment_gateway.eligible_role", return_value=True):
+            self.assertTrue(self.gateway.owner_assignment_catalog_deployment_ready(catalog))
+            self.assertTrue(self.gateway.owner_assignment_catalog_deployment_ready({
+                key: bundle for key, bundle in catalog.items() if key != "PHA_DISPENSING_LINK"
+            }))
+        review_id = self.issue(catalog=catalog, roles=before)
+        self.assertIn("PHA_DISPENSING_LINK", self.receipt(review_id)["allowedKeys"])
+        self.assertEqual([row.role for row in self.gateway.doc.roles], before)
+        self.gateway.database_facts_match = False
+        self.assertEqual(
+            self.save(review_id, additions=["PHA_DISPENSING_LINK"]), (409, {"code": "STALE_REVIEW"}),
+        )
+        self.assertEqual([row.role for row in self.gateway.doc.roles], before)
+        self.assertEqual(self.gateway.store.claims, 0)
+        self.gateway.framework_rollback()
+        self.gateway.database_facts_match = True
+        result = self.save(review_id, additions=["PHA_DISPENSING_LINK"])
+        self.assertEqual(result["added"], ["Clinic Pharmacy Dispensing Link"])
+        self.assertEqual(result["removed"], [])
+        self.assertEqual(set(result["afterRoles"]), {*before, "Clinic Pharmacy Dispensing Link"})
+
     def test_reader_confirmation_preserves_existing_pharmacy_roles(self):
         catalog = OPTED_IN_CATALOG | {
             "PHA_PURCHASING": ("Clinic Pharmacy Purchasing",),

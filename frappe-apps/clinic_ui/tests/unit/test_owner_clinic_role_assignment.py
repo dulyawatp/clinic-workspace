@@ -107,6 +107,12 @@ class OwnerClinicRoleAssignmentTest(unittest.TestCase):
     def test_manifest_catalog_matches_gateway_site_setting_contract(self):
         manifest = json.loads(Path("deploy/clinic-site-template/manifest.json").read_text())
         self.assertEqual(manifest["owner_assignment_catalog"], assignment.site_catalog_definition())
+        dispensing_release = {
+            key: manifest["owner_assignment_catalog"][key]
+            for key in assignment.DISPENSING_RELEASE_KEYS
+        }
+        self.assertEqual(len(dispensing_release), 24)
+        self.assertTrue(assignment.release_catalog_matches(json.loads(json.dumps(dispensing_release))))
 
     def test_full_catalog_is_preserved_but_only_two_assignment_keys_are_verified(self):
         expected = {
@@ -182,6 +188,7 @@ class OwnerClinicRoleAssignmentTest(unittest.TestCase):
                                               "CAS_CUSTOMER_SELECTOR", "CAS_ITEM_READER", "CAS_ACCOUNT_SELECTOR",
                                               "CAS_INVOICE_POSTER", "CAS_PAYMENT_POSTER"}
             | set(self._MEDICATION_DEFINITIONS),
+            assignment.MEDICATION_RELEASE_KEYS | {"PHA_DISPENSING_LINK"},
         ))
         with self.assertRaises(ValueError):
             assignment.release_catalog_definition(include_pharmacy=True)

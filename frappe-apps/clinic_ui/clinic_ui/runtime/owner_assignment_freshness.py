@@ -409,8 +409,7 @@ def _resolved_verified_catalog(standard_rows, custom_rows, site_catalog):
             if permission is None:
                 return {}
             normalized.append(permission)
-        effective = assignment.effective_role_definition(role, normalized)
-        if effective != assignment.REVIEWED_CATALOG[key]["permissions"]:
+        if not assignment.reviewed_native_permissions_match(key, normalized):
             return {}
         resolved[key] = (role,)
     return resolved

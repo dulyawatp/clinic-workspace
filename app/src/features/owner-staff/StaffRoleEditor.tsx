@@ -25,7 +25,7 @@ const knownKeys = new Set([
   "CAS_INVOICE_POSTER", "CAS_PAYMENT_POSTER",
   "PHA_ITEM_CREATOR", "PHA_ITEM_PRICE_CREATOR", "PHA_PRICE_LIST_READER",
   "PHA_MEDICATION_READER", "PHA_MEDICATION_CREATOR", "PHA_MEDICATION_WRITER",
-  "PHA_MEDICATION_CLASS_READER", "PHA_DOSAGE_FORM_READER",
+  "PHA_MEDICATION_CLASS_READER", "PHA_DOSAGE_FORM_READER", "PHA_DISPENSING_LINK",
   "DOC_MEDICATION_READER", "DOC_ITEM_READER",
   "CLINICAL_MASTER_MAINTAINER", "REC_PATIENT_READER", "REC_PATIENT_CREATOR",
 ]);
@@ -123,21 +123,31 @@ function RoleAssignment({
               <fieldset className="owner-staff-choices" aria-describedby={`${id}-hint`}>
                 <legend>{t("ownerStaff.roleChoices")}</legend>
                 <div className="owner-staff-choice-grid">
-                  {choices.map(({ key, added }) => (
-                    <label className="owner-staff-choice" key={key}>
-                      <input
-                        type="checkbox"
-                        checked={selected.includes(key)}
-                        onChange={(event) => {
-                          const checked = event.currentTarget.checked;
-                          setSelected((current) => checked
-                            ? [...current, key]
-                            : current.filter((item) => item !== key));
-                        }}
-                      />
-                      <bdi>{added.map(({ label }) => label).join(", ")}</bdi>
-                    </label>
-                  ))}
+                  {choices.map(({ key, added }) => {
+                    const dispensing = key === "PHA_DISPENSING_LINK";
+                    return (
+                      <label className="owner-staff-choice" key={key}>
+                        <input
+                          type="checkbox"
+                          checked={selected.includes(key)}
+                          aria-labelledby={dispensing ? `${id}-dispensing-label` : undefined}
+                          aria-describedby={dispensing ? `${id}-dispensing-scope` : undefined}
+                          onChange={(event) => {
+                            const checked = event.currentTarget.checked;
+                            setSelected((current) => checked
+                              ? [...current, key]
+                              : current.filter((item) => item !== key));
+                          }}
+                        />
+                        <span>
+                          <bdi id={dispensing ? `${id}-dispensing-label` : undefined}>{added.map(({ label }) => label).join(", ")}</bdi>
+                          {dispensing && (
+                            <span className="owner-staff-choice-scope" id={`${id}-dispensing-scope`}>{t("ownerStaff.dispensingLinkScope")}</span>
+                          )}
+                        </span>
+                      </label>
+                    );
+                  })}
                 </div>
               </fieldset>
             </>
@@ -147,6 +157,7 @@ function RoleAssignment({
             <section className="owner-staff-delta" aria-labelledby={`${id}-delta`} data-testid="owner-staff-role-delta">
               <h4 ref={deltaHeading} tabIndex={-1} id={`${id}-delta`}>{t("ownerStaff.proposedAdditions")}</h4>
               <MembershipList roles={proposed} />
+              {selected.includes("PHA_DISPENSING_LINK") && <p>{t("ownerStaff.dispensingLinkScope")}</p>}
               <p>{t("ownerStaff.preserveRoles")}</p>
             </section>
           )}

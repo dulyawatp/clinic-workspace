@@ -975,9 +975,9 @@ class Gateway(OwnerAssignmentGatewayMixin):
             ):
                 return None
             installed = set()
-            names = {definition["role"] for definition in catalog.values()}
             effects = {}
-            for name in names:
+            for key, definition in catalog.items():
+                name = definition["role"]
                 if self.frappe.db.get_value("Role", name, "disabled") != 0:
                     continue
                 role_doc = self.frappe.get_doc("Role", name)
@@ -1005,13 +1005,9 @@ class Gateway(OwnerAssignmentGatewayMixin):
                     if normalized is None or normalized["parent"] != doctype:
                         return None
                     role_rows.append(normalized)
-                permissions = assignment.effective_role_definition(name, role_rows)
-                if permissions is None:
+                if not assignment.reviewed_native_permissions_match(key, role_rows):
                     continue
-                effects[name] = {
-                    "role": name, "desk_access": 0, "permlevel": 0,
-                    "permissions": permissions,
-                }
+                effects[name] = assignment.REVIEWED_CATALOG[key]
                 installed.add(name)
             resolved = assignment.resolved_catalog(catalog, installed, effects)
             return resolved if set(resolved) == set(catalog) else None
@@ -1075,9 +1071,12 @@ class Gateway(OwnerAssignmentGatewayMixin):
         elif keys in assignment.PHARMACY_SUPPLEMENT_KEY_SETS:
             workspace, role = "PHA", "Stock Manager"
             supplements = (
-                assignment.PHARMACY_MEDICATION_SUPPLEMENT_KEYS
+                assignment.PHARMACY_DISPENSING_SUPPLEMENT_KEYS
                 | assignment.DOCTOR_MEDICATION_SUPPLEMENT_KEYS
-                if keys == assignment.PHARMACY_MEDICATION_SUPPLEMENT_KEYS
+                if keys in (
+                    assignment.PHARMACY_MEDICATION_SUPPLEMENT_KEYS,
+                    assignment.PHARMACY_DISPENSING_SUPPLEMENT_KEYS,
+                )
                 else assignment.PHARMACY_ACCOUNT_READER_SUPPLEMENT_KEYS
             )
         else:
