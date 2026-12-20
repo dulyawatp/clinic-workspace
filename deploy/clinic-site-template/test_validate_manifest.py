@@ -70,6 +70,19 @@ class ManifestTests(unittest.TestCase):
         data["role_mappings"]["REC"]["assignment"] = "generic"
         self.reject(data)
 
+    def test_doctor_catalog_reads_belong_to_physician_on_deploy(self):
+        key = "required_custom_docperms"
+        self.assertEqual(self.manifest.get(key, {}).get("DOC"), {
+            "role": self.manifest["role_mappings"]["DOC"]["native_role"],
+            "doctypes": ["Medication", "Item"], "permlevel": 0, "permissions": ["read"],
+        })
+        for field, value in (("role", "Clinic Doctor Item Reader"), ("doctypes", ["Medication"]),
+                             ("permissions", ["read", "write"]), ("permlevel", 1)):
+            with self.subTest(field=field):
+                data = copy.deepcopy(self.manifest)
+                data[key]["DOC"][field] = value
+                self.reject(data)
+
     def test_pharmacy_requires_both_native_roles(self):
         primary = "Stock Manager"
         additional = "Purchase Master Manager"

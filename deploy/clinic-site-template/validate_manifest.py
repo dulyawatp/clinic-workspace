@@ -40,6 +40,10 @@ EXPECTED = {
         "MGR": {"native_role": "Purchase User", "status": "observed_uat_assumption_only"},
         "ADM": {"native_role": "Item Manager", "status": "observed_uat_assumption_only"},
     },
+    "required_custom_docperms": {
+        "DOC": {"role": "Physician", "doctypes": ["Medication", "Item"],
+                "permlevel": 0, "permissions": ["read"]},
+    },
     "supplemental_native_roles": {
         "PHA": {"role": "Clinic Pharmacy Batch Creator", "doctype": "Batch",
                 "permission": "create", "desk_access": 0, "purchasing": {

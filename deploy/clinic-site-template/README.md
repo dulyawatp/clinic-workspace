@@ -170,6 +170,22 @@ rules before applying the grant and verify the effective permissions for an
 ordinary Doctor. Record results separately; this checklist does not apply
 permissions or create clinical records.
 
+## Required for UAT and production: Physician catalog reads
+
+For each new or upgraded site, apply `manifest.json` → `required_custom_docperms.DOC`
+separately from the workspace mapping. The offline validator checks the
+manifest, not the live site. Mapping `DOC` to `Physician` alone grants no reads.
+
+1. Before rollout, back up the site and review existing rules and Physician
+   memberships. Item Read can expose non-medication items too.
+2. In Frappe Role Permission Manager, ensure `Physician` has level 0 Read on
+   both `Medication` and `Item`. Add only missing Read access. Do not add
+   Export, Share or write privileges, replace existing rules, or change users.
+3. Verify the effective permissions using an ordinary Physician without
+   supplemental Reader roles. Confirm a synthetic medication and linked item
+   can be selected in Clinic UI. Compare other permissions with the pre-deploy
+   snapshot and record the result for each site before sign-off.
+
 ## Doctor review of Pharmacy recipients (read only)
 
 `clinic_ui_dispensing_pharmacy_groups` is an optional site configuration
@@ -467,7 +483,8 @@ above. It adds ten independent level-zero roles without Desk access. Use
 one key, and `apply=True` only to provision its role and permission. Verify
 the existing effective permissions before and after each overlay. Provisioning
 does not assign a user. Select only the required additions in the Owner editor.
-Doctor supplements are for an existing Physician, not generic Doctor creation.
+The two optional Doctor Reader roles remain for compatibility. Do not assign
+them per user to satisfy the required Physician catalog reads above.
 These native grants are not limited to synthetic items. They do not authorize
 Pharmacy to read encounters or fulfill prescriptions.
 
