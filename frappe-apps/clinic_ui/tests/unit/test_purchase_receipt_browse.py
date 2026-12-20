@@ -526,6 +526,27 @@ class PurchaseReceiptBrowseTest(unittest.TestCase):
         self.assertIsNone(masked["review"])
         self.assert_no_writes()
 
+    def test_detail_offers_review_for_ordinary_native_buying_default(self):
+        self.native.set_buying_default("Clinic Buying")
+        self.docs["PR-1"].data.update(buying_price_list="Clinic Buying", price_list_currency="THB",
+                                      plc_conversion_rate=1)
+        detail = self.detail("PR-1")
+        self.assertEqual(detail["review_state"], "available")
+        self.assertIsInstance(detail["review"], dict)
+        self.assertTrue(detail["review"]["can_submit"])
+        self.assertEqual(detail["review"]["rate"], 12.5)
+        self.assertNotIn("buying_price_list", detail["review"])
+        self.assert_no_writes()
+
+    def test_detail_reports_nondefault_buying_list_as_unsupported(self):
+        self.native.set_buying_default("Clinic Buying")
+        self.docs["PR-1"].data.update(buying_price_list="Other Buying", price_list_currency="THB",
+                                      plc_conversion_rate=1)
+        detail = self.detail("PR-1")
+        self.assertEqual(detail["summary"]["name"], "PR-1")
+        self.assertEqual((detail["review_state"], detail["review"]), ("unsupported", None))
+        self.assert_no_writes()
+
     def test_delivery_conflict_preserves_selected_summary_and_blocks_submit(self):
         initial = self.detail("PR-1")["review"]
         self.assertTrue(initial["can_submit"])

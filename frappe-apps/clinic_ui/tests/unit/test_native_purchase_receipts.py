@@ -56,10 +56,22 @@ class PurchaseReceiptTest(unittest.TestCase):
         self.frappe.get_meta.return_value.get_field.return_value = Row(permlevel=0)
         self.auto_price = False
         self.batch_setting = 1
+        self.buying_default = None
+        self.actor_default = None
+        self.static_default = None
+        self.price_lists = {}
+        self.frappe.get_attr.side_effect = {
+            "frappe.model.create_new.make_new_doc": lambda doctype: Row(
+                buying_price_list=self.actor_default or self.static_default,
+            ),
+            "frappe.model.create_new.get_user_default_value": lambda *args: self.actor_default,
+        }.__getitem__
+        self.frappe.permissions.filter_allowed_docs_for_doctype.return_value = ([], None)
         self.frappe.db.get_single_value.side_effect = lambda doctype, field, cache: (
             self.auto_price if (doctype, field) == ("Stock Settings", "auto_insert_price_list_rate_if_missing")
             else self.batch_setting if (doctype, field) == (
-                "Stock Settings", "enable_serial_and_batch_no_for_item")
+                 "Stock Settings", "enable_serial_and_batch_no_for_item")
+            else self.buying_default if (doctype, field) == ("Buying Settings", "buying_price_list")
             else None
         )
         self.frappe.utils.nowdate.return_value = "2026-11-30"
@@ -108,6 +120,8 @@ class PurchaseReceiptTest(unittest.TestCase):
             return filters
         if doctype == "Purchase Taxes and Charges Template":
             return self.default_tax
+        if doctype == "Price List":
+            return self.price_lists.get(filters)
         raise AssertionError(doctype)
 
     def get_values(self, doctype, filters, *fields, **kwargs):
@@ -150,7 +164,10 @@ class PurchaseReceiptTest(unittest.TestCase):
         doc = Mock(data=row)
         doc.get.side_effect = row.get
         doc.precision.return_value = 6
-        doc.meta.get_field.return_value = Row(permlevel=0)
+        doc.meta.get_field.side_effect = lambda field: (
+            Row(permlevel=0, fieldname=field, fieldtype="Link", options="Price List", parent="Purchase Receipt")
+            if field == "buying_price_list" else Row(permlevel=0)
+        )
         doc.meta.get_masked_fields.return_value = []
         doc.get_permlevel_access.return_value = [0]
         doc.insert.side_effect = lambda: self.events.append(("insert",))
@@ -553,3 +570,106 @@ class PurchaseReceiptTest(unittest.TestCase):
         with self.assertRaises(Invalid):
             self.api.create_draft(self.gateway, PAYLOAD, "token")
         self.frappe.db.commit.assert_not_called()
+
+    def set_buying_default(self, name):
+        self.buying_default = self.actor_default = name
+        self.price_lists[name] = Row(enabled=1, buying=1, currency="THB")
+
+    def test_native_buying_default_can_create_review_and_submit(self):
+        self.set_buying_default("Clinic Buying")
+        self.doc.insert.side_effect = lambda: self.doc.data.update(
+            buying_price_list="Clinic Buying", price_list_currency="THB", plc_conversion_rate=1,
+        )
+        draft = self.api.create_draft(self.gateway, PAYLOAD, "token")
+        self.assertEqual((draft["docstatus"], draft["rate"], draft["grand_total"]), (0, 12.5, 25))
+        self.assertFalse({"buying_price_list", "price_list_currency", "plc_conversion_rate"} & draft.keys())
+        self.assertNotIn("buying_price_list", next(event[1] for event in self.events if event[0] == "new"))
+        self.assertEqual(self.doc.data.buying_price_list, "Clinic Buying")
+        self.matching = ["PR-1"]
+        self.assertEqual(self.api.status(self.gateway, {"name": "PR-1"}, "token"), draft)
+        posted = self.api.submit_receipt(
+            self.gateway, {"name": "PR-1", "version": draft["version"]}, "token",
+        )
+        self.assertEqual((posted["docstatus"], posted["rate"], posted["grand_total"]), (1, 12.5, 25))
+        self.doc.submit.assert_called_once_with()
+
+    def test_buying_default_must_match_settings_actor_and_same_currency_active_buying_list(self):
+        for source, field, value in (
+            ("settings", "buying_default", "Other"),
+            ("settings", "actor_default", "Other"),
+            ("settings", "actor_default", None),
+            ("lists", "Clinic Buying", None),
+            ("list", "enabled", 0),
+            ("list", "buying", 0),
+            ("list", "currency", "USD"),
+            ("doc", "price_list_currency", "USD"),
+            ("doc", "plc_conversion_rate", 2),
+            ("doc", "plc_conversion_rate", None),
+            ("doc", "taxes", [Row(tax_amount=1)]),
+            ("line", "discount_percentage", 10),
+            ("line", "net_rate", 13),
+        ):
+            with self.subTest(source=source, field=field, value=value):
+                self.set_buying_default("Clinic Buying")
+                self.doc = self.make_doc()
+                self.doc.data.update(buying_price_list="Clinic Buying", price_list_currency="THB",
+                                     plc_conversion_rate=1)
+                if source == "settings":
+                    setattr(self, field, value)
+                else:
+                    {"lists": self.price_lists, "list": self.price_lists["Clinic Buying"],
+                     "doc": self.doc.data, "line": self.doc.data["items"][0]}[source][field] = value
+                with self.assertRaises(Invalid):
+                    self.api.status(self.gateway, {"name": "PR-1"}, "token")
+
+    def test_empty_buying_list_keeps_previous_review_version(self):
+        review = self.api.status(self.gateway, {"name": "PR-1"}, "token")
+        self.assertEqual(review["version"], "a0acd416e167ead093806cab9668099f3478ae16f4435fd5d123f55e2f1a8b1e")
+
+    def test_static_field_default_is_not_a_native_actor_default(self):
+        self.set_buying_default("Clinic Buying")
+        self.static_default, self.actor_default = self.buying_default, None
+        self.doc.data.update(buying_price_list="Clinic Buying", price_list_currency="THB",
+                             plc_conversion_rate=1)
+        with self.assertRaises(Invalid):
+            self.api.status(self.gateway, {"name": "PR-1"}, "token")
+
+    def test_buying_default_switch_invalidates_version_without_receipt_timestamp_change(self):
+        self.set_buying_default("Clinic Buying")
+        self.doc.data.update(buying_price_list="Clinic Buying", price_list_currency="THB",
+                             plc_conversion_rate=1)
+        review = self.api.status(self.gateway, {"name": "PR-1"}, "token")
+        self.set_buying_default("Other Buying")
+        self.doc.data.buying_price_list = "Other Buying"
+        self.assertEqual(
+            self.api.submit_receipt(self.gateway, {"name": "PR-1", "version": review["version"]}, "token"),
+            {"code": "STALE_VERSION"},
+        )
+        self.doc.submit.assert_not_called()
+
+    def test_buying_list_switch_during_native_submit_raises_into_framework_rollback(self):
+        for before, after in ((None, "Clinic Buying"), ("Clinic Buying", None),
+                              ("Clinic Buying", "Other Buying")):
+            with self.subTest(before=before, after=after):
+                self.doc = self.make_doc()
+                self.matching = ["PR-1"]
+
+                def set_header(name):
+                    if name:
+                        self.set_buying_default(name)
+                    self.doc.data.update(buying_price_list=name, price_list_currency="THB",
+                                         plc_conversion_rate=1)
+
+                set_header(before)
+                review = self.api.status(self.gateway, {"name": "PR-1"}, "token")
+                native_post = self.doc.submit.side_effect
+
+                def post():
+                    native_post()
+                    set_header(after)
+
+                self.doc.submit.side_effect = post
+                with self.assertRaises(Invalid):
+                    self.api.submit_receipt(self.gateway, {"name": "PR-1", "version": review["version"]}, "token")
+                self.doc.submit.assert_called_once_with()
+                self.frappe.db.commit.assert_not_called()

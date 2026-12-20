@@ -348,14 +348,42 @@ def _require_visible_review(gateway, doc):
             gateway.deny()
 
 
-def _review_fields(gateway, doc, *, invalid=_invalid):
+def _buying_price_list_facts(frappe, doc, *, invalid):
+    price_list = doc.get("buying_price_list")
+    if not price_list:
+        return None
+    currency = doc.get("currency")
+    if (not _text(price_list) or doc.get("price_list_currency") != currency
+            or doc.get("plc_conversion_rate") != 1
+            or currency != _company_currency(frappe, doc.get("company"))
+            or price_list != frappe.db.get_single_value("Buying Settings", "buying_price_list", cache=False)):
+        invalid(frappe)
+    # Match the native actor resolution, not a static fallback or cached new-doc template.
+    df = doc.meta.get_field("buying_price_list")
+    if not df or df.fieldtype != "Link" or df.options != "Price List":
+        invalid(frappe)
+    permissions = frappe.permissions.get_user_permissions(frappe.session.user).get(df.options, [])
+    allowed, default_doc = frappe.permissions.filter_allowed_docs_for_doctype(
+        permissions, df.parent, with_default_doc=True,
+    )
+    get_user_default = frappe.get_attr("frappe.model.create_new.get_user_default_value")
+    if price_list != get_user_default(df, frappe.defaults.get_defaults(), permissions, allowed, default_doc):
+        invalid(frappe)
+    details = frappe.db.get_value("Price List", price_list, ["enabled", "buying", "currency"], as_dict=True)
+    if (not details or details.get("enabled") != 1 or details.get("buying") != 1
+            or details.get("currency") != currency):
+        invalid(frappe)
+    return price_list, currency, 1
+
+
+def _review_fields_with_price_list(gateway, doc, *, invalid=_invalid):
     frappe = gateway.frappe
     _require_visible_review(gateway, doc)
     items = doc.get("items")
     if (doc.get("docstatus") not in (0, 1) or len(items or ()) != 1
             or not all(_text(doc.get(field)) for field in DELIVERY_KEY)
             or not _currency(doc.get("currency")) or doc.get("conversion_rate") != 1
-            or any(doc.get(field) for field in HEADER_EXCLUDED)):
+            or any(doc.get(field) for field in HEADER_EXCLUDED if field != "buying_price_list")):
         invalid(frappe)
     line = items[0]
     if (not all(_text(line.get(field)) for field in ("item_code", "stock_uom", "warehouse"))
@@ -380,6 +408,7 @@ def _review_fields(gateway, doc, *, invalid=_invalid):
 
     _require_choice(gateway, "Company", doc.get("company"))
     _require_choice(gateway, "Warehouse", line.get("warehouse"), company=doc.get("company"))
+    price_list_facts = _buying_price_list_facts(frappe, doc, invalid=invalid)
     result = {field: doc.get(field) for field in (*DELIVERY_KEY, "currency")}
     result.update({field: line.get(field) for field in REVIEW_LINE})
     result.update(name=doc.get("name"), qty=float(qty), rate=float(rate),
@@ -387,9 +416,10 @@ def _review_fields(gateway, doc, *, invalid=_invalid):
     posting_date = str(doc.get("posting_date") or "")
     if not _text(result["name"]) or not doc.get("modified") or not posting_date:
         invalid(frappe)
-    version = hashlib.sha256(json.dumps(
-        [str(doc.get("modified")), posting_date, result], sort_keys=True, separators=(",", ":"),
-    ).encode()).hexdigest()
+    version_fields = [str(doc.get("modified")), posting_date, result]
+    if price_list_facts is not None:
+        version_fields.append(price_list_facts)
+    version = hashlib.sha256(json.dumps(version_fields, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     result.update(
         version=version,
         docstatus=int(doc.get("docstatus")),
@@ -400,13 +430,23 @@ def _review_fields(gateway, doc, *, invalid=_invalid):
             )
         ),
     )
+    return result, price_list_facts
+
+
+def _review_fields(gateway, doc, *, invalid=_invalid):
+    result, _ = _review_fields_with_price_list(gateway, doc, invalid=invalid)
     return result
 
 
-def _review(gateway, doc):
-    result = _review_fields(gateway, doc)
+def _review_with_price_list(gateway, doc):
+    result, price_list_facts = _review_fields_with_price_list(gateway, doc)
     if result["docstatus"] == 1:
         _check_ledger(gateway.frappe, doc, posted=True)
+    return result, price_list_facts
+
+
+def _review(gateway, doc):
+    result, _ = _review_with_price_list(gateway, doc)
     return result
 
 
@@ -517,7 +557,7 @@ def submit_receipt(gateway, payload, csrf_token):
         _require_choice(gateway, "Supplier", key["supplier"])
         _lock_supplier(gateway, key["supplier"])
     doc = _named(gateway, payload["name"], lock=True)
-    reviewed = _review(gateway, doc)
+    reviewed, price_list_facts = _review_with_price_list(gateway, doc)
     if reviewed["docstatus"] == 1:
         return reviewed
     if not _delivery_scope(frappe):
@@ -536,10 +576,12 @@ def submit_receipt(gateway, payload, csrf_token):
     _check_ledger(frappe, doc, posted=False)
     native.post_receipt(doc)
     doc = _named(gateway, reviewed["name"], lock=True)
-    result = _review(gateway, doc)
-    if (result["docstatus"] != 1 or str(doc.get("posting_date")) != posting_date or any(
-        result[field] != reviewed[field] for field in result.keys() - {"version", "docstatus", "can_submit"}
-    )):
+    result, posted_price_list_facts = _review_with_price_list(gateway, doc)
+    if (result["docstatus"] != 1 or str(doc.get("posting_date")) != posting_date
+            or posted_price_list_facts != price_list_facts or any(
+                result[field] != reviewed[field]
+                for field in result.keys() - {"version", "docstatus", "can_submit"}
+            )):
         _invalid(frappe)
     # Exceptions after insert/submit must escape: Frappe owns commit/rollback.
     return result
