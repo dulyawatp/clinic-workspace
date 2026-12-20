@@ -4,7 +4,8 @@ Task 1 of [the plan](2026-12-20-outpatient-dispensing.md). **Blocked before
 queue implementation.** Read-only observations on the existing 18093 site,
 Clinic `8ab67bb`, Frappe 16.54.0, ERPNext 16.52.1, Marley 16.6.1.
 Supported below means a field or controller path exists, not that a posting
-has succeeded. No grant, field, share, transaction or test visit was created.
+has succeeded. The subsequent approved metadata change is recorded separately
+below. No grant, share, business transaction or test visit was created.
 
 ## Doctor → Pharmacy
 
@@ -50,21 +51,41 @@ has succeeded. No grant, field, share, transaction or test visit was created.
 
 ## Delivery identity and recovery
 
-- **Blocked:** No Link to Medication Request or Dynamic Link on Delivery
+- **Initial state:** No Link to Medication Request or Dynamic Link on Delivery
   Note Item. `dn_detail` is not a request ID. The request's reason link and
   amendment chain do not represent fulfillment. Two orders for the same
-  item are indistinguishable by SKU. A separately approved
-  `Delivery Note Item.custom_medication_request` Link would supply identity
+  item are indistinguishable by SKU. The separately approved
+  `Delivery Note Item.custom_medication_request` Link supplies a place for identity
   only. Check link search, direct reads, exports, print formats and returned
   rows. Do not enable blanket request access to make a Link selectable.
   A Link neither serializes simultaneous writers nor proves physical receipt.
-  **Approval requested for a separate UAT metadata change only:** add that
-  optional Link without grants or backfill. Delivery Note readers may see
+  **Approved and installed on UAT only (20 December 2026):** added that
+  optional Link without grants or backfill. If enabled, Delivery Note readers may see
   the request ID on rows even without request read permission. Pharmacy must
   be able to persist the authorized reference; Cashier needs to map only the
   relevant delivery. Whether field permissions can hide IDs from unrelated
   readers while preserving mapping is unresolved. Approval does not permit
   automatic sharing, broader search access or live fulfillment.
+
+### Metadata installation readback
+
+After a five-archive cold backup and checksum verification, one native Custom
+Field insert added `Delivery Note Item.custom_medication_request` on 18093.
+Fresh metadata and the nullable database column agreed. The optional Link
+has no default or fetch source. It is hidden, excluded from print and report
+views by field flags, and marked no-copy. Native permission level 2 had no
+Delivery Note grants before or after installation. Existing Custom Fields,
+roles, permissions, memberships, user restrictions and shares compared equal
+by digest. No Delivery Note, Delivery Note Item or Medication Request existed.
+
+With Delivery Note as parent, native permitted-field checks excluded the Link
+for both read and write for the Pharmacy, Cashier and Doctor test users.
+Pharmacy retained read/write on `item_code` as a positive control. This is
+metadata evidence, not a browser, export, print or direct record test. **The
+field is inactive for staff**; no permission or workflow change is implied.
+Do not repeat the insert. Operator readback: `bash "$d/dispense-field.sh" after`.
+
+### Recovery and assignment
 - **Blocked:** Frappe `desk/form/assign_to.py:106–118` can share the full
   referenced document when assigning it. `desk/doctype/todo/todo.py:149–172`
   has user/role-dependent visibility; general ToDo access is not a shared
