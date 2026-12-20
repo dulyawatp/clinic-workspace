@@ -65,7 +65,13 @@ profile disclosure or broaden those rights for discovery.
 
 ### Task 2b: Doctor release and Pharmacy read-only queue
 
-**Files:** Integrate at `$C/runtime/doctor_billing_handoff_source.py:publish_shared_completed_encounter` after verifying submitted orders from `$C/runtime/production_linked_issue.py`; create `$C/runtime/dispensing.py`, `$C/endpoints/dispensing.py`, `$C/api/dispensing.py`, `$T/test_dispensing.py`; update `$T/test_whitelist_surface.py`.
+**Files:** Use `$C/runtime/dispensing.py`, `$C/endpoints/dispensing.py`, `$C/api/dispensing.py`, `$T/test_dispensing.py` and `$T/test_whitelist_surface.py`. Doctor confirmation is separate from billing publication and Encounter submission.
+
+**Decision B:** Follow [native sharing with manual reconciliation](../specs/2026-12-20-dispensing-docshare-design.md). No database or Core change.
+
+- [ ] Extend `$T/test_dispensing_history.py::test_duplicate_actor_share_is_unavailable` to cover identical read-only rows and stronger rows in either order. Assert no row is changed. Run `python3 -m pytest -q "$T/test_dispensing_history.py"`; expect all green with the existing exact-one rule.
+- [ ] In `$T/test_dispensing.py`, exercise prior grants visible only in the snapshot, only in current reads, and in both. Assert zero native adds for each conflict, including a conflict on the last recipient. Check all recipients before the first write.
+- [ ] Verify native confirmation once, then fresh readback independently of the writer. Exercise later competing inserts and lost responses; report manual review without automatic replay or cleanup. Verify no duplicate dispensing action is derived from multiple grants.
 
 **Interfaces:** `dispensing.queue(gateway) -> list[dict]` returns authorized released orders only. `dispensing.review(gateway, request: str) -> dict` resolves current order version, recipient verification details, instructions, item, quantity, unit and company. Actual native actor only.
 

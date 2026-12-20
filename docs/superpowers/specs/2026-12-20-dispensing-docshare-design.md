@@ -33,6 +33,26 @@ it does not authorize live sharing, role changes or stock movement.
   or independently owned one. Establish durable attribution before automating
   Cashier cleanup. Removing a share cannot revoke other rights.
 
+## Decision B — native sharing with manual reconciliation
+
+Keep native DocShare unchanged. The operator accepts that an independent
+native writer can insert another row for the same request and recipient
+after Clinic checks it. Do not add a unique index, change isolation, patch
+Core or install a new permission layer. Clinic must still preserve existing
+grants, including stronger grants, and must not retry an uncertain write.
+
+Check the exact request and named recipients again in a fresh read. If a
+recipient has multiple rows, even identical read-only rows, report the
+conflict for manual review. Do not pick a row, merge rights, resend, delete,
+or revoke. An authorized operator compares the native rows, owners, times,
+permissions and Shared comments with the reviewed recipients. Record the
+outcome and recheck actual access before resuming. A manual review does not
+itself authorize changes to existing grants.
+
+This exception covers duplicate **share rows only**. It never authorizes
+duplicate handover, inventory movement, invoice or payment. A share alone
+does not prove release or pending work.
+
 ## Disclosure and proof required
 
 DocShare limits records, not fields. Medication Request includes level-zero
@@ -44,10 +64,10 @@ export, direct reads, retained Pharmacy access after completion and a fresh
 session after any authorized Cashier revocation. Stop on excessive
 exposure. Do not test with real patient data.
 
-On 18093, sharing is enabled. Doctor has Medication Request read/share and
-Pharmacy has Delivery Note read/share at DocType level. Neither document
-type has a record or share yet, so actor-specific record rights and revocation
-remain unproven. `frappe/share.py` checks the actor, can update an existing
+At the initial 18093 baseline, sharing was enabled. Doctor had Medication Request read/share and
+Pharmacy had Delivery Note read/share at DocType level. The later synthetic
+order confirmed Doctor record-level Read and Share, not Pharmacy access
+or revocation. `frappe/share.py` checks the actor, can update an existing
 share and may follow the document even with notifications off.
 
 Sharing does not unlock `custom_medication_request` at level 2. Keep it

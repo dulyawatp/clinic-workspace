@@ -167,11 +167,13 @@ Test two separate properties before activation:
    row still visible in the writer's earlier snapshot after deletion or
    reassignment. Check both views and prove the native insert branch
    without altering any existing recipient's rights.
-2. **A competing writer cannot leave duplicate grants.** Even if a range
+2. **Detect conflicts and reconcile manually (decision B).** Even if a range
    lock delays another insert, a native writer that already decided to
    insert may resume after commit with a different row name. Check both
    arrival orders and fresh readback after both transactions finish.
-   Do not retry, deduplicate or revoke on an ambiguous outcome.
+   Do not retry, deduplicate or revoke on an ambiguous outcome. Global
+   uniqueness is not required or promised. Verify that identical and
+   conflicting duplicates never count as a single confirmed grant.
 
 ## Submitted synthetic order and release preflight (18093, a77478a)
 
@@ -199,7 +201,8 @@ adds a Shared comment even with `notify=0`. Check comments separately from
 email, notifications and followers. Only `name` was unique on `tabDocShare`;
 no existing duplicate named groups were observed. This is a snapshot, not
 a cross-writer guarantee. Neither a competing share nor a release write was
-run. Keep confirmation unavailable until the two properties above are proven.
+run. Keep confirmation unavailable until preservation and handling of
+observed conflicts are proven, not pending a database uniqueness change.
 
 ## Pharmacy history: document versus field access
 
