@@ -22,6 +22,15 @@ const reviewResponse = z.object({
     recipients: z.array(displayText).min(1).refine((names) => new Set(names).size === names.length),
   }),
 });
+type ReleaseEvidence = Omit<z.infer<typeof reviewResponse>["message"], "state">;
+const releaseResponse = z.object({
+  message: z.strictObject({
+    state: z.enum(["submitted", "access_present", "manual_review"]),
+    appointment_number: identifier,
+    request: identifier,
+    version: displayText,
+  }),
+});
 
 export async function reviewDispensingRelease(
   appointmentNumber: string,
@@ -43,6 +52,40 @@ export async function reviewDispensingRelease(
 
     const { message } = reviewResponse.parse(await response.json());
     if (signal.aborted || message.appointment_number !== appointmentNumber || message.request !== requestName) {
+      return { state: "unavailable" };
+    }
+    return message;
+  } catch {
+    return { state: "unavailable" };
+  }
+}
+
+export function confirmDispensingRelease(evidence: ReleaseEvidence, signal: AbortSignal) {
+  return postReleaseEvidence("confirm_release", evidence, signal);
+}
+
+export function checkDispensingRelease(evidence: ReleaseEvidence, signal: AbortSignal) {
+  return postReleaseEvidence("release_status", evidence, signal);
+}
+
+async function postReleaseEvidence(
+  method: "confirm_release" | "release_status",
+  { appointment_number, request, version, medication, item_code, recipients }: ReleaseEvidence,
+  signal: AbortSignal,
+): Promise<z.infer<typeof releaseResponse>["message"] | { state: "unavailable" }> {
+  try {
+    const csrf = nativeCsrfToken();
+    if (signal.aborted || !csrf) return { state: "unavailable" };
+    const response = await frappeRequest(`clinic_ui.api.dispensing.${method}`, {
+      method: "POST",
+      signal,
+      headers: { "content-type": "application/json", [FRAPPE_CSRF_HEADER]: csrf },
+      body: JSON.stringify({ appointment_number, request, version, medication, item_code, recipients }),
+    });
+    if (!response.ok || signal.aborted) return { state: "unavailable" };
+    const { message } = releaseResponse.parse(await response.json());
+    if (signal.aborted || (method === "confirm_release") !== (message.state === "submitted") ||
+        message.appointment_number !== appointment_number || message.request !== request || message.version !== version) {
       return { state: "unavailable" };
     }
     return message;

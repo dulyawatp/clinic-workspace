@@ -1,8 +1,10 @@
-"""Read-only Doctor preview of an outpatient dispensing release candidate."""
+"""Doctor preview, confirmation and separate readback for dispensing."""
+
+import json
 
 import frappe
 
-from clinic_ui.api.patients import _body, _csrf_token
+from clinic_ui.api.patients import _body, _csrf_token, _registration_header_csrf
 from clinic_ui.endpoints import dispensing
 from clinic_ui.runtime.frappe_gateway import Gateway
 
@@ -10,3 +12,34 @@ from clinic_ui.runtime.frappe_gateway import Gateway
 @frappe.whitelist(methods=["POST"])
 def review_release(**form):
     return dispensing.review_release(Gateway(), _body(form), _csrf_token(form))
+
+
+def _unique_object(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError()
+    return result
+
+
+def _release_json_body(form):
+    try:
+        request = frappe.request
+        if request.method == "POST" and request.is_json and not request.args and not request.form:
+            body = json.loads(request.get_data(), object_pairs_hook=_unique_object)
+            # Native RPC dispatch can inject cmd; it is never client evidence.
+            dispatched = {key: value for key, value in form.items() if key != "cmd"}
+            if isinstance(body, dict) and body == dispatched:
+                return body
+    except Exception:
+        pass
+    return None
+
+
+@frappe.whitelist(methods=["POST"])
+def confirm_release(**form):
+    return dispensing.confirm_release(Gateway(), _release_json_body(form), _registration_header_csrf())
+
+
+@frappe.whitelist(methods=["POST"])
+def release_status(**form):
+    return dispensing.release_status(Gateway(), _release_json_body(form), _registration_header_csrf())

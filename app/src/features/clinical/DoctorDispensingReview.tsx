@@ -1,13 +1,32 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Button, Card } from "../../design/components";
-import { reviewDispensingRelease } from "../../transport/native/dispensing";
+import { checkDispensingRelease, confirmDispensingRelease, reviewDispensingRelease } from "../../transport/native/dispensing";
 import type { LinkedMedications } from "../../transport/native/linked-encounter";
 import "./doctor-dispensing-review.css";
 
 type ReviewRow = { id: string; medication_request: string; medication: string; drug_code: string };
 type Ready = Extract<Awaited<ReturnType<typeof reviewDispensingRelease>>, { state: "ready" }>;
 type Preview = { state: "loading" | "unavailable" } | Ready;
+type ReleaseState = "submitting" | "submitted" | "uncertain" | "checking" | "accessPresent" | "manualReview";
+
+// Same-tab marker, not authorization. Match the linked visit pattern, with
+// no stored identifiers, version, recipients, or clinical data.
+function pendingKey(appointmentNumber: string, request: string) {
+  const id = JSON.stringify([appointmentNumber, request]);
+  let fingerprint = 0xcbf29ce484222325n;
+  for (let i = 0; i < id.length; i++) {
+    fingerprint = BigInt.asUintN(64, (fingerprint ^ BigInt(id.charCodeAt(i))) * 0x100000001b3n);
+  }
+  return `clinic.dispensing.pending.${fingerprint.toString(16)}`;
+}
+
+const unsavedMarkers = new Set<string>();
+
+function isStatusOnly(key: string) {
+  try { return unsavedMarkers.has(key) || sessionStorage.getItem(key) !== null; }
+  catch { return true; }
+}
 
 export function DoctorDispensingReview({ appointmentNumber, visitScope, medications }: {
   appointmentNumber: string;
@@ -27,14 +46,14 @@ export function DoctorDispensingReview({ appointmentNumber, visitScope, medicati
 
 function ReviewList({ appointmentNumber, rows }: { appointmentNumber: string; rows: ReviewRow[] }) {
   const { t } = useTranslation();
-  const [selected, setSelected] = useState<{ id: string; preview: Preview } | null>(null);
+  const [selected, setSelected] = useState<{ id: string; preview: Preview; release?: ReleaseState } | null>(null);
   const active = useRef<AbortController | null>(null);
   const previewId = useId();
   useEffect(() => () => active.current?.abort(), []);
 
   async function toggle(row: ReviewRow) {
     active.current?.abort();
-    if (selected?.id === row.id && selected.preview.state !== "unavailable") {
+    if (selected?.id === row.id) {
       active.current = null;
       setSelected(null);
       return;
@@ -53,21 +72,66 @@ function ReviewList({ appointmentNumber, rows }: { appointmentNumber: string; ro
       });
     } catch {
       if (!controller.signal.aborted) setSelected({ id: row.id, preview: { state: "unavailable" } });
+    } finally {
+      if (active.current === controller) active.current = null;
+    }
+  }
+
+  async function actOnRelease(kind: "confirm" | "check", row: ReviewRow) {
+    if (active.current || selected?.id !== row.id || selected.preview.state !== "ready") return;
+    if (selected.release === "accessPresent" || selected.release === "manualReview") return;
+    const preview = selected.preview;
+    const key = pendingKey(appointmentNumber, row.medication_request);
+    if (kind === "confirm" && (selected.release || isStatusOnly(key))) return;
+    const controller = new AbortController();
+    active.current = controller;
+    try {
+      try { sessionStorage.setItem(key, "pending"); }
+      catch {
+        unsavedMarkers.add(key);
+        if (kind === "confirm") {
+          setSelected({ id: row.id, preview, release: "uncertain" });
+          return;
+        }
+        // Readback remains available even when storage is blocked or full.
+      }
+      setSelected({ id: row.id, preview, release: kind === "confirm" ? "submitting" : "checking" });
+      const { appointment_number, request, version, medication, item_code, recipients } = preview;
+      const send = kind === "confirm" ? confirmDispensingRelease : checkDispensingRelease;
+      const result = await send({ appointment_number, request, version, medication, item_code, recipients }, controller.signal);
+      if (controller.signal.aborted) return;
+      const matches = result.state !== "unavailable" && result.appointment_number === appointment_number &&
+        result.request === request && result.version === version;
+      const release = kind === "confirm" ? (matches && result.state === "submitted" ? "submitted" : "uncertain")
+        : (matches && result.state === "access_present" ? "accessPresent" : "manualReview");
+      setSelected({ id: row.id, preview, release });
+    } catch {
+      if (!controller.signal.aborted) {
+        setSelected({ id: row.id, preview, release: kind === "confirm" ? "uncertain" : "manualReview" });
+      }
+    } finally {
+      if (active.current === controller) active.current = null;
     }
   }
 
   return <Card className="doctor-dispensing-review" title={t("dispensingReview.title")} hint={t("dispensingReview.only")}>
+    <p className="doctor-dispensing-review__recovery">{t("dispensingReview.recovery")}</p>
     <ul className="doctor-dispensing-review__orders" role="list">
       {rows.map((row) => {
-        const preview = selected?.id === row.id ? selected.preview : null;
-        const hide = preview !== null && preview.state !== "unavailable";
+        const opened = selected?.id === row.id ? selected : null;
+        const preview = opened?.preview;
+        const release = opened?.release;
+        const hide = opened !== null;
+        const statusOnly = preview?.state === "ready" && isStatusOnly(pendingKey(appointmentNumber, row.medication_request));
+        const busy = release === "submitting" || release === "checking";
+        const checked = release === "accessPresent" || release === "manualReview";
         return <li key={row.id}>
           <div className="doctor-dispensing-review__row">
             <div>
               <strong><bdi>{row.medication}</bdi></strong>
               <p className="pc-note"><bdi>{row.medication_request} · {row.drug_code}</bdi></p>
             </div>
-            <Button variant="secondary" aria-expanded={preview !== null} aria-controls={preview ? previewId : undefined}
+            <Button variant="secondary" aria-expanded={hide} aria-controls={preview ? previewId : undefined}
               aria-label={t(hide ? "dispensingReview.hideForRequest" : "dispensingReview.reviewForRequest",
                 { request: row.medication_request })}
               onClick={() => void toggle(row)}>
@@ -75,11 +139,18 @@ function ReviewList({ appointmentNumber, rows }: { appointmentNumber: string; ro
             </Button>
           </div>
           {preview && <div className="doctor-dispensing-review__preview" id={previewId}>
-            <p role="status" className="pc-note">
-              {t(preview.state === "loading" ? "dispensingReview.loading"
-                : preview.state === "unavailable" ? "dispensingReview.unavailable" : "dispensingReview.ready")}
-            </p>
             {preview.state === "ready" && <Disclosure preview={preview} />}
+            <p role="status" className="pc-note">
+              {t(`dispensingReview.${release ?? (preview.state === "ready" && statusOnly ? "statusOnly" : preview.state)}`)}
+            </p>
+            {preview.state === "ready" && !checked && <div className="doctor-dispensing-review__actions">
+              {!release && !statusOnly && <Button variant="primary" onClick={() => void actOnRelease("confirm", row)}>
+                {t("dispensingReview.confirm")}
+              </Button>}
+              <Button variant="secondary" disabled={busy} onClick={() => void actOnRelease("check", row)}>
+                {t("dispensingReview.check")}
+              </Button>
+            </div>}
           </div>}
         </li>;
       })}

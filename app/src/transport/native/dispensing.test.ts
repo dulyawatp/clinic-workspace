@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { reviewDispensingRelease } from "./dispensing";
+import { checkDispensingRelease, confirmDispensingRelease, reviewDispensingRelease } from "./dispensing";
 import { setClinicRequestContext } from "./frappe";
 import { nativeCsrfToken } from "./session";
 
@@ -15,6 +15,71 @@ const ready = {
   recipients: ["pharmacy-a@example.test", "pharmacy-b@example.test"],
 };
 const unavailable = { state: "unavailable" };
+const evidence = {
+  appointment_number: ready.appointment_number, request: ready.request, version: ready.version,
+  medication: ready.medication, item_code: ready.item_code, recipients: ready.recipients,
+};
+const identity = { appointment_number: ready.appointment_number, request: ready.request, version: ready.version };
+
+describe("dispensing confirmation and readback", () => {
+  it.each([
+    ["confirm_release", confirmDispensingRelease, "submitted"],
+    ["release_status", checkDispensingRelease, "access_present"],
+    ["release_status", checkDispensingRelease, "manual_review"],
+  ] as const)("posts exact ordered evidence once to %s (%s)", async (method, send, state) => {
+    setClinicRequestContext({ workspace: "DOC", sessionEpoch: "epoch" });
+    const signal = new AbortController().signal;
+    const message = { ...identity, state };
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ message }));
+    await expect(send(evidence, signal)).resolves.toEqual(message);
+    expect(fetchMock).toHaveBeenCalledExactlyOnceWith(`/api/method/clinic_ui.api.dispensing.${method}`,
+      expect.objectContaining({
+        method: "POST", signal, cache: "no-store", credentials: "same-origin",
+        body: JSON.stringify(evidence),
+        headers: expect.objectContaining({
+          "X-Frappe-CSRF-Token": "csrf", "X-Clinic-Workspace": "DOC", "X-Clinic-Session-Epoch": "epoch",
+        }),
+      }));
+  });
+
+  it.each([
+    { state: "access_present" },
+    { appointment_number: "OTHER" },
+    { request: "OTHER" },
+    { version: "other" },
+    { patient: "DEMO" },
+  ])("rejects a malformed or mismatched acknowledgement: %j", async (overrides) => {
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      Response.json({ message: { ...identity, state: "submitted", ...overrides } }),
+    );
+    await expect(confirmDispensingRelease(evidence, new AbortController().signal)).resolves.toEqual(unavailable);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not retry a lost confirmation or accept a check from a stale session", async () => {
+    setClinicRequestContext({ workspace: "DOC", sessionEpoch: "first" });
+    const signal = new AbortController().signal;
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockRejectedValueOnce(new TypeError("Failed to fetch"))
+      .mockImplementationOnce(async () => {
+        setClinicRequestContext({ workspace: "DOC", sessionEpoch: "second" });
+        return Response.json({ message: { ...identity, state: "access_present" } });
+      });
+    await expect(confirmDispensingRelease(evidence, signal)).resolves.toEqual(unavailable);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    await expect(checkDispensingRelease(evidence, signal)).resolves.toEqual(unavailable);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not interpret a confirmation acknowledgement or generic denial as a readback", async () => {
+    const fetchMock = vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(Response.json({ message: { ...identity, state: "submitted" } }))
+      .mockResolvedValueOnce(new Response(null, { status: 403 }));
+    const signal = new AbortController().signal;
+    await expect(checkDispensingRelease(evidence, signal)).resolves.toEqual(unavailable);
+    await expect(confirmDispensingRelease(evidence, signal)).resolves.toEqual(unavailable);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+});
 
 afterEach(() => {
   setClinicRequestContext(undefined);

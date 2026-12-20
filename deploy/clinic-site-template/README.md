@@ -187,7 +187,7 @@ manifest, not the live site. Mapping `DOC` to `Physician` alone grants no reads.
    permissions with the pre-deploy snapshot and record the result for each site
    before sign-off.
 
-## Doctor review of Pharmacy recipients (read only)
+## Doctor review and confirmation of Pharmacy access
 
 `clinic_ui_dispensing_pharmacy_groups` is an optional site configuration
 mapping from the exact Company document name to the exact User Group name.
@@ -201,8 +201,26 @@ on a closed visit. An absent binding or an unreadable or ineligible roster
 does not yield a partial recipient list. Verify the exact order, medication,
 item and complete named roster using synthetic records only. Check that
 opening the visit and requesting a preview leave DocShare and billing
-unchanged. No share is created or revoked, no delivery is recorded, and
-this setting does not enable access to the level-2 Delivery Note Item link.
+unchanged. Preview does not create or revoke a share.
+
+Confirmation is a separate action by the actual signed-in Doctor, under
+their own native permissions. Review the full list of named Pharmacy
+users before confirming. Each named user receives read access to the
+Medication Request document, not just the fields in the preview. That
+access is retained after handover or billing; removing a user from the
+roster does not revoke historical shares. Neither confirmation nor
+readback records delivery, submits the Encounter, or publishes billing.
+No new setting or role is required, and this workflow does not grant
+access to the level-2 Delivery Note Item link.
+
+An independent native action can create a duplicate share. After
+confirmation, check access in a separate request. A positive readback
+shows matching access at the time of the check. It does not attribute
+that access to a particular confirmation, certify ongoing eligibility,
+or prove medication delivery. If confirmation is uncertain or readback
+cannot verify one exact grant per reviewed user, do not resend, merge,
+delete or revoke shares. Have an authorized operator reconcile the
+native rows against the reviewed names and recheck access.
 
 ## Reference identity and provenance
 
