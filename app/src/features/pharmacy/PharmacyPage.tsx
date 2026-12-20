@@ -24,6 +24,7 @@ import {
   SourceNote,
   useOpsFormat,
 } from "../operations/ops-ui";
+import { NativeSharedPrescriptionHistory } from "./NativeSharedPrescriptionHistory";
 import "./pharmacy.css";
 
 const text = z
@@ -110,7 +111,7 @@ const NATIVE_STOCK_LINKS = [
 function NativePharmacyHome() {
   const { t } = useTranslation();
   const copy = useOpsCopy();
-  const { status, session } = useSession();
+  const { status, session, authGeneration } = useSession();
   const canViewPharmacy =
     status === "authenticated" && session?.user.roles.includes("PHA");
 
@@ -134,6 +135,9 @@ function NativePharmacyHome() {
                 </Link>
               ))}
             </nav>
+            {session?.mode === "live" && session.user.roles[0] === "PHA" && (
+              <NativeSharedPrescriptionHistory key={authGeneration} />
+            )}
             <Card title={copy("ภาพรวมปัจจุบัน", "Current snapshot")}>
               <p className="pc-note">{t("common.unavailable")}</p>
             </Card>

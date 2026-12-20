@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { frappeRequest, FRAPPE_CSRF_HEADER } from "./frappe";
+import { captureClinicRequestContext, frappeRequest, FRAPPE_CSRF_HEADER } from "./frappe";
 import { nativeCsrfToken } from "./session";
 
 function isWireIdentifier(value: string) {
@@ -31,6 +31,53 @@ const releaseResponse = z.object({
     version: displayText,
   }),
 });
+
+export const SHARED_PRESCRIPTION_PAGE_SIZE = 20;
+const historyText = z.string().refine((value) => value.trim().length > 0);
+const sharedHistoryResponse = z.object({
+  message: z.strictObject({
+    items: z.array(z.strictObject({
+      request: historyText,
+      version: historyText,
+      company: historyText,
+      medication: historyText,
+      item_code: historyText,
+      status: historyText,
+    })).max(SHARED_PRESCRIPTION_PAGE_SIZE),
+    has_more: z.boolean(),
+    manual_review: z.boolean(),
+  }),
+});
+
+export async function readSharedPrescriptionHistory(
+  offset: number,
+  signal: AbortSignal,
+): Promise<
+  | { state: "ready"; page: z.infer<typeof sharedHistoryResponse>["message"] }
+  | { state: "denied" | "expired" | "unavailable" }
+> {
+  const isCurrent = captureClinicRequestContext();
+  try {
+    const csrf = nativeCsrfToken();
+    if (signal.aborted || !Number.isSafeInteger(offset) || offset < 0) return { state: "unavailable" };
+    if (!csrf) return { state: "expired" };
+    const response = await frappeRequest("clinic_ui.api.dispensing.shared_history", {
+      method: "POST",
+      signal,
+      headers: { "content-type": "application/json", [FRAPPE_CSRF_HEADER]: csrf },
+      body: JSON.stringify({ offset }),
+    });
+    if (!isCurrent() || signal.aborted) return { state: "unavailable" };
+    if (response.status === 403) return { state: "denied" };
+    if (response.status === 401) return { state: "expired" };
+    if (!response.ok) return { state: "unavailable" };
+    const { message } = sharedHistoryResponse.parse(await response.json());
+    if (!isCurrent() || signal.aborted) return { state: "unavailable" };
+    return { state: "ready", page: message };
+  } catch {
+    return { state: "unavailable" };
+  }
+}
 
 export async function reviewDispensingRelease(
   appointmentNumber: string,

@@ -46,6 +46,22 @@
 .pharmacy-table td {
   border-top: 1px solid var(--border);
 }
+.shared-prescriptions-table th[scope="row"] {
+  background: transparent;
+  border-top: 1px solid var(--border);
+  font-size: inherit;
+  font-weight: 600;
+}
+.shared-prescriptions-pages {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--pc-sp-2);
+}
+.shared-prescriptions-note {
+  margin: 0;
+  padding: var(--pc-sp-4) var(--pc-sp-5);
+  color: var(--pc-ink-2);
+}
 .pharmacy-tag {
   display: inline-block;
   border: 1px solid var(--border);
@@ -71,17 +87,22 @@
     padding: 12px 20px;
     border-bottom: 1px solid var(--border);
   }
-  .pharmacy-table td {
+  .pharmacy-table td,
+  .shared-prescriptions-table th[scope="row"] {
     display: grid;
     grid-template-columns: minmax(6rem, 1fr) 2fr;
     gap: 12px;
     padding: 6px 0;
     border: 0;
   }
-  .pharmacy-table td::before {
+  .pharmacy-table td::before,
+  .shared-prescriptions-table th[scope="row"]::before {
     content: attr(data-label);
     color: var(--muted);
     font-size: 0.75rem;
+  }
+  .shared-prescriptions-table th[scope="row"]::before {
+    font-weight: 400;
   }
   .pharmacy-tag {
     justify-self: start;
