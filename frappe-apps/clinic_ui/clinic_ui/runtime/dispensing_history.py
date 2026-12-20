@@ -1,0 +1,75 @@
+"""Private read-only projection of an exactly shared Medication Request."""
+
+from clinic_ui.endpoints import production_read
+from clinic_ui.endpoints.linked_encounter import LinkedEncounterError
+from clinic_ui.runtime import production_linked
+
+
+def read_shared_request(gateway, request_name):
+    """Read one retained share without asserting release, pending work or completion."""
+    try:
+        if not production_linked._identity(request_name):
+            raise ValueError()
+        selected = production_read.authorize_if_selected(
+            gateway, frozenset({"PHA"}), strict_selection=True,
+        )
+        if selected is None or selected[2] != "PHA":
+            raise ValueError()
+        actor = selected[1].user
+        frappe = gateway.frappe
+        if actor != frappe.session.user:
+            raise ValueError()
+        has_permission = frappe.permissions.has_permission
+        doctype = "Medication Request"
+        request = frappe.get_doc(doctype, request_name)
+        if (
+            request.name != request_name or request.docstatus != 1 or not request.modified
+            or not has_permission(doctype, ptype="read", doc=request, user=actor, print_logs=False)
+        ):
+            raise ValueError()
+
+        from frappe.share import get_users
+
+        shares = [row for row in get_users(doctype, request_name) if row.get("user") == actor]
+        if len(shares) != 1:
+            raise ValueError()
+        share = shares[0]
+        if (
+            share.get("share_doctype") != doctype or share.get("share_name") != request_name
+            or share.get("read") != 1
+            or any(share.get(flag) != 0 for flag in ("write", "submit", "share", "everyone"))
+        ):
+            raise ValueError()
+
+        # Native permitted fields account for sharing; they cannot prove record access.
+        meta = frappe.get_meta(doctype)
+        permitted = set(meta.get_permitted_fieldnames(user=actor, permission_type="read"))
+        masked = {field.fieldname for field in meta.get_masked_fields()}
+        if not {"company", "medication", "medication_item", "status"} <= permitted - masked:
+            raise ValueError()
+
+        company = request.company
+        if not production_linked._identity(company):
+            raise ValueError()
+        bindings = gateway.setting("clinic_ui_dispensing_pharmacy_groups")
+        group_name = bindings.get(company) if isinstance(bindings, dict) else None
+        if (
+            not isinstance(group_name, str) or not group_name.strip()
+            or any(key != company and value == group_name for key, value in bindings.items())
+        ):
+            raise ValueError()
+        company_doc = frappe.get_doc("Company", company)
+        if company_doc.name != company or not has_permission(
+            "Company", ptype="select", doc=company_doc, user=actor, print_logs=False,
+        ):
+            raise ValueError()
+        return {
+            "request": request_name,
+            "version": str(request.modified),
+            "company": company,
+            "medication": request.medication,
+            "item_code": request.medication_item,
+            "status": request.status,
+        }
+    except Exception:
+        raise LinkedEncounterError("dispensing history unavailable") from None

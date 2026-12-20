@@ -1,0 +1,187 @@
+import sys
+from types import ModuleType, SimpleNamespace
+
+import pytest
+
+from clinic_ui.core.epoch import session_epoch
+from clinic_ui.core.policy import SessionView
+from clinic_ui.endpoints import production_read
+from clinic_ui.endpoints.linked_encounter import LinkedEncounterError
+from clinic_ui.runtime.dispensing_history import read_shared_request
+
+
+ACTOR = "pha@example.test"
+OTHER = "other@example.test"
+SITE = "site.local"
+SID = "sid-1"
+SECRET = "s" * 40
+
+
+def share(user, name="MR-B", **overrides):
+    return {
+        "user": user, "share_doctype": "Medication Request", "share_name": name,
+        "read": 1, "write": 0, "submit": 0, "share": 0, "everyone": 0, **overrides,
+    }
+
+
+@pytest.fixture
+def history(monkeypatch):
+    docs = {
+        ("Medication Request", name): SimpleNamespace(
+            name=name, docstatus=1, company="A", modified=f"version-{name}",
+            medication=f"MED-{name[-1]}", medication_item="ITEM-A",
+            status="on-hold-Medication Request Status", patient="PAT-PRIVATE",
+        )
+        for name in ("MR-A", "MR-B")
+    }
+    docs["Company", "A"] = SimpleNamespace(name="A")
+    shares = {"MR-A": [share(OTHER, "MR-A")], "MR-B": [share(ACTOR), share(OTHER, write=1)]}
+    settings = {
+        production_read.ENABLED: True,
+        "clinic_ui_production_role_map": {"PHA": ["Pharmacy"], "DOC": ["Doctor"]},
+        "clinic_ui_production_epoch_secret": SECRET,
+        "clinic_ui_dispensing_pharmacy_groups": {"A": "PHA A"},
+    }
+    headers = {"X-Clinic-Workspace": "PHA", "X-Clinic-Session-Epoch": session_epoch(SECRET.encode(), SITE, SID)}
+    state = SimpleNamespace(
+        request=docs["Medication Request", "MR-B"], company=docs["Company", "A"],
+        shares=shares["MR-B"], denied=set(), masked=[], settings=settings,
+        permitted={"company", "medication", "medication_item", "status"},
+        roles=("Pharmacy", "Doctor"), headers=headers,
+    )
+
+    def has_permission(doctype, *, ptype, doc, user, print_logs):
+        assert user == ACTOR and print_logs is False
+        assert (doctype, ptype) in {("Medication Request", "read"), ("Company", "select")}
+        return (doctype, ptype) not in state.denied
+
+    def get_users(doctype, name):
+        assert doctype == "Medication Request"
+        return shares[name]
+
+    def permitted_fieldnames(*, user, permission_type):
+        assert user == ACTOR and permission_type == "read"
+        return list(state.permitted)
+
+    def deny():
+        raise PermissionError("private permission detail")
+
+    native_share = ModuleType("frappe.share")
+    native_share.get_users = get_users
+    monkeypatch.setitem(sys.modules, "frappe.share", native_share)
+    monkeypatch.setattr(production_read.production_enrollment, "verify_production_enrollment", lambda *args: True)
+    monkeypatch.setattr(production_read, "patient_ref_key", lambda gateway: b"key")
+    meta = SimpleNamespace(
+        get_permlevel_access=lambda *args, **kwargs: [],
+        get_permitted_fieldnames=permitted_fieldnames,
+        get_masked_fields=lambda: [SimpleNamespace(fieldname=field) for field in state.masked],
+    )
+    state.gateway = SimpleNamespace(
+        site=SITE, current_session=SessionView(SID, ACTOR, "Pharmacy", True, state.roles),
+        setting=settings.get, fresh_user_roles=lambda user: state.roles, deny=deny,
+        suppress_traceback=lambda: None, mark_no_store=lambda: None,
+        frappe=SimpleNamespace(
+            local=SimpleNamespace(site=SITE, request=SimpleNamespace(headers=headers, cookies={"sid": SID})),
+            session=SimpleNamespace(user=ACTOR),
+            get_site_path=lambda name: name,
+            get_doc=lambda doctype, name: docs[doctype, name],
+            get_meta={"Medication Request": meta}.__getitem__,
+            permissions=SimpleNamespace(has_permission=has_permission),
+        ),
+    )
+    return state
+
+
+def assert_unavailable(history, name="MR-B"):
+    with pytest.raises(LinkedEncounterError) as failure:
+        read_shared_request(history.gateway, name)
+    assert str(failure.value) == "dispensing history unavailable"
+    assert failure.value.__suppress_context__
+
+
+def test_retained_share_projects_only_exact_request_without_current_roster_or_ordinary_levels(history):
+    assert read_shared_request(history.gateway, "MR-B") == {
+        "request": "MR-B", "version": "version-MR-B", "company": "A",
+        "medication": "MED-B", "item_code": "ITEM-A", "status": "on-hold-Medication Request Status",
+    }
+
+
+def test_same_item_with_only_an_unrelated_share_is_unavailable(history):
+    assert_unavailable(history, "MR-A")
+
+
+@pytest.mark.parametrize("name", [None, "", " MR-B", {"name": "MR-B"}, "MR-missing"])
+def test_requires_exact_request_identity(history, name):
+    assert_unavailable(history, name)
+
+
+@pytest.mark.parametrize("field,value", [("name", "MR-A"), ("docstatus", 0), ("docstatus", 2), ("modified", None)])
+def test_requires_current_submitted_version(history, field, value):
+    setattr(history.request, field, value)
+    assert_unavailable(history)
+
+
+@pytest.mark.parametrize("permission", [("Medication Request", "read"), ("Company", "select")])
+def test_requires_actor_record_access(history, permission):
+    history.denied.add(permission)
+    assert_unavailable(history)
+
+
+def test_requires_exact_company(history):
+    history.company.name = "B"
+    assert_unavailable(history)
+
+
+@pytest.mark.parametrize("bindings", [None, {"B": "PHA A"}, {"A": " "}, {"A": "PHA A", "B": "PHA A"}])
+def test_requires_configured_unique_company_binding(history, bindings):
+    history.settings["clinic_ui_dispensing_pharmacy_groups"] = bindings
+    assert_unavailable(history)
+
+
+@pytest.mark.parametrize("field", ["company", "medication", "medication_item", "status"])
+@pytest.mark.parametrize("problem", ["missing", "masked"])
+def test_requires_permitted_unmasked_fields(history, field, problem):
+    if problem == "missing":
+        history.permitted.remove(field)
+    else:
+        history.masked.append(field)
+    assert_unavailable(history)
+
+
+@pytest.mark.parametrize("overrides", [
+    {"read": 0}, {"read": "1"}, {"write": 1}, {"submit": 1}, {"share": 1}, {"everyone": 1},
+    {"write": None}, {"share_doctype": "Patient"}, {"share_name": "MR-A"}, {"user": ACTOR.upper()},
+])
+def test_requires_exact_named_read_only_share(history, overrides):
+    history.shares[0].update(overrides)
+    assert_unavailable(history)
+
+
+def test_duplicate_actor_share_is_unavailable(history):
+    history.shares.append(share(ACTOR, write=1))
+    assert_unavailable(history)
+
+
+@pytest.mark.parametrize("workspace", [None, "DOC"])
+def test_multiple_roles_do_not_replace_explicit_pharmacy_selection(history, workspace):
+    history.headers["X-Clinic-Workspace"] = workspace
+    assert_unavailable(history)
+
+
+def test_even_sole_pharmacy_role_requires_browser_selection(history):
+    history.roles = ("Pharmacy",)
+    history.headers.clear()
+    assert_unavailable(history)
+
+
+@pytest.mark.parametrize("problem", ["stale-epoch", "wrong-cookie", "different-native-user", "lost-role"])
+def test_requires_current_native_pharmacy_session(history, problem):
+    if problem == "stale-epoch":
+        history.headers["X-Clinic-Session-Epoch"] = "stale"
+    elif problem == "wrong-cookie":
+        history.gateway.frappe.local.request.cookies["sid"] = "other"
+    elif problem == "different-native-user":
+        history.gateway.frappe.session.user = OTHER
+    else:
+        history.roles = ("Doctor",)
+    assert_unavailable(history)

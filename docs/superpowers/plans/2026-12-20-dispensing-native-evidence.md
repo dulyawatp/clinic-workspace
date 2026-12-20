@@ -150,6 +150,49 @@ The [retained access design](../specs/2026-12-20-dispensing-docshare-design.md)
 keeps Pharmacy reads after completion. Neither continued access nor a
 share row establishes that delivery is pending.
 
+### Concurrent sharing: what the index does not prove
+
+UAT `8ab67bb` has an InnoDB nonunique BTREE
+`share_doctype_share_name_index` on `(share_doctype, share_name)`. A
+nonlocking `EXPLAIN SELECT name` with those two equalities for a missing
+synthetic request chose `ref` on that index. The read-only transaction
+rejected `EXPLAIN … FOR UPDATE` (1792). This is not a locking-plan or
+concurrency test. There were 15 DocShare rows, none for Medication Request.
+
+Test two separate properties before activation:
+
+1. **Clinic does not update an existing grant.** Native `get_share_name`
+   uses an ordinary read. A current locking read alone cannot exclude a
+   row still visible in the writer's earlier snapshot after deletion or
+   reassignment. Check both views and prove the native insert branch
+   without altering any existing recipient's rights.
+2. **A competing writer cannot leave duplicate grants.** Even if a range
+   lock delays another insert, a native writer that already decided to
+   insert may resume after commit with a different row name. Check both
+   arrival orders and fresh readback after both transactions finish.
+   Do not retry, deduplicate or revoke on an ambiguous outcome.
+
+## Pharmacy history: document versus field access
+
+On UAT `8ab67bb` the test Pharmacy user's ordinary Medication Request
+read levels are empty. `company`, `medication`, `medication_item` and
+`status` are unmasked level-0 fields. These facts alone neither authorize
+nor rule out reading an individually shared document.
+
+In the installed Frappe source, `model/meta.py:687–729` checks for **any**
+read share on the DocType when computing permitted field names. This can
+include level 0 even without an ordinary read level. It does not establish
+access to a particular order. `share.py:get_shared` also considers
+`everyone` shares. For a named history read, verify the actual actor's
+document Read and the specific recipient row on that order separately
+from permitted fields and masking. `share.py:get_users` checks document
+Read but returns all recipient rows; do not return the roster to Pharmacy.
+
+No Medication Requests existed at this check. The positive shared read,
+unrelated-order denial and retained access after sign-in still require
+synthetic UAT records. A named share does not identify who initiated the
+clinical workflow or prove that an order is ready to dispense.
+
 ## Access evidence and reproducibility
 
 Native `has_permission` with explicit test users (no session change):
