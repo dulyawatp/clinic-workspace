@@ -58,3 +58,13 @@ def review_authorization(**form):
 @frappe.whitelist(methods=["POST"])
 def confirm_authorization(**form):
     return dispensing.confirm_authorization(Gateway(), _exact_json_body(form), _registration_header_csrf())
+
+
+@frappe.whitelist(methods=["POST"])
+def authorized_orders(**form):
+    return dispensing.authorized_orders(Gateway(), _exact_json_body(form), _registration_header_csrf())
+
+
+@frappe.whitelist(methods=["POST"])
+def review_order(**form):
+    return dispensing.review_order(Gateway(), _exact_json_body(form), _registration_header_csrf())

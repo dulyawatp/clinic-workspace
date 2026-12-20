@@ -25,6 +25,7 @@ import {
   useOpsFormat,
 } from "../operations/ops-ui";
 import { NativeSharedPrescriptionHistory } from "./NativeSharedPrescriptionHistory";
+import { NativeAuthorizedOrders } from "./NativeAuthorizedOrders";
 import "./pharmacy.css";
 
 const text = z
@@ -136,7 +137,10 @@ function NativePharmacyHome() {
               ))}
             </nav>
             {session?.mode === "live" && session.user.roles[0] === "PHA" && (
-              <NativeSharedPrescriptionHistory key={authGeneration} />
+              <>
+                <NativeAuthorizedOrders key={`authorized-${authGeneration}`} />
+                <NativeSharedPrescriptionHistory key={authGeneration} />
+              </>
             )}
             <Card title={copy("ภาพรวมปัจจุบัน", "Current snapshot")}>
               <p className="pc-note">{t("common.unavailable")}</p>

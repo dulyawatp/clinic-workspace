@@ -62,6 +62,41 @@
   padding: var(--pc-sp-4) var(--pc-sp-5);
   color: var(--pc-ink-2);
 }
+.authorized-orders-detail {
+  display: grid;
+  gap: var(--pc-sp-3);
+  min-inline-size: 0;
+  padding: var(--pc-sp-4) var(--pc-sp-5);
+  border-block-start: 1px solid var(--pc-border);
+  overflow-wrap: anywhere;
+}
+.authorized-orders-detail__header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--pc-sp-2);
+}
+.authorized-orders-detail :is(h3, p, dl, dd) {
+  margin: 0;
+}
+.authorized-orders-detail__facts {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 11rem), 1fr));
+  gap: var(--pc-sp-3);
+}
+.authorized-orders-detail dt {
+  font-size: var(--pc-fs-small);
+  color: var(--pc-muted);
+}
+.authorized-orders-detail__instructions {
+  grid-column: 1 / -1;
+  white-space: pre-wrap;
+}
+.authorized-orders-detail .authorized-orders-detail__stock {
+  padding-block-start: var(--pc-sp-3);
+  border-block-start: 1px solid var(--pc-border);
+}
 .pharmacy-tag {
   display: inline-block;
   border: 1px solid var(--border);

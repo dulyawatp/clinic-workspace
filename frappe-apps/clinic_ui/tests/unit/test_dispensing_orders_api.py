@@ -1,0 +1,208 @@
+import importlib
+import json
+import sys
+from types import ModuleType, SimpleNamespace
+from unittest.mock import patch
+
+import pytest
+
+from clinic_ui.runtime.frappe_gateway import Gateway
+
+
+ORDER = {
+    "request": "MR-A", "version": "2026-12-20 12:00:00.000000",
+    "company": "COMP-A", "medication": "MED-A", "item_code": "ITEM-A",
+}
+IDENTITY = {key: ORDER[key] for key in ("request", "version")}
+DETAIL = {
+    **ORDER, "patient": "PAT-A", "patient_name": "Test Display Name", "quantity": 2,
+    "dosage": "DOS-A", "dosage_form": "FORM-A", "period": "PERIOD-A",
+    "comment": None, "stock_uom": "Pack",
+}
+PRIVATE = "synthetic private native detail"
+
+
+@pytest.fixture
+def rpc(monkeypatch):
+    local = SimpleNamespace(
+        response={}, response_headers={}, message_log=[],
+        flags=SimpleNamespace(disable_traceback=False, error_message=None),
+    )
+    session = SimpleNamespace(user="pha@example.test", data={"csrf_token": "same-session"})
+    frappe = SimpleNamespace(
+        whitelist=lambda **options: lambda fn: fn, session=session,
+        local=local, PermissionError=PermissionError,
+    )
+    with patch.dict(sys.modules, {"frappe": frappe}):
+        sys.modules.pop("clinic_ui.api.patients", None)
+        sys.modules.pop("clinic_ui.api.dispensing", None)
+        api = importlib.import_module("clinic_ui.api.dispensing")
+    monkeypatch.setattr(api, "Gateway", lambda: Gateway(frappe))
+    state = SimpleNamespace(
+        calls=[], failure=None, local=local, session=session,
+        page={"items": [{**DETAIL, "marker": PRIVATE}], "has_more": True,
+              "manual_review": False, "shares": [PRIVATE]},
+        detail={**DETAIL, "contact": PRIVATE, "dob": PRIVATE, "notes": PRIVATE, "clinician": PRIVATE,
+                "recipient": PRIVATE, "versions": [PRIVATE], "marker": PRIVATE},
+    )
+
+    def native_call(*args):
+        assert local.response_headers["Cache-Control"] == "no-store"
+        assert local.flags.disable_traceback
+        state.calls.append(args)
+        local.message_log.append(PRIVATE)
+        local.flags.error_message = PRIVATE
+        local.response.update(_server_messages=PRIVATE, errors=[PRIVATE])
+        if state.failure:
+            raise state.failure
+
+    def orders(gateway, offset):
+        native_call("orders", offset)
+        return state.page
+
+    def review(gateway, request_name, version):
+        native_call("review", request_name, version)
+        return state.detail
+
+    module = ModuleType("clinic_ui.runtime.dispensing_orders")
+    module.authorized_orders = orders
+    module.review_order = review
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+
+    def invoke(rpc_method, body=None, *, raw=None, dispatched=None, csrf="same-session", **request):
+        body = ({"offset": 20} if rpc_method == "authorized_orders" else IDENTITY) if body is None else body
+        data = json.dumps(body).encode() if raw is None else raw
+        frappe.request = SimpleNamespace(
+            **{"method": "POST", "args": {}, "form": {}, "is_json": True, **request},
+            get_data=lambda: data,
+        )
+        frappe.get_request_header = lambda name: csrf if name == "X-Frappe-CSRF-Token" else None
+        return getattr(api, rpc_method)(**(body if dispatched is None else dispatched))
+
+    state.invoke = invoke
+    return state
+
+
+def assert_clean(rpc):
+    assert rpc.local.response_headers["Cache-Control"] == "no-store"
+    assert rpc.local.flags.disable_traceback
+    assert rpc.local.flags.error_message is None
+    assert rpc.local.message_log == []
+    assert rpc.local.response == {}
+
+
+def test_orders_preserves_page_evidence_and_excludes_all_detail_fields(rpc):
+    form = {"cmd": "clinic_ui.api.dispensing.authorized_orders", "offset": 20}
+    assert rpc.invoke("authorized_orders", dispatched=form) == {
+        "items": [ORDER], "has_more": True, "manual_review": False,
+    }
+    assert rpc.calls == [("orders", 20)]
+    assert_clean(rpc)
+
+
+def test_empty_but_unresolved_page_preserves_pagination_and_manual_review(rpc):
+    rpc.page.update(items=[], manual_review=True)
+    assert rpc.invoke("authorized_orders", {"offset": 0}) == {
+        "items": [], "has_more": True, "manual_review": True,
+    }
+    assert rpc.calls == [("orders", 0)]
+    assert_clean(rpc)
+
+
+@pytest.mark.parametrize("comment", [None, "Known <literal> text\nSecond line"])
+def test_review_projections_include_only_explicit_detail_fields(rpc, comment):
+    rpc.detail["comment"] = comment
+    assert rpc.invoke("review_order") == {**DETAIL, "comment": comment}
+    assert rpc.calls == [("review", "MR-A", ORDER["version"])]
+    assert_clean(rpc)
+
+
+@pytest.mark.parametrize("page", [
+    None, {}, {"items": {}, "has_more": False, "manual_review": False},
+    {"items": [{}], "has_more": False, "manual_review": False},
+    {"items": [{**ORDER, "company": ""}], "has_more": False, "manual_review": False},
+    {"items": [ORDER, ORDER], "has_more": False, "manual_review": False},
+    {"items": [{**ORDER, "request": f"MR-{i}"} for i in range(21)],
+     "has_more": False, "manual_review": False},
+    {"items": [], "has_more": 0, "manual_review": False},
+    {"items": [], "has_more": False, "manual_review": "false"},
+])
+def test_malformed_runtime_page_is_not_an_empty_queue(rpc, page):
+    rpc.page = page
+    with pytest.raises(PermissionError, match="^Not permitted$") as denied:
+        rpc.invoke("authorized_orders")
+    assert denied.value.__context__ is None
+    assert rpc.calls == [("orders", 20)]
+    assert_clean(rpc)
+
+
+@pytest.mark.parametrize(("field", "value"), [
+    ("request", "mr-a"), ("version", "2026-12-21 00:00:00"), ("patient", None),
+    ("patient_name", ""), ("quantity", True), ("quantity", 0), ("dosage", " "),
+    ("dosage_form", {}), ("period", []), ("stock_uom", " Pack"), ("comment", {}),
+])
+def test_malformed_or_mismatched_runtime_detail_never_returns_patient_fields(rpc, field, value):
+    rpc.detail[field] = value
+    with pytest.raises(PermissionError, match="^Not permitted$") as denied:
+        rpc.invoke("review_order")
+    assert denied.value.__context__ is None
+    assert rpc.calls == [("review", "MR-A", ORDER["version"])]
+    assert_clean(rpc)
+
+
+@pytest.mark.parametrize("rpc_method", ["authorized_orders", "review_order"])
+def test_runtime_denial_or_uncertainty_has_no_private_native_message(rpc, rpc_method):
+    rpc.failure = RuntimeError(PRIVATE)
+    with pytest.raises(PermissionError, match="^Not permitted$") as denied:
+        rpc.invoke(rpc_method)
+    assert denied.value.__context__ is None
+    assert len(rpc.calls) == 1
+    assert_clean(rpc)
+
+
+@pytest.mark.parametrize("rpc_method", ["authorized_orders", "review_order"])
+@pytest.mark.parametrize("transport", [
+    {"method": "GET"}, {"args": {"offset": 0}}, {"form": {"offset": 0}}, {"is_json": False},
+    {"dispatched": {"offset": 0}}, {"csrf": None}, {"csrf": "wrong-session"}, {"raw": b"["},
+])
+def test_transport_and_csrf_refuse_before_runtime(rpc, rpc_method, transport):
+    with pytest.raises(PermissionError, match="^Not permitted$"):
+        rpc.invoke(rpc_method, **transport)
+    assert rpc.calls == []
+    assert_clean(rpc)
+
+
+@pytest.mark.parametrize("rpc_method", ["authorized_orders", "review_order"])
+def test_impersonation_refused_before_runtime(rpc, rpc_method):
+    rpc.session.data["impersonated_by"] = "operator@example.test"
+    with pytest.raises(PermissionError, match="^Not permitted$"):
+        rpc.invoke(rpc_method)
+    assert rpc.calls == []
+    assert_clean(rpc)
+
+
+@pytest.mark.parametrize(("rpc_method", "body"), [
+    ("authorized_orders", {}), ("authorized_orders", {"offset": -1}),
+    ("authorized_orders", {"offset": True}), ("authorized_orders", {"offset": 1.5}),
+    ("authorized_orders", {"offset": "20"}), ("authorized_orders", {"offset": 20, "user": "pha@example.test"}),
+    ("authorized_orders", {"offset": 20, "cmd": "clinic_ui.api.dispensing.authorized_orders"}),
+    ("review_order", {"request": "MR-A"}), ("review_order", {**IDENTITY, "request": " MR-A"}),
+    ("review_order", {**IDENTITY, "version": None}), ("review_order", {**IDENTITY, "patient": "PAT-A"}),
+    ("review_order", {**IDENTITY, "user": "pha@example.test"}),
+])
+def test_invalid_input_and_client_selected_authority_refused(rpc, rpc_method, body):
+    with pytest.raises(PermissionError, match="^Not permitted$"):
+        rpc.invoke(rpc_method, body)
+    assert rpc.calls == []
+    assert_clean(rpc)
+
+
+@pytest.mark.parametrize(("rpc_method", "raw"), [
+    ("authorized_orders", b'{"offset":0,"offset":20}'),
+    ("review_order", b'{"request":"MR-B","request":"MR-A","version":"2026-12-20 12:00:00.000000"}'),
+])
+def test_duplicate_json_members_are_not_dispatched(rpc, rpc_method, raw):
+    with pytest.raises(PermissionError, match="^Not permitted$"):
+        rpc.invoke(rpc_method, raw=raw)
+    assert rpc.calls == []
+    assert_clean(rpc)

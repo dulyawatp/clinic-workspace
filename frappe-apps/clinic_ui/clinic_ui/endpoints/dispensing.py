@@ -9,6 +9,9 @@ _RELEASE_FIELDS = {"appointment_number", "request", "version", "medication", "it
 _AUTHORIZATION_EVIDENCE = _RELEASE_FIELDS | {"recipients", "review_token"}
 _AUTHORIZATION_REVIEW_IDS = ("appointment_number", "request")
 _AUTHORIZATION_DISPLAY_IDS = ("medication", "item_code", "dosage", "dosage_form", "period")
+_ORDER_FIELDS = ("request", "version", "company", "medication", "item_code")
+_ORDER_DETAIL_FIELDS = _ORDER_FIELDS + ("patient", "patient_name", "dosage", "dosage_form", "period", "stock_uom")
+_ORDERS_PAGE_SIZE = 20
 
 
 def review_release(gateway, body, csrf):
@@ -187,6 +190,74 @@ def confirm_authorization(gateway, body, csrf):
             except Exception:
                 # Still fail the native request if an explicit rollback fails.
                 pass
+    finally:
+        gateway.strip_message_channels()
+    gateway.deny()
+
+
+def _order_projection(record, fields):
+    if not isinstance(record, dict):
+        raise ValueError()
+    projected = {key: record[key] for key in fields}
+    if not all(production_linked._identity(value) for value in projected.values()):
+        raise ValueError()
+    return projected
+
+
+def authorized_orders(gateway, body, csrf):
+    common.begin(gateway)
+    try:
+        if (
+            not gateway.csrf_token_valid(csrf) or gateway.frappe.session.data.get("impersonated_by")
+            or not isinstance(body, dict) or body.keys() != {"offset"}
+            or type(body["offset"]) is not int or body["offset"] < 0
+        ):
+            raise ValueError()
+        from clinic_ui.runtime.dispensing_orders import authorized_orders as read_orders
+
+        page = read_orders(gateway, body["offset"])
+        if not isinstance(page, dict):
+            raise ValueError()
+        items, has_more, manual_review = page["items"], page["has_more"], page["manual_review"]
+        if (
+            not isinstance(items, list) or len(items) > _ORDERS_PAGE_SIZE
+            or type(has_more) is not bool or type(manual_review) is not bool
+        ):
+            raise ValueError()
+        projected = [_order_projection(item, _ORDER_FIELDS) for item in items]
+        if len({item["request"] for item in projected}) != len(projected):
+            raise ValueError()
+        return {"items": projected, "has_more": has_more, "manual_review": manual_review}
+    except Exception:
+        pass
+    finally:
+        gateway.strip_message_channels()
+    gateway.deny()
+
+
+def review_order(gateway, body, csrf):
+    common.begin(gateway)
+    try:
+        if (
+            not gateway.csrf_token_valid(csrf) or gateway.frappe.session.data.get("impersonated_by")
+            or not isinstance(body, dict) or body.keys() != {"request", "version"}
+            or not all(production_linked._identity(value) for value in body.values())
+        ):
+            raise ValueError()
+        from clinic_ui.runtime.dispensing_orders import review_order as read_order
+
+        detail = read_order(gateway, body["request"], body["version"])
+        projected = _order_projection(detail, _ORDER_DETAIL_FIELDS)
+        quantity, comment = detail["quantity"], detail["comment"]
+        if (
+            any(projected[key] != value for key, value in body.items())
+            or type(quantity) is not int or quantity < 1
+            or (comment is not None and not isinstance(comment, str))
+        ):
+            raise ValueError()
+        return {**projected, "quantity": quantity, "comment": comment}
+    except Exception:
+        pass
     finally:
         gateway.strip_message_channels()
     gateway.deny()

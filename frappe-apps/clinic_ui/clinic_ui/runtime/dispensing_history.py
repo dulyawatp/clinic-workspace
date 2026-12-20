@@ -29,7 +29,7 @@ def read_shared_request(gateway, request_name):
     return _project_shared_request(gateway, request_name, actor)
 
 
-def _project_shared_request(gateway, request_name, actor):
+def _project_shared_request(gateway, request_name, actor, *, with_evidence=False):
     """Project one exact share for the already authorized actor."""
     try:
         if not production_linked._identity(request_name):
@@ -65,7 +65,8 @@ def _project_shared_request(gateway, request_name, actor):
         meta = frappe.get_meta(doctype)
         permitted = set(meta.get_permitted_fieldnames(user=actor, permission_type="read"))
         masked = {field.fieldname for field in meta.get_masked_fields()}
-        if not {"company", "medication", "medication_item", "status"} <= permitted - masked:
+        readable = permitted - masked
+        if not {"company", "medication", "medication_item", "status"} <= readable:
             raise ValueError()
 
         company = request.company
@@ -93,21 +94,27 @@ def _project_shared_request(gateway, request_name, actor):
         }
         if not all(isinstance(value, str) and value.strip() for value in item.values()):
             raise ValueError()
+        if with_evidence:
+            return item, request, share, readable, group_name
         return item
     except Exception:
         raise LinkedEncounterError("dispensing history unavailable") from None
+
+
+def _named_candidates(gateway, actor, offset):
+    return gateway.frappe.db.sql(
+        "SELECT DISTINCT share_name FROM `tabDocShare` "
+        "WHERE share_doctype = %s AND user = %s AND everyone = 0 "
+        "ORDER BY share_name LIMIT %s OFFSET %s",
+        ("Medication Request", actor, _PAGE_SIZE + 1, offset), as_dict=True,
+    )
 
 
 def shared_history(gateway, offset):
     """Page over named share candidates, never over only the readable items."""
     try:
         actor = _require_pharmacy_actor(gateway)
-        candidates = gateway.frappe.db.sql(
-            "SELECT DISTINCT share_name FROM `tabDocShare` "
-            "WHERE share_doctype = %s AND user = %s AND everyone = 0 "
-            "ORDER BY share_name LIMIT %s OFFSET %s",
-            ("Medication Request", actor, _PAGE_SIZE + 1, offset), as_dict=True,
-        )
+        candidates = _named_candidates(gateway, actor, offset)
         items = []
         manual_review = False
         for candidate in candidates[:_PAGE_SIZE]:
