@@ -170,6 +170,23 @@ rules before applying the grant and verify the effective permissions for an
 ordinary Doctor. Record results separately; this checklist does not apply
 permissions or create clinical records.
 
+## Doctor review of Pharmacy recipients (read only)
+
+`clinic_ui_dispensing_pharmacy_groups` is an optional site configuration
+mapping from the exact Company document name to the exact User Group name.
+For example, `{"Example Clinic": "Example Clinic Pharmacy"}` names one
+roster. A Role Profile with the same name is not this roster. Do not reuse
+a group across companies. Review membership with the site owner before
+enrollment; no default or Stock Manager fallback is provided.
+
+An assigned Doctor can request a preview for a submitted medication order
+on a closed visit. An absent binding or an unreadable or ineligible roster
+does not yield a partial recipient list. Verify the exact order, medication,
+item and complete named roster using synthetic records only. Check that
+opening the visit and requesting a preview leave DocShare and billing
+unchanged. No share is created or revoked, no delivery is recorded, and
+this setting does not enable access to the level-2 Delivery Note Item link.
+
 ## Reference identity and provenance
 
 The existing isolated SIT instructions pin the base image
