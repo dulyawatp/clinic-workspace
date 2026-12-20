@@ -42,7 +42,7 @@ FORBIDDEN_ROLE_WORDS = ("admin", "manager", "system")
 PROFILE_ID = "owner-doctor-create-disabled-stage-independent-finish-doc-v1"
 CONFIG_REMEDIABLE_CHECKS = {
     "desired_config", "profile_gate", "hours_gate", "finish_gate",
-    "invitation_disabled", "reviewed_site_setting",
+    "invitation_disabled",
 }
 SHA256 = re.compile(r"[0-9a-f]{64}\Z")
 
@@ -63,7 +63,7 @@ def validate_inputs(value, actual_site):
 
 
 def desired_config(inputs):
-    """Return gate settings; a reviewed-site value remains qualification proof."""
+    """Return gate settings without inferring native hook qualification."""
     return {
         "settings": {
             PROFILE_PREFIX + "_enabled": True,
@@ -224,48 +224,24 @@ def _evaluate(inputs, observations):
         if not checks[name]:
             reasons.append(reason)
 
-    # A setting/marker is only a declaration. The separate exact native hook
-    # verifier has not yet been implemented, so never infer qualification.
     qualified = observations.get("hook_qualification") is True
-    reviewed_site = observations.get("finish_hooks_reviewed_site")
     checks["hook_qualification"] = qualified
     if not qualified:
         reasons.append("Native Finish hook qualification is not independently verified for this exact site; release proof is outstanding.")
-    checks["reviewed_site_setting"] = reviewed_site == inputs["site"]
-    if qualified and not checks["reviewed_site_setting"]:
-        reasons.append("Qualified Finish hook proof still requires the exact-site reviewed-site gate setting.")
-    qualification_setting = FINISH_PREFIX + "_hooks_reviewed_site"
-    qualification_prerequisite = {
-        "setting": qualification_setting,
-        "derived_site": inputs["site"] if qualified else None,
-        "status": (
-            "qualified_and_configured" if qualified and checks["reviewed_site_setting"]
-            else "qualified_requires_configuration" if qualified
-            else "unverified"
-        ),
-        "config_change": (
-            {"desired": inputs["site"]}
-            if qualified and not checks["reviewed_site_setting"] else None
-        ),
-    }
 
     return {
         "status": "READY" if all(checks.values()) else "NOT_READY",
         "checks": checks,
         "reasons": reasons,
-        "remediable_differences": sorted(
-            set(diff) | ({"hooks_reviewed_site"} if qualification_prerequisite["config_change"] else set())
-        ),
+        "remediable_differences": sorted(diff),
         "safety_blockers": sorted(
             key for key, value in checks.items()
             if value is not True and key not in CONFIG_REMEDIABLE_CHECKS
         ),
         "config_change_set": {
             "settings": diff,
-            "qualification_prerequisite": qualification_prerequisite["config_change"],
             "invitation_enabled": False,
         },
-        "qualification_prerequisite": qualification_prerequisite,
         "profile": {
             "doctor_role": "Physician",
             "practitioner_mode": "create_disabled_new",
@@ -345,7 +321,6 @@ def _proof_context_digest(inputs, source_digest, observations):
         "hours_fields_writable_as_owner":
             observations.get("hours_fields_writable_as_owner") is True,
         "desired_settings": observations.get("desired_settings"),
-        "finish_hooks_reviewed_site": observations.get("finish_hooks_reviewed_site"),
     }
     encoded = json.dumps(
         context, sort_keys=True, separators=(",", ":"), ensure_ascii=True,
@@ -428,22 +403,17 @@ def prepare_config_artifact(
         current_config = _decode_config(raw)
         actual_settings = observations.get("desired_settings", {})
         desired = desired_config(inputs)["settings"]
-        marker_key = FINISH_PREFIX + "_hooks_reviewed_site"
-        reviewed_site = observations.get("finish_hooks_reviewed_site")
         # Reconcile the file bytes with the read-only runtime observation for
         # target keys before proposing an artifact.
-        observed_settings = {**actual_settings, marker_key: reviewed_site}
-        for key in (*desired, marker_key):
+        for key in desired:
             if key in current_config and not _same_config_value(
-                observed_settings.get(key), current_config[key],
+                actual_settings.get(key), current_config[key],
             ):
                 return _artifact_report("BLOCKED", ["RUNTIME_CONFIG_SNAPSHOT_STALE"])
 
         evaluation = _evaluate(inputs, observations)
         remediable_keys = set(evaluation["remediable_differences"])
-        blockers = set(evaluation["safety_blockers"]) - {
-            "hook_qualification", "reviewed_site_setting",
-        }
+        blockers = set(evaluation["safety_blockers"]) - {"hook_qualification"}
         if blockers:
             return _artifact_report(
                 "BLOCKED", blockers, source_digest=source_digest,
@@ -469,9 +439,6 @@ def prepare_config_artifact(
             key: change["desired"]
             for key, change in evaluation["config_change_set"]["settings"].items()
         })
-        if reviewed_site != inputs["site"]:
-            remediable_keys.add(marker_key)
-            result[marker_key] = inputs["site"]
         artifact_bytes = (
             json.dumps(result, sort_keys=True, indent=2, ensure_ascii=False) + "\n"
         ).encode("utf-8")
@@ -645,7 +612,7 @@ def _runtime_observations(frappe, inputs):
         )
 
     expected = desired_config(inputs)["settings"]
-    current = {key: conf.get(key) for key in expected if not key.endswith("_hooks_reviewed_site")}
+    current = {key: conf.get(key) for key in expected}
     import erpnext
     import healthcare
     import clinic_ui
@@ -674,9 +641,8 @@ def _runtime_observations(frappe, inputs):
         "staff_create_authorized": owner_observation.get("staff_create_authorized") is True,
         "hours_fields_writable_as_owner": owner_observation.get("hours_fields_writable_as_owner") is True,
         "profile_fields_writable_as_owner": owner_observation.get("profile_fields_writable_as_owner") is True,
-        # The finish hook proof is not inferred from its configuration marker.
+        # This runtime observer does not independently verify native hook proof.
         "hook_qualification": False,
-        "finish_hooks_reviewed_site": conf.get(FINISH_PREFIX + "_hooks_reviewed_site"),
     }
 
 

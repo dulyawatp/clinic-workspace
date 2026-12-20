@@ -56,8 +56,9 @@ OBSERVATIONS = {
     "profile_fields_writable_as_owner": True,
     "hours_fields_writable_as_owner": True,
     "hook_qualification": False,
-    "finish_hooks_reviewed_site": None,
 }
+
+LEGACY_REVIEWED_SITE_KEY = "clinic_ui_owner_doctor_finish_hooks_reviewed_site"
 
 CONFIG_BASE = {
     "database_name": "preserved",
@@ -70,7 +71,7 @@ CONFIG_BASE = {
     "clinic_ui_owner_doctor_finish_site": "old-finish-site",
     "clinic_ui_owner_doctor_finish_company": "old-company",
     "clinic_ui_owner_doctor_finish_role": "Old Doctor",
-    "clinic_ui_owner_doctor_finish_hooks_reviewed_site": "old-proof-site",
+    LEGACY_REVIEWED_SITE_KEY: "old-proof-site",
     "clinic_ui_owner_doctor_invitation_enabled": True,
 }
 
@@ -95,9 +96,6 @@ class ReleaseReadinessTests(unittest.TestCase):
         result["invitation_enabled"] = current.get(
             "clinic_ui_owner_doctor_invitation_enabled"
         ) is True
-        result["finish_hooks_reviewed_site"] = current.get(
-            "clinic_ui_owner_doctor_finish_hooks_reviewed_site"
-        )
         return result
 
     class VerifiedReceipt:
@@ -277,21 +275,20 @@ class ReleaseReadinessTests(unittest.TestCase):
         observations["desired_settings"] = desired["settings"]
         result = release._evaluate(INPUT, observations)
         self.assertEqual(result["config_change_set"], {
-            "settings": {}, "qualification_prerequisite": None,
-            "invitation_enabled": False,
+            "settings": {}, "invitation_enabled": False,
         })
         self.assertEqual(result["status"], "NOT_READY")
 
-    def test_matching_settings_and_owner_marker_do_not_prove_hooks(self):
+    def test_matching_settings_and_legacy_markers_do_not_prove_hooks(self):
         observations = self.observation(hook_qualification=False)
         observations["desired_settings"] = release.desired_config(INPUT)["settings"]
         observations["owner_assignment_marker"] = True
         observations["finish_hooks_reviewed_site"] = INPUT["site"]
         result = release._evaluate(INPUT, observations)
         self.assertEqual(result["status"], "NOT_READY")
+        self.assertEqual(result["safety_blockers"], ["hook_qualification"])
         self.assertTrue(any("hook qualification" in reason.lower()
                             for reason in result["reasons"]))
-        self.assertIsNone(result["qualification_prerequisite"]["derived_site"])
         self.assertNotIn("SECRET_SENTINEL", repr(result))
 
     def test_finish_only_config_reports_missing_profile_and_hours_even_if_hook_is_qualified(self):
@@ -303,7 +300,6 @@ class ReleaseReadinessTests(unittest.TestCase):
             "clinic_ui_owner_doctor_finish_role": "Physician",
         }
         observations["desired_settings"] = finish_only
-        observations["finish_hooks_reviewed_site"] = INPUT["site"]
         result = release._evaluate(INPUT, observations)
         self.assertEqual(result["status"], "NOT_READY")
         self.assertIn("clinic_ui_owner_doctor_profile_enabled",
@@ -312,25 +308,22 @@ class ReleaseReadinessTests(unittest.TestCase):
                       result["config_change_set"]["settings"])
         self.assertTrue(any("profile" in reason.lower() for reason in result["reasons"]))
         self.assertTrue(any("hours" in reason.lower() for reason in result["reasons"]))
-        self.assertEqual(result["qualification_prerequisite"]["derived_site"], INPUT["site"])
+        self.assertTrue(result["checks"]["hook_qualification"])
 
-    def test_qualified_proof_derives_reviewed_site_separately_without_minting_it(self):
+    def test_qualified_hooks_require_no_reviewed_site_setting_or_recommendation(self):
         observations = self.observation(hook_qualification=True)
         observations["desired_settings"] = release.desired_config(INPUT)["settings"]
         result = release._evaluate(INPUT, observations)
-        self.assertEqual(result["status"], "NOT_READY")
-        self.assertEqual(result["qualification_prerequisite"], {
-            "setting": "clinic_ui_owner_doctor_finish_hooks_reviewed_site",
-            "derived_site": INPUT["site"],
-            "status": "qualified_requires_configuration",
-            "config_change": {"desired": INPUT["site"]},
+        self.assertTrue(result["checks"]["hook_qualification"])
+        self.assertNotIn("reviewed_site_setting", result["checks"])
+        self.assertNotIn("qualification_prerequisite", result)
+        self.assertEqual(result["reasons"], [])
+        self.assertEqual(result["remediable_differences"], [])
+        self.assertEqual(result["config_change_set"], {
+            "settings": {}, "invitation_enabled": False,
         })
-        self.assertNotIn("clinic_ui_owner_doctor_finish_hooks_reviewed_site",
-                         result["config_change_set"]["settings"])
-        self.assertEqual(result["config_change_set"]["qualification_prerequisite"],
-                         {"desired": INPUT["site"]})
 
-    def test_unqualified_reviewed_site_is_not_derived_and_invitation_actual_state_is_checked(self):
+    def test_invitation_actual_state_is_checked(self):
         observations = self.observation(invitation_enabled=True)
         observations["desired_settings"] = release.desired_config(INPUT)["settings"]
         observations["desired_settings"]["clinic_ui_owner_doctor_invitation_enabled"] = True
@@ -341,7 +334,6 @@ class ReleaseReadinessTests(unittest.TestCase):
             result["config_change_set"]["settings"]["clinic_ui_owner_doctor_invitation_enabled"]
             ["desired"], False,
         )
-        self.assertIsNone(result["qualification_prerequisite"]["derived_site"])
 
     def test_absent_invitation_flag_is_observed_disabled_but_planned_explicitly_off(self):
         observations = self.observation()
@@ -466,9 +458,9 @@ class ReleaseReadinessTests(unittest.TestCase):
             for key, value in release.desired_config(INPUT)["settings"].items():
                 self.assertEqual(rendered[key], value)
             self.assertEqual(
-                rendered["clinic_ui_owner_doctor_finish_hooks_reviewed_site"],
-                INPUT["site"],
+                rendered[LEGACY_REVIEWED_SITE_KEY], CONFIG_BASE[LEGACY_REVIEWED_SITE_KEY],
             )
+            self.assertNotIn(LEGACY_REVIEWED_SITE_KEY, result["change_keys"])
             self.assertEqual(rendered["database_name"], CONFIG_BASE["database_name"])
             self.assertEqual(rendered["unrelated"], CONFIG_BASE["unrelated"])
             self.assertNotIn("owner", rendered)
@@ -514,33 +506,15 @@ class ReleaseReadinessTests(unittest.TestCase):
                 self.assertEqual(verifier.calls, 0)
                 self.assertEqual(list(output.iterdir()), [])
 
-    def test_reviewed_site_snapshot_mismatch_blocks_before_proof(self):
-        marker_key = "clinic_ui_owner_doctor_finish_hooks_reviewed_site"
-        verifier = self.TrustedVerifier()
-        observations = self.artifact_observations(CONFIG_BASE)
-        observations["finish_hooks_reviewed_site"] = INPUT["site"]
-        with tempfile.TemporaryDirectory() as directory:
-            source, output = self.artifact_paths(directory)
-            source.write_text(json.dumps(CONFIG_BASE))
-            result = self.prepare_artifact(
-                source, output, CONFIG_BASE, verifier, observations=observations)
-            self.assertEqual(result["status"], "BLOCKED")
-            self.assertEqual(result["blockers"], ["RUNTIME_CONFIG_SNAPSHOT_STALE"])
-            self.assertEqual(verifier.calls, 0)
-            self.assertEqual(list(output.iterdir()), [])
-            self.assertEqual(json.loads(source.read_text())[marker_key], "old-proof-site")
-
     def test_effective_inherited_settings_are_not_redundantly_written(self):
         verifier = self.TrustedVerifier()
         current = copy.deepcopy(CONFIG_BASE)
         current.pop("clinic_ui_owner_doctor_profile_enabled")
         current.pop("clinic_ui_owner_doctor_profile_site")
-        marker_key = "clinic_ui_owner_doctor_finish_hooks_reviewed_site"
-        current.pop(marker_key)
+        current.pop(LEGACY_REVIEWED_SITE_KEY)
         observations = self.artifact_observations(current)
         observations["desired_settings"]["clinic_ui_owner_doctor_profile_enabled"] = True
         observations["desired_settings"]["clinic_ui_owner_doctor_profile_site"] = INPUT["site"]
-        observations["finish_hooks_reviewed_site"] = INPUT["site"]
         with tempfile.TemporaryDirectory() as directory:
             source, output = self.artifact_paths(directory)
             source.write_text(json.dumps(current))
@@ -550,8 +524,8 @@ class ReleaseReadinessTests(unittest.TestCase):
             artifact = json.loads(Path(result["artifact_path"]).read_text())
             self.assertNotIn("clinic_ui_owner_doctor_profile_enabled", artifact)
             self.assertNotIn("clinic_ui_owner_doctor_profile_site", artifact)
-            self.assertNotIn(marker_key, artifact)
-            self.assertNotIn(marker_key, result["change_keys"])
+            self.assertNotIn(LEGACY_REVIEWED_SITE_KEY, artifact)
+            self.assertNotIn(LEGACY_REVIEWED_SITE_KEY, result["change_keys"])
             self.assertEqual(artifact["clinic_ui_owner_doctor_hours_enabled"], True)
 
     def test_repeat_is_idempotent_and_stale_source_refuses_before_verification(self):

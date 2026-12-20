@@ -186,7 +186,6 @@ class ReuseGateTests(unittest.TestCase):
         gateway.site = "site"
         gateway.deny.side_effect = Denied
         gateway.setting.side_effect = lambda key: {
-            "clinic_ui_owner_doctor_finish_hooks_reviewed_site": "site",
             "clinic_ui_owner_doctor_finish_reuse_enabled": True,
             "clinic_ui_owner_doctor_finish_reuse_site": "site",
             "clinic_ui_owner_doctor_finish_reuse_hooks_reviewed_site": "site",
@@ -239,13 +238,11 @@ class ReuseGateTests(unittest.TestCase):
             with self.assertRaises(Denied):
                 finish._gate(gateway)
 
-    def test_unqualified_reuse_denied_even_when_legacy_attestation_is_valid(self):
+    def test_unqualified_reuse_denied_without_reuse_settings(self):
         gateway = mock.Mock()
         gateway.site = "site"
         gateway.deny.side_effect = Denied
-        gateway.setting.side_effect = lambda key: {
-            "clinic_ui_owner_doctor_finish_hooks_reviewed_site": "site",
-        }.get(key)
+        gateway.setting.return_value = None
         with self.assertRaises(Denied):
             finish._gate(gateway, reuse=True)
 

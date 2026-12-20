@@ -581,7 +581,6 @@ def composition(transaction, freshness, linked, linked_runtime, observed, monkey
     f.local.site, f.conf = linked.frappe.local.site, linked.conf
     gateway.setting = lambda key: True if key.endswith("_enabled") else f.local.site
     gateway._site_config = linked.conf | {
-        "clinic_ui_owner_doctor_finish_hooks_reviewed_site": f.local.site,
         "clinic_ui_owner_doctor_finish_reuse_hooks_reviewed_site": f.local.site,
     }
     f.get_site_path = linked.frappe.get_site_path

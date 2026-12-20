@@ -12350,7 +12350,6 @@ class Gateway(OwnerAssignmentGatewayMixin):
         f = self.frappe
         return (
             is_valid_text(site) and site == site.strip()
-            and conf.get("clinic_ui_owner_doctor_finish_hooks_reviewed_site") == site
             and conf.get("clinic_ui_owner_doctor_finish_reuse_hooks_reviewed_site") == site
             and attest_linked_creation_storage(f, site, conf, connection)
             and writer_current()

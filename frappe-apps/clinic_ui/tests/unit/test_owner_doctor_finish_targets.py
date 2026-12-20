@@ -284,14 +284,23 @@ def test_revoked_user_roles_field_at_final_gate_rolls_back(lane):
     lane.gateway.rollback.assert_called_once()
 
 
-@pytest.mark.parametrize("revoked", ["mapping", "hooks_review"])
-def test_finish_rereads_revoked_config_after_lock(lane, tmp_path, revoked):
+@pytest.mark.parametrize("legacy", [None, "other-site"])
+def test_review_and_finish_ignore_legacy_marker(lane, legacy):
+    key = "clinic_ui_owner_doctor_finish_hooks_reviewed_site"
+    setting = lane.gateway.setting
+    original = setting.side_effect
+    setting.side_effect = lambda name: legacy if name == key else original(name)
+    setting.reset_mock()
+    lane.preview()
+    assert finish.finish(lane.gateway, lane.body, "csrf")["enabled"] is True
+    assert all(call.args != (key,) for call in setting.call_args_list)
+
+
+def test_finish_rereads_revoked_mapping_after_lock(lane, tmp_path):
     path = tmp_path / "config.json"
     role_key = "clinic_ui_production_role_map"
-    hooks_key = "clinic_ui_owner_doctor_finish_hooks_reviewed_site"
     settings = {
         role_key: {"DOC": ["Doctor"]},
-        hooks_key: "site",
         "clinic_ui_owner_doctor_finish_reuse_enabled": True,
         "clinic_ui_owner_doctor_finish_reuse_site": "site",
         "clinic_ui_owner_doctor_finish_reuse_hooks_reviewed_site": "site",
@@ -304,7 +313,7 @@ def test_finish_rereads_revoked_config_after_lock(lane, tmp_path, revoked):
         getattr(gateway, method).side_effect = getattr(Gateway, method).__get__(gateway)
 
     def revoke(*args, **kwargs):
-        settings.pop(role_key if revoked == "mapping" else hooks_key)
+        settings.pop(role_key)
         path.write_text(json.dumps(settings), encoding="utf-8")
         return True
 

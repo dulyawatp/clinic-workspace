@@ -41,9 +41,6 @@ def _reuse_qualified(gateway):
 
 
 def _gate(gateway, csrf=None, write=False, reuse=False, allow_unqualified=False):
-    prefix = "clinic_ui_owner_doctor_finish"
-    if gateway.setting(prefix + "_hooks_reviewed_site") != gateway.site:
-        gateway.deny()
     if reuse and not allow_unqualified and not _reuse_qualified(gateway):
         gateway.deny()
     view, company = owner_doctor_access.practitioner_scope(gateway, csrf, write=write)

@@ -33,9 +33,7 @@ class DoctorFinishGateTests(unittest.TestCase):
     def gateway(self):
         gateway = mock.Mock()
         gateway.site = "site"
-        gateway.setting.side_effect = lambda key: {
-            "clinic_ui_owner_doctor_finish_hooks_reviewed_site": "site",
-        }.get(key)
+        gateway.setting.return_value = None
         gateway.deny.side_effect = PermissionDenied
         gateway._staff_role_map.return_value = {"DOC": ("Doctor",)}
         gateway._fields_readable.return_value = True
