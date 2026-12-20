@@ -1,0 +1,189 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { reviewDispensingRelease } from "./dispensing";
+import { setClinicRequestContext } from "./frappe";
+import { nativeCsrfToken } from "./session";
+
+vi.mock("./session", () => ({ nativeCsrfToken: vi.fn(() => "csrf") }));
+
+const ready = {
+  state: "ready",
+  appointment_number: "APPT-1",
+  request: "MR-1",
+  version: "2026-12-20 12:34:56.123456",
+  medication: "Sample Medication",
+  item_code: "ITEM-1",
+  recipients: ["pharmacy-a@example.test", "pharmacy-b@example.test"],
+};
+const unavailable = { state: "unavailable" };
+
+afterEach(() => {
+  setClinicRequestContext(undefined);
+  vi.restoreAllMocks();
+});
+
+describe("dispensing release review transport", () => {
+  it("posts only the exact appointment and request to the scoped review endpoint once", async () => {
+    setClinicRequestContext({ workspace: "DOC", sessionEpoch: "epoch" });
+    const signal = new AbortController().signal;
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      Response.json({ message: ready, metadata: true }),
+    );
+
+    await expect(reviewDispensingRelease("APPT-1", "MR-1", signal)).resolves.toEqual(ready);
+    expect(fetchMock).toHaveBeenCalledExactlyOnceWith(
+      "/api/method/clinic_ui.api.dispensing.review_release",
+      expect.objectContaining({
+        method: "POST",
+        signal,
+        mode: "same-origin",
+        redirect: "error",
+        headers: expect.objectContaining({
+          "content-type": "application/json",
+          "X-Frappe-CSRF-Token": "csrf",
+          "X-Clinic-Workspace": "DOC",
+          "X-Clinic-Session-Epoch": "epoch",
+        }),
+        body: '{"appointment_number":"APPT-1","request":"MR-1"}',
+      }),
+    );
+  });
+
+  it.each([
+    ["server unavailable", { message: unavailable }],
+    ["missing envelope", ready],
+    ["extra message field", { message: { ...ready, patient: "PAT-1" } }],
+    ["wrong appointment", { message: { ...ready, appointment_number: "APPT-2" } }],
+    ["wrong request", { message: { ...ready, request: "MR-2" } }],
+    ["missing version", { message: { ...ready, version: undefined } }],
+    ["blank version", { message: { ...ready, version: " " } }],
+    ["nonstring medication", { message: { ...ready, medication: 1 } }],
+    ["empty item code", { message: { ...ready, item_code: "" } }],
+    ["empty roster", { message: { ...ready, recipients: [] } }],
+    ["duplicate recipient", { message: { ...ready, recipients: [ready.recipients[0], ready.recipients[0]] } }],
+    ["blank recipient", { message: { ...ready, recipients: [" "] } }],
+    ["padded recipient", { message: { ...ready, recipients: [` ${ready.recipients[0]}`] } }],
+    ["recipient with formatting control", { message: { ...ready, recipients: ["pharmacy\u200d@example.test"] } }],
+    ["recipient with C1 control", { message: { ...ready, recipients: ["pharmacy\u0085@example.test"] } }],
+    ["unnamed recipient", { message: { ...ready, recipients: [{ user: ready.recipients[0] }] } }],
+  ])("maps %s to unavailable without retry or fallback", async (_label, payload) => {
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json(payload));
+
+    await expect(reviewDispensingRelease("APPT-1", "MR-1", new AbortController().signal)).resolves.toEqual(unavailable);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ["ASCII limit", "a".repeat(140)],
+    ["astral limit", "𐐀".repeat(140)],
+    ["internal formatting and C1 controls", "A\u200d\u0085B"],
+    ["edge BOM", "\ufeffA\ufeff"],
+  ])("accepts Python-compatible identifiers at %s", async (_label, value) => {
+    const message = { ...ready, appointment_number: value, request: value, medication: value, item_code: value };
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ message }));
+
+    await expect(reviewDispensingRelease(value, value, new AbortController().signal)).resolves.toEqual(message);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ["141 ASCII code points", "a".repeat(141)],
+    ["141 astral code points", "𐐀".repeat(141)],
+    ["edge NEL", "\u0085A"],
+    ["edge space", "A "],
+    ["C0", "A\u001fB"],
+    ["DEL", "A\u007fB"],
+  ])("does not send either identifier containing %s", async (_label, value) => {
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ message: ready }));
+    const signal = new AbortController().signal;
+
+    await expect(reviewDispensingRelease(value, "MR-1", signal)).resolves.toEqual(unavailable);
+    await expect(reviewDispensingRelease("APPT-1", value, signal)).resolves.toEqual(unavailable);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["medication", "a".repeat(141)],
+    ["item_code", "𐐀".repeat(141)],
+    ["medication", "A\u007fB"],
+    ["item_code", "A\u0085"],
+  ])("rejects an invalid wire identifier in %s", async (field, value) => {
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      Response.json({ message: { ...ready, [field]: value } }),
+    );
+
+    await expect(reviewDispensingRelease("APPT-1", "MR-1", new AbortController().signal)).resolves.toEqual(unavailable);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ["forbidden", () => Response.json({ message: ready }, { status: 403 })],
+    ["server error", () => new Response(null, { status: 500 })],
+    ["invalid JSON", () => new Response("{")],
+  ])("maps %s to unavailable without retry", async (_label, response) => {
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(response());
+
+    await expect(reviewDispensingRelease("APPT-1", "MR-1", new AbortController().signal)).resolves.toEqual(unavailable);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("maps a network failure to unavailable without retry", async () => {
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("Network down"));
+
+    await expect(reviewDispensingRelease("APPT-1", "MR-1", new AbortController().signal)).resolves.toEqual(unavailable);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not send a review without native CSRF", async () => {
+    vi.mocked(nativeCsrfToken).mockReturnValueOnce(null);
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ message: ready }));
+
+    await expect(reviewDispensingRelease("APPT-1", "MR-1", new AbortController().signal)).resolves.toEqual(unavailable);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it.each([["", "MR-1"], ["APPT-1", " "]])("does not send an unscoped review (%j, %j)", async (appointment, request) => {
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ message: ready }));
+
+    await expect(reviewDispensingRelease(appointment, request, new AbortController().signal)).resolves.toEqual(unavailable);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("does not send a review when already aborted", async () => {
+    const controller = new AbortController();
+    controller.abort();
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ message: ready }));
+
+    await expect(reviewDispensingRelease("APPT-1", "MR-1", controller.signal)).resolves.toEqual(unavailable);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("discards a ready response if cancelled while reading the body", async () => {
+    const controller = new AbortController();
+    const response = new Response();
+    vi.spyOn(response, "json").mockImplementation(async () => {
+      controller.abort();
+      return { message: ready };
+    });
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(response);
+
+    await expect(reviewDispensingRelease("APPT-1", "MR-1", controller.signal)).resolves.toEqual(unavailable);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    { workspace: "DOC", sessionEpoch: "next" },
+    { workspace: "PHA", sessionEpoch: "epoch" },
+  ] as const)("discards a ready response when context changes to %j during body consumption", async (next) => {
+    setClinicRequestContext({ workspace: "DOC", sessionEpoch: "epoch" });
+    const response = new Response();
+    const readBody = vi.spyOn(response, "json").mockImplementation(async () => {
+      setClinicRequestContext(next);
+      return { message: ready };
+    });
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(response);
+
+    await expect(reviewDispensingRelease("APPT-1", "MR-1", new AbortController().signal)).resolves.toEqual(unavailable);
+    expect(readBody).toHaveBeenCalledTimes(1);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+});

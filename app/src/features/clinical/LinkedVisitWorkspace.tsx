@@ -27,6 +27,7 @@ import { StatePanel } from "../../ui/StatePanel";
 import { useLiveAppointment } from "../appointments/live-appointment";
 import { DoctorBillingHandoff } from "../finance/DoctorBillingHandoff";
 import { EncounterReadFailure, EncounterStatus, SavedTerms } from "./ApprovedVisitWorkspace";
+import { DoctorDispensingReview } from "./DoctorDispensingReview";
 import { FormattedNoteEditor, FormattedNotePreview } from "./LinkedFormattedNote";
 import { labChange, type LabDraft, LabRecovery, LinkedLabOrders } from "./LinkedLabOrders";
 import { LinkedPrescriptions, prescriptionChange, type PrescriptionDraft, PrescriptionRecovery } from "./LinkedPrescriptions";
@@ -681,6 +682,10 @@ function LinkedVisit({ initial, appointmentRef, enrolledDoctor, annotationCallba
     setEdit(null);
     setNoteError(null);
   }
+  const completedNativeVisit = enrolledDoctor && completed && confirmedNativeAppointment &&
+    appointment.data?.status === "Closed";
+  // Use the current projection for an already completed visit, or the verified read after local submission.
+  const dispensingVisit = initial.encounter?.docstatus === 1 ? initial : record;
   return (
     <VisitAttachmentNavigation.Provider value={recordAttachment}>
     <div className="visit-workspace visit-preview linked-visit">
@@ -712,8 +717,13 @@ function LinkedVisit({ initial, appointmentRef, enrolledDoctor, annotationCallba
           {encounter && <div><dt>{t("clinical.encounterId")}</dt><dd><bdi>{encounter.id}</bdi></dd></div>}
         </dl>
       </header>
-      {enrolledDoctor && completed && confirmedNativeAppointment && appointment.data?.status === "Closed" && (
+      {completedNativeVisit && (
         <DoctorBillingHandoff appointmentNumber={context.appointment} />
+      )}
+      {completedNativeVisit && sameContext(initial, record) && initial.encounter?.id === encounterId && (
+        <DoctorDispensingReview appointmentNumber={context.appointment}
+          visitScope={JSON.stringify([visitScope, session?.user.id, dispensingVisit.encounter?.modified])}
+          medications={dispensingVisit.medications} />
       )}
       <LinkedVisitSections
         details={<div className="visit-preview-stack">

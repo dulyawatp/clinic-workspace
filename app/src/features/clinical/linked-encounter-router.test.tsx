@@ -890,6 +890,48 @@ it("offers completed linked-visit handoff only after a fresh matching native num
   expect(within(handoff).queryByText(REF)).not.toBeInTheDocument();
   expect(publish).toHaveBeenCalledTimes(1);
 });
+it("reviews the submitted order only on request, without publishing the billing handoff", async () => {
+  const issued = issuedAftercare(enrolledDraft);
+  const order = issued.medications.items[0]!;
+  let verifyAppointment!: () => void;
+  const pending = new Promise<void>((resolve) => { verifyAppointment = resolve; });
+  const preview = vi.fn();
+  const publish = vi.fn(() => reply({ state: "published", appointment_number: APT, outcome: "created" }));
+  server.use(
+    http.get(APPOINTMENT_VIEW, async () => {
+      await pending;
+      return reply({ ...detail, status: "Closed", native_appointment_id: APT });
+    }),
+    http.get(`${METHOD}open_for_appointment`, () => reply(issued)),
+    http.post("/api/method/clinic_ui.api.cashier_billing_handoff.publish", publish),
+    http.post("/api/method/clinic_ui.api.dispensing.review_release", async ({ request }) => {
+      preview(await request.json(), request.headers.get("X-Clinic-Workspace"),
+        request.headers.get("X-Clinic-Session-Epoch"), request.headers.get("X-Frappe-CSRF-Token"));
+      return reply({
+        state: "ready", appointment_number: APT, request: order.medication_request, version: VERSION,
+        medication: order.medication, item_code: order.drug_code, recipients: ["pharmacy@example.test"],
+      });
+    }),
+  );
+  setupEnrolledIssuance();
+  const reviewName = `Review pharmacy access: ${order.medication_request}`;
+  try {
+    expect(await screen.findByText("Submitted", { exact: true })).toBeVisible();
+    expect(screen.queryByRole("button", { name: reviewName })).not.toBeInTheDocument();
+  } finally {
+    verifyAppointment();
+  }
+  await screen.findByRole("region", { name: "Billing handoff" });
+  const review = await screen.findByRole("button", { name: reviewName });
+  expect(preview).not.toHaveBeenCalled();
+  await userEvent.setup().click(review);
+  expect(await screen.findByText("pharmacy@example.test")).toBeVisible();
+  expect(preview.mock.calls).toEqual([[
+    { appointment_number: APT, request: order.medication_request }, "DOC", "native-epoch", "native-csrf",
+  ]]);
+  expect(publish).not.toHaveBeenCalled();
+});
+
 it("enrolled issuance requires saving dirty edits and explicitly confirming mixed orders", async () => {
   let current = enrolledDraft;
   const saved = vi.fn();
