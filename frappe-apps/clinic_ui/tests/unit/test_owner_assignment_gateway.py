@@ -639,6 +639,31 @@ class AssignmentGatewayTests(unittest.TestCase):
                 self.assertEqual(set(result["afterRoles"]), {"Stock Manager"} | expected)
                 self.assertEqual(self.gateway.store.claims, 1)
 
+    def test_own_medication_submitter_confirmation_preserves_prior_doctor_readers(self):
+        config = assignment.release_catalog_definition(
+            include_creator=True, include_pharmacy=True, include_batch_reader=True,
+            include_payment_method_selector=True, include_account_reader=True,
+            include_customer_selector=True, include_item_reader=True, include_account_selector=True,
+            include_cashier_posting=True, include_medication_catalog=True, include_dispensing_link=True,
+            include_own_medication_submitter=True,
+        )
+        catalog = {key: (d["role"],) for key, d in config.items()}
+        self.gateway.catalog = catalog
+        self.gateway.database_catalog = config
+        self.gateway.settings["clinic_ui_owner_role_assignment_catalog"] = config
+        before = ["Physician", "Clinic Doctor Item Reader", "Clinic Doctor Medication Reader"]
+        self.gateway.roles = list(before)
+        self.gateway.doc.roles = [RoleRow(role) for role in before]
+        review_id = self.issue(catalog=catalog, roles=before)
+        self.assertEqual(set(self.receipt(review_id)["allowedKeys"]), {
+            "DOC_ITEM_READER", "DOC_MEDICATION_READER", "DOC_OWN_MEDICATION_SUBMITTER",
+        })
+        self.assertEqual([row.role for row in self.gateway.doc.roles], before)
+        result = self.save(review_id, additions=["DOC_OWN_MEDICATION_SUBMITTER"])
+        self.assertEqual(result["added"], ["Clinic Doctor Own Medication Submitter"])
+        self.assertEqual(result["removed"], [])
+        self.assertEqual(set(result["afterRoles"]), {*before, "Clinic Doctor Own Medication Submitter"})
+
     def test_dispensing_confirmation_only_adds_selected_role_and_preserves_existing_roles(self):
         config = assignment.release_catalog_definition(
             include_creator=True, include_pharmacy=True, include_batch_reader=True,

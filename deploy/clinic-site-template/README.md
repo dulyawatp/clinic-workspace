@@ -548,6 +548,38 @@ Read and non-owner-scoped level-two
 Read/Write. With existing Stock Manager rights, this grants access to the
 prescription link across accessible Delivery Notes, not just one visit.
 
+**Optional Doctor Own Medication Submitter (25-key release)**
+
+After separate approval, add exact `DOC_OWN_MEDICATION_SUBMITTER` definition
+from `manifest.json` to both complete 24-key site catalog JSON and its
+matching release marker. Leave historical releases and DOC's `Physician`
+workspace mapping unchanged. Never place this supplement in a workspace
+mapping or Role Profile. Provisioning changes neither settings nor users.
+Use reviewed Owner editor to select only approved Physicians.
+
+In a dedicated `bench --site "$REVIEWED_SITE" console` on the pinned versions,
+with no concurrent permission edits, run:
+
+```python
+from runpy import run_path
+import frappe
+import frappe.permissions
+
+reconcile_own_medication_submitter = run_path(
+    "/absolute/path/to/reviewed/checkout/deploy/clinic-site-template/provision_pharmacy_payment_selector.py"
+)["reconcile_own_medication_submitter"]
+reconcile_own_medication_submitter(frappe)
+```
+
+If `pending`, run `reconcile_own_medication_submitter(frappe, apply=True)` in
+a fresh dedicated transaction. Commit explicitly only after `ready`; on
+failure, roll back and investigate. Recheck `ready` in a fresh console.
+The helper preserves all four native Medication Request permission rows
+and adds only owner-scoped level-zero Read/Write/Submit. Read/Write already
+exist for Physician; Submit requires Write. Selected Physicians can submit
+their own Medication Requests and update permitted fields after submission.
+This applies beyond this workflow. It grants no Cancel or Amend.
+
 The site setting and private
 read-only release marker must contain the same complete definitions, never
 just role names. Unknown rights, inaccessible metadata or grant drift in

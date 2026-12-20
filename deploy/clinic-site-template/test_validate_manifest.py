@@ -139,8 +139,9 @@ class ManifestTests(unittest.TestCase):
             "PHA_MEDICATION_READER", "PHA_MEDICATION_CREATOR", "PHA_MEDICATION_WRITER",
             "PHA_MEDICATION_CLASS_READER", "PHA_DOSAGE_FORM_READER",
             "DOC_MEDICATION_READER", "DOC_ITEM_READER", "PHA_DISPENSING_LINK",
+            "DOC_OWN_MEDICATION_SUBMITTER",
         })
-        self.assertEqual(len(catalog), 24)
+        self.assertEqual(len(catalog), 25)
         self.assertEqual(catalog["REC_PATIENT_CREATOR"], {
             "role": "Clinic Reception Patient Creator", "desk_access": 0,
             "permlevel": 0, "permissions": {"Patient": {"create": True}},
@@ -149,6 +150,27 @@ class ManifestTests(unittest.TestCase):
             data = copy.deepcopy(self.manifest)
             data["owner_assignment_catalog"][key]["permissions"] = {"System Settings": {"write": True}}
             self.reject(data)
+
+    def test_own_medication_submitter_requires_one_exact_owner_scoped_grant(self):
+        key = "DOC_OWN_MEDICATION_SUBMITTER"
+        expected = {
+            "role": "Clinic Doctor Own Medication Submitter", "desk_access": 0,
+            "permlevel": 0, "if_owner": True,
+            "permissions": {"Medication Request": {"read": True, "write": True, "submit": True}},
+        }
+        self.assertEqual(self.manifest["owner_assignment_catalog"].get(key), expected)
+        for field, value in (
+            ("desk_access", 1), ("permlevel", 1), ("if_owner", False), ("if_owner", 1),
+            ("additional_permissions", []),
+            ("permissions", {"Medication Request": {"submit": True}}),
+            ("permissions", {"Medication Request": {"read": True, "write": True, "submit": 1}}),
+            ("permissions", {"Medication Request": {"read": True, "write": True, "submit": True,
+                                                    "cancel": True}}),
+        ):
+            with self.subTest(field=field, value=value):
+                data = copy.deepcopy(self.manifest)
+                data["owner_assignment_catalog"][key][field] = value
+                self.reject(data)
 
     def test_dispensing_link_accepts_only_two_exact_delivery_note_rows(self):
         key = "PHA_DISPENSING_LINK"

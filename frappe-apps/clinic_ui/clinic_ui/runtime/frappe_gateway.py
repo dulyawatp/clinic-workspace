@@ -1066,13 +1066,13 @@ class Gateway(OwnerAssignmentGatewayMixin):
         if keys in assignment.CASHIER_SUPPLEMENT_KEY_SETS:
             workspace, role = "CAS", "Clinic Cashier"
             supplements = keys
-        elif keys and set(keys) <= assignment.DOCTOR_MEDICATION_SUPPLEMENT_KEYS:
+        elif keys and set(keys) <= assignment.DOCTOR_OWN_MEDICATION_SUBMITTER_SUPPLEMENT_KEYS:
             return self._owner_assignment_doctor_target_mapped(keys, *role_maps)
         elif keys in assignment.PHARMACY_SUPPLEMENT_KEY_SETS:
             workspace, role = "PHA", "Stock Manager"
             supplements = (
                 assignment.PHARMACY_DISPENSING_SUPPLEMENT_KEYS
-                | assignment.DOCTOR_MEDICATION_SUPPLEMENT_KEYS
+                | assignment.DOCTOR_OWN_MEDICATION_SUBMITTER_SUPPLEMENT_KEYS
                 if keys in (
                     assignment.PHARMACY_MEDICATION_SUPPLEMENT_KEYS,
                     assignment.PHARMACY_DISPENSING_SUPPLEMENT_KEYS,
@@ -1113,7 +1113,7 @@ class Gateway(OwnerAssignmentGatewayMixin):
         physician = assignment.DOCTOR_PRODUCTION_ROLE
         reserved = {physician.casefold()} | {
             assignment.REVIEWED_CATALOG[key]["role"].casefold()
-            for key in assignment.MEDICATION_SUPPLEMENT_KEYS
+            for key in assignment.MEDICATION_SUPPLEMENT_KEYS | {assignment.OWN_MEDICATION_SUBMITTER_KEY}
         }
 
         def shapes_safe(mapping):

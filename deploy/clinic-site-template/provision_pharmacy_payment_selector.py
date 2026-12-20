@@ -13,6 +13,8 @@ INVOICE_POSTER_ROLE = "Clinic Cashier Invoice Poster"
 PAYMENT_POSTER_ROLE = "Clinic Cashier Payment Poster"
 DISPENSING_LINK_ROLE = "Clinic Pharmacy Dispensing Link"
 DISPENSING_DOCTYPE = "Delivery Note"
+OWN_MEDICATION_SUBMITTER_ROLE = "Clinic Doctor Own Medication Submitter"
+MEDICATION_REQUEST_DOCTYPE = "Medication Request"
 MEDICATION_CATALOG = {
     "PHA_ITEM_CREATOR": ("Clinic Pharmacy Item Creator", "Item", ("create",)),
     "PHA_ITEM_PRICE_CREATOR": ("Clinic Pharmacy Item Price Creator", "Item Price", ("create",)),
@@ -50,6 +52,17 @@ _DELIVERY_BASELINE = Counter([
 _DISPENSING_GRANTS = Counter({
     (DISPENSING_LINK_ROLE, 0, 1, ("read",)): 1,
     (DISPENSING_LINK_ROLE, 2, 0, ("read", "write")): 1,
+})
+_MEDICATION_REQUEST_BASELINE = Counter([
+    ("Physician", 0, 0, ("create", "email", "export", "print", "read", "report", "share", "write")),
+    ("Nursing User", 0, 0, ("email", "export", "print", "read", "report", "share")),
+    ("System Manager", 0, 0,
+     ("create", "delete", "email", "export", "print", "read", "report", "share", "write")),
+    ("Healthcare Administrator", 0, 0,
+     ("create", "delete", "email", "export", "print", "read", "report", "share", "write")),
+])
+_OWN_MEDICATION_SUBMITTER_GRANTS = Counter({
+    (OWN_MEDICATION_SUBMITTER_ROLE, 0, 1, ("read", "submit", "write")): 1,
 })
 
 
@@ -203,24 +216,22 @@ def _validate_dispensing_fields(frappe):
         raise ValueError("Delivery Note level-2 field inventory differs from the reviewed schema")
 
 
-def _dispensing_signatures(rows, rights):
+def _checked_signatures(rows, rights, doctype):
     signatures = []
     for row in rows:
         bits = [row.get("if_owner"), *(row.get(right, 0) for right in rights)]
         if any(type(bit) is not int or bit not in (0, 1) for bit in bits):
-            raise ValueError("Delivery Note permission flags must be binary integers")
+            raise ValueError(f"{doctype} permission flags must be binary integers")
         signatures.append(_signature(row, rights))
     return signatures
 
 
-def _dispensing_link_state(frappe, rights, *, installing=False):
-    role = DISPENSING_LINK_ROLE
-    doctype = DISPENSING_DOCTYPE
-    stock = _dispensing_signatures(
-        frappe.get_all("DocPerm", filters={"parent": doctype}, fields=["*"]), rights,
+def _reviewed_role_state(frappe, doctype, role, baseline, reviewed_grants, rights, *, installing=False):
+    stock = _checked_signatures(
+        frappe.get_all("DocPerm", filters={"parent": doctype}, fields=["*"]), rights, doctype,
     )
-    if Counter(stock) != _DELIVERY_BASELINE:
-        raise ValueError("Delivery Note stock permissions differ from the reviewed baseline")
+    if Counter(stock) != baseline:
+        raise ValueError(f"{doctype} stock permissions differ from the reviewed baseline")
     overlay = frappe.get_all("Custom DocPerm", filters={"parent": doctype}, fields=["*"])
     roles = frappe.get_all("Role", filters={"name": role}, fields=["*"])
     grants = frappe.get_all("Custom DocPerm", filters={"role": role}, fields=["*"])
@@ -244,23 +255,22 @@ def _dispensing_link_state(frappe, rights, *, installing=False):
         ):
             raise ValueError(f"Conflicting {role} metadata")
         if (any(row.get("parent") != doctype for row in grants)
-                or Counter(_dispensing_signatures(grants, rights)) != _DISPENSING_GRANTS):
+                or Counter(_checked_signatures(grants, rights, doctype)) != reviewed_grants):
             raise ValueError(f"Conflicting {role} permissions")
-    expected = _DELIVERY_BASELINE + _DISPENSING_GRANTS if roles else _DELIVERY_BASELINE
-    effective_rows = _dispensing_signatures(overlay, rights) if overlay else stock
+    expected = baseline + reviewed_grants if roles else baseline
+    effective_rows = _checked_signatures(overlay, rights, doctype) if overlay else stock
     if Counter(effective_rows) != expected or _effective(frappe, doctype, rights) != expected:
-        raise ValueError("Effective Delivery Note permissions differ from the reviewed rows")
+        raise ValueError(f"Effective {doctype} permissions differ from the reviewed rows")
     return bool(roles), [] if overlay else stock
 
 
-def reconcile_dispensing_link(frappe, *, apply=False):
-    """Dry-run or install exact Delivery Note role and grants in a dedicated transaction."""
+def _reconcile_reviewed_role(frappe, doctype, role, baseline, grants, *, apply, check_fields=None):
     if type(apply) is not bool:
         raise ValueError("apply must be a boolean")
-    doctype = DISPENSING_DOCTYPE
-    _validate_dispensing_fields(frappe)
+    if check_fields is not None:
+        check_fields(frappe)
     rights = _rights(frappe, doctype)
-    ready, stock_to_copy = _dispensing_link_state(frappe, rights)
+    ready, stock_to_copy = _reviewed_role_state(frappe, doctype, role, baseline, grants, rights)
     if ready:
         return {"status": "ready"}
     if not apply:
@@ -273,12 +283,12 @@ def reconcile_dispensing_link(frappe, *, apply=False):
 
     frappe.db.after_rollback.add(clear_cache)
     try:
-        frappe.get_doc({"doctype": "Role", "role_name": DISPENSING_LINK_ROLE, **ROLE_METADATA}).insert()
+        frappe.get_doc({"doctype": "Role", "role_name": role, **ROLE_METADATA}).insert()
         # Native setup_custom_perms bypasses permission checks on copied rows.
         # Use checked inserts and copy only the reviewed permission fields.
-        for role, level, owner, allowed in (*stock_to_copy, *_DISPENSING_GRANTS):
+        for row_role, level, owner, allowed in (*stock_to_copy, *grants):
             frappe.get_doc({
-                "doctype": "Custom DocPerm", "parent": doctype, "role": role,
+                "doctype": "Custom DocPerm", "parent": doctype, "role": row_role,
                 "permlevel": level, "if_owner": owner,
                 **{right: int(right in allowed) for right in rights},
             }).insert()
@@ -286,12 +296,29 @@ def reconcile_dispensing_link(frappe, *, apply=False):
         frappe.get_attr("frappe.core.doctype.doctype.doctype.validate_permissions")(
             frappe.get_attr("frappe.model.meta.Meta")(doctype)
         )
-        _validate_dispensing_fields(frappe)
-        ready, _ = _dispensing_link_state(frappe, rights, installing=True)
+        if check_fields is not None:
+            check_fields(frappe)
+        ready, _ = _reviewed_role_state(frappe, doctype, role, baseline, grants, rights, installing=True)
         if not ready:
-            raise ValueError("Dispensing Link grant was not installed")
+            raise ValueError(f"{role} grant was not installed")
         frappe.db.after_commit.add(clear_cache)
     except Exception:
         frappe.db.rollback()
         raise
     return {"status": "ready"}
+
+
+def reconcile_dispensing_link(frappe, *, apply=False):
+    """Dry-run or install exact Delivery Note role and grants in a dedicated transaction."""
+    return _reconcile_reviewed_role(
+        frappe, DISPENSING_DOCTYPE, DISPENSING_LINK_ROLE, _DELIVERY_BASELINE, _DISPENSING_GRANTS,
+        apply=apply, check_fields=_validate_dispensing_fields,
+    )
+
+
+def reconcile_own_medication_submitter(frappe, *, apply=False):
+    """Dry-run or install the owner-scoped Medication Request grant in a dedicated transaction."""
+    return _reconcile_reviewed_role(
+        frappe, MEDICATION_REQUEST_DOCTYPE, OWN_MEDICATION_SUBMITTER_ROLE,
+        _MEDICATION_REQUEST_BASELINE, _OWN_MEDICATION_SUBMITTER_GRANTS, apply=apply,
+    )

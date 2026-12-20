@@ -130,6 +130,11 @@ EXPECTED = {
                  "read": True, "write": True},
             ],
         },
+        "DOC_OWN_MEDICATION_SUBMITTER": {
+            "role": "Clinic Doctor Own Medication Submitter", "desk_access": 0,
+            "permlevel": 0, "if_owner": True,
+            "permissions": {"Medication Request": {"read": True, "write": True, "submit": True}},
+        },
     },
     "selectors": {
         name: {"type": doctype, "source": "operator_supplied", "required": True}

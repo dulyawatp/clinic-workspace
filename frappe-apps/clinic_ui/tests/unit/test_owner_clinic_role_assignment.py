@@ -114,6 +114,20 @@ class OwnerClinicRoleAssignmentTest(unittest.TestCase):
         self.assertEqual(len(dispensing_release), 24)
         self.assertTrue(assignment.release_catalog_matches(json.loads(json.dumps(dispensing_release))))
 
+    def test_manifest_has_exact_25_key_own_medication_submitter_release(self):
+        catalog = json.loads(Path("deploy/clinic-site-template/manifest.json").read_text())["owner_assignment_catalog"]
+        prior = assignment.release_catalog_definition(
+            include_creator=True, include_pharmacy=True, include_batch_reader=True,
+            include_payment_method_selector=True, include_account_reader=True,
+            include_customer_selector=True, include_item_reader=True, include_account_selector=True,
+            include_cashier_posting=True, include_medication_catalog=True, include_dispensing_link=True,
+        )
+        keys = set(prior) | {"DOC_OWN_MEDICATION_SUBMITTER"}
+        self.assertTrue(keys <= set(catalog))
+        release = {key: catalog[key] for key in keys}
+        self.assertEqual(len(release), 25)
+        self.assertTrue(assignment.release_catalog_matches(release))
+
     def test_full_catalog_is_preserved_but_only_two_assignment_keys_are_verified(self):
         expected = {
             "CLINICAL_MASTER_MAINTAINER",
@@ -189,6 +203,7 @@ class OwnerClinicRoleAssignmentTest(unittest.TestCase):
                                               "CAS_INVOICE_POSTER", "CAS_PAYMENT_POSTER"}
             | set(self._MEDICATION_DEFINITIONS),
             assignment.MEDICATION_RELEASE_KEYS | {"PHA_DISPENSING_LINK"},
+            assignment.DISPENSING_RELEASE_KEYS | {"DOC_OWN_MEDICATION_SUBMITTER"},
         ))
         with self.assertRaises(ValueError):
             assignment.release_catalog_definition(include_pharmacy=True)

@@ -24,6 +24,12 @@ DISPENSING_DEFINITION = {
         "read": True, "write": True,
     }],
 }
+OWN_SUBMIT_KEY = "DOC_OWN_MEDICATION_SUBMITTER"
+OWN_SUBMIT_ROLE = "Clinic Doctor Own Medication Submitter"
+OWN_SUBMIT_DEFINITION = {
+    "role": OWN_SUBMIT_ROLE, "desk_access": 0, "permlevel": 0, "if_owner": True,
+    "permissions": {"Medication Request": {"read": True, "write": True, "submit": True}},
+}
 
 
 def _dispensing_release(**kwargs):
@@ -812,6 +818,117 @@ class NativeOwnerAssignmentPolicyTests(unittest.TestCase):
                         self.doc.roles = [SimpleNamespace(role=name) for name in roles]
                         with self.assertRaisesRegex(ValueError, "ineligible target"):
                             self.gateway.owner_assignment_target(TARGET, ACTOR, role_map, lock=False)
+
+    def test_own_medication_submitter_release_is_exact_and_opt_in(self):
+        prior = _dispensing_release(include_dispensing_link=True)
+        self.assertEqual(len(prior), 24)
+        self.assertTrue(assignment.release_catalog_matches(prior))
+        with self.assertRaisesRegex(ValueError, "Dispensing Link"):
+            _dispensing_release(include_own_medication_submitter=True)
+        self.assertTrue(assignment.release_catalog_matches(prior | {OWN_SUBMIT_KEY: OWN_SUBMIT_DEFINITION}))
+        self.assertEqual(
+            _dispensing_release(include_dispensing_link=True, include_own_medication_submitter=True),
+            prior | {OWN_SUBMIT_KEY: OWN_SUBMIT_DEFINITION},
+        )
+        self.assertFalse(assignment.release_catalog_matches(prior | {
+            OWN_SUBMIT_KEY: OWN_SUBMIT_DEFINITION | {"if_owner": 1},
+        }))
+        self.assertTrue(is_supplemental_only_role(OWN_SUBMIT_ROLE))
+
+    def test_own_medication_submitter_exact_native_row_in_preview_and_locked_comparison(self):
+        catalog = _dispensing_release(include_dispensing_link=True) | {OWN_SUBMIT_KEY: OWN_SUBMIT_DEFINITION}
+        conf = {
+            "clinic_ui_owner_role_assignment_enabled": True,
+            "clinic_ui_owner_role_assignment_site": "test.example",
+            "clinic_ui_owner_role_assignment_owner_user": ACTOR,
+            "clinic_ui_owner_role_assignment_catalog": catalog,
+        }
+        self.gateway.frappe.local = SimpleNamespace(site="test.example")
+        self.gateway.frappe.db.get_value = lambda *args: 0
+        self.gateway.frappe.get_doc = lambda _, name: SimpleNamespace(
+            name=name, desk_access=0, check_permission=lambda _: None,
+        )
+        self.gateway.frappe.permissions.get_rights = lambda _: list(assignment.KNOWN_PERMISSION_FLAGS)
+        rows = {
+            d["role"]: [{"parent": parent, "role": d["role"], "permlevel": d["permlevel"],
+                         "if_owner": d.get("if_owner", False), "mask": 0, **rights}
+                        for parent, rights in d["permissions"].items()]
+            for key, d in catalog.items() if key != OWN_SUBMIT_KEY
+        }
+        rows[DISPENSING_ROLE].append({
+            "parent": "Delivery Note", "role": DISPENSING_ROLE, "permlevel": 2,
+            "if_owner": 0, "mask": 0, "read": 1, "write": 1,
+        })
+        old_rows = [row for grants in rows.values() for row in grants]
+        self.gateway.frappe.permissions.get_all_perms = rows.__getitem__
+        exact = {
+            "parent": "Medication Request", "role": OWN_SUBMIT_ROLE, "permlevel": 0,
+            "if_owner": 1, "mask": 0, "read": 1, "write": 1, "submit": 1,
+        }
+        expected = {key: (d["role"],) for key, d in catalog.items()}
+        with patch.object(self.gateway, "setting", side_effect=conf.get):
+            rows[OWN_SUBMIT_ROLE] = [exact]
+            self.assertEqual(self.gateway.owner_assignment_role_choices(), expected)
+            self.assertEqual(owner_assignment_freshness._resolved_verified_catalog(old_rows, [exact], catalog), expected)
+            for invalid in (
+                [], [exact, exact], [exact, dict(exact, parent="Delivery Note")],
+                *([dict(exact, **drift)] for drift in (
+                    {"if_owner": 0}, {"permlevel": 1}, {"mask": 1}, {"read": 0}, {"write": 0},
+                    {"submit": 0}, {"submit": 1.0}, {"create": 1}, {"cancel": 1}, {"amend": 1},
+                )),
+            ):
+                with self.subTest(invalid=invalid):
+                    rows[OWN_SUBMIT_ROLE] = invalid
+                    self.assertIsNone(self.gateway.owner_assignment_role_choices())
+                    self.assertEqual(owner_assignment_freshness._resolved_verified_catalog(old_rows, invalid, catalog), {})
+
+    def test_own_medication_submitter_real_doctor_target_preview_and_lock(self):
+        prior = _dispensing_release(include_dispensing_link=True)
+        catalog = prior | {OWN_SUBMIT_KEY: OWN_SUBMIT_DEFINITION}
+        base = ["Physician", "Clinic Doctor Item Reader", "Clinic Doctor Medication Reader"]
+        role_map = {"DOC": ("Physician",), "PHA": ("Stock Manager",), "CAS": ("Clinic Cashier",)}
+        conf = {
+            "clinic_ui_owner_role_assignment_catalog": catalog,
+            "clinic_ui_production_role_map": role_map,
+            "clinic_ui_owner_assignable_roles": {"PHA": ("Stock Manager",)},
+        }
+        self.doc.enabled, self.doc.user_type = 1, "System User"
+        for field in ("role_profile_name", "role_profiles", "user_emails",
+                      "user_image", "banner_image", "social_logins"):
+            setattr(self.doc, field, None)
+        self.gateway.frappe.permissions.get_all_perms = lambda name: [{
+            "parent": "Medication Request", "role": OWN_SUBMIT_ROLE, "permlevel": 0,
+            "if_owner": 1, "read": 1, "write": 1, "submit": 1,
+        }] if name == OWN_SUBMIT_ROLE else []
+        self.gateway.frappe.permissions.get_rights = lambda _: ["read", "write", "submit"]
+        self.assertEqual(
+            assignment.assignment_allowed_keys(base, catalog),
+            assignment.assignment_allowed_keys(base, prior) | {OWN_SUBMIT_KEY},
+        )
+        for role in ("Stock Manager", "Clinic Cashier"):
+            self.assertNotIn(OWN_SUBMIT_KEY, assignment.assignment_allowed_keys([role], catalog))
+        with (
+            patch.object(self.gateway, "setting", side_effect=conf.get),
+            patch.object(self.gateway, "_staff_role_document", return_value=self.doc),
+            patch.object(self.gateway, "owner_roles_keep_desk", return_value=True),
+            patch.object(staff_creation_freshness, "staff_role_edit_native_effects_safe", return_value=True),
+        ):
+            for lock in (False, True):
+                for roles in (base, base + [OWN_SUBMIT_ROLE]):
+                    with self.subTest(lock=lock, roles=roles):
+                        self.doc.roles = [SimpleNamespace(role=name) for name in roles]
+                        self.assertEqual(
+                            self.gateway.owner_assignment_target(TARGET, ACTOR, role_map, lock=lock),
+                            (self.doc, roles),
+                        )
+                        injected = role_map | {"PHA": ("Stock Manager", OWN_SUBMIT_ROLE)}
+                        with self.assertRaisesRegex(ValueError, "ineligible target"):
+                            self.gateway.owner_assignment_target(TARGET, ACTOR, injected, lock=lock)
+                for roles in ([OWN_SUBMIT_ROLE], base + ["Stock Manager"], base + ["Clinic Cashier"]):
+                    with self.subTest(lock=lock, roles=roles):
+                        self.doc.roles = [SimpleNamespace(role=name) for name in roles]
+                        with self.assertRaisesRegex(ValueError, "ineligible target"):
+                            self.gateway.owner_assignment_target(TARGET, ACTOR, role_map, lock=lock)
 
     def test_medication_catalog_native_grants_require_exact_definition(self):
         catalog = assignment.release_catalog_definition(

@@ -762,6 +762,50 @@ it.each([
   }]);
 });
 
+it.each([
+  ["en", /submit their own Medication Requests and edit permitted fields after submission/, /not just those released to Pharmacy/],
+  ["th", /ส่งคำสั่งยาของตนเองและแก้ไขช่องที่ระบบอนุญาตหลังส่งแล้ว/, /ไม่ใช่เฉพาะฉบับที่แชร์ให้ห้องยา/],
+] as const)("reviews only the opt-in own Medication Request submitter in %s", async (locale, scope, beyondRelease) => {
+  localStorage.setItem(LOCALE_KEY, locale);
+  const target = { ...staff[0]!, roles: ["DOC"] };
+  const roles = ["Physician", "Clinic Doctor Medication Reader", "Unrelated membership"];
+  const submitter = {
+    key: "DOC_OWN_MEDICATION_SUBMITTER", role: "Clinic Doctor Own Medication Submitter", label: "Clinic Doctor Own Medication Submitter",
+  };
+  const other = doctorCatalog[1]!;
+  options([{ ...other, label: other.role }, submitter], undefined, roles);
+  const writes: unknown[] = [];
+  server.use(http.post(`${api}.confirm_role_assignment`, async ({ request }) => {
+    writes.push(await request.json());
+    return HttpResponse.json({ message: {
+      userId: target.userId, afterRoles: [...roles, submitter.role], added: [submitter.role], removed: [], profilePreserved: true,
+    } });
+  }));
+  mount("enabled", [target]);
+  await find("owner-staff-list");
+  openTarget();
+  const box = await screen.findByRole("checkbox", { name: submitter.role });
+  expect(box).toHaveAccessibleDescription(scope);
+  expect(box).toHaveAccessibleDescription(beyondRelease);
+  expect(box).not.toBeChecked();
+  expect(get("owner-staff-role-review")).toBeDisabled();
+  fireEvent.click(box);
+  expect(screen.getByRole("checkbox", { name: other.role })).not.toBeChecked();
+  fireEvent.click(get("owner-staff-role-review"));
+  const delta = within(get("owner-staff-role-delta"));
+  expect(delta.getAllByRole("listitem").map((item) => item.textContent)).toEqual([submitter.role]);
+  expect(delta.getByText(scope)).toHaveTextContent(beyondRelease);
+  expect(writes).toEqual([]);
+  fireEvent.click(get("owner-staff-role-save"));
+  const receipt = within(await find("owner-staff-role-result"));
+  expect(receipt.getAllByRole("listitem").map((item) => item.textContent)).toEqual([
+    submitter.role, ...roles, submitter.role,
+  ]);
+  expect(writes).toEqual([{
+    userId: target.userId, version: "v1", reviewId: "opaque-1", additions: ["DOC_OWN_MEDICATION_SUBMITTER"],
+  }]);
+});
+
 it("offers the eight separate Pharmacy medication catalog grants with exact native roles and confirms only the chosen ones", async () => {
   const target = { ...staff[0]!, roles: ["PHA"] };
   const roles = ["Stock Manager", "Clinic Pharmacy Purchasing"];

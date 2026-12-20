@@ -1064,6 +1064,7 @@
   "ownerStaff.currentRoles": "Current roles (read-only)",
   "ownerStaff.rolesHint": "Choose roles to add, then review your selection before confirming.",
   "ownerStaff.dispensingLinkScope": "Lets staff view and edit prescription links on any Delivery Note they can already access.",
+  "ownerStaff.ownMedicationSubmitterScope": "Physicians can submit their own Medication Requests and edit permitted fields after submission. This applies to all requests they own, not just those released to Pharmacy.",
   "ownerStaff.roleChoices": "Roles you can add",
   "ownerStaff.noRoleChoices": "There are no additional approved roles for this account.",
   "ownerStaff.reviewAdditions": "Review additions",

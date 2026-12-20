@@ -214,6 +214,13 @@
       "additional_permissions": [
         {"doctype": "Delivery Note", "permlevel": 2, "if_owner": false, "read": true, "write": true}
       ]
+    },
+    "DOC_OWN_MEDICATION_SUBMITTER": {
+      "role": "Clinic Doctor Own Medication Submitter",
+      "desk_access": 0,
+      "permlevel": 0,
+      "if_owner": true,
+      "permissions": {"Medication Request": {"read": true, "write": true, "submit": true}}
     }
   },
   "selectors": {

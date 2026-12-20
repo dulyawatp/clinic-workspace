@@ -10,7 +10,7 @@ from clinic_ui.core.patient_registration_roles import (
 from clinic_ui.core.policy import (
     CASHIER_ACCOUNT_SELECTOR_ROLE, CASHIER_CUSTOMER_SELECTOR_ROLE, CASHIER_INVOICE_POSTER_ROLE,
     CASHIER_ITEM_READER_ROLE, CASHIER_PAYMENT_POSTER_ROLE,
-    DOCTOR_ITEM_READER_ROLE, DOCTOR_MEDICATION_READER_ROLE,
+    DOCTOR_ITEM_READER_ROLE, DOCTOR_MEDICATION_READER_ROLE, DOCTOR_OWN_MEDICATION_SUBMITTER_ROLE,
     PHARMACY_ACCOUNT_READER_ROLE,
     PHARMACY_BATCH_CREATOR_ROLE, PHARMACY_BATCH_READER_ROLE, PHARMACY_PURCHASING_ROLE,
     PHARMACY_DISPENSING_LINK_ROLE, PHARMACY_DOSAGE_FORM_READER_ROLE, PHARMACY_ITEM_CREATOR_ROLE,
@@ -21,6 +21,7 @@ from clinic_ui.core.policy import (
 )
 
 DISPENSING_LINK_KEY = "PHA_DISPENSING_LINK"
+OWN_MEDICATION_SUBMITTER_KEY = "DOC_OWN_MEDICATION_SUBMITTER"
 
 # Native grants and exact effective rights reviewed in the site template.
 # Standard workspace roles lack an approved exact effect boundary here and
@@ -192,7 +193,18 @@ REVIEWED_CATALOG = {
         "permlevel": 0,
         "permissions": {"Item": {"read"}},
     },
+    OWN_MEDICATION_SUBMITTER_KEY: {
+        "role": DOCTOR_OWN_MEDICATION_SUBMITTER_ROLE,
+        "desk_access": 0,
+        "permlevel": 0,
+        "if_owner": True,
+        "permissions": {"Medication Request": {"read", "write", "submit"}},
+    },
 }
+_OWNER_SCOPED_ROLES = frozenset(
+    definition["role"] for definition in REVIEWED_CATALOG.values()
+    if definition and "if_owner" in definition
+)
 PROTECTED_ROLE_NAMES = frozenset({
     "Owner", "Clinic Owner Practitioner Editor", "Clinic Owner Practitioner Creator",
     "System Manager", "Administrator", "Healthcare Administrator",
@@ -228,11 +240,15 @@ PHA_MEDICATION_SUPPLEMENT_KEYS = frozenset({
     "PHA_MEDICATION_CLASS_READER", "PHA_DOSAGE_FORM_READER",
 })
 DOCTOR_MEDICATION_SUPPLEMENT_KEYS = frozenset({"DOC_MEDICATION_READER", "DOC_ITEM_READER"})
+DOCTOR_OWN_MEDICATION_SUBMITTER_SUPPLEMENT_KEYS = DOCTOR_MEDICATION_SUPPLEMENT_KEYS | {
+    OWN_MEDICATION_SUBMITTER_KEY,
+}
 MEDICATION_SUPPLEMENT_KEYS = PHA_MEDICATION_SUPPLEMENT_KEYS | DOCTOR_MEDICATION_SUPPLEMENT_KEYS
 PHARMACY_MEDICATION_SUPPLEMENT_KEYS = PHARMACY_ACCOUNT_READER_SUPPLEMENT_KEYS | PHA_MEDICATION_SUPPLEMENT_KEYS
 MEDICATION_RELEASE_KEYS = CASHIER_POSTING_RELEASE_KEYS | MEDICATION_SUPPLEMENT_KEYS
 PHARMACY_DISPENSING_SUPPLEMENT_KEYS = PHARMACY_MEDICATION_SUPPLEMENT_KEYS | {DISPENSING_LINK_KEY}
 DISPENSING_RELEASE_KEYS = MEDICATION_RELEASE_KEYS | {DISPENSING_LINK_KEY}
+OWN_MEDICATION_SUBMITTER_RELEASE_KEYS = DISPENSING_RELEASE_KEYS | {OWN_MEDICATION_SUBMITTER_KEY}
 CASHIER_SUPPLEMENT_KEY_SETS = (
     CASHIER_SELECTOR_SUPPLEMENT_KEYS, CASHIER_ITEM_READER_SUPPLEMENT_KEYS, CASHIER_ACCOUNT_SELECTOR_SUPPLEMENT_KEYS,
     CASHIER_POSTING_SUPPLEMENT_KEYS,
@@ -241,7 +257,7 @@ PHARMACY_RELEASE_KEY_SETS = (
     PHARMACY_RELEASE_KEYS, PHARMACY_READER_RELEASE_KEYS, PHARMACY_SELECTOR_RELEASE_KEYS,
     PHARMACY_ACCOUNT_READER_RELEASE_KEYS, CASHIER_SELECTOR_RELEASE_KEYS, CASHIER_ITEM_READER_RELEASE_KEYS,
     CASHIER_ACCOUNT_SELECTOR_RELEASE_KEYS, CASHIER_POSTING_RELEASE_KEYS, MEDICATION_RELEASE_KEYS,
-    DISPENSING_RELEASE_KEYS,
+    DISPENSING_RELEASE_KEYS, OWN_MEDICATION_SUBMITTER_RELEASE_KEYS,
 )
 PHARMACY_SUPPLEMENT_KEY_SETS = (
     PHARMACY_SUPPLEMENT_KEYS, PHARMACY_READER_SUPPLEMENT_KEYS, PHARMACY_SELECTOR_SUPPLEMENT_KEYS,
@@ -274,7 +290,9 @@ _DOCTOR_TARGET_ROLES = frozenset({
     REVIEWED_CATALOG["DOC_MEDICATION_READER"]["role"],
     REVIEWED_CATALOG["DOC_ITEM_READER"]["role"],
 })
-_DOCTOR_TARGET_NAMES = frozenset(role.casefold() for role in _DOCTOR_TARGET_ROLES)
+_DOCTOR_TARGET_NAMES = frozenset(
+    role.casefold() for role in _DOCTOR_TARGET_ROLES | {DOCTOR_OWN_MEDICATION_SUBMITTER_ROLE}
+)
 FORBIDDEN_RIGHTS = frozenset({
     "delete", "share", "export", "print", "email", "report", "impersonate",
 })
@@ -295,7 +313,7 @@ def _valid_effect(role, definition):
     reviewed = REVIEWED_CATALOG.get(role)
     if reviewed is None or not isinstance(definition, Mapping):
         return False
-    if role == DISPENSING_LINK_KEY:
+    if "if_owner" in reviewed:
         try:
             return json.dumps(dict(definition), sort_keys=True) == json.dumps(
                 _site_definition(reviewed), sort_keys=True,
@@ -388,8 +406,11 @@ def release_catalog_definition(
     include_payment_method_selector=False, include_account_reader=False,
     include_customer_selector=False, include_item_reader=False, include_account_selector=False,
     include_cashier_posting=False, include_medication_catalog=False, include_dispensing_link=False,
+    include_own_medication_submitter=False,
 ):
     """Exact JSON definitions for the keys verified for Owner assignment."""
+    if include_own_medication_submitter and not include_dispensing_link:
+        raise ValueError("Own Medication Submitter release requires the Dispensing Link release")
     if include_dispensing_link and not include_medication_catalog:
         raise ValueError("Dispensing Link release requires the Medication Catalog release")
     if include_medication_catalog and not include_cashier_posting:
@@ -412,7 +433,9 @@ def release_catalog_definition(
         raise ValueError("Batch Reader release requires the reception creator and pharmacy")
     if include_pharmacy and not include_creator:
         raise ValueError("Pharmacy release requires the reception creator")
-    if include_dispensing_link:
+    if include_own_medication_submitter:
+        keys = OWN_MEDICATION_SUBMITTER_RELEASE_KEYS
+    elif include_dispensing_link:
         keys = DISPENSING_RELEASE_KEYS
     elif include_medication_catalog:
         keys = MEDICATION_RELEASE_KEYS
@@ -463,6 +486,7 @@ def release_catalog_matches(catalog):
                 include_cashier_posting="CAS_INVOICE_POSTER" in keys,
                 include_medication_catalog="PHA_MEDICATION_CREATOR" in keys,
                 include_dispensing_link=DISPENSING_LINK_KEY in keys,
+                include_own_medication_submitter=OWN_MEDICATION_SUBMITTER_KEY in keys,
             ),
             sort_keys=True,
         )
@@ -508,7 +532,7 @@ def effective_role_definition(role, rows):
 def reviewed_native_permissions_match(key, rows):
     """Compare effective rows without merging scoped or high-level grants."""
     definition = REVIEWED_CATALOG[key]
-    if key != DISPENSING_LINK_KEY:
+    if "if_owner" not in definition:
         return effective_role_definition(definition["role"], rows) == definition["permissions"]
     expected = {
         (doctype, definition["permlevel"], definition["if_owner"], frozenset(rights))
@@ -516,7 +540,7 @@ def reviewed_native_permissions_match(key, rows):
     } | {
         (row["doctype"], row["permlevel"], row["if_owner"],
          frozenset(flag for flag in KNOWN_PERMISSION_FLAGS if row.get(flag)))
-        for row in definition["additional_permissions"]
+        for row in definition.get("additional_permissions", ())
     }
     return len(rows) == len(expected) and {
         (row["parent"], row["permlevel"], row["if_owner"],
@@ -538,7 +562,7 @@ def normalize_native_permission_row(role, row, rights):
         return None
     if set(row).difference(PERMISSION_ROW_METADATA | KNOWN_PERMISSION_FLAGS):
         return None
-    scoped = role == PHARMACY_DISPENSING_LINK_ROLE
+    scoped = role in _OWNER_SCOPED_ROLES
     if scoped and (
         type(row.get("permlevel")) is not int
         or type(row.get("if_owner")) not in (int, bool)
@@ -653,12 +677,15 @@ def assignment_allowed_keys(roles, catalog):
         and any(role.casefold() in _DOCTOR_TARGET_NAMES for role in roles)
     ):
         role_names = set(roles)
+        allowed_roles = _DOCTOR_TARGET_ROLES
+        if OWN_MEDICATION_SUBMITTER_KEY in keys:
+            allowed_roles = allowed_roles | {DOCTOR_OWN_MEDICATION_SUBMITTER_ROLE}
         if (
             DOCTOR_PRODUCTION_ROLE in role_names
             and len(role_names) == len(roles)
-            and role_names <= _DOCTOR_TARGET_ROLES
+            and role_names <= allowed_roles
         ):
-            return DOCTOR_MEDICATION_SUPPLEMENT_KEYS.intersection(keys)
+            return DOCTOR_OWN_MEDICATION_SUBMITTER_SUPPLEMENT_KEYS.intersection(keys)
         return frozenset()
     if any(_protected_target_role(role) for role in roles):
         return frozenset()
