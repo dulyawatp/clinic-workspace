@@ -1,7 +1,7 @@
-"""Transport policy for Doctor dispensing preview, confirmation and readback."""
+"""Transport policy for Doctor dispensing release and Pharmacy shared history."""
 
 from clinic_ui.endpoints import common
-from clinic_ui.runtime import dispensing, dispensing_status, production_linked
+from clinic_ui.runtime import dispensing, dispensing_history, dispensing_status, production_linked
 
 _RELEASE_FIELDS = {"appointment_number", "request", "version", "medication", "item_code"}
 
@@ -75,6 +75,23 @@ def release_status(gateway, body, csrf):
     try:
         state = dispensing_status.release_status(gateway, body)
         return _release_response(state, body)
+    except Exception:
+        pass
+    finally:
+        gateway.strip_message_channels()
+    gateway.deny()
+
+
+def shared_history(gateway, body, csrf):
+    common.begin(gateway)
+    try:
+        if (
+            not gateway.csrf_token_valid(csrf)
+            or not isinstance(body, dict) or set(body) != {"offset"}
+            or type(body["offset"]) is not int or body["offset"] < 0
+        ):
+            raise ValueError()
+        return dispensing_history.shared_history(gateway, body["offset"])
     except Exception:
         pass
     finally:

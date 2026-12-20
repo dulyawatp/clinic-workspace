@@ -8,7 +8,7 @@ from unittest.mock import patch
 import pytest
 
 from clinic_ui.endpoints.linked_encounter import LinkedEncounterError
-from clinic_ui.runtime import dispensing
+from clinic_ui.runtime import dispensing, dispensing_history
 from clinic_ui.runtime.frappe_gateway import Gateway
 
 
@@ -204,6 +204,88 @@ def test_release_requires_native_csrf_header(release, method, token):
     with pytest.raises(PermissionError, match="^Not permitted$"):
         release.invoke(method)
     assert release.calls == release.rpc.calls == release.rollbacks == []
+
+
+@pytest.fixture
+def history_rpc(release, monkeypatch):
+    calls = []
+    result = {
+        "items": [{
+            "request": "MR-B", "version": "v1", "company": "A",
+            "medication": "MED-B", "item_code": "ITEM-A", "status": "on hold",
+        }],
+        "has_more": True, "manual_review": True,
+    }
+
+    def read(gateway, offset):
+        calls.append(offset)
+        state = release.rpc.state
+        assert state.response_headers["Cache-Control"] == "no-store"
+        assert state.flags.disable_traceback
+        state.message_log.append("private patient contact")
+        state.response.update(_server_messages="private prescription", errors=["private details"])
+        if state.failure is not None:
+            raise state.failure
+        return result
+
+    monkeypatch.setattr(dispensing_history, "shared_history", read, raising=False)
+    return SimpleNamespace(
+        invoke=lambda body, **options: release.invoke("shared_history", body, **options),
+        calls=calls, result=result, rpc=release.rpc, rollbacks=release.rollbacks,
+    )
+
+
+def test_shared_history_returns_page_without_native_message_channels(history_rpc):
+    assert history_rpc.invoke({"offset": 20}, dispatched={
+        "cmd": "clinic_ui.api.dispensing.shared_history", "offset": 20,
+    }) == history_rpc.result
+    assert history_rpc.calls == [20]
+    assert history_rpc.rpc.state.message_log == history_rpc.rollbacks == []
+    assert history_rpc.rpc.state.response == {}
+
+
+@pytest.mark.parametrize("body", [
+    {}, {"offset": -1}, {"offset": True}, {"offset": False}, {"offset": 2.0}, {"offset": "0"},
+    {"offset": None}, {"offset": []}, {"offset": 0, "user": "other@example.test"},
+    {"offset": 0, "cmd": "clinic_ui.api.dispensing.shared_history"},
+    {"offset": 0, "csrf_token": "same-session"},
+])
+def test_shared_history_requires_exact_nonnegative_json_integer(history_rpc, body):
+    with pytest.raises(PermissionError, match="^Not permitted$"):
+        history_rpc.invoke(body)
+    assert history_rpc.calls == []
+    assert history_rpc.rpc.state.response_headers["Cache-Control"] == "no-store"
+
+
+@pytest.mark.parametrize("options", [
+    {"method": "GET"}, {"is_json": False}, {"args": {"offset": 0}}, {"form": {"offset": 0}},
+    {"raw": b"{"}, {"raw": b"[]"}, {"raw": b'{"offset":1,"offset":0}'},
+    {"dispatched": {"offset": 20}},
+])
+def test_shared_history_requires_unambiguous_json_post(history_rpc, options):
+    with pytest.raises(PermissionError, match="^Not permitted$"):
+        history_rpc.invoke({"offset": 0}, **options)
+    assert history_rpc.calls == []
+
+
+@pytest.mark.parametrize("token", [None, "other-session"])
+def test_shared_history_requires_native_csrf_header(history_rpc, token):
+    history_rpc.rpc.frappe.get_request_header = lambda name: token
+    with pytest.raises(PermissionError, match="^Not permitted$"):
+        history_rpc.invoke({"offset": 0})
+    assert history_rpc.calls == []
+    assert history_rpc.rpc.state.response_headers["Cache-Control"] == "no-store"
+
+
+def test_shared_history_outer_failure_is_sanitized_not_empty(history_rpc):
+    history_rpc.rpc.state.failure = RuntimeError("private native database message")
+    with pytest.raises(PermissionError, match="^Not permitted$") as denied:
+        history_rpc.invoke({"offset": 0})
+    assert denied.value.__context__ is None
+    assert history_rpc.calls == [0]
+    assert history_rpc.rpc.state.message_log == history_rpc.rollbacks == []
+    assert history_rpc.rpc.state.response == {}
+    assert history_rpc.rpc.state.response_headers["Cache-Control"] == "no-store"
 
 
 @pytest.mark.parametrize("method", ["confirm_release", "release_status"])

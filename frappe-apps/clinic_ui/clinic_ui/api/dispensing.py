@@ -1,4 +1,4 @@
-"""Doctor preview, confirmation and separate readback for dispensing."""
+"""Doctor dispensing release and Pharmacy shared history RPCs."""
 
 import json
 
@@ -21,7 +21,7 @@ def _unique_object(pairs):
     return result
 
 
-def _release_json_body(form):
+def _exact_json_body(form):
     try:
         request = frappe.request
         if request.method == "POST" and request.is_json and not request.args and not request.form:
@@ -37,9 +37,14 @@ def _release_json_body(form):
 
 @frappe.whitelist(methods=["POST"])
 def confirm_release(**form):
-    return dispensing.confirm_release(Gateway(), _release_json_body(form), _registration_header_csrf())
+    return dispensing.confirm_release(Gateway(), _exact_json_body(form), _registration_header_csrf())
 
 
 @frappe.whitelist(methods=["POST"])
 def release_status(**form):
-    return dispensing.release_status(Gateway(), _release_json_body(form), _registration_header_csrf())
+    return dispensing.release_status(Gateway(), _exact_json_body(form), _registration_header_csrf())
+
+
+@frappe.whitelist(methods=["POST"])
+def shared_history(**form):
+    return dispensing.shared_history(Gateway(), _exact_json_body(form), _registration_header_csrf())
