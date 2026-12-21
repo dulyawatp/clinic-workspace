@@ -23,6 +23,29 @@ class CashierInvoiceMapperTests(TestCase):
             ],
         )
 
+    def test_medication_mapping_disables_stock_before_passing_only_source_fields(self):
+        mapped = self.gateway.map_cashier_invoice(
+            company="Clinic", patient="Patient", customer="Buyer", today="2026-12-17",
+            price_list="Retail", lines=[
+                {"reference_dt": "Patient Appointment", "reference_dn": "APT", "item_code": "VISIT",
+                 "qty": 1, "rate": 999, "amount": 999},
+            ] + [
+                {"reference_dt": "Medication Request", "reference_dn": ref, "item_code": "MED",
+                 "qty": qty, "rate": 999, "amount": 999 * qty}
+                for ref, qty in (("MR-A", 2), ("MR-B", 1))
+            ],
+        )
+        self.assertIs(mapped, self.doc)
+        self.doc.assert_has_calls([
+            call.update({"update_stock": 0}),
+            call.set_healthcare_services([
+                {"dt": "Patient Appointment", "dn": "APT", "item": "VISIT", "qty": 1},
+                {"dt": "Medication Request", "dn": "MR-A", "item": "MED", "qty": 2},
+                {"dt": "Medication Request", "dn": "MR-B", "item": "MED", "qty": 1},
+            ]),
+            call.check_permission("read"),
+        ])
+
     def test_maps_only_native_source_fields_on_unsaved_estimate(self):
         self.assertIs(self.map_invoice(), self.doc)
         self.frappe.new_doc.assert_called_once_with("Sales Invoice")

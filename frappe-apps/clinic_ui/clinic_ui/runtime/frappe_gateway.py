@@ -2002,6 +2002,8 @@ class Gateway(OwnerAssignmentGatewayMixin):
         )
         if doc is None:
             return None
+        if any(line["reference_dt"] == "Medication Request" for line in lines):
+            doc.update({"update_stock": 0})
         doc.set_healthcare_services([
             {"dt": line["reference_dt"], "dn": line["reference_dn"], "item": line["item_code"], "qty": line["qty"]}
             for line in lines

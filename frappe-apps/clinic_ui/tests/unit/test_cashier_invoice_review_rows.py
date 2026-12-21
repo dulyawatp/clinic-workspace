@@ -121,6 +121,12 @@ class InvoiceReviewRowsTests(InvoiceMappingFixture, TestCase):
         self.gateway.map_cashier_invoice.side_effect = lambda **_: draft
         self.assertIsNone(self.review())
 
+    def test_service_review_preserves_header_conversion_rate_compatibility(self):
+        draft = self.draft()
+        draft.conversion_rate = draft.plc_conversion_rate = True
+        self.gateway.map_cashier_invoice.side_effect = lambda **_: draft
+        self.assertEqual(self.review(), ((("100.00", "100.00"), ("42.50", "42.50")), "142.50"))
+
     def test_rejects_rebound_or_adjusted_invoices_and_divergent_totals(self):
         for key, value in (
             ("doctype", "Quotation"), ("docstatus", 1), ("name", "SINV-1"), ("is_new", lambda: False),
@@ -187,6 +193,200 @@ class InvoiceReviewRowsTests(InvoiceMappingFixture, TestCase):
         self.db.commit.assert_not_called()
 
 
+class MixedInvoiceReviewRowsTests(InvoiceMappingFixture, TestCase):
+    def setUp(self):
+        super().setUp()
+        self.handoff.rows[1].quantity = 0.5
+        self.handoff.rows += (
+            NS(kind="medication", item_ref="MED", source_ref="MR-1", quantity=2,
+               service_display="Medicine", state="snapshot", stock_uom="Unit"),
+            NS(kind="medication", item_ref="MED", source_ref="MR-2", quantity=1,
+               service_display="Medicine", state="snapshot", stock_uom="Unit"),
+        )
+        rates = {"VISIT": 500, "LAB": 20, "MED": 10}
+        self.enterContext(patch.object(
+            cashier_estimate_sources, "resolve_estimate_sources",
+            return_value=("Patient", "Buyer", 500, "Doctor"),
+        ))
+        self.enterContext(patch.object(pricing, "_native_rate", side_effect=lambda ctx, code: rates[code]))
+        self.db.get_value.side_effect = lambda dt, name, *_a, **_kw: (
+            "THB" if dt == "Company" else NS(name=name, enabled=1, must_be_whole_number=0) if dt == "UOM" else
+            NS(name=name, item_code=name, disabled=0, is_sales_item=1, is_stock_item=int(name == "MED"),
+               stock_uom="Unit")
+        )
+        self.db.sql.side_effect = lambda sql, args=(), **_kw: (
+            [NS(name="Retail", price_not_uom_dependent=0, currency="THB")] if "tabPrice List" in sql else
+            [NS(item_code=args[0], price_list="Retail", currency="THB", customer="", batch_no="", supplier="",
+                price_list_rate=rates[args[0]], packing_unit=1, uom="Unit")]
+        )
+
+    def draft(self):
+        draft = super().draft()
+        draft.items = [
+            NS(reference_dt=dt, reference_dn=ref, item_code=code, qty=qty, rate=rate, amount=amount,
+               price_list_rate=rate, net_rate=rate, base_rate=rate, base_net_rate=rate,
+               net_amount=amount, base_amount=amount, base_net_amount=amount,
+               uom="Unit", stock_uom="Unit", conversion_factor=1, pricing_rules="[]")
+            for dt, ref, code, qty, rate, amount in (
+                ("Patient Appointment", "APT", "VISIT", 1, 500, 500),
+                ("Service Request", "SR", "LAB", 0.5, 20, 10),
+                ("Medication Request", "MR-1", "MED", 2, 10, 20),
+                ("Medication Request", "MR-2", "MED", 1, 10, 10),
+            )
+        ]
+        draft.update_stock = 0
+        draft.grand_total = draft.total = draft.net_total = 540
+        draft.base_grand_total = draft.base_total = draft.base_net_total = 540
+        draft.rounded_total = draft.base_rounded_total = 540
+        return draft
+
+    def review(self):
+        return pricing.review_invoice_rows(self.gateway, self.handoff)
+
+    def test_mixed_review_returns_immutable_native_prices_in_exact_source_order(self):
+        self.assertEqual(self.review(), (
+            (("500.00", "500.00"), ("20.00", "10.00"), ("10.00", "20.00"), ("10.00", "10.00")),
+            "540.00",
+        ))
+        lines = self.gateway.map_cashier_invoice.call_args.kwargs["lines"]
+        self.assertEqual(
+            [(line["reference_dt"], line["reference_dn"], line["item_code"], line["qty"]) for line in lines],
+            [("Patient Appointment", "APT", "VISIT", 1), ("Service Request", "SR", "LAB", 0.5),
+             ("Medication Request", "MR-1", "MED", 2), ("Medication Request", "MR-2", "MED", 1)],
+        )
+        self.sources.assert_not_called()
+        self.calculate.assert_not_called()
+        self.gateway.new_cashier_estimate.assert_not_called()
+        self.db.commit.assert_not_called()
+        self.db.savepoint.assert_called_once_with("clinic_cashier_invoice_review")
+        self.db.rollback.assert_called_once_with(save_point="clinic_cashier_invoice_review")
+        self.db.release_savepoint.assert_called_once_with("clinic_cashier_invoice_review")
+
+    def assert_rejects_mapped_draft(self, draft):
+        self.gateway.map_cashier_invoice.reset_mock()
+        self.gateway.map_cashier_invoice.side_effect = lambda **_: draft
+        self.assertIsNone(self.review())
+        self.gateway.map_cashier_invoice.assert_called_once()
+        self.gateway.new_cashier_estimate.assert_not_called()
+
+    def test_mixed_review_rejects_swapped_or_merged_medication_references(self):
+        draft = self.draft()
+        draft.items[2].reference_dn, draft.items[3].reference_dn = "MR-2", "MR-1"
+        self.assert_rejects_mapped_draft(draft)
+        draft = self.draft()
+        draft.items.pop()
+        draft.items[2].qty = 3
+        item = draft.items[2]
+        item.amount = item.net_amount = item.base_amount = item.base_net_amount = 30
+        self.assert_rejects_mapped_draft(draft)
+
+    def test_mixed_review_rejects_mapper_rebinding_input_copy(self):
+        def rebind(**args):
+            args["lines"][2]["reference_dn"] = "Other-MR"
+            draft = self.draft()
+            draft.items[2].reference_dn = "Other-MR"
+            return draft
+        self.gateway.map_cashier_invoice.side_effect = rebind
+        self.assertIsNone(self.review())
+        self.gateway.map_cashier_invoice.assert_called_once()
+
+    def test_mixed_review_rejects_quantity_uom_and_amount_drift(self):
+        for key, value in (
+            ("qty", 0.6), ("qty", 0), ("uom", "Box"), ("stock_uom", "Box"), ("conversion_factor", 2),
+            ("conversion_factor", True),
+            ("rate", Decimal("20.001")), ("amount", Decimal("10.001")), ("net_amount", 9),
+            ("base_amount", 9), ("base_net_amount", 9), ("discount_amount", 1), ("pricing_rules", '["SALE"]'),
+        ):
+            with self.subTest(key=key, value=value):
+                draft = self.draft()
+                setattr(draft.items[1], key, value)
+                self.assert_rejects_mapped_draft(draft)
+        draft = self.draft()
+        draft.items[3].qty = True
+        self.assert_rejects_mapped_draft(draft)
+
+    def test_mixed_review_rejects_missing_or_noninteger_zero_update_stock(self):
+        for value in (1, False, 0.0, "0", None):
+            with self.subTest(value=value):
+                draft = self.draft()
+                draft.update_stock = value
+                self.assert_rejects_mapped_draft(draft)
+        draft = self.draft()
+        del draft.update_stock
+        self.assert_rejects_mapped_draft(draft)
+
+    def test_mixed_review_rejects_boolean_header_conversion_rates(self):
+        for key in ("conversion_rate", "plc_conversion_rate"):
+            with self.subTest(key=key):
+                draft = self.draft()
+                setattr(draft, key, True)
+                self.assert_rejects_mapped_draft(draft)
+
+    def test_mixed_review_rejects_consistent_but_wrong_header_totals(self):
+        draft = self.draft()
+        draft.grand_total = draft.total = draft.net_total = 541
+        draft.base_grand_total = draft.base_total = draft.base_net_total = 541
+        draft.rounded_total = draft.base_rounded_total = 541
+        self.assert_rejects_mapped_draft(draft)
+
+    def test_mixed_review_rejects_native_rounding(self):
+        draft = self.draft()
+        draft.base_rounding_adjustment = Decimal("0.01")
+        self.assert_rejects_mapped_draft(draft)
+        draft = self.draft()
+        draft.rounded_total = 541
+        self.assert_rejects_mapped_draft(draft)
+
+    def test_mixed_review_rejects_fractional_cent_product_rounded_by_mapper(self):
+        self.handoff.rows[1].quantity = Decimal("0.5001")
+        draft = self.draft()
+        draft.items[1].qty = Decimal("0.5001")
+        self.assert_rejects_mapped_draft(draft)
+
+    def test_mixed_review_rejects_dirty_entry_before_savepoint(self):
+        self.db.transaction_writes = 1
+        with patch.object(cashier_estimate_sources, "resolve_estimate_sources") as sources:
+            self.assertIsNone(self.review())
+        sources.assert_not_called()
+        self.db.savepoint.assert_not_called()
+        self.db.rollback.assert_not_called()
+        self.db.release_savepoint.assert_not_called()
+        self.gateway.map_cashier_invoice.assert_not_called()
+        self.assertEqual(self.db.transaction_writes, 1)
+
+    def test_mixed_review_discards_writes_and_rolls_back_without_retry(self):
+        def write(**_):
+            self.db.transaction_writes += 1
+            return self.draft()
+        self.gateway.map_cashier_invoice.side_effect = write
+        self.assertIsNone(self.review())
+        self.gateway.map_cashier_invoice.assert_called_once()
+        self.db.rollback.assert_called_once()
+        self.db.release_savepoint.assert_called_once()
+        self.db.commit.assert_not_called()
+
+    def test_mixed_mapper_failure_rolls_back_without_retry(self):
+        self.gateway.map_cashier_invoice.side_effect = RuntimeError("mapping failed")
+        with self.assertRaisesRegex(RuntimeError, "mapping failed"):
+            self.review()
+        self.gateway.map_cashier_invoice.assert_called_once()
+        self.db.rollback.assert_called_once()
+        self.db.release_savepoint.assert_called_once()
+        self.db.commit.assert_not_called()
+
+    def test_mixed_cleanup_failures_do_not_return_prices_or_retry(self):
+        for step in ("rollback", "release_savepoint"):
+            with self.subTest(step=step):
+                self.db.reset_mock()
+                self.gateway.map_cashier_invoice.reset_mock()
+                with patch.object(self.db, step, side_effect=RuntimeError(f"{step} failed")) as cleanup:
+                    with self.assertRaisesRegex(RuntimeError, f"{step} failed"):
+                        self.review()
+                cleanup.assert_called_once()
+                self.gateway.map_cashier_invoice.assert_called_once()
+                self.db.commit.assert_not_called()
+
+
 class MappedEvidenceTests(InvoiceReviewRowsTests):
     def setUp(self):
         super().setUp()
@@ -199,16 +399,18 @@ class MappedEvidenceTests(InvoiceReviewRowsTests):
     def evidence(self, **kwargs):
         return pricing.mapped_evidence(self.gateway, self.handoff, scope=kwargs.get("scope", self.scope))
 
-    def test_medication_never_reaches_invoice_review_or_issue_pricing(self):
+    def test_quantity_one_medication_never_reaches_issue_resolution_or_pricing(self):
         self.handoff.rows += (
-            NS(kind="medication", item_ref="MED", source_ref="MR", quantity=1, service_display="Medicine"),
+            NS(kind="medication", item_ref="MED", source_ref="MR", quantity=1, service_display="Medicine",
+               state="snapshot", stock_uom="Unit"),
         )
         with patch.object(cashier_estimate_sources, "resolve_estimate_sources") as mixed_sources:
             with patch.object(pricing, "_native_rate") as rate:
-                self.assertIsNone(self.review())
                 self.assertIsNone(pricing._mapped_issue_pair(self.gateway, self.handoff, scope=self.scope))
+                self.assertIsNone(self.evidence())
             rate.assert_not_called()
         mixed_sources.assert_not_called()
+        self.sources.assert_not_called()
         self.gateway.map_cashier_invoice.assert_not_called()
 
     def test_private_pair_keeps_exact_native_document_without_changing_review_results(self):

@@ -67,7 +67,7 @@ def seed_visit(db, doctor, visit):
                batch_no=None, supplier=None, customer=None, valid_from=None, valid_upto=None)
 
 
-def test_published_visit_estimates_all_rows_without_admitting_mapping(publication, visit, monkeypatch):
+def test_published_visit_supports_private_mapping_but_not_public_preview(publication, visit, monkeypatch):
     doctor, cashier, store_connection = publication
     body = {"appointment_number": "APT-A"}
     assert api.publish(doctor, body, "csrf")["outcome"] == "created"
@@ -102,11 +102,32 @@ def test_published_visit_estimates_all_rows_without_admitting_mapping(publicatio
             ],
         }
         assert api.preview(cashier, body, "csrf") == {"state": "unavailable"}
+        cashier.map_cashier_invoice.assert_not_called()
+
+        def native_draft(**visit_fields):
+            items = [NS(**row) for row in visit_fields["lines"]]
+            for item, amount in zip(items, (500, 20)):
+                item.amount = item.net_amount = item.base_amount = item.base_net_amount = amount
+                item.net_rate = item.base_rate = item.base_net_rate = item.rate
+                item.stock_qty = item.qty
+            return NS(
+                doctype="Sales Invoice", docstatus=0, name=None, is_new=lambda: True, update_stock=0,
+                company="A", patient="PAT-A", customer="CUST-A", posting_date="2026-12-22",
+                selling_price_list="Retail", currency="THB", price_list_currency="THB",
+                conversion_rate=1, plc_conversion_rate=1, items=items,
+                total=520, net_total=520, grand_total=520, base_grand_total=520,
+                base_total=520, base_net_total=520,
+            )
+
+        cashier.map_cashier_invoice.side_effect = native_draft
         handoff = api._authorized_shared_handoff(cashier, body, "csrf")
-        assert cashier_estimate.review_invoice_rows(cashier, handoff) is None
+        assert cashier_estimate.review_invoice_rows(cashier, handoff) == (
+            (("500.00", "500.00"), ("10.00", "20.00")), "520.00",
+        )
         db.update(("Medication Request", "MR-A"), "modified", "2026-12-22 09:00:00")
         assert api.estimate(cashier, body, "csrf") == {"state": "unavailable"}
+        assert cashier_estimate.review_invoice_rows(cashier, handoff) is None
         cashier.new_cashier_estimate.assert_called_once()
-        cashier.map_cashier_invoice.assert_not_called()
+        cashier.map_cashier_invoice.assert_called_once()
     finally:
         connection.close()

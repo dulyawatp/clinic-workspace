@@ -210,12 +210,19 @@ def estimate_rows(gateway, handoff):
 
 
 def _mapped_invoice(gateway, handoff):
-    """One validated native draft, shared by review and internal evidence."""
-    visit = _priced_visit(gateway, handoff)
+    """One validated service-only native draft for review or internal evidence."""
+    return _map_priced_invoice(gateway, _priced_visit(gateway, handoff))
+
+
+def _map_priced_invoice(gateway, visit, *, mixed=False):
     if visit is None:
         return None
     lines = visit.pop("lines")
     doc = gateway.map_cashier_invoice(**visit, lines=[line.copy() for line in lines])
+    return _validate_native_draft(doc, visit, lines, mixed=mixed)
+
+
+def _validate_native_draft(doc, visit, lines, *, mixed):
     if doc is None or doc.doctype != "Sales Invoice" or not doc.is_new() or doc.name or doc.docstatus != 0:
         return None
     posting_date = _canonical_posting_date(getattr(doc, "posting_date", None))
@@ -228,8 +235,13 @@ def _mapped_invoice(gateway, handoff):
         or len(doc.items) != len(lines)
     ):
         return None
+    if mixed and any(_quantity(rate) != 1 for rate in (doc.conversion_rate, doc.plc_conversion_rate)):
+        return None
+    update_stock = getattr(doc, "update_stock", None)
+    if update_stock or (mixed and type(update_stock) is not int):
+        return None
     if any(getattr(doc, key, None) for key in (
-        "taxes", "advances", "payments", "is_return", "is_pos", "update_stock", "redeem_loyalty_points",
+        "taxes", "advances", "payments", "is_return", "is_pos", "redeem_loyalty_points",
         "discount_amount", "base_discount_amount", "additional_discount_percentage", "write_off_amount",
         "base_write_off_amount", "total_taxes_and_charges", "base_total_taxes_and_charges",
         "rounding_adjustment", "base_rounding_adjustment",
@@ -239,8 +251,17 @@ def _mapped_invoice(gateway, handoff):
     result = []
     for item, line in zip(doc.items, lines):
         if any(getattr(item, key) != line[key] for key in (
-            "reference_dt", "reference_dn", "item_code", "qty", "uom", "stock_uom", "conversion_factor",
+            "reference_dt", "reference_dn", "item_code", "uom", "stock_uom", "conversion_factor",
         )):
+            return None
+        if mixed:
+            quantity = _quantity(getattr(item, "qty", None))
+            if (
+                not quantity or quantity != _quantity(line["qty"])
+                or _quantity(item.conversion_factor) != 1
+            ):
+                return None
+        elif item.qty != line["qty"]:
             return None
         rules = getattr(item, "pricing_rules", None)
         if (rules and rules not in ("[]", "null", "None")) or any(getattr(item, key, None) for key in (
@@ -248,7 +269,7 @@ def _mapped_invoice(gateway, handoff):
         )):
             return None
         rate, amount = _money(item.rate), _money(item.amount)
-        if not rate or rate != _money(line["rate"]) or amount != rate:
+        if not rate or rate != _money(line["rate"]) or not amount or (not mixed and amount != rate):
             return None
         if any(_money(getattr(item, key)) != amount for key in ("net_amount", "base_amount", "base_net_amount")):
             return None
@@ -262,6 +283,17 @@ def _mapped_invoice(gateway, handoff):
     for key in ("rounded_total", "base_rounded_total"):
         value = getattr(doc, key, None)
         if value and _money(value) != total:
+            return None
+    if mixed:
+        try:
+            with localcontext() as context:
+                context.traps[Inexact] = True
+                if any(
+                    Decimal(amount) != Decimal(rate) * _quantity(line["qty"])
+                    for (rate, amount), line in zip(result, lines)
+                ) or Decimal(total) != sum(Decimal(amount) for _, amount in result):
+                    return None
+        except Inexact:
             return None
     return doc, posting_date, tuple(result), total
 
@@ -280,7 +312,17 @@ def _read_mapping(gateway, point, read):
 
 def review_invoice_rows(gateway, handoff):
     """Only prices leave the private mapping boundary."""
-    mapped = _read_mapping(gateway, "clinic_cashier_invoice_review", lambda: _mapped_invoice(gateway, handoff))
+    mixed = any(row.kind == "medication" for row in handoff.rows)
+    # Savepoint rollback can reset the write counter for preexisting writes.
+    if mixed and gateway.frappe.db.transaction_writes != 0:
+        return None
+
+    def read():
+        if mixed:
+            return _map_priced_invoice(gateway, _priced_visit(gateway, handoff, estimate=True), mixed=True)
+        return _mapped_invoice(gateway, handoff)
+
+    mapped = _read_mapping(gateway, "clinic_cashier_invoice_review", read)
     return None if mapped is None else mapped[2:]
 
 
