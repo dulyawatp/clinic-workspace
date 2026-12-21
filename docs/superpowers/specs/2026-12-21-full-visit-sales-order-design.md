@@ -1,5 +1,9 @@
 # One Sales Order for the complete clinic visit
 
+> **Historical:** The Sales Order approach and conflicting decisions are
+> superseded by the [invoice-based handover design](2026-12-21-invoice-based-handover-design.md).
+> This document is retained for history, not activation.
+
 Supersedes the medication-only SO option in the parallel dispensing design.
 The approved scope is one complete Sales Order per visit, including visits
 without medication. Pharmacy may read the **whole assigned order**, including

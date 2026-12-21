@@ -1,5 +1,9 @@
 # Independent outpatient billing and dispensing
 
+> **Historical:** Conflicting decisions are superseded by the
+> [invoice-based handover design](2026-12-21-invoice-based-handover-design.md).
+> This document is retained for history, not activation.
+
 Supersedes payment-first sequencing and the preparation requirement in the
 medication billing readiness and snapshot plans. The prescribing Doctor is
 the common source, not the stockroom. Neither team waits for the other.

@@ -1,5 +1,9 @@
 # Outpatient dispensing: payment before handover
 
+> **Historical:** Conflicting decisions are superseded by the
+> [invoice-based handover design](2026-12-21-invoice-based-handover-design.md).
+> This document is retained for history, not activation.
+
 Superseded for sequencing and stock/billing dependencies by
 [Independent outpatient billing and dispensing](2026-12-21-parallel-dispensing-design.md).
 

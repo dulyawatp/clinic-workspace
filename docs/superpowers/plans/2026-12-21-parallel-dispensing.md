@@ -1,5 +1,9 @@
 # Parallel outpatient billing and dispensing Implementation Plan
 
+> **Historical:** Conflicting steps are superseded by the
+> [invoice-based handover design](../specs/2026-12-21-invoice-based-handover-design.md).
+> This plan is retained for history, not activation.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Publish complete Doctor-authorized charges without waiting for Pharmacy; verify standalone native delivery feasibility before any posting.

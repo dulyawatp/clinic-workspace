@@ -1,5 +1,9 @@
 # Full-visit SO partial handover Implementation Plan
 
+> **Historical:** This Sales Order plan is superseded by the
+> [invoice-based handover design](../specs/2026-12-21-invoice-based-handover-design.md).
+> Do not execute it as authority for activation.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Reconcile individual prescription lines across multiple Delivery Notes on one full visit Sales Order.
