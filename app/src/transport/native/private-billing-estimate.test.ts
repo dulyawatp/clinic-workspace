@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   HandoffDenied,
+  previewPrivateBillingInvoice,
   reviewPrivateBillingEstimate,
   type PrivateBillingSnapshot,
 } from "./private-billing-handoff";
@@ -28,6 +29,21 @@ const ready = {
 afterEach(() => vi.restoreAllMocks());
 
 describe("private billing estimate transport", () => {
+  it("does not send pricing requests for a snapshot with medication", async () => {
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ message: { state: "unavailable" } }));
+    const mixed: PrivateBillingSnapshot = {
+      ...snapshot, rows: [consultation, {
+        kind: "medication", service_display: "Paracetamol", quantity: 2,
+        billing_status_at_snapshot: "Pending", state: "no_charge", stock_uom: "Tablet",
+      }],
+    };
+    const signal = new AbortController().signal;
+
+    await expect(reviewPrivateBillingEstimate(mixed, signal)).rejects.toThrow("Handoff unavailable");
+    await expect(previewPrivateBillingInvoice(mixed, signal)).rejects.toThrow("Handoff unavailable");
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
   it("posts only the appointment number once and preserves unknown consultation status and money strings", async () => {
     const signal = new AbortController().signal;
     const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ message: ready }));

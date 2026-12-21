@@ -140,7 +140,7 @@ def preview(gateway, body, csrf_token=None):
 def _price_shared_handoff(gateway, body, csrf_token, *, native_mapping):
     try:
         handoff = _authorized_shared_handoff(gateway, body, csrf_token)
-        if handoff is None:
+        if handoff is None or any(row.kind == "medication" for row in handoff.rows):
             return {"state": "unavailable"}
 
         if native_mapping:
@@ -192,6 +192,7 @@ def _shared_projection(handoff):
                 "quantity": row.quantity,
                 "billing_status_at_snapshot": row.billing_status_at_snapshot,
                 "state": row.state,
+                **({"stock_uom": row.stock_uom} if row.kind == "medication" else {}),
             }
             for row in handoff.rows
         ],

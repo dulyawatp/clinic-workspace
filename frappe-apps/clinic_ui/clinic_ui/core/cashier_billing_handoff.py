@@ -19,7 +19,8 @@ MAX_CATALOGUE_ENTRIES = 100
 NATIVE_BILLING_STATUSES = frozenset(
     {"Pending", "Partly Invoiced", "Invoiced"}
 )
-KINDS = frozenset({"consultation", "lab"})
+KINDS = frozenset({"consultation", "lab", "medication"})
+_MAX_SAFE_QUANTITY = 2**53 - 1
 CATALOGUE_SOURCE = "authorized_billing_catalogue"
 
 SOURCE_KEYS = {
@@ -71,6 +72,7 @@ class BillingHandoffRow:
     quantity: int | float | None
     billing_status_at_snapshot: str | None
     state: str
+    stock_uom: str | None = None
 
 
 @dataclass(frozen=True)
@@ -154,6 +156,35 @@ def _catalogue_display(value):
     )
 
 
+def _validate_medication_row(row):
+    if (
+        not _text(row.item_ref)
+        or not _catalogue_display(row.service_display)
+        or not _catalogue_display(row.stock_uom)
+        or type(row.quantity) is not int
+        or not 1 <= row.quantity <= _MAX_SAFE_QUANTITY
+        or row.billing_status_at_snapshot != "Pending"
+        or row.state not in ("snapshot", "no_charge")
+    ):
+        raise BillingHandoffError("invalid medication snapshot row")
+
+
+def _validate_medication_scope(rows, event, role_code):
+    if any(row.kind == "medication" for row in rows):
+        if (
+            event != "authorized_reprojection"
+            or role_code != "CAS_SHARED"
+            or sum(row.kind == "consultation" for row in rows) != 1
+        ):
+            raise BillingHandoffError("invalid medication snapshot scope")
+        for row in rows:
+            if row.quantity is not None and (
+                row.kind == "consultation" and row.quantity != 1
+                or row.kind == "lab" and row.quantity > _MAX_SAFE_QUANTITY
+            ):
+                raise BillingHandoffError("invalid service quantity in medication snapshot")
+
+
 def _validated_context(source, producer, recipient):
     if (
         not _exact_keys(source, SOURCE_KEYS)
@@ -205,8 +236,10 @@ def _validated_rows(source, catalogue):
     seen = set()
     validated = []
     for row in rows:
+        medication = isinstance(row, dict) and row.get("kind") == "medication"
+        row_keys = SOURCE_ROW_KEYS | {"stock_uom"} if medication else SOURCE_ROW_KEYS
         if (
-            not _exact_keys(row, SOURCE_ROW_KEYS)
+            not _exact_keys(row, row_keys)
             or not _text(row["source_ref"])
             or row["source_ref"] in seen
             or row["appointment_number"] != source["appointment_number"]
@@ -219,18 +252,34 @@ def _validated_rows(source, catalogue):
         if item_ref is not None and not _text(item_ref):
             raise BillingHandoffError("invalid billing item reference")
         billing_status = row["billing_status"]
+        state = row["state"]
+        display = catalogue.get(item_ref) if item_ref is not None else None
+        if medication:
+            if state not in ("present", "no_charge"):
+                raise BillingHandoffError("unsupported medication source state")
+            snapshot_row = BillingHandoffRow(
+                source_ref=row["source_ref"],
+                item_ref=item_ref,
+                kind="medication",
+                service_display=display,
+                quantity=row["quantity"],
+                billing_status_at_snapshot=billing_status,
+                state="snapshot" if state == "present" else "no_charge",
+                stock_uom=row["stock_uom"],
+            )
+            _validate_medication_row(snapshot_row)
+            validated.append(snapshot_row)
+            continue
         if billing_status is not None and (
             not isinstance(billing_status, str)
             or billing_status not in NATIVE_BILLING_STATUSES
         ):
             raise BillingHandoffError("unsupported billing status")
-        state = row["state"]
         if state not in ("present", "unknown"):
             raise BillingHandoffError("unsupported source state")
         if state == "present" and billing_status is None:
             raise BillingHandoffError("present source lacks native billing status")
         quantity = _quantity(row["quantity"], optional=state == "unknown")
-        display = catalogue.get(item_ref) if item_ref is not None else None
         if display is None:
             state = "unknown"
         validated.append(
@@ -278,6 +327,7 @@ def _fingerprint(source, producer, rows):
                 "quantity": row.quantity,
                 "billing_status_at_snapshot": row.billing_status_at_snapshot,
                 "state": row.state,
+                **({"stock_uom": row.stock_uom} if row.kind == "medication" else {}),
             }
             for row in rows
         ],
@@ -303,6 +353,7 @@ def produce_handoff(
     event = _validated_context(source, producer, recipient)
     catalogue = _catalogue(source)
     rows = _validated_rows(source, catalogue)
+    _validate_medication_scope(rows, event, recipient["role_code"])
     key = _key(
         source["site"],
         source["company"],
@@ -326,6 +377,8 @@ def produce_handoff(
     if matches:
         prior = matches[0]
         if prior.payload_fingerprint == fingerprint:
+            if any(row.kind == "medication" for row in rows):
+                validate_handoff(prior)
             return prior
         raise BillingHandoffError("conflicting retry")
     if (
@@ -379,21 +432,33 @@ def validate_handoff(handoff):
             type(row) is not BillingHandoffRow
             or not _text(row.source_ref)
             or row.source_ref in seen
+            or not isinstance(row.kind, str)
             or row.kind not in KINDS
+        ):
+            raise BillingHandoffError("invalid handoff row")
+        seen.add(row.source_ref)
+        if row.kind == "medication":
+            _validate_medication_row(row)
+            continue
+        if (
+            row.stock_uom is not None
             or row.item_ref is not None and not _text(row.item_ref)
             or row.service_display is not None
             and not _catalogue_display(row.service_display)
             or row.billing_status_at_snapshot is not None
-            and row.billing_status_at_snapshot not in NATIVE_BILLING_STATUSES
+            and (
+                not isinstance(row.billing_status_at_snapshot, str)
+                or row.billing_status_at_snapshot not in NATIVE_BILLING_STATUSES
+            )
             or row.state not in ("snapshot", "unknown")
         ):
             raise BillingHandoffError("invalid handoff row")
-        seen.add(row.source_ref)
         _quantity(row.quantity, optional=row.state == "unknown")
         if row.state == "snapshot" and (
             row.service_display is None or row.billing_status_at_snapshot is None
         ):
             raise BillingHandoffError("incomplete snapshot row")
+    _validate_medication_scope(handoff.rows, handoff.source_event, handoff.recipient_role_code)
     source = {
         "site": handoff.site,
         "company": handoff.company,
@@ -447,6 +512,7 @@ def cashier_projection(handoff, recipient):
                 "quantity": row.quantity,
                 "billing_status_at_snapshot": row.billing_status_at_snapshot,
                 "state": row.state,
+                **({"stock_uom": row.stock_uom} if row.kind == "medication" else {}),
             }
             for row in handoff.rows
         ],

@@ -6,6 +6,7 @@ import { Badge, Button, Card, DataTable, PageHeader } from "../../design/compone
 import { useLocale } from "../../i18n/LocaleProvider";
 import {
   HandoffDenied,
+  hasPrivateBillingMedication,
   listPrivateBillingHandoffs,
   previewPrivateBillingInvoice,
   type PrivateBillingQueue,
@@ -86,7 +87,8 @@ function HandoffQueue() {
     missing: th ? "ไม่พบข้อมูลที่เปิดได้สำหรับการค้นหานี้" : "No handoff is available for this lookup.",
     unavailable: th ? "ไม่สามารถเปิดข้อมูลได้ในขณะนี้" : "Could not load the handoff.",
   };
-  const readyEstimate = typeof estimate === "object" ? estimate : null;
+  const hasMedication = selected && typeof selected.state !== "string" && hasPrivateBillingMedication(selected.state);
+  const readyEstimate = !hasMedication && typeof estimate === "object" ? estimate : null;
 
   function clearPricing() {
     estimateRequest.current?.abort();
@@ -140,7 +142,7 @@ function HandoffQueue() {
   }
 
   async function reviewEstimate() {
-    if (estimateRequest.current || !selected || typeof selected.state === "string") return;
+    if (estimateRequest.current || !selected || typeof selected.state === "string" || hasMedication) return;
     const request = new AbortController();
     estimateRequest.current = request;
     setEstimate("loading");
@@ -163,7 +165,7 @@ function HandoffQueue() {
   }
 
   async function showPreview() {
-    if (previewRequest.current || !selected || typeof selected.state === "string") return;
+    if (previewRequest.current || !selected || typeof selected.state === "string" || hasMedication) return;
     const request = new AbortController();
     previewRequest.current = request;
     setPreview("loading");
@@ -190,8 +192,8 @@ function HandoffQueue() {
       className="cashier-handoff-queue"
       title={th ? "ข้อมูลที่ส่งต่อ" : "Available handoffs"}
       hint={th
-        ? "เลือกเลขที่นัดเพื่อดูข้อมูลค่าตรวจแพทย์และ Lab ณ เวลาที่ส่ง ไม่ใช่รายการค้างชำระ"
-        : "Choose an appointment to review the consultation and Lab snapshot. This is not a list of unpaid visits."}
+        ? "เลือกเลขที่นัดเพื่อดูข้อมูล ณ เวลาที่ส่ง ไม่ใช่รายการค้างชำระ"
+        : "Choose an appointment to see what was handed off. This is not a list of unpaid visits."}
     >
       <div className="pc-stack">
         <div>
@@ -233,7 +235,13 @@ function HandoffQueue() {
                 <bdi className="ops-mono">{selected.state.appointment_number}</bdi></p>
             )}
             <div role="status">
-              {typeof selected.state === "string" ? <p className="pc-note">{detailNotice[selected.state]}</p> : (
+              {typeof selected.state === "string" ? <p className="pc-note">{detailNotice[selected.state]}</p> : hasMedication ? (
+                <div className="pc-banner pc-banner--warn">
+                  <div className="pc-banner__body">{th
+                    ? "ยังไม่สามารถดูราคาประเมินหรือตัวอย่างใบแจ้งหนี้สำหรับนัดที่มีรายการยาได้"
+                    : "Estimates and invoice previews are unavailable for visits with medication."}</div>
+                </div>
+              ) : (
                 <div className={readyEstimate ? "pc-banner" : "pc-banner pc-banner--warn"}>
                   <div className="pc-banner__body">
                     <div className="pc-banner__title">{readyEstimate
@@ -253,7 +261,7 @@ function HandoffQueue() {
               )}
             </div>
             {typeof selected.state !== "string" && <>
-              <div className="cashier-handoff-estimate-action">
+              {!hasMedication && <div className="cashier-handoff-estimate-action">
                 <Button aria-disabled={estimate === "loading" ? true : undefined} onClick={() => void reviewEstimate()}>
                   {th ? "ตรวจราคาประเมิน" : "Review estimate"}
                 </Button>
@@ -269,9 +277,9 @@ function HandoffQueue() {
                     : preview === "unavailable" ? (th ? "ไม่สามารถแสดงตัวอย่างใบแจ้งหนี้ได้" : "Invoice preview unavailable.")
                     : preview ? (th ? "ตัวอย่างใบแจ้งหนี้พร้อมให้ดูแล้ว" : "Invoice preview ready.") : ""}
                 </p>
-              </div>
+              </div>}
               <Snapshot result={selected.state} estimate={readyEstimate} />
-              {preview && typeof preview === "object" && <InvoicePreview result={preview} />}
+              {!hasMedication && preview && typeof preview === "object" && <InvoicePreview result={preview} />}
             </>}
           </section>
         )}
@@ -342,6 +350,7 @@ function Snapshot({ result, estimate }: { result: PrivateBillingSnapshot; estima
   const { locale } = useLocale();
   const th = locale === "th";
   const quantity = new Intl.NumberFormat(locale, { maximumFractionDigits: 20 });
+  const formattedZero = quantity.format(0);
   const unknown = th ? "ไม่ทราบ" : "Unknown";
   const rateLabel = th ? "ราคาต่อหน่วย (บาท)" : "Rate (THB)";
   const amountLabel = th ? "จำนวนเงิน (บาท)" : "Amount (THB)";
@@ -372,15 +381,22 @@ function Snapshot({ result, estimate }: { result: PrivateBillingSnapshot; estima
           <tbody role="rowgroup">
             {result.rows.map((row, index) => {
               const status = row.state === "unknown" ? null : row.billing_status_at_snapshot;
+              const noCharge = row.state === "no_charge";
               const prices = estimate?.rows[index];
+              const formattedQuantity = row.quantity === null ? unknown : quantity.format(row.quantity);
+              const displayedQuantity = row.kind === "lab" && row.quantity !== null && row.quantity !== 0 &&
+                formattedQuantity === formattedZero ? String(row.quantity) : formattedQuantity;
               return (
                 <tr role="row" key={index}>
-                  <td role="cell">{row.kind === "lab" ? "Lab" : (th ? "ค่าตรวจแพทย์" : "Consultation")}</td>
+                  <td role="cell">{row.kind === "medication" ? (th ? "ยา" : "Medication")
+                    : row.kind === "lab" ? "Lab" : (th ? "ค่าตรวจแพทย์" : "Consultation")}</td>
                   <td role="cell">{row.service_display === null ? unknown : <strong><bdi>{row.service_display}</bdi></strong>}</td>
-                  <td role="cell" className="pc-num" data-label={th ? "จำนวน" : "Qty"}>{row.quantity === null ? unknown : quantity.format(row.quantity)}</td>
+                  <td role="cell" className="pc-num" data-label={th ? "จำนวน" : "Qty"}>
+                    {row.kind === "medication" ? <bdi>{formattedQuantity} {row.stock_uom}</bdi> : displayedQuantity}
+                  </td>
                   <td role="cell" className="cashier-handoff-line-status">
-                    <Badge tone={status === "Pending" ? "warning" : status === null ? "neutral" : "info"}>
-                      {status === null ? unknown : billingStatus[status]}
+                    <Badge tone={noCharge || status === null ? "neutral" : status === "Pending" ? "warning" : "info"}>
+                      {noCharge ? (th ? "ไม่คิดเงิน" : "No charge") : status === null ? unknown : billingStatus[status]}
                     </Badge>
                   </td>
                   {prices && <>

@@ -7,6 +7,7 @@ from unittest.mock import Mock, patch
 
 from clinic_ui.endpoints.linked_encounter import LinkedEncounterError
 from clinic_ui.endpoints import cashier_billing_handoff as endpoint
+from .test_cashier_billing_handoff import mixed_inputs, produce
 
 
 def gateway(user="doctor@example.test", csrf=True):
@@ -301,6 +302,42 @@ class CashierBillingHandoffEstimateTests(unittest.TestCase):
                 estimate_rows=self.price, review_invoice_rows=self.review_price,
             )
         }))
+
+    def use_mixed_handoff(self):
+        inputs = mixed_inputs()
+        self.scope["site"] = self.cashier.site
+        for facts in (*inputs, inputs[0]["catalogue"]):
+            facts["site"] = self.cashier.site
+        handoff = produce(*inputs)
+        self.store.read_shared_visit.return_value = handoff
+        self.store.read_shared_queue.return_value = ((handoff,), False)
+
+    def test_mixed_read_and_queue_expose_exact_rows_without_private_or_price_fields(self):
+        self.use_mixed_handoff()
+        rows = [
+            {"kind": kind, "service_display": "CBC", "quantity": 1,
+             "billing_status_at_snapshot": "Pending", "state": "snapshot"}
+            for kind in ("consultation", "lab")
+        ] + [
+            {"kind": "medication", "service_display": "CBC", "quantity": quantity,
+             "billing_status_at_snapshot": "Pending", "state": state, "stock_uom": "Tablet"}
+            for quantity, state in ((2, "snapshot"), (1, "no_charge"))
+        ]
+        self.assertEqual(endpoint.read(self.cashier, self.body, "csrf"), {
+            "state": "ready", "appointment_number": "APT-1", "rows": rows,
+        })
+        self.assertEqual(endpoint.queue(self.cashier, {}, "csrf"), {
+            "state": "ready", "items": [{"appointment_number": "APT-1", "rows": rows}],
+            "limit": 50, "truncated": False,
+        })
+
+    def test_mixed_snapshots_are_unavailable_before_either_native_pricer(self):
+        self.use_mixed_handoff()
+        for price in (endpoint.estimate, endpoint.preview):
+            with self.subTest(endpoint=price.__name__):
+                self.assertEqual(price(self.cashier, self.body, "csrf"), {"state": "unavailable"})
+        self.price.assert_not_called()
+        self.review_price.assert_not_called()
 
     def test_estimate_returns_only_public_fields_in_exact_handoff_order(self):
         response = endpoint.estimate(self.cashier, self.body, "csrf")

@@ -139,6 +139,7 @@ def _canonical_payload(handoff):
                     "quantity": row.quantity,
                     "billing_status_at_snapshot": row.billing_status_at_snapshot,
                     "state": row.state,
+                    **({"stock_uom": row.stock_uom} if row.kind == "medication" else {}),
                 }
                 for row in handoff.rows
             ],
@@ -159,7 +160,10 @@ def _decode_handoff(payload_json):
             _unavailable()
         rows = []
         for row in payload["rows"]:
-            if not isinstance(row, dict) or set(row) != _ROW_KEYS:
+            if not isinstance(row, dict):
+                _unavailable()
+            keys = _ROW_KEYS | {"stock_uom"} if row.get("kind") == "medication" else _ROW_KEYS
+            if set(row) != keys:
                 _unavailable()
             rows.append(BillingHandoffRow(**row))
         handoff = BillingHandoff(
@@ -177,6 +181,8 @@ def _decode_handoff(payload_json):
             rows=tuple(rows),
         )
         validate_handoff(handoff)
+        if any(row.kind == "medication" for row in rows) and payload_json != _canonical_payload(handoff):
+            _unavailable()
         return handoff
     except BillingHandoffStoreUnavailable:
         raise

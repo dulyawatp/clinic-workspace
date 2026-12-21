@@ -1,8 +1,16 @@
 """Private join of authorized Doctor and Pharmacy evidence from one site."""
 
+from hashlib import sha256
+import json
 from math import isfinite
 
-from clinic_ui.core.cashier_billing_handoff import MAX_ROWS
+from clinic_ui.core.cashier_billing_handoff import (
+    BillingHandoffError,
+    MAX_ROWS,
+    _catalogue,
+    _catalogue_display,
+    _text,
+)
 from clinic_ui.endpoints.linked_encounter import LinkedEncounterError
 from clinic_ui.runtime.medication_billing_evidence import _identity, _revision_timestamp
 
@@ -127,3 +135,71 @@ def medication_billing_rows(company, reviewed, prepared):
             "warehouse": pick["warehouse"],
         })
     return tuple(result)
+
+
+def with_medication_sources(source, reviewed, prepared, catalogue_entries):
+    """Build from an authorized native shared source and server evidence only."""
+    joined = medication_billing_rows(source["company"], reviewed, prepared)
+    if not isinstance(catalogue_entries, (tuple, list)):
+        raise LinkedEncounterError(_UNAVAILABLE)
+    if not joined and not catalogue_entries:
+        return source
+
+    service_rows = source["sources"]
+    if (
+        source["event"] != "authorized_reprojection"
+        or source["native_submit_succeeded"] is not False
+        or source["reprojection_authorized"] is not True
+        or len(service_rows) + len(joined) > MAX_ROWS
+        or any(row["kind"] == "medication" for row in service_rows)
+    ):
+        raise LinkedEncounterError(_UNAVAILABLE)
+
+    joined = sorted(joined, key=lambda row: row["source_ref"])
+    service_refs = {row["source_ref"] for row in service_rows}
+    if any(
+        row["source_ref"] in service_refs
+        or not _text(row["source_ref"])
+        or not _catalogue_display(row["stock_uom"])
+        or row["quantity"] > 9_007_199_254_740_991
+        for row in joined
+    ):
+        raise LinkedEncounterError(_UNAVAILABLE)
+
+    base_entries = source["catalogue"]["entries"]
+    mixed = {
+        **source,
+        "catalogue": {
+            **source["catalogue"],
+            "entries": [*base_entries, *catalogue_entries],
+        },
+    }
+    try:
+        _catalogue(mixed)
+    except BillingHandoffError:
+        raise LinkedEncounterError(_UNAVAILABLE) from None
+    if {entry["item_ref"] for entry in catalogue_entries} != {row["item_ref"] for row in joined}:
+        raise LinkedEncounterError(_UNAVAILABLE)
+
+    entries = sorted(catalogue_entries, key=lambda entry: entry["item_ref"])
+    evidence = json.dumps(
+        [source["source_revision"], joined, entries], sort_keys=True, separators=(",", ":"),
+    ).encode()
+    revision = sha256(evidence).hexdigest()
+    appointment = source["appointment_number"]
+    # The native event ID already binds the encounter; do not require its raw identity here.
+    event = sha256(f"{appointment}\0{source['event_id']}\0{revision}".encode()).hexdigest()
+    mixed["source_revision"] = revision
+    mixed["event_id"] = "reprojection-" + event
+    mixed["catalogue"]["entries"] = [dict(entry) for entry in (*base_entries, *entries)]
+    mixed["sources"] = [dict(row) for row in service_rows] + [{
+        "source_ref": row["source_ref"],
+        "appointment_number": appointment,
+        "kind": "medication",
+        "item_ref": row["item_ref"],
+        "quantity": row["quantity"],
+        "billing_status": "Pending",
+        "state": row["state"],
+        "stock_uom": row["stock_uom"],
+    } for row in joined]
+    return mixed

@@ -23,14 +23,33 @@ const rowFields = {
   billing_status_at_snapshot: z.enum(["Pending", "Partly Invoiced", "Invoiced"]).nullable(),
   state: z.enum(["snapshot", "unknown"]),
 };
-const row = z.strictObject(rowFields).refine((value) => value.state === "unknown" ||
+const snapshotServiceRow = z.strictObject({
+  ...rowFields,
+  quantity: z.number().refine((value) => value > 0 && value <= Number.MAX_SAFE_INTEGER).nullable(),
+}).refine((value) => value.state === "unknown" ||
   (value.service_display !== null && value.quantity !== null && value.billing_status_at_snapshot !== null));
+const medicationRow = z.strictObject({
+  kind: z.literal("medication"),
+  service_display: catalogueLabel,
+  quantity: z.number().refine((value) => Number.isSafeInteger(value) && value >= 1),
+  billing_status_at_snapshot: z.literal("Pending"),
+  state: z.enum(["snapshot", "no_charge"]),
+  stock_uom: catalogueLabel,
+});
+const snapshotRows = z.array(z.union([snapshotServiceRow, medicationRow])).min(1).max(50).refine((rows) => {
+  const hasMedication = rows.some((value) => value.kind === "medication");
+  if (!rows.every((value) => value.kind === "medication" || value.quantity === null || value.quantity === 1 ||
+    (hasMedication && value.kind === "lab"))) return false;
+  if (!hasMedication) return true;
+  const consultation = rows.findIndex((value) => value.kind === "consultation");
+  return consultation !== -1 && !rows.some((value, index) => index !== consultation && value.kind === "consultation");
+});
 const readResponse = z.object({ message: z.discriminatedUnion("state", [
   z.strictObject({ state: z.literal("unavailable") }),
   z.strictObject({
     state: z.literal("ready"),
     appointment_number: number,
-    rows: z.array(row).min(1).max(50),
+    rows: snapshotRows,
   }),
 ]) });
 const money = z.string().refine((value) => /^(0|[1-9][0-9]*)\.[0-9]{2}$/.test(value) && value !== "0.00");
@@ -64,10 +83,13 @@ const publishResponse = z.object({ message: z.strictObject({
 }) });
 
 export type PrivateBillingSnapshot = Extract<z.infer<typeof readResponse>["message"], { state: "ready" }>;
+export function hasPrivateBillingMedication(snapshot: PrivateBillingSnapshot) {
+  return snapshot.rows.some((row) => row.kind === "medication");
+}
 const queueResponse = z.object({ message: z.discriminatedUnion("state", [
   z.strictObject({ state: z.literal("ready"), items: z.array(z.strictObject({
     appointment_number: number,
-    rows: z.array(row).min(1).max(50),
+    rows: snapshotRows,
   })).max(50), limit: z.literal(50), truncated: z.boolean() }),
 ]) });
 export type PrivateBillingQueue = { numbers: string[]; truncated: boolean };
@@ -117,6 +139,7 @@ async function requestPrivateBillingPricing(
   snapshot: PrivateBillingSnapshot,
   signal: AbortSignal,
 ): Promise<unknown> {
+  if (hasPrivateBillingMedication(snapshot)) throw new Error("Handoff unavailable");
   const response = await post(operation, { appointment_number: snapshot.appointment_number }, signal);
   if (response.status === 401 || response.status === 403) throw new HandoffDenied();
   if (!response.ok) throw new Error("Handoff unavailable");

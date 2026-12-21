@@ -1,11 +1,14 @@
 """Offline tests for the immutable, billing-only handoff domain contract."""
 
+from dataclasses import replace
+from decimal import Decimal
 import unittest
 
 from clinic_ui.core.cashier_billing_handoff import (
     BillingHandoffError,
     cashier_projection,
     produce_handoff,
+    validate_handoff,
 )
 
 
@@ -63,6 +66,109 @@ def inputs():
         "authorized": True,
     }
     return source, producer, recipient
+
+
+def mixed_inputs():
+    source, producer, recipient = inputs()
+    source.update(
+        event="authorized_reprojection",
+        native_submit_succeeded=False,
+        reprojection_authorized=True,
+    )
+    source["sources"].extend((
+        source_row(source_ref="ENC-1", kind="consultation"),
+        source_row(source_ref="MR-1", kind="medication", quantity=2, stock_uom="Tablet"),
+        source_row(source_ref="MR-2", kind="medication", state="no_charge", stock_uom="Tablet"),
+    ))
+    recipient.update(user=source["company"], role_code="CAS_SHARED")
+    return source, producer, recipient
+
+
+def produce(*args, **kwargs):
+    return produce_handoff(*args, current_source_revision=args[0]["source_revision"], **kwargs)
+
+
+class MedicationHandoffTests(unittest.TestCase):
+    def test_shared_reprojection_preserves_same_item_on_distinct_medication_requests(self):
+        source, producer, recipient = mixed_inputs()
+        handoff = produce(source, producer, recipient)
+        medication = handoff.rows[2:]
+        self.assertEqual([row.source_ref for row in medication], ["MR-1", "MR-2"])
+        self.assertEqual([row.state for row in medication], ["snapshot", "no_charge"])
+        self.assertEqual([row.quantity for row in medication], [2, 1])
+        self.assertEqual([row.stock_uom for row in medication], ["Tablet", "Tablet"])
+        self.assertEqual(validate_handoff(handoff), handoff)
+        source["sources"][2]["stock_uom"] = "Capsule"
+        changed = produce(source, producer, recipient)
+        self.assertNotEqual(changed.payload_fingerprint, handoff.payload_fingerprint)
+        with self.assertRaises(BillingHandoffError):
+            produce(source, producer, recipient, existing_handoffs=(handoff,))
+
+    def test_rejects_incomplete_or_inexact_medication_source(self):
+        for field, value in (
+            ("stock_uom", None), ("stock_uom", "Tab\nlet"), ("stock_uom", " Tablet"),
+            ("stock_uom", "x" * 81), ("stock_uom", "one two three four five six seven eight nine"),
+            ("state", "unknown"), ("state", "snapshot"), ("billing_status", "Invoiced"),
+            ("item_ref", None), ("item_ref", "UNKNOWN"), ("source_ref", "MR-2"),
+            ("instructions", "private"), ("quantity", True), ("quantity", 1.0),
+            ("quantity", Decimal("1.000000000000000000001")), ("quantity", 0),
+            ("quantity", 2**53),
+        ):
+            with self.subTest(field=field, value=value), self.assertRaises(BillingHandoffError):
+                source, producer, recipient = mixed_inputs()
+                source["sources"][2][field] = value
+                produce(source, producer, recipient)
+
+        source, producer, recipient = mixed_inputs()
+        source["sources"][2]["quantity"] = 2**53 - 1
+        self.assertEqual(produce(source, producer, recipient).rows[2].quantity, 2**53 - 1)
+
+    def test_mixed_source_requires_shared_authorized_reprojection_and_one_consultation(self):
+        for mode in ("private", "native", "wrong_flag", "no_consultation", "two_consultations"):
+            with self.subTest(mode=mode), self.assertRaises(BillingHandoffError):
+                source, producer, recipient = mixed_inputs()
+                if mode == "private":
+                    recipient.update(user="cashier@example.test", role_code="CAS")
+                elif mode == "native":
+                    source.update(event="native_submit", native_submit_succeeded=True,
+                                  reprojection_authorized=False)
+                elif mode == "wrong_flag":
+                    source["reprojection_authorized"] = 1
+                elif mode == "no_consultation":
+                    del source["sources"][1]
+                else:
+                    source["sources"].append(source_row(source_ref="ENC-2", kind="consultation"))
+                produce(source, producer, recipient)
+
+    def test_mixed_rejects_unsafe_lab_and_non_unit_consultation_quantities_only_with_medication(self):
+        for index, quantity in ((0, 2**53), (1, 2), (1, 1.5)):
+            with self.subTest(index=index, quantity=quantity):
+                source, producer, recipient = mixed_inputs()
+                source["sources"][index]["quantity"] = quantity
+                with self.assertRaises(BillingHandoffError):
+                    produce(source, producer, recipient)
+                del source["sources"][2:]
+                validate_handoff(produce(source, producer, recipient))
+
+    def test_mixed_allows_bounded_fractional_lab_and_existing_unknown_null_quantities(self):
+        for quantity in (2, 1.5, 2**53 - 1, None):
+            with self.subTest(quantity=quantity):
+                source, producer, recipient = mixed_inputs()
+                lab, consultation = source["sources"][:2]
+                lab.update(quantity=quantity, state="unknown" if quantity is None else "present")
+                consultation.update(quantity=None, state="unknown")
+                handoff = validate_handoff(produce(source, producer, recipient))
+                self.assertIsNone(handoff.rows[0].quantity)
+                self.assertEqual(handoff.rows[1].quantity, quantity)
+
+    def test_valid_retry_does_not_return_tampered_medication_handoff(self):
+        args = mixed_inputs()
+        handoff = produce(*args)
+        tampered = replace(handoff, rows=(
+            *handoff.rows[:-1], replace(handoff.rows[-1], stock_uom="Capsule")
+        ))
+        with self.assertRaises(BillingHandoffError):
+            produce(*args, existing_handoffs=(tampered,))
 
 
 class BillingHandoffTests(unittest.TestCase):

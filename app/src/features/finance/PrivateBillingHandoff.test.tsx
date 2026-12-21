@@ -29,6 +29,20 @@ function snapshot(appointment_number = number, service_display = "Complete Blood
       billing_status_at_snapshot: "Pending", state: "snapshot" }],
   };
 }
+const consultationRow = {
+  kind: "consultation", service_display: "Clinic consultation", quantity: 1,
+  billing_status_at_snapshot: "Pending", state: "snapshot",
+};
+const medicationRow = {
+  kind: "medication", service_display: "Paracetamol 500 mg", quantity: 12,
+  billing_status_at_snapshot: "Pending", state: "snapshot", stock_uom: "Tablet",
+};
+function medicationSnapshot(appointment_number = number) {
+  return {
+    ...snapshot(appointment_number),
+    rows: [consultationRow, medicationRow, { ...medicationRow, quantity: 3, state: "no_charge" }],
+  };
+}
 function pricedSnapshot(source = snapshot()) {
   return {
     ...source, currency: "THB",
@@ -139,6 +153,83 @@ it("uses Thai lookup and snapshot labels while preserving the catalogue name", a
   expect(screen.getByText("รอดำเนินการ")).toBeVisible();
   expect(screen.getByText(/ไม่ใช่ใบแจ้งหนี้ปัจจุบันหรือยอดที่ต้องชำระ/)).toBeVisible();
   expect(screen.getByText("ยังไม่ได้ยืนยันราคาและยอดรวม")).toBeVisible();
+});
+
+it("reads a mixed snapshot and shows Thai medication status and fractional Lab quantity without pricing actions", async () => {
+  localStorage.setItem(LOCALE_KEY, "th");
+  const fetch = vi.spyOn(globalThis, "fetch");
+  const mixed = medicationSnapshot();
+  server.use(http.post(read, () => HttpResponse.json({ message: {
+    ...mixed, rows: [...mixed.rows, { ...snapshot().rows[0], quantity: 1.5 }],
+  } })));
+  cashier();
+  const user = userEvent.setup();
+  await user.click(await screen.findByRole("button", { name: "โหลดรายการส่งต่อค่าบริการ" }));
+  await user.click(await screen.findByRole("button", { name: `เปิดข้อมูลนัด ${number}` }));
+  expect(await screen.findByText("12 Tablet")).toBeVisible();
+  expect(screen.getByText("ไม่คิดเงิน")).toBeVisible();
+  const pending = screen.getByRole("row", { name: /12 Tablet/ });
+  expect(within(pending).getByText("ยา")).toBeVisible();
+  expect(within(pending).getByText("รอดำเนินการ")).toBeVisible();
+  expect(within(screen.getByRole("row", { name: /Complete Blood Count/ })).getByText("1.5")).toBeVisible();
+  expect(screen.getByText("ยังไม่สามารถดูราคาประเมินหรือตัวอย่างใบแจ้งหนี้สำหรับนัดที่มีรายการยาได้")).toBeVisible();
+  expect(within(screen.getByRole("region", { name: "ข้อมูล ณ เวลาที่ส่ง" })).queryByRole("button")).toBeNull();
+  expect(fetch.mock.calls.map(([url]) => url)).toEqual([NATIVE_BOOTSTRAP, queue, read]);
+});
+
+it("accepts mixed Lab quantities, keeps duplicate medication rows distinct, and clears prior pricing", async () => {
+  const fetch = vi.spyOn(globalThis, "fetch");
+  const source = medicationSnapshot(second);
+  const lab = snapshot().rows[0]!;
+  const mixed = { ...source, rows: [
+    ...source.rows,
+    { ...lab, quantity: 2 },
+    { ...lab, service_display: "Glucose", quantity: 1.5 },
+    { ...lab, service_display: "Serum test", quantity: 1e-21 },
+    { ...lab, service_display: "Lipid Panel", quantity: null, state: "unknown" },
+  ] };
+  const { appointment_number, rows } = mixed;
+  const queued = queueReply([number]);
+  server.use(
+    http.post(queue, () => HttpResponse.json({ message: {
+      ...queued, items: [...queued.items, { appointment_number, rows }],
+    } })),
+    http.post(read, async ({ request }) => {
+      const body = await request.json() as { appointment_number: string };
+      return HttpResponse.json({ message: body.appointment_number === second ? mixed : snapshot() });
+    }),
+    http.post(estimate, () => HttpResponse.json({ message: pricedSnapshot() })),
+    http.post(preview, () => HttpResponse.json({ message: previewSnapshot() })),
+  );
+  cashier();
+  const user = userEvent.setup();
+  await user.click(await screen.findByRole("button", { name: openQueue }));
+  await user.click(await screen.findByRole("button", { name: `Open handoff for ${number}` }));
+  expect(screen.queryByText("Paracetamol 500 mg")).toBeNull();
+  await user.click(await screen.findByRole("button", { name: "Review estimate" }));
+  expect(await screen.findByText("Estimated total")).toBeVisible();
+  await user.click(screen.getByRole("button", { name: "Preview invoice" }));
+  expect(await screen.findByText("Unsaved invoice preview")).toBeVisible();
+  await user.click(screen.getByRole("button", { name: `Open handoff for ${second}` }));
+
+  const details = screen.getByRole("region", { name: "Handoff snapshot" });
+  const table = await within(details).findByRole("table", { name: "Billing source snapshot" });
+  const contents = within(table).getAllByRole("row").slice(1)
+    .map((row) => within(row).getAllByRole("cell").map((cell) => cell.textContent));
+  expect(contents).toEqual([
+    ["Consultation", "Clinic consultation", "1", "Pending"],
+    ["Medication", "Paracetamol 500 mg", "12 Tablet", "Pending"],
+    ["Medication", "Paracetamol 500 mg", "3 Tablet", "No charge"],
+    ["Lab", "Complete Blood Count", "2", "Pending"],
+    ["Lab", "Glucose", "1.5", "Pending"],
+    ["Lab", "Serum test", "1e-21", "Pending"],
+    ["Lab", "Lipid Panel", "Unknown", "Unknown"],
+  ]);
+  expect(screen.getByText("No charge")).toBeVisible();
+  expect(within(details).getByText("Estimates and invoice previews are unavailable for visits with medication.")).toBeVisible();
+  expect(within(details).queryByRole("button")).toBeNull();
+  expect(details).not.toHaveTextContent(/Estimated total|Unsaved invoice preview|125\.50|139\.10|THB|฿/);
+  expect(fetch.mock.calls.map(([url]) => url)).toEqual([NATIVE_BOOTSTRAP, queue, read, estimate, preview, read]);
 });
 
 it("shows each source line in order and does not turn uncertainty into a charge decision", async () => {
@@ -437,6 +528,43 @@ it.each([
   expect(await screen.findByText(notice)).toBeVisible();
   expect(screen.queryByText(/PRIVATE|SECRET/)).toBeNull();
   expect(screen.queryByRole("table", { name: "Billing source snapshot" })).toBeNull();
+});
+
+it.each([
+  ["service-only Lab quantity of 2", [{ ...snapshot().rows[0], quantity: 2 }]],
+  ["service-only Lab quantity of 1.5", [{ ...snapshot().rows[0], quantity: 1.5 }]],
+  ["mixed consultation quantity of 2", [{ ...consultationRow, quantity: 2 }, medicationRow]],
+  ["mixed Lab quantity of 0", [consultationRow, medicationRow, { ...snapshot().rows[0], quantity: 0 }]],
+  ["mixed Lab quantity over the safe bound", [consultationRow, medicationRow, { ...snapshot().rows[0], quantity: 9007199254740992 }]],
+  ["mixed known Lab with null quantity", [consultationRow, medicationRow, { ...snapshot().rows[0], quantity: null }]],
+  ["missing consultation", [medicationRow]],
+  ["duplicate consultation", [consultationRow, consultationRow, medicationRow]],
+  ["missing stock unit", [consultationRow, { ...medicationRow, stock_uom: undefined }]],
+  ["unsafe stock unit", [consultationRow, { ...medicationRow, stock_uom: "Pack<script>" }]],
+  ["unsafe catalogue label", [consultationRow, { ...medicationRow, service_display: "Name\u200B" }]],
+  ["zero quantity", [consultationRow, { ...medicationRow, quantity: 0 }]],
+  ["fractional quantity", [consultationRow, { ...medicationRow, quantity: 1.5 }]],
+  ["unsafe quantity", [consultationRow, { ...medicationRow, quantity: 9007199254740992 }]],
+  ["non-Pending status", [consultationRow, { ...medicationRow, billing_status_at_snapshot: "Invoiced" }]],
+  ["unknown medication", [consultationRow, { ...medicationRow, state: "unknown" }]],
+  ["extra medication field", [consultationRow, { ...medicationRow, instructions: "PRIVATE" }]],
+] as const)("rejects %s in both read and queue", async (_case, rows) => {
+  server.use(http.post(read, () => HttpResponse.json({ message: { ...snapshot(), rows } })));
+  cashier();
+  const user = userEvent.setup();
+  const load = await screen.findByRole("button", { name: openQueue });
+  await user.click(load);
+  await user.click(await screen.findByRole("button", { name: `Open handoff for ${number}` }));
+  expect(await screen.findByText("Could not load the handoff.")).toBeVisible();
+  expect(screen.queryByRole("table", { name: "Billing source snapshot" })).toBeNull();
+
+  server.use(http.post(queue, () => HttpResponse.json({ message: {
+    ...queueReply([]), items: [{ appointment_number: number, rows }],
+  } })));
+  await user.click(load);
+  expect(await screen.findByText("Could not load the billing queue. Try loading it again.")).toBeVisible();
+  expect(screen.queryByRole("table")).toBeNull();
+  expect(screen.queryByText(/Paracetamol|PRIVATE/)).toBeNull();
 });
 
 it("clears a stale handoff while switching appointment numbers", async () => {

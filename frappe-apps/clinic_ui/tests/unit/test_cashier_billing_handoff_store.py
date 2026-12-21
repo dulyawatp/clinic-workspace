@@ -7,6 +7,9 @@ from pathlib import Path
 import unittest
 
 from clinic_ui.core.cashier_billing_handoff import (
+    _fingerprint,
+    _key,
+    BillingHandoffRow,
     cashier_projection,
     produce_handoff,
 )
@@ -14,7 +17,10 @@ from clinic_ui.runtime.cashier_billing_handoff_store import (
     BillingHandoffConflict,
     BillingHandoffStore,
     BillingHandoffStoreUnavailable,
+    _canonical_payload,
+    _decode_handoff,
 )
+from .test_cashier_billing_handoff import mixed_inputs, produce
 
 
 APP_ROOT = Path(__file__).resolve().parents[2]
@@ -82,6 +88,93 @@ def make_handoff(
         recipient,
         current_source_revision=revision,
     )
+
+
+class MedicationHandoffStorageTests(unittest.TestCase):
+    def test_shared_visit_reads_exact_mixed_snapshot_and_denies_other_company(self):
+        mixed = produce(*mixed_inputs())
+        store = BillingHandoffStore(FakeConnection())
+        store.create_or_replay(mixed)
+        scope = {
+            "user": "cashier@example.test", "role_code": "CAS", "site": mixed.site,
+            "company": mixed.company, "authorized": True,
+        }
+        self.assertEqual(store.read_shared_visit(scope, mixed.appointment_number), mixed)
+        self.assertIsNone(store.read_shared_visit(
+            {**scope, "company": "Other Clinic"}, mixed.appointment_number
+        ))
+
+    def test_legacy_canonical_bytes_and_fingerprint_are_unchanged(self):
+        handoff = make_handoff()
+        legacy_payload = (
+            '{"appointment_number":"APT-1","company":"Clinic","event_id":"submit-1",'
+            '"idempotency_key":"a23b91860f22eb649d8c6816422bc9a9ab33d4c87a3835ce9a1baa13532b88dd",'
+            '"payload_fingerprint":"a23f37ecaa96b30b11d63ea5305924302d4a5c0a077087bd3a06f53d984a7117",'
+            '"producer_user":"doctor@example.test","recipient_role_code":"CAS",'
+            '"recipient_user":"cashier@example.test","rows":[{"billing_status_at_snapshot":"Pending",'
+            '"item_ref":"ITEM-1","kind":"lab","quantity":1,"service_display":"CBC",'
+            '"source_ref":"SR-1","state":"snapshot"}],"site":"clinic.local",'
+            '"source_event":"native_submit","source_revision":"2026-12-11T10:00:00.000000"}'
+        )
+        self.assertEqual(_canonical_payload(handoff), legacy_payload)
+        self.assertEqual(_decode_handoff(legacy_payload), handoff)
+
+    def test_mixed_round_trip_and_canonical_tampering(self):
+        mixed = produce(*mixed_inputs())
+        canonical = _canonical_payload(mixed)
+        self.assertEqual(_decode_handoff(canonical), mixed)
+        for tampered in (
+            canonical.replace('"stock_uom":"Tablet"', '"stock_uom":"Capsule"', 1),
+            canonical.replace(',"stock_uom":"Tablet"', '', 1),
+            canonical.replace('"stock_uom":"Tablet"', '"stock_uom":"Capsule","stock_uom":"Tablet"', 1),
+            canonical.replace('"kind":"lab"', '"kind":"lab","stock_uom":null', 1),
+        ):
+            with self.subTest(tampered=tampered), self.assertRaises(BillingHandoffStoreUnavailable):
+                _decode_handoff(tampered)
+
+    def test_persisted_mixed_contract_rejects_invalid_rows_even_with_matching_hashes(self):
+        source, producer, recipient = mixed_inputs()
+        canonical = _canonical_payload(produce(source, producer, recipient))
+        for case in (
+            "private", "native", "no_consultation", "duplicate_request", "unit",
+            "float", "quantity_limit", "state", "status", "missing_item", "missing_display",
+            "unsafe_lab_quantity", "non_unit_consultation_quantity",
+        ):
+            with self.subTest(case=case), self.assertRaises(BillingHandoffStoreUnavailable):
+                payload = json.loads(canonical)
+                rows = payload["rows"]
+                if case == "private":
+                    payload.update(recipient_role_code="CAS", recipient_user="cashier@example.test")
+                elif case == "native":
+                    payload["source_event"] = "native_submit"
+                elif case == "no_consultation":
+                    del rows[0]
+                elif case == "duplicate_request":
+                    rows[2]["source_ref"] = rows[3]["source_ref"]
+                elif case == "unsafe_lab_quantity":
+                    rows[1]["quantity"] = 2**53
+                elif case == "non_unit_consultation_quantity":
+                    rows[0]["quantity"] = 2
+                else:
+                    field, value = {
+                        "unit": ("stock_uom", "Tablet\ninjection"),
+                        "float": ("quantity", 1.0),
+                        "quantity_limit": ("quantity", 2**53),
+                        "state": ("state", "unknown"),
+                        "status": ("billing_status_at_snapshot", "Invoiced"),
+                        "missing_item": ("item_ref", None),
+                        "missing_display": ("service_display", None),
+                    }[case]
+                    rows[2][field] = value
+                payload["idempotency_key"] = _key(
+                    payload["site"], payload["company"], payload["appointment_number"],
+                    payload["event_id"], payload["recipient_user"], payload["recipient_role_code"],
+                )
+                payload["payload_fingerprint"] = _fingerprint(
+                    {**source, "event": payload["source_event"]}, producer,
+                    tuple(BillingHandoffRow(**row) for row in rows),
+                )
+                _decode_handoff(json.dumps(payload, sort_keys=True, separators=(",", ":")))
 
 
 class FakeCursor:
@@ -157,6 +250,20 @@ class FakeCursor:
                     row[:14]
                     for row in connection.rows.values()
                     if row[13] == params[0]
+                ][:2]
+                self.rowcount = len(self._rows)
+                return
+            if normalized.endswith(
+                "WHERE SITE = BINARY %S AND COMPANY = BINARY %S "
+                "AND APPOINTMENT_NUMBER = BINARY %S AND RECIPIENT_USER = BINARY %S "
+                "AND RECIPIENT_ROLE_CODE = BINARY 'CAS_SHARED' LIMIT 2"
+            ):
+                site, company, appointment, recipient = params
+                self._rows = [
+                    row[:14]
+                    for row in connection.rows.values()
+                    if row[2:5] == (site, company, appointment)
+                    and row[9:11] == (recipient, "CAS_SHARED")
                 ][:2]
                 self.rowcount = len(self._rows)
                 return
