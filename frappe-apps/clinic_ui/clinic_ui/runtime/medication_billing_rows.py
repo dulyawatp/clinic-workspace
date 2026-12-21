@@ -81,6 +81,17 @@ def medication_billing_rows(company, reviewed):
     return tuple(result)
 
 
+def _mixed_source_ids(appointment, source_revision, event_id, customer, medication_rows, entries):
+    evidence = json.dumps(
+        [source_revision, customer, medication_rows, entries],
+        sort_keys=True, separators=(",", ":"),
+    ).encode()
+    revision = sha256(evidence).hexdigest()
+    # The native event ID already binds the encounter; do not require its raw identity here.
+    event = sha256(f"{appointment}\0{event_id}\0{revision}".encode()).hexdigest()
+    return revision, "reprojection-" + event
+
+
 def with_medication_sources(source, reviewed, catalogue_entries, *, customer):
     """Build from checked Doctor evidence and the caller's verified native Customer name."""
     medication_rows = medication_billing_rows(source["company"], reviewed)
@@ -126,16 +137,10 @@ def with_medication_sources(source, reviewed, catalogue_entries, *, customer):
         raise LinkedEncounterError(_UNAVAILABLE)
 
     entries = sorted(catalogue_entries, key=lambda entry: entry["item_ref"])
-    evidence = json.dumps(
-        [source["source_revision"], customer, medication_rows, entries],
-        sort_keys=True, separators=(",", ":"),
-    ).encode()
-    revision = sha256(evidence).hexdigest()
     appointment = source["appointment_number"]
-    # The native event ID already binds the encounter; do not require its raw identity here.
-    event = sha256(f"{appointment}\0{source['event_id']}\0{revision}".encode()).hexdigest()
-    mixed["source_revision"] = revision
-    mixed["event_id"] = "reprojection-" + event
+    mixed["source_revision"], mixed["event_id"] = _mixed_source_ids(
+        appointment, source["source_revision"], source["event_id"], customer, medication_rows, entries,
+    )
     mixed["catalogue"]["entries"] = [dict(entry) for entry in (*base_entries, *entries)]
     mixed["sources"] = [dict(row) for row in service_rows] + [{
         "source_ref": row["source_ref"],

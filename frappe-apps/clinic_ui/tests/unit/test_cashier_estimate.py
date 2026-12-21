@@ -1,8 +1,10 @@
+from decimal import Decimal
 from types import SimpleNamespace as NS
 from unittest import TestCase
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 from clinic_ui.runtime import cashier_estimate as pricing
+from clinic_ui.runtime import cashier_estimate_sources
 from clinic_ui.runtime.frappe_gateway import Gateway
 
 
@@ -19,6 +21,7 @@ class EstimateTests(TestCase):
         self.db.count.return_value = 0
         self.prices = {"VISIT": [NS(price_list_rate=100, packing_unit=0, uom="Unit")],
                        "TEST": [NS(price_list_rate=42.50, packing_unit=1, uom="Unit")]}
+        self.price_list = NS(name="Retail", price_not_uom_dependent=0, currency="THB")
         self.db.sql.side_effect = self.query
         self.invoice = Mock(name="invoice", is_new=Mock(return_value=True))
         self.invoice.name = None
@@ -40,7 +43,7 @@ class EstimateTests(TestCase):
 
     def query(self, sql, args=(), **_kwargs):
         if "tabPrice List" in sql:
-            return [NS(name="Retail", price_not_uom_dependent=0)]
+            return [self.price_list]
         self.assertIn("tabItem Price", sql)
         self.assertIn("Buyer", args)
         self.assertIn("Retail", args)
@@ -56,6 +59,210 @@ class EstimateTests(TestCase):
 
     def estimate(self):
         return pricing.estimate_rows(self.gateway, self.handoff)
+
+    def mixed_visit(self):
+        self.mixed_sources = self.enterContext(patch.object(
+            cashier_estimate_sources, "resolve_estimate_sources",
+            return_value=("Patient", "Buyer", 100, "Doctor"),
+        ))
+        consultation, lab = self.handoff.rows
+        lab.quantity = 0.5
+        self.handoff.rows = (consultation, lab, *(
+            NS(kind="medication", item_ref="MED", source_ref=ref, quantity=qty,
+               service_display="Medicine", state="snapshot", stock_uom="Tablet")
+            for ref, qty in (("MR-1", 2), ("MR-2", 1))
+        ))
+        self.uoms = {
+            "Unit": NS(name="Unit", enabled=1, must_be_whole_number=1),
+            "mL": NS(name="mL", enabled=1, must_be_whole_number=0),
+            "Tablet": NS(name="Tablet", enabled=1, must_be_whole_number=1),
+        }
+        self.items = {
+            code: NS(name=code, item_code=code, disabled=0, is_sales_item=1,
+                     is_stock_item=int(code == "MED"), stock_uom=unit)
+            for code, unit in (("VISIT", "Unit"), ("TEST", "mL"), ("MED", "Tablet"))
+        }
+        self.prices["TEST"] = [NS(price_list_rate=42.50, packing_unit=0, uom="mL")]
+        self.prices["MED"] = [NS(price_list_rate=12.30, packing_unit=1, uom="Tablet")]
+        for code, customer in (("VISIT", None), ("TEST", ""), ("MED", "Buyer")):
+            vars(self.prices[code][0]).update(
+                item_code=code, price_list="Retail", currency="THB", customer=customer,
+                batch_no=None, supplier="",
+            )
+
+        def get_value(doctype, name, fields, *, as_dict=False, **_kwargs):
+            if doctype == "Company":
+                return "THB"
+            if doctype == "UOM":
+                uom = self.uoms[name]
+                return uom if as_dict else getattr(uom, fields, None)
+            self.assertEqual(doctype, "Item")
+            return self.items[name]
+
+        self.db.get_value.side_effect = get_value
+        self.rate.side_effect = lambda _ctx, code: self.prices[code][0].price_list_rate
+        self.calculate.side_effect = self.mixed_totals
+
+    def mixed_totals(self, doc):
+        for line in doc.items:
+            line.amount = round(Decimal(str(line.rate)) * Decimal(str(line.qty)), 2)
+        doc.grand_total = doc.base_grand_total = doc.total = doc.net_total = sum(
+            line.amount for line in doc.items
+        )
+
+    def test_mixed_estimate_prices_fractional_lab_and_separate_prescriptions(self):
+        self.mixed_visit()
+        self.assertEqual(self.estimate(), ((
+            ("100.00", "100.00"), ("42.50", "21.25"), ("12.30", "24.60"), ("12.30", "12.30"),
+        ), "158.15"))
+        self.assertEqual([(r.reference_dt, r.reference_dn) for r in self.invoice.items], [
+            ("Patient Appointment", "APT"), ("Service Request", "SR"),
+            ("Medication Request", "MR-1"), ("Medication Request", "MR-2"),
+        ])
+        self.assertEqual([
+            (ctx["qty"], ctx["uom"], ctx["stock_uom"], ctx["conversion_factor"])
+            for (ctx, code), _ in self.rate.call_args_list if code == "MED"
+        ], [(2, "Tablet", "Tablet", 1), (1, "Tablet", "Tablet", 1)])
+        self.mixed_sources.assert_called_once_with(self.gateway, self.handoff)
+        self.sources.assert_not_called()
+        self.db.get_value.assert_has_calls([
+            call("UOM", uom, ["name", "enabled", "must_be_whole_number"], as_dict=True, cache=False)
+            for uom in ("Unit", "mL", "Tablet", "Tablet")
+        ], any_order=True)
+        self.calculate.assert_called_once_with(self.invoice)
+        for method in ("insert", "save", "submit", "set_missing_values"):
+            getattr(self.invoice, method).assert_not_called()
+        self.db.commit.assert_not_called()
+        point = self.db.savepoint.call_args.args[0]
+        self.db.rollback.assert_called_once_with(save_point=point)
+        self.db.release_savepoint.assert_called_once_with(point)
+
+    def test_invalid_medication_rows_reject_whole_estimate(self):
+        self.mixed_visit()
+        row = self.handoff.rows[2]
+        for field, value in (("stock_uom", "Box"), ("quantity", 1.5), ("state", "no_charge")):
+            with self.subTest(field=field):
+                original = getattr(row, field)
+                setattr(row, field, value)
+                self.assertIsNone(self.estimate())
+                setattr(row, field, original)
+        self.calculate.assert_not_called()
+
+    def test_mixed_estimate_rejects_fractional_lab_without_native_uom_support(self):
+        self.mixed_visit()
+        for flag in (1, None):
+            with self.subTest(flag=flag):
+                self.uoms["mL"].must_be_whole_number = flag
+                self.assertIsNone(self.estimate())
+        self.calculate.assert_not_called()
+
+    def test_mixed_estimate_rejects_missing_disabled_or_invalid_native_uoms(self):
+        self.mixed_visit()
+        for name, lab_qty in (("Unit", 0.5), ("Tablet", 0.5), ("mL", 1), ("mL", 0.5)):
+            self.handoff.rows[1].quantity = lab_qty
+            valid = self.uoms[name]
+            for invalid in (
+                None, NS(name=name, enabled=0, must_be_whole_number=0),
+                NS(name=name, enabled="1", must_be_whole_number=0),
+                NS(name=name, enabled=1, must_be_whole_number=2), NS(name=name, enabled=1),
+            ):
+                with self.subTest(uom=name, lab_qty=lab_qty, invalid=invalid):
+                    self.uoms[name] = invalid
+                    self.assertIsNone(self.estimate())
+            self.uoms[name] = valid
+        self.calculate.assert_not_called()
+
+    def test_mixed_estimate_rejects_inexact_item_or_uom_identity_before_native_rate(self):
+        self.mixed_visit()
+        for record, field, mismatch in (
+            (self.items["VISIT"], "name", "visit"),
+            (self.items["VISIT"], "item_code", "VISIT "),
+            (self.uoms["Unit"], "name", "unit "),
+            (self.uoms["Unit"], "name", None),
+        ):
+            with self.subTest(record=record, field=field, mismatch=mismatch):
+                original = getattr(record, field)
+                setattr(record, field, mismatch)
+                self.assertIsNone(self.estimate())
+                setattr(record, field, original)
+                self.rate.assert_not_called()
+
+    def test_mixed_estimate_rejects_inexact_item_price_dimensions_before_native_rate(self):
+        self.mixed_visit()
+        price = self.prices["VISIT"][0]
+        for field, mismatch in (
+            ("item_code", "visit"), ("item_code", None), ("price_list", "Retail "),
+            ("customer", "buyer"), ("customer", "Buyer "), ("currency", "thb"),
+            ("uom", "Unit "), ("batch_no", " "), ("supplier", " "),
+        ):
+            with self.subTest(field=field, mismatch=mismatch):
+                original = getattr(price, field)
+                setattr(price, field, mismatch)
+                self.assertIsNone(self.estimate())
+                setattr(price, field, original)
+                self.rate.assert_not_called()
+
+    def test_mixed_estimate_rejects_inexact_price_list_currency_before_native_rate(self):
+        self.mixed_visit()
+        for currency in ("thb", "THB ", None):
+            with self.subTest(currency=currency):
+                self.price_list.currency = currency
+                self.assertIsNone(self.estimate())
+                self.rate.assert_not_called()
+
+    def test_mixed_estimate_rejects_fractional_lab_when_native_rate_is_unavailable(self):
+        self.mixed_visit()
+        self.prices["TEST"][0].packing_unit = 1
+        self.rate.side_effect = lambda _ctx, code: {"VISIT": 100, "TEST": None}[code]
+        self.assertIsNone(self.estimate())
+        ctx, code = self.rate.call_args.args
+        self.assertEqual((code, ctx["qty"]), ("TEST", 0.5))
+        self.calculate.assert_not_called()
+
+    def test_mixed_estimate_rejects_native_rounding_of_fractional_line_amount(self):
+        self.mixed_visit()
+        self.handoff.rows[1].quantity = 0.25  # 42.50 * .25 = 10.625; native rounds.
+        self.assertIsNone(self.estimate())
+        self.calculate.assert_called_once()
+
+    def test_mixed_estimate_rejects_missing_native_item_attributes(self):
+        self.mixed_visit()
+        for field in (
+            "reference_dt", "reference_dn", "item_code", "uom", "stock_uom",
+            "conversion_factor", "qty", "rate", "amount",
+        ):
+            with self.subTest(field=field):
+                def changed(doc):
+                    self.mixed_totals(doc)
+                    delattr(doc.items[-1], field)
+                self.calculate.side_effect = changed
+                self.assertIsNone(self.estimate())
+
+    def test_mixed_estimate_rejects_native_row_total_or_transaction_changes(self):
+        self.mixed_visit()
+
+        def swap_medications(doc):
+            doc.items[-2], doc.items[-1] = doc.items[-1], doc.items[-2]
+
+        def wrong_totals(doc):
+            doc.grand_total = doc.base_grand_total = doc.total = doc.net_total = 1
+
+        for change in (
+            swap_medications, wrong_totals,
+            lambda doc: setattr(doc.items[-1], "amount", 12.31),
+            lambda doc: setattr(doc.items[-1], "conversion_factor", 2),
+            lambda doc: setattr(self.db, "transaction_writes", 1),
+        ):
+            with self.subTest(change=change):
+                def changed(doc):
+                    self.mixed_totals(doc)
+                    change(doc)
+                self.calculate.side_effect = changed
+                self.assertIsNone(self.estimate())
+        self.assertEqual(self.calculate.call_count, 5)
+        self.assertEqual(self.db.rollback.call_count, 5)
+        self.assertEqual(self.db.release_savepoint.call_count, 5)
+        self.db.commit.assert_not_called()
 
     def test_only_native_prices_in_source_order_and_no_persistence(self):
         self.assertEqual(self.estimate(), ((("100.00", "100.00"), ("42.50", "42.50")), "142.50"))

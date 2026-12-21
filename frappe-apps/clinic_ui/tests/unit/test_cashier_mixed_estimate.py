@@ -1,0 +1,104 @@
+"""Doctor publication through storage and the private Cashier estimate boundary."""
+
+import sqlite3
+from types import SimpleNamespace as NS
+from unittest.mock import Mock
+
+from clinic_ui.endpoints import cashier_billing_handoff as api
+from clinic_ui.runtime import cashier_estimate
+
+from .test_cashier_estimate_sources import SourceDB
+from .test_parallel_billing_publication import publication, visit
+
+
+class EstimateDB(SourceDB):
+    transaction_writes = 0
+
+    def get_value(self, doctype, name, fields, **options):
+        if doctype == "Company" and name == "A" and fields == "default_currency":
+            return "THB"
+        if doctype == "UOM" and name in ("Unit", "Nos"):
+            return NS(name=name, enabled=1, must_be_whole_number=1)
+        result = super().get_value(doctype, name, fields, **options)
+        return NS(**result) if doctype == "Item" and result else result
+
+    def sql(self, statement, args=(), *, as_dict=False):
+        rows = super().sql(statement, args, as_dict=as_dict)
+        if as_dict and ("FROM `tabPrice List`" in statement or "FROM `tabItem Price`" in statement):
+            return [NS(**row) for row in rows]
+        return rows
+
+    def savepoint(self, point):
+        self.connection.execute(f"SAVEPOINT {point}")
+
+    def rollback(self, *, save_point):
+        self.connection.execute(f"ROLLBACK TO {save_point}")
+
+    def release_savepoint(self, point):
+        self.connection.execute(f"RELEASE {point}")
+
+
+def seed_visit(db, doctor, visit):
+    # Populate the same records as the publication fixture, independently of
+    # the resulting handoff. No cashier-side revision or event fabrication.
+    insurance = dict(insurance_policy=None, insurance_payor=None, insurance_coverage=None)
+    common = dict(company="A", patient="PAT-A", practitioner="DOC-A", invoiced=0, **insurance)
+    db.add("Patient Appointment", "APT-A", **common, docstatus=0, status="Closed",
+           paid_amount=0, ref_sales_invoice=None, modified=visit.appointment.modified)
+    db.add("Patient Encounter", "ENC-A", **common, appointment="APT-A", docstatus=1,
+           modified=visit.encounter.modified)
+    doc = doctor.frappe.get_doc("Healthcare Practitioner", "DOC-A")
+    db.add(doc.doctype, doc.name, status="Active", user_id=doc.user_id, modified=doc.modified,
+           op_consulting_charge_item="CONSULT", op_consulting_charge=500, enable_free_follow_ups=0)
+    db.add("Patient", "PAT-A", status="Active", customer="CUST-A")
+    db.add("Customer", "CUST-A", disabled=0, customer_type="Individual")
+    for doc in (visit.child, visit.request):
+        db.add(doc.doctype, doc.name, **{key: getattr(doc, key) for key in db.tables[doc.doctype][1:]})
+    db.add("Medication", "MED-A", modified="2026-12-21 09:00:00")
+    db.add("Medication Linked Item", "LINK-A", parent="MED-A", parenttype="Medication",
+           parentfield="linked_items", item="ITEM-A", is_billable=1, stock_uom="Nos")
+    db.add("Price List", "Retail", selling=1, enabled=1, currency="THB", price_not_uom_dependent=0)
+    for code, label, stock, unit, rate in (("CONSULT", "Consultation", 0, "Unit", 500),
+                                         ("ITEM-A", "Tablet A", 1, "Nos", 10)):
+        db.add("Item", code, item_code=code, item_name=label, disabled=0, is_sales_item=1,
+               is_stock_item=stock, stock_uom=unit)
+        db.add("Item Price", f"Price {code}", item_code=code, uom=unit, price_list="Retail",
+               selling=1, currency="THB", price_list_rate=rate, packing_unit=0,
+               batch_no=None, supplier=None, customer=None, valid_from=None, valid_upto=None)
+
+
+def test_published_visit_estimates_all_rows_without_admitting_mapping(publication, visit, monkeypatch):
+    doctor, cashier, _ = publication
+    body = {"appointment_number": "APT-A"}
+    assert api.publish(doctor, body, "csrf")["outcome"] == "created"
+    handoff = api._authorized_shared_handoff(cashier, body, "csrf")
+    assert handoff and [row.quantity for row in handoff.rows] == [1, 2]
+    connection = sqlite3.connect(":memory:")
+    try:
+        db = EstimateDB(connection, 0)
+        seed_visit(db, doctor, visit)
+        gateway = NS(frappe=NS(db=db, _dict=dict, utils=NS(nowdate=lambda: "2026-12-22")))
+        gateway.new_cashier_estimate = Mock(side_effect=lambda **kw: NS(
+            name=None, is_new=lambda: True, taxes=[], items=[NS(**row) for row in kw["lines"]],
+        ))
+        gateway.map_cashier_invoice = Mock(side_effect=AssertionError("must not map"))
+        monkeypatch.setattr(cashier_estimate, "_native_rate", lambda ctx, item: {"CONSULT": 500, "ITEM-A": 10}[item])
+
+        def calculate(doc):
+            consultation, medication = doc.items
+            assert (medication.reference_dt, medication.reference_dn) == ("Medication Request", "MR-A")
+            consultation.amount, medication.amount = 500, 20
+            doc.total = doc.net_total = doc.grand_total = doc.base_grand_total = 520
+
+        monkeypatch.setattr(cashier_estimate, "_calculate", calculate)
+        assert cashier_estimate.estimate_rows(gateway, handoff) == (
+            (("500.00", "500.00"), ("10.00", "20.00")), "520.00",
+        )
+        assert cashier_estimate.review_invoice_rows(gateway, handoff) is None
+        gateway.map_cashier_invoice.assert_not_called()
+        db.update(("Medication Request", "MR-A"), "modified", "2026-12-22 09:00:00")
+        assert cashier_estimate.estimate_rows(gateway, handoff) is None
+        gateway.new_cashier_estimate.assert_called_once()
+        assert api.estimate(cashier, body, "csrf") == {"state": "unavailable"}
+    finally:
+        connection.close()

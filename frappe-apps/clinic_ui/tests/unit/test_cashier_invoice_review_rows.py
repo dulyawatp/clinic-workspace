@@ -5,6 +5,7 @@ from unittest import TestCase
 from unittest.mock import Mock, patch
 
 from clinic_ui.runtime import cashier_estimate as pricing
+from clinic_ui.runtime import cashier_estimate_sources
 from clinic_ui.runtime import cashier_posting_guard as guard
 
 
@@ -197,6 +198,18 @@ class MappedEvidenceTests(InvoiceReviewRowsTests):
 
     def evidence(self, **kwargs):
         return pricing.mapped_evidence(self.gateway, self.handoff, scope=kwargs.get("scope", self.scope))
+
+    def test_medication_never_reaches_invoice_review_or_issue_pricing(self):
+        self.handoff.rows += (
+            NS(kind="medication", item_ref="MED", source_ref="MR", quantity=1, service_display="Medicine"),
+        )
+        with patch.object(cashier_estimate_sources, "resolve_estimate_sources") as mixed_sources:
+            with patch.object(pricing, "_native_rate") as rate:
+                self.assertIsNone(self.review())
+                self.assertIsNone(pricing._mapped_issue_pair(self.gateway, self.handoff, scope=self.scope))
+            rate.assert_not_called()
+        mixed_sources.assert_not_called()
+        self.gateway.map_cashier_invoice.assert_not_called()
 
     def test_private_pair_keeps_exact_native_document_without_changing_review_results(self):
         draft = self.accounted()

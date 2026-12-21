@@ -5,8 +5,11 @@ from decimal import Decimal
 from hashlib import sha256
 from types import SimpleNamespace
 
-from clinic_ui.core.cashier_billing_handoff import BillingHandoff, BillingHandoffRow
-from clinic_ui.runtime.cashier_estimate_sources import resolve_sources
+from clinic_ui.core.cashier_billing_handoff import (
+    CATALOGUE_SOURCE, BillingHandoff, BillingHandoffRow, produce_handoff,
+)
+from clinic_ui.runtime.cashier_estimate_sources import resolve_estimate_sources, resolve_sources
+from clinic_ui.runtime.medication_billing_rows import with_medication_sources
 
 
 STAMP = "2026-04-02 10:30:00"
@@ -20,8 +23,9 @@ CUSTOMER = ("Customer", "Customer One")
 class SourceDB:
     """Only billing fields exist; reads run against fixture tables."""
 
-    def __init__(self, connection, lab_count):
+    def __init__(self, connection, lab_count, *, collation="BINARY"):
         self.connection = connection
+        self.collation = collation
         self.tables = {}
         self.settings = {
             "enable_free_follow_ups": 0,
@@ -52,11 +56,13 @@ class SourceDB:
         for doctype in ("Procedure Prescription", "Therapy Plan Detail"):
             self.table(doctype, ("parent", "parenttype", "parentfield"))
         self.table("Drug Prescription", (
-            "parent", "parenttype", "parentfield", "medication_request",
+            "parent", "parenttype", "parentfield", "docstatus", "medication_request",
             "medication", "drug_code",
         ))
         self.table("Medication Request", (
-            "order_group", "patient", "company", "status", "docstatus",
+            "order_group", "patient", "company", "status", "docstatus", "practitioner",
+            "billing_status", "medication", "medication_item", "quantity", "qty_invoiced",
+            "number_of_repeats_allowed", "total_dispensable_quantity", "modified",
         ))
         for index in range(lab_count):
             self.add_lab(index)
@@ -65,8 +71,9 @@ class SourceDB:
 
     def table(self, doctype, fields):
         self.tables[doctype] = ("name", *fields)
+        columns = ", ".join(f"{field} COLLATE {self.collation}" for field in self.tables[doctype])
         self.connection.execute(
-            f"CREATE TABLE `tab{doctype}` ({', '.join(self.tables[doctype])})"
+            f"CREATE TABLE `tab{doctype}` ({columns})"
         )
 
     def add(self, doctype, name, **fields):
@@ -124,10 +131,10 @@ class SourceDB:
 
 
 class CashierEstimateSourceTests(unittest.TestCase):
-    def fixture(self, lab_count=1):
+    def fixture(self, lab_count=1, *, collation="BINARY"):
         connection = sqlite3.connect(":memory:")
         self.addCleanup(connection.close)
-        db = SourceDB(connection, lab_count)
+        db = SourceDB(connection, lab_count, collation=collation)
         rows = [BillingHandoffRow(APPOINTMENT[1], "Consult", "consultation", None, 1, None, "unknown")]
         parts = [APPOINTMENT, ENCOUNTER, PRACTITIONER]
         for index in range(lab_count):
@@ -141,6 +148,169 @@ class CashierEstimateSourceTests(unittest.TestCase):
             "authorized_reprojection", "doctor", "Clinic One", "CAS_SHARED", "", "", tuple(rows),
         )
         return SimpleNamespace(frappe=SimpleNamespace(db=db)), handoff
+
+    def mixed_fixture(self, *, billable=True, collation="BINARY"):
+        """Return (validated mixed handoff, SourceDB), with two MRs sharing Drug SKU."""
+        gateway, service = self.fixture(collation=collation)
+        db = gateway.frappe.db
+        db.update(("Service Request", "Request 0"), "quantity", 1.5)
+        db.add("Item", "Drug SKU", item_code="Drug SKU", item_name="Medicine", stock_uom="Each",
+               disabled=0, is_stock_item=1, is_sales_item=1)
+        reviewed = []
+        for index in (1, 2):
+            med, request = f"MED-{index}", f"MR-{index}"
+            db.add("Drug Prescription", f"Drug Child {index}", parent=ENCOUNTER[1],
+                   parenttype=ENCOUNTER[0], parentfield="drug_prescription", docstatus=1,
+                   medication_request=request, medication=med, drug_code="Drug SKU")
+            db.add("Medication Request", request, order_group=ENCOUNTER[1], patient=PATIENT[1],
+                   company=service.company, status="active-Medication Request Status", docstatus=1,
+                   practitioner=PRACTITIONER[1], billing_status="Pending", medication=med,
+                   medication_item="Drug SKU", quantity=index + 1, qty_invoiced=0,
+                   number_of_repeats_allowed=0, total_dispensable_quantity=index + 1, modified=STAMP)
+            # Doctor normalizes Medication.modified even when returned with a T separator.
+            db.add("Medication", med, modified=STAMP.replace(" ", "T"))
+            db.add("Medication Linked Item", f"Link {index}", parent=med, parenttype="Medication",
+                   parentfield="linked_items", item="Drug SKU", is_billable=int(billable),
+                   stock_uom="Each")
+            reviewed.append(dict(
+                request=request, medication=med, item_code="Drug SKU", billable=billable,
+                stock_uom="Each", medication_version=STAMP, request_version=STAMP, quantity=index + 1,
+            ))
+
+        def entry(item, display):
+            return dict(item_ref=item, service_display=display, source=CATALOGUE_SOURCE)
+
+        scope = dict(site=service.site, company=service.company, authorized=True)
+        source = with_medication_sources(
+            dict(
+                site=service.site, company=service.company, appointment_number=service.appointment_number,
+                source_revision=service.source_revision, event_id=service.event_id,
+                event=service.source_event, native_submit_succeeded=False, reprojection_authorized=True,
+                catalogue=dict(**scope, entries=[entry("Consult", "Consultation"), entry("Lab 0", "Lab")]),
+                sources=[
+                    dict(source_ref=APPOINTMENT[1], appointment_number=APPOINTMENT[1],
+                         kind="consultation", item_ref="Consult", quantity=1, billing_status=None,
+                         state="unknown"),
+                    dict(source_ref="Request 0", appointment_number=APPOINTMENT[1],
+                         kind="lab", item_ref="Lab 0", quantity=1.5, billing_status="Pending",
+                         state="present"),
+                ],
+            ),
+            tuple(reversed(reviewed)), [entry("Drug SKU", "Medicine")], customer=CUSTOMER[1],
+        )
+        handoff = produce_handoff(
+            source,
+            dict(**scope, user="doctor", role_code="DOC", assigned_appointment_number=APPOINTMENT[1]),
+            dict(**scope, user=service.company, role_code="CAS_SHARED"),
+            current_source_revision=source["source_revision"],
+        )
+        return handoff, db
+
+    def test_mixed_sources_resolve_without_admitting_legacy_resolution(self):
+        handoff, db = self.mixed_fixture()
+        # Unrelated references cannot block a visit merely because it also has medication.
+        db.add("Sales Invoice Item", "Unrelated Medication", reference_dt="Medication Request",
+               reference_dn="MR-Outside")
+        db.add("Sales Invoice Item", "Not a Medication Reference", reference_dt="Item",
+               reference_dn="Drug SKU")
+        gateway = SimpleNamespace(frappe=SimpleNamespace(db=db))
+        self.assertEqual(
+            resolve_estimate_sources(gateway, handoff),
+            (PATIENT[1], CUSTOMER[1], Decimal("250.75"), PRACTITIONER[1]),
+        )
+        self.assertIsNone(resolve_sources(gateway, handoff))
+
+    def test_doctor_mixed_fingerprint_is_unchanged(self):
+        handoff, _ = self.mixed_fixture()
+        self.assertEqual(handoff.source_revision, "80895e62fe26be102944459f505d49e905a927f77912db76de2661fe03240c0f")
+        self.assertEqual(handoff.event_id, "reprojection-48b089c3b37a327d8b66cddf8eae55f586a76241c633ffc410045a6015d6d051")
+        self.assertEqual(handoff.payload_fingerprint, "597694a6ad119064e4f4154b54304915ae87a35ddae3d98291f4dfe192cad81a")
+
+    def test_mixed_sources_reject_collation_only_links_and_lookup_keys(self):
+        accepted_aliases = []
+        for collation, alias in (("NOCASE", str.upper), ("RTRIM", lambda value: value + " ")):
+            for doctype, name, field, value in (
+                (*ENCOUNTER, "appointment", APPOINTMENT[1]),
+                ("Service Request", "Request 0", "order_group", ENCOUNTER[1]),
+                ("Lab Prescription", "Child 0", "parent", ENCOUNTER[1]),
+                ("Lab Prescription", "Child 0", "parenttype", ENCOUNTER[0]),
+                ("Lab Prescription", "Child 0", "parentfield", "lab_test_prescription"),
+                *((doctype, name, "name", name) for doctype, name in (
+                    APPOINTMENT, PRACTITIONER, ("Lab Test Template", "Template 0"), PATIENT, CUSTOMER,
+                )),
+            ):
+                handoff, db = self.mixed_fixture(collation=collation)
+                gateway = SimpleNamespace(frappe=SimpleNamespace(db=db))
+                self.assertIsNotNone(resolve_estimate_sources(gateway, handoff))
+                db.update((doctype, name), field, alias(value))
+                if resolve_estimate_sources(gateway, handoff) is not None:
+                    accepted_aliases.append((collation, doctype, field))
+        self.assertEqual(accepted_aliases, [])
+
+    def test_mixed_sources_reject_stale_or_foreign_evidence(self):
+        for doctype, name, field, value in (
+            (*PATIENT, "customer", "Other Customer"),
+            ("Medication Request", "MR-1", "modified", "2026-04-02 10:31:00"),
+            ("Medication", "MED-1", "modified", "2026-04-02T10:31:00"),
+            ("Medication Linked Item", "Link 1", "is_billable", 0),
+            ("Medication Linked Item", "Link 1", "stock_uom", "Box"),
+            ("Item", "Drug SKU", "item_name", "Changed Medicine"),
+            ("Item", "Drug SKU", "stock_uom", "Box"),
+            ("Item", "Drug SKU", "disabled", 1),
+            ("Item", "Drug SKU", "is_sales_item", 0),
+            ("Item", "Drug SKU", "is_stock_item", 0),
+            ("Medication Request", "MR-2", "company", "Other Company"),
+            ("Medication Request", "MR-2", "patient", "Other Patient"),
+            ("Medication Request", "MR-2", "practitioner", "Other Practitioner"),
+            ("Medication Request", "MR-2", "order_group", "Other Encounter"),
+            ("Medication Request", "MR-2", "billing_status", "Invoiced"),
+            ("Medication Request", "MR-2", "docstatus", 0),
+            ("Medication Request", "MR-2", "status", "stopped-Medication Request Status"),
+            ("Medication Request", "MR-2", "qty_invoiced", 1),
+            ("Medication Request", "MR-2", "number_of_repeats_allowed", 1),
+            ("Medication Request", "MR-2", "total_dispensable_quantity", 4),
+            ("Drug Prescription", "Drug Child 2", "medication", "MED-1"),
+            ("Drug Prescription", "Drug Child 2", "parent", "Other Encounter"),
+            ("Service Request", "Request 0", "quantity", 1.25),
+        ):
+            with self.subTest(doctype=doctype, field=field):
+                handoff, db = self.mixed_fixture()
+                db.add("Customer", "Other Customer", disabled=0, customer_type="Individual")
+                db.update((doctype, name), field, value)
+                self.assertIsNone(resolve_estimate_sources(
+                    SimpleNamespace(frappe=SimpleNamespace(db=db)), handoff,
+                ))
+
+    def test_mixed_sources_reject_extra_child_order_link_or_competing_invoice(self):
+        for doctype, fields in (
+            ("Drug Prescription", dict(parent=ENCOUNTER[1], parenttype=ENCOUNTER[0],
+                                       parentfield="drug_prescription", medication_request="MR-1")),
+            ("Medication Request", dict(order_group=ENCOUNTER[1], company="Other Company")),
+            ("Medication Linked Item", dict(parent="MED-1", parenttype="Medication",
+                                           parentfield="linked_items", item="Drug SKU")),
+            ("Sales Invoice Item", dict(reference_dt="Medication Request", reference_dn="MR-2")),
+        ):
+            with self.subTest(doctype=doctype):
+                handoff, db = self.mixed_fixture()
+                db.add(doctype, "Extra", **fields)
+                self.assertIsNone(resolve_estimate_sources(
+                    SimpleNamespace(frappe=SimpleNamespace(db=db)), handoff,
+                ))
+
+    def test_mixed_sources_reject_even_fresh_no_charge_handoff(self):
+        handoff, db = self.mixed_fixture(billable=False)
+        self.assertIsNone(resolve_estimate_sources(
+            SimpleNamespace(frappe=SimpleNamespace(db=db)), handoff,
+        ))
+
+    def test_estimate_resolver_keeps_service_only_restrictions(self):
+        gateway, handoff = self.fixture()
+        self.assertEqual(resolve_estimate_sources(gateway, handoff),
+                         resolve_sources(gateway, handoff))
+        gateway.frappe.db.update(("Service Request", "Request 0"), "quantity", 1.5)
+        fractional = replace(handoff, rows=(handoff.rows[0], replace(handoff.rows[1], quantity=1.5)))
+        self.assertIsNone(resolve_estimate_sources(gateway, fractional))
+
 
     def test_consultation_and_exact_labs_return_internal_invoice_links_and_raw_charge(self):
         for count in (0, 1, 4):

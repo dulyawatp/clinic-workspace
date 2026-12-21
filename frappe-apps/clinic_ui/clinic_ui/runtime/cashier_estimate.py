@@ -1,5 +1,5 @@
 """Read-only THB estimates for a server-authorized company handoff, never posting."""
-from decimal import Decimal
+from decimal import Decimal, Inexact, localcontext
 
 from clinic_ui.runtime.cashier_posting_guard import _canonical_posting_date
 
@@ -29,18 +29,47 @@ def _money(value):
     return wire if Decimal(wire) == amount else None
 
 
-def _price_line(frappe, row, customer, price_list, today):
+def _price_line(frappe, row, customer, price_list, today, *, mixed):
     """Require one unambiguous selling price and agreement with native lookup."""
-    if row.quantity != 1 or not row.service_display or row.kind not in ("consultation", "lab"):
+    references = {
+        "consultation": "Patient Appointment", "lab": "Service Request", "medication": "Medication Request",
+    }
+    quantity = _quantity(row.quantity)
+    medication = row.kind == "medication"
+    if (
+        not quantity or not row.service_display or row.kind not in references
+        or ((not mixed or row.kind == "consultation") and quantity != 1)
+        or (medication and (not mixed or row.state != "snapshot"))
+    ):
         return None
     item = frappe.db.get_value(
-        "Item", row.item_ref, ["disabled", "is_sales_item", "is_stock_item", "stock_uom"],
+        "Item", row.item_ref, ["name", "item_code", "disabled", "is_sales_item", "is_stock_item", "stock_uom"],
         as_dict=True, cache=False,
     )
-    if not item or item.disabled != 0 or item.is_sales_item != 1 or item.is_stock_item != 0 or not item.stock_uom:
+    if (
+        not item or item.disabled != 0 or item.is_sales_item != 1
+        or item.is_stock_item != int(medication) or not item.stock_uom
+    ):
         return None
+    fractional = quantity != quantity.to_integral_value()
+    if medication and (row.stock_uom != item.stock_uom or fractional):
+        return None
+    if mixed:
+        if getattr(item, "name", None) != row.item_ref or getattr(item, "item_code", None) != row.item_ref:
+            return None
+        uom = frappe.db.get_value(
+            "UOM", item.stock_uom, ["name", "enabled", "must_be_whole_number"], as_dict=True, cache=False,
+        )
+        if getattr(uom, "name", None) != item.stock_uom:
+            return None
+        enabled = getattr(uom, "enabled", None)
+        whole = getattr(uom, "must_be_whole_number", None)
+        if type(enabled) is not int or enabled != 1 or type(whole) is not int or whole not in (0, 1):
+            return None
+        if fractional and whole:
+            return None
     prices = frappe.db.sql(
-        """SELECT uom, price_list_rate, packing_unit
+        """SELECT item_code, price_list, currency, customer, batch_no, supplier, uom, price_list_rate, packing_unit
            FROM `tabItem Price` WHERE item_code = %s AND price_list = %s
              AND selling = 1 AND currency = 'THB'
              AND COALESCE(uom, '') IN ('', %s) AND COALESCE(batch_no, '') = ''
@@ -50,7 +79,20 @@ def _price_line(frappe, row, customer, price_list, today):
            LIMIT 2""",
         (row.item_ref, price_list.name, item.stock_uom, customer, today, today), as_dict=True,
     )
-    if len(prices) != 1 or prices[0].uom != item.stock_uom or prices[0].packing_unit not in (None, 0, 1):
+    if len(prices) != 1:
+        return None
+    price = prices[0]
+    if getattr(price, "uom", None) != item.stock_uom or price.packing_unit not in (None, 0, 1):
+        return None
+    # SQL filters narrow the candidates, but collation can equate different identifiers.
+    if mixed and (
+        getattr(price, "item_code", None) != row.item_ref
+        or getattr(price, "price_list", None) != price_list.name
+        or getattr(price, "currency", None) != "THB"
+        or getattr(price, "customer", _MISSING) not in (None, "", customer)
+        or getattr(price, "batch_no", _MISSING) not in (None, "")
+        or getattr(price, "supplier", _MISSING) not in (None, "")
+    ):
         return None
     # Unlike get_item_details this path does not auto-insert/update an Item Price.
     rate = _native_rate(frappe._dict(
@@ -58,70 +100,97 @@ def _price_line(frappe, row, customer, price_list, today):
         uom=item.stock_uom, stock_uom=item.stock_uom, batch_no="", conversion_factor=1,
         price_list_uom_dependant=not price_list.price_not_uom_dependent,
     ), row.item_ref)
-    if not _money(rate) or _money(rate) != _money(prices[0].price_list_rate):
+    if not _money(rate) or _money(rate) != _money(price.price_list_rate):
         return None
     return {
         "item_code": row.item_ref, "qty": row.quantity, "uom": item.stock_uom,
         "stock_uom": item.stock_uom, "conversion_factor": 1, "price_list_rate": rate, "rate": rate,
-        "reference_dt": "Patient Appointment" if row.kind == "consultation" else "Service Request",
+        "reference_dt": references[row.kind],
         "reference_dn": row.source_ref,
     }
 
 
-def _priced_visit(gateway, handoff):
+def _priced_visit(gateway, handoff, *, estimate=False):
     frappe = gateway.frappe
     db = frappe.db
-    sources = _sources(gateway, handoff)
+    mixed = any(row.kind == "medication" for row in handoff.rows)
+    if mixed:
+        if not estimate:
+            return None
+        from clinic_ui.runtime.cashier_estimate_sources import resolve_estimate_sources
+        sources = resolve_estimate_sources(gateway, handoff)
+    else:
+        sources = _sources(gateway, handoff)
     if not sources or not handoff.rows:
         return None
     patient, customer, charge, practitioner = sources
     if not patient or not practitioner or not customer or db.get_value("Company", handoff.company, "default_currency") != "THB":
         return None
     price_lists = db.sql(
-        """SELECT name, price_not_uom_dependent FROM `tabPrice List`
+        """SELECT name, price_not_uom_dependent, currency FROM `tabPrice List`
            WHERE enabled = 1 AND selling = 1 AND currency = 'THB' LIMIT 2""",
         as_dict=True,
     )
     if len(price_lists) != 1:
         return None
+    price_list = price_lists[0]
+    if mixed and (not getattr(price_list, "name", None) or getattr(price_list, "currency", None) != "THB"):
+        return None
     today = frappe.utils.nowdate()
     lines = []
     for row in handoff.rows:
-        line = _price_line(frappe, row, customer, price_lists[0], today)
+        line = _price_line(frappe, row, customer, price_list, today, mixed=mixed)
         if not line or (row.kind == "consultation" and _money(line["rate"]) != _money(charge)):
             return None
         line["practitioner"] = practitioner
         lines.append(line)
     return {
         "company": handoff.company, "patient": patient, "customer": customer, "today": today,
-        "price_list": price_lists[0].name, "lines": lines,
+        "price_list": price_list.name, "lines": lines,
     }
 
 
 def _review(gateway, handoff):
-    visit = _priced_visit(gateway, handoff)
+    visit = _priced_visit(gateway, handoff, estimate=True)
     if visit is None:
         return None
-    lines = visit["lines"]
+    lines = visit.pop("lines")
 
     # Catalogue estimate only, before tax and discounts. No invoice mapping,
     # set_missing_values, save or submit; this is not admission to posting.
-    doc = gateway.new_cashier_estimate(**visit)
+    doc = gateway.new_cashier_estimate(**visit, lines=[line.copy() for line in lines])
     if doc is None or not doc.is_new() or doc.name:
         return None
     _calculate(doc)
     if not doc.is_new() or doc.name or doc.taxes or len(doc.items) != len(lines):
         return None
-    result = []
-    for item, line in zip(doc.items, lines):
-        if any(getattr(item, key) != line[key] for key in ("reference_dt", "reference_dn", "item_code", "qty", "rate")):
-            return None
-        rate, amount = _money(item.rate), _money(item.amount)
-        if not rate or amount != rate:
-            return None
-        result.append((rate, amount))
-    total = _money(doc.grand_total)
-    if not total or any(_money(value) != total for value in (doc.total, doc.net_total, doc.base_grand_total)):
+    try:
+        with localcontext() as context:
+            # Validation arithmetic must not silently round either.
+            context.traps[Inexact] = True
+            result = []
+            for item, line in zip(doc.items, lines):
+                if any(getattr(item, key, None) != line[key] for key in (
+                    "reference_dt", "reference_dn", "item_code", "uom", "stock_uom", "conversion_factor",
+                )):
+                    return None
+                quantity = _quantity(getattr(item, "qty", None))
+                rate = _money(getattr(item, "rate", None))
+                amount = _money(getattr(item, "amount", None))
+                if (
+                    not quantity or quantity != _quantity(line["qty"])
+                    or not rate or rate != _money(line["rate"])
+                    or not amount or Decimal(amount) != Decimal(rate) * quantity
+                ):
+                    return None
+                result.append((rate, amount))
+            total = _money(doc.grand_total)
+            if (
+                not total or Decimal(total) != sum(Decimal(amount) for _, amount in result)
+                or any(_money(value) != total for value in (doc.total, doc.net_total, doc.base_grand_total))
+            ):
+                return None
+    except Inexact:
         return None
     return tuple(result), total
 
