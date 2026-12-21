@@ -270,6 +270,51 @@ def test_explicit_submit_targets_same_pick_and_row_then_returns_read_only_state(
     )
 
 
+def test_prepared_medication_returns_exact_submitted_pick_and_current_bin(picking):
+    pick, row = picking.existing(status=1)
+    picking.link_writable = False
+    picking.denied_actions.update(("write", "submit"))
+    result = picking.runtime.prepared_medication(picking.gateway, "MR-B", VERSION)
+    assert result["pick_item"] == row.name
+    assert result == {
+        "request": "MR-B", "version": VERSION, "company": "A", "item_code": "ITEM-A",
+        "quantity": 4, "stock_uom": "Box", "warehouse": "W-A", "pick": pick.name,
+        "pick_version": pick.modified, "pick_item": row.name, "bin": "BIN-A", "actual_qty": 6.0,
+    }
+    assert picking.locks == picking.writes == []
+
+
+@pytest.mark.parametrize("case", ["absent", "draft", "different_request"])
+def test_prepared_medication_requires_submitted_pick_for_request(picking, case):
+    if case == "draft":
+        picking.existing()
+    elif case == "different_request":
+        picking.existing(request="MR-OTHER", status=1)
+
+    with pytest.raises(LinkedEncounterError):
+        picking.runtime.prepared_medication(picking.gateway, "MR-B", VERSION)
+    assert picking.locks == picking.writes == []
+
+
+@pytest.mark.parametrize("case", ["masked", "depleted", "insufficient", "bin_denied", "grant_revoked"])
+def test_prepared_medication_rechecks_stock_and_access_after_submission(picking, case):
+    picking.existing(status=1)
+    if case == "masked":
+        picking.masks.add(("Bin", "actual_qty"))
+    elif case == "depleted":
+        picking.bin.actual_qty = 0
+    elif case == "insufficient":
+        picking.bin.actual_qty = 3.0
+    elif case == "bin_denied":
+        picking.native_denied.add(("Bin", "BIN-A"))
+    else:
+        picking.group.user_group_members = []
+
+    with pytest.raises(LinkedEncounterError):
+        picking.runtime.prepared_medication(picking.gateway, "MR-B", VERSION)
+    assert picking.locks == picking.writes == []
+
+
 @pytest.mark.parametrize("change", [
     {"version": "old"}, {"warehouse": "W-B"}, {"action": "submit"}, {"review_token": "0" * 64},
     {"patient": "forbidden"},

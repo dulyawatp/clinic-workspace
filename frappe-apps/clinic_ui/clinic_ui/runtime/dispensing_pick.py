@@ -209,6 +209,22 @@ def review_pick(gateway, request_name, version, warehouse):
         raise LinkedEncounterError("dispensing pick review unavailable") from None
 
 
+def prepared_medication(gateway, request_name, version):
+    """Read submitted pick and current stock evidence without reserving stock."""
+    try:
+        review, facts, _ = _proposal(gateway, request_name, version, None)
+        if review["state"] != "submitted" or facts is None or facts.docstatus != 1:
+            raise ValueError()
+        bin_name, actual_qty = _stock(gateway, review, gateway.frappe.session.user)
+        return {
+            **{field: review[field] for field in (*_DETAIL_FIELDS, "warehouse")},
+            "pick": facts.name, "pick_version": facts.version, "pick_item": facts.row,
+            "bin": bin_name, "actual_qty": actual_qty,
+        }
+    except Exception:
+        raise LinkedEncounterError("prepared medication unavailable") from None
+
+
 def _lock(frappe, doctype, name, *, version=None):
     # All call sites supply fixed table names. Collation cannot widen the
     # identity accepted by the app; name equality can use the primary key.
