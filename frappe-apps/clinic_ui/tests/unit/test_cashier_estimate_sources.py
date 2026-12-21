@@ -51,9 +51,17 @@ class SourceDB:
         ))
         for doctype in ("Procedure Prescription", "Therapy Plan Detail"):
             self.table(doctype, ("parent", "parenttype", "parentfield"))
+        self.table("Drug Prescription", (
+            "parent", "parenttype", "parentfield", "medication_request",
+            "medication", "drug_code",
+        ))
+        self.table("Medication Request", (
+            "order_group", "patient", "company", "status", "docstatus",
+        ))
         for index in range(lab_count):
             self.add_lab(index)
         self.patient_reads = []
+        self.value_reads = []
 
     def table(self, doctype, fields):
         self.tables[doctype] = ("name", *fields)
@@ -94,6 +102,7 @@ class SourceDB:
             raise RuntimeError("expected uncached projected read")
         if doctype == PATIENT[0]:
             self.patient_reads.append((name, set(fields)))
+        self.value_reads.append((doctype, name, set(fields)))
         rows = self.sql(
             f"SELECT {', '.join(fields)} FROM `tab{doctype}` WHERE name = %s",
             (name,), as_dict=True,
@@ -249,3 +258,87 @@ class CashierEstimateSourceTests(unittest.TestCase):
                 gateway, handoff = self.fixture()
                 gateway.frappe.db.add(table, "Link", reference_dt=doctype, reference_dn=name)
                 self.assertIsNone(resolve_sources(gateway, handoff))
+
+    def test_medication_scope_matches_only_exact_encounter_child_and_order_group(self):
+        gateway, handoff = self.fixture()
+        db = gateway.frappe.db
+        for name, parent, parenttype, parentfield in (
+            ("Other Parent", "Other Encounter", ENCOUNTER[0], "drug_prescription"),
+            ("Other Type", ENCOUNTER[1], "Other Type", "drug_prescription"),
+            ("Other Field", ENCOUNTER[1], ENCOUNTER[0], "other_field"),
+        ):
+            db.add(
+                "Drug Prescription", name, parent=parent, parenttype=parenttype,
+                parentfield=parentfield, medication_request="MR-" + name,
+                medication="MED-" + name, drug_code="Item " + name,
+            )
+        db.add(
+            "Medication Request", "Other Group", order_group="Other Encounter",
+            patient=PATIENT[1], company="Clinic One",
+            status="active-Medication Request Status", docstatus=1,
+        )
+        self.assertIsNotNone(resolve_sources(gateway, handoff))
+        db.add(
+            "Drug Prescription", "Exact Child", parent=ENCOUNTER[1],
+            parenttype=ENCOUNTER[0], parentfield="drug_prescription",
+            medication_request="MR-1", medication="MED-1", drug_code="Item 1",
+        )
+        self.assertIsNone(resolve_sources(gateway, handoff))
+
+        gateway, handoff = self.fixture()
+        gateway.frappe.db.add(
+            "Medication Request", "MR-1", order_group=ENCOUNTER[1],
+            patient=PATIENT[1], company="Clinic One",
+            status="active-Medication Request Status", docstatus=1,
+        )
+        self.assertIsNone(resolve_sources(gateway, handoff))
+
+    def test_legacy_snapshot_missing_medication_child_or_orphan_order_never_falls_back(self):
+        gateway, handoff = self.fixture()
+        db = gateway.frappe.db
+        self.assertIsNotNone(resolve_sources(gateway, handoff))
+        db.add(
+            "Drug Prescription", "Drug Child 0", parent=ENCOUNTER[1],
+            parenttype=ENCOUNTER[0], parentfield="drug_prescription",
+            medication_request="MR-0", medication="MED-0", drug_code="Item 0",
+        )
+        self.assertIsNone(resolve_sources(gateway, handoff))
+        self.assertFalse(any(
+            doctype in ("Medication Request", "Drug Prescription")
+            for doctype, _name, _fields in db.value_reads
+        ))
+
+        gateway, handoff = self.fixture()
+        db = gateway.frappe.db
+        db.add(
+            "Medication Request", "Orphan MR", order_group=ENCOUNTER[1],
+            patient=PATIENT[1], company="Clinic One",
+            status="active-Medication Request Status", docstatus=1,
+        )
+        self.assertIsNone(resolve_sources(gateway, handoff))
+        self.assertFalse(any(
+            doctype in ("Medication Request", "Drug Prescription")
+            for doctype, _name, _fields in db.value_reads
+        ))
+
+        gateway, handoff = self.fixture()
+        gateway.frappe.db.connection.execute("DROP TABLE `tabDrug Prescription`")
+        self.assertIsNone(resolve_sources(gateway, handoff))
+        self.assertFalse(any(
+            doctype in ("Medication Request", "Drug Prescription")
+            for doctype, _name, _fields in gateway.frappe.db.value_reads
+        ))
+
+    def test_no_medication_legacy_fingerprint_path_is_unchanged(self):
+        gateway, handoff = self.fixture(2)
+        self.assertEqual(
+            resolve_sources(gateway, handoff),
+            (PATIENT[1], CUSTOMER[1], Decimal("250.75"), PRACTITIONER[1]),
+        )
+        self.assertFalse(any(
+            doctype in ("Medication Request", "Drug Prescription")
+            for doctype, _name, _fields in gateway.frappe.db.value_reads
+        ))
+        self.assertIsNone(resolve_sources(
+            gateway, replace(handoff, source_revision="0" * 64)
+        ))

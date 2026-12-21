@@ -146,11 +146,35 @@ def _child_fields_readable(gateway, doctype, parenttype, fields):
         return False
 
 
+def _medication_request_exists(gateway, encounter_name):
+    """Reject any Medication Request bound to the encounter via scoped EXISTS."""
+    try:
+        rows = gateway.frappe.db.sql(
+            """SELECT EXISTS (
+                   SELECT 1 FROM `tabMedication Request`
+                   WHERE order_group = %s
+               )""",
+            (encounter_name,),
+        )
+    except Exception:
+        return True
+    if (
+        not isinstance(rows, (list, tuple))
+        or len(rows) != 1
+        or not isinstance(rows[0], (list, tuple))
+        or len(rows[0]) != 1
+        or type(rows[0][0]) is not int
+    ):
+        return True
+    return rows[0][0] != 0
+
+
 def _submitted_encounter(gateway, appointment, patient, practitioner, company):
     """Resolve one exact, permission-filtered submitted Encounter."""
     fields = (
         "appointment", "patient", "practitioner", "company", "modified",
-        "creation", "lab_test_prescription", "procedure_prescription", "therapies",
+        "creation", "drug_prescription", "lab_test_prescription",
+        "procedure_prescription", "therapies",
     )
     if not _source_fields_readable(gateway, ENCOUNTER_DOCTYPE, fields):
         return None
@@ -185,6 +209,13 @@ def _submitted_encounter(gateway, appointment, patient, practitioner, company):
             or _revision_timestamp(getattr(doc, "creation", None)) is None
             or getattr(doc, "procedure_prescription", None) not in (None, [], ())
             or getattr(doc, "therapies", None) not in (None, [], ())
+        ):
+            return None
+        medications = getattr(doc, "drug_prescription", None)
+        if (
+            not isinstance(medications, (list, tuple))
+            or len(medications) != 0
+            or _medication_request_exists(gateway, name)
         ):
             return None
         return doc

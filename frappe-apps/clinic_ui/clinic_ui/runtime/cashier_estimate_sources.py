@@ -86,8 +86,14 @@ def _resolve_sources(db, handoff):
                UNION ALL
                SELECT 1 FROM `tabTherapy Plan Detail`
                WHERE parent = %s AND parenttype = 'Patient Encounter' AND parentfield = 'therapies'
+               UNION ALL
+               SELECT 1 FROM `tabDrug Prescription`
+               WHERE parent = %s AND parenttype = 'Patient Encounter' AND parentfield = 'drug_prescription'
+               UNION ALL
+               SELECT 1 FROM `tabMedication Request`
+               WHERE order_group = %s
                LIMIT 1""",
-            (encounter_name, encounter_name),
+            (encounter_name,) * 4,
         )
     ):
         return None

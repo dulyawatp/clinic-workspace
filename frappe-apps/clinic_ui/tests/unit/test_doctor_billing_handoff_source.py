@@ -214,18 +214,26 @@ encounter = types.SimpleNamespace(
     doctype="Patient Encounter", name="ENC-1", docstatus=1,
     appointment="APT-1", patient="PAT-1", practitioner="HP-1",
     company="Clinic", modified="2026-12-11 09:00:00",
-    creation="2026-12-11 09:00:00",
+    creation="2026-12-11 09:00:00", drug_prescription=[],
     procedure_prescription=[], therapies=[], check_permission=Mock(),
 )
+seen = []
+def sql(statement, args):
+    seen.append((statement, args))
+    return [(0,)]
 frappe = types.SimpleNamespace(
     get_list=lambda *args, **kwargs: [{"name": "ENC-1"}],
     get_doc=lambda *args, **kwargs: encounter,
+    db=types.SimpleNamespace(sql=sql),
 )
 gateway = types.SimpleNamespace(frappe=frappe)
 with patch.object(doctor_billing_handoff_source, "_projected_fields_readable", return_value=True):
     assert doctor_billing_handoff_source._submitted_encounter(
         gateway, "APT-1", "PAT-1", "HP-1", "Clinic"
     ) is encounter
+assert len(seen) == 1
+assert "EXISTS" in seen[0][0] and "Medication Request" in seen[0][0]
+assert "order_group = %s" in seen[0][0] and seen[0][1] == ("ENC-1",)
 """
         env = os.environ.copy()
         package_root = Path(__file__).resolve().parents[2]
@@ -641,6 +649,7 @@ with patch.object(doctor_billing_handoff_source, "_projected_fields_readable", r
             "user_type": "System User",
         }
         gateway.frappe.db.get_values.return_value = [("Cashier",)]
+        gateway.frappe.db.sql.return_value = [(0,)]
         gateway.frappe.get_all.side_effect = lambda doctype, **kwargs: (
             [{"name": "Clinic", "is_group": 0}] if doctype == "Company" else []
         )
@@ -656,6 +665,7 @@ with patch.object(doctor_billing_handoff_source, "_projected_fields_readable", r
             practitioner="HP-1", company="Clinic",
             modified="2026-12-11 09:01:00",
             creation="2026-12-11 09:01:00",
+            drug_prescription=[],
             lab_test_prescription=[],
             procedure_prescription=[],
             therapies=[],
@@ -817,6 +827,18 @@ with patch.object(doctor_billing_handoff_source, "_projected_fields_readable", r
         encounter.check_permission.assert_called_once_with("read")
         service_request.check_permission.assert_called_once_with("read")
         template.check_permission.assert_called_once_with("read")
+        gateway.frappe.db.sql.assert_called_once()
+        sql, args = gateway.frappe.db.sql.call_args.args
+        self.assertIn("EXISTS", sql)
+        self.assertIn("`tabMedication Request`", sql)
+        self.assertIn("order_group = %s", sql)
+        self.assertEqual(args, ("ENC-1",))
+        self.assertFalse(
+            any(
+                call.args and call.args[0] == "Medication Request"
+                for call in gateway.frappe.get_doc.call_args_list
+            )
+        )
         self.assertFalse(
             any(
                 "note" in key.lower() or "result" in key.lower()
@@ -877,6 +899,8 @@ with patch.object(doctor_billing_handoff_source, "_projected_fields_readable", r
             practitioner="HP-1",
             company="Clinic",
             modified="2026-12-11 09:00:00",
+            creation="2026-12-11 09:00:00",
+            drug_prescription=[],
             procedure_prescription=[],
             therapies=[],
             check_permission=Mock(),
@@ -884,6 +908,7 @@ with patch.object(doctor_billing_handoff_source, "_projected_fields_readable", r
         gateway = Mock()
         gateway.frappe.get_list.return_value = [{"name": "ENC-1"}]
         gateway.frappe.get_doc.return_value = encounter
+        gateway.frappe.db.sql.return_value = [(0,)]
         with patch.object(source, "_projected_fields_readable", return_value=True):
             self.assertIsNone(
                 source._submitted_encounter(
@@ -903,6 +928,7 @@ with patch.object(doctor_billing_handoff_source, "_projected_fields_readable", r
             company="Clinic",
             modified="2026-12-11 09:00:00",
             creation=None,
+            drug_prescription=[],
             procedure_prescription=[],
             therapies=[],
             check_permission=Mock(),
@@ -910,12 +936,236 @@ with patch.object(doctor_billing_handoff_source, "_projected_fields_readable", r
         gateway = Mock()
         gateway.frappe.get_list.return_value = [{"name": "ENC-1"}]
         gateway.frappe.get_doc.return_value = encounter
+        gateway.frappe.db.sql.return_value = [(0,)]
         with patch.object(source, "_projected_fields_readable", return_value=True):
             self.assertIsNone(
                 source._submitted_encounter(
                     gateway, "APT-1", "PAT-1", "HP-1", "Clinic"
                 )
             )
+
+    def _submitted_encounter_gateway(self, medication_state="empty", sql_result=(0,)):
+        encounter = types.SimpleNamespace(
+            doctype="Patient Encounter",
+            name="ENC-1",
+            docstatus=1,
+            appointment="APT-1",
+            patient="PAT-1",
+            practitioner="HP-1",
+            company="Clinic",
+            modified="2026-12-11 09:00:00",
+            creation="2026-12-11 09:00:00",
+            drug_prescription=(
+                [] if medication_state == "empty" else [types.SimpleNamespace(
+                    doctype="Drug Prescription", name="DP-1", parent="ENC-1",
+                    parenttype="Patient Encounter",
+                    parentfield="drug_prescription",
+                    medication_request="MR-1",
+                )]
+            ),
+            lab_test_prescription=[],
+            procedure_prescription=[],
+            therapies=[],
+            check_permission=Mock(),
+        )
+        gateway = Mock()
+        gateway.frappe.get_list.return_value = [{"name": "ENC-1"}]
+        gateway.frappe.get_doc.return_value = encounter
+        gateway.frappe.db.sql.return_value = [sql_result]
+        return gateway, encounter
+
+    def test_submitted_encounter_requires_readable_drug_prescription_table(self):
+        gateway, encounter = self._submitted_encounter_gateway()
+        with patch.object(
+            source,
+            "_projected_fields_readable",
+            side_effect=lambda _gateway, _doctype, fields: (
+                "drug_prescription" not in tuple(fields)
+            ),
+        ):
+            self.assertIsNone(
+                source._submitted_encounter(
+                    gateway, "APT-1", "PAT-1", "HP-1", "Clinic"
+                )
+            )
+        gateway.frappe.get_doc.assert_not_called()
+        encounter.check_permission.assert_not_called()
+
+    def test_submitted_encounter_requires_proven_empty_drug_prescription_child_collection(self):
+        for value in (None, "rows", {"row": 1}, [object()], (object(),)):
+            with self.subTest(value=value):
+                gateway, encounter = self._submitted_encounter_gateway()
+                encounter.drug_prescription = value
+                with patch.object(
+                    source, "_projected_fields_readable", return_value=True
+                ):
+                    self.assertIsNone(
+                        source._submitted_encounter(
+                            gateway, "APT-1", "PAT-1", "HP-1", "Clinic"
+                        )
+                    )
+
+    def test_submitted_encounter_rejects_any_medication_request_for_order_group(self):
+        for result in ((1,), (2,), (True,), ("1",), (None,)):
+            with self.subTest(result=result):
+                gateway, _encounter = self._submitted_encounter_gateway(
+                    sql_result=result
+                )
+                with patch.object(
+                    source, "_projected_fields_readable", return_value=True
+                ):
+                    self.assertIsNone(
+                        source._submitted_encounter(
+                            gateway, "APT-1", "PAT-1", "HP-1", "Clinic"
+                        )
+                    )
+        gateway, _encounter = self._submitted_encounter_gateway()
+        gateway.frappe.db.sql.return_value = []
+        with patch.object(
+            source, "_projected_fields_readable", return_value=True
+        ):
+            self.assertIsNone(
+                source._submitted_encounter(
+                    gateway, "APT-1", "PAT-1", "HP-1", "Clinic"
+                )
+            )
+        gateway, _encounter = self._submitted_encounter_gateway()
+        gateway.frappe.db.sql.side_effect = RuntimeError("ledger unavailable")
+        with patch.object(
+            source, "_projected_fields_readable", return_value=True
+        ):
+            self.assertIsNone(
+                source._submitted_encounter(
+                    gateway, "APT-1", "PAT-1", "HP-1", "Clinic"
+                )
+            )
+
+    def test_submitted_encounter_reads_only_scoped_medication_request_existence(self):
+        gateway, encounter = self._submitted_encounter_gateway()
+        with patch.object(
+            source, "_projected_fields_readable", return_value=True
+        ):
+            self.assertIs(
+                source._submitted_encounter(
+                    gateway, "APT-1", "PAT-1", "HP-1", "Clinic"
+                ),
+                encounter,
+            )
+        gateway.frappe.db.sql.assert_called_once()
+        statement, params = gateway.frappe.db.sql.call_args.args
+        self.assertIn("EXISTS", statement)
+        self.assertIn("`tabMedication Request`", statement)
+        self.assertIn("order_group = %s", statement)
+        self.assertEqual(params, ("ENC-1",))
+        self.assertNotIn("medication_item", statement)
+        self.assertNotIn("patient", statement)
+        self.assertFalse(
+            any(
+                "Medication Request" in call.args
+                for call in gateway.frappe.get_doc.call_args_list
+            )
+        )
+
+    def test_medication_encounter_never_publishes_partial_service_handoff(self):
+        appointment = types.SimpleNamespace(
+            doctype="Patient Appointment",
+            name="APT-1",
+            patient="PAT-1",
+            practitioner="HP-1",
+            company="Clinic",
+            status="Closed",
+            invoiced=0,
+            modified="2026-12-11 09:00:00",
+            check_permission=Mock(),
+        )
+        practitioner = types.SimpleNamespace(
+            doctype="Healthcare Practitioner",
+            name="HP-1",
+            user_id="doctor@example.test",
+            status="Active",
+            op_consulting_charge_item="ITEM-CONSULT",
+            modified="2026-12-11 08:00:00",
+            check_permission=Mock(),
+        )
+        item = types.SimpleNamespace(
+            doctype="Item", name="ITEM-CONSULT", item_code="ITEM-CONSULT",
+            item_name="Consultation", modified="2026-12-11 08:00:00",
+            check_permission=Mock(),
+        )
+        selected = (
+            object(),
+            types.SimpleNamespace(user="doctor@example.test"),
+            "DOC",
+        )
+        recipient = {
+            "user": "cashier@example.test", "role_code": "CAS",
+            "site": "clinic.local", "company": "Clinic", "authorized": True,
+        }
+        for case, medication_state, sql_result in (
+            ("child", "child", (0,)),
+            ("orphan request", "empty", (1,)),
+            ("no medication", "empty", (0,)),
+        ):
+            for publish, args, role in (
+                (source.reproject_completed_encounter, ("cashier@example.test",), "CAS"),
+                (source.publish_shared_completed_encounter, (), "CAS_SHARED"),
+            ):
+                with self.subTest(case=case, role=role):
+                    gateway, encounter = self._submitted_encounter_gateway(
+                        medication_state=medication_state, sql_result=sql_result
+                    )
+                    gateway.site = "clinic.local"
+                    gateway.frappe.session.user = "doctor@example.test"
+                    gateway.frappe.get_doc.side_effect = lambda doctype, name: {
+                        (source.APPOINTMENT_DOCTYPE, "APT-1"): appointment,
+                        (source.PRACTITIONER_DOCTYPE, "HP-1"): practitioner,
+                        (source.ENCOUNTER_DOCTYPE, "ENC-1"): encounter,
+                        (source.ITEM_DOCTYPE, "ITEM-CONSULT"): item,
+                    }[doctype, name]
+                    with patch.object(
+                        source, "billing_appointment", return_value="APT-1"
+                    ), patch.object(
+                        source, "_projected_fields_readable", return_value=True
+                    ), patch.object(
+                        source.production_read, "authorize_if_selected", return_value=selected
+                    ), patch.object(
+                        source, "_recipient_evidence", return_value=recipient
+                    ), patch.object(
+                        source, "_read_source_rows", wraps=source._read_source_rows
+                    ) as read_rows, patch.object(
+                        source, "produce_handoff", wraps=source.produce_handoff
+                    ) as produce:
+                        if case == "no medication":
+                            handoff = publish(gateway, "APT-1", *args)
+                            self.assertEqual(handoff.recipient_role_code, role)
+                            self.assertEqual([row.kind for row in handoff.rows], ["consultation"])
+                            read_rows.assert_called_once()
+                            produce.assert_called_once()
+                        else:
+                            with self.assertRaisesRegex(
+                                LinkedEncounterError, "^billing handoff source unavailable$"
+                            ):
+                                publish(gateway, "APT-1", *args)
+                            read_rows.assert_not_called()
+                            produce.assert_not_called()
+                    if case == "child":
+                        gateway.frappe.db.sql.assert_not_called()
+                    else:
+                        gateway.frappe.db.sql.assert_called_once()
+                        statement, params = gateway.frappe.db.sql.call_args.args
+                        self.assertIn("EXISTS", statement)
+                        self.assertIn("`tabMedication Request`", statement)
+                        self.assertIn("order_group = %s", statement)
+                        self.assertEqual(params, ("ENC-1",))
+                    if case != "no medication":
+                        self.assertEqual(
+                            [call.args[0] for call in gateway.frappe.get_doc.call_args_list],
+                            [
+                                source.APPOINTMENT_DOCTYPE,
+                                source.PRACTITIONER_DOCTYPE,
+                                source.ENCOUNTER_DOCTYPE,
+                            ],
+                        )
 
     def test_service_request_requires_exact_encounter_patient_practitioner_company_and_template(self):
         base = {
