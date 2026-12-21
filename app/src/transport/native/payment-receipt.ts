@@ -3,6 +3,8 @@ import { z } from "zod";
 type Settlement = {
   payment: string;
   invoice: string;
+  customer: string;
+  company: string;
   amount: number;
   currency: string;
   mode: "Cash" | "Credit Card";
@@ -10,7 +12,7 @@ type Settlement = {
 
 /** Return a native print link only for the submitted entry that matches the settlement. */
 export async function getNativePaymentReceipt(
-  { payment, invoice, amount, currency, mode }: Settlement,
+  { payment, invoice, customer, company, amount, currency, mode }: Settlement,
   signal: AbortSignal,
 ): Promise<string | null> {
   if (!payment || payment.length > 256 || payment !== payment.trim() ||
@@ -25,6 +27,9 @@ export async function getNativePaymentReceipt(
       name: z.literal(payment),
       docstatus: z.literal(1),
       payment_type: z.literal("Receive"),
+      party_type: z.literal("Customer"),
+      party: z.literal(customer),
+      company: z.literal(company),
       mode_of_payment: z.literal(mode),
       paid_from_account_currency: z.literal(currency),
       paid_to_account_currency: z.literal(currency),

@@ -2074,6 +2074,25 @@ class Gateway(OwnerAssignmentGatewayMixin):
         doc.insert()
         return doc
 
+    def payment_evidence_jpeg_bytes(self, content):
+        """Predict the native JPEG storage policy without changing it."""
+        if self.frappe.get_system_settings("strip_exif_metadata_from_uploaded_images"):
+            from frappe.utils.image import strip_exif_data
+
+            return strip_exif_data(content, "image/jpeg")
+        return content
+
+    def insert_payment_evidence(self, payment, filename, content):
+        """Insert only a private File on the already checked Payment Entry."""
+        doc = self.frappe.get_doc({
+            "doctype": "File", "file_name": filename, "content": content,
+            "is_private": 1, "attached_to_doctype": finance_contract.PAYMENT_DOCTYPE,
+            "attached_to_name": payment,
+        })
+        doc.check_permission("create")
+        doc.insert()
+        return doc
+
     def insert_batch_master(self, doc):
         """Insert one caller-authorized new Batch through the native controller.
 

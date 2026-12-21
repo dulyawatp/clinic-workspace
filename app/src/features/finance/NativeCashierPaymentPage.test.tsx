@@ -113,6 +113,7 @@ const allocation = { reference_doctype: "Sales Invoice", reference_name: thb.id,
 function receipt(mode = "Cash", overrides: Record<string, unknown> = {}) {
   return HttpResponse.json({ data: {
     name: PAYMENT_ID,
+    party_type: "Customer", party: thb.customer, company: "Clinic",
     docstatus: 1,
     payment_type: "Receive",
     mode_of_payment: mode,
@@ -173,7 +174,7 @@ it.each([
   await review().findByText("Payment received. Payment ID: PE-TEST-1.");
   expect(shortcut()).toBeNull();
   release();
-  if (result === "verified") await review().findByRole("link", { name: RECEIPT_NAME });
+  if (result === "verified") await review().findByRole(pharmacy ? "button" : "link", { name: RECEIPT_NAME });
   else await review().findByText("Receipt unavailable.");
   if (pharmacy && result === "verified") {
     await user.click(screen.getByRole("button", { name: "Open Pharmacy" }));
@@ -440,6 +441,9 @@ it.each([
   { docstatus: 0 },
   { docstatus: 2 },
   { payment_type: "Pay" },
+  { party_type: "Supplier" },
+  { party: "WRONG-CUSTOMER" },
+  { company: "Other Clinic" },
   { mode_of_payment: "Credit Card" },
   { paid_from_account_currency: "USD" },
   { paid_to_account_currency: "USD" },
@@ -536,6 +540,7 @@ it.each(["invoice", "auth epoch"])("cancels a pending receipt and hides it after
 
 it.each([
   { outstanding_amount: 2800 },
+  { customer: "OTHER-CUSTOMER" },
   { outstanding_amount: 2850.5001 },
   { outstanding_amount: 0 },
   { currency: "USD" },

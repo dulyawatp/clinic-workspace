@@ -20,15 +20,20 @@ import {
   PayableInvoiceReadError,
 } from "../../transport/native/payable-invoice";
 import { getNativePaymentReceipt } from "../../transport/native/payment-receipt";
+import { ScopedPaymentReceipt } from "./ScopedPaymentReceipt";
 import { getNativePostedInvoiceDetail } from "../../transport/native/posted-invoice";
 import { FilterField } from "../operations/ops-ui";
+import { PaymentEvidence } from "./PaymentEvidence";
 import { postedInvoicePaymentIntent, readPostedInvoicePayment } from "./posted-invoice-payment";
 
 const DEFAULT_CURRENCY = "THB";
 const MAX_BALANCE_FRACTION_DIGITS = 20;
 type InvoiceRequest = { currency: string; search: string; offset: number };
 type PaymentMode = "cash" | "card";
-type Receipt = { kind: "loading" | "unavailable" } | { kind: "ready"; href: string };
+type Receipt = { kind: "loading" | "unavailable" } | {
+  kind: "ready"; href: string;
+  settlement: { invoice: string; amount: number; currency: string; mode: "Cash" | "Credit Card" };
+};
 type Confirmation = { kind: "idle" | "checking" | "posting" | "uncertain" } |
   { kind: "confirmed"; payment: string; receipt: Receipt };
 const isPaymentLocked = () => financeWriteLocked("payment_receive");
@@ -374,7 +379,8 @@ function PaymentReview({
 
     const current = await getNativePostedInvoiceDetail(invoice.id, signal).catch(() => null);
     if (signal.aborted) return;
-    if (!current || current.id !== invoice.id || !isPayableInvoiceStatus(current.status) ||
+    if (!current || current.id !== invoice.id || current.customer !== invoice.customer ||
+      !isPayableInvoiceStatus(current.status) ||
       current.currency !== invoice.currency || current.outstanding !== invoice.outstanding) {
       markStale(invoice.id);
       setConfirmation({ kind: "idle" });
@@ -407,21 +413,23 @@ function PaymentReview({
 
     if (signal.aborted) return;
     setConfirmation({ kind: "confirmed", payment, receipt: { kind: "loading" } });
-    const href = await getNativePaymentReceipt({
-      payment,
+    const settlement = {
       invoice: current.id,
       amount: current.outstanding,
       currency: current.currency,
       mode: paymentMode,
+    } as const;
+    const href = await getNativePaymentReceipt({
+      ...settlement, payment, customer: current.customer, company: current.company,
     }, signal).catch(() => null);
     if (signal.aborted) return;
     setConfirmation({
       kind: "confirmed", payment,
-      receipt: href ? { kind: "ready", href } : { kind: "unavailable" },
+      receipt: href ? { kind: "ready", href, settlement } : { kind: "unavailable" },
     });
   }
 
-  return (
+  const review = (
     <Card title={t("nativePayment.review")} hint={invoice?.id}>
       <form className="ops-form" onSubmit={(event) => {
         event.preventDefault();
@@ -513,9 +521,13 @@ function PaymentReview({
             <p className="pc-note" role="status">{t("nativePayment.confirmed", { payment: confirmation.payment })}</p>
             {confirmation.receipt.kind === "ready" ? (
               <div className="ops-form__actions">
-                <a className="pc-button pc-button--secondary" href={confirmation.receipt.href} target="_blank" rel="noopener noreferrer">
-                  {t("nativePayment.openReceipt")}
-                </a>
+                {(session?.eligibleWorkspaces?.length ?? 0) > 1 ? (
+                  <ScopedPaymentReceipt payment={confirmation.payment} {...confirmation.receipt.settlement} />
+                ) : (
+                  <a className="pc-button pc-button--secondary" href={confirmation.receipt.href} target="_blank" rel="noopener noreferrer">
+                    {t("nativePayment.openReceipt")}
+                  </a>
+                )}
                 {switchWorkspace && session?.eligibleWorkspaces?.includes("PHA") && (
                   <button type="button" className="pc-button pc-button--secondary" onClick={() => void switchWorkspace("PHA")}>
                     {locale === "th" ? "เปิดหน้าห้องยา" : "Open Pharmacy"}
@@ -531,5 +543,13 @@ function PaymentReview({
         )}
       </form>
     </Card>
+  );
+  return (
+    <>
+      {review}
+      {canSettle && invoice && confirmation.kind === "confirmed" && confirmation.receipt.kind === "ready" && (
+        <PaymentEvidence payment={confirmation.payment} invoice={confirmation.receipt.settlement.invoice} />
+      )}
+    </>
   );
 }

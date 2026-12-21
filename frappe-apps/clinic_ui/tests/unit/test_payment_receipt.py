@@ -1,15 +1,20 @@
+import base64
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
 from jinja2 import TemplateSyntaxError, UndefinedError
 
+from clinic_ui.core import production_enrollment
+from clinic_ui.core.epoch import session_epoch
 from clinic_ui.endpoints import payment_receipt
+from .fake_gateway import Denied, FakeGateway, SECRET, session_view
 
 
 def payment():
     return SimpleNamespace(
         doctype="Payment Entry", name="PAY-1", docstatus=1, payment_type="Receive",
+        party_type="Customer", party="CUST-1",
         mode_of_payment="Cash", posting_date="2026-11-29",
         paid_from_account_currency="THB", paid_to_account_currency="THB",
         paid_amount=100, received_amount=100,
@@ -127,7 +132,8 @@ class ReceiptTests(unittest.TestCase):
 
     def test_invalid_data_never_renders(self):
         cases = [
-            ("docstatus", 0), ("payment_type", "Pay"), ("paid_amount", float("nan")),
+            ("docstatus", 0), ("payment_type", "Pay"), ("party_type", "Supplier"),
+            ("party", ""), ("party", " "), ("party", None), ("paid_amount", float("nan")),
             ("received_amount", 99), ("paid_from_account_currency", "USD"),
             ("mode_of_payment", "Wire"), ("references", []),
             ("references", [SimpleNamespace(reference_doctype="Sales Invoice",
@@ -170,17 +176,27 @@ class ReceiptTests(unittest.TestCase):
                 self.run_receipt()
         self.render.assert_not_called()
 
-    def test_browser_workspace_headers_and_permission_bypass_rejected(self):
+    def test_partial_headers_and_permission_bypass_rejected(self):
         for headers in ({"X-Clinic-Workspace": "CAS"}, {"X-Clinic-Session-Epoch": "x"}):
-            self.gateway.frappe.local.request.headers = headers
-            with self.assertRaises(PermissionError):
-                self.run_receipt()
+            with self.subTest(headers=headers):
+                self.gateway.frappe.local.request.headers = headers
+                with self.assertRaises(PermissionError):
+                    self.run_receipt()
+                payment_receipt.production_read.authorize_if_selected.assert_not_called()
         self.gateway.frappe.local.request.headers = {}
         self.gateway.frappe.flags.ignore_print_permissions = True
         with self.assertRaises(PermissionError):
             self.run_receipt()
         self.render.assert_not_called()
         self.assertEqual(self.gateway.mark_no_store.call_count, 3)
+
+    def test_header_pair_uses_strict_selection(self):
+        self.gateway.frappe.local.request.headers = {
+            "X-Clinic-Workspace": "CAS", "X-Clinic-Session-Epoch": "epoch",
+        }
+        self.run_receipt()
+        payment_receipt.production_read.authorize_if_selected.assert_called_once_with(
+            self.gateway, ("CAS",), begun=True, strict_selection=True)
 
     def test_bad_identifier_and_render_failure_do_not_audit(self):
         with self.assertRaises(PermissionError):
@@ -189,6 +205,116 @@ class ReceiptTests(unittest.TestCase):
         with self.assertRaises(PermissionError):
             self.run_receipt()
         self.audit.assert_not_called()
+
+
+class ReceiptProductionSelectionTests(unittest.TestCase):
+    def setUp(self):
+        self.enrollment = patch.object(
+            production_enrollment, "verify_production_enrollment", return_value=True)
+        self.enrollment.start()
+        self.addCleanup(self.enrollment.stop)
+        self.doc = payment()
+        self.render = Mock()
+        self.audit = Mock()
+
+    def gateway(self, roles=("Cashier", "Reception")):
+        site = "client.example"
+        view = session_view(user="cashier@example.test", roles=roles)
+        settings = {
+            "clinic_ui_production_read_enabled": True,
+            "clinic_ui_production_site": site,
+            "clinic_ui_production_marker_sha256": "a" * 64,
+            "clinic_ui_production_epoch_secret": SECRET,
+            "clinic_ui_production_role_map": {"CAS": ["Cashier"], "REC": ["Reception"]},
+            "clinic_ui_production_patient_ref_key": base64.urlsafe_b64encode(
+                bytes(range(64))).rstrip(b"=").decode("ascii"),
+        }
+        fake = FakeGateway(site=site, settings=settings, current_session=view)
+        fake.frappe = SimpleNamespace(
+            local=SimpleNamespace(site=site, request=SimpleNamespace(
+                headers={}, cookies={"sid": view.sid})),
+            get_site_path=lambda *args: f"sites/{site}/private",
+            flags=SimpleNamespace(ignore_print_permissions=False),
+            get_doc=Mock(return_value=self.doc),
+            has_permission=Mock(return_value=True),
+            db=SimpleNamespace(get_value=Mock(return_value=1)),
+        )
+        return fake, view
+
+    def headers(self, fake, view, workspace="CAS", epoch=None):
+        return {
+            "X-Clinic-Workspace": workspace,
+            "X-Clinic-Session-Epoch": (
+                session_epoch(SECRET.encode(), fake.site, view.sid)
+                if epoch is None else epoch
+            ),
+        }
+
+    def run_receipt(self, fake):
+        return payment_receipt.render_receipt(fake, "PAY-1", self.render, self.audit)
+
+    def assert_denied(self, fake):
+        with self.assertRaises(Denied):
+            self.run_receipt(fake)
+        fake.frappe.get_doc.assert_not_called()
+        self.render.assert_not_called()
+        self.audit.assert_not_called()
+
+    def test_multi_role_header_pair_selects_cas_and_renders(self):
+        fake, view = self.gateway()
+        fake.frappe.local.request.headers = self.headers(fake, view)
+        result = self.run_receipt(fake)
+        self.assertIn("PAY-1", result)
+        self.assertIn("INV-1", result)
+        self.render.assert_called_once_with(self.doc)
+        self.audit.assert_called_once_with(
+            doctype="Payment Entry", document="PAY-1", file_type="PDF",
+            method="Print", page="Clinic Payment Receipt")
+
+    def test_missing_cookie_denies_header_pair_and_headerless(self):
+        for roles, headerless in ((("Cashier", "Reception"), False),
+                                  (("Cashier",), True)):
+            with self.subTest(roles=roles):
+                fake, view = self.gateway(roles=roles)
+                fake.frappe.local.request.cookies = {}
+                if not headerless:
+                    fake.frappe.local.request.headers = self.headers(fake, view)
+                self.assert_denied(fake)
+
+    def test_stale_epoch_denies_header_pair(self):
+        fake, view = self.gateway()
+        fake.frappe.local.request.headers = self.headers(fake, view, epoch="stale")
+        self.assert_denied(fake)
+
+    def test_wrong_role_denies_header_pair(self):
+        for roles, workspace in ((("Cashier", "Reception"), "REC"),
+                                 (("Reception",), "CAS")):
+            with self.subTest(roles=roles, workspace=workspace):
+                fake, view = self.gateway(roles=roles)
+                fake.frappe.local.request.headers = self.headers(
+                    fake, view, workspace=workspace)
+                self.assert_denied(fake)
+
+    def test_partial_headers_deny_even_single_role(self):
+        for headers in ({"X-Clinic-Workspace": "CAS"},
+                        {"X-Clinic-Session-Epoch": "epoch"}):
+            with self.subTest(headers=headers):
+                fake, _ = self.gateway(roles=("Cashier",))
+                fake.frappe.local.request.headers = headers
+                self.assert_denied(fake)
+
+    def test_headerless_legacy_allows_only_single_cas_role(self):
+        fake, _ = self.gateway(roles=("Cashier",))
+        result = self.run_receipt(fake)
+        self.assertIn("PAY-1", result)
+        self.render.assert_called_once_with(self.doc)
+        self.audit.assert_called_once_with(
+            doctype="Payment Entry", document="PAY-1", file_type="PDF",
+            method="Print", page="Clinic Payment Receipt")
+        self.render.reset_mock()
+        self.audit.reset_mock()
+        fake, _ = self.gateway()
+        self.assert_denied(fake)
 
 
 if __name__ == "__main__":

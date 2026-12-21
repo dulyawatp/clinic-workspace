@@ -30,9 +30,13 @@ def _amount(value):
 def render_receipt(gateway, payment, validate_print_permission, audit):
     common.begin(gateway)
     headers = gateway.frappe.local.request.headers
-    if headers.get("X-Clinic-Workspace") is not None or headers.get("X-Clinic-Session-Epoch") is not None:
+    has_workspace = headers.get("X-Clinic-Workspace") is not None
+    has_epoch = headers.get("X-Clinic-Session-Epoch") is not None
+    if has_workspace != has_epoch:
         gateway.deny()
-    production = production_read.authorize_if_selected(gateway, ("CAS",), begun=True)
+    production = production_read.authorize_if_selected(
+        gateway, ("CAS",), begun=True, strict_selection=has_workspace,
+    )
     if production is None:
         gateway.deny()
     production_read.require_browser_session(gateway, production[1])
@@ -47,8 +51,10 @@ def render_receipt(gateway, payment, validate_print_permission, audit):
         gateway.deny()
     amount = _amount(doc.paid_amount)
     refs = doc.references
+    party = doc.party
     if (doc.doctype != "Payment Entry" or doc.name != payment or doc.docstatus != 1
             or doc.payment_type != "Receive" or doc.mode_of_payment not in ("Cash", "Credit Card")
+            or doc.party_type != "Customer" or not isinstance(party, str) or not party.strip()
             or not doc.posting_date or not re.fullmatch(r"[A-Z]{3}", doc.paid_from_account_currency or "")
             or doc.paid_from_account_currency != doc.paid_to_account_currency
             or amount is None or _amount(doc.received_amount) != amount
