@@ -23,6 +23,12 @@ PREPARATION = {
     **IDENTITY, "company": "COMP-A", "item_code": "ITEM-A", "quantity": 2, "stock_uom": "Pack",
     "state": "unpicked", "balances": [{"warehouse": "WH-A", "actual_qty": 1.5}],
 }
+PICK_REVIEW = {**IDENTITY, "warehouse": "WH-A"}
+PICK_CONFIRM = {**PICK_REVIEW, "action": "create", "review_token": "a" * 64}
+PICK = {
+    **PICK_REVIEW, "company": "COMP-A", "item_code": "ITEM-A", "quantity": 2, "stock_uom": "Pack",
+    "state": "unpicked", "pick": None, "pick_version": None, "review_token": "a" * 64,
+}
 PRIVATE = "synthetic private native detail"
 
 
@@ -49,6 +55,7 @@ def rpc(monkeypatch):
         detail={**DETAIL, "contact": PRIVATE, "dob": PRIVATE, "notes": PRIVATE, "clinician": PRIVATE,
                 "recipient": PRIVATE, "versions": [PRIVATE], "marker": PRIVATE},
         preparation=PREPARATION.copy(),
+        pick=PICK.copy(), write_result=None, rollback_failure=None, rollbacks=[],
     )
 
     def native_call(*args):
@@ -83,8 +90,33 @@ def rpc(monkeypatch):
     module.review_preparation = review_preparation
     monkeypatch.setitem(sys.modules, module.__name__, module)
 
+    def review_pick(gateway, request_name, version, warehouse):
+        assert gateway.frappe.session is session
+        native_call("pick-review", request_name, version, warehouse)
+        return state.pick
+
+    def confirm_pick(gateway, expected):
+        assert gateway.frappe.session is session
+        native_call("pick-confirm", expected.copy())
+        expected["version"] = PRIVATE
+        return state.write_result
+
+    def rollback():
+        state.rollbacks.append(len(state.calls))
+        if state.rollback_failure:
+            raise state.rollback_failure
+
+    frappe.db = SimpleNamespace(rollback=rollback)
+    module = ModuleType("clinic_ui.runtime.dispensing_pick")
+    module.review_pick = review_pick
+    module.confirm_pick = confirm_pick
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+
     def invoke(rpc_method, body=None, *, raw=None, dispatched=None, csrf="same-session", **request):
-        body = ({"offset": 20} if rpc_method == "authorized_orders" else IDENTITY) if body is None else body
+        if body is None:
+            body = {
+                "authorized_orders": {"offset": 20}, "review_pick": PICK_REVIEW, "confirm_pick": PICK_CONFIRM,
+            }.get(rpc_method, IDENTITY)
         data = json.dumps(body).encode() if raw is None else raw
         frappe.request = SimpleNamespace(
             **{"method": "POST", "args": {}, "form": {}, "is_json": True, **request},
@@ -214,17 +246,19 @@ def test_malformed_or_mismatched_runtime_detail_never_returns_patient_fields(rpc
     assert_clean(rpc)
 
 
-@pytest.mark.parametrize("rpc_method", ["authorized_orders", "review_order", "review_preparation"])
-def test_runtime_denial_or_uncertainty_has_no_private_native_message(rpc, rpc_method):
-    rpc.failure = RuntimeError(PRIVATE)
+@pytest.mark.parametrize("rpc_method", ["authorized_orders", "review_order", "review_preparation", "review_pick", "confirm_pick"])
+@pytest.mark.parametrize("failure_type", [RuntimeError, PermissionError])
+def test_runtime_denial_or_uncertainty_has_no_private_native_message(rpc, rpc_method, failure_type):
+    rpc.failure = failure_type(PRIVATE)
     with pytest.raises(PermissionError, match="^Not permitted$") as denied:
         rpc.invoke(rpc_method)
     assert denied.value.__context__ is None
     assert len(rpc.calls) == 1
+    assert rpc.rollbacks == ([1] if rpc_method == "confirm_pick" else [])
     assert_clean(rpc)
 
 
-@pytest.mark.parametrize("rpc_method", ["authorized_orders", "review_order", "review_preparation"])
+@pytest.mark.parametrize("rpc_method", ["authorized_orders", "review_order", "review_preparation", "review_pick", "confirm_pick"])
 @pytest.mark.parametrize("transport", [
     {"method": "GET"}, {"args": {"offset": 0}}, {"form": {"offset": 0}}, {"is_json": False},
     {"dispatched": {"offset": 0}}, {"csrf": None}, {"csrf": "wrong-session"}, {"raw": b"["},
@@ -233,15 +267,17 @@ def test_transport_and_csrf_refuse_before_runtime(rpc, rpc_method, transport):
     with pytest.raises(PermissionError, match="^Not permitted$"):
         rpc.invoke(rpc_method, **transport)
     assert rpc.calls == []
+    assert rpc.rollbacks == []
     assert_clean(rpc)
 
 
-@pytest.mark.parametrize("rpc_method", ["authorized_orders", "review_order", "review_preparation"])
+@pytest.mark.parametrize("rpc_method", ["authorized_orders", "review_order", "review_preparation", "review_pick", "confirm_pick"])
 def test_impersonation_refused_before_runtime(rpc, rpc_method):
     rpc.session.data["impersonated_by"] = "operator@example.test"
     with pytest.raises(PermissionError, match="^Not permitted$"):
         rpc.invoke(rpc_method)
     assert rpc.calls == []
+    assert rpc.rollbacks == []
     assert_clean(rpc)
 
 
@@ -257,11 +293,30 @@ def test_impersonation_refused_before_runtime(rpc, rpc_method):
     ("review_preparation", {**IDENTITY, "version": None}), ("review_preparation", {**IDENTITY, "patient": "PAT-A"}),
     ("review_preparation", {**IDENTITY, "user": "pha@example.test"}),
     ("review_preparation", {**IDENTITY, "cmd": "clinic_ui.api.dispensing.review_preparation"}),
+    ("review_pick", IDENTITY),
+    ("review_pick", {**PICK_REVIEW, "patient": PRIVATE}),
+    ("review_pick", {**PICK_REVIEW, "cmd": "clinic_ui.api.dispensing.review_pick"}),
+    ("review_pick", {**PICK_REVIEW, "request": " MR-A"}),
+    ("review_pick", {**PICK_REVIEW, "version": None}),
+    ("review_pick", {**PICK_REVIEW, "warehouse": "WH-A "}),
+    ("review_pick", {**PICK_REVIEW, "warehouse": []}),
+    ("confirm_pick", {**PICK_REVIEW, "action": "create"}),
+    ("confirm_pick", {**PICK_CONFIRM, "pick": "PICK-A"}),
+    ("confirm_pick", {**PICK_CONFIRM, "price": 1}),
+    ("confirm_pick", {**PICK_CONFIRM, "user": "pha@example.test"}),
+    ("confirm_pick", {**PICK_CONFIRM, "request": " MR-A"}),
+    ("confirm_pick", {**PICK_CONFIRM, "version": None}),
+    ("confirm_pick", {**PICK_CONFIRM, "warehouse": None}),
+    ("confirm_pick", {**PICK_CONFIRM, "warehouse": " WH-A"}),
+    ("confirm_pick", {**PICK_CONFIRM, "action": "Create"}),
+    ("confirm_pick", {**PICK_CONFIRM, "review_token": "A" * 64}),
+    ("confirm_pick", {**PICK_CONFIRM, "review_token": "a" * 63}),
 ])
 def test_invalid_input_and_client_selected_authority_refused(rpc, rpc_method, body):
     with pytest.raises(PermissionError, match="^Not permitted$"):
         rpc.invoke(rpc_method, body)
     assert rpc.calls == []
+    assert rpc.rollbacks == []
     assert_clean(rpc)
 
 
@@ -269,9 +324,87 @@ def test_invalid_input_and_client_selected_authority_refused(rpc, rpc_method, bo
     ("authorized_orders", b'{"offset":0,"offset":20}'),
     ("review_order", b'{"request":"MR-B","request":"MR-A","version":"2026-12-20 12:00:00.000000"}'),
     ("review_preparation", b'{"request":"MR-B","request":"MR-A","version":"2026-12-20 12:00:00.000000"}'),
+    ("review_pick", ('{"warehouse":"WH-B",' + json.dumps(PICK_REVIEW)[1:]).encode()),
+    ("confirm_pick", ('{"action":"submit",' + json.dumps(PICK_CONFIRM)[1:]).encode()),
 ])
 def test_duplicate_json_members_are_not_dispatched(rpc, rpc_method, raw):
     with pytest.raises(PermissionError, match="^Not permitted$"):
         rpc.invoke(rpc_method, raw=raw)
     assert rpc.calls == []
+    assert rpc.rollbacks == []
+    assert_clean(rpc)
+
+
+@pytest.mark.parametrize(("warehouse", "existing"), [
+    ("WH-A", {}),
+    (None, {"state": "draft", "pick": "PICK-A", "pick_version": "draft-version"}),
+    (None, {"state": "submitted", "pick": "PICK-A", "pick_version": "submitted-version", "review_token": None}),
+])
+def test_pick_review_returns_exact_evidence(rpc, warehouse, existing):
+    body = {**IDENTITY, "warehouse": warehouse}
+    rpc.pick.update(existing)
+    form = {"cmd": "clinic_ui.api.dispensing.review_pick", **body}
+    assert rpc.invoke("review_pick", body, dispatched=form) == {**PICK, **existing}
+    assert rpc.calls == [("pick-review", "MR-A", ORDER["version"], warehouse)]
+    assert rpc.rollbacks == []
+    assert_clean(rpc)
+
+
+@pytest.mark.parametrize(("warehouse", "preview"), [
+    ("WH-A", None), ("WH-A", {}), ("WH-A", {**PICK, "patient": PRIVATE}),
+    ("WH-A", {**PICK, "request": "mr-a"}), ("WH-A", {**PICK, "version": "stale"}),
+    ("WH-A", {**PICK, "warehouse": "WH-B"}), ("WH-A", {**PICK, "warehouse": None}),
+    ("WH-A", {**PICK, "company": ""}), ("WH-A", {**PICK, "item_code": {}}),
+    ("WH-A", {**PICK, "stock_uom": " Pack"}), ("WH-A", {**PICK, "quantity": True}),
+    ("WH-A", {**PICK, "quantity": 0}), ("WH-A", {**PICK, "quantity": 2.0}),
+    ("WH-A", {**PICK, "state": "manual_review"}), ("WH-A", {**PICK, "pick": "PICK-A"}),
+    ("WH-A", {**PICK, "pick_version": "unexpected"}), ("WH-A", {**PICK, "review_token": None}),
+    (None, PICK),
+    ("WH-A", {**PICK, "state": "draft", "pick": "PICK-A", "pick_version": "draft-version"}),
+    (None, {**PICK, "state": "draft", "pick": "", "pick_version": "draft-version"}),
+    (None, {**PICK, "state": "draft", "pick": "PICK-A", "pick_version": None}),
+    (None, {**PICK, "state": "draft", "pick": "PICK-A", "pick_version": "v", "review_token": "A" * 64}),
+    (None, {**PICK, "state": "submitted", "pick": "PICK-A", "pick_version": "v"}),
+    (None, {**PICK, "state": "submitted", "pick": "PICK-A", "pick_version": " v", "review_token": None}),
+])
+def test_pick_review_denies_malformed_or_mismatched_runtime_evidence(rpc, warehouse, preview):
+    rpc.pick = preview
+    with pytest.raises(PermissionError, match="^Not permitted$") as denied:
+        rpc.invoke("review_pick", {**IDENTITY, "warehouse": warehouse})
+    assert denied.value.__context__ is None
+    assert rpc.calls == [("pick-review", "MR-A", ORDER["version"], warehouse)]
+    assert rpc.rollbacks == []
+    assert_clean(rpc)
+
+
+@pytest.mark.parametrize("action", ["create", "submit"])
+def test_pick_confirmation_acknowledges_without_echoing_native_data_or_token(rpc, action):
+    body = {**PICK_CONFIRM, "action": action}
+    form = {"cmd": "clinic_ui.api.dispensing.confirm_pick", **body}
+    assert rpc.invoke("confirm_pick", body, dispatched=form) == {
+        **IDENTITY, "action": action, "status": "acknowledged",
+    }
+    assert rpc.calls == [("pick-confirm", body)]
+    assert rpc.rollbacks == []
+    assert_clean(rpc)
+
+
+def test_unexpected_pick_confirmation_result_rolls_back_and_denies(rpc):
+    rpc.write_result = {"patient": PRIVATE}
+    with pytest.raises(PermissionError, match="^Not permitted$") as denied:
+        rpc.invoke("confirm_pick")
+    assert denied.value.__context__ is None
+    assert rpc.calls == [("pick-confirm", PICK_CONFIRM)]
+    assert rpc.rollbacks == [1]
+    assert_clean(rpc)
+
+
+def test_pick_confirmation_rollback_failure_still_denies_without_leaking_messages(rpc):
+    rpc.failure = RuntimeError(PRIVATE)
+    rpc.rollback_failure = RuntimeError(PRIVATE)
+    with pytest.raises(PermissionError, match="^Not permitted$") as denied:
+        rpc.invoke("confirm_pick")
+    assert denied.value.__context__ is None
+    assert rpc.calls == [("pick-confirm", PICK_CONFIRM)]
+    assert rpc.rollbacks == [1]
     assert_clean(rpc)

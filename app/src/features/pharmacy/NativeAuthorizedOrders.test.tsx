@@ -1,3 +1,4 @@
+import { webcrypto } from "node:crypto";
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { http, HttpResponse } from "msw";
@@ -14,6 +15,8 @@ import { PharmacyPage } from "./PharmacyPage";
 const listEndpoint = "/api/method/clinic_ui.api.dispensing.authorized_orders";
 const detailEndpoint = "/api/method/clinic_ui.api.dispensing.review_order";
 const preparationEndpoint = "/api/method/clinic_ui.api.dispensing.review_preparation";
+const pickEndpoint = "/api/method/clinic_ui.api.dispensing.review_pick";
+const confirmEndpoint = "/api/method/clinic_ui.api.dispensing.confirm_pick";
 const row = { request: "MR-A", version: "2026-12-20 06:00:00", company: "Clinic A", medication: "Demo medication", item_code: "ITEM-A" };
 const detail = {
   ...row, patient: "DEMO-PATIENT", patient_name: "Demo Person", quantity: 12, dosage: "DEMO-DOSE",
@@ -41,12 +44,14 @@ function open() {
 }
 
 beforeEach(() => {
+  vi.stubGlobal("crypto", webcrypto);
   vi.stubEnv("VITE_CLINIC_NATIVE", "1");
   localStorage.setItem(LOCALE_KEY, "en");
   server.use(http.get(NATIVE_BOOTSTRAP, () => nativeSession("PHA")));
 });
 
 afterEach(() => {
+  vi.unstubAllGlobals();
   vi.unstubAllEnvs();
   vi.restoreAllMocks();
   clearNativeCsrfToken();
@@ -366,3 +371,270 @@ it.each(["close", "refresh", "tab hide", "session replacement"] as const)(
     expect(fetch.mock.calls.filter(([url]) => url === preparationEndpoint)).toHaveLength(1);
   },
 );
+
+const warehouse = "Full-count Warehouse";
+const token = "a".repeat(64);
+const pick = {
+  request: row.request, version: row.version, company: row.company, item_code: row.item_code,
+  quantity: detail.quantity, stock_uom: detail.stock_uom, warehouse,
+};
+const unpicked = { ...pick, state: "unpicked", pick: null, pick_version: null, review_token: token };
+const draft = { ...pick, state: "draft", pick: "PICK-1", pick_version: "draft-version", review_token: "b".repeat(64) };
+const submitted = { ...draft, state: "submitted", pick_version: "submitted-version", review_token: null };
+const previewName = "Review draft proposal";
+const inspectName = "Inspect Pick List";
+const unitCheck = /one-to-one.*full quantity/i;
+const physicalCheck = /physically picked.*full quantity/i;
+const saveName = "Save Pick List draft";
+const submitName = "Submit Pick List";
+const recheckName = "Recheck preparation";
+
+function pickingOrders(prepState = () => "unpicked") {
+  server.use(http.post(listEndpoint, () => page([row])),
+    http.post(detailEndpoint, () => HttpResponse.json({ message: detail })),
+    http.post(preparationEndpoint, () => {
+      const state = prepState();
+      return HttpResponse.json({ message: {
+        ...preparation, state, balances: state === "unpicked" ? [
+          ...preparation.balances, { warehouse, actual_qty: pick.quantity },
+        ] : [],
+      } });
+    }));
+}
+
+async function previewUnpicked(user: ReturnType<typeof userEvent.setup>) {
+  const select = await screen.findByRole("combobox", { name: "Picking warehouse" });
+  const preview = screen.getByRole("button", { name: previewName });
+  expect(preview).toBeDisabled();
+  expect(within(select).queryByRole("option", { name: /Demo Warehouse/ })).not.toBeInTheDocument();
+  await user.selectOptions(select, warehouse);
+  await user.click(preview);
+}
+
+it("requires explicit review and confirmation for each write, then verifies submitted state read-only", async () => {
+  let state = "unpicked";
+  const reads: unknown[] = [];
+  const writes: unknown[] = [];
+  let releaseSave!: () => void;
+  const saving = new Promise<void>((resolve) => { releaseSave = resolve; });
+  pickingOrders(() => state);
+  server.use(http.post(pickEndpoint, async ({ request }) => {
+    reads.push(await request.json());
+    return HttpResponse.json({ message: state === "unpicked" ? unpicked : state === "draft" ? draft : submitted });
+  }), http.post(confirmEndpoint, async ({ request }) => {
+    const body = await request.json() as { action: "create" | "submit" };
+    writes.push(body);
+    if (body.action === "create") await saving;
+    state = body.action === "create" ? "draft" : "submitted";
+    return HttpResponse.json({ message: { request: pick.request, version: pick.version, action: body.action, status: "acknowledged" } });
+  }));
+  const { user, check } = await openOrderReview();
+  await user.click(check);
+  expect(reads).toEqual([]);
+  await previewUnpicked(user);
+  const review = within(await screen.findByRole("region", { name: "Pick List review" }));
+  for (const value of [pick.company, pick.request, pick.item_code, `${pick.quantity} ${pick.stock_uom}`, warehouse]) {
+    expect(review.getByText(value)).toBeVisible();
+  }
+  const units = review.getByRole("checkbox", { name: unitCheck });
+  const save = review.getByRole("button", { name: saveName });
+  expect(units).not.toBeChecked();
+  expect(save).toBeDisabled();
+  expect(writes).toEqual([]);
+  await user.click(units);
+  await user.dblClick(save);
+  await waitFor(() => expect(writes).toHaveLength(1));
+  expect(screen.queryByRole("region", { name: "Pick List review" })).not.toBeInTheDocument();
+  await act(async () => releaseSave());
+  const recheck = await screen.findByRole("button", { name: recheckName });
+  expect(screen.queryByText(draft.pick)).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: submitName })).not.toBeInTheDocument();
+  expect(reads).toHaveLength(1);
+  await user.click(recheck);
+  await user.click(await screen.findByRole("button", { name: inspectName }));
+  expect(await screen.findByText(draft.pick)).toBeVisible();
+  const physical = screen.getByRole("checkbox", { name: physicalCheck });
+  const submit = screen.getByRole("button", { name: submitName });
+  expect(physical).not.toBeChecked();
+  expect(submit).toBeDisabled();
+  expect(writes).toHaveLength(1);
+  await user.click(physical);
+  await user.dblClick(submit);
+  await user.click(await screen.findByRole("button", { name: recheckName }));
+  await user.click(await screen.findByRole("button", { name: inspectName }));
+  const verified = within(await screen.findByRole("region", { name: "Pick List review" }));
+  expect(verified.getByText(draft.pick)).toBeVisible();
+  expect(verified.getByText(/submitted.*preparation only/i)).toBeVisible();
+  expect(verified.queryByRole("button")).not.toBeInTheDocument();
+  expect(verified.queryByRole("checkbox")).not.toBeInTheDocument();
+  expect(reads).toEqual([
+    { request: pick.request, version: pick.version, warehouse },
+    { request: pick.request, version: pick.version, warehouse: null },
+    { request: pick.request, version: pick.version, warehouse: null },
+  ]);
+  expect(writes).toEqual([
+    { request: pick.request, version: pick.version, warehouse, action: "create", review_token: token },
+    { request: pick.request, version: pick.version, warehouse, action: "submit", review_token: draft.review_token },
+  ]);
+});
+
+it.each([["lost", () => HttpResponse.error()], ["stale", () => new HttpResponse(null, { status: 409 })]] as const)(
+  "requires readback and never rearms the same action after a %s confirmation", async (_kind, send) => {
+    const fetch = vi.spyOn(globalThis, "fetch");
+    pickingOrders();
+    server.use(http.post(pickEndpoint, () => HttpResponse.json({ message: unpicked })), http.post(confirmEndpoint, send));
+    const { user, check } = await openOrderReview();
+    await user.click(check);
+    await previewUnpicked(user);
+    await user.click(await screen.findByRole("checkbox", { name: unitCheck }));
+    await user.click(screen.getByRole("button", { name: saveName }));
+    const recheck = await screen.findByRole("button", { name: recheckName });
+    expect(await screen.findByText(/could not verify what was saved/i)).toBeVisible();
+    expect(screen.queryByRole("region", { name: "Pick List review" })).not.toBeInTheDocument();
+    expect(fetch.mock.calls.filter(([url]) => url === pickEndpoint)).toHaveLength(1);
+    expect(fetch.mock.calls.filter(([url]) => url === preparationEndpoint)).toHaveLength(1);
+    await user.click(recheck);
+    expect(await screen.findByText(/do not send this confirmation again/i)).toBeVisible();
+    expect(screen.queryByRole("button", { name: saveName })).not.toBeInTheDocument();
+    expect(fetch.mock.calls.filter(([url]) => url === confirmEndpoint)).toHaveLength(1);
+  },
+);
+
+it("does not rearm an uncertain create after closing and reopening the same order", async () => {
+  const writes = vi.fn(() => HttpResponse.error());
+  pickingOrders();
+  server.use(http.post(pickEndpoint, () => HttpResponse.json({ message: unpicked })), http.post(confirmEndpoint, writes));
+  const { user, check } = await openOrderReview();
+  await user.click(check);
+  await previewUnpicked(user);
+  await user.click(await screen.findByRole("checkbox", { name: unitCheck }));
+  await user.click(screen.getByRole("button", { name: saveName }));
+  await screen.findByText(/could not verify what was saved/i);
+  await user.click(screen.getByRole("button", { name: "Close review" }));
+  await user.click(screen.getByRole("button", { name: reviewName }));
+  const reopened = await screen.findByRole("region", { name: "Order review" });
+  expect(within(reopened).queryByRole("region", { name: "Pick List review" })).not.toBeInTheDocument();
+  await user.click(await within(reopened).findByRole("button", { name: recheckName }));
+  expect(await screen.findByText(/do not send this confirmation again/i)).toBeVisible();
+  expect(screen.queryByRole("button", { name: previewName })).not.toBeInTheDocument();
+  expect(writes).toHaveBeenCalledTimes(1);
+});
+
+it("shows a freshly read draft but blocks repeat submit after an uncertain submit", async () => {
+  pickingOrders(() => "draft");
+  const writes = vi.fn(() => HttpResponse.error());
+  server.use(http.post(pickEndpoint, () => HttpResponse.json({ message: draft })), http.post(confirmEndpoint, writes));
+  const { user, check } = await openOrderReview();
+  await user.click(check);
+  await user.click(await screen.findByRole("button", { name: inspectName }));
+  await user.click(await screen.findByRole("checkbox", { name: physicalCheck }));
+  await user.click(screen.getByRole("button", { name: submitName }));
+  await user.click(await screen.findByRole("button", { name: recheckName }));
+  await user.click(await screen.findByRole("button", { name: inspectName }));
+  const review = within(await screen.findByRole("region", { name: "Pick List review" }));
+  expect(review.getByText(draft.pick)).toBeVisible();
+  expect(review.getByText(/do not send this confirmation again/i)).toBeVisible();
+  expect(review.queryByRole("button", { name: submitName })).not.toBeInTheDocument();
+  expect(writes).toHaveBeenCalledTimes(1);
+});
+
+it("blocks create when an attempted submit is followed by unpicked evidence", async () => {
+  let state = "draft";
+  pickingOrders(() => state);
+  const writes = vi.fn(() => HttpResponse.error());
+  server.use(http.post(pickEndpoint, () => HttpResponse.json({ message: draft })), http.post(confirmEndpoint, writes));
+  const { user, check } = await openOrderReview();
+  await user.click(check);
+  await user.click(await screen.findByRole("button", { name: inspectName }));
+  await user.click(await screen.findByRole("checkbox", { name: physicalCheck }));
+  await user.click(screen.getByRole("button", { name: submitName }));
+  state = "unpicked";
+  await user.click(await screen.findByRole("button", { name: recheckName }));
+  expect(await screen.findByText(/do not send this confirmation again/i)).toBeVisible();
+  expect(screen.queryByRole("button", { name: previewName })).not.toBeInTheDocument();
+  expect(writes).toHaveBeenCalledTimes(1);
+});
+
+it("clears clinical details on hide but preserves attempted-action suppression until session replacement", async () => {
+  let epoch = "original";
+  server.use(http.get(NATIVE_BOOTSTRAP, async () => {
+    const { message } = await nativeSession("PHA").json();
+    return HttpResponse.json({ message: { ...message, sessionEpoch: epoch } });
+  }));
+  const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+  pickingOrders();
+  const writes = vi.fn(() => HttpResponse.error());
+  server.use(http.post(pickEndpoint, () => HttpResponse.json({ message: unpicked })), http.post(confirmEndpoint, writes));
+  const { user, check } = await openOrderReview();
+  await user.click(check);
+  await previewUnpicked(user);
+  await user.click(await screen.findByRole("checkbox", { name: unitCheck }));
+  await user.click(screen.getByRole("button", { name: saveName }));
+  await screen.findByText(/could not verify what was saved/i);
+  visibility.mockReturnValue("hidden");
+  fireEvent(document, new Event("visibilitychange"));
+  expect(screen.queryByText(detail.patient_name)).not.toBeInTheDocument();
+  expect(screen.queryByText(row.request)).not.toBeInTheDocument();
+  expect(screen.queryByRole("region", { name: "Pick List review" })).not.toBeInTheDocument();
+  visibility.mockReturnValue("visible");
+  fireEvent(document, new Event("visibilitychange"));
+  await user.click(screen.getByRole("button", { name: loadName }));
+  await user.click(await screen.findByRole("button", { name: reviewName }));
+  await user.click(await screen.findByRole("button", { name: recheckName }));
+  expect(await screen.findByText(/do not send this confirmation again/i)).toBeVisible();
+  expect(screen.queryByRole("button", { name: previewName })).not.toBeInTheDocument();
+
+  epoch = "replacement";
+  await user.click(screen.getByRole("button", { name: "Change session" }));
+  await user.click(await screen.findByRole("button", { name: loadName }));
+  await user.click(await screen.findByRole("button", { name: reviewName }));
+  await user.click(await screen.findByRole("button", { name: checkName }));
+  expect(await screen.findByRole("combobox", { name: "Picking warehouse" })).toBeVisible();
+  expect(writes).toHaveBeenCalledTimes(1);
+});
+
+it("replaces the older draft status when fresh inspection confirms submission", async () => {
+  pickingOrders(() => "draft");
+  server.use(http.post(pickEndpoint, () => HttpResponse.json({ message: submitted })));
+  const { user, check } = await openOrderReview();
+  await user.click(check);
+  expect(await screen.findByText(/draft pick list exists/i)).toBeVisible();
+  await user.click(screen.getByRole("button", { name: inspectName }));
+  const review = within(await screen.findByRole("region", { name: "Pick List review" }));
+  expect(review.getByText(/submitted.*preparation only/i)).toBeVisible();
+  expect(screen.queryByText(/draft pick list exists/i)).not.toBeInTheDocument();
+  expect(review.queryByRole("button", { name: submitName })).not.toBeInTheDocument();
+});
+
+it("does not offer native picking for a manual-review preparation", async () => {
+  pickingOrders(() => "manual_review");
+  const { user, check } = await openOrderReview();
+  await user.click(check);
+  expect(await screen.findByText(/preparation needs manual review/i)).toBeVisible();
+  expect(screen.queryByRole("button", { name: inspectName })).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: previewName })).not.toBeInTheDocument();
+  expect(screen.queryByRole("checkbox")).not.toBeInTheDocument();
+});
+
+it("drops a pending preview and patient details on tab hide even if a response arrives", async () => {
+  const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+  let finish!: (response: Response) => void;
+  const response = new Promise<Response>((resolve) => { finish = resolve; });
+  const fetch = globalThis.fetch;
+  const spy = vi.spyOn(globalThis, "fetch").mockImplementation((input, init) =>
+    input === pickEndpoint ? response : fetch(input, init));
+  pickingOrders();
+  const { user, check } = await openOrderReview();
+  await user.click(check);
+  await previewUnpicked(user);
+  visibility.mockReturnValue("hidden");
+  fireEvent(document, new Event("visibilitychange"));
+  expect(spy.mock.calls.find(([url]) => url === pickEndpoint)?.[1]?.signal?.aborted).toBe(true);
+  await act(async () => finish(Response.json({ message: unpicked })));
+  visibility.mockReturnValue("visible");
+  fireEvent(document, new Event("visibilitychange"));
+  expect(screen.queryByRole("region", { name: "Pick List review" })).not.toBeInTheDocument();
+  expect(screen.queryByText(detail.patient_name)).not.toBeInTheDocument();
+  expect(screen.getByRole("button", { name: loadName })).toBeVisible();
+  expect(spy.mock.calls.filter(([url]) => url === confirmEndpoint)).toHaveLength(0);
+});

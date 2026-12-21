@@ -2,31 +2,54 @@ import { useEffect, useId, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Button, Card } from "../../design/components";
 import {
-  AUTHORIZED_ORDER_PAGE_SIZE, readAuthorizedOrders, reviewAuthorizedOrder, reviewPreparation, type AuthorizedOrderRow,
+  AUTHORIZED_ORDER_PAGE_SIZE, confirmPick, readAuthorizedOrders, reviewAuthorizedOrder, reviewPick, reviewPreparation,
+  type AuthorizedOrderRow, type PickAction, type PickProposal,
 } from "../../transport/native/authorizedOrders";
 import { captureClinicRequestContext } from "../../transport/native/frappe";
 import { StatePanel } from "../../ui/StatePanel";
 
 type Loading = { state: "loading" };
 type PageView = { offset: number } & (Loading | Awaited<ReturnType<typeof readAuthorizedOrders>>);
-type DetailView = { row: AuthorizedOrderRow } & (Loading | Awaited<ReturnType<typeof reviewAuthorizedOrder>>);
+type DetailView = { row: AuthorizedOrderRow; attemptKey?: string } & (Loading | Awaited<ReturnType<typeof reviewAuthorizedOrder>>);
 type Order = Extract<DetailView, { state: "ready" }>["order"];
 type PreparationView = Loading | Awaited<ReturnType<typeof reviewPreparation>>;
-
+type PickView = Loading | Awaited<ReturnType<typeof reviewPick>>;
+type WriteNotice = "sending" | "acknowledged" | "unknown";
 const isTabHidden = () => document.visibilityState === "hidden";
+const pickCopy = "authorizedOrders.picking";
 
 export function NativeAuthorizedOrders() {
   const { t } = useTranslation();
   const [view, setView] = useState<PageView | null>(null);
   const [detail, setDetail] = useState<DetailView | null>(null);
   const [preparation, setPreparation] = useState<PreparationView | null>(null);
+  const [warehouse, setWarehouse] = useState("");
+  const [pick, setPick] = useState<PickView | null>(null);
+  const [confirmed, setConfirmed] = useState(false);
+  const [writeNotice, setWriteNotice] = useState<WriteNotice | null>(null);
   const pageRequest = useRef<AbortController | null>(null);
   const detailRequest = useRef<AbortController | null>(null);
   const preparationRequest = useRef<AbortController | null>(null);
+  const pickRequest = useRef<AbortController | null>(null);
+  // Only opaque, session-local request keys and attempted actions survive tab hide.
+  const attemptSecret = useRef<Promise<CryptoKey> | null>(null);
+  const attempted = useRef(new Map<string, Set<PickAction>>());
   const detailTrigger = useRef<HTMLButtonElement | null>(null);
   const detailHeading = useRef<HTMLHeadingElement>(null);
+  const pickHeading = useRef<HTMLHeadingElement>(null);
+  const writeFeedback = useRef<HTMLParagraphElement>(null);
   const detailId = useId();
   const selectedRequest = detail?.row.request;
+  const attemptKey = detail?.attemptKey;
+  const orderAttempts = attemptKey ? attempted.current.get(attemptKey) : undefined;
+  const hasAttempt = Boolean(orderAttempts?.size);
+
+  function clearPicking() {
+    setWarehouse("");
+    setPick(null);
+    setConfirmed(false);
+    setWriteNotice(null);
+  }
 
   useEffect(() => {
     const cancel = () => {
@@ -36,6 +59,8 @@ export function NativeAuthorizedOrders() {
       detailRequest.current = null;
       preparationRequest.current?.abort();
       preparationRequest.current = null;
+      pickRequest.current?.abort();
+      pickRequest.current = null;
       detailTrigger.current = null;
     };
     const onVisibilityChange = () => {
@@ -44,23 +69,34 @@ export function NativeAuthorizedOrders() {
       setView(null);
       setDetail(null);
       setPreparation(null);
+      clearPicking();
     };
     document.addEventListener("visibilitychange", onVisibilityChange);
     return () => {
       document.removeEventListener("visibilitychange", onVisibilityChange);
       cancel();
+      attempted.current.clear();
+      attemptSecret.current = null;
     };
   }, []);
 
   useEffect(() => {
     if (selectedRequest) detailHeading.current?.focus();
   }, [selectedRequest]);
-
+  useEffect(() => {
+    if (pick?.state === "ready") pickHeading.current?.focus();
+  }, [pick]);
+  useEffect(() => {
+    if (writeNotice) writeFeedback.current?.focus();
+  }, [writeNotice]);
   function closeReview(restoreFocus: boolean) {
     detailRequest.current?.abort();
     detailRequest.current = null;
     preparationRequest.current?.abort();
     preparationRequest.current = null;
+    pickRequest.current?.abort();
+    pickRequest.current = null;
+    clearPicking();
     setPreparation(null);
     setDetail(null);
     if (restoreFocus) detailTrigger.current?.focus();
@@ -90,20 +126,82 @@ export function NativeAuthorizedOrders() {
     setDetail({ state: "loading", row });
     const result = await reviewAuthorizedOrder(row, controller.signal);
     if (detailRequest.current !== controller) return;
+    let attemptKey: string | undefined;
+    if (result.state === "ready" && isCurrent() && !isTabHidden()) {
+      try {
+        const subtle = globalThis.crypto.subtle;
+        attemptSecret.current ??= subtle.generateKey({ name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+        const key = await attemptSecret.current;
+        if (detailRequest.current !== controller) return;
+        const tag = await subtle.sign("HMAC", key, new TextEncoder().encode(row.request));
+        attemptKey = Array.from(new Uint8Array(tag), (byte) => byte.toString(16).padStart(2, "0")).join("");
+      } catch {
+        // Keep read-only review available. No writes without attempt tracking.
+      }
+    }
+    if (detailRequest.current !== controller) return;
     detailRequest.current = null;
-    setDetail(isCurrent() && !isTabHidden() ? { ...result, row } : null);
+    setDetail(isCurrent() && !isTabHidden() ? { ...result, row, attemptKey } : null);
   }
 
   async function checkPreparation() {
-    if (detail?.state !== "ready" || preparationRequest.current || isTabHidden()) return;
+    if (detail?.state !== "ready" || preparationRequest.current || pickRequest.current || isTabHidden()) return;
     const controller = new AbortController();
     const isCurrent = captureClinicRequestContext();
     preparationRequest.current = controller;
+    clearPicking();
     setPreparation({ state: "loading" });
     const result = await reviewPreparation(detail.order, controller.signal);
     if (preparationRequest.current !== controller) return;
     preparationRequest.current = null;
     setPreparation(isCurrent() && !isTabHidden() ? result : null);
+  }
+  const prep = preparation?.state === "ready" ? preparation.preparation : null;
+  const eligible = prep?.state === "unpicked" ? prep.balances.filter(({ actual_qty }) => actual_qty >= prep.quantity) : [];
+  const pickBusy = pick?.state === "loading";
+  const prepBusy = preparation?.state === "loading";
+  async function previewPick() {
+    if (detail?.state !== "ready" || !prep || prep.state === "manual_review" ||
+        pickRequest.current || preparationRequest.current || isTabHidden()) return;
+    const selected = prep.state === "unpicked" ? warehouse : null;
+    if (prep.state === "unpicked" && (!attemptKey || hasAttempt || !eligible.some(({ warehouse }) => warehouse === selected))) return;
+    const controller = new AbortController();
+    const isCurrent = captureClinicRequestContext();
+    pickRequest.current = controller;
+    setPick({ state: "loading" });
+    setConfirmed(false);
+    const result = await reviewPick(detail.order, selected, controller.signal);
+    if (pickRequest.current !== controller) return;
+    pickRequest.current = null;
+    if (!isCurrent() || isTabHidden()) {
+      clearPicking();
+      return;
+    }
+    if (prep.state === "draft" && result.state === "ready" && result.proposal.state === "submitted") {
+      setPreparation({ state: "ready", preparation: { ...prep, state: "submitted" } });
+    }
+    setPick(prep.state === "submitted" && result.state === "ready" && result.proposal.state !== "submitted" ?
+      { state: "stale" } : result);
+  }
+  async function writePick() {
+    if (!attemptKey || pick?.state !== "ready" || !confirmed || preparationRequest.current || pickRequest.current || isTabHidden()) return;
+    const { proposal } = pick;
+    if (proposal.state === "submitted") return;
+    const action = proposal.state === "unpicked" ? "create" : "submit";
+    const actions = attempted.current.get(attemptKey) ?? new Set<PickAction>();
+    if (action === "create" ? actions.size > 0 : actions.has("submit")) return;
+    const controller = new AbortController();
+    const isCurrent = captureClinicRequestContext();
+    pickRequest.current = controller;
+    actions.add(action);
+    attempted.current.set(attemptKey, actions);
+    clearPicking();
+    setPreparation(null);
+    setWriteNotice("sending");
+    const result = await confirmPick(proposal, action, controller.signal);
+    if (pickRequest.current !== controller) return;
+    pickRequest.current = null;
+    setWriteNotice(isCurrent() && !isTabHidden() ? result.state === "acknowledged" ? "acknowledged" : "unknown" : null);
   }
 
   const page = view?.state === "ready" ? view.page : null;
@@ -176,11 +274,62 @@ export function NativeAuthorizedOrders() {
           {detail.state === "loading" ? <StatePanel kind="loading" title={t("common.loading")} /> :
             detail.state === "ready" ? <>
               <OrderFacts order={detail.order} />
+              {writeNotice && <p ref={writeFeedback} tabIndex={-1} role={writeNotice === "unknown" ? "alert" : "status"} className="pc-note">
+                {t(`${pickCopy}.${writeNotice}`)}
+              </p>}
               <div>
-                <Button variant="secondary" aria-disabled={preparation?.state === "loading"}
-                  onClick={() => void checkPreparation()}>{t("authorizedOrders.preparation.check")}</Button>
+                <Button variant="secondary" aria-disabled={prepBusy || pickBusy || writeNotice === "sending"}
+                  onClick={() => void checkPreparation()}>
+                  {t(hasAttempt && writeNotice !== "sending" ? `${pickCopy}.recheck` : "authorizedOrders.preparation.check")}
+                </Button>
               </div>
               {preparation && <PreparationResult result={preparation} />}
+              {prep?.state === "unpicked" && (!attemptKey
+                ? <p role="status">{t(`${pickCopy}.guardUnavailable`)}</p>
+                : hasAttempt
+                ? <p role="status">{t(`${pickCopy}.noRepeat`)}</p>
+                : eligible.length === 0
+                  ? prep.balances.length > 0 && <p className="pc-note">{t(`${pickCopy}.insufficient`)}</p>
+                  : <>
+                    <label className="pc-field">
+                      <span className="pc-field__label">{t(`${pickCopy}.warehouse`)}</span>
+                      <select value={warehouse} disabled={pickBusy} onChange={(event) => {
+                        setWarehouse(event.target.value);
+                        setPick(null);
+                        setConfirmed(false);
+                      }}>
+                        <option value="" disabled>{t(`${pickCopy}.chooseWarehouse`)}</option>
+                        {eligible.map(({ warehouse }) => <option key={warehouse} value={warehouse}>{warehouse}</option>)}
+                      </select>
+                    </label>
+                    <div><Button disabled={!warehouse || pickBusy}
+                      onClick={() => void previewPick()}>{t(`${pickCopy}.preview`)}</Button></div>
+                  </>)}
+              {(prep?.state === "draft" || prep?.state === "submitted") &&
+                <div><Button disabled={pickBusy} onClick={() => void previewPick()}>{t(`${pickCopy}.inspect`)}</Button></div>}
+              {pick?.state === "loading" && <p role="status" className="pc-note">{t(`${pickCopy}.loading`)}</p>}
+              {pick && pick.state !== "loading" && pick.state !== "ready" && <p role="alert">
+                {t(`${pickCopy}.${pick.state === "stale" ? "stale" : "failed"}`)}
+              </p>}
+              {pick?.state === "ready" &&
+                <section className="authorized-orders-detail__stock pc-stack" aria-labelledby={`${detailId}-pick`}>
+                  <h3 id={`${detailId}-pick`} ref={pickHeading} tabIndex={-1}>{t(`${pickCopy}.title`)}</h3>
+                  <PickFacts proposal={pick.proposal} />
+                  <p className="pc-note">{t(`${pickCopy}.preparationOnly`)}</p>
+                  {pick.proposal.state !== "submitted" && (!attemptKey
+                    ? <p role="status">{t(`${pickCopy}.guardUnavailable`)}</p>
+                    : (pick.proposal.state === "unpicked" ? hasAttempt : orderAttempts?.has("submit"))
+                    ? <p role="status">{t(`${pickCopy}.noRepeat`)}</p>
+                    : <>
+                      <label className="delivery-items__printed">
+                        <input type="checkbox" checked={confirmed} onChange={(event) => setConfirmed(event.target.checked)} />
+                        <span>{t(`${pickCopy}.${pick.proposal.state === "unpicked" ? "confirmUnits" : "confirmPicked"}`)}</span>
+                      </label>
+                      <div><Button variant="primary" disabled={!confirmed} onClick={() => void writePick()}>
+                        {t(`${pickCopy}.${pick.proposal.state === "unpicked" ? "save" : "submit"}`)}
+                      </Button></div>
+                    </>)}
+                </section>}
             </> :
               <StatePanel kind="error" title={t(`authorizedOrders.reviewState.${detail.state}`)} />}
         </section>
@@ -188,7 +337,23 @@ export function NativeAuthorizedOrders() {
     </Card>
   );
 }
-
+function PickFacts({ proposal }: { proposal: PickProposal }) {
+  const { t } = useTranslation();
+  const facts: [string, string][] = [
+    ["sharedPrescriptions.company", proposal.company],
+    ["sharedPrescriptions.request", proposal.request],
+    ["pharmacy.code", proposal.item_code],
+    [`${pickCopy}.quantity`, `${proposal.quantity} ${proposal.stock_uom}`],
+    [`${pickCopy}.warehouse`, proposal.warehouse],
+  ];
+  if (proposal.pick) facts.push([`${pickCopy}.pickId`, proposal.pick]);
+  return <>
+    <p><strong>{t(`${pickCopy}.${proposal.state}`)}</strong></p>
+    <dl className="authorized-orders-detail__facts">
+      {facts.map(([label, value]) => <div key={label}><dt>{t(label)}</dt><dd><bdi>{value}</bdi></dd></div>)}
+    </dl>
+  </>;
+}
 function PreparationResult({ result }: { result: PreparationView }) {
   const { t } = useTranslation();
   if (result.state === "loading") {

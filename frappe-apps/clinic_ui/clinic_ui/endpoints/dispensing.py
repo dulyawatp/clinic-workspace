@@ -16,6 +16,10 @@ _ORDERS_PAGE_SIZE = 20
 _PREPARATION_IDS = ("request", "version", "company", "item_code", "stock_uom")
 _PREPARATION_FIELDS = set(_PREPARATION_IDS) | {"quantity", "state", "balances"}
 _PREPARATION_BALANCE_LIMIT = 20
+_PICK_REVIEW_FIELDS = {"request", "version", "warehouse"}
+_PICK_CONFIRM_FIELDS = _PICK_REVIEW_FIELDS | {"action", "review_token"}
+_PICK_REVIEW_IDS = _PREPARATION_IDS + ("warehouse",)
+_PICK_RESULT_FIELDS = set(_PICK_REVIEW_IDS) | {"quantity", "state", "pick", "pick_version", "review_token"}
 
 
 def review_release(gateway, body, csrf):
@@ -311,6 +315,89 @@ def review_preparation(gateway, body, csrf):
         return _preparation_projection(review(gateway, body["request"], body["version"]), body)
     except Exception:
         pass
+    finally:
+        gateway.strip_message_channels()
+    gateway.deny()
+
+
+def _pick_projection(review, requested):
+    if not isinstance(review, dict) or review.keys() != _PICK_RESULT_FIELDS:
+        raise ValueError()
+    projected = _order_projection(review, _PICK_REVIEW_IDS)
+    quantity, state = review["quantity"], review["state"]
+    pick, pick_version, token = review["pick"], review["pick_version"], review["review_token"]
+    if (
+        any(projected[key] != requested[key] for key in ("request", "version"))
+        or type(quantity) is not int or quantity < 1
+        or type(state) is not str or state not in ("unpicked", "draft", "submitted")
+    ):
+        raise ValueError()
+    if state == "unpicked":
+        if requested["warehouse"] != projected["warehouse"] or pick is not None or pick_version is not None:
+            raise ValueError()
+    elif (
+        requested["warehouse"] is not None
+        or not production_linked._identity(pick) or not production_linked._identity(pick_version)
+    ):
+        raise ValueError()
+    if state == "submitted":
+        if token is not None:
+            raise ValueError()
+    elif not _valid_review_token(token):
+        raise ValueError()
+    return {
+        **projected, "quantity": quantity, "state": state,
+        "pick": pick, "pick_version": pick_version, "review_token": token,
+    }
+
+
+def review_pick(gateway, body, csrf):
+    common.begin(gateway)
+    try:
+        if (
+            not gateway.csrf_token_valid(csrf) or gateway.frappe.session.data.get("impersonated_by")
+            or not isinstance(body, dict) or body.keys() != _PICK_REVIEW_FIELDS
+            or not all(production_linked._identity(body[key]) for key in ("request", "version"))
+            or (body["warehouse"] is not None and not production_linked._identity(body["warehouse"]))
+        ):
+            raise ValueError()
+        from clinic_ui.runtime.dispensing_pick import review_pick as review
+
+        return _pick_projection(review(gateway, body["request"], body["version"], body["warehouse"]), body)
+    except Exception:
+        pass
+    finally:
+        gateway.strip_message_channels()
+    gateway.deny()
+
+
+def confirm_pick(gateway, body, csrf):
+    common.begin(gateway)
+    attempted = False
+    try:
+        if (
+            not gateway.csrf_token_valid(csrf) or gateway.frappe.session.data.get("impersonated_by")
+            or not isinstance(body, dict) or body.keys() != _PICK_CONFIRM_FIELDS
+            or not all(production_linked._identity(body[key]) for key in _PICK_REVIEW_FIELDS)
+            or body["action"] not in ("create", "submit") or not _valid_review_token(body["review_token"])
+        ):
+            raise ValueError()
+        from clinic_ui.runtime.dispensing_pick import confirm_pick as confirm
+
+        attempted = True
+        if confirm(gateway, body.copy()) is not None:
+            raise ValueError()
+        return {
+            "request": body["request"], "version": body["version"],
+            "action": body["action"], "status": "acknowledged",
+        }
+    except Exception:
+        if attempted:
+            try:
+                gateway.rollback()
+            except Exception:
+                # Still fail the native request if an explicit rollback fails.
+                pass
     finally:
         gateway.strip_message_channels()
     gateway.deny()

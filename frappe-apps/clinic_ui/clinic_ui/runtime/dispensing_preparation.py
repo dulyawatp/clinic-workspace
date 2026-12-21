@@ -39,8 +39,10 @@ def _pick_status(value):
     return isinstance(value, int) and not isinstance(value, bool) and value in (0, 1)
 
 
-def _require_fields(gateway, doctype, fields, *, parenttype=None):
-    if not _fields_readable(gateway, gateway.frappe.get_meta(doctype), fields, parenttype):
+def _require_fields(gateway, doctype, fields, *, parenttype=None, meta=None):
+    if meta is None:
+        meta = gateway.frappe.get_meta(doctype)
+    if not _fields_readable(gateway, meta, fields, parenttype):
         raise ValueError()
 
 
@@ -75,16 +77,27 @@ def _eligible_warehouse(frappe, name, company, actor):
     )
 
 
-def _existing_pick(gateway, order, actor):
-    frappe = gateway.frappe
+def _require_pick_fields(gateway, *, parent_meta=None, location_meta=None):
     _require_fields(
         gateway, _PICK, ("company", "purpose", "pick_manually", "status", "per_delivered", "delivery_status"),
+        meta=parent_meta,
     )
-    _require_fields(gateway, _LOCATION, _LOCATION_FIELDS, parenttype=_PICK)
+    _require_fields(gateway, _LOCATION, _LOCATION_FIELDS, parenttype=_PICK, meta=location_meta)
+
+
+def _existing_pick(gateway, order, actor):
+    frappe = gateway.frappe
+    _require_pick_fields(gateway)
     names = _list_names(frappe, _PICK, {f"locations.{_LINK}": order["request"]}, 2)
     if len(names) != 1:
         raise ValueError()
     pick = _read_doc(frappe, _PICK, names[0], actor)
+    _check_pick(gateway, order, actor, pick)
+    return pick
+
+
+def _check_pick(gateway, order, actor, pick, *, for_update=False):
+    frappe = gateway.frappe
     if (
         pick is None or pick.company != order["company"] or pick.purpose != "Delivery"
         or not _flag(pick.pick_manually, 1) or not _pick_status(pick.docstatus)
@@ -114,13 +127,12 @@ def _existing_pick(gateway, order, actor):
     # authorizing the parent and child fields; never project these values.
     stored = frappe.db.sql(
         "SELECT name, parent, parenttype, parentfield, custom_medication_request "
-        "FROM `tabPick List Item` WHERE name = %s LIMIT 2",
+        "FROM `tabPick List Item` WHERE name = %s LIMIT 2" + (" FOR UPDATE" if for_update else ""),
         (row.name,),
     )
     expected = (row.name, pick.name, _PICK, "locations", order["request"])
     if not isinstance(stored, (list, tuple)) or tuple(stored) != (expected,):
         raise ValueError()
-    return "draft" if pick.docstatus == 0 else "submitted"
 
 
 def _stock_balances(gateway, order, actor):
@@ -178,7 +190,8 @@ def review_preparation(gateway, request_name, version):
         if not isinstance(matches, (list, tuple)) or len(matches) > 1:
             raise ValueError()
         if matches:
-            return {**order, "state": _existing_pick(gateway, order, actor), "balances": []}
+            pick = _existing_pick(gateway, order, actor)
+            return {**order, "state": "draft" if pick.docstatus == 0 else "submitted", "balances": []}
         return {**order, "state": "unpicked", "balances": _stock_balances(gateway, order, actor)}
     except Exception:
         return {**order, "state": "manual_review", "balances": []}

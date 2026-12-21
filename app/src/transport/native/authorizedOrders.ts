@@ -9,6 +9,10 @@ const exactText = z.string().refine((value) =>
 const summaryFields = {
   request: exactText, version: exactText, company: exactText, medication: exactText, item_code: exactText,
 };
+const stockIdentity = {
+  request: exactText, version: exactText, company: exactText, item_code: exactText,
+  quantity: z.number().int().positive(), stock_uom: exactText,
+};
 const summary = z.strictObject(summaryFields);
 export type AuthorizedOrderRow = z.infer<typeof summary>;
 const listResponse = z.object({
@@ -29,21 +33,39 @@ const detailResponse = z.object({
 });
 const preparationResponse = z.object({
   message: z.strictObject({
-    request: exactText, version: exactText, company: exactText, item_code: exactText,
-    quantity: z.number().int().positive(), stock_uom: exactText,
+    ...stockIdentity,
     state: z.enum(["unpicked", "draft", "submitted", "manual_review"]),
     balances: z.array(z.strictObject({ warehouse: exactText, actual_qty: z.number().finite().positive() }))
       .max(20).refine((rows) => new Set(rows.map(({ warehouse }) => warehouse)).size === rows.length),
   }).refine(({ state, balances }) => state === "unpicked" || balances.length === 0),
 });
 type PreparationReview = z.infer<typeof preparationResponse>["message"];
+const reviewToken = z.string().refine((value) => value.length === 64 && /^[a-f0-9]+$/u.test(value));
+const pickProposal = z.strictObject({
+  ...stockIdentity,
+  warehouse: exactText, state: z.enum(["unpicked", "draft", "submitted"]),
+  pick: z.union([exactText, z.null()]), pick_version: z.union([exactText, z.null()]),
+  review_token: z.union([reviewToken, z.null()]),
+}).refine(({ state, pick, pick_version, review_token }) =>
+  (state === "unpicked" ? pick === null && pick_version === null : pick !== null && pick_version !== null) &&
+  (state === "submitted" ? review_token === null : review_token !== null));
+const pickResponse = z.object({ message: pickProposal });
+const pickAction = z.enum(["create", "submit"]);
+const acknowledgement = z.object({
+  message: z.strictObject({
+    request: exactText, version: exactText, action: pickAction,
+    status: exactText.refine((value) => value === "acknowledged"),
+  }),
+});
+export type PickProposal = z.infer<typeof pickProposal>;
+export type PickAction = z.infer<typeof pickAction>;
 
 type Failure = { state: "denied" | "expired" | "unavailable" | "lost" | "stale" };
 type Wire = Failure | { state: "response"; body: unknown };
 
-async function postOrderRead(
-  method: "authorized_orders" | "review_order" | "review_preparation",
-  body: { offset: number } | { request: string; version: string },
+async function postOrder(
+  method: "authorized_orders" | "review_order" | "review_preparation" | "review_pick" | "confirm_pick",
+  body: { offset: number } | { request: string; version: string; warehouse?: string | null; action?: PickAction; review_token?: string },
   signal: AbortSignal,
 ): Promise<Wire> {
   const csrf = nativeCsrfToken();
@@ -78,7 +100,7 @@ export async function readAuthorizedOrders(offset: number, signal: AbortSignal):
   Failure | { state: "ready"; page: z.infer<typeof listResponse>["message"] }
 > {
   if (!Number.isSafeInteger(offset) || offset < 0) return { state: "unavailable" };
-  const result = await postOrderRead("authorized_orders", { offset }, signal);
+  const result = await postOrder("authorized_orders", { offset }, signal);
   if (result.state !== "response") return result;
   const parsed = listResponse.safeParse(result.body);
   return parsed.success ? { state: "ready", page: parsed.data.message } : { state: "unavailable" };
@@ -89,7 +111,7 @@ export async function reviewAuthorizedOrder(row: AuthorizedOrderRow, signal: Abo
 > {
   const { request, version, company, medication, item_code } = row;
   if (!exactText.safeParse(request).success || !exactText.safeParse(version).success) return { state: "unavailable" };
-  const result = await postOrderRead("review_order", { request, version }, signal);
+  const result = await postOrder("review_order", { request, version }, signal);
   if (result.state !== "response") return result;
   const parsed = detailResponse.safeParse(result.body);
   if (!parsed.success) return { state: "unavailable" };
@@ -99,19 +121,59 @@ export async function reviewAuthorizedOrder(row: AuthorizedOrderRow, signal: Abo
   return { state: "ready", order };
 }
 
-export async function reviewPreparation(order: z.infer<typeof detailResponse>["message"], signal: AbortSignal): Promise<
+type OrderIdentity = Pick<PickProposal, keyof typeof stockIdentity>;
+
+function matchesOrder(review: OrderIdentity, order: OrderIdentity) {
+  return review.request === order.request && review.version === order.version && review.company === order.company &&
+    review.item_code === order.item_code && review.quantity === order.quantity && review.stock_uom === order.stock_uom;
+}
+
+export async function reviewPreparation(order: OrderIdentity, signal: AbortSignal): Promise<
   Failure | { state: "ready"; preparation: PreparationReview }
 > {
-  const { request, version, company, item_code, quantity, stock_uom } = order;
+  const { request, version } = order;
   if (!exactText.safeParse(request).success || !exactText.safeParse(version).success) return { state: "unavailable" };
-  const result = await postOrderRead("review_preparation", { request, version }, signal);
+  const result = await postOrder("review_preparation", { request, version }, signal);
   if (result.state !== "response") return result;
   const parsed = preparationResponse.safeParse(result.body);
   if (!parsed.success) return { state: "unavailable" };
   const preparation = parsed.data.message;
-  if (preparation.request !== request || preparation.version !== version || preparation.company !== company ||
-      preparation.item_code !== item_code || preparation.quantity !== quantity || preparation.stock_uom !== stock_uom) {
+  if (!matchesOrder(preparation, order)) return { state: "stale" };
+  return { state: "ready", preparation };
+}
+
+export async function reviewPick(order: OrderIdentity, warehouse: string | null, signal: AbortSignal): Promise<
+  Failure | { state: "ready"; proposal: PickProposal }
+> {
+  const { request, version } = order;
+  if (!exactText.safeParse(request).success || !exactText.safeParse(version).success ||
+      (warehouse !== null && !exactText.safeParse(warehouse).success)) return { state: "unavailable" };
+  const result = await postOrder("review_pick", { request, version, warehouse }, signal);
+  if (result.state !== "response") return result;
+  const parsed = pickResponse.safeParse(result.body);
+  if (!parsed.success) return { state: "unavailable" };
+  const proposal = parsed.data.message;
+  if (!matchesOrder(proposal, order) ||
+      (warehouse === null ? proposal.state === "unpicked" : proposal.state !== "unpicked" || proposal.warehouse !== warehouse)) {
     return { state: "stale" };
   }
-  return { state: "ready", preparation };
+  return { state: "ready", proposal };
+}
+
+export async function confirmPick(proposal: PickProposal, action: PickAction, signal: AbortSignal): Promise<
+  Failure | { state: "acknowledged" }
+> {
+  const parsedProposal = pickProposal.safeParse(proposal);
+  if (!parsedProposal.success || !pickAction.safeParse(action).success) return { state: "unavailable" };
+  const { request, version, warehouse, review_token, state } = parsedProposal.data;
+  if (review_token === null || (action === "create" ? state !== "unpicked" : state !== "draft")) {
+    return { state: "unavailable" };
+  }
+  const result = await postOrder("confirm_pick", { request, version, warehouse, action, review_token }, signal);
+  if (result.state !== "response") return result;
+  const parsed = acknowledgement.safeParse(result.body);
+  if (!parsed.success) return { state: "unavailable" };
+  const ack = parsed.data.message;
+  if (ack.request !== request || ack.version !== version || ack.action !== action) return { state: "stale" };
+  return { state: "acknowledged" };
 }

@@ -2089,6 +2089,34 @@ class Gateway(OwnerAssignmentGatewayMixin):
         doc.insert()
         return doc
 
+    def _new_dispensing_pick(self, company):
+        return self.frappe.new_doc(
+            "Pick List", company=company, purpose="Delivery", pick_manually=1,
+            per_delivered=0, delivery_status="Not Delivered", customer=None, customer_name=None,
+            parent_warehouse=None, material_request=None, work_order=None, amended_from=None,
+        )
+
+    def _insert_dispensing_pick(self, pick):
+        status = getattr(pick, "docstatus", None)
+        if (
+            getattr(pick, "doctype", None) != "Pick List"
+            or not isinstance(status, int) or isinstance(status, bool) or status != 0
+            or getattr(pick, "name", None) or not pick.is_new()
+        ):
+            raise ValueError("dispensing pick insert requires a new Pick List draft")
+        pick.insert()
+
+    def _submit_dispensing_pick(self, pick):
+        status = getattr(pick, "docstatus", None)
+        name = getattr(pick, "name", None)
+        if (
+            getattr(pick, "doctype", None) != "Pick List"
+            or not isinstance(status, int) or isinstance(status, bool) or status != 0
+            or not is_valid_text(name, 140) or name != name.strip() or pick.is_new()
+        ):
+            raise ValueError("dispensing pick submit requires an existing Pick List draft")
+        pick.submit()
+
     def _linked_fields(self, doctype, fields, ptype="read", parent_meta=None):
         meta = self.frappe.get_meta(doctype)
         authority = parent_meta or meta

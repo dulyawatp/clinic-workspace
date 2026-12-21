@@ -1,4 +1,5 @@
 import { afterEach, expect, it, vi } from "vitest";
+import * as orders from "./authorizedOrders";
 import { readAuthorizedOrders, reviewAuthorizedOrder, reviewPreparation } from "./authorizedOrders";
 import { setClinicRequestContext } from "./frappe";
 import { nativeCsrfToken } from "./session";
@@ -18,11 +19,97 @@ const preparation = {
   quantity: 12, stock_uom: "DEMO-STOCK-UOM", state: "unpicked", balances: [balance],
 };
 const signal = () => new AbortController().signal;
+const token = "a".repeat(64);
+const { balances: _balances, ...pickIdentity } = preparation;
+const proposal = {
+  ...pickIdentity, state: "unpicked" as const, warehouse: "Demo Warehouse", pick: null, pick_version: null, review_token: token,
+};
+const draft = { ...proposal, state: "draft" as const, pick: "PICK-1", pick_version: "draft-version" };
+const submitted = { ...draft, state: "submitted" as const, pick_version: "submitted-version", review_token: null };
 
 afterEach(() => {
   setClinicRequestContext(undefined);
   vi.mocked(nativeCsrfToken).mockReturnValue("csrf");
   vi.restoreAllMocks();
+});
+
+it.each([[proposal.warehouse, proposal], [null, draft], [null, submitted]] as const)(
+  "reviews one exact Pick List proposal with warehouse %s", async (warehouse, message) => {
+    setClinicRequestContext({ workspace: "PHA", sessionEpoch: "current" });
+    const fetch = vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ message }));
+    expect(typeof orders.reviewPick).toBe("function");
+    await expect(orders.reviewPick(detail, warehouse, signal())).resolves.toEqual({ state: "ready", proposal: message });
+    expect(fetch).toHaveBeenCalledExactlyOnceWith("/api/method/clinic_ui.api.dispensing.review_pick",
+      expect.objectContaining({
+        method: "POST", body: JSON.stringify({ request: row.request, version: row.version, warehouse }),
+        cache: "no-store", credentials: "same-origin", headers: expect.objectContaining({
+          "X-Clinic-Workspace": "PHA", "X-Clinic-Session-Epoch": "current", "X-Frappe-CSRF-Token": "csrf",
+        }),
+      }));
+  },
+);
+
+it.each([
+  [{ patient: "PRIVATE" }, "unavailable"], [{ state: "manual_review" }, "unavailable"],
+  [{ pick: "PICK-1" }, "unavailable"], [{ pick_version: "old" }, "unavailable"],
+  [{ review_token: null }, "unavailable"], [{ review_token: "A".repeat(64) }, "unavailable"],
+  [{ review_token: `${token}\n` }, "unavailable"], [{ quantity: 0.5 }, "unavailable"],
+  [{ request: "MR-B" }, "stale"], [{ version: "changed" }, "stale"],
+  [{ company: "Other" }, "stale"], [{ item_code: "Other" }, "stale"], [{ stock_uom: "Other" }, "stale"],
+  [{ quantity: 13 }, "stale"], [{ warehouse: "Different Warehouse" }, "stale"],
+] as const)("rejects malformed or mismatched Pick List proposal (%j)", async (changes, state) => {
+  vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ message: { ...proposal, ...changes } }));
+  expect(typeof orders.reviewPick).toBe("function");
+  await expect(orders.reviewPick(detail, proposal.warehouse, signal())).resolves.toEqual({ state });
+});
+
+it.each([
+  { ...draft, pick: "" }, { ...draft, pick_version: null }, { ...submitted, review_token: token },
+])("rejects invalid existing Pick List evidence (%j)", async (message) => {
+  vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ message }));
+  expect(typeof orders.reviewPick).toBe("function");
+  await expect(orders.reviewPick(detail, null, signal())).resolves.toEqual({ state: "unavailable" });
+});
+
+it.each([[proposal, "create"], [draft, "submit"]] as const)(
+  "sends only exact confirmation fields for %j (%s)", async (reviewed, action) => {
+    const { request, version, warehouse, review_token } = reviewed;
+    const fetch = vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({
+      message: { request, version, action, status: "acknowledged" },
+    }));
+    expect(typeof orders.confirmPick).toBe("function");
+    await expect(orders.confirmPick(reviewed, action, signal())).resolves.toEqual({ state: "acknowledged" });
+    expect(fetch).toHaveBeenCalledExactlyOnceWith("/api/method/clinic_ui.api.dispensing.confirm_pick",
+      expect.objectContaining({ method: "POST", body: JSON.stringify({ request, version, warehouse, action, review_token }) }));
+  },
+);
+
+it("does not retry a lost confirmation or trust malformed, stale, or replaced-session acknowledgements", async () => {
+  const ack = { request: row.request, version: row.version, action: "create", status: "acknowledged" };
+  setClinicRequestContext({ workspace: "PHA", sessionEpoch: "first" });
+  const fetch = vi.spyOn(globalThis, "fetch")
+    .mockRejectedValueOnce(new TypeError("Failed to fetch"))
+    .mockResolvedValueOnce(Response.json({ message: { ...ack, pick: "PICK-1" } }))
+    .mockResolvedValueOnce(Response.json({ message: { ...ack, version: "changed" } }))
+    .mockImplementationOnce(async () => {
+      setClinicRequestContext({ workspace: "PHA", sessionEpoch: "second" });
+      return Response.json({ message: ack });
+    });
+  expect(typeof orders.confirmPick).toBe("function");
+  await expect(orders.confirmPick(proposal, "create", signal())).resolves.toEqual({ state: "lost" });
+  expect(fetch).toHaveBeenCalledTimes(1);
+  await expect(orders.confirmPick(proposal, "create", signal())).resolves.toEqual({ state: "unavailable" });
+  await expect(orders.confirmPick(proposal, "create", signal())).resolves.toEqual({ state: "stale" });
+  await expect(orders.confirmPick(proposal, "create", signal())).resolves.toEqual({ state: "unavailable" });
+  expect(fetch).toHaveBeenCalledTimes(4);
+});
+
+it("does not send confirmations for submitted proposals or the wrong action", async () => {
+  const fetch = vi.spyOn(globalThis, "fetch");
+  expect(typeof orders.confirmPick).toBe("function");
+  await expect(orders.confirmPick(submitted, "submit", signal())).resolves.toEqual({ state: "unavailable" });
+  await expect(orders.confirmPick(draft, "create", signal())).resolves.toEqual({ state: "unavailable" });
+  expect(fetch).not.toHaveBeenCalled();
 });
 
 it("sends only offset and explicit identity/version in single scoped POSTs", async () => {
