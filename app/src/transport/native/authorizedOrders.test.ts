@@ -237,3 +237,55 @@ it("discards an in-flight preparation response when the session changes", async 
   await expect(reviewPreparation(detail, signal())).resolves.toEqual({ state: "unavailable" });
   expect(fetch).toHaveBeenCalledTimes(1);
 });
+
+it("reviews one exact target request and version without reading the queue", async () => {
+  setClinicRequestContext({ workspace: "PHA", sessionEpoch: "current" });
+  const fetch = vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ message: detail }));
+  const target = { request: row.request, version: row.version };
+  expect(typeof orders.reviewTargetOrder).toBe("function");
+  await expect(orders.reviewTargetOrder(target, signal())).resolves.toEqual({ state: "ready", order: detail });
+  expect(fetch).toHaveBeenCalledExactlyOnceWith("/api/method/clinic_ui.api.dispensing.review_order",
+    expect.objectContaining({
+      method: "POST", body: JSON.stringify({ request: target.request, version: target.version }),
+      cache: "no-store", credentials: "same-origin", headers: expect.objectContaining({
+        "X-Clinic-Workspace": "PHA", "X-Clinic-Session-Epoch": "current", "X-Frappe-CSRF-Token": "csrf",
+      }),
+    }));
+});
+
+it.each([
+  [{ request: "MR-B" }, "stale"], [{ version: "changed" }, "stale"],
+])("rejects a target review that returns another identity or version (%j)", async (changes, state) => {
+  vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ message: { ...detail, ...changes } }));
+  const target = { request: row.request, version: row.version };
+  expect(typeof orders.reviewTargetOrder).toBe("function");
+  await expect(orders.reviewTargetOrder(target, signal())).resolves.toEqual({ state });
+});
+
+it.each([
+  { email: "private@example.test" }, { quantity: 0 }, { comment: false }, { stock_uom: " " },
+])("rejects extra or malformed target detail fields (%j)", async (changes) => {
+  vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ message: { ...detail, ...changes } }));
+  const target = { request: row.request, version: row.version };
+  expect(typeof orders.reviewTargetOrder).toBe("function");
+  await expect(orders.reviewTargetOrder(target, signal())).resolves.toEqual({ state: "unavailable" });
+});
+
+it.each([
+  { request: "", version: row.version }, { request: " MR-A", version: row.version },
+  { request: row.request, version: "x".repeat(141) }, { request: "MR-A\n", version: row.version },
+])("does not send an invalid target (%j)", async (target) => {
+  const fetch = vi.spyOn(globalThis, "fetch");
+  expect(typeof orders.reviewTargetOrder).toBe("function");
+  await expect(orders.reviewTargetOrder(target, signal())).resolves.toEqual({ state: "unavailable" });
+  expect(fetch).not.toHaveBeenCalled();
+});
+
+it("surfaces a denied target review without retrying or reading the queue", async () => {
+  const fetch = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(null, { status: 403 }));
+  const target = { request: row.request, version: row.version };
+  expect(typeof orders.reviewTargetOrder).toBe("function");
+  await expect(orders.reviewTargetOrder(target, signal())).resolves.toEqual({ state: "denied" });
+  expect(fetch).toHaveBeenCalledTimes(1);
+  expect(fetch).toHaveBeenCalledWith("/api/method/clinic_ui.api.dispensing.review_order", expect.anything());
+});

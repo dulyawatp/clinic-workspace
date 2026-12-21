@@ -345,6 +345,8 @@ function PaymentReview({
   refresh: () => void;
 }) {
   const { t } = useTranslation();
+  const { locale } = useLocale();
+  const { session, switchWorkspace } = useSession();
   const [mode, setMode] = useState(initialMode);
   const [reference, setReference] = useState("");
   const [confirmation, setConfirmation] = useState<Confirmation>({ kind: "idle" });
@@ -514,6 +516,11 @@ function PaymentReview({
                 <a className="pc-button pc-button--secondary" href={confirmation.receipt.href} target="_blank" rel="noopener noreferrer">
                   {t("nativePayment.openReceipt")}
                 </a>
+                {switchWorkspace && session?.eligibleWorkspaces?.includes("PHA") && (
+                  <button type="button" className="pc-button pc-button--secondary" onClick={() => void switchWorkspace("PHA")}>
+                    {locale === "th" ? "เปิดหน้าห้องยา" : "Open Pharmacy"}
+                  </button>
+                )}
               </div>
             ) : (
               <p className="pc-note" role="status">

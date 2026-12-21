@@ -3,22 +3,27 @@ import { useTranslation } from "react-i18next";
 import { Button, Card } from "../../design/components";
 import {
   AUTHORIZED_ORDER_PAGE_SIZE, confirmPick, readAuthorizedOrders, reviewAuthorizedOrder, reviewPick, reviewPreparation,
-  type AuthorizedOrderRow, type PickAction, type PickProposal,
+  reviewTargetOrder, type AuthorizedOrderRow, type PickAction, type PickProposal,
 } from "../../transport/native/authorizedOrders";
 import { captureClinicRequestContext } from "../../transport/native/frappe";
 import { StatePanel } from "../../ui/StatePanel";
 
 type Loading = { state: "loading" };
 type PageView = { offset: number } & (Loading | Awaited<ReturnType<typeof readAuthorizedOrders>>);
-type DetailView = { row: AuthorizedOrderRow; attemptKey?: string } & (Loading | Awaited<ReturnType<typeof reviewAuthorizedOrder>>);
+type DetailRow = Pick<AuthorizedOrderRow, "request" | "version"> & Partial<AuthorizedOrderRow>;
+type DetailView = { row: DetailRow; attemptKey?: string } & (Loading | Awaited<ReturnType<typeof reviewAuthorizedOrder>>);
 type Order = Extract<DetailView, { state: "ready" }>["order"];
 type PreparationView = Loading | Awaited<ReturnType<typeof reviewPreparation>>;
 type PickView = Loading | Awaited<ReturnType<typeof reviewPick>>;
 type WriteNotice = "sending" | "acknowledged" | "unknown";
+type PrescriptionTarget = { request: string; version: string };
 const isTabHidden = () => document.visibilityState === "hidden";
 const pickCopy = "authorizedOrders.picking";
 
-export function NativeAuthorizedOrders() {
+export function NativeAuthorizedOrders({ target, clearTarget }: {
+  target?: PrescriptionTarget;
+  clearTarget?: () => void;
+} = {}) {
   const { t } = useTranslation();
   const [view, setView] = useState<PageView | null>(null);
   const [detail, setDetail] = useState<DetailView | null>(null);
@@ -38,6 +43,9 @@ export function NativeAuthorizedOrders() {
   const detailHeading = useRef<HTMLHeadingElement>(null);
   const pickHeading = useRef<HTMLHeadingElement>(null);
   const writeFeedback = useRef<HTMLParagraphElement>(null);
+  const clearTargetRef = useRef(clearTarget);
+  clearTargetRef.current = clearTarget;
+  const mounted = useRef(false);
   const detailId = useId();
   const selectedRequest = detail?.row.request;
   const attemptKey = detail?.attemptKey;
@@ -49,6 +57,19 @@ export function NativeAuthorizedOrders() {
     setPick(null);
     setConfirmed(false);
     setWriteNotice(null);
+  }
+
+  async function signAttempt(request: string): Promise<string | undefined> {
+    try {
+      const subtle = globalThis.crypto.subtle;
+      attemptSecret.current ??= subtle.generateKey({ name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+      const key = await attemptSecret.current;
+      const tag = await subtle.sign("HMAC", key, new TextEncoder().encode(request));
+      return Array.from(new Uint8Array(tag), (byte) => byte.toString(16).padStart(2, "0")).join("");
+    } catch {
+      // Keep read-only review available. No writes without attempt tracking.
+      return undefined;
+    }
   }
 
   useEffect(() => {
@@ -70,6 +91,7 @@ export function NativeAuthorizedOrders() {
       setDetail(null);
       setPreparation(null);
       clearPicking();
+      clearTargetRef.current?.();
     };
     document.addEventListener("visibilitychange", onVisibilityChange);
     return () => {
@@ -79,6 +101,68 @@ export function NativeAuthorizedOrders() {
       attemptSecret.current = null;
     };
   }, []);
+
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      // Defer past StrictMode's immediate remount; a real unmount drops the target.
+      queueMicrotask(() => { if (!mounted.current) clearTargetRef.current?.(); });
+    };
+  }, []);
+
+  const targetRequest = target?.request;
+  const targetVersion = target?.version;
+  useEffect(() => {
+    if (!targetRequest || !targetVersion) return;
+    if (isTabHidden()) {
+      clearTargetRef.current?.();
+      return;
+    }
+    const controller = new AbortController();
+    let cancelled = false;
+    // Defer past StrictMode's setup/cleanup/setup pass so one read is sent.
+    queueMicrotask(() => {
+      if (cancelled || controller.signal.aborted) return;
+      if (isTabHidden()) {
+        clearTargetRef.current?.();
+        return;
+      }
+      const isCurrent = captureClinicRequestContext();
+      pageRequest.current?.abort();
+      pageRequest.current = null;
+      detailRequest.current?.abort();
+      preparationRequest.current?.abort();
+      preparationRequest.current = null;
+      pickRequest.current?.abort();
+      pickRequest.current = null;
+      clearPicking();
+      setPreparation(null);
+      setView(null);
+      detailRequest.current = controller;
+      detailTrigger.current = null;
+      setDetail({ state: "loading", row: { request: targetRequest, version: targetVersion } });
+      void (async () => {
+        const result = await reviewTargetOrder({ request: targetRequest, version: targetVersion }, controller.signal);
+        if (detailRequest.current !== controller) return;
+        let attemptKey: string | undefined;
+        if (result.state === "ready" && isCurrent() && !isTabHidden()) attemptKey = await signAttempt(targetRequest);
+        if (detailRequest.current !== controller) return;
+        detailRequest.current = null;
+        const row = result.state === "ready" ? {
+          request: result.order.request, version: result.order.version, company: result.order.company,
+          medication: result.order.medication, item_code: result.order.item_code,
+        } : { request: targetRequest, version: targetVersion };
+        setDetail(isCurrent() && !isTabHidden() ? { ...result, row, attemptKey } : null);
+        clearTargetRef.current?.();
+      })();
+    });
+    return () => {
+      cancelled = true;
+      controller.abort();
+      if (detailRequest.current === controller) detailRequest.current = null;
+    };
+  }, [targetRequest, targetVersion]);
 
   useEffect(() => {
     if (selectedRequest) detailHeading.current?.focus();
@@ -99,6 +183,7 @@ export function NativeAuthorizedOrders() {
     clearPicking();
     setPreparation(null);
     setDetail(null);
+    clearTargetRef.current?.();
     if (restoreFocus) detailTrigger.current?.focus();
     detailTrigger.current = null;
   }
@@ -128,16 +213,8 @@ export function NativeAuthorizedOrders() {
     if (detailRequest.current !== controller) return;
     let attemptKey: string | undefined;
     if (result.state === "ready" && isCurrent() && !isTabHidden()) {
-      try {
-        const subtle = globalThis.crypto.subtle;
-        attemptSecret.current ??= subtle.generateKey({ name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
-        const key = await attemptSecret.current;
-        if (detailRequest.current !== controller) return;
-        const tag = await subtle.sign("HMAC", key, new TextEncoder().encode(row.request));
-        attemptKey = Array.from(new Uint8Array(tag), (byte) => byte.toString(16).padStart(2, "0")).join("");
-      } catch {
-        // Keep read-only review available. No writes without attempt tracking.
-      }
+      attemptKey = await signAttempt(row.request);
+      if (detailRequest.current !== controller) return;
     }
     if (detailRequest.current !== controller) return;
     detailRequest.current = null;
@@ -267,7 +344,7 @@ export function NativeAuthorizedOrders() {
           <div className="authorized-orders-detail__header">
             <div>
               <h3 id={`${detailId}-heading`} ref={detailHeading} tabIndex={-1}>{t("authorizedOrders.detail")}</h3>
-              <p className="pc-note"><bdi>{detail.row.request} · {detail.row.medication}</bdi></p>
+              <p className="pc-note"><bdi>{detail.row.medication ? `${detail.row.request} · ${detail.row.medication}` : detail.row.request}</bdi></p>
             </div>
             <Button onClick={() => closeReview(true)}>{t("authorizedOrders.close")}</Button>
           </div>

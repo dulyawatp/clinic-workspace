@@ -28,11 +28,19 @@ function Company() {
 
 function WorkspaceProfile({ workspace }: { workspace: string }) {
   const { t } = useTranslation();
-  const { openWorkspaceChooser } = useSession();
+  const { openWorkspaceChooser, session, switchWorkspace } = useSession();
+  const destinations = switchWorkspace
+    ? [...new Set(session?.eligibleWorkspaces)].filter((role) => !session?.user.roles.includes(role))
+    : [];
   const [open, setOpen] = useState(false);
   const popoverId = useId();
+  const destinationsId = useId();
   const container = useRef<HTMLDivElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
+  const close = () => {
+    setOpen(false);
+    trigger.current?.focus();
+  };
   useEffect(() => {
     if (!open) return;
     const dismiss = (event: PointerEvent) => {
@@ -44,15 +52,13 @@ function WorkspaceProfile({ workspace }: { workspace: string }) {
   return (
     <div
       ref={container}
-      className="shell-notifications"
       onBlur={(event) => {
         if (!container.current?.contains(event.relatedTarget)) setOpen(false);
       }}
       onKeyDown={(event) => {
         if (open && event.key === "Escape") {
           event.preventDefault();
-          setOpen(false);
-          trigger.current?.focus();
+          close();
         }
       }}
     >
@@ -73,10 +79,36 @@ function WorkspaceProfile({ workspace }: { workspace: string }) {
             <span>{t("workspace.current")}</span>
             <strong>{workspace}</strong>
           </div>
-          <Button variant="secondary" onClick={() => void openWorkspaceChooser()}>
-            {t("workspace.switch")}
-          </Button>
-          <Link to={ROUTES.profile} onClick={() => setOpen(false)}>{t("nav.profile")}</Link>
+          {destinations.length > 0 && (
+            <div className="workspace-profile-destinations">
+              <span id={destinationsId}>{t("workspace.other")}</span>
+              <ul role="list" aria-labelledby={destinationsId}>
+                {destinations.map((role) => (
+                  <li key={role}>
+                    <Button
+                      variant="secondary"
+                      className="workspace-profile-destination"
+                      onClick={() => {
+                        close();
+                        void switchWorkspace?.(role);
+                      }}
+                    >
+                      {t(`role.${role.toLowerCase()}.short`)}
+                    </Button>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+          <div className="workspace-profile-actions">
+            <Button variant="secondary" onClick={() => {
+              close();
+              void openWorkspaceChooser();
+            }}>
+              {t("workspace.switch")}
+            </Button>
+            <Link to={ROUTES.profile} onClick={close}>{t("nav.profile")}</Link>
+          </div>
         </div>
       )}
     </div>

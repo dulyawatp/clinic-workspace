@@ -6,6 +6,13 @@ import { checkDispensingRelease, confirmDispensingAuthorization, confirmDispensi
 import type { LinkedMedications } from "../../transport/native/linked-encounter";
 import { DoctorDispensingReview } from "./DoctorDispensingReview";
 
+const sessionState = vi.hoisted(() => ({
+  current: { status: "loading", session: null } as {
+    status?: string; session?: unknown; switchWorkspace?: unknown;
+  },
+}));
+vi.mock("../../app/SessionProvider", () => ({ useSession: () => sessionState.current }));
+
 vi.mock("../../transport/native/dispensing", () => ({
   reviewDispensingRelease: vi.fn(), confirmDispensingRelease: vi.fn(), checkDispensingRelease: vi.fn(),
   reviewDispensingAuthorization: vi.fn(), confirmDispensingAuthorization: vi.fn(),
@@ -21,6 +28,7 @@ beforeEach(() => {
   check.mockReset();
   readAuthorization.mockReset();
   confirmAuthorization.mockReset();
+  sessionState.current = { status: "loading", session: null };
   sessionStorage.clear();
 });
 
@@ -476,4 +484,112 @@ it.each([
   update(next);
   expect(screen.queryByText(ready.recipients[0])).not.toBeInTheDocument();
   expect(read).toHaveBeenCalledTimes(1);
+});
+
+const recordedVersion = "2026-12-20 06:30:00.000001";
+const eligibleSession = {
+  mode: "live", sessionEpoch: "epoch", user: { id: "native|doc", displayName: "Dr", roles: ["DOC"] },
+  capabilities: {}, eligibleWorkspaces: ["DOC", "PHA"],
+};
+const shortcutCopy = {
+  en: {
+    review: "Review pharmacy access", check: checkName, authReview: authorizationReview,
+    confirm: authorizationConfirm, status: authorizationStatus,
+    submitted: "Authorization submitted. Check its current status before relying on it.",
+    recorded: "Authorization recorded. This does not confirm dispensing or delivery.",
+    open: "Open in Pharmacy", denied: "Could not open this order in Pharmacy.", hide: "Hide preview",
+  },
+  th: {
+    review: "ตรวจสอบสิทธิ์ห้องยา", check: "ตรวจสอบสิทธิ์ปัจจุบัน", authReview: "ตรวจสอบการอนุญาตจ่ายยา",
+    confirm: "ยืนยันการอนุญาตจ่ายยา", status: "ตรวจสอบสถานะการอนุญาต",
+    submitted: "ส่งการอนุญาตแล้ว โปรดตรวจสอบสถานะก่อนดำเนินการต่อ",
+    recorded: "บันทึกการอนุญาตแล้ว ไม่ได้ยืนยันว่าจ่ายยาหรือส่งมอบยาแล้ว",
+    open: "เปิดในห้องยา", denied: "ไม่สามารถเปิดคำสั่งยาในห้องยาได้", hide: "ซ่อนข้อมูลที่ตรวจสอบ",
+  },
+} as const;
+
+async function submitAuthorization(locale: "en" | "th" = "en") {
+  const copy = shortcutCopy[locale];
+  mockVerifiedAccess();
+  readAuthorization.mockResolvedValueOnce(authorization)
+    .mockResolvedValueOnce({ ...identity, version: recordedVersion, state: "recorded" });
+  confirmAuthorization.mockResolvedValue({ ...identity, state: "submitted" });
+  setup(locale);
+  const user = userEvent.setup();
+  await user.click(screen.getByRole("button", { name: `${copy.review}: ${order.medication_request}` }));
+  await user.click(await screen.findByRole("button", { name: copy.check }));
+  await user.click(await screen.findByRole("button", { name: copy.authReview }));
+  await user.click(await screen.findByRole("button", { name: copy.confirm }));
+  expect(await screen.findByText(copy.submitted)).toBeVisible();
+  return { user, copy };
+}
+
+it.each(["en", "th"] as const)(
+  "offers the localized pharmacy shortcut only after a fresh recorded authorization in %s", async (locale) => {
+    const switchWorkspace = vi.fn(async () => {});
+    sessionState.current = { status: "authenticated", session: eligibleSession, switchWorkspace };
+    const { user, copy } = await submitAuthorization(locale);
+    const shortcutName = `${copy.open}: ${order.medication_request}`;
+    expect(screen.queryByRole("button", { name: shortcutName })).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: copy.status }));
+    expect(await screen.findByText(copy.recorded)).toBeVisible();
+    await user.click(screen.getByRole("button", { name: shortcutName }));
+    expect(switchWorkspace).toHaveBeenCalledExactlyOnceWith("PHA", {
+      request: order.medication_request, version: recordedVersion,
+    });
+    expect(confirm).not.toHaveBeenCalled();
+    expect(check).toHaveBeenCalledTimes(1);
+    expect(confirmAuthorization).toHaveBeenCalledTimes(1);
+    expect(readAuthorization).toHaveBeenCalledTimes(2);
+    await user.click(screen.getByRole("button", { name: `${copy.hide}: ${order.medication_request}` }));
+    expect(screen.queryByRole("button", { name: shortcutName })).not.toBeInTheDocument();
+  },
+);
+
+it.each([
+  ["anonymous", { status: "anonymous", session: null, switchWorkspace: vi.fn() }],
+  ["a doctor without eligible PHA", {
+    status: "authenticated", session: { ...eligibleSession, eligibleWorkspaces: ["DOC"] }, switchWorkspace: vi.fn(),
+  }],
+  ["a fixture session", {
+    status: "authenticated", session: { ...eligibleSession, mode: "fixture" }, switchWorkspace: vi.fn(),
+  }],
+  ["an unavailable switch", { status: "authenticated", session: eligibleSession }],
+  ["an active PHA role", {
+    status: "authenticated",
+    session: { ...eligibleSession, user: { ...eligibleSession.user, roles: ["PHA"] }, eligibleWorkspaces: ["DOC", "PHA"] },
+    switchWorkspace: vi.fn(),
+  }],
+  ["a non-doctor active role", {
+    status: "authenticated",
+    session: { ...eligibleSession, user: { ...eligibleSession.user, roles: ["REC"] }, eligibleWorkspaces: ["DOC", "REC", "PHA"] },
+    switchWorkspace: vi.fn(),
+  }],
+] as const)("does not offer the pharmacy shortcut for %s", async (_label, value) => {
+  sessionState.current = value as typeof sessionState.current;
+  const { user, copy } = await submitAuthorization("en");
+  await user.click(screen.getByRole("button", { name: copy.status }));
+  expect(await screen.findByText(copy.recorded)).toBeVisible();
+  expect(screen.queryByRole("button", { name: /Open in Pharmacy/ })).not.toBeInTheDocument();
+});
+
+it("sends one exact switch request and reports a denied pharmacy switch without writing", async () => {
+  let reject!: (error: Error) => void;
+  const switchWorkspace = vi.fn(() => new Promise<void>((_resolve, fail) => { reject = fail; }));
+  sessionState.current = { status: "authenticated", session: eligibleSession, switchWorkspace };
+  const { user, copy } = await submitAuthorization("en");
+  await user.click(screen.getByRole("button", { name: copy.status }));
+  await screen.findByText(copy.recorded);
+  const button = screen.getByRole<HTMLButtonElement>("button", {
+    name: `${copy.open}: ${order.medication_request}`,
+  });
+  act(() => { button.click(); button.click(); });
+  expect(switchWorkspace).toHaveBeenCalledExactlyOnceWith("PHA", {
+    request: order.medication_request, version: recordedVersion,
+  });
+  await act(async () => reject(new Error("denied")));
+  expect(await screen.findByText(copy.denied)).toBeVisible();
+  expect(confirm).not.toHaveBeenCalled();
+  expect(check).toHaveBeenCalledTimes(1);
+  expect(confirmAuthorization).toHaveBeenCalledTimes(1);
 });

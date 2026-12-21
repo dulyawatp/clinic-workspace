@@ -112,7 +112,7 @@ const NATIVE_STOCK_LINKS = [
 function NativePharmacyHome() {
   const { t } = useTranslation();
   const copy = useOpsCopy();
-  const { status, session, authGeneration } = useSession();
+  const { status, session, authGeneration, pharmacyTarget, clearPharmacyTarget } = useSession();
   const canViewPharmacy =
     status === "authenticated" && session?.user.roles.includes("PHA");
 
@@ -138,7 +138,8 @@ function NativePharmacyHome() {
             </nav>
             {session?.mode === "live" && session.user.roles[0] === "PHA" && (
               <>
-                <NativeAuthorizedOrders key={`authorized-${authGeneration}`} />
+                <NativeAuthorizedOrders key={`authorized-${authGeneration}`}
+                  target={pharmacyTarget} clearTarget={clearPharmacyTarget} />
                 <NativeSharedPrescriptionHistory key={authGeneration} />
               </>
             )}

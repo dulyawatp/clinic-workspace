@@ -134,6 +134,56 @@ function setupReceiptFlow() {
   );
 }
 
+it.each([
+  { pharmacy: true, result: "verified" },
+  { pharmacy: false, result: "verified" },
+  { pharmacy: true, result: "denied" },
+  { pharmacy: true, result: "mismatched" },
+])("offers Pharmacy navigation only after receipt verification ($pharmacy, $result)", async ({ pharmacy, result }) => {
+  setupReceiptFlow();
+  const workspaces = pharmacy ? ["CAS", "PHA"] : ["CAS"];
+  const selections: string[] = [];
+  let payments = 0;
+  let release!: () => void;
+  const pending = new Promise<void>((resolve) => { release = resolve; });
+  server.use(
+    http.get(NATIVE_BOOTSTRAP, ({ request }) => {
+      const role = new URL(request.url).searchParams.get("workspace");
+      if (role) selections.push(role);
+      return HttpResponse.json({ message: {
+        mode: "live", sessionEpoch: "native-epoch", csrfToken: "native-csrf",
+        user: { id: "native|cas", displayName: "Native CAS", roles: [role ?? "CAS"] },
+        eligibleWorkspaces: workspaces, capabilities: { "write.payment.receive": "enabled" },
+        paymentSettlement: "full_balance_v1",
+      } });
+    }),
+    http.post(RECEIVE, () => { payments++; return received(); }),
+    http.get(PAYMENT_ENTRY, async () => {
+      await pending;
+      if (result === "denied") return new HttpResponse(null, { status: 403 });
+      return receipt("Cash", result === "mismatched" ? { name: "PE-other" } : {});
+    }),
+  );
+  const user = userEvent.setup();
+  open();
+  await user.click(await selectInvoice(thb.id));
+  const shortcut = () => screen.queryByRole("button", { name: "Open Pharmacy" });
+  expect(shortcut()).toBeNull();
+  await user.click(confirm());
+  await review().findByText("Payment received. Payment ID: PE-TEST-1.");
+  expect(shortcut()).toBeNull();
+  release();
+  if (result === "verified") await review().findByRole("link", { name: RECEIPT_NAME });
+  else await review().findByText("Receipt unavailable.");
+  if (pharmacy && result === "verified") {
+    await user.click(screen.getByRole("button", { name: "Open Pharmacy" }));
+    await waitFor(() => expect(selections).toEqual(["PHA"]));
+  } else {
+    expect(shortcut()).toBeNull();
+  }
+  expect(payments).toBe(1);
+});
+
 beforeEach(() => {
   localStorage.setItem(LOCALE_KEY, "en");
   vi.stubEnv("VITE_CLINIC_NATIVE", "1");
@@ -149,6 +199,7 @@ afterEach(() => {
   clearNativeCsrfToken();
   localStorage.removeItem(LOCALE_KEY);
   localStorage.removeItem(PAYMENT_LOCK);
+  sessionStorage.removeItem("clinic.workspace");
 });
 
 function openFromPostedInvoice({ generationOffset = 0, marker }: { generationOffset?: number; marker?: string } = {}) {

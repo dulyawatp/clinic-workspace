@@ -56,6 +56,17 @@ export interface SessionContextValue {
   refresh: () => Promise<SessionRefreshResult>;
   openWorkspaceChooser: () => Promise<void>;
   chooseWorkspace: (role: RoleCode) => Promise<void>;
+  /**
+   * Direct negotiated selection for an authenticated live workspace. Carries
+   * a prescription target only for a confirmed DOC to PHA switch.
+   */
+  switchWorkspace?: (
+    role: RoleCode,
+    prescription?: { request: string; version: string },
+  ) => Promise<void>;
+  /** One-shot pharmacy destination; never persisted and cleared on context loss. */
+  pharmacyTarget?: { request: string; version: string };
+  clearPharmacyTarget?: () => void;
   workspaceHomePending: string | null;
   clearWorkspaceHomePending: () => void;
   workspaceSelectionFailed: boolean;
@@ -150,6 +161,17 @@ function workspaceChooser(
     previousWorkspace,
     workspaceSelectionFailed,
   };
+}
+
+function prescriptionTarget(
+  value: { request: string; version: string } | undefined,
+): { request: string; version: string } | undefined {
+  if (!value) return undefined;
+  const valid = (text: unknown): text is string =>
+    typeof text === "string" && text.trim().length > 0 && text.length <= 256;
+  return valid(value.request) && valid(value.version)
+    ? { request: value.request, version: value.version }
+    : undefined;
 }
 
 async function fetchSession(
@@ -265,6 +287,13 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   const stateRef = useRef<SessionState>(LOADING);
   const preference = useRef<{ epoch: string; role: RoleCode } | undefined>(undefined);
   const [workspaceHomePending, setWorkspaceHomePending] = useState<string | null>(null);
+  const [pharmacyTarget, setPharmacyTarget] = useState<{
+    request: string;
+    version: string;
+    generation: number;
+    identity: string;
+  } | null>(null);
+  const visibilityEpoch = useRef(0);
   // Last confirmed server session survives loading/error/anonymous snapshots.
   // Request/cache generations change on every check, not only replacements.
   const confirmedEpoch = useRef<string | null>(null);
@@ -360,6 +389,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
         // Logout feedback belongs to the identity that attempted it, never to
         // a replacement one.
         setLogoutFailure(null);
+        setPharmacyTarget(null);
         if (queryClient) {
           void queryClient.cancelQueries();
           const owner = markerOwner.current;
@@ -400,6 +430,10 @@ export function SessionProvider({ children }: { children: ReactNode }) {
 
   const clearWorkspaceHomePending = useCallback(() => {
     setWorkspaceHomePending(null);
+  }, []);
+
+  const clearPharmacyTarget = useCallback(() => {
+    setPharmacyTarget(null);
   }, []);
 
   const refresh = useCallback(async (): Promise<SessionRefreshResult> => {
@@ -444,40 +478,82 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     if (generation.current === current) commit(next);
   }, [commit]);
 
+  const selectWorkspace = useCallback(
+    async (
+      role: RoleCode,
+      before: SessionState,
+      previous: SessionDTO,
+      onConfirmed?: () => void,
+    ) => {
+      const current = ++generation.current;
+      commit(LOADING);
+      let next: CheckedSessionState;
+      try {
+        const session = await fetchNativeSession(role);
+        if (generation.current !== current) return;
+        if (!session) {
+          next = ANONYMOUS;
+        } else if (!sameNativeSession(previous, session) || session.user.roles[0] !== role) {
+          next = CHECK_ERROR;
+        } else {
+          savePreference(session.sessionEpoch, role);
+          preference.current = { epoch: session.sessionEpoch, role };
+          setWorkspaceHomePending(surfacePath(ROLE_HOME[role]));
+          next = { status: "authenticated", session };
+        }
+      } catch {
+        if (generation.current !== current) return;
+        try {
+          const latest = await fetchNativeSession();
+          next = !latest ? ANONYMOUS
+            : sameNativeSession(previous, latest)
+              ? workspaceChooser(latest, before.previousWorkspace, true)
+              : CHECK_ERROR;
+        } catch {
+          next = CHECK_ERROR;
+        }
+      }
+      if (generation.current !== current) return;
+      commit(next);
+      if (next.status === "authenticated" && next.session !== null) onConfirmed?.();
+    },
+    [commit],
+  );
+
   const chooseWorkspace = useCallback(async (role: RoleCode) => {
     const before = stateRef.current;
     const previous = before.session;
     if (before.status !== "workspace" || !previous?.eligibleWorkspaces?.includes(role)) return;
-    const current = ++generation.current;
-    commit(LOADING);
-    let next: CheckedSessionState;
-    try {
-      const session = await fetchNativeSession(role);
-      if (generation.current !== current) return;
-      if (!session) {
-        next = ANONYMOUS;
-      } else if (!sameNativeSession(previous, session)) {
-        next = CHECK_ERROR;
-      } else {
-        savePreference(session.sessionEpoch, role);
-        preference.current = { epoch: session.sessionEpoch, role };
-        setWorkspaceHomePending(surfacePath(ROLE_HOME[role]));
-        next = { status: "authenticated", session };
+    await selectWorkspace(role, before, previous);
+  }, [selectWorkspace]);
+
+  const switchWorkspace = useCallback(async (
+    role: RoleCode,
+    prescription?: { request: string; version: string },
+  ) => {
+    const before = stateRef.current;
+    const previous = before.session;
+    const from = previous?.user.roles[0];
+    if (
+      before.status !== "authenticated" || !previous || previous.mode !== "live" ||
+      from === undefined || from === role || !previous.eligibleWorkspaces?.includes(role)
+    ) return;
+    const target = from === "DOC" && role === "PHA"
+      ? prescriptionTarget(prescription)
+      : undefined;
+    const visibility = visibilityEpoch.current;
+    const visible = document.visibilityState !== "hidden";
+    await selectWorkspace(role, before, previous, () => {
+      if (target && visible && visibilityEpoch.current === visibility &&
+          document.visibilityState !== "hidden") {
+        setPharmacyTarget({
+          ...target,
+          generation: authGeneration.current,
+          identity: identity.current,
+        });
       }
-    } catch {
-      if (generation.current !== current) return;
-      try {
-        const latest = await fetchNativeSession();
-        next = !latest ? ANONYMOUS
-          : sameNativeSession(previous, latest)
-            ? workspaceChooser(latest, before.previousWorkspace, true)
-            : CHECK_ERROR;
-      } catch {
-        next = CHECK_ERROR;
-      }
-    }
-    if (generation.current === current) commit(next);
-  }, [commit]);
+    });
+  }, [selectWorkspace]);
 
   const logout = useCallback(async (): Promise<SessionRefreshResult> => {
     const originatingEpoch = confirmedEpoch.current;
@@ -534,6 +610,16 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     }
     return result;
   }, [refresh, revoke]);
+
+  useEffect(() => {
+    const onVisibilityChange = () => {
+      if (document.visibilityState !== "hidden") return;
+      visibilityEpoch.current += 1;
+      setPharmacyTarget(null);
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => document.removeEventListener("visibilitychange", onVisibilityChange);
+  }, []);
 
   useEffect(() => {
     if (!nativeTransportEnabled()) return;
@@ -685,6 +771,12 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   }, [refresh]);
 
   const staffWriteOwner = nativeWriteMarkerOwner(snapshot.state.session);
+  const exposedPharmacyTarget =
+    pharmacyTarget !== null &&
+    pharmacyTarget.generation === snapshot.authGeneration &&
+    pharmacyTarget.identity === identityOf(snapshot.state)
+      ? { request: pharmacyTarget.request, version: pharmacyTarget.version }
+      : undefined;
   const value = useMemo<SessionContextValue>(
     () => ({
       status: snapshot.state.status,
@@ -712,6 +804,9 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       refresh,
       openWorkspaceChooser,
       chooseWorkspace,
+      switchWorkspace,
+      pharmacyTarget: exposedPharmacyTarget,
+      clearPharmacyTarget,
       workspaceHomePending,
       clearWorkspaceHomePending,
       workspaceSelectionFailed: snapshot.state.workspaceSelectionFailed ?? false,
@@ -720,7 +815,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       logoutFailure,
       clearLogoutFailure,
     }),
-    [snapshot, hoursAuth, labCatalogueReadGeneration, staffWriteOwner, pendingStaffWrites, refresh, openWorkspaceChooser, chooseWorkspace, workspaceHomePending,
+    [snapshot, hoursAuth, labCatalogueReadGeneration, staffWriteOwner, pendingStaffWrites, refresh, openWorkspaceChooser, chooseWorkspace, switchWorkspace, exposedPharmacyTarget, clearPharmacyTarget, workspaceHomePending,
       clearWorkspaceHomePending, logout, logoutFailure, clearLogoutFailure],
   );
 

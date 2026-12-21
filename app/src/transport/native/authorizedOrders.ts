@@ -121,6 +121,21 @@ export async function reviewAuthorizedOrder(row: AuthorizedOrderRow, signal: Abo
   return { state: "ready", order };
 }
 
+/** Verified shortcut entry: only the exact request/version recorded by the Doctor. */
+export async function reviewTargetOrder(
+  target: { request: string; version: string }, signal: AbortSignal,
+): Promise<Failure | { state: "ready"; order: z.infer<typeof detailResponse>["message"] }> {
+  const { request, version } = target;
+  if (!exactText.safeParse(request).success || !exactText.safeParse(version).success) return { state: "unavailable" };
+  const result = await postOrder("review_order", { request, version }, signal);
+  if (result.state !== "response") return result;
+  const parsed = detailResponse.safeParse(result.body);
+  if (!parsed.success) return { state: "unavailable" };
+  const order = parsed.data.message;
+  if (order.request !== request || order.version !== version) return { state: "stale" };
+  return { state: "ready", order };
+}
+
 type OrderIdentity = Pick<PickProposal, keyof typeof stockIdentity>;
 
 function matchesOrder(review: OrderIdentity, order: OrderIdentity) {

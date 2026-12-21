@@ -1953,6 +1953,7 @@
   "shell.profileHint": "Language, identity and preferences",
   "shell.profileMenu": "Account",
   "workspace.current": "Current workspace",
+  "workspace.other": "Other workspaces",
   "workspace.switch": "Switch workspace",
   "workspace.choose": "Choose a workspace",
   "workspace.chooseLead": "Select the workspace you want to use in this tab.",

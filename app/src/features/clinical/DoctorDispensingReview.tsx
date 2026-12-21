@@ -1,6 +1,8 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { useSession } from "../../app/SessionProvider";
 import { Button, Card } from "../../design/components";
+import { useLocale } from "../../i18n/LocaleProvider";
 import {
   checkDispensingRelease, confirmDispensingAuthorization, confirmDispensingRelease,
   reviewDispensingAuthorization, reviewDispensingRelease,
@@ -199,9 +201,9 @@ function Recipients({ title, recipients }: { title: string; recipients: string[]
 }
 
 type AuthorizationReady = Extract<Awaited<ReturnType<typeof reviewDispensingAuthorization>>, { state: "ready" }>;
-type AuthorizationPhase = { stage: "ready"; facts: AuthorizationReady } | {
+type AuthorizationPhase = { stage: "ready"; facts: AuthorizationReady } | { stage: "recorded"; version: string } | {
   stage: "idle" | "reviewing" | "unavailable" | "submitting" | "submitted" |
-    "uncertain" | "checking" | "recorded" | "manualReview";
+    "uncertain" | "checking" | "manualReview";
 };
 
 function AuthorizationReview({ appointmentNumber, request, markerKey, prior }: {
@@ -235,7 +237,7 @@ function AuthorizationReview({ appointmentNumber, request, markerKey, prior }: {
         result.appointment_number === appointmentNumber && result.request === request;
       if (matchesOrder && result.state === "recorded") {
         // A fresh status read can reflect the new version after the native save.
-        setPhase({ stage: "recorded" });
+        setPhase({ stage: "recorded", version: result.version });
       } else if (!status && !isStatusOnly(markerKey) && prior && matchesOrder && result.state === "ready" &&
         result.version === prior.version && result.medication === prior.medication && result.item_code === prior.item_code &&
         result.recipients.length === prior.recipients.length &&
@@ -305,6 +307,50 @@ function AuthorizationReview({ appointmentNumber, request, markerKey, prior }: {
       </Button>}
       {statusOnly && (stage === "statusOnly" || stage === "submitted" || stage === "uncertain" || stage === "manualReview") &&
         <Button variant="secondary" onClick={() => void reviewAuthorization()}>{t("dispensingAuthorization.check")}</Button>}
+      {phase.stage === "recorded" && <PharmacyShortcut request={request} version={phase.version} />}
     </div>
   </section>;
+}
+
+/**
+ * Contextual shortcut for an eligible PHA account after a fresh recorded
+ * authorization read. The exact request/version live only in the switch call;
+ * this component never stores them, infers payment, or writes anything.
+ */
+function PharmacyShortcut({ request, version }: { request: string; version: string }) {
+  const { locale } = useLocale();
+  const { status, session, switchWorkspace } = useSession();
+  const [phase, setPhase] = useState<"idle" | "switching" | "denied">("idle");
+  const busy = useRef(false);
+  const mounted = useRef(false);
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
+  // Native sessions carry only the active role in roles; PHA availability is
+  // the negotiated eligibleWorkspaces list. Only DOC can carry a target.
+  const eligible = status === "authenticated" && session?.mode === "live" &&
+    session.user.roles[0] === "DOC" && session.eligibleWorkspaces?.includes("PHA") === true &&
+    typeof switchWorkspace === "function";
+  if (!eligible) return null;
+  const label = locale === "th" ? "เปิดในห้องยา" : "Open in Pharmacy";
+  const denied = locale === "th" ? "ไม่สามารถเปิดคำสั่งยาในห้องยาได้" : "Could not open this order in Pharmacy.";
+  async function open() {
+    if (busy.current || !switchWorkspace) return;
+    busy.current = true;
+    setPhase("switching");
+    try {
+      await switchWorkspace("PHA", { request, version });
+      busy.current = false;
+      if (mounted.current) setPhase("idle");
+    } catch {
+      busy.current = false;
+      if (mounted.current) setPhase("denied");
+    }
+  }
+  return <>
+    <Button variant="secondary" aria-label={`${label}: ${request}`} disabled={phase === "switching"}
+      onClick={() => void open()}>{label}</Button>
+    {phase === "denied" && <p className="pc-note" role="status">{denied}</p>}
+  </>;
 }

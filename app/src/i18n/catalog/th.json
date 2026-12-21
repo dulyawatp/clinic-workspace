@@ -1953,6 +1953,7 @@
   "shell.profileHint": "ภาษา ตัวตน และการตั้งค่า",
   "shell.profileMenu": "บัญชีผู้ใช้",
   "workspace.current": "พื้นที่ทำงานปัจจุบัน",
+  "workspace.other": "พื้นที่ทำงานอื่น",
   "workspace.switch": "สลับพื้นที่ทำงาน",
   "workspace.choose": "เลือกพื้นที่ทำงาน",
   "workspace.chooseLead": "เลือกพื้นที่ทำงานที่ต้องการใช้ในแท็บนี้",

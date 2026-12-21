@@ -264,24 +264,58 @@
   outline-offset: 3px;
 }
 .workspace-profile,
-.workspace-profile-current {
+.workspace-profile-current,
+.workspace-profile-destinations,
+.workspace-profile-actions {
   display: grid;
 }
+/* On short screens the popover can extend over the bottom navigation. */
+.shell-topbar:has(.workspace-profile) {
+  z-index: 26;
+}
 .workspace-profile {
-  gap: 12px;
+  inset-inline-end: 24px;
+  width: min(300px, calc(100% - 48px));
+  max-height: min(32rem, calc(100dvh - var(--shell-topbar-height, 56px) - 16px - env(safe-area-inset-bottom, 0px)));
+  gap: 8px;
+  padding: 12px;
+  overscroll-behavior: contain;
+  scroll-padding-block: 8px;
 }
 .workspace-profile-current {
   gap: 3px;
-  padding-bottom: 12px;
+  padding: 0 8px 8px;
   border-bottom: 1px solid var(--border);
 }
-.workspace-profile-current span {
+.workspace-profile-current span,
+.workspace-profile-destinations > span {
   font-size: 12px;
+}
+.workspace-profile-destinations {
+  gap: 4px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--border);
+}
+.workspace-profile-destinations > span {
+  padding-inline: 8px;
+}
+.workspace-profile-destinations ul {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.workspace-profile .workspace-profile-destination {
+  justify-content: flex-start;
+  width: 100%;
+  padding-inline: 8px;
+  border-color: transparent;
+  text-align: start;
 }
 .workspace-profile a {
   display: flex;
   align-items: center;
   min-height: var(--target-min);
+  padding-inline: 8px;
   color: var(--primary);
 }
 .work-items-heading {
@@ -406,6 +440,10 @@
   }
   .shell-topbar-actions {
     gap: 6px;
+  }
+  .workspace-profile {
+    inset-inline-end: 16px;
+    width: min(300px, calc(100% - 32px));
   }
   .shell-main {
     padding-bottom: calc(112px + env(safe-area-inset-bottom));
