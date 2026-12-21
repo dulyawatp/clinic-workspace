@@ -139,9 +139,9 @@ class ManifestTests(unittest.TestCase):
             "PHA_MEDICATION_READER", "PHA_MEDICATION_CREATOR", "PHA_MEDICATION_WRITER",
             "PHA_MEDICATION_CLASS_READER", "PHA_DOSAGE_FORM_READER",
             "DOC_MEDICATION_READER", "DOC_ITEM_READER", "PHA_DISPENSING_LINK",
-            "DOC_OWN_MEDICATION_SUBMITTER", "PHA_PICK_LIST_LINK",
+            "DOC_OWN_MEDICATION_SUBMITTER", "PHA_PICK_LIST_LINK", "CAS_OWN_PAYMENT_PRINTER",
         })
-        self.assertEqual(len(catalog), 26)
+        self.assertEqual(len(catalog), 27)
         self.assertEqual(catalog["REC_PATIENT_CREATOR"], {
             "role": "Clinic Reception Patient Creator", "desk_access": 0,
             "permlevel": 0, "permissions": {"Patient": {"create": True}},
@@ -224,6 +224,47 @@ class ManifestTests(unittest.TestCase):
                 data = copy.deepcopy(self.manifest)
                 data["owner_assignment_catalog"][key][field] = value
                 self.reject(data)
+
+    def test_own_payment_printer_requires_one_exact_opt_in_grant(self):
+        key = "CAS_OWN_PAYMENT_PRINTER"
+        setting = "clinic_ui_owner_role_assignment_catalog"
+        expected = {
+            "role": "Clinic Cashier Own Payment Printer", "desk_access": 0,
+            "permlevel": 0, "if_owner": True,
+            "permissions": {"Payment Entry": {"read": True, "print": True}},
+        }
+        catalog = self.manifest["owner_assignment_catalog"]
+        self.assertEqual(catalog.get(key), expected)
+        self.assertEqual(list(catalog)[-2:], ["PHA_PICK_LIST_LINK", key])
+        self.assertNotIn(key, self.manifest["settings"][setting]["intended"]["keys"])
+        validate_manifest.validate(self.manifest)
+
+        rights = expected["permissions"]["Payment Entry"]
+        for field, value in (
+            ("role", "Clinic Cashier Payment Poster"),
+            ("desk_access", 1), ("desk_access", False),
+            ("permlevel", 1), ("permlevel", False),
+            ("if_owner", False), ("if_owner", 1),
+            ("additional_permissions", [
+                {"doctype": "Payment Entry", "permlevel": 0, "if_owner": False, "print": True},
+            ]),
+            ("permissions", {"Payment Entry": {"read": True}}),
+            ("permissions", {"Payment Entry": {"print": True}}),
+            ("permissions", {"Payment Entry": {**rights, "print": 1}}),
+            ("permissions", {"Payment Entry": rights, "Sales Invoice": {"print": True}}),
+            *(("permissions", {"Payment Entry": {**rights, right: True}})
+              for right in ("create", "write", "submit", "cancel", "export")),
+        ):
+            with self.subTest(field=field, value=value):
+                data = copy.deepcopy(self.manifest)
+                data["owner_assignment_catalog"][key][field] = value
+                self.reject(data)
+        data = copy.deepcopy(self.manifest)
+        del data["owner_assignment_catalog"][key]["if_owner"]
+        self.reject(data)
+        data = copy.deepcopy(self.manifest)
+        data["settings"][setting]["intended"]["keys"].append(key)
+        self.reject(data)
 
     def test_medication_catalog_entries_are_independent_single_right_grants(self):
         catalog = self.manifest["owner_assignment_catalog"]

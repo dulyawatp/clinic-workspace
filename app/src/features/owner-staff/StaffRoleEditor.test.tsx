@@ -487,6 +487,46 @@ it.each([
   }]);
 });
 
+it.each([
+  ["en", "Clinic Cashier Own Payment Printer", /grants Read and Print for Payment Entries the cashier created/, /Existing permissions from other roles still apply/],
+  ["th", "แคชเชียร์คลินิก: พิมพ์รายการรับชำระเงินของตนเอง", /ให้สิทธิ์แคชเชียร์ดูและพิมพ์รายการรับชำระเงิน \(Payment Entry\) ที่ตนเองสร้าง/, /สิทธิ์เดิมจากบทบาทอื่นยังคงมีผล/],
+] as const)("reviews only the opt-in own Payment Entry printer in %s", async (locale, label, scope, existingPermissions) => {
+  localStorage.setItem(LOCALE_KEY, locale);
+  const target = { ...staff[0]!, roles: ["CAS"] };
+  const printer = { key: "CAS_OWN_PAYMENT_PRINTER", role: "Clinic Cashier Own Payment Printer" };
+  const roles = ["Clinic Cashier", "Unrelated membership"];
+  options([paymentPoster, printer].map((entry) => ({ ...entry, label: entry.role })), undefined, roles);
+  const writes: unknown[] = [];
+  server.use(http.post(`${api}.confirm_role_assignment`, async ({ request }) => {
+    writes.push(await request.json());
+    return HttpResponse.json({ message: {
+      userId: target.userId, afterRoles: [...roles, printer.role], added: [printer.role], removed: [], profilePreserved: true,
+    } });
+  }));
+  mount("enabled", [target]);
+  await find("owner-staff-list");
+  openTarget();
+  const box = await screen.findByRole("checkbox", { name: label });
+  expect(box).toHaveAccessibleDescription(scope);
+  expect(box).toHaveAccessibleDescription(existingPermissions);
+  expect(box).not.toBeChecked();
+  expect(get("owner-staff-role-review")).toBeDisabled();
+  fireEvent.click(box);
+  expect(screen.getByRole("checkbox", { name: paymentPoster.role })).not.toBeChecked();
+  fireEvent.click(get("owner-staff-role-review"));
+  const delta = within(get("owner-staff-role-delta"));
+  expect(delta.getAllByRole("listitem").map((item) => item.textContent)).toEqual([printer.role]);
+  const disclosure = delta.getByText(scope);
+  expect(disclosure).toBeVisible();
+  expect(disclosure).toHaveTextContent(existingPermissions);
+  expect(writes).toEqual([]);
+  fireEvent.click(get("owner-staff-role-save"));
+  expect(await find("owner-staff-role-result")).toBeVisible();
+  expect(writes).toEqual([{
+    userId: target.userId, version: "v1", reviewId: "opaque-1", additions: [printer.key],
+  }]);
+});
+
 it("clears a proposed delta when switching to a different target", async () => {
   options();
   mount("enabled");

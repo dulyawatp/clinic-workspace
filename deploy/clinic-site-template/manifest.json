@@ -231,6 +231,13 @@
       "additional_permissions": [
         {"doctype": "Pick List", "permlevel": 2, "if_owner": false, "read": true, "write": true}
       ]
+    },
+    "CAS_OWN_PAYMENT_PRINTER": {
+      "role": "Clinic Cashier Own Payment Printer",
+      "desk_access": 0,
+      "permlevel": 0,
+      "if_owner": true,
+      "permissions": {"Payment Entry": {"read": true, "print": true}}
     }
   },
   "selectors": {

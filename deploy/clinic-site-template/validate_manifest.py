@@ -143,6 +143,11 @@ EXPECTED = {
                  "read": True, "write": True},
             ],
         },
+        "CAS_OWN_PAYMENT_PRINTER": {
+            "role": "Clinic Cashier Own Payment Printer", "desk_access": 0,
+            "permlevel": 0, "if_owner": True,
+            "permissions": {"Payment Entry": {"read": True, "print": True}},
+        },
     },
     "selectors": {
         name: {"type": doctype, "source": "operator_supplied", "required": True}

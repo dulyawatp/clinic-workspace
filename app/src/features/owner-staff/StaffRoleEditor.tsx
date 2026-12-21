@@ -17,12 +17,13 @@ type Failure = Exclude<RoleAssignmentResult["kind"], "saved" | "uncertain"> | "u
 
 // Recognize stable assignment keys, never infer grants from workspace names.
 // Native role membership always comes from the server-selected catalog.
+const ownPaymentPrinterKey = "CAS_OWN_PAYMENT_PRINTER";
 const knownKeys = new Set([
   "REC", "DOC", "PHA", "CAS", "MGR", "ADM",
   "PHA_BATCH_CREATOR", "PHA_BATCH_READER", "PHA_PURCHASING", "PHA_PAYMENT_METHOD_SELECTOR",
   "PHA_ACCOUNT_READER",
   "CAS_CUSTOMER_SELECTOR", "CAS_ITEM_READER", "CAS_ACCOUNT_SELECTOR",
-  "CAS_INVOICE_POSTER", "CAS_PAYMENT_POSTER",
+  "CAS_INVOICE_POSTER", "CAS_PAYMENT_POSTER", ownPaymentPrinterKey,
   "PHA_ITEM_CREATOR", "PHA_ITEM_PRICE_CREATOR", "PHA_PRICE_LIST_READER",
   "PHA_MEDICATION_READER", "PHA_MEDICATION_CREATOR", "PHA_MEDICATION_WRITER",
   "PHA_MEDICATION_CLASS_READER", "PHA_DOSAGE_FORM_READER", "PHA_DISPENSING_LINK",
@@ -30,6 +31,7 @@ const knownKeys = new Set([
   "CLINICAL_MASTER_MAINTAINER", "REC_PATIENT_READER", "REC_PATIENT_CREATOR",
 ]);
 const choiceScope = new Map([
+  [ownPaymentPrinterKey, "ownerStaff.ownPaymentPrinterScope"],
   ["PHA_DISPENSING_LINK", "ownerStaff.dispensingLinkScope"],
   ["PHA_PICK_LIST_LINK", "ownerStaff.pickListLinkScope"],
   ["DOC_OWN_MEDICATION_SUBMITTER", "ownerStaff.ownMedicationSubmitterScope"],
@@ -131,6 +133,9 @@ function RoleAssignment({
                 <div className="owner-staff-choice-grid">
                   {choices.map(({ key, added }) => {
                     const scope = choiceScope.get(key);
+                    const label = key === ownPaymentPrinterKey
+                      ? t("ownerStaff.ownPaymentPrinterLabel")
+                      : added.map(({ label }) => label).join(", ");
                     const labelId = scope ? `${id}-${key}-label` : undefined;
                     const scopeId = scope ? `${id}-${key}-scope` : undefined;
                     return (
@@ -148,7 +153,7 @@ function RoleAssignment({
                           }}
                         />
                         <span>
-                          <bdi id={labelId}>{added.map(({ label }) => label).join(", ")}</bdi>
+                          <bdi id={labelId}>{label}</bdi>
                           {scope && (
                             <span className="owner-staff-choice-scope" id={scopeId}>{t(scope)}</span>
                           )}

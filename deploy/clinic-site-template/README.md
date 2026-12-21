@@ -607,6 +607,31 @@ This adds no Patient, Medication Request or invoice access. Verify field
 visibility for eligible and unrelated users before enabling preparation.
 Picking is not handover: only the Delivery Note should issue stock.
 
+**Optional Cashier receipt printing (27-key release)**
+
+Keep the existing `Clinic Cashier Payment Poster` grants unchanged. After
+backup, run `reconcile_own_payment_printer(frappe)` from
+`provision_pharmacy_payment_selector.py` in a dedicated setup transaction.
+For `pending`, repeat with `apply=True`. Before committing `ready`, compare
+the complete Payment Entry permission set against the baseline: the only
+addition must be one level-zero `if_owner=1` Read and Print row for
+`Clinic Cashier Own Payment Printer` (Desk off, no assignments). Roll back
+on mismatch and recheck in a fresh session after commit. Native validation
+requires a basic right alongside Print. The existing poster already has Read.
+
+Extend the 26-key catalog and matching marker with `CAS_OWN_PAYMENT_PRINTER`.
+Do not add it to workspace mappings or grant it by default. Use Owner review
+for a selected Cashier who already has Payment Poster. Verify that the
+Cashier can print their own submitted patient receipt but cannot use this
+grant to print another user's entry. Verify GL and Payment Ledger rights
+are unchanged. No other Payment Entry rights are added.
+
+Ownership is not a filter on payment type or status. Native permissions
+are additive: other roles or shares may independently allow printing.
+The Clinic receipt endpoint checks native non-share Read and Print and
+validates the submitted Customer Receive; this is not a restriction on
+other native interfaces. Do not certify the workflow from role rows alone.
+
 The site setting and private
 read-only release marker must contain the same complete definitions, never
 just role names. Unknown rights, inaccessible metadata or grant drift in
@@ -643,6 +668,7 @@ DocPerms. The catalog does not authorize any site write by itself.
 | `CAS_ACCOUNT_SELECTOR` | `Clinic Cashier Account Selector` | Optional, Desk off, unconditional Account Select only at level 0. |
 | `CAS_INVOICE_POSTER` | `Clinic Cashier Invoice Poster` | Optional, Desk off, Sales Invoice Read/Create/Write/Submit only at level 0. |
 | `CAS_PAYMENT_POSTER` | `Clinic Cashier Payment Poster` | Optional, Desk off, Payment Entry Read/Create/Write/Submit only at level 0. |
+| `CAS_OWN_PAYMENT_PRINTER` | `Clinic Cashier Own Payment Printer` | Optional, Desk off, owner-only Payment Entry Read/Print at level 0. |
 | `PHA_ITEM_CREATOR` | `Clinic Pharmacy Item Creator` | Item Create |
 | `PHA_ITEM_PRICE_CREATOR` | `Clinic Pharmacy Item Price Creator` | Item Price Create |
 | `PHA_PRICE_LIST_READER` | `Clinic Pharmacy Price List Reader` | Price List Read |

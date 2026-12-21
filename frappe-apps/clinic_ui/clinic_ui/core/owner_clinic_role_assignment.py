@@ -9,7 +9,7 @@ from clinic_ui.core.patient_registration_roles import (
 )
 from clinic_ui.core.policy import (
     CASHIER_ACCOUNT_SELECTOR_ROLE, CASHIER_CUSTOMER_SELECTOR_ROLE, CASHIER_INVOICE_POSTER_ROLE,
-    CASHIER_ITEM_READER_ROLE, CASHIER_PAYMENT_POSTER_ROLE,
+    CASHIER_ITEM_READER_ROLE, CASHIER_OWN_PAYMENT_PRINTER_ROLE, CASHIER_PAYMENT_POSTER_ROLE,
     DOCTOR_ITEM_READER_ROLE, DOCTOR_MEDICATION_READER_ROLE, DOCTOR_OWN_MEDICATION_SUBMITTER_ROLE,
     PHARMACY_ACCOUNT_READER_ROLE,
     PHARMACY_BATCH_CREATOR_ROLE, PHARMACY_BATCH_READER_ROLE, PHARMACY_PURCHASING_ROLE,
@@ -23,6 +23,7 @@ from clinic_ui.core.policy import (
 DISPENSING_LINK_KEY = "PHA_DISPENSING_LINK"
 OWN_MEDICATION_SUBMITTER_KEY = "DOC_OWN_MEDICATION_SUBMITTER"
 PICK_LIST_LINK_KEY = "PHA_PICK_LIST_LINK"
+OWN_PAYMENT_PRINTER_KEY = "CAS_OWN_PAYMENT_PRINTER"
 
 # Native grants and exact effective rights reviewed in the site template.
 # Standard workspace roles lack an approved exact effect boundary here and
@@ -212,6 +213,13 @@ REVIEWED_CATALOG = {
             "read": True, "write": True,
         }],
     },
+    OWN_PAYMENT_PRINTER_KEY: {
+        "role": CASHIER_OWN_PAYMENT_PRINTER_ROLE,
+        "desk_access": 0,
+        "permlevel": 0,
+        "if_owner": True,
+        "permissions": {"Payment Entry": {"read", "print"}},
+    },
 }
 _OWNER_SCOPED_ROLES = frozenset(
     definition["role"] for definition in REVIEWED_CATALOG.values()
@@ -263,15 +271,18 @@ DISPENSING_RELEASE_KEYS = MEDICATION_RELEASE_KEYS | {DISPENSING_LINK_KEY}
 OWN_MEDICATION_SUBMITTER_RELEASE_KEYS = DISPENSING_RELEASE_KEYS | {OWN_MEDICATION_SUBMITTER_KEY}
 PHARMACY_PICK_LIST_LINK_SUPPLEMENT_KEYS = PHARMACY_DISPENSING_SUPPLEMENT_KEYS | {PICK_LIST_LINK_KEY}
 PICK_LIST_LINK_RELEASE_KEYS = OWN_MEDICATION_SUBMITTER_RELEASE_KEYS | {PICK_LIST_LINK_KEY}
+CASHIER_OWN_PAYMENT_PRINTER_SUPPLEMENT_KEYS = CASHIER_POSTING_SUPPLEMENT_KEYS | {OWN_PAYMENT_PRINTER_KEY}
+OWN_PAYMENT_PRINTER_RELEASE_KEYS = PICK_LIST_LINK_RELEASE_KEYS | {OWN_PAYMENT_PRINTER_KEY}
 CASHIER_SUPPLEMENT_KEY_SETS = (
     CASHIER_SELECTOR_SUPPLEMENT_KEYS, CASHIER_ITEM_READER_SUPPLEMENT_KEYS, CASHIER_ACCOUNT_SELECTOR_SUPPLEMENT_KEYS,
-    CASHIER_POSTING_SUPPLEMENT_KEYS,
+    CASHIER_POSTING_SUPPLEMENT_KEYS, CASHIER_OWN_PAYMENT_PRINTER_SUPPLEMENT_KEYS,
 )
 PHARMACY_RELEASE_KEY_SETS = (
     PHARMACY_RELEASE_KEYS, PHARMACY_READER_RELEASE_KEYS, PHARMACY_SELECTOR_RELEASE_KEYS,
     PHARMACY_ACCOUNT_READER_RELEASE_KEYS, CASHIER_SELECTOR_RELEASE_KEYS, CASHIER_ITEM_READER_RELEASE_KEYS,
     CASHIER_ACCOUNT_SELECTOR_RELEASE_KEYS, CASHIER_POSTING_RELEASE_KEYS, MEDICATION_RELEASE_KEYS,
     DISPENSING_RELEASE_KEYS, OWN_MEDICATION_SUBMITTER_RELEASE_KEYS, PICK_LIST_LINK_RELEASE_KEYS,
+    OWN_PAYMENT_PRINTER_RELEASE_KEYS,
 )
 PHARMACY_SUPPLEMENT_KEY_SETS = (
     PHARMACY_SUPPLEMENT_KEYS, PHARMACY_READER_SUPPLEMENT_KEYS, PHARMACY_SELECTOR_SUPPLEMENT_KEYS,
@@ -283,7 +294,7 @@ RELEASE_KEY_SETS = (
 )
 _CLINIC_CASHIER = "Clinic Cashier"
 _CASHIER_SUPPLEMENT_NAMES = frozenset(
-    REVIEWED_CATALOG[key]["role"].casefold() for key in CASHIER_POSTING_SUPPLEMENT_KEYS
+    REVIEWED_CATALOG[key]["role"].casefold() for key in CASHIER_OWN_PAYMENT_PRINTER_SUPPLEMENT_KEYS
 )
 _CASHIER_TARGET_NAMES = _CASHIER_SUPPLEMENT_NAMES | {_CLINIC_CASHIER.casefold()}
 _HEALTHCARE_ADMINISTRATOR = "Healthcare Administrator"
@@ -420,11 +431,15 @@ def release_catalog_definition(
     include_payment_method_selector=False, include_account_reader=False,
     include_customer_selector=False, include_item_reader=False, include_account_selector=False,
     include_cashier_posting=False, include_medication_catalog=False, include_dispensing_link=False,
-    include_own_medication_submitter=False, include_pick_list_link=False,
+    include_own_medication_submitter=False, include_pick_list_link=False, include_own_payment_printer=False,
 ):
     """Exact JSON definitions for the keys verified for Owner assignment."""
+    if type(include_own_payment_printer) is not bool:
+        raise ValueError("Own Payment Printer release flag must be a boolean")
     if type(include_pick_list_link) is not bool:
         raise ValueError("Pick List Link release flag must be a boolean")
+    if include_own_payment_printer and not include_pick_list_link:
+        raise ValueError("Own Payment Printer release requires the Pick List Link release")
     if include_pick_list_link and not include_own_medication_submitter:
         raise ValueError("Pick List Link release requires the Own Medication Submitter release")
     if include_own_medication_submitter and not include_dispensing_link:
@@ -459,7 +474,7 @@ def release_catalog_definition(
             include_own_medication_submitter,
         )):
             raise ValueError("Pick List Link release dependencies must be boolean True")
-        keys = PICK_LIST_LINK_RELEASE_KEYS
+        keys = OWN_PAYMENT_PRINTER_RELEASE_KEYS if include_own_payment_printer else PICK_LIST_LINK_RELEASE_KEYS
     elif include_own_medication_submitter:
         keys = OWN_MEDICATION_SUBMITTER_RELEASE_KEYS
     elif include_dispensing_link:
@@ -515,6 +530,7 @@ def release_catalog_matches(catalog):
                 include_dispensing_link=DISPENSING_LINK_KEY in keys,
                 include_own_medication_submitter=OWN_MEDICATION_SUBMITTER_KEY in keys,
                 include_pick_list_link=PICK_LIST_LINK_KEY in keys,
+                include_own_payment_printer=OWN_PAYMENT_PRINTER_KEY in keys,
             ),
             sort_keys=True,
         )
@@ -608,7 +624,11 @@ def normalize_native_permission_row(role, row, rights):
         value = row.get(flag, 0)
         if value not in (0, 1, False, True) or (scoped and type(value) not in (int, bool)):
             return None
-        if value and flag in FORBIDDEN_RIGHTS:
+        if value and flag in FORBIDDEN_RIGHTS and not (
+            flag == "print" and role == CASHIER_OWN_PAYMENT_PRINTER_ROLE
+            and normalized["parent"] == "Payment Entry" and normalized["permlevel"] == 0
+            and normalized["if_owner"] == 1
+        ):
             return None
         if value and flag not in rights:
             return None
@@ -652,6 +672,8 @@ def assignment_allowed_keys(roles, catalog):
         role.casefold() in _CASHIER_TARGET_NAMES for role in roles
     ):
         role_names = set(roles)
+        if OWN_PAYMENT_PRINTER_KEY in keys and CASHIER_PAYMENT_POSTER_ROLE in role_names:
+            cashier_keys = cashier_keys | {OWN_PAYMENT_PRINTER_KEY}
         allowed_roles = {_CLINIC_CASHIER} | {REVIEWED_CATALOG[key]["role"] for key in cashier_keys}
         if (
             _CLINIC_CASHIER in role_names

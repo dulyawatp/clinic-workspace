@@ -902,6 +902,17 @@ class AssignmentGatewayTests(unittest.TestCase):
                     before, selected, include_account_selector=True, include_cashier_posting=True,
                 )
 
+    def test_cashier_print_review_adds_only_the_explicit_owner_grant(self):
+        self.assert_cashier_additions(
+            ["Clinic Cashier", "Clinic Cashier Customer Selector", "Clinic Cashier Item Reader",
+             "Clinic Cashier Account Selector", "Clinic Cashier Invoice Poster", "Clinic Cashier Payment Poster"],
+            {"CAS_OWN_PAYMENT_PRINTER": "Clinic Cashier Own Payment Printer"},
+            include_account_selector=True, include_cashier_posting=True,
+            include_medication_catalog=True, include_dispensing_link=True,
+            include_own_medication_submitter=True, include_pick_list_link=True,
+            include_own_payment_printer=True,
+        )
+
     def assert_cashier_additions(self, before, selected, **options):
         definitions = assignment.release_catalog_definition(
             include_creator=True, include_pharmacy=True, include_batch_reader=True,

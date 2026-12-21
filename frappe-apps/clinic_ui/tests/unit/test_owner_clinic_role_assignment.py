@@ -107,6 +107,9 @@ class OwnerClinicRoleAssignmentTest(unittest.TestCase):
     def test_manifest_catalog_matches_gateway_site_setting_contract(self):
         manifest = json.loads(Path("deploy/clinic-site-template/manifest.json").read_text())
         self.assertEqual(manifest["owner_assignment_catalog"], assignment.site_catalog_definition())
+        self.assertEqual(manifest["owner_assignment_catalog"], assignment.release_catalog_definition(
+            **self._PICK_LIST_FLAGS, include_own_payment_printer=True,
+        ))
         dispensing_release = {
             key: manifest["owner_assignment_catalog"][key]
             for key in assignment.DISPENSING_RELEASE_KEYS
@@ -234,6 +237,110 @@ class OwnerClinicRoleAssignmentTest(unittest.TestCase):
         view = policy.SessionView("session", "pharmacy@example.test", "Pharmacy", True, (role,))
         self.assertIsNone(policy.resolve_role(view, {"PHA": (role,)}))
 
+    _PICK_LIST_FLAGS = {
+        "include_creator": True, "include_pharmacy": True, "include_batch_reader": True,
+        "include_payment_method_selector": True, "include_account_reader": True,
+        "include_customer_selector": True, "include_item_reader": True,
+        "include_account_selector": True, "include_cashier_posting": True,
+        "include_medication_catalog": True, "include_dispensing_link": True,
+        "include_own_medication_submitter": True, "include_pick_list_link": True,
+    }
+    _PRINTER_KEY = "CAS_OWN_PAYMENT_PRINTER"
+    _PRINTER_ROLE = "Clinic Cashier Own Payment Printer"
+
+    def test_own_payment_printer_release_adds_exact_trailing_grant(self):
+        prior = assignment.release_catalog_definition(**self._PICK_LIST_FLAGS)
+        catalog = assignment.release_catalog_definition(
+            **self._PICK_LIST_FLAGS, include_own_payment_printer=True,
+        )
+        key = self._PRINTER_KEY
+        expected = {
+            "role": self._PRINTER_ROLE, "desk_access": 0, "permlevel": 0, "if_owner": True,
+            "permissions": {"Payment Entry": {"read": True, "print": True}},
+        }
+        self.assertEqual(len(prior), 26)
+        self.assertEqual(list(catalog), [*prior, key])
+        self.assertEqual(catalog, prior | {key: expected})
+        self.assertTrue(assignment.release_catalog_matches(catalog))
+        self.assertTrue(assignment.release_catalog_matches(prior))
+        for drift in (
+            dict(expected, desk_access=1), dict(expected, permlevel=1),
+            dict(expected, if_owner=False), dict(expected, if_owner=1),
+            dict(expected, permissions={"Payment Entry": {"read": True, "print": 1}}),
+            dict(expected, permissions={"Payment Entry": {"read": True, "print": True, "email": True}}),
+        ):
+            with self.subTest(drift=drift):
+                self.assertFalse(assignment.release_catalog_matches(catalog | {key: drift}))
+
+    def test_own_payment_printer_release_requires_pick_list_opt_in_and_boolean_flag(self):
+        for value in (False, 1, 0, "true", None):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                assignment.release_catalog_definition(
+                    **(self._PICK_LIST_FLAGS | {"include_pick_list_link": value}),
+                    include_own_payment_printer=True,
+                )
+        for value in (1, 0, "true", None):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                assignment.release_catalog_definition(
+                    **self._PICK_LIST_FLAGS, include_own_payment_printer=value,
+                )
+
+    def test_own_payment_printer_native_effect_refuses_drifted_rows(self):
+        role = self._PRINTER_ROLE
+        rights = set(assignment.KNOWN_PERMISSION_FLAGS)
+        row = dict(self._native_target_row(role, "Payment Entry", ("read", "print")), if_owner=1)
+
+        def matches(*rows):
+            normalized = [
+                assignment.normalize_native_permission_row(role, value, rights) for value in rows
+            ]
+            return None not in normalized and assignment.reviewed_native_permissions_match(
+                self._PRINTER_KEY, normalized,
+            )
+
+        self.assertTrue(matches(row))
+        self.assertFalse(matches(row, row))
+        for drift in (
+            dict(row, parent="Sales Invoice"), dict(row, if_owner=0), dict(row, permlevel=2),
+            dict(row, read=0), dict(row, print=0), dict(row, print=1.0), dict(row, write=1),
+            dict(row, email=1), dict(row, share=1), dict(row, mask=1),
+        ):
+            with self.subTest(drift=drift):
+                self.assertFalse(matches(drift))
+        ordinary_role = "Clinic Cashier Payment Poster"
+        self.assertIsNone(assignment.normalize_native_permission_row(
+            ordinary_role, dict(row, role=ordinary_role), rights,
+        ))
+
+    def test_own_payment_printer_only_offered_to_cashier_with_existing_poster(self):
+        prior = assignment.release_catalog_definition(**self._PICK_LIST_FLAGS)
+        catalog = assignment.release_catalog_definition(
+            **self._PICK_LIST_FLAGS, include_own_payment_printer=True,
+        )
+        cashier = "Clinic Cashier"
+        poster = "Clinic Cashier Payment Poster"
+        printer = self._PRINTER_ROLE
+        key = self._PRINTER_KEY
+        eligible = assignment.assignment_allowed_keys
+        prior_cashier_keys = eligible((cashier, poster), prior)
+        self.assertEqual(eligible((cashier, poster), catalog), prior_cashier_keys | {key})
+        self.assertEqual(eligible((cashier, poster, printer), catalog), prior_cashier_keys | {key})
+        self.assertEqual(eligible((cashier,), catalog), eligible((cashier,), prior))
+        self.assertIn("CAS_PAYMENT_POSTER", eligible((cashier,), catalog))
+        for roles in ((cashier, printer), (poster,), (printer,), (cashier, poster.lower()),
+                      (cashier, poster, "Stock Manager"), ("Stock Manager", printer)):
+            with self.subTest(roles=roles):
+                self.assertEqual(eligible(roles, catalog), frozenset())
+        for roles in (("Stock Manager",), ("Physician",), ("Healthcare Administrator",)):
+            with self.subTest(roles=roles):
+                self.assertEqual(eligible(roles, catalog), eligible(roles, prior))
+
+    def test_own_payment_printer_cannot_establish_workspace_access(self):
+        role = self._PRINTER_ROLE
+        self.assertTrue(policy.is_supplemental_only_role(role))
+        view = policy.SessionView("session", "cashier@example.test", "Cashier", True, (role,))
+        self.assertIsNone(policy.resolve_role(view, {"CAS": (role,)}))
+
     def test_full_catalog_is_preserved_but_only_two_assignment_keys_are_verified(self):
         expected = {
             "CLINICAL_MASTER_MAINTAINER",
@@ -311,6 +418,7 @@ class OwnerClinicRoleAssignmentTest(unittest.TestCase):
             assignment.MEDICATION_RELEASE_KEYS | {"PHA_DISPENSING_LINK"},
             assignment.DISPENSING_RELEASE_KEYS | {"DOC_OWN_MEDICATION_SUBMITTER"},
             assignment.OWN_MEDICATION_SUBMITTER_RELEASE_KEYS | {"PHA_PICK_LIST_LINK"},
+            assignment.PICK_LIST_LINK_RELEASE_KEYS | {"CAS_OWN_PAYMENT_PRINTER"},
         ))
         with self.assertRaises(ValueError):
             assignment.release_catalog_definition(include_pharmacy=True)
@@ -637,7 +745,9 @@ class OwnerClinicRoleAssignmentTest(unittest.TestCase):
                          ({"CAS_CUSTOMER_SELECTOR"}, {"CAS_CUSTOMER_SELECTOR", key},
                           {"CAS_CUSTOMER_SELECTOR", key, "CAS_ACCOUNT_SELECTOR"},
                           {"CAS_CUSTOMER_SELECTOR", key, "CAS_ACCOUNT_SELECTOR",
-                           "CAS_INVOICE_POSTER", "CAS_PAYMENT_POSTER"}))
+                           "CAS_INVOICE_POSTER", "CAS_PAYMENT_POSTER"},
+                          {"CAS_CUSTOMER_SELECTOR", key, "CAS_ACCOUNT_SELECTOR",
+                           "CAS_INVOICE_POSTER", "CAS_PAYMENT_POSTER", self._PRINTER_KEY}))
         self.assertTrue(assignment.release_catalog_matches(catalog))
         self.assertTrue(assignment.release_catalog_matches(prior))
         for other in prior:

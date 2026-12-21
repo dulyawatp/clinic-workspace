@@ -1088,6 +1088,8 @@
   "ownerStaff.dispensingLinkScope": "Lets staff view and edit prescription links on any Delivery Note they can already access.",
   "ownerStaff.pickListLinkScope": "Lets staff view and edit prescription links on every Pick List they can already access. This role does not grant general access to view prescriptions.",
   "ownerStaff.ownMedicationSubmitterScope": "Physicians can submit their own Medication Requests and edit permitted fields after submission. This applies to all requests they own, not just those released to Pharmacy.",
+  "ownerStaff.ownPaymentPrinterLabel": "Clinic Cashier Own Payment Printer",
+  "ownerStaff.ownPaymentPrinterScope": "This role grants Read and Print for Payment Entries the cashier created. Existing permissions from other roles still apply.",
   "ownerStaff.roleChoices": "Roles you can add",
   "ownerStaff.noRoleChoices": "There are no additional approved roles for this account.",
   "ownerStaff.reviewAdditions": "Review additions",

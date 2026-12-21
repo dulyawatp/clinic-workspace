@@ -11,6 +11,7 @@ CUSTOMER_SELECTOR_ROLE = "Clinic Cashier Customer Selector"
 ITEM_READER_ROLE = "Clinic Cashier Item Reader"
 INVOICE_POSTER_ROLE = "Clinic Cashier Invoice Poster"
 PAYMENT_POSTER_ROLE = "Clinic Cashier Payment Poster"
+OWN_PAYMENT_PRINTER_ROLE = "Clinic Cashier Own Payment Printer"
 DISPENSING_LINK_ROLE = "Clinic Pharmacy Dispensing Link"
 DISPENSING_DOCTYPE = "Delivery Note"
 PICK_LIST_LINK_ROLE = "Clinic Pharmacy Pick List Link"
@@ -391,3 +392,69 @@ def reconcile_own_medication_submitter(frappe, *, apply=False):
         frappe, MEDICATION_REQUEST_DOCTYPE, OWN_MEDICATION_SUBMITTER_ROLE,
         _MEDICATION_REQUEST_BASELINE, _OWN_MEDICATION_SUBMITTER_GRANTS, apply=apply,
     )
+
+
+def reconcile_own_payment_printer(frappe, *, apply=False):
+    """Dry-run or add the own Payment Entry print grant in a dedicated transaction."""
+    if type(apply) is not bool:
+        raise ValueError("apply must be a boolean")
+    doctype, role = "Payment Entry", OWN_PAYMENT_PRINTER_ROLE
+    poster = (PAYMENT_POSTER_ROLE, 0, 0, tuple(sorted(POSTING_RIGHTS)))
+    grant = (role, 0, 1, ("print", "read"))
+    rights = _rights(frappe, doctype)
+    if "print" not in rights:
+        raise ValueError(f"{doctype} print permission flag is unavailable")
+
+    def rows(table):
+        return sorted(
+            frappe.get_all(table, filters={"parent": doctype}, fields=["*"]),
+            key=lambda row: row.get("name") or "",
+        )
+
+    def state():
+        stock, overlay = rows("DocPerm"), rows("Custom DocPerm")
+        effective = _effective(frappe, doctype, rights, check_flags=True)
+        if not _ready(frappe, doctype, poster, rights, effective):
+            raise ValueError(f"Existing exact {PAYMENT_POSTER_ROLE} grant is required")
+        ready = _ready(frappe, doctype, grant, rights, effective)
+        stock_signatures = _checked_signatures(stock, rights, doctype)
+        overlay_signatures = _checked_signatures(overlay, rights, doctype)
+        for signatures in (stock_signatures, overlay_signatures):
+            if len({row[:3] for row in signatures}) != len(signatures):
+                raise ValueError(f"Duplicate {doctype} permission rows")
+        if effective != Counter(overlay_signatures):
+            raise ValueError(f"Effective {doctype} permissions differ from the custom rows")
+        return ready, stock, [row for row in overlay if row.get("role") != role]
+
+    ready, stock, others = state()
+    if ready:
+        return {"status": "ready"}
+    if not apply:
+        return {"status": "pending"}
+    if not frappe.has_permission("Custom DocPerm", "create"):
+        raise ValueError("Native Custom DocPerm Create is required")
+
+    def clear_cache():
+        frappe.clear_cache(doctype=doctype)
+
+    frappe.db.after_rollback.add(clear_cache)
+    try:
+        frappe.get_doc({"doctype": "Role", "role_name": role, **ROLE_METADATA}).insert()
+        frappe.get_doc({
+            "doctype": "Custom DocPerm", "parent": doctype, "role": role,
+            "permlevel": 0, "if_owner": 1,
+            **{right: int(right in grant[3]) for right in rights},
+        }).insert()
+        frappe.get_attr("frappe.core.doctype.doctype.doctype.validate_permissions")(
+            frappe.get_attr("frappe.model.meta.Meta")(doctype)
+        )
+        ready, stock_after, others_after = state()
+        if not ready or stock_after != stock or others_after != others:
+            raise ValueError(f"Effective {doctype} permissions changed unexpectedly")
+        if frappe.get_all("Has Role", filters={"role": role}, fields=["name"]):
+            raise ValueError(f"Unexpected assignments for {role} during installation")
+        frappe.db.after_commit.add(clear_cache)
+    except Exception:
+        frappe.db.rollback()
+        raise
+    return {"status": "ready"}

@@ -611,3 +611,206 @@ class MedicationCatalogTests(unittest.TestCase):
             "parentfield": "roles"})
         with self.assertRaises(ValueError):
             self.reconcile(frappe, medication_catalog_key="PHA_ITEM_CREATOR", apply=True)
+
+
+class OwnPaymentPrinterTests(unittest.TestCase):
+    doctype = "Payment Entry"
+    poster = "Clinic Cashier Payment Poster"
+    printer = "Clinic Cashier Own Payment Printer"
+
+    def setUp(self):
+        self.frappe = FakeFrappe()
+        self.frappe.rows["DocPerm"].append({
+            "name": "stock", "parent": self.doctype, "role": "Stock Role", "permlevel": 0,
+            "if_owner": 0, "read": 1,
+        })
+        self.frappe.rows["Custom DocPerm"].append({
+            "name": "existing", "parent": self.doctype, "role": "Accounts User", "permlevel": 0,
+            "if_owner": 0, "read": 1, "mask": 1,
+        })
+        for meta in self.frappe.meta.values():
+            meta.fields.append({"fieldname": "print", "fieldtype": "Check"})
+        namespace = {}
+        exec(compile(SCRIPT.read_text(), str(SCRIPT), "exec"), namespace)
+        namespace["reconcile"](self.frappe, payment_poster=True, apply=True)
+        self.frappe.commit()
+        self.frappe.clears.clear()
+        del self.frappe.permissions.setup_custom_perms
+        self.reconcile = namespace.get("reconcile_own_payment_printer")
+        self.assertIsNotNone(self.reconcile, "Own Payment Entry printer provisioner not implemented")
+        self.frappe.has_permission = lambda doctype, right: (doctype, right) == ("Custom DocPerm", "create")
+        get_attr = self.frappe.get_attr
+        self.validate = lambda meta: None
+        self.frappe.get_attr = lambda path: (
+            self.validate if path == "frappe.core.doctype.doctype.doctype.validate_permissions"
+            else get_attr(path)
+        )
+
+    def test_dry_run_and_checked_apply_add_only_exact_printer_grant(self):
+        before = copy.deepcopy(self.frappe.rows)
+        self.assertEqual(self.reconcile(self.frappe), {"status": "pending"})
+        self.assertEqual(self.frappe.rows, before)
+        self.assertEqual(self.frappe.after_commit + self.frappe.after_rollback, [])
+        validated = []
+        self.validate = lambda meta: validated.append(meta.permissions)
+
+        self.assertEqual(self.reconcile(self.frappe, apply=True), {"status": "ready"})
+        self.assertEqual(self.frappe.rows["DocPerm"], before["DocPerm"])
+        self.assertEqual(self.frappe.rows["Custom DocPerm"][:-1], before["Custom DocPerm"])
+        self.assertEqual(self.frappe.rows["Custom DocPerm"][-1], {
+            "parent": self.doctype, "role": self.printer, "permlevel": 0, "if_owner": 1,
+            "read": 1, "print": 1, "create": 0, "write": 0, "submit": 0, "select": 0,
+            "delete": 0, "cancel": 0, "amend": 0, "export": 0, "mask": 0,
+        })
+        self.assertEqual(validated, [self.frappe.rows["Custom DocPerm"]])
+        self.assertEqual(self.frappe.rows["Role"][:-1], before["Role"])
+        self.assertEqual(self.frappe.rows["Role"][-1]["name"], self.printer)
+        self.assertEqual(self.frappe.rows["Role"][-1]["desk_access"], 0)
+        self.assertEqual(self.frappe.rows["Has Role"], before["Has Role"])
+        self.assertEqual(self.frappe.committed, before)
+        after = copy.deepcopy(self.frappe.rows)
+        self.assertEqual(self.reconcile(self.frappe), {"status": "ready"})
+        self.assertEqual(self.reconcile(self.frappe, apply=True), {"status": "ready"})
+        self.assertEqual(self.frappe.rows, after)
+
+    def test_refuses_missing_or_inexact_poster(self):
+        pristine = copy.deepcopy(self.frappe.rows)
+        for change in ("missing", "print", "duplicate", "desk_access"):
+            with self.subTest(change=change):
+                self.frappe.rows = copy.deepcopy(pristine)
+                grant = self.frappe.rows["Custom DocPerm"][-1]
+                if change == "missing":
+                    self.frappe.rows["Role"].pop()
+                    self.frappe.rows["Custom DocPerm"].pop()
+                elif change == "duplicate":
+                    self.frappe.rows["Custom DocPerm"].append(grant.copy())
+                elif change == "desk_access":
+                    self.frappe.rows["Role"][-1]["desk_access"] = 1
+                else:
+                    grant["print"] = 1
+                before = copy.deepcopy(self.frappe.rows)
+                with self.assertRaisesRegex(ValueError, self.poster):
+                    self.reconcile(self.frappe, apply=True)
+                self.assertEqual(self.frappe.rows, before)
+                self.assertEqual(self.frappe.after_commit + self.frappe.after_rollback, [])
+
+    def test_refuses_bad_flags_duplicate_overlay_and_non_boolean_apply(self):
+        pristine = copy.deepcopy(self.frappe.rows)
+        for change in ("bad flag", "duplicate", "bad apply"):
+            with self.subTest(change=change):
+                self.frappe.rows = copy.deepcopy(pristine)
+                if change == "bad flag":
+                    self.frappe.rows["Custom DocPerm"][0]["mask"] = True
+                elif change == "duplicate":
+                    self.frappe.rows["Custom DocPerm"].append(
+                        dict(self.frappe.rows["Custom DocPerm"][0], name="duplicate", write=1))
+                before = copy.deepcopy(self.frappe.rows)
+                with self.assertRaises(ValueError):
+                    self.reconcile(self.frappe, apply=1 if change == "bad apply" else True)
+                self.assertEqual(self.frappe.rows, before)
+                self.assertEqual(self.frappe.after_commit + self.frappe.after_rollback, [])
+
+    def test_refuses_conflicting_printer(self):
+        self.reconcile(self.frappe, apply=True)
+        pristine = copy.deepcopy(self.frappe.rows)
+        for change in ("duplicate", "foreign permission", "profile", "not owner", "export"):
+            with self.subTest(change=change):
+                self.frappe.rows = copy.deepcopy(pristine)
+                grant = self.frappe.rows["Custom DocPerm"][-1]
+                if change == "duplicate":
+                    self.frappe.rows["Custom DocPerm"].append(grant.copy())
+                elif change == "foreign permission":
+                    self.frappe.rows["Custom DocPerm"].append(dict(grant, parent="Sales Invoice"))
+                elif change == "profile":
+                    self.frappe.rows["Has Role"].append({
+                        "role": self.printer, "parenttype": "Role Profile", "parentfield": "roles",
+                    })
+                elif change == "not owner":
+                    grant["if_owner"] = 0
+                else:
+                    grant["export"] = 1
+                before = copy.deepcopy(self.frappe.rows)
+                with self.assertRaisesRegex(ValueError, self.printer):
+                    self.reconcile(self.frappe, apply=True)
+                self.assertEqual(self.frappe.rows, before)
+
+    def test_refuses_effective_drift_without_writes(self):
+        before = copy.deepcopy(self.frappe.rows)
+        get_attr = self.frappe.get_attr
+
+        def missing_first_permission(doctype):
+            meta = get_attr("frappe.model.meta.Meta")(doctype)
+            meta.permissions.pop(0)
+            return meta
+
+        self.frappe.get_attr = lambda path: (
+            missing_first_permission if path == "frappe.model.meta.Meta" else get_attr(path)
+        )
+        with self.assertRaisesRegex(ValueError, "Effective Payment Entry"):
+            self.reconcile(self.frappe, apply=True)
+        self.assertEqual(self.frappe.rows, before)
+        self.assertEqual(self.frappe.after_commit + self.frappe.after_rollback, [])
+
+    def test_refuses_apply_without_native_create(self):
+        before = copy.deepcopy(self.frappe.rows)
+        self.frappe.has_permission = lambda doctype, right: False
+        with self.assertRaisesRegex(ValueError, "Custom DocPerm Create"):
+            self.reconcile(self.frappe, apply=True)
+        self.assertEqual(self.frappe.rows, before)
+        self.assertEqual(self.frappe.after_commit + self.frappe.after_rollback, [])
+
+    def test_rolls_back_assignment_injected_during_validation(self):
+        before = copy.deepcopy(self.frappe.rows)
+        assignment = {
+            "role": self.printer, "parenttype": "User", "parentfield": "roles",
+            "parent": "cashier@example.test",
+        }
+        self.validate = lambda meta: self.frappe.rows["Has Role"].append(assignment)
+        with self.assertRaisesRegex(ValueError, self.printer):
+            self.reconcile(self.frappe, apply=True)
+        self.assertEqual(self.frappe.rows, before)
+        self.assertEqual(self.frappe.after_commit + self.frappe.after_rollback, [])
+        self.assertEqual(self.frappe.clears, [self.doctype])
+
+    def test_existing_printer_allows_direct_user_assignment(self):
+        self.reconcile(self.frappe, apply=True)
+        self.frappe.rows["Has Role"].append({
+            "role": self.printer, "parenttype": "User", "parentfield": "roles",
+            "parent": "cashier@example.test",
+        })
+        before = copy.deepcopy(self.frappe.rows)
+        self.assertEqual(self.reconcile(self.frappe), {"status": "ready"})
+        self.assertEqual(self.reconcile(self.frappe, apply=True), {"status": "ready"})
+        self.assertEqual(self.frappe.rows, before)
+
+    def test_rolls_back_insert_failure_or_native_validation_failure_and_drift(self):
+        before = copy.deepcopy(self.frappe.rows)
+        get_doc = self.frappe.get_doc
+
+        def refused_insert(row):
+            if row["doctype"] == "Custom DocPerm":
+                raise PermissionError("Native insert refused")
+            return get_doc(row)
+
+        def refused_validation(meta):
+            raise ValueError("Native validator refused")
+
+        for get_doc_fn, validator, error, message in (
+            (refused_insert, self.validate, PermissionError, "Native insert refused"),
+            (get_doc, refused_validation, ValueError, "Native validator refused"),
+            (get_doc, lambda meta: self.frappe.rows["Custom DocPerm"][0].update(name="changed"),
+             ValueError, "changed unexpectedly"),
+            (get_doc, lambda meta: self.frappe.rows["DocPerm"][-1].update(name="changed"),
+             ValueError, "changed unexpectedly"),
+            (get_doc, lambda meta: self.frappe.rows["Custom DocPerm"][-1].update(print=0),
+             ValueError, self.printer),
+        ):
+            with self.subTest(message=message):
+                self.frappe.clears.clear()
+                self.frappe.get_doc = get_doc_fn
+                self.validate = validator
+                with self.assertRaisesRegex(error, message):
+                    self.reconcile(self.frappe, apply=True)
+                self.assertEqual(self.frappe.rows, before)
+                self.assertEqual(self.frappe.after_commit + self.frappe.after_rollback, [])
+                self.assertEqual(self.frappe.clears, [self.doctype])
