@@ -2,7 +2,7 @@ import { useEffect, useId, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Button, Card } from "../../design/components";
 import {
-  AUTHORIZED_ORDER_PAGE_SIZE, readAuthorizedOrders, reviewAuthorizedOrder, type AuthorizedOrderRow,
+  AUTHORIZED_ORDER_PAGE_SIZE, readAuthorizedOrders, reviewAuthorizedOrder, reviewPreparation, type AuthorizedOrderRow,
 } from "../../transport/native/authorizedOrders";
 import { captureClinicRequestContext } from "../../transport/native/frappe";
 import { StatePanel } from "../../ui/StatePanel";
@@ -11,6 +11,7 @@ type Loading = { state: "loading" };
 type PageView = { offset: number } & (Loading | Awaited<ReturnType<typeof readAuthorizedOrders>>);
 type DetailView = { row: AuthorizedOrderRow } & (Loading | Awaited<ReturnType<typeof reviewAuthorizedOrder>>);
 type Order = Extract<DetailView, { state: "ready" }>["order"];
+type PreparationView = Loading | Awaited<ReturnType<typeof reviewPreparation>>;
 
 const isTabHidden = () => document.visibilityState === "hidden";
 
@@ -18,8 +19,10 @@ export function NativeAuthorizedOrders() {
   const { t } = useTranslation();
   const [view, setView] = useState<PageView | null>(null);
   const [detail, setDetail] = useState<DetailView | null>(null);
+  const [preparation, setPreparation] = useState<PreparationView | null>(null);
   const pageRequest = useRef<AbortController | null>(null);
   const detailRequest = useRef<AbortController | null>(null);
+  const preparationRequest = useRef<AbortController | null>(null);
   const detailTrigger = useRef<HTMLButtonElement | null>(null);
   const detailHeading = useRef<HTMLHeadingElement>(null);
   const detailId = useId();
@@ -31,6 +34,8 @@ export function NativeAuthorizedOrders() {
       pageRequest.current = null;
       detailRequest.current?.abort();
       detailRequest.current = null;
+      preparationRequest.current?.abort();
+      preparationRequest.current = null;
       detailTrigger.current = null;
     };
     const onVisibilityChange = () => {
@@ -38,6 +43,7 @@ export function NativeAuthorizedOrders() {
       cancel();
       setView(null);
       setDetail(null);
+      setPreparation(null);
     };
     document.addEventListener("visibilitychange", onVisibilityChange);
     return () => {
@@ -53,6 +59,9 @@ export function NativeAuthorizedOrders() {
   function closeReview(restoreFocus: boolean) {
     detailRequest.current?.abort();
     detailRequest.current = null;
+    preparationRequest.current?.abort();
+    preparationRequest.current = null;
+    setPreparation(null);
     setDetail(null);
     if (restoreFocus) detailTrigger.current?.focus();
     detailTrigger.current = null;
@@ -73,7 +82,7 @@ export function NativeAuthorizedOrders() {
 
   async function review(row: AuthorizedOrderRow, trigger: HTMLButtonElement) {
     if (pageRequest.current || isTabHidden() || selectedRequest === row.request) return;
-    detailRequest.current?.abort();
+    closeReview(false);
     const controller = new AbortController();
     const isCurrent = captureClinicRequestContext();
     detailRequest.current = controller;
@@ -83,6 +92,18 @@ export function NativeAuthorizedOrders() {
     if (detailRequest.current !== controller) return;
     detailRequest.current = null;
     setDetail(isCurrent() && !isTabHidden() ? { ...result, row } : null);
+  }
+
+  async function checkPreparation() {
+    if (detail?.state !== "ready" || preparationRequest.current || isTabHidden()) return;
+    const controller = new AbortController();
+    const isCurrent = captureClinicRequestContext();
+    preparationRequest.current = controller;
+    setPreparation({ state: "loading" });
+    const result = await reviewPreparation(detail.order, controller.signal);
+    if (preparationRequest.current !== controller) return;
+    preparationRequest.current = null;
+    setPreparation(isCurrent() && !isTabHidden() ? result : null);
   }
 
   const page = view?.state === "ready" ? view.page : null;
@@ -153,12 +174,48 @@ export function NativeAuthorizedOrders() {
             <Button onClick={() => closeReview(true)}>{t("authorizedOrders.close")}</Button>
           </div>
           {detail.state === "loading" ? <StatePanel kind="loading" title={t("common.loading")} /> :
-            detail.state === "ready" ? <OrderFacts order={detail.order} /> :
+            detail.state === "ready" ? <>
+              <OrderFacts order={detail.order} />
+              <div>
+                <Button variant="secondary" aria-disabled={preparation?.state === "loading"}
+                  onClick={() => void checkPreparation()}>{t("authorizedOrders.preparation.check")}</Button>
+              </div>
+              {preparation && <PreparationResult result={preparation} />}
+            </> :
               <StatePanel kind="error" title={t(`authorizedOrders.reviewState.${detail.state}`)} />}
         </section>
       )}
     </Card>
   );
+}
+
+function PreparationResult({ result }: { result: PreparationView }) {
+  const { t } = useTranslation();
+  if (result.state === "loading") {
+    return <p className="pc-note" role="status">{t("authorizedOrders.preparation.loading")}</p>;
+  }
+  if (result.state !== "ready") {
+    const message = result.state === "stale" || result.state === "expired" ? result.state : "failed";
+    return <p role="alert">{t(`authorizedOrders.preparation.${message}`)}</p>;
+  }
+  const { state, balances, stock_uom } = result.preparation;
+  return <>
+    <p role="status">
+      <strong>{t(`authorizedOrders.preparation.${state}`)}</strong>
+      {state === "unpicked" && balances.length === 0 && <> {t("authorizedOrders.preparation.empty")}</>}
+    </p>
+    {state === "unpicked" && <>
+      {balances.length > 0 && <>
+        <p><strong>{t("authorizedOrders.preparation.actualStock")}</strong></p>
+        <dl className="authorized-orders-detail__facts">
+          {balances.map(({ warehouse, actual_qty }) => (
+            <div key={warehouse}><dt><bdi>{warehouse}</bdi></dt><dd><bdi>{actual_qty} {stock_uom}</bdi></dd></div>
+          ))}
+        </dl>
+      </>}
+      <p className="pc-note">{t("authorizedOrders.preparation.notReserved")}</p>
+    </>}
+  </>;
 }
 
 function OrderFacts({ order }: { order: Order }) {

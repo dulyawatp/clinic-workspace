@@ -1,5 +1,6 @@
 """Transport policy for Doctor dispensing release and Pharmacy shared history."""
 
+import math
 import re
 
 from clinic_ui.endpoints import common
@@ -12,6 +13,9 @@ _AUTHORIZATION_DISPLAY_IDS = ("medication", "item_code", "dosage", "dosage_form"
 _ORDER_FIELDS = ("request", "version", "company", "medication", "item_code")
 _ORDER_DETAIL_FIELDS = _ORDER_FIELDS + ("patient", "patient_name", "dosage", "dosage_form", "period", "stock_uom")
 _ORDERS_PAGE_SIZE = 20
+_PREPARATION_IDS = ("request", "version", "company", "item_code", "stock_uom")
+_PREPARATION_FIELDS = set(_PREPARATION_IDS) | {"quantity", "state", "balances"}
+_PREPARATION_BALANCE_LIMIT = 20
 
 
 def review_release(gateway, body, csrf):
@@ -256,6 +260,55 @@ def review_order(gateway, body, csrf):
         ):
             raise ValueError()
         return {**projected, "quantity": quantity, "comment": comment}
+    except Exception:
+        pass
+    finally:
+        gateway.strip_message_channels()
+    gateway.deny()
+
+
+def _preparation_projection(review, requested):
+    if not isinstance(review, dict) or review.keys() != _PREPARATION_FIELDS:
+        raise ValueError()
+    projected = _order_projection(review, _PREPARATION_IDS)
+    quantity, state, balances = review["quantity"], review["state"], review["balances"]
+    if (
+        any(projected[key] != value for key, value in requested.items())
+        or type(quantity) is not int or quantity < 1
+        or type(state) is not str or state not in ("unpicked", "draft", "submitted", "manual_review")
+        or not isinstance(balances, list) or len(balances) > _PREPARATION_BALANCE_LIMIT
+        or (state != "unpicked" and balances)
+    ):
+        raise ValueError()
+
+    warehouses = set()
+    projected_balances = []
+    for balance in balances:
+        if not isinstance(balance, dict) or balance.keys() != {"warehouse", "actual_qty"}:
+            raise ValueError()
+        warehouse, actual_qty = balance["warehouse"], balance["actual_qty"]
+        if (
+            not production_linked._identity(warehouse) or warehouse in warehouses
+            or type(actual_qty) not in (int, float) or not math.isfinite(actual_qty) or actual_qty <= 0
+        ):
+            raise ValueError()
+        warehouses.add(warehouse)
+        projected_balances.append({"warehouse": warehouse, "actual_qty": actual_qty})
+    return {**projected, "quantity": quantity, "state": state, "balances": projected_balances}
+
+
+def review_preparation(gateway, body, csrf):
+    common.begin(gateway)
+    try:
+        if (
+            not gateway.csrf_token_valid(csrf) or gateway.frappe.session.data.get("impersonated_by")
+            or not isinstance(body, dict) or body.keys() != {"request", "version"}
+            or not all(production_linked._identity(value) for value in body.values())
+        ):
+            raise ValueError()
+        from clinic_ui.runtime.dispensing_preparation import review_preparation as review
+
+        return _preparation_projection(review(gateway, body["request"], body["version"]), body)
     except Exception:
         pass
     finally:

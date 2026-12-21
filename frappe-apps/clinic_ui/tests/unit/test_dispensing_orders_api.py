@@ -19,6 +19,10 @@ DETAIL = {
     "dosage": "DOS-A", "dosage_form": "FORM-A", "period": "PERIOD-A",
     "comment": None, "stock_uom": "Pack",
 }
+PREPARATION = {
+    **IDENTITY, "company": "COMP-A", "item_code": "ITEM-A", "quantity": 2, "stock_uom": "Pack",
+    "state": "unpicked", "balances": [{"warehouse": "WH-A", "actual_qty": 1.5}],
+}
 PRIVATE = "synthetic private native detail"
 
 
@@ -44,6 +48,7 @@ def rpc(monkeypatch):
               "manual_review": False, "shares": [PRIVATE]},
         detail={**DETAIL, "contact": PRIVATE, "dob": PRIVATE, "notes": PRIVATE, "clinician": PRIVATE,
                 "recipient": PRIVATE, "versions": [PRIVATE], "marker": PRIVATE},
+        preparation=PREPARATION.copy(),
     )
 
     def native_call(*args):
@@ -64,9 +69,18 @@ def rpc(monkeypatch):
         native_call("review", request_name, version)
         return state.detail
 
+    def review_preparation(gateway, request_name, version):
+        native_call("preparation", request_name, version)
+        assert gateway.frappe.session is session
+        return state.preparation
+
     module = ModuleType("clinic_ui.runtime.dispensing_orders")
     module.authorized_orders = orders
     module.review_order = review
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+
+    module = ModuleType("clinic_ui.runtime.dispensing_preparation")
+    module.review_preparation = review_preparation
     monkeypatch.setitem(sys.modules, module.__name__, module)
 
     def invoke(rpc_method, body=None, *, raw=None, dispatched=None, csrf="same-session", **request):
@@ -117,6 +131,56 @@ def test_review_projections_include_only_explicit_detail_fields(rpc, comment):
     assert_clean(rpc)
 
 
+@pytest.mark.parametrize(("state", "balances"), [
+    ("unpicked", [{"warehouse": "WH-A", "actual_qty": 1.5}, {"warehouse": "WH-B", "actual_qty": 2}]),
+    ("unpicked", [{"warehouse": f"WH-{i}", "actual_qty": 1} for i in range(20)]),
+    ("unpicked", []), ("draft", []), ("submitted", []), ("manual_review", []),
+])
+def test_preparation_returns_exact_review_without_private_native_messages(rpc, state, balances):
+    rpc.preparation.update(state=state, balances=balances)
+    form = {"cmd": "clinic_ui.api.dispensing.review_preparation", **IDENTITY}
+    assert rpc.invoke("review_preparation", dispatched=form) == {
+        "request": "MR-A", "version": "2026-12-20 12:00:00.000000",
+        "company": "COMP-A", "item_code": "ITEM-A", "quantity": 2, "stock_uom": "Pack",
+        "state": state, "balances": balances,
+    }
+    assert rpc.calls == [("preparation", "MR-A", ORDER["version"])]
+    assert_clean(rpc)
+
+
+@pytest.mark.parametrize("preparation", [
+    None, {}, {**PREPARATION, "patient": PRIVATE},
+    {**PREPARATION, "request": "MR-B"}, {**PREPARATION, "version": "wrong-version"},
+    {**PREPARATION, "company": ""}, {**PREPARATION, "item_code": {}},
+    {**PREPARATION, "quantity": True}, {**PREPARATION, "quantity": 0},
+    {**PREPARATION, "stock_uom": " Pack"}, {**PREPARATION, "state": "available"},
+    {**PREPARATION, "state": "draft"}, {**PREPARATION, "state": "submitted"},
+    {**PREPARATION, "state": "manual_review"}, {**PREPARATION, "balances": {}},
+    {**PREPARATION, "balances": [{"warehouse": f"WH-{i}", "actual_qty": 1} for i in range(21)]},
+    {**PREPARATION, "balances": PREPARATION["balances"] * 2},
+    {**PREPARATION, "balances": [{"warehouse": "WH-A", "actual_qty": 1, "note": PRIVATE}]},
+    {**PREPARATION, "balances": [{"warehouse": "", "actual_qty": 1}]},
+    {**PREPARATION, "balances": [{"warehouse": "WH-A"}]},
+])
+def test_malformed_preparation_denies_without_leaking_native_data(rpc, preparation):
+    rpc.preparation = preparation
+    with pytest.raises(PermissionError, match="^Not permitted$") as denied:
+        rpc.invoke("review_preparation")
+    assert denied.value.__context__ is None
+    assert rpc.calls == [("preparation", "MR-A", ORDER["version"])]
+    assert_clean(rpc)
+
+
+@pytest.mark.parametrize("actual_qty", [float("nan"), float("inf"), -float("inf"), 0, -1, True, "1"])
+def test_invalid_actual_quantity_denies_without_leaking_native_data(rpc, actual_qty):
+    rpc.preparation["balances"] = [{"warehouse": "WH-A", "actual_qty": actual_qty}]
+    with pytest.raises(PermissionError, match="^Not permitted$") as denied:
+        rpc.invoke("review_preparation")
+    assert denied.value.__context__ is None
+    assert rpc.calls == [("preparation", "MR-A", ORDER["version"])]
+    assert_clean(rpc)
+
+
 @pytest.mark.parametrize("page", [
     None, {}, {"items": {}, "has_more": False, "manual_review": False},
     {"items": [{}], "has_more": False, "manual_review": False},
@@ -150,7 +214,7 @@ def test_malformed_or_mismatched_runtime_detail_never_returns_patient_fields(rpc
     assert_clean(rpc)
 
 
-@pytest.mark.parametrize("rpc_method", ["authorized_orders", "review_order"])
+@pytest.mark.parametrize("rpc_method", ["authorized_orders", "review_order", "review_preparation"])
 def test_runtime_denial_or_uncertainty_has_no_private_native_message(rpc, rpc_method):
     rpc.failure = RuntimeError(PRIVATE)
     with pytest.raises(PermissionError, match="^Not permitted$") as denied:
@@ -160,7 +224,7 @@ def test_runtime_denial_or_uncertainty_has_no_private_native_message(rpc, rpc_me
     assert_clean(rpc)
 
 
-@pytest.mark.parametrize("rpc_method", ["authorized_orders", "review_order"])
+@pytest.mark.parametrize("rpc_method", ["authorized_orders", "review_order", "review_preparation"])
 @pytest.mark.parametrize("transport", [
     {"method": "GET"}, {"args": {"offset": 0}}, {"form": {"offset": 0}}, {"is_json": False},
     {"dispatched": {"offset": 0}}, {"csrf": None}, {"csrf": "wrong-session"}, {"raw": b"["},
@@ -172,7 +236,7 @@ def test_transport_and_csrf_refuse_before_runtime(rpc, rpc_method, transport):
     assert_clean(rpc)
 
 
-@pytest.mark.parametrize("rpc_method", ["authorized_orders", "review_order"])
+@pytest.mark.parametrize("rpc_method", ["authorized_orders", "review_order", "review_preparation"])
 def test_impersonation_refused_before_runtime(rpc, rpc_method):
     rpc.session.data["impersonated_by"] = "operator@example.test"
     with pytest.raises(PermissionError, match="^Not permitted$"):
@@ -189,6 +253,10 @@ def test_impersonation_refused_before_runtime(rpc, rpc_method):
     ("review_order", {"request": "MR-A"}), ("review_order", {**IDENTITY, "request": " MR-A"}),
     ("review_order", {**IDENTITY, "version": None}), ("review_order", {**IDENTITY, "patient": "PAT-A"}),
     ("review_order", {**IDENTITY, "user": "pha@example.test"}),
+    ("review_preparation", {"request": "MR-A"}), ("review_preparation", {**IDENTITY, "request": " MR-A"}),
+    ("review_preparation", {**IDENTITY, "version": None}), ("review_preparation", {**IDENTITY, "patient": "PAT-A"}),
+    ("review_preparation", {**IDENTITY, "user": "pha@example.test"}),
+    ("review_preparation", {**IDENTITY, "cmd": "clinic_ui.api.dispensing.review_preparation"}),
 ])
 def test_invalid_input_and_client_selected_authority_refused(rpc, rpc_method, body):
     with pytest.raises(PermissionError, match="^Not permitted$"):
@@ -200,6 +268,7 @@ def test_invalid_input_and_client_selected_authority_refused(rpc, rpc_method, bo
 @pytest.mark.parametrize(("rpc_method", "raw"), [
     ("authorized_orders", b'{"offset":0,"offset":20}'),
     ("review_order", b'{"request":"MR-B","request":"MR-A","version":"2026-12-20 12:00:00.000000"}'),
+    ("review_preparation", b'{"request":"MR-B","request":"MR-A","version":"2026-12-20 12:00:00.000000"}'),
 ])
 def test_duplicate_json_members_are_not_dispatched(rpc, rpc_method, raw):
     with pytest.raises(PermissionError, match="^Not permitted$"):

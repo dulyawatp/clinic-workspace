@@ -1,0 +1,184 @@
+"""Read-only native preparation evidence for one authorized prescription."""
+
+from math import isfinite
+
+from clinic_ui.runtime import dispensing_orders
+from clinic_ui.runtime.medication_billing_evidence import _fields_readable
+from clinic_ui.runtime.production_linked import _identity
+
+
+_DETAIL_FIELDS = ("request", "version", "company", "item_code", "quantity", "stock_uom")
+_PICK, _LOCATION = "Pick List", "Pick List Item"
+_LINK = "custom_medication_request"
+_OTHER_REFERENCES = (
+    "batch_no", "serial_no", "serial_and_batch_bundle",
+    "sales_order", "sales_order_item", "material_request", "material_request_item", "product_bundle_item",
+)
+_LOCATION_FIELDS = (
+    _LINK, "item_code", "qty", "stock_qty", "picked_qty", "conversion_factor",
+    "uom", "stock_uom", "warehouse", "delivered_qty", *_OTHER_REFERENCES,
+)
+_WAREHOUSE_FIELDS = ("company", "is_group", "disabled")
+_MAX_BALANCES = 20
+
+
+def _positive(value):
+    return type(value) in (int, float) and value > 0 and isfinite(value)
+
+
+def _numeric_zero(value):
+    return type(value) in (int, float) and value == 0
+
+
+def _flag(value, expected):
+    return type(value) is int and value == expected
+
+
+def _pick_status(value):
+    # Frappe DocStatus is an int subclass.
+    return isinstance(value, int) and not isinstance(value, bool) and value in (0, 1)
+
+
+def _require_fields(gateway, doctype, fields, *, parenttype=None):
+    if not _fields_readable(gateway, gateway.frappe.get_meta(doctype), fields, parenttype):
+        raise ValueError()
+
+
+def _read_doc(frappe, doctype, name, actor):
+    if not _identity(name):
+        raise ValueError()
+    doc = frappe.get_doc(doctype, name)
+    if doc.doctype != doctype or doc.name != name:
+        raise ValueError()
+    if frappe.permissions.has_permission(doctype, ptype="read", doc=doc, user=actor, print_logs=False):
+        return doc
+    return None
+
+
+def _list_names(frappe, doctype, filters, limit):
+    rows = frappe.get_list(
+        doctype, filters=filters, fields=["name"], order_by="name asc", limit_page_length=limit,
+    )
+    if not isinstance(rows, list):
+        raise ValueError()
+    names = [row["name"] for row in rows]
+    if not all(map(_identity, names)) or len(set(names)) != len(names):
+        raise ValueError()
+    return names
+
+
+def _eligible_warehouse(frappe, name, company, actor):
+    warehouse = _read_doc(frappe, "Warehouse", name, actor)
+    return (
+        warehouse is not None and warehouse.company == company
+        and _flag(warehouse.is_group, 0) and _flag(warehouse.disabled, 0)
+    )
+
+
+def _existing_pick(gateway, order, actor):
+    frappe = gateway.frappe
+    _require_fields(
+        gateway, _PICK, ("company", "purpose", "pick_manually", "status", "per_delivered", "delivery_status"),
+    )
+    _require_fields(gateway, _LOCATION, _LOCATION_FIELDS, parenttype=_PICK)
+    names = _list_names(frappe, _PICK, {f"locations.{_LINK}": order["request"]}, 2)
+    if len(names) != 1:
+        raise ValueError()
+    pick = _read_doc(frappe, _PICK, names[0], actor)
+    if (
+        pick is None or pick.company != order["company"] or pick.purpose != "Delivery"
+        or not _flag(pick.pick_manually, 1) or not _pick_status(pick.docstatus)
+        or pick.status != ("Draft" if pick.docstatus == 0 else "Open")
+        or not _numeric_zero(pick.per_delivered) or pick.delivery_status != "Not Delivered"
+        or not isinstance(pick.locations, (list, tuple)) or len(pick.locations) != 1
+    ):
+        raise ValueError()
+    row = pick.locations[0]
+    # Require literal full stock quantities and no delivery via the native pick row.
+    if (
+        row.doctype != _LOCATION or not _identity(row.name) or row.parent != pick.name
+        or row.parenttype != _PICK or row.parentfield != "locations"
+        or not _pick_status(row.docstatus) or row.docstatus != pick.docstatus
+        or row.custom_medication_request != order["request"] or row.item_code != order["item_code"]
+        or row.uom != order["stock_uom"] or row.stock_uom != order["stock_uom"]
+        or not _positive(row.conversion_factor) or row.conversion_factor != 1
+        or any(not _positive(qty) or qty != order["quantity"] for qty in (row.qty, row.stock_qty, row.picked_qty))
+        or not _numeric_zero(row.delivered_qty)
+        or any(getattr(row, field) not in (None, "") for field in _OTHER_REFERENCES)
+    ):
+        raise ValueError()
+    _require_fields(gateway, "Warehouse", _WAREHOUSE_FIELDS)
+    if not _eligible_warehouse(frappe, row.warehouse, order["company"], actor):
+        raise ValueError()
+    # Hydration can replace child parent fields. Check stored identity after
+    # authorizing the parent and child fields; never project these values.
+    stored = frappe.db.sql(
+        "SELECT name, parent, parenttype, parentfield, custom_medication_request "
+        "FROM `tabPick List Item` WHERE name = %s LIMIT 2",
+        (row.name,),
+    )
+    expected = (row.name, pick.name, _PICK, "locations", order["request"])
+    if not isinstance(stored, (list, tuple)) or tuple(stored) != (expected,):
+        raise ValueError()
+    return "draft" if pick.docstatus == 0 else "submitted"
+
+
+def _stock_balances(gateway, order, actor):
+    frappe = gateway.frappe
+    _require_fields(gateway, "Warehouse", _WAREHOUSE_FIELDS)
+    _require_fields(gateway, "Bin", ("item_code", "company", "warehouse", "stock_uom", "actual_qty"))
+    names = _list_names(frappe, "Bin", {
+        "item_code": order["item_code"], "company": order["company"], "actual_qty": [">", 0],
+    }, _MAX_BALANCES + 1)
+    if len(names) > _MAX_BALANCES:
+        raise ValueError()
+    balances = {}
+    for name in names:
+        bin_doc = _read_doc(frappe, "Bin", name, actor)
+        if bin_doc is None or not _eligible_warehouse(frappe, bin_doc.warehouse, order["company"], actor):
+            continue
+        if (
+            bin_doc.item_code != order["item_code"] or bin_doc.company != order["company"]
+            or bin_doc.stock_uom != order["stock_uom"] or not _positive(bin_doc.actual_qty)
+            or bin_doc.warehouse in balances
+        ):
+            raise ValueError()
+        balances[bin_doc.warehouse] = bin_doc.actual_qty
+    return [{"warehouse": warehouse, "actual_qty": qty} for warehouse, qty in balances.items()]
+
+
+def review_preparation(gateway, request_name, version):
+    """Reauthorize detail; ambiguity or missing native evidence discloses no stock."""
+    detail = dispensing_orders.review_order(gateway, request_name, version)
+    order = {field: detail[field] for field in _DETAIL_FIELDS}
+    try:
+        frappe = gateway.frappe
+        actor = frappe.session.user
+        if not _positive(order["quantity"]) or not frappe.permissions.has_permission(
+            _PICK, ptype="read", user=actor, print_logs=False, ignore_share_permissions=True,
+        ):
+            raise ValueError()
+        _require_fields(gateway, _PICK, ("locations",))
+        _require_fields(gateway, _LOCATION, (_LINK,), parenttype=_PICK)
+        _require_fields(gateway, "Item", ("stock_uom", "is_stock_item", "has_batch_no", "has_serial_no", "disabled"))
+        item = _read_doc(frappe, "Item", order["item_code"], actor)
+        if (
+            item is None or item.stock_uom != order["stock_uom"] or not _flag(item.is_stock_item, 1)
+            or not _flag(item.has_batch_no, 0) or not _flag(item.has_serial_no, 0)
+            or not _flag(item.disabled, 0)
+        ):
+            raise ValueError()
+
+        # Only anonymous presence, including hidden or malformed rows. Native
+        # collation can widen this probe; exact identity is checked on readback.
+        matches = frappe.db.sql(
+            "SELECT 1 FROM `tabPick List Item` WHERE custom_medication_request = %s LIMIT 2",
+            (order["request"],),
+        )
+        if not isinstance(matches, (list, tuple)) or len(matches) > 1:
+            raise ValueError()
+        if matches:
+            return {**order, "state": _existing_pick(gateway, order, actor), "balances": []}
+        return {**order, "state": "unpicked", "balances": _stock_balances(gateway, order, actor)}
+    except Exception:
+        return {**order, "state": "manual_review", "balances": []}

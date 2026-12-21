@@ -27,12 +27,23 @@ const detailResponse = z.object({
     stock_uom: exactText,
   }),
 });
+const preparationResponse = z.object({
+  message: z.strictObject({
+    request: exactText, version: exactText, company: exactText, item_code: exactText,
+    quantity: z.number().int().positive(), stock_uom: exactText,
+    state: z.enum(["unpicked", "draft", "submitted", "manual_review"]),
+    balances: z.array(z.strictObject({ warehouse: exactText, actual_qty: z.number().finite().positive() }))
+      .max(20).refine((rows) => new Set(rows.map(({ warehouse }) => warehouse)).size === rows.length),
+  }).refine(({ state, balances }) => state === "unpicked" || balances.length === 0),
+});
+type PreparationReview = z.infer<typeof preparationResponse>["message"];
 
 type Failure = { state: "denied" | "expired" | "unavailable" | "lost" | "stale" };
 type Wire = Failure | { state: "response"; body: unknown };
 
 async function postOrderRead(
-  method: "authorized_orders" | "review_order", body: { offset: number } | { request: string; version: string },
+  method: "authorized_orders" | "review_order" | "review_preparation",
+  body: { offset: number } | { request: string; version: string },
   signal: AbortSignal,
 ): Promise<Wire> {
   const csrf = nativeCsrfToken();
@@ -52,7 +63,7 @@ async function postOrderRead(
   if (signal.aborted || !isCurrent()) return { state: "unavailable" };
   if (response.status === 401) return { state: "expired" };
   if (response.status === 403) return { state: "denied" };
-  if (method === "review_order" && (response.status === 404 || response.status === 409)) return { state: "stale" };
+  if (method !== "authorized_orders" && (response.status === 404 || response.status === 409)) return { state: "stale" };
   if (!response.ok) return { state: "unavailable" };
   try {
     const payload: unknown = await response.json();
@@ -86,4 +97,21 @@ export async function reviewAuthorizedOrder(row: AuthorizedOrderRow, signal: Abo
   if (order.request !== request || order.version !== version || order.company !== company ||
       order.medication !== medication || order.item_code !== item_code) return { state: "stale" };
   return { state: "ready", order };
+}
+
+export async function reviewPreparation(order: z.infer<typeof detailResponse>["message"], signal: AbortSignal): Promise<
+  Failure | { state: "ready"; preparation: PreparationReview }
+> {
+  const { request, version, company, item_code, quantity, stock_uom } = order;
+  if (!exactText.safeParse(request).success || !exactText.safeParse(version).success) return { state: "unavailable" };
+  const result = await postOrderRead("review_preparation", { request, version }, signal);
+  if (result.state !== "response") return result;
+  const parsed = preparationResponse.safeParse(result.body);
+  if (!parsed.success) return { state: "unavailable" };
+  const preparation = parsed.data.message;
+  if (preparation.request !== request || preparation.version !== version || preparation.company !== company ||
+      preparation.item_code !== item_code || preparation.quantity !== quantity || preparation.stock_uom !== stock_uom) {
+    return { state: "stale" };
+  }
+  return { state: "ready", preparation };
 }

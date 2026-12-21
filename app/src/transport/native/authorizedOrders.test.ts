@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { readAuthorizedOrders, reviewAuthorizedOrder } from "./authorizedOrders";
+import { readAuthorizedOrders, reviewAuthorizedOrder, reviewPreparation } from "./authorizedOrders";
 import { setClinicRequestContext } from "./frappe";
 import { nativeCsrfToken } from "./session";
 
@@ -12,6 +12,11 @@ const detail = {
   comment: "Instructions\nas prescribed", stock_uom: "DEMO-STOCK-UOM",
 };
 const page = { items: [row], has_more: true, manual_review: true };
+const balance = { warehouse: "Demo Warehouse", actual_qty: 3.5 };
+const preparation = {
+  request: "MR-A", version: "2026-12-20 06:00:00", company: "Clinic A", item_code: "ITEM-A",
+  quantity: 12, stock_uom: "DEMO-STOCK-UOM", state: "unpicked", balances: [balance],
+};
 const signal = () => new AbortController().signal;
 
 afterEach(() => {
@@ -86,4 +91,62 @@ it("rejects an invalid offset and never sends without CSRF", async () => {
   vi.mocked(nativeCsrfToken).mockReturnValue(null);
   await expect(reviewAuthorizedOrder(row, signal())).resolves.toEqual({ state: "expired" });
   expect(fetch).not.toHaveBeenCalled();
+});
+
+it("reviews preparation with one scoped POST containing only request and version", async () => {
+  setClinicRequestContext({ workspace: "PHA", sessionEpoch: "current" });
+  const fetch = vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ message: preparation }));
+  await expect(reviewPreparation(detail, signal())).resolves.toEqual({ state: "ready", preparation });
+  expect(fetch).toHaveBeenCalledTimes(1);
+  expect(fetch).toHaveBeenNthCalledWith(1, "/api/method/clinic_ui.api.dispensing.review_preparation",
+    expect.objectContaining({
+      method: "POST", body: '{"request":"MR-A","version":"2026-12-20 06:00:00"}',
+      cache: "no-store", credentials: "same-origin", headers: expect.objectContaining({
+        "X-Clinic-Workspace": "PHA", "X-Clinic-Session-Epoch": "current", "X-Frappe-CSRF-Token": "csrf",
+      }),
+    }));
+});
+
+it.each([
+  ["patient field", { patient: "PRIVATE" }],
+  ["unknown state", { state: "picked" }],
+  ["string quantity", { quantity: "12" }],
+  ["missing balances", { balances: undefined }],
+  ["extra balance field", { balances: [{ ...balance, reserved_qty: 2 }] }],
+  ["duplicate warehouse", { balances: [balance, { ...balance, actual_qty: 4 }] }],
+  ["too many warehouses", { balances: Array.from({ length: 21 }, (_, i) => ({ ...balance, warehouse: `WH-${i}` })) }],
+  ["blank warehouse", { balances: [{ ...balance, warehouse: " " }] }],
+  ["string balance", { balances: [{ ...balance, actual_qty: "3.5" }] }],
+  ["zero balance", { balances: [{ ...balance, actual_qty: 0 }] }],
+  ["negative balance", { balances: [{ ...balance, actual_qty: -1 }] }],
+  ["draft stock", { state: "draft" }],
+  ["submitted stock", { state: "submitted" }],
+  ["manual-review stock", { state: "manual_review" }],
+])("rejects malformed preparation: %s", async (_label, changes) => {
+  vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ message: { ...preparation, ...changes } }));
+  await expect(reviewPreparation(detail, signal())).resolves.toEqual({ state: "unavailable" });
+});
+
+it("rejects actual stock that overflows a finite number", async () => {
+  const body = JSON.stringify({ message: preparation }).replace('"actual_qty":3.5', '"actual_qty":1e309');
+  vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(body));
+  await expect(reviewPreparation(detail, signal())).resolves.toEqual({ state: "unavailable" });
+});
+
+it.each([
+  { request: "MR-B" }, { version: "changed" }, { company: "Other" }, { item_code: "Other" },
+  { quantity: 13 }, { stock_uom: "Other" },
+])("rejects preparation that does not match the reviewed detail (%j)", async (changes) => {
+  vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ message: { ...preparation, ...changes } }));
+  await expect(reviewPreparation(detail, signal())).resolves.toEqual({ state: "stale" });
+});
+
+it("discards an in-flight preparation response when the session changes", async () => {
+  setClinicRequestContext({ workspace: "PHA", sessionEpoch: "first" });
+  const fetch = vi.spyOn(globalThis, "fetch").mockImplementationOnce(async () => {
+    setClinicRequestContext({ workspace: "PHA", sessionEpoch: "second" });
+    return Response.json({ message: preparation });
+  });
+  await expect(reviewPreparation(detail, signal())).resolves.toEqual({ state: "unavailable" });
+  expect(fetch).toHaveBeenCalledTimes(1);
 });

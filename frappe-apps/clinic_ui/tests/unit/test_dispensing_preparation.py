@@ -1,0 +1,451 @@
+import sqlite3
+from types import SimpleNamespace
+
+import pytest
+
+from clinic_ui.endpoints.linked_encounter import LinkedEncounterError
+from clinic_ui.runtime import dispensing_orders
+from clinic_ui.runtime.dispensing_preparation import review_preparation
+from clinic_ui.runtime.frappe_gateway import Gateway
+
+from .test_dispensing_history import ACTOR, history
+from .test_dispensing_orders import VERSION, orders
+
+
+@pytest.fixture
+def preparation(orders):
+    state = orders
+    frappe = state.gateway.frappe
+    base_sql, base_permission = frappe.db.sql, frappe.permissions.has_permission
+    base_meta, base_fields = frappe.get_meta, state.gateway._fields_readable
+    state.native_denied, state.masks, state.lists, state.pick_checks = set(), set(), [], []
+    state.stored_checks, state.readable_picks = [], set()
+    state.link_level = True
+    state.bin_names = []
+    state.missing_fields = set()
+    vars(state.item).update(is_stock_item=1, has_batch_no=0, has_serial_no=0, disabled=0)
+
+    def fields_readable(meta, fields, parenttype=None, **kwargs):
+        if isinstance(meta, str):
+            return base_fields(meta, fields, parenttype=parenttype)
+        return Gateway._fields_readable(state.gateway, meta, fields, parenttype, **kwargs)
+
+    def meta(doctype):
+        if doctype in ("Medication Request", "User Group", "User Group Member"):
+            return base_meta(doctype)
+        parent = "Pick List" if doctype == "Pick List Item" else None
+
+        def levels(permission, *, user, parenttype=None):
+            assert permission == "read" and user == ACTOR and parenttype == parent
+            return [0, 2] if state.link_level else [0]
+
+        def masks(*, parenttype=None):
+            assert parenttype == parent
+            return [SimpleNamespace(fieldname=field) for dt, field in state.masks if dt == doctype]
+
+        return SimpleNamespace(
+            get_permlevel_access=levels,
+            get_masked_fields=masks,
+            get_field=lambda field: None if (doctype, field) in state.missing_fields else SimpleNamespace(
+                permlevel=2 if field == "custom_medication_request" else 0,
+            ),
+        )
+
+    def has_permission(doctype, *, ptype, doc=None, user, print_logs, ignore_share_permissions=False):
+        assert user == ACTOR and print_logs is False
+        if doctype in ("Medication Request", "Company", "User Group", "Item"):
+            return base_permission(doctype, ptype=ptype, doc=doc, user=user, print_logs=print_logs)
+        assert doctype in ("Pick List", "Bin", "Warehouse") and ptype == "read"
+        if doc is None and doctype == "Pick List":
+            assert ignore_share_permissions
+        allowed = (doctype, getattr(doc, "name", None)) not in state.native_denied
+        if doctype == "Pick List" and doc is not None and allowed:
+            state.readable_picks.add(doc.name)
+        return allowed
+
+    def warehouse(name, **changes):
+        row = dict(doctype="Warehouse", name=name, company="A", is_group=0, disabled=0)
+        doc = state.docs["Warehouse", name] = SimpleNamespace(**(row | changes))
+        return doc
+
+    def bin_row(name, warehouse_name, qty, **changes):
+        row = dict(
+            doctype="Bin", name=name, item_code="ITEM-A", company="A", stock_uom="Box",
+            warehouse=warehouse_name, actual_qty=qty, reserved_qty=99,
+        )
+        doc = state.docs["Bin", name] = SimpleNamespace(**(row | changes))
+        state.bin_names.append(name)
+        return doc
+
+    with sqlite3.connect(":memory:") as db:
+        db.execute(
+            "CREATE TABLE `tabPick List Item` (name TEXT COLLATE NOCASE, parent TEXT COLLATE NOCASE, "
+            "parenttype TEXT COLLATE NOCASE, parentfield TEXT COLLATE NOCASE, "
+            "custom_medication_request TEXT COLLATE NOCASE)"
+        )
+
+        def pick(name="PICK", request="MR-B", status=0, *, visible=True, stored=None):
+            row = SimpleNamespace(
+                doctype="Pick List Item", name=f"{name}-1", parent=name, parenttype="Pick List",
+                parentfield="locations", docstatus=status, custom_medication_request=request,
+                item_code="ITEM-A", qty=4, stock_qty=4, picked_qty=4, conversion_factor=1,
+                uom="Box", stock_uom="Box", warehouse="W-A", batch_no=None, serial_no=None,
+                serial_and_batch_bundle=None, sales_order=None, sales_order_item=None,
+                material_request=None, material_request_item=None, product_bundle_item=None,
+                delivered_qty=0.0,
+            )
+            doc = state.docs["Pick List", name] = SimpleNamespace(
+                doctype="Pick List", name=name, company="A", purpose="Delivery", pick_manually=1,
+                docstatus=status, status={0: "Draft", 1: "Open", 2: "Cancelled"}[status], locations=[row],
+                per_delivered=0.0, delivery_status="Not Delivered",
+            )
+            identity = {
+                field: getattr(row, field)
+                for field in ("name", "parent", "parenttype", "parentfield", "custom_medication_request")
+            } | (stored or {})
+            db.execute("PRAGMA query_only = OFF")
+            db.execute("INSERT INTO `tabPick List Item` VALUES (?, ?, ?, ?, ?)", tuple(identity.values()))
+            db.execute("PRAGMA query_only = ON")
+            if not visible:
+                state.native_denied.add(("Pick List", name))
+            return doc, row
+
+        def sql(query, params, **kwargs):
+            if "`tabPick List Item`" not in query:
+                return base_sql(query, params, **kwargs)
+            assert not kwargs
+            normalized = " ".join(query.split())
+            if normalized.startswith("SELECT 1 "):
+                state.pick_checks.append(params)
+                assert params == ("MR-B",)
+                assert normalized == (
+                    "SELECT 1 FROM `tabPick List Item` WHERE custom_medication_request = %s LIMIT 2"
+                )
+            else:
+                assert params == ("PICK-1",) and "PICK" in state.readable_picks
+                state.stored_checks.append(params)
+                assert normalized == (
+                    "SELECT name, parent, parenttype, parentfield, custom_medication_request "
+                    "FROM `tabPick List Item` WHERE name = %s LIMIT 2"
+                )
+            return db.execute(query.replace("%s", "?"), params).fetchall()
+
+        def get_list(doctype, *, filters, fields, limit_page_length, order_by):
+            assert fields == ["name"] and order_by == "name asc"
+            state.lists.append(doctype)
+            if doctype == "Pick List":
+                assert filters == {"locations.custom_medication_request": "MR-B"}
+                assert limit_page_length == 2
+                parents = [
+                    parent for (parent,) in db.execute(
+                        "SELECT parent FROM `tabPick List Item` WHERE custom_medication_request = ? "
+                        "AND parenttype = 'Pick List' AND parentfield = 'locations' ORDER BY parent", ("MR-B",),
+                    )
+                ]
+                names = [
+                    name for parent in parents for dt, name in state.docs
+                    if dt == doctype and name.lower() == parent.lower() and (dt, name) not in state.native_denied
+                ]
+            else:
+                assert doctype == "Bin" and limit_page_length == 21
+                assert filters == {"item_code": "ITEM-A", "company": "A", "actual_qty": [">", 0]}
+                # Default fixture rows are native list candidates. Some tests change the
+                # loaded docs to show why the list's filters are not readback evidence.
+                names = sorted(state.bin_names)
+            return [{"name": name} for name in names[:limit_page_length]]
+
+        frappe.db.sql, frappe.get_list, frappe.get_meta = sql, get_list, meta
+        frappe.permissions.has_permission = has_permission
+        state.gateway._fields_readable = fields_readable
+        state.pick, state.warehouse, state.bin_row = pick, warehouse, bin_row
+        warehouse("W-A")
+        yield state
+
+
+def review(state, *, request="MR-B", version=VERSION):
+    return review_preparation(state.gateway, request, version)
+
+
+def assert_state(state, expected):
+    result = review(state)
+    assert result["state"] == expected
+    assert result["balances"] == []
+    assert "Bin" not in state.lists
+
+
+def test_unpicked_projects_only_visible_actual_balance_for_exact_prescription(preparation):
+    state = preparation
+    state.pick(request="MR-A", status=1)
+    state.bin_row("BIN-A", "W-A", 3.25)
+    for name, changes in (
+        ("W-B", {"company": "B"}), ("W-case", {"company": "a"}),
+        ("W-group", {"is_group": 1}), ("W-disabled", {"disabled": 1}), ("W-hidden", {}),
+    ):
+        state.warehouse(name, **changes)
+        state.bin_row(f"BIN-{name}", name, 12)
+    state.native_denied.add(("Warehouse", "W-hidden"))
+
+    assert review(state) == {
+        "request": "MR-B", "version": VERSION, "company": "A", "item_code": "ITEM-A",
+        "quantity": 4, "stock_uom": "Box", "state": "unpicked",
+        "balances": [{"warehouse": "W-A", "actual_qty": 3.25}],
+    }
+    assert state.pick_checks == [("MR-B",)]
+    assert state.lists == ["Bin"]
+    assert ("Pick List", "PICK") not in state.loaded_names
+
+
+def test_unpicked_can_have_no_visible_balance(preparation):
+    result = review(preparation)
+    assert result["state"] == "unpicked"
+    assert result["balances"] == []
+
+
+@pytest.mark.parametrize(("status", "expected"), [(0, "draft"), (1, "submitted"), (2, "manual_review")])
+def test_full_readable_exact_pick_uses_native_docstatus(preparation, status, expected):
+    preparation.pick(status=status)
+    assert_state(preparation, expected)
+
+
+@pytest.mark.parametrize(("docstatus", "status"), [
+    (0, "Open"), (1, "Draft"), (1, "Partly Delivered"), (1, "Completed"), (1, "open"), (1, None),
+])
+def test_only_exact_active_pick_status_matches_docstatus(preparation, docstatus, status):
+    pick, _ = preparation.pick(status=docstatus)
+    pick.status = status
+    assert_state(preparation, "manual_review")
+
+
+@pytest.mark.parametrize("delivered_qty", [0.5, 4, -1, None, False, "0", float("nan"), float("inf")])
+def test_open_pick_with_nonzero_or_unverifiable_delivery_requires_manual_review(preparation, delivered_qty):
+    _, row = preparation.pick(status=1)
+    row.delivered_qty = delivered_qty
+    assert_state(preparation, "manual_review")
+
+
+@pytest.mark.parametrize(("field", "value"), [
+    ("per_delivered", 0.5), ("per_delivered", -1), ("per_delivered", None),
+    ("per_delivered", False), ("per_delivered", "0"), ("per_delivered", float("nan")),
+    ("per_delivered", float("inf")),
+    ("delivery_status", "Partly Delivered"), ("delivery_status", "Fully Delivered"),
+    ("delivery_status", "not delivered"), ("delivery_status", None),
+])
+def test_active_pick_with_unverifiable_parent_delivery_requires_manual_review(preparation, field, value):
+    pick, _ = preparation.pick(status=1)
+    setattr(pick, field, value)
+    assert_state(preparation, "manual_review")
+
+
+@pytest.mark.parametrize(("field", "value"), [
+    ("name", "pick-1"), ("name", "OTHER"),
+    ("parent", "pick"), ("parenttype", "pick list"), ("parentfield", "Locations"),
+    ("custom_medication_request", "mr-b"),
+])
+def test_hydrated_location_cannot_hide_inexact_persisted_identity(preparation, field, value):
+    preparation.pick(status=1, stored={field: value})
+    assert_state(preparation, "manual_review")
+    assert preparation.stored_checks == [("PICK-1",)]
+
+
+@pytest.mark.parametrize("conflict", ["hidden", "duplicate", "case-collision", "denied-readback"])
+def test_link_conflicts_do_not_become_unpicked(preparation, conflict):
+    preparation.pick(request="mr-b" if conflict == "case-collision" else "MR-B", visible=conflict != "hidden")
+    if conflict == "duplicate":
+        preparation.pick(name="PICK-HIDDEN", visible=False)
+    if conflict == "denied-readback":
+        # List visibility alone is not enough for document Read.
+        base_list = preparation.gateway.frappe.get_list
+
+        def get_list(*args, **kwargs):
+            rows = base_list(*args, **kwargs)
+            preparation.native_denied.add(("Pick List", "PICK"))
+            return rows
+
+        preparation.gateway.frappe.get_list = get_list
+    assert_state(preparation, "manual_review")
+    assert preparation.stored_checks == []
+    if conflict in ("hidden", "duplicate"):
+        assert not any(doctype == "Pick List" for doctype, _ in preparation.loaded_names)
+
+
+@pytest.mark.parametrize(("target", "field", "value"), [
+    ("pick", "name", "pick"),
+    ("pick", "doctype", "Other"),
+    ("pick", "company", "B"),
+    ("pick", "purpose", "Material Transfer"),
+    ("pick", "pick_manually", 0),
+    ("pick", "locations", []),
+    ("row", "doctype", "Other Child"),
+    ("row", "parent", "other"),
+    ("row", "parenttype", "other"),
+    ("row", "parentfield", "other"),
+    ("row", "docstatus", 1),
+    ("row", "custom_medication_request", "MR-A"),
+    ("row", "item_code", "item-a"),
+    ("row", "qty", 3),
+    ("row", "stock_qty", 3),
+    ("row", "picked_qty", 3),
+    ("row", "picked_qty", float("nan")),
+    ("row", "picked_qty", float("inf")),
+    ("row", "picked_qty", "4"),
+    ("row", "picked_qty", True),
+    ("row", "conversion_factor", 2),
+    ("row", "stock_uom", "Each"),
+    ("row", "uom", "Each"),
+    ("row", "warehouse", "W-B"),
+    ("row", "batch_no", "BATCH"),
+    ("row", "sales_order_item", "SO-ROW"),
+    ("row", "product_bundle_item", "BUNDLE-ROW"),
+])
+def test_inexact_or_partial_pick_is_manual_review(preparation, target, field, value):
+    pick, row = preparation.pick()
+    preparation.warehouse("W-B", company="B")
+    setattr(pick if target == "pick" else row, field, value)
+    assert_state(preparation, "manual_review")
+
+
+def test_second_unlinked_location_is_also_ambiguous(preparation):
+    pick, row = preparation.pick()
+    values = vars(row) | {"name": "EXTRA", "custom_medication_request": None}
+    pick.locations.append(SimpleNamespace(**values))
+    assert_state(preparation, "manual_review")
+
+
+def test_link_outside_native_locations_is_conflict_not_visible_candidate(preparation):
+    preparation.pick(stored={"parentfield": "other"})
+    assert_state(preparation, "manual_review")
+    assert ("Pick List", "PICK") not in preparation.loaded_names
+
+
+@pytest.mark.parametrize(("doctype", "field", "has_pick"), [
+    ("Pick List", "locations", False),
+    ("Pick List Item", "custom_medication_request", False),
+    ("Pick List", "purpose", True),
+    ("Pick List", "status", True),
+    ("Pick List", "per_delivered", True),
+    ("Pick List", "delivery_status", True),
+    ("Pick List Item", "stock_qty", True),
+    ("Pick List Item", "delivered_qty", True),
+    ("Pick List Item", "product_bundle_item", True),
+    ("Item", "has_serial_no", False),
+    ("Item", "disabled", False),
+    ("Warehouse", "company", True),
+    ("Warehouse", "disabled", False),
+    ("Bin", "actual_qty", False),
+])
+def test_native_field_masks_fail_closed(preparation, doctype, field, has_pick):
+    if has_pick:
+        preparation.pick()
+    preparation.bin_row("BIN-A", "W-A", 5)
+    preparation.masks.add((doctype, field))
+    assert_state(preparation, "manual_review")
+    assert preparation.stored_checks == []
+    if (doctype, field) in (("Pick List", "locations"), ("Pick List Item", "custom_medication_request")):
+        assert preparation.pick_checks == []
+
+
+@pytest.mark.parametrize(("doctype", "field"), [
+    ("Pick List", "status"),
+    ("Pick List", "per_delivered"),
+    ("Pick List", "delivery_status"),
+    ("Pick List Item", "delivered_qty"),
+    ("Pick List Item", "product_bundle_item"),
+    ("Item", "disabled"),
+])
+def test_missing_native_metadata_cannot_prove_active_preparation(preparation, doctype, field):
+    preparation.pick(status=1)
+    preparation.missing_fields.add((doctype, field))
+    assert_state(preparation, "manual_review")
+
+
+@pytest.mark.parametrize("defect", ["read", "link-level"])
+def test_requires_native_pick_read_and_child_permlevel_before_conflict_probe(preparation, defect):
+    if defect == "read":
+        preparation.native_denied.add(("Pick List", None))
+    else:
+        preparation.link_level = False
+    assert_state(preparation, "manual_review")
+    assert preparation.pick_checks == []
+
+
+@pytest.mark.parametrize(("field", "value"), [
+    ("is_stock_item", 0), ("has_batch_no", 1), ("has_serial_no", 1), ("has_serial_no", "0"),
+])
+def test_only_native_nontracked_stock_items_can_be_reviewed(preparation, field, value):
+    setattr(preparation.item, field, value)
+    assert_state(preparation, "manual_review")
+
+
+@pytest.mark.parametrize("disabled", [1, False, "0", None])
+@pytest.mark.parametrize("has_pick", [False, True])
+def test_item_must_be_provably_enabled(preparation, disabled, has_pick):
+    if has_pick:
+        preparation.pick(status=1)
+    preparation.item.disabled = disabled
+    assert_state(preparation, "manual_review")
+
+
+@pytest.mark.parametrize("quantity", [0, -1, True, "4", float("nan"), float("inf")])
+def test_invalid_order_quantity_cannot_be_used_for_preparation(preparation, quantity, monkeypatch):
+    # Cross the order-detail boundary with malformed evidence; authorization
+    # itself is covered with the real order detail in the other tests.
+    detail = dict(request="MR-B", version=VERSION, company="A", item_code="ITEM-A", stock_uom="Box", quantity=quantity)
+    monkeypatch.setattr(dispensing_orders, "review_order", lambda *_: detail)
+    assert_state(preparation, "manual_review")
+
+
+@pytest.mark.parametrize(("field", "value"), [
+    ("actual_qty", True), ("actual_qty", float("nan")), ("actual_qty", float("inf")),
+    ("actual_qty", "4"), ("actual_qty", -1), ("actual_qty", 0),
+    ("name", "bin-a"), ("doctype", "Other"), ("company", "B"),
+    ("item_code", "item-a"), ("stock_uom", "Each"),
+])
+def test_invalid_listed_bin_cannot_supply_stock_evidence(preparation, field, value):
+    row = preparation.bin_row("BIN-A", "W-A", 5)
+    setattr(row, field, value)
+    result = review(preparation)
+    assert result["state"] == "manual_review"
+    assert result["balances"] == []
+
+
+def test_bin_overflow_abandons_all_balances_without_reading_documents(preparation):
+    for i in range(21):
+        preparation.bin_row(f"BIN-{i}", f"W-{i}", 5)
+    result = review(preparation)
+    assert result["state"] == "manual_review"
+    assert result["balances"] == []
+    assert not any(doctype == "Bin" for doctype, _ in preparation.loaded_names)
+
+
+def test_duplicate_bins_cannot_supply_balance_for_same_warehouse(preparation):
+    preparation.bin_row("BIN-A1", "W-A", 5)
+    preparation.bin_row("BIN-A2", "W-A", 6)
+    result = review(preparation)
+    assert result["state"] == "manual_review"
+    assert result["balances"] == []
+
+
+def test_bin_readback_denial_never_discloses_qty(preparation):
+    preparation.bin_row("BIN-A", "W-A", 5)
+    preparation.native_denied.add(("Bin", "BIN-A"))
+    result = review(preparation)
+    assert result["state"] == "unpicked"
+    assert result["balances"] == []
+
+
+def test_review_reauthorizes_named_share_after_prior_success(preparation):
+    assert review(preparation)["state"] == "unpicked"
+    preparation.native_shares["MR-B"] = [
+        row for row in preparation.native_shares["MR-B"] if row["user"] != ACTOR
+    ]
+    with pytest.raises(LinkedEncounterError, match="^dispensing order unavailable$"):
+        review(preparation)
+    assert preparation.pick_checks == [("MR-B",)]
+    assert preparation.lists == ["Bin"]
+
+
+@pytest.mark.parametrize(("request_name", "version"), [("mr-b", VERSION), ("MR-B", "stale")])
+def test_inexact_order_identity_denied_before_stock_access(preparation, request_name, version):
+    with pytest.raises(LinkedEncounterError, match="^dispensing order unavailable$"):
+        review(preparation, request=request_name, version=version)
+    assert preparation.pick_checks == preparation.lists == []

@@ -13,15 +13,22 @@ import { PharmacyPage } from "./PharmacyPage";
 
 const listEndpoint = "/api/method/clinic_ui.api.dispensing.authorized_orders";
 const detailEndpoint = "/api/method/clinic_ui.api.dispensing.review_order";
+const preparationEndpoint = "/api/method/clinic_ui.api.dispensing.review_preparation";
 const row = { request: "MR-A", version: "2026-12-20 06:00:00", company: "Clinic A", medication: "Demo medication", item_code: "ITEM-A" };
 const detail = {
   ...row, patient: "DEMO-PATIENT", patient_name: "Demo Person", quantity: 12, dosage: "DEMO-DOSE",
   dosage_form: "DEMO-FORM", period: "DEMO-PERIOD", comment: null, stock_uom: "DEMO-STOCK-UOM",
 };
+const preparation = {
+  request: row.request, version: row.version, company: row.company, item_code: row.item_code,
+  quantity: detail.quantity, stock_uom: detail.stock_uom, state: "unpicked",
+  balances: [{ warehouse: "Demo Warehouse", actual_qty: 3.5 }],
+};
 const page = (items: unknown[], has_more = false, manual_review = false) =>
   HttpResponse.json({ message: { items, has_more, manual_review } });
 const loadName = "Load authorized orders";
 const reviewName = "Review order MR-A";
+const checkName = "Check preparation";
 
 function RefreshSession() {
   const { refresh } = useSession();
@@ -71,7 +78,10 @@ it.each([
   for (const text of [detail.patient, detail.patient_name, detail.dosage_form, quantity, stockUom, detail.stock_uom, noInstructions]) {
     expect(await reviewRegion.findByText(text)).toBeVisible();
   }
-  expect(reviewRegion.getAllByRole("button")).toEqual([reviewRegion.getByRole("button", { name: close })]);
+  expect(reviewRegion.getAllByRole("button")).toEqual([
+    reviewRegion.getByRole("button", { name: close }),
+    reviewRegion.getByRole("button", { name: locale === "en" ? checkName : "ตรวจสอบการจัดยา" }),
+  ]);
   expect(reviewRegion.queryByRole("link")).not.toBeInTheDocument();
   expect(calls()).toEqual([
     [listEndpoint, expect.objectContaining({ method: "POST", body: '{"offset":0}' })],
@@ -235,3 +245,124 @@ it("does not offer or call the queue outside the current Pharmacy workspace", as
   expect(screen.queryByRole("button", { name: loadName })).not.toBeInTheDocument();
   expect(fetchSpy.mock.calls.filter(([url]) => url === listEndpoint || url === detailEndpoint)).toHaveLength(0);
 });
+
+async function openOrderReview() {
+  open();
+  const user = userEvent.setup();
+  await user.click(await screen.findByRole("button", { name: loadName }));
+  await user.click(await screen.findByRole("button", { name: reviewName }));
+  const check = await screen.findByRole("button", { name: checkName });
+  return { user, check };
+}
+
+it("only shows stock after an explicit check and distinguishes it from dosage and reservations", async () => {
+  const fetch = vi.spyOn(globalThis, "fetch");
+  server.use(http.post(listEndpoint, () => page([row])),
+    http.post(detailEndpoint, () => HttpResponse.json({ message: detail })),
+    http.post(preparationEndpoint, () => HttpResponse.json({ message: preparation })));
+  const { user, check } = await openOrderReview();
+  const calls = () => fetch.mock.calls.filter(([url]) => url === preparationEndpoint);
+  expect(calls()).toHaveLength(0);
+  expect(screen.queryByText("Demo Warehouse")).not.toBeInTheDocument();
+  await user.click(check);
+  expect(await screen.findByText("Demo Warehouse")).toBeVisible();
+  expect(screen.getByText(`3.5 ${detail.stock_uom}`)).toBeVisible();
+  expect(screen.getByText(detail.dosage)).toBeVisible();
+  expect(screen.getByText(/actual stock balances are not reservations/i)).toBeVisible();
+  expect(calls()).toHaveLength(1);
+});
+
+it.each([
+  ["unpicked", /no visible positive stock balance/i],
+  ["draft", /draft pick list exists/i],
+  ["submitted", /submitted pick list exists/i],
+  ["manual_review", /preparation needs manual review/i],
+] as const)("shows %s without inferring available stock", async (state, label) => {
+  server.use(http.post(listEndpoint, () => page([row])),
+    http.post(detailEndpoint, () => HttpResponse.json({ message: detail })),
+    http.post(preparationEndpoint, () => HttpResponse.json({ message: { ...preparation, state, balances: [] } })));
+  const { user, check } = await openOrderReview();
+  await user.click(check);
+  expect(await screen.findByText(label)).toBeVisible();
+  expect(screen.queryByText("Actual stock by warehouse")).not.toBeInTheDocument();
+  if (state !== "unpicked") expect(screen.queryByText(/no visible positive stock balance/i)).not.toBeInTheDocument();
+});
+
+it("keeps order detail open when inspection fails without retrying", async () => {
+  const fetch = vi.spyOn(globalThis, "fetch");
+  server.use(http.post(listEndpoint, () => page([row])),
+    http.post(detailEndpoint, () => HttpResponse.json({ message: detail })),
+    http.post(preparationEndpoint, () => new HttpResponse(null, { status: 500 })));
+  const { user, check } = await openOrderReview();
+  await user.click(check);
+  expect(await screen.findByText(/could not check preparation/i)).toBeVisible();
+  expect(screen.getByText(detail.patient_name)).toBeVisible();
+  expect(screen.getByRole("button", { name: "Close review" })).toBeEnabled();
+  expect(fetch.mock.calls.filter(([url]) => url === preparationEndpoint)).toHaveLength(1);
+});
+
+it("ignores an aborted preparation response after switching to another order with the same SKU", async () => {
+  const secondRow = { ...row, request: "MR-B" };
+  const secondDetail = { ...detail, ...secondRow, patient_name: "Demo Person B" };
+  let finish!: (response: Response) => void;
+  const delayed = new Promise<Response>((resolve) => { finish = resolve; });
+  const fetch = globalThis.fetch;
+  const spy = vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+    if (input !== preparationEndpoint) return fetch(input, init);
+    if (JSON.parse(String(init?.body)).request === "MR-A") return delayed;
+    return Promise.resolve(Response.json({ message: { ...preparation, request: "MR-B", state: "draft", balances: [] } }));
+  });
+  server.use(http.post(listEndpoint, () => page([row, secondRow])),
+    http.post(detailEndpoint, async ({ request }) => {
+      const { request: id } = await request.json() as { request: string };
+      return HttpResponse.json({ message: id === "MR-A" ? detail : secondDetail });
+    }));
+  const { user, check } = await openOrderReview();
+  await user.click(check);
+  const firstSignal = spy.mock.calls.find(([url]) => url === preparationEndpoint)?.[1]?.signal;
+  expect(firstSignal?.aborted).toBe(false);
+  await user.click(screen.getByRole("button", { name: "Review order MR-B" }));
+  expect(firstSignal?.aborted).toBe(true);
+  expect(await screen.findByText(secondDetail.patient_name)).toBeVisible();
+  await user.click(screen.getByRole("button", { name: checkName }));
+  expect(await screen.findByText(/draft pick list exists/i)).toBeVisible();
+  await act(async () => finish(Response.json({ message: preparation })));
+  expect(screen.getByText(/draft pick list exists/i)).toBeVisible();
+  expect(screen.queryByText("Demo Warehouse")).not.toBeInTheDocument();
+});
+
+it.each(["close", "refresh", "tab hide", "session replacement"] as const)(
+  "clears visible stock after %s without replaying the check", async (action) => {
+    const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+    const fetch = vi.spyOn(globalThis, "fetch");
+    let epoch = "original";
+    server.use(http.get(NATIVE_BOOTSTRAP, async () => {
+      const { message } = await nativeSession("PHA").json();
+      return HttpResponse.json({ message: { ...message, sessionEpoch: epoch } });
+    }), http.post(listEndpoint, () => page([row])),
+    http.post(detailEndpoint, () => HttpResponse.json({ message: detail })),
+    http.post(preparationEndpoint, () => HttpResponse.json({ message: preparation })));
+    const { user, check } = await openOrderReview();
+    await user.click(check);
+    expect(await screen.findByText("Demo Warehouse")).toBeVisible();
+    if (action === "tab hide") {
+      visibility.mockReturnValue("hidden");
+      fireEvent(document, new Event("visibilitychange"));
+      expect(screen.queryByText("Demo Warehouse")).not.toBeInTheDocument();
+      visibility.mockReturnValue("visible");
+      fireEvent(document, new Event("visibilitychange"));
+    } else if (action === "session replacement") {
+      epoch = "replacement";
+      await user.click(screen.getByRole("button", { name: "Change session" }));
+      expect(await screen.findByRole("button", { name: loadName })).toBeVisible();
+    } else if (action === "refresh") {
+      await user.click(screen.getByRole("button", { name: "Refresh authorized orders" }));
+      expect(await screen.findByRole("button", { name: reviewName })).toBeVisible();
+    } else {
+      await user.click(screen.getByRole("button", { name: "Close review" }));
+    }
+    expect(screen.queryByText("Demo Warehouse")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: checkName })).not.toBeInTheDocument();
+    expect(fetch.mock.calls.filter(([url]) => url === preparationEndpoint)).toHaveLength(1);
+  },
+);
