@@ -26,6 +26,20 @@ const estimate = {
 const ready = { ...estimate, basis: "native_mapping" };
 afterEach(() => vi.restoreAllMocks());
 describe("private billing preview transport", () => {
+  it("does not request a preview for complete billable mixed rows", async () => {
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ message: ready }));
+    const mixed: PrivateBillingSnapshot = {
+      ...snapshot,
+      rows: [consultation, {
+        kind: "medication", service_display: "Paracetamol", quantity: 2,
+        billing_status_at_snapshot: "Pending", state: "snapshot", stock_uom: "Tablet",
+      }],
+    };
+
+    await expect(previewPrivateBillingInvoice(mixed, new AbortController().signal)).rejects.toThrow("Handoff unavailable");
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
   it("posts only the appointment number once and returns the native mapping preview", async () => {
     const signal = new AbortController().signal;
     const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ message: ready }));

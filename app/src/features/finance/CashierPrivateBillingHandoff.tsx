@@ -5,6 +5,7 @@ import { useSession } from "../../app/SessionProvider";
 import { Badge, Button, Card, DataTable, PageHeader } from "../../design/components";
 import { useLocale } from "../../i18n/LocaleProvider";
 import {
+  canReviewPrivateBillingEstimate,
   HandoffDenied,
   hasPrivateBillingMedication,
   listPrivateBillingHandoffs,
@@ -87,8 +88,10 @@ function HandoffQueue() {
     missing: th ? "ไม่พบข้อมูลที่เปิดได้สำหรับการค้นหานี้" : "No handoff is available for this lookup.",
     unavailable: th ? "ไม่สามารถเปิดข้อมูลได้ในขณะนี้" : "Could not load the handoff.",
   };
-  const hasMedication = selected && typeof selected.state !== "string" && hasPrivateBillingMedication(selected.state);
-  const readyEstimate = !hasMedication && typeof estimate === "object" ? estimate : null;
+  const snapshot = selected && typeof selected.state !== "string" ? selected.state : null;
+  const hasMedication = snapshot !== null && hasPrivateBillingMedication(snapshot);
+  const canReviewEstimate = snapshot !== null && canReviewPrivateBillingEstimate(snapshot);
+  const readyEstimate = canReviewEstimate && typeof estimate === "object" ? estimate : null;
 
   function clearPricing() {
     estimateRequest.current?.abort();
@@ -142,12 +145,12 @@ function HandoffQueue() {
   }
 
   async function reviewEstimate() {
-    if (estimateRequest.current || !selected || typeof selected.state === "string" || hasMedication) return;
+    if (estimateRequest.current || !snapshot || !canReviewEstimate) return;
     const request = new AbortController();
     estimateRequest.current = request;
     setEstimate("loading");
     try {
-      const result = await reviewPrivateBillingEstimate(selected.state, request.signal);
+      const result = await reviewPrivateBillingEstimate(snapshot, request.signal);
       if (!request.signal.aborted) setEstimate(result.state === "ready" ? result : "unavailable");
     } catch (error) {
       if (!request.signal.aborted) {
@@ -235,11 +238,16 @@ function HandoffQueue() {
                 <bdi className="ops-mono">{selected.state.appointment_number}</bdi></p>
             )}
             <div role="status">
-              {typeof selected.state === "string" ? <p className="pc-note">{detailNotice[selected.state]}</p> : hasMedication ? (
+              {typeof selected.state === "string" ? <p className="pc-note">{detailNotice[selected.state]}</p> : !canReviewEstimate ? (
                 <div className="pc-banner pc-banner--warn">
-                  <div className="pc-banner__body">{th
-                    ? "ยังไม่สามารถดูราคาประเมินหรือตัวอย่างใบแจ้งหนี้สำหรับนัดที่มีรายการยาได้"
-                    : "Estimates and invoice previews are unavailable for visits with medication."}</div>
+                  <div className="pc-banner__body">
+                    <div className="pc-banner__title">{th
+                      ? "ไม่สามารถแสดงราคาประเมินสำหรับนัดนี้ได้"
+                      : "An estimate is unavailable for this visit."}</div>
+                    <div>{th
+                      ? "นัดที่มีรายการยาไม่สามารถดูตัวอย่างใบแจ้งหนี้ได้"
+                      : "Invoice previews are unavailable for visits with medication."}</div>
+                  </div>
                 </div>
               ) : (
                 <div className={readyEstimate ? "pc-banner" : "pc-banner pc-banner--warn"}>
@@ -253,30 +261,34 @@ function HandoffQueue() {
                       ? (th
                         ? "ไม่ใช่ใบแจ้งหนี้ปัจจุบันหรือยอดที่ต้องชำระ ยังไม่ได้ออกใบแจ้งหนี้หรือรับชำระเงินจากการตรวจราคานี้"
                         : "This is not a current invoice or amount due. Reviewing the estimate does not issue an invoice or take payment.")
-                      : (th
-                        ? "ข้อมูลค่าตรวจแพทย์และ Lab ณ เวลาที่ส่งเท่านั้น ไม่ใช่ใบแจ้งหนี้ปัจจุบันหรือยอดที่ต้องชำระ"
-                        : "Consultation and Lab snapshot only. This is not a current invoice or amount due.")}</div>
+                       : hasMedication
+                         ? (th
+                           ? "ข้อมูลค่าบริการและรายการยา ณ เวลาที่ส่ง ไม่ใช่ใบแจ้งหนี้ปัจจุบันหรือยอดที่ต้องชำระ"
+                           : "This shows the services and medication at handoff, not a current invoice or amount due.")
+                         : (th
+                         ? "ข้อมูลค่าตรวจแพทย์และ Lab ณ เวลาที่ส่งเท่านั้น ไม่ใช่ใบแจ้งหนี้ปัจจุบันหรือยอดที่ต้องชำระ"
+                         : "Consultation and Lab snapshot only. This is not a current invoice or amount due.")}</div>
                   </div>
                 </div>
               )}
             </div>
             {typeof selected.state !== "string" && <>
-              {!hasMedication && <div className="cashier-handoff-estimate-action">
-                <Button aria-disabled={estimate === "loading" ? true : undefined} onClick={() => void reviewEstimate()}>
+              {(canReviewEstimate || !hasMedication) && <div className="cashier-handoff-estimate-action">
+                {canReviewEstimate && <Button aria-disabled={estimate === "loading" ? true : undefined} onClick={() => void reviewEstimate()}>
                   {th ? "ตรวจราคาประเมิน" : "Review estimate"}
-                </Button>
-                <Button aria-disabled={preview === "loading" ? true : undefined} onClick={() => void showPreview()}>
+                </Button>}
+                {!hasMedication && <Button aria-disabled={preview === "loading" ? true : undefined} onClick={() => void showPreview()}>
                   {th ? "ดูตัวอย่างใบแจ้งหนี้" : "Preview invoice"}
-                </Button>
-                <p className="pc-note" role="status">
+                </Button>}
+                {canReviewEstimate && <p className="pc-note" role="status">
                   {estimate === "loading" ? (th ? "กำลังตรวจราคาประเมิน…" : "Checking estimate…")
                     : estimate === "unavailable" ? (th ? "ไม่สามารถแสดงราคาประเมินได้" : "Estimate unavailable.") : ""}
-                </p>
-                <p className="pc-note" role="status">
+                </p>}
+                {!hasMedication && <p className="pc-note" role="status">
                   {preview === "loading" ? (th ? "กำลังเตรียมตัวอย่างใบแจ้งหนี้…" : "Preparing invoice preview…")
                     : preview === "unavailable" ? (th ? "ไม่สามารถแสดงตัวอย่างใบแจ้งหนี้ได้" : "Invoice preview unavailable.")
                     : preview ? (th ? "ตัวอย่างใบแจ้งหนี้พร้อมให้ดูแล้ว" : "Invoice preview ready.") : ""}
-                </p>
+                </p>}
               </div>}
               <Snapshot result={selected.state} estimate={readyEstimate} />
               {!hasMedication && preview && typeof preview === "object" && <InvoicePreview result={preview} />}

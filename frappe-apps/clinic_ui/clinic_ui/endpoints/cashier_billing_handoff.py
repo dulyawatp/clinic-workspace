@@ -127,6 +127,27 @@ def _positive_money(value):
     )
 
 
+def _complete_mixed_snapshot(rows):
+    consultations = 0
+    for row in rows:
+        # Storage already validates the format of any present label and quantity.
+        if row.service_display is None or row.quantity is None:
+            return False
+        if row.kind == "consultation":
+            # The resolver verifies the native charge; no billing status is stored.
+            if row.state != "unknown" or row.billing_status_at_snapshot is not None or row.quantity != 1:
+                return False
+            consultations += 1
+        elif (
+            row.kind not in ("lab", "medication")
+            or row.state != "snapshot"
+            or row.billing_status_at_snapshot != "Pending"
+            or (row.kind == "medication" and row.stock_uom is None)
+        ):
+            return False
+    return consultations == 1
+
+
 def estimate(gateway, body, csrf_token=None):
     """Price every row of the currently authorized shared snapshot, without writes."""
     return _price_shared_handoff(gateway, body, csrf_token, native_mapping=False)
@@ -140,7 +161,11 @@ def preview(gateway, body, csrf_token=None):
 def _price_shared_handoff(gateway, body, csrf_token, *, native_mapping):
     try:
         handoff = _authorized_shared_handoff(gateway, body, csrf_token)
-        if handoff is None or any(row.kind == "medication" for row in handoff.rows):
+        if handoff is None:
+            return {"state": "unavailable"}
+        if any(row.kind == "medication" for row in handoff.rows) and (
+            native_mapping or not _complete_mixed_snapshot(handoff.rows)
+        ):
             return {"state": "unavailable"}
 
         if native_mapping:

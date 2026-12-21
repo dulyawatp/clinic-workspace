@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  canReviewPrivateBillingEstimate,
   HandoffDenied,
-  previewPrivateBillingInvoice,
   reviewPrivateBillingEstimate,
   type PrivateBillingSnapshot,
 } from "./private-billing-handoff";
@@ -25,23 +25,99 @@ const ready = {
   state: "ready", appointment_number: "APPT-1", currency: "THB",
   rows: [consultationEstimate, labEstimate], grand_total: "150.01",
 };
+const fractionalLab = { ...lab, quantity: 1.5 } as const;
+const medication = {
+  kind: "medication", service_display: "Paracetamol", quantity: 2,
+  billing_status_at_snapshot: "Pending", state: "snapshot", stock_uom: "Tablet",
+} as const;
+const secondMedication = { ...medication, quantity: 3 };
+const mixed: PrivateBillingSnapshot = {
+  ...snapshot, rows: [consultation, fractionalLab, medication, secondMedication],
+};
+const fractionalLabEstimate = { ...fractionalLab, rate: "10.00", amount: "15.00" };
+const medicationEstimate = { ...medication, rate: "10.00", amount: "20.00" };
+const secondMedicationEstimate = { ...secondMedication, rate: "10.00", amount: "30.00" };
+const mixedReady = {
+  ...ready,
+  rows: [consultationEstimate, fractionalLabEstimate, medicationEstimate, secondMedicationEstimate],
+  grand_total: "215.00",
+};
 
 afterEach(() => vi.restoreAllMocks());
 
 describe("private billing estimate transport", () => {
-  it("does not send pricing requests for a snapshot with medication", async () => {
-    const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ message: { state: "unavailable" } }));
-    const mixed: PrivateBillingSnapshot = {
-      ...snapshot, rows: [consultation, {
-        kind: "medication", service_display: "Paracetamol", quantity: 2,
-        billing_status_at_snapshot: "Pending", state: "no_charge", stock_uom: "Tablet",
-      }],
-    };
-    const signal = new AbortController().signal;
+  it("allows legacy snapshots and complete mixed snapshots for review", () => {
+    expect(canReviewPrivateBillingEstimate).toBeTypeOf("function");
+    expect(canReviewPrivateBillingEstimate(snapshot)).toBe(true);
+    expect(canReviewPrivateBillingEstimate(mixed)).toBe(true);
+  });
 
-    await expect(reviewPrivateBillingEstimate(mixed, signal)).rejects.toThrow("Handoff unavailable");
-    await expect(previewPrivateBillingInvoice(mixed, signal)).rejects.toThrow("Handoff unavailable");
+  it.each([
+    ["no-charge medication", [consultation, { ...medication, state: "no_charge" }]],
+    ["non-native consultation", [{ ...consultation, state: "snapshot", billing_status_at_snapshot: "Pending" }, medication]],
+    ["missing consultation label", [{ ...consultation, service_display: null }, medication]],
+    ["unknown lab", [consultation, { ...lab, state: "unknown" }, medication]],
+    ["missing service label", [consultation, { ...lab, service_display: null }, medication]],
+    ["missing service quantity", [consultation, { ...lab, quantity: null }, medication]],
+    ["non-pending lab", [consultation, { ...lab, billing_status_at_snapshot: "Invoiced" }, medication]],
+    ["missing consultation", [lab, medication]],
+    ["duplicate consultation", [consultation, consultation, medication]],
+    ["non-unit consultation", [{ ...consultation, quantity: 2 }, medication]],
+    ["missing medication UOM", [consultation, { ...medication, stock_uom: "" }]],
+    ["fractional medication", [consultation, { ...medication, quantity: 1.5 }]],
+  ] satisfies [string, PrivateBillingSnapshot["rows"]][])("does not request a mixed estimate for %s", async (_label, rows) => {
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ message: { state: "unavailable" } }));
+    const incomplete = { ...mixed, rows };
+
+    await expect(reviewPrivateBillingEstimate(incomplete, new AbortController().signal)).rejects.toThrow("Handoff unavailable");
     expect(fetchMock).not.toHaveBeenCalled();
+    expect(canReviewPrivateBillingEstimate?.(incomplete)).toBe(false);
+  });
+
+  it("posts only the appointment number and returns both medications and fractional lab in snapshot order", async () => {
+    const signal = new AbortController().signal;
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ message: mixedReady }));
+
+    await expect(reviewPrivateBillingEstimate(mixed, signal)).resolves.toEqual(mixedReady);
+    expect(fetchMock).toHaveBeenCalledExactlyOnceWith(
+      "/api/method/clinic_ui.api.cashier_billing_handoff.estimate",
+      expect.objectContaining({
+        method: "POST", signal,
+        headers: expect.objectContaining({ "X-Frappe-CSRF-Token": "csrf" }),
+        body: '{"appointment_number":"APPT-1"}',
+      }),
+    );
+  });
+
+  it.each([
+    ["reordered duplicate medication", { ...mixedReady, rows: [consultationEstimate, fractionalLabEstimate, secondMedicationEstimate, medicationEstimate] }],
+    ["changed UOM", { ...mixedReady, rows: [...mixedReady.rows.slice(0, 3), { ...secondMedicationEstimate, stock_uom: "Box" }] }],
+    ["missing UOM", { ...mixedReady, rows: [...mixedReady.rows.slice(0, 3), { ...secondMedicationEstimate, stock_uom: undefined }] }],
+    ["private MR field", { ...mixedReady, rows: [...mixedReady.rows.slice(0, 3), { ...secondMedicationEstimate, medication_request: "MR-1" }] }],
+    ["private field on message", { ...mixedReady, patient: "PAT-1" }],
+    ["partial service estimate", ready],
+    ["wrong appointment", { ...mixedReady, appointment_number: "APPT-2" }],
+    ["mismatched unit amount", { ...mixedReady, rows: [{ ...consultationEstimate, amount: "149.00" }, ...mixedReady.rows.slice(1)] }],
+  ])("rejects a mixed estimate response with %s", async (_label, message) => {
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ message }));
+
+    await expect(reviewPrivateBillingEstimate(mixed, new AbortController().signal)).rejects.toThrow();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("rejects private data outside the mixed estimate message", async () => {
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ message: mixedReady, patient: "PAT-1" }));
+
+    await expect(reviewPrivateBillingEstimate(mixed, new AbortController().signal)).rejects.toThrow();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("returns unavailable for mixed estimates without retry or fallback", async () => {
+    const message = { state: "unavailable" };
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ message }));
+
+    await expect(reviewPrivateBillingEstimate(mixed, new AbortController().signal)).resolves.toEqual(message);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
   it("posts only the appointment number once and preserves unknown consultation status and money strings", async () => {

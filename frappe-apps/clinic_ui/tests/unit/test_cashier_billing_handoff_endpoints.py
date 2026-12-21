@@ -3,6 +3,7 @@
 import sys
 import types
 import unittest
+from dataclasses import replace
 from unittest.mock import Mock, patch
 
 from clinic_ui.endpoints.linked_encounter import LinkedEncounterError
@@ -308,16 +309,20 @@ class CashierBillingHandoffEstimateTests(unittest.TestCase):
         self.scope["site"] = self.cashier.site
         for facts in (*inputs, inputs[0]["catalogue"]):
             facts["site"] = self.cashier.site
+        consultation = inputs[0]["sources"][1]
+        consultation.update(source_ref="APT-1", state="unknown", billing_status=None)
         handoff = produce(*inputs)
         self.store.read_shared_visit.return_value = handoff
         self.store.read_shared_queue.return_value = ((handoff,), False)
+        return handoff
 
     def test_mixed_read_and_queue_expose_exact_rows_without_private_or_price_fields(self):
         self.use_mixed_handoff()
         rows = [
-            {"kind": kind, "service_display": "CBC", "quantity": 1,
-             "billing_status_at_snapshot": "Pending", "state": "snapshot"}
-            for kind in ("consultation", "lab")
+            {"kind": "consultation", "service_display": "CBC", "quantity": 1,
+             "billing_status_at_snapshot": None, "state": "unknown"},
+            {"kind": "lab", "service_display": "CBC", "quantity": 1,
+             "billing_status_at_snapshot": "Pending", "state": "snapshot"},
         ] + [
             {"kind": "medication", "service_display": "CBC", "quantity": quantity,
              "billing_status_at_snapshot": "Pending", "state": state, "stock_uom": "Tablet"}
@@ -331,12 +336,52 @@ class CashierBillingHandoffEstimateTests(unittest.TestCase):
             "limit": 50, "truncated": False,
         })
 
-    def test_mixed_snapshots_are_unavailable_before_either_native_pricer(self):
+    def test_mixed_no_charge_row_blocks_estimate_before_pricing(self):
         self.use_mixed_handoff()
-        for price in (endpoint.estimate, endpoint.preview):
-            with self.subTest(endpoint=price.__name__):
-                self.assertEqual(price(self.cashier, self.body, "csrf"), {"state": "unavailable"})
+        self.assertEqual(endpoint.estimate(self.cashier, self.body, "csrf"), {"state": "unavailable"})
         self.price.assert_not_called()
+
+    def test_incomplete_mixed_rows_block_estimate_before_pricing(self):
+        handoff = self.use_mixed_handoff()
+        consultation, lab, medication, _ = handoff.rows
+        for rows in (
+            (replace(consultation, service_display=None), lab, medication),
+            (replace(consultation, quantity=2), lab, medication),
+            (replace(consultation, state="snapshot", billing_status_at_snapshot="Pending"), lab, medication),
+            (lab, medication),
+            (consultation, consultation, lab, medication),
+            (consultation, replace(lab, state="unknown"), medication),
+            (consultation, replace(lab, quantity=None), medication),
+            (consultation, replace(lab, billing_status_at_snapshot="Invoiced"), medication),
+            (consultation, lab, replace(medication, stock_uom=None)),
+        ):
+            with self.subTest(rows=rows):
+                self.store.read_shared_visit.return_value = replace(handoff, rows=rows)
+                self.assertEqual(endpoint.estimate(self.cashier, self.body, "csrf"), {"state": "unavailable"})
+        self.price.assert_not_called()
+
+    def test_complete_mixed_estimate_preserves_fractional_lab_quantity(self):
+        handoff = self.use_mixed_handoff()
+        consultation, lab, medication, _ = handoff.rows
+        self.store.read_shared_visit.return_value = replace(
+            handoff, rows=(consultation, replace(lab, quantity=0.5), medication),
+        )
+        self.price.return_value = (
+            (("500.00", "500.00"), ("20.00", "10.00"), ("10.00", "20.00")), "530.00",
+        )
+        response = endpoint.estimate(self.cashier, self.body, "csrf")
+        self.assertEqual(response["state"], "ready")
+        self.assertEqual(response["rows"][1], {
+            "kind": "lab", "service_display": "CBC", "quantity": 0.5,
+            "billing_status_at_snapshot": "Pending", "state": "snapshot",
+            "rate": "20.00", "amount": "10.00",
+        })
+        self.assertEqual(response["grand_total"], "530.00")
+
+    def test_complete_mixed_snapshot_blocks_preview_before_mapping(self):
+        handoff = self.use_mixed_handoff()
+        self.store.read_shared_visit.return_value = replace(handoff, rows=handoff.rows[:-1])
+        self.assertEqual(endpoint.preview(self.cashier, self.body, "csrf"), {"state": "unavailable"})
         self.review_price.assert_not_called()
 
     def test_estimate_returns_only_public_fields_in_exact_handoff_order(self):

@@ -68,20 +68,19 @@ def seed_visit(db, doctor, visit):
 
 
 def test_published_visit_estimates_all_rows_without_admitting_mapping(publication, visit, monkeypatch):
-    doctor, cashier, _ = publication
+    doctor, cashier, store_connection = publication
     body = {"appointment_number": "APT-A"}
     assert api.publish(doctor, body, "csrf")["outcome"] == "created"
-    handoff = api._authorized_shared_handoff(cashier, body, "csrf")
-    assert handoff and [row.quantity for row in handoff.rows] == [1, 2]
     connection = sqlite3.connect(":memory:")
     try:
         db = EstimateDB(connection, 0)
         seed_visit(db, doctor, visit)
-        gateway = NS(frappe=NS(db=db, _dict=dict, utils=NS(nowdate=lambda: "2026-12-22")))
-        gateway.new_cashier_estimate = Mock(side_effect=lambda **kw: NS(
+        db._conn = store_connection
+        cashier.frappe = NS(db=db, _dict=dict, utils=NS(nowdate=lambda: "2026-12-22"))
+        cashier.new_cashier_estimate = Mock(side_effect=lambda **kw: NS(
             name=None, is_new=lambda: True, taxes=[], items=[NS(**row) for row in kw["lines"]],
         ))
-        gateway.map_cashier_invoice = Mock(side_effect=AssertionError("must not map"))
+        cashier.map_cashier_invoice = Mock(side_effect=AssertionError("must not map"))
         monkeypatch.setattr(cashier_estimate, "_native_rate", lambda ctx, item: {"CONSULT": 500, "ITEM-A": 10}[item])
 
         def calculate(doc):
@@ -91,14 +90,23 @@ def test_published_visit_estimates_all_rows_without_admitting_mapping(publicatio
             doc.total = doc.net_total = doc.grand_total = doc.base_grand_total = 520
 
         monkeypatch.setattr(cashier_estimate, "_calculate", calculate)
-        assert cashier_estimate.estimate_rows(gateway, handoff) == (
-            (("500.00", "500.00"), ("10.00", "20.00")), "520.00",
-        )
-        assert cashier_estimate.review_invoice_rows(gateway, handoff) is None
-        gateway.map_cashier_invoice.assert_not_called()
+        assert api.estimate(cashier, body, "csrf") == {
+            "state": "ready", **body, "currency": "THB", "grand_total": "520.00",
+            "rows": [
+                {"kind": "consultation", "service_display": "Consultation", "quantity": 1,
+                 "state": "unknown", "billing_status_at_snapshot": None,
+                 "rate": "500.00", "amount": "500.00"},
+                {"kind": "medication", "service_display": "Tablet A", "quantity": 2,
+                 "state": "snapshot", "billing_status_at_snapshot": "Pending", "stock_uom": "Nos",
+                 "rate": "10.00", "amount": "20.00"},
+            ],
+        }
+        assert api.preview(cashier, body, "csrf") == {"state": "unavailable"}
+        handoff = api._authorized_shared_handoff(cashier, body, "csrf")
+        assert cashier_estimate.review_invoice_rows(cashier, handoff) is None
         db.update(("Medication Request", "MR-A"), "modified", "2026-12-22 09:00:00")
-        assert cashier_estimate.estimate_rows(gateway, handoff) is None
-        gateway.new_cashier_estimate.assert_called_once()
         assert api.estimate(cashier, body, "csrf") == {"state": "unavailable"}
+        cashier.new_cashier_estimate.assert_called_once()
+        cashier.map_cashier_invoice.assert_not_called()
     finally:
         connection.close()
