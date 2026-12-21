@@ -139,9 +139,9 @@ class ManifestTests(unittest.TestCase):
             "PHA_MEDICATION_READER", "PHA_MEDICATION_CREATOR", "PHA_MEDICATION_WRITER",
             "PHA_MEDICATION_CLASS_READER", "PHA_DOSAGE_FORM_READER",
             "DOC_MEDICATION_READER", "DOC_ITEM_READER", "PHA_DISPENSING_LINK",
-            "DOC_OWN_MEDICATION_SUBMITTER",
+            "DOC_OWN_MEDICATION_SUBMITTER", "PHA_PICK_LIST_LINK",
         })
-        self.assertEqual(len(catalog), 25)
+        self.assertEqual(len(catalog), 26)
         self.assertEqual(catalog["REC_PATIENT_CREATOR"], {
             "role": "Clinic Reception Patient Creator", "desk_access": 0,
             "permlevel": 0, "permissions": {"Patient": {"create": True}},
@@ -192,6 +192,33 @@ class ManifestTests(unittest.TestCase):
               for prop, val in (("permlevel", 1), ("if_owner", True), ("if_owner", 0),
                                 ("read", 1), ("write", False), ("export", True),
                                 ("doctype", "Delivery Note Item"))),
+        ):
+            with self.subTest(field=field, value=value):
+                data = copy.deepcopy(self.manifest)
+                data["owner_assignment_catalog"][key][field] = value
+                self.reject(data)
+
+    def test_pick_list_link_accepts_only_two_exact_pick_list_rows(self):
+        key = "PHA_PICK_LIST_LINK"
+        expected = {
+            "role": "Clinic Pharmacy Pick List Link", "desk_access": 0,
+            "permlevel": 0, "if_owner": True, "permissions": {"Pick List": {"read": True}},
+            "additional_permissions": [
+                {"doctype": "Pick List", "permlevel": 2, "if_owner": False,
+                 "read": True, "write": True},
+            ],
+        }
+        self.assertEqual(self.manifest["owner_assignment_catalog"].get(key), expected)
+        self.assertNotIn(key, self.manifest["settings"][
+            "clinic_ui_owner_role_assignment_catalog"]["intended"]["keys"])
+        for field, value in (
+            ("desk_access", False), ("permlevel", 2), ("if_owner", False), ("if_owner", 1),
+            ("permissions", {"Pick List": {"read": True, "write": True}}),
+            ("additional_permissions", []),
+            ("additional_permissions", expected["additional_permissions"] * 2),
+            *(("additional_permissions", [{**expected["additional_permissions"][0], prop: val}])
+              for prop, val in (("doctype", "Pick List Item"), ("permlevel", 0), ("if_owner", 0),
+                                ("read", 1), ("write", False), ("export", True))),
         ):
             with self.subTest(field=field, value=value):
                 data = copy.deepcopy(self.manifest)

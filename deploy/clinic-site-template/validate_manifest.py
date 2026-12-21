@@ -135,6 +135,14 @@ EXPECTED = {
             "permlevel": 0, "if_owner": True,
             "permissions": {"Medication Request": {"read": True, "write": True, "submit": True}},
         },
+        "PHA_PICK_LIST_LINK": {
+            "role": "Clinic Pharmacy Pick List Link", "desk_access": 0,
+            "permlevel": 0, "if_owner": True, "permissions": {"Pick List": {"read": True}},
+            "additional_permissions": [
+                {"doctype": "Pick List", "permlevel": 2, "if_owner": False,
+                 "read": True, "write": True},
+            ],
+        },
     },
     "selectors": {
         name: {"type": doctype, "source": "operator_supplied", "required": True}

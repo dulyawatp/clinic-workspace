@@ -1073,9 +1073,11 @@ class Gateway(OwnerAssignmentGatewayMixin):
             supplements = (
                 assignment.PHARMACY_DISPENSING_SUPPLEMENT_KEYS
                 | assignment.DOCTOR_OWN_MEDICATION_SUBMITTER_SUPPLEMENT_KEYS
+                | (keys & {assignment.PICK_LIST_LINK_KEY})
                 if keys in (
                     assignment.PHARMACY_MEDICATION_SUPPLEMENT_KEYS,
                     assignment.PHARMACY_DISPENSING_SUPPLEMENT_KEYS,
+                    assignment.PHARMACY_PICK_LIST_LINK_SUPPLEMENT_KEYS,
                 )
                 else assignment.PHARMACY_ACCOUNT_READER_SUPPLEMENT_KEYS
             )

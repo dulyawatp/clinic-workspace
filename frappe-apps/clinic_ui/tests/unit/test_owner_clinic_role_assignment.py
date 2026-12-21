@@ -128,6 +128,112 @@ class OwnerClinicRoleAssignmentTest(unittest.TestCase):
         self.assertEqual(len(release), 25)
         self.assertTrue(assignment.release_catalog_matches(release))
 
+    def test_pick_list_link_release_adds_only_one_exact_trailing_grant(self):
+        flags = {
+            "include_creator": True, "include_pharmacy": True, "include_batch_reader": True,
+            "include_payment_method_selector": True, "include_account_reader": True,
+            "include_customer_selector": True, "include_item_reader": True,
+            "include_account_selector": True, "include_cashier_posting": True,
+            "include_medication_catalog": True, "include_dispensing_link": True,
+            "include_own_medication_submitter": True,
+        }
+        prior = assignment.release_catalog_definition(**flags)
+        catalog = assignment.release_catalog_definition(**flags, include_pick_list_link=True)
+        key = "PHA_PICK_LIST_LINK"
+        expected = {
+            "role": "Clinic Pharmacy Pick List Link", "desk_access": 0,
+            "permlevel": 0, "if_owner": True, "permissions": {"Pick List": {"read": True}},
+            "additional_permissions": [{
+                "doctype": "Pick List", "permlevel": 2, "if_owner": False, "read": True, "write": True,
+            }],
+        }
+        assert len(catalog) == 26
+        self.assertEqual(len(prior), 25)
+        self.assertEqual(list(catalog), [*prior, key])
+        self.assertEqual(catalog, prior | {key: expected})
+        self.assertTrue(assignment.release_catalog_matches(catalog))
+        self.assertTrue(assignment.release_catalog_matches(prior))
+        self.assertFalse(assignment.release_catalog_matches(
+            catalog | {key: dict(expected, if_owner=1)},
+        ))
+        self.assertFalse(assignment.release_catalog_matches(
+            catalog | {key: dict(expected, additional_permissions=[
+                dict(expected["additional_permissions"][0], write=1),
+            ])},
+        ))
+
+    def test_pick_list_link_release_requires_all_earlier_opt_ins(self):
+        flags = {
+            "include_creator": True, "include_pharmacy": True, "include_batch_reader": True,
+            "include_payment_method_selector": True, "include_account_reader": True,
+            "include_customer_selector": True, "include_item_reader": True,
+            "include_account_selector": True, "include_cashier_posting": True,
+            "include_medication_catalog": True, "include_dispensing_link": True,
+            "include_own_medication_submitter": True, "include_pick_list_link": True,
+        }
+        for flag in flags.keys() - {"include_pick_list_link"}:
+            with self.subTest(flag=flag), self.assertRaises(ValueError):
+                assignment.release_catalog_definition(**(flags | {flag: False}))
+        with self.assertRaisesRegex(
+            ValueError, "^Pick List Link release requires the Own Medication Submitter release$",
+        ):
+            assignment.release_catalog_definition(**(flags | {"include_own_medication_submitter": False}))
+        for value in (1, 0, "true", None):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                assignment.release_catalog_definition(**(flags | {"include_pick_list_link": value}))
+
+    def test_pick_list_link_release_rejects_truthy_non_boolean_dependencies_only_on_opt_in(self):
+        prior_flags = {
+            "include_creator": True, "include_pharmacy": True, "include_batch_reader": True,
+            "include_payment_method_selector": True, "include_account_reader": True,
+            "include_customer_selector": True, "include_item_reader": True,
+            "include_account_selector": True, "include_cashier_posting": True,
+            "include_medication_catalog": True, "include_dispensing_link": True,
+            "include_own_medication_submitter": True,
+        }
+        prior = assignment.release_catalog_definition(**prior_flags)
+        for flag in prior_flags:
+            for value in ("false", 1):
+                with self.subTest(flag=flag, value=value):
+                    malformed = prior_flags | {flag: value}
+                    self.assertEqual(assignment.release_catalog_definition(**malformed), prior)
+                    with self.assertRaises(ValueError):
+                        assignment.release_catalog_definition(**malformed, include_pick_list_link=True)
+
+    def test_pick_list_link_native_effect_refuses_drifted_rows(self):
+        key = "PHA_PICK_LIST_LINK"
+        role = "Clinic Pharmacy Pick List Link"
+        rights = set(assignment.KNOWN_PERMISSION_FLAGS)
+        owner = dict(self._native_target_row(role, "Pick List", ("read",)), if_owner=1)
+        link = dict(self._native_target_row(role, "Pick List", ("read", "write")), permlevel=2)
+
+        def matches(*rows):
+            normalized = [
+                assignment.normalize_native_permission_row(role, row, rights) for row in rows
+            ]
+            return None not in normalized and assignment.reviewed_native_permissions_match(key, normalized)
+
+        self.assertTrue(matches(owner, link))
+        self.assertFalse(matches(owner))
+        self.assertFalse(matches(owner, link, link))
+        for drift in (
+            dict(link, parent="Pick List Item"),
+            dict(link, write=0),
+            dict(link, write=1.0),
+            dict(link, create=1),
+            dict(link, if_owner=1),
+            dict(link, permlevel=1),
+        ):
+            with self.subTest(drift=drift):
+                self.assertFalse(matches(owner, drift))
+        self.assertFalse(matches(dict(owner, if_owner=0), link))
+
+    def test_pick_list_link_cannot_establish_workspace_access(self):
+        role = "Clinic Pharmacy Pick List Link"
+        self.assertTrue(policy.is_supplemental_only_role(role))
+        view = policy.SessionView("session", "pharmacy@example.test", "Pharmacy", True, (role,))
+        self.assertIsNone(policy.resolve_role(view, {"PHA": (role,)}))
+
     def test_full_catalog_is_preserved_but_only_two_assignment_keys_are_verified(self):
         expected = {
             "CLINICAL_MASTER_MAINTAINER",
@@ -204,6 +310,7 @@ class OwnerClinicRoleAssignmentTest(unittest.TestCase):
             | set(self._MEDICATION_DEFINITIONS),
             assignment.MEDICATION_RELEASE_KEYS | {"PHA_DISPENSING_LINK"},
             assignment.DISPENSING_RELEASE_KEYS | {"DOC_OWN_MEDICATION_SUBMITTER"},
+            assignment.OWN_MEDICATION_SUBMITTER_RELEASE_KEYS | {"PHA_PICK_LIST_LINK"},
         ))
         with self.assertRaises(ValueError):
             assignment.release_catalog_definition(include_pharmacy=True)

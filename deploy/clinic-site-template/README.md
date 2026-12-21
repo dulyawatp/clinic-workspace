@@ -580,6 +580,33 @@ exist for Physician; Submit requires Write. Selected Physicians can submit
 their own Medication Requests and update permitted fields after submission.
 This applies beyond this workflow. It grants no Cancel or Amend.
 
+**Optional Pharmacy Pick List Link (26-key release)**
+
+Back up the site and verify the current Pick List and child permissions
+before changing the schema. Add only `Pick List Item.custom_medication_request`
+as an optional Link to `Medication Request` at level 2, with `no_copy`,
+`print_hide` and `report_hide` enabled. No default, automatic fetch or
+backfill. Verify the `locations` table and that no other Pick List or child
+field uses level 2. Do not change the Delivery Note link.
+
+Use the dedicated console procedure above with `reconcile_pick_list_link`
+from `provision_pharmacy_payment_selector.py`. Run the default dry run first.
+For `pending`, run `reconcile_pick_list_link(frappe, apply=True)` in a fresh
+transaction. Before committing on `ready`, verify four retained level-zero
+permission rows and exactly two grants to `Clinic Pharmacy Pick List Link`:
+owner-only Read at level 0, and Read/Write at level 2. Verify Desk access
+is off and no users were enrolled. Roll back on mismatch. Confirm `ready`
+again in a fresh session.
+
+Extend the complete 25-key catalog and matching marker with the exact
+`PHA_PICK_LIST_LINK` entry from `manifest.json`. Do not use it as a
+workspace role. Assign separately through Owner review only to approved
+Pharmacy staff with Stock Manager. They can read and edit this link on
+all Pick Lists their existing rights allow, not just a particular visit.
+This adds no Patient, Medication Request or invoice access. Verify field
+visibility for eligible and unrelated users before enabling preparation.
+Picking is not handover: only the Delivery Note should issue stock.
+
 The site setting and private
 read-only release marker must contain the same complete definitions, never
 just role names. Unknown rights, inaccessible metadata or grant drift in

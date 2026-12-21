@@ -16,12 +16,13 @@ from clinic_ui.core.policy import (
     PHARMACY_DISPENSING_LINK_ROLE, PHARMACY_DOSAGE_FORM_READER_ROLE, PHARMACY_ITEM_CREATOR_ROLE,
     PHARMACY_ITEM_PRICE_CREATOR_ROLE, PHARMACY_MEDICATION_CLASS_READER_ROLE,
     PHARMACY_MEDICATION_CREATOR_ROLE, PHARMACY_MEDICATION_READER_ROLE,
-    PHARMACY_MEDICATION_WRITER_ROLE, PHARMACY_PAYMENT_METHOD_SELECTOR_ROLE,
+    PHARMACY_MEDICATION_WRITER_ROLE, PHARMACY_PAYMENT_METHOD_SELECTOR_ROLE, PHARMACY_PICK_LIST_LINK_ROLE,
     PHARMACY_PRICE_LIST_READER_ROLE,
 )
 
 DISPENSING_LINK_KEY = "PHA_DISPENSING_LINK"
 OWN_MEDICATION_SUBMITTER_KEY = "DOC_OWN_MEDICATION_SUBMITTER"
+PICK_LIST_LINK_KEY = "PHA_PICK_LIST_LINK"
 
 # Native grants and exact effective rights reviewed in the site template.
 # Standard workspace roles lack an approved exact effect boundary here and
@@ -200,6 +201,17 @@ REVIEWED_CATALOG = {
         "if_owner": True,
         "permissions": {"Medication Request": {"read", "write", "submit"}},
     },
+    PICK_LIST_LINK_KEY: {
+        "role": PHARMACY_PICK_LIST_LINK_ROLE,
+        "desk_access": 0,
+        "permlevel": 0,
+        "if_owner": True,
+        "permissions": {"Pick List": {"read"}},
+        "additional_permissions": [{
+            "doctype": "Pick List", "permlevel": 2, "if_owner": False,
+            "read": True, "write": True,
+        }],
+    },
 }
 _OWNER_SCOPED_ROLES = frozenset(
     definition["role"] for definition in REVIEWED_CATALOG.values()
@@ -249,6 +261,8 @@ MEDICATION_RELEASE_KEYS = CASHIER_POSTING_RELEASE_KEYS | MEDICATION_SUPPLEMENT_K
 PHARMACY_DISPENSING_SUPPLEMENT_KEYS = PHARMACY_MEDICATION_SUPPLEMENT_KEYS | {DISPENSING_LINK_KEY}
 DISPENSING_RELEASE_KEYS = MEDICATION_RELEASE_KEYS | {DISPENSING_LINK_KEY}
 OWN_MEDICATION_SUBMITTER_RELEASE_KEYS = DISPENSING_RELEASE_KEYS | {OWN_MEDICATION_SUBMITTER_KEY}
+PHARMACY_PICK_LIST_LINK_SUPPLEMENT_KEYS = PHARMACY_DISPENSING_SUPPLEMENT_KEYS | {PICK_LIST_LINK_KEY}
+PICK_LIST_LINK_RELEASE_KEYS = OWN_MEDICATION_SUBMITTER_RELEASE_KEYS | {PICK_LIST_LINK_KEY}
 CASHIER_SUPPLEMENT_KEY_SETS = (
     CASHIER_SELECTOR_SUPPLEMENT_KEYS, CASHIER_ITEM_READER_SUPPLEMENT_KEYS, CASHIER_ACCOUNT_SELECTOR_SUPPLEMENT_KEYS,
     CASHIER_POSTING_SUPPLEMENT_KEYS,
@@ -257,12 +271,12 @@ PHARMACY_RELEASE_KEY_SETS = (
     PHARMACY_RELEASE_KEYS, PHARMACY_READER_RELEASE_KEYS, PHARMACY_SELECTOR_RELEASE_KEYS,
     PHARMACY_ACCOUNT_READER_RELEASE_KEYS, CASHIER_SELECTOR_RELEASE_KEYS, CASHIER_ITEM_READER_RELEASE_KEYS,
     CASHIER_ACCOUNT_SELECTOR_RELEASE_KEYS, CASHIER_POSTING_RELEASE_KEYS, MEDICATION_RELEASE_KEYS,
-    DISPENSING_RELEASE_KEYS, OWN_MEDICATION_SUBMITTER_RELEASE_KEYS,
+    DISPENSING_RELEASE_KEYS, OWN_MEDICATION_SUBMITTER_RELEASE_KEYS, PICK_LIST_LINK_RELEASE_KEYS,
 )
 PHARMACY_SUPPLEMENT_KEY_SETS = (
     PHARMACY_SUPPLEMENT_KEYS, PHARMACY_READER_SUPPLEMENT_KEYS, PHARMACY_SELECTOR_SUPPLEMENT_KEYS,
     PHARMACY_ACCOUNT_READER_SUPPLEMENT_KEYS, PHARMACY_MEDICATION_SUPPLEMENT_KEYS,
-    PHARMACY_DISPENSING_SUPPLEMENT_KEYS,
+    PHARMACY_DISPENSING_SUPPLEMENT_KEYS, PHARMACY_PICK_LIST_LINK_SUPPLEMENT_KEYS,
 )
 RELEASE_KEY_SETS = (
     OWNER_ASSIGNMENT_VERIFIED_KEYS, _RECEPTION_RELEASE_KEYS, *PHARMACY_RELEASE_KEY_SETS,
@@ -282,7 +296,7 @@ _PHARMACY_SELECTOR_TARGET_ROLES = _PHARMACY_READER_TARGET_ROLES | {PHARMACY_PAYM
 _PHARMACY_ACCOUNT_READER_TARGET_ROLES = _PHARMACY_SELECTOR_TARGET_ROLES | {PHARMACY_ACCOUNT_READER_ROLE}
 _PHARMACY_TARGET_NAMES = frozenset(role.casefold() for role in _PHARMACY_ACCOUNT_READER_TARGET_ROLES) | frozenset(
     REVIEWED_CATALOG[key]["role"].casefold()
-    for key in PHA_MEDICATION_SUPPLEMENT_KEYS | {DISPENSING_LINK_KEY}
+    for key in PHA_MEDICATION_SUPPLEMENT_KEYS | {DISPENSING_LINK_KEY, PICK_LIST_LINK_KEY}
 )
 DOCTOR_PRODUCTION_ROLE = "Physician"
 _DOCTOR_TARGET_ROLES = frozenset({
@@ -406,9 +420,13 @@ def release_catalog_definition(
     include_payment_method_selector=False, include_account_reader=False,
     include_customer_selector=False, include_item_reader=False, include_account_selector=False,
     include_cashier_posting=False, include_medication_catalog=False, include_dispensing_link=False,
-    include_own_medication_submitter=False,
+    include_own_medication_submitter=False, include_pick_list_link=False,
 ):
     """Exact JSON definitions for the keys verified for Owner assignment."""
+    if type(include_pick_list_link) is not bool:
+        raise ValueError("Pick List Link release flag must be a boolean")
+    if include_pick_list_link and not include_own_medication_submitter:
+        raise ValueError("Pick List Link release requires the Own Medication Submitter release")
     if include_own_medication_submitter and not include_dispensing_link:
         raise ValueError("Own Medication Submitter release requires the Dispensing Link release")
     if include_dispensing_link and not include_medication_catalog:
@@ -433,7 +451,16 @@ def release_catalog_definition(
         raise ValueError("Batch Reader release requires the reception creator and pharmacy")
     if include_pharmacy and not include_creator:
         raise ValueError("Pharmacy release requires the reception creator")
-    if include_own_medication_submitter:
+    if include_pick_list_link:
+        if any(flag is not True for flag in (
+            include_creator, include_pharmacy, include_batch_reader, include_payment_method_selector,
+            include_account_reader, include_customer_selector, include_item_reader, include_account_selector,
+            include_cashier_posting, include_medication_catalog, include_dispensing_link,
+            include_own_medication_submitter,
+        )):
+            raise ValueError("Pick List Link release dependencies must be boolean True")
+        keys = PICK_LIST_LINK_RELEASE_KEYS
+    elif include_own_medication_submitter:
         keys = OWN_MEDICATION_SUBMITTER_RELEASE_KEYS
     elif include_dispensing_link:
         keys = DISPENSING_RELEASE_KEYS
@@ -487,6 +514,7 @@ def release_catalog_matches(catalog):
                 include_medication_catalog="PHA_MEDICATION_CREATOR" in keys,
                 include_dispensing_link=DISPENSING_LINK_KEY in keys,
                 include_own_medication_submitter=OWN_MEDICATION_SUBMITTER_KEY in keys,
+                include_pick_list_link=PICK_LIST_LINK_KEY in keys,
             ),
             sort_keys=True,
         )
@@ -662,14 +690,14 @@ def assignment_allowed_keys(roles, catalog):
         if PHA_MEDICATION_SUPPLEMENT_KEYS.intersection(keys):
             allowed_roles = allowed_roles | {
                 REVIEWED_CATALOG[key]["role"]
-                for key in (PHA_MEDICATION_SUPPLEMENT_KEYS | {DISPENSING_LINK_KEY}).intersection(keys)
+                for key in (PHA_MEDICATION_SUPPLEMENT_KEYS | {DISPENSING_LINK_KEY, PICK_LIST_LINK_KEY}).intersection(keys)
             }
         if (
             _STOCK_MANAGER in role_names
             and len(role_names) == len(roles)
             and role_names <= allowed_roles
         ):
-            return PHARMACY_DISPENSING_SUPPLEMENT_KEYS.intersection(keys)
+            return PHARMACY_PICK_LIST_LINK_SUPPLEMENT_KEYS.intersection(keys)
         return frozenset()
     if (
         keys in PHARMACY_RELEASE_KEY_SETS

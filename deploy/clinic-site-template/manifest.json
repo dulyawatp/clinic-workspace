@@ -221,6 +221,16 @@
       "permlevel": 0,
       "if_owner": true,
       "permissions": {"Medication Request": {"read": true, "write": true, "submit": true}}
+    },
+    "PHA_PICK_LIST_LINK": {
+      "role": "Clinic Pharmacy Pick List Link",
+      "desk_access": 0,
+      "permlevel": 0,
+      "if_owner": true,
+      "permissions": {"Pick List": {"read": true}},
+      "additional_permissions": [
+        {"doctype": "Pick List", "permlevel": 2, "if_owner": false, "read": true, "write": true}
+      ]
     }
   },
   "selectors": {

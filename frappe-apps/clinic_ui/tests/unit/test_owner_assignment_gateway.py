@@ -15,6 +15,7 @@ from unittest.mock import Mock, patch
 
 from clinic_ui.runtime import owner_assignment_writer as writer
 from clinic_ui.core import owner_clinic_role_assignment as assignment
+from clinic_ui.runtime.frappe_gateway import Gateway
 from clinic_ui.runtime.owner_assignment_gateway import (
     OwnerAssignmentGatewayMixin,
 )
@@ -699,6 +700,75 @@ class AssignmentGatewayTests(unittest.TestCase):
         self.assertEqual(result["added"], ["Clinic Pharmacy Dispensing Link"])
         self.assertEqual(result["removed"], [])
         self.assertEqual(set(result["afterRoles"]), {*before, "Clinic Pharmacy Dispensing Link"})
+
+    @staticmethod
+    def _pick_list_catalog(*, enabled=True):
+        return assignment.release_catalog_definition(
+            include_creator=True, include_pharmacy=True, include_batch_reader=True,
+            include_payment_method_selector=True, include_account_reader=True,
+            include_customer_selector=True, include_item_reader=True, include_account_selector=True,
+            include_cashier_posting=True, include_medication_catalog=True, include_dispensing_link=True,
+            include_own_medication_submitter=True, include_pick_list_link=enabled,
+        )
+
+    def test_pick_list_review_keeps_the_grant_independent_and_preserves_existing_roles(self):
+        pick_list = "PHA_PICK_LIST_LINK"
+        dispensing = "PHA_DISPENSING_LINK"
+        for enabled, selected, expected in (
+            (False, dispensing, "Clinic Pharmacy Dispensing Link"),
+            (True, dispensing, "Clinic Pharmacy Dispensing Link"),
+            (True, pick_list, "Clinic Pharmacy Pick List Link"),
+        ):
+            with self.subTest(enabled=enabled, selected=selected):
+                self.setUp()
+                config = self._pick_list_catalog(enabled=enabled)
+                catalog = {key: (d["role"],) for key, d in config.items()}
+                before = ["Stock Manager", "Clinic Pharmacy Purchasing", "Clinic Pharmacy Medication Creator"]
+                self.gateway.catalog = catalog
+                self.gateway.database_catalog = config
+                self.gateway.settings["clinic_ui_owner_role_assignment_catalog"] = config
+                self.gateway.roles = list(before)
+                self.gateway.doc.roles = [RoleRow(role) for role in before]
+                review_id = self.issue(catalog=catalog, roles=before)
+                allowed = self.receipt(review_id)["allowedKeys"]
+                self.assertEqual(pick_list in allowed, enabled)
+                self.assertIn(dispensing, allowed)
+                self.assertEqual([row.role for row in self.gateway.doc.roles], before)
+                result = self.save(review_id, additions=[selected])
+                self.assertEqual(result["added"], [expected])
+                self.assertEqual(result["removed"], [])
+                self.assertEqual(set(result["afterRoles"]), {*before, expected})
+
+    def test_pick_list_review_denies_pharmacy_target_without_stock_manager(self):
+        config = self._pick_list_catalog()
+        catalog = {key: (d["role"],) for key, d in config.items()}
+        before = ["Clinic Pharmacy Purchasing", "Clinic Pharmacy Medication Creator"]
+        self.gateway.catalog = catalog
+        self.gateway.database_catalog = config
+        self.gateway.settings["clinic_ui_owner_role_assignment_catalog"] = config
+        self.gateway.roles = list(before)
+        self.gateway.doc.roles = [RoleRow(role) for role in before]
+        self.assertIsNone(self.issue(catalog=catalog, roles=before))
+        self.assertEqual([row.role for row in self.gateway.doc.roles], before)
+
+    def test_pick_list_target_uses_existing_pharmacy_workspace_without_mapping_the_supplement(self):
+        catalog = self._pick_list_catalog()
+        keys = assignment.assignment_allowed_keys(("Stock Manager",), catalog)
+        supplement = "Clinic Pharmacy Pick List Link"
+        self.assertIn("PHA_PICK_LIST_LINK", keys)
+        settings = {
+            "clinic_ui_production_role_map": {"PHA": ["Stock Manager"]},
+            "clinic_ui_owner_assignable_roles": {"PHA": ["Stock Manager"]},
+        }
+        native = Gateway.__new__(Gateway)
+        native.setting = settings.get
+        self.assertTrue(native._owner_assignment_target_mapped(keys, {"PHA": ("Stock Manager",)}))
+        self.assertFalse(native._owner_assignment_target_mapped(keys, {"CAS": ("Clinic Cashier",)}))
+        self.assertFalse(native._owner_assignment_target_mapped(
+            keys, {"PHA": ("Stock Manager",), "CAS": (supplement,)},
+        ))
+        settings["clinic_ui_owner_assignable_roles"]["CAS"] = [supplement]
+        self.assertFalse(native._owner_assignment_target_mapped(keys, {"PHA": ("Stock Manager",)}))
 
     def test_reader_confirmation_preserves_existing_pharmacy_roles(self):
         catalog = OPTED_IN_CATALOG | {

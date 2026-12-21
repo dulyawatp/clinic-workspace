@@ -13,6 +13,8 @@ INVOICE_POSTER_ROLE = "Clinic Cashier Invoice Poster"
 PAYMENT_POSTER_ROLE = "Clinic Cashier Payment Poster"
 DISPENSING_LINK_ROLE = "Clinic Pharmacy Dispensing Link"
 DISPENSING_DOCTYPE = "Delivery Note"
+PICK_LIST_LINK_ROLE = "Clinic Pharmacy Pick List Link"
+PICK_LIST_DOCTYPE = "Pick List"
 OWN_MEDICATION_SUBMITTER_ROLE = "Clinic Doctor Own Medication Submitter"
 MEDICATION_REQUEST_DOCTYPE = "Medication Request"
 MEDICATION_CATALOG = {
@@ -53,6 +55,18 @@ _DISPENSING_GRANTS = Counter({
     (DISPENSING_LINK_ROLE, 0, 1, ("read",)): 1,
     (DISPENSING_LINK_ROLE, 2, 0, ("read", "write")): 1,
 })
+# Installed UAT Pick List baseline: four L0 roles with identical posting rights.
+_PICK_LIST_BASELINE = Counter(
+    (role, 0, 0, (
+        "amend", "cancel", "create", "delete", "email", "export", "print",
+        "read", "report", "share", "submit", "write",
+    ))
+    for role in ("Stock Manager", "Stock User", "Manufacturing Manager", "Manufacturing User")
+)
+_PICK_LIST_GRANTS = Counter({
+    (PICK_LIST_LINK_ROLE, 0, 1, ("read",)): 1,
+    (PICK_LIST_LINK_ROLE, 2, 0, ("read", "write")): 1,
+})
 _MEDICATION_REQUEST_BASELINE = Counter([
     ("Physician", 0, 0, ("create", "email", "export", "print", "read", "report", "share", "write")),
     ("Nursing User", 0, 0, ("email", "export", "print", "read", "report", "share")),
@@ -84,9 +98,11 @@ def _signature(row, rights):
     )
 
 
-def _effective(frappe, doctype, rights):
+def _effective(frappe, doctype, rights, *, check_flags=False):
     # Read fresh metadata without publishing an uncommitted permission overlay.
     meta = frappe.get_attr("frappe.model.meta.Meta")(doctype)
+    if check_flags:
+        return Counter(_checked_signatures(meta.permissions, rights, doctype))
     return Counter(_signature(row, rights) for row in meta.permissions)
 
 
@@ -216,6 +232,40 @@ def _validate_dispensing_fields(frappe):
         raise ValueError("Delivery Note level-2 field inventory differs from the reviewed schema")
 
 
+def _validate_pick_list_fields(frappe):
+    meta = frappe.get_attr("frappe.model.meta.Meta")
+    parent = meta(PICK_LIST_DOCTYPE)
+    item = "Pick List Item"
+    tables = [
+        (field.get("fieldname"), field.get("fieldtype"), field.get("options"))
+        for field in parent.fields
+        if field.get("fieldtype") in {"Table", "Table MultiSelect"} or field.get("fieldname") == "locations"
+    ]
+    if tables != [("locations", "Table", item)]:
+        raise ValueError("Pick List locations table differs from the reviewed schema")
+    child = meta(item)
+    if child.istable != 1:
+        raise ValueError("Pick List locations target is not a child DocType")
+    links = [field for field in child.fields if field.get("fieldname") == "custom_medication_request"]
+    if len(links) != 1 or any(field.get("permlevel") in (2, "2") for field in parent.fields) or any(
+        field.get("permlevel") in (2, "2") and field.get("fieldname") != "custom_medication_request"
+        for field in child.fields
+    ):
+        raise ValueError("Pick List level-2 field inventory differs from the reviewed schema")
+    link = links[0]
+    expected_flags = {
+        "permlevel": 2, "reqd": 0, "no_copy": 1, "print_hide": 1, "report_hide": 1,
+        "hidden": 0, "read_only": 0,
+    }
+    if (link.get("fieldtype"), link.get("options")) != ("Link", "Medication Request") or any(
+        type(link.get(key)) is not int or link.get(key) != value
+        for key, value in expected_flags.items()
+    ) or any(
+        link.get(key) not in (None, "") for key in ("default", "fetch_from")
+    ) or link.get("mandatory_depends_on"):
+        raise ValueError("Pick List medication request link differs from the reviewed schema")
+
+
 def _checked_signatures(rows, rights, doctype):
     signatures = []
     for row in rows:
@@ -226,7 +276,10 @@ def _checked_signatures(rows, rights, doctype):
     return signatures
 
 
-def _reviewed_role_state(frappe, doctype, role, baseline, reviewed_grants, rights, *, installing=False):
+def _reviewed_role_state(
+    frappe, doctype, role, baseline, reviewed_grants, rights, *, installing=False,
+    check_effective_flags=False,
+):
     stock = _checked_signatures(
         frappe.get_all("DocPerm", filters={"parent": doctype}, fields=["*"]), rights, doctype,
     )
@@ -259,18 +312,23 @@ def _reviewed_role_state(frappe, doctype, role, baseline, reviewed_grants, right
             raise ValueError(f"Conflicting {role} permissions")
     expected = baseline + reviewed_grants if roles else baseline
     effective_rows = _checked_signatures(overlay, rights, doctype) if overlay else stock
-    if Counter(effective_rows) != expected or _effective(frappe, doctype, rights) != expected:
+    if (Counter(effective_rows) != expected
+            or _effective(frappe, doctype, rights, check_flags=check_effective_flags) != expected):
         raise ValueError(f"Effective {doctype} permissions differ from the reviewed rows")
     return bool(roles), [] if overlay else stock
 
 
-def _reconcile_reviewed_role(frappe, doctype, role, baseline, grants, *, apply, check_fields=None):
+def _reconcile_reviewed_role(
+    frappe, doctype, role, baseline, grants, *, apply, check_fields=None, check_effective_flags=False,
+):
     if type(apply) is not bool:
         raise ValueError("apply must be a boolean")
     if check_fields is not None:
         check_fields(frappe)
     rights = _rights(frappe, doctype)
-    ready, stock_to_copy = _reviewed_role_state(frappe, doctype, role, baseline, grants, rights)
+    ready, stock_to_copy = _reviewed_role_state(
+        frappe, doctype, role, baseline, grants, rights, check_effective_flags=check_effective_flags,
+    )
     if ready:
         return {"status": "ready"}
     if not apply:
@@ -298,7 +356,10 @@ def _reconcile_reviewed_role(frappe, doctype, role, baseline, grants, *, apply, 
         )
         if check_fields is not None:
             check_fields(frappe)
-        ready, _ = _reviewed_role_state(frappe, doctype, role, baseline, grants, rights, installing=True)
+        ready, _ = _reviewed_role_state(
+            frappe, doctype, role, baseline, grants, rights, installing=True,
+            check_effective_flags=check_effective_flags,
+        )
         if not ready:
             raise ValueError(f"{role} grant was not installed")
         frappe.db.after_commit.add(clear_cache)
@@ -313,6 +374,14 @@ def reconcile_dispensing_link(frappe, *, apply=False):
     return _reconcile_reviewed_role(
         frappe, DISPENSING_DOCTYPE, DISPENSING_LINK_ROLE, _DELIVERY_BASELINE, _DISPENSING_GRANTS,
         apply=apply, check_fields=_validate_dispensing_fields,
+    )
+
+
+def reconcile_pick_list_link(frappe, *, apply=False):
+    """Dry-run or install exact Pick List role and grants in a dedicated transaction."""
+    return _reconcile_reviewed_role(
+        frappe, PICK_LIST_DOCTYPE, PICK_LIST_LINK_ROLE, _PICK_LIST_BASELINE, _PICK_LIST_GRANTS,
+        apply=apply, check_fields=_validate_pick_list_fields, check_effective_flags=True,
     )
 
 

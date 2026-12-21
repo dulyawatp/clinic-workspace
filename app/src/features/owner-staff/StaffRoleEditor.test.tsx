@@ -763,6 +763,51 @@ it.each([
 });
 
 it.each([
+  ["en", /view and edit prescription links on every Pick List they can already access/, /does not grant general access to view prescriptions/],
+  ["th", /ดูและแก้ไขลิงก์ไปยังใบสั่งยาในใบจัดสินค้าทุกใบที่เข้าถึงได้อยู่แล้ว/, /ไม่ได้ให้สิทธิ์ดูใบสั่งยาเป็นการทั่วไป/],
+] as const)("reviews only the opt-in Pick List link with scope explained in %s", async (locale, scope, limit) => {
+  localStorage.setItem(LOCALE_KEY, locale);
+  const target = { ...staff[0]!, roles: ["PHA"] };
+  const roles = ["Stock Manager", "Unrelated membership"];
+  const pickListLink = {
+    key: "PHA_PICK_LIST_LINK", role: "Clinic Pharmacy Pick List Link", label: "Clinic Pharmacy Pick List Link",
+  };
+  const dispensingLink = {
+    key: "PHA_DISPENSING_LINK", role: "Clinic Pharmacy Dispensing Link", label: "Clinic Pharmacy Dispensing Link",
+  };
+  options([dispensingLink, pickListLink], undefined, roles);
+  const writes: unknown[] = [];
+  server.use(http.post(`${api}.confirm_role_assignment`, async ({ request }) => {
+    writes.push(await request.json());
+    return HttpResponse.json({ message: {
+      userId: target.userId, afterRoles: [...roles, pickListLink.role], added: [pickListLink.role], removed: [], profilePreserved: true,
+    } });
+  }));
+  mount("enabled", [target]);
+  await find("owner-staff-list");
+  openTarget();
+  const option = await screen.findByRole("checkbox", { name: pickListLink.role });
+  expect(option).not.toBeChecked();
+  expect(option).toHaveAccessibleDescription(scope);
+  expect(option).toHaveAccessibleDescription(limit);
+  expect(get("owner-staff-role-review")).toBeDisabled();
+  fireEvent.click(option);
+  expect(screen.getByRole("checkbox", { name: dispensingLink.role })).not.toBeChecked();
+  fireEvent.click(get("owner-staff-role-review"));
+  const delta = within(get("owner-staff-role-delta"));
+  expect(delta.getAllByRole("listitem").map((item) => item.textContent)).toEqual([pickListLink.role]);
+  const disclosure = delta.getByText(scope);
+  expect(disclosure).toBeVisible();
+  expect(disclosure).toHaveTextContent(limit);
+  expect(writes).toEqual([]);
+  fireEvent.click(get("owner-staff-role-save"));
+  await find("owner-staff-role-result");
+  expect(writes).toEqual([{
+    userId: target.userId, version: "v1", reviewId: "opaque-1", additions: ["PHA_PICK_LIST_LINK"],
+  }]);
+});
+
+it.each([
   ["en", /submit their own Medication Requests and edit permitted fields after submission/, /not just those released to Pharmacy/],
   ["th", /ส่งคำสั่งยาของตนเองและแก้ไขช่องที่ระบบอนุญาตหลังส่งแล้ว/, /ไม่ใช่เฉพาะฉบับที่แชร์ให้ห้องยา/],
 ] as const)("reviews only the opt-in own Medication Request submitter in %s", async (locale, scope, beyondRelease) => {
