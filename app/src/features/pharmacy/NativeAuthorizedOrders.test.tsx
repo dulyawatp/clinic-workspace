@@ -146,6 +146,68 @@ it("aborts a pending detail and clears the queue on tab hide without reloading",
   expect(fetchSpy.mock.calls.filter(([url]) => url === listEndpoint || url === detailEndpoint)).toHaveLength(2);
 });
 
+it("clears already visible patient details when the tab hides and keeps them cleared on return", async () => {
+  const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+  const fetchSpy = vi.spyOn(globalThis, "fetch");
+  server.use(http.post(listEndpoint, () => page([row])),
+    http.post(detailEndpoint, () => HttpResponse.json({ message: detail })));
+  open();
+  const user = userEvent.setup();
+  await user.click(await screen.findByRole("button", { name: loadName }));
+  await user.click(await screen.findByRole("button", { name: reviewName }));
+  expect(await screen.findByText(detail.patient_name)).toBeVisible();
+  expect(screen.getByText(detail.patient)).toBeVisible();
+
+  visibility.mockReturnValue("hidden");
+  fireEvent(document, new Event("visibilitychange"));
+  expect(screen.queryByRole("region", { name: "Order review" })).not.toBeInTheDocument();
+  expect(screen.queryByText(detail.patient_name)).not.toBeInTheDocument();
+  expect(screen.queryByText(detail.patient)).not.toBeInTheDocument();
+
+  visibility.mockReturnValue("visible");
+  fireEvent(document, new Event("visibilitychange"));
+  expect(screen.getByRole("button", { name: loadName })).toBeVisible();
+  expect(screen.queryByRole("button", { name: reviewName })).not.toBeInTheDocument();
+  expect(screen.queryByText(detail.patient_name)).not.toBeInTheDocument();
+  expect(fetchSpy.mock.calls.filter(([url]) => url === listEndpoint || url === detailEndpoint)).toHaveLength(2);
+});
+
+it("keeps the second same-SKU order in review when the first response arrives late", async () => {
+  const secondRow = { ...row, request: "MR-B", version: "2026-12-20 06:01:00" };
+  const secondDetail = { ...detail, ...secondRow, patient: "DEMO-PATIENT-B", patient_name: "Demo Person B" };
+  const calls: unknown[] = [];
+  let finishFirst!: (response: Response) => void;
+  const delayedFirst = new Promise<Response>((resolve) => { finishFirst = resolve; });
+  const fetch = globalThis.fetch;
+  vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+    if (input !== detailEndpoint) return fetch(input, init);
+    const body = JSON.parse(String(init?.body)) as { request: string };
+    calls.push(body);
+    // Resolve the first response even if the caller has cancelled its request.
+    if (body.request === "MR-A") return delayedFirst;
+    return Promise.resolve(Response.json({ message: secondDetail }));
+  });
+  server.use(http.post(listEndpoint, () => page([row, secondRow])));
+  open();
+  const user = userEvent.setup();
+  await user.click(await screen.findByRole("button", { name: loadName }));
+  await user.click(await screen.findByRole("button", { name: reviewName }));
+  await user.click(screen.getByRole("button", { name: "Review order MR-B" }));
+  const review = within(screen.getByRole("region", { name: "Order review" }));
+  expect(await review.findByText(secondDetail.patient_name)).toBeVisible();
+  expect(calls).toEqual([
+    { request: "MR-A", version: "2026-12-20 06:00:00" },
+    { request: "MR-B", version: "2026-12-20 06:01:00" },
+  ]);
+
+  await act(async () => finishFirst(Response.json({ message: detail })));
+  const currentReview = within(screen.getByRole("region", { name: "Order review" }));
+  expect(currentReview.getByText(secondDetail.patient_name)).toBeVisible();
+  expect(currentReview.getByText(secondDetail.patient)).toBeVisible();
+  expect(screen.queryByText(detail.patient_name)).not.toBeInTheDocument();
+  expect(screen.queryByText(detail.patient)).not.toBeInTheDocument();
+});
+
 it("clears open patient details on session replacement without reloading", async () => {
   let epoch = "original";
   const list = vi.fn(() => page([row]));
