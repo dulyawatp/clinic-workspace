@@ -1,5 +1,8 @@
 # Outpatient Dispensing Implementation Plan
 
+> Superseded for billing and handover by [payment before handover](../specs/2026-12-21-payment-first-dispensing-design.md).
+> Do not execute the delivery-first posting steps below.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Establish one full outpatient handover before one visit invoice, with one stock issue and a separate patient payment.
