@@ -23,6 +23,7 @@ LAB_CHILD_DOCTYPE = "Lab Prescription"
 SERVICE_REQUEST_DOCTYPE = "Service Request"
 LAB_TEMPLATE_DOCTYPE = "Lab Test Template"
 ITEM_DOCTYPE = "Item"
+PATIENT_DOCTYPE = "Patient"
 _APPOINTMENT_UNSUPPORTED_FIELDS = (
     "insurance_coverage", "insurance_policy", "insurance_payor",
     "template_dt", "template_dn", "procedure_template", "therapy_type",
@@ -39,6 +40,7 @@ _SYSTEM_COLUMNS = {
     LAB_CHILD_DOCTYPE: frozenset({"name", "parent", "parenttype", "parentfield"}),
     LAB_TEMPLATE_DOCTYPE: frozenset({"name", "modified"}),
     ITEM_DOCTYPE: frozenset({"name", "modified"}),
+    PATIENT_DOCTYPE: frozenset({"name"}),
 }
 
 
@@ -88,10 +90,13 @@ def _source_fields_readable(gateway, doctype, fields):
     ) is True
 
 
-def _catalogue_entry(gateway, item_ref):
+def _catalogue_entry(gateway, item_ref, *, stock_uom=None):
     """Return an exact Item catalogue label; never consult price fields."""
+    fields = ("item_code", "item_name", "modified")
+    if stock_uom is not None:
+        fields += ("disabled", "is_stock_item", "is_sales_item", "stock_uom")
     if not _identifier(item_ref) or not _source_fields_readable(
-        gateway, ITEM_DOCTYPE, ("item_code", "item_name", "modified")
+        gateway, ITEM_DOCTYPE, fields,
     ):
         return None
     try:
@@ -107,6 +112,17 @@ def _catalogue_entry(gateway, item_ref):
         or not isinstance(label, str)
         or not label.strip()
         or len(label) > 80
+    ):
+        return None
+    if stock_uom is not None and (
+        not _catalogue_display(label.strip())
+        or not _catalogue_display(stock_uom)
+        or getattr(item, "stock_uom", None) != stock_uom
+        or any(type(value) is not int or value != expected for value, expected in (
+            (getattr(item, "disabled", None), 0),
+            (getattr(item, "is_stock_item", None), 1),
+            (getattr(item, "is_sales_item", None), 1),
+        ))
     ):
         return None
     return {
@@ -170,6 +186,13 @@ def _medication_request_exists(gateway, encounter_name):
 
 
 def _submitted_encounter(gateway, appointment, patient, practitioner, company):
+    """Resolve only encounters provably free of medications."""
+    return _submitted_visit_encounter(gateway, appointment, patient, practitioner, company)
+
+
+def _submitted_visit_encounter(
+    gateway, appointment, patient, practitioner, company, *, allow_medications=False,
+):
     """Resolve one exact, permission-filtered submitted Encounter."""
     fields = (
         "appointment", "patient", "practitioner", "company", "modified",
@@ -214,8 +237,8 @@ def _submitted_encounter(gateway, appointment, patient, practitioner, company):
         medications = getattr(doc, "drug_prescription", None)
         if (
             not isinstance(medications, (list, tuple))
-            or len(medications) != 0
-            or _medication_request_exists(gateway, name)
+            or (medications and not allow_medications)
+            or (not medications and _medication_request_exists(gateway, name))
         ):
             return None
         return doc
@@ -634,6 +657,47 @@ def authorize_shared_handoff_scope(gateway, expected_user):
         raise LinkedEncounterError("billing handoff scope unavailable") from None
 
 
+def _reviewed_medication_sources(gateway, appointment, encounter, children):
+    """Authorize the full native set before resolving any service-only rows."""
+    from clinic_ui.runtime.doctor_medication_billing import reviewed_medications
+
+    reviewed = reviewed_medications(gateway, appointment, encounter)
+    if (
+        type(reviewed) is not tuple
+        or len(reviewed) != len(children)
+        or {row["request"] for row in reviewed} != {
+            child.medication_request for child in children
+        }
+    ):
+        raise ValueError()
+    if not _source_fields_readable(gateway, PATIENT_DOCTYPE, ("status", "customer")):
+        raise ValueError()
+    patient = gateway.frappe.get_doc(PATIENT_DOCTYPE, appointment.patient)
+    patient.check_permission("read")
+    customer = getattr(patient, "customer", None)
+    if (
+        getattr(patient, "doctype", None) != PATIENT_DOCTYPE
+        or getattr(patient, "name", None) != appointment.patient
+        or getattr(patient, "status", None) != "Active"
+        or not _identifier(customer)
+    ):
+        raise ValueError()
+    entries = {}
+    stock_uoms = {}
+    for row in reviewed:
+        ref, stock_uom = row["item_code"], row["stock_uom"]
+        if ref in entries:
+            if stock_uoms[ref] != stock_uom:
+                raise ValueError()
+            continue
+        entry = _catalogue_entry(gateway, ref, stock_uom=stock_uom)
+        if entry is None:
+            raise ValueError()
+        entries[ref] = entry
+        stock_uoms[ref] = stock_uom
+    return reviewed, tuple(entries.values()), customer
+
+
 def _resolve_doctor_completed_source(
     gateway, appointment_number, doctor, *, shared=False
 ):
@@ -686,15 +750,23 @@ def _resolve_doctor_completed_source(
             )
         ):
             return None
-        encounter = _submitted_encounter(
-            gateway,
-            appointment_number,
-            appointment.patient,
-            appointment.practitioner,
-            appointment.company,
+        visit = (
+            gateway, appointment_number, appointment.patient,
+            appointment.practitioner, appointment.company,
+        )
+        encounter = (
+            _submitted_visit_encounter(*visit, allow_medications=True)
+            if shared else _submitted_encounter(*visit)
         )
         if encounter is None:
             return None
+        # Both native resolvers already validated the table; resolved service-only
+        # inputs do not need to supply it again.
+        children = getattr(encounter, "drug_prescription", ())
+        medication_sources = (
+            _reviewed_medication_sources(gateway, appointment, encounter, children)
+            if shared and children else None
+        )
         source_rows = _read_source_rows(
             gateway, appointment, encounter, practitioner, shared=shared
         )
@@ -715,95 +787,105 @@ def _resolve_doctor_completed_source(
                 _revision_timestamp(practitioner.modified),
             ),
         ))
-        return (
-            appointment, encounter, rows, catalogue_refs, revisions,
-            catalogue_entries,
+        return _source_snapshot(
+            gateway, appointment, encounter, rows, catalogue_refs, revisions,
+            catalogue_entries, medication_sources, shared=shared,
         )
     except Exception:
         return None
 
 
-def _native_evidence(gateway, appointment_number, doctor, recipient_user):
-    """Build a handoff from the deployed Doctor auth helpers and local source resolver."""
-    shared = recipient_user is None
-    resolved = _resolve_doctor_completed_source(
-        gateway, appointment_number, doctor, shared=shared
-    )
-    if resolved is None:
-        return None
-    (
-        appointment, encounter, rows, catalogue_refs, revisions,
-        shared_entries,
-    ) = resolved
-    try:
-        if shared:
-            if not shared_entries:
+def _source_snapshot(
+    gateway, appointment, encounter, rows, catalogue_refs, revisions,
+    shared_entries, medication_sources, *, shared,
+):
+    if shared:
+        if not shared_entries:
+            return None
+        entries = list(shared_entries)
+    else:
+        entries = []
+        for item_ref in sorted(set(catalogue_refs)):
+            entry = _catalogue_entry(gateway, item_ref)
+            if entry is None:
                 return None
-            entries = list(shared_entries)
-        else:
-            entries = []
-            for item_ref in sorted(set(catalogue_refs)):
-                entry = _catalogue_entry(gateway, item_ref)
-                if entry is None:
-                    return None
-                entries.append(entry)
-                item = gateway.frappe.get_doc("Item", item_ref)
-                item.check_permission("read")
-                if (
-                    getattr(item, "doctype", None) != ITEM_DOCTYPE
-                    or getattr(item, "name", None) != item_ref
-                    or _revision_timestamp(getattr(item, "modified", None)) is None
-                ):
-                    return None
-                revisions.append((
-                    "Item", item_ref, _revision_timestamp(item.modified)
-                ))
-        revision = sha256(
-            "\0".join("\0".join(part) for part in sorted(revisions)).encode()
-        ).hexdigest()
+            entries.append(entry)
+            item = gateway.frappe.get_doc("Item", item_ref)
+            item.check_permission("read")
+            if (
+                getattr(item, "doctype", None) != ITEM_DOCTYPE
+                or getattr(item, "name", None) != item_ref
+                or _revision_timestamp(getattr(item, "modified", None)) is None
+            ):
+                return None
+            revisions.append((
+                "Item", item_ref, _revision_timestamp(item.modified)
+            ))
+    revision = sha256(
+        "\0".join("\0".join(part) for part in sorted(revisions)).encode()
+    ).hexdigest()
+    event_id = "reprojection-" + sha256(
+        f"{appointment.name}\0{encounter.name}\0{revision}".encode()
+    ).hexdigest()
+    source = {
+        "site": gateway.site,
+        "company": appointment.company,
+        "appointment_number": appointment.name,
+        "source_revision": revision,
+        "event_id": event_id,
+        "event": "authorized_reprojection",
+        "native_submit_succeeded": False,
+        "reprojection_authorized": True,
+        "sources": rows,
+        "catalogue": {
+            "site": gateway.site,
+            "company": appointment.company,
+            "authorized": True,
+            "entries": entries,
+        },
+    }
+    if medication_sources is not None:
+        from clinic_ui.runtime.medication_billing_rows import with_medication_sources
+
+        reviewed, medication_entries, customer = medication_sources
+        source = with_medication_sources(
+            source, reviewed, medication_entries, customer=customer,
+        )
+    return source
+
+
+def _native_evidence(gateway, appointment_number, doctor, recipient_user):
+    """Build a handoff from the deployed Doctor auth helpers and complete source."""
+    source = _resolve_doctor_completed_source(
+        gateway, appointment_number, doctor, shared=recipient_user is None
+    )
+    if source is None:
+        return None
+    try:
+        company = source["company"]
         if recipient_user is None:
             recipient = {
-                "user": appointment.company,
+                "user": company,
                 "role_code": "CAS_SHARED",
                 "site": gateway.site,
-                "company": appointment.company,
+                "company": company,
                 "authorized": True,
             }
         else:
             recipient = _recipient_evidence(
-                gateway, recipient_user, appointment.company
+                gateway, recipient_user, company
             )
             if recipient is None:
                 return None
-        event_id = "reprojection-" + sha256(
-            f"{appointment_number}\0{encounter.name}\0{revision}".encode()
-        ).hexdigest()
-        source = {
-            "site": gateway.site,
-            "company": appointment.company,
-            "appointment_number": appointment_number,
-            "source_revision": revision,
-            "event_id": event_id,
-            "event": "authorized_reprojection",
-            "native_submit_succeeded": False,
-            "reprojection_authorized": True,
-            "sources": rows,
-            "catalogue": {
-                "site": gateway.site,
-                "company": appointment.company,
-                "authorized": True,
-                "entries": entries,
-            },
-        }
         producer = {
             "user": doctor,
             "role_code": "DOC",
             "site": gateway.site,
-            "company": appointment.company,
+            "company": company,
             "assigned_appointment_number": appointment_number,
             "authorized": True,
         }
-        return source, producer, recipient, revision
+        return source, producer, recipient, source["source_revision"]
     except Exception:
         return None
 

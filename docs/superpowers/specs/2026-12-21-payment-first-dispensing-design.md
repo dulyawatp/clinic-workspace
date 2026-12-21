@@ -1,5 +1,8 @@
 # Outpatient dispensing: payment before handover
 
+Superseded for sequencing and stock/billing dependencies by
+[Independent outpatient billing and dispensing](2026-12-21-parallel-dispensing-design.md).
+
 This replaces the delivery-first sequence in the December 20 design and plan.
 Keep the existing Doctor authorization, retained named MR shares and the
 read-only Pharmacy review. Do not repeat a recorded authorization.

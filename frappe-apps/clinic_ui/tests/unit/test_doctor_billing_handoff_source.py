@@ -6,12 +6,14 @@ import sys
 import types
 import unittest
 from datetime import datetime
+from hashlib import sha256
 from pathlib import Path
 from unittest.mock import Mock, patch
 
 from clinic_ui.core.cashier_billing_handoff import cashier_projection
 from clinic_ui.endpoints.linked_encounter import LinkedEncounterError
 from clinic_ui.runtime import doctor_billing_handoff_source as source, production_linked
+from clinic_ui.runtime.frappe_gateway import Gateway
 
 
 class DoctorBillingHandoffSourceTests(unittest.TestCase):
@@ -140,34 +142,6 @@ class DoctorBillingHandoffSourceTests(unittest.TestCase):
         )
         gateway.frappe.get_doc.assert_called_once_with("Lab Test Template", "TPL-1")
         templates["TPL-1"].check_permission.assert_called_once_with("read")
-
-    def test_shared_native_evidence_never_reads_item(self):
-        appointment = types.SimpleNamespace(name="APT-1", company="Clinic")
-        encounter = types.SimpleNamespace(name="ENC-1")
-        rows = [{
-            "source_ref": "APT-1", "appointment_number": "APT-1",
-            "kind": "consultation", "item_ref": "ITEM-1", "quantity": 1,
-            "billing_status": None, "state": "unknown",
-        }]
-        catalogue = ({
-            "item_ref": "ITEM-1", "service_display": "Consultation",
-            "source": "authorized_billing_catalogue",
-        },)
-        gateway = Mock()
-        gateway.site = "clinic.local"
-        with patch.object(
-            source, "_resolve_doctor_completed_source",
-            return_value=(appointment, encounter, rows, ("ITEM-1",), [], catalogue),
-        ) as resolve:
-            evidence = source._native_evidence(
-                gateway, "APT-1", "doctor@example.test", None
-            )
-        self.assertIsNotNone(evidence)
-        self.assertEqual(evidence[0]["catalogue"]["entries"], list(catalogue))
-        resolve.assert_called_once_with(
-            gateway, "APT-1", "doctor@example.test", shared=True
-        )
-        gateway.frappe.get_doc.assert_not_called()
 
     def test_shared_catalogue_rejects_unsafe_template_label_and_item_collision(self):
         for labels in (("CBC\nprivate note",), ("CBC", "CBC")):
@@ -1166,6 +1140,199 @@ assert "order_group = %s" in seen[0][0] and seen[0][1] == ("ENC-1",)
                                 source.ENCOUNTER_DOCTYPE,
                             ],
                         )
+
+    def _medication_publication(
+        self, *, state="recorded", extra_request=False, with_medications=True,
+    ):
+        from clinic_ui.runtime import doctor_medication_billing as medications
+
+        gateway, encounter = self._submitted_encounter_gateway("child")
+        gateway.site = "clinic.local"
+        actor = "doctor@example.test"
+        frappe = gateway.frappe
+        frappe.session.user = actor
+        doc = types.SimpleNamespace
+        child = encounter.drug_prescription[0]
+        child.medication, child.drug_code, child.docstatus = "MED-1", "ITEM-MED", 1
+        if not with_medications:
+            encounter.drug_prescription = []
+        appointment = doc(
+            doctype="Patient Appointment", name="APT-1", patient="PAT-1",
+            practitioner="HP-1", company="Clinic", status="Closed", invoiced=0,
+            modified=encounter.modified, check_permission=Mock(),
+        )
+        practitioner = doc(
+            doctype="Healthcare Practitioner", name="HP-1", user_id=actor,
+            status="Active", op_consulting_charge_item="ITEM-CONSULT",
+            modified=encounter.modified, check_permission=Mock(),
+        )
+        patient = doc(
+            doctype="Patient", name="PAT-1", status="Active",
+            customer="CUST-1", check_permission=Mock(),
+        )
+        item = doc(
+            doctype="Item", name="ITEM-MED", item_code="ITEM-MED",
+            item_name="Tablet pack", is_stock_item=1, is_sales_item=1,
+            disabled=0, stock_uom="Box", modified=encounter.modified,
+            check_permission=Mock(),
+        )
+        request = doc(
+            doctype="Medication Request", name="MR-1", docstatus=1,
+            patient="PAT-1", practitioner="HP-1", company="Clinic", order_group="ENC-1",
+            status="active-Medication Request Status", billing_status="Pending",
+            medication="MED-1", medication_item="ITEM-MED", quantity=2, qty_invoiced=0,
+            number_of_repeats_allowed=0.0, total_dispensable_quantity=2.0,
+            modified=encounter.modified, check_permission=Mock(),
+        )
+        documents = {
+            (row.doctype, row.name): row
+            for row in (appointment, practitioner, encounter, patient, item, request)
+        }
+        masks = {}
+        frappe.get_doc.side_effect = lambda doctype, name: documents[doctype, name]
+        frappe.has_permission.return_value = True
+        frappe.get_list.side_effect = lambda doctype, **_kwargs: {
+            "Patient Encounter": [{"name": "ENC-1"}],
+            "Medication Request": [{"name": "MR-1"}],
+        }[doctype]
+        frappe.db.count.side_effect = lambda doctype, **_kwargs: {
+            "Medication Request": 2 if extra_request else 1,
+        }[doctype]
+        frappe.get_meta.side_effect = lambda doctype: doc(
+            get_field=lambda name: doc(fieldname=name, permlevel=0),
+            get_permlevel_access=lambda *_args, **_kwargs: [0],
+            get_masked_fields=lambda **_kwargs: [
+                doc(fieldname=name) for name in masks.get(doctype, ())
+            ],
+        )
+        gateway._fields_readable = Gateway._fields_readable.__get__(gateway)
+        review = {
+            "state": state, "appointment_number": "APT-1",
+            "request": "MR-1", "version": request.modified,
+        }
+        evidence = {
+            "request": "MR-1", "medication": "MED-1", "item_code": "ITEM-MED",
+            "billable": True, "stock_uom": "Box", "medication_version": request.modified,
+        }
+
+        def publish():
+            with patch.object(source, "billing_appointment", return_value="APT-1"), \
+                 patch.object(source.production_read, "authorize_if_selected",
+                              return_value=(object(), doc(user=actor), "DOC")), \
+                 patch.object(medications.dispensing_authorization, "review_authorization",
+                              return_value=review), \
+                 patch.object(medications, "medication_billing_evidence", return_value=evidence):
+                return source.reproject_completed_encounter(gateway, "APT-1", None)
+
+        return publish, frappe, patient, item, masks
+
+    def test_public_shared_reprojection_preserves_legacy_snapshot_without_medications(self):
+        publish, frappe, _patient, _item, _masks = self._medication_publication(
+            with_medications=False,
+        )
+        handoff = publish()
+        self.assertEqual(handoff.recipient_role_code, "CAS_SHARED")
+        self.assertEqual(
+            [(row.kind, row.item_ref, row.service_display) for row in handoff.rows],
+            [("consultation", "ITEM-CONSULT", "Consultation")],
+        )
+        self.assertEqual(handoff.source_revision, sha256(
+            b"Healthcare Practitioner\0HP-1\0" b"2026-12-11 09:00:00\0"
+            b"Patient Appointment\0APT-1\0" b"2026-12-11 09:00:00\0"
+            b"Patient Encounter\0ENC-1\0" b"2026-12-11 09:00:00"
+        ).hexdigest())
+        self.assertEqual(
+            {call.args[0] for call in frappe.get_doc.call_args_list},
+            {"Patient Appointment", "Healthcare Practitioner", "Patient Encounter"},
+        )
+
+    def test_public_shared_reprojection_builds_complete_snapshot_without_pharmacy_reads(self):
+        publish, frappe, patient, item, _masks = self._medication_publication()
+        handoff = publish()
+        self.assertEqual(handoff.recipient_role_code, "CAS_SHARED")
+        self.assertEqual([row.kind for row in handoff.rows], ["consultation", "medication"])
+        row = handoff.rows[1]
+        self.assertEqual(
+            (row.source_ref, row.item_ref, row.service_display, row.quantity, row.stock_uom),
+            ("MR-1", "ITEM-MED", "Tablet pack", 2, "Box"),
+        )
+        self.assertEqual(
+            {call.args[0] for call in frappe.get_doc.call_args_list},
+            {"Patient Appointment", "Healthcare Practitioner", "Patient Encounter",
+             "Medication Request", "Patient", "Item"},
+        )
+        self.assertEqual(
+            {call.args[0] for call in frappe.get_list.call_args_list},
+            {"Patient Encounter", "Medication Request"},
+        )
+        self.assertEqual(
+            {call.args[0] for call in frappe.get_meta.call_args_list},
+            {"Patient Appointment", "Healthcare Practitioner", "Patient Encounter",
+             "Drug Prescription", "Medication Request", "Patient", "Item"},
+        )
+        frappe.get_all.assert_not_called()
+        self.assertEqual(
+            frappe.db.mock_calls,
+            [unittest.mock.call.count("Medication Request", filters={"order_group": "ENC-1"})],
+        )
+        patient.check_permission.assert_called_once_with("read")
+        item.check_permission.assert_called_once_with("read")
+        self.assertEqual(publish().source_revision, handoff.source_revision)
+        patient.customer = "CUST-2"
+        self.assertNotEqual(publish().source_revision, handoff.source_revision)
+
+    def test_public_shared_reprojection_rejects_invalid_patient_or_catalogue(self):
+        for case in (
+            "blank link", "wrong patient", "inactive patient", "masked customer",
+            "masked status", "denied patient", "denied item", "masked label",
+            "masked uom", "masked stock flag",
+            "disabled item", "not sales", "not stock", "wrong uom",
+        ):
+            with self.subTest(case=case):
+                publish, _frappe, patient, item, masks = self._medication_publication()
+                if case == "blank link":
+                    patient.customer = ""
+                elif case == "wrong patient":
+                    patient.name = "PAT-OTHER"
+                elif case == "inactive patient":
+                    patient.status = "Disabled"
+                elif case == "masked customer":
+                    masks["Patient"] = ("customer",)
+                elif case == "masked status":
+                    masks["Patient"] = ("status",)
+                elif case == "denied patient":
+                    patient.check_permission.side_effect = PermissionError()
+                elif case == "denied item":
+                    item.check_permission.side_effect = PermissionError()
+                elif case == "masked label":
+                    masks["Item"] = ("item_name",)
+                elif case == "masked uom":
+                    masks["Item"] = ("stock_uom",)
+                elif case == "masked stock flag":
+                    masks["Item"] = ("is_stock_item",)
+                elif case == "disabled item":
+                    item.disabled = 1
+                elif case == "not sales":
+                    item.is_sales_item = 0
+                elif case == "not stock":
+                    item.is_stock_item = 0
+                elif case == "wrong uom":
+                    item.stock_uom = "Tablet"
+                with self.assertRaisesRegex(
+                    LinkedEncounterError, "^billing handoff source unavailable$"
+                ):
+                    publish()
+
+    def test_public_shared_reprojection_rejects_missing_release_and_extra_request(self):
+        for kwargs in ({"state": "ready"}, {"extra_request": True}):
+            with self.subTest(**kwargs):
+                publish, _frappe, patient, item, _masks = self._medication_publication(**kwargs)
+                with self.assertRaisesRegex(
+                    LinkedEncounterError, "^billing handoff source unavailable$"
+                ):
+                    publish()
+                patient.check_permission.assert_not_called()
+                item.check_permission.assert_not_called()
 
     def test_service_request_requires_exact_encounter_patient_practitioner_company_and_template(self):
         base = {

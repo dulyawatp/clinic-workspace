@@ -1,4 +1,4 @@
-"""Trace prepared medication evidence through the store to the Cashier wire."""
+"""Trace Doctor medication evidence through the store to the Cashier wire."""
 
 from unittest.mock import patch
 
@@ -9,7 +9,7 @@ from clinic_ui.runtime.cashier_billing_handoff_store import BillingHandoffStore
 from .test_cashier_billing_handoff import inputs, source_row
 from .test_cashier_billing_handoff_endpoints import gateway
 from .test_cashier_billing_handoff_store import FakeConnection
-from .test_medication_billing_rows import _prepared, _reviewed
+from .test_medication_billing_rows import _reviewed
 
 
 def mixed_responses(*, first_billable=True):
@@ -31,9 +31,9 @@ def mixed_responses(*, first_billable=True):
     shared = dict(recipient, user="Clinic", role_code="CAS_SHARED")
     combined = with_medication_sources(
         source, (_reviewed(billable=first_billable), _reviewed(2, medication="MED-2", billable=False)),
-        (_prepared(2), _prepared()),
         ({"item_ref": "SKU-1", "service_display": "Example tablets",
           "source": "authorized_billing_catalogue"},),
+        customer="Example Customer",
     )
     snapshot = produce_handoff(
         combined, producer, shared, current_source_revision=combined["source_revision"],
@@ -62,6 +62,10 @@ def mixed_responses(*, first_billable=True):
                 estimate.assert_not_called()
                 preview.assert_not_called()
         return responses
+
+
+def test_doctor_medications_are_ready_without_pharmacy_state():
+    assert mixed_responses()["read"]["state"] == "ready"
 
 
 def test_free_medications_do_not_enable_a_service_only_total():
