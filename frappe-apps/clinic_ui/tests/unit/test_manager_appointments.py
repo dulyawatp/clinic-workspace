@@ -91,6 +91,50 @@ class ManagerAppointmentsTests(unittest.TestCase):
         self.frappe.has_permission.assert_called_once_with(
             "Company", ptype="read", doc=self.company, user="manager", ignore_share_permissions=True)
 
+    def test_purchase_invoice_scope_does_not_count_against_appointment_scope(self):
+        scope = self.frappe.get_all.return_value[0]
+        self.frappe.db.sql.return_value = []
+        invoice = dict(scope, apply_to_all_doctypes=0, applicable_for="Purchase Invoice")
+        appointment = dict(scope, apply_to_all_doctypes=0, applicable_for="Patient Appointment")
+        for applicable in (appointment, scope):
+            with self.subTest(applicable=applicable):
+                self.frappe.get_all.return_value = [invoice, applicable]
+                self.assertEqual(self.report(period="week")["total"], 0)
+
+    def test_appointment_scope_must_be_unique_and_match_served_company(self):
+        scope = self.frappe.get_all.return_value[0]
+        invoice = dict(scope, apply_to_all_doctypes=0, applicable_for="Purchase Invoice")
+        appointment = dict(scope, apply_to_all_doctypes=0, applicable_for="Patient Appointment")
+        for rows in ([invoice], [invoice, dict(appointment, for_value="Clinic B")],
+                     [appointment, appointment.copy()], [scope, appointment]):
+            with self.subTest(rows=rows), self.assertRaises(PermissionError):
+                self.frappe.get_all.return_value = rows
+                self.report(period="week")
+        self.frappe.db.sql.assert_not_called()
+
+    def test_malformed_unrelated_scope_fails_closed(self):
+        scope = self.frappe.get_all.return_value[0]
+        invoice = dict(scope, apply_to_all_doctypes=0, applicable_for="Purchase Invoice")
+        for invalid in (None, dict(invoice, user="other"), dict(invoice, allow="company"),
+                        dict(invoice, for_value=["Clinic A"]), dict(invoice, for_value=" Clinic A"),
+                        dict(invoice, applicable_for=" "), dict(invoice, applicable_for="Purchase\x00Invoice"),
+                        dict(invoice, applicable_for=["Purchase Invoice"]),
+                        dict(invoice, apply_to_all_doctypes=False),
+                        dict(invoice, apply_to_all_doctypes=0.0)):
+            with self.subTest(invalid=invalid), self.assertRaises(PermissionError):
+                self.frappe.get_all.return_value = [scope, invalid]
+                self.report(period="week")
+        self.frappe.db.sql.assert_not_called()
+
+    def test_global_scope_flag_requires_exact_int(self):
+        scope = self.frappe.get_all.return_value[0]
+        self.frappe.db.sql.return_value = []
+        for flag in (True, 1.0, "1"):
+            with self.subTest(flag=flag), self.assertRaises(PermissionError):
+                self.frappe.get_all.return_value = [dict(scope, apply_to_all_doctypes=flag)]
+                self.report(period="week")
+        self.frappe.db.sql.assert_not_called()
+
     def test_invalid_inputs_and_company_injection_denied(self):
         for args in ({"period": "year"}, {"period": "week", "company": "Clinic B"},
                      {"period": "week", "anchor": "2026-02-30"},

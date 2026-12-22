@@ -46,21 +46,30 @@ def report(gateway):
     actor = production[1].user
     scopes = frappe.get_all("User Permission", filters={"user": actor, "allow": "Company"},
                             fields=["user", "allow", "for_value", "apply_to_all_doctypes", "applicable_for"])
-    if not isinstance(scopes, (list, tuple)) or len(scopes) != 1:
+    if not isinstance(scopes, (list, tuple)):
         gateway.deny()
-    scope = scopes[0]
-    company = scope.get("for_value")
+    companies = []
+    for scope in scopes:
+        if (not isinstance(scope, dict) or scope.get("user") != actor
+                or scope.get("allow") != "Company" or not _scope_text(scope.get("for_value"))
+                or type(scope.get("apply_to_all_doctypes")) is not int):
+            gateway.deny()
+        all_doctypes = scope["apply_to_all_doctypes"]
+        applies_to = scope.get("applicable_for")
+        if all_doctypes == 1 and applies_to in (None, ""):
+            companies.append(scope["for_value"])
+        elif all_doctypes != 0 or not _scope_text(applies_to):
+            gateway.deny()
+        elif applies_to == "Patient Appointment":
+            companies.append(scope["for_value"])
+    if len(companies) != 1:
+        gateway.deny()
+    company, = companies
     served_company = gateway.setting("clinic_ui_manager_appointments_company")
-    if (scope.get("user") != actor or scope.get("allow") != "Company"
-            or not isinstance(company, str) or not company
-            or not isinstance(served_company, str) or not served_company
+    if (not isinstance(served_company, str) or not served_company
             or served_company != served_company.strip()
             or re.search(r"[\x00-\x1f\x7f]", served_company)
-            or company != served_company
-            or not ((scope.get("apply_to_all_doctypes") == 1
-                     and scope.get("applicable_for") in (None, ""))
-                    or (scope.get("apply_to_all_doctypes") == 0
-                        and scope.get("applicable_for") == "Patient Appointment"))):
+            or company != served_company):
         gateway.deny()
     doc = frappe.get_doc("Company", company)
     if (doc.name != company or doc.is_group != 0
@@ -69,6 +78,11 @@ def report(gateway):
         gateway.deny()
 
     return _project(gateway, company, start, end, status, offset)
+
+
+def _scope_text(value):
+    return (isinstance(value, str) and 0 < len(value) <= 140 and value == value.strip()
+            and not re.search(r"[\x00-\x1f\x7f]", value))
 
 
 def _status(value):
