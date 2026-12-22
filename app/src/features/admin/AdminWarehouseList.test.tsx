@@ -114,10 +114,12 @@ it("shows an unavailable failure, then retries without sample rows", async () =>
   expect(await screen.findByText("No warehouse records found.")).toBeVisible();
 });
 
-it("keeps the prior unavailable view for MGR on the shared route, without a Warehouse request", async () => {
+it("shows payment settings for MGR on the shared route without a Warehouse request", async () => {
   open("MGR");
-  expect(await screen.findByText("Unavailable")).toBeVisible();
+  expect(await screen.findByRole("heading", { name: "Payment settings", level: 1 })).toBeVisible();
+  expect(screen.getByRole("button", { name: "Load accounts" })).toBeVisible();
   expect(screen.queryByRole("region", { name: "Warehouses" })).not.toBeInTheDocument();
+  expect(screen.queryByText(warehouse.name)).not.toBeInTheDocument();
   expect(readWarehouses).not.toHaveBeenCalled();
 });
 
@@ -132,7 +134,9 @@ it("drops loaded rows and aborts the request on a refreshed workspace change", a
   server.use(http.get(NATIVE_BOOTSTRAP, () => nativeSession("MGR")));
   await user.click(screen.getByRole("button", { name: "Refresh session" }));
   await waitFor(() => expect(signal?.aborted).toBe(true));
-  expect(await screen.findByText("Unavailable")).toBeVisible();
+  expect(await screen.findByRole("heading", { name: "Payment settings", level: 1 })).toBeVisible();
+  expect(screen.getByRole("button", { name: "Load accounts" })).toBeVisible();
+  expect(screen.queryByRole("region", { name: "Warehouses" })).not.toBeInTheDocument();
   expect(screen.queryByText(warehouse.name)).not.toBeInTheDocument();
   expect(readWarehouses).toHaveBeenCalledTimes(1);
 });

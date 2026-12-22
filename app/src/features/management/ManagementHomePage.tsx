@@ -52,6 +52,8 @@ function NativeManagementHome() {
   const canEdit = get("write.purchase_order.edit") === "enabled";
   const canSubmit = get("write.purchase_order.submit") === "enabled";
   const showStaff = session && canViewOwnerStaff(session);
+  const showPaymentSettings = session?.mode === "live" &&
+    session.user.roles.length === 1 && session.user.roles[0] === "MGR";
 
   return (
     <div data-surface="MGR-01" data-testid="management-page">
@@ -79,6 +81,14 @@ function NativeManagementHome() {
             </span>
             <span className="pc-tile__label">{t("nav.batches")}</span>
           </Link>
+          {showPaymentSettings && (
+            <Link className="pc-tile" to={ROUTES.adminSettings}>
+              <span className="pc-tile__icon">
+                <SurfaceIcon name="card" />
+              </span>
+              <span className="pc-tile__label">{t("paymentSettings.title")}</span>
+            </Link>
+          )}
           {showStaff ? (
             <Link className="pc-tile" to={ROUTES.ownerStaff}>
               <span className="pc-tile__icon">

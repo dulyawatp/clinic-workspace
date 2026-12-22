@@ -33,6 +33,7 @@ import {
 import { AdminMasterWriteForm } from "./admin-write";
 import { AdminWarehouseList } from "./AdminWarehouseList";
 import { NativeAdminPage } from "./NativeAdminPage";
+import { PaymentAccountSettings } from "./PaymentAccountSettings";
 
 const TABS = [
   { id: "thresholds", th: "จุดสั่งซื้อ", en: "Reorder threshold" },
@@ -52,26 +53,37 @@ function NativeAdminSettings() {
   const { status, session, authGeneration } = useSession();
   const { locale } = useLocale();
   const { t } = useTranslation();
-  const isAdmin = status === "authenticated" && session?.mode === "live" &&
-    session.user.roles.length === 1 && session.user.roles[0] === "ADM";
+  const role = status === "authenticated" && session?.mode === "live" &&
+    session.user.roles.length === 1 ? session.user.roles[0] : null;
+  const isAdmin = role === "ADM";
+  const isManager = role === "MGR";
 
   return (
-    <NativeAdminPage surface="ADM-04" testId="admin-settings" showUnavailable={!isAdmin}>
+    <NativeAdminPage
+      surface="ADM-04"
+      testId="admin-settings"
+      showUnavailable={!isAdmin && !isManager}
+      title={isManager ? t("paymentSettings.managerTitle") : undefined}
+      breadcrumb={isManager ? <Link to={ROUTES.management}>{t("surface.MGR-01")}</Link> : undefined}
+    >
+      {(isAdmin || isManager) && (
+        <PaymentAccountSettings key={`${authGeneration}:${role}`} />
+      )}
       {isAdmin && (
         <>
           <AdminWarehouseList key={authGeneration} />
           <Card title={locale === "th" ? "การตั้งค่าอื่น ๆ" : "Other setup sections"}>
             <p className="pc-note">{t("common.unavailable")}</p>
           </Card>
+          <AdminMasterWriteForm masterType="uom" />
+          <AdminMasterWriteForm masterType="supplier_group" />
+          <AdminMasterWriteForm masterType="warehouse" />
+          <AdminMasterWriteForm masterType="supplier" />
+          <AdminMasterWriteForm masterType="price_list" />
+          <AdminMasterWriteForm masterType="item" />
+          <AdminMasterWriteForm masterType="mode_of_payment" />
         </>
       )}
-      <AdminMasterWriteForm masterType="uom" />
-      <AdminMasterWriteForm masterType="supplier_group" />
-      <AdminMasterWriteForm masterType="warehouse" />
-      <AdminMasterWriteForm masterType="supplier" />
-      <AdminMasterWriteForm masterType="price_list" />
-      <AdminMasterWriteForm masterType="item" />
-      <AdminMasterWriteForm masterType="mode_of_payment" />
     </NativeAdminPage>
   );
 }

@@ -34,6 +34,8 @@ EXPECTED_ENDPOINTS = {
     "clinic_ui.api.supplier_settlement.payment_status",
     "clinic_ui.api.manager_appointments.report",
     "clinic_ui.api.payment_evidence.attach",
+    "clinic_ui.api.payment_settings.options",
+    "clinic_ui.api.payment_settings.save",
     "clinic_ui.api.payment_receipt.print_receipt",
     "clinic_ui.api.native_invoice.preview",
     "clinic_ui.api.inventory.product_setup_options",
@@ -196,6 +198,8 @@ EXPECTED_METHODS = {
     "clinic_ui.api.supplier_settlement.payment_status": ["POST"],
     "clinic_ui.api.manager_appointments.report": ["GET"],
     "clinic_ui.api.payment_evidence.attach": ["POST"],
+    "clinic_ui.api.payment_settings.options": ["POST"],
+    "clinic_ui.api.payment_settings.save": ["POST"],
     "clinic_ui.api.payment_receipt.print_receipt": ["GET"],
     "clinic_ui.api.native_invoice.preview": ["POST"],
     "clinic_ui.api.inventory.product_setup_options": ["GET"],
@@ -454,6 +458,7 @@ class WhitelistSurfaceTests(unittest.TestCase):
         adapter = PACKAGE_ROOT / "runtime" / "frappe_gateway.py"
         receipt_adapter = PACKAGE_ROOT / "runtime" / "purchase_receipts.py"
         dispensing_adapter = PACKAGE_ROOT / "runtime" / "dispensing_authorization.py"
+        payment_settings_adapter = PACKAGE_ROOT / "runtime" / "payment_settings.py"
         for path in sorted(PACKAGE_ROOT.rglob("*.py")):
             tree = _tree_without_docstrings(path)
             for node in ast.walk(tree):
@@ -472,6 +477,9 @@ class WhitelistSurfaceTests(unittest.TestCase):
                                 and not node.args and not node.keywords):
                             continue
                         if (path == dispensing_adapter and ast.unparse(func) == "request.save"
+                                and not node.args and not node.keywords):
+                            continue
+                        if (path == payment_settings_adapter and ast.unparse(func) in ("account.insert", "doc.save")
                                 and not node.args and not node.keywords):
                             continue
                         self.fail(f"{path}: forbidden mutation call .{func.attr}")

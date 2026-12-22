@@ -1,0 +1,54 @@
+.payment-account-settings__methods {
+  border-block-end: var(--pc-hair);
+}
+
+.payment-account-settings__method {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--pc-sp-3) var(--pc-sp-5);
+  padding-block: var(--pc-sp-4);
+  border-block-start: var(--pc-hair);
+}
+
+.payment-account-settings__summary {
+  flex: 1 1 13rem;
+  min-width: 0;
+}
+
+.payment-account-settings__summary h3,
+.payment-account-settings__editor h3 {
+  margin: 0 0 var(--pc-sp-1);
+  font-size: 1rem;
+}
+
+.payment-account-settings__review {
+  display: grid;
+  grid-template-columns: minmax(0, 10rem) minmax(0, 1fr);
+  gap: var(--pc-sp-2) var(--pc-sp-4);
+  margin: 0;
+  padding: var(--pc-sp-4);
+  border: var(--pc-hair);
+  border-radius: var(--pc-radius-s);
+  overflow-wrap: anywhere;
+}
+
+.payment-account-settings__review dt {
+  color: var(--pc-ink-2);
+}
+
+.payment-account-settings__review dd {
+  margin: 0;
+  font-weight: 600;
+}
+
+@media (max-width: 480px) {
+  .payment-account-settings__review {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .payment-account-settings__review dd:not(:last-child) {
+    margin-block-end: var(--pc-sp-2);
+  }
+}

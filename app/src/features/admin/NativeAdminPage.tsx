@@ -7,12 +7,16 @@ import { Card, PageHeader } from "../../design/components";
 export function NativeAdminPage({
   surface,
   testId,
+  title,
+  breadcrumb,
   unavailableTitle = "liveAppointments.live",
   showUnavailable = true,
   children,
 }: {
   surface: "ADM-01" | "ADM-02" | "ADM-03" | "ADM-04" | "ADM-05";
   testId: string;
+  title?: string;
+  breadcrumb?: ReactNode;
   unavailableTitle?: string;
   showUnavailable?: boolean;
   children?: ReactNode;
@@ -23,11 +27,11 @@ export function NativeAdminPage({
     <div data-surface={surface} data-testid={testId}>
       <PageHeader
         breadcrumb={
-          surface === "ADM-01" ? undefined : (
+          breadcrumb ?? (surface === "ADM-01" ? undefined : (
             <Link to={ROUTES.admin}>{t("surface.ADM-01")}</Link>
-          )
+          ))
         }
-        title={t(`surface.${surface}`)}
+        title={title ?? t(`surface.${surface}`)}
       />
       <div className="pc-page__body">
         {showUnavailable && (

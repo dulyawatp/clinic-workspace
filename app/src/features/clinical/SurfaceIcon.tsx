@@ -9,6 +9,7 @@ const ICON_PATHS: Record<string, string> = {
   alert: "M12 4l9 16H3zM12 10v4M12 17h.01",
   download: "M12 4v10M8 11l4 4 4-4M5 20h14",
   box: "M3 8l9-5 9 5-9 5-9-5M3 8v8l9 5 9-5V8",
+  card: "M3 5h18v14H3zM3 9h18M6 15h5",
 };
 
 /** Minimal inline icon set for the designed tiles; decorative by contract. */

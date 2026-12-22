@@ -46,7 +46,9 @@ PHARMACY_PICK_LIST_LINK_ROLE = "Clinic Pharmacy Pick List Link"
 DOCTOR_MEDICATION_READER_ROLE = "Clinic Doctor Medication Reader"
 DOCTOR_ITEM_READER_ROLE = "Clinic Doctor Item Reader"
 DOCTOR_OWN_MEDICATION_SUBMITTER_ROLE = "Clinic Doctor Own Medication Submitter"
+PAYMENT_SETTINGS_MAINTAINER_ROLE = "Clinic Payment Settings Maintainer"
 _SUPPLEMENTAL_ONLY = frozenset(role.casefold() for role in (
+    PAYMENT_SETTINGS_MAINTAINER_ROLE,
     CASHIER_ACCOUNT_SELECTOR_ROLE,
     CASHIER_CUSTOMER_SELECTOR_ROLE,
     CASHIER_INVOICE_POSTER_ROLE,

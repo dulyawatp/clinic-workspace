@@ -373,6 +373,25 @@ readback. Stop on drift or an unresolved selector.
   — dated evidence classes, provenance, bounded results, and open workflows.
 - [`docs/superpowers/specs/2026-11-29-clinic-site-template-design.md`](../../docs/superpowers/specs/2026-11-29-clinic-site-template-design.md)
   — intended boundaries and stage gates.
+### Company payment accounts
+
+Open **Management → Cash/card accounts** or **Clinic Admin → Settings**.
+Choose an existing company ledger or create a child under an enabled Cash
+or Bank group in the company currency. Review the company, method and account
+before confirming. Creating an account and setting its default on the
+Mode of Payment are one native transaction. Reload after a stale or uncertain
+result; do not repeat the write without checking the current mapping.
+
+Workspace access does not grant accounting permissions. The operator needs
+native Company Read and Account Read, Mode of Payment Read for inspection,
+Mode of Payment Write to change the mapping, and Account Create only for
+new accounts. Field and company restrictions still apply. The UAT-only
+`Clinic Payment Settings Maintainer` supplement adds Account Read/Create and
+Mode of Payment Read/Write at level 0, not Company access or a workspace.
+These are DocType permissions, not limited to the two modes shown in the UI.
+No Production grant or assignment is implied. Do not grant Accounts Manager
+or ledger access just to configure payment defaults.
+
 ### Clinic Admin: permanent clinical master permissions
 
 Use the site-local Frappe Role `Clinic Clinical Master Maintainer` for the two

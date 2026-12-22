@@ -103,7 +103,13 @@ it.each([
   async (surface, title, path, page) => {
     const expectReads = open(page, path);
     await expectNoSampleData(title, surface === "ADM-04");
-    expect(screen.queryByRole("button")).not.toBeInTheDocument();
+    if (surface === "ADM-04") {
+      expect(screen.getAllByRole("button")).toEqual([
+        screen.getByRole("button", { name: "Load accounts" }),
+      ]);
+    } else {
+      expect(screen.queryByRole("button")).not.toBeInTheDocument();
+    }
     if (surface === "ADM-01") {
       for (const [label, href] of [
         ["Staff & roles", ROUTES.adminUsers],
@@ -175,7 +181,7 @@ it.each([
     });
     await expectNoSampleData(title, route === ROUTES.adminSettings);
     expect(
-      screen.getAllByRole("button").map((button) => button.textContent),
+      screen.getAllByRole("button", { name: /^Create / }).map((button) => button.textContent),
     ).toEqual(masters.map((master) => `Create ${master}`));
     for (const master of masters) {
       const form = screen.getByRole("region", { name: master });
