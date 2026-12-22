@@ -13368,19 +13368,26 @@ class Gateway(OwnerAssignmentGatewayMixin):
         except Exception:
             return None
 
-    def _staff_read_only_list(self, start, page_size, role_map, actor, preflight, *, system_manager=False):
+    def _staff_read_only_list(self, start, page_size, role_map, actor, preflight, *,
+                              system_manager=False, query=None):
         """Project only ordinary clinic users; pagination counts projected rows."""
         from clinic_ui.core.owner_clinic_role_assignment import PROTECTED_ROLE_NAMES
         from clinic_ui.runtime import staff_access
 
         try:
+            meta = self.frappe.get_meta("User")
+            masked = self._staff_user_masked_fieldnames(meta) if query else None
+            if masked is not None and "name" in masked:
+                return None
             if not self._fields_readable(
-                self.frappe.get_meta("User"),
+                meta,
                 ("full_name", "enabled", "user_type", "role_profile_name", "role_profiles", "roles"),
+                masked_fieldnames=masked,
             ) or not self._fields_readable(
                 self.frappe.get_meta("Has Role"), ("role",), parenttype="User"
             ):
                 return None
+            needle = query.casefold() if query else None
             role_cache, role_budget = preflight
             mgr_adm_mapped = {
                 role.casefold() for code in staff_access.MGR_ADM_GENERIC_ROLES
@@ -13473,10 +13480,13 @@ class Gateway(OwnerAssignmentGatewayMixin):
                             continue
                     if not self._staff_directory_roles_safe(roles, cache=role_cache, budget=role_budget):
                         continue
-                    if qualified >= start:
+                    if needle or qualified >= start:
                         display = doc.full_name or name
                         if not is_valid_text(display, 140):
                             return None
+                        if needle and needle not in display.casefold() and needle not in name.casefold():
+                            continue
+                    if qualified >= start:
                         rows.append({
                             "userId": name, "displayName": display,
                             "enabled": bool(doc.enabled), "roles": codes,
@@ -13498,7 +13508,7 @@ class Gateway(OwnerAssignmentGatewayMixin):
             return None
 
     def owner_staff_list(self, start, page_size, role_map, actor, *, read_only=False, preflight=None,
-                         system_manager=False):
+                         system_manager=False, query=None):
         """List native Users under current permissions; never return raw documents."""
         if read_only:
             if preflight is None:
@@ -13506,28 +13516,39 @@ class Gateway(OwnerAssignmentGatewayMixin):
             if preflight is None:
                 return None
             return self._staff_read_only_list(
-                start, page_size, role_map, actor, preflight, system_manager=system_manager,
+                start, page_size, role_map, actor, preflight, system_manager=system_manager, query=query,
             )
         try:
             meta = self.frappe.get_meta("User")
             role_meta = self.frappe.get_meta("Has Role")
+            masked = self._staff_user_masked_fieldnames(meta) if query else None
+            # Name is a standard column, covered by the permissioned User list.
+            if masked is not None and "name" in masked:
+                return None
             if not self._fields_readable(
-                meta, ("full_name", "enabled", "user_type", "role_profile_name", "roles")
+                meta, ("full_name", "enabled", "user_type", "role_profile_name", "roles"),
+                masked_fieldnames=masked,
             ) or not self._fields_readable(role_meta, ("role",), parenttype="User"):
                 return None
+            search = {}
+            if query:
+                # Use the native case-insensitive collation, with LIKE metacharacters escaped.
+                literal = query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+                search["or_filters"] = [[field, "like", f"%{literal}%"] for field in ("name", "full_name")]
             names = self.frappe.get_list(
                 "User",
                 fields=["name"],
                 order_by="name asc",
                 limit_start=start,
                 limit_page_length=page_size + 1,
+                **search,
             )
             if not isinstance(names, (tuple, list)) or len(names) > page_size + 1:
                 return None
             has_more = len(names) > page_size
             available_choices = self.owner_role_choices(role_map)
             rows = []
-            for entry in names[:page_size]:
+            for entry in (names if query else names[:page_size]):
                 name = entry.get("name")
                 if not isinstance(name, str) or not name or len(name) > 140:
                     return None
@@ -13535,6 +13556,8 @@ class Gateway(OwnerAssignmentGatewayMixin):
                 doc.check_permission("read")
                 if doc.name != name:
                     return None
+                if len(rows) == page_size:
+                    break
                 native_roles = []
                 for child in doc.roles or ():
                     role = getattr(child, "role", None)

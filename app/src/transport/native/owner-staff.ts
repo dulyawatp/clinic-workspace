@@ -133,13 +133,16 @@ export type RoleAssignmentResult =
 export async function listNativeOwnerStaff(
   start: number,
   signal: AbortSignal,
+  query?: string,
 ): Promise<OwnerStaffPageData> {
-  const query = new URLSearchParams({
+  const params = new URLSearchParams({
     start: String(start),
     page_size: String(OWNER_STAFF_PAGE_SIZE),
   });
+  const term = query?.trim();
+  if (term) params.set("query", Array.from(term).slice(0, 140).join(""));
   const response = await frappeRequest(
-    `clinic_ui.api.owner_staff.list_staff?${query}`,
+    `clinic_ui.api.owner_staff.list_staff?${params}`,
     {
       method: "GET",
       signal,

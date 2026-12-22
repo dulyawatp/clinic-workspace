@@ -97,10 +97,13 @@ function StaffWorkspace({ actions, roleModes, reviewKey }: {
   const mayDraft = actions.includes("practitioner");
   const maySchedule = actions.includes("schedule");
   const pageLabel = useRef<HTMLParagraphElement>(null);
+  const searchInput = useRef<HTMLInputElement>(null);
+  const searchId = useId();
   const editTrigger = useRef<HTMLButtonElement | null>(null);
   const reconciliationHeading = useRef<HTMLHeadingElement>(null);
   const [editing, setEditing] = useState<Editing | null>(null);
   const [exactAccount, setExactAccount] = useState("");
+  const [searchDraft, setSearchDraft] = useState("");
   const optionRequest = useRef<AbortController | null>(null);
   const optionRevision = useRef(0);
   const [pendingReview, setPendingReview] = useState(() => readPendingReview(reviewKey));
@@ -113,13 +116,13 @@ function StaffWorkspace({ actions, roleModes, reviewKey }: {
     staff: StaffIdentity;
     update: OwnerStaffRoleUpdate;
   } | null>(null);
-  const [request, setRequest] = useState({ start: 0 });
+  const [request, setRequest] = useState({ start: 0, query: "" });
   const [result, setResult] = useState<
     | { kind: "loading" }
     | { kind: "ready"; page: OwnerStaffPageData }
     | { kind: "denied" | "expired" | "error" }
   >({ kind: "loading" });
-  const { start } = request;
+  const { start, query } = request;
 
   useLayoutEffect(() => {
     ownsReview.current = true;
@@ -136,7 +139,10 @@ function StaffWorkspace({ actions, roleModes, reviewKey }: {
   useEffect(() => {
     if (!mayList) return;
     const controller = new AbortController();
-    void listNativeOwnerStaff(request.start, controller.signal).then(
+    const listing = request.query
+      ? listNativeOwnerStaff(request.start, controller.signal, request.query)
+      : listNativeOwnerStaff(request.start, controller.signal);
+    void listing.then(
       (page) => {
         if (!controller.signal.aborted) setResult({ kind: "ready", page });
       },
@@ -155,10 +161,13 @@ function StaffWorkspace({ actions, roleModes, reviewKey }: {
     return () => controller.abort();
   }, [mayList, request]);
 
-  function loadAt(nextStart: number) {
+  function loadAt(nextStart?: number, nextQuery?: string) {
     if (!mayList) return;
     setResult({ kind: "loading" });
-    setRequest({ start: nextStart });
+    setRequest((current) => ({
+      start: nextStart ?? current.start,
+      query: nextQuery ?? current.query,
+    }));
   }
 
   const page = result.kind === "ready" ? result.page : null;
@@ -230,7 +239,7 @@ function StaffWorkspace({ actions, roleModes, reviewKey }: {
     if (outcome.kind === "saved" && editing) {
       setReceipt({ staff: editing.staff, update: outcome.update });
       setEditing(null);
-      loadAt(start);
+      loadAt();
     }
   }
 
@@ -250,7 +259,7 @@ function StaffWorkspace({ actions, roleModes, reviewKey }: {
     }
     setPendingReview(null);
     setReconciliation(status);
-    loadAt(start);
+    loadAt();
   }
 
   const exactAccountId = useId();
@@ -262,10 +271,63 @@ function StaffWorkspace({ actions, roleModes, reviewKey }: {
     <Card title={t(mayList ? "ownerStaff.directory" : "ownerStaff.accounts")} flush>
       {mayCreate && (
         <AddStaff
-          onReload={mayList ? () => loadAt(start) : undefined}
+          onReload={mayList ? () => loadAt() : undefined}
           showUnavailable={!mayList}
           cashierFallback={<AddCashier onReload={mayList ? () => loadAt(0) : undefined} />}
         />
+      )}
+      {mayList && result.kind !== "denied" && result.kind !== "expired" && (
+        <form
+          className="owner-staff-search"
+          role="search"
+          aria-labelledby={`${searchId}-label`}
+          onSubmit={(event) => {
+            event.preventDefault();
+            if (editing) return;
+            const term = searchDraft.trim();
+            setSearchDraft(term);
+            if (term !== query) loadAt(0, term);
+          }}
+        >
+          <label id={`${searchId}-label`} className="pc-field__label" htmlFor={searchId}>
+            {t("ownerStaff.search.label")}
+          </label>
+          <div className="owner-staff-search-controls">
+            <div className="pc-field">
+              <input
+                ref={searchInput}
+                id={searchId}
+                type="search"
+                autoComplete="off"
+                enterKeyHint="search"
+                maxLength={140}
+                value={searchDraft}
+                disabled={Boolean(editing)}
+                aria-describedby={`${searchId}-hint`}
+                onChange={(event) => setSearchDraft(event.target.value)}
+                data-testid="owner-staff-search"
+              />
+            </div>
+            <div className="owner-staff-search-actions">
+              <Button type="submit" variant="primary" disabled={Boolean(editing)} data-testid="owner-staff-search-submit">
+                {t("action.search")}
+              </Button>
+              <Button
+                type="button"
+                disabled={Boolean(editing) || (!searchDraft && !query)}
+                data-testid="owner-staff-search-clear"
+                onClick={() => {
+                  setSearchDraft("");
+                  if (query) loadAt(0, "");
+                  searchInput.current?.focus();
+                }}
+              >
+                {t("action.clear")}
+              </Button>
+            </div>
+          </div>
+          <p id={`${searchId}-hint`} className="pc-field__hint">{t("ownerStaff.search.hint")}</p>
+        </form>
       )}
       {mayList && result.kind !== "denied" && result.kind !== "expired" && <nav
         className="owner-staff-pager"
@@ -288,6 +350,7 @@ function StaffWorkspace({ actions, roleModes, reviewKey }: {
               })}
             </span>
           )}
+          {query && <span>{t("ownerStaff.search.applied", { query })}</span>}
         </p>
         <div className="owner-staff-page-buttons">
           <Button
@@ -376,7 +439,7 @@ function StaffWorkspace({ actions, roleModes, reviewKey }: {
             if (!release) return "validation";
             try {
               const status = await updateNativeGenericRoles(options, desired, desiredSystemManager);
-              if (ownsReview.current && status === "saved") loadAt(start);
+              if (ownsReview.current && status === "saved") loadAt();
               return status;
             } finally {
               release();
@@ -542,7 +605,7 @@ function StaffWorkspace({ actions, roleModes, reviewKey }: {
             <div role="status">
               <StatePanel
                 kind="empty"
-                title={t(start ? "ownerStaff.emptyPage" : "ownerStaff.empty")}
+                title={t(start ? "ownerStaff.emptyPage" : query ? "ownerStaff.search.empty" : "ownerStaff.empty")}
               />
             </div>
           )}
@@ -553,7 +616,7 @@ function StaffWorkspace({ actions, roleModes, reviewKey }: {
               retryLabel={t("action.retry")}
               onRetry={() => {
                 pageLabel.current?.focus();
-                loadAt(start);
+                loadAt();
               }}
             />
           )}

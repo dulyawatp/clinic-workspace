@@ -54,6 +54,12 @@ class OwnerStaffRoleAssignmentRpcApiTests(unittest.TestCase):
         self.frappe.local.request.path = f"/api/method/{command}"
         self.frappe.local.form_dict.cmd = command
 
+    def test_list_staff_get_forwards_optional_query(self):
+        with patch.object(self.api.owner_staff, "list_staff", return_value={"staff": []}) as delegate:
+            self.assertEqual(self.api.list_staff("1", "2", query=" Staff "), {"staff": []})
+        self.assertEqual(self.registered["list_staff"], {"methods": ["GET"]})
+        delegate.assert_called_once_with(self.gateway, "1", "2", query=" Staff ")
+
     def test_preview_is_post_and_delegates_exact_user_id_and_csrf(self):
         self.set_request(
             "POST", "clinic_ui.api.owner_staff.role_assignment_options",

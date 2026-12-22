@@ -814,7 +814,9 @@ def legacy_directory_allowed(gateway, view, role, *, require_headers):
         return False
 
 
-def list_staff(gateway, start=0, page_size=25):
+def list_staff(gateway, start=0, page_size=25, query=None):
+    from clinic_ui.core.text import is_valid_text
+
     production = production_read.authorize_if_selected(
         gateway, SUPPORTED_ROLE_CODES, strict_selection=True
     )
@@ -840,9 +842,16 @@ def list_staff(gateway, start=0, page_size=25):
     page_size = _number(page_size, contract.MAX_PAGE_SIZE)
     if start is None or page_size is None or page_size == 0:
         return gateway.respond_write(422, {"code": "VALIDATION"})
+    if query is not None:
+        if not isinstance(query, str):
+            return gateway.respond_write(422, {"code": "VALIDATION"})
+        query = query.strip()
+        if query and not is_valid_text(query, 140):
+            return gateway.respond_write(422, {"code": "VALIDATION"})
+    search = {"query": query} if query else {}
     role_map = settings.as_role_map()
     if legacy:
-        result = gateway.owner_staff_list(start, page_size, role_map, view.user)
+        result = gateway.owner_staff_list(start, page_size, role_map, view.user, **search)
     else:
         elevated = role in ("MGR", "ADM") and staff_access.safe_discovery_probe(gateway, lambda: (
             staff_access.role_actor_allowed(gateway, view) and staff_access.system_manager_allowed(
@@ -851,7 +860,7 @@ def list_staff(gateway, start=0, page_size=25):
         ))
         result = gateway.owner_staff_list(
             start, page_size, role_map, view.user, read_only=True, preflight=preflight[0],
-            **({"system_manager": True} if elevated else {}),
+            **({"system_manager": True} if elevated else {}), **search,
         )
     if result is None:
         gateway.deny()

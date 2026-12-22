@@ -61,8 +61,8 @@ def _require_rpc_context(method, command):
 
 
 @frappe.whitelist(methods=["GET"])
-def list_staff(start=0, page_size=25):
-    return owner_staff.list_staff(Gateway(), start, page_size)
+def list_staff(start=0, page_size=25, query=None):
+    return owner_staff.list_staff(Gateway(), start, page_size, query=query)
 
 
 @frappe.whitelist(methods=["GET"])

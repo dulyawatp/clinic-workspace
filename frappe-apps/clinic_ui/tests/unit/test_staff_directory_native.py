@@ -1,5 +1,6 @@
 """Independent directory read: native authority, scope and safe projection."""
 
+import re
 from types import SimpleNamespace as NS
 from unittest.mock import Mock, call, patch
 
@@ -15,7 +16,7 @@ from clinic_ui.core.epoch import session_epoch
 from clinic_ui.core import production_enrollment
 from .fake_gateway import Denied, session_view
 from .test_production_read_adapter import gateway as production_gateway
-from .test_staff_access import gateway as native_gateway, grant
+from .test_staff_access import Meta, gateway as native_gateway, grant
 
 
 FIELDS = ("full_name", "enabled", "user_type", "role_profile_name", "roles")
@@ -98,7 +99,8 @@ def test_rec_list_requires_native_authority_and_uses_read_only_projection():
     )
 
 
-def test_new_reader_without_native_authority_cannot_query():
+@pytest.mark.parametrize("query", [None, "staff"])
+def test_new_reader_without_native_authority_cannot_query(query):
     settings = NS(as_role_map=lambda: {})
     g = NS(frappe=NS(local=NS()), deny=Mock(side_effect=PermissionError),
            staff_directory_preflight=Mock(return_value=object()),
@@ -107,7 +109,7 @@ def test_new_reader_without_native_authority_cannot_query():
                       return_value=(settings, NS(user="reader"), "REC")), \
          patch.object(staff_access, "directory_read_allowed", return_value=False):
         with pytest.raises(PermissionError):
-            owner_staff.list_staff(g)
+            owner_staff.list_staff(g, query=query)
     g.owner_staff_list.assert_not_called()
 
 
@@ -183,15 +185,17 @@ def test_new_reader_never_receives_forged_write_capabilities():
     assert "capabilities" not in result
 
 
-def test_real_production_gate_rejects_missing_stale_and_other_workspace_headers():
+@pytest.mark.parametrize("lane,role", [("REC", "Reception"), ("MGR", "System Manager")])
+def test_real_production_gate_rejects_missing_stale_and_other_workspace_headers(lane, role):
     g = production_gateway(clinic_ui_production_role_map={
-        "REC": ["Reception"], "DOC": ["Doctor"],
+        lane: [role], "DOC": ["Doctor"],
     })
-    g.current_session = session_view(roles=("Reception",))
+    g.current_session = session_view(roles=(role,))
     g.frappe.session = NS(user=g.current_session.user, sid=g.current_session.sid)
     g._staff_active_actor = Mock(return_value=True)
     g.frappe.has_permission = Mock(return_value=False)
-    g.fresh_user_roles = Mock(return_value=("Reception",))
+    g.fresh_user_roles = Mock(return_value=(role,))
+    g.native_doctype_can_read = Mock(return_value=True)
     g.staff_directory_preflight = Mock(return_value=object())
     g.owner_staff_list = Mock(return_value={"staff": []})
     request = g.frappe.local.request
@@ -199,19 +203,21 @@ def test_real_production_gate_rejects_missing_stale_and_other_workspace_headers(
     epoch = session_epoch(SECRET.encode(), g.site, g.current_session.sid)
     with patch.object(production_enrollment, "verify_production_enrollment", return_value=True), \
          patch.object(staff_access, "directory_read_allowed", return_value=True):
-        for headers in ({}, {"X-Clinic-Workspace": "REC", "X-Clinic-Session-Epoch": "stale"},
+        for headers in ({}, {"X-Clinic-Workspace": lane, "X-Clinic-Session-Epoch": "stale"},
                         {"X-Clinic-Workspace": "DOC", "X-Clinic-Session-Epoch": epoch}):
             request.headers = headers
             with pytest.raises(Denied):
-                owner_staff.list_staff(g)
+                owner_staff.list_staff(g, query="staff")
         assert not g.owner_staff_list.called
-        request.headers = {"X-Clinic-Workspace": "REC", "X-Clinic-Session-Epoch": epoch}
-        assert owner_staff.list_staff(g) == {"staff": []}
-        with pytest.raises(Denied):
-            owner_staff.create_options(g)
-    g.frappe.has_permission.assert_called_once_with(
-        "User", ptype="create", user=g.current_session.user,
-    )
+        request.headers = {"X-Clinic-Workspace": lane, "X-Clinic-Session-Epoch": epoch}
+        assert owner_staff.list_staff(g, query=" Staff ") == {"staff": []}
+        assert g.owner_staff_list.call_args.kwargs["query"] == "Staff"
+        if lane == "REC":
+            with pytest.raises(Denied):
+                owner_staff.create_options(g)
+            g.frappe.has_permission.assert_called_once_with(
+                "User", ptype="create", user=g.current_session.user,
+            )
 
 
 @pytest.mark.parametrize("session_state", ["missing", "no user", "no sid", "wrong user", "wrong sid"])
@@ -713,8 +719,127 @@ def test_legacy_directory_does_not_depend_on_new_preflight():
     with patch.object(owner_staff.production_read, "authorize_if_selected",
                       return_value=(settings, NS(user="owner"), "MGR")):
         assert owner_staff.list_staff(g) == {"staff": []}
+        assert owner_staff.list_staff(g, query=" \t ") == {"staff": []}
     g.staff_directory_preflight.assert_not_called()
-    g.owner_staff_list.assert_called_once_with(0, 25, settings.as_role_map(), "owner")
+    assert g.owner_staff_list.call_args_list == [call(0, 25, settings.as_role_map(), "owner")] * 2
+
+
+@pytest.mark.parametrize("query,expected", [
+    ({"query": "Staff"}, None), ("s" * 141, None), ("a\0b", None), (" " + "s" * 140 + " ", "s" * 140),
+])
+def test_directory_query_validates_trimmed_text(query, expected):
+    settings = NS(as_role_map=lambda: {})
+    g = NS(
+        frappe=NS(local=NS(request=NS(headers={
+            "X-Clinic-Workspace": "MGR", "X-Clinic-Session-Epoch": "epoch",
+        }))),
+        fresh_user_roles=Mock(return_value=("System Manager",)),
+        native_doctype_can_read=Mock(return_value=True),
+        owner_staff_list=Mock(return_value={"staff": []}),
+        respond_write=lambda status, body: (status, body),
+    )
+    with patch.object(owner_staff.production_read, "authorize_if_selected",
+                      return_value=(settings, NS(user="owner"), "MGR")):
+        result = owner_staff.list_staff(g, query=query)
+    if expected is None:
+        assert result == (422, {"code": "VALIDATION"})
+        g.owner_staff_list.assert_not_called()
+    else:
+        assert result == {"staff": []}
+        g.owner_staff_list.assert_called_once_with(0, 25, {}, "owner", query=expected)
+
+
+@pytest.fixture
+def searchable_directory():
+    docs = {}
+
+    def add(name, display, *, visible=True, user_type="System User"):
+        docs[name] = NS(
+            name=name, full_name=display, enabled=1, roles=[NS(role="Reception")],
+            email="private-alias@example.test", role_profile_name=None, role_profiles=[],
+            user_type=user_type, modified="v", check_permission=Mock(), visible=visible,
+        )
+
+    add("00-private", "Private Only", visible=False)
+    add("01-website", "Website Only", user_type="Website User")
+    for index in range(100):
+        add(f"10-ordinary-{index:03}", "Ordinary")
+    add("20-display", r"Staff %_\ Group")
+    add(r"21-staff %_\\id", "Other Display")
+    add("22-wildcard", "Staff ABX Group")
+
+    def get_list(doctype, *, fields, order_by, limit_start, limit_page_length, or_filters=()):
+        assert (doctype, fields, order_by) == ("User", ["name"], "name asc")
+        assert all(field in ("name", "full_name") and operator == "like"
+                   for field, operator, _ in or_filters)
+
+        def matches(doc, field, pattern):
+            tokens = re.findall(r"\\.|.", pattern)
+            expression = "".join(
+                re.escape(token[1:]) if token.startswith("\\") else
+                {"%": ".*", "_": "."}.get(token, re.escape(token))
+                for token in tokens
+            )
+            return bool(re.fullmatch(expression, getattr(doc, field), re.IGNORECASE))
+
+        names = [name for name, doc in sorted(docs.items())
+                 if doc.visible and (not or_filters or any(
+                     matches(doc, field, pattern) for field, _, pattern in or_filters
+                 ))]
+        return [{"name": name} for name in names[limit_start:limit_start + limit_page_length]]
+
+    read = {("read", None): (0,), ("read", "User"): (0,)}
+    meta = {"User": Meta({name: ("Data", None) for name in (*FIELDS, "role_profiles")}, read),
+            "Has Role": Meta({"role": ("Link", "Role")}, read)}
+    f = NS(session=NS(user="reader"), get_meta=meta.__getitem__, get_list=Mock(side_effect=get_list),
+           get_doc=Mock(side_effect=lambda _doctype, name: docs[name]))
+    ordinary_role_evidence(f)
+    g = Gateway(f)
+    g.owner_role_choices = Mock(return_value=None)
+    return g, docs
+
+
+@pytest.mark.parametrize("read_only", [True, False])
+def test_staff_query_matches_literals_before_pagination(searchable_directory, read_only):
+    g, docs = searchable_directory
+    mapping = {"REC": ("Reception",)}
+    query = "sTaFf %_\\"
+    first = g.owner_staff_list(0, 1, mapping, "reader", read_only=read_only, query=query)
+    second = g.owner_staff_list(1, 1, mapping, "reader", read_only=read_only, query=query)
+    assert [row["userId"] for row in first["staff"]] == ["20-display"]
+    assert [row["userId"] for row in second["staff"]] == [r"21-staff %_\\id"]
+    assert first["hasMore"] is True and second["hasMore"] is False
+    docs["00-private"].check_permission.assert_not_called()
+
+
+@pytest.mark.parametrize("read_only,query", [
+    (True, "Private Only"), (False, "Private Only"), (True, "Website Only"),
+    (True, "private-alias"), (False, "private-alias"), (True, "Reception"), (False, "Reception"),
+])
+def test_staff_query_cannot_match_unexposed_values(searchable_directory, read_only, query):
+    g, _ = searchable_directory
+    result = g.owner_staff_list(0, 1, {"REC": ("Reception",)}, "reader",
+                                read_only=read_only, query=query)
+    assert result == {"staff": [], "start": 0, "pageSize": 1, "hasMore": False}
+
+
+@pytest.mark.parametrize("read_only", [True, False])
+@pytest.mark.parametrize("denied", ["20-display", r"21-staff %_\\id"])
+def test_staff_query_denies_when_listed_document_read_fails(searchable_directory, read_only, denied):
+    g, docs = searchable_directory
+    docs[denied].check_permission.side_effect = PermissionError
+    assert g.owner_staff_list(0, 1, {"REC": ("Reception",)}, "reader",
+                              read_only=read_only, query="staff %_\\") is None
+
+
+@pytest.mark.parametrize("field", ["name", "full_name"])
+@pytest.mark.parametrize("read_only", [True, False])
+def test_staff_query_denies_before_using_masked_fields(searchable_directory, field, read_only):
+    g, _ = searchable_directory
+    g.frappe.get_meta("User").masked.add(field)
+    assert g.owner_staff_list(0, 25, {"REC": ("Reception",)}, "reader",
+                              read_only=read_only, query="staff") is None
+    g.frappe.get_list.assert_not_called()
 
 
 def test_rpc_runs_real_automatic_preflight_only_once():

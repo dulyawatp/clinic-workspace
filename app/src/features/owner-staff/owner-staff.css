@@ -1,3 +1,32 @@
+.owner-staff-search {
+  display: grid;
+  gap: var(--pc-sp-1);
+  padding: var(--pc-sp-4) var(--pc-sp-5);
+  border-block-end: 1px solid var(--pc-border);
+}
+
+.owner-staff-search-controls,
+.owner-staff-search-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--pc-sp-2);
+}
+
+.owner-staff-search-controls > .pc-field {
+  flex: 1 1 19rem;
+  max-inline-size: 32rem;
+}
+
+.owner-staff-search-controls input::-webkit-search-cancel-button {
+  appearance: none;
+}
+
+.owner-staff-page-label {
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
+}
+
 .owner-staff-pager,
 .owner-staff-row {
   border-bottom: 1px solid var(--pc-border);
