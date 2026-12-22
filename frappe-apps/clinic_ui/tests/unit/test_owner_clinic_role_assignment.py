@@ -328,12 +328,38 @@ class OwnerClinicRoleAssignmentTest(unittest.TestCase):
         self.assertEqual(eligible((cashier,), catalog), eligible((cashier,), prior))
         self.assertIn("CAS_PAYMENT_POSTER", eligible((cashier,), catalog))
         for roles in ((cashier, printer), (poster,), (printer,), (cashier, poster.lower()),
-                      (cashier, poster, "Stock Manager"), ("Stock Manager", printer)):
+                      ("Stock Manager", printer)):
             with self.subTest(roles=roles):
                 self.assertEqual(eligible(roles, catalog), frozenset())
         for roles in (("Stock Manager",), ("Physician",), ("Healthcare Administrator",)):
             with self.subTest(roles=roles):
                 self.assertEqual(eligible(roles, catalog), eligible(roles, prior))
+
+    def test_combined_workspaces_offer_only_their_own_supplements(self):
+        catalog = assignment.release_catalog_definition(
+            **self._PICK_LIST_FLAGS, include_own_payment_printer=True,
+        )
+        eligible = assignment.assignment_allowed_keys
+        pha = ["Stock Manager", *(catalog[key]["role"] for key in assignment.PHARMACY_PICK_LIST_LINK_SUPPLEMENT_KEYS)]
+        cashier = ["Clinic Cashier"]
+        rec = ["Healthcare Administrator"]
+        for groups in ((pha, cashier), (rec, pha, cashier), (["Physician"], pha), (rec, cashier)):
+            roles = sum(groups, [])
+            expected = frozenset().union(*(eligible(group, catalog) for group in groups))
+            self.assertEqual(eligible(roles, catalog), expected)
+            self.assertNotIn(self._PRINTER_KEY, expected)
+            for extra in ("System Manager", "Administrator", "stock manager", roles[0], self._PRINTER_ROLE):
+                self.assertFalse(eligible([*roles, extra], catalog))
+        self.assertIn(self._PRINTER_KEY, eligible(pha + cashier + ["Clinic Cashier Payment Poster"], catalog))
+
+    def test_combined_supplements_check_each_native_mapping(self):
+        gateway = Gateway.__new__(Gateway)
+        mapping = {"CAS": ["Clinic Cashier"], "PHA": ["Stock Manager"]}
+        gateway.setting = lambda key: mapping
+        keys = assignment.CASHIER_POSTING_SUPPLEMENT_KEYS | assignment.PHARMACY_PICK_LIST_LINK_SUPPLEMENT_KEYS
+        self.assertTrue(gateway._owner_assignment_target_mapped(keys, mapping))
+        for workspace in mapping:
+            self.assertFalse(gateway._owner_assignment_target_mapped(keys, {**mapping, workspace: ["Other"]}))
 
     def test_own_payment_printer_cannot_establish_workspace_access(self):
         role = self._PRINTER_ROLE
@@ -680,7 +706,7 @@ class OwnerClinicRoleAssignmentTest(unittest.TestCase):
                     k: definition for k, definition in catalog.items() if k != other
                 }))
 
-    def test_customer_selector_release_separates_cashier_and_pharmacy_targets(self):
+    def test_customer_selector_release_follows_cashier_membership(self):
         prior = assignment.release_catalog_definition(
             include_creator=True, include_pharmacy=True, include_batch_reader=True,
             include_payment_method_selector=True, include_account_reader=True,
@@ -709,7 +735,7 @@ class OwnerClinicRoleAssignmentTest(unittest.TestCase):
                 ((cashier, cashier), set()),
                 ((cashier, "Physician"), set()),
                 ((cashier, "Owner"), set()),
-                ((cashier, "Stock Manager"), set()),
+                ((cashier, "Stock Manager"), pharmacy | {key}),
                 (("Stock Manager", selector), set()),
                 (("Healthcare Administrator", selector), set()),
             ):
@@ -793,7 +819,7 @@ class OwnerClinicRoleAssignmentTest(unittest.TestCase):
                 ((cashier.lower(), reader), set()),
                 ((cashier, reader.lower()), set()),
                 ((cashier, reader, reader), set()),
-                ((cashier, reader, "Stock Manager"), set()),
+                ((cashier, reader, "Stock Manager"), pharmacy | both),
                 (("Stock Manager", reader), set()),
             ):
                 with self.subTest(roles=roles):
@@ -872,7 +898,7 @@ class OwnerClinicRoleAssignmentTest(unittest.TestCase):
                 ((cashier.lower(), account), set()),
                 ((cashier, account.lower()), set()),
                 ((cashier, account, account), set()),
-                ((cashier, account, "Stock Manager"), set()),
+                ((cashier, account, "Stock Manager"), pharmacy | all_cashier),
                 (("Stock Manager", account), set()),
             ):
                 with self.subTest(target=target):
@@ -955,7 +981,7 @@ class OwnerClinicRoleAssignmentTest(unittest.TestCase):
                 ((cashier.lower(), invoice), set()),
                 ((cashier, payment.lower()), set()),
                 ((cashier, invoice, invoice), set()),
-                ((cashier, invoice, "Stock Manager"), set()),
+                ((cashier, invoice, "Stock Manager"), pharmacy | all_cashier),
                 (("Stock Manager", payment), set()),
             ):
                 with self.subTest(target=target):
@@ -1071,12 +1097,15 @@ class OwnerClinicRoleAssignmentTest(unittest.TestCase):
                 assignment.assignment_allowed_keys(("Stock Manager", *pharmacy_roles), release),
                 pharmacy_keys,
             )
+            self.assertEqual(
+                assignment.assignment_allowed_keys((physician, doctor_roles[0], "Stock Manager"), release),
+                doctor_keys | pharmacy_keys,
+            )
             for target in (
                 (doctor_roles[0],),
                 ("physician",),
                 (physician, doctor_roles[0], doctor_roles[0]),
                 (physician, doctor_roles[0], doctor_roles[1].lower()),
-                (physician, doctor_roles[0], "Stock Manager"),
                 (physician, doctor_roles[0], catalog["PHA_MEDICATION_CREATOR"]["role"]),
                 (physician, doctor_roles[0], "Reception"),
                 ("Stock Manager", doctor_roles[0]),
@@ -1122,7 +1151,7 @@ class OwnerClinicRoleAssignmentTest(unittest.TestCase):
                 })
                 self.assertFalse({right}.intersection(assignment.FORBIDDEN_RIGHTS))
 
-    def test_exact_pharmacy_release_keeps_target_assignment_families_separate(self):
+    def test_exact_pharmacy_release_combines_rec_and_pha_choices(self):
         pharmacy = self._pharmacy_catalog()
         resolved = {key: (definition["role"],) for key, definition in pharmacy.items()}
         batch = self.pharmacy_batch["role"]
@@ -1145,7 +1174,8 @@ class OwnerClinicRoleAssignmentTest(unittest.TestCase):
                 (("Stock Manager", purchasing.lower()), set()),
                 (("Stock Manager", "Physician"), set()),
                 (("Stock Manager", self.creator["role"]), set()),
-                (("Healthcare Administrator", "Stock Manager"), set()),
+                (("Healthcare Administrator", "Stock Manager"),
+                 {"REC_PATIENT_READER", "REC_PATIENT_CREATOR", "PHA_BATCH_CREATOR", "PHA_PURCHASING"}),
                 (("Healthcare Administrator", batch), set()),
                 ((batch,), set()),
                 (("Physician", purchasing.lower()), set()),

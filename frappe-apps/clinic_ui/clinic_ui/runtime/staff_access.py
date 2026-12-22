@@ -18,8 +18,6 @@ CREATE_FIELDS = (
     "email", "first_name", "last_name", "enabled", "user_type",
     "send_welcome_email", "roles",
 )
-_CASHIER_ROLES = ("Clinic Cashier",)
-EXCLUSIVE_CREATE_ROLES = frozenset({"Stock Manager"})
 REC_HEALTHCARE_ADMINISTRATOR = "Healthcare Administrator"
 
 
@@ -123,14 +121,13 @@ def directory_read_preflight(gateway, view):
 
 
 def create_choices(gateway, role_map):
-    """Return only currently grantable generic roles; the cashier lane is separate."""
+    """Return only currently grantable generic roles."""
     choices = gateway.owner_role_choices(role_map, create=True)
     if not isinstance(choices, tuple):
         return ()
     return tuple(
         role for role in choices
-        if role not in _CASHIER_ROLES
-        and staff_allowed(gateway, "create", fields=CREATE_FIELDS, roles=(role,))
+        if staff_allowed(gateway, "create", fields=CREATE_FIELDS, roles=(role,))
     )
 
 
@@ -358,8 +355,8 @@ def role_edit_choices(gateway, role_map):
     choices = gateway.owner_role_choices(role_map, create=False, effective_edit=True)
     if choices is None:
         return None
-    # Leave supplemental roles and Cashier to their dedicated grant lanes.
-    reserved = PROTECTED_ROLE_NAMES | {"Accounts User", "Clinic Cashier"} | {
+    # Leave supplemental roles to their reviewed grant lanes.
+    reserved = PROTECTED_ROLE_NAMES | {"Accounts User"} | {
         definition["role"] for definition in REVIEWED_CATALOG.values() if definition
     }
     if rec_healthcare_administrator_assignable(gateway, role_map):
@@ -383,9 +380,7 @@ def create_available(gateway, view, role_map):
         and gateway.frappe.session.sid == view.sid
         and staff_allowed(gateway, "create")
         and gateway.staff_create_stock_ready() is True
-        and (bool(create_choices(gateway, role_map)) or staff_allowed(
-            gateway, "create", fields=CREATE_FIELDS, roles=_CASHIER_ROLES,
-        ))
+        and bool(create_choices(gateway, role_map))
     )
 
 
@@ -499,7 +494,6 @@ def staff_allowed(gateway, action: str, *, target=None, fields=(), roles=(), tar
                 not isinstance(roles, (list, tuple)) or not roles
                 or any(not isinstance(role, str) or not role for role in roles)
                 or len(roles) != len(set(roles))
-                or (len(roles) != 1 and not EXCLUSIVE_CREATE_ROLES.isdisjoint(roles))
                 or not gateway.owner_staff_create_authorized(actor)
                 or not gateway._staff_create_fields_authorized(fields, user=actor)
                 or not directory_company_scoped(gateway)
@@ -520,10 +514,13 @@ def staff_allowed(gateway, action: str, *, target=None, fields=(), roles=(), tar
             role_map = gateway._staff_role_map()
             if role_map is None:
                 return False
-            if gateway.owner_staff_cashier_assignment_allowed(roles):
-                choices = gateway.owner_role_choices(role_map, create=True)
-                return choices is not None and set(roles).issubset(choices)
-            return len(roles) == 1 and roles[0] == gateway.owner_cashier_create_role(role_map)
+            choices = gateway.owner_role_choices(role_map, create=True)
+            # Keep the existing Cashier create-effect proof for mixed grants.
+            return (
+                choices is not None and set(roles).issubset(choices)
+                and ("Clinic Cashier" not in roles or
+                     gateway.owner_cashier_create_role(role_map) == "Clinic Cashier")
+            )
 
         if action == "edit":
             if (not isinstance(target, str) or not target

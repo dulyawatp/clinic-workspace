@@ -667,75 +667,34 @@ def assignment_allowed_keys(roles, catalog):
     if not isinstance(catalog, Mapping) or not _valid_target_roles(roles):
         return frozenset()
     keys = set(catalog)
-    cashier_keys = CASHIER_POSTING_SUPPLEMENT_KEYS.intersection(keys)
-    if keys in RELEASE_KEY_SETS and cashier_keys and any(
-        role.casefold() in _CASHIER_TARGET_NAMES for role in roles
-    ):
-        role_names = set(roles)
-        if OWN_PAYMENT_PRINTER_KEY in keys and CASHIER_PAYMENT_POSTER_ROLE in role_names:
-            cashier_keys = cashier_keys | {OWN_PAYMENT_PRINTER_KEY}
-        allowed_roles = {_CLINIC_CASHIER} | {REVIEWED_CATALOG[key]["role"] for key in cashier_keys}
-        if (
-            _CLINIC_CASHIER in role_names
-            and len(role_names) == len(roles)
-            and role_names <= allowed_roles
-        ):
-            return cashier_keys
-        return frozenset()
-    if any(role.casefold() in _CASHIER_SUPPLEMENT_NAMES for role in roles):
-        return frozenset()
-    if any(role.casefold() == _HEALTHCARE_ADMINISTRATOR.casefold() for role in roles):
-        role_names = set(roles)
-        if (
-            keys in RELEASE_KEY_SETS[1:]
-            and _HEALTHCARE_ADMINISTRATOR in role_names
-            and len(role_names) == len(roles)
-            and role_names <= {
-                _HEALTHCARE_ADMINISTRATOR, ORDINARY_RECEPTION_READER_ROLE,
-                ORDINARY_RECEPTION_CREATOR_ROLE,
-            }
-        ):
-            return _RECEPTION_SUPPLEMENT_KEYS
-        return frozenset()
-    if keys in PHARMACY_RELEASE_KEY_SETS and any(
-        role.casefold() in _PHARMACY_TARGET_NAMES for role in roles
-    ):
-        role_names = set(roles)
-        if "PHA_ACCOUNT_READER" in keys:
-            allowed_roles = _PHARMACY_ACCOUNT_READER_TARGET_ROLES
-        elif keys == PHARMACY_SELECTOR_RELEASE_KEYS:
-            allowed_roles = _PHARMACY_SELECTOR_TARGET_ROLES
-        elif keys == PHARMACY_READER_RELEASE_KEYS:
-            allowed_roles = _PHARMACY_READER_TARGET_ROLES
-        else:
-            allowed_roles = _PHARMACY_TARGET_ROLES
-        if PHA_MEDICATION_SUPPLEMENT_KEYS.intersection(keys):
-            allowed_roles = allowed_roles | {
-                REVIEWED_CATALOG[key]["role"]
-                for key in (PHA_MEDICATION_SUPPLEMENT_KEYS | {DISPENSING_LINK_KEY, PICK_LIST_LINK_KEY}).intersection(keys)
-            }
-        if (
-            _STOCK_MANAGER in role_names
-            and len(role_names) == len(roles)
-            and role_names <= allowed_roles
-        ):
-            return PHARMACY_PICK_LIST_LINK_SUPPLEMENT_KEYS.intersection(keys)
-        return frozenset()
-    if (
-        keys in PHARMACY_RELEASE_KEY_SETS
-        and DOCTOR_MEDICATION_SUPPLEMENT_KEYS.intersection(keys)
-        and any(role.casefold() in _DOCTOR_TARGET_NAMES for role in roles)
-    ):
-        role_names = set(roles)
-        allowed_roles = _DOCTOR_TARGET_ROLES
-        if OWN_MEDICATION_SUBMITTER_KEY in keys:
-            allowed_roles = allowed_roles | {DOCTOR_OWN_MEDICATION_SUBMITTER_ROLE}
-        if (
-            DOCTOR_PRODUCTION_ROLE in role_names
-            and len(role_names) == len(roles)
-            and role_names <= allowed_roles
-        ):
-            return DOCTOR_OWN_MEDICATION_SUBMITTER_SUPPLEMENT_KEYS.intersection(keys)
+    # Each direct workspace contributes its own optional choices. None of
+    # these choices is a workspace grant or an automatic role assignment.
+    groups = {}
+    if keys in RELEASE_KEY_SETS[1:]:
+        groups[_HEALTHCARE_ADMINISTRATOR] = _RECEPTION_SUPPLEMENT_KEYS
+    if keys in PHARMACY_RELEASE_KEY_SETS:
+        groups[_STOCK_MANAGER] = PHARMACY_PICK_LIST_LINK_SUPPLEMENT_KEYS
+        if keys & CASHIER_POSTING_SUPPLEMENT_KEYS:
+            groups[_CLINIC_CASHIER] = CASHIER_OWN_PAYMENT_PRINTER_SUPPLEMENT_KEYS
+        if keys & DOCTOR_MEDICATION_SUPPLEMENT_KEYS:
+            groups[DOCTOR_PRODUCTION_ROLE] = DOCTOR_OWN_MEDICATION_SUBMITTER_SUPPLEMENT_KEYS
+    names = set(roles)
+    bases = names.intersection(groups)
+    if bases:
+        allowed = frozenset().union(*(groups[role] for role in bases)).intersection(keys)
+        if CASHIER_PAYMENT_POSTER_ROLE not in names:
+            allowed = allowed - {OWN_PAYMENT_PRINTER_KEY}
+        if len(names) != len(roles) or not names - bases <= {REVIEWED_CATALOG[k]["role"] for k in allowed}:
+            return frozenset()
+        return allowed
+    reserved = _CASHIER_SUPPLEMENT_NAMES | {_HEALTHCARE_ADMINISTRATOR.casefold()}
+    if _CLINIC_CASHIER in groups:
+        reserved |= _CASHIER_TARGET_NAMES
+    if _STOCK_MANAGER in groups:
+        reserved |= _PHARMACY_TARGET_NAMES
+    if DOCTOR_PRODUCTION_ROLE in groups:
+        reserved |= _DOCTOR_TARGET_NAMES
+    if any(role.casefold() in reserved for role in roles):
         return frozenset()
     if any(_protected_target_role(role) for role in roles):
         return frozenset()

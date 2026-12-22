@@ -1063,6 +1063,16 @@ class Gateway(OwnerAssignmentGatewayMixin):
     def _owner_assignment_target_mapped(self, keys, *role_maps):
         from clinic_ui.core import owner_clinic_role_assignment as assignment
 
+        # Reception mapping is checked separately on the target document.
+        groups = [
+            keys & family for family in (
+                assignment.CASHIER_OWN_PAYMENT_PRINTER_SUPPLEMENT_KEYS,
+                assignment.PHARMACY_PICK_LIST_LINK_SUPPLEMENT_KEYS,
+                assignment.DOCTOR_OWN_MEDICATION_SUBMITTER_SUPPLEMENT_KEYS,
+            ) if keys & family
+        ]
+        if groups and groups[0] != keys:
+            return all(self._owner_assignment_target_mapped(group, *role_maps) for group in groups)
         if keys in assignment.CASHIER_SUPPLEMENT_KEY_SETS:
             workspace, role = "CAS", "Clinic Cashier"
             supplements = keys
@@ -12156,37 +12166,31 @@ class Gateway(OwnerAssignmentGatewayMixin):
                 blocked.update({"system manager", "administrator", "workspace manager", "stock manager"})
             if create:
                 blocked.update(role.casefold() for role in PROTECTED_ROLE_NAMES)
-            # Check assignable lanes before skipping the dedicated CAS entry.
-            if (create or effective_edit) and "PHA" in mapping and any(
+            # Check assignable lanes before filtering obsolete CAS entries.
+            if generic and "PHA" in mapping and any(
                 isinstance(role, str) and role.casefold() == "stock manager"
                 for code, roles in mapping.items() if code != "PHA" and isinstance(roles, list)
                 for role in roles
             ):
                 return None
             names = []
+            qualified_cashier = None
             for code, roles in mapping.items():
                 if (not isinstance(roles, list) or not roles
                     or any(isinstance(role, str) and role.strip().casefold() in supplements for role in roles)
                     or (code == "PHA" and roles != ["Stock Manager"])):
                     return None
-                if effective_edit and not create and code == "PHA":
-                    # Validate the create-only lane without requiring grant authority over it.
-                    if (
-                        len(mapping) == 1 or "Stock Manager" not in role_map.get("PHA", ())
-                        or sum(
-                            name.casefold() == "stock manager"
-                            for mapped in role_map.values() for name in mapped
-                        ) != 1
-                    ):
-                        return None
-                    continue
-                # Cashier is exposed only through the dedicated create path.
-                if create and code == "CAS":
+                if create and code == "CAS" and roles != ["Clinic Cashier"]:
                     continue
                 for role in roles:
-                    if create and role in ("Accounts User", "Clinic Cashier"):
+                    if create and role == "Accounts User":
                         continue
-                    pha_stock_manager = create and code == "PHA" and role == "Stock Manager"
+                    cas_cashier = generic and code == "CAS" and roles == ["Clinic Cashier"]
+                    if generic and isinstance(role, str) and role.casefold() == "clinic cashier" and (
+                        not cas_cashier
+                    ):
+                        continue
+                    pha_stock_manager = generic and code == "PHA" and role == "Stock Manager"
                     rec_healthcare_admin = (
                         generic and code == "REC" and role == REC_HEALTHCARE_ADMINISTRATOR
                         and rec_healthcare_administrator_assignable(self, role_map)
@@ -12195,7 +12199,7 @@ class Gateway(OwnerAssignmentGatewayMixin):
                         not isinstance(role, str) or not is_valid_text(role, 140)
                         or role != role.strip()
                         or role not in role_map.get(code, ())
-                        or (create and any(
+                        or ((create or pha_stock_manager or cas_cashier) and any(
                             sum(isinstance(name, str) and name.casefold() == role.casefold()
                                 for names in catalog.values() if isinstance(names, (tuple, list))
                                 for name in names) != 1
@@ -12208,6 +12212,9 @@ class Gateway(OwnerAssignmentGatewayMixin):
                         ))
                     ):
                         return None
+                    if cas_cashier and effective_edit and not create:
+                        qualified_cashier = self._qualified_owner_cashier_role()
+                        continue
                     role_doc = self.frappe.get_doc("Role", role)
                     role_doc.check_permission("read")
                     if not self._fields_readable(self.frappe.get_meta("Role"), ("disabled", "desk_access")):
@@ -12235,16 +12242,16 @@ class Gateway(OwnerAssignmentGatewayMixin):
                     names.append(role)
             if create and names and not staff_role_edit_native_effects_safe(self.frappe, names):
                 return None
-            return tuple(sorted(names)) if staff_role_catalog_impersonation_safe(self.frappe, names) else None
+            if not staff_role_catalog_impersonation_safe(self.frappe, names):
+                return None
+            if qualified_cashier:
+                names.append(qualified_cashier)
+            return tuple(sorted(names))
         except Exception:
             return None
 
     def owner_cashier_create_role(self, role_map):
         """Prove the exact dedicated CAS role is site-mapped and safely enabled."""
-        from clinic_ui.runtime.staff_creation_freshness import (
-            staff_role_catalog_impersonation_safe, staff_role_edit_native_effects_safe,
-        )
-
         role = "Clinic Cashier"
         try:
             mapping = self.setting("clinic_ui_owner_assignable_roles")
@@ -12270,6 +12277,18 @@ class Gateway(OwnerAssignmentGatewayMixin):
                 or self.owner_role_choices(role_map, create=True) is None
             ):
                 return None
+            return self._qualified_owner_cashier_role()
+        except Exception:
+            return None
+
+    def _qualified_owner_cashier_role(self):
+        """Prove native Cashier metadata and effects independent of create settings."""
+        from clinic_ui.runtime.staff_creation_freshness import (
+            staff_role_catalog_impersonation_safe, staff_role_edit_native_effects_safe,
+        )
+
+        role = "Clinic Cashier"
+        try:
             role_doc = self.frappe.get_doc("Role", role)
             role_doc.check_permission("read")
             if (
@@ -12354,7 +12373,7 @@ class Gateway(OwnerAssignmentGatewayMixin):
     def owner_staff_cashier_assignment_allowed(roles, strict_roles=None):
         if not isinstance(roles, (list, tuple)):
             return False
-        if "Clinic Cashier" not in roles:
+        if strict_roles is None or "Clinic Cashier" not in roles:
             return True
         return (
             strict_roles == ("Clinic Cashier",)
@@ -12729,6 +12748,12 @@ class Gateway(OwnerAssignmentGatewayMixin):
             mapped = tuple(role for names in role_map.values() for role in names)
             for role in roles:
                 folded = role.casefold()
+                if (
+                    role == "Stock Manager" and role in role_map.get("PHA", ())
+                    and sum(name.casefold() == folded for name in mapped) == 1
+                    and eligible_role(role)
+                ):
+                    continue
                 if role == REC_HEALTHCARE_ADMINISTRATOR:
                     if rec_healthcare_administrator_assignable(self, role_map) and eligible_role(role):
                         continue

@@ -88,9 +88,6 @@ def create_options(gateway):
         rows = _mapped_choices(choices, role_map)
     except ValueError:
         gateway.deny()
-    for row in rows:
-        if row["role"] in staff_access.EXCLUSIVE_CREATE_ROLES:
-            row["exclusive"] = True
     return {"choices": staff_role_summary.annotate_choices(gateway, view, rows)}
 
 

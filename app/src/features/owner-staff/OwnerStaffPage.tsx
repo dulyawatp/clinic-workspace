@@ -261,10 +261,11 @@ function StaffWorkspace({ actions, roleModes, reviewKey }: {
   const accounts = (mayCreate || mayList || mayGrant || mayEdit) ? (
     <Card title={t(mayList ? "ownerStaff.directory" : "ownerStaff.accounts")} flush>
       {mayCreate && (
-        <>
-          <AddStaff onReload={mayList ? () => loadAt(start) : undefined} showUnavailable={!mayList} />
-          <AddCashier onReload={mayList ? () => loadAt(0) : undefined} />
-        </>
+        <AddStaff
+          onReload={mayList ? () => loadAt(start) : undefined}
+          showUnavailable={!mayList}
+          cashierFallback={<AddCashier onReload={mayList ? () => loadAt(0) : undefined} />}
+        />
       )}
       {mayList && result.kind !== "denied" && result.kind !== "expired" && <nav
         className="owner-staff-pager"

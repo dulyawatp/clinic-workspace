@@ -1043,7 +1043,7 @@
   "ownerStaff.generic.review": "Review changes",
   "ownerStaff.generic.add": "Roles to add",
   "ownerStaff.generic.remove": "Roles to remove",
-  "ownerStaff.generic.preserve": "Roles not shown here will stay as they are.",
+  "ownerStaff.generic.preserve": "Roles not shown here stay unchanged. If you remove a workspace role, separately granted permissions remain active.",
   "ownerStaff.generic.confirm": "Confirm role changes",
   "ownerStaff.generic.saving": "Saving role changes…",
   "ownerStaff.generic.saved": "Role changes saved.",

@@ -1043,7 +1043,7 @@
   "ownerStaff.generic.review": "ตรวจสอบการเปลี่ยนแปลง",
   "ownerStaff.generic.add": "บทบาทที่จะเพิ่ม",
   "ownerStaff.generic.remove": "บทบาทที่จะนำออก",
-  "ownerStaff.generic.preserve": "บทบาทที่ไม่ได้แสดงที่นี่จะไม่เปลี่ยนแปลง",
+  "ownerStaff.generic.preserve": "บทบาทที่ไม่ได้แสดงที่นี่จะไม่เปลี่ยนแปลง หากถอนบทบาทหลัก สิทธิ์เสริมที่มอบแยกไว้ยังคงมีผล",
   "ownerStaff.generic.confirm": "ยืนยันการเปลี่ยนแปลงบทบาท",
   "ownerStaff.generic.saving": "กำลังบันทึกการเปลี่ยนแปลงบทบาท…",
   "ownerStaff.generic.saved": "บันทึกการเปลี่ยนแปลงบทบาทแล้ว",

@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState, type FormEvent } from "react";
+import { useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { Badge, Button } from "../../design/components";
 import { captureClinicRequestContext } from "../../transport/native/frappe";
@@ -32,7 +32,11 @@ type FieldName = IdentityField | "roles";
 type FieldErrors = Partial<Record<FieldName, string>>;
 const fieldOrder: FieldName[] = [...identityFields.map(({ name }) => name), "roles"];
 
-export function AddStaff({ onReload, showUnavailable }: { onReload?: () => void; showUnavailable: boolean }) {
+export function AddStaff({ onReload, showUnavailable, cashierFallback }: {
+  onReload?: () => void;
+  showUnavailable: boolean;
+  cashierFallback: ReactNode;
+}) {
   const { t } = useTranslation();
   const [options, setOptions] = useState<{
     choices: OwnerStaffCreateChoices;
@@ -63,39 +67,48 @@ export function AddStaff({ onReload, showUnavailable }: { onReload?: () => void;
     return () => controller.abort();
   }, []);
 
-  if (!options) return showUnavailable ? (
-    <p role="status" className="owner-staff-state pc-note">
-      {t(loading ? "common.loading" : "ownerStaff.add.optionsUnavailable")}
-    </p>
-  ) : null;
+  if (!options) return (
+    <>
+      {showUnavailable && (
+        <p role="status" className="owner-staff-state pc-note">
+          {t(loading ? "common.loading" : "ownerStaff.add.optionsUnavailable")}
+        </p>
+      )}
+      {!loading && cashierFallback}
+    </>
+  );
   const { choices, scope, isCurrent } = options;
+  const offersCashier = choices.some(({ role }) => role === "Clinic Cashier");
   return (
-    <AddStaffForm
-      choices={choices}
-      state={state}
-      onReload={onReload}
-      onReviewAccepted={() => {
-        setState((current) => current.kind === "validation" ? { kind: "idle" } : current);
-      }}
-      onSubmit={async (input) => {
-        if (writing.current || scope.aborted) return;
-        if (!isCurrent()) {
-          setState({ kind: "stale" });
-          return;
-        }
-        writing.current = true;
-        setState({ kind: "pending" });
-        const result = await createNativeOwnerStaff(input);
-        writing.current = false;
-        if (scope.aborted) return;
-        if (!isCurrent()) {
-          setState({ kind: "uncertain" });
-          return;
-        }
-        setState(result);
-        if (result.kind === "created") onReload?.();
-      }}
-    />
+    <>
+      <AddStaffForm
+        choices={choices}
+        state={state}
+        onReload={onReload}
+        onReviewAccepted={() => {
+          setState((current) => current.kind === "validation" ? { kind: "idle" } : current);
+        }}
+        onSubmit={async (input) => {
+          if (writing.current || scope.aborted) return;
+          if (!isCurrent()) {
+            setState({ kind: "stale" });
+            return;
+          }
+          writing.current = true;
+          setState({ kind: "pending" });
+          const result = await createNativeOwnerStaff(input);
+          writing.current = false;
+          if (scope.aborted) return;
+          if (!isCurrent()) {
+            setState({ kind: "uncertain" });
+            return;
+          }
+          setState(result);
+          if (result.kind === "created") onReload?.();
+        }}
+      />
+      {!offersCashier && cashierFallback}
+    </>
   );
 }
 

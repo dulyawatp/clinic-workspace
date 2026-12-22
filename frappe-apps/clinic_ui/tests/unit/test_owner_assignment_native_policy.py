@@ -708,8 +708,8 @@ class NativeOwnerAssignmentPolicyTests(unittest.TestCase):
         retained = roles + [DISPENSING_ROLE]
         self.assertEqual(assignment.assignment_allowed_keys(retained, release), pharmacy_keys | {DISPENSING_KEY})
         self.assertFalse(assignment.assignment_allowed_keys(retained, prior))
-        for foreign_roles in (["Clinic Cashier"], ["Physician"], [DISPENSING_ROLE],
-                              roles + ["Clinic Cashier"]):
+        self.assertIn(DISPENSING_KEY, assignment.assignment_allowed_keys(roles + ["Clinic Cashier"], release))
+        for foreign_roles in (["Clinic Cashier"], ["Physician"], [DISPENSING_ROLE]):
             with self.subTest(roles=foreign_roles):
                 self.assertNotIn(DISPENSING_KEY, assignment.assignment_allowed_keys(foreign_roles, release))
         keys = pharmacy_keys | {DISPENSING_KEY}
@@ -812,12 +812,16 @@ class NativeOwnerAssignmentPolicyTests(unittest.TestCase):
                 self.gateway.owner_assignment_target(TARGET, ACTOR, role_map, lock=False),
                 (self.doc, pharmacy_roles),
             )
-            for incompatible in ("Physician", "Clinic Cashier"):
-                for roles in ([incompatible, DISPENSING_ROLE], pharmacy_roles + [incompatible]):
-                    with self.subTest(roles=roles):
-                        self.doc.roles = [SimpleNamespace(role=name) for name in roles]
-                        with self.assertRaisesRegex(ValueError, "ineligible target"):
-                            self.gateway.owner_assignment_target(TARGET, ACTOR, role_map, lock=False)
+            combined = pharmacy_roles + ["Physician"]
+            self.doc.roles = [SimpleNamespace(role=name) for name in combined]
+            self.assertEqual(self.gateway.owner_assignment_target(TARGET, ACTOR, role_map), (self.doc, combined))
+            # CAS is not assignable in this site's mapping.
+            for roles in (["Physician", DISPENSING_ROLE], ["Clinic Cashier", DISPENSING_ROLE],
+                          pharmacy_roles + ["Clinic Cashier"]):
+                with self.subTest(roles=roles):
+                    self.doc.roles = [SimpleNamespace(role=name) for name in roles]
+                    with self.assertRaisesRegex(ValueError, "ineligible target"):
+                        self.gateway.owner_assignment_target(TARGET, ACTOR, role_map, lock=False)
 
     def test_own_medication_submitter_release_is_exact_and_opt_in(self):
         prior = _dispensing_release(include_dispensing_link=True)
@@ -914,7 +918,7 @@ class NativeOwnerAssignmentPolicyTests(unittest.TestCase):
             patch.object(staff_creation_freshness, "staff_role_edit_native_effects_safe", return_value=True),
         ):
             for lock in (False, True):
-                for roles in (base, base + [OWN_SUBMIT_ROLE]):
+                for roles in (base, base + [OWN_SUBMIT_ROLE], base + ["Stock Manager"]):
                     with self.subTest(lock=lock, roles=roles):
                         self.doc.roles = [SimpleNamespace(role=name) for name in roles]
                         self.assertEqual(
@@ -924,7 +928,7 @@ class NativeOwnerAssignmentPolicyTests(unittest.TestCase):
                         injected = role_map | {"PHA": ("Stock Manager", OWN_SUBMIT_ROLE)}
                         with self.assertRaisesRegex(ValueError, "ineligible target"):
                             self.gateway.owner_assignment_target(TARGET, ACTOR, injected, lock=lock)
-                for roles in ([OWN_SUBMIT_ROLE], base + ["Stock Manager"], base + ["Clinic Cashier"]):
+                for roles in ([OWN_SUBMIT_ROLE], base + ["Clinic Cashier"]):
                     with self.subTest(lock=lock, roles=roles):
                         self.doc.roles = [SimpleNamespace(role=name) for name in roles]
                         with self.assertRaisesRegex(ValueError, "ineligible target"):

@@ -26,10 +26,12 @@ const root = "http://localhost:5173/api/method/clinic_ui.api";
 const api = `${root}.owner_staff`;
 const cashier = { role: "Clinic Cashier", label: "Clinic Cashier" };
 const identity = { firstName: "Ari", lastName: "Test", email: "ari@example.test" };
+const reception = { role: "Clinic Reception Clerk", label: "Clinic Reception Clerk", clinicRole: "REC" };
 
 function openOwnerStaff({
   choice = cashier, locale = "en", mayList = true,
-}: { choice?: typeof cashier; locale?: "en" | "th"; mayList?: boolean } = {}) {
+  genericChoices = [{ role: "Receptionist", label: "Receptionist" }],
+}: { choice?: typeof cashier; locale?: "en" | "th"; mayList?: boolean; genericChoices?: unknown[] } = {}) {
   staffActions = mayList ? ["list", "create"] : ["create"];
   const list = vi.fn();
   const options = vi.fn();
@@ -39,7 +41,7 @@ function openOwnerStaff({
       return HttpResponse.json({ message: { start: 0, pageSize: 25, hasMore: false, staff: [] } });
     }),
     http.get(`${api}.create_options`, () => HttpResponse.json({
-      message: { choices: [{ role: "Receptionist", label: "Receptionist" }] },
+      message: { choices: genericChoices },
     })),
     http.get(`${api}.cashier_create_options`, () => {
       options();
@@ -55,6 +57,56 @@ function openOwnerStaff({
   );
   return { ...page, list, options };
 }
+
+it("creates one account with the three checked native roles without offering dedicated cashier creation", async () => {
+  const writes: unknown[] = [];
+  const roles = ["Clinic Reception Clerk", "Clinic Cashier", "Stock Manager"];
+  const { options } = openOwnerStaff({ genericChoices: [
+    reception,
+    { ...cashier, clinicRole: "CAS", permissionSummary: [
+      { doctype: "Sales Invoice", level: 0, ifOwner: false, actions: ["read"] },
+    ] },
+    { role: "Stock Manager", label: "Stock Manager", clinicRole: "PHA" },
+    { role: "Clinic Nurse", label: "Clinic Nurse", clinicRole: "NUR" },
+  ] });
+  server.use(http.post(`${api}.create_staff`, async ({ request }) => {
+    writes.push(await request.json());
+    return HttpResponse.json({ message: { userId: identity.email, email: identity.email, enabled: true, roles } });
+  }));
+  const form = within(await screen.findByTestId("owner-staff-add-form"));
+  for (const [name, value] of [["First name", identity.firstName], ["Last name", identity.lastName], ["Email address", identity.email]]) {
+    fireEvent.change(form.getByRole("textbox", { name }), { target: { value } });
+  }
+  for (const [group, role] of [
+    ["Receptionist", "Clinic Reception Clerk"], ["Cashier", "Clinic Cashier"], ["Pharmacy / inventory", "Stock Manager"],
+  ]) {
+    const checkbox = within(form.getByRole("group", { name: group })).getByRole("checkbox", { name: role });
+    expect(checkbox).not.toBeChecked();
+    expect(checkbox).toBeEnabled();
+    fireEvent.click(checkbox);
+  }
+  expect(form.queryByRole("checkbox", { name: "Accounts User" })).not.toBeInTheDocument();
+  expect(form.queryByRole("checkbox", { name: "System Manager" })).not.toBeInTheDocument();
+  fireEvent.click(form.getByTestId("owner-staff-add-submit"));
+  const preview = within(form.getByTestId("owner-staff-add-review"));
+  for (const role of roles) expect(preview.getByText(role)).toBeVisible();
+  expect(preview.getByText("Sales Invoice")).toBeVisible();
+  expect(preview.queryByText("Clinic Nurse")).not.toBeInTheDocument();
+  expect(writes).toEqual([]);
+  fireEvent.click(form.getByTestId("owner-staff-add-confirm"));
+  expect(await screen.findByTestId("owner-staff-add-created")).toBeVisible();
+  expect(writes).toEqual([{ ...identity, roles }]);
+  expect(screen.queryByRole("button", { name: "Add cashier" })).not.toBeInTheDocument();
+  expect(options).not.toHaveBeenCalled();
+});
+
+it("keeps dedicated cashier creation when generic choices offer a different mapped Cashier role", async () => {
+  openOwnerStaff({ genericChoices: [
+    { role: "Billing Clerk", label: "Billing Clerk", clinicRole: "CAS" },
+  ] });
+  expect(await screen.findByRole("checkbox", { name: "Billing Clerk" })).toBeVisible();
+  expect(await screen.findByRole("button", { name: "Add cashier" })).toBeVisible();
+});
 
 async function review(locale: "en" | "th" = "en") {
   const th = locale === "th";

@@ -698,6 +698,55 @@ const genericOptions = {
 const healthcareAdministratorChoice = {
   role: "Healthcare Administrator", label: "Healthcare Administrator", clinicRole: "REC",
 };
+it("edits Reception, Cashier and Stock Manager as independent native memberships", async () => {
+  const writes: unknown[] = [];
+  const roles = ["Clinic Reception Clerk", "Clinic Cashier", "Stock Manager"];
+  server.use(
+    http.get(`${staffApi}.role_options`, () => HttpResponse.json({ message: {
+      ...genericOptions,
+      choices: [
+        { ...genericOptions.choices[0], clinicRole: "REC" },
+        { role: "Clinic Cashier", label: "Clinic Cashier", clinicRole: "CAS", permissionSummary: [
+          { doctype: "Sales Invoice", level: 0, ifOwner: false, actions: ["read"] },
+        ] },
+        { role: "Stock Manager", label: "Stock Manager", clinicRole: "PHA" },
+        { role: "Clinic Nurse", label: "Clinic Nurse", clinicRole: "NUR" },
+      ],
+    } })),
+    http.post(`${staffApi}.update_roles`, async ({ request }) => {
+      writes.push(await request.json());
+      return HttpResponse.json({ message: {
+        userId: row().userId, version: "native-v2",
+        beforeRoles: ["Clinic Reception Clerk"], afterRoles: roles,
+        beforeUserType: "System User", afterUserType: "System User", automaticAdded: [], automaticRemoved: [],
+      } });
+    }),
+  );
+  mount("MGR", ["roles"], ["generic"]);
+  fireEvent.change(await find("owner-staff-exact-account"), { target: { value: row().userId } });
+  fireEvent.click(get("owner-staff-generic-roles"));
+  expect(await screen.findByRole("checkbox", { name: "Clinic Reception Clerk" })).toBeChecked();
+  for (const [group, role] of [["Cashier", "Clinic Cashier"], ["Pharmacy / inventory", "Stock Manager"]]) {
+    const checkbox = within(screen.getByRole("group", { name: group })).getByRole("checkbox", { name: role });
+    expect(checkbox).not.toBeChecked();
+    expect(checkbox).toBeEnabled();
+    fireEvent.click(checkbox);
+  }
+  fireEvent.click(get("owner-staff-generic-review"));
+  const preview = within(get("owner-staff-generic-delta"));
+  expect(preview.getByText(/separately granted permissions remain active/i)).toBeVisible();
+  expect(preview.getByText("Clinic Cashier")).toBeVisible();
+  expect(preview.getByText("Stock Manager")).toBeVisible();
+  expect(preview.getByText("Sales Invoice")).toBeVisible();
+  expect(preview.queryByText("Clinic Nurse")).not.toBeInTheDocument();
+  expect(writes).toEqual([]);
+  fireEvent.click(get("owner-staff-generic-save"));
+  expect(await find("owner-staff-generic-saved")).toBeVisible();
+  expect(writes).toEqual([{
+    userId: row().userId, version: "native-v1", expectedRoles: ["Clinic Reception Clerk"], roles,
+  }]);
+});
+
 it("shows exact REC Healthcare Administrator as checked in generic membership", async () => {
   server.use(http.get(`${staffApi}.role_options`, () => HttpResponse.json({ message: {
     ...genericOptions,
@@ -801,6 +850,7 @@ it("reviews exact Thai generic changes for a no-list account and sends only chec
   expect(screen.getByRole("group", { name: "เจ้าหน้าที่ต้อนรับ" })).toBeVisible();
   fireEvent.click(get("owner-staff-generic-review"));
   const exact = get("owner-staff-generic-delta");
+  expect(exact).toHaveTextContent("สิทธิ์เสริมที่มอบแยกไว้ยังคงมีผล");
   expect(within(exact).getByRole("heading", { name: "ตรวจสอบการเปลี่ยนแปลง" })).toHaveFocus();
   expect(within(exact).getByText(row().userId)).toBeVisible();
   expect(within(exact).getByText("Clinic Reception Clerk")).toBeVisible();

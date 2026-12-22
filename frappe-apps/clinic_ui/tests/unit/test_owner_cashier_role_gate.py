@@ -107,9 +107,9 @@ class OwnerCashierRoleGateTests(unittest.TestCase):
             "Clinic Cashier"
         )
 
-    def test_generic_native_create_cannot_assign_dedicated_cashier_role(self):
-        self.assertFalse(
-            Gateway.owner_staff_cashier_assignment_allowed(["Clinic Cashier"])
+    def test_generic_native_create_allows_cashier_without_weakening_strict_create(self):
+        self.assertTrue(
+            Gateway.owner_staff_cashier_assignment_allowed(["Clinic Cashier", "Reception Role"])
         )
         self.assertFalse(
             Gateway.owner_staff_cashier_assignment_allowed(
