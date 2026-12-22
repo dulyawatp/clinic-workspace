@@ -2635,8 +2635,9 @@ it("opens the same read-only patient timeline from Patient History and the encou
 });
 
 const historyRow = { id: ENC, patientId: PAT, patientName: "Native patient", practitioner: null, encounterDate: null, docstatus: 1 };
-const historyNote = (name: string, text: string) => ({
-  doctype: "Clinical Note", name, patient: PAT, reference_doc: "Patient Encounter", reference_name: ENC, note: text,
+const historyNote = (name: string, text: string, clinicalNoteType: string | null = "Progress Note") => ({
+  doctype: "Clinical Note", name, patient: PAT, reference_doc: "Patient Encounter", reference_name: ENC,
+  note: text, clinical_note_type: clinicalNoteType,
 });
 
 async function historyRpcBody(request: Request, path: string) {
@@ -2665,7 +2666,7 @@ it("reads exact native names lazily, rechecks each note, renders safely and pagi
       const text = name === names[0] ? '<div class="ql-editor read-mode"><p><strong>Formatted follow-up</strong></p></div>' :
         name === names[1] ? '<p>Fallback note</p><img src="/unexpected-file"><script>unsafe payload</script>' :
           `Narrative ${name}`;
-      return reply(historyNote(name, text));
+      return reply(historyNote(name, text, name === names[0] ? null : name === names[1] ? "" : "Progress Note"));
     }),
   );
   const posts = postSpy();
@@ -2690,7 +2691,10 @@ it("reads exact native names lazily, rechecks each note, renders safely and pagi
     expect(await screen.findByText(`Narrative ${names[10]}`)).toBeVisible();
     expect(screen.queryByRole("button", { name: "Load more notes" })).not.toBeInTheDocument();
     expect(lists.mock.calls).toEqual([0, 10].map((offset) => [{
-      doctype: "Clinical Note", filters: { reference_doc: "Patient Encounter", reference_name: ENC, patient: PAT },
+      doctype: "Clinical Note", filters: {
+        reference_doc: "Patient Encounter", reference_name: ENC, patient: PAT,
+        clinical_note_type: ["!=", "Medical Certificate"],
+      },
       fields: ["name"], order_by: "name asc", limit_page_length: 11, limit_start: offset,
     }]));
     expect(reads).toHaveBeenLastCalledWith({ doctype: "Clinical Note", name: names[10] });
@@ -2711,6 +2715,10 @@ it.each([
   ["wrong reference doctype", 200, { reference_doc: "Patient Appointment" }, "Clinical notes are not available here."],
   ["masked note", 200, { note: "XXXXXXXX" }, "Clinical notes are not available here."],
   ["stripped note", 200, { note: undefined }, "Clinical notes are not available here."],
+  ["missing note type", 200, { clinical_note_type: undefined }, "Clinical notes are not available here."],
+  ["masked note type", 200, { clinical_note_type: "XXXXXXXX" }, "Clinical notes are not available here."],
+  ["non-string note type", 200, { clinical_note_type: 1 }, "Clinical notes are not available here."],
+  ["medical certificate", 200, { clinical_note_type: "Medical Certificate" }, "Clinical notes are not available here."],
   ["unavailable list", 503, null, "Clinical notes are not available here."],
 ] as const)("shows the correct timeline note state: %s", async (_, status, document, message) => {
   const read = vi.fn();

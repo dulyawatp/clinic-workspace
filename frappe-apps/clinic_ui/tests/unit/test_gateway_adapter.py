@@ -5688,6 +5688,13 @@ class EncounterDB:
         if error is not None:
             raise error
         rows = list(self.all_rows.get(doctype, []))
+        if doctype == "Clinical Note":
+            for field, condition in (filters or {}).items():
+                if isinstance(condition, list) and condition[0] == "!=":
+                    rows = [row for row in rows if row.get(field) != condition[1]]
+            if kwargs.get("order_by") == "creation desc":
+                rows.sort(key=lambda row: row.get("creation", ""), reverse=True)
+            rows = rows[:kwargs.get("limit_page_length", kwargs.get("limit"))]
         if pluck is not None:
             return [row.get(pluck) for row in rows]
         return rows
@@ -5699,6 +5706,8 @@ class EncounterDoc:
         self.name = name
         self.inserted = False
         self.children = []
+        if doctype == "Clinical Note":
+            self.clinical_note_type = None
 
     def append(self, fieldname, values):
         self.children.append((fieldname, dict(values)))
@@ -5757,6 +5766,13 @@ class EncounterStub(types.SimpleNamespace):
     def get_all(self, doctype, **kwargs):
         return self.db.get_all(doctype, **kwargs)
 
+    def get_list(self, doctype, **kwargs):
+        if (doctype, "read") not in self.permissions:
+            raise PermissionError()
+        limit = kwargs.pop("limit_page_length", None)
+        return [row for row in self.db.get_all(doctype, **kwargs)
+                if (doctype, row["name"]) not in self.denied_documents][:limit]
+
     def new_doc(self, doctype):
         doc = EncounterDoc(doctype)
         self.new_docs.append(doc)
@@ -5796,6 +5812,7 @@ def encounter_shapes():
             "patient": ("Link", "Patient"),
             "practitioner": ("Link", "Healthcare Practitioner"),
             "note": ("Text Editor", None),
+            "clinical_note_type": ("Link", "Clinical Note Type"),
             "reference_doc": ("Link", "DocType"),
             "reference_name": ("Dynamic Link", "reference_doc"),
         },
@@ -5931,6 +5948,7 @@ class EncounterInstalledMetadataTests(GatewayTestCase):
         stub.db.values[("Clinical Note", "HLC-NOTE-1", "modified")] = (
             "2026-11-17 08:00:00"
         )
+        stub.db.values[("Clinical Note", "HLC-NOTE-1", "clinical_note_type")] = None
         return stub
 
     def note_queries(self, stub):
@@ -5953,10 +5971,82 @@ class EncounterInstalledMetadataTests(GatewayTestCase):
         ]
         self.assertEqual(
             note_calls,
-            [("Clinical Note", {"reference_doc": "Patient Encounter", "reference_name": "HLC-ENC-1"})],
+            [("Clinical Note", {"reference_doc": "Patient Encounter", "reference_name": "HLC-ENC-1",
+                                "clinical_note_type": ["!=", "Medical Certificate"]})],
         )
         self.assertEqual(values["clinical_note"], "HLC-NOTE-1")
         self.assertEqual(values["assessment"], "Acne")
+
+    def test_newest_certificate_does_not_displace_latest_ordinary_note(self):
+        for note_type in (None, "", "Progress Note"):
+            with self.subTest(note_type=note_type):
+                stub = self.readable_note_stub()
+                ordinary = stub.db.all_rows["Clinical Note"][0]
+                ordinary.update(clinical_note_type=note_type, creation="2026-11-17 08:00:00")
+                stub.db.values[("Clinical Note", "HLC-NOTE-1", "clinical_note_type")] = note_type
+                stub.db.all_rows["Clinical Note"].append({
+                    "name": "HLC-CERT-1", "clinical_note_type": "Medical Certificate",
+                    "creation": "2026-11-17 08:30:00",
+                })
+                values = self.gateway(stub)._encounter_state_values(self.note_doc())
+                self.assertEqual(values["clinical_note"], "HLC-NOTE-1")
+                self.assertEqual(values["assessment"], "Acne")
+                self.assertEqual(
+                    self.note_content_reads(stub),
+                    [("Clinical Note", "HLC-NOTE-1", ["note", "modified", "clinical_note_type"])],
+                )
+
+    def test_latest_note_does_not_fall_back_when_newest_ordinary_note_is_denied(self):
+        stub = self.readable_note_stub()
+        stub.db.all_rows["Clinical Note"].append({
+            "name": "DENIED-NEWEST", "creation": "2026-11-17 08:30:00",
+        })
+        stub.denied_documents.add(("Clinical Note", "DENIED-NEWEST"))
+
+        values = self.gateway(stub)._encounter_state_values(self.note_doc())
+
+        self.assertIsNone(values["clinical_note"])
+        self.assertEqual(self.note_content_reads(stub), [])
+
+    def test_certificate_only_encounter_has_no_generic_note_or_sections(self):
+        stub = self.readable_note_stub()
+        stub.db.all_rows["Clinical Note"][0]["clinical_note_type"] = "Medical Certificate"
+        stub.db.values[("Clinical Note", "HLC-NOTE-1", "clinical_note_type")] = "Medical Certificate"
+        stub.db.values[("Clinical Note", "HLC-NOTE-1", "note")] = (
+            "Assessment: Acne\nPlan: Treatment\nFollow-up: Next week"
+        )
+
+        values = self.gateway(stub)._encounter_state_values(self.note_doc())
+
+        for field in ("clinical_note", "clinical_note_modified", "assessment", "plan", "followup"):
+            self.assertIsNone(values[field])
+        self.assertEqual(self.note_content_reads(stub), [])
+
+    def test_latest_note_requires_type_read_authority_before_name_query(self):
+        for restriction in ("missing", "masked", "permlevel"):
+            with self.subTest(restriction=restriction):
+                stub = self.readable_note_stub()
+                meta = stub.get_meta("Clinical Note")
+                if restriction == "missing":
+                    meta.shapes.pop("clinical_note_type")
+                elif restriction == "masked":
+                    meta.masked.append("clinical_note_type")
+                else:
+                    meta.permlevels["clinical_note_type"] = 1
+                values = self.gateway(stub)._encounter_state_values(self.note_doc())
+                self.assertIsNone(values["clinical_note"])
+                self.assertEqual(self.note_queries(stub), [])
+
+    def test_latest_note_rechecks_persisted_type_with_content(self):
+        for fields in ({}, {"clinical_note_type": "Medical Certificate"}, {"clinical_note_type": "XXXXXXXX"}):
+            with self.subTest(fields=fields):
+                stub = self.readable_note_stub()
+                stub.db.value_overrides[("Clinical Note", "HLC-NOTE-1")] = {
+                    "note": "Assessment: Acne", "modified": "2026-11-17 08:00:00", **fields,
+                }
+                values = self.gateway(stub)._encounter_state_values(self.note_doc())
+                self.assertIsNone(values["clinical_note"])
+                self.assertIsNone(values["assessment"])
 
     def test_the_note_content_is_query_only_after_the_read_checks(self):
         """The content column is never part of the query that finds the note."""
@@ -5971,7 +6061,7 @@ class EncounterInstalledMetadataTests(GatewayTestCase):
         )
         self.assertEqual(
             self.note_content_reads(stub),
-            [("Clinical Note", "HLC-NOTE-1", ["note", "modified"])],
+            [("Clinical Note", "HLC-NOTE-1", ["note", "modified", "clinical_note_type"])],
         )
         self.assertEqual(values["clinical_note_modified"], "2026-11-17 08:00:00")
         permission_doctypes = [call[0] for call in stub.permission_calls]
@@ -6077,7 +6167,7 @@ class EncounterInstalledMetadataTests(GatewayTestCase):
         self.assertIsNone(values["assessment"])
         self.assertEqual(
             self.note_content_reads(stub),
-            [("Clinical Note", "HLC-NOTE-1", ["note", "modified"])],
+            [("Clinical Note", "HLC-NOTE-1", ["note", "modified", "clinical_note_type"])],
         )
 
     def test_a_malformed_note_content_result_fails_closed(self):
@@ -6178,6 +6268,33 @@ class EncounterInstalledMetadataTests(GatewayTestCase):
         self.assertEqual(note.reference_name, "HLC-ENC-1")
         self.assertFalse(hasattr(note, "reference_doctype"))
         self.assertIn("Assessment: Acne", note.note)
+
+    def test_generic_encounter_and_addendum_inserts_reject_certificate_type(self):
+        for kind in ("encounter", "addendum"):
+            for when in ("default", "hook"):
+                with self.subTest(kind=kind, when=when):
+                    stub = self.stub()
+                    gateway = self.gateway(stub)
+                    note = stub.new_doc("Clinical Note")
+                    if when == "default":
+                        note.clinical_note_type = "Medical Certificate"
+                    else:
+                        insert = note.insert
+                        def retype_and_insert():
+                            note.clinical_note_type = "Medical Certificate"
+                            insert()
+                        note.insert = retype_and_insert
+                    with mock.patch.object(gateway, "setting", return_value="PRAC-1"), \
+                            mock.patch.object(stub, "new_doc", return_value=note), \
+                            self.assertRaises(patient_write.WriteUncertain):
+                        if kind == "encounter":
+                            gateway._write_encounter_note("HLC-ENC-1", "PAT-1", {"assessment": "Acne"})
+                        else:
+                            state = types.SimpleNamespace(
+                                clinical_note="ORIGINAL", patient="PAT-1", doc=self.note_doc(),
+                            )
+                            gateway.create_native_clinical_note_addendum(state, "Addendum", None)
+                    self.assertEqual(note.inserted, when == "hook")
 
     def test_the_draft_derives_the_appointment_type_and_symptom_child(self):
         stub = self.stub()

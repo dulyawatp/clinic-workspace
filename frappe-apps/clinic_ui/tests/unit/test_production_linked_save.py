@@ -182,7 +182,7 @@ class LinkedNoteSaveTests(unittest.TestCase):
         )
         self.note = SimpleNamespace(
             name="N1", modified="n1", patient="PAT-1", practitioner="DOC-1",
-            reference_doc="Patient Encounter", reference_name="ENC-1", note="Original",
+            reference_doc="Patient Encounter", reference_name="ENC-1", note="Original", clinical_note_type=None,
             check_permission=Mock(), insert=Mock(), save=Mock(),
         )
         self.note.insert.side_effect = self.note.save.side_effect = (
@@ -248,6 +248,26 @@ class LinkedNoteSaveTests(unittest.TestCase):
         self.assertEqual(self.note.check_permission.call_args_list, [call("read"), call("write")])
         self.assertIn(call("Clinical Note", ("note",), "write"), self.gateway._linked_fields.call_args_list)
         self.frappe.new_doc.assert_not_called()
+
+    def test_locked_certificate_edit_is_rejected_without_mutating_note(self):
+        self.note.clinical_note_type = "Medical Certificate"
+        with self.assertRaises(LinkedEncounterError):
+            self.save()
+        self.frappe.get_doc.assert_called_once_with("Clinical Note", "N1", for_update=True)
+        self.note.save.assert_not_called()
+        self.assertEqual(self.note.note, "Original")
+
+    def test_locked_create_rejects_certificate_default_before_insert(self):
+        self.note.clinical_note_type = "Medical Certificate"
+        with self.assertRaises(LinkedEncounterError):
+            self.save(None, None)
+        self.note.insert.assert_not_called()
+
+    def test_locked_create_rejects_certificate_from_insert_hook(self):
+        self.note.insert.side_effect = lambda: setattr(self.note, "clinical_note_type", "Medical Certificate")
+        with self.assertRaises(LinkedEncounterError):
+            self.save(None, None)
+        self.note.insert.assert_called_once_with()
 
     def test_mixed_save_persists_encounter_and_note(self):
         result = self.save(clinical_fields={"symptoms": ["Pain"]})

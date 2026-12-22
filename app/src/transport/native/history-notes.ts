@@ -6,6 +6,7 @@ import { classifyNativeForbidden, nativeCsrfToken } from "./session";
 
 const doctype = "Clinical Note";
 const reference = "Patient Encounter";
+const medicalCertificate = "Medical Certificate";
 const pageSize = 10;
 const maxOffset = 1_000_000;
 const malformed: EncounterReadError = { code: "MALFORMED", retryable: true };
@@ -20,6 +21,7 @@ const note = z.object({
   reference_doc: z.literal(reference),
   reference_name: name,
   note: text,
+  clinical_note_type: z.string().refine((value) => value !== "XXXXXXXX" && value !== medicalCertificate).nullable(),
 });
 const protectedPage = z.strictObject({
   items: z.array(z.strictObject({ id: name, text })).max(pageSize),
@@ -65,7 +67,10 @@ export async function listHistoryNotes(
   if (!name.safeParse(encounterId).success || !name.safeParse(patientId).success ||
       !Number.isSafeInteger(offset + pageSize) || offset < 0) throw malformed;
   const parsed = names.safeParse(await read("get_list", {
-    filters: { reference_doc: reference, reference_name: encounterId, patient: patientId },
+    filters: {
+      reference_doc: reference, reference_name: encounterId, patient: patientId,
+      clinical_note_type: ["!=", medicalCertificate],
+    },
     fields: ["name"],
     order_by: "name asc",
     limit_start: offset,

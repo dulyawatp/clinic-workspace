@@ -27,6 +27,11 @@ from dataclasses import dataclass
 from datetime import date as _date, datetime as _datetime
 from decimal import Decimal, InvalidOperation
 from clinic_ui.endpoints.linked_encounter import LinkedEncounterError
+from clinic_ui.runtime.production_read_gateway import (
+    MEDICAL_CERTIFICATE_NOTE_TYPE,
+    _projected_fields_readable,
+    is_ordinary_note_type,
+)
 from clinic_ui.runtime.staff_creation_freshness import STAFF_ADMIN_PARENTS, STAFF_ADMIN_RIGHTS
 
 from clinic_ui.core import (
@@ -2278,13 +2283,24 @@ class Gateway(OwnerAssignmentGatewayMixin):
         else:
             note = self.frappe.get_doc("Clinical Note", note_id)
         note.check_permission("read")
-        self._linked_fields("Clinical Note", ("patient", "practitioner", "reference_doc", "reference_name", "note"))
+        self._linked_fields("Clinical Note", (
+            "patient", "practitioner", "reference_doc", "reference_name", "note", "clinical_note_type",
+        ))
         self._validate_linked_note_identity(context, encounter_id, note)
         return note
 
     def _validate_linked_note_identity(self, context, encounter_id, note):
         if (note.patient != context["patient"] or note.practitioner != context["practitioner"]
-                or note.reference_doc != "Patient Encounter" or note.reference_name != encounter_id):
+                or note.reference_doc != "Patient Encounter" or note.reference_name != encounter_id
+                or not is_ordinary_note_type(getattr(note, "clinical_note_type", ...))):
+            raise LinkedNoteMismatch("note identity mismatch")
+
+    @staticmethod
+    def _insert_ordinary_clinical_note(note):
+        if not is_ordinary_note_type(getattr(note, "clinical_note_type", ...)):
+            raise LinkedNoteMismatch("note identity mismatch")
+        note.insert()
+        if not is_ordinary_note_type(getattr(note, "clinical_note_type", ...)):
             raise LinkedNoteMismatch("note identity mismatch")
 
     def _save_locked_linked_note(self, context, encounter_id, incoming):
@@ -2300,7 +2316,7 @@ class Gateway(OwnerAssignmentGatewayMixin):
             note.reference_name = encounter_id
             note.note = incoming["text"]
             note.check_permission("create")
-            note.insert()
+            self._insert_ordinary_clinical_note(note)
             note.check_permission("read")
         else:
             note = self._linked_note(context, encounter_id, note_id, for_update=True)
@@ -2317,10 +2333,13 @@ class Gateway(OwnerAssignmentGatewayMixin):
     def _linked_notes(self, context, encounter_id, offset):
         unavailable = {"state": "unavailable", "items": [], "next_offset": None}
         try:
-            self._linked_fields("Clinical Note", ("patient", "practitioner", "reference_doc", "reference_name", "note"))
+            self._linked_fields("Clinical Note", (
+                "patient", "practitioner", "reference_doc", "reference_name", "note", "clinical_note_type",
+            ))
             rows = self.frappe.get_list("Clinical Note", filters={
                 "reference_doc": "Patient Encounter", "reference_name": encounter_id,
                 "patient": context["patient"], "practitioner": context["practitioner"],
+                "clinical_note_type": ["!=", MEDICAL_CERTIFICATE_NOTE_TYPE],
             }, fields=["name"], order_by="name asc", start=offset, page_length=21)
             items = []
             for row in rows[:20]:
@@ -3005,7 +3024,7 @@ class Gateway(OwnerAssignmentGatewayMixin):
                 note.reference_doc = "Patient Encounter"
                 note.reference_name = doc.name
                 note.note = incoming["text"]
-                note.insert()
+                self._insert_ordinary_clinical_note(note)
             else:
                 note = self._linked_note(context, doc.name, incoming["id"])
                 if note.name != incoming["id"] or str(note.modified) != incoming["modified"]:
@@ -6428,16 +6447,16 @@ class Gateway(OwnerAssignmentGatewayMixin):
         }
 
     def _encounter_note_values(self, native_encounter_id):
-        """The newest linked note's identity and sections under read authority.
+        """The newest non-certificate linked note under read authority.
 
-        Deny-only: the role-level ``Clinical Note`` read and the ``note``
-        field's permlevel/mask are checked before any note row is queried, and
+        Deny-only: the role-level ``Clinical Note`` read and the note and type
+        fields' permlevels/masks are checked before any note row is queried, and
         the found row's own document read is checked before its content is
-        read. The locating query asks for the name only, so no content column is
-        ever fetched before the document authority is established. ``note`` and
-        ``modified`` are read together in one ``get_value`` after that check, so
-        the text and the never-rewrite preimage come from the same row read and
-        cannot skew; a missing, failed or malformed result returns
+        read. The locating query asks for the name only and does not fall back
+        if the newest ordinary note fails the document authority check.
+        ``note``, ``modified`` and ``clinical_note_type`` are read together
+        after that check so type, text and preimage cannot skew;
+        a missing, failed or malformed result returns
         ``(None, None, None, None, None)``. No permission is elevated and no
         framework cache is cleared or reimplemented here.
         """
@@ -6452,11 +6471,7 @@ class Gateway(OwnerAssignmentGatewayMixin):
             return missing
         if self.native_doctype_can_read(CLINICAL_NOTE_DOCTYPE) is not True:
             return missing
-        try:
-            meta = self.frappe.get_meta(CLINICAL_NOTE_DOCTYPE)
-            if not self._fields_readable(meta, ("note",)):
-                return missing
-        except Exception:
+        if not _projected_fields_readable(self, CLINICAL_NOTE_DOCTYPE, ("note", "clinical_note_type")):
             return missing
         try:
             notes = self.frappe.get_all(
@@ -6464,6 +6479,7 @@ class Gateway(OwnerAssignmentGatewayMixin):
                 filters={
                     reference_doctype_field: ENCOUNTER_DOCTYPE,
                     reference_name_field: native_encounter_id,
+                    "clinical_note_type": ["!=", MEDICAL_CERTIFICATE_NOTE_TYPE],
                 },
                 fields=["name"],
                 order_by="creation desc",
@@ -6488,12 +6504,12 @@ class Gateway(OwnerAssignmentGatewayMixin):
             content = self.frappe.db.get_value(
                 CLINICAL_NOTE_DOCTYPE,
                 clinical_note,
-                ["note", "modified"],
+                ["note", "modified", "clinical_note_type"],
                 as_dict=True,
             )
         except Exception:
             return missing
-        if not hasattr(content, "get"):
+        if not hasattr(content, "get") or not is_ordinary_note_type(content.get("clinical_note_type", ...)):
             return missing
         note = content.get("note")
         persisted_modified = content.get("modified")
@@ -6683,7 +6699,7 @@ class Gateway(OwnerAssignmentGatewayMixin):
             doc.note = text
             setattr(doc, reference_doctype_field, ENCOUNTER_DOCTYPE)
             setattr(doc, reference_name_field, native_encounter_id)
-            doc.insert()
+            self._insert_ordinary_clinical_note(doc)
         except Exception:
             raise patient_write.WriteUncertain() from None
 
@@ -6856,7 +6872,7 @@ class Gateway(OwnerAssignmentGatewayMixin):
             doc.note = note_text
             setattr(doc, reference_doctype_field, ENCOUNTER_DOCTYPE)
             setattr(doc, reference_name_field, state.doc.name)
-            doc.insert()
+            self._insert_ordinary_clinical_note(doc)
         except encounter_write.EncounterTargetNotEligible:
             raise
         except Exception:

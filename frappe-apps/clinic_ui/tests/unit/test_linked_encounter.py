@@ -528,7 +528,7 @@ class ModelFrappe:
         return ModelDoc(self, doctype, **copy.deepcopy(self.docs[(doctype, name)]))
 
     def new_doc(self, doctype):
-        return ModelDoc(self, doctype)
+        return ModelDoc(self, doctype, **({"clinical_note_type": None} if doctype == "Clinical Note" else {}))
 
     def get_meta(self, doctype):
         names = {
@@ -596,7 +596,7 @@ class ModelFrappe:
         for (kind, name), values in self.docs.items():
             if kind != doctype:
                 continue
-            if all((value != 2 if isinstance(condition, list) else value == condition)
+            if all((value != condition[1] if isinstance(condition, list) else value == condition)
                    for key, condition in filters.items() for value in [values.get(key)]):
                 result.append({"name": name})
         return result[:limit_page_length]
@@ -1136,6 +1136,99 @@ class NativeModelFlowTests(unittest.TestCase):
             "clinical": {"note": {"id": None, "modified": None, "text": "three"}}})
         self.assertEqual([n["id"] for n in result["notes"]["items"]], ["N1", "N2", "N3"])
         self.assertEqual(self.frappe.docs[("Clinical Note", "N2")]["note"], "two")
+
+    def test_linked_notes_exclude_certificates_before_paging(self):
+        self.request(linked_encounter.save_linked, {
+            "appointment_ref": "A1", "expected_version": None,
+            "clinical": {"note": {"id": None, "modified": None, "text": "ordinary"}}})
+        original = self.frappe.docs[("Clinical Note", "N1")]
+        self.frappe.docs[("Clinical Note", "CERT")] = dict(
+            original, name="CERT", clinical_note_type="Medical Certificate")
+        for index in range(20):
+            name = f"NOTE-{index:02}"
+            self.frappe.docs[("Clinical Note", name)] = dict(
+                original, name=name, clinical_note_type=("", None, "Progress Note")[index % 3])
+        first = self.request(linked_encounter.open_for_appointment, "A1")["notes"]
+        self.assertEqual([item["id"] for item in first["items"]],
+                         ["N1", *[f"NOTE-{index:02}" for index in range(19)]])
+        self.assertEqual(first["next_offset"], 20)
+        second = self.request(linked_encounter.open_for_appointment, "A1", 20)["notes"]
+        self.assertEqual([item["id"] for item in second["items"]], ["NOTE-19"])
+        self.assertIsNone(second["next_offset"])
+
+    def test_explicit_certificate_read_and_edit_are_rejected(self):
+        self.request(linked_encounter.save_linked, {
+            "appointment_ref": "A1", "expected_version": None,
+            "clinical": {"note": {"id": None, "modified": None, "text": "certificate"}}})
+        self.frappe.docs[("Clinical Note", "N1")]["clinical_note_type"] = "Medical Certificate"
+        with self.assertRaises(LinkedNoteMismatch):
+            self.gateway._linked_note({"patient": "P1", "practitioner": "DR1"}, "E1", "N1")
+        before = copy.deepcopy(self.frappe.docs)
+        with self.assertRaises(LinkedNoteMismatch):
+            self.request(linked_encounter.save_linked, {
+                "appointment_ref": "A1", "expected_version": "1",
+                "clinical": {"note": {"id": "N1", "modified": "1", "text": "changed"}}})
+        self.assertEqual(self.frappe.docs, before)
+
+    def test_linked_type_read_authority_precedes_classification_and_listing(self):
+        self.request(linked_encounter.save_linked, {
+            "appointment_ref": "A1", "expected_version": None,
+            "clinical": {"note": {"id": None, "modified": None, "text": "ordinary"}}})
+        context = {"patient": "P1", "practitioner": "DR1"}
+        get_meta = self.frappe.get_meta
+        for restriction in ("masked", "missing", "permlevel"):
+            with self.subTest(restriction=restriction):
+                meta = get_meta("Clinical Note")
+                get_field = meta.get_field
+                if restriction == "masked":
+                    meta.get_masked_fields = lambda: [SimpleNamespace(fieldname="clinical_note_type")]
+                else:
+                    meta.get_field = lambda field: (
+                        (None if restriction == "missing" else SimpleNamespace(permlevel=1))
+                        if field == "clinical_note_type" else get_field(field))
+                with patch.object(self.frappe, "get_meta", return_value=meta), \
+                        patch.object(self.frappe, "get_list", wraps=self.frappe.get_list) as listing:
+                    with self.assertRaises(LinkedFieldAccessError):
+                        self.gateway._linked_note(context, "E1", "N1")
+                    self.assertEqual(self.gateway._linked_notes(context, "E1", 0)["state"], "unavailable")
+                    listing.assert_not_called()
+
+    def test_linked_note_refuses_missing_and_masked_type_values(self):
+        self.request(linked_encounter.save_linked, {
+            "appointment_ref": "A1", "expected_version": None,
+            "clinical": {"note": {"id": None, "modified": None, "text": "ordinary"}}})
+        context = {"patient": "P1", "practitioner": "DR1"}
+        row = self.frappe.docs[("Clinical Note", "N1")]
+        row.pop("clinical_note_type")
+        with self.assertRaises(LinkedNoteMismatch):
+            self.gateway._linked_note(context, "E1", "N1")
+        row["clinical_note_type"] = "XXXXXXXX"
+        with self.assertRaises(LinkedNoteMismatch):
+            self.gateway._linked_note(context, "E1", "N1")
+
+    def test_legacy_insert_rolls_back_certificate_default_or_hook(self):
+        new_doc = self.frappe.new_doc
+        before = copy.deepcopy(self.frappe.docs)
+        for when in ("default", "hook"):
+            with self.subTest(when=when):
+                self.frappe.docs = copy.deepcopy(before)
+                def certificate_doc(doctype):
+                    doc = new_doc(doctype)
+                    if when == "default":
+                        doc.clinical_note_type = "Medical Certificate"
+                    else:
+                        insert = doc.insert
+                        def retype_and_insert():
+                            doc.clinical_note_type = "Medical Certificate"
+                            insert()
+                        doc.insert = retype_and_insert
+                    return doc
+                with patch.object(self.frappe, "new_doc", side_effect=certificate_doc):
+                    with self.assertRaises(LinkedNoteMismatch):
+                        self.request(linked_encounter.save_linked, {
+                            "appointment_ref": "A1", "expected_version": None,
+                            "clinical": {"note": {"id": None, "modified": None, "text": "ordinary"}}})
+                self.assertEqual(self.frappe.docs, before)
 
     def test_note_pagination_and_denied_document(self):
         self.request(linked_encounter.save_linked, {

@@ -4,6 +4,15 @@ from datetime import datetime
 from hmac import digest
 
 
+MEDICAL_CERTIFICATE_NOTE_TYPE = "Medical Certificate"
+
+
+def is_ordinary_note_type(value):
+    return value is None or (
+        isinstance(value, str) and value not in (MEDICAL_CERTIFICATE_NOTE_TYPE, "XXXXXXXX")
+    )
+
+
 def patient_creation(gateway, name):
     """Read creation only after caller checked current Patient authority."""
     try:
@@ -133,10 +142,11 @@ def history_notes(gateway, encounter_id, patient_ref, offset):
             gateway.deny()
 
         filters = {"reference_doc": reference, "reference_name": encounter_id, "patient": patient}
-        if not _projected_fields_readable(gateway, doctype, (*filters, "note")):
+        if not _projected_fields_readable(gateway, doctype, (*filters, "note", "clinical_note_type")):
             gateway.deny()
         rows = frappe.get_list(
-            doctype, filters=filters, fields=["name"], order_by="name asc",
+            doctype, filters={**filters, "clinical_note_type": ["!=", MEDICAL_CERTIFICATE_NOTE_TYPE]},
+            fields=["name"], order_by="name asc",
             start=offset, page_length=page_size + 1,
         )
         user = frappe.session.user
@@ -156,6 +166,8 @@ def history_notes(gateway, encounter_id, patient_ref, offset):
             seen.add(name)
             doc = frappe.get_doc(doctype, name)
             if not frappe.has_permission(doctype, ptype="read", doc=doc, user=user):
+                gateway.deny()
+            if not is_ordinary_note_type(getattr(doc, "clinical_note_type", ...)):
                 gateway.deny()
             doc.apply_fieldlevel_read_permissions()
             text = gateway._row_value(doc, "note")

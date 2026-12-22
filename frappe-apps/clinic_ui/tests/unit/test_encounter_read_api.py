@@ -57,7 +57,8 @@ class Frappe:
             "Patient Encounter Symptom": Meta({"complaint": None}),
             "Patient Encounter Diagnosis": Meta({"diagnosis": None}),
             "Patient": Meta({"patient_name": None}),
-            "Clinical Note": Meta({"patient": None, "reference_doc": None, "reference_name": None, "note": None}),
+            "Clinical Note": Meta({"patient": None, "reference_doc": None, "reference_name": None,
+                                   "note": None, "clinical_note_type": "Clinical Note Type"}),
         }
         self.db = SimpleNamespace(get_value=lambda doctype, name, field: "Patient One",
                                   set_value=Mock(), sql=Mock(), commit=Mock(), rollback=Mock())
@@ -87,7 +88,8 @@ class Frappe:
             return [] if name in self.query_denied_docs else [{"name": name}]
         if doctype == "Clinical Note":
             rows = sorted((row for row in self.note_rows
-                           if all(row.get(k) == v for k, v in kwargs["filters"].items())),
+                           if all(row.get(k) != v[1] if isinstance(v, list) and v[0] == "!="
+                                  else row.get(k) == v for k, v in kwargs["filters"].items())),
                           key=lambda row: row["name"])
             start = kwargs["start"]
             return [{field: row[field] for field in kwargs["fields"]}
@@ -205,9 +207,11 @@ class EncounterReadTests(unittest.TestCase):
         from clinic_ui.runtime.production_read_gateway import history_notes
 
         ref, _ = self._note_history_refs()
-        self.frappe.note_rows = [self._note_row(f"PAT-1-NOTE-{n:02}", note=f"<p>Note {n}</p>")
+        self.frappe.note_rows = [self._note_row(f"PAT-1-NOTE-{n:02}", note=f"<p>Note {n}</p>",
+                                               clinical_note_type=(None, "", "Progress Note")[n % 3])
                                  for n in reversed(range(11))]
         self.frappe.note_rows.extend([
+            self._note_row("CERTIFICATE", clinical_note_type="Medical Certificate"),
             self._note_row("OTHER-PATIENT", patient="PAT-2"),
             self._note_row("OTHER-ENCOUNTER", reference_name="ENC-01"),
             self._note_row("OTHER-DOCTYPE", reference_doc="Patient Appointment"),
@@ -276,6 +280,8 @@ class EncounterReadTests(unittest.TestCase):
         get_doc = self.frappe.get_doc
 
         for field, mismatch in (("name", "OTHER"), ("patient", "PAT-2"),
+                                ("clinical_note_type", "Medical Certificate"),
+                                ("clinical_note_type", "XXXXXXXX"),
                                 ("reference_doc", "Patient Appointment"), ("reference_name", "ENC-01")):
             def raced_doc(doctype, name):
                 doc = get_doc(doctype, name)
@@ -283,9 +289,40 @@ class EncounterReadTests(unittest.TestCase):
                     setattr(doc, field, mismatch)
                 return doc
 
-            with self.subTest(field=field), patch.object(self.frappe, "get_doc", side_effect=raced_doc):
+            stripped = (field,) if field == "clinical_note_type" else ()
+            with self.subTest(field=field, mismatch=mismatch), \
+                    patch.object(self.frappe, "get_doc", side_effect=raced_doc), \
+                    patch.object(self.frappe, "stripped_note_fields", stripped):
                 with self.assertRaises(Denied):
                     history_notes(self.gateway, "ENC-00", ref, 0)
+
+    def test_production_history_needs_readable_type_before_listing(self):
+        from clinic_ui.runtime.production_read_gateway import history_notes
+
+        ref, _ = self._note_history_refs()
+        self.frappe.note_rows = [self._note_row("NOTE-01")]
+        for meta in (
+            Meta({field: None for field in ("patient", "reference_doc", "reference_name", "note")}),
+            Meta(self.frappe.meta["Clinical Note"].fields, masked=("clinical_note_type",)),
+        ):
+            with self.subTest(fields=meta.fields, masked=meta.masked), \
+                    patch.dict(self.frappe.meta, {"Clinical Note": meta}):
+                self.frappe.queries.clear()
+                with self.assertRaises(Denied):
+                    history_notes(self.gateway, "ENC-00", ref, 0)
+                self.assertNotIn("Clinical Note", [doctype for doctype, _ in self.frappe.queries])
+
+    def test_production_history_denies_missing_type_value_but_hides_certificate_only_page(self):
+        from clinic_ui.runtime.production_read_gateway import history_notes
+
+        ref, _ = self._note_history_refs()
+        self.frappe.note_rows = [self._note_row("CERT", clinical_note_type="Medical Certificate")]
+        self.assertEqual(history_notes(self.gateway, "ENC-00", ref, 0),
+                         {"items": [], "nextOffset": None})
+        self.frappe.note_rows = [self._note_row("MISSING")]
+        del self.frappe.note_rows[0]["clinical_note_type"]
+        with self.assertRaises(Denied):
+            history_notes(self.gateway, "ENC-00", ref, 0)
 
     def _note_history_refs(self):
         from clinic_ui.core import production_patient_ref
@@ -308,7 +345,7 @@ class EncounterReadTests(unittest.TestCase):
 
     def _note_row(self, name, **overrides):
         return {"name": name, "patient": "PAT-1", "reference_doc": "Patient Encounter",
-                "reference_name": "ENC-00", "note": "<p>Note</p>", **overrides}
+                "reference_name": "ENC-00", "note": "<p>Note</p>", "clinical_note_type": None, **overrides}
 
     def test_production_history_photo_binding_is_exact_and_authorized(self):
         from clinic_ui.core import production_patient_ref
