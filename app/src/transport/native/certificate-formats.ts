@@ -11,10 +11,10 @@ const certificateConfig = z.strictObject({
   heading: singleLine(140),
   statement: z.string().min(1).max(1000),
 });
-const format = z.strictObject({ name: z.string(), config: certificateConfig })
+export const certificateFormat = z.strictObject({ name: z.string(), config: certificateConfig })
   .refine(({ name, config }) => name === `Clinic MC - ${config.title}`);
 const formatPage = z.strictObject({
-  items: z.array(format).max(20),
+  items: z.array(certificateFormat).max(20),
   canCreate: z.boolean(),
   hasNext: z.boolean(),
 });
@@ -24,7 +24,7 @@ const errorEnvelope = z.object({
 });
 
 export type CertificateConfig = z.infer<typeof certificateConfig>;
-export type CertificateFormat = z.infer<typeof format>;
+export type CertificateFormat = z.infer<typeof certificateFormat>;
 export type CertificateFormatPage = z.infer<typeof formatPage>;
 export type CertificateFormatFailure =
   | "denied" | "expired" | "forbidden" | "invalid" | "conflict" | "unavailable" | "uncertain";
@@ -72,7 +72,7 @@ export function createCertificateFormat(config: CertificateConfig, signal: Abort
   const parsed = certificateConfig.safeParse(config);
   if (!parsed.success) return Promise.resolve({ kind: "invalid" });
   const sent = parsed.data;
-  const receipt = format.refine(({ config: confirmed }) =>
+  const receipt = certificateFormat.refine(({ config: confirmed }) =>
     (Object.keys(sent) as (keyof CertificateConfig)[]).every((key) => confirmed[key] === sent[key]));
   return request("create_format", { config: sent }, receipt, signal);
 }

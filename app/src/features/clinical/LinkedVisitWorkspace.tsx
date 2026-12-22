@@ -27,6 +27,7 @@ import { StatePanel } from "../../ui/StatePanel";
 import { useLiveAppointment } from "../appointments/live-appointment";
 import { DoctorBillingHandoff } from "../finance/DoctorBillingHandoff";
 import { EncounterReadFailure, EncounterStatus, SavedTerms } from "./ApprovedVisitWorkspace";
+import { DoctorCertificateOptions } from "./DoctorCertificateOptions";
 import { DoctorDispensingReview } from "./DoctorDispensingReview";
 import { FormattedNoteEditor, FormattedNotePreview } from "./LinkedFormattedNote";
 import { labChange, type LabDraft, LabRecovery, LinkedLabOrders } from "./LinkedLabOrders";
@@ -812,6 +813,10 @@ function LinkedVisit({ initial, appointmentRef, enrolledDoctor, annotationCallba
             : { kind: "appointment", id: appointmentRef }} uploadAppointmentRef={labUploadRef} />
         </>}
       />
+      {enrolledDoctor && confirmedNativeAppointment && encounter && (savedDraft || completed) &&
+        sameContext(initial, record) && initial.encounter?.id === encounter.id && (
+          <DoctorCertificateOptions key={visitScope} appointment={context.appointment} encounter={encounter.id} />
+        )}
       {(feedback || !completed || exitBlocked) && (
         <div className={`linked-visit-actionbar${confirm || exitBlocked ? " linked-visit-actionbar--expanded" : ""}`}>
           {leavePrompt}

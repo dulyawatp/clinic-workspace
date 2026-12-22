@@ -1,0 +1,107 @@
+.doctor-certificate-options {
+  min-width: 0;
+  padding: clamp(14px, 2vw, 22px);
+}
+
+.doctor-certificate-options__head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 16px;
+}
+
+.doctor-certificate-options__head h3 {
+  margin-block-end: 4px;
+}
+
+.doctor-certificate-options__body:not([hidden]) {
+  display: grid;
+  gap: 12px;
+  margin-block-start: 14px;
+  padding-block-start: 14px;
+  border-block-start: 1px solid var(--border);
+}
+
+.doctor-certificate-options__status:not(:empty) {
+  margin-block-start: 12px;
+}
+
+.doctor-certificate-options__search {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: end;
+  gap: 8px;
+  max-width: 32rem;
+}
+
+.doctor-certificate-options__list {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 17rem), 1fr));
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.doctor-certificate-options__list li {
+  min-width: 0;
+}
+
+.doctor-certificate-options__list .pc-button {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+  height: 100%;
+  text-align: start;
+}
+
+.doctor-certificate-options__list .pc-button bdi {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.doctor-certificate-options__list .pc-button span {
+  flex-shrink: 0;
+  font-size: .8125rem;
+  font-weight: 400;
+}
+
+.doctor-certificate-options__list .pc-button[aria-pressed="true"] {
+  border-color: var(--primary);
+  background: var(--visit-tint);
+  box-shadow: inset 0 0 0 1px var(--primary);
+}
+
+.doctor-certificate-options__pages {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.doctor-certificate-options__preview {
+  display: grid;
+  gap: 12px;
+  padding: clamp(12px, 2vw, 20px);
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: var(--visit-tint);
+}
+
+.doctor-certificate-options__preview h4 {
+  scroll-margin-block: 100px;
+}
+
+.doctor-certificate-options__text {
+  display: grid;
+  gap: 5px;
+  max-width: 68ch;
+  overflow-wrap: anywhere;
+}
+
+.doctor-certificate-options__text p:last-child {
+  margin-block-start: 4px;
+  white-space: pre-wrap;
+}
