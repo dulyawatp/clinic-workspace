@@ -95,6 +95,7 @@ describe("private billing estimate transport", () => {
     ["missing UOM", { ...mixedReady, rows: [...mixedReady.rows.slice(0, 3), { ...secondMedicationEstimate, stock_uom: undefined }] }],
     ["private MR field", { ...mixedReady, rows: [...mixedReady.rows.slice(0, 3), { ...secondMedicationEstimate, medication_request: "MR-1" }] }],
     ["private field on message", { ...mixedReady, patient: "PAT-1" }],
+    ["preview basis on mixed estimate", { ...mixedReady, basis: "native_mapping" }],
     ["partial service estimate", ready],
     ["wrong appointment", { ...mixedReady, appointment_number: "APPT-2" }],
     ["mismatched unit amount", { ...mixedReady, rows: [{ ...consultationEstimate, amount: "149.00" }, ...mixedReady.rows.slice(1)] }],

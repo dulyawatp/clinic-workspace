@@ -163,8 +163,8 @@ def _price_shared_handoff(gateway, body, csrf_token, *, native_mapping):
         handoff = _authorized_shared_handoff(gateway, body, csrf_token)
         if handoff is None:
             return {"state": "unavailable"}
-        if any(row.kind == "medication" for row in handoff.rows) and (
-            native_mapping or not _complete_mixed_snapshot(handoff.rows)
+        if any(row.kind == "medication" for row in handoff.rows) and not (
+            _complete_mixed_snapshot(handoff.rows)
         ):
             return {"state": "unavailable"}
 

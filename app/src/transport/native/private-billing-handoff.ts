@@ -97,9 +97,16 @@ const mixedEstimateRow = z.union([
     state: z.literal("snapshot"),
   }),
 ]).refine((value) => value.quantity !== 1 || value.rate === value.amount);
+const mixedEstimateRows = z.array(mixedEstimateRow).min(1).max(50);
 const mixedEstimateResponse = z.strictObject({ message: z.discriminatedUnion("state", [
   pricedUnavailable,
-  z.strictObject({ ...pricedReadyFields, rows: z.array(mixedEstimateRow).min(1).max(50) }),
+  z.strictObject({ ...pricedReadyFields, rows: mixedEstimateRows }),
+]) });
+const mixedPreviewResponse = z.strictObject({ message: z.discriminatedUnion("state", [
+  pricedUnavailable,
+  z.strictObject({
+    ...pricedReadyFields, rows: mixedEstimateRows, basis: z.literal("native_mapping"),
+  }),
 ]) });
 const previewResponse = z.object({ message: z.discriminatedUnion("state", [
   pricedUnavailable,
@@ -207,8 +214,9 @@ export async function reviewPrivateBillingEstimate(snapshot: PrivateBillingSnaps
   return message;
 }
 export async function previewPrivateBillingInvoice(snapshot: PrivateBillingSnapshot, signal: AbortSignal) {
-  if (hasPrivateBillingMedication(snapshot)) throw new Error("Handoff unavailable");
-  const { message } = previewResponse.parse(await requestPrivateBillingPricing("preview", snapshot, signal));
+  if (!canReviewPrivateBillingEstimate(snapshot)) throw new Error("Handoff unavailable");
+  const schema = hasPrivateBillingMedication(snapshot) ? mixedPreviewResponse : previewResponse;
+  const { message } = schema.parse(await requestPrivateBillingPricing("preview", snapshot, signal));
   assertPricingMatchesSnapshot(message, snapshot);
   return message;
 }

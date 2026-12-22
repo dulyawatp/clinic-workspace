@@ -83,6 +83,14 @@ function previewSnapshot() {
     grand_total: "139.10",
   };
 }
+function previewMixedSnapshot() {
+  const source = pricedMixedSnapshot();
+  return {
+    ...source, basis: "native_mapping",
+    rows: source.rows.map((row, index) => index === 3 ? { ...row, rate: "102.00", amount: "153.00" } : row),
+    grand_total: "809.00",
+  };
+}
 function queueReply(numbers: string[], truncated = false) {
   return { state: "ready", items: numbers.map((appointment_number) => ({
     appointment_number, rows: snapshot(appointment_number, "QUEUE ONLY").rows,
@@ -198,7 +206,7 @@ it("shows the no-charge row and keeps the entire mixed visit unpriced in Thai", 
   expect(within(pending).getByText("ยา")).toBeVisible();
   expect(within(pending).getByText("รอดำเนินการ")).toBeVisible();
   expect(within(screen.getByRole("row", { name: /Complete Blood Count/ })).getByText("1.5")).toBeVisible();
-  expect(screen.getByText("ไม่สามารถแสดงราคาประเมินสำหรับนัดนี้ได้")).toBeVisible();
+  expect(screen.getByText("นัดนี้ยังดูราคาประเมินและตัวอย่างใบแจ้งหนี้ไม่ได้")).toBeVisible();
   const review = within(screen.getByRole("region", { name: "ข้อมูล ณ เวลาที่ส่ง" }));
   expect(review.queryByRole("button")).toBeNull();
   expect(review.queryByRole("columnheader", { name: "ราคาต่อหน่วย (บาท)" })).toBeNull();
@@ -255,10 +263,31 @@ it("accepts mixed Lab quantities, keeps duplicate medication rows distinct, and 
     ["Lab", "Lipid Panel", "Unknown", "Unknown"],
   ]);
   expect(screen.getByText("No charge")).toBeVisible();
-  expect(within(details).getByText("An estimate is unavailable for this visit.")).toBeVisible();
+  expect(within(details).getByText("Estimate and invoice preview are unavailable for this visit.")).toBeVisible();
   expect(within(details).queryByRole("button")).toBeNull();
   expect(details).not.toHaveTextContent(/Estimated total|Unsaved invoice preview|125\.50|139\.10|THB|฿/);
   expect(fetch.mock.calls.map(([url]) => url)).toEqual([NATIVE_BOOTSTRAP, queue, read, estimate, preview, read]);
+});
+
+it.each([
+  { state: "no-charge medication", source: medicationSnapshot() },
+  { state: "incomplete lab", source: {
+    ...billableMixedSnapshot(),
+    rows: [consultationRow, medicationRow, {
+      ...snapshot().rows[0]!, quantity: null, billing_status_at_snapshot: null, state: "unknown",
+    }],
+  } },
+])("withholds both pricing actions for a mixed handoff with $state", async ({ source }) => {
+  const fetch = vi.spyOn(globalThis, "fetch");
+  server.use(http.post(read, () => HttpResponse.json({ message: source })));
+  cashier();
+  const user = userEvent.setup();
+  await user.click(await screen.findByRole("button", { name: openQueue }));
+  await user.click(await screen.findByRole("button", { name: `Open handoff for ${number}` }));
+  const details = screen.getByRole("region", { name: "Handoff snapshot" });
+  expect(await within(details).findByRole("table", { name: "Billing source snapshot" })).toBeVisible();
+  expect(within(details).queryByRole("button")).toBeNull();
+  expect(fetch.mock.calls.map(([url]) => url)).toEqual([NATIVE_BOOTSTRAP, queue, read]);
 });
 
 it("shows each source line in order and does not turn uncertainty into a charge decision", async () => {
@@ -372,14 +401,14 @@ it("shows a Thai estimate without replacing the status at handoff", async () => 
 it.each([
   { locale: "en", load: openQueue, open: `Open handoff for ${number}`, review: "Review estimate",
     title: "Estimate only", notice: /not a current invoice or amount due/i, total: "Estimated total",
-    rate: "Rate (THB)", previewAction: "Preview invoice", unit: "THB",
+    rate: "Rate (THB)", unit: "THB",
     kinds: ["Consultation", "Medication", "Lab"], unknown: "Unknown", pending: "Pending" },
   { locale: "th", load: "โหลดรายการส่งต่อค่าบริการ", open: `เปิดข้อมูลนัด ${number}`, review: "ตรวจราคาประเมิน",
     title: "ราคาประเมินเท่านั้น", notice: /ไม่ใช่ใบแจ้งหนี้ปัจจุบันหรือยอดที่ต้องชำระ/, total: "ยอดรวมโดยประมาณ",
-    rate: "ราคาต่อหน่วย (บาท)", previewAction: "ดูตัวอย่างใบแจ้งหนี้", unit: "บาท",
+    rate: "ราคาต่อหน่วย (บาท)", unit: "บาท",
     kinds: ["ค่าตรวจแพทย์", "ยา", "Lab"], unknown: "ไม่ทราบ", pending: "รอดำเนินการ" },
-])("reviews a complete mixed visit only on request, without preview ($locale)", async ({
-  locale, load, open, review, title, notice, total, rate, previewAction, unit, kinds, unknown, pending,
+])("reviews a complete mixed visit only on request, without fetching a preview ($locale)", async ({
+  locale, load, open, review, title, notice, total, rate, unit, kinds, unknown, pending,
 }) => {
   localStorage.setItem(LOCALE_KEY, locale);
   const fetch = vi.spyOn(globalThis, "fetch");
@@ -397,7 +426,6 @@ it.each([
   await user.click(await screen.findByRole("button", { name: open }));
   expect(await screen.findByText("12 Tablet")).toBeVisible();
   expect(screen.queryByRole("columnheader", { name: rate })).toBeNull();
-  expect(screen.queryByRole("button", { name: previewAction })).toBeNull();
   expect(fetch.mock.calls.map(([url]) => url)).toEqual([NATIVE_BOOTSTRAP, queue, read]);
   await user.click(await screen.findByRole("button", { name: review }));
 
@@ -412,23 +440,29 @@ it.each([
     [kinds[2], "Complete Blood Count", "1.5", pending, "101.24", "151.86"],
   ]);
   expect(screen.getByText(total).nextElementSibling).toHaveTextContent(`807.86 ${unit}`);
-  expect(screen.queryByRole("button", { name: previewAction })).toBeNull();
   expect(requests).toEqual([{ appointment_number: number }]);
   expect(fetch.mock.calls.map(([url]) => url)).toEqual([NATIVE_BOOTSTRAP, queue, read, estimate]);
 });
 
-it("ignores a successful mixed estimate that arrives after switching visits", async () => {
+it.each([
+  { path: estimate, action: "Review estimate", total: "Estimated total", mixed: pricedMixedSnapshot,
+    followUp: (source: ReturnType<typeof snapshot>) => pricedSnapshot(source), mixedTotal: "807.86",
+    request: "reviewPrivateBillingEstimate" },
+  { path: preview, action: "Preview invoice", total: "Invoice preview total", mixed: previewMixedSnapshot,
+    followUp: (source: ReturnType<typeof snapshot>) => ({ ...pricedSnapshot(source), basis: "native_mapping" }),
+    mixedTotal: "809.00", request: "previewPrivateBillingInvoice" },
+] as const)("ignores a successful mixed $action response that arrives after switching visits", async (pricing) => {
   let release!: () => void;
   const waiting = new Promise<void>((resolve) => { release = resolve; });
   let firstSignal: AbortSignal | undefined;
-  let firstEstimate: ReturnType<typeof privateBilling.reviewPrivateBillingEstimate> | undefined;
-  const reviewEstimate = privateBilling.reviewPrivateBillingEstimate;
-  const reviewSpy = vi.spyOn(privateBilling, "reviewPrivateBillingEstimate").mockImplementation((source, signal) => {
-    if (source.appointment_number !== number) return reviewEstimate(source, signal);
+  const reviewPricing = privateBilling[pricing.request];
+  let firstPricing: ReturnType<typeof reviewPricing> | undefined;
+  const reviewSpy = vi.spyOn(privateBilling, pricing.request).mockImplementation((source, signal) => {
+    if (source.appointment_number !== number) return reviewPricing(source, signal);
     firstSignal = signal;
     // Let the first request finish even after the component aborts its signal.
-    firstEstimate = reviewEstimate(source, new AbortController().signal);
-    return firstEstimate;
+    firstPricing = reviewPricing(source, new AbortController().signal);
+    return firstPricing;
   });
   server.use(
     http.post(read, async ({ request }) => {
@@ -436,13 +470,13 @@ it("ignores a successful mixed estimate that arrives after switching visits", as
       return HttpResponse.json({ message: appointment_number === number
         ? billableMixedSnapshot() : snapshot(second, "Follow-up lab") });
     }),
-    http.post(estimate, async ({ request }) => {
+    http.post(pricing.path, async ({ request }) => {
       const { appointment_number } = await request.json() as { appointment_number: string };
       if (appointment_number === second) {
-        return HttpResponse.json({ message: pricedSnapshot(snapshot(second, "Follow-up lab")) });
+        return HttpResponse.json({ message: pricing.followUp(snapshot(second, "Follow-up lab")) });
       }
       await waiting;
-      return HttpResponse.json({ message: pricedMixedSnapshot() });
+      return HttpResponse.json({ message: pricing.mixed() });
     }),
   );
   cashier();
@@ -450,21 +484,21 @@ it("ignores a successful mixed estimate that arrives after switching visits", as
   try {
     await user.click(await screen.findByRole("button", { name: openQueue }));
     await user.click(await screen.findByRole("button", { name: `Open handoff for ${number}` }));
-    await user.click(await screen.findByRole("button", { name: "Review estimate" }));
-    await waitFor(() => expect(firstEstimate).toBeDefined());
+    await user.click(await screen.findByRole("button", { name: pricing.action }));
+    await waitFor(() => expect(firstPricing).toBeDefined());
     await user.click(screen.getByRole("button", { name: `Open handoff for ${second}` }));
     expect(firstSignal?.aborted).toBe(true);
     expect(await screen.findByText("Follow-up lab")).toBeVisible();
-    await user.click(screen.getByRole("button", { name: "Review estimate" }));
-    expect((await screen.findByText("Estimated total")).nextElementSibling).toHaveTextContent("125.50 THB");
+    await user.click(screen.getByRole("button", { name: pricing.action }));
+    expect((await screen.findByText(pricing.total)).nextElementSibling).toHaveTextContent("125.50 THB");
 
     await act(async () => {
       release();
-      expect(await firstEstimate).toMatchObject({ state: "ready", appointment_number: number, grand_total: "807.86" });
+      expect(await firstPricing).toMatchObject({ state: "ready", appointment_number: number, grand_total: pricing.mixedTotal });
     });
     const details = screen.getByRole("region", { name: "Handoff snapshot" });
-    expect(details).not.toHaveTextContent(/Paracetamol|807\.86|500\.00/);
-    expect(within(details).getByText("Estimated total").nextElementSibling).toHaveTextContent("125.50 THB");
+    expect(details).not.toHaveTextContent(/Paracetamol|807\.86|809\.00|500\.00/);
+    expect(within(details).getByText(pricing.total).nextElementSibling).toHaveTextContent("125.50 THB");
   } finally {
     release();
     reviewSpy.mockRestore();
@@ -475,6 +509,52 @@ const pricingActions = [
   { path: estimate, action: "Review estimate", title: "Estimate only", total: "125.50", unavailable: "Estimate unavailable.", reply: pricedSnapshot },
   { path: preview, action: "Preview invoice", title: "Unsaved invoice preview", total: "139.10", unavailable: "Invoice preview unavailable.", reply: previewSnapshot },
 ];
+
+it.each([
+  { locale: "en", load: openQueue, open: `Open handoff for ${number}`, action: "Preview invoice",
+    title: "Unsaved invoice preview", total: "Invoice preview total", unit: "THB",
+    notice: /No invoice was issued.*not an amount due.*no payment was taken/i,
+    kinds: ["Consultation", "Medication", "Lab"] },
+  { locale: "th", load: "โหลดรายการส่งต่อค่าบริการ", open: `เปิดข้อมูลนัด ${number}`, action: "ดูตัวอย่างใบแจ้งหนี้",
+    title: "ตัวอย่างใบแจ้งหนี้ที่ยังไม่ได้บันทึก", total: "ยอดรวมในตัวอย่างใบแจ้งหนี้", unit: "บาท",
+    notice: /ยังไม่ได้ออกใบแจ้งหนี้.*ไม่ใช่ยอดที่ต้องชำระ.*ยังไม่ได้รับชำระเงิน/,
+    kinds: ["ค่าตรวจแพทย์", "ยา", "Lab"] },
+])("previews a complete mixed visit on request without first estimating or charging it ($locale)", async ({
+  locale, load, open, action, title, total, unit, notice, kinds,
+}) => {
+  localStorage.setItem(LOCALE_KEY, locale);
+  const fetch = vi.spyOn(globalThis, "fetch");
+  const requests: unknown[] = [];
+  server.use(
+    http.post(read, () => HttpResponse.json({ message: billableMixedSnapshot() })),
+    http.post(preview, async ({ request }) => {
+      requests.push(await request.json());
+      return HttpResponse.json({ message: previewMixedSnapshot() });
+    }),
+  );
+  cashier();
+  const user = userEvent.setup();
+  await user.click(await screen.findByRole("button", { name: load }));
+  await user.click(await screen.findByRole("button", { name: open }));
+  const button = await screen.findByRole("button", { name: action });
+  expect(screen.queryByRole("region", { name: title })).toBeNull();
+  expect(fetch.mock.calls.map(([url]) => url)).toEqual([NATIVE_BOOTSTRAP, queue, read]);
+  await user.click(button);
+
+  const result = await screen.findByRole("region", { name: title });
+  expect(within(result).getByText(notice)).toBeVisible();
+  const lines = within(result).getByRole("table");
+  const rows = within(lines).getAllByRole("row").slice(1);
+  expect(rows.map((row) => within(row).getAllByRole("cell").map((cell) => cell.textContent))).toEqual([
+    [kinds[0], "Clinic consultation", "1", "500.00", "500.00"],
+    [kinds[1], "Paracetamol 500 mg", "12 Tablet", "10.00", "120.00"],
+    [kinds[1], "Paracetamol 500 mg", "3 Tablet", "12.00", "36.00"],
+    [kinds[2], "Complete Blood Count", "1.5", "102.00", "153.00"],
+  ]);
+  expect(within(result).getByText(total).nextElementSibling).toHaveTextContent(`809.00 ${unit}`);
+  expect(requests).toEqual([{ appointment_number: number }]);
+  expect(fetch.mock.calls.map(([url]) => url)).toEqual([NATIVE_BOOTSTRAP, queue, read, preview]);
+});
 
 it("shows a separate native invoice preview only on explicit action without issuing an invoice or taking payment", async () => {
   const fetch = vi.spyOn(globalThis, "fetch");
@@ -515,7 +595,7 @@ it("shows a separate native invoice preview only on explicit action without issu
   expect(within(result).getByText("139.10")).toBeVisible();
   const lines = within(result).getByRole("table", { name: "Invoice preview lines" });
   expect(within(lines).getAllByRole("cell").map((cell) => cell.textContent)).toEqual([
-    "Complete Blood Count", "1", "130.00", "130.00",
+    "Lab", "Complete Blood Count", "1", "130.00", "130.00",
   ]);
   expect(screen.getByText("Estimate only")).toBeVisible();
   expect(screen.getByText("Estimated total")).toBeVisible();

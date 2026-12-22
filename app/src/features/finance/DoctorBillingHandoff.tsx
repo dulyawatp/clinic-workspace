@@ -91,8 +91,8 @@ function PublishForm({ appointmentNumber, marker }: { appointmentNumber: string;
     <Card
       title={th ? "ส่งต่อข้อมูลค่าบริการ" : "Billing handoff"}
       hint={th
-        ? "ส่งข้อมูลค่าตรวจแพทย์และ Lab ณ เวลานี้ให้แคชเชียร์ที่มีสิทธิ์ในบริษัท ไม่ได้ออกใบแจ้งหนี้หรือแก้ไขบันทึกการตรวจ"
-        : "Share a consultation and Lab snapshot with authorized cashiers in the company. This does not issue an invoice or change the encounter."}
+        ? "ส่งข้อมูลค่าตรวจ รายการแล็บ และรายการยา ณ เวลานี้ให้แคชเชียร์ที่มีสิทธิ์ในบริษัท โดยไม่ออกใบแจ้งหนี้หรือแก้ไขบันทึกการตรวจ"
+        : "Share the current consultation, lab and medication items with authorized cashiers in the company. This does not issue an invoice or change the encounter."}
     >
       <div className="pc-stack">
         <p role="status" className="pc-note">{notices[state]}</p>
