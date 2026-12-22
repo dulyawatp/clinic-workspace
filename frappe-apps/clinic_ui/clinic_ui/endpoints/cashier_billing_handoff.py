@@ -140,7 +140,10 @@ def _complete_mixed_snapshot(rows):
             consultations += 1
         elif (
             row.kind not in ("lab", "medication")
-            or row.state != "snapshot"
+            or (
+                row.state != "snapshot"
+                and not (row.kind == "medication" and row.state == "no_charge")
+            )
             or row.billing_status_at_snapshot != "Pending"
             or (row.kind == "medication" and row.stock_uom is None)
         ):
@@ -183,16 +186,18 @@ def _price_shared_handoff(gateway, body, csrf_token, *, native_mapping):
             or not prices
             or len(prices) != len(handoff.rows)
             or not _positive_money(grand_total)
-            or any(
-                not isinstance(pair, tuple)
-                or len(pair) != 2
-                or not all(_positive_money(value) for value in pair)
-                for pair in prices
-            )
         ):
             return {"state": "unavailable"}
         projection = _shared_projection(handoff)
-        for row, (rate, amount) in zip(projection["rows"], prices):
+        for row, pair in zip(projection["rows"], prices):
+            if not isinstance(pair, tuple) or len(pair) != 2:
+                return {"state": "unavailable"}
+            if row["kind"] == "medication" and row["state"] == "no_charge":
+                if pair != ("0.00", "0.00"):
+                    return {"state": "unavailable"}
+            elif not all(_positive_money(value) for value in pair):
+                return {"state": "unavailable"}
+            rate, amount = pair
             if row["quantity"] == 1 and rate != amount:
                 return {"state": "unavailable"}
             row.update(rate=rate, amount=amount)

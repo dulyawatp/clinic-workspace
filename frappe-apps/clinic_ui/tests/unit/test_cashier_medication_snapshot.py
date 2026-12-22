@@ -57,10 +57,14 @@ def mixed_responses(*, first_billable=True):
             with patch("clinic_ui.runtime.cashier_estimate.estimate_rows") as estimate, patch(
                 "clinic_ui.runtime.cashier_estimate.review_invoice_rows"
             ) as preview:
+                # Even free rows must be present; a service-only result is incomplete.
+                estimate.return_value = preview.return_value = (
+                    (("500.00", "500.00"), ("40.00", "80.00")), "580.00",
+                )
                 for price in (endpoint.estimate, endpoint.preview):
                     assert price(cashier, {"appointment_number": "APT-1"}, "csrf") == {"state": "unavailable"}
-                estimate.assert_not_called()
-                preview.assert_not_called()
+                estimate.assert_called_once_with(cashier, snapshot)
+                preview.assert_called_once_with(cashier, snapshot)
         return responses
 
 

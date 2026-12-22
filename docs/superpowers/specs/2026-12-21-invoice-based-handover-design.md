@@ -14,6 +14,31 @@ particular, an ordinary share grant cannot enforce access to paid invoices
 only. Native access to the necessary invoice and payment evidence must be
 proved without broadening access before activation.
 
+**Decision, 22 December:** If a separate Pharmacy account cannot read the
+required paid invoice under existing native permissions, it can still prepare
+the medication. Only the actual dispenser, signed in with their own account
+and already holding all required permissions, may confirm handover. That
+person may hold several roles. No automatic grants, proxy confirmations,
+generic sharing authority or permission overrides.
+
+## Explicit no-charge items
+
+Show every confirmed line in order and charge only billable lines. A missing
+price, inaccessible source or unknown billing state is not a free item.
+For a medication, match the Doctor's `no_charge` snapshot with the current
+Medication Linked Item's exact integer `is_billable=0` and the same revision.
+Retain its reference, quantity and stock unit; verify a zero amount on the
+native free row. Omission is not a valid substitute for a zero-value row.
+
+A positive invoice still requires full settlement before handover, including
+any free lines. A wholly free visit must not generate a zero Payment Entry.
+It requires separate proof of an explicitly free visit, native document
+status and stock reconciliation; zero outstanding by itself is not proof.
+Do not enable issue or delivery from the unsaved preview. These decisions
+do not authorize a standalone Delivery Note or bypass the SI-row checks.
+
+## Visit publication
+
 The Doctor authorizes each exact Medication Request (MR) and independently
 publishes the complete authorized visit snapshot for billing, including
 service and medication charges. Publication does not depend on a Pick List
@@ -22,8 +47,8 @@ is preparation, not a stock issue or proof of payment.
 
 ## Payment and physical handover
 
-Cashier submits a Sales Invoice (SI) with `update_stock=0`. Before any physical
-handover, the entire SI balance must be settled in full, verified by submitted
+Cashier submits a Sales Invoice (SI) with `update_stock=0`. For a positive
+invoice, before handover the entire SI balance must be settled in full, verified by submitted
 Customer Receive Payment Entry (PE) allocation evidence covering the full
 amount due, with no reversal or return. Fully allocating one PE alone does not
 necessarily settle the SI; its outstanding amount alone is not payment proof.

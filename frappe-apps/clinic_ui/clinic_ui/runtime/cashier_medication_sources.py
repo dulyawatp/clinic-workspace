@@ -39,8 +39,7 @@ def medication_sources(db, encounter, rows):
         medication, item = order["medication"], order["medication_item"]
         quantity = order["quantity"]
         if (
-            row.state != "snapshot"
-            or not order["billing_status"] == row.billing_status_at_snapshot == "Pending"
+            not order["billing_status"] == row.billing_status_at_snapshot == "Pending"
             or order["status"] != "active-Medication Request Status"
             or order["docstatus"] != 1
             or child["docstatus"] != 1
@@ -71,6 +70,7 @@ def medication_sources(db, encounter, rows):
                 return None
             links[pair] = matches[0]
         link = links[pair]
+        is_billable = link["is_billable"]
         if (
             link["parent"] != medication
             or link["parenttype"] != "Medication"
@@ -78,8 +78,9 @@ def medication_sources(db, encounter, rows):
             or link["item"] != item
             or link["stock_uom"] != row.stock_uom
             or not _catalogue_display(row.stock_uom)
-            or type(link["is_billable"]) is not int
-            or link["is_billable"] != 1
+            or type(is_billable) is not int
+            or is_billable not in (0, 1)
+            or row.state != ("snapshot" if is_billable else "no_charge")
         ):
             return None
 
@@ -116,7 +117,7 @@ def medication_sources(db, encounter, rows):
 
         reviewed.append({
             "request": name, "medication": medication, "item_code": item,
-            "billable": True, "stock_uom": link["stock_uom"], "quantity": quantity,
+            "billable": bool(is_billable), "stock_uom": link["stock_uom"], "quantity": quantity,
             # Doctor retains the request's native version and normalizes Medication.modified.
             "request_version": str(order["modified"]),
             "medication_version": _revision_timestamp(medications[medication]["modified"]),

@@ -105,6 +105,33 @@ class CashierMedicationProjectionTests(unittest.TestCase):
         db.records[ITEM][0]["disabled"] = 1
         self.assertIsNone(medication_sources(db, ENCOUNTER, db.rows))
 
+    def test_link_flags_project_billable_and_no_charge_doctor_rows(self):
+        db = ProjectionDB()
+        db.rows["MR-2"].state = "no_charge"
+        db.records[LINK][0]["is_billable"] = 0
+        self.assertEqual(
+            medication_sources(db, ENCOUNTER, db.rows),
+            ([
+                dict(source_ref="MR-1", medication="MED-1", item_ref=SKU, quantity=2,
+                     stock_uom="Each", request_version=STAMP, medication_version=STAMP, state="present"),
+                dict(source_ref="MR-2", medication="MED-2", item_ref=SKU, quantity=3,
+                     stock_uom="Each", request_version=STAMP, medication_version=STAMP, state="no_charge"),
+            ], [dict(item_ref=SKU, service_display="Medicine", source=CATALOGUE_SOURCE)]),
+        )
+
+    def test_rejects_mismatched_or_non_native_medication_billability(self):
+        for state, flags in (
+            ("snapshot", (0, True, 1.0, "1", 2, -1, None)),
+            ("no_charge", (1, False, 0.0, "0", 2, -1, None)),
+            ("unknown", (0, 1)),
+        ):
+            for flag in flags:
+                with self.subTest(state=state, flag=flag):
+                    db = ProjectionDB()
+                    db.rows["MR-2"].state = state
+                    db.records[LINK][0]["is_billable"] = flag
+                    self.assertIsNone(medication_sources(db, ENCOUNTER, db.rows))
+
     def test_rejects_collation_only_link_and_lookup_identities(self):
         for normalize, alias in ((str.casefold, str.swapcase), (str.rstrip, lambda value: value + " ")):
             for doctype, field in (
@@ -138,7 +165,7 @@ class CashierMedicationProjectionTests(unittest.TestCase):
 
     def test_keeps_native_flags_and_quantity_strict(self):
         for doctype, field, value in (
-            (LINK, "is_billable", True), (ITEM, "disabled", False),
+            (ITEM, "disabled", False),
             (ITEM, "is_stock_item", "1"), (ITEM, "is_sales_item", 0),
             (ORDER, "quantity", 3.0), (ORDER, "total_dispensable_quantity", 4),
         ):

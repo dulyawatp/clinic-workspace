@@ -29,6 +29,27 @@ def _money(value):
     return wire if Decimal(wire) == amount else None
 
 
+def _verified_free_item(item, *, mapped):
+    flag = getattr(item, "is_free_item", None)
+    rules = getattr(item, "pricing_rules", None)
+    if (
+        type(flag) is not int or flag != 1 or _quantity(item.conversion_factor) != 1
+        or (rules and rules not in ("[]", "null", "None"))
+    ):
+        return False
+    fields = ("price_list_rate", "rate", "amount")
+    if mapped:
+        fields += ("net_rate", "base_rate", "base_net_rate", "net_amount", "base_amount", "base_net_amount")
+    for key in fields:
+        value = getattr(item, key, None)
+        if type(value) not in (int, float, Decimal) or value != 0:
+            return False
+    return not any(getattr(item, key, None) for key in (
+        "discount_percentage", "discount_amount", "margin_rate_or_amount",
+        "mapped_additional_discount_amount", "distributed_discount_amount",
+    ))
+
+
 def _price_filters(item_code, price_list, stock_uom, customer, today):
     return [
         ["item_code", "=", item_code], "and", ["price_list", "=", price_list],
@@ -52,7 +73,7 @@ def _price_line(frappe, row, customer, price_list, today, *, mixed):
     if (
         not quantity or not row.service_display or row.kind not in references
         or ((not mixed or row.kind == "consultation") and quantity != 1)
-        or (medication and (not mixed or row.state != "snapshot"))
+        or (medication and (not mixed or row.state not in ("snapshot", "no_charge")))
     ):
         return None
     item = frappe.db.get_value(
@@ -81,6 +102,14 @@ def _price_line(frappe, row, customer, price_list, today, *, mixed):
             return None
         if fractional and whole:
             return None
+    line = {
+        "item_code": row.item_ref, "qty": row.quantity, "uom": item.stock_uom,
+        "stock_uom": item.stock_uom, "conversion_factor": 1,
+        "reference_dt": references[row.kind], "reference_dn": row.source_ref,
+    }
+    if medication and row.state == "no_charge":
+        # The source resolver already matched the exact nonbillable link and Doctor revision.
+        return dict(line, is_free_item=1, price_list_rate=0, rate=0)
     prices = frappe.db.get_values(
         "Item Price", _price_filters(row.item_ref, price_list.name, item.stock_uom, customer, today),
         ["item_code", "price_list", "currency", "customer", "batch_no", "supplier", "uom",
@@ -110,12 +139,7 @@ def _price_line(frappe, row, customer, price_list, today, *, mixed):
     ), row.item_ref)
     if not _money(rate) or _money(rate) != _money(price.price_list_rate):
         return None
-    return {
-        "item_code": row.item_ref, "qty": row.quantity, "uom": item.stock_uom,
-        "stock_uom": item.stock_uom, "conversion_factor": 1, "price_list_rate": rate, "rate": rate,
-        "reference_dt": references[row.kind],
-        "reference_dn": row.source_ref,
-    }
+    return dict(line, price_list_rate=rate, rate=rate)
 
 
 def _priced_visit(gateway, handoff, *, estimate=False):
@@ -183,10 +207,17 @@ def _review(gateway, handoff):
                 )):
                     return None
                 quantity = _quantity(getattr(item, "qty", None))
+                if not quantity or quantity != _quantity(line["qty"]):
+                    return None
+                if line.get("is_free_item"):
+                    if not _verified_free_item(item, mapped=False):
+                        return None
+                    result.append(("0.00", "0.00"))
+                    continue
                 rate = _money(getattr(item, "rate", None))
                 amount = _money(getattr(item, "amount", None))
                 if (
-                    not quantity or quantity != _quantity(line["qty"])
+                    getattr(item, "is_free_item", None)
                     or not rate or rate != _money(line["rate"])
                     or not amount or Decimal(amount) != Decimal(rate) * quantity
                 ):
@@ -245,10 +276,7 @@ def _map_priced_invoice(gateway, visit, *, mixed=False, prepare_issue=False):
     if not all(type(value) in (int, float) and value == 0 for row in doc.items
                for value in (getattr(row, "stock_qty", None), getattr(row, "price_list_rate", None))):
         return mapped
-    if gateway.frappe.db.transaction_writes or any(
-        getattr(row, key, 0) for row in doc.items
-        for key in ("mapped_additional_discount_amount", "distributed_discount_amount")
-    ):
+    if gateway.frappe.db.transaction_writes:
         return None
     accounts = _issue_accounts(doc)
     if gateway.prepare_cashier_issue_defaults(doc) is not doc or _issue_accounts(doc) != accounts:
@@ -293,11 +321,18 @@ def _validate_native_draft(doc, visit, lines, *, mixed):
             if (
                 not quantity or quantity != _quantity(line["qty"])
                 or _quantity(item.conversion_factor) != 1
+                or getattr(item, "mapped_additional_discount_amount", 0)
+                or getattr(item, "distributed_discount_amount", 0)
             ):
                 return None
         elif item.qty != line["qty"]:
             return None
         rules = getattr(item, "pricing_rules", None)
+        if line.get("is_free_item"):
+            if not _verified_free_item(item, mapped=True):
+                return None
+            result.append(("0.00", "0.00"))
+            continue
         if (rules and rules not in ("[]", "null", "None")) or any(getattr(item, key, None) for key in (
             "discount_percentage", "discount_amount", "margin_rate_or_amount", "is_free_item",
         )):
@@ -390,6 +425,8 @@ def _build_issue_pair(gateway, handoff, scope):
         or scope.site != handoff.site or scope.company != handoff.company
     ):
         return None
+    if any(row.kind == "medication" and row.state == "no_charge" for row in handoff.rows):
+        return None
     mixed = any(row.kind == "medication" for row in handoff.rows)
     mapped = _mapped_invoice(gateway, handoff, mixed=mixed, prepare_issue=True)
     if mapped is None:
@@ -416,9 +453,6 @@ def _build_issue_pair(gateway, handoff, scope):
             not isinstance(stock_uom, str) or not stock_uom.strip()
             or _quantity(getattr(item, "stock_qty", None)) != qty
             or _quantity(getattr(item, "price_list_rate", None)) != rate
-            or any(getattr(item, key, 0) for key in (
-                "mapped_additional_discount_amount", "distributed_discount_amount",
-            ))
         ):
             return None
         if item.reference_dt == "Patient Appointment":

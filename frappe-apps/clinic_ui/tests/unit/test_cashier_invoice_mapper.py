@@ -82,6 +82,131 @@ class CashierInvoiceMapperTests(TestCase):
             self.map_invoice()
         self.doc.set_healthcare_services.assert_called_once()
 
+    def set_up_free_mapping(self):
+        self.doc.mock_add_spec([
+            "update", "check_permission", "set_healthcare_services", "calculate_taxes_and_totals",
+            "doctype", "docstatus", "name", "is_new", "items", "company", "patient", "customer",
+            "discount_amount", "additional_discount_percentage", "update_stock",
+        ], spec_set=True)
+        self.doc.doctype = "Sales Invoice"
+        self.doc.docstatus = 0
+        self.doc.update_stock = 0
+        self.doc.name = None
+        self.doc.is_new.return_value = True
+        self.doc.company, self.doc.patient, self.doc.customer = "Clinic", "Patient", "Buyer"
+        self.doc.discount_amount = self.doc.additional_discount_percentage = 0
+        self.lines = [
+            {"reference_dt": "Medication Request", "reference_dn": "FREE", "item_code": "MED",
+             "qty": 2, "uom": "Each", "stock_uom": "Each", "conversion_factor": 1,
+             "is_free_item": 1, "rate": 0, "price_list_rate": 0},
+            {"reference_dt": "Medication Request", "reference_dn": "PAID", "item_code": "MED",
+             "qty": 2, "uom": "Each", "stock_uom": "Each", "conversion_factor": 1,
+             "rate": 25, "price_list_rate": 25},
+        ]
+        self.doc.items = [
+            SimpleNamespace(**(line | {"qty": 2.0, "is_free_item": 0, "rate": 25, "price_list_rate": 25,
+                                      "pricing_rules": "[]", "discount_percentage": 0,
+                                      "distributed_discount_amount": 0, "mapped_additional_discount_amount": 0}))
+            for line in self.lines
+        ]
+
+    def map_medication(self):
+        return self.gateway.map_cashier_invoice(
+            company="Clinic", patient="Patient", customer="Buyer", today="2026-12-17",
+            price_list="Retail", lines=self.lines,
+        )
+
+    def test_recalculates_only_verified_free_medication_on_native_draft(self):
+        self.set_up_free_mapping()
+
+        class DraftStatus(int):
+            pass
+
+        self.doc.docstatus = DraftStatus(0)
+
+        def calculate():
+            self.assertEqual(
+                [(item.is_free_item, item.rate, item.price_list_rate) for item in self.doc.items],
+                [(1, 0, 0), (0, 25, 25)],
+            )
+
+        self.doc.calculate_taxes_and_totals.side_effect = calculate
+        before = [line.copy() for line in self.lines]
+        self.assertIs(self.map_medication(), self.doc)
+        self.assertEqual(self.lines, before)
+        self.doc.set_healthcare_services.assert_called_once_with([
+            {"dt": "Medication Request", "dn": "FREE", "item": "MED", "qty": 2},
+            {"dt": "Medication Request", "dn": "PAID", "item": "MED", "qty": 2},
+        ])
+        self.assertEqual(self.doc.check_permission.call_args_list, [call("read")] * 3)
+        self.doc.calculate_taxes_and_totals.assert_called_once_with()
+        self.assertEqual(self.doc.mock_calls[-2:], [
+            call.calculate_taxes_and_totals(), call.check_permission("read"),
+        ])
+
+    def test_rejects_native_mismatches_before_any_row_mutation(self):
+        for field, value in (
+            ("name", "INV-001"), ("is_new", Mock(return_value=False)),
+            ("docstatus", 1), ("docstatus", False), ("doctype", "Purchase Invoice"),
+            ("customer", "Other"), ("discount_amount", 10),
+            ("update_stock", 1), ("update_stock", False), ("update_stock", 0.0),
+        ):
+            self.set_up_free_mapping()
+            with self.subTest(field=field, value=value), patch.object(self.doc, field, value):
+                self.assert_rejected_without_adjustment()
+
+    def test_rejects_missing_or_reordered_native_rows(self):
+        self.set_up_free_mapping()
+        free, paid = self.doc.items
+        for items in ([free], [paid, free]):
+            with self.subTest(items=items), patch.object(self.doc, "items", items):
+                self.assert_rejected_without_adjustment()
+
+    def test_rejects_native_row_mismatches_before_any_row_mutation(self):
+        for field, value in (
+            ("reference_dt", "Service Request"), ("reference_dn", "OTHER"),
+            ("item_code", "OTHER"), ("qty", 1), ("qty", "2"), ("uom", "Box"),
+            ("stock_uom", "Box"), ("conversion_factor", 2), ("conversion_factor", True),
+            ("discount_percentage", 10), ("pricing_rules", '["RULE"]'),
+            ("distributed_discount_amount", 10), ("mapped_additional_discount_amount", 10),
+            ("is_free_item", 1),
+        ):
+            self.set_up_free_mapping()
+            with self.subTest(field=field, value=value), patch.object(self.doc.items[1], field, value):
+                self.assert_rejected_without_adjustment()
+
+    def test_rejects_invalid_free_line_before_mutation(self):
+        for field, value in (
+            ("is_free_item", True), ("is_free_item", 1.0), ("is_free_item", "1"),
+            ("reference_dt", "Service Request"), ("rate", 25), ("price_list_rate", 25),
+            ("conversion_factor", True),
+        ):
+            self.set_up_free_mapping()
+            with self.subTest(field=field, value=value), patch.dict(self.lines[0], {field: value}):
+                self.assert_rejected_without_adjustment()
+
+    def test_read_denial_after_mapping_prevents_adjustment(self):
+        self.set_up_free_mapping()
+        self.doc.check_permission.side_effect = [None, PermissionError]
+        with self.assertRaises(PermissionError):
+            self.map_medication()
+        self.assertEqual(self.doc.items[0].rate, 25)
+        self.doc.calculate_taxes_and_totals.assert_not_called()
+
+    def test_read_denial_after_adjustment_prevents_return(self):
+        self.set_up_free_mapping()
+        self.doc.check_permission.side_effect = [None, None, PermissionError]
+        with self.assertRaises(PermissionError):
+            self.map_medication()
+        self.doc.calculate_taxes_and_totals.assert_called_once_with()
+
+    def assert_rejected_without_adjustment(self):
+        self.doc.calculate_taxes_and_totals.reset_mock()
+        before = [vars(row).copy() for row in self.doc.items]
+        self.assertIsNone(self.map_medication())
+        self.assertEqual([vars(row) for row in self.doc.items], before)
+        self.doc.calculate_taxes_and_totals.assert_not_called()
+
 
 class CashierIssueDefaultsTests(TestCase):
     def setUp(self):

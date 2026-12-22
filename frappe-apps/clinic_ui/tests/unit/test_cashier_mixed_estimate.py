@@ -97,6 +97,53 @@ def seed_visit(db, doctor, visit):
                batch_no=None, supplier=None, customer=None, valid_from=None, valid_upto=None)
 
 
+def test_published_nonbillable_medication_stays_visible_without_price_or_issue(
+    publication, visit, monkeypatch,
+):
+    doctor, cashier, store = publication
+    visit.evidence_overrides["MR-A"] = {
+        "request": "MR-A", "medication": "MED-A", "item_code": "ITEM-A",
+        "billable": False, "stock_uom": "Nos", "medication_version": "2026-12-21 09:00:00",
+    }
+    body = {"appointment_number": "APT-A"}
+    assert api.publish(doctor, body, "csrf")["outcome"] == "created"
+    connection = sqlite3.connect(":memory:")
+    try:
+        db = EstimateDB(connection, 0)
+        seed_visit(db, doctor, visit)
+        db._conn = store
+        db.update(("Medication Linked Item", "LINK-A"), "is_billable", 0)
+        db.delete("Item Price", "Price ITEM-A")
+        cashier.frappe = NS(db=db, _dict=dict, utils=NS(nowdate=lambda: "2026-12-22"))
+        cashier.new_cashier_estimate = Mock(side_effect=lambda **kw: NS(
+            name=None, is_new=lambda: True, taxes=[], items=[NS(**row) for row in kw["lines"]],
+        ))
+        monkeypatch.setattr(cashier_estimate, "_native_rate", lambda ctx, item: {"CONSULT": 500}[item])
+
+        def calculate(doc):
+            consult, free = doc.items
+            assert (free.reference_dn, free.qty, free.is_free_item, free.rate) == ("MR-A", 2, 1, 0)
+            consult.amount, free.amount = 500, 0
+            doc.total = doc.net_total = doc.grand_total = doc.base_grand_total = 500
+
+        monkeypatch.setattr(cashier_estimate, "_calculate", calculate)
+        result = api.estimate(cashier, body, "csrf")
+        assert result["grand_total"] == "500.00"
+        assert result["rows"][1] == {
+            "kind": "medication", "service_display": "Tablet A", "quantity": 2, "stock_uom": "Nos",
+            "billing_status_at_snapshot": "Pending", "state": "no_charge", "rate": "0.00", "amount": "0.00",
+        }
+        handoff = api._authorized_shared_handoff(cashier, body, "csrf")
+        scope = guard.review_scope(gateway=cashier, actor="cashier@example.test", site=cashier.site,
+                                   company="A", request=NS(), transaction=object())
+        assert cashier_estimate._mapped_issue_pair(cashier, handoff, scope=scope) is None
+        db.update(("Medication Linked Item", "LINK-A"), "is_billable", 1)
+        assert api.estimate(cashier, body, "csrf") == {"state": "unavailable"}
+        assert db.transaction_writes == 0
+    finally:
+        connection.close()
+
+
 def test_published_visit_supports_private_mapping_and_complete_public_preview(
     publication, visit, monkeypatch,
 ):

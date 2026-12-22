@@ -57,6 +57,10 @@ function billingKind(kind: SnapshotLine["kind"], th: boolean) {
     : kind === "lab" ? "Lab" : (th ? "ค่าตรวจแพทย์" : "Consultation");
 }
 
+function noChargeLabel(th: boolean) {
+  return th ? "ไม่คิดเงิน" : "No charge";
+}
+
 function billingQuantity(row: SnapshotLine, format: Intl.NumberFormat, unknown: string) {
   if (row.quantity === null) return unknown;
   const formatted = format.format(row.quantity);
@@ -269,8 +273,8 @@ function HandoffQueue() {
                     <div className="pc-banner__title">{readyEstimate
                       ? (th ? "ราคาประเมินเท่านั้น" : "Estimate only")
                       : (th ? "ยังไม่ได้ยืนยันราคาและยอดรวม" : "Prices and total not confirmed")}</div>
-                    {readyEstimate && <div>{th ? "ยอดประเมินตามราคาขายก่อนภาษีและส่วนลด"
-                      : "Estimated at selling prices before taxes and discounts."}</div>}
+                    {readyEstimate && <div>{th ? "ประเมินเฉพาะรายการที่คิดเงินตามราคาขายก่อนภาษีและส่วนลด"
+                      : "Billable items are estimated at selling prices before taxes and discounts."}</div>}
                     <div>{readyEstimate
                       ? (th
                         ? "ไม่ใช่ใบแจ้งหนี้ปัจจุบันหรือยอดที่ต้องชำระ ยังไม่ได้ออกใบแจ้งหนี้หรือรับชำระเงินจากการตรวจราคานี้"
@@ -354,7 +358,10 @@ function InvoicePreview({ result }: { result: ReadyPreview }) {
               {result.rows.map((row, index) => (
                 <tr role="row" key={index}>
                   <td role="cell">{billingKind(row.kind, th)}</td>
-                  <td role="cell"><strong><bdi>{row.service_display}</bdi></strong></td>
+                  <td role="cell">
+                    <strong><bdi>{row.service_display}</bdi></strong>
+                    {row.state === "no_charge" && <>{" "}<Badge tone="neutral">{noChargeLabel(th)}</Badge></>}
+                  </td>
                   <td role="cell" className="pc-num" data-label={qtyLabel}>
                     <bdi>{billingQuantity(row, quantity, th ? "ไม่ทราบ" : "Unknown")}</bdi>
                   </td>
@@ -420,7 +427,7 @@ function Snapshot({ result, estimate }: { result: PrivateBillingSnapshot; estima
                   </td>
                   <td role="cell" className="cashier-handoff-line-status">
                     <Badge tone={noCharge || status === null ? "neutral" : status === "Pending" ? "warning" : "info"}>
-                      {noCharge ? (th ? "ไม่คิดเงิน" : "No charge") : status === null ? unknown : billingStatus[status]}
+                      {noCharge ? noChargeLabel(th) : status === null ? unknown : billingStatus[status]}
                     </Badge>
                   </td>
                   {prices && <>

@@ -1997,6 +1997,19 @@ class Gateway(OwnerAssignmentGatewayMixin):
 
     def map_cashier_invoice(self, *, company, patient, customer, today, price_list, lines):
         """Map healthcare sources onto an unsaved invoice for internal review."""
+        free_indexes = []
+        for index, line in enumerate(lines):
+            flag = line.get("is_free_item", 0)
+            if type(flag) is not int or flag not in (0, 1):
+                return None
+            if flag == 1:
+                if line["reference_dt"] != "Medication Request" or any(
+                    type(line.get(key)) not in (int, float, Decimal) or line[key] != 0
+                    for key in ("rate", "price_list_rate")
+                ):
+                    return None
+                free_indexes.append(index)
+
         doc = self.new_cashier_estimate(
             company=company, patient=patient, customer=customer, today=today, price_list=price_list, lines=[],
         )
@@ -2009,6 +2022,49 @@ class Gateway(OwnerAssignmentGatewayMixin):
             for line in lines
         ])
         doc.check_permission("read")
+        if free_indexes:
+            from clinic_ui.runtime.cashier_estimate import _quantity
+
+            status = getattr(doc, "docstatus", None)
+            update_stock = getattr(doc, "update_stock", None)
+            items = getattr(doc, "items", None)
+            if (
+                getattr(doc, "doctype", None) != "Sales Invoice"
+                or not isinstance(status, int) or isinstance(status, bool) or status != 0
+                or getattr(doc, "name", None) or not doc.is_new()
+                or (doc.company, doc.patient, doc.customer) != (company, patient, customer)
+                or type(update_stock) is not int or update_stock != 0
+                or not items or len(items) != len(lines)
+                or any(getattr(doc, key, None) for key in (
+                    "discount_amount", "base_discount_amount", "additional_discount_percentage",
+                ))
+            ):
+                return None
+            for item, line in zip(items, lines):
+                qty = _quantity(getattr(item, "qty", None))
+                rules = getattr(item, "pricing_rules", None)
+                if (
+                    not qty or qty != _quantity(line["qty"])
+                    or _quantity(getattr(item, "conversion_factor", None)) != 1
+                    or _quantity(line["conversion_factor"]) != 1
+                    or any(getattr(item, key, None) != line[key] for key in (
+                        "reference_dt", "reference_dn", "item_code", "uom", "stock_uom",
+                    ))
+                    or (rules and rules not in ("[]", "null", "None"))
+                    or any(getattr(item, key, None) for key in (
+                        "is_free_item", "discount_percentage", "discount_amount", "margin_rate_or_amount",
+                        "mapped_additional_discount_amount", "distributed_discount_amount",
+                    ))
+                ):
+                    return None
+
+            # Marley maps source references but does not honor the verified zero price.
+            for index in free_indexes:
+                item = items[index]
+                item.is_free_item = 1
+                item.price_list_rate = item.rate = 0
+            doc.calculate_taxes_and_totals()
+            doc.check_permission("read")
         return doc
 
     def prepare_cashier_issue_defaults(self, doc):

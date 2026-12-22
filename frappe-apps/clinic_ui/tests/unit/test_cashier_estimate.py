@@ -165,10 +165,35 @@ class EstimateTests(TestCase):
         self.db.rollback.assert_called_once_with(save_point=point)
         self.db.release_savepoint.assert_called_once_with(point)
 
+    def test_explicit_free_medication_keeps_quantity_without_price_lookup(self):
+        self.mixed_visit()
+        for row in self.handoff.rows[2:]:
+            row.state = "no_charge"
+        del self.prices["MED"]
+        self.assertEqual(self.estimate(), ((
+            ("100.00", "100.00"), ("42.50", "21.25"), ("0.00", "0.00"), ("0.00", "0.00"),
+        ), "121.25"))
+        self.assertEqual([(r.reference_dn, r.qty, r.is_free_item) for r in self.invoice.items[2:]],
+                         [("MR-1", 2, 1), ("MR-2", 1, 1)])
+        self.assertEqual(self.rate.call_count, 2)
+
+    def test_free_estimate_denies_repricing_or_missing_native_free_marker(self):
+        self.mixed_visit()
+        self.handoff.rows[2].state = "no_charge"
+        for key, value in (("is_free_item", 0), ("is_free_item", True), ("price_list_rate", 1),
+                           ("amount", 1), ("rate", False), ("amount", None),
+                           ("conversion_factor", True), ("pricing_rules", '["RULE"]')):
+            def drift(doc):
+                self.mixed_totals(doc)
+                setattr(doc.items[2], key, value)
+            self.calculate.side_effect = drift
+            with self.subTest(key=key, value=value):
+                self.assertIsNone(self.estimate())
+
     def test_invalid_medication_rows_reject_whole_estimate(self):
         self.mixed_visit()
         row = self.handoff.rows[2]
-        for field, value in (("stock_uom", "Box"), ("quantity", 1.5), ("state", "no_charge")):
+        for field, value in (("stock_uom", "Box"), ("quantity", 1.5), ("state", "unknown")):
             with self.subTest(field=field):
                 original = getattr(row, field)
                 setattr(row, field, value)

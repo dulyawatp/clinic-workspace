@@ -348,11 +348,26 @@ class CashierEstimateSourceTests(unittest.TestCase):
                     SimpleNamespace(frappe=SimpleNamespace(db=db)), handoff,
                 ))
 
-    def test_mixed_sources_reject_even_fresh_no_charge_handoff(self):
+    def test_fresh_no_charge_medications_resolve_for_estimate_only(self):
         handoff, db = self.mixed_fixture(billable=False)
-        self.assertIsNone(resolve_estimate_sources(
-            SimpleNamespace(frappe=SimpleNamespace(db=db)), handoff,
-        ))
+        gateway = SimpleNamespace(frappe=SimpleNamespace(db=db))
+        self.assertEqual(
+            resolve_estimate_sources(gateway, handoff),
+            (PATIENT[1], CUSTOMER[1], Decimal("250.75"), PRACTITIONER[1]),
+        )
+        self.assertIsNone(resolve_sources(gateway, handoff))
+
+    def test_no_charge_medications_reject_stale_or_forged_handoff(self):
+        handoff, db = self.mixed_fixture(billable=False)
+        gateway = SimpleNamespace(frappe=SimpleNamespace(db=db))
+        forged_rows = tuple(
+            replace(row, state="snapshot") if row.source_ref == "MR-1" else row
+            for row in handoff.rows
+        )
+        self.assertIsNone(resolve_estimate_sources(gateway, replace(handoff, rows=forged_rows)))
+        self.assertIsNone(resolve_estimate_sources(gateway, replace(handoff, event_id="reprojection-forged")))
+        db.update(("Medication Request", "MR-1"), "modified", "2026-04-02 10:31:00")
+        self.assertIsNone(resolve_estimate_sources(gateway, handoff))
 
     def test_estimate_resolver_keeps_service_only_restrictions(self):
         gateway, handoff = self.fixture()

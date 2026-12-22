@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   canReviewPrivateBillingEstimate,
   HandoffDenied,
+  previewPrivateBillingInvoice,
   reviewPrivateBillingEstimate,
   type PrivateBillingSnapshot,
 } from "./private-billing-handoff";
@@ -42,8 +43,56 @@ const mixedReady = {
   rows: [consultationEstimate, fractionalLabEstimate, medicationEstimate, secondMedicationEstimate],
   grand_total: "215.00",
 };
+const freeMedication = { ...secondMedication, state: "no_charge" } as const;
+const freeMedicationEstimate = { ...freeMedication, rate: "0.00", amount: "0.00" };
+const mixedWithFreeMedication: PrivateBillingSnapshot = {
+  ...mixed, rows: [consultation, fractionalLab, medication, freeMedication],
+};
+const mixedReadyWithFreeMedication = {
+  ...mixedReady, rows: [consultationEstimate, fractionalLabEstimate, medicationEstimate, freeMedicationEstimate],
+  grand_total: "185.00",
+};
 
 afterEach(() => vi.restoreAllMocks());
+
+describe.each([
+  { operation: "estimate", request: reviewPrivateBillingEstimate, extra: {} },
+  { operation: "preview", request: previewPrivateBillingInvoice, extra: { basis: "native_mapping" } },
+])("mixed $operation transport with an explicit no-charge medication", ({ request, extra }) => {
+  it("returns the ordered rows with the free line's exact status, UOM and zero strings", async () => {
+    const message = { ...mixedReadyWithFreeMedication, ...extra };
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ message }));
+
+    await expect(request(mixedWithFreeMedication, new AbortController().signal)).resolves.toEqual(message);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  const zero = { rate: "0.00", amount: "0.00" };
+  it.each([
+    ["nonzero rate on free medication", 3, { rate: "0.01" }],
+    ["nonzero amount on free medication", 3, { amount: "0.01" }],
+    ["positive pair on free medication", 3, { rate: "1.00", amount: "3.00" }],
+    ["numeric zeros", 3, { rate: 0, amount: 0 }],
+    ["noncanonical zero rate", 3, { rate: "0.0" }],
+    ["noncanonical zero amount", 3, { amount: "-0.00" }],
+    ["free medication now marked billable", 3, secondMedicationEstimate],
+    ["changed free medication status", 3, { billing_status_at_snapshot: "Invoiced" }],
+    ["changed free medication UOM", 3, { stock_uom: "Box" }],
+    ["zero pair on billable medication", 2, zero],
+    ["zero pair on lab", 1, zero],
+    ["zero pair on consultation", 0, zero],
+    ["billable medication now marked free", 2, { ...zero, state: "no_charge" }],
+  ] as const)("rejects %s after fetching the response", async (_label, rowIndex, change) => {
+    const rows = mixedReadyWithFreeMedication.rows.map((row, index) =>
+      index === rowIndex ? { ...row, ...change } : row);
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({
+      message: { ...mixedReadyWithFreeMedication, ...extra, rows },
+    }));
+
+    await expect(request(mixedWithFreeMedication, new AbortController().signal)).rejects.toThrow();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+});
 
 describe("private billing estimate transport", () => {
   it("allows legacy snapshots and complete mixed snapshots for review", () => {
@@ -53,10 +102,9 @@ describe("private billing estimate transport", () => {
   });
 
   it.each([
-    ["no-charge medication", [consultation, { ...medication, state: "no_charge" }]],
     ["non-native consultation", [{ ...consultation, state: "snapshot", billing_status_at_snapshot: "Pending" }, medication]],
     ["missing consultation label", [{ ...consultation, service_display: null }, medication]],
-    ["unknown lab", [consultation, { ...lab, state: "unknown" }, medication]],
+    ["unknown lab with free medication", [consultation, { ...lab, state: "unknown" }, freeMedication]],
     ["missing service label", [consultation, { ...lab, service_display: null }, medication]],
     ["missing service quantity", [consultation, { ...lab, quantity: null }, medication]],
     ["non-pending lab", [consultation, { ...lab, billing_status_at_snapshot: "Invoiced" }, medication]],

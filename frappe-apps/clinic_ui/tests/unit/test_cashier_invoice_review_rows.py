@@ -290,6 +290,31 @@ class MixedInvoiceReviewRowsTests(MixedInvoiceMappingFixture, TestCase):
         self.gateway.map_cashier_invoice.assert_called_once()
         self.gateway.new_cashier_estimate.assert_not_called()
 
+    def test_explicit_free_review_requires_exact_native_zero_line_and_full_total(self):
+        self.handoff.rows[2].state = "no_charge"
+        draft = self.draft()
+        free = draft.items[2]
+        free.is_free_item = 1
+        fields = ("rate", "price_list_rate", "net_rate", "base_rate", "base_net_rate",
+                  "amount", "net_amount", "base_amount", "base_net_amount")
+        for key in fields:
+            setattr(free, key, 0)
+        for key in ("total", "net_total", "base_total", "base_net_total", "grand_total",
+                    "base_grand_total", "rounded_total", "base_rounded_total"):
+            setattr(draft, key, 520)
+        self.gateway.map_cashier_invoice.side_effect = lambda **_: draft
+        self.assertEqual(self.review(), (
+            (("500.00", "500.00"), ("20.00", "10.00"), ("0.00", "0.00"), ("10.00", "10.00")), "520.00",
+        ))
+        for key in fields:
+            with self.subTest(field=key), patch.object(free, key, 1):
+                self.assertIsNone(self.review())
+        for key in ("mapped_additional_discount_amount", "distributed_discount_amount"):
+            with self.subTest(field=key), patch.object(draft.items[3], key, 1, create=True):
+                self.assertIsNone(self.review())
+        free.is_free_item = 0
+        self.assertIsNone(self.review())
+
     def test_mixed_review_rejects_swapped_or_merged_medication_references(self):
         draft = self.draft()
         draft.items[2].reference_dn, draft.items[3].reference_dn = "MR-2", "MR-1"

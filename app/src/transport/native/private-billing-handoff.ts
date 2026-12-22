@@ -96,6 +96,12 @@ const mixedEstimateRow = z.union([
     ...priceFields,
     state: z.literal("snapshot"),
   }),
+  z.strictObject({
+    ...medicationRow.shape,
+    state: z.literal("no_charge"),
+    rate: z.literal("0.00"),
+    amount: z.literal("0.00"),
+  }),
 ]).refine((value) => value.quantity !== 1 || value.rate === value.amount);
 const mixedEstimateRows = z.array(mixedEstimateRow).min(1).max(50);
 const mixedEstimateResponse = z.strictObject({ message: z.discriminatedUnion("state", [
@@ -128,7 +134,8 @@ export function canReviewPrivateBillingEstimate(snapshot: PrivateBillingSnapshot
     row.service_display !== null && row.quantity !== null &&
     (row.kind === "consultation"
       ? row.state === "unknown" && row.billing_status_at_snapshot === null
-      : row.state === "snapshot" && row.billing_status_at_snapshot === "Pending"));
+      : row.billing_status_at_snapshot === "Pending" &&
+        (row.state === "snapshot" || (row.kind === "medication" && row.state === "no_charge"))));
 }
 const queueResponse = z.object({ message: z.discriminatedUnion("state", [
   z.strictObject({ state: z.literal("ready"), items: z.array(z.strictObject({

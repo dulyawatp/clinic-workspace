@@ -336,10 +336,57 @@ class CashierBillingHandoffEstimateTests(unittest.TestCase):
             "limit": 50, "truncated": False,
         })
 
-    def test_mixed_no_charge_row_blocks_estimate_before_pricing(self):
+    def test_mixed_estimate_and_preview_keep_no_charge_medication_in_order(self):
+        handoff = self.use_mixed_handoff()
+        pairs = (("500.00", "500.00"), ("20.00", "20.00"), ("10.00", "20.00"), ("0.00", "0.00"))
+        for price, resolver, basis in (
+            (endpoint.estimate, self.price, {}),
+            (endpoint.preview, self.review_price, {"basis": "native_mapping"}),
+        ):
+            with self.subTest(endpoint=price.__name__):
+                resolver.return_value = (pairs, "540.00")
+                self.assertEqual(price(self.cashier, self.body, "csrf"), {
+                    "state": "ready", "appointment_number": "APT-1", "currency": "THB",
+                    "grand_total": "540.00", **basis,
+                    "rows": [
+                        {"kind": "consultation", "service_display": "CBC", "quantity": 1,
+                         "billing_status_at_snapshot": None, "state": "unknown",
+                         "rate": "500.00", "amount": "500.00"},
+                        {"kind": "lab", "service_display": "CBC", "quantity": 1,
+                         "billing_status_at_snapshot": "Pending", "state": "snapshot",
+                         "rate": "20.00", "amount": "20.00"},
+                        {"kind": "medication", "service_display": "CBC", "quantity": 2,
+                         "billing_status_at_snapshot": "Pending", "state": "snapshot",
+                         "stock_uom": "Tablet", "rate": "10.00", "amount": "20.00"},
+                        {"kind": "medication", "service_display": "CBC", "quantity": 1,
+                         "billing_status_at_snapshot": "Pending", "state": "no_charge",
+                         "stock_uom": "Tablet", "rate": "0.00", "amount": "0.00"},
+                    ],
+                })
+                resolver.assert_called_once_with(self.cashier, handoff)
+
+    def test_mixed_pricing_requires_exact_zero_only_for_no_charge_medication(self):
         self.use_mixed_handoff()
-        self.assertEqual(endpoint.estimate(self.cashier, self.body, "csrf"), {"state": "unavailable"})
-        self.price.assert_not_called()
+        priced = (("500.00", "500.00"), ("20.00", "20.00"), ("10.00", "20.00"))
+        zero = ("0.00", "0.00")
+        for price, resolver in (
+            (endpoint.estimate, self.price),
+            (endpoint.preview, self.review_price),
+        ):
+            for pair in (
+                ("1.00", "1.00"), ("0.00", "1.00"), ("1.00", "0.00"),
+                ("0.0", "0.00"), (0, 0), ["0.00", "0.00"], ("0.00",),
+            ):
+                with self.subTest(endpoint=price.__name__, pair=pair):
+                    resolver.return_value = ((*priced, pair), "540.00")
+                    self.assertEqual(price(self.cashier, self.body, "csrf"), {"state": "unavailable"})
+            for index in range(len(priced)):
+                with self.subTest(endpoint=price.__name__, zero_row=index):
+                    resolver.return_value = ((*priced[:index], zero, *priced[index + 1:], zero), "540.00")
+                    self.assertEqual(price(self.cashier, self.body, "csrf"), {"state": "unavailable"})
+            with self.subTest(endpoint=price.__name__, zero_total=True):
+                resolver.return_value = ((*priced, zero), "0.00")
+                self.assertEqual(price(self.cashier, self.body, "csrf"), {"state": "unavailable"})
 
     def test_incomplete_mixed_rows_block_estimate_before_pricing(self):
         handoff = self.use_mixed_handoff()
@@ -412,21 +459,22 @@ class CashierBillingHandoffEstimateTests(unittest.TestCase):
         self.price.assert_not_called()
         self.cashier.strip_message_channels.assert_called_once()
 
-    def test_mixed_preview_blocks_no_charge_or_incomplete_rows_before_mapping(self):
+    def test_mixed_preview_blocks_incomplete_rows_before_mapping(self):
         handoff = self.use_mixed_handoff()
-        consultation, lab, medication, _ = handoff.rows
+        consultation, lab, medication, no_charge = handoff.rows
         for rows in (
-            handoff.rows,
+            (no_charge,),
             (replace(consultation, service_display=None), lab, medication),
             (replace(consultation, quantity=2), lab, medication),
             (replace(consultation, state="snapshot", billing_status_at_snapshot="Pending"), lab, medication),
             (lab, medication),
             (consultation, consultation, lab, medication),
             (consultation, replace(lab, state="unknown"), medication),
+            (consultation, replace(lab, state="no_charge"), no_charge),
             (consultation, replace(lab, quantity=None), medication),
             (consultation, replace(lab, billing_status_at_snapshot="Invoiced"), medication),
             (consultation, lab, replace(medication, stock_uom=None)),
-            (consultation, lab, replace(medication, state="no_charge")),
+            (consultation, lab, replace(no_charge, billing_status_at_snapshot="Invoiced")),
             (consultation, lab, replace(medication, quantity=None)),
         ):
             with self.subTest(rows=rows):

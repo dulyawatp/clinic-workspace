@@ -50,8 +50,7 @@ describe("private billing preview transport", () => {
   });
 
   it.each([
-    ["no-charge medication", [consultation, lab, { ...medication, state: "no_charge" }]],
-    ["unknown lab", [consultation, { ...lab, state: "unknown" }, medication]],
+    ["unknown lab with free medication", [consultation, { ...lab, state: "unknown" }, { ...medication, state: "no_charge" }]],
     ["missing consultation label", [{ ...consultation, service_display: null }, medication]],
     ["missing service label", [consultation, { ...lab, service_display: null }, medication]],
     ["missing service quantity", [consultation, { ...lab, quantity: null }, medication]],
