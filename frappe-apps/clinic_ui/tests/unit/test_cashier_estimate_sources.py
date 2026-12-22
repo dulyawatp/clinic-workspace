@@ -4,9 +4,10 @@ from dataclasses import replace
 from decimal import Decimal
 from hashlib import sha256
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from clinic_ui.core.cashier_billing_handoff import (
-    CATALOGUE_SOURCE, BillingHandoff, BillingHandoffRow, produce_handoff,
+    CATALOGUE_SOURCE, MAX_ROWS, BillingHandoff, BillingHandoffRow, produce_handoff,
 )
 from clinic_ui.runtime.cashier_estimate_sources import resolve_estimate_sources, resolve_sources
 from clinic_ui.runtime.medication_billing_rows import with_medication_sources
@@ -68,6 +69,7 @@ class SourceDB:
             self.add_lab(index)
         self.patient_reads = []
         self.value_reads = []
+        self.projections = []
 
     def table(self, doctype, fields):
         self.tables[doctype] = ("name", *fields)
@@ -110,7 +112,7 @@ class SourceDB:
         if doctype == PATIENT[0]:
             self.patient_reads.append((name, set(fields)))
         self.value_reads.append((doctype, name, set(fields)))
-        rows = self.sql(
+        rows = self._select(
             f"SELECT {', '.join(fields)} FROM `tab{doctype}` WHERE name = %s",
             (name,), as_dict=True,
         )
@@ -123,7 +125,33 @@ class SourceDB:
             raise RuntimeError("expected uncached settings read")
         return self.settings[field]
 
+    def get_values(self, doctype, filters, fields, *, as_dict, cache, limit, order_by):
+        assert as_dict and not cache and order_by is None and 0 < limit <= MAX_ROWS + 1
+        assert filters and fields and set(fields) <= set(self.tables[doctype])
+        self.projections.append((doctype, filters, fields, limit))
+        clauses, params = [], []
+        if isinstance(filters, list):
+            assert filters[1::2] == ["or"] * (len(filters) // 2)
+            for left, op, right in filters[::2]:
+                assert left[:2] == ["reference_dt", "="] and op == "and"
+                assert right[:2] == ["reference_dn", "in"] and right[2]
+                marks = ", ".join("?" for _ in right[2])
+                clauses.append(f"(reference_dt = ? AND reference_dn IN ({marks}))")
+                params.extend([left[2], *right[2]])
+            predicate = " OR ".join(clauses)
+        else:
+            assert set(filters) <= set(self.tables[doctype])
+            predicate = " AND ".join(f"`{field}` = ?" for field in filters)
+            params.extend(filters.values())
+        return self._select(
+            f"SELECT {', '.join(fields)} FROM `tab{doctype}` WHERE {predicate} LIMIT ?",
+            (*params, limit), as_dict=True,
+        )
+
     def sql(self, statement, args, *, as_dict=False):
+        return self._select(statement, args, as_dict=as_dict)
+
+    def _select(self, statement, args, *, as_dict=False):
         cursor = self.connection.execute(statement.replace("%s", "?"), args)
         if as_dict:
             return [dict(zip((column[0] for column in cursor.description), row)) for row in cursor]
@@ -205,6 +233,29 @@ class CashierEstimateSourceTests(unittest.TestCase):
             current_source_revision=source["source_revision"],
         )
         return handoff, db
+
+    def test_visit_sources_use_bounded_frappe_projections_without_raw_sql(self):
+        gateway, handoff = self.fixture(2)
+        db = gateway.frappe.db
+        with patch.object(db, "sql", side_effect=AssertionError("direct SQL")):
+            self.assertIsNotNone(resolve_sources(gateway, handoff))
+        self.assertEqual(sum(dt == "Sales Invoice Item" for dt, *_ in db.projections), 1)
+        self.assertEqual(
+            {dt: limit for dt, _, _, limit in db.projections if limit > 1},
+            {"Patient Encounter": 2, "Service Request": 3, "Lab Prescription": 3},
+        )
+        for dt, _, fields, limit in db.projections:
+            if limit == 1:
+                self.assertEqual(fields, ["name"], dt)
+
+    def test_mixed_projection_keeps_reference_pairs_and_checks_hidden_conflicts(self):
+        handoff, db = self.mixed_fixture()
+        gateway = SimpleNamespace(frappe=SimpleNamespace(db=db))
+        db.add("Sales Invoice Item", "Other", reference_dt="Service Request", reference_dn="MR-2")
+        with patch.object(db, "sql", side_effect=AssertionError("direct SQL")):
+            self.assertIsNotNone(resolve_estimate_sources(gateway, handoff))
+            db.add("Sales Invoice Item", "Conflict", reference_dt="Medication Request", reference_dn="MR-2")
+            self.assertIsNone(resolve_estimate_sources(gateway, handoff))
 
     def test_mixed_sources_resolve_without_admitting_legacy_resolution(self):
         handoff, db = self.mixed_fixture()

@@ -5,39 +5,22 @@ from clinic_ui.runtime.medication_billing_evidence import _identity, _revision_t
 from clinic_ui.runtime.medication_billing_rows import medication_billing_rows
 
 
-def _catalogue_evidence(db, medication, item):
-    return db.sql(
-        """SELECT m.name AS medication, m.modified, l.parent, l.parenttype, l.parentfield,
-                  l.item, l.is_billable, l.stock_uom,
-                  i.name AS item_name_key, i.item_code, i.item_name,
-                  i.stock_uom AS item_stock_uom, i.disabled, i.is_stock_item, i.is_sales_item
-           FROM `tabMedication Linked Item` l
-           JOIN `tabMedication` m ON m.name = l.parent
-           JOIN `tabItem` i ON i.name = l.item
-           WHERE l.parent = %s AND l.parenttype = 'Medication' AND l.parentfield = 'linked_items'
-             AND l.item = %s
-           LIMIT 2""",
-        (medication, item), as_dict=True,
-    )
-
-
 def medication_sources(db, encounter, rows):
     """Return sorted Doctor billing rows and catalogue entries, or None."""
     limit = len(rows) + 1
-    children = db.sql(
-        """SELECT name, parent, parenttype, parentfield, docstatus,
-                  medication_request, medication, drug_code
-           FROM `tabDrug Prescription`
-           WHERE parent = %s AND parenttype = 'Patient Encounter' AND parentfield = 'drug_prescription'
-           LIMIT %s""",
-        (encounter["name"], limit), as_dict=True,
+    children = db.get_values(
+        "Drug Prescription",
+        {"parent": encounter["name"], "parenttype": "Patient Encounter", "parentfield": "drug_prescription"},
+        ["name", "parent", "parenttype", "parentfield", "docstatus",
+         "medication_request", "medication", "drug_code"],
+        as_dict=True, cache=False, limit=limit, order_by=None,
     )
-    orders = db.sql(
-        """SELECT name, order_group, docstatus, patient, company, practitioner, status, billing_status,
-                  medication, medication_item, quantity, qty_invoiced, number_of_repeats_allowed,
-                  total_dispensable_quantity, modified
-           FROM `tabMedication Request` WHERE order_group = %s LIMIT %s""",
-        (encounter["name"], limit), as_dict=True,
+    orders = db.get_values(
+        "Medication Request", {"order_group": encounter["name"]},
+        ["name", "order_group", "docstatus", "patient", "company", "practitioner", "status", "billing_status",
+         "medication", "medication_item", "quantity", "qty_invoiced", "number_of_repeats_allowed",
+         "total_dispensable_quantity", "modified"],
+        as_dict=True, cache=False, limit=limit, order_by=None,
     )
     by_request = {child["medication_request"]: child for child in children}
     if (
@@ -49,6 +32,7 @@ def medication_sources(db, encounter, rows):
 
     reviewed = []
     entries = {}
+    links, medications, items = {}, {}, {}
     for order in orders:
         name = order["name"]
         row, child = rows[name], by_request[name]
@@ -75,24 +59,57 @@ def medication_sources(db, encounter, rows):
         ):
             return None
 
-        evidence = _catalogue_evidence(db, medication, item)
-        if len(evidence) != 1:
-            return None
-        link = evidence[0]
-        label = link["item_name"]
+        pair = (medication, item)
+        if pair not in links:
+            matches = db.get_values(
+                "Medication Linked Item",
+                {"parent": medication, "parenttype": "Medication", "parentfield": "linked_items", "item": item},
+                ["parent", "parenttype", "parentfield", "item", "is_billable", "stock_uom"],
+                as_dict=True, cache=False, limit=2, order_by=None,
+            )
+            if len(matches) != 1:
+                return None
+            links[pair] = matches[0]
+        link = links[pair]
         if (
-            not link["medication"] == link["parent"] == medication
+            link["parent"] != medication
             or link["parenttype"] != "Medication"
             or link["parentfield"] != "linked_items"
-            or not link["item"] == link["item_name_key"] == link["item_code"] == item
-            or not link["stock_uom"] == link["item_stock_uom"] == row.stock_uom
+            or link["item"] != item
+            or link["stock_uom"] != row.stock_uom
             or not _catalogue_display(row.stock_uom)
+            or type(link["is_billable"]) is not int
+            or link["is_billable"] != 1
+        ):
+            return None
+
+        if medication not in medications:
+            matches = db.get_values(
+                "Medication", {"name": medication}, ["name", "modified"],
+                as_dict=True, cache=False, limit=1, order_by=None,
+            )
+            if not matches or matches[0]["name"] != medication:
+                return None
+            medications[medication] = matches[0]
+        if item not in items:
+            matches = db.get_values(
+                "Item", {"name": item},
+                ["name", "item_code", "item_name", "stock_uom", "disabled", "is_stock_item", "is_sales_item"],
+                as_dict=True, cache=False, limit=1, order_by=None,
+            )
+            if not matches or not matches[0]["name"] == matches[0]["item_code"] == item:
+                return None
+            items[item] = matches[0]
+        item_record = items[item]
+        label = item_record["item_name"]
+        if (
+            item_record["stock_uom"] != row.stock_uom
             or not isinstance(label, str)
             or len(label) > 80
             or not _catalogue_display(label.strip())
             or label.strip() != row.service_display
-            or any(type(link[key]) is not int or link[key] != expected for key, expected in (
-                ("is_billable", 1), ("disabled", 0), ("is_stock_item", 1), ("is_sales_item", 1),
+            or any(type(item_record[key]) is not int or item_record[key] != expected for key, expected in (
+                ("disabled", 0), ("is_stock_item", 1), ("is_sales_item", 1),
             ))
         ):
             return None
@@ -102,7 +119,7 @@ def medication_sources(db, encounter, rows):
             "billable": True, "stock_uom": link["stock_uom"], "quantity": quantity,
             # Doctor retains the request's native version and normalizes Medication.modified.
             "request_version": str(order["modified"]),
-            "medication_version": _revision_timestamp(link["modified"]),
+            "medication_version": _revision_timestamp(medications[medication]["modified"]),
         })
         entry = {"item_ref": item, "service_display": label.strip(), "source": CATALOGUE_SOURCE}
         if entries.setdefault(item, entry) != entry:

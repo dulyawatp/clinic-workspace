@@ -22,36 +22,38 @@ def _one(db, doctype, name, fields, *, exact=False):
     return row
 
 
-def _has_competing_invoice(db, appointment, encounter, labs, medications):
-    params = (appointment, encounter)
-    sql = """SELECT 1 FROM `tabSales Invoice Item`
-             WHERE (reference_dt = 'Patient Appointment' AND reference_dn = %s)
-                OR (reference_dt = 'Patient Encounter' AND reference_dn = %s)"""
-    for doctype, refs in (("Service Request", labs), ("Medication Request", medications)):
-        if refs:
-            placeholders = ", ".join(["%s"] * len(refs))
-            sql += f"\nOR (reference_dt = %s AND reference_dn IN ({placeholders}))"
-            params += (doctype, *sorted(refs))
-    return bool(db.sql(sql + "\nLIMIT 1", params))
+def _exists(db, doctype, filters):
+    # Internal evidence only: a list filtered to visible documents could hide a conflict.
+    return bool(db.get_values(
+        doctype, filters, ["name"], as_dict=True, cache=False, order_by=None, limit=1,
+    ))
+
+
+def _reference_filters(appointment, encounter, labs=(), medications=()):
+    # Keep type/name pairs together in one Frappe query, not one scan per source.
+    filters = []
+    for doctype, refs in (
+        ("Patient Appointment", [appointment]), ("Patient Encounter", [encounter]),
+        ("Service Request", sorted(labs)), ("Medication Request", sorted(medications)),
+    ):
+        if not refs:
+            continue
+        if filters:
+            filters.append("or")
+        filters.append([["reference_dt", "=", doctype], "and", ["reference_dn", "in", refs]])
+    return filters
 
 
 def _has_unsupported_sources(db, encounter, *, mixed):
-    sql = """SELECT 1 FROM `tabProcedure Prescription`
-             WHERE parent = %s AND parenttype = 'Patient Encounter' AND parentfield = 'procedure_prescription'
-             UNION ALL
-             SELECT 1 FROM `tabTherapy Plan Detail`
-             WHERE parent = %s AND parenttype = 'Patient Encounter' AND parentfield = 'therapies'"""
-    params = (encounter,) * 2
+    children = [("Procedure Prescription", "procedure_prescription"), ("Therapy Plan Detail", "therapies")]
     if not mixed:
-        sql += """
-             UNION ALL
-             SELECT 1 FROM `tabDrug Prescription`
-             WHERE parent = %s AND parenttype = 'Patient Encounter' AND parentfield = 'drug_prescription'
-             UNION ALL
-             SELECT 1 FROM `tabMedication Request`
-             WHERE order_group = %s"""
-        params += (encounter,) * 2
-    return bool(db.sql(sql + "\nLIMIT 1", params))
+        children.append(("Drug Prescription", "drug_prescription"))
+    for doctype, field in children:
+        if _exists(db, doctype, {
+            "parent": encounter, "parenttype": "Patient Encounter", "parentfield": field,
+        }):
+            return True
+    return not mixed and _exists(db, "Medication Request", {"order_group": encounter})
 
 
 def _same_lab_quantity(native, snapshot, *, mixed):
@@ -108,11 +110,11 @@ def _resolve_sources(db, handoff, *, estimate_only=False):
     ):
         return None
     # SQL collation can match nonidentical strings. Recheck mixed visit links exactly.
-    encounters = db.sql(
-        f"""SELECT name{', appointment' if mixed else ''}, patient, practitioner, company, docstatus, invoiced,
-                  insurance_policy, insurance_payor, insurance_coverage, modified
-           FROM `tabPatient Encounter` WHERE appointment = %s LIMIT 2""",
-        (appointment_name,), as_dict=True,
+    encounters = db.get_values(
+        "Patient Encounter", {"appointment": appointment_name},
+        ["name", "appointment", "patient", "practitioner", "company", "docstatus", "invoiced",
+         *_INSURANCE_FIELDS, "modified"],
+        as_dict=True, cache=False, order_by=None, limit=2,
     )
     if len(encounters) != 1:
         return None
@@ -150,41 +152,34 @@ def _resolve_sources(db, handoff, *, estimate_only=False):
             db.get_single_value("Healthcare Settings", field, cache=False) != 0
             for field in ("enable_free_follow_ups", "apply_free_follow_ups_on_encounters")
         )
-        or db.sql(
-            """SELECT 1 FROM (
-                   SELECT reference_dt, reference_dn FROM `tabFee Validity`
-                   WHERE (reference_dt, reference_dn) IN (('Patient Appointment', %s), ('Patient Encounter', %s))
-                   UNION ALL
-                   SELECT reference_dt, reference_dn FROM `tabFee Validity Reference`
-                   WHERE (reference_dt, reference_dn) IN (('Patient Appointment', %s), ('Patient Encounter', %s))
-               ) AS linked_validity LIMIT 1""",
-            (appointment_name, encounter_name) * 2,
+        or any(
+            _exists(db, table, _reference_filters(appointment_name, encounter_name))
+            for table in ("Fee Validity", "Fee Validity Reference")
         )
     ):
         return None
 
     # Read one beyond expected size so an extra source cannot disappear.
     limit = len(labs) + 1
-    requests = db.sql(
-        f"""SELECT name{', order_group' if mixed else ''}, docstatus, patient, company,
-                  source_doc, practitioner, template_dt, template_dn,
-                  quantity, qty_invoiced, billing_status, status, item_code, insurance_coverage, modified
-           FROM `tabService Request` WHERE order_group = %s LIMIT %s""",
-        (encounter_name, limit), as_dict=True,
+    requests = db.get_values(
+        "Service Request", {"order_group": encounter_name},
+        ["name", "order_group", "docstatus", "patient", "company", "source_doc", "practitioner",
+         "template_dt", "template_dn", "quantity", "qty_invoiced", "billing_status", "status",
+         "item_code", "insurance_coverage", "modified"],
+        as_dict=True, cache=False, order_by=None, limit=limit,
     )
-    children = db.sql(
-        f"""SELECT service_request, lab_test_code, observation_template, invoiced
-                  {', parent, parenttype, parentfield' if mixed else ''}
-           FROM `tabLab Prescription`
-           WHERE parent = %s AND parenttype = 'Patient Encounter' AND parentfield = 'lab_test_prescription'
-           LIMIT %s""",
-        (encounter_name, limit), as_dict=True,
+    children = db.get_values(
+        "Lab Prescription", {"parent": encounter_name, "parenttype": "Patient Encounter",
+                             "parentfield": "lab_test_prescription"},
+        ["service_request", "lab_test_code", "observation_template", "invoiced",
+         "parent", "parenttype", "parentfield"],
+        as_dict=True, cache=False, order_by=None, limit=limit,
     )
     children_by_ref = {child["service_request"]: child for child in children}
     if (
         not len(requests) == len(children) == len(labs)
         or not set(children_by_ref) == set(labs) == {request["name"] for request in requests}
-        or _has_competing_invoice(db, appointment_name, encounter_name, labs, medications)
+        or _exists(db, "Sales Invoice Item", _reference_filters(appointment_name, encounter_name, labs, medications))
     ):
         return None
 
