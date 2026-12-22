@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useCallback, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { useTranslation } from "react-i18next";
 import { ROUTES } from "../../app/routes";
@@ -52,14 +52,25 @@ export function AdminClinicalPage() {
   return nativeTransportEnabled() ? (
     <NativeAdminPage surface="ADM-03" testId="admin-clinical" unavailableTitle="clinicalMasters.listsTitle" showUnavailable={!showCatalogue}>
       {showCatalogue && <LabCatalogue />}
-      {status === "authenticated" && <ClinicalNoteTypes key={`note-types-${authGeneration}`} />}
-      {status === "authenticated" && <CertificateFormats key={`certificate-formats-${authGeneration}`} />}
+      {status === "authenticated" && <ClinicalDocumentMasters key={authGeneration} />}
       <ClinicalMasterForms />
       <AdminMasterWriteForm masterType="procedure_template" />
       <AdminMasterWriteForm masterType="practitioner" />
     </NativeAdminPage>
   ) : (
     <FixtureAdminClinical />
+  );
+}
+
+function ClinicalDocumentMasters() {
+  const [noteListSettled, setNoteListSettled] = useState(false);
+  const onFirstListSettled = useCallback(() => setNoteListSettled(true), []);
+  // Sequence the initial reads without sharing their permission decisions.
+  return (
+    <>
+      <ClinicalNoteTypes onFirstListSettled={onFirstListSettled} />
+      {noteListSettled && <CertificateFormats />}
+    </>
   );
 }
 

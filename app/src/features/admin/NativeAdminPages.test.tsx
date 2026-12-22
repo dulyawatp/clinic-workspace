@@ -1,10 +1,11 @@
-import { screen, within } from "@testing-library/react";
+import { screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { http, HttpResponse } from "msw";
 import type { ReactElement } from "react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { RequireSession } from "../../app/guards";
 import { ROUTES } from "../../app/routes";
+import { useSession } from "../../app/SessionProvider";
 import type { CapabilityMap } from "../../domain/capability";
 import type { StaffAction } from "../../domain/session";
 import { LOCALE_KEY } from "../../i18n/locale-storage";
@@ -138,10 +139,63 @@ it.each([
         document.querySelector(`a[href="${ROUTES.ownerStaff}"]`),
       ).not.toBeInTheDocument();
     }
-    expectReads();
+    if (surface === "ADM-03") {
+      await waitFor(expectReads);
+    } else {
+      expectReads();
+    }
   },
 );
+it("waits for each session's note list to settle before independently reading certificate formats", async () => {
+  const noteListFinishes: (() => void)[] = [];
+  server.use(
+    http.get(NATIVE_BOOTSTRAP, () => nativeSession("ADM", {})),
+    http.post(NOTE_TYPES_LIST, async () => {
+      await new Promise<void>((resolve) => { noteListFinishes.push(resolve); });
+      return new HttpResponse(null, { status: 403 });
+    }),
+    http.post(CERTIFICATE_FORMATS_LIST, () => HttpResponse.json({
+      message: { items: [], canCreate: false, hasNext: false },
+    })),
+  );
+  const fetchSpy = vi.spyOn(globalThis, "fetch");
+  const posts = () => fetchSpy.mock.calls.flatMap(([url, init]) =>
+    init?.method === "POST" ? [String(url)] : []);
+  function RefreshSession() {
+    const { refresh } = useSession();
+    return <button type="button" onClick={() => { void refresh(); }}>Refresh session</button>;
+  }
+  renderWithFixtures(
+    <>
+      <RefreshSession />
+      <RequireSession><AdminClinicalPage /></RequireSession>
+    </>,
+    { role: "ADM", path: ROUTES.adminClinical },
+  );
 
+  const firstRead = [NOTE_TYPES_LIST, CERTIFICATE_FORMATS_LIST];
+  await waitFor(() => expect(noteListFinishes).toHaveLength(1));
+  try {
+    expect(posts()).toEqual([NOTE_TYPES_LIST]);
+  } finally {
+    noteListFinishes.shift()?.();
+  }
+  expect(await screen.findByText("No templates yet. · View only")).toBeVisible();
+  expect(screen.queryByTestId("clinical-note-types")).not.toBeInTheDocument();
+  expect(posts()).toEqual(firstRead);
+
+  await userEvent.click(screen.getByRole("button", { name: "Refresh session" }));
+  await waitFor(() => expect(noteListFinishes).toHaveLength(1));
+  try {
+    expect(posts()).toEqual([...firstRead, NOTE_TYPES_LIST]);
+    expect(screen.queryByTestId("certificate-formats")).not.toBeInTheDocument();
+  } finally {
+    noteListFinishes.shift()?.();
+  }
+  expect(await screen.findByText("No templates yet. · View only")).toBeVisible();
+  expect(screen.queryByTestId("clinical-note-types")).not.toBeInTheDocument();
+  expect(posts()).toEqual([...firstRead, ...firstRead]);
+});
 it("opens only the existing user create form with no identity or credential prefilled", async () => {
   const user = userEvent.setup();
   const expectBootstrapOnly = open(<AdminUsersPage />, ROUTES.adminUsers, {
@@ -204,6 +258,10 @@ it.each([
       expect(inputs.length).toBeGreaterThan(0);
       expect(inputs.every((input) => input.value === "")).toBe(true);
     }
-    expectReads();
+    if (route === ROUTES.adminClinical) {
+      await waitFor(expectReads);
+    } else {
+      expectReads();
+    }
   },
 );

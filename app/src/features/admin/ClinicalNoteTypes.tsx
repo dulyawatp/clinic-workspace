@@ -13,12 +13,13 @@ type CreateError = Exclude<
 const MAX_NAME = 140;
 const SEARCH_DELAY = 300;
 
-export function ClinicalNoteTypes() {
+export function ClinicalNoteTypes({ onFirstListSettled }: { onFirstListSettled?: () => void }) {
   const { t } = useTranslation();
   const feedbackId = useId();
   const active = useRef<{ controller: AbortController; kind: "list" | "create" } | null>(null);
   const searchTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const searchInput = useRef<HTMLInputElement>(null);
+  const firstListSettled = useRef(false);
   const [list, setList] = useState<ListResult>();
   const [query, setQuery] = useState("");
   const [listQuery, setListQuery] = useState("");
@@ -53,7 +54,11 @@ export function ClinicalNoteTypes() {
       setSaved(undefined);
       setError((current) => current === "uncertain" ? current : undefined);
     }
-  }, []);
+    if (!firstListSettled.current) {
+      firstListSettled.current = true;
+      onFirstListSettled?.();
+    }
+  }, [onFirstListSettled]);
 
   useEffect(() => {
     void load(1);
