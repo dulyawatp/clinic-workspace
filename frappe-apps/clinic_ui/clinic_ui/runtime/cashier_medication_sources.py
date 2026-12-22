@@ -1,6 +1,7 @@
 """Narrow medication billing evidence for an already-checked shared visit."""
 
 from clinic_ui.core.cashier_billing_handoff import CATALOGUE_SOURCE, _catalogue_display
+from clinic_ui.endpoints.linked_encounter import LinkedEncounterError
 from clinic_ui.runtime.medication_billing_evidence import _identity, _revision_timestamp
 from clinic_ui.runtime.medication_billing_rows import medication_billing_rows
 
@@ -39,6 +40,90 @@ def medication_sources(db, encounter, rows):
            FROM `tabMedication Request` WHERE order_group = %s LIMIT %s""",
         (encounter["name"], limit), as_dict=True,
     )
+    return _rebuild_sources(encounter, rows, children, orders, lambda med, item: _catalogue_evidence(db, med, item))
+
+
+_CHILD_FIELDS = (
+    "name", "parent", "parenttype", "parentfield", "docstatus", "medication_request",
+    "medication", "drug_code",
+)
+_REQUEST_FIELDS = (
+    "name", "order_group", "docstatus", "patient", "company", "practitioner", "status",
+    "billing_status", "medication", "medication_item", "quantity", "qty_invoiced",
+    "number_of_repeats_allowed", "total_dispensable_quantity", "modified",
+)
+_LINK_FIELDS = ("parent", "parenttype", "parentfield", "item", "is_billable", "stock_uom")
+
+
+def _tuple_shape(row, fields):
+    return isinstance(row, tuple) and len(row) == len(fields)
+
+
+def _locked_primary(cursor, table, name, fields):
+    cursor.execute(
+        f"SELECT {', '.join(fields)} FROM `tab{table}` FORCE INDEX (`PRIMARY`) "
+        "WHERE name = %s FOR UPDATE NOWAIT",
+        (name,),
+    )
+    row = cursor.fetchone()
+    if not _tuple_shape(row, fields) or row[0] != name:
+        return None
+    return {field.split(" AS ")[-1]: value for field, value in zip(fields, row)}
+
+
+def _locked_catalogue_evidence(cursor, medication, item):
+    med = _locked_primary(cursor, "Medication", medication, ("name AS medication", "modified"))
+    if med is None:
+        return ()
+    item_record = _locked_primary(cursor, "Item", item, (
+        "name AS item_name_key", "item_code", "item_name", "stock_uom AS item_stock_uom",
+        "disabled", "is_stock_item", "is_sales_item",
+    ))
+    if item_record is None:
+        return ()
+    cursor.execute(
+        f"SELECT {', '.join(_LINK_FIELDS)} FROM `tabMedication Linked Item` FORCE INDEX (`parent`) "
+        "WHERE parent = %s AND parenttype = %s AND parentfield = %s AND item = %s "
+        "LIMIT 2 FOR UPDATE NOWAIT",
+        (medication, "Medication", "linked_items", item),
+    )
+    links = cursor.fetchall()
+    if len(links) != 1 or not _tuple_shape(links[0], _LINK_FIELDS):
+        return ()
+    return ({**med, **dict(zip(_LINK_FIELDS, links[0])), **item_record},)
+
+
+def locked_medication_sources(cursor, encounter, rows):
+    """Rebuild reviewed evidence with caller-owned locks.
+
+    Exact request locks do not prove absence of unrelated requests in the order_group.
+    """
+    cursor.execute(
+        f"SELECT {', '.join(_CHILD_FIELDS)} FROM `tabDrug Prescription` FORCE INDEX (`parent`) "
+        "WHERE parent = %s AND parenttype = %s AND parentfield = %s "
+        "LIMIT %s FOR UPDATE NOWAIT",
+        (encounter["name"], "Patient Encounter", "drug_prescription", len(rows) + 1),
+    )
+    current = cursor.fetchall()
+    if len(current) != len(rows) or any(not _tuple_shape(row, _CHILD_FIELDS) for row in current):
+        return None
+    children = [dict(zip(_CHILD_FIELDS, row)) for row in current]
+    orders = []
+    for name in sorted(rows):
+        order = _locked_primary(cursor, "Medication Request", name, _REQUEST_FIELDS)
+        if order is None:
+            return None
+        orders.append(order)
+    try:
+        return _rebuild_sources(
+            encounter, rows, children, orders,
+            lambda med, item: _locked_catalogue_evidence(cursor, med, item),
+        )
+    except LinkedEncounterError:
+        return None
+
+
+def _rebuild_sources(encounter, rows, children, orders, catalogue_evidence):
     by_request = {child["medication_request"]: child for child in children}
     if (
         not len(orders) == len(children) == len(rows)
@@ -75,7 +160,7 @@ def medication_sources(db, encounter, rows):
         ):
             return None
 
-        evidence = _catalogue_evidence(db, medication, item)
+        evidence = catalogue_evidence(medication, item)
         if len(evidence) != 1:
             return None
         link = evidence[0]

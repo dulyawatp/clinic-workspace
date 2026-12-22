@@ -3,6 +3,8 @@ from dataclasses import replace
 from datetime import datetime
 from hashlib import sha256
 
+from clinic_ui.core.cashier_billing_handoff import BillingHandoffRow, CATALOGUE_SOURCE
+from clinic_ui.runtime.medication_billing_rows import _mixed_source_ids
 from clinic_ui.runtime.cashier_source_locks import lock_visit_sources
 from clinic_ui.runtime.cashier_posting_guard import PostingDenied
 from clinic_ui.runtime.cashier_posting_guard import ReviewedLine, ReviewedPosting
@@ -16,6 +18,12 @@ class Cursor:
 
     def execute(self, sql, params):
         self.calls.append((sql, params))
+        if "FROM `tabDrug Prescription`" in sql:
+            self.result = self.rows["drug_children"][:params[-1]]
+            return
+        if "FROM `tabMedication Linked Item`" in sql:
+            self.result = self.rows["links"]
+            return
         if "FORCE INDEX (`parent`)" in sql:
             parent, parenttype, parentfield, limit = params
             self.result = [
@@ -137,6 +145,96 @@ class SourceLockTests(unittest.TestCase):
             evidence = replace(evidence, invoice_lines=evidence.invoice_lines[:1])
             del rows["CHILD"]
         return handoff, encounter, rows, evidence
+
+    def mixed_case(self, with_lab=True):
+        handoff, encounter, rows, evidence = self.approved_case(with_lab=with_lab)
+        medications = tuple(
+            BillingHandoffRow(ref, "MED", "medication", "Vitamin", qty, "Pending", "snapshot", "Nos")
+            for ref, qty in (("MR-1", 2), ("MR-2", 1))
+        )
+        handoff.rows += medications
+        sources = [
+            dict(source_ref=r.source_ref, item_ref="MED", quantity=r.quantity, stock_uom="Nos",
+                 medication="VIT", request_version="2026-01-01 01:02:03",
+                 medication_version="2026-01-01 01:02:04", state="present")
+            for r in medications
+        ]
+        entries = [dict(item_ref="MED", service_display="Vitamin", source=CATALOGUE_SOURCE)]
+        handoff.source_revision, handoff.event_id = _mixed_source_ids(
+            "APT", handoff.source_revision, handoff.event_id, "CUST", sources, entries,
+        )
+        lines = tuple(replace(line, stock_uom="Unit") for line in evidence.invoice_lines)
+        lines += tuple(ReviewedLine("MED", "Medication Request", r.source_ref, r.quantity,
+                                    10, 10 * r.quantity, "INC", "CC", "Nos") for r in medications)
+        rows["CUST"] = ("CUST", 0, "Individual")
+        rows["drug_children"] = [
+            ("CH-" + r.source_ref, "ENC", "Patient Encounter", "drug_prescription",
+             1, r.source_ref, "VIT", "MED") for r in reversed(medications)
+        ]
+        for r in medications:
+            rows[r.source_ref] = (
+                r.source_ref, "ENC", 1, "PAT", "CO", "PR", "active-Medication Request Status",
+                "Pending", "VIT", "MED", r.quantity, 0, 0, r.quantity, datetime(2026, 1, 1, 1, 2, 3),
+            )
+        rows["VIT"] = ("VIT", datetime(2026, 1, 1, 1, 2, 4))
+        rows["MED"] = ("MED", "MED", "Vitamin", "Nos", 0, 1, 1)
+        rows["links"] = [("VIT", "Medication", "linked_items", "MED", 1, "Nos")]
+        return handoff, encounter, rows, replace(
+            evidence, currency="THB", grand_total=50 if with_lab else 40, invoice_lines=lines,
+        )
+
+    def test_mixed_locks_bind_distinct_requests_and_doctor_digest(self):
+        for lab in (False, True):
+            handoff, encounter, rows, evidence = self.mixed_case(lab)
+            connection = Connection(rows)
+            lock_visit_sources(connection, handoff, evidence, encounter, {"REQ": "CHILD"} if lab else {})
+            cursor = connection.cursor_value
+            self.assertEqual([p[0] for sql, p in cursor.calls if "tabMedication Request" in sql],
+                             ["MR-1", "MR-2"])
+            self.assertTrue(cursor.closed)
+            self.assertTrue(any("FROM `tabCustomer` FORCE INDEX (`PRIMARY`)" in sql for sql, _ in cursor.calls))
+
+    def test_rejects_mixed_source_and_event_drift(self):
+        for key in ("request_version", "medication_version", "event_id", "customer", "missing"):
+            with self.subTest(key=key):
+                h, enc, rows, evidence = self.mixed_case()
+                if key == "event_id":
+                    h.event_id += "x"
+                elif key == "customer":
+                    rows["CUST"] = ("CUST", 1, "Individual")
+                elif key == "missing":
+                    del rows["MR-1"]
+                else:
+                    name = "MR-2" if key == "request_version" else "VIT"
+                    rows[name] = (*rows[name][:-1], datetime(2026, 1, 2, 1, 2, 3))
+                connection = Connection(rows)
+                with self.assertRaises(PostingDenied):
+                    lock_visit_sources(connection, h, evidence, enc, {"REQ": "CHILD"})
+                self.assertTrue(connection.cursor_value.closed)
+
+    def test_rejects_mixed_review_mismatch_before_any_sql(self):
+        for changes in ({"reference": "MR-1"}, {"qty": 2}, {"stock_uom": "Box"},
+                        {"reference_type": "Service Request"}, {"item_code": "OTHER"}):
+            h, enc, rows, evidence = self.mixed_case()
+            lines = evidence.invoice_lines
+            evidence = replace(evidence, invoice_lines=lines[:-1] + (replace(lines[-1], **changes),))
+            connection = Connection(rows)
+            with self.assertRaises(PostingDenied):
+                lock_visit_sources(connection, h, evidence, enc, {"REQ": "CHILD"})
+            self.assertEqual(connection.cursor_value.calls, [])
+
+    def test_mixed_invalid_snapshot_is_denied_before_sql(self):
+        for change in ({"service_display": ""}, {"state": "no_charge"}, {"quantity": 2**53},
+                       {"source_ref": "MR-1"}, {"billing_status_at_snapshot": "Invoiced"}):
+            h, enc, rows, evidence = self.mixed_case()
+            h.rows = h.rows[:-1] + (replace(h.rows[-1], **change),)
+            if "quantity" in change:
+                lines = evidence.invoice_lines
+                evidence = replace(evidence, invoice_lines=lines[:-1] + (replace(lines[-1], qty=2**53),))
+            connection = Connection(rows)
+            with self.assertRaises(PostingDenied):
+                lock_visit_sources(connection, h, evidence, enc, {"REQ": "CHILD"})
+            self.assertEqual(connection.cursor_value.calls, [])
 
     def test_approved_reprojection_locks_sources_in_primary_key_order(self):
         handoff, encounter, rows, evidence = self.approved_case()
