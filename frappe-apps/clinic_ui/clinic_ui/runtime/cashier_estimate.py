@@ -209,9 +209,9 @@ def estimate_rows(gateway, handoff):
         db.release_savepoint(point)
 
 
-def _mapped_invoice(gateway, handoff):
-    """One validated service-only native draft for review or internal evidence."""
-    return _map_priced_invoice(gateway, _priced_visit(gateway, handoff))
+def _mapped_invoice(gateway, handoff, *, mixed=False):
+    """One validated service-only or mixed native draft for review or internal evidence."""
+    return _map_priced_invoice(gateway, _priced_visit(gateway, handoff, estimate=mixed), mixed=mixed)
 
 
 def _map_priced_invoice(gateway, visit, *, mixed=False):
@@ -318,9 +318,7 @@ def review_invoice_rows(gateway, handoff):
         return None
 
     def read():
-        if mixed:
-            return _map_priced_invoice(gateway, _priced_visit(gateway, handoff, estimate=True), mixed=True)
-        return _mapped_invoice(gateway, handoff)
+        return _mapped_invoice(gateway, handoff, mixed=mixed)
 
     mapped = _read_mapping(gateway, "clinic_cashier_invoice_review", read)
     return None if mapped is None else mapped[2:]
@@ -358,7 +356,8 @@ def _build_issue_pair(gateway, handoff, scope):
         or scope.site != handoff.site or scope.company != handoff.company
     ):
         return None
-    mapped = _mapped_invoice(gateway, handoff)
+    mixed = any(row.kind == "medication" for row in handoff.rows)
+    mapped = _mapped_invoice(gateway, handoff, mixed=mixed)
     if mapped is None:
         return None
     doc, posting_date, _, total = mapped
@@ -378,10 +377,21 @@ def _build_issue_pair(gateway, handoff, scope):
             or not qty or not rate or not amount
         ):
             return None
+        stock_uom = item.stock_uom if mixed else None
+        if mixed and (
+            not isinstance(stock_uom, str) or not stock_uom.strip()
+            or _quantity(getattr(item, "stock_qty", None)) != qty
+            or _quantity(getattr(item, "price_list_rate", None)) != rate
+            or any(getattr(item, key, 0) for key in (
+                "mapped_additional_discount_amount", "distributed_discount_amount",
+            ))
+        ):
+            return None
         if item.reference_dt == "Patient Appointment":
             appointments.append(item.reference_dn)
         lines.append(ReviewedLine(
             item.item_code, item.reference_dt, item.reference_dn, qty, rate, amount, income, center,
+            stock_uom=stock_uom,
         ))
     if len(appointments) != 1:
         return None

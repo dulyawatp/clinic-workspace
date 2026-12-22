@@ -51,6 +51,7 @@ def _require_issue_admission(context, document):
     if (
         not isinstance(admission, _IssueAdmission)
         or guard.current_context() is not context
+        or context.operation != "issue" or context._mixed
         or admission.context is not context
         or admission.evidence is not context.evidence
         or admission.connection is not _connection(context)
@@ -95,6 +96,9 @@ def _issue_admission(
         )) or type(handoff_fingerprint) is not str or not handoff_fingerprint:
             raise guard.PostingDenied("trusted issue admission inputs required")
         evidence = context.evidence
+        # A mapped draft is not a current read of competing medication invoices.
+        if context._mixed or any(line.reference_type == "Medication Request" for line in evidence.invoice_lines):
+            raise guard.PostingDenied("medication sources require current invoice checks")
         connection = _connection(context)
 
         def check():
@@ -122,6 +126,8 @@ def _issue_admission(
         check()
         if handoff is None or handoff.payload_fingerprint != handoff_fingerprint:
             raise guard.PostingDenied("shared issue handoff fingerprint mismatch")
+        if any(row.kind == "medication" for row in handoff.rows):
+            raise guard.PostingDenied("medication sources require current invoice checks")
         lock_visit_sources(connection, handoff, evidence, encounter, lab_children)
         check()
         fresh = rereview(handoff)

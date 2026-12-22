@@ -12,7 +12,7 @@ that check at that boundary.
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import date
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, DecimalException, Inexact, InvalidOperation, localcontext
 
 
 class PostingDenied(PermissionError):
@@ -38,6 +38,7 @@ class ReviewedLine:
     amount: object
     income_account: str
     cost_center: str
+    stock_uom: str | None = None
 
 
 @dataclass(frozen=True)
@@ -180,6 +181,104 @@ def _line_values(line):
             line.qty, line.rate, line.amount, line.income_account, line.cost_center)
 
 
+_CENT = Decimal("0.01")
+_MAX_SAFE_QUANTITY = 2**53 - 1
+_SERVICE_SOURCES = ("Patient Appointment", "Service Request")
+_MIXED_SOURCES = _SERVICE_SOURCES + ("Medication Request",)
+
+
+def _cent_amount(value):
+    number = _mixed_number(value)
+    if number <= 0 or number != number.quantize(_CENT):
+        raise PostingDenied("mixed invoice money is not exact positive cents")
+    return number
+
+
+def _mixed_number(value):
+    if type(value) not in (int, float, Decimal):
+        raise PostingDenied("invalid mixed invoice number")
+    return _amount(value)
+
+
+def _exact_text(value):
+    return isinstance(value, str) and bool(value) and value == value.strip()
+
+
+def _check_mixed_issue(evidence, lines, stock_uoms):
+    """Whole stock units and exact cent products, still without a write."""
+    if evidence.currency != "THB":
+        raise PostingDenied("mixed invoice currency must be THB")
+    if not all(_exact_text(uom) for uom in stock_uoms):
+        raise PostingDenied("mixed invoice requires an exact stock unit per line")
+    if not _exact_text(evidence.debit_to):
+        raise PostingDenied("invalid mixed invoice account")
+    try:
+        with localcontext() as context:
+            context.traps[Inexact] = True
+            total = Decimal(0)
+            for item, kind, ref, qty, rate, amount, account, center in lines:
+                if not all(_exact_text(value) for value in (item, ref, account, center)):
+                    raise PostingDenied("invalid mixed invoice reference or account")
+                quantity = _mixed_number(qty)
+                if not 0 < quantity <= _MAX_SAFE_QUANTITY:
+                    raise PostingDenied("unsafe mixed invoice quantity")
+                if kind == "Medication Request" and quantity != quantity.to_integral_value():
+                    raise PostingDenied("mixed invoice medication quantity is not whole")
+                if kind == "Patient Appointment" and quantity != 1:
+                    raise PostingDenied("mixed invoice consultation quantity is not one")
+                line_amount = _cent_amount(amount)
+                if _cent_amount(rate) * quantity != line_amount:
+                    raise PostingDenied("mixed invoice line amount is not its exact product")
+                total += line_amount
+            if total != _cent_amount(evidence.grand_total):
+                raise PostingDenied("mixed invoice total is not the exact line sum")
+    except DecimalException:
+        raise PostingDenied("inexact mixed invoice arithmetic") from None
+
+
+def _check_mixed_header(doc, total):
+    if type(_value(doc, "update_stock")) is not int:
+        raise PostingDenied("mixed invoice stock flag must be integer zero")
+    if _value(doc, "price_list_currency") != "THB" or any(
+        _mixed_number(_value(doc, key)) != 1 for key in ("conversion_rate", "plc_conversion_rate")
+    ):
+        raise PostingDenied("mixed invoice conversion must be one")
+    for key in ("total", "net_total", "base_total", "base_net_total", "grand_total", "base_grand_total"):
+        if _mixed_number(_value(doc, key)) != total:
+            raise PostingDenied("mixed invoice native totals differ from review")
+    for key in ("rounded_total", "base_rounded_total"):
+        value = _value(doc, key, None)
+        if value and _mixed_number(value) != total:
+            raise PostingDenied("mixed invoice rounding is unsupported")
+    if any(_value(doc, key, None) for key in (
+        "redeem_loyalty_points", "base_discount_amount", "base_write_off_amount",
+        "total_taxes_and_charges", "base_total_taxes_and_charges",
+        "rounding_adjustment", "base_rounding_adjustment",
+    )):
+        raise PostingDenied("mixed invoice adjustments are unsupported")
+
+
+def _check_mixed_row(row, expected_line, stock_uom):
+    if _value(row, "uom") != stock_uom or _value(row, "stock_uom") != stock_uom:
+        raise PostingDenied("mixed invoice row stock unit differs from review")
+    if _mixed_number(_value(row, "stock_qty")) != _mixed_number(expected_line[3]):
+        raise PostingDenied("mixed invoice row stock quantity differs from review")
+    for index, keys in (
+        (4, ("price_list_rate", "net_rate", "base_net_rate")),
+        (5, ("net_amount", "base_net_amount")),
+    ):
+        if any(_mixed_number(_value(row, key)) != _mixed_number(expected_line[index]) for key in keys):
+            raise PostingDenied("mixed invoice row accounting differs from review")
+    if any(_value(row, key, 0) for key in (
+        "is_free_item", "margin_rate_or_amount",
+        "mapped_additional_discount_amount", "distributed_discount_amount",
+    )):
+        raise PostingDenied("mixed invoice free or adjusted rows are unsupported")
+    rules = _value(row, "pricing_rules", None)
+    if rules and rules not in ("[]", "null", "None"):
+        raise PostingDenied("mixed invoice pricing rules are unsupported")
+
+
 def _invoice_signature(doc, **header_overrides):
     return (
         tuple(
@@ -260,10 +359,14 @@ class PostingContext:
                 or _canonical_posting_date(evidence.posting_date) is None
             ):
                 raise PostingDenied("incomplete reviewed invoice totals or accounts")
-            self._lines = tuple(_line_values(line) for line in evidence.invoice_lines)
+            reviewed = tuple(evidence.invoice_lines)
+            self._lines = tuple(_line_values(line) for line in reviewed)
+            self._mixed = any(kind == "Medication Request" for _, kind, *_ in self._lines)
+            self._sources = _MIXED_SOURCES if self._mixed else _SERVICE_SOURCES
             seen = set()
             for item, kind, ref, qty, rate, amount, account, cost_center in self._lines:
-                if (not item or not ref or kind not in ("Patient Appointment", "Service Request")
+                if (not item or not ref or kind not in self._sources
+                        or (self._mixed and not _exact_text(ref))
                         or (kind, ref) in seen or _amount(qty) <= 0
                         or _amount(rate) < 0 or _amount(amount) < 0
                         or not account or not cost_center):
@@ -273,6 +376,9 @@ class PostingContext:
                 seen.add((kind, ref))
             if sum(kind == "Patient Appointment" for _, kind, *_ in self._lines) != 1:
                 raise PostingDenied("appointment source must be unique")
+            if self._mixed:
+                self._stock_uoms = tuple(line.stock_uom for line in reviewed)
+                _check_mixed_issue(evidence, self._lines, self._stock_uoms)
         else:
             if (
                 not evidence.invoice_id or not evidence.customer or not evidence.currency
@@ -357,6 +463,8 @@ class PostingContext:
             raise PostingDenied("invoice grand total differs from review")
         if _amount(_value(doc, "base_grand_total")) != _amount(e.grand_total):
             raise PostingDenied("invoice base total is not same-currency reviewed total")
+        if self._mixed:
+            _check_mixed_header(doc, _amount(e.grand_total))
         _empty_rows(doc, "taxes")
         for field in ("advances", "payments"):
             _empty_rows(doc, field)
@@ -367,7 +475,8 @@ class PostingContext:
         seen = set()
         for row in rows:
             kind, ref = _value(row, "reference_dt"), _value(row, "reference_dn")
-            if (kind, ref) in seen or kind not in ("Patient Appointment", "Service Request") or not ref:
+            if (kind not in self._sources or not ref
+                    or (self._mixed and not _exact_text(ref)) or (kind, ref) in seen):
                 raise PostingDenied("duplicate or unsupported invoice source")
             seen.add((kind, ref))
             if any(_amount(_value(row, field, 0)) != 0 for field in ("discount_percentage", "discount_amount")):
@@ -377,23 +486,26 @@ class PostingContext:
                            _value(row, "income_account"), _value(row, "cost_center")))
         if len(actual) != len(self._lines):
             raise PostingDenied("invoice lines differ from review")
+        number = _mixed_number if self._mixed else _amount
         for index, (actual_line, expected_line) in enumerate(zip(actual, self._lines)):
             if (
                 actual_line[:3] != expected_line[:3]
                 or actual_line[6:] != expected_line[6:]
                 or any(
-                    _amount(a) != _amount(e)
+                    number(a) != number(e)
                     for a, e in zip(actual_line[3:6], expected_line[3:6])
                 )
             ):
                 raise PostingDenied("invoice line differs from review")
             row = rows[index]
             if (
-                _amount(_value(row, "conversion_factor")) != 1
-                or _amount(_value(row, "base_rate")) != _amount(expected_line[4])
-                or _amount(_value(row, "base_amount")) != _amount(expected_line[5])
+                number(_value(row, "conversion_factor")) != 1
+                or number(_value(row, "base_rate")) != number(expected_line[4])
+                or number(_value(row, "base_amount")) != number(expected_line[5])
             ):
                 raise PostingDenied("invoice line is not same-currency reviewed amount")
+            if self._mixed:
+                _check_mixed_row(row, expected_line, self._stock_uoms[index])
         if sum(
             1 for _, kind, ref, *_ in actual
             if kind == "Patient Appointment" and ref == e.appointment

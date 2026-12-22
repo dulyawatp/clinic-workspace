@@ -5,7 +5,7 @@ from types import SimpleNamespace as NS
 from unittest.mock import Mock
 
 from clinic_ui.endpoints import cashier_billing_handoff as api
-from clinic_ui.runtime import cashier_estimate
+from clinic_ui.runtime import cashier_estimate, cashier_posting_guard as guard
 
 from .test_cashier_estimate_sources import SourceDB
 from .test_parallel_billing_publication import publication, visit
@@ -105,22 +105,28 @@ def test_published_visit_supports_private_mapping_and_complete_public_preview(
         }
         cashier.map_cashier_invoice.assert_not_called()
 
-        def native_draft(**visit_fields):
+        def prepared_draft(**visit_fields):
+            # Model the required post-preparation fields, not Marley's initial defaults.
             items = [NS(**row) for row in visit_fields["lines"]]
             for item, amount in zip(items, (500, 20)):
                 item.amount = item.net_amount = item.base_amount = item.base_net_amount = amount
                 item.net_rate = item.base_rate = item.base_net_rate = item.rate
                 item.stock_qty = item.qty
+                item.income_account = "Income - A"
+                item.cost_center = "Clinic - A"
             return NS(
                 doctype="Sales Invoice", docstatus=0, name=None, is_new=lambda: True, update_stock=0,
                 company="A", patient="PAT-A", customer="CUST-A", posting_date="2026-12-22",
+                debit_to="Debtors - A", cost_center=None,
+                is_return=0, return_against=None, is_pos=0, apply_discount_on="Grand Total",
+                discount_amount=0, additional_discount_percentage=0, taxes=[], advances=[], payments=[],
                 selling_price_list="Retail", currency="THB", price_list_currency="THB",
                 conversion_rate=1, plc_conversion_rate=1, items=items,
                 total=520, net_total=520, grand_total=520, base_grand_total=520,
                 base_total=520, base_net_total=520,
             )
 
-        cashier.map_cashier_invoice.side_effect = native_draft
+        cashier.map_cashier_invoice.side_effect = prepared_draft
         assert api.preview(cashier, body, "csrf") == {
             "state": "ready", "basis": "native_mapping", **body,
             "currency": "THB", "grand_total": "520.00",
@@ -138,11 +144,30 @@ def test_published_visit_supports_private_mapping_and_complete_public_preview(
         assert cashier_estimate.review_invoice_rows(cashier, handoff) == (
             (("500.00", "500.00"), ("10.00", "20.00")), "520.00",
         )
+        scope = guard.review_scope(
+            gateway=cashier, actor="cashier@example.test", site=cashier.site,
+            company="A", request=NS(), transaction=object(),
+        )
+        pair = cashier_estimate._mapped_issue_pair(cashier, handoff, scope=scope)
+        assert pair is not None
+        evidence, draft = pair
+        assert evidence.scope is scope and evidence.grand_total == 520
+        assert evidence.debit_to == "Debtors - A" and evidence.cost_center is None
+        assert draft.is_new() and not draft.name and draft.update_stock == 0
+        assert [(line.reference_type, line.reference, line.qty, line.amount, line.stock_uom)
+                for line in evidence.invoice_lines] == [
+            ("Patient Appointment", "APT-A", 1, 500, "Unit"),
+            ("Medication Request", "MR-A", 2, 20, "Nos"),
+        ]
+        with guard.posting_context(operation="issue", evidence=evidence, **vars(scope)) as context:
+            context.allow_invoice(draft, **vars(scope))
+            assert draft.is_new() and draft.docstatus == 0 and db.transaction_writes == 0
         db.update(("Medication Request", "MR-A"), "modified", "2026-12-22 09:00:00")
+        assert cashier_estimate.mapped_evidence(cashier, handoff, scope=scope) is None
         assert api.estimate(cashier, body, "csrf") == {"state": "unavailable"}
         assert api.preview(cashier, body, "csrf") == {"state": "unavailable"}
         assert cashier_estimate.review_invoice_rows(cashier, handoff) is None
         cashier.new_cashier_estimate.assert_called_once()
-        assert cashier.map_cashier_invoice.call_count == 2
+        assert cashier.map_cashier_invoice.call_count == 3
     finally:
         connection.close()

@@ -104,6 +104,37 @@ class CashierIssueAdmissionTests(unittest.TestCase):
         self.calls.append("insert")
         doc["__islocal"] = False
 
+    def mixed_evidence(self):
+        consultation, service = self.evidence.invoice_lines
+        return replace(
+            self.evidence, currency="THB", invoice_lines=(
+                replace(consultation, stock_uom="Unit"),
+                replace(service, item_code="MED", reference_type="Medication Request",
+                        reference="MR-1", stock_uom="Nos"),
+            ),
+        )
+
+    def test_mixed_evidence_cannot_enter_service_only_issue_admission(self):
+        self.evidence = self.mixed_evidence()
+        with self.posting():
+            with self.assertRaises(guard.PostingDenied):
+                with self.admit():
+                    self.fail("mixed evidence must not reach a native write")
+        self.assertEqual(self.calls, [])
+        self.connection.cursor.assert_not_called()
+        self.lock.assert_not_called()
+
+    def test_replacing_mixed_evidence_cannot_unlock_service_admission(self):
+        service_only = self.evidence
+        self.evidence = self.mixed_evidence()
+        with self.posting() as context:
+            self.evidence = context.evidence = service_only
+            with self.assertRaises(guard.PostingDenied), self.admit():
+                self.fail("a mixed operation cannot become service-only")
+        self.assertEqual(self.calls, [])
+        self.connection.cursor.assert_not_called()
+        self.lock.assert_not_called()
+
     def test_locks_before_fresh_review_and_preparation_then_allows_both_writes(self):
         with self.posting(), self.admit() as doc:
             self.assertIs(doc, self.doc)
@@ -326,6 +357,13 @@ class MappedIssueAdmissionTests(InvoiceMappingFixture, unittest.TestCase):
             handoff_fingerprint=self.handoff.payload_fingerprint, encounter="ENC",
             lab_children={"SR": "LAB"},
         )
+
+    def test_service_evidence_cannot_admit_handoff_containing_medication(self):
+        self.handoff.rows += (row(kind="medication", source_ref="MR-1"),)
+        with self.posting(), self.assertRaises(guard.PostingDenied), self.admit():
+            self.fail("service-only admission must reject the mixed handoff")
+        self.assertEqual(self.calls, [])
+        self.gateway.map_cashier_invoice.assert_not_called()
 
     def test_maps_once_after_locks_and_yields_exact_native_document(self):
         with self.posting(), self.assertRaisesRegex(guard.PostingDenied, "must complete native insert and submit"):
