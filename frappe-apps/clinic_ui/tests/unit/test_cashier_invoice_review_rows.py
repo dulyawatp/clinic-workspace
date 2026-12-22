@@ -290,6 +290,13 @@ class MixedInvoiceReviewRowsTests(MixedInvoiceMappingFixture, TestCase):
         self.gateway.map_cashier_invoice.assert_called_once()
         self.gateway.new_cashier_estimate.assert_not_called()
 
+    def test_native_selling_rate_for_nonbillable_medication_blocks_preview_without_mutation(self):
+        self.handoff.rows[2].state = "no_charge"
+        draft = self.draft()
+        self.gateway.map_cashier_invoice.side_effect = lambda **_: draft
+        self.assertIsNone(self.review())
+        self.assertEqual((draft.items[2].rate, draft.items[2].amount, draft.grand_total), (10, 20, 540))
+
     def test_explicit_free_review_requires_exact_native_zero_line_and_full_total(self):
         self.handoff.rows[2].state = "no_charge"
         draft = self.draft()

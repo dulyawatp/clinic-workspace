@@ -29,6 +29,9 @@ For a medication, match the Doctor's `no_charge` snapshot with the current
 Medication Linked Item's exact integer `is_billable=0` and the same revision.
 Retain its reference, quantity and stock unit; verify a zero amount on the
 native free row. Omission is not a valid substitute for a zero-value row.
+The installed Marley mapper may select a selling rate even for a nonbillable
+linked item. Never rewrite that mapped row to force a free invoice. Keep
+the verified estimate separate and withhold a mismatched native preview.
 
 A positive invoice still requires full settlement before handover, including
 any free lines. A wholly free visit must not generate a zero Payment Entry.
