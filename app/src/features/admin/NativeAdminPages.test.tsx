@@ -19,6 +19,7 @@ import { AdminSystemPage } from "./AdminSystemPage";
 import { AdminUsersPage } from "./AdminUsersPage";
 
 const NOTE_TYPES_LIST = "/api/method/clinic_ui.api.clinical_master_forms.list_note_types";
+const CERTIFICATE_FORMATS_LIST = "/api/method/clinic_ui.api.certificate_formats.list_formats";
 
 beforeEach(() => {
   vi.stubEnv("VITE_CLINIC_NATIVE", "1");
@@ -36,12 +37,15 @@ function open(page: ReactElement, path: string, caps: CapabilityMap = {}, staffA
   server.use(http.get(NATIVE_BOOTSTRAP, () => nativeSession("ADM", caps, staffActions)));
   const route = path.split("?")[0];
   const warehouseRead = route === ROUTES.adminSettings;
-  const noteTypesRead = route === ROUTES.adminClinical;
+  const clinicalReads = route === ROUTES.adminClinical;
   if (warehouseRead) {
     server.use(http.get("/api/resource/Warehouse", () => HttpResponse.json({ data: [] })));
   }
-  if (noteTypesRead) {
-    server.use(http.post(NOTE_TYPES_LIST, () => new HttpResponse(null, { status: 403 })));
+  if (clinicalReads) {
+    server.use(
+      http.post(NOTE_TYPES_LIST, () => new HttpResponse(null, { status: 403 })),
+      http.post(CERTIFICATE_FORMATS_LIST, () => new HttpResponse(null, { status: 403 })),
+    );
   }
   const fetchSpy = vi.spyOn(globalThis, "fetch");
   renderWithFixtures(<RequireSession>{page}</RequireSession>, {
@@ -49,12 +53,12 @@ function open(page: ReactElement, path: string, caps: CapabilityMap = {}, staffA
     path,
   });
   return () => {
-    expect(
-      fetchSpy.mock.calls.map(([url, init]) => [String(url).split("?")[0], init?.method ?? "GET"]),
-    ).toEqual([
+    const [bootstrap, ...reads] = fetchSpy.mock.calls.map(([url, init]) =>
+      [String(url).split("?")[0], init?.method ?? "GET"]);
+    expect([bootstrap, ...reads.sort()]).toEqual([
       [NATIVE_BOOTSTRAP, "GET"],
       ...(warehouseRead ? [["/api/resource/Warehouse", "GET"]] : []),
-      ...(noteTypesRead ? [[NOTE_TYPES_LIST, "POST"]] : []),
+      ...(clinicalReads ? [[CERTIFICATE_FORMATS_LIST, "POST"], [NOTE_TYPES_LIST, "POST"]] : []),
     ]);
   };
 }

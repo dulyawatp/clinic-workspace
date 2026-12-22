@@ -90,15 +90,20 @@ it("CAS-01 reads only the first appointment queue page after bootstrap and never
   }
 });
 
-it("ADM-03 posts only the first note-type list page after bootstrap", async () => {
+it("ADM-03 posts only the first note-type and certificate format list pages after bootstrap", async () => {
   vi.stubEnv("VITE_CLINIC_NATIVE", "1");
   const list = "/api/method/clinic_ui.api.clinical_master_forms.list_note_types";
+  const certificates = "/api/method/clinic_ui.api.certificate_formats.list_formats";
   const noteType = "Progress Note";
   server.use(
     http.get(NATIVE_BOOTSTRAP, () => nativeSession("ADM", {})),
     http.post(list, async ({ request }) => {
       expect(await request.json()).toEqual({ page: 1 });
       return HttpResponse.json({ message: { items: [noteType], hasNext: false, canCreate: false } });
+    }),
+    http.post(certificates, async ({ request }) => {
+      expect(await request.json()).toEqual({ page: 1 });
+      return new HttpResponse(null, { status: 403 });
     }),
   );
   const fetchSpy = vi.spyOn(globalThis, "fetch");
@@ -108,11 +113,14 @@ it("ADM-03 posts only the first note-type list page after bootstrap", async () =
     const panel = await screen.findByTestId("clinical-note-types");
     expect(await within(panel).findByText(noteType)).toBeVisible();
     expect(within(panel).queryByTestId("note-type-create")).not.toBeInTheDocument();
-    expect(fetchSpy.mock.calls.map(([url, init]) => [String(url), init?.method ?? "GET"])).toEqual([
+    const [bootstrap, ...reads] = fetchSpy.mock.calls.map(([url, init]) =>
+      [String(url), init?.method ?? "GET"]);
+    expect([bootstrap, ...reads.sort()]).toEqual([
       [NATIVE_BOOTSTRAP, "GET"],
+      [certificates, "POST"],
       [list, "POST"],
     ]);
-    expect(posts.posts.map((url) => new URL(url).pathname)).toEqual([list]);
+    expect(posts.posts.map((url) => new URL(url).pathname).sort()).toEqual([certificates, list]);
   } finally {
     posts.stop();
   }

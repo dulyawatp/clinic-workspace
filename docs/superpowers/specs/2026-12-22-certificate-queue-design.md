@@ -6,6 +6,14 @@ Use Marley Clinical Note linked to the treating practitioner's Patient Encounter
 
 The doctor issues to the clinic, not an individual cashier. A named operator might be unavailable. Every eligible member of the clinic's cashier group should be able to pick up the issued PDF, before or after payment, and reprint it. No payment or stock change follows from printing.
 
+## Template catalogue
+
+Use a nonstandard Clinical Note Print Format rather than enabling a medical template in Selling or Buying. Clinic Admin supplies plain text; only exact regenerated layouts belong in the catalogue. The A4 editor uses synthetic data. Ordinary native previews must render a neutral placeholder, even when Frappe selects a real note for its background preview.
+
+Issuance is separate from creating a template. The server must verify the doctor, encounter, note type and approved format before supplying print-only values in document flags. Do not use either dynamic UAT letterhead for issuance. Test the actual native preview job before enabling workers.
+
+The PDF renderer needs Thai glyphs even for an English form. Bundle [Sarabun Regular](https://github.com/google/fonts/tree/main/ofl/sarabun) under `clinic_ui/core/fonts` with its SIL OFL 1.1 license. Font SHA-256: `226d4f368fbc0457990ddef2692679badfd2c1a4e89e5ac4d43c10ba7743b2f1`. Supply the font at render time, not in the saved format or through a remote request.
+
 ## Access and delivery
 
 - The certificate is distinct from general notes. Do not expose it to generic note editing or count it as completion of the clinical documentation. Clinical Note has no native submit/amend lifecycle.

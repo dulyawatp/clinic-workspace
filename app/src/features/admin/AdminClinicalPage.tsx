@@ -27,6 +27,7 @@ import {
   useOpsFormat,
 } from "../operations/ops-ui";
 import { AdminMasterWriteForm } from "./admin-write";
+import { CertificateFormats } from "./CertificateFormats";
 import { ClinicalMasterForms } from "./ClinicalMasterForms";
 import { ClinicalNoteTypes } from "./ClinicalNoteTypes";
 import { LabCatalogue, useLabCatalogueAccess } from "./LabCatalogue";
@@ -51,7 +52,8 @@ export function AdminClinicalPage() {
   return nativeTransportEnabled() ? (
     <NativeAdminPage surface="ADM-03" testId="admin-clinical" unavailableTitle="clinicalMasters.listsTitle" showUnavailable={!showCatalogue}>
       {showCatalogue && <LabCatalogue />}
-      {status === "authenticated" && <ClinicalNoteTypes key={authGeneration} />}
+      {status === "authenticated" && <ClinicalNoteTypes key={`note-types-${authGeneration}`} />}
+      {status === "authenticated" && <CertificateFormats key={`certificate-formats-${authGeneration}`} />}
       <ClinicalMasterForms />
       <AdminMasterWriteForm masterType="procedure_template" />
       <AdminMasterWriteForm masterType="practitioner" />
