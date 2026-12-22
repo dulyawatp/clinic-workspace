@@ -16,6 +16,9 @@ const supplierConfirmation = z.object({
 });
 // A legacy Supplier name that can't be represented here must not block other choices.
 const supplierChoices = z.array(named.nullable().catch(null)).transform((rows) => rows.filter((row) => row !== null));
+const assistedSupplier = named.extend({ supplier_name: text.nullish().catch(undefined) });
+const assistedSupplierChoices = z.array(assistedSupplier.nullable().catch(null))
+  .transform((rows) => rows.filter((row) => row !== null));
 const options = z.object({
   companies: z.array(named.extend({ currency: text })), suppliers: supplierChoices,
   suppliers_has_more: z.boolean().default(false),
@@ -69,9 +72,10 @@ export function readReceiptOptions(company: string, signal: AbortSignal) {
   return requestReceipt("options", { ...(company && { company }), supplier_limit: 25 }, options, signal);
 }
 
-export function searchReceiptSuppliers(query: string, exact: boolean, signal: AbortSignal) {
-  return requestReceipt("search_suppliers", { query, exact },
-    z.object({ suppliers: exact ? z.array(named) : supplierChoices, has_more: z.boolean().default(false) }), signal);
+export function searchReceiptSuppliers(query: string, exact: boolean, signal: AbortSignal, offset?: number):
+  Promise<{ suppliers: z.infer<typeof assistedSupplier>[]; has_more: boolean }> {
+  return requestReceipt("search_suppliers", { query, exact, ...(offset !== undefined && { offset }) },
+    z.object({ suppliers: exact ? z.array(named) : assistedSupplierChoices, has_more: z.boolean().default(false) }), signal);
 }
 
 export async function createReceiptSupplier(supplier_name: string, supplier_type: string, signal: AbortSignal) {

@@ -1,6 +1,7 @@
 """Select receipt Suppliers and create ordinary name-keyed ERPNext Suppliers."""
 
 from clinic_ui.core.text import is_wire_safe_text
+from clinic_ui.endpoints import purchase_receipt_browse
 from clinic_ui.endpoints import purchase_receipts as receipts
 from clinic_ui.runtime import purchase_receipts as native
 
@@ -67,14 +68,55 @@ def _unavailable(gateway):
     raise RuntimeError("Receipt Supplier service unavailable")
 
 
+def _paged_suppliers(frappe, query, offset):
+    filters = [[field, "=", value] for field, value in receipts.SUPPLIER_FILTERS.items()]
+    allowed = set(_receipt_supplier_allowlist(frappe))
+    if allowed:
+        filters.append(["name", "in", list(allowed)])
+    search = query.casefold()
+    suppliers = []
+    start = 0
+    while True:
+        try:
+            rows = frappe.get_list(
+                SUPPLIER, filters=filters, fields=["name"], order_by="name asc",
+                limit_start=start, limit_page_length=MAX_PAGE_SIZE + 1,
+            )
+        except frappe.PermissionError:
+            return [], False
+        cache = {}
+        for row in rows:
+            name = row["name"]
+            if allowed and name not in allowed:
+                continue
+            title = purchase_receipt_browse._supplier_name(frappe, name, cache)
+            if not name.casefold().startswith(search) and search not in (title or "").casefold():
+                continue
+            if offset:
+                offset -= 1
+                continue
+            if len(suppliers) == MAX_PAGE_SIZE:
+                return suppliers, True
+            suppliers.append({"name": name, "supplier_name": title} if title is not None else {"name": name})
+        if len(rows) < MAX_PAGE_SIZE + 1:
+            return suppliers, False
+        start += len(rows)
+
+
 def search_suppliers(gateway, payload, csrf_token):
     frappe = receipts._authorize(gateway, csrf_token)
     query = payload.get("query")
     exact = payload.get("exact", False)
-    if set(payload) - {"query", "exact"} or not is_wire_safe_text(query, MAX_TEXT) or type(exact) is not bool:
+    offset = payload.get("offset")
+    if (set(payload) - {"query", "exact", "offset"} or not is_wire_safe_text(query, MAX_TEXT)
+            or type(exact) is not bool or ("offset" in payload and (
+                exact or type(offset) is not int or offset < 0 or offset % MAX_PAGE_SIZE))):
         receipts._invalid(frappe)
     try:
-        suppliers, has_more = bounded_suppliers(frappe, MAX_PAGE_SIZE, query, exact=exact)
+        if offset is None:
+            suppliers, has_more = bounded_suppliers(frappe, MAX_PAGE_SIZE, query, exact=exact)
+        else:
+            suppliers, has_more = _paged_suppliers(frappe, query, offset)
     except Exception:
         pass
     else:

@@ -77,6 +77,7 @@ class ReceiptSupplierTest(unittest.TestCase):
         self.native = Mock()
         self.saved = None
         self.saved_choices = [Row(name="Saved Supplier")]
+        self.linked_docs = {}
         self.hidden_supplier_names = set()
         self.visible = True
         self.group_visible = True
@@ -109,13 +110,17 @@ class ReceiptSupplierTest(unittest.TestCase):
                     return actual == value
 
                 rows = self.saved_choices + ([self.saved] if self.saved and self.visible else [])
+                start = kwargs.get("limit_start", 0)
+                length = kwargs.get("limit_page_length", kwargs.get("limit"))
                 return [
                     Row(name=row.name) for row in sorted(rows, key=lambda row: row.name)
                     if row.name not in self.hidden_supplier_names
                     and all(matches(row, *condition) for condition in filters)
-                ][:kwargs["limit"]]
+                ][start:start + length]
             if not filters or "name" not in filters:
                 return self.saved_choices
+            if filters["name"] in self.linked_docs:
+                return [Row(name=filters["name"])]
             if self.saved and self.visible and all(self.saved.get(key) == value for key, value in filters.items()):
                 return [Row(name=self.saved.name)]
             return []
@@ -129,6 +134,8 @@ class ReceiptSupplierTest(unittest.TestCase):
 
     def get_doc(self, doctype, name):
         self.assertEqual(doctype, "Supplier")
+        if name in self.linked_docs:
+            return self.linked_docs[name]
         if not self.saved or self.saved.name != name:
             raise Missing("private missing record message")
         return self.saved
@@ -217,6 +224,63 @@ class ReceiptSupplierTest(unittest.TestCase):
         self.assertEqual(self.search({"query": "supply 30", "exact": True}), {"suppliers": [], "has_more": False})
         self.native.insert.assert_not_called()
 
+    def test_paged_search_counts_only_selectable_ids_and_readable_projected_titles(self):
+        def add(name, title, *, permlevel=0, masked=False, **fields):
+            data = Row(name=name, supplier_name=title)
+            doc = Mock()
+            doc.get.side_effect = data.get
+            doc.get_permlevel_access.return_value = [0]
+            doc.meta.get_field.return_value = Row(permlevel=permlevel)
+            doc.meta.get_masked_fields.return_value = [Row(fieldname="supplier_name")] if masked else []
+            self.saved_choices.append(Row(name=name, **fields))
+            self.linked_docs[name] = doc
+
+        self.saved_choices = []
+        for i in range(60):
+            add(f"SUP-{i:02}", "Other" if i % 2 else "Straße %_\\ Medical")
+        add("SUP-HIDDEN", "Straße %_\\ Medical", masked=True)
+        add("SUP-LEVEL", "Straße %_\\ Medical", permlevel=1)
+        add("SUP-SELECT", "Straße %_\\ Medical")
+        add("SUP-STALE", "Straße %_\\ Medical")
+        add("SUP-USER", "Straße %_\\ Medical")
+        add("SUP-DISABLED", "Straße %_\\ Medical", disabled=1)
+        add("SUP-INTERNAL", "Straße %_\\ Medical", is_internal_supplier=1)
+        add("SUP-NOT-LISTED", "Straße %_\\ Medical")
+        self.hidden_supplier_names.add("SUP-NOT-LISTED")
+        allowed = [row.name for row in self.saved_choices if row.name != "SUP-STALE"] + ["sup-stale"]
+        self.frappe.permissions.get_user_permissions.return_value = {"Supplier": allowed}
+        self.frappe.permissions.get_allowed_docs_for_doctype.return_value = allowed
+        self.frappe.has_permission.side_effect = (
+            lambda dt, ptype, doc=None, **kw: doc is None or doc.get("name") != "SUP-SELECT"
+        )
+        self.frappe.permissions.has_user_permission.side_effect = (
+            lambda doc, **kw: doc.get("name") != "SUP-USER"
+        )
+        for query in ("STRASSE", "%", "_", "\\"):
+            with self.subTest(query=query):
+                first = self.search({"query": query, "offset": 0})
+                self.assertEqual([row["name"] for row in first["suppliers"]], [
+                    f"SUP-{i:02}" for i in range(0, 50, 2)
+                ])
+                self.assertTrue(first["has_more"])
+                self.assertEqual(self.search({"query": query, "offset": 25}), {
+                    "suppliers": [{"name": f"SUP-{i:02}", "supplier_name": "Straße %_\\ Medical"}
+                                  for i in range(50, 60, 2)],
+                    "has_more": False,
+                })
+        self.assertEqual(self.search({"query": "sup-select", "offset": 0}), {
+            "suppliers": [{"name": "SUP-SELECT"}], "has_more": False,
+        })
+
+    def test_paged_search_treats_id_wildcards_as_literal_prefix(self):
+        self.saved_choices = [Row(name=name) for name in ("A%_\\", "A%_\\ More", "Another")]
+        self.assertEqual(self.search({"query": "a%_\\", "offset": 0}), {
+            "suppliers": [{"name": "A%_\\"}, {"name": "A%_\\ More"}], "has_more": False,
+        })
+        self.assertEqual(self.search({"query": "More", "offset": 0}), {
+            "suppliers": [], "has_more": False,
+        })
+
     def test_bounded_supplier_allowlist_requires_exact_python_membership_after_sql_in(self):
         visible = [f"Supply {i:02}" for i in range(25)]
         self.saved_choices = [Row(name=name) for name in (*visible, "Supply 99")]
@@ -251,7 +315,10 @@ class ReceiptSupplierTest(unittest.TestCase):
             self.search({"query": "Supply"})
         self.frappe.has_permission.side_effect = None
         for payload in ({}, {"query": " "}, {"query": "Med\u200d"}, {"query": "S", "exact": 1},
-                        {"query": "S", "limit": 26}):
+                        {"query": "S", "limit": 26}, {"query": "S", "offset": False},
+                        {"query": "S", "offset": -25}, {"query": "S", "offset": 1},
+                        {"query": "S", "offset": "25"}, {"query": "S", "offset": None},
+                        {"query": "S", "offset": 0, "exact": True}):
             with self.subTest(payload=payload), self.assertRaises(Invalid):
                 self.search(payload)
         self.frappe.get_list.assert_not_called()

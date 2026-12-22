@@ -146,7 +146,7 @@ function ReceiptList({ input, setInput, selection, setSelection, origin, remembe
               onChange={(event) => setInput({ ...input, query: event.target.value })} />
           </label>
           <label className="pc-field">
-            <span className="pc-field__label">{t("receiptDraft.supplier")}</span>
+            <span className="pc-field__label">{t("receiptSupplier.nameOrId")}</span>
             <input type="text" value={input.supplier} maxLength={140}
               onChange={(event) => setInput({ ...input, supplier: event.target.value })} />
           </label>

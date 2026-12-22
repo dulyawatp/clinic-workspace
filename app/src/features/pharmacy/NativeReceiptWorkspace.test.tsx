@@ -159,7 +159,7 @@ it("opens_and_returns_without_writing", async () => {
   const user = userEvent.setup();
   await user.click(await screen.findByRole("button", { name: "Posted" }));
   await user.type(screen.getByRole("searchbox"), "gauze");
-  await user.type(screen.getByRole("textbox", { name: "Supplier" }), "Clinic");
+  await user.type(screen.getByRole("textbox", { name: "Supplier name or ID" }), "Clinic");
   await user.click(screen.getByRole("button", { name: "Search" }));
   await user.click(await screen.findByRole("button", { name: "Next" }));
   const row = await screen.findByRole("link", { name: rowName(postedName) });
@@ -170,7 +170,7 @@ it("opens_and_returns_without_writing", async () => {
   await user.click(screen.getByRole("link", { name: "Back to receipts" }));
   expect(await screen.findByRole("link", { name: rowName(postedName) })).toHaveFocus();
   expect(screen.getByRole("searchbox")).toHaveValue("gauze");
-  expect(screen.getByRole("textbox", { name: "Supplier" })).toHaveValue("Clinic");
+  expect(screen.getByRole("textbox", { name: "Supplier name or ID" })).toHaveValue("Clinic");
   expect(screen.getByRole("button", { name: "Posted" })).toHaveAttribute("aria-pressed", "true");
   expect(screen.getByRole("button", { name: "Previous" })).toBeEnabled();
   await user.click(screen.getByRole("link", { name: rowName(postedName) }));
@@ -197,7 +197,7 @@ it("finds the exact delivery among duplicate-looking results by item and supplie
   const user = userEvent.setup();
   await screen.findByText("No receipts in this view yet.");
   await user.type(screen.getByRole("searchbox"), " sterile ");
-  await user.type(screen.getByRole("textbox", { name: "Supplier" }), " North ");
+  await user.type(screen.getByRole("textbox", { name: "Supplier name or ID" }), " North ");
   await user.click(screen.getByRole("button", { name: "Search" }));
   const results = await screen.findAllByRole("link", { name: /^Clinic Supply North PR-FICTIONAL/ });
   expect(searches.at(-1)).toEqual({ status: "all", query: "sterile", supplier: "North", offset: 0 });
@@ -220,7 +220,7 @@ it("keeps supplier-only empty windows navigable without claiming no final matche
   open();
   const user = userEvent.setup();
   await screen.findByText("No receipts in this view yet.");
-  await user.type(screen.getByRole("textbox", { name: "Supplier" }), "North");
+  await user.type(screen.getByRole("textbox", { name: "Supplier name or ID" }), "North");
   await user.click(screen.getByRole("button", { name: "Search" }));
   expect(await screen.findByText("No matches on this page.")).toBeVisible();
   expect(screen.getByRole("button", { name: "Next" })).toBeEnabled();

@@ -1255,20 +1255,31 @@ it("preserves the durable guard and never accepts a response after the request e
   expect(Object.keys(localStorage).some((name) => name.startsWith("clinic.receipt.draft."))).toBe(true);
 });
 
-it("retains a long-tail supplier for recovery after later searches, with exact-only wildcard handling", async () => {
+it("pages supplier namesakes, sends literal terms, and uses the selected ID for recovery and writes", async () => {
   const searches: unknown[] = [];
   const recovery: unknown[] = [];
+  const writes = vi.fn();
   server.use(
     http.post(`${method}options`, () => reply({ ...options, can_record_delivery: true, suppliers_has_more: true })),
     http.post(`${method}search_suppliers`, async ({ request }) => {
-      const body = await request.json();
+      const body = await request.json() as { query: string; offset?: number };
       searches.push(body);
-      if (searches.length === 1) return reply({ suppliers: [{ name: "Long-tail Supply" }], has_more: true });
-      return reply({ suppliers: [{ name: "Similar Supplier" }], has_more: false });
+      if (body.query !== "Long-tail") return reply({ suppliers: [], has_more: false });
+      return body.offset === 25 ? reply({ suppliers: [
+        { name: "SUP-025", supplier_name: "Long-tail Supply" },
+        { name: "SUP-026", supplier_name: "Long-tail Supply" },
+      ], has_more: false }) : reply({
+        suppliers: [{ name: "SUP-001", supplier_name: "Long-tail Supply" }], has_more: true,
+      });
     }),
     http.post(`${method}delivery_status`, async ({ request }) => {
-      recovery.push(await request.json());
-      return reply(null);
+      const body = await request.json() as { name?: string };
+      recovery.push(body);
+      return reply(body.name ? { ...review, supplier: "SUP-026" } : null);
+    }),
+    http.post(`${method}save_delivery_draft`, async ({ request }) => {
+      writes(await request.json());
+      return reply({ ...review, supplier: "SUP-026" });
     }),
   );
   open();
@@ -1283,37 +1294,50 @@ it("retains a long-tail supplier for recovery after later searches, with exact-o
   expect(within(details).getByRole("button", { name: "Check delivery reference" }).parentElement)
     .toContainElement(within(details).getByLabelText("Supplier’s delivery reference"));
   await user.click(lookup);
-  const search = within(details).getByRole("searchbox", { name: "Supplier ID" });
+  const search = within(details).getByRole("searchbox", { name: "Supplier name or ID" });
   expect(search).toHaveFocus();
   fireEvent.change(search, { target: { value: "Long-tail" } });
   await user.click(screen.getByRole("button", { name: "Search suppliers" }));
-  await screen.findByText(/More suppliers match/);
-  expect(screen.getByRole("combobox", { name: "Supplier" })).toHaveValue("Supply Co");
-  await user.click(await screen.findByRole("button", { name: "Long-tail Supply" }));
-  expect(supplier).toHaveValue("Long-tail Supply");
+  await screen.findByRole("button", { name: "Long-tail Supply — SUP-001" });
+  await user.click(screen.getByTestId("supplier-search-next"));
+  await screen.findByRole("button", { name: "Long-tail Supply — SUP-025" });
+  expect(search).toHaveValue("Long-tail");
+  expect(supplier).toHaveValue("Supply Co");
+  expect(writes).not.toHaveBeenCalled();
+  await user.click(screen.getByTestId("supplier-search-prev"));
+  await screen.findByRole("button", { name: "Long-tail Supply — SUP-001" });
+  await user.click(screen.getByTestId("supplier-search-next"));
+  await user.click(await screen.findByRole("button", { name: "Long-tail Supply — SUP-026" }));
+  expect(supplier).toHaveValue("SUP-026");
   expect(supplier).toHaveFocus();
-  expect(screen.queryByRole("searchbox", { name: "Supplier ID" })).not.toBeInTheDocument();
+  expect(screen.queryByRole("searchbox", { name: "Supplier name or ID" })).not.toBeInTheDocument();
   expect(screen.getAllByRole("spinbutton", { name: "Received quantity (Box)" }).map((field) => (field as HTMLInputElement).value))
     .toEqual(["5", "10"]);
   expect(screen.getAllByRole("spinbutton", { name: /Unit purchase cost/ }).map((field) => (field as HTMLInputElement).value))
     .toEqual(["2", "3"]);
   await user.click(lookup);
-  fireEvent.change(screen.getByRole("searchbox", { name: "Supplier ID" }), { target: { value: "Native_%\\Supply" } });
+  fireEvent.change(screen.getByRole("searchbox", { name: "Supplier name or ID" }), { target: { value: "Native_%\\Supply" } });
   await user.click(screen.getByRole("button", { name: "Search suppliers" }));
-  await screen.findByText(/No available suppliers match/);
-  expect(screen.queryByRole("button", { name: "Similar Supplier" })).not.toBeInTheDocument();
+  await screen.findByText("No suppliers match that search.");
   expect(screen.getByLabelText("Supplier’s delivery reference")).toHaveValue("DN-7");
-  expect(screen.getByRole("combobox", { name: "Supplier" })).toHaveValue("Long-tail Supply");
+  expect(screen.getByRole("combobox", { name: "Supplier" })).toHaveValue("SUP-026");
+  await user.click(screen.getByRole("button", { name: "Close supplier lookup" }));
   await user.click(screen.getByRole("button", { name: "Check delivery reference" }));
   await screen.findByText(/No receipt was found/);
   expect(searches).toEqual([
-    { query: "Long-tail", exact: false },
-    { query: "Native_%\\Supply", exact: true },
+    { query: "Long-tail", exact: false, offset: 0 },
+    { query: "Long-tail", exact: false, offset: 25 },
+    { query: "Long-tail", exact: false, offset: 0 },
+    { query: "Long-tail", exact: false, offset: 25 },
+    { query: "Native_%\\Supply", exact: false, offset: 0 },
   ]);
-  expect(recovery).toEqual([{ ...key, supplier: "Long-tail Supply" }]);
+  expect(recovery).toEqual([{ ...key, supplier: "SUP-026" }]);
+  await user.click(screen.getByRole("button", { name: "Record delivery" }));
+  await screen.findByRole("heading", { name: "Receipt PR-7" });
+  expect(writes).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ ...key, supplier: "SUP-026" }));
 });
 
-it.each([undefined, false])("does not offer or call supplier lookup when has_more is %s", async (suppliers_has_more) => {
+it.each([undefined, false])("offers supplier lookup without calling it automatically when has_more is %s", async (suppliers_has_more) => {
   const search = vi.fn();
   server.use(
     http.post(`${method}options`, () => reply({ ...options, can_record_delivery: true, suppliers_has_more })),
@@ -1321,19 +1345,22 @@ it.each([undefined, false])("does not offer or call supplier lookup when has_mor
   );
   open();
   await header();
-  expect(screen.queryByRole("button", { name: "Find supplier" })).not.toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Find supplier" })).toBeVisible();
   expect(search).not.toHaveBeenCalled();
 });
 
-it("ignores superseded supplier results without changing selected supplier", async () => {
+it("ignores a superseded supplier page and resets the offset for a changed term", async () => {
   let release = () => {};
   const older = new Promise<void>((resolve) => { release = resolve; });
+  const searches: unknown[] = [];
   const search = vi.fn(async ({ request }: { request: Request }) => {
-    const body = await request.json() as { query: string };
-    if (body.query === "Old") {
+    const body = await request.json() as { query: string; offset?: number };
+    searches.push(body);
+    if (body.query === "Old" && body.offset === 25) {
       await older;
-      return reply({ suppliers: [{ name: "Old Supplier" }] });
+      return reply({ suppliers: [{ name: "Old Supplier", supplier_name: "Older page" }] });
     }
+    if (body.query === "Old") return reply({ suppliers: [{ name: "Old first page" }], has_more: true });
     return reply({ suppliers: [{ name: "New Supplier" }] });
   });
   server.use(
@@ -1344,15 +1371,23 @@ it("ignores superseded supplier results without changing selected supplier", asy
   await header();
   const user = userEvent.setup();
   await user.click(screen.getByRole("button", { name: "Find supplier" }));
-  const input = screen.getByRole("searchbox", { name: "Supplier ID" });
+  const input = screen.getByRole("searchbox", { name: "Supplier name or ID" });
   fireEvent.change(input, { target: { value: "Old" } });
   await user.click(screen.getByRole("button", { name: "Search suppliers" }));
-  await waitFor(() => expect(search).toHaveBeenCalledTimes(1));
+  await screen.findByRole("button", { name: "Old first page" });
+  await user.click(screen.getByTestId("supplier-search-next"));
+  await waitFor(() => expect(search).toHaveBeenCalledTimes(2));
   fireEvent.change(input, { target: { value: "New" } });
   await user.click(screen.getByRole("button", { name: "Search suppliers" }));
   await screen.findByRole("button", { name: "New Supplier" });
   await act(async () => { release(); await older; });
-  expect(screen.queryByRole("button", { name: "Old Supplier" })).not.toBeInTheDocument();
+  expect(searches).toEqual([
+    { query: "Old", exact: false, offset: 0 },
+    { query: "Old", exact: false, offset: 25 },
+    { query: "New", exact: false, offset: 0 },
+  ]);
+  expect(screen.queryByRole("button", { name: "Older page — Old Supplier" })).not.toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "New Supplier" })).toBeVisible();
   expect(screen.getByRole("combobox", { name: "Supplier" })).toHaveValue("Supply Co");
   await user.click(screen.getByRole("button", { name: "Close supplier lookup" }));
   expect(screen.getByRole("combobox", { name: "Supplier" })).toHaveFocus();

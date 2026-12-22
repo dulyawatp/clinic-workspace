@@ -783,8 +783,8 @@ function DeliveryEditor({ options, actor, current, receiptName, stale }: Admissi
     <fieldset disabled={stale} style={{ border: 0, margin: 0, minWidth: 0, padding: 0 }}>
       <NativeDeliveryEntry id={entryId} value={header} onChange={changeHeader} locked={frozen}
        suppliers={supplierNames.map((name) => ({ id: name, label: name }))}
-       supplierLookup={!stale && options.suppliers_has_more && !frozen &&
-         <DeliverySupplierSearch supplierId={`${entryId}-supplier-input`} current={current} disabled={busy} onChoose={(name) => {
+       supplierLookup={!stale && !frozen &&
+         <DeliverySupplierSearch key={header.company} supplierId={`${entryId}-supplier-input`} current={current} disabled={busy} onChoose={(name) => {
            if (!canChange()) return false;
            setRetainedSuppliers((prior) => prior.includes(name) ? prior : [...prior, name]);
            changeHeader({ ...header, supplier: name });
@@ -864,6 +864,8 @@ function DeliveryEditor({ options, actor, current, receiptName, stale }: Admissi
   </>;
 }
 
+const SUPPLIER_PAGE_SIZE = 25;
+
 function DeliverySupplierSearch({ supplierId, current, disabled, onChoose }: {
   supplierId: string; current: () => boolean; disabled: boolean; onChoose: (name: string) => boolean;
 }) {
@@ -872,11 +874,12 @@ function DeliverySupplierSearch({ supplierId, current, disabled, onChoose }: {
   const id = useId();
   const [open, setOpen] = useState(false);
   const [input, setInput] = useState("");
-  const [results, setResults] = useState<Awaited<ReturnType<typeof searchReceiptSuppliers>> | "loading" | "failed">();
+  const [page, setPage] = useState<{ results: Awaited<ReturnType<typeof searchReceiptSuppliers>>; offset: number }>();
+  const [status, setStatus] = useState<"loading" | "failed">();
   const request = useRef<AbortController>();
   const searchField = useRef<HTMLInputElement>(null);
   const returnFocus = useRef(false);
-  useEffect(() => () => request.current?.abort(), []);
+  useLayoutEffect(() => () => request.current?.abort(), []);
   useLayoutEffect(() => {
     if (open) searchField.current?.focus();
     else if (returnFocus.current) {
@@ -890,26 +893,29 @@ function DeliverySupplierSearch({ supplierId, current, disabled, onChoose }: {
     returnFocus.current = true;
     setOpen(false);
     setInput("");
-    setResults(undefined);
+    setPage(undefined);
+    setStatus(undefined);
   }
 
-  async function search() {
+  async function search(offset?: number) {
     const query = input.trim();
     if (disabled || !validText(query) || !current()) return;
     request.current?.abort();
     const controller = new AbortController();
     request.current = controller;
     const active = () => request.current === controller && !controller.signal.aborted && current();
-    setResults("loading");
-    const exact = /[%_\\]/.test(query);
+    if (offset === undefined) setPage(undefined);
+    searchField.current?.focus();
+    setStatus("loading");
     try {
-      const found = await searchReceiptSuppliers(query, exact, controller.signal);
+      const found = await searchReceiptSuppliers(query, false, controller.signal, offset ?? 0);
       if (!active()) return;
-      const accepted = !exact || (!found.has_more && found.suppliers.length === 1 && found.suppliers[0]?.name === query);
-      setResults(accepted ? { ...found, suppliers: found.suppliers.filter(({ name }) => validText(name)) }
-        : { suppliers: [], has_more: false });
+      const suppliers = [...new Map(found.suppliers.filter(({ name }) => validText(name))
+        .map((supplier) => [supplier.name, supplier])).values()];
+      setPage({ results: { ...found, suppliers }, offset: offset ?? 0 });
+      setStatus(undefined);
     } catch {
-      if (active()) setResults("failed");
+      if (active()) setStatus("failed");
     }
   }
 
@@ -921,28 +927,37 @@ function DeliverySupplierSearch({ supplierId, current, disabled, onChoose }: {
     <form className="delivery-entry__search" role="search" aria-label={copy("find")}
       onSubmit={(event) => { event.preventDefault(); void search(); }}>
       <label className="pc-field">
-        <span className="pc-field__label">{copy("id")}</span>
+        <span className="pc-field__label">{copy("nameOrId")}</span>
         <input ref={searchField} type="search" maxLength={140} value={input} disabled={disabled}
-        onChange={(event) => {
-          request.current?.abort();
-          setInput(event.target.value);
-          setResults(undefined);
-        }} />
+          aria-describedby={`${id}-hint`} onChange={(event) => {
+            request.current?.abort();
+            setInput(event.target.value);
+            setPage(undefined);
+            setStatus(undefined);
+          }} />
       </label>
-      <Button type="submit" disabled={disabled || !validText(input.trim())}>{copy("search")}</Button>
-      <p className="pc-note delivery-entry__search-hint">{copy("searchHint")}</p>
+      <Button type="submit" disabled={disabled || status === "loading" || !validText(input.trim())}>{copy("search")}</Button>
+      <p id={`${id}-hint`} className="pc-note delivery-entry__search-hint">{copy("searchHint")}</p>
     </form>
-    {results === "loading" ? <p role="status">{copy("working")}</p> :
-      results === "failed" ? <p role="alert">{copy("searchFailed")}</p> : results && <>
-        {results.suppliers.length > 0 ? <ul aria-label={copy("matches")}>
-          {[...new Set(results.suppliers.map(({ name }) => name))].map((name) => <li key={name}>
-            <Button disabled={disabled} onClick={() => { if (!disabled && current() && onChoose(name)) close(); }}>
-              <bdi>{name}</bdi>
-            </Button>
-          </li>)}
-        </ul> : <p role="status">{copy("noMatches")}</p>}
-        {results.has_more && <p role="status">{copy("narrow")}</p>}
-      </>}
+    {status === "loading" && <p role="status" className="pc-note">{copy("working")}</p>}
+    {status === "failed" && <p role="alert" className="pc-note">{copy("searchFailed")}</p>}
+    {page && <>
+      {page.results.suppliers.length > 0 ? <ul aria-label={copy("matches")}>
+        {page.results.suppliers.map(({ name, supplier_name }: { name: string; supplier_name?: string | null }) => <li key={name}>
+          <Button disabled={disabled || status === "loading"} onClick={() => { if (current() && onChoose(name)) close(); }}>
+            <span>{supplier_name?.trim() && supplier_name.trim() !== name && <><bdi>{supplier_name.trim()}</bdi>{" — "}</>}
+              <bdi>{name}</bdi></span>
+          </Button>
+        </li>)}
+      </ul> : status !== "loading" && <p role="status" className="pc-note">{copy("noMatches")}</p>}
+      {(page.offset > 0 || page.results.has_more) && <div className="pc-row">
+        <Button data-testid="supplier-search-prev" disabled={disabled || status === "loading" || page.offset === 0}
+          onClick={() => { void search(page.offset - SUPPLIER_PAGE_SIZE); }}>{copy("previousPage")}</Button>
+        <span role="status" className="pc-note">{t("receiptSupplier.page", { page: page.offset / SUPPLIER_PAGE_SIZE + 1 })}</span>
+        <Button data-testid="supplier-search-next" disabled={disabled || status === "loading" || !page.results.has_more}
+          onClick={() => { void search(page.offset + SUPPLIER_PAGE_SIZE); }}>{copy("nextPage")}</Button>
+      </div>}
+    </>}
     <Button variant="ghost" disabled={disabled} onClick={close}>{copy("closeLookup")}</Button>
     </>}
     </div>

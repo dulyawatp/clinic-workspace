@@ -177,6 +177,32 @@ def _search_text(frappe, value):
     return stripped
 
 
+def _matching_rows(frappe, statuses, candidates, search, supplier, cache):
+    for candidate in candidates:
+        doc = _read_doc(frappe, candidate["name"], statuses)
+        if doc is None:
+            continue
+        summary, visible, access = _headers(frappe, doc, cache)
+        if not _supplier_matches(summary, supplier):
+            continue
+        items = _items(frappe, doc, visible, access, cache)
+        if search:
+            snippets, matches = [], []
+            for item in items:
+                if len(snippets) < ITEM_SNIPPET_SIZE:
+                    snippets.append(item)
+                if _item_matches(item, search):
+                    matches.append(item)
+                    if len(matches) == ITEM_SNIPPET_SIZE:
+                        break
+            if not matches and not _matches_text(search, (summary[field] for field in TEXT_FIELDS)):
+                continue
+            summary["items"] = matches or snippets
+        else:
+            summary["items"] = list(islice(items, ITEM_SNIPPET_SIZE))
+        yield summary, doc, visible, access
+
+
 def list_receipts(gateway, payload, csrf_token):
     frappe = native._authorize(gateway, csrf_token)
     status, query, offset = payload.get("status"), payload.get("query"), payload.get("offset")
@@ -201,34 +227,27 @@ def list_receipts(gateway, payload, csrf_token):
                 rows.append(summary)
             return {"rows": rows, "next_offset": None}
 
-    # One query-independent window: hidden text cannot influence continuation.
-    candidates = _receipt_names(frappe, statuses, start=offset, length=PAGE_SIZE + 1)
+    # Only supplier-filtered requests count projected matches instead of native rows.
+    matched_paging = "supplier" in payload
+    start, skip = (0, offset) if matched_paging else (offset, 0)
     rows = []
-    for candidate in candidates[:PAGE_SIZE]:
-        doc = _read_doc(frappe, candidate["name"], statuses)
-        if doc is None:
-            continue
-        summary, visible, access = _headers(frappe, doc, cache)
-        if not _supplier_matches(summary, supplier):
-            continue
-        items = _items(frappe, doc, visible, access, cache)
-        if search:
-            snippets, matches = [], []
-            for item in items:
-                if len(snippets) < ITEM_SNIPPET_SIZE:
-                    snippets.append(item)
-                if _item_matches(item, search):
-                    matches.append(item)
-                    if len(matches) == ITEM_SNIPPET_SIZE:
-                        break
-            if not matches and not _matches_text(search, (summary[field] for field in TEXT_FIELDS)):
+    while True:
+        candidates = _receipt_names(frappe, statuses, start=start, length=PAGE_SIZE + 1)
+        window = candidates if matched_paging else candidates[:PAGE_SIZE]
+        for summary, doc, visible, access in _matching_rows(frappe, statuses, window, search, supplier, cache):
+            if skip:
+                skip -= 1
                 continue
-            summary["items"] = matches or snippets
-        else:
-            summary["items"] = list(islice(items, ITEM_SNIPPET_SIZE))
-        summary["warehouse"] = _warehouse(frappe, doc, visible, access)
-        rows.append(summary)
-    return {"rows": rows, "next_offset": offset + PAGE_SIZE if len(candidates) > PAGE_SIZE else None}
+            if len(rows) == PAGE_SIZE:
+                return {"rows": rows, "next_offset": offset + PAGE_SIZE}
+            summary["warehouse"] = _warehouse(frappe, doc, visible, access)
+            rows.append(summary)
+        if len(candidates) <= PAGE_SIZE:
+            return {"rows": rows, "next_offset": None}
+        if not matched_paging:
+            return {"rows": rows, "next_offset": offset + PAGE_SIZE}
+        start += len(candidates)
+        cache.clear()
 
 
 class _UnsupportedReview(Exception):

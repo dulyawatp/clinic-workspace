@@ -257,7 +257,7 @@ class PurchaseReceiptBrowseTest(unittest.TestCase):
                          ["PR-02", "PR-01"])
         for supplier in ("suP-a", "alpha", "%_"):
             with self.subTest(supplier=supplier):
-                page = self.list(query="dress", supplier=supplier, offset=25)
+                page = self.list(query="dress", supplier=supplier)
                 self.assertIsNone(page["next_offset"])
                 self.assertEqual([row["name"] for row in page["rows"]], ["PR-01"])
                 self.assertEqual(page["rows"][0].get("supplier_name"), "Alpha Medical %_")
@@ -273,27 +273,45 @@ class PurchaseReceiptBrowseTest(unittest.TestCase):
         for deny in (self.doc_denied, self.list_denied, self.user_denied):
             with self.subTest(deny=deny):
                 deny.add("SUP-A")
-                self.assertEqual(self.list(supplier="alpha"), {"rows": [], "next_offset": 25})
+                self.assertEqual(self.list(supplier="alpha"), {"rows": [], "next_offset": None})
                 identity_page = self.list(supplier="sup-a")
                 self.assertEqual([row["supplier"] for row in identity_page["rows"]], ["SUP-A"])
                 self.assertIn("supplier_name", identity_page["rows"][0])
                 self.assertIsNone(identity_page["rows"][0]["supplier_name"])
-                self.assertEqual(identity_page["next_offset"], 25)
+                self.assertIsNone(identity_page["next_offset"])
                 deny.clear()
         alpha.meta.get_masked_fields.return_value = [fixtures.Row(fieldname="supplier_name")]
-        self.assertEqual(self.list(supplier="alpha"), {"rows": [], "next_offset": 25})
+        self.assertEqual(self.list(supplier="alpha"), {"rows": [], "next_offset": None})
         self.assertEqual([row["name"] for row in self.list(supplier="sup-a")["rows"]], ["PR-01"])
         self.assertIsNone(self.detail("PR-01")["summary"]["supplier_name"])
         alpha.meta.get_masked_fields.return_value = []
         alpha.meta.get_field.return_value = fixtures.Row(permlevel=1)
-        self.assertEqual(self.list(supplier="alpha"), {"rows": [], "next_offset": 25})
+        self.assertEqual(self.list(supplier="alpha"), {"rows": [], "next_offset": None})
         self.assertIsNone(self.detail("PR-01")["summary"]["supplier_name"])
         alpha.meta.get_field.return_value = fixtures.Row(permlevel=0)
         first.meta.get_masked_fields.return_value = [fixtures.Row(fieldname="supplier")]
-        self.assertEqual(self.list(supplier="sup-a"), {"rows": [], "next_offset": 25})
-        self.assertEqual(self.list(supplier="alpha"), {"rows": [], "next_offset": 25})
+        self.assertEqual(self.list(supplier="sup-a"), {"rows": [], "next_offset": None})
+        self.assertEqual(self.list(supplier="alpha"), {"rows": [], "next_offset": None})
         self.assertIsNone(self.detail("PR-01")["summary"]["supplier_name"])
         self.assert_no_writes()
+
+    def test_supplier_page_offsets_count_only_projected_supplier_and_receipt_matches(self):
+        self.docs.clear()
+        self.add_link("Supplier", "SUP-A", supplier_name="Alpha %_")
+        hidden = self.add_link("Supplier", "SUP-HIDDEN", supplier_name="Alpha %_")
+        hidden.meta.get_masked_fields.return_value = [fixtures.Row(fieldname="supplier_name")]
+        for i in range(90):
+            self.add_receipt(
+                f"PR-{i:02}", supplier="SUP-A" if i % 3 != 1 else "SUP-HIDDEN",
+                supplier_delivery_note="Match" if i % 3 != 2 else "Other",
+            )
+        first = self.list(query="match", supplier="%_")
+        self.assertEqual([row["name"] for row in first["rows"]], [f"PR-{i:02}" for i in range(87, 12, -3)])
+        self.assertEqual(first["next_offset"], 25)
+        second = self.list(query="match", supplier="%_", offset=25)
+        self.assertEqual([row["name"] for row in second["rows"]], ["PR-12", "PR-09", "PR-06", "PR-03", "PR-00"])
+        self.assertIsNone(second["next_offset"])
+        self.assertEqual(self.list(query="match", supplier="%_", offset=50), {"rows": [], "next_offset": None})
 
     def test_hidden_line_does_not_change_search_or_continuation(self):
         self.docs.clear()

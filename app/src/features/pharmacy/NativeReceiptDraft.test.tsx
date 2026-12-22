@@ -237,7 +237,7 @@ it.each(["created", "existing"] as const)("selects only the exact %s supplier af
   expect(screen.getByLabelText("Purchase cost per Box (THB)")).toHaveValue(input.rate);
 });
 
-it("limits matching buttons without hiding choices in the existing selector", async () => {
+it("shows every local supplier match without hiding choices in the existing selector", async () => {
   const suppliers = Array.from({ length: 14 }, (_, number) => `Sample Supply ${number + 1}`);
   options({ supplierCreation: true, suppliers: () => suppliers });
   open();
@@ -245,17 +245,17 @@ it("limits matching buttons without hiding choices in the existing selector", as
   await user.click(await screen.findByRole("button", { name: "Add supplier" }));
   await user.type(screen.getByRole("textbox", { name: "Supplier name" }), "Sample Supply");
   const matches = within(screen.getByRole("list", { name: "Matching suppliers" }));
-  expect(matches.getAllByRole("button")).toHaveLength(8);
-  expect(screen.getByText(/type more.*narrow/i)).toBeVisible();
+  expect(matches.getAllByRole("button")).toHaveLength(14);
+  expect(matches.getByRole("button", { name: suppliers[13] })).toBeVisible();
   expect(within(screen.getByLabelText("Supplier", { exact: true })).getByRole("option", { name: suppliers[13] })).toBeInTheDocument();
 });
 
-it("finds and retains an authorized supplier beyond the initial window without create rights", async () => {
+it("pages supplier namesakes and saves only the explicitly selected ID without create rights", async () => {
   const lookup = vi.fn();
   const choices = vi.fn();
   const writes = vi.fn();
   const draft = vi.fn();
-  const name = "Remote  Supply 91";
+  const name = "SUP-026";
   options();
   server.use(
     http.post(`${method}options`, async ({ request }) => {
@@ -268,8 +268,14 @@ it("finds and retains an authorized supplier beyond the initial window without c
       });
     }),
     http.post(`${method}search_suppliers`, async ({ request }) => {
-      lookup(await request.json());
-      return reply({ suppliers: [{ name }], has_more: true });
+      const body = await request.json() as { offset?: number };
+      lookup(body);
+      return body.offset === 25 ? reply({ suppliers: [
+        { name: "SUP-025", supplier_name: "Remote Supply" },
+        { name, supplier_name: "Remote Supply" },
+      ], has_more: false }) : reply({
+        suppliers: [{ name: "SUP-001", supplier_name: "Remote Supply" }], has_more: true,
+      });
     }),
     http.post(`${method}create_supplier`, () => { writes(); return HttpResponse.error(); }),
     http.post(`${method}create_draft`, async ({ request }) => {
@@ -282,20 +288,31 @@ it("finds and retains an authorized supplier beyond the initial window without c
   await fillDraft(user);
   expect(choices).toHaveBeenCalledWith({ company: input.company, supplier_limit: 25 });
   expect(screen.queryByRole("button", { name: "Add supplier" })).not.toBeInTheDocument();
-  expect(screen.queryByRole("option", { name: "Remote Supply 91" })).not.toBeInTheDocument();
   await user.click(screen.getByRole("button", { name: "Find supplier" }));
-  const search = screen.getByRole("textbox", { name: "Supplier ID" });
+  const search = screen.getByRole("textbox", { name: "Supplier name or ID" });
   expect(search).toHaveFocus();
-  await user.type(search, "Remote");
+  await user.type(search, "Remote Supply");
   await user.keyboard("{Enter}");
-  expect(await screen.findByText(/type more.*narrow/i)).toBeVisible();
-  expect(lookup).toHaveBeenCalledExactlyOnceWith({ query: "Remote", exact: false });
-  expect(writes).not.toHaveBeenCalled();
-  await user.click(screen.getByRole("button", { name: "Remote Supply 91" }));
+  await screen.findByRole("button", { name: "Remote Supply — SUP-001" });
+  await user.click(screen.getByTestId("supplier-search-next"));
+  await screen.findByRole("button", { name: "Remote Supply — SUP-025" });
+  expect(search).toHaveValue("Remote Supply");
   const select = screen.getByRole("combobox", { name: "Supplier" });
+  expect(select).toHaveValue(input.supplier);
+  expect(writes).not.toHaveBeenCalled();
+  expect(draft).not.toHaveBeenCalled();
+  await user.click(screen.getByTestId("supplier-search-prev"));
+  await screen.findByRole("button", { name: "Remote Supply — SUP-001" });
+  await user.click(screen.getByTestId("supplier-search-next"));
+  await user.click(await screen.findByRole("button", { name: "Remote Supply — SUP-026" }));
+  expect(lookup.mock.calls).toEqual([
+    [{ query: "Remote Supply", exact: false, offset: 0 }],
+    [{ query: "Remote Supply", exact: false, offset: 25 }],
+    [{ query: "Remote Supply", exact: false, offset: 0 }],
+    [{ query: "Remote Supply", exact: false, offset: 25 }],
+  ]);
   expect(select).toHaveFocus();
   expect(select).toHaveValue(name);
-  expect(within(select).getByRole("option", { name: "Remote Supply 91" }).textContent).toBe(name);
   expect(screen.getByLabelText("Delivery reference")).toHaveValue(input.supplier_delivery_note);
   await user.click(screen.getByRole("button", { name: "Save draft for review" }));
   expect(await screen.findByRole("heading", { name: "Draft · Stock unchanged" })).toBeVisible();
@@ -333,22 +350,21 @@ it.each([
   },
 );
 
-it("uses an exact read for a complete supplier ID containing wildcard punctuation", async () => {
+it("sends literal wildcard punctuation through assisted supplier search", async () => {
   const lookup = vi.fn();
-  const id = "Remote_Supply%91";
+  const query = "Remote_Supply%\\";
   options();
   server.use(http.post(`${method}search_suppliers`, async ({ request }) => {
     lookup(await request.json());
-    return reply({ suppliers: [{ name: "Wrong ID" }], has_more: false });
+    return reply({ suppliers: [{ name: "SUP-91", supplier_name: "Remote_Supply%\\ Labs" }], has_more: false });
   }));
   open();
   const user = userEvent.setup();
   await user.click(await screen.findByRole("button", { name: "Find supplier" }));
-  await user.type(screen.getByRole("textbox", { name: "Supplier ID" }), id);
+  await user.type(screen.getByRole("textbox", { name: "Supplier name or ID" }), query);
   await user.keyboard("{Enter}");
-  expect(await screen.findByText(/no available suppliers match/i)).toBeVisible();
-  expect(screen.queryByRole("button", { name: "Wrong ID" })).not.toBeInTheDocument();
-  expect(lookup).toHaveBeenCalledExactlyOnceWith({ query: id, exact: true });
+  expect(await screen.findByRole("button", { name: "Remote_Supply%\\ Labs — SUP-91" })).toBeVisible();
+  expect(lookup).toHaveBeenCalledExactlyOnceWith({ query, exact: false, offset: 0 });
 });
 
 it("returns focus to the existing selector when a denied add is canceled", async () => {
@@ -441,18 +457,19 @@ it("keeps an uncertain supplier save read-only when reopened and requires intent
   expect(writes).toHaveBeenCalledTimes(1);
   await user.click(screen.getByRole("button", { name: "Cancel" }));
   await user.click(screen.getByRole("button", { name: "Find supplier" }));
-  await user.type(screen.getByRole("textbox", { name: "Supplier ID" }), alternate);
+  await user.type(screen.getByRole("textbox", { name: "Supplier name or ID" }), alternate);
   await user.keyboard("{Enter}");
   await user.click(await screen.findByRole("button", { name: alternate }));
   expect(screen.getByLabelText("Supplier", { exact: true })).toHaveValue(alternate);
   await user.click(screen.getByRole("button", { name: "Check suppliers" }));
+  expect(screen.getByRole("textbox", { name: "Supplier ID" })).toHaveValue(supplierName);
   await user.click(screen.getByRole("button", { name: "Refresh suppliers" }));
   expect(screen.getByLabelText("Supplier", { exact: true })).toHaveValue(alternate);
   await user.click(await screen.findByRole("button", { name: supplierName }));
   expect(screen.getByLabelText("Supplier", { exact: true })).toHaveValue(supplierName);
   expect(screen.queryByText("Supplier added and selected.")).not.toBeInTheDocument();
   expect(writes).toHaveBeenCalledTimes(1);
-  expect(reads.mock.calls).toEqual([[{ query: alternate, exact: false }], [{ query: supplierName, exact: true }]]);
+  expect(reads.mock.calls).toEqual([[{ query: alternate, exact: false, offset: 0 }], [{ query: supplierName, exact: true }]]);
 });
 
 it("retries only the exact read after a confirmed supplier cannot be refreshed", async () => {
