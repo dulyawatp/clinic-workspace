@@ -3,12 +3,8 @@
 from decimal import Decimal, InvalidOperation
 from hashlib import sha256
 
-from clinic_ui.core.cashier_billing_handoff import (
-    MAX_ROWS, BillingHandoffError, BillingHandoffRow, _validate_medication_row,
-)
-from clinic_ui.runtime import cashier_medication_sources, cashier_posting_guard as guard
+from clinic_ui.runtime import cashier_posting_guard as guard
 from clinic_ui.runtime.doctor_billing_handoff_source import _identifier, _revision_timestamp
-from clinic_ui.runtime.medication_billing_rows import _mixed_source_ids
 
 
 def _get(value, key, default=None):
@@ -51,7 +47,7 @@ def _zero(value):
     return not isinstance(value, bool) and isinstance(value, (int, float, Decimal)) and value == 0
 
 
-def _reviewed_lines(lines, consultation, labs, appointment_name, medications):
+def _reviewed_lines(lines, consultation, labs, appointment_name):
     expected = {
         ("Patient Appointment", appointment_name, _get(consultation, "item_ref")):
             _quantity(_get(consultation, "quantity"))
@@ -61,8 +57,6 @@ def _reviewed_lines(lines, consultation, labs, appointment_name, medications):
         if key in expected:
             _deny()
         expected[key] = _quantity(_get(row, "quantity"))
-    for name, row in medications.items():
-        expected[("Medication Request", name, row.item_ref)] = _quantity(row.quantity)
 
     actual = {}
     for line in lines:
@@ -71,17 +65,13 @@ def _reviewed_lines(lines, consultation, labs, appointment_name, medications):
         key = (line.reference_type, line.reference, line.item_code)
         if key in actual:
             _deny()
-        if line.reference_type == "Medication Request" and (
-            line.reference not in medications or line.stock_uom != medications[line.reference].stock_uom
-        ):
-            _deny()
         actual[key] = _quantity(line.qty)
     if actual != expected:
         _deny()
 
 
 def lock_visit_sources(connection, handoff, evidence, encounter, lab_children) -> None:
-    """Lock named sources only, not competing invoices or unlinked order-group members."""
+    """Lock exact reviewed source rows; intentionally supports authorized_reprojection only."""
     if (
         _get(handoff, "source_event") != "authorized_reprojection"
         or _get(handoff, "recipient_role_code") != "CAS_SHARED"
@@ -97,12 +87,13 @@ def lock_visit_sources(connection, handoff, evidence, encounter, lab_children) -
     expected_event = "reprojection-" + sha256(
         f"{appointment_name}\0{encounter}\0{stored_revision}".encode()
     ).hexdigest()
+    if _get(handoff, "event_id") != expected_event:
+        _deny()
     rows = _get(handoff, "rows")
     scope = _get(evidence, "scope")
     lines = _get(evidence, "invoice_lines")
     if (
         not isinstance(rows, tuple)
-        or len(rows) > MAX_ROWS
         or type(evidence) is not guard.ReviewedPosting
         or _get(evidence, "appointment") != appointment_name
         or _get(evidence, "company") != _get(handoff, "company")
@@ -116,25 +107,7 @@ def lock_visit_sources(connection, handoff, evidence, encounter, lab_children) -
 
     consultation_rows = [row for row in rows if _get(row, "kind") == "consultation"]
     labs = [row for row in rows if _get(row, "kind") == "lab"]
-    medications = {}
-    for row in rows:
-        if _get(row, "kind") != "medication":
-            continue
-        if (
-            not isinstance(row, BillingHandoffRow) or not _identifier(row.source_ref)
-            or row.source_ref in medications or row.state != "snapshot"
-        ):
-            _deny()
-        try:
-            _validate_medication_row(row)
-        except BillingHandoffError:
-            _deny()
-        medications[row.source_ref] = row
-    if len(consultation_rows) != 1 or len(rows) != 1 + len(labs) + len(medications):
-        _deny()
-    if not medications and _get(handoff, "event_id") != expected_event:
-        _deny()
-    if medications and evidence.currency != "THB":
+    if len(consultation_rows) != 1 or len(rows) != 1 + len(labs):
         _deny()
     consultation = consultation_rows[0]
     if (
@@ -152,7 +125,7 @@ def lock_visit_sources(connection, handoff, evidence, encounter, lab_children) -
         for row in labs
     ):
         _deny()
-    _reviewed_lines(lines, consultation, labs, appointment_name, medications)
+    _reviewed_lines(lines, consultation, labs, appointment_name)
 
     cursor = connection.cursor()
     try:
@@ -313,22 +286,12 @@ def lock_visit_sources(connection, handoff, evidence, encounter, lab_children) -
         revision = sha256(
             "\0".join("\0".join(part) for part in sorted(revision_parts)).encode()
         ).hexdigest()
+        if revision != _get(handoff, "source_revision"):
+            _deny()
         expected_event = "reprojection-" + sha256(
             f"{appointment_name}\0{encounter}\0{revision}".encode()
         ).hexdigest()
-        if medications:
-            customer = _lock(cursor, "Customer", patient["customer"], ("disabled", "customer_type"))
-            if not _zero(customer["disabled"]) or customer["customer_type"] != "Individual":
-                _deny()
-            locked = cashier_medication_sources.locked_medication_sources(
-                cursor, dict(enc, name=encounter), medications,
-            )
-            if locked is None:
-                _deny()
-            revision, expected_event = _mixed_source_ids(
-                appointment_name, revision, expected_event, patient["customer"], *locked,
-            )
-        if revision != stored_revision or _get(handoff, "event_id") != expected_event:
+        if _get(handoff, "event_id") != expected_event:
             _deny()
     finally:
         cursor.close()
