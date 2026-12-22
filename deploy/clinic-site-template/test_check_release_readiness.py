@@ -8,6 +8,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import check_release_readiness as release
@@ -358,6 +359,149 @@ class ReleaseReadinessTests(unittest.TestCase):
                 result = release._evaluate(INPUT, observations)
                 self.assertFalse(result["checks"][key])
                 self.assertEqual(result["status"], "NOT_READY")
+    def runtime_authorities(self, *, denied_permission=None, levels=None, fields=None,
+                            invalid_child=None):
+        actor = INPUT["owner"]
+        class Session:
+            @property
+            def user(self):
+                return "Administrator"
+        session = Session()
+        definitions = {
+            "User": {
+                "email": ("Data", None), "roles": ("Table", "Has Role"),
+                "enabled": ("Check", None), "user_type": ("Select", None),
+            },
+            "Has Role": {"role": ("Link", "Role")},
+            "Healthcare Practitioner": {
+                "first_name": ("Data", None), "last_name": ("Data", None),
+                "practitioner_name": ("Data", None), "department": ("Link", "Medical Department"),
+                "status": ("Select", None), "user_id": ("Link", "User"),
+                "show_in_portal": ("Check", None),
+                "practitioner_schedules": ("Table", "Practitioner Service Unit Schedule"),
+            },
+            "Healthcare Service Unit": {
+                "company": ("Link", "Company"), "is_group": ("Check", None),
+                "allow_appointments": ("Check", None),
+            },
+            "Practitioner Schedule": {
+                "schedule_name": ("Data", None), "disabled": ("Check", None),
+                "allow_video_conferencing": ("Check", None),
+                "time_slots": ("Table", "Healthcare Schedule Time Slot"),
+            },
+            "Practitioner Service Unit Schedule": {
+                "schedule": ("Link", "Practitioner Schedule"),
+                "service_unit": ("Link", "Healthcare Service Unit"),
+            },
+            "Healthcare Schedule Time Slot": {
+                "day": ("Select", None), "from_time": ("Time", None), "to_time": ("Time", None),
+                "duration": ("Float", None), "maximum_appointments": ("Int", None),
+            },
+            "Medical Department": {"department": ("Data", None)},
+        }
+        parents = {
+            "Has Role": "User",
+            "Practitioner Service Unit Schedule": "Healthcare Practitioner",
+            "Healthcare Schedule Time Slot": "Practitioner Schedule",
+        }
+        def get_meta(doctype):
+            def get_field(name):
+                fieldtype, options = definitions[doctype][name]
+                values = {"fieldname": name, "fieldtype": fieldtype,
+                          "options": options, "permlevel": 0, "mask": 0}
+                values.update((fields or {}).get((doctype, name), {}))
+                return SimpleNamespace(**values, get=values.get)
+            def permlevel_access(access, parenttype=None, user=None):
+                if parenttype != parents.get(doctype):
+                    return []
+                user = user or session.user
+                if user == "Administrator":
+                    return [0, 1]
+                if user != actor:
+                    return []
+                result = (levels or {}).get((doctype, access), [] if access == "mask" else [0])
+                if isinstance(result, Exception):
+                    raise result
+                return result
+            return SimpleNamespace(istable=int(doctype in parents and doctype != invalid_child),
+                                   get_field=get_field, get_permlevel_access=permlevel_access,
+                                   get_masked_fields=lambda **kwargs: [])
+        def has_permission(doctype, ptype, *, user=None):
+            user = user or session.user
+            return user == "Administrator" or (user == actor and (doctype, ptype) != denied_permission)
+        owner = SimpleNamespace(enabled=1, user_type="System User", roles=[
+            SimpleNamespace(role=role) for role in OBSERVATIONS["owner"]["roles"]
+        ], role_profile_name=None, role_profiles=[])
+        frappe = SimpleNamespace(
+            session=session, local=SimpleNamespace(site=INPUT["site"]),
+            __version__=OBSERVATIONS["app_versions"]["frappe"],
+            conf={**release.desired_config(INPUT)["settings"],
+                  "clinic_ui_production_role_map": {"DOC": ["Physician"]}},
+            db=SimpleNamespace(exists=lambda doctype, name: True),
+            get_value=lambda *args, **kwargs: {
+                "company": INPUT["company"], "is_group": 0, "allow_appointments": 1,
+            },
+            get_all=lambda *args, **kwargs: [OBSERVATIONS["native_role"]],
+            get_doc=lambda doctype, name: owner,
+            has_permission=has_permission, get_meta=get_meta,
+            get_installed_apps=lambda: OBSERVATIONS["installed_apps"],
+        )
+        app_path = Path(__file__).resolve().parents[2] / "frappe-apps" / "clinic_ui"
+        modules = {name: SimpleNamespace(__version__=OBSERVATIONS["app_versions"][name])
+                   for name in ("erpnext", "healthcare", "clinic_photos")}
+        with patch.object(sys, "path", [str(app_path), *sys.path]), patch.dict(sys.modules, modules):
+            try:
+                result = release._runtime_observations(frappe, INPUT)
+            except AttributeError as exc:
+                self.fail(f"Audit could not run with immutable Administrator session: {exc}")
+        self.assertIs(frappe.session, session)
+        self.assertEqual(session.user, "Administrator")
+        return result
+    def assert_runtime_authorities(self, observations, expected):
+        names = ("staff_create_authorized", "hours_fields_writable_as_owner",
+                 "profile_fields_writable_as_owner")
+        for name, allowed in zip(names, expected):
+            self.assertIs(observations["owner"][name], allowed, name)
+            self.assertIs(observations[name], allowed, name)
+        self.assertIs(observations["required_fields"], expected[1] and expected[2])
+        self.assertIs(observations["hook_qualification"], False)
+        self.assertEqual(release._evaluate(INPUT, observations)["status"], "NOT_READY")
+    def test_runtime_audits_named_owner_with_immutable_admin_session(self):
+        self.assert_runtime_authorities(self.runtime_authorities(), (True, True, True))
+    def test_runtime_authority_denials_are_independent(self):
+        for changes, expected in (
+            ({"denied_permission": ("User", "create")}, (False, True, True)),
+            ({"levels": {("Healthcare Schedule Time Slot", "write"): []}}, (True, False, True)),
+            ({"levels": {("Medical Department", "read"): []}}, (True, True, False)),
+        ):
+            with self.subTest(changes=changes):
+                self.assert_runtime_authorities(self.runtime_authorities(**changes), expected)
+    def test_runtime_uses_named_owner_mask_level_for_child_field(self):
+        fields = {("Has Role", "role"): {"mask": 1, "permlevel": 1}}
+        for mask_levels, allowed in (([], False), ([0], False), ([1], True)):
+            with self.subTest(mask_levels=mask_levels):
+                self.assert_runtime_authorities(self.runtime_authorities(
+                    fields=fields, levels={("Has Role", "read"): [0, 1],
+                                           ("Has Role", "mask"): mask_levels},
+                ), (allowed, True, True))
+    def test_runtime_malformed_metadata_fails_closed(self):
+        for changes in (
+            {"fields": {("Medical Department", "department"): {"permlevel": False}}},
+            {"fields": {("Medical Department", "department"): {"mask": "0"}}},
+            {"fields": {("Medical Department", "department"): {"fieldtype": "Link"}}},
+            {"levels": {("Medical Department", "read"): [False]}},
+            {"levels": {("Medical Department", "mask"): None}},
+        ):
+            with self.subTest(changes=changes):
+                self.assert_runtime_authorities(self.runtime_authorities(**changes), (True, True, False))
+        self.assert_runtime_authorities(self.runtime_authorities(
+            invalid_child="Has Role",
+        ), (False, True, True))
+    def test_runtime_metadata_exception_does_not_hide_other_authorities(self):
+        observations = self.runtime_authorities(
+            levels={("Healthcare Service Unit", "read"): RuntimeError("meta unavailable")},
+        )
+        self.assert_runtime_authorities(observations, (True, False, True))
 
     def test_report_contains_derived_changes_not_secrets(self):
         result = release._evaluate(INPUT, self.observation())

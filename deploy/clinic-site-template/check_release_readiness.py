@@ -524,9 +524,76 @@ def prepare_config_artifact(
         return _artifact_report("BLOCKED", ["CONFIG_ARTIFACT_INPUT_INVALID"])
 
 
+def _release_audit_fields_authorized(frappe, actor, checks, *, permissions=()):
+    """Check one release authority without borrowing the request's identity."""
+    try:
+        for doctype, access in permissions:
+            if frappe.has_permission(doctype, ptype=access, user=actor) is not True:
+                return False
+        for doctype, fields, access, parenttype in checks:
+            meta = frappe.get_meta(doctype)
+            if parenttype is not None and meta.istable != 1:
+                return False
+            levels = meta.get_permlevel_access(access, parenttype=parenttype, user=actor)
+            # Frappe get_masked_fields uses session.user (and skips Administrator).
+            # Apply its DocField rule with the audited actor's native mask levels.
+            unmasked = meta.get_permlevel_access("mask", parenttype=parenttype, user=actor)
+            if any(not isinstance(values, (list, tuple))
+                   or any(type(level) is not int or level < 0 for level in values)
+                   for values in (levels, unmasked)):
+                return False
+            for name, expected in fields.items():
+                field = meta.get_field(name)
+                if field is None or field.fieldname != name:
+                    return False
+                level, mask = field.permlevel, field.get("mask")
+                if (type(level) is not int or level < 0
+                        or type(mask) not in (int, bool) or mask not in (0, 1)
+                        or level not in levels or (mask and level not in unmasked)):
+                    return False
+                if expected is not None:
+                    fieldtype, options = expected
+                    if field.fieldtype != fieldtype or (options is not None and field.options != options):
+                        return False
+        return True
+    except Exception:
+        return False
+def _release_audit_owner_authorities(frappe, actor):
+    from clinic_ui.core import doctor_hours, owner_doctor_profile
+    practitioner = "Healthcare Practitioner"
+    schedule = "Practitioner Schedule"
+    hours_schedule_fields = (
+        (schedule, doctor_hours._SCHEDULE, None),
+        ("Practitioner Service Unit Schedule", doctor_hours._ATTACHMENT, practitioner),
+        ("Healthcare Schedule Time Slot", doctor_hours._SLOT, schedule),
+    )
+    hours_read = (
+        (practitioner, doctor_hours._PRACTITIONER, None),
+        ("Healthcare Service Unit", doctor_hours._UNIT, None),
+        *hours_schedule_fields,
+    )
+    hours_write = (
+        (practitioner, {"practitioner_schedules": doctor_hours._PRACTITIONER["practitioner_schedules"]}, None),
+        *hours_schedule_fields,
+    )
+    return {
+        "staff_create_authorized": _release_audit_fields_authorized(frappe, actor, (
+            ("User", dict.fromkeys(("email", "roles", "enabled", "user_type")), "read", None),
+            ("Has Role", {"role": None}, "read", "User"),
+        ), permissions=(("User", "create"), ("User", "read"))),
+        "hours_fields_writable_as_owner": _release_audit_fields_authorized(frappe, actor, (
+            (doctype, fields, access, parenttype)
+            for access, specs in (("read", hours_read), ("write", hours_write))
+            for doctype, fields, parenttype in specs
+        )),
+        "profile_fields_writable_as_owner": _release_audit_fields_authorized(frappe, actor, (
+            (practitioner, owner_doctor_profile._PRACTITIONER, "read", None),
+            ("Medical Department", owner_doctor_profile._DEPARTMENT, "read", None),
+            (practitioner, owner_doctor_profile._PRACTITIONER, "write", None),
+        )),
+    }
 def _runtime_observations(frappe, inputs):
-    from clinic_ui.core import config, doctor_hours, owner_doctor_profile
-    from clinic_ui.runtime.frappe_gateway import Gateway
+    from clinic_ui.core import config
 
     site = frappe.local.site
     if site != inputs["site"]:
@@ -578,32 +645,7 @@ def _runtime_observations(frappe, inputs):
                 )
             except Exception:
                 owner_observation["permissions"][(doctype, permission)] = False
-        previous_user = frappe.session.user
-        try:
-            # The deployed gate checks field authority as its named actor.
-            # This changes request-local identity only; it is restored before
-            # any report is assembled and performs no database writes.
-            frappe.session.user = inputs["owner"]
-            gateway = Gateway(frappe)
-            owner_observation["staff_create_authorized"] = bool(
-                gateway.owner_staff_create_authorized(inputs["owner"])
-            )
-            try:
-                doctor_hours.check_field_authority(frappe, write=True)
-                owner_observation["hours_fields_writable_as_owner"] = True
-            except Exception:
-                owner_observation["hours_fields_writable_as_owner"] = False
-            try:
-                owner_doctor_profile.check_field_authority(frappe, write=True)
-                owner_observation["profile_fields_writable_as_owner"] = True
-            except Exception:
-                owner_observation["profile_fields_writable_as_owner"] = False
-        except Exception:
-            owner_observation["staff_create_authorized"] = False
-            owner_observation["hours_fields_writable_as_owner"] = False
-            owner_observation["profile_fields_writable_as_owner"] = False
-        finally:
-            frappe.session.user = previous_user
+        owner_observation.update(_release_audit_owner_authorities(frappe, inputs["owner"]))
     else:
         owner_observation.update(
             staff_create_authorized=False,
