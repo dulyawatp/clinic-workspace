@@ -8,6 +8,35 @@ from clinic_ui.runtime import cashier_estimate_sources
 from clinic_ui.runtime.frappe_gateway import Gateway
 
 
+def assert_price_query(test, doctype, filters, fields, options, stock_uoms):
+    test.assertEqual(options, dict(as_dict=True, cache=False, order_by=None, limit=2))
+    if doctype == "Price List":
+        test.assertEqual(filters, {"enabled": 1, "selling": 1, "currency": "THB"})
+        test.assertCountEqual(fields, ["name", "price_not_uom_dependent", "currency"])
+        return None
+
+    test.assertEqual(doctype, "Item Price")
+    code = filters[0][2]
+    today = "2026-12-17"
+    test.assertEqual(filters, [
+        ["item_code", "=", code], "and",
+        ["price_list", "=", "Retail"], "and",
+        ["selling", "=", 1], "and",
+        ["currency", "=", "THB"], "and",
+        [["uom", "is", "not set"], "or", ["uom", "=", stock_uoms[code]]], "and",
+        ["batch_no", "is", "not set"], "and",
+        [["customer", "is", "not set"], "or", ["customer", "=", "Buyer"]], "and",
+        ["supplier", "is", "not set"], "and",
+        [["valid_from", "is", "not set"], "or", ["valid_from", "<=", today]], "and",
+        [["valid_upto", "is", "not set"], "or", ["valid_upto", ">=", today]],
+    ])
+    test.assertCountEqual(fields, [
+        "item_code", "price_list", "currency", "customer", "batch_no", "supplier", "uom",
+        "price_list_rate", "packing_unit",
+    ])
+    return code
+
+
 class EstimateTests(TestCase):
     def setUp(self):
         self.handoff = NS(company="Clinic", rows=(
@@ -22,7 +51,10 @@ class EstimateTests(TestCase):
         self.prices = {"VISIT": [NS(price_list_rate=100, packing_unit=0, uom="Unit")],
                        "TEST": [NS(price_list_rate=42.50, packing_unit=1, uom="Unit")]}
         self.price_list = NS(name="Retail", price_not_uom_dependent=0, currency="THB")
-        self.db.sql.side_effect = self.query
+        self.price_lists = [self.price_list]
+        self.stock_uoms = {"VISIT": "Unit", "TEST": "Unit"}
+        self.db.get_values.side_effect = self.query
+        self.db.sql.side_effect = AssertionError("cashier pricing must not call raw SQL")
         self.invoice = Mock(name="invoice", is_new=Mock(return_value=True))
         self.invoice.name = None
         self.invoice.taxes = []
@@ -41,14 +73,9 @@ class EstimateTests(TestCase):
             {"VISIT": 100, "TEST": 42.50}[code]))
         self.calculate = self.enterContext(patch.object(pricing, "_calculate", side_effect=self.native_totals))
 
-    def query(self, sql, args=(), **_kwargs):
-        if "tabPrice List" in sql:
-            return [self.price_list]
-        self.assertIn("tabItem Price", sql)
-        self.assertIn("Buyer", args)
-        self.assertIn("Retail", args)
-        self.assertIn("2026-12-17", args)
-        return self.prices[args[0]]
+    def query(self, doctype, filters, fields, **options):
+        code = assert_price_query(self, doctype, filters, fields, options, self.stock_uoms)
+        return self.price_lists if doctype == "Price List" else self.prices[code]
 
     def native_totals(self, doc):
         for line in doc.items:
@@ -82,6 +109,7 @@ class EstimateTests(TestCase):
                      is_stock_item=int(code == "MED"), stock_uom=unit)
             for code, unit in (("VISIT", "Unit"), ("TEST", "mL"), ("MED", "Tablet"))
         }
+        self.stock_uoms = {code: item.stock_uom for code, item in self.items.items()}
         self.prices["TEST"] = [NS(price_list_rate=42.50, packing_unit=0, uom="mL")]
         self.prices["MED"] = [NS(price_list_rate=12.30, packing_unit=1, uom="Tablet")]
         for code, customer in (("VISIT", None), ("TEST", ""), ("MED", "Buyer")):
@@ -320,8 +348,7 @@ class EstimateTests(TestCase):
         self.assertIsNone(self.estimate())
 
     def test_multiple_selling_lists_are_not_guessed(self):
-        self.db.sql.side_effect = None
-        self.db.sql.return_value = [NS(name="Retail"), NS(name="Special")]
+        self.price_lists.append(NS(name="Special", price_not_uom_dependent=0, currency="THB"))
         self.assertIsNone(self.estimate())
         self.rate.assert_not_called()
 

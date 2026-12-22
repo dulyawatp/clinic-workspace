@@ -8,6 +8,8 @@ from clinic_ui.runtime import cashier_estimate as pricing
 from clinic_ui.runtime import cashier_estimate_sources
 from clinic_ui.runtime import cashier_posting_guard as guard
 
+from .test_cashier_estimate import assert_price_query
+
 
 class DateSubclass(date):
     pass
@@ -23,6 +25,9 @@ class DateLookalike:
 
 
 class InvoiceMappingFixture:
+    stock_uoms = {"VISIT": "Unit", "LAB": "Unit"}
+    rates = {"VISIT": 100, "LAB": 42.50}
+
     def setUp(self):
         self.handoff = NS(site="site", company="Clinic", rows=(
             NS(kind="consultation", item_ref="VISIT", source_ref="APT", quantity=1, service_display="Visit"),
@@ -33,18 +38,23 @@ class InvoiceMappingFixture:
         self.db.get_value.side_effect = lambda dt, *_a, **_kw: (
             "THB" if dt == "Company" else NS(disabled=0, is_sales_item=1, is_stock_item=0, stock_uom="Unit")
         )
-        self.db.sql.side_effect = lambda sql, args=(), **_kw: (
-            [NS(name="Retail", price_not_uom_dependent=0)] if "tabPrice List" in sql else
-            [NS(price_list_rate={"VISIT": 100, "LAB": 42.50}[args[0]], packing_unit=1, uom="Unit")]
-        )
+        self.db.get_values.side_effect = self.query_prices
+        self.db.sql.side_effect = AssertionError("cashier pricing must not call raw SQL")
         self.gateway = Mock(frappe=NS(db=self.db, _dict=dict, utils=NS(nowdate=lambda: "2026-12-17")))
         self.gateway.map_cashier_invoice.side_effect = lambda **_: self.draft()
         self.sources = self.enterContext(patch.object(
             pricing, "_sources", return_value=("Patient", "Buyer", 100, "Doctor"),
         ))
         self.enterContext(patch.object(pricing, "_native_rate", side_effect=lambda ctx, code:
-            {"VISIT": 100, "LAB": 42.50}[code]))
+            self.rates[code]))
         self.calculate = self.enterContext(patch.object(pricing, "_calculate"))
+
+    def query_prices(self, doctype, filters, fields, **options):
+        code = assert_price_query(self, doctype, filters, fields, options, self.stock_uoms)
+        if doctype == "Price List":
+            return [NS(name="Retail", price_not_uom_dependent=0, currency="THB")]
+        return [NS(item_code=code, price_list="Retail", currency="THB", customer="", batch_no="", supplier="",
+                   price_list_rate=self.rates[code], packing_unit=1, uom=self.stock_uoms[code])]
 
     def draft(self):
         items = [
@@ -195,6 +205,7 @@ class InvoiceReviewRowsTests(InvoiceMappingFixture, TestCase):
 
 class MixedInvoiceMappingFixture(InvoiceMappingFixture):
     stock_uoms = {"VISIT": "Visit", "LAB": "Test", "MED": "Tablet"}
+    rates = {"VISIT": 500, "LAB": 20, "MED": 10}
 
     def setUp(self):
         super().setUp()
@@ -205,21 +216,14 @@ class MixedInvoiceMappingFixture(InvoiceMappingFixture):
             NS(kind="medication", item_ref="MED", source_ref="MR-2", quantity=1,
                service_display="Medicine", state="snapshot", stock_uom="Tablet"),
         )
-        rates = {"VISIT": 500, "LAB": 20, "MED": 10}
         self.enterContext(patch.object(
             cashier_estimate_sources, "resolve_estimate_sources",
             return_value=("Patient", "Buyer", 500, "Doctor"),
         ))
-        self.enterContext(patch.object(pricing, "_native_rate", side_effect=lambda ctx, code: rates[code]))
         self.db.get_value.side_effect = lambda dt, name, *_a, **_kw: (
             "THB" if dt == "Company" else NS(name=name, enabled=1, must_be_whole_number=0) if dt == "UOM" else
             NS(name=name, item_code=name, disabled=0, is_sales_item=1, is_stock_item=int(name == "MED"),
                stock_uom=self.stock_uoms[name])
-        )
-        self.db.sql.side_effect = lambda sql, args=(), **_kw: (
-            [NS(name="Retail", price_not_uom_dependent=0, currency="THB")] if "tabPrice List" in sql else
-            [NS(item_code=args[0], price_list="Retail", currency="THB", customer="", batch_no="", supplier="",
-                price_list_rate=rates[args[0]], packing_unit=1, uom=self.stock_uoms[args[0]])]
         )
 
     def draft(self):

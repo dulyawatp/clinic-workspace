@@ -29,6 +29,19 @@ def _money(value):
     return wire if Decimal(wire) == amount else None
 
 
+def _price_filters(item_code, price_list, stock_uom, customer, today):
+    return [
+        ["item_code", "=", item_code], "and", ["price_list", "=", price_list],
+        "and", ["selling", "=", 1], "and", ["currency", "=", "THB"],
+        "and", [["uom", "is", "not set"], "or", ["uom", "=", stock_uom]],
+        "and", ["batch_no", "is", "not set"],
+        "and", [["customer", "is", "not set"], "or", ["customer", "=", customer]],
+        "and", ["supplier", "is", "not set"],
+        "and", [["valid_from", "is", "not set"], "or", ["valid_from", "<=", today]],
+        "and", [["valid_upto", "is", "not set"], "or", ["valid_upto", ">=", today]],
+    ]
+
+
 def _price_line(frappe, row, customer, price_list, today, *, mixed):
     """Require one unambiguous selling price and agreement with native lookup."""
     references = {
@@ -68,16 +81,11 @@ def _price_line(frappe, row, customer, price_list, today, *, mixed):
             return None
         if fractional and whole:
             return None
-    prices = frappe.db.sql(
-        """SELECT item_code, price_list, currency, customer, batch_no, supplier, uom, price_list_rate, packing_unit
-           FROM `tabItem Price` WHERE item_code = %s AND price_list = %s
-             AND selling = 1 AND currency = 'THB'
-             AND COALESCE(uom, '') IN ('', %s) AND COALESCE(batch_no, '') = ''
-             AND COALESCE(customer, '') IN ('', %s) AND COALESCE(supplier, '') = ''
-             AND (valid_from IS NULL OR valid_from <= %s)
-             AND (valid_upto IS NULL OR valid_upto >= %s)
-           LIMIT 2""",
-        (row.item_ref, price_list.name, item.stock_uom, customer, today, today), as_dict=True,
+    prices = frappe.db.get_values(
+        "Item Price", _price_filters(row.item_ref, price_list.name, item.stock_uom, customer, today),
+        ["item_code", "price_list", "currency", "customer", "batch_no", "supplier", "uom",
+         "price_list_rate", "packing_unit"],
+        as_dict=True, cache=False, order_by=None, limit=2,
     )
     if len(prices) != 1:
         return None
@@ -126,10 +134,10 @@ def _priced_visit(gateway, handoff, *, estimate=False):
     patient, customer, charge, practitioner = sources
     if not patient or not practitioner or not customer or db.get_value("Company", handoff.company, "default_currency") != "THB":
         return None
-    price_lists = db.sql(
-        """SELECT name, price_not_uom_dependent, currency FROM `tabPrice List`
-           WHERE enabled = 1 AND selling = 1 AND currency = 'THB' LIMIT 2""",
-        as_dict=True,
+    price_lists = db.get_values(
+        "Price List", {"enabled": 1, "selling": 1, "currency": "THB"},
+        ["name", "price_not_uom_dependent", "currency"],
+        as_dict=True, cache=False, order_by=None, limit=2,
     )
     if len(price_lists) != 1:
         return None

@@ -22,11 +22,41 @@ class EstimateDB(SourceDB):
         result = super().get_value(doctype, name, fields, **options)
         return NS(**result) if doctype == "Item" and result else result
 
-    def sql(self, statement, args=(), *, as_dict=False):
-        rows = super().sql(statement, args, as_dict=as_dict)
-        if as_dict and ("FROM `tabPrice List`" in statement or "FROM `tabItem Price`" in statement):
-            return [NS(**row) for row in rows]
-        return rows
+    def get_values(self, doctype, filters, fields, **options):
+        if doctype != "Item Price":
+            rows = super().get_values(doctype, filters, fields, **options)
+            return [NS(**row) for row in rows] if doctype == "Price List" else rows
+        assert options == dict(as_dict=True, cache=False, limit=2, order_by=None)
+        assert set(fields) <= set(self.tables[doctype])
+        args = []
+
+        def predicate(condition):
+            if isinstance(condition[0], list):
+                parts = []
+                for i, token in enumerate(condition):
+                    if i % 2:
+                        assert token in ("and", "or")
+                        parts.append(token)
+                    else:
+                        parts.append(predicate(token))
+                return "(" + " ".join(parts) + ")"
+            key, op, value = condition
+            assert key in self.tables[doctype]
+            if op == "is":
+                assert value == "not set"
+                return f"`{key}` IS NULL" if key in ("valid_from", "valid_upto") else f"COALESCE(`{key}`, '') = ''"
+            assert op in ("=", "<=", ">=")
+            args.append(value)
+            return f"`{key}` {op} ?"
+
+        rows = self._select(
+            f"SELECT {', '.join(fields)} FROM `tabItem Price` WHERE {predicate(filters)} LIMIT 2",
+            args, as_dict=True,
+        )
+        return [NS(**row) for row in rows]
+
+    def sql(self, *args, **kwargs):
+        raise AssertionError("cashier pricing must not call raw SQL")
 
     def savepoint(self, point):
         self.connection.execute(f"SAVEPOINT {point}")
@@ -77,6 +107,10 @@ def test_published_visit_supports_private_mapping_and_complete_public_preview(
     try:
         db = EstimateDB(connection, 0)
         seed_visit(db, doctor, visit)
+        for key, boundary in (("valid_from", "2026-12-23"), ("valid_upto", "2026-12-21"),
+                              ("customer", "OTHER"), ("batch_no", "LOT"), ("supplier", "SUPPLIER")):
+            db.add("Item Price", key, item_code="ITEM-A", price_list="Retail", selling=1, currency="THB",
+                   uom="Nos", price_list_rate=99, packing_unit=1, **{key: boundary})
         db._conn = store_connection
         cashier.frappe = NS(db=db, _dict=dict, utils=NS(nowdate=lambda: "2026-12-22"))
         cashier.new_cashier_estimate = Mock(side_effect=lambda **kw: NS(
@@ -104,6 +138,11 @@ def test_published_visit_supports_private_mapping_and_complete_public_preview(
             ],
         }
         cashier.map_cashier_invoice.assert_not_called()
+        db.add("Item Price", "Today", item_code="ITEM-A", price_list="Retail", selling=1, currency="THB",
+               uom="Nos", price_list_rate=10, packing_unit=1, customer="CUST-A",
+               valid_from="2026-12-22", valid_upto="2026-12-22")
+        assert api.estimate(cashier, body, "csrf")["state"] == "unavailable"
+        db.delete("Item Price", "Today")
 
         def prepared_draft(**visit_fields):
             # Model the required post-preparation fields, not Marley's initial defaults.
