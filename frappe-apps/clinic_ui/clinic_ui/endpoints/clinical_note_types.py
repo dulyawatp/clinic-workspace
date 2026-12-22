@@ -18,7 +18,7 @@ def _error(gateway, status, code):
 
 
 def list_note_types(gateway, payload, csrf_token):
-    _authorize(gateway, csrf_token, fresh_actor=True)
+    _authorize(gateway, csrf_token, clinical_note_type_admin=True)
     page = payload.get("page") if isinstance(payload, dict) and payload.keys() == {"page"} else None
     if type(page) is not int or page < 1:
         return _error(gateway, 422, "VALIDATION")
@@ -57,7 +57,7 @@ def _read_exact(gateway, name):
 
 
 def create_note_type(gateway, payload, csrf_token):
-    _authorize(gateway, csrf_token, write=True)
+    _authorize(gateway, csrf_token, write=True, clinical_note_type_admin=True)
     value = payload.get("name") if isinstance(payload, dict) and payload.keys() == {"name"} else None
     name = value.strip() if isinstance(value, str) else None
     if not _safe_name(name):
@@ -72,7 +72,7 @@ def create_note_type(gateway, payload, csrf_token):
         # Verification must not see writes from the failed insert. Rollback
         # also releases actor locks, so re-establish authority before querying.
         gateway.rollback()
-        _authorize(gateway, csrf_token, write=True)
+        _authorize(gateway, csrf_token, write=True, clinical_note_type_admin=True)
         try:
             gateway.require_clinical_note_type_permission("read")
             if _read_exact(gateway, name):

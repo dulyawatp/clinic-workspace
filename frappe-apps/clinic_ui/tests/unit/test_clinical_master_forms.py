@@ -657,6 +657,19 @@ class ClinicalMasterProductionAuthorizationTests(unittest.TestCase):
                 endpoint(gw, body, "csrf")
             native.assert_not_called()
 
+    def test_existing_writes_deny_system_manager_even_with_current_adm_scope(self):
+        gw, settings = self._gateway()
+        self._opt_in(settings, gw.site)
+        view = gw.current_session
+        gw.current_session = SessionView(
+            view.sid, view.user, view.full_name, view.enabled, ("Item Manager", "System Manager"),
+        )
+        gw.frappe.db.get_values.return_value = [("Item Manager",), ("System Manager",)]
+        for endpoint, body, native in self._operations(gw):
+            with self.assertRaises(Denied):
+                endpoint(gw, body, "csrf")
+            native.assert_not_called()
+
     def test_ordinary_admin_native_denial_is_not_overridden_by_write_consent(self):
         gw, settings = self._gateway()
         self._opt_in(settings, gw.site)

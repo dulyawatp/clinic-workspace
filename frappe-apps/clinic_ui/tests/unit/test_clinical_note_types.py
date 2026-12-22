@@ -1,6 +1,7 @@
 import importlib.util
 import sys
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, PropertyMock, patch
@@ -56,9 +57,11 @@ class ClinicalNoteTypesTests(unittest.TestCase):
         self.check_create = Mock()
         self.insert = Mock(side_effect=self._insert)
         self.gateway = Gateway(self.frappe)
+        session = patch.object(Gateway, "current_session", new_callable=PropertyMock,
+                               return_value=auth.current_session)
+        self.session = session.start()
+        self.addCleanup(session.stop)
         for override in (
-            patch.object(Gateway, "current_session", new_callable=PropertyMock,
-                         return_value=auth.current_session),
             patch.object(Gateway, "setting", side_effect=self.settings.get),
             patch.object(Gateway, "csrf_token_valid", side_effect=auth.csrf_token_valid),
         ):
@@ -171,6 +174,54 @@ class ClinicalNoteTypesTests(unittest.TestCase):
                 self.assertEqual(self._list(), {"items": [], "hasNext": False, "canCreate": False})
                 with self.assertRaises(master_tests.Denied):
                     self._create()
+        self.insert.assert_not_called()
+
+    def _set_roles(self, *roles):
+        self.session.return_value = replace(self.session.return_value, roles=roles)
+        self.frappe.db.get_values.return_value = [(role,) for role in roles]
+
+    def test_selected_adm_with_system_manager_can_list_create_and_verify_duplicate(self):
+        self._set_roles("Item Manager", "System Manager")
+        self.assertEqual(self._list(), {"items": [], "hasNext": False, "canCreate": True})
+        self.assertEqual(self._create(), {"name": "Consult"})
+        self.rows.update(self.pending)
+        self.pending.clear()
+        self.assertEqual(self._create(), {"code": "OPERATION_CONFLICT"})
+        self.assertEqual(self.frappe.db.get_values.call_count, 4)
+        self.assertIs(self.frappe.db.get_values.call_args.kwargs["for_update"], True)
+
+    def test_system_manager_does_not_replace_adm_selection_or_role_cache_parity(self):
+        self.settings["clinic_ui_production_role_map"]["DOC"] = ["Doctor"]
+        request = self.frappe.local.request
+        for denial in ("unmapped", "workspace", "stale", "csrf"):
+            with self.subTest(denial=denial):
+                self._set_roles("Item Manager", "System Manager", "Doctor")
+                request.headers["X-Clinic-Workspace"] = "ADM"
+                if denial == "unmapped":
+                    self._set_roles("System Manager")
+                elif denial == "workspace":
+                    request.headers["X-Clinic-Workspace"] = "DOC"
+                elif denial == "stale":
+                    self.frappe.db.get_values.return_value.pop()
+                for operation in (self._list, self._create):
+                    with self.assertRaises(master_tests.Denied):
+                        operation(csrf_token="wrong" if denial == "csrf" else "csrf")
+        self.frappe.get_list.assert_not_called()
+        self.insert.assert_not_called()
+
+    def test_note_types_reject_administrator_role_and_identity(self):
+        self._set_roles("Item Manager", "System Manager", "Administrator")
+        for operation in (self._list, self._create):
+            with self.assertRaises(master_tests.Denied):
+                operation()
+        self._set_roles("Item Manager", "System Manager")
+        self.session.return_value = replace(self.session.return_value, user="Administrator")
+        self.frappe.session.user = "Administrator"
+        self.frappe.db.get_value.return_value["name"] = "Administrator"
+        for operation in (self._list, self._create):
+            with self.assertRaises(master_tests.Denied):
+                operation()
+        self.frappe.get_list.assert_not_called()
         self.insert.assert_not_called()
 
     def test_both_require_fresh_actor_workspace_epoch_and_csrf_before_native_lookup(self):

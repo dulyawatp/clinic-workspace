@@ -22,12 +22,12 @@ def _write_enabled(gateway):
     return gateway.setting(_WRITE_ENABLED) is True and gateway.setting(_WRITE_SITE) == gateway.site
 
 
-def _authorize(gateway, csrf_token, *, write=False, fresh_actor=False):
+def _authorize(gateway, csrf_token, *, write=False, clinical_note_type_admin=False):
     common.begin(gateway)
-    fresh_actor = write or fresh_actor
+    fresh_actor = write or clinical_note_type_admin
     selected = production_read.authorize_if_selected(
         gateway, ADMIN_ROLE_CODES, begun=True, strict_selection=True, current_actor=fresh_actor,
-        include_roles=True,
+        include_roles=True, clinical_note_type_admin=clinical_note_type_admin,
     )
     if selected is None:
         gateway.deny()
