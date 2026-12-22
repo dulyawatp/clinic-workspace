@@ -2,6 +2,8 @@
 
 from clinic_ui.runtime import certificate_formats as formats
 
+CERTIFICATE_TYPE = "Medical Certificate"
+
 
 def _named_read_shares(doctype, actor):
     from frappe import share
@@ -24,15 +26,31 @@ def _has_exact_share(doctype, name, actor):
     )
 
 
+def _require_certificate_type(gateway, actor):
+    note_type, field = "Clinical Note Type", "clinical_note_type"
+    if not _has_exact_share(note_type, CERTIFICATE_TYPE, actor):
+        raise gateway.frappe.PermissionError
+    formats._require(gateway, note_type, "read", (field,))
+    if gateway._clinical_master_readable(note_type, CERTIFICATE_TYPE).get(field) != CERTIFICATE_TYPE:
+        raise gateway.frappe.PermissionError
+
+
+def _format_item(gateway, actor, name):
+    doc = gateway._clinical_master_readable(formats._DOCTYPE, name)
+    if not _has_exact_share(formats._DOCTYPE, name, actor):
+        raise gateway.frappe.PermissionError
+    return formats._item(doc.as_dict())
+
+
+def read_format(gateway, actor, name):
+    _require_certificate_type(gateway, actor)
+    formats._require(gateway, formats._DOCTYPE, "read", formats._FIELDS)
+    return _format_item(gateway, actor, name)
+
+
 def list_formats(gateway, actor, page, query):
     f = gateway.frappe
-    note_type, certificate, field = "Clinical Note Type", "Medical Certificate", "clinical_note_type"
-    if not _has_exact_share(note_type, certificate, actor):
-        raise f.PermissionError
-    formats._require(gateway, note_type, "read", (field,))
-    if gateway._clinical_master_readable(note_type, certificate).get(field) != certificate:
-        raise f.PermissionError
-
+    _require_certificate_type(gateway, actor)
     names = _named_read_shares(formats._DOCTYPE, actor)
     if not names:
         return [], False
@@ -44,11 +62,10 @@ def list_formats(gateway, actor, page, query):
         if not name.startswith(formats._PREFIX) or needle not in name.casefold():
             continue
         try:
-            doc = gateway._clinical_master_readable(formats._DOCTYPE, name)
-            item = formats._item(doc.as_dict())
-            if item is None or not _has_exact_share(formats._DOCTYPE, name, actor):
-                continue
+            item = _format_item(gateway, actor, name)
         except (f.DoesNotExistError, f.PermissionError):
+            continue
+        if item is None:
             continue
         if skip:
             skip -= 1

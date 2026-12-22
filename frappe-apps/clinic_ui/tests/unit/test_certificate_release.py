@@ -1,0 +1,255 @@
+import base64
+import sys
+import unittest
+from types import ModuleType, SimpleNamespace
+from unittest.mock import Mock, patch
+
+from clinic_ui.core.certificate_binding import verify_filename
+from clinic_ui.core.certificate_format import render_format
+from clinic_ui.runtime import certificate_formats as formats, certificate_recipients
+from clinic_ui.runtime.certificate_access import UnverifiedAccess
+from clinic_ui.runtime.certificate_release import release_pdf
+
+
+class Doc(dict):
+    __getattr__ = dict.__getitem__
+    __setattr__ = dict.__setitem__
+
+    def as_dict(self):
+        return {key: value for key, value in self.items() if key != "flags"}
+
+
+class CertificateReleaseTests(unittest.TestCase):
+    owner = "doctor@example.test"
+    note_id = "a" * 32
+    company = "Clinic"
+    filename = "Clinic MC - Visit"
+    roster = ("cashier-a@example.test", "cashier-b@example.test")
+    pdf = b"%PDF-1.4\nsynthetic binary \xff\x00\n%%EOF"
+    settings = {"active": "test-key", "keys": {"test-key": "ab" * 32}}
+    config = {"title": "Visit", "language": "en", "kind": "visit", "clinicName": "Clinic",
+              "heading": "Medical Certificate", "statement": "Patient attended the clinic."}
+    values = {"number": "MC-1", "issuedDate": "2026-12-23", "patientName": "Patient Name",
+              "doctorName": "Doctor Name", "license": "1234", "visitDate": "2026-12-22",
+              "opinion": "Rest", "leaveFrom": "", "leaveTo": ""}
+
+    def setUp(self):
+        self.note_flags = Doc(unrelated=True, clinic_certificate_render={"number": "untrusted"})
+        self.note = Doc(name=self.note_id, owner=self.owner, doctype="Clinical Note",
+                        clinical_note_type="Medical Certificate", reference_doc="Patient Encounter",
+                        flags=self.note_flags)
+        self.format = Doc(doctype="Print Format", name=self.filename, **formats._NATIVE,
+                          html=render_format(self.config))
+        self.cached = Doc(self.format)
+        self.request = Doc(pdf_generator="Typst", settings={"print_font": "Other"}, key="client",
+                           doc={"flags": {"clinic_certificate_render": {"number": "client"}}})
+        self.denied = set()
+        self.share_rows = []
+        self.events = []
+        self.file = None
+        self.change_file = {}
+        self.rewrite_bytes = self.pdf
+        self.count = 1
+        self.print_result = self.pdf
+        self.frappe = ModuleType("frappe")
+        self.frappe.session = SimpleNamespace(user=self.owner)
+        self.frappe.local = SimpleNamespace(form_dict=self.request)
+        self.frappe.flags = Doc(ignore_print_permissions=False)
+        self.frappe._dict = Doc
+        self.frappe.DoesNotExistError = KeyError
+        self.frappe.PermissionError = PermissionError
+        self.frappe.get_doc = self.get_doc
+        self.frappe.get_cached_doc = lambda doctype, name: self.cached
+        self.frappe.get_print = self.get_print
+        self.frappe.get_meta = self.get_meta
+        self.frappe.db = SimpleNamespace(count=self.file_count)
+        self.frappe.share = SimpleNamespace(get_users=self.get_users, add_docshare=self.add_docshare)
+        modules = patch.dict(sys.modules, {"frappe": self.frappe})
+        self.addCleanup(modules.stop)
+        modules.start()
+        self.gateway = Mock(frappe=self.frappe, site="test.clinic")
+        self.gateway.setting.return_value = self.settings
+        self.gateway._clinical_master_permission.side_effect = self.permission
+        recipients = patch.object(certificate_recipients, "resolve_recipients", return_value=self.roster)
+        self.addCleanup(recipients.stop)
+        self.recipients = recipients.start()
+
+    def get_meta(self, doctype):
+        if doctype == "Print Format":
+            return SimpleNamespace(get_masked_fields=lambda: [])
+        self.assertEqual(doctype, "DocShare")
+        return SimpleNamespace(fields=[
+            SimpleNamespace(fieldtype="Check", fieldname=field)
+            for field in ("read", "write", "submit", "share", "everyone", "notify_by_email", "approve")
+        ])
+
+    def get_print(self, doctype, name, *, print_format, doc, as_pdf, no_letterhead, pdf_generator):
+        self.events.append("print")
+        self.assertEqual((doctype, name, print_format), ("Clinical Note", self.note_id, self.filename))
+        self.assertEqual((as_pdf, no_letterhead, pdf_generator), (True, 1, "wkhtmltopdf"))
+        self.assertIs(doc, self.note)
+        self.assertEqual(self.frappe.local.form_dict, {})
+        self.assertEqual(doc.flags.clinic_certificate_render, self.values)
+        self.assertTrue(base64.b64decode(doc.flags.clinic_certificate_font_base64).startswith(b"\x00\x01\x00\x00"))
+        if isinstance(self.print_result, Exception):
+            raise self.print_result
+        return self.print_result
+
+    def permission(self, doctype, permission, doc=None):
+        if (doctype, permission) in self.denied:
+            raise PermissionError
+
+    def get_doc(self, doctype, name=None):
+        if isinstance(doctype, dict):
+            doc = Doc(doctype)
+            doc.check_permission = lambda right: self.permission("File", right, doc)
+            doc.insert = lambda *, set_name: self.insert(doc, set_name)
+            return doc
+        if doctype == "Print Format" and name == self.filename:
+            return self.format
+        if doctype == "File" and self.file and name == self.file.name:
+            self.events.append("reload file")
+            doc = Doc({**self.file, **self.change_file})
+            doc.check_permission = lambda right: self.permission("File", right, doc)
+            doc.get_content = self.get_content
+            return doc
+        raise KeyError
+
+    def insert(self, doc, name):
+        self.events.append("insert file")
+        self.assertRegex(name, "^[0-9a-f]{32}$")
+        self.assertEqual(doc.content, self.pdf)
+        self.file = Doc({**doc, "name": name, "is_folder": 0, "file_size": len(doc.content),
+                         "file_url": "/private/files/" + doc.file_name})
+        del self.file["content"]
+        doc.name = name
+
+    def get_content(self, *, encodings):
+        self.assertEqual(encodings, ())
+        return self.rewrite_bytes
+
+    def file_count(self, doctype, filters):
+        self.assertEqual((doctype, filters), ("File", {"file_url": self.file.file_url}))
+        return self.count
+
+    def get_users(self, doctype, name):
+        self.assertEqual((doctype, name), ("File", self.file.name))
+        return list(self.share_rows)
+
+    def add_docshare(self, doctype, name, *, user, read, write, submit, share, everyone, notify):
+        self.events.append("share")
+        self.assertEqual((doctype, name), ("File", self.file.name))
+        self.assertEqual((read, write, submit, share, everyone, notify), (1, 0, 0, 0, 0, 0))
+        row = Doc(doctype="DocShare", name=f"share-{len(self.share_rows)}", share_doctype=doctype,
+                  share_name=name, user=user, read=read, write=write, submit=submit, share=share,
+                  everyone=everyone, approve=0, notify_by_email=1)
+        self.share_rows.append(row)
+        return row
+
+    def release(self):
+        return release_pdf(self.gateway, note=self.note, company=self.company, format_name=self.filename,
+                           config=self.config, values=self.values)
+
+    def test_renders_and_releases_only_exact_signed_private_file_to_current_roster(self):
+        self.assertIsNone(self.release())
+        self.assertEqual(self.events, ["print", "insert file", "reload file", "share", "share"])
+        self.assertEqual(self.recipients.call_count, 2)
+        self.assertEqual((self.file.owner, self.file.attached_to_doctype, self.file.attached_to_name,
+                          self.file.is_private), (self.owner, "Clinical Note", self.note_id, 1))
+        self.assertTrue(verify_filename(
+            self.settings, self.file.file_name, site="test.clinic", company=self.company,
+            owner=self.owner, note=self.note_id, file_id=self.file.name, pdf=self.pdf,
+        ))
+        self.assertEqual(tuple(row.user for row in self.share_rows), self.roster)
+        self.assertIs(self.frappe.local.form_dict, self.request)
+        self.assertIs(self.note.flags, self.note_flags)
+
+    def test_rejects_noncanonical_or_stale_format_before_print(self):
+        self.cached["font"] = "stale"
+        with self.assertRaises(UnverifiedAccess):
+            self.release()
+        self.cached = Doc(self.format)
+        self.format["html"] += "drift"
+        with self.assertRaises(UnverifiedAccess):
+            self.release()
+        self.assertEqual(self.events, [])
+
+    def test_rejects_invalid_note_identity_and_print_bypass(self):
+        self.note.name = "wrong"
+        with self.assertRaises(UnverifiedAccess):
+            self.release()
+        self.note.name = self.note_id
+        self.frappe.flags.ignore_print_permissions = True
+        with self.assertRaises(UnverifiedAccess):
+            self.release()
+        self.assertEqual(self.events, [])
+
+    def test_restores_server_context_when_print_raises_and_rejects_non_pdf(self):
+        self.print_result = RuntimeError("renderer failed")
+        with self.assertRaises(RuntimeError):
+            self.release()
+        self.assertIs(self.frappe.local.form_dict, self.request)
+        self.assertIs(self.note.flags, self.note_flags)
+        self.print_result = b"<html>client data</html>"
+        with self.assertRaises(UnverifiedAccess):
+            self.release()
+        self.assertEqual(self.events, ["print", "print"])
+
+    def test_rejects_alias_url_or_duplicate_even_without_file_share(self):
+        self.change_file = {"file_url": "/private/files/old.pdf"}
+        with self.assertRaises(UnverifiedAccess):
+            self.release()
+        self.change_file = {}
+        self.count = 2
+        with self.assertRaises(UnverifiedAccess):
+            self.release()
+        self.assertEqual(self.share_rows, [])
+
+    def test_requires_fresh_bytes_owner_attachment_and_privacy(self):
+        for field, drift in (("owner", "stranger"), ("attached_to_name", "wrong"),
+                             ("attached_to_field", "notes"), ("is_private", 0)):
+            with self.subTest(field=field):
+                self.change_file = {field: drift}
+                with self.assertRaises(UnverifiedAccess):
+                    self.release()
+        self.change_file = {}
+        self.rewrite_bytes = self.pdf[:-1] + b"?"
+        with self.assertRaises(UnverifiedAccess):
+            self.release()
+        self.assertEqual(self.share_rows, [])
+
+    def test_rejects_nonbyte_storage_readback_even_if_it_compares_equal(self):
+        self.rewrite_bytes = bytearray(self.pdf)
+        with self.assertRaises(UnverifiedAccess):
+            self.release()
+        self.assertEqual(self.share_rows, [])
+
+    def test_denied_native_file_create_read_or_share_never_grants_access(self):
+        for right in ("create", "read", "share"):
+            with self.subTest(right=right):
+                self.denied = {("File", right)}
+                with self.assertRaises(PermissionError):
+                    self.release()
+        self.assertEqual(self.share_rows, [])
+
+    def test_refuses_changed_roster_and_preexisting_grants(self):
+        self.recipients.side_effect = [self.roster, (self.roster[0],)]
+        with self.assertRaises(UnverifiedAccess):
+            self.release()
+        self.assertEqual(self.share_rows, [])
+        self.recipients.side_effect = None
+        self.share_rows = [Doc(everyone=1)]
+        with self.assertRaises(UnverifiedAccess):
+            self.release()
+        self.assertNotIn("share", self.events)
+
+    def test_final_readback_rejects_extra_missing_duplicate_or_stronger_shares(self):
+        base = self.get_users
+        for mutate in (lambda rows: rows[:1], lambda rows: rows + rows[:1],
+                       lambda rows: rows + [Doc(rows[0], everyone=1, user=None)],
+                       lambda rows: [Doc(rows[0], approve=1), rows[1]]):
+            with self.subTest(mutate=mutate):
+                self.share_rows = []
+                self.frappe.share.get_users = lambda *args: mutate(base(*args)) if self.share_rows else []
+                with self.assertRaises(UnverifiedAccess):
+                    self.release()

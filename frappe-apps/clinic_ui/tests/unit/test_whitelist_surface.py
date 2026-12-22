@@ -24,6 +24,7 @@ EXPECTED_ENDPOINTS = {
     "clinic_ui.api.certificate_access.share_format",
     "clinic_ui.api.certificate_access.create_cashier_group",
     "clinic_ui.api.doctor_certificates.options",
+    "clinic_ui.api.doctor_certificates.issue",
     "clinic_ui.api.purchase_order_actions.form",
     "clinic_ui.api.purchase_order_actions.save",
     "clinic_ui.api.purchase_order_actions.submit",
@@ -205,6 +206,7 @@ EXPECTED_METHODS = {
     "clinic_ui.api.certificate_access.share_format": ["POST"],
     "clinic_ui.api.certificate_access.create_cashier_group": ["POST"],
     "clinic_ui.api.doctor_certificates.options": ["POST"],
+    "clinic_ui.api.doctor_certificates.issue": ["POST"],
     "clinic_ui.api.purchase_order_actions.form": ["GET"],
     "clinic_ui.api.purchase_order_actions.save": ["POST"],
     "clinic_ui.api.purchase_order_actions.submit": ["POST"],
@@ -498,6 +500,8 @@ class WhitelistSurfaceTests(unittest.TestCase):
         finance_adapter = PACKAGE_ROOT / "runtime" / "finance_publication.py"
         certificate_adapter = PACKAGE_ROOT / "runtime" / "certificate_formats.py"
         certificate_access_adapter = PACKAGE_ROOT / "runtime" / "certificate_access.py"
+        certificate_issue_adapter = PACKAGE_ROOT / "runtime" / "certificate_issue.py"
+        certificate_release_adapter = PACKAGE_ROOT / "runtime" / "certificate_release.py"
         for path in sorted(PACKAGE_ROOT.rglob("*.py")):
             tree = _tree_without_docstrings(path)
             for node in ast.walk(tree):
@@ -514,6 +518,10 @@ class WhitelistSurfaceTests(unittest.TestCase):
                         if path == finance_adapter and ast.unparse(node) == "doc.insert(set_name=name)":
                             continue
                         if path in (certificate_adapter, certificate_access_adapter) and ast.unparse(node) == "doc.insert()":
+                            continue
+                        if path == certificate_issue_adapter and ast.unparse(node) == "doc.insert(set_name=number)":
+                            continue
+                        if path == certificate_release_adapter and ast.unparse(node) == "doc.insert(set_name=file_id)":
                             continue
                         if (path == delivery_adapter and ast.unparse(func) in ("note.insert", "inserted.submit")
                                 and not node.args and not node.keywords):
@@ -532,9 +540,12 @@ class WhitelistSurfaceTests(unittest.TestCase):
                                 and not node.args and not node.keywords):
                             continue
                         self.fail(f"{path}: forbidden mutation call .{func.attr}")
-                    if path in (certificate_adapter, certificate_access_adapter) and func.attr in ("sql", "commit"):
+                    if path in (
+                        certificate_adapter, certificate_access_adapter, certificate_issue_adapter,
+                        certificate_release_adapter,
+                    ) and func.attr in ("sql", "commit"):
                         self.fail(f"{path}: forbidden raw SQL or commit")
-                    if path == certificate_access_adapter and func.attr == "add_docshare":
+                    if path in (certificate_access_adapter, certificate_release_adapter) and func.attr == "add_docshare":
                         self.assertFalse({arg.arg for arg in node.keywords} & {None, "flags"})
                     if (
                         func.attr in ("set_value", "delete")

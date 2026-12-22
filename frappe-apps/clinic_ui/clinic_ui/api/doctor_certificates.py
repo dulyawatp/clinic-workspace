@@ -1,4 +1,4 @@
-"""Read-only doctor certificate options RPC."""
+"""Doctor certificate RPCs."""
 
 import frappe
 
@@ -10,3 +10,8 @@ from clinic_ui.runtime.frappe_gateway import Gateway
 @frappe.whitelist(methods=["POST"])
 def options(**form):
     return endpoint.options(Gateway(), _body(form), _csrf_token(form))
+
+
+@frappe.whitelist(methods=["POST"])
+def issue(**form):
+    return endpoint.issue(Gateway(), _body(form), _csrf_token(form))
