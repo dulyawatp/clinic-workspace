@@ -22,6 +22,13 @@ def _key(settings, key_id):
     return bytes.fromhex(secret)
 
 
+def validate_signing_settings(settings):
+    """Require a valid active key and valid retained keys before serving a queue."""
+    _key(settings, settings.get("active") if isinstance(settings, Mapping) else None)
+    for key_id in settings["keys"]:
+        _key(settings, key_id)
+
+
 def _mac(key, key_id, *, site, company, owner, note, file_id, pdf):
     if not all(isinstance(value, str) for value in (site, company, owner)):
         raise ValueError("Invalid certificate scope")
@@ -55,10 +62,21 @@ def signed_filename(settings, *, site, company, owner, note, file_id, pdf):
     return f"cert-v1.{file_id}.{key_id}.{tag}.pdf"
 
 
+def _filename_match(filename, file_id):
+    match = _FILENAME.fullmatch(filename) if isinstance(filename, str) else None
+    return match if match and match[1] == file_id else None
+
+
+def filename_key_id(filename, *, file_id):
+    """Return the key ID from a structurally valid filename for the exact File."""
+    match = _filename_match(filename, file_id)
+    return match[2] if match is not None else None
+
+
 def verify_filename(settings, filename, *, site, company, owner, note, file_id, pdf):
     """Verify the exact filename and bytes with its retained key."""
-    match = _FILENAME.fullmatch(filename) if isinstance(filename, str) else None
-    if not match or match[1] != file_id:
+    match = _filename_match(filename, file_id)
+    if match is None:
         return False
     _, key_id, tag = match.groups()
     try:

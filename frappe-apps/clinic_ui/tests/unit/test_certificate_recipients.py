@@ -3,6 +3,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 from clinic_ui.runtime.certificate_access import UnverifiedAccess
+from clinic_ui.runtime import certificate_recipients
 from clinic_ui.runtime.certificate_recipients import resolve_recipients
 from clinic_ui.runtime.frappe_gateway import Gateway
 
@@ -202,3 +203,25 @@ class CertificateRecipientsTests(unittest.TestCase):
             with self.subTest(cached=cached):
                 self.cache[self.b] = cached
                 self.assert_unverified()
+
+    def test_reprint_actor_ignores_follow_and_other_members_eligibility_but_not_row_access(self):
+        self.frappe.session.user = self.b
+        self.cache[self.b] = 1
+        self.accounts[self.b]["follow_shared_documents"] = 1
+        self.accounts[self.a]["enabled"] = 0
+        self.assertEqual(certificate_recipients.authorize_reprint_actor(self.gateway, self.b), "Clinic")
+        self.denied.add(self.a)
+        with self.assertRaises(UnverifiedAccess):
+            certificate_recipients.authorize_reprint_actor(self.gateway, self.b)
+
+    def test_reprint_actor_must_match_session_and_have_current_direct_cashier_role_and_membership(self):
+        with self.assertRaises(UnverifiedAccess):
+            certificate_recipients.authorize_reprint_actor(self.gateway, self.b)
+        self.frappe.session.user = self.b
+        self.roles[self.b] = [("User", "roles", "Accounts User")]
+        with self.assertRaises(UnverifiedAccess):
+            certificate_recipients.authorize_reprint_actor(self.gateway, self.b)
+        self.roles[self.b] = [("User", "roles", "Clinic Cashier")]
+        self.group["user_group_members"] = [self.member(self.a)]
+        with self.assertRaises(UnverifiedAccess):
+            certificate_recipients.authorize_reprint_actor(self.gateway, self.b)

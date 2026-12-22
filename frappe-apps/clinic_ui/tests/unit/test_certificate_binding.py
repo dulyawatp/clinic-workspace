@@ -1,6 +1,6 @@
 import re
 import unittest
-
+from clinic_ui.core import certificate_binding
 from clinic_ui.core.certificate_binding import signed_filename, verify_filename
 
 
@@ -16,6 +16,26 @@ BINDING = {
 
 
 class CertificateBindingTest(unittest.TestCase):
+    def test_identifies_key_only_from_exact_filename_structure_and_file_id(self):
+        get_key_id = getattr(certificate_binding, "filename_key_id", None)
+        self.assertIsNotNone(get_key_id, "filename key ID parser unavailable")
+        filename = signed_filename(SETTINGS, **BINDING)
+        self.assertEqual(get_key_id(filename, file_id=BINDING["file_id"]), "key-1")
+        self.assertIsNone(get_key_id(filename, file_id="f" * 32))
+        self.assertIsNone(get_key_id(filename + ".bak", file_id=BINDING["file_id"]))
+        self.assertIs(verify_filename({"active": "other", "keys": {"other": "ab" * 32}}, filename, **BINDING), False)
+
+    def test_validates_active_and_all_retained_signing_keys(self):
+        verify = getattr(certificate_binding, "validate_signing_settings", None)
+        self.assertIsNotNone(verify, "signing settings validation unavailable")
+        verify({"active": "current", "keys": {"current": "ab" * 32, "retired": "12" * 32}})
+        for settings in (None, {"keys": SETTINGS["keys"]},
+                         {"active": "absent", "keys": SETTINGS["keys"]},
+                         {"active": "key-1", "keys": {**SETTINGS["keys"], "old": "secret-not-a-key"}}):
+            with self.subTest(settings=settings), self.assertRaises(ValueError) as caught:
+                verify(settings)
+            self.assertNotIn("secret-not-a-key", str(caught.exception))
+
     def test_signed_filename_is_safe_opaque_and_verifies(self):
         filename = signed_filename(SETTINGS, **BINDING)
         self.assertRegex(filename, re.compile(r"^[A-Za-z0-9_.-]+\.pdf\Z"))

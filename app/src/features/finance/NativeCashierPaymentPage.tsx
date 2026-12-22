@@ -23,6 +23,7 @@ import { getNativePaymentReceipt } from "../../transport/native/payment-receipt"
 import { ScopedPaymentReceipt } from "./ScopedPaymentReceipt";
 import { getNativePostedInvoiceDetail } from "../../transport/native/posted-invoice";
 import { FilterField } from "../operations/ops-ui";
+import { CertificateQueue } from "./CertificateQueue";
 import { PaymentEvidence } from "./PaymentEvidence";
 import { postedInvoicePaymentIntent, readPostedInvoicePayment } from "./posted-invoice-payment";
 
@@ -89,6 +90,7 @@ export function NativeCashierPaymentPage() {
             )}
           </Card>
         )}
+        {canRead && <CertificateQueue key={JSON.stringify([authGeneration, session.sessionEpoch, session.user.id])} />}
       </div>
     </div>
   );
