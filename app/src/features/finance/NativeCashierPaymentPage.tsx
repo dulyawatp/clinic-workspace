@@ -173,6 +173,7 @@ function PayableInvoicePicker({
     outcome: Awaited<ReturnType<typeof listNativePayableInvoices>> | "permission" | "unavailable";
   } | null>(null);
   const [observedCurrencies, setObservedCurrencies] = useState<string[]>([]);
+  const [searchIdsOnly, setSearchIdsOnly] = useState(false);
   const [selectedId, setSelectedId] = useState("");
   const [staleIds, setStaleIds] = useState<string[]>([]);
 
@@ -185,6 +186,7 @@ function PayableInvoicePicker({
       (page) => {
         if (controller.signal.aborted) return;
         setResult({ request, outcome: page });
+        if (page.customerNameSearch !== undefined) setSearchIdsOnly(!page.customerNameSearch);
         setObservedCurrencies((seen) =>
           [...new Set([...seen, ...page.rows.map((row) => row.currency)])].sort(),
         );
@@ -262,7 +264,7 @@ function PayableInvoicePicker({
                 <option value="">{t("nativePayment.allCurrencies")}</option>
               </select>
             </FilterField>
-            <FilterField label={t("nativePayment.search")}>
+            <FilterField label={t(searchIdsOnly ? "nativePayment.searchIds" : "nativePayment.search")}>
               <input
                 type="search"
                 maxLength={1024}

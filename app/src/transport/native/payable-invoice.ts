@@ -1,4 +1,6 @@
 import { z } from "zod";
+import { FRAPPE_CSRF_HEADER, frappeRequest } from "./frappe";
+import { nativeCsrfToken } from "./session";
 
 const text = z.string().max(1024).refine((value) =>
   Boolean(value.trim()) && value !== "XXXXXXXX" && !/[\u0000-\u001f\u007f]/.test(value));
@@ -27,6 +29,8 @@ export type NativePayableInvoice = {
 };
 
 export const PAYABLE_INVOICE_PAGE_SIZE = 25;
+const invoicePage = z.object({ data: z.array(invoice).max(PAYABLE_INVOICE_PAGE_SIZE + 1) });
+const invoiceSearch = z.object({ message: invoicePage.extend({ customerNameSearch: z.boolean() }) });
 
 export class PayableInvoiceReadError extends Error {
   constructor(public kind: "permission" | "unavailable") {
@@ -60,31 +64,40 @@ export async function getNativePayableInvoice(
 export async function listNativePayableInvoices(
   { currency, search, offset = 0 }: { currency?: string; search?: string; offset?: number },
   signal?: AbortSignal,
-): Promise<{ rows: NativePayableInvoice[]; hasMore: boolean }> {
+): Promise<{ rows: NativePayableInvoice[]; hasMore: boolean; customerNameSearch?: boolean }> {
   if (!Number.isSafeInteger(offset) || offset < 0 ||
       (currency !== undefined && !currencyCode.safeParse(currency).success) ||
       (search !== undefined && (typeof search !== "string" || search.length > 1024))) {
     throw new PayableInvoiceReadError("unavailable");
   }
-  const filters = payableFilters();
-  if (currency !== undefined) filters.push(["currency", "=", currency]);
-  const params = new URLSearchParams({
-    fields: JSON.stringify(fields),
-    filters: JSON.stringify(filters), order_by: "posting_date desc, name desc",
-    limit_start: String(offset), limit_page_length: String(PAYABLE_INVOICE_PAGE_SIZE + 1),
-  });
-  if (search?.trim()) {
-    const value = `%${search.trim()}%`;
-    params.set("or_filters", JSON.stringify([["name", "like", value], ["customer", "like", value]]));
+  const term = search?.trim();
+  let page: (z.infer<typeof invoicePage> & { customerNameSearch?: boolean }) | undefined;
+  if (term) {
+    const token = nativeCsrfToken();
+    if (!token) throw new PayableInvoiceReadError("unavailable");
+    const body = await readInvoiceResponse(() => frappeRequest("clinic_ui.api.payable_invoice.search", {
+      method: "POST", signal,
+      headers: { "content-type": "application/json", [FRAPPE_CSRF_HEADER]: token },
+      body: JSON.stringify({ search: term, offset, currency }),
+    }), signal);
+    page = invoiceSearch.safeParse(body).data?.message;
+  } else {
+    const filters = payableFilters();
+    if (currency !== undefined) filters.push(["currency", "=", currency]);
+    const params = new URLSearchParams({
+      fields: JSON.stringify(fields),
+      filters: JSON.stringify(filters), order_by: "posting_date desc, name desc",
+      limit_start: String(offset), limit_page_length: String(PAYABLE_INVOICE_PAGE_SIZE + 1),
+    });
+    page = invoicePage.safeParse(await readInvoiceRows(params, signal)).data;
   }
-  const parsed = z.object({ data: z.array(invoice).max(PAYABLE_INVOICE_PAGE_SIZE + 1) })
-    .safeParse(await readInvoiceRows(params, signal));
-  if (!parsed.success || (currency !== undefined && parsed.data.data.some((row) => row.currency !== currency))) {
+  if (!page || (currency !== undefined && page.data.some((row) => row.currency !== currency))) {
     throw new PayableInvoiceReadError("unavailable");
   }
   return {
-    hasMore: parsed.data.data.length > PAYABLE_INVOICE_PAGE_SIZE,
-    rows: parsed.data.data.slice(0, PAYABLE_INVOICE_PAGE_SIZE).map(toPayableInvoice),
+    hasMore: page.data.length > PAYABLE_INVOICE_PAGE_SIZE,
+    rows: page.data.slice(0, PAYABLE_INVOICE_PAGE_SIZE).map(toPayableInvoice),
+    ...(page.customerNameSearch === undefined ? {} : { customerNameSearch: page.customerNameSearch }),
   };
 }
 
@@ -97,12 +110,16 @@ function toPayableInvoice(row: z.infer<typeof invoice>): NativePayableInvoice {
   };
 }
 
-async function readInvoiceRows(params: URLSearchParams, signal?: AbortSignal): Promise<unknown> {
+function readInvoiceRows(params: URLSearchParams, signal?: AbortSignal): Promise<unknown> {
+  return readInvoiceResponse(() => fetch(`/api/resource/Sales%20Invoice?${params}`, {
+    credentials: "same-origin", cache: "no-store", redirect: "error", signal,
+  }), signal);
+}
+
+async function readInvoiceResponse(request: () => Promise<Response>, signal?: AbortSignal): Promise<unknown> {
   let response: Response;
   try {
-    response = await fetch(`/api/resource/Sales%20Invoice?${params}`, {
-      credentials: "same-origin", cache: "no-store", redirect: "error", signal,
-    });
+    response = await request();
   } catch (error) {
     if (signal?.aborted || isAbortError(error)) throw error;
     throw new PayableInvoiceReadError("unavailable");

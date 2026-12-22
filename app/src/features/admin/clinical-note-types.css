@@ -33,6 +33,17 @@
   justify-self: start;
 }
 
+.clinical-note-types__search {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: end;
+  gap: var(--pc-sp-2);
+}
+
+.clinical-note-types__search input::-webkit-search-cancel-button {
+  appearance: none;
+}
+
 .clinical-note-types__notice,
 .clinical-note-types__list .pc-error {
   margin: 0;

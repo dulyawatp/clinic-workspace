@@ -1,4 +1,5 @@
 import importlib.util
+import re
 import sys
 import unittest
 from dataclasses import replace
@@ -113,7 +114,16 @@ class ClinicalNoteTypesTests(unittest.TestCase):
             for name, value in (self.rows | self.pending).items() if name not in self.hidden
         ]
         if filters:
-            rows = [row for row in rows if all(row[k] == v for k, v in filters.items())]
+            for field, value in filters.items():
+                if isinstance(value, tuple) and value[0] == "like":
+                    tokens = re.findall(r"\\.|.", value[1])
+                    pattern = "".join(
+                        ".*" if token == "%" else "." if token == "_"
+                        else re.escape(token[-1]) for token in tokens
+                    )
+                    rows = [row for row in rows if re.fullmatch(pattern, row[field])]
+                else:
+                    rows = [row for row in rows if row[field] == value]
         if order_by == "clinical_note_type asc, name asc":
             rows.sort(key=lambda row: (row["clinical_note_type"], row["name"]))
         return [
@@ -158,6 +168,57 @@ class ClinicalNoteTypesTests(unittest.TestCase):
         })
         self.assertEqual(self.frappe.get_list.call_args.kwargs["limit_page_length"], 21)
         self.frappe.get_doc.assert_not_called()
+
+    def test_search_filters_visible_names_before_paging_and_matches_wildcards_literally(self):
+        self.rows = {
+            **{f"noted-{i}": f"บันทึก {i:02} %_\\ consult" for i in range(23)},
+            "noted-23": "บันทึก 23 X_\\ consult",
+            "noted-24": "บันทึก 24 %X\\ consult",
+            "noted-25": "บันทึก 25 %_ consult",
+            "%_\\ consult": "บันทึก 26",
+        }
+        self.hidden = {"noted-0"}
+        self.assertEqual(self._list(query=" %_\\ "), {
+            "items": [f"บันทึก {i:02} %_\\ consult" for i in range(1, 21)],
+            "hasNext": True, "canCreate": True,
+        })
+        self.assertEqual(self._list(2, query="%_\\"), {
+            "items": ["บันทึก 21 %_\\ consult", "บันทึก 22 %_\\ consult"],
+            "hasNext": False, "canCreate": True,
+        })
+
+    def test_search_accepts_bounded_text_and_blank_query_means_unfiltered(self):
+        self.rows = {"Note": "Note", "Long": "a" * 140}
+        self.assertEqual(self._list(query="a" * 140), {
+            "items": ["a" * 140], "hasNext": False, "canCreate": True,
+        })
+        for query in ("", "  "):
+            with self.subTest(query=query):
+                self.assertEqual(self._list(query=query)["items"], ["Note", "a" * 140])
+                self.assertNotIn("filters", self.frappe.get_list.call_args.kwargs)
+
+    def test_rejects_malformed_search_query_without_native_lookup(self):
+        for query in (None, 0, False, [], {}, "a" * 141, "Note\t", "No\x00te", "<Note>"):
+            with self.subTest(query=query):
+                self.assertEqual(self._list(query=query), {"code": "VALIDATION"})
+                self.assertEqual(self.frappe.local.response["http_status_code"], 422)
+        self.frappe.get_list.assert_not_called()
+
+    def test_filtered_and_unfiltered_lists_keep_lookahead_past_page_50(self):
+        self.rows = {str(i): f"Note {i:04}" for i in range(1021)}
+        for params in ({}, {"query": "Note"}):
+            with self.subTest(params=params):
+                self.assertEqual(self._list(50, **params), {
+                    "items": [f"Note {i:04}" for i in range(980, 1000)],
+                    "hasNext": True, "canCreate": True,
+                })
+                self.assertEqual(self._list(51, **params), {
+                    "items": [f"Note {i:04}" for i in range(1000, 1020)],
+                    "hasNext": True, "canCreate": True,
+                })
+                self.assertEqual(self._list(52, **params), {
+                    "items": ["Note 1020"], "hasNext": False, "canCreate": True,
+                })
 
     def test_list_can_create_requires_site_consent_and_native_create_grants(self):
         for source in ("site", "doctype", "field"):

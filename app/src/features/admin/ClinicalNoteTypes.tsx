@@ -11,12 +11,17 @@ type CreateError = Exclude<
 >;
 
 const MAX_NAME = 140;
+const SEARCH_DELAY = 300;
 
 export function ClinicalNoteTypes() {
   const { t } = useTranslation();
   const feedbackId = useId();
-  const active = useRef<AbortController | null>(null);
+  const active = useRef<{ controller: AbortController; kind: "list" | "create" } | null>(null);
+  const searchTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const searchInput = useRef<HTMLInputElement>(null);
   const [list, setList] = useState<ListResult>();
+  const [query, setQuery] = useState("");
+  const [listQuery, setListQuery] = useState("");
   const [page, setPage] = useState(1);
   const [pending, setPending] = useState<"list" | "create" | undefined>("list");
   const [name, setName] = useState("");
@@ -26,38 +31,58 @@ export function ClinicalNoteTypes() {
   const busy = pending !== undefined;
   const data = list?.kind === "ready" ? list.value : undefined;
 
-  const load = useCallback(async (nextPage: number, manual = false) => {
-    if (active.current) return;
+  const load = useCallback(async (nextPage: number, nextQuery = "", manual = false) => {
+    if (active.current?.kind === "create") return;
+    clearTimeout(searchTimer.current);
+    active.current?.controller.abort();
     const controller = new AbortController();
-    active.current = controller;
+    active.current = { controller, kind: "list" };
     setPending("list");
-    const result = await listNoteTypes(nextPage, controller.signal);
+    const result = await listNoteTypes(nextPage, controller.signal, nextQuery || undefined);
     if (controller.signal.aborted) return;
 
     active.current = null;
     setPending(undefined);
     setList(result);
+    setListQuery(nextQuery);
     if (result.kind === "ready") {
       setPage(nextPage);
       if (manual) setError(undefined);
     } else if (result.kind === "denied" || result.kind === "forbidden" || result.kind === "expired") {
       setName("");
       setSaved(undefined);
-      setError(undefined);
+      setError((current) => current === "uncertain" ? current : undefined);
     }
   }, []);
 
   useEffect(() => {
     void load(1);
     return () => {
-      active.current?.abort();
+      clearTimeout(searchTimer.current);
+      active.current?.controller.abort();
       active.current = null;
     };
   }, [load]);
 
+  function changeQuery(value: string) {
+    if (active.current?.kind === "create") return;
+    setQuery(value);
+    const trimmed = value.trim();
+    if (value && trimmed === query.trim()) return;
+    if (!trimmed) {
+      void load(1);
+      return;
+    }
+    // Invalidate the old read now, not after the debounce.
+    clearTimeout(searchTimer.current);
+    active.current?.controller.abort();
+    setPending("list");
+    searchTimer.current = setTimeout(() => { void load(1, trimmed); }, SEARCH_DELAY);
+  }
+
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!data?.canCreate || active.current || needsRefresh || error === "forbidden") return;
+    if (!data?.canCreate || busy || active.current || needsRefresh || error === "forbidden") return;
     setSaved(undefined);
     const trimmed = name.trim();
     if (!trimmed || trimmed.length > MAX_NAME) {
@@ -66,7 +91,7 @@ export function ClinicalNoteTypes() {
     }
 
     const controller = new AbortController();
-    active.current = controller;
+    active.current = { controller, kind: "create" };
     setPending("create");
     setError(undefined);
     const result = await createNoteType(trimmed, controller.signal);
@@ -77,7 +102,7 @@ export function ClinicalNoteTypes() {
     if (result.kind === "ready") {
       setName("");
       setSaved(result.value.name);
-      void load(1);
+      void load(1, query.trim());
     } else if (result.kind === "expired" || result.kind === "denied") {
       setList(result);
       setName("");
@@ -89,8 +114,10 @@ export function ClinicalNoteTypes() {
   if (list?.kind === "denied" || list?.kind === "forbidden") return null;
 
   const canCreate = data?.canCreate;
-  const showActions = canCreate || error || saved;
-  const showPager = data && (page > 1 || data.hasNext);
+  const showActions = list?.kind !== "expired" && (canCreate || error || saved);
+  const currentQuery = query.trim();
+  const results = currentQuery === listQuery ? data : undefined;
+  const showPager = results && (page > 1 || results.hasNext);
   const listError = list && list.kind !== "ready" && list.kind;
   const createDisabled = busy || needsRefresh || error === "forbidden";
 
@@ -103,7 +130,7 @@ export function ClinicalNoteTypes() {
           <Button
             data-testid="note-type-refresh"
             aria-disabled={busy}
-            onClick={() => { if (!busy) void load(1, true); }}
+            onClick={() => { if (!busy) void load(1, currentQuery, true); }}
           >
             {t("noteTypes.refresh")}
           </Button>
@@ -112,33 +139,68 @@ export function ClinicalNoteTypes() {
         <div className={`clinical-note-types__body${showActions ? " clinical-note-types__body--with-actions" : ""}`}>
           <div className="clinical-note-types__list">
             <h3>{t("noteTypes.listHeading")}</h3>
+            {list && list.kind !== "expired" && (
+              <form
+                className="clinical-note-types__search"
+                role="search"
+                aria-label={t("noteTypes.searchLabel")}
+                onSubmit={(event) => {
+                  event.preventDefault();
+                  void load(1, currentQuery);
+                }}
+              >
+                <label className="pc-field">
+                  <span className="pc-field__label">{t("noteTypes.searchLabel")}</span>
+                  <input
+                    ref={searchInput}
+                    type="search"
+                    data-testid="note-type-search"
+                    value={query}
+                    maxLength={MAX_NAME}
+                    autoComplete="off"
+                    readOnly={pending === "create"}
+                    onChange={(event) => changeQuery(event.target.value)}
+                  />
+                </label>
+                <Button
+                  type="button"
+                  disabled={!query || pending === "create"}
+                  onClick={() => {
+                    changeQuery("");
+                    searchInput.current?.focus();
+                  }}
+                >
+                  {t("noteTypes.clearSearch")}
+                </Button>
+              </form>
+            )}
             <p className="pc-note clinical-note-types__notice" role="status">
               {pending === "list" ? t("noteTypes.loading")
-                : data?.items.length ? t("noteTypes.page", { page })
-                : data ? t("noteTypes.empty") : null}
+                : results?.items.length ? t("noteTypes.page", { page })
+                : results ? t(currentQuery ? "noteTypes.noMatches" : "noteTypes.empty") : null}
             </p>
             {!busy && listError && (
               <p className="pc-error" role="alert">
                 {t(listError === "expired" ? "noteTypes.expired" : "noteTypes.loadFailed")}
               </p>
             )}
-            {data && data.items.length > 0 && (
+            {results && results.items.length > 0 && (
               // biome-ignore lint/a11y/noRedundantRoles: Safari drops list semantics with list-style: none.
               <ul className="clinical-note-types__rows" role="list" aria-busy={pending === "list"}>
-                {data.items.map((item) => <li key={item}><bdi>{item}</bdi></li>)}
+                {results.items.map((item) => <li key={item}><bdi>{item}</bdi></li>)}
               </ul>
             )}
             {showPager && (
               <div className="clinical-note-types__pager">
                 <Button
                   aria-disabled={busy || needsRefresh || page === 1}
-                  onClick={() => { if (!busy && !needsRefresh && page > 1) void load(page - 1); }}
+                  onClick={() => { if (!busy && !needsRefresh && page > 1) void load(page - 1, currentQuery); }}
                 >
                   {t("noteTypes.previous")}
                 </Button>
                 <Button
-                  aria-disabled={busy || needsRefresh || !data.hasNext}
-                  onClick={() => { if (!busy && !needsRefresh && data.hasNext) void load(page + 1); }}
+                  aria-disabled={busy || needsRefresh || !results.hasNext}
+                  onClick={() => { if (!busy && !needsRefresh && results.hasNext) void load(page + 1, currentQuery); }}
                 >
                   {t("noteTypes.next")}
                 </Button>

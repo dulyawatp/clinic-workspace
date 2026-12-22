@@ -1,4 +1,4 @@
-import { screen, waitFor, within } from "@testing-library/react";
+import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { http, HttpResponse } from "msw";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
@@ -71,6 +71,84 @@ it("renders native note types from the first page", async () => {
   await showNotes();
 
   expect(calls).toEqual([{ page: 1 }]);
+});
+
+it("debounces note-type search, retains the query on next page, and clears to page one", async () => {
+  const calls: unknown[] = [];
+  server.use(http.post(`${rpc}list_note_types`, async ({ request }) => {
+    const body = await request.json() as { page: number; query?: string };
+    calls.push(body);
+    const items = body.query ? [`Consult ${body.page}`] : [original];
+    return HttpResponse.json({ message: {
+      items, hasNext: !!body.query && body.page === 1, canCreate: true,
+    } });
+  }));
+  const user = userEvent.setup();
+  open();
+  const section = await showNotes();
+  const search = section.getByTestId("note-type-search");
+  expect(search).toHaveAccessibleName();
+
+  await user.type(search, "Consult");
+  expect(calls).toEqual([{ page: 1 }]);
+  expect(await section.findByText("Consult 1")).toBeVisible();
+  await user.click(section.getByRole("button", { name: "Next page" }));
+  expect(await section.findByText("Consult 2")).toBeVisible();
+  await user.clear(search);
+  expect(await section.findByText(original)).toBeVisible();
+
+  expect(calls).toEqual([
+    { page: 1 }, { page: 1, query: "Consult" }, { page: 2, query: "Consult" }, { page: 1 },
+  ]);
+});
+
+it("runs Thai note-type search on Enter without waiting for debounce", async () => {
+  const calls: unknown[] = [];
+  server.use(http.post(`${rpc}list_note_types`, async ({ request }) => {
+    const body = await request.json() as { query?: string };
+    calls.push(body);
+    return HttpResponse.json({ message: {
+      items: [body.query ? "บันทึกติดตาม" : original], hasNext: false, canCreate: true,
+    } });
+  }));
+  const user = userEvent.setup();
+  open();
+  const section = await showNotes();
+  await user.type(section.getByTestId("note-type-search"), "บันทึก{Enter}");
+
+  expect(await section.findByText("บันทึกติดตาม", {}, { timeout: 250 })).toBeVisible();
+  expect(calls).toEqual([{ page: 1 }, { page: 1, query: "บันทึก" }]);
+});
+
+it("ignores a stale search response once a newer search is visible", async () => {
+  let releaseStale = () => {};
+  const stale = new Promise<void>((resolve) => { releaseStale = resolve; });
+  const calls: unknown[] = [];
+  server.use(http.post(`${rpc}list_note_types`, async ({ request }) => {
+    const body = await request.json() as { query?: string };
+    calls.push(body);
+    if (body.query === "Consult") await stale;
+    return HttpResponse.json({ message: {
+      items: [body.query ? `${body.query} result` : original], hasNext: false, canCreate: true,
+    } });
+  }));
+  const user = userEvent.setup();
+  open();
+  const section = await showNotes();
+  const search = section.getByTestId("note-type-search");
+
+  try {
+    await user.type(search, "Consult{Enter}");
+    await waitFor(() => expect(calls).toContainEqual({ page: 1, query: "Consult" }));
+    await user.clear(search);
+    await user.type(search, "Intake{Enter}");
+    expect(await section.findByText("Intake result")).toBeVisible();
+    await act(async () => { releaseStale(); });
+    expect(section.queryByText("Consult result")).not.toBeInTheDocument();
+    expect(section.getByText("Intake result")).toBeVisible();
+  } finally {
+    releaseStale();
+  }
 });
 
 it("creates a note type once and shows the confirmed name", async () => {

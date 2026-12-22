@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { setClinicRequestContext } from "./frappe";
 import { getNativePayableInvoice, listNativePayableInvoices, PAYABLE_INVOICE_PAGE_SIZE, PayableInvoiceReadError } from "./payable-invoice";
+import { clearNativeCsrfToken, fetchNativeSession } from "./session";
 
 const invoice = (changes: Record<string, unknown> = {}) => ({
   name: "SINV-001", customer: "CUST-1", customer_name: "Billing party",
@@ -14,7 +16,20 @@ function respond(data: unknown, status = 200) {
   return mock;
 }
 
-afterEach(() => vi.unstubAllGlobals());
+async function bootstrapSearch() {
+  respond({ message: {
+    mode: "live", sessionEpoch: "search-epoch", csrfToken: "search-csrf",
+    user: { id: "native|cas", displayName: "Cashier", roles: ["CAS"] }, capabilities: {},
+  } });
+  await fetchNativeSession();
+  setClinicRequestContext({ workspace: "CAS", sessionEpoch: "search-epoch" });
+}
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+  clearNativeCsrfToken();
+  setClinicRequestContext(undefined);
+});
 
 describe("getNativePayableInvoice", () => {
   it("requests only the exact posted non-return invoice in its confirmed currency", async () => {
@@ -72,7 +87,7 @@ describe("listNativePayableInvoices", () => {
       invoice({ name: "SINV-004", patient: "", patient_name: "" }),
     ] });
     const signal = new AbortController().signal;
-    const result = await listNativePayableInvoices({ search: "clinic", offset: 25 }, signal);
+    const result = await listNativePayableInvoices({ search: "  ", offset: 25 }, signal);
     expect(result.rows).toEqual([
       { id: "SINV-001", customer: "CUST-1", customerName: "Billing party", postingDate: "2026-01-01", currency: "THB", total: 120, outstanding: 50 },
       { id: "SINV-002", customer: "CUST-1", customerName: "Billing party", postingDate: "2026-01-01", currency: "THB", total: 120, outstanding: 50 },
@@ -85,11 +100,66 @@ describe("listNativePayableInvoices", () => {
     expect(parsed.pathname).toBe("/api/resource/Sales%20Invoice");
     expect(JSON.parse(parsed.searchParams.get("fields")!)).toEqual(["name", "customer", "customer_name", "posting_date", "currency", "grand_total", "outstanding_amount", "docstatus"]);
     expect(JSON.parse(parsed.searchParams.get("filters")!)).toEqual([["docstatus", "=", 1], ["outstanding_amount", ">", 0]]);
-    expect(JSON.parse(parsed.searchParams.get("or_filters")!)).toEqual([["name", "like", "%clinic%"], ["customer", "like", "%clinic%"]]);
+    expect(parsed.searchParams.has("or_filters")).toBe(false);
     expect(parsed.searchParams.get("order_by")).toBe("posting_date desc, name desc");
     expect(parsed.searchParams.get("limit_start")).toBe("25");
     expect(parsed.searchParams.get("limit_page_length")).toBe("26");
     expect(options).toEqual({ credentials: "same-origin", cache: "no-store", redirect: "error", signal });
+  });
+
+  it("posts trimmed literal search text with scoped CSRF and returns a bounded page", async () => {
+    await bootstrapSearch();
+    const mock = respond({ message: {
+      data: Array.from({ length: 26 }, (_, i) => invoice({ name: `SINV-${i}` })),
+      customerNameSearch: true,
+    } });
+    const signal = new AbortController().signal;
+    const result = await listNativePayableInvoices({ currency: "THB", search: "  50%_A\\  ", offset: 25 }, signal);
+    expect(result).toMatchObject({ hasMore: true, customerNameSearch: true });
+    expect(result.rows).toHaveLength(25);
+    expect(result.rows[0]).toMatchObject({ id: "SINV-0", customerName: "Billing party" });
+    expect(mock).toHaveBeenCalledExactlyOnceWith("/api/method/clinic_ui.api.payable_invoice.search", {
+      method: "POST", signal, credentials: "same-origin", cache: "no-store", mode: "same-origin", redirect: "error",
+      headers: {
+        accept: "application/json", "content-type": "application/json",
+        "X-Frappe-CSRF-Token": "search-csrf", "X-Clinic-Workspace": "CAS", "X-Clinic-Session-Epoch": "search-epoch",
+      },
+      body: JSON.stringify({ search: "50%_A\\", offset: 25, currency: "THB" }),
+    });
+  });
+
+  it("returns explicit ID-only search policy and omits unspecified currency", async () => {
+    await bootstrapSearch();
+    const mock = respond({ message: { data: [], customerNameSearch: false } });
+    await expect(listNativePayableInvoices({ search: "SINV" }))
+      .resolves.toEqual({ rows: [], hasMore: false, customerNameSearch: false });
+    expect(JSON.parse(mock.mock.calls[0]![1].body)).toEqual({ search: "SINV", offset: 0 });
+  });
+
+  it.each([[401, "permission"], [403, "permission"], [500, "unavailable"]])(
+    "maps search status %i to %s without retry or fallback", async (status, kind) => {
+      await bootstrapSearch();
+      const mock = respond({}, status);
+      await expect(listNativePayableInvoices({ search: "SINV" })).rejects.toMatchObject({ kind });
+      expect(mock).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it.each([
+    { data: [] }, { data: [], customerNameSearch: "false" },
+    { data: [invoice({ currency: "USD" })], customerNameSearch: false },
+    { data: Array.from({ length: 27 }, () => invoice()), customerNameSearch: true },
+  ])("rejects invalid search result data or policy (%#)", async (message) => {
+    await bootstrapSearch();
+    respond({ message });
+    await expect(listNativePayableInvoices({ currency: "THB", search: "SINV" }))
+      .rejects.toMatchObject({ kind: "unavailable" });
+  });
+
+  it("does not send a search POST without a CSRF token", async () => {
+    const mock = respond({});
+    await expect(listNativePayableInvoices({ search: "SINV" })).rejects.toMatchObject({ kind: "unavailable" });
+    expect(mock).not.toHaveBeenCalled();
   });
 
   it("filters currency and returns bounded page with hasMore", async () => {

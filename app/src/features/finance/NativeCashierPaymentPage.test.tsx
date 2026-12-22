@@ -18,6 +18,7 @@ import { postedInvoicePaymentLink } from "./posted-invoice-payment";
 const { list } = vi.hoisted(() => ({ list: vi.fn() }));
 
 const SALES_INVOICE = "/api/resource/Sales%20Invoice";
+const SEARCH_INVOICE = "/api/method/clinic_ui.api.payable_invoice.search";
 const RECEIVE = "/api/method/clinic_ui.api.finance_write.receive_payment";
 const ACK = "/api/method/clinic_ui.api.finance_write.ack";
 const PAYMENT_LOCK = "clinic.finance-write.pending.payment_receive";
@@ -358,6 +359,81 @@ it("makes only bootstrap and a Sales Invoice GET on the native CAS route", async
   await user.click(confirm);
   expect(fetchSpy.mock.calls.map(([url, init]) => [String(url).split("?")[0], init?.method ?? "GET"]))
     .toEqual([[NATIVE_BOOTSTRAP, "GET"], [SALES_INVOICE, "GET"]]);
+});
+
+it.each([true, false])("keeps the native CAS search policy (customer name enabled: %s) when clearing selection", async (customerNameSearch) => {
+  const { listNativePayableInvoices } = await vi.importActual<
+    typeof import("../../transport/native/payable-invoice")
+  >("../../transport/native/payable-invoice");
+  list.mockImplementation(listNativePayableInvoices);
+  const row = (invoice: typeof thb) => ({
+    name: invoice.id, customer: invoice.customer, customer_name: invoice.customerName,
+    posting_date: invoice.postingDate, currency: invoice.currency, grand_total: invoice.total,
+    outstanding_amount: invoice.outstanding, docstatus: 1,
+  });
+  const term = customerNameSearch ? "Family Cover" : anotherThb.customer;
+  server.use(
+    http.get(SALES_INVOICE, ({ request }) => HttpResponse.json({
+      data: new URL(request.url).searchParams.has("or_filters") ? [] : [row(thb)],
+    })),
+    http.post(SEARCH_INVOICE, async ({ request }) => {
+      const body = await request.json() as { search: string };
+      const data = body.search === term ? [{
+        ...row(anotherThb), customer_name: customerNameSearch ? anotherThb.customerName : "XXXXXXXX",
+      }] : [];
+      return HttpResponse.json({ message: { data, customerNameSearch } });
+    }),
+  );
+  const fetchSpy = vi.spyOn(globalThis, "fetch");
+  const user = userEvent.setup();
+  const defaultLabel = "Invoice number, customer name or customer ID";
+  const idsLabel = "Invoice number or customer ID";
+  const input = () => screen.getByRole("searchbox", { name: customerNameSearch ? defaultLabel : idsLabel });
+  open();
+  await user.click(await selectInvoice(thb.id));
+  await user.type(screen.getByRole("searchbox", { name: defaultLabel }), `${term}{Enter}`);
+
+  const candidate = await selectInvoice(anotherThb.id);
+  expect(candidate).toHaveAttribute("aria-pressed", "false");
+  expect(confirm()).toBeDisabled();
+  if (customerNameSearch) expect(screen.getByText(anotherThb.customerName)).toBeVisible();
+  else expect(screen.queryByText(anotherThb.customerName)).not.toBeInTheDocument();
+  await user.click(candidate);
+  await user.clear(input());
+  await user.type(input(), "{Enter}");
+
+  expect(await selectInvoice(thb.id)).toHaveAttribute("aria-pressed", "false");
+  expect(input()).toHaveValue("");
+  expect(confirm()).toBeDisabled();
+  expect(fetchSpy.mock.calls.map(([url, init]) => [String(url).split("?")[0], init?.method ?? "GET"]))
+    .toEqual([[NATIVE_BOOTSTRAP, "GET"], [SALES_INVOICE, "GET"], [SEARCH_INVOICE, "POST"], [SALES_INVOICE, "GET"]]);
+});
+
+it("keeps the last explicit search policy through errors but does not carry it to a new auth generation", async () => {
+  optIn();
+  list.mockResolvedValueOnce({ rows: [thb], hasMore: false })
+    .mockResolvedValueOnce({ rows: [thb], hasMore: false, customerNameSearch: false })
+    .mockRejectedValueOnce(new ReadError("unavailable"))
+    .mockResolvedValueOnce({ rows: [thb], hasMore: false, customerNameSearch: true })
+    .mockResolvedValueOnce({ rows: [thb], hasMore: false, customerNameSearch: false })
+    .mockResolvedValueOnce({ rows: [anotherThb], hasMore: false });
+  const user = userEvent.setup();
+  const defaultLabel = "Invoice number, customer name or customer ID";
+  const idsLabel = "Invoice number or customer ID";
+  open();
+  await selectInvoice(thb.id);
+  await user.type(screen.getByRole("searchbox", { name: defaultLabel }), `${thb.id}{Enter}`);
+  await user.type(await screen.findByRole("searchbox", { name: idsLabel }), "{Enter}");
+  expect(await screen.findByRole("alert")).toBeVisible();
+  await user.type(screen.getByRole("searchbox", { name: idsLabel }), "{Enter}");
+  await screen.findByRole("searchbox", { name: defaultLabel });
+  await user.type(screen.getByRole("searchbox", { name: defaultLabel }), "{Enter}");
+  await screen.findByRole("searchbox", { name: idsLabel });
+
+  optIn({ sessionEpoch: "new-search-epoch" });
+  await user.click(screen.getByRole("button", { name: "Refresh session" }));
+  await selectInvoice(anotherThb.id);
+  expect(screen.getByRole("searchbox", { name: defaultLabel })).toHaveValue("");
 });
 
 it.each([
@@ -800,7 +876,7 @@ it("pages bounded results and searches server-side using invoice ID or billing c
   await user.click(screen.getByRole("button", { name: "Next" }));
   await user.click(await selectInvoice(anotherThb.id));
   expect(list).toHaveBeenLastCalledWith({ currency: "THB", search: "", offset: 25 }, expect.any(AbortSignal));
-  const search = screen.getByRole("searchbox", { name: "Invoice ID or billing customer ID" });
+  const search = screen.getByRole("searchbox", { name: "Invoice number, customer name or customer ID" });
   await user.type(search, `${anotherThb.customer}{Enter}`);
   await selectInvoice(anotherThb.id);
   expect(list).toHaveBeenLastCalledWith({ currency: "THB", search: anotherThb.customer, offset: 0 }, expect.any(AbortSignal));

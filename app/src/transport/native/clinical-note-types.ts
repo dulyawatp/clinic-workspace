@@ -20,7 +20,7 @@ type Outcome<T> = { kind: "ready"; value: T } | { kind: ClinicalNoteTypeFailure 
 
 async function request<T>(
   method: "list_note_types" | "create_note_type",
-  body: { page: number } | { name: string },
+  body: { page: number; query?: string } | { name: string },
   schema: z.ZodType<T>,
   signal: AbortSignal,
 ): Promise<Outcome<T>> {
@@ -52,8 +52,8 @@ async function request<T>(
   return { kind: write ? "uncertain" : "unavailable" };
 }
 
-export function listNoteTypes(page: number, signal: AbortSignal): Promise<Outcome<ClinicalNoteTypePage>> {
-  return request("list_note_types", { page }, noteTypePage, signal);
+export function listNoteTypes(page: number, signal: AbortSignal, query?: string): Promise<Outcome<ClinicalNoteTypePage>> {
+  return request("list_note_types", query?.trim() ? { page, query } : { page }, noteTypePage, signal);
 }
 
 export function createNoteType(name: string, signal: AbortSignal): Promise<Outcome<{ name: string }>> {

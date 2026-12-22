@@ -36,6 +36,20 @@ it("returns the requested page through the scoped, CSRF-protected native POST", 
   }));
 });
 
+it.each([
+  ["บันทึก %_\\", '{"page":2,"query":"บันทึก %_\\\\"}'],
+  ["", '{"page":2}'],
+  ["  ", '{"page":2}'],
+])("serializes optional list query %j in the native POST", async (query, body) => {
+  const message = { items: [], hasNext: false, canCreate: false };
+  const fetch = vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ message }));
+  const signal = new AbortController().signal;
+  expect(await listNoteTypes(2, signal, query)).toEqual({ kind: "ready", value: message });
+  expect(fetch).toHaveBeenCalledExactlyOnceWith(`${rpc}list_note_types`, expect.objectContaining({
+    method: "POST", body, signal,
+  }));
+});
+
 it("rejects an oversized or unwrapped list response", async () => {
   const message = {
     items: Array.from({ length: 21 }, (_, i) => `Type ${i}`),
