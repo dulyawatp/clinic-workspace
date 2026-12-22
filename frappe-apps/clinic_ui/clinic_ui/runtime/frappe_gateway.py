@@ -2011,6 +2011,32 @@ class Gateway(OwnerAssignmentGatewayMixin):
         doc.check_permission("read")
         return doc
 
+    def prepare_cashier_issue_defaults(self, doc):
+        """Fill zeroed native item defaults on a new invoice at issue time."""
+        doc.check_permission("read")
+        status = getattr(doc, "docstatus", None)
+        if (
+            getattr(doc, "doctype", None) != "Sales Invoice"
+            or not isinstance(status, int) or isinstance(status, bool) or status != 0
+            or getattr(doc, "name", None) or not doc.is_new()
+        ):
+            return None
+        items = getattr(doc, "items", None)
+        if not items or any(
+            type(value) not in (int, float) or value != 0
+            for row in items
+            for value in (getattr(row, "stock_qty", None), getattr(row, "price_list_rate", None))
+        ):
+            return None
+
+        doc.set_qty_as_per_stock_uom()
+        for row in items:
+            row.price_list_rate = None
+        doc.set_missing_item_details(for_validate=True)
+        doc.calculate_taxes_and_totals()
+        doc.check_permission("read")
+        return doc
+
     @property
     def frappe(self):
         if self._frappe is None:

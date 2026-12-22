@@ -209,16 +209,42 @@ def estimate_rows(gateway, handoff):
         db.release_savepoint(point)
 
 
-def _mapped_invoice(gateway, handoff, *, mixed=False):
+def _mapped_invoice(gateway, handoff, *, mixed=False, prepare_issue=False):
     """One validated service-only or mixed native draft for review or internal evidence."""
-    return _map_priced_invoice(gateway, _priced_visit(gateway, handoff, estimate=mixed), mixed=mixed)
+    return _map_priced_invoice(
+        gateway, _priced_visit(gateway, handoff, estimate=mixed), mixed=mixed, prepare_issue=prepare_issue,
+    )
 
 
-def _map_priced_invoice(gateway, visit, *, mixed=False):
+def _issue_accounts(doc):
+    return (
+        getattr(doc, "debit_to", _MISSING), getattr(doc, "cost_center", _MISSING),
+        tuple((getattr(row, "income_account", _MISSING), getattr(row, "cost_center", _MISSING))
+              for row in doc.items),
+    )
+
+
+def _map_priced_invoice(gateway, visit, *, mixed=False, prepare_issue=False):
     if visit is None:
         return None
     lines = visit.pop("lines")
     doc = gateway.map_cashier_invoice(**visit, lines=[line.copy() for line in lines])
+    mapped = _validate_native_draft(doc, visit, lines, mixed=mixed)
+    if not mapped or not (mixed and prepare_issue):
+        return mapped
+    # Marley rounds unset numeric fields before ERPNext fills missing values.
+    # Only a uniform pair of native zero defaults is eligible for preparation.
+    if not all(type(value) in (int, float) and value == 0 for row in doc.items
+               for value in (getattr(row, "stock_qty", None), getattr(row, "price_list_rate", None))):
+        return mapped
+    if gateway.frappe.db.transaction_writes or any(
+        getattr(row, key, 0) for row in doc.items
+        for key in ("mapped_additional_discount_amount", "distributed_discount_amount")
+    ):
+        return None
+    accounts = _issue_accounts(doc)
+    if gateway.prepare_cashier_issue_defaults(doc) is not doc or _issue_accounts(doc) != accounts:
+        return None
     return _validate_native_draft(doc, visit, lines, mixed=mixed)
 
 
@@ -357,7 +383,7 @@ def _build_issue_pair(gateway, handoff, scope):
     ):
         return None
     mixed = any(row.kind == "medication" for row in handoff.rows)
-    mapped = _mapped_invoice(gateway, handoff, mixed=mixed)
+    mapped = _mapped_invoice(gateway, handoff, mixed=mixed, prepare_issue=True)
     if mapped is None:
         return None
     doc, posting_date, _, total = mapped

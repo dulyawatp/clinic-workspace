@@ -1,3 +1,4 @@
+from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import Mock, call, patch
 
@@ -80,3 +81,102 @@ class CashierInvoiceMapperTests(TestCase):
         with self.assertRaises(PermissionError):
             self.map_invoice()
         self.doc.set_healthcare_services.assert_called_once()
+
+
+class CashierIssueDefaultsTests(TestCase):
+    def setUp(self):
+        self.gateway = Gateway()
+        self.doc = Mock(spec_set=[
+            "doctype", "docstatus", "name", "items", "is_new", "check_permission",
+            "set_qty_as_per_stock_uom", "set_missing_item_details", "calculate_taxes_and_totals",
+        ])
+        self.doc.doctype = "Sales Invoice"
+        self.doc.docstatus = 0
+        self.doc.name = None
+        self.doc.is_new.return_value = True
+        self.doc.items = [
+            SimpleNamespace(stock_qty=0, price_list_rate=0.0, qty=1, rate=50),
+            SimpleNamespace(stock_qty=0.0, price_list_rate=0, qty=2, rate=75),
+        ]
+
+    def test_prepares_both_zero_defaults_using_native_methods(self):
+        def set_stock_qty():
+            self.assertEqual([row.price_list_rate for row in self.doc.items], [0.0, 0])
+            for row in self.doc.items:
+                row.stock_qty = row.qty
+
+        def fill_prices(*, for_validate):
+            self.assertEqual(
+                [(row.stock_qty, row.price_list_rate, row.qty, row.rate) for row in self.doc.items],
+                [(1, None, 1, 50), (2, None, 2, 75)],
+            )
+            for row in self.doc.items:
+                row.price_list_rate = row.rate
+
+        self.doc.set_qty_as_per_stock_uom.side_effect = set_stock_qty
+        self.doc.set_missing_item_details.side_effect = fill_prices
+        self.assertIs(self.gateway.prepare_cashier_issue_defaults(self.doc), self.doc)
+        self.assertEqual(self.doc.mock_calls, [
+            call.check_permission("read"),
+            call.is_new(),
+            call.set_qty_as_per_stock_uom(),
+            call.set_missing_item_details(for_validate=True),
+            call.calculate_taxes_and_totals(),
+            call.check_permission("read"),
+        ])
+        self.assertEqual([row.price_list_rate for row in self.doc.items], [50, 75])
+
+    def test_rejects_ineligible_documents_without_native_preparation(self):
+        for field, value in (
+            ("doctype", "Purchase Invoice"), ("name", "INV-001"), ("docstatus", 1),
+            ("docstatus", 2), ("docstatus", False), ("is_new", False),
+            ("items", []), ("items", None),
+        ):
+            with self.subTest(field=field, value=value):
+                target, key = (self.doc.is_new, "return_value") if field == "is_new" else (self.doc, field)
+                with patch.object(target, key, value):
+                    self.doc.reset_mock()
+                    self.assertIsNone(self.gateway.prepare_cashier_issue_defaults(self.doc))
+                    self.assert_not_prepared()
+
+    def test_rejects_any_row_without_both_strict_numeric_zeros(self):
+        for field in ("stock_qty", "price_list_rate"):
+            for value in (None, False, "0", 1, -0.5):
+                with self.subTest(field=field, value=value):
+                    with patch.object(self.doc.items[1], field, value):
+                        self.assert_not_prepared_or_mutated()
+            with self.subTest(field=field, missing=True):
+                row = self.doc.items[1]
+                value = getattr(row, field)
+                delattr(row, field)
+                try:
+                    self.assert_not_prepared_or_mutated()
+                finally:
+                    setattr(row, field, value)
+
+    def assert_not_prepared_or_mutated(self):
+        self.doc.reset_mock()
+        before = [vars(row).copy() for row in self.doc.items]
+        self.assertIsNone(self.gateway.prepare_cashier_issue_defaults(self.doc))
+        self.assert_not_prepared()
+        self.assertEqual([vars(row) for row in self.doc.items], before)
+
+    def assert_not_prepared(self):
+        self.doc.check_permission.assert_called_once_with("read")
+        self.doc.set_qty_as_per_stock_uom.assert_not_called()
+        self.doc.set_missing_item_details.assert_not_called()
+        self.doc.calculate_taxes_and_totals.assert_not_called()
+
+    def test_read_denial_before_preparation_propagates(self):
+        self.doc.check_permission.side_effect = PermissionError
+        with self.assertRaises(PermissionError):
+            self.gateway.prepare_cashier_issue_defaults(self.doc)
+        self.assertEqual(self.doc.mock_calls, [call.check_permission("read")])
+
+    def test_read_denial_after_preparation_propagates(self):
+        self.doc.check_permission.side_effect = [None, PermissionError]
+        with self.assertRaises(PermissionError):
+            self.gateway.prepare_cashier_issue_defaults(self.doc)
+        self.assertEqual(self.doc.mock_calls[-2:], [
+            call.calculate_taxes_and_totals(), call.check_permission("read"),
+        ])

@@ -629,6 +629,62 @@ class MixedMappedEvidenceTests(MixedInvoiceMappingFixture, TestCase):
                 delattr(draft.items[index], "stock_qty")
                 self.assert_rejects_evidence(draft)
 
+    def unprepared(self):
+        draft = self.accounted()
+        for item in draft.items:
+            item.stock_qty = item.price_list_rate = 0.0
+        self.gateway.map_cashier_invoice.side_effect = lambda **_: draft
+        return draft
+
+    def prepare(self, draft):
+        for item, expected in zip(draft.items, self.accounted().items):
+            item.stock_qty = expected.stock_qty
+            item.price_list_rate = expected.price_list_rate
+        return draft
+
+    def test_prepare_only_private_issue_on_the_same_validated_draft(self):
+        draft = self.unprepared()
+        prepare = self.gateway.prepare_cashier_issue_defaults
+        prepare.side_effect = self.prepare
+        self.assertEqual(pricing.review_invoice_rows(self.gateway, self.handoff)[1], "540.00")
+        prepare.assert_not_called()
+        evidence, document = pricing._mapped_issue_pair(self.gateway, self.handoff, scope=self.scope)
+        self.assertIs(document, draft)
+        self.assertEqual(evidence.grand_total, Decimal("540.00"))
+        self.assertEqual([line.reference for line in evidence.invoice_lines], ["APT", "SR", "MR-1", "MR-2"])
+        prepare.assert_called_once_with(draft)
+        self.db.commit.assert_not_called()
+
+    def test_preparation_cannot_repair_partial_or_adjusted_inputs(self):
+        for key, value in (("price_list_rate", 10), ("stock_qty", False), ("stock_qty", None),
+                           ("distributed_discount_amount", 1), ("mapped_additional_discount_amount", 1),
+                           ("qty", 3)):
+            with self.subTest(key=key):
+                draft = self.unprepared()
+                setattr(draft.items[2], key, value)
+                self.assertIsNone(self.evidence())
+                self.gateway.prepare_cashier_issue_defaults.assert_not_called()
+
+    def test_recheck_after_native_preparation_and_rollback_writes(self):
+        for change in (
+            lambda doc: self.accounted(),
+            lambda doc: setattr(doc, "update_stock", 1),
+            lambda doc: setattr(doc.items[2], "reference_dn", "MR-2"),
+            lambda doc: setattr(doc.items[2], "income_account", "Other - C"),
+            lambda doc: setattr(doc.items[1], "stock_qty", 0),
+            lambda doc: setattr(doc.items[0], "price_list_rate", 0),
+            lambda doc: setattr(self.db, "transaction_writes", 1),
+        ):
+            with self.subTest(change=change):
+                self.unprepared()
+                prepare = self.gateway.prepare_cashier_issue_defaults
+                prepare.reset_mock()
+                prepare.side_effect = lambda doc: change(self.prepare(doc)) or doc
+                self.assertIsNone(self.evidence())
+                prepare.assert_called_once()
+                self.assertEqual(self.db.transaction_writes, 0)
+                self.db.commit.assert_not_called()
+
     def test_mixed_evidence_rejects_native_zero_defaults_without_changing_preview(self):
         draft = self.accounted()
         draft.items[2].stock_qty = draft.items[2].price_list_rate = 0
