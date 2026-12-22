@@ -292,10 +292,13 @@ class MixedInvoiceReviewRowsTests(MixedInvoiceMappingFixture, TestCase):
 
     def test_native_selling_rate_for_nonbillable_medication_blocks_preview_without_mutation(self):
         self.handoff.rows[2].state = "no_charge"
-        draft = self.draft()
-        self.gateway.map_cashier_invoice.side_effect = lambda **_: draft
-        self.assertIsNone(self.review())
-        self.assertEqual((draft.items[2].rate, draft.items[2].amount, draft.grand_total), (10, 20, 540))
+        for flag in (0, 1):
+            with self.subTest(is_free_item=flag):
+                draft = self.draft()
+                draft.items[2].is_free_item = flag
+                self.assert_rejects_mapped_draft(draft)
+                self.assertEqual(draft.items[2].is_free_item, flag)
+                self.assertEqual((draft.items[2].rate, draft.items[2].amount, draft.grand_total), (10, 20, 540))
 
     def test_explicit_free_review_requires_exact_native_zero_line_and_full_total(self):
         self.handoff.rows[2].state = "no_charge"
@@ -586,6 +589,12 @@ class MixedMappedEvidenceTests(MixedInvoiceMappingFixture, TestCase):
         self.gateway.map_cashier_invoice.assert_called_once()
         self.gateway.new_cashier_estimate.assert_not_called()
         self.calculate.assert_not_called()
+        self.db.commit.assert_not_called()
+
+    def test_mixed_no_charge_sibling_blocks_issue_evidence_before_mapping(self):
+        self.handoff.rows[2].state = "no_charge"
+        self.assertIsNone(self.evidence())
+        self.gateway.map_cashier_invoice.assert_not_called()
         self.db.commit.assert_not_called()
 
     def test_mixed_evidence_retains_exact_validated_unsaved_draft_and_stock_uom(self):

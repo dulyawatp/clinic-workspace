@@ -31,25 +31,35 @@ def visit(monkeypatch):
         modified_by="cashier", billing_status="Invoiced", qty_invoiced=0.0,
         practitioner="Doctor",
     )
-    share = dict(
-        name="SH-1", user=actor, share_doctype=request.doctype, share_name=request.name,
-        owner="doctor", read=1, write=0, share=0, submit=0, everyone=0,
-        creation="2026-12-22 09:00:01", modified="2026-12-22 09:00:01",
-    )
-    marker = release_marker(request, [share], "2026-12-22 09:00:00")
-    request.custom_dispensing_release = marker
-    request.qty_invoiced = 1.0
-
     def delta(name, owner, creation, changed):
         return dict(name=name, owner=owner, creation=creation,
                     data=json.dumps(dict(changed=changed, added=[], removed=[], row_changed=[])))
 
-    versions = [
-        delta("VER-2", "cashier", "2026-12-22 09:00:04",
-              [["billing_status", "Pending", "Invoiced"], ["qty_invoiced", 0.0, "1"]]),
-        delta("VER-1", "doctor", "2026-12-22 09:00:02",
-              [["custom_dispensing_release", None, marker]]),
-    ]
+    evidence = {}
+
+    def release_and_bill(request):
+        share = dict(
+            name=f"SH-{request.name}", user=actor, share_doctype=request.doctype, share_name=request.name,
+            owner="doctor", read=1, write=0, share=0, submit=0, everyone=0,
+            creation="2026-12-22 09:00:01", modified="2026-12-22 09:00:01",
+        )
+        marker = release_marker(request, [share], "2026-12-22 09:00:00")
+        request.custom_dispensing_release = marker
+        request.qty_invoiced = 1.0
+        versions = [
+            delta(f"{request.name}-VER-2", "cashier", "2026-12-22 09:00:04",
+                  [["billing_status", "Pending", "Invoiced"], ["qty_invoiced", 0.0, "1"]]),
+            delta(f"{request.name}-VER-1", "doctor", "2026-12-22 09:00:02",
+                  [["custom_dispensing_release", None, marker]]),
+        ]
+        evidence[request.name] = ([share], versions)
+
+    release_and_bill(request)
+
+    def clone(doc, name, **changes):
+        values = {key: value for key, value in vars(doc).items() if key not in ("doctype", "name", "modified")}
+        return add(doc.doctype, name, **(values | changes))
+
     invoice = add("Sales Invoice", "SI-1", owner="cashier", patient=request.patient,
                   company=request.company, items=[])
     payment = add("Payment Entry", "PE-1", references=[add("Payment Entry Reference", "PR-1")])
@@ -122,13 +132,16 @@ def visit(monkeypatch):
     fields = set(vars(request))
     member = [True]
     monkeypatch.setattr(dispensing_history, "_require_pharmacy_actor", lambda gateway: frappe.session.user)
-    monkeypatch.setattr(dispensing_history, "_project_shared_request", lambda gateway, name, user, **kw: (
-        dict(request=request.name, company=request.company, item_code=request.medication_item,
-             medication=request.medication, version=str(request.modified)),
-        documents["Medication Request", name], share, fields, "Pharmacy",
-    ))
+
+    def project(gateway, name, user, **kwargs):
+        doc = documents["Medication Request", name]
+        share, = evidence[name][0]
+        return (dict(request=doc.name, company=doc.company, item_code=doc.medication_item,
+                     medication=doc.medication, version=str(doc.modified)), doc, share, fields, "Pharmacy")
+
+    monkeypatch.setattr(dispensing_history, "_project_shared_request", project)
     monkeypatch.setattr(handover, "_is_current_member", lambda gateway, group, user: member[0])
-    monkeypatch.setattr(handover, "release_docinfo", lambda frappe, request: ([share], versions))
+    monkeypatch.setattr(handover, "release_docinfo", lambda frappe, request: evidence[request.name])
     monkeypatch.setattr(handover, "_require_fields", lambda *args, **kwargs: None)
     from clinic_ui.runtime import dispensing_pick, dispensing_preparation
     monkeypatch.setattr(dispensing_preparation, "_require_fields", lambda *args, **kwargs: None)
@@ -157,16 +170,83 @@ def visit(monkeypatch):
     return Doc(handover=handover, gateway=gateway, actor=actor, events=events, rows=rows,
                request=request, invoice=invoice, payment=payment, line=line, pick=pick, pick_row=pick_row,
                balance=balance, during_refresh=during_refresh, after_refresh=after_refresh, preflight=preflight,
-               stock_item=stock_item, versions=versions,
-               fields=fields, member=member, denied=denied, documents=documents)
+               stock_item=stock_item, versions=evidence[request.name][1],
+               fields=fields, member=member, denied=denied, documents=documents,
+               clone=clone, release_and_bill=release_and_bill)
 
 
 def review(visit):
     return visit.handover.review_handover(visit.gateway, "SI-1")
 
 
-def confirm(visit, token):
-    return visit.handover.prepare_handover(visit.gateway, "SI-1", "MR-1", token)
+def confirm(visit, token, request="MR-1"):
+    return visit.handover.prepare_handover(visit.gateway, "SI-1", request, token)
+
+
+@pytest.fixture
+def sibling(visit):
+    request = visit.clone(visit.request, "MR-2", qty_invoiced=0.0)
+    visit.release_and_bill(request)
+    line = visit.clone(visit.line, "SII-2", reference_dn=request.name)
+    visit.invoice.items.append(line)
+    visit.balance.actual_qty = 2.0
+    return Doc(request=request, line=line)
+
+
+@pytest.fixture
+def picked_sibling(visit, sibling):
+    sibling.pick_row = visit.clone(
+        visit.pick_row, "PLI-2", parent="PL-2", custom_medication_request=sibling.request.name,
+    )
+    sibling.pick = visit.clone(visit.pick, "PL-2", locations=[sibling.pick_row])
+    return sibling
+
+
+def test_two_ready_same_sku_lines_only_prepare_with_their_own_tokens(visit, picked_sibling):
+    first, second = review(visit)
+    assert (first["request"], second["request"]) == (visit.request.name, picked_sibling.request.name)
+    assert first["item_code"] == second["item_code"] == "ITEM"
+    assert first["review_token"] != second["review_token"]
+    for row, own, other in ((first, visit, picked_sibling), (second, picked_sibling, visit)):
+        with pytest.raises(ValueError, match="Handover unavailable"):
+            confirm(visit, row["review_token"], other.request.name)
+        locked = confirm(visit, row["review_token"], own.request.name)
+        assert locked == (visit.invoice, visit.payment, own.line, own.request, own.pick)
+
+
+def test_unpicked_same_sku_sibling_never_borrows_first_lines_pick(visit, sibling):
+    ready, = review(visit)
+    assert ready["request"] == visit.request.name
+    with pytest.raises(ValueError, match="Handover unavailable"):
+        confirm(visit, ready["review_token"], sibling.request.name)
+
+
+def test_first_delivery_leaves_second_line_ready_but_invalidates_its_prior_review(visit, picked_sibling):
+    first, second = review(visit)
+    assert confirm(visit, first["review_token"], first["request"])[2:] == (visit.line, visit.request, visit.pick)
+
+    # Native boundary readback after the first line issues one unit.
+    visit.rows["Delivery Note Item"] = [dict(
+        name="DNI-1", docstatus=1, against_sales_invoice=visit.invoice.name, si_detail=visit.line.name,
+        custom_medication_request=visit.request.name, against_pick_list=visit.pick.name,
+        pick_list_item=visit.pick_row.name,
+    )]
+    visit.line.delivered_qty = visit.pick_row.delivered_qty = 1.0
+    visit.pick.status = "Completed"
+    visit.pick.delivery_status = "Fully Delivered"
+    visit.pick.per_delivered = 100.0
+    visit.balance.actual_qty = 1.0
+    for doc in (visit.invoice, visit.line, visit.pick, visit.pick_row, visit.balance):
+        doc.modified = "2026-12-22 09:01:00"
+
+    with pytest.raises(ValueError, match="Handover unavailable"):
+        confirm(visit, second["review_token"], second["request"])
+    remaining, = review(visit)
+    assert remaining["request"] == picked_sibling.request.name
+    assert remaining["review_token"] != second["review_token"]
+    assert confirm(visit, remaining["review_token"], remaining["request"])[2:] == (
+        picked_sibling.line, picked_sibling.request, picked_sibling.pick,
+    )
 
 
 def test_reviews_only_public_whole_line_and_confirms_exact_docs_after_locks(visit):
