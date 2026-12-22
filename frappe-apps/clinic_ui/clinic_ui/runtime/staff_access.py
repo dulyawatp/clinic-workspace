@@ -151,6 +151,65 @@ def eligible_role(role):
         return False
 
 
+SYSTEM_MANAGER = "System Manager"
+
+
+def system_manager_intent(body):
+    """Omission is the only no-op; explicit requests must change membership."""
+    if "systemManager" not in body:
+        return True
+    intent = body["systemManager"]
+    return (
+        isinstance(intent, dict) and set(intent) == {"expected", "desired"}
+        and all(type(value) is bool for value in intent.values())
+        and intent["expected"] != intent["desired"]
+    )
+
+
+def system_manager_allowed(gateway, actor, sid, workspace, role_map, *, create=False, lock=False):
+    """Narrow the existing generic lanes; a workspace never proves native membership."""
+    from clinic_ui.runtime.staff_creation_freshness import staff_direct_role_count_valid
+
+    try:
+        frappe = gateway.frappe
+        if (
+            workspace not in ("MGR", "ADM")
+            or (frappe.session.user, frappe.session.sid) != (actor, sid)
+            or any(role.strip().casefold() == SYSTEM_MANAGER.casefold()
+                   for roles in role_map.values() for role in roles)
+            or not gateway._staff_active_actor()
+            or not eligible_role(SYSTEM_MANAGER)
+        ):
+            return False
+        membership = {"parent": actor, "parenttype": "User", "parentfield": "roles", "role": SYSTEM_MANAGER}
+        if frappe.db.get_value(
+            "Has Role", membership, list(membership), as_dict=True, cache=False,
+        ) != membership:
+            return False
+        role = frappe.get_doc("Role", SYSTEM_MANAGER, for_update=True) if lock else frappe.get_doc(
+            "Role", SYSTEM_MANAGER,
+        )
+        role.check_permission("read")
+        return (
+            role.name == SYSTEM_MANAGER and role.disabled == role.is_custom == role.two_factor_auth == 0
+            and role.desk_access == 1 and role.restrict_to_domain in (None, "")
+            and all(
+                frappe.has_permission(
+                    "Has Role", ptype=permission, user=actor, parent_doctype="User",
+                ) is True for permission in ("read", "write")
+            )
+            and (not create or (
+                frappe.has_permission("User", ptype="write", user=actor) is True
+                and bool(single_company(gateway))
+                and gateway.staff_role_fields_potential(actor)
+                and staff_direct_role_count_valid(role_edit_choices(gateway, role_map) or ())
+            ))
+            and (frappe.session.user, frappe.session.sid) == (actor, sid)
+        )
+    except Exception:
+        return False
+
+
 def rec_healthcare_administrator_assignable(gateway, role_map):
     """The protected name is an exception only in one exact REC lane."""
     assignable = gateway.setting("clinic_ui_owner_assignable_roles")

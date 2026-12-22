@@ -829,36 +829,58 @@ class Gateway(OwnerAssignmentGatewayMixin):
             self, lambda: self._staff_role_addition_allowed(doc, role, actor),
         ))
 
-    def owner_role_update(self, body, actor, *, sid, role_map, choices, reauthorize):
-        from clinic_ui.runtime.staff_access import single_company
-        from clinic_ui.runtime.staff_creation_freshness import staff_role_edit_current
+    def owner_role_update(self, body, actor, *, sid, role_map, choices, reauthorize, workspace=None):
+        from clinic_ui.runtime.staff_access import SYSTEM_MANAGER, single_company, system_manager_allowed
+        from clinic_ui.runtime.staff_creation_freshness import staff_direct_role_count_valid, staff_role_edit_current
 
         user, version = body["userId"], body["version"]
         expected_roles = set(body["expectedRoles"])
         requested = set(body["roles"])
+        intent = body.get("systemManager")
         started = False
         try:
             connection = self.frappe.db._conn
             if connection is None or not self.staff_role_edit_runtime_ready(connection):
                 self.deny()
             self.frappe.db.savepoint("clinic_staff_role_edit")
-            doc, before = self.staff_role_edit_target(user, actor, role_map, lock=True)
+            allowed = system_manager_allowed(self, actor, sid, workspace, role_map)
+            if intent is not None and not allowed:
+                self.deny()
+            lane = {"system_manager": True} if allowed else {}
+            doc, before = self.staff_role_edit_target(user, actor, role_map, lock=True, **lane)
+            assigned = SYSTEM_MANAGER in before
+            elevated = intent is not None or assigned
+            if elevated and not self.staff_system_manager_target(doc, before, role_map):
+                self.deny()
             before = set(before)
             # GET always shows existing catalog memberships; its proposal
             # checks can hide only additions. Compare before deciding removals.
-            if str(doc.modified) != version or expected_roles != before.intersection(choices):
+            if (
+                str(doc.modified) != version or expected_roles != before.intersection(choices)
+                or (intent is not None and intent["expected"] != assigned)
+            ):
                 self.rollback()
                 return self.respond_write(409, {"code": "STALE_VERSION"})
             if not requested.issubset(choices):
                 self.rollback()
                 return self.respond_write(422, {"code": "VALIDATION"})
             expected = (before - set(choices)) | requested
-            if not self.owner_roles_keep_desk(expected):
+            if intent is not None:
+                if intent["desired"]:
+                    expected.add(SYSTEM_MANAGER)
+                else:
+                    expected.remove(SYSTEM_MANAGER)
+            if (
+                not staff_direct_role_count_valid(expected)
+                or (SYSTEM_MANAGER in expected and not self.staff_system_manager_target(doc, expected, role_map))
+                or not self.owner_roles_keep_desk(expected)
+            ):
                 self.rollback()
                 return self.respond_write(422, {"code": "VALIDATION"})
             company = single_company(self)
             if not company or not staff_role_edit_current(
                 self, connection, actor, doc, before, choices, company,
+                **({"system_manager": True} if elevated else {}),
             ):
                 self.deny()
             self.refresh_site_config()
@@ -866,7 +888,7 @@ class Gateway(OwnerAssignmentGatewayMixin):
                 self.deny()
             # Target and catalog were reauthorized after fencing the exact
             # Role rows and shares. Native shared Read remains valid.
-            current, roles = self.staff_role_edit_target(user, actor, role_map, lock=True)
+            current, roles = self.staff_role_edit_target(user, actor, role_map, lock=True, **lane)
             other_fields = self._staff_role_other_fields(current)
             if (
                 str(current.modified) != version or set(roles) != before
@@ -881,18 +903,21 @@ class Gateway(OwnerAssignmentGatewayMixin):
             else:
                 if not all(
                     self._staff_role_addition_allowed(current, role, actor, lock=True)
-                    for role in sorted(requested - before)
+                    for role in sorted(expected - before)
                 ):
                     self.deny()
                 for row in list(current.roles):
-                    if row.role in choices and row.role not in requested:
+                    if row.role not in expected:
                         current.remove(row)
-                for role in sorted(requested - before):
+                for role in sorted(expected - before):
                     current.append("roles", {"role": role})
                 # User Permission rules can constrain a newly proposed child
                 # Role link even when the current User is readable/writable.
                 if (
                     not self._staff_role_proposal_allowed(current, actor)
+                    or (elevated and not system_manager_allowed(
+                        self, actor, sid, workspace, role_map, lock=True,
+                    ))
                     or self.frappe.db._conn is not connection
                     or (self.frappe.session.user, self.frappe.session.sid) != (actor, sid)
                 ):
@@ -929,12 +954,15 @@ class Gateway(OwnerAssignmentGatewayMixin):
                     raise ValueError("writer connection changed")
                 self.commit()
             self.strip_message_channels()
-            return {
+            result = {
                 "userId": after.name, "version": str(after.modified),
                 "beforeRoles": sorted(before), "afterRoles": sorted(expected),
                 "automaticAdded": [], "automaticRemoved": [],
                 "beforeUserType": doc.user_type, "afterUserType": after.user_type,
             }
+            if intent is not None:
+                result["systemManager"] = {"assigned": SYSTEM_MANAGER in expected}
+            return result
         except Exception as exc:
             self.rollback()
             if started:
@@ -12459,9 +12487,10 @@ class Gateway(OwnerAssignmentGatewayMixin):
         )
 
     def owner_staff_create(self, body, actor, *, sid, strict_roles=None, practitioner_link=None,
-                           reauthorize=None):
+                           reauthorize=None, system_manager_workspace=None):
         """Create only against the reviewed stock native User insertion path."""
-        from clinic_ui.runtime.staff_creation_freshness import staff_creation_current
+        from clinic_ui.runtime.staff_access import SYSTEM_MANAGER, system_manager_allowed
+        from clinic_ui.runtime.staff_creation_freshness import staff_creation_current, staff_direct_role_count_valid
         from frappe.utils import validate_email_address
 
         link = None
@@ -12480,14 +12509,27 @@ class Gateway(OwnerAssignmentGatewayMixin):
         if (len(email) > 140 or email.count("@") != 1 or "," in email
             or validate_email_address(email) != email):
             return self.respond_write(422, {"code": "VALIDATION"})
+        elevated = system_manager_workspace is not None
+        if elevated and (link or strict_roles is not None or reauthorize is None):
+            self.deny()
+        native_roles = (*roles, SYSTEM_MANAGER) if elevated else roles
+        if not staff_direct_role_count_valid(native_roles):
+            return self.respond_write(422, {"code": "VALIDATION"})
 
-        def require_authority():
+        def require_authority(*, lock=False):
             if link:
                 link.require_create_authority(self, actor, sid, roles)
                 return
             if (
                 self.frappe.session.user != actor or self.frappe.session.sid != sid
                 or not staff_allowed(self, "create", fields=_STAFF_CREATE_FIELDS, roles=roles)
+                or (elevated and (
+                    email == actor or self._staff_system_manager_owner(email)
+                    or not system_manager_allowed(
+                        self, actor, sid, system_manager_workspace, self._staff_role_map(),
+                        create=True, lock=lock,
+                    )
+                ))
             ):
                 self.deny()
 
@@ -12551,7 +12593,7 @@ class Gateway(OwnerAssignmentGatewayMixin):
                     "doctype": "User", "email": email,
                     "first_name": first_name, "last_name": last_name,
                     "enabled": 1, "user_type": "System User", "send_welcome_email": 0,
-                    "roles": [{"role": role} for role in sorted(roles)],
+                    "roles": [{"role": role} for role in sorted(native_roles)],
                 }
                 if link:
                     values["__islocal"] = True
@@ -12578,7 +12620,9 @@ class Gateway(OwnerAssignmentGatewayMixin):
             ):
                 return veto(422, "VALIDATION")
             connection = transaction.connection if transaction is not None else self.frappe.db._conn
-            if not staff_creation_current(self, connection, actor, roles):
+            if not staff_creation_current(
+                self, connection, actor, native_roles, **({"system_manager": True} if elevated else {}),
+            ):
                 self.deny()
             if transaction is not None:
                 link.require_insert_naming(self.frappe, "User")
@@ -12587,10 +12631,15 @@ class Gateway(OwnerAssignmentGatewayMixin):
                 if not linked_writer_current():
                     self.deny()
             else:
-                self.refresh_site_config()
+                if elevated:
+                    # The revocation runtime check refreshes site config.
+                    if connection is None or not self.staff_role_edit_runtime_ready(connection):
+                        self.deny()
+                else:
+                    self.refresh_site_config()
                 if reauthorize is not None and not reauthorize():
                     self.deny()
-                require_authority()
+                require_authority(lock=elevated)
             if self.frappe.db._conn is not connection:
                 self.deny()
         except Exception as exc:
@@ -12627,10 +12676,12 @@ class Gateway(OwnerAssignmentGatewayMixin):
             else:
                 after, persisted_roles = self.owner_role_readback(email)
                 if not self.owner_staff_creation_matches(
-                    after, email, persisted_roles, strict_roles=roles
+                    after, email, persisted_roles, strict_roles=native_roles
                 ):
                     raise ValueError("unexpected native User state")
                 result = {"userId": after.name, "email": after.email, "enabled": True, "roles": sorted(roles)}
+                if elevated:
+                    result["systemManager"] = {"assigned": True}
             self.commit()
             self.strip_message_channels()
             return result
@@ -12726,11 +12777,12 @@ class Gateway(OwnerAssignmentGatewayMixin):
                 raise ValueError("direct User permission denied")
         return doc
 
-    def owner_role_target(self, user, actor, role_map, lock=False, *, effective_edit=False):
+    def owner_role_target(self, user, actor, role_map, lock=False, *, effective_edit=False,
+                          system_manager=False):
         """Resolve eligible User under native read and write authority."""
         from clinic_ui.core.owner_clinic_role_assignment import PROTECTED_ROLE_NAMES
         from clinic_ui.runtime.staff_access import (
-            MGR_ADM_GENERIC_ROLES, REC_HEALTHCARE_ADMINISTRATOR, eligible_role,
+            MGR_ADM_GENERIC_ROLES, REC_HEALTHCARE_ADMINISTRATOR, SYSTEM_MANAGER, eligible_role,
             mgr_adm_role_assignable, rec_healthcare_administrator_assignable,
         )
 
@@ -12757,6 +12809,8 @@ class Gateway(OwnerAssignmentGatewayMixin):
                 role.casefold() for code in MGR_ADM_GENERIC_ROLES for role in role_map.get(code, ())
             }
             for role in roles:
+                if role == SYSTEM_MANAGER and system_manager:
+                    continue
                 folded = role.casefold()
                 if folded in mgr_adm_mapped and not any(
                     role == name and mgr_adm_role_assignable(self, role_map, code) and eligible_role(role)
@@ -12794,9 +12848,36 @@ class Gateway(OwnerAssignmentGatewayMixin):
             and self._staff_directory_roles_safe(roles)
         )
 
-    def staff_role_edit_target(self, user, actor, role_map, *, lock=False):
-        doc, roles = self.owner_role_target(user, actor, role_map, lock=lock, effective_edit=True)
-        if not self.staff_role_edit_effects_safe(roles):
+    def _staff_system_manager_owner(self, user):
+        owner = self.setting("clinic_ui_owner_role_assignment_owner_user")
+        return isinstance(owner, str) and owner.strip().casefold() == user.casefold()
+
+    def staff_system_manager_target(self, doc, roles, role_map):
+        from clinic_ui.runtime.staff_access import SYSTEM_MANAGER
+
+        return (
+            not self._staff_system_manager_owner(doc.name)
+            and any(role != SYSTEM_MANAGER and role in roles
+                    for mapped in role_map.values() for role in mapped)
+        )
+
+    def staff_role_edit_target(self, user, actor, role_map, *, lock=False, system_manager=False,
+                               cache=None, budget=None):
+        from clinic_ui.runtime.staff_access import SYSTEM_MANAGER
+        from clinic_ui.runtime.staff_creation_freshness import staff_role_edit_native_effects_safe
+
+        doc, roles = self.owner_role_target(
+            user, actor, role_map, lock=lock, effective_edit=True, system_manager=system_manager,
+        )
+        if system_manager and SYSTEM_MANAGER in roles:
+            ordinary = [role for role in roles if role != SYSTEM_MANAGER]
+            if (
+                not self.staff_system_manager_target(doc, ordinary, role_map)
+                or not self._staff_directory_roles_safe(ordinary, cache=cache, budget=budget)
+                or not staff_role_edit_native_effects_safe(self.frappe, ordinary)
+            ):
+                raise ValueError("protected target role effects")
+        elif not self.staff_role_edit_effects_safe(roles):
             raise ValueError("protected target role effects")
         return doc, roles
 
@@ -13272,7 +13353,7 @@ class Gateway(OwnerAssignmentGatewayMixin):
         except Exception:
             return None
 
-    def _staff_read_only_list(self, start, page_size, role_map, actor, preflight):
+    def _staff_read_only_list(self, start, page_size, role_map, actor, preflight, *, system_manager=False):
         """Project only ordinary clinic users; pagination counts projected rows."""
         from clinic_ui.core.owner_clinic_role_assignment import PROTECTED_ROLE_NAMES
         from clinic_ui.runtime import staff_access
@@ -13343,6 +13424,19 @@ class Gateway(OwnerAssignmentGatewayMixin):
                     if (name in (actor, "Administrator", "Guest")
                             or doc.user_type != "System User" or not codes):
                         continue
+                    elevated = system_manager and staff_access.SYSTEM_MANAGER in roles
+                    if elevated:
+                        if generic_choices is None and not staff_access.safe_discovery_probe(
+                            self, resolve_generic_choices,
+                        ):
+                            generic_choices = set()
+                        if not generic_choices or not staff_access.safe_discovery_probe(self, lambda: bool(
+                            self.staff_role_edit_target(
+                                name, actor, role_map, system_manager=True, cache=role_cache, budget=role_budget,
+                            )
+                        )):
+                            continue
+                        roles = [role for role in roles if role != staff_access.SYSTEM_MANAGER]
                     mgr_adm_roles = {role for role in roles if role.casefold() in mgr_adm_mapped}
                     if mgr_adm_roles:
                         protected_roles = {role for role in roles if role.casefold() in protected}
@@ -13388,14 +13482,17 @@ class Gateway(OwnerAssignmentGatewayMixin):
         except Exception:
             return None
 
-    def owner_staff_list(self, start, page_size, role_map, actor, *, read_only=False, preflight=None):
+    def owner_staff_list(self, start, page_size, role_map, actor, *, read_only=False, preflight=None,
+                         system_manager=False):
         """List native Users under current permissions; never return raw documents."""
         if read_only:
             if preflight is None:
                 preflight = self.staff_directory_preflight()
             if preflight is None:
                 return None
-            return self._staff_read_only_list(start, page_size, role_map, actor, preflight)
+            return self._staff_read_only_list(
+                start, page_size, role_map, actor, preflight, system_manager=system_manager,
+            )
         try:
             meta = self.frappe.get_meta("User")
             role_meta = self.frappe.get_meta("Has Role")

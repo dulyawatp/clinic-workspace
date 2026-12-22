@@ -82,13 +82,34 @@ def _mapped_choices(choices, role_map):
 
 
 def create_options(gateway):
-    view, role_map, _ = _create_gate(gateway)
+    view, role_map, workspace = _create_gate(gateway)
     choices = _generic_create_choices(gateway, role_map)
     try:
         rows = _mapped_choices(choices, role_map)
     except ValueError:
         gateway.deny()
-    return {"choices": staff_role_summary.annotate_choices(gateway, view, rows)}
+    result = {"choices": staff_role_summary.annotate_choices(gateway, view, rows)}
+    def system_manager_available():
+        if not staff_access.system_manager_allowed(
+            gateway, view.user, view.sid, workspace, role_map, create=True,
+        ):
+            return False
+        connection = gateway.frappe.db._conn
+        if connection is None or not gateway.staff_role_edit_runtime_ready(connection):
+            return False
+        fresh_view, fresh_map, fresh_workspace = _create_gate(gateway)
+        return (
+            (fresh_view.user, fresh_view.sid, fresh_workspace) == (view.user, view.sid, workspace)
+            and fresh_map == role_map
+            and staff_access.system_manager_allowed(
+                gateway, view.user, view.sid, workspace, role_map, create=True,
+            )
+            and gateway.frappe.db._conn is connection
+        )
+
+    if staff_access.safe_discovery_probe(gateway, system_manager_available):
+        result["systemManager"] = {"assigned": False}
+    return result
 
 
 def create_staff(gateway, body, csrf):
@@ -96,7 +117,9 @@ def create_staff(gateway, body, csrf):
     choices = _generic_create_choices(gateway, role_map)
     if (
         not isinstance(body, dict)
-        or set(body) != {"email", "firstName", "lastName", "roles"}
+        or set(body) - {"systemManager"} != {"email", "firstName", "lastName", "roles"}
+        or not staff_access.system_manager_intent(body)
+        or ("systemManager" in body and body["systemManager"]["expected"])
         or any(not isinstance(body[key], str) or not body[key].strip()
                or len(body[key]) > 140 for key in ("email", "firstName", "lastName"))
         or not isinstance(body["roles"], list) or not body["roles"]
@@ -109,9 +132,17 @@ def create_staff(gateway, body, csrf):
         gateway, "create", fields=staff_access.CREATE_FIELDS, roles=body["roles"],
     ):
         gateway.deny()
+    elevated = {}
+    if "systemManager" in body:
+        if not staff_access.system_manager_allowed(
+            gateway, view.user, view.sid, workspace, role_map, create=True,
+        ):
+            gateway.deny()
+        elevated["system_manager_workspace"] = workspace
     return gateway.owner_staff_create(
         body, view.user, sid=view.sid,
         reauthorize=lambda: _same_create_context(gateway, csrf, view, role_map, workspace),
+        **elevated,
     )
 
 
@@ -194,14 +225,19 @@ def create_cashier(gateway, body, csrf):
 
 
 def role_options(gateway, user_id):
-    settings, view, _, choices = _role_gate(gateway)
+    settings, view, workspace, choices = _role_gate(gateway)
     if not isinstance(user_id, str) or not user_id or len(user_id) > 140:
         return gateway.respond_write(422, {"code": "VALIDATION"})
     try:
         role_map = settings.as_role_map()
-        doc, roles = gateway.staff_role_edit_target(user_id, view.user, role_map)
+        elevated = staff_access.safe_discovery_probe(gateway, lambda: staff_access.system_manager_allowed(
+            gateway, view.user, view.sid, workspace, role_map,
+        ))
+        doc, roles = gateway.staff_role_edit_target(
+            user_id, view.user, role_map, **({"system_manager": True} if elevated else {}),
+        )
         choices = gateway.staff_role_edit_choices_for_target(doc, view.user, roles, choices)
-        return {
+        result = {
             "userId": doc.name,
             "version": str(doc.modified),
             "editContract": "checked-membership-v1",
@@ -210,6 +246,14 @@ def role_options(gateway, user_id):
                 gateway, view, _mapped_choices(choices, role_map),
             ),
         }
+        assigned = staff_access.SYSTEM_MANAGER in roles
+        if elevated and gateway.staff_system_manager_target(doc, roles, role_map) and (
+            assigned or staff_access.safe_discovery_probe(gateway, lambda: gateway._staff_role_addition_allowed(
+                doc, staff_access.SYSTEM_MANAGER, view.user,
+            ))
+        ):
+            result["systemManager"] = {"assigned": assigned}
+        return result
     except Exception:
         gateway.deny()
 
@@ -374,7 +418,8 @@ def update_roles(gateway, body, csrf):
     settings, view, workspace, choices = _role_gate(gateway, csrf, write=True)
     if (
         not isinstance(body, dict)
-        or set(body) != {"userId", "version", "expectedRoles", "roles"}
+        or set(body) - {"systemManager"} != {"userId", "version", "expectedRoles", "roles"}
+        or not staff_access.system_manager_intent(body)
         or not isinstance(body["userId"], str)
         or not body["userId"] or len(body["userId"]) > 140
         or not isinstance(body["version"], str)
@@ -399,7 +444,7 @@ def update_roles(gateway, body, csrf):
 
     return gateway.owner_role_update(
         body, view.user, sid=view.sid, role_map=role_map, choices=choices,
-        reauthorize=reauthorize,
+        reauthorize=reauthorize, **({"workspace": workspace} if workspace in ("MGR", "ADM") else {}),
     )
 
 
@@ -799,8 +844,14 @@ def list_staff(gateway, start=0, page_size=25):
     if legacy:
         result = gateway.owner_staff_list(start, page_size, role_map, view.user)
     else:
+        elevated = role in ("MGR", "ADM") and staff_access.safe_discovery_probe(gateway, lambda: (
+            staff_access.role_actor_allowed(gateway, view) and staff_access.system_manager_allowed(
+                gateway, view.user, view.sid, role, role_map,
+            )
+        ))
         result = gateway.owner_staff_list(
-            start, page_size, role_map, view.user, read_only=True, preflight=preflight[0]
+            start, page_size, role_map, view.user, read_only=True, preflight=preflight[0],
+            **({"system_manager": True} if elevated else {}),
         )
     if result is None:
         gateway.deny()

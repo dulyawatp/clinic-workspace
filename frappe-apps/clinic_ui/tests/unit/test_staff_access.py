@@ -124,7 +124,14 @@ class FakeFrappe:
         )
 
     def _get_value(self, doctype, name, fields, *, as_dict=False, cache=True, **kwargs):
-        row = self.accounts.get(name) if doctype == "User" else self.documents.get((doctype, name))
+        if doctype == "Has Role":
+            actor = name["parent"]
+            row = (
+                {**name, "parentfield": getattr(self, "actor_role_parentfield", "roles")}
+                if name["role"] in self.role_rows[actor] else None
+            )
+        else:
+            row = self.accounts.get(name) if doctype == "User" else self.documents.get((doctype, name))
         if doctype == "DocType" and name in self.meta:
             row = {"name": name, "istable": self.meta[name].istable}
         if as_dict:
@@ -739,6 +746,137 @@ def mgr_adm_catalog(value, eligible, codes):
         docs[role] = add_staff_role_doc(value, eligible, role)
     docs[MGR_SUPPLEMENT] = add_staff_role_doc(value, eligible, MGR_SUPPLEMENT)
     return docs
+
+
+def enable_staff_system_manager(value, eligible, workspace="ADM"):
+    f = value.frappe
+    actor = f.session.user
+    mgr_adm_catalog(value, eligible, ("MGR", "ADM"))
+    role = add_staff_role_doc(value, eligible, "System Manager")
+    role["two_factor_auth"] = 0
+    direct = ("System Manager", "Item Manager" if workspace == "ADM" else "Purchase User")
+    f.role_rows[actor].extend(direct)
+    f.cached_roles[actor] += direct
+    f.local.request.headers["X-Clinic-Workspace"] = workspace
+    value._site_config["clinic_ui_owner_role_assignment_owner_user"] = (
+        actor if workspace == "MGR" else "owner@example.test"
+    )
+    for permission in ("read", "write"):
+        grant(f, "Has Role", permission, parent_doctype="User")
+    return direct
+
+
+@pytest.mark.parametrize("workspace", ["MGR", "ADM"])
+def test_staff_system_manager_native_edit_reopens_and_revokes(enrolled_role_edit, workspace):
+    value, eligible, events, body = enrolled_role_edit
+    enable_staff_system_manager(value, eligible, workspace)
+    user = body["userId"]
+    body.update(roles=[], systemManager={"expected": False, "desired": True})
+    options = owner_staff.role_options(value, user)
+    assert options["systemManager"] == {"assigned": False}
+    assert "System Manager" not in {entry["role"] for entry in options["choices"]}
+    result = owner_staff.update_roles(value, body, "csrf")
+    assert result["systemManager"] == {"assigned": True}
+    assert result["afterRoles"] == ["Clinic Cashier", "System Manager"]
+    options = owner_staff.role_options(value, user)
+    assert options["systemManager"] == {"assigned": True}
+    assert options["roles"] == []
+    body.update(version=options["version"])
+    assert owner_staff.update_roles(value, body, "csrf") == {"code": "STALE_VERSION"}
+    body.pop("systemManager")
+    body["roles"] = ["Clinic Reception"]
+    assert owner_staff.update_roles(value, body, "csrf")["afterRoles"] == [
+        "Clinic Cashier", "Clinic Reception", "System Manager",
+    ]
+    options = owner_staff.role_options(value, user)
+    body.update(version=options["version"], expectedRoles=options["roles"],
+                systemManager={"expected": True, "desired": False})
+    assert owner_staff.update_roles(value, body, "csrf")["systemManager"] == {"assigned": False}
+    assert events.count("save") == events.count("commit") == 3
+
+
+@pytest.mark.parametrize("count, ordinary_addition", [(127, False), (128, False), (127, True)])
+def test_staff_system_manager_final_direct_role_limit(enrolled_role_edit, count, ordinary_addition):
+    value, eligible, events, body = enrolled_role_edit
+    enable_staff_system_manager(value, eligible)
+    target = value.frappe.documents[("User", body["userId"])]
+    for index in range(count - 1):
+        role = f"Unmanaged Staff Role {index}"
+        add_staff_role_doc(value, eligible, role)
+        target["roles"].append(SimpleNamespace(role=role))
+    before = sorted(row.role for row in target["roles"])
+    body.update(
+        roles=["Clinic Reception"] if ordinary_addition else [],
+        systemManager={"expected": False, "desired": True},
+    )
+    result = owner_staff.update_roles(value, body, "csrf")
+    if count == 128 or ordinary_addition:
+        assert result == {"code": "VALIDATION"}
+        assert sorted(row.role for row in target["roles"]) == before
+        assert "save" not in events and "commit" not in events
+    else:
+        assert len(result["afterRoles"]) == 128
+        options = owner_staff.role_options(value, body["userId"])
+        body.update(version=options["version"], expectedRoles=options["roles"],
+                    systemManager={"expected": True, "desired": False})
+        assert owner_staff.update_roles(value, body, "csrf")["afterRoles"] == before
+        assert events.count("save") == events.count("commit") == 2
+
+
+@pytest.mark.parametrize("drift", [
+    "old membership omitted", "stale actor", "revoked actor", "actor alias", "target alias",
+    "forged map", "wrong workspace", "missing Has Role write", "wrong child field",
+    "disabled role", "custom role", "domain role", "standard target", "non-clinic target",
+    "owner", "self", "profile", "other privileged role",
+])
+def test_staff_system_manager_edit_rejects_ineligible_changes(enrolled_role_edit, drift):
+    value, eligible, events, body = enrolled_role_edit
+    enable_staff_system_manager(value, eligible)
+    f = value.frappe
+    actor, user = f.session.user, body["userId"]
+    target = f.documents[("User", user)]
+    body.update(roles=[], systemManager={"expected": False, "desired": True})
+    if drift == "old membership omitted":
+        body.pop("expectedRoles")
+        assert owner_staff.update_roles(value, body, "csrf") == {"code": "VALIDATION"}
+        return
+    if drift in ("stale actor", "revoked actor", "actor alias"):
+        f.role_rows[actor].remove("System Manager")
+        if drift != "stale actor":
+            f.cached_roles[actor] = tuple(role for role in f.cached_roles[actor] if role != "System Manager")
+        if drift == "actor alias":
+            f.role_rows[actor].append("system manager")
+            f.cached_roles[actor] += ("system manager",)
+    elif drift == "forged map":
+        value._site_config["clinic_ui_production_role_map"]["ADM"].append("System Manager")
+    elif drift == "wrong workspace":
+        f.local.request.headers["X-Clinic-Workspace"] = "REC"
+    elif drift == "missing Has Role write":
+        f.permission_rows.remove(("Has Role", "write", None, "User"))
+    elif drift == "wrong child field":
+        f.actor_role_parentfield = "role_profiles"
+    elif drift in ("disabled role", "custom role", "domain role"):
+        key, new = {"disabled role": ("disabled", 1), "custom role": ("is_custom", 1),
+                    "domain role": ("restrict_to_domain", "Healthcare")}[drift]
+        f.documents[("Role", "System Manager")][key] = new
+    elif drift == "standard target":
+        target["user_type"] = "Website User"
+    elif drift == "non-clinic target":
+        add_staff_role_doc(value, eligible, "Unrelated")
+        target["roles"] = [SimpleNamespace(role="Unrelated")]
+    elif drift == "owner":
+        value._site_config["clinic_ui_owner_role_assignment_owner_user"] = user
+    elif drift == "self":
+        body["userId"] = actor
+    elif drift == "profile":
+        target["role_profiles"] = [SimpleNamespace(role_profile="Other")]
+    else:
+        role = "system manager" if drift == "target alias" else "Workspace Manager"
+        add_staff_role_doc(value, eligible, role)
+        target["roles"].append(SimpleNamespace(role=role))
+    with pytest.raises(PermissionError):
+        owner_staff.update_roles(value, body, "csrf")
+    assert "save" not in events and "commit" not in events
 
 
 @pytest.mark.parametrize("codes", [("MGR",), ("ADM",), ("MGR", "ADM")])
@@ -2269,10 +2407,10 @@ def test_generic_roles_rechecks_current_evidence_before_save(enrolled_role_edit,
     "valid role share", "revoked candidate share", "revoked observed share", "role owner drift",
     "native candidate workspace", "native observed user",
     "exempt doctype overlay", "exempt module overlay", "exempt table overlay",
-    "stale table shape",
+    "stale table shape", "system manager", "system manager locked removal", "system manager impersonate",
 ])
 def test_generic_roles_writer_corroborates_current_acl_actor_and_target(enrolled_role_edit, drift, monkeypatch):
-    value, _, events, body = enrolled_role_edit
+    value, eligible, events, body = enrolled_role_edit
     f, target = value.frappe, body["userId"]
     actor = f.session.user
     writer = CurrentStaffEvidence(f)
@@ -2343,7 +2481,24 @@ def test_generic_roles_writer_corroborates_current_acl_actor_and_target(enrolled
                                 for row in writer.permission_types
                             ),
                         })
-    if drift in ("native candidate workspace", "native observed user"):
+    if drift and drift.startswith("system manager"):
+        direct = enable_staff_system_manager(value, eligible)
+        writer.role_docs["Purchase User"] = dict(f.documents[("Role", "Purchase User")])
+        for role in direct:
+            writer.role_docs[role] = dict(f.documents[("Role", role)])
+            if not (role == "System Manager" and drift == "system manager locked removal"):
+                writer.grants[actor].append({
+                    "parent": actor, "parenttype": "User", "parentfield": "roles", "role": role,
+                })
+        manager_acl = {**writer.standard["User"][0], "role": "System Manager"}
+        if drift == "system manager impersonate":
+            enable_user_impersonation(f)
+            writer.permission_types = list(f.permission_types)
+            manager_acl["impersonate"] = 1
+        writer.standard["User"].append(manager_acl)
+        f.meta["User"].permissions.append(dict(manager_acl))
+        body.update(roles=[], systemManager={"expected": False, "desired": True})
+    elif drift in ("native candidate workspace", "native observed user"):
         parent, role = (
             ("Workspace", "Clinic Reception") if drift == "native candidate workspace" else ("User", "Clinic Cashier")
         )
@@ -2439,7 +2594,13 @@ def test_generic_roles_writer_corroborates_current_acl_actor_and_target(enrolled
                 [f.meta["User"].permissions[-1]] if role == candidate["role"] else original_role_rows(role)
             )
 
-    if drift in (None, "current domain", "company restriction", "unrelated restriction", "unrelated doctype",
+    if drift == "system manager":
+        result = owner_staff.update_roles(value, body, "csrf")
+        assert result["afterRoles"] == ["Clinic Cashier", "System Manager"]
+        assert result["systemManager"] == {"assigned": True}
+        assert events.count("commit") == 1
+        assert {"Clinic Cashier", "System Manager"} in checked_role_sets
+    elif drift in (None, "current domain", "company restriction", "unrelated restriction", "unrelated doctype",
                  "locked impersonation zero", "standard masked by override", "valid role share"):
         assert owner_staff.update_roles(value, body, "csrf")["afterRoles"] == [
             "Clinic Cashier", "Clinic Reception",
@@ -2963,6 +3124,174 @@ def test_mgr_adm_generic_create_uses_exact_opt_in_roles(native_create, monkeypat
     assert calls == [("native permission", "create"), "insert", "commit"]
 
 
+def enable_staff_system_manager_create(value, body, monkeypatch, *, locked_removal=False):
+    enroll_create(value, monkeypatch)
+    f = value.frappe
+    catalog = sys.modules["frappe.core.doctype.user.user"]
+    eligible = catalog.get_all_roles()
+    direct = enable_staff_system_manager(value, eligible, "MGR")
+    evidence = f.db._conn
+    actor = f.session.user
+    for role in direct:
+        evidence.role_docs[role] = dict(f.documents[("Role", role)])
+        if not (role == "System Manager" and locked_removal):
+            evidence.grants[actor].append({
+                "parent": actor, "parenttype": "User", "parentfield": "roles", "role": role,
+            })
+    grant(f, "User", "create", doc=body["email"])
+    grant(f, "User", "write")
+    f.meta["User"].access[("write", None)] = (0, 1)
+    evidence.standard["User"][0]["write"] = f.meta["User"].permissions[0]["write"] = 1
+    monkeypatch.setattr(catalog, "get_all_roles", lambda: list(eligible))
+    value._site_config.update({
+        "clinic_ui_owner_role_edit_enabled": True,
+        "clinic_ui_owner_role_edit_site": value.site,
+    })
+    monkeypatch.setattr(value, "staff_role_edit_runtime_ready", lambda connection: True)
+    return eligible
+
+
+@pytest.mark.parametrize("drift", [None, "locked removal", "no ordinary role", "unexpected readback"])
+def test_staff_system_manager_explicit_create_uses_native_roles(native_create, monkeypatch, drift):
+    value, body, calls, _ = native_create
+    enable_staff_system_manager_create(value, body, monkeypatch, locked_removal=drift == "locked removal")
+    f = value.frappe
+    assert owner_staff.create_options(value)["systemManager"] == {"assigned": False}
+    body["systemManager"] = {"expected": False, "desired": True}
+    if drift == "locked removal":
+        with pytest.raises(PermissionError):
+            owner_staff.create_staff(value, body, "csrf")
+        assert "insert" not in calls
+    elif drift == "no ordinary role":
+        body["roles"] = []
+        assert owner_staff.create_staff(value, body, "csrf") == {"code": "VALIDATION"}
+        assert "insert" not in calls
+    elif drift == "unexpected readback":
+        f.extra_insert_roles = ("System Manager",)
+        assert owner_staff.create_staff(value, body, "csrf") == {"code": "WRITE_UNCERTAIN"}
+        assert "commit" not in calls
+    else:
+        result = owner_staff.create_staff(value, body, "csrf")
+        assert result["roles"] == ["Clinic Reception"]
+        assert result["systemManager"] == {"assigned": True}
+        assert {row.role for row in f.documents[("User", body["email"])]["roles"]} == {
+            "Clinic Reception", "System Manager",
+        }
+        assert calls == [("native permission", "create"), "insert", "commit"]
+
+
+def test_staff_system_manager_create_checks_final_direct_role_limit(native_create, monkeypatch):
+    value, body, calls, _ = native_create
+    eligible = enable_staff_system_manager_create(value, body, monkeypatch)
+    value._site_config["clinic_ui_owner_assignable_roles"] = {"REC": ["Clinic Reception"]}
+    for index in range(127):
+        role = f"Ordinary Staff Role {index}"
+        add_generic_rec_role(value, eligible, role)
+        body["roles"].append(role)
+    assert len(staff_access.role_edit_choices(value, value._staff_role_map())) == 128
+    body["systemManager"] = {"expected": False, "desired": True}
+    assert owner_staff.create_staff(value, body, "csrf") == {"code": "VALIDATION"}
+    assert not calls
+
+
+def test_staff_system_manager_create_then_revoke_with_full_ordinary_catalog(native_create, monkeypatch):
+    value, body, events, _ = native_create
+    eligible = enable_staff_system_manager_create(value, body, monkeypatch)
+    f = value.frappe
+    writer = f.db._conn
+    choices = staff_access.role_edit_choices(value, value._staff_role_map())
+    for index in range(128 - len(choices)):
+        add_generic_rec_role(value, eligible, f"Ordinary Staff Role {index}")
+    choices = staff_access.role_edit_choices(value, value._staff_role_map())
+    assert len(choices) == 128
+    for role in choices:
+        writer.role_docs[role] = dict(f.documents[("Role", role)])
+
+    created = owner_staff.create_staff(value, {
+        **body, "systemManager": {"expected": False, "desired": True},
+    }, "csrf")
+    assert created["systemManager"] == {"assigned": True}
+    user = created["userId"]
+    target = f.documents[("User", user)]
+    target.update(modified="target-v1", role_profile_name=None, role_profiles=[], social_logins=[],
+                  user_emails=[], user_image=None, banner_image=None)
+    writer.accounts[user] = {field: target[field] for field in (
+        "name", "email", "enabled", "user_type", "owner", "modified",
+    )}
+    writer.grants[user] = [
+        {"parent": user, "parenttype": "User", "parentfield": "roles", "role": row.role}
+        for row in target["roles"]
+    ]
+    f.local.role_permissions = {}
+    f.cache = SimpleNamespace(hget=lambda key, user: {})
+    f.db.savepoint = lambda name: events.append("savepoint")
+    grant(f, "User", "write", doc=user)
+    install_staff_edit_save(f, user, events)
+    monkeypatch.setattr(value, "_owner_assignment_native_link_snapshot_safe", lambda user: True)
+    monkeypatch.setattr(owner_assignment_freshness, "lock_assignment_native_policy_facts",
+                        lambda *args, **kwargs: {
+                            "role_fields_match": True, "employee_linked": False, "portal_linked": False,
+                            "custom_permission_types": (),
+                        })
+
+    options = owner_staff.role_options(value, user)
+    assert len(options["choices"]) == 128
+    assert options["systemManager"] == {"assigned": True}
+    result = owner_staff.update_roles(value, {
+        "userId": user, "version": options["version"], "expectedRoles": options["roles"],
+        "roles": options["roles"], "systemManager": {"expected": True, "desired": False},
+    }, "csrf")
+    assert result["systemManager"] == {"assigned": False}
+    assert result["afterRoles"] == body["roles"]
+    assert events.count("commit") == 2 and events.count("save") == 1
+
+
+@pytest.mark.parametrize("drift", [
+    "disabled", "disabled on refresh", "role field write denied", "edit runtime unavailable",
+    "map changed on edit runtime refresh", "oversized edit catalog",
+])
+def test_staff_system_manager_create_requires_available_generic_revocation(native_create, monkeypatch, drift):
+    value, body, calls, _ = native_create
+    eligible = enable_staff_system_manager_create(value, body, monkeypatch)
+    config_key = "clinic_ui_owner_role_edit_enabled"
+    if drift == "disabled on refresh":
+        assert owner_staff.create_options(value)["systemManager"] == {"assigned": False}
+        def refresh_edit_runtime(connection):
+            value._site_config[config_key] = False
+            return True
+
+        monkeypatch.setattr(value, "staff_role_edit_runtime_ready", refresh_edit_runtime)
+    elif drift == "map changed on edit runtime refresh":
+        def refresh_edit_runtime(connection):
+            value._site_config["clinic_ui_production_role_map"]["MGR"].append("Additional Workspace Role")
+            return True
+
+        monkeypatch.setattr(value, "staff_role_edit_runtime_ready", refresh_edit_runtime)
+    else:
+        if drift == "disabled":
+            value._site_config[config_key] = False
+        elif drift == "edit runtime unavailable":
+            monkeypatch.setattr(value, "staff_role_edit_runtime_ready", lambda connection: False)
+        elif drift == "oversized edit catalog":
+            choices = staff_access.role_edit_choices(value, value._staff_role_map())
+            for index in range(129 - len(choices)):
+                add_generic_rec_role(value, eligible, f"Ordinary Staff Role {index}")
+            assert len(staff_access.role_edit_choices(value, value._staff_role_map())) == 129
+        else:
+            # Native insert can use a level-1 field grant even without a
+            # usable level-0 write grant for existing documents.
+            f = value.frappe
+            f.db._conn.standard["User"][0]["write"] = f.meta["User"].permissions[0]["write"] = 0
+        assert "systemManager" not in owner_staff.create_options(value)
+    with pytest.raises(PermissionError):
+        owner_staff.create_staff(value, {
+            **body, "systemManager": {"expected": False, "desired": True},
+        }, "csrf")
+    assert "insert" not in calls and "commit" not in calls
+    assert owner_staff.create_staff(value, body, "csrf")["roles"] == body["roles"]
+    assert calls.count("insert") == calls.count("commit") == 1
+
+
 @pytest.mark.parametrize("drift", ["native User create", "locked role effects", "revoked opt-in"])
 def test_mgr_adm_generic_create_keeps_native_and_writer_guards(native_create, monkeypatch, drift):
     value, body, calls, _ = native_create
@@ -3069,6 +3398,26 @@ def test_mgr_adm_directory_reopens_created_account_for_generic_removal(mgr_adm_d
     assert row["roles"] == ["REC"]
     assert row["version"] == result["version"] != options["version"]
     assert events.count("commit") == 2 and events.count("save") == 1
+
+
+def test_staff_system_manager_directory_only_reopens_for_authorized_actor(
+    mgr_adm_directory_account, monkeypatch,
+):
+    value, target, _ = mgr_adm_directory_account
+    catalog = sys.modules["frappe.core.doctype.user.user"]
+    eligible = catalog.get_all_roles()
+    enable_staff_system_manager(value, eligible)
+    monkeypatch.setattr(catalog, "get_all_roles", lambda: list(eligible))
+    target["roles"].append(SimpleNamespace(role="System Manager"))
+    row, = owner_staff.list_staff(value)["staff"]
+    assert row["userId"] == target["name"] and row["editable"] is False
+    assert owner_staff.role_options(value, target["name"])["systemManager"] == {"assigned": True}
+    f = value.frappe
+    f.role_rows[f.session.user].remove("System Manager")
+    f.cached_roles[f.session.user] = tuple(
+        role for role in f.cached_roles[f.session.user] if role != "System Manager"
+    )
+    assert owner_staff.list_staff(value)["staff"] == []
 
 
 @pytest.mark.parametrize("deny", [

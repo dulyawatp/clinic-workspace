@@ -116,9 +116,14 @@ def _parent_rows(cursor, table, index, parent, fields, *, field_params=()):
     return rows
 
 
+def staff_direct_role_count_valid(names):
+    """Keep proposed direct roles within the bound used by the next writer."""
+    return 0 < len(names) <= _MAX_ROLES
+
+
 def _role_set(names):
     if (
-        not isinstance(names, (tuple, list)) or not 0 < len(names) <= _MAX_ROLES
+        not isinstance(names, (tuple, list)) or not staff_direct_role_count_valid(names)
         or any(not isinstance(name, str) or not name or name.strip() != name for name in names)
         or len(names) != len(set(names))
     ):
@@ -413,10 +418,18 @@ def staff_role_catalog_impersonation_safe(frappe, candidates, *, snapshot=None):
         return False
 
 
-def _lock_evidence(frappe, connection, actor, native_roles, assigned, tables, *, observed=None):
+def _lock_evidence(frappe, connection, actor, native_roles, assigned, tables, *, observed=None,
+                   system_manager=False):
+    from clinic_ui.runtime.staff_access import SYSTEM_MANAGER
+
     standard, custom, types = tables[3:]
     edit = observed is not None
     candidates = assigned.union(observed or ())
+    # System Manager's native administrative grants are the point of this
+    # explicit lane. Keep all other candidates and impersonation checks intact.
+    protected_candidates = candidates - {SYSTEM_MANAGER} if system_manager else candidates
+    if system_manager and (SYSTEM_MANAGER not in native_roles or SYSTEM_MANAGER not in candidates):
+        return None
     cursor = connection.cursor()
     try:
         _require_repeatable_read_transaction(cursor)
@@ -455,13 +468,14 @@ def _lock_evidence(frappe, connection, actor, native_roles, assigned, tables, *,
                                         fields, field_params=assigned)
             if not edit and parent in protected and any(
                 row["requested"] is None
-                or (row["requested"] == 1 and not _locked_admin_flags_safe((row,)))
+                or (row["requested"] == 1 and (not system_manager or row["role"] != SYSTEM_MANAGER)
+                    and not _locked_admin_flags_safe((row,)))
                 for row in (*base, *override)
             ):
                 return None
             if edit and parent in protected:
                 meta = frappe.get_meta(parent)
-                if not _native_admin_effects_safe(meta, candidates):
+                if not _native_admin_effects_safe(meta, protected_candidates):
                     return None
                 if override:
                     doctype_index = _lock_custom_overlay_shape(frappe, cursor, parent, meta, doctype_index)
@@ -476,7 +490,9 @@ def _lock_evidence(frappe, connection, actor, native_roles, assigned, tables, *,
                 return None
             if edit and parent in protected and (
                 any(row["requested"] is None for row in effective)
-                or not _locked_admin_flags_safe(screened)
+                or not _locked_admin_flags_safe(
+                    row for row in screened if not system_manager or row["role"] != SYSTEM_MANAGER
+                )
             ):
                 return None
             if parent in _ACL_PARENTS:
@@ -486,7 +502,7 @@ def _lock_evidence(frappe, connection, actor, native_roles, assigned, tables, *,
         cursor.close()
 
 
-def staff_creation_current(gateway, connection, actor, assigned_roles, *, tables=TABLES):
+def staff_creation_current(gateway, connection, actor, assigned_roles, *, tables=TABLES, system_manager=False):
     """Corroborate native inputs without granting rights or refreshing caches."""
     try:
         frappe = gateway.frappe
@@ -496,7 +512,10 @@ def staff_creation_current(gateway, connection, actor, assigned_roles, *, tables
             or actor in ("Administrator", "Guest")
         ):
             return False
-        evidence = _lock_evidence(frappe, connection, actor, native_roles, _role_set(assigned_roles), tables)
+        evidence = _lock_evidence(
+            frappe, connection, actor, native_roles, _role_set(assigned_roles), tables,
+            system_manager=system_manager,
+        )
         if evidence is None:
             return False
         role_rows, acl = evidence
@@ -521,10 +540,11 @@ def staff_creation_current(gateway, connection, actor, assigned_roles, *, tables
         return False
 
 
-def staff_role_edit_current(gateway, connection, actor, doc, before, choices, company):
+def staff_role_edit_current(gateway, connection, actor, doc, before, choices, company, *, system_manager=False):
     """Corroborate native authority on the generic role writer, without User Create."""
     return _staff_user_edit_current(
         gateway, connection, actor, doc, before, company, operation="roles", choices=choices,
+        system_manager=system_manager,
     )
 
 
@@ -584,8 +604,10 @@ def _user_edit_levels_current(gateway, meta, actor, acl, *, owns_target, operati
 
 def _staff_user_edit_current(
     gateway, connection, actor, doc, before, company, *, operation, choices=(), enabled=None,
+    system_manager=False,
 ):
     from clinic_ui.runtime.owner_assignment_freshness import lock_assignment_native_policy_facts
+    from clinic_ui.runtime.staff_access import SYSTEM_MANAGER
 
     try:
         frappe = gateway.frappe
@@ -606,9 +628,14 @@ def _staff_user_edit_current(
         native_roles = _role_set(frappe.get_roles(actor))
         if native_roles.intersection(AUTOMATIC_FRAMEWORK_ROLES) != _IMPLICIT_ROLES:
             return False
+        candidates = _role_set(choices) if operation == "roles" else set()
+        if system_manager:
+            if SYSTEM_MANAGER in candidates:
+                return False
+            candidates.add(SYSTEM_MANAGER)
         evidence = _lock_evidence(
-            frappe, connection, actor, native_roles, _role_set(choices) if operation == "roles" else set(), TABLES,
-            observed=_role_set(tuple(before)),
+            frappe, connection, actor, native_roles, candidates, TABLES,
+            observed=_role_set(tuple(before)), system_manager=system_manager,
         )
         if evidence is None:
             return False
@@ -626,7 +653,7 @@ def _staff_user_edit_current(
             return False
         cursor = connection.cursor()
         try:
-            required_domains = {roles[name]["restrict_to_domain"] for name in choices} - {"", None}
+            required_domains = {roles[name]["restrict_to_domain"] for name in candidates} - {"", None}
             if not _active_role_domains_current(frappe, cursor, required_domains):
                 return False
             user_key = _lock_index(cursor, TABLES[0], "name")
@@ -666,7 +693,7 @@ def _staff_user_edit_current(
                 not _company_scope_current(cursor, company)
                 or not _share_evidence(cursor, actor, "Company", company)
                 or not all(_share_evidence(cursor, actor, "Role", role)
-                           for role in sorted(set(choices) | before))
+                           for role in sorted(candidates | before))
                 or not _user_permissions_current(
                     frappe, cursor, actor, set().union(*scopes.values()), scopes=scopes,
                 )
