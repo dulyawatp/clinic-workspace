@@ -14,6 +14,7 @@ import { NATIVE_BOOTSTRAP } from "../../test/network-spy";
 import { renderWithFixtures } from "../../test/render";
 import { installViewport } from "../../test/setup";
 import { frappeRequest } from "../../transport/native/frappe";
+import type { OwnerStaffPageData } from "../../transport/native/owner-staff";
 import { AdminUsersPage } from "../admin/AdminUsersPage";
 import { AppShell } from "../shell/AppShell";
 import { OwnerStaffRoute } from "./OwnerStaffPage";
@@ -46,7 +47,9 @@ function serve(
   } });
 }
 
-function row() {
+type StaffRow = OwnerStaffPageData["staff"][number];
+
+function row(): StaffRow {
   return {
     userId: "old@example.test", displayName: "Previous staff member",
     enabled: true, roles: ["DOC"], editable: false, protectedReason: null,
@@ -54,7 +57,7 @@ function row() {
   };
 }
 
-function list(staff: ReturnType<typeof row>[] = [row()]) {
+function list(staff: StaffRow[] = [row()]) {
   return HttpResponse.json({ message: { staff, start: 0, pageSize: 25, hasMore: false } });
 }
 
@@ -186,6 +189,80 @@ async function openCreateForm() {
   mount("ADM", ["create"]);
   return within(await find("owner-staff-add-form"));
 }
+
+const inventoryRoleChoices = [
+  { role: "Stock Manager", label: "Stock Manager", clinicRole: "PHA" },
+  { role: "Purchase User", label: "Purchase User", clinicRole: "MGR" },
+  { role: "Item Manager", label: "Item Manager", clinicRole: "ADM" },
+  { role: "Clinic Cashier", label: "Clinic Cashier", clinicRole: "CAS" },
+];
+const inventoryRoleLabels = [
+  {
+    locale: "en", pharmacy: "Pharmacy / inventory", manager: "Owner / manager", admin: "Administrator",
+    fields: ["First name", "Last name", "Email address"], unavailable: "Permission details unavailable",
+  },
+  {
+    locale: "th", pharmacy: "เภสัช / คลัง", manager: "เจ้าของ / ผู้จัดการ", admin: "ผู้ดูแลระบบ",
+    fields: ["ชื่อ", "นามสกุล", "อีเมล"], unavailable: "ไม่สามารถแสดงรายละเอียดสิทธิ์ได้",
+  },
+];
+
+function selectInventoryRoles(scope: ReturnType<typeof within>, manager: string, admin: string) {
+  const purchase = within(scope.getByRole("group", { name: manager })).getByRole("checkbox", { name: "Purchase User" });
+  const item = within(scope.getByRole("group", { name: admin })).getByRole("checkbox", { name: "Item Manager" });
+  expect(purchase).not.toBeChecked();
+  expect(item).not.toBeChecked();
+  fireEvent.click(purchase);
+  expect(purchase).toBeChecked();
+  expect(item).not.toBeChecked();
+  expect(item).toBeEnabled();
+  fireEvent.click(item);
+  expect(item).toBeChecked();
+  fireEvent.click(purchase);
+  expect(purchase).not.toBeChecked();
+  expect(item).toBeChecked();
+  fireEvent.click(purchase);
+}
+
+function expectInventoryGrant(preview: ReturnType<typeof within>, role: string, group: string, unavailable: string) {
+  const row = preview.getByText(role).closest("li");
+  expect(row).toBeVisible();
+  expect(row).toHaveTextContent(`${group} · ${role}`);
+  expect(row).toHaveTextContent(unavailable);
+}
+
+it.each(inventoryRoleLabels)("creates staff with independent server-offered inventory roles ($locale)", async ({
+  locale, pharmacy, manager, admin, fields, unavailable,
+}) => {
+  localStorage.setItem(LOCALE_KEY, locale);
+  const identity = { firstName: "Nisa", lastName: "Tan", email: "nisa@example.test" };
+  const roles = ["Stock Manager", "Purchase User", "Item Manager"];
+  const writes: unknown[] = [];
+  serveCreateOptions(inventoryRoleChoices);
+  server.use(http.post(`${staffApi}.create_staff`, async ({ request }) => {
+    writes.push(await request.json());
+    return HttpResponse.json({ message: { ...identity, userId: identity.email, enabled: true, roles } });
+  }));
+  const form = await openCreateForm();
+  for (const [index, value] of Object.values(identity).entries()) {
+    fireEvent.change(form.getByRole("textbox", { name: fields[index] }), { target: { value } });
+  }
+  const stock = within(form.getByRole("group", { name: pharmacy })).getByRole("checkbox", { name: "Stock Manager" });
+  fireEvent.click(stock);
+  selectInventoryRoles(form, manager, admin);
+  expect(stock).toBeChecked();
+  expect(form.getByRole("checkbox", { name: "Clinic Cashier" })).not.toBeChecked();
+  fireEvent.click(form.getByTestId("owner-staff-add-submit"));
+  const preview = within(form.getByTestId("owner-staff-add-review"));
+  expectInventoryGrant(preview, "Stock Manager", pharmacy, unavailable);
+  expectInventoryGrant(preview, "Purchase User", manager, unavailable);
+  expectInventoryGrant(preview, "Item Manager", admin, unavailable);
+  expect(preview.queryByText("Clinic Cashier")).not.toBeInTheDocument();
+  expect(writes).toEqual([]);
+  fireEvent.click(form.getByTestId("owner-staff-add-confirm"));
+  expect(await find("owner-staff-add-created")).toBeVisible();
+  expect(writes).toEqual([{ ...identity, roles }]);
+});
 
 it("keeps the initial hint when the only create choice is standalone", async () => {
   serveCreateOptions([createChoices[2]]);
@@ -698,6 +775,107 @@ const genericOptions = {
 const healthcareAdministratorChoice = {
   role: "Healthcare Administrator", label: "Healthcare Administrator", clinicRole: "REC",
 };
+
+it.each(inventoryRoleLabels)("edits independent server-offered inventory roles ($locale)", async ({
+  locale, pharmacy, manager, admin, unavailable,
+}) => {
+  localStorage.setItem(LOCALE_KEY, locale);
+  const expectedRoles = ["Stock Manager"];
+  const roles = ["Stock Manager", "Purchase User", "Item Manager"];
+  const writes: unknown[] = [];
+  server.use(
+    http.get(`${staffApi}.role_options`, () => HttpResponse.json({ message: {
+      ...genericOptions, roles: expectedRoles, choices: inventoryRoleChoices,
+    } })),
+    http.post(`${staffApi}.update_roles`, async ({ request }) => {
+      writes.push(await request.json());
+      return HttpResponse.json({ message: {
+        userId: row().userId, version: "native-v2",
+        beforeRoles: expectedRoles, afterRoles: roles,
+        beforeUserType: "System User", afterUserType: "System User", automaticAdded: [], automaticRemoved: [],
+      } });
+    }),
+  );
+  mount("ADM", ["roles"], ["generic"]);
+  fireEvent.change(await find("owner-staff-exact-account"), { target: { value: row().userId } });
+  fireEvent.click(get("owner-staff-generic-roles"));
+  const stockGroup = await screen.findByRole("group", { name: pharmacy });
+  const stock = within(stockGroup).getByRole("checkbox", { name: "Stock Manager" });
+  expect(stock).toBeChecked();
+  selectInventoryRoles(screen, manager, admin);
+  expect(stock).toBeChecked();
+  expect(screen.getByRole("checkbox", { name: "Clinic Cashier" })).not.toBeChecked();
+  fireEvent.click(get("owner-staff-generic-review"));
+  const preview = within(get("owner-staff-generic-delta"));
+  expectInventoryGrant(preview, "Purchase User", manager, unavailable);
+  expectInventoryGrant(preview, "Item Manager", admin, unavailable);
+  expect(preview.queryByText("Stock Manager")).not.toBeInTheDocument();
+  expect(preview.queryByText("Clinic Cashier")).not.toBeInTheDocument();
+  expect(writes).toEqual([]);
+  fireEvent.click(get("owner-staff-generic-save"));
+  expect(await find("owner-staff-generic-saved")).toBeVisible();
+  expect(writes).toEqual([{ userId: row().userId, version: "native-v1", expectedRoles, roles }]);
+});
+
+it("removes server-offered roles from a directory row with legacy staff controls unavailable", async () => {
+  const target: StaffRow = {
+    ...row(), roles: ["ADM", "MGR", "PHA"], enabled: true, editable: false,
+    protectedReason: "staff_controls_unavailable", onboardingStatus: null,
+  };
+  const expectedRoles = ["Purchase User", "Item Manager", "Stock Manager"];
+  const roles = ["Stock Manager"];
+  const reads = vi.fn();
+  const writes: unknown[] = [];
+  server.use(
+    http.get(`${staffApi}.list_staff`, () => list([target])),
+    http.get(`${staffApi}.role_options`, ({ request }) => {
+      reads(new URL(request.url).searchParams.get("user_id"));
+      return HttpResponse.json({ message: {
+        ...genericOptions, userId: target.userId, roles: expectedRoles, choices: inventoryRoleChoices,
+      } });
+    }),
+    http.post(`${staffApi}.update_roles`, async ({ request }) => {
+      writes.push(await request.json());
+      return HttpResponse.json({ message: {
+        userId: target.userId, version: "native-v2",
+        beforeRoles: expectedRoles, afterRoles: roles,
+        beforeUserType: "System User", afterUserType: "System User", automaticAdded: [], automaticRemoved: [],
+      } });
+    }),
+  );
+  mount("ADM", ["list", "roles"], ["generic"]);
+  const directoryRow = await find("owner-staff-row");
+  expect(directoryRow).toHaveTextContent("Administrator, Owner / manager, Pharmacy / inventory");
+  expect(within(directoryRow).getByText("Enabled")).toBeVisible();
+  expect(reads).not.toHaveBeenCalled();
+  fireEvent.click(within(directoryRow).getByRole("button", { name: `Edit roles for ${target.displayName}` }));
+
+  const purchase = await screen.findByRole("checkbox", { name: "Purchase User" });
+  const item = screen.getByRole("checkbox", { name: "Item Manager" });
+  const stock = screen.getByRole("checkbox", { name: "Stock Manager" });
+  expect(purchase).toBeChecked();
+  expect(item).toBeChecked();
+  expect(stock).toBeChecked();
+  fireEvent.click(purchase);
+  expect(item).toBeChecked();
+  fireEvent.click(item);
+  expect(stock).toBeChecked();
+  fireEvent.click(get("owner-staff-generic-review"));
+  const preview = within(get("owner-staff-generic-delta"));
+  expect(preview.getByRole("heading", { name: "Roles to remove" })).toBeVisible();
+  const removals = within(preview.getByRole("list"));
+  expectInventoryGrant(removals, "Purchase User", "Owner / manager", "Permission details unavailable");
+  expectInventoryGrant(removals, "Item Manager", "Administrator", "Permission details unavailable");
+  expect(removals.getAllByRole("listitem")).toHaveLength(2);
+  expect(writes).toEqual([]);
+  fireEvent.click(get("owner-staff-generic-save"));
+  expect(await find("owner-staff-generic-saved")).toBeVisible();
+  expect(get("owner-staff-generic-result")).toHaveTextContent("Stock Manager");
+  expect(writes).toEqual([{ userId: target.userId, version: "native-v1", expectedRoles, roles }]);
+  expect(reads.mock.calls).toEqual([[target.userId]]);
+  expect(reviewedTargets).toEqual([]);
+});
+
 it("edits Reception, Cashier and Stock Manager as independent native memberships", async () => {
   const writes: unknown[] = [];
   const roles = ["Clinic Reception Clerk", "Clinic Cashier", "Stock Manager"];

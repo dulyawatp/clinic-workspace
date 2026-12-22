@@ -19,6 +19,7 @@ CREATE_FIELDS = (
     "send_welcome_email", "roles",
 )
 REC_HEALTHCARE_ADMINISTRATOR = "Healthcare Administrator"
+MGR_ADM_GENERIC_ROLES = {"MGR": "Purchase User", "ADM": "Item Manager"}
 
 
 def safe_discovery_probe(gateway, probe):
@@ -161,6 +162,24 @@ def rec_healthcare_administrator_assignable(gateway, role_map):
         and sum(isinstance(name, str) and name.casefold() == role.casefold()
                 for names in mapping.values() for name in names) == 1
         for mapping in (assignable, role_map)
+    )
+
+
+def mgr_adm_role_assignable(gateway, role_map, code):
+    """Require one exact opt-in and reject aliases even before map normalization."""
+    role = MGR_ADM_GENERIC_ROLES[code]
+    assignable = gateway.setting("clinic_ui_owner_assignable_roles")
+    raw_map = gateway.setting("clinic_ui_production_role_map")
+    return (
+        isinstance(assignable, Mapping) and assignable.get(code) == [role]
+        and all(
+            isinstance(mapping, Mapping)
+            and all(isinstance(names, (list, tuple)) for names in mapping.values())
+            and role in mapping.get(code, ())
+            and sum(isinstance(name, str) and name.strip().casefold() == role.casefold()
+                    for names in mapping.values() for name in names) == 1
+            for mapping in (assignable, raw_map, role_map)
+        )
     )
 
 
@@ -363,10 +382,15 @@ def role_edit_choices(gateway, role_map):
         reserved = reserved - {REC_HEALTHCARE_ADMINISTRATOR}
     reserved = {role.casefold() for role in reserved}
     mapped = [{role.casefold() for role in names} for names in role_map.values()]
+    mgr_adm_choices = {
+        role for code, role in MGR_ADM_GENERIC_ROLES.items()
+        if role in choices and mgr_adm_role_assignable(gateway, role_map, code)
+    }
     choices = tuple(
         role for role in choices if role.casefold() not in reserved and eligible_role(role)
         and sum(role.casefold() in names for names in mapped) == 1
-        and not any(role in role_map.get(code, ()) for code in ("MGR", "ADM"))
+        and (role in mgr_adm_choices or
+             not any(role in role_map.get(code, ()) for code in MGR_ADM_GENERIC_ROLES))
     )
     try:
         return choices if choices and gateway.staff_role_edit_effects_safe(choices) else None

@@ -648,8 +648,24 @@ def enrolled_role_edit(delegated_create, monkeypatch):
     f.meta["User"].permissions[0].update(create=0, write=1)
     target = "peer@example.test"
     add_role_user_target(value, roles=("Clinic Cashier",), email=target, owner="peer@example.test")
-    original_get = f.get_doc
     events = []
+    install_staff_edit_save(f, target, events)
+    f.db._conn = object()
+    f.db.savepoint = lambda name: events.append("savepoint")
+    f.db.sql = lambda sql: events.append(sql)
+    value.commit = lambda: events.append("commit")
+    value.rollback = lambda: events.append("rollback")
+    value.strip_message_channels = lambda: None
+    monkeypatch.setattr(value, "refresh_site_config", lambda: None)
+    monkeypatch.setattr(value, "staff_role_edit_runtime_ready", lambda connection: True, raising=False)
+    monkeypatch.setattr(staff_creation_freshness, "staff_role_edit_current",
+                        lambda *args, **kwargs: True)
+    return value, eligible, events, {"userId": target, "version": "target-v1",
+                                      "expectedRoles": [], "roles": ["Clinic Reception"]}
+
+
+def install_staff_edit_save(f, target, events):
+    original_get = f.get_doc
     f.target_doc_reads = []
 
     def get_doc(doctype, name, **kwargs):
@@ -669,7 +685,7 @@ def enrolled_role_edit(delegated_create, monkeypatch):
         def save():
             events.append("save")
             f.documents[("User", target)]["roles"] = list(doc.roles)
-            f.documents[("User", target)]["modified"] = "target-v2"
+            f.documents[("User", target)]["modified"] = f"target-v{1 + events.count('save')}"
             f.documents[("User", target)]["modified_by"] = f.session.user
         doc.save = save
         return doc
@@ -679,18 +695,6 @@ def enrolled_role_edit(delegated_create, monkeypatch):
     f.has_permission = lambda doctype, ptype="read", doc=None, **kwargs: native_permission(
         doctype, ptype, doc=getattr(doc, "name", doc), **kwargs,
     )
-    f.db._conn = object()
-    f.db.savepoint = lambda name: events.append("savepoint")
-    f.db.sql = lambda sql: events.append(sql)
-    value.commit = lambda: events.append("commit")
-    value.rollback = lambda: events.append("rollback")
-    value.strip_message_channels = lambda: None
-    monkeypatch.setattr(value, "refresh_site_config", lambda: None)
-    monkeypatch.setattr(value, "staff_role_edit_runtime_ready", lambda connection: True, raising=False)
-    monkeypatch.setattr(staff_creation_freshness, "staff_role_edit_current",
-                        lambda *args, **kwargs: True)
-    return value, eligible, events, {"userId": target, "version": "target-v1",
-                                      "expectedRoles": [], "roles": ["Clinic Reception"]}
 
 
 def test_generic_roles_reaches_exact_native_save_without_manager_or_create(enrolled_role_edit):
@@ -708,12 +712,121 @@ def test_generic_roles_reaches_exact_native_save_without_manager_or_create(enrol
 def add_generic_rec_role(value, eligible, role):
     for key in ("clinic_ui_production_role_map", "clinic_ui_owner_assignable_roles"):
         value._site_config[key]["REC"].append(role)
+    return add_staff_role_doc(value, eligible, role)
+
+
+def add_staff_role_doc(value, eligible, role):
     eligible.append(role)
     doc = {"name": role, "disabled": 0, "desk_access": 1, "is_custom": 0,
            "restrict_to_domain": None, "owner": "Administrator"}
     value.frappe.documents[("Role", role)] = doc
     grant(value.frappe, "Role", "read", doc=role)
     return doc
+
+
+MGR_ADM_ROLES = {"MGR": "Purchase User", "ADM": "Item Manager"}
+MGR_SUPPLEMENT = "Clinic Owner Practitioner Editor"
+
+
+def mgr_adm_catalog(value, eligible, codes):
+    production = value._site_config["clinic_ui_production_role_map"]
+    assignable = value._site_config["clinic_ui_owner_assignable_roles"]
+    docs = {}
+    for code, role in MGR_ADM_ROLES.items():
+        production[code] = [role, MGR_SUPPLEMENT] if code == "MGR" else [role]
+        if code in codes:
+            assignable[code] = [role]
+        docs[role] = add_staff_role_doc(value, eligible, role)
+    docs[MGR_SUPPLEMENT] = add_staff_role_doc(value, eligible, MGR_SUPPLEMENT)
+    return docs
+
+
+@pytest.mark.parametrize("codes", [("MGR",), ("ADM",), ("MGR", "ADM")])
+def test_mgr_adm_generic_edit_offers_exact_roles_and_preserves_unmanaged_roles(enrolled_role_edit, codes):
+    value, eligible, events, body = enrolled_role_edit
+    mgr_adm_catalog(value, eligible, codes)
+    roles = [MGR_ADM_ROLES[code] for code in codes]
+    options = owner_staff.role_options(value, body["userId"])
+    assert {row["role"]: row["clinicRole"] for row in options["choices"]} == {
+        "Clinic Reception": "REC", **{MGR_ADM_ROLES[code]: code for code in codes},
+    }
+    body["roles"] = roles
+    assert owner_staff.update_roles(value, body, "csrf")["afterRoles"] == sorted(["Clinic Cashier", *roles])
+    assert events.index("save") < events.index("commit")
+    options = owner_staff.role_options(value, body["userId"])
+    assert options["roles"] == sorted(roles)
+    assert owner_staff.update_roles(value, body, "csrf") == {"code": "STALE_VERSION"}
+    body.update(version=options["version"], roles=["Clinic Reception"])
+    assert owner_staff.update_roles(value, body, "csrf") == {"code": "STALE_VERSION"}
+    body["expectedRoles"] = options["roles"]
+    assert owner_staff.update_roles(value, body, "csrf")["afterRoles"] == ["Clinic Cashier", "Clinic Reception"]
+    assert events.count("save") == events.count("commit") == 2
+
+
+@pytest.mark.parametrize("drift", [
+    "native User write", "unsafe role", "revoked opt-in", "protected target", "non-opted target",
+])
+def test_mgr_adm_generic_edit_keeps_target_and_writer_guards(enrolled_role_edit, monkeypatch, drift):
+    value, eligible, events, body = enrolled_role_edit
+    mgr_adm_catalog(value, eligible, ("MGR", "ADM"))
+    body["roles"] = ["Purchase User", "Item Manager"]
+    assert len(owner_staff.role_options(value, body["userId"])["choices"]) == 3
+    f = value.frappe
+    if drift == "native User write":
+        f.permission_rows.remove(("User", "write", body["userId"], None))
+    elif drift == "unsafe role":
+        f.meta["User"].permissions.append({"role": "Item Manager", "write": 1})
+    elif drift == "protected target":
+        f.documents[("User", body["userId"])]["roles"].append(SimpleNamespace(role=MGR_SUPPLEMENT))
+    elif drift == "non-opted target":
+        f.documents[("User", body["userId"])]["roles"].append(SimpleNamespace(role="Purchase User"))
+        value._site_config["clinic_ui_owner_assignable_roles"].pop("MGR")
+    else:
+        def refresh():
+            value._site_config["clinic_ui_owner_assignable_roles"].pop("ADM", None)
+
+        monkeypatch.setattr(value, "refresh_site_config", refresh)
+    with pytest.raises(PermissionError):
+        owner_staff.update_roles(value, body, "csrf")
+    assert "save" not in events and "commit" not in events
+
+
+@pytest.mark.parametrize("drift", [
+    "extra opt-in", "case variant", "wrong lane", "duplicate production", "duplicate assignable",
+    "missing production", "production whitespace", "missing opt-in", "protected supplement", "system manager",
+])
+def test_mgr_adm_generic_catalog_rejects_non_exact_grants(enrolled_role_edit, drift):
+    value, eligible, _, _ = enrolled_role_edit
+    mgr_adm_catalog(value, eligible, ("MGR", "ADM"))
+    assignable = value._site_config["clinic_ui_owner_assignable_roles"]
+    production = value._site_config["clinic_ui_production_role_map"]
+    if drift == "extra opt-in":
+        assignable["MGR"].append(MGR_SUPPLEMENT)
+    elif drift == "case variant":
+        assignable["MGR"] = ["purchase user"]
+    elif drift == "wrong lane":
+        assignable["REC"].extend(assignable.pop("ADM"))
+        production["REC"].extend(production.pop("ADM"))
+    elif drift == "duplicate production":
+        production["REC"].append("item manager")
+    elif drift == "duplicate assignable":
+        assignable["CAS"] = ["purchase user"]
+    elif drift == "missing production":
+        production.pop("ADM")
+    elif drift == "production whitespace":
+        production["ADM"] = [" Item Manager"]
+    elif drift == "missing opt-in":
+        assignable.pop("ADM")
+    elif drift == "protected supplement":
+        assignable["MGR"] = [MGR_SUPPLEMENT]
+    else:
+        assignable["MGR"] = production["MGR"] = ["System Manager"]
+    role_map = value._staff_role_map()
+    for generic in (value.owner_role_choices(role_map, create=True),
+                    staff_access.role_edit_choices(value, role_map)):
+        assert not set(generic or ()).intersection({"Item Manager", MGR_SUPPLEMENT, "System Manager"})
+        if drift != "missing opt-in":
+            assert generic is None
 
 
 @pytest.mark.parametrize("role", ["Healthcare Administrator", "Clinic System Manager Assistant"])
@@ -2552,9 +2665,9 @@ def native_create(delegated_create, stock_create_sources, monkeypatch):
     grant(f, "User", "read", doc=user)
     get_doc = f.get_doc
 
-    def create_doc(doctype, name=None):
+    def create_doc(doctype, name=None, **kwargs):
         if not isinstance(doctype, dict):
-            return get_doc(doctype, name)
+            return get_doc(doctype, name, **kwargs)
 
         def check_permission(ptype):
             calls.append(("native permission", ptype))
@@ -2827,6 +2940,196 @@ def test_enrolled_direct_create_as_custom_actor(native_create, monkeypatch, cash
         "roles": ["Clinic Cashier" if cashier else "Clinic Reception"],
     }
     assert calls == [("native permission", "create"), "insert", "commit"]
+
+
+@pytest.mark.parametrize("codes", [("MGR",), ("ADM",), ("MGR", "ADM")])
+def test_mgr_adm_generic_create_uses_exact_opt_in_roles(native_create, monkeypatch, codes):
+    value, body, calls, _ = native_create
+    enroll_create(value, monkeypatch)
+    f = value.frappe
+    catalog = sys.modules["frappe.core.doctype.user.user"]
+    eligible = catalog.get_all_roles()
+    f.db._conn.role_docs.update(mgr_adm_catalog(value, eligible, codes))
+    monkeypatch.setattr(catalog, "get_all_roles", lambda: list(eligible))
+    grant(f, "User", "create", doc=body["email"])
+    body["roles"] = [MGR_ADM_ROLES[code] for code in codes] + ["Clinic Reception"]
+    assert value.owner_role_choices(value._staff_role_map()) is None
+    assert value.owner_cashier_create_role(value._staff_role_map()) == "Clinic Cashier"
+    assert {row["role"]: row["clinicRole"] for row in owner_staff.create_options(value)["choices"]} == {
+        "Clinic Cashier": "CAS", "Clinic Reception": "REC",
+        **{MGR_ADM_ROLES[code]: code for code in codes},
+    }
+    assert owner_staff.create_staff(value, body, "csrf")["roles"] == sorted(body["roles"])
+    assert calls == [("native permission", "create"), "insert", "commit"]
+
+
+@pytest.mark.parametrize("drift", ["native User create", "locked role effects", "revoked opt-in"])
+def test_mgr_adm_generic_create_keeps_native_and_writer_guards(native_create, monkeypatch, drift):
+    value, body, calls, _ = native_create
+    enroll_create(value, monkeypatch)
+    f = value.frappe
+    catalog = sys.modules["frappe.core.doctype.user.user"]
+    eligible = catalog.get_all_roles()
+    f.db._conn.role_docs.update(mgr_adm_catalog(value, eligible, ("MGR", "ADM")))
+    monkeypatch.setattr(catalog, "get_all_roles", lambda: list(eligible))
+    body["roles"] = ["Purchase User", "Item Manager"]
+    assert len(owner_staff.create_options(value)["choices"]) == 4
+    if drift != "native User create":
+        grant(f, "User", "create", doc=body["email"])
+    if drift == "locked role effects":
+        f.db._conn.custom["System Settings"] = [{
+            "parent": "System Settings", "role": "Item Manager", "write": 1,
+        }]
+    elif drift == "revoked opt-in":
+        def refresh():
+            value._site_config["clinic_ui_owner_assignable_roles"].pop("ADM", None)
+
+        monkeypatch.setattr(value, "refresh_site_config", refresh)
+    with pytest.raises(PermissionError):
+        owner_staff.create_staff(value, body, "csrf")
+    assert calls == [("native permission", "create")]
+
+
+@pytest.fixture
+def mgr_adm_directory_account(native_create, monkeypatch):
+    value, body, events, _ = native_create
+    enroll_create(value, monkeypatch)
+    f = value.frappe
+    value._site_config.update({
+        "clinic_ui_owner_role_edit_enabled": True,
+        "clinic_ui_owner_role_edit_site": value.site,
+    })
+    catalog = sys.modules["frappe.core.doctype.user.user"]
+    eligible = catalog.get_all_roles()
+    f.db._conn.role_docs.update(mgr_adm_catalog(value, eligible, ("MGR", "ADM")))
+    # Use the UAT lane names; keep the synthetic delegated actor in a separate lane.
+    production = value._site_config["clinic_ui_production_role_map"]
+    production["REC"] = ["Healthcare Administrator"]
+    production["DOC"] = ["Custom Staff Clerk"]
+    f.local.request.headers["X-Clinic-Workspace"] = "DOC"
+    value._site_config["clinic_ui_owner_assignable_roles"]["REC"] = ["Healthcare Administrator"]
+    f.db._conn.role_docs["Healthcare Administrator"] = dict(
+        add_staff_role_doc(value, eligible, "Healthcare Administrator"),
+    )
+    monkeypatch.setattr(catalog, "get_all_roles", lambda: list(eligible))
+    name = body["email"]
+    grant(f, "User", "create", doc=name)
+    body["roles"] = ["Purchase User", "Item Manager", "Healthcare Administrator"]
+    assert owner_staff.create_staff(value, body, "csrf")["roles"] == sorted(body["roles"])
+
+    # Fill stock defaults that the native insert test double does not populate.
+    target = f.documents[("User", name)]
+    target.update(role_profile_name=None, role_profiles=[], social_logins=[], user_emails=[],
+                  user_image=None, banner_image=None, full_name="New Staff", modified="target-v1")
+    f.meta["User"].permissions[0]["write"] = 1
+    f.meta["User"].access[("write", None)] = (0, 1)
+    grant(f, "User", "write", doc=name)
+    f.meta["User"].masked.remove("full_name")
+    company_list = f.get_list
+    f.get_list = lambda doctype, **kwargs: (
+        [{"name": name}] if doctype == "User" else company_list(doctype, **kwargs)
+    )
+    f.db.count = lambda doctype, filters=None: {
+        "Company": 1, "Has Role": len(target["roles"]), "DocPerm": 0, "Custom DocPerm": 0,
+    }[doctype]
+    for role in ("All", "Guest", "Desk User"):
+        f.documents[("Role", role)] = {"name": role, "disabled": 0}
+    install_staff_edit_save(f, name, events)
+    f.db.savepoint = lambda savepoint: events.append(savepoint)
+    monkeypatch.setattr(value, "staff_role_edit_runtime_ready", lambda connection: True)
+    monkeypatch.setattr(staff_creation_freshness, "staff_role_edit_current", lambda *args: True)
+    return value, target, events
+
+
+def test_mgr_adm_directory_reopens_created_account_for_generic_removal(mgr_adm_directory_account):
+    value, target, events = mgr_adm_directory_account
+    name = target["name"]
+    assert value.staff_role_fields_potential(value.frappe.session.user)
+    assert {"Purchase User", "Item Manager", "Healthcare Administrator"} <= set(staff_access.role_edit_choices(
+        value, value._staff_role_map(),
+    ) or ())
+    assert owner_staff.list_staff(value)["staff"] == [{
+        "userId": name, "displayName": "New Staff", "enabled": True,
+        "roles": ["ADM", "MGR", "REC"], "editable": False,
+        "protectedReason": "staff_controls_unavailable",
+        "onboardingStatus": None, "version": "target-v1",
+    }]
+    legacy = value.owner_staff_list(0, 25, value._staff_role_map(), value.frappe.session.user)
+    assert legacy["staff"][0]["protectedReason"] == "privileged_account"
+    assert legacy["staff"][0]["editable"] is False
+    options = owner_staff.role_options(value, name)
+    assert options["roles"] == ["Healthcare Administrator", "Item Manager", "Purchase User"]
+    assert MGR_SUPPLEMENT not in {row["role"] for row in options["choices"]}
+    result = owner_staff.update_roles(value, {
+        "userId": name, "version": options["version"], "expectedRoles": options["roles"],
+        "roles": ["Healthcare Administrator"],
+    }, "csrf")
+    assert result["afterRoles"] == ["Healthcare Administrator"]
+    row, = owner_staff.list_staff(value)["staff"]
+    assert row["roles"] == ["REC"]
+    assert row["version"] == result["version"] != options["version"]
+    assert events.count("commit") == 2 and events.count("save") == 1
+
+
+@pytest.mark.parametrize("deny", [
+    "missing opt-in", "unknown MGR role", "Owner", MGR_SUPPLEMENT, "System Manager",
+    "profile", "profiles", "unsafe effects", "role metadata read", "role field write", "native target write",
+    "native User read", "native User document read", "native Has Role read",
+    "missing REC opt-in", "duplicate REC production", "REC no longer eligible", "REC membership case variant",
+])
+def test_mgr_adm_directory_keeps_unverified_or_protected_accounts_hidden(mgr_adm_directory_account, deny):
+    value, target, events = mgr_adm_directory_account
+    f = value.frappe
+    if deny == "missing opt-in":
+        value._site_config["clinic_ui_owner_assignable_roles"].pop("MGR")
+    elif deny == "missing REC opt-in":
+        value._site_config["clinic_ui_owner_assignable_roles"].pop("REC")
+    elif deny == "duplicate REC production":
+        value._site_config["clinic_ui_production_role_map"]["DOC"].append("healthcare administrator")
+    elif deny == "REC no longer eligible":
+        catalog = sys.modules["frappe.core.doctype.user.user"]
+        eligible = catalog.get_all_roles()
+        catalog.get_all_roles = lambda: [role for role in eligible if role != "Healthcare Administrator"]
+    elif deny == "REC membership case variant":
+        target["roles"] = [
+            SimpleNamespace(role="healthcare administrator") if row.role == "Healthcare Administrator" else row
+            for row in target["roles"]
+        ]
+    elif deny == "unknown MGR role":
+        value._site_config["clinic_ui_production_role_map"]["MGR"].append("Other Manager")
+        target["roles"].append(SimpleNamespace(role="Other Manager"))
+    elif deny in ("Owner", MGR_SUPPLEMENT, "System Manager"):
+        target["roles"].append(SimpleNamespace(role=deny))
+    elif deny == "profile":
+        target["role_profile_name"] = "Private Profile"
+    elif deny == "profiles":
+        target["role_profiles"] = [SimpleNamespace(role_profile="Private Profile")]
+    elif deny == "unsafe effects":
+        f.documents[("Role", "Unreviewed Custom Role")] = {"name": "Unreviewed Custom Role", "disabled": 0}
+        target["roles"].append(SimpleNamespace(role="Unreviewed Custom Role"))
+        existing = f.permissions.get_all_perms
+        f.permissions.get_all_perms = lambda role: (
+            [{"role": role, "parent": "User", "write": 1}]
+            if role == "Unreviewed Custom Role" else existing(role)
+        )
+    elif deny == "role metadata read":
+        f.permission_rows.remove(("Role", "read", "Item Manager", None))
+    elif deny == "role field write":
+        f.meta["User"].permissions[0]["write"] = 0
+    elif deny == "native target write":
+        f.permission_rows.remove(("User", "write", target["name"], None))
+    else:
+        row = {
+            "native User read": ("User", "read", None, None),
+            "native User document read": ("User", "read", target["name"], None),
+            "native Has Role read": ("Has Role", "read", None, "User"),
+        }[deny]
+        f.permission_rows.remove(row)
+        with pytest.raises(PermissionError):
+            owner_staff.list_staff(value)
+        return
+    assert owner_staff.list_staff(value)["staff"] == []
+    assert "save" not in events and events.count("commit") == 1
 
 
 @pytest.mark.parametrize("role", ["Healthcare Administrator", "Clinic System Manager Assistant"])

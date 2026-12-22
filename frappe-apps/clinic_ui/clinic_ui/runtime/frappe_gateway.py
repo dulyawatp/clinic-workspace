@@ -12141,7 +12141,8 @@ class Gateway(OwnerAssignmentGatewayMixin):
             ORDINARY_RECEPTION_CREATOR_ROLE, ORDINARY_RECEPTION_READER_ROLE,
         )
         from clinic_ui.runtime.staff_access import (
-            REC_HEALTHCARE_ADMINISTRATOR, rec_healthcare_administrator_assignable,
+            MGR_ADM_GENERIC_ROLES, REC_HEALTHCARE_ADMINISTRATOR,
+            mgr_adm_role_assignable, rec_healthcare_administrator_assignable,
         )
         from clinic_ui.runtime.staff_creation_freshness import (
             staff_role_catalog_impersonation_safe, staff_role_edit_native_effects_safe,
@@ -12156,11 +12157,12 @@ class Gateway(OwnerAssignmentGatewayMixin):
             if create and self.setting("clinic_ui_owner_staff_create_hooks_reviewed_site") != self.site:
                 return None
             mapping = self.setting("clinic_ui_owner_assignable_roles")
-            allowed_codes = {"REC", "CAS", "PHA"} if create or effective_edit else {"REC", "CAS"}
+            generic = create or effective_edit
+            allowed_codes = {"REC", "CAS", "PHA", *MGR_ADM_GENERIC_ROLES} if generic else {"REC", "CAS"}
             if not isinstance(mapping, dict) or not mapping or not set(mapping) <= allowed_codes:
                 return None
             supplements = {ORDINARY_RECEPTION_CREATOR_ROLE.casefold(), ORDINARY_RECEPTION_READER_ROLE.casefold()}
-            generic = create or effective_edit
+            mgr_adm_names = {role.casefold() for role in MGR_ADM_GENERIC_ROLES.values()}
             blocked = {"all", "guest", "desk user", "healthcare administrator"}
             if generic:
                 blocked.update({"system manager", "administrator", "workspace manager", "stock manager"})
@@ -12178,7 +12180,8 @@ class Gateway(OwnerAssignmentGatewayMixin):
             for code, roles in mapping.items():
                 if (not isinstance(roles, list) or not roles
                     or any(isinstance(role, str) and role.strip().casefold() in supplements for role in roles)
-                    or (code == "PHA" and roles != ["Stock Manager"])):
+                    or (code == "PHA" and roles != ["Stock Manager"])
+                    or (code in MGR_ADM_GENERIC_ROLES and not mgr_adm_role_assignable(self, role_map, code))):
                     return None
                 if create and code == "CAS" and roles != ["Clinic Cashier"]:
                     continue
@@ -12199,6 +12202,7 @@ class Gateway(OwnerAssignmentGatewayMixin):
                         not isinstance(role, str) or not is_valid_text(role, 140)
                         or role != role.strip()
                         or role not in role_map.get(code, ())
+                        or (generic and role.casefold() in mgr_adm_names and code not in MGR_ADM_GENERIC_ROLES)
                         or ((create or pha_stock_manager or cas_cashier) and any(
                             sum(isinstance(name, str) and name.casefold() == role.casefold()
                                 for names in catalog.values() if isinstance(names, (tuple, list))
@@ -12726,7 +12730,8 @@ class Gateway(OwnerAssignmentGatewayMixin):
         """Resolve eligible User under native read and write authority."""
         from clinic_ui.core.owner_clinic_role_assignment import PROTECTED_ROLE_NAMES
         from clinic_ui.runtime.staff_access import (
-            REC_HEALTHCARE_ADMINISTRATOR, eligible_role, rec_healthcare_administrator_assignable,
+            MGR_ADM_GENERIC_ROLES, REC_HEALTHCARE_ADMINISTRATOR, eligible_role,
+            mgr_adm_role_assignable, rec_healthcare_administrator_assignable,
         )
 
         doc = self._staff_role_document(user, actor, lock=lock)
@@ -12740,14 +12745,24 @@ class Gateway(OwnerAssignmentGatewayMixin):
             or doc.user_emails or (not effective_edit and (doc.user_image or doc.banner_image))
             or any(not isinstance(role, str) or not role for role in roles)
             or len(set(roles)) != len(roles)
-            or any(set(roles).intersection(role_map.get(code, ())) for code in ("MGR", "ADM"))
+            or (not effective_edit and any(
+                set(roles).intersection(role_map.get(code, ())) for code in MGR_ADM_GENERIC_ROLES
+            ))
         ):
             raise ValueError("protected user")
         if effective_edit:
             protected = {role.casefold() for role in PROTECTED_ROLE_NAMES | {"Workspace Manager", "Stock Manager"}}
             mapped = tuple(role for names in role_map.values() for role in names)
+            mgr_adm_mapped = {
+                role.casefold() for code in MGR_ADM_GENERIC_ROLES for role in role_map.get(code, ())
+            }
             for role in roles:
                 folded = role.casefold()
+                if folded in mgr_adm_mapped and not any(
+                    role == name and mgr_adm_role_assignable(self, role_map, code) and eligible_role(role)
+                    for code, name in MGR_ADM_GENERIC_ROLES.items()
+                ):
+                    raise ValueError("protected user")
                 if (
                     role == "Stock Manager" and role in role_map.get("PHA", ())
                     and sum(name.casefold() == folded for name in mapped) == 1
@@ -13259,6 +13274,9 @@ class Gateway(OwnerAssignmentGatewayMixin):
 
     def _staff_read_only_list(self, start, page_size, role_map, actor, preflight):
         """Project only ordinary clinic users; pagination counts projected rows."""
+        from clinic_ui.core.owner_clinic_role_assignment import PROTECTED_ROLE_NAMES
+        from clinic_ui.runtime import staff_access
+
         try:
             if not self._fields_readable(
                 self.frappe.get_meta("User"),
@@ -13268,6 +13286,21 @@ class Gateway(OwnerAssignmentGatewayMixin):
             ):
                 return None
             role_cache, role_budget = preflight
+            mgr_adm_mapped = {
+                role.casefold() for code in staff_access.MGR_ADM_GENERIC_ROLES
+                for role in role_map.get(code, ())
+            }
+            exact_mgr_adm_roles = set(staff_access.MGR_ADM_GENERIC_ROLES.values())
+            protected = {role.casefold() for role in PROTECTED_ROLE_NAMES}
+            generic_choices = None
+
+            def resolve_generic_choices():
+                nonlocal generic_choices
+                if self.frappe.session.user != actor or not self.staff_role_fields_potential(actor):
+                    return False
+                generic_choices = set(staff_access.role_edit_choices(self, role_map) or ())
+                return True
+
             rows = []
             offset = 0
             qualified = 0
@@ -13308,11 +13341,28 @@ class Gateway(OwnerAssignmentGatewayMixin):
                     codes = sorted(code for code, mapped in role_map.items()
                                    if set(roles).intersection(mapped))
                     if (name in (actor, "Administrator", "Guest")
-                            or doc.user_type != "System User"
-                            or not codes or set(codes).intersection({"MGR", "ADM"})
-                            or not self._staff_directory_roles_safe(
-                                roles, cache=role_cache, budget=role_budget
-                            )):
+                            or doc.user_type != "System User" or not codes):
+                        continue
+                    mgr_adm_roles = {role for role in roles if role.casefold() in mgr_adm_mapped}
+                    if mgr_adm_roles:
+                        protected_roles = {role for role in roles if role.casefold() in protected}
+                        if (not mgr_adm_roles <= exact_mgr_adm_roles
+                                or doc.role_profile_name or doc.role_profiles
+                                or protected_roles - {staff_access.REC_HEALTHCARE_ADMINISTRATOR}):
+                            continue
+                        if generic_choices is None and not staff_access.safe_discovery_probe(
+                            self, resolve_generic_choices,
+                        ):
+                            generic_choices = set()
+                        # Generic choices prove the existing exact REC exception, if present.
+                        if (
+                            not (mgr_adm_roles | protected_roles) <= generic_choices
+                            or not staff_access.safe_discovery_probe(
+                                self, lambda: self._staff_role_proposal_allowed(doc, actor),
+                            )
+                        ):
+                            continue
+                    if not self._staff_directory_roles_safe(roles, cache=role_cache, budget=role_budget):
                         continue
                     if qualified >= start:
                         display = doc.full_name or name
