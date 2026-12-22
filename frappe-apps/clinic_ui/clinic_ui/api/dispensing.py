@@ -83,3 +83,18 @@ def review_pick(**form):
 @frappe.whitelist(methods=["POST"])
 def confirm_pick(**form):
     return dispensing.confirm_pick(Gateway(), _exact_json_body(form), _registration_header_csrf())
+
+
+@frappe.whitelist(methods=["POST"])
+def review_handover(**form):
+    return dispensing.review_handover(Gateway(), _exact_json_body(form), _registration_header_csrf())
+
+
+@frappe.whitelist(methods=["POST"])
+def confirm_handover(**form):
+    return dispensing.confirm_handover(Gateway(), _exact_json_body(form), _registration_header_csrf())
+
+
+@frappe.whitelist(methods=["POST"])
+def handover_status(**form):
+    return dispensing.handover_status(Gateway(), _exact_json_body(form), _registration_header_csrf())

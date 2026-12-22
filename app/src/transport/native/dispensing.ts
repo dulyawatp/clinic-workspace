@@ -34,6 +34,112 @@ const releaseResponse = z.object({
 
 const authorizationIdentity = { appointment_number: identifier, request: identifier, version: displayText };
 const reviewToken = z.string().refine((value) => value.length === 64 && /^[a-f0-9]+$/u.test(value));
+
+const handoverRow = z.strictObject({
+  request: identifier,
+  patient_name: identifier,
+  medication: identifier,
+  item_code: identifier,
+  quantity: z.number().int().positive(),
+  stock_uom: identifier,
+  warehouse: identifier,
+  review_token: reviewToken,
+});
+const handoverReview = z.object({
+  message: z.strictObject({
+    state: z.literal("ready"),
+    invoice: identifier,
+    rows: z.array(handoverRow).refine((rows) => new Set(rows.map(({ request }) => request)).size === rows.length),
+  }),
+});
+const handoverIdentity = { invoice: identifier, request: identifier };
+const handoverLookup = z.strictObject(handoverIdentity);
+const handoverEvidence = z.strictObject({ ...handoverIdentity, review_token: reviewToken });
+const handoverDelivered = z.strictObject({
+  ...handoverIdentity,
+  state: z.literal("delivered"),
+  delivery_note: identifier,
+});
+const handoverResult = z.object({ message: handoverDelivered });
+const handoverStatus = z.object({
+  message: z.union([handoverDelivered, z.strictObject({ state: z.literal("unavailable") })]),
+});
+const handoverUnavailable = { state: "unavailable" } as const;
+
+export const isHandoverInvoice = isWireIdentifier;
+export type HandoverRow = z.infer<typeof handoverRow>;
+
+function postHandover(
+  method: "review_handover" | "confirm_handover" | "handover_status",
+  body: { invoice: string; request?: string; review_token?: string },
+  csrf: string,
+  signal: AbortSignal,
+) {
+  return frappeRequest(`clinic_ui.api.dispensing.${method}`, {
+    method: "POST",
+    signal,
+    headers: { "content-type": "application/json", [FRAPPE_CSRF_HEADER]: csrf },
+    body: JSON.stringify(body),
+  });
+}
+
+export async function reviewPaidHandover(invoice: string, signal: AbortSignal) {
+  const isCurrent = captureClinicRequestContext();
+  const csrf = nativeCsrfToken();
+  if (!csrf || signal.aborted || !isHandoverInvoice(invoice)) return handoverUnavailable;
+  try {
+    const response = await postHandover("review_handover", { invoice }, csrf, signal);
+    if (!response.ok || signal.aborted || !isCurrent()) return handoverUnavailable;
+    const { message } = handoverReview.parse(await response.json());
+    return !signal.aborted && isCurrent() && message.invoice === invoice ? message : handoverUnavailable;
+  } catch {
+    return handoverUnavailable;
+  }
+}
+
+export async function confirmPaidHandover(
+  evidence: z.infer<typeof handoverEvidence>,
+  signal: AbortSignal,
+) {
+  const isCurrent = captureClinicRequestContext();
+  const csrf = nativeCsrfToken();
+  const parsed = handoverEvidence.safeParse(evidence);
+  if (!parsed.success || !csrf || signal.aborted) return { state: "rejected" } as const;
+  const { invoice, request } = parsed.data;
+  try {
+    const response = await postHandover("confirm_handover", parsed.data, csrf, signal);
+    if (response.status === 401 || response.status === 403) return { state: "rejected" } as const;
+    if (response.ok && !signal.aborted && isCurrent()) {
+      const { message } = handoverResult.parse(await response.json());
+      if (!signal.aborted && isCurrent() && message.invoice === invoice && message.request === request) return message;
+    }
+  } catch {
+    // The write may have committed. Let the workspace reconcile without resending it.
+  }
+  return handoverUnavailable;
+}
+
+export async function readPaidHandoverStatus(
+  identity: z.infer<typeof handoverLookup>,
+  signal: AbortSignal,
+) {
+  const isCurrent = captureClinicRequestContext();
+  const csrf = nativeCsrfToken();
+  const parsed = handoverLookup.safeParse(identity);
+  if (!parsed.success || !csrf || signal.aborted) return handoverUnavailable;
+  const { invoice, request } = parsed.data;
+  try {
+    const response = await postHandover("handover_status", { invoice, request }, csrf, signal);
+    if (!response.ok || signal.aborted || !isCurrent()) return handoverUnavailable;
+    const { message } = handoverStatus.parse(await response.json());
+    if (!signal.aborted && isCurrent() && message.state === "delivered" &&
+        message.invoice === invoice && message.request === request) return message;
+  } catch {
+    // Fail closed without a retry.
+  }
+  return handoverUnavailable;
+}
+
 const authorizationReviewResponse = z.object({
   message: z.union([
     z.strictObject({

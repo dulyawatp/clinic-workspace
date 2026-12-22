@@ -26,6 +26,7 @@ import {
 } from "../operations/ops-ui";
 import { NativeSharedPrescriptionHistory } from "./NativeSharedPrescriptionHistory";
 import { NativeAuthorizedOrders } from "./NativeAuthorizedOrders";
+import { NativePaidHandover } from "./NativePaidHandover";
 import "./pharmacy.css";
 
 const text = z
@@ -140,6 +141,7 @@ function NativePharmacyHome() {
               <>
                 <NativeAuthorizedOrders key={`authorized-${authGeneration}`}
                   target={pharmacyTarget} clearTarget={clearPharmacyTarget} />
+                <NativePaidHandover key={`handover-${authGeneration}`} />
                 <NativeSharedPrescriptionHistory key={authGeneration} />
               </>
             )}

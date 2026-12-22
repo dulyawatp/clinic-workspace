@@ -168,6 +168,9 @@ EXPECTED_ENDPOINTS = {
     "clinic_ui.api.dispensing.review_preparation",
     "clinic_ui.api.dispensing.review_pick",
     "clinic_ui.api.dispensing.confirm_pick",
+    "clinic_ui.api.dispensing.review_handover",
+    "clinic_ui.api.dispensing.confirm_handover",
+    "clinic_ui.api.dispensing.handover_status",
     "clinic_ui.api.patients.view",
     "clinic_ui.api.patients.genders",
     "clinic_ui.api.patients.create",
@@ -334,6 +337,9 @@ EXPECTED_METHODS = {
     "clinic_ui.api.dispensing.review_preparation": ["POST"],
     "clinic_ui.api.dispensing.review_pick": ["POST"],
     "clinic_ui.api.dispensing.confirm_pick": ["POST"],
+    "clinic_ui.api.dispensing.review_handover": ["POST"],
+    "clinic_ui.api.dispensing.confirm_handover": ["POST"],
+    "clinic_ui.api.dispensing.handover_status": ["POST"],
     "clinic_ui.api.patients.view": ["GET"],
     "clinic_ui.api.patients.genders": ["GET"],
     "clinic_ui.api.patients.create": ["POST"],
@@ -464,6 +470,7 @@ class WhitelistSurfaceTests(unittest.TestCase):
         dispensing_adapter = PACKAGE_ROOT / "runtime" / "dispensing_authorization.py"
         payment_settings_adapter = PACKAGE_ROOT / "runtime" / "payment_settings.py"
         visit_issue_adapter = PACKAGE_ROOT / "runtime" / "cashier_visit_issue.py"
+        delivery_adapter = PACKAGE_ROOT / "runtime" / "dispensing_delivery.py"
         for path in sorted(PACKAGE_ROOT.rglob("*.py")):
             tree = _tree_without_docstrings(path)
             for node in ast.walk(tree):
@@ -477,6 +484,9 @@ class WhitelistSurfaceTests(unittest.TestCase):
                 func = node.func
                 if isinstance(func, ast.Attribute):
                     if func.attr in ("insert", "save", "submit", "cancel"):
+                        if (path == delivery_adapter and ast.unparse(func) in ("note.insert", "inserted.submit")
+                                and not node.args and not node.keywords):
+                            continue
                         if (path == visit_issue_adapter and ast.unparse(func) in ("invoice.insert", "invoice.submit")
                                 and not node.args and not node.keywords):
                             continue

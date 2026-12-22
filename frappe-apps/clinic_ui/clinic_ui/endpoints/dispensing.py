@@ -20,6 +20,89 @@ _PICK_REVIEW_FIELDS = {"request", "version", "warehouse"}
 _PICK_CONFIRM_FIELDS = _PICK_REVIEW_FIELDS | {"action", "review_token"}
 _PICK_REVIEW_IDS = _PREPARATION_IDS + ("warehouse",)
 _PICK_RESULT_FIELDS = set(_PICK_REVIEW_IDS) | {"quantity", "state", "pick", "pick_version", "review_token"}
+_HANDOVER_TEXT = {"request", "patient_name", "medication", "item_code", "stock_uom", "warehouse"}
+_HANDOVER_FIELDS = _HANDOVER_TEXT | {"quantity", "review_token"}
+
+
+def _handover_actor(gateway, body, csrf, fields):
+    common.begin(gateway)
+    session = gateway.frappe.session.data
+    if (
+        not gateway.csrf_token_valid(csrf) or session.get("impersonated_by") or session.get("audit_user")
+        or not isinstance(body, dict) or body.keys() != fields
+        or not all(production_linked._identity(body[key]) for key in fields - {"review_token"})
+        or ("review_token" in fields and not _valid_review_token(body["review_token"]))
+    ):
+        gateway.deny()
+    try:
+        return dispensing_history._require_pharmacy_actor(gateway)
+    except Exception:
+        gateway.deny()
+
+
+def review_handover(gateway, body, csrf):
+    _handover_actor(gateway, body, csrf, {"invoice"})
+    from clinic_ui.runtime.dispensing_handover import review_handover as review
+
+    try:
+        rows = review(gateway, body["invoice"])
+        if not isinstance(rows, list):
+            raise ValueError()
+        seen = set()
+        for row in rows:
+            if (
+                not isinstance(row, dict) or row.keys() != _HANDOVER_FIELDS
+                or not all(production_linked._identity(row[key]) for key in _HANDOVER_TEXT)
+                or row["request"] in seen or not _valid_review_token(row["review_token"])
+                or type(row["quantity"]) is not int or not 1 <= row["quantity"] <= 9007199254740991
+            ):
+                raise ValueError()
+            seen.add(row["request"])
+        return {"state": "ready", "invoice": body["invoice"], "rows": rows}
+    except Exception:
+        gateway.deny()
+    finally:
+        gateway.strip_message_channels()
+
+
+def _delivered(body, name):
+    if not production_linked._identity(name):
+        raise ValueError()
+    return {
+        "state": "delivered", "invoice": body["invoice"],
+        "request": body["request"], "delivery_note": name,
+    }
+
+
+def confirm_handover(gateway, body, csrf):
+    actor = _handover_actor(gateway, body, csrf, {"invoice", "request", "review_token"})
+    from clinic_ui.runtime.dispensing_delivery import submit_handover
+
+    try:
+        # Release the authorization snapshot before taking current document locks.
+        gateway.reset_native_read_snapshot()
+        if actor != dispensing_history._require_pharmacy_actor(gateway):
+            raise ValueError()
+        name = submit_handover(gateway, body["invoice"], body["request"], body["review_token"])
+        return _delivered(body, name)
+    except Exception:
+        gateway.rollback()
+        gateway.deny()
+    finally:
+        gateway.strip_message_channels()
+
+
+def handover_status(gateway, body, csrf):
+    _handover_actor(gateway, body, csrf, {"invoice", "request"})
+    from clinic_ui.runtime.dispensing_delivery import handover_status as read_status
+
+    try:
+        name = read_status(gateway, body["invoice"], body["request"])
+        return {"state": "unavailable"} if name is None else _delivered(body, name)
+    except Exception:
+        gateway.deny()
+    finally:
+        gateway.strip_message_channels()
 
 
 def review_release(gateway, body, csrf):
