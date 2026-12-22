@@ -25,6 +25,16 @@ The PDF renderer needs Thai glyphs even for an English form. Bundle [Sarabun Reg
 - Share only the released private File with individual eligible accounts, read only. Never grant Everyone, Write or Share to recipients. The approved Physician `File` grant is Read + Share, If Owner. This affects **all** physician-owned files through native interfaces, not just this action. Preserve pre-existing grants.
 - Group membership changes do not automatically rewrite existing individual shares. Removing a user must include identifying and revoking historical file access; new members need an explicit handoff for prior documents. Do not claim revocation until direct download is denied. No silent share deletion, replay or duplication.
 
+## Recipient checks and document integrity (approved 2026-12-23)
+
+The doctor can read the clinic's cashier group but not the individual User records or their roles. Resolve the group's exact members on the server. Check each against the existing cashier eligibility evidence for the encounter company, direct role and follow preferences. Do not return account details to the doctor, broaden User permissions or silently skip an ineligible member. Recheck eligibility at delivery. This does not replace the native File ACL.
+
+Use independent opaque identifiers for the Clinical Note and File. The default note name embeds patient and encounter identifiers and would be exposed through attachment metadata. Bind the private PDF bytes, site, company, issuing account, note and File identities using a dedicated server-side HMAC. Check freshly loaded content, not just the filename or cached upload bytes. This authenticates the clinic's queue entry; it is **not** a portable digital signature on a downloaded PDF or a substitute for a physician's signature.
+
+Keep `clinic_ui_certificate_signing` in protected site configuration only. `active` selects a key ID in `keys`. Generate a fresh 32-byte random secret per site and key ID, encoded as 64 lowercase hexadecimal characters. Never copy secrets from session or patient-reference settings. Do not emit keys in logs, browser responses, command arguments or Git. Back up configuration securely with the site. For rotation, add a new ID and secret, switch `active`, and retain previous verification keys for historical reprints. Never overwrite an existing ID. Missing or compromised keys require explicit review, not silent regeneration or re-signing.
+
+The binding does not restrict native direct downloads. A readable parent or another accessible File with the same URL can expose the bytes independently of the queue. Check parent readers, URL uniqueness and direct-download behavior before release and after access changes.
+
 ## Proof required before release
 
 Prove the template and file permission path on the pinned site. Validate two eligible cashier sessions, excluded and revoked users, and direct private file access. Confirm ordinary notes remain hidden and an unrelated file cannot appear in the queue. Validate a strict binding between released bytes, issuing practitioner, encounter and cashier-visible reference without placing patient names or diagnoses in public URLs. Confirm history and correction handling before enabling reissue.
