@@ -18,10 +18,15 @@ _WRITE_ENABLED = "clinic_ui_production_clinical_master_write_enabled"
 _WRITE_SITE = "clinic_ui_production_clinical_master_write_site"
 
 
-def _authorize(gateway, csrf_token, *, write=False):
+def _write_enabled(gateway):
+    return gateway.setting(_WRITE_ENABLED) is True and gateway.setting(_WRITE_SITE) == gateway.site
+
+
+def _authorize(gateway, csrf_token, *, write=False, fresh_actor=False):
     common.begin(gateway)
+    fresh_actor = write or fresh_actor
     selected = production_read.authorize_if_selected(
-        gateway, ADMIN_ROLE_CODES, begun=True, strict_selection=True, current_actor=write,
+        gateway, ADMIN_ROLE_CODES, begun=True, strict_selection=True, current_actor=fresh_actor,
         include_roles=True,
     )
     if selected is None:
@@ -30,12 +35,12 @@ def _authorize(gateway, csrf_token, *, write=False):
     if role != "ADM" or not gateway.csrf_token_valid(csrf_token):
         gateway.deny()
     # Native document and field checks use the framework role cache.
-    if write and (
+    if fresh_actor and (
         view.user == LATCH_ACTOR
         or set(view.roles).difference(AUTOMATIC_FRAMEWORK_ROLES) != set(fresh_roles)
-        or gateway.setting(_WRITE_ENABLED) is not True
-        or gateway.setting(_WRITE_SITE) != gateway.site
     ):
+        gateway.deny()
+    if write and not _write_enabled(gateway):
         gateway.deny()
 
 

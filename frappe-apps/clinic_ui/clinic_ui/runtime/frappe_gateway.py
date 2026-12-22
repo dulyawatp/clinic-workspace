@@ -12923,6 +12923,21 @@ class Gateway(OwnerAssignmentGatewayMixin):
             raise self.frappe.PermissionError
         return doc
 
+    def require_clinical_note_type_permission(self, permission_type):
+        doctype, field = "Clinical Note Type", "clinical_note_type"
+        self._clinical_master_permission(doctype, permission_type)
+        self._clinical_master_fields(doctype, permission_type, (field,))
+        if permission_type == "read" and any(
+            masked.fieldname == field for masked in self.frappe.get_meta(doctype).get_masked_fields()
+        ):
+            raise self.frappe.PermissionError
+
+    def insert_clinical_note_type(self, name):
+        doc = self.frappe.get_doc({"doctype": "Clinical Note Type", "clinical_note_type": name})
+        doc.check_permission("create")
+        doc.insert()
+        return doc
+
     def clinical_master_practitioner(self, name):
         """Read only consultation charge fields under the actor's own ACL."""
         doctype = "Healthcare Practitioner"

@@ -40,7 +40,6 @@ const surfaces: ReadonlyArray<{
   { name: "MGR-02", role: "MGR", testId: "management-reports", ui: () => <ManagementReportsPage /> },
   { name: "ADM-01", role: "ADM", testId: "admin-home", ui: () => <AdminHomePage /> },
   { name: "ADM-02", role: "ADM", testId: "admin-users", ui: () => <AdminUsersPage /> },
-  { name: "ADM-03", role: "ADM", testId: "admin-clinical", ui: () => <AdminClinicalPage /> },
   { name: "ADM-05", role: "ADM", testId: "admin-system", ui: () => <AdminSystemPage /> },
 ];
 
@@ -86,6 +85,34 @@ it("CAS-01 reads only the first appointment queue page after bootstrap and never
       [`${queue}?offset=0`, "GET"],
     ]);
     expect(posts.posts).toEqual([]);
+  } finally {
+    posts.stop();
+  }
+});
+
+it("ADM-03 posts only the first note-type list page after bootstrap", async () => {
+  vi.stubEnv("VITE_CLINIC_NATIVE", "1");
+  const list = "/api/method/clinic_ui.api.clinical_master_forms.list_note_types";
+  const noteType = "Progress Note";
+  server.use(
+    http.get(NATIVE_BOOTSTRAP, () => nativeSession("ADM", {})),
+    http.post(list, async ({ request }) => {
+      expect(await request.json()).toEqual({ page: 1 });
+      return HttpResponse.json({ message: { items: [noteType], hasNext: false, canCreate: false } });
+    }),
+  );
+  const fetchSpy = vi.spyOn(globalThis, "fetch");
+  const posts = postSpy();
+  try {
+    renderWithFixtures(<AdminClinicalPage />, { role: "ADM", path: ROUTES.adminClinical });
+    const panel = await screen.findByTestId("clinical-note-types");
+    expect(await within(panel).findByText(noteType)).toBeVisible();
+    expect(within(panel).queryByTestId("note-type-create")).not.toBeInTheDocument();
+    expect(fetchSpy.mock.calls.map(([url, init]) => [String(url), init?.method ?? "GET"])).toEqual([
+      [NATIVE_BOOTSTRAP, "GET"],
+      [list, "POST"],
+    ]);
+    expect(posts.posts.map((url) => new URL(url).pathname)).toEqual([list]);
   } finally {
     posts.stop();
   }

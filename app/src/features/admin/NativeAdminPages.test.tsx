@@ -18,6 +18,8 @@ import { AdminSettingsPage } from "./AdminSettingsPage";
 import { AdminSystemPage } from "./AdminSystemPage";
 import { AdminUsersPage } from "./AdminUsersPage";
 
+const NOTE_TYPES_LIST = "/api/method/clinic_ui.api.clinical_master_forms.list_note_types";
+
 beforeEach(() => {
   vi.stubEnv("VITE_CLINIC_NATIVE", "1");
   localStorage.setItem(LOCALE_KEY, "en");
@@ -32,9 +34,14 @@ afterEach(() => {
 
 function open(page: ReactElement, path: string, caps: CapabilityMap = {}, staffActions?: StaffAction[]) {
   server.use(http.get(NATIVE_BOOTSTRAP, () => nativeSession("ADM", caps, staffActions)));
-  const warehouseRead = path.split("?")[0] === ROUTES.adminSettings;
+  const route = path.split("?")[0];
+  const warehouseRead = route === ROUTES.adminSettings;
+  const noteTypesRead = route === ROUTES.adminClinical;
   if (warehouseRead) {
     server.use(http.get("/api/resource/Warehouse", () => HttpResponse.json({ data: [] })));
+  }
+  if (noteTypesRead) {
+    server.use(http.post(NOTE_TYPES_LIST, () => new HttpResponse(null, { status: 403 })));
   }
   const fetchSpy = vi.spyOn(globalThis, "fetch");
   renderWithFixtures(<RequireSession>{page}</RequireSession>, {
@@ -47,6 +54,7 @@ function open(page: ReactElement, path: string, caps: CapabilityMap = {}, staffA
     ).toEqual([
       [NATIVE_BOOTSTRAP, "GET"],
       ...(warehouseRead ? [["/api/resource/Warehouse", "GET"]] : []),
+      ...(noteTypesRead ? [[NOTE_TYPES_LIST, "POST"]] : []),
     ]);
   };
 }

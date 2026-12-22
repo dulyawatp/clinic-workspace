@@ -2,6 +2,7 @@ import { useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { useTranslation } from "react-i18next";
 import { ROUTES } from "../../app/routes";
+import { useSession } from "../../app/SessionProvider";
 import {
   Badge,
   Card,
@@ -27,6 +28,7 @@ import {
 } from "../operations/ops-ui";
 import { AdminMasterWriteForm } from "./admin-write";
 import { ClinicalMasterForms } from "./ClinicalMasterForms";
+import { ClinicalNoteTypes } from "./ClinicalNoteTypes";
 import { LabCatalogue, useLabCatalogueAccess } from "./LabCatalogue";
 import { NativeAdminPage } from "./NativeAdminPage";
 
@@ -45,9 +47,11 @@ type TabId = (typeof TABS)[number]["id"];
 
 export function AdminClinicalPage() {
   const showCatalogue = useLabCatalogueAccess();
+  const { status, authGeneration } = useSession();
   return nativeTransportEnabled() ? (
     <NativeAdminPage surface="ADM-03" testId="admin-clinical" unavailableTitle="clinicalMasters.listsTitle" showUnavailable={!showCatalogue}>
       {showCatalogue && <LabCatalogue />}
+      {status === "authenticated" && <ClinicalNoteTypes key={authGeneration} />}
       <ClinicalMasterForms />
       <AdminMasterWriteForm masterType="procedure_template" />
       <AdminMasterWriteForm masterType="practitioner" />
