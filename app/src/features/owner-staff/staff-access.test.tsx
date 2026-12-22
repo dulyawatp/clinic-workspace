@@ -772,6 +772,222 @@ const genericOptions = {
     { role: "Clinic Intake Clerk", label: "Clinic Intake Clerk" },
   ],
 };
+
+const systemManagerCopy = [
+  {
+    locale: "en", fields: ["First name", "Last name", "Email address"],
+    grant: "Grant System Manager", remove: "Remove System Manager",
+    effect: "System Manager can administer the entire system, including managing other users and their roles.",
+    removal: "This removes the system-wide access granted by System Manager. Other roles may still grant access.",
+  },
+  {
+    locale: "th", fields: ["ชื่อ", "นามสกุล", "อีเมล"],
+    grant: "ให้สิทธิ์ System Manager", remove: "ถอนสิทธิ์ System Manager",
+    effect: "System Manager มีสิทธิ์ดูแลทั้งระบบ รวมถึงจัดการผู้ใช้อื่นและบทบาทของผู้ใช้เหล่านั้น",
+    removal: "การถอนสิทธิ์นี้จะยกเลิกสิทธิ์ดูแลทั้งระบบที่มาจาก System Manager แต่อาจยังเข้าถึงบางส่วนได้จากบทบาทอื่น",
+  },
+];
+
+it.each(systemManagerCopy)("creates with explicit system-wide access only alongside an ordinary role ($locale)", async ({
+  locale, fields, grant, effect,
+}) => {
+  localStorage.setItem(LOCALE_KEY, locale);
+  const identity = { firstName: "Nisa", lastName: "Tan", email: "nisa@example.test" };
+  const roles = ["Stock Manager"];
+  const writes: unknown[] = [];
+  server.use(
+    http.get(`${staffApi}.create_options`, () => HttpResponse.json({ message: {
+      choices: inventoryRoleChoices, systemManager: { assigned: false },
+    } })),
+    http.post(`${staffApi}.create_staff`, async ({ request }) => {
+      writes.push(await request.json());
+      return HttpResponse.json({ message: {
+        userId: identity.email, email: identity.email, enabled: true, roles, systemManager: { assigned: true },
+      } });
+    }),
+  );
+  const form = await openCreateForm();
+  const elevated = form.getByRole("checkbox", { name: "System Manager" });
+  expect(elevated).not.toBeChecked();
+  expect(elevated).toHaveAccessibleDescription(effect);
+  Object.values(identity).forEach((value, index) => {
+    fireEvent.change(form.getByRole("textbox", { name: fields[index] }), { target: { value } });
+  });
+  fireEvent.click(elevated);
+  fireEvent.click(get("owner-staff-add-submit"));
+  expect(query("owner-staff-add-review")).not.toBeInTheDocument();
+  fireEvent.click(form.getByRole("checkbox", { name: "Stock Manager" }));
+  fireEvent.click(get("owner-staff-add-submit"));
+  expect(get("owner-staff-add-review")).toHaveTextContent(grant);
+  expect(get("owner-staff-add-review")).toHaveTextContent(effect);
+  expect(writes).toEqual([]);
+  fireEvent.click(get("owner-staff-add-confirm"));
+  expect(await find("owner-staff-add-created")).toHaveTextContent("System Manager");
+  expect(writes).toEqual([{ ...identity, roles, systemManager: { expected: false, desired: true } }]);
+});
+
+it("does not put a mapped System Manager choice in the legacy creation list", async () => {
+  serveCreateOptions([...inventoryRoleChoices,
+    { role: "System Manager", label: "System Manager", clinicRole: "ADM" },
+    { role: "Forged Role", label: "System Manager", clinicRole: "ADM" },
+  ]);
+  const form = await openCreateForm();
+  expect(form.getByRole("checkbox", { name: "Stock Manager" })).toBeVisible();
+  expect(form.queryByRole("checkbox", { name: /System Manager/ })).not.toBeInTheDocument();
+});
+
+it.each([
+  { systemManager: undefined }, { systemManager: { assigned: false } },
+  { userId: "other@example.test" }, { roles: ["Stock Manager", "Unexpected role"] },
+])("does not report success for a mismatched creation receipt (%j)", async (receiptOverride) => {
+  const email = "nisa@example.test";
+  server.use(
+    http.get(`${staffApi}.create_options`, () => HttpResponse.json({ message: {
+      choices: inventoryRoleChoices, systemManager: { assigned: false },
+    } })),
+    http.post(`${staffApi}.create_staff`, () => HttpResponse.json({ message: {
+      userId: email, email, enabled: true, roles: ["Stock Manager"], systemManager: { assigned: true },
+      ...receiptOverride,
+    } })),
+  );
+  const form = await openCreateForm();
+  for (const [name, value] of [["First name", "Nisa"], ["Last name", "Tan"], ["Email address", email]]) {
+    fireEvent.change(form.getByRole("textbox", { name }), { target: { value } });
+  }
+  fireEvent.click(form.getByRole("checkbox", { name: "Stock Manager" }));
+  fireEvent.click(form.getByRole("checkbox", { name: "System Manager" }));
+  fireEvent.click(get("owner-staff-add-submit"));
+  fireEvent.click(get("owner-staff-add-confirm"));
+  expect(await find("owner-staff-add-uncertain")).toBeVisible();
+  expect(query("owner-staff-add-created")).not.toBeInTheDocument();
+});
+
+it("keeps legacy System Manager membership out of an ordinary edit request", async () => {
+  const writes: unknown[] = [];
+  server.use(
+    http.get(`${staffApi}.role_options`, () => HttpResponse.json({ message: genericOptions })),
+    http.post(`${staffApi}.update_roles`, async ({ request }) => {
+      writes.push(await request.json());
+      return HttpResponse.json({ message: {
+        userId: row().userId, version: "native-v2",
+        beforeRoles: [...genericOptions.roles, "System Manager"],
+        afterRoles: [...genericOptions.roles, "System Manager", "Clinic Intake Clerk"],
+        beforeUserType: "System User", afterUserType: "System User", automaticAdded: [], automaticRemoved: [],
+      } });
+    }),
+  );
+  await openSystemManagerEditor();
+  fireEvent.click(await screen.findByRole("checkbox", { name: "Clinic Intake Clerk" }));
+  expect(screen.queryByRole("checkbox", { name: "System Manager" })).not.toBeInTheDocument();
+  fireEvent.click(get("owner-staff-generic-review"));
+  fireEvent.click(get("owner-staff-generic-save"));
+  expect(await find("owner-staff-generic-saved")).toBeVisible();
+  expect(writes).toEqual([{
+    userId: row().userId, version: "native-v1", expectedRoles: genericOptions.roles,
+    roles: ["Clinic Reception Clerk", "Clinic Intake Clerk"],
+  }]);
+});
+
+it.each([false, true])("preserves ordinary membership when System Manager starts assigned=%s", async (assigned) => {
+  const writes: unknown[] = [];
+  const ordinary = ["Private role", ...genericOptions.roles];
+  server.use(
+    http.get(`${staffApi}.role_options`, () => HttpResponse.json({ message: {
+      ...genericOptions, systemManager: { assigned },
+    } })),
+    http.post(`${staffApi}.update_roles`, async ({ request }) => {
+      writes.push(await request.json());
+      return HttpResponse.json({ message: {
+        userId: row().userId, version: "native-v2",
+        beforeRoles: assigned ? [...ordinary, "System Manager"] : ordinary,
+        afterRoles: [...ordinary, "System Manager", ...(assigned ? ["Clinic Intake Clerk"] : [])],
+        beforeUserType: "System User", afterUserType: "System User", automaticAdded: [], automaticRemoved: [],
+        ...(assigned ? {} : { systemManager: { assigned: true } }),
+      } });
+    }),
+  );
+  await openSystemManagerEditor();
+  const elevated = await screen.findByRole("checkbox", { name: "System Manager" });
+  if (assigned) fireEvent.click(screen.getByRole("checkbox", { name: "Clinic Intake Clerk" }));
+  else fireEvent.click(elevated);
+  fireEvent.click(get("owner-staff-generic-review"));
+  if (!assigned) expect(get("owner-staff-generic-delta")).toHaveTextContent("Grant System Manager");
+  fireEvent.click(get("owner-staff-generic-save"));
+  expect(await find("owner-staff-generic-saved")).toBeVisible();
+  expect(get("owner-staff-generic-result")).toHaveTextContent("System Manager");
+  expect(writes).toEqual([{
+    userId: row().userId, version: "native-v1", expectedRoles: genericOptions.roles,
+    roles: assigned ? ["Clinic Reception Clerk", "Clinic Intake Clerk"] : genericOptions.roles,
+    ...(assigned ? {} : { systemManager: { expected: false, desired: true } }),
+  }]);
+});
+
+it.each(systemManagerCopy)("reopens current membership and reviews a removal without ordinary choices ($locale)", async ({
+  locale, remove, removal,
+}) => {
+  localStorage.setItem(LOCALE_KEY, locale);
+  const writes: unknown[] = [];
+  server.use(
+    http.get(`${staffApi}.role_options`, () => HttpResponse.json({ message: {
+      ...genericOptions, choices: [], roles: [], systemManager: { assigned: true },
+    } })),
+    http.post(`${staffApi}.update_roles`, async ({ request }) => {
+      writes.push(await request.json());
+      return HttpResponse.json({ message: {
+        userId: row().userId, version: "native-v2",
+        beforeRoles: ["Private role", "System Manager"], afterRoles: ["Private role"],
+        beforeUserType: "System User", afterUserType: "System User", automaticAdded: [], automaticRemoved: [],
+        systemManager: { assigned: false },
+      } });
+    }),
+  );
+  await openSystemManagerEditor();
+  const elevated = await screen.findByRole("checkbox", { name: "System Manager" });
+  expect(elevated).toBeChecked();
+  expect(get("owner-staff-generic-review")).toBeDisabled();
+  fireEvent.click(elevated);
+  fireEvent.click(get("owner-staff-generic-review"));
+  expect(get("owner-staff-generic-delta")).toHaveTextContent(remove);
+  expect(get("owner-staff-generic-delta")).toHaveTextContent(removal);
+  expect(writes).toEqual([]);
+  fireEvent.click(get("owner-staff-generic-save"));
+  expect(await find("owner-staff-generic-saved")).toBeVisible();
+  expect(get("owner-staff-generic-result")).not.toHaveTextContent("System Manager");
+  expect(writes).toEqual([{
+    userId: row().userId, version: "native-v1", expectedRoles: [], roles: [],
+    systemManager: { expected: true, desired: false },
+  }]);
+});
+
+async function openSystemManagerEditor() {
+  mount("ADM", ["roles"], ["generic"]);
+  fireEvent.change(await find("owner-staff-exact-account"), { target: { value: row().userId } });
+  fireEvent.click(get("owner-staff-generic-roles"));
+}
+
+it.each([
+  { systemManager: undefined }, { systemManager: { assigned: false } },
+  { systemManager: { assigned: true }, userId: "other@example.test" },
+  { systemManager: { assigned: true }, afterRoles: ["System Manager"] },
+])("does not confirm a mismatched System Manager grant receipt (%j)", async (receiptOverride) => {
+  server.use(
+    http.get(`${staffApi}.role_options`, () => HttpResponse.json({ message: {
+      ...genericOptions, systemManager: { assigned: false },
+    } })),
+    http.post(`${staffApi}.update_roles`, () => HttpResponse.json({ message: {
+      userId: row().userId, version: "native-v2",
+      beforeRoles: genericOptions.roles, afterRoles: [...genericOptions.roles, "System Manager"],
+      beforeUserType: "System User", afterUserType: "System User", automaticAdded: [], automaticRemoved: [],
+      ...receiptOverride,
+    } })),
+  );
+  await openSystemManagerEditor();
+  fireEvent.click(await screen.findByRole("checkbox", { name: "System Manager" }));
+  fireEvent.click(get("owner-staff-generic-review"));
+  fireEvent.click(get("owner-staff-generic-save"));
+  expect(await find("owner-staff-generic-uncertain")).toBeVisible();
+  expect(query("owner-staff-generic-saved")).not.toBeInTheDocument();
+});
 const healthcareAdministratorChoice = {
   role: "Healthcare Administrator", label: "Healthcare Administrator", clinicRole: "REC",
 };

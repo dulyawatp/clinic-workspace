@@ -1,6 +1,6 @@
 import { useId } from "react";
 import { useTranslation } from "react-i18next";
-import type { StaffRoleAnnotations } from "../../transport/native/owner-staff";
+import { SYSTEM_MANAGER_ROLE, type StaffRoleAnnotations } from "../../transport/native/owner-staff";
 
 type Choice = StaffRoleAnnotations & { role: string; label: string; exclusive?: boolean };
 type Props = {
@@ -10,6 +10,35 @@ type Props = {
   create?: boolean;
   errorId?: string;
 };
+
+export function SystemManagerChoice({ checked, onChange }: {
+  checked: boolean;
+  onChange: (checked: boolean) => void;
+}) {
+  const { t } = useTranslation();
+  const id = useId();
+  return (
+    <fieldset className="owner-staff-choices">
+      <legend>{t("ownerStaff.systemManager.section")}</legend>
+      <label className="owner-staff-choice">
+        <input type="checkbox" name="systemManager" checked={checked} aria-describedby={id}
+          onChange={(event) => onChange(event.currentTarget.checked)} />
+        <strong>{SYSTEM_MANAGER_ROLE}</strong>
+      </label>
+      <p id={id} className="owner-staff-choice-scope">{t("ownerStaff.systemManager.effect")}</p>
+    </fieldset>
+  );
+}
+
+export function SystemManagerReview({ assigned }: { assigned: boolean }) {
+  const { t } = useTranslation();
+  return (
+    <div className="owner-staff-role-group owner-staff-system-manager-review">
+      <h4>{t(assigned ? "ownerStaff.systemManager.grant" : "ownerStaff.systemManager.remove")}</h4>
+      <p>{t(assigned ? "ownerStaff.systemManager.effect" : "ownerStaff.systemManager.removal")}</p>
+    </div>
+  );
+}
 
 function clinicRoleKey(code: Choice["clinicRole"]) {
   return code ? `role.${code.toLowerCase()}.short` : "ownerStaff.rolePreview.unmapped";

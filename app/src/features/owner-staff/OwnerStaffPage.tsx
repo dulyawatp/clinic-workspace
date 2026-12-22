@@ -370,12 +370,12 @@ function StaffWorkspace({ actions, roleModes, reviewKey }: {
           loadFailure={editing.failure}
           onReload={() => openRoleOperation("generic", editing.staff)}
           onCancel={cancelRoleOperation}
-          onSave={async (options, desired) => {
+          onSave={async (options, desired, desiredSystemManager) => {
             if (!ownsReview.current || !mayEdit || readPendingReview(reviewKey) !== null) return "validation";
             const release = beginStaffGenericWrite();
             if (!release) return "validation";
             try {
-              const status = await updateNativeGenericRoles(options, desired);
+              const status = await updateNativeGenericRoles(options, desired, desiredSystemManager);
               if (ownsReview.current && status === "saved") loadAt(start);
               return status;
             } finally {

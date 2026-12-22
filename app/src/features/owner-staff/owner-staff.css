@@ -184,6 +184,24 @@
   font-size: var(--pc-fs-small);
 }
 
+.owner-staff-edit p.owner-staff-choice-scope {
+  max-inline-size: 70ch;
+  margin-block-start: var(--pc-sp-1);
+}
+
+.owner-staff-system-manager-review {
+  padding-block-start: var(--pc-sp-2);
+  border-block-start: 1px solid var(--pc-border);
+}
+
+.owner-staff-system-manager-review h4 {
+  margin: 0;
+}
+
+.owner-staff-system-manager-review p {
+  max-inline-size: 70ch;
+}
+
 .owner-staff-choice:has(input:checked) {
   border-color: var(--pc-primary);
 }

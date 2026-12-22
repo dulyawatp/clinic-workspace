@@ -7,6 +7,14 @@ import { classifyNativeForbidden, nativeCsrfToken } from "./session";
 
 export const OWNER_STAFF_PAGE_SIZE = 25;
 export const OWNER_ROLE_ASSIGNMENT_CAPABILITY = "write.owner.staff.role_assignment";
+export const SYSTEM_MANAGER_ROLE = "System Manager";
+export const systemManagerMembership = z.object({ assigned: z.boolean() });
+export type SystemManagerChange = { expected: boolean; desired: boolean };
+
+export function isSystemManagerRole(name: string) {
+  return name.trim().toLowerCase() === SYSTEM_MANAGER_ROLE.toLowerCase();
+}
+
 const protectedRoleNames = new Set([
   "owner", "system manager", "administrator", "healthcare administrator",
   "clinic owner practitioner editor", "clinic owner practitioner creator",
@@ -97,6 +105,7 @@ const genericOptionsEnvelope = z.object({
     roles: z.array(genericText),
     choices: z.array(z.object({ role: genericText, label: genericText, ...staffRoleAnnotations })),
     editContract: text.optional(),
+    systemManager: systemManagerMembership.optional(),
   }),
 });
 const genericUpdateEnvelope = z.object({
@@ -109,6 +118,7 @@ const genericUpdateEnvelope = z.object({
     automaticRemoved: roles.max(0),
     beforeUserType: z.literal("System User"),
     afterUserType: z.literal("System User"),
+    systemManager: systemManagerMembership.optional(),
   }),
 });
 
@@ -183,7 +193,7 @@ export async function loadNativeOwnerRoleAssignment(
   return parsed.data.message;
 }
 
-function sameMembership(actual: string[], expected: string[]) {
+export function sameMembership(actual: string[], expected: string[]) {
   return actual.length === expected.length &&
     new Set(actual).size === expected.length &&
     actual.every((role) => expected.includes(role));
@@ -220,12 +230,16 @@ export async function loadNativeGenericRoleOptions(userId: string, signal: Abort
 }
 
 export async function updateNativeGenericRoles(
-  options: GenericRoleOptions, desired: string[],
+  options: GenericRoleOptions, desired: string[], desiredSystemManager?: boolean,
 ): Promise<GenericRoleResult> {
-  const { userId, version, roles: expectedRoles, choices } = options;
+  const { userId, version, roles: expectedRoles, choices, systemManager } = options;
+  if (desiredSystemManager !== undefined && !systemManager) return "validation";
+  const change = systemManager && desiredSystemManager !== undefined && desiredSystemManager !== systemManager.assigned
+    ? { expected: systemManager.assigned, desired: desiredSystemManager } : undefined;
   const editable = new Set(choices.map(({ role }) => role));
   if (options.editContract !== "checked-membership-v1" || !validMembership(desired) ||
-    sameMembership(desired, expectedRoles) || !desired.every((role) => editable.has(role))) return "validation";
+    (!change && sameMembership(desired, expectedRoles)) ||
+    desired.some((role) => isSystemManagerRole(role) || !editable.has(role))) return "validation";
   const token = nativeCsrfToken();
   if (!token) return "expired";
 
@@ -233,7 +247,7 @@ export async function updateNativeGenericRoles(
     const response = await frappeRequest("clinic_ui.api.owner_staff.update_roles", {
       method: "POST",
       headers: { "content-type": "application/json", [FRAPPE_CSRF_HEADER]: token },
-      body: JSON.stringify({ userId, version, expectedRoles, roles: desired }),
+      body: JSON.stringify({ userId, version, expectedRoles, roles: desired, systemManager: change }),
     });
     if (response.status === 401) return "expired";
     if (response.status === 403) return "denied";
@@ -246,16 +260,19 @@ export async function updateNativeGenericRoles(
     if (response.ok) {
       const parsed = genericUpdateEnvelope.safeParse(body);
       if (parsed.success) {
-        const { beforeRoles, afterRoles } = parsed.data.message;
+        const { beforeRoles, afterRoles, systemManager: membership } = parsed.data.message;
+        const assignedBefore = beforeRoles.includes(SYSTEM_MANAGER_ROLE);
+        const assignedAfter = afterRoles.includes(SYSTEM_MANAGER_ROLE);
+        const unrelated = (role: string) => !editable.has(role) && (!change || role !== SYSTEM_MANAGER_ROLE);
         if (parsed.data.message.userId === userId && parsed.data.message.version !== version &&
           cleanWireText(parsed.data.message.version) &&
           validMembership(beforeRoles) && validMembership(afterRoles) &&
           sameMembership(beforeRoles.filter((role) => editable.has(role)), expectedRoles) &&
           sameMembership(afterRoles.filter((role) => editable.has(role)), desired) &&
-          sameMembership(
-            afterRoles.filter((role) => !editable.has(role)),
-            beforeRoles.filter((role) => !editable.has(role)),
-          )) return "saved";
+          sameMembership(afterRoles.filter(unrelated), beforeRoles.filter(unrelated)) &&
+          (!systemManager || assignedBefore === systemManager.assigned) &&
+          (!membership || membership.assigned === assignedAfter) &&
+          (!change || (membership?.assigned === change.desired && assignedAfter === change.desired))) return "saved";
       }
     }
   } catch {

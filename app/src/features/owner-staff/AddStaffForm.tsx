@@ -2,20 +2,20 @@ import { useEffect, useId, useRef, useState, type FormEvent, type ReactNode } fr
 import { useTranslation } from "react-i18next";
 import { Badge, Button } from "../../design/components";
 import { captureClinicRequestContext } from "../../transport/native/frappe";
+import { SYSTEM_MANAGER_ROLE } from "../../transport/native/owner-staff";
 import {
   createNativeOwnerStaff,
-  loadNativeOwnerStaffCreateChoices,
-  type OwnerStaffCreateChoices,
+  loadNativeOwnerStaffCreateOptions,
+  type OwnerStaffCreateOptions,
   type OwnerStaffCreateInput,
   type OwnerStaffCreateResult,
 } from "../../transport/native/owner-staff-create";
-import { ClinicRoleChoices, RoleGrantPreview } from "./ClinicRoleChoices";
+import { ClinicRoleChoices, RoleGrantPreview, SystemManagerChoice, SystemManagerReview } from "./ClinicRoleChoices";
 import "./owner-staff.css";
 
 type AddStaffState = OwnerStaffCreateResult | { kind: "idle" | "pending" | "stale" };
 
-type AddStaffFormProps = {
-  choices: OwnerStaffCreateChoices;
+type AddStaffFormProps = OwnerStaffCreateOptions & {
   state: AddStaffState;
   onReviewAccepted: () => void;
   onSubmit: (input: OwnerStaffCreateInput) => void;
@@ -38,11 +38,10 @@ export function AddStaff({ onReload, showUnavailable, cashierFallback }: {
   cashierFallback: ReactNode;
 }) {
   const { t } = useTranslation();
-  const [options, setOptions] = useState<{
-    choices: OwnerStaffCreateChoices;
+  const [options, setOptions] = useState<(OwnerStaffCreateOptions & {
     scope: AbortSignal;
     isCurrent: () => boolean;
-  } | null>(null);
+  }) | null>(null);
   const [loading, setLoading] = useState(true);
   const [state, setState] = useState<AddStaffState>({ kind: "idle" });
   const writing = useRef(false);
@@ -51,11 +50,10 @@ export function AddStaff({ onReload, showUnavailable, cashierFallback }: {
     const controller = new AbortController();
     const scope = controller.signal;
     const isCurrent = captureClinicRequestContext();
-    void loadNativeOwnerStaffCreateChoices(scope).then(
-      (choices) => {
-        // The native creation endpoint supplies only approved ordinary staff roles.
-        if (!scope.aborted && isCurrent() && choices.length) {
-          setOptions({ choices, scope, isCurrent });
+    void loadNativeOwnerStaffCreateOptions(scope).then(
+      (data) => {
+        if (!scope.aborted && isCurrent() && data?.choices.length) {
+          setOptions({ ...data, scope, isCurrent });
         }
       },
       () => {
@@ -77,12 +75,13 @@ export function AddStaff({ onReload, showUnavailable, cashierFallback }: {
       {!loading && cashierFallback}
     </>
   );
-  const { choices, scope, isCurrent } = options;
+  const { choices, systemManager, scope, isCurrent } = options;
   const offersCashier = choices.some(({ role }) => role === "Clinic Cashier");
   return (
     <>
       <AddStaffForm
         choices={choices}
+        systemManager={systemManager}
         state={state}
         onReload={onReload}
         onReviewAccepted={() => {
@@ -112,7 +111,7 @@ export function AddStaff({ onReload, showUnavailable, cashierFallback }: {
   );
 }
 
-function AddStaffForm({ choices, state, onReviewAccepted, onSubmit, onReload }: AddStaffFormProps) {
+function AddStaffForm({ choices, systemManager, state, onReviewAccepted, onSubmit, onReload }: AddStaffFormProps) {
   const { t } = useTranslation();
   const id = useId();
   const form = useRef<HTMLFormElement>(null);
@@ -122,6 +121,7 @@ function AddStaffForm({ choices, state, onReviewAccepted, onSubmit, onReload }: 
   const focusNext = useRef<FieldName | undefined>(undefined);
   const [identity, setIdentity] = useState({ firstName: "", lastName: "", email: "" });
   const [selectedRoles, setSelectedRoles] = useState<string[]>([]);
+  const [assignSystemManager, setAssignSystemManager] = useState(false);
   const [errors, setErrors] = useState<FieldErrors>({});
   const [submittedEmail, setSubmittedEmail] = useState("");
   const pending = state.kind === "pending";
@@ -193,7 +193,10 @@ function AddStaffForm({ choices, state, onReviewAccepted, onSubmit, onReload }: 
     }
 
     onReviewAccepted();
-    setProposal({ email, firstName, lastName, roles });
+    setProposal({
+      email, firstName, lastName, roles,
+      ...(systemManager && assignSystemManager && { systemManager: { expected: false, desired: true } }),
+    });
   }
 
   return (
@@ -206,7 +209,8 @@ function AddStaffForm({ choices, state, onReviewAccepted, onSubmit, onReload }: 
               <h4 ref={reviewHeading} tabIndex={-1} id={`${id}-review`}>{t("ownerStaff.add.review")}</h4>
               <p><bdi>{proposal.firstName} {proposal.lastName}</bdi> · <bdi>{proposal.email}</bdi></p>
               <p className="pc-field__hint">{t("ownerStaff.rolePreview.explanation")}</p>
-              <RoleGrantPreview choices={choices.filter(({ role }) => proposal.roles.includes(role))} />
+               <RoleGrantPreview choices={choices.filter(({ role }) => proposal.roles.includes(role))} />
+              {proposal.systemManager && <SystemManagerReview assigned={proposal.systemManager.desired} />}
             </section>
           )}
           {!showReview && <p id={`${id}-hint`}>{t("ownerStaff.add.hint")}</p>}
@@ -278,6 +282,7 @@ function AddStaffForm({ choices, state, onReviewAccepted, onSubmit, onReload }: 
                 }}
               />
             </fieldset>
+            {systemManager && <SystemManagerChoice checked={assignSystemManager} onChange={setAssignSystemManager} />}
           </fieldset>
           {failure && !(failure === "validation" && showReview) && (
             <p className="owner-staff-edit-alert" role="alert" data-testid={`owner-staff-add-${failure}`}>
@@ -327,7 +332,7 @@ function AddStaffForm({ choices, state, onReviewAccepted, onSubmit, onReload }: 
             <p><bdi>{receipt.email}</bdi></p>
             <p data-testid="owner-staff-add-created-roles">
               <strong>{t("ownerStaff.add.assignedRoles")}</strong>{" "}
-              {receipt.roles.length ? <bdi>{receipt.roles.join(", ")}</bdi> : t("ownerStaff.none")}
+              <bdi>{[...receipt.roles, ...(receipt.systemManager?.assigned ? [SYSTEM_MANAGER_ROLE] : [])].join(", ")}</bdi>
             </p>
             <p>{t("ownerStaff.add.passwordSetup")}</p>
           </div>
