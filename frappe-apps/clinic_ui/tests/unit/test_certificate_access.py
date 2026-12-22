@@ -5,6 +5,7 @@ from unittest.mock import Mock, patch
 
 from clinic_ui.core.certificate_format import render_format
 from clinic_ui.runtime import certificate_formats
+from clinic_ui.runtime.frappe_gateway import Gateway
 
 
 class NativeDenied(Exception):
@@ -55,15 +56,31 @@ class CertificateAccessTests(unittest.TestCase):
         self.group_writes = []
         self.cached_follow = 0
         self.share_fields = []
+        self.field_defs = {
+            "User": {
+                **{field: self.field(field) for field in ("enabled", "user_type", "follow_shared_documents")},
+                "roles": self.field("roles", "Table", "Has Role", level=1, hidden=1),
+            },
+            "Has Role": {"role": self.field("role", "Link", "Role")},
+            "User Group": {"user_group_members": self.field(
+                "user_group_members", "Table MultiSelect", "User Group Member",
+            )},
+            "User Group Member": {"user": self.field("user", "Link", "User")},
+            "Print Format": {field: self.field(field) for field in certificate_formats._FIELDS},
+            "Clinical Note Type": {"clinical_note_type": self.field("clinical_note_type")},
+        }
+        self.masked = set()
+        self.levels = {
+            ("User", "read"): {0, 1},
+        }
+        self.denied = set()
         self.f = SimpleNamespace(
             session=SimpleNamespace(user="admin@example.test"),
             PermissionError=NativeDenied, ValidationError=NativeValidation,
             DoesNotExistError=NativeMissing, DuplicateEntryError=NativeDuplicate,
             get_doc=self.get_doc, get_cached_value=lambda *_: self.cached_follow,
-            get_meta=lambda doctype: SimpleNamespace(
-                get_masked_fields=lambda: [], autoname="Prompt",
-                fields=self.share_fields if doctype == "DocShare" else [],
-            ),
+            get_meta=self.get_meta,
+            has_permission=lambda doctype, *, ptype, **kwargs: (doctype, ptype) not in self.denied,
         )
         self.native_share = ModuleType("frappe.share")
         self.native_share.get_users = self.get_users
@@ -79,6 +96,9 @@ class CertificateAccessTests(unittest.TestCase):
         self.gateway.deny.side_effect = NativeDenied
         self.gateway.respond_write.side_effect = lambda status, payload: (status, payload)
         self.gateway.rollback.side_effect = self.rollback
+        for method in ("_clinical_master_permission", "_clinical_master_fields", "_staff_fields_authorized",
+                       "_fields_readable"):
+            getattr(self.gateway, method).side_effect = getattr(Gateway, method).__get__(self.gateway)
         for user, role in [(self.doctor, "Physician"), *((m, "Clinic Cashier") for m in self.members)]:
             self.docs["User", user] = Doc(doctype="User", name=user, enabled=1, user_type="System User",
                                          roles=[Doc(doctype="Has Role", parent=user, parenttype="User",
@@ -92,6 +112,27 @@ class CertificateAccessTests(unittest.TestCase):
                 "authorized": True, "user": user, "role_code": "CAS", "company": company,
                 "site": self.gateway.site,
             },
+        )
+
+    def field(self, name, fieldtype="Data", options=None, *, level=0, hidden=0):
+        return SimpleNamespace(fieldname=name, fieldtype=fieldtype, options=options,
+                               permlevel=level, hidden=hidden)
+
+    def get_meta(self, doctype):
+        fields = self.field_defs.get(doctype, {})
+        return SimpleNamespace(
+            has_field=fields.__contains__, get_field=fields.get,
+            get_masked_fields=lambda **_: [
+                field for name, field in fields.items() if (doctype, name) in self.masked
+            ],
+            get_permitted_fieldnames=lambda *, permission_type, **_: [
+                name for name, field in fields.items()
+                if field.fieldtype not in ("Table", "Table MultiSelect")
+                and field.permlevel in self.levels.get((doctype, permission_type), {0})
+            ],
+            get_permlevel_access=lambda permission, **_: self.levels.get((doctype, permission), {0}),
+            autoname="Prompt", fields=self.share_fields if doctype == "DocShare" else list(fields.values()),
+            istable=int(doctype in ("Has Role", "User Group Member")),
         )
 
     def start_patch(self, target, **kwargs):
@@ -281,11 +322,75 @@ class CertificateAccessTests(unittest.TestCase):
         self.assertEqual(self.share(), (422, {"code": "VALIDATION"}))
         self.assertEqual(self.shares, {})
 
-    def test_masked_user_or_role_fields_block_share(self):
-        self.gateway._staff_fields_authorized.return_value = False
+    def test_masked_user_scalar_parent_table_or_role_fields_block_share(self):
+        for field in (("User", "enabled"), ("User", "roles"), ("Has Role", "role")):
+            with self.subTest(field=field):
+                self.masked = {field}
+                with self.assertRaises(NativeDenied):
+                    self.share()
+        self.assertEqual(self.shares, {})
+
+    def test_user_roles_table_requires_read_permlevel(self):
+        self.levels["User", "read"] = {0}
         with self.assertRaises(NativeDenied):
             self.share()
         self.assertEqual(self.shares, {})
+
+    def test_missing_or_mislinked_table_never_mutates(self):
+        for doctype, name, write in (
+            ("User", "roles", self.share), ("User Group", "user_group_members", self.group),
+        ):
+            fields = self.field_defs[doctype]
+            original = fields[name]
+            for replacement in (None, self.field(name, original.fieldtype, "Wrong Child"),
+                                self.field(name, "Link", original.options)):
+                with self.subTest(doctype=doctype, replacement=replacement):
+                    if replacement is None:
+                        fields.pop(name)
+                    else:
+                        fields[name] = replacement
+                    with self.assertRaises(NativeDenied):
+                        write()
+            fields[name] = original
+        self.assertEqual(self.shares, {})
+        self.assertEqual(self.group_writes, [])
+
+    def test_group_requires_parent_and_child_create_authority(self):
+        for doctype in ("User Group", "User Group Member"):
+            with self.subTest(doctype=doctype):
+                self.denied = {(doctype, "create")}
+                with self.assertRaises(NativeDenied):
+                    self.group()
+        self.assertEqual(self.group_writes, [])
+
+    def test_group_requires_unmasked_table_and_member_link(self):
+        for doctype, field in (("User Group", "user_group_members"), ("User Group Member", "user")):
+            with self.subTest(doctype=doctype):
+                self.masked = {(doctype, field)}
+                with self.assertRaises(NativeDenied):
+                    self.group()
+        self.assertEqual(self.group_writes, [])
+
+    def test_mislinked_child_fields_never_mutate(self):
+        self.field_defs["Has Role"]["role"].options = "User"
+        with self.assertRaises(NativeDenied):
+            self.share()
+        self.field_defs["Has Role"]["role"].options = "Role"
+        self.field_defs["User Group Member"]["user"].options = "Role"
+        with self.assertRaises(NativeDenied):
+            self.group()
+        self.assertEqual(self.shares, {})
+        self.assertEqual(self.group_writes, [])
+
+    def test_group_higher_level_table_needs_write_permlevel_on_insert(self):
+        self.field_defs["User Group"]["user_group_members"].permlevel = 1
+        self.levels["User Group", "read"] = {0, 1}
+        self.levels["User Group", "create"] = {0, 1}
+        with self.assertRaises(NativeDenied):
+            self.group()
+        self.assertEqual(self.group_writes, [])
+        self.levels["User Group", "write"] = {0, 1}
+        self.assertEqual(self.group(), {"group": "Clinic Cashier", "members": sorted(self.members)})
 
     def test_clients_cannot_override_fixed_native_records(self):
         self.assertEqual(self.share(doctype="File"), (422, {"code": "VALIDATION"}))

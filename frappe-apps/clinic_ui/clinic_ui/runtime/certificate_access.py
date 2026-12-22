@@ -52,10 +52,24 @@ def _read(gateway, doctype, name):
     return doc
 
 
-def _child_authority(gateway, doctype, parenttype, field, permission):
+def _field_authority(gateway, doctype, field, permission, fieldtype, options, *, parenttype=None):
+    """Check table and child fields outside the scalar field projection."""
     f = gateway.frappe
-    if not gateway._staff_fields_authorized(
-        doctype, permission, (field,), user=f.session.user, parenttype=parenttype,
+    meta = f.get_meta(doctype)
+    definition = meta.get_field(field)
+    user = f.session.user
+    if (
+        definition is None or definition.fieldtype != fieldtype or definition.options != options
+        or type(definition.permlevel) is not int or definition.permlevel < 0
+        or (parenttype is not None and meta.istable != 1)
+        or not gateway._staff_fields_authorized(
+            doctype, permission, (field,), user=user, parenttype=parenttype,
+        )
+    ):
+        raise f.PermissionError
+    # Native insert strips higher-level values if their write level is missing.
+    if permission == "create" and definition.permlevel > 0 and (
+        definition.permlevel not in meta.get_permlevel_access("write", user=user, parenttype=parenttype)
     ):
         raise f.PermissionError
 
@@ -74,9 +88,10 @@ def _eligible_user(gateway, name, roles, *, doctor=False):
     f = gateway.frappe
     if name == "Administrator" or policy._is_denied_identity(name):
         raise f.ValidationError
-    fields = ("enabled", "user_type", "roles", _FOLLOW) if doctor else ("enabled", "user_type", "roles")
+    fields = ("enabled", "user_type", _FOLLOW) if doctor else ("enabled", "user_type")
     formats._require(gateway, "User", "read", fields)
-    _child_authority(gateway, "Has Role", "User", "role", "read")
+    _field_authority(gateway, "User", "roles", "read", "Table", "Has Role")
+    _field_authority(gateway, "Has Role", "role", "read", "Link", "Role", parenttype="User")
     user = _read(gateway, "User", name)
     if user is None or user.get("enabled") != 1 or user.get("user_type") != "System User":
         raise f.ValidationError
@@ -201,8 +216,8 @@ def create_cashier_group(gateway, members):
             "company": company, "site": gateway.site,
         }:
             raise f.ValidationError
-    formats._require(gateway, _GROUP_TYPE, "read", (_MEMBERS,))
-    _child_authority(gateway, _MEMBER_TYPE, _GROUP_TYPE, "user", "read")
+    _field_authority(gateway, _GROUP_TYPE, _MEMBERS, "read", "Table MultiSelect", _MEMBER_TYPE)
+    _field_authority(gateway, _MEMBER_TYPE, "user", "read", "Link", "User", parenttype=_GROUP_TYPE)
     existing = _read(gateway, _GROUP_TYPE, _GROUP)
     if existing is not None:
         if _roster(existing) != members:
@@ -210,8 +225,8 @@ def create_cashier_group(gateway, members):
         return {"group": _GROUP, "members": members}
     if f.get_meta(_GROUP_TYPE).autoname != "Prompt":
         raise UnverifiedAccess
-    formats._require(gateway, _GROUP_TYPE, "create", (_MEMBERS,))
-    _child_authority(gateway, _MEMBER_TYPE, _GROUP_TYPE, "user", "create")
+    _field_authority(gateway, _GROUP_TYPE, _MEMBERS, "create", "Table MultiSelect", _MEMBER_TYPE)
+    _field_authority(gateway, _MEMBER_TYPE, "user", "create", "Link", "User", parenttype=_GROUP_TYPE)
     doc = f.get_doc({
         "doctype": _GROUP_TYPE, "name": _GROUP, _MEMBERS: [{"user": member} for member in members],
     })
