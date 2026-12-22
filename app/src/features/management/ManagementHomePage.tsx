@@ -57,7 +57,11 @@ function NativeManagementHome() {
 
   return (
     <div data-surface="MGR-01" data-testid="management-page">
-      <PageHeader title={t("surface.MGR-01")} />
+      <PageHeader title={t("surface.MGR-01")} actions={authority && (
+        <Link className="pc-button pc-button--secondary" to={`${ROUTES.managementReports}?tab=payables`}>
+          {t("managerPayables.title")}
+        </Link>
+      )} />
       <div className="pc-page__body">
         <NativeManagerAppointments />
         {authority ? (

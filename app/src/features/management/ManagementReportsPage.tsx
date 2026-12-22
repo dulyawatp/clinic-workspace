@@ -46,6 +46,7 @@ import {
   NativeManagerAppointments,
   useNativeManagerAuthority,
 } from "./NativeManagerAppointments";
+import { NativeManagerPayables } from "./NativeManagerPayables";
 
 type Period = "today" | "week" | "month";
 const PERIOD_DAYS: Record<Period, number> = { today: 1, week: 7, month: 30 };
@@ -85,6 +86,7 @@ function NativeManagementReports() {
   const { t } = useTranslation();
   const [params] = useSearchParams();
   const authority = useNativeManagerAuthority();
+  const payables = params.get("tab") === "payables";
   const scope = authority && !params.has("anchor") ? JSON.stringify([authority, params.toString()]) : null;
   const [resolved, setResolved] = useState<{ scope: string; anchor: string } | null>(null);
   // Never retain a period after its filters or workspace have changed, even on a later return to that URL.
@@ -99,9 +101,16 @@ function NativeManagementReports() {
       <PageHeader
         breadcrumb={<Link to={home}>{t("surface.MGR-01")}</Link>}
         title={t("surface.MGR-02")}
+        actions={authority && (
+          <Link className="pc-button pc-button--secondary" to={payables ? ROUTES.managementReports : `${ROUTES.managementReports}?tab=payables`}>
+            {t(payables ? "managerAppointments.drilldown" : "managerPayables.title")}
+          </Link>
+        )}
       />
       <div className="pc-page__body">
-        <NativeManagerAppointments detail onResolvedAnchor={onResolvedAnchor} />
+        {payables
+          ? <NativeManagerPayables authority={authority} />
+          : <NativeManagerAppointments detail onResolvedAnchor={onResolvedAnchor} />}
       </div>
     </div>
   );
