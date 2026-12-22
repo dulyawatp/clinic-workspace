@@ -1,0 +1,5 @@
+# Clinic Financial Summary provisioning
+
+Neither supplemental role (`Clinic Finance Publisher`, `Clinic Finance Reader`) is assigned by this app. Do not grant them through generic Clinic UI. Provision only on an approved, validated single-company UAT site. Before granting either role, verify one exact applicable Company User Permission for the configured `clinic_ui_manager_finance_company` leaf. Verify native list and document access for that scope; revoke the role **before** removing or changing its Company User Permission. Do not grant share, write, delete, import, report, export, print, or email rights.
+
+The Clinic report requires an exact applicable Company scope. Generic native list/document access follows Frappe permission settings and can be unscoped if someone manually grants the supplemental role without a matching Company User Permission. The mandatory Company Link applies native User Permissions; do not treat a missing scope or a global strict setting as a native read fence.

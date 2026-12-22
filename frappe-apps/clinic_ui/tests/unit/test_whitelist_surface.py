@@ -33,6 +33,9 @@ EXPECTED_ENDPOINTS = {
     "clinic_ui.api.supplier_settlement.pay",
     "clinic_ui.api.supplier_settlement.payment_status",
     "clinic_ui.api.manager_appointments.report",
+    "clinic_ui.api.manager_finance.report",
+    "clinic_ui.api.manager_finance.preview",
+    "clinic_ui.api.manager_finance.publish",
     "clinic_ui.api.manager_payables.report",
     "clinic_ui.api.payment_evidence.attach",
     "clinic_ui.api.payment_settings.options",
@@ -203,6 +206,9 @@ EXPECTED_METHODS = {
     "clinic_ui.api.supplier_settlement.pay": ["POST"],
     "clinic_ui.api.supplier_settlement.payment_status": ["POST"],
     "clinic_ui.api.manager_appointments.report": ["GET"],
+    "clinic_ui.api.manager_finance.report": ["GET"],
+    "clinic_ui.api.manager_finance.preview": ["GET"],
+    "clinic_ui.api.manager_finance.publish": ["POST"],
     "clinic_ui.api.manager_payables.report": ["GET"],
     "clinic_ui.api.payment_evidence.attach": ["POST"],
     "clinic_ui.api.payment_settings.options": ["POST"],
@@ -473,6 +479,7 @@ class WhitelistSurfaceTests(unittest.TestCase):
         payment_settings_adapter = PACKAGE_ROOT / "runtime" / "payment_settings.py"
         visit_issue_adapter = PACKAGE_ROOT / "runtime" / "cashier_visit_issue.py"
         delivery_adapter = PACKAGE_ROOT / "runtime" / "dispensing_delivery.py"
+        finance_adapter = PACKAGE_ROOT / "runtime" / "finance_publication.py"
         for path in sorted(PACKAGE_ROOT.rglob("*.py")):
             tree = _tree_without_docstrings(path)
             for node in ast.walk(tree):
@@ -486,6 +493,8 @@ class WhitelistSurfaceTests(unittest.TestCase):
                 func = node.func
                 if isinstance(func, ast.Attribute):
                     if func.attr in ("insert", "save", "submit", "cancel"):
+                        if path == finance_adapter and ast.unparse(node) == "doc.insert(set_name=name)":
+                            continue
                         if (path == delivery_adapter and ast.unparse(func) in ("note.insert", "inserted.submit")
                                 and not node.args and not node.keywords):
                             continue
