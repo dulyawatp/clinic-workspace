@@ -4,15 +4,18 @@ import { ROUTES } from "../../app/routes";
 import { useSession } from "../../app/SessionProvider";
 import { Badge, Button, Card, DataTable, PageHeader } from "../../design/components";
 import { useLocale } from "../../i18n/LocaleProvider";
+import { captureClinicRequestContext } from "../../transport/native/frappe";
 import {
   canReviewPrivateBillingEstimate,
   HandoffDenied,
   hasPrivateBillingMedication,
+  issuePrivateBillingInvoice,
   listPrivateBillingHandoffs,
   previewPrivateBillingInvoice,
   type PrivateBillingQueue,
   type PrivateBillingSnapshot,
   readPrivateBillingHandoff,
+  readPrivateBillingInvoiceIssueStatus,
   reviewPrivateBillingEstimate,
 } from "../../transport/native/private-billing-handoff";
 import "./cashier-private-billing-handoff.css";
@@ -23,6 +26,8 @@ export function CashierPrivateBillingHandoff() {
   const { locale } = useLocale();
   const th = locale === "th";
   const { status, session, authGeneration } = useSession();
+  const [issueAttempts, setIssueAttempts] = useState<ReadonlySet<string>>(() => new Set());
+  const attemptKey = (number: string) => JSON.stringify([session?.user.id, number]);
   const canRead = status === "authenticated" && session?.mode === "live" &&
     session.user.roles.length === 1 && session.user.roles[0] === "CAS";
   return (
@@ -32,7 +37,11 @@ export function CashierPrivateBillingHandoff() {
         breadcrumb={<Link to={ROUTES.invoices}>{th ? "กลับไปยังใบแจ้งหนี้" : "Back to invoices"}</Link>}
       />
       <div className="pc-page__body">
-        {canRead ? <HandoffQueue key={authGeneration} /> : (
+        {canRead ? <HandoffQueue
+          key={authGeneration}
+          issueAttempted={(number) => issueAttempts.has(attemptKey(number))}
+          markIssueAttempt={(number) => setIssueAttempts((previous) => new Set([...previous, attemptKey(number)]))}
+        /> : (
           <Card>
             <p role="status" className="pc-note">
               {status === "loading" ? (th ? "กำลังตรวจสอบสิทธิ์…" : "Checking access…")
@@ -50,6 +59,7 @@ type QueueState = "idle" | "loading" | "denied" | "error" | PrivateBillingQueue;
 type LookupState = "loading" | "missing" | "unavailable" | PrivateBillingSnapshot;
 type ReadyEstimate = Extract<Awaited<ReturnType<typeof reviewPrivateBillingEstimate>>, { state: "ready" }>;
 type ReadyPreview = Extract<Awaited<ReturnType<typeof previewPrivateBillingInvoice>>, { state: "ready" }>;
+type IssueState = "review" | "issuing" | "checking" | "unconfirmed" | Awaited<ReturnType<typeof issuePrivateBillingInvoice>> | null;
 type SnapshotLine = PrivateBillingSnapshot["rows"][number];
 
 function billingKind(kind: SnapshotLine["kind"], th: boolean) {
@@ -69,29 +79,44 @@ function billingQuantity(row: SnapshotLine, format: Intl.NumberFormat, unknown: 
     ? String(row.quantity) : formatted;
 }
 
-function HandoffQueue() {
+function HandoffQueue({ issueAttempted, markIssueAttempt }: {
+  issueAttempted: (number: string) => boolean;
+  markIssueAttempt: (number: string) => void;
+}) {
   const { locale } = useLocale();
   const th = locale === "th";
   const [queue, setQueue] = useState<QueueState>("idle");
   const [selected, setSelected] = useState<{ number: string; state: LookupState } | null>(null);
   const [estimate, setEstimate] = useState<"loading" | "unavailable" | ReadyEstimate | null>(null);
   const [preview, setPreview] = useState<"loading" | "unavailable" | ReadyPreview | null>(null);
+  const [issue, setIssue] = useState<IssueState>(null);
   const queueRequest = useRef<AbortController | null>(null);
   const detailRequest = useRef<AbortController | null>(null);
   const estimateRequest = useRef<AbortController | null>(null);
   const previewRequest = useRef<AbortController | null>(null);
+  const previewContextIsCurrent = useRef<(() => boolean) | null>(null);
+  const issueRequest = useRef<AbortController | null>(null);
   const detailHeading = useRef<HTMLHeadingElement>(null);
+  const issueReviewHeading = useRef<HTMLHeadingElement>(null);
+  const issueTrigger = useRef<HTMLDivElement>(null);
+  const issueStatus = useRef<HTMLDivElement>(null);
   const detailId = useId();
+  const issueReviewId = useId();
   useEffect(() => () => {
     queueRequest.current?.abort();
     detailRequest.current?.abort();
     estimateRequest.current?.abort();
     previewRequest.current?.abort();
+    issueRequest.current?.abort();
   }, []);
   const selectedNumber = selected?.number;
   useEffect(() => {
     if (selectedNumber) detailHeading.current?.focus();
   }, [selectedNumber]);
+  useEffect(() => {
+    if (issue === "review") issueReviewHeading.current?.focus();
+    if (issue === "issuing") issueStatus.current?.focus();
+  }, [issue]);
 
   const queueNotice = {
     idle: "",
@@ -110,6 +135,8 @@ function HandoffQueue() {
   const hasMedication = snapshot !== null && hasPrivateBillingMedication(snapshot);
   const canReviewPricing = snapshot !== null && canReviewPrivateBillingEstimate(snapshot);
   const readyEstimate = canReviewPricing && typeof estimate === "object" ? estimate : null;
+  const readyPreview = canReviewPricing && typeof preview === "object" ? preview : null;
+  const attempted = snapshot !== null && issueAttempted(snapshot.appointment_number);
 
   function clearPricing() {
     estimateRequest.current?.abort();
@@ -117,7 +144,11 @@ function HandoffQueue() {
     setEstimate(null);
     previewRequest.current?.abort();
     previewRequest.current = null;
+    previewContextIsCurrent.current = null;
     setPreview(null);
+    issueRequest.current?.abort();
+    issueRequest.current = null;
+    setIssue(null);
   }
 
   async function loadQueue() {
@@ -186,9 +217,11 @@ function HandoffQueue() {
   }
 
   async function showPreview() {
-    if (previewRequest.current || !snapshot || !canReviewPricing) return;
+    if (previewRequest.current || issueRequest.current || attempted || !snapshot || !canReviewPricing) return;
+    setIssue(null);
     const request = new AbortController();
     previewRequest.current = request;
+    previewContextIsCurrent.current = captureClinicRequestContext();
     setPreview("loading");
     try {
       const result = await previewPrivateBillingInvoice(snapshot, request.signal);
@@ -205,6 +238,36 @@ function HandoffQueue() {
       }
     } finally {
       if (previewRequest.current === request) previewRequest.current = null;
+    }
+  }
+
+  async function confirmIssue() {
+    const contextIsCurrent = previewContextIsCurrent.current;
+    if (issue !== "review" || !readyPreview?.issue_review || previewRequest.current ||
+      !contextIsCurrent?.() || issueRequest.current || attempted) return;
+    const request = new AbortController();
+    issueRequest.current = request;
+    const stillCurrent = () => !request.signal.aborted && contextIsCurrent();
+    markIssueAttempt(readyPreview.appointment_number);
+    estimateRequest.current?.abort();
+    setEstimate(null);
+    setPreview(null);
+    setIssue("issuing");
+    try {
+      let result;
+      try {
+        result = await issuePrivateBillingInvoice(readyPreview, request.signal);
+      } catch (error) {
+        if (!stillCurrent()) return;
+        if (error instanceof HandoffDenied) throw error;
+        setIssue("checking");
+        result = await readPrivateBillingInvoiceIssueStatus(readyPreview, request.signal);
+      }
+      if (stillCurrent()) setIssue(result);
+    } catch {
+      if (stillCurrent()) setIssue("unconfirmed");
+    } finally {
+      if (issueRequest.current === request) issueRequest.current = null;
     }
   }
 
@@ -291,7 +354,7 @@ function HandoffQueue() {
               )}
             </div>
             {typeof selected.state !== "string" && <>
-              {canReviewPricing && <div className="cashier-handoff-estimate-action">
+              {canReviewPricing && !attempted && <div className="cashier-handoff-estimate-action">
                 <Button aria-disabled={estimate === "loading" ? true : undefined} onClick={() => void reviewEstimate()}>
                   {th ? "ตรวจราคาประเมิน" : "Review estimate"}
                 </Button>
@@ -309,7 +372,63 @@ function HandoffQueue() {
                 </p>
               </div>}
               <Snapshot result={selected.state} estimate={readyEstimate} />
-              {canReviewPricing && preview && typeof preview === "object" && <InvoicePreview result={preview} />}
+              {readyPreview && <InvoicePreview result={readyPreview} />}
+              {readyPreview?.issue_review && !attempted && <>
+                <div ref={issueTrigger}>
+                  <Button aria-expanded={issue === "review"}
+                    aria-controls={issue === "review" ? issueReviewId : undefined}
+                    onClick={() => setIssue(issue === "review" ? null : "review")}>
+                    {th ? "ทบทวนก่อนออกใบแจ้งหนี้" : "Review and issue invoice"}
+                  </Button>
+                </div>
+                {issue === "review" && (
+                  <section className="pc-banner" id={issueReviewId} aria-labelledby={`${issueReviewId}-heading`}>
+                    <div className="pc-banner__body pc-stack">
+                      <h4 className="pc-banner__title" id={`${issueReviewId}-heading`} ref={issueReviewHeading} tabIndex={-1}>
+                        {th ? "ตรวจสอบก่อนออกใบแจ้งหนี้" : "Review invoice before issuing"}
+                      </h4>
+                      <div>
+                        <span className="cashier-handoff-appointment">
+                          {th ? "เลขที่นัด:" : "Appointment:"}{" "}<bdi>{readyPreview.appointment_number}</bdi>
+                        </span>
+                        <br />
+                        {th ? "ยอดรวม:" : "Total:"}{" "}<strong><bdi>{readyPreview.grand_total}</bdi>{" "}{th ? "บาท" : readyPreview.currency}</strong>
+                      </div>
+                      <div>{th
+                        ? "การยืนยันจะออกใบแจ้งหนี้สำหรับนัดนี้ แต่จะไม่รับชำระเงิน"
+                        : "Confirming issues an invoice for this appointment but does not take payment."}</div>
+                      <div className="cashier-handoff-estimate-action">
+                        <Button variant="primary" onClick={() => void confirmIssue()}>
+                          {th ? "ยืนยันออกใบแจ้งหนี้" : "Confirm and issue invoice"}
+                        </Button>
+                        <Button onClick={() => { setIssue(null); issueTrigger.current?.querySelector("button")?.focus(); }}>
+                          {th ? "ยกเลิก" : "Cancel"}
+                        </Button>
+                      </div>
+                    </div>
+                  </section>
+                )}
+              </>}
+              {attempted && (
+                <div ref={issueStatus} tabIndex={-1} role="status"
+                  className={issue === "issuing" || issue === "checking" || (issue && typeof issue === "object")
+                    ? "pc-banner" : "pc-banner pc-banner--warn"}>
+                  <div className="pc-banner__body">
+                    {issue === "issuing" ? (th ? "กำลังออกใบแจ้งหนี้…" : "Issuing invoice…")
+                      : issue === "checking" ? (th ? "กำลังตรวจสอบว่าออกใบแจ้งหนี้แล้วหรือไม่…" : "Checking whether the invoice was issued…")
+                      : issue && typeof issue === "object" ? <>
+                        <div className="pc-banner__title">{th ? "ออกใบแจ้งหนี้แล้ว" : "Invoice issued"}</div>
+                        <div className="cashier-handoff-appointment">
+                          {th ? "เลขที่ใบแจ้งหนี้:" : "Invoice number:"}{" "}<bdi className="ops-mono">{issue.invoice}</bdi>
+                        </div>
+                        <div>{th ? "ยอดรวม:" : "Total:"}{" "}<bdi>{issue.grand_total}</bdi>{" "}{th ? "บาท" : issue.currency}</div>
+                        <div>{th ? "ยังไม่ได้รับชำระเงิน" : "No payment was taken."}</div>
+                      </> : (th
+                        ? "ไม่สามารถยืนยันผลการออกใบแจ้งหนี้จากหน้านี้ได้ โปรดตรวจสอบรายการใบแจ้งหนี้และอย่าออกซ้ำ"
+                        : "This screen cannot confirm the issue result. Check the invoice list and do not issue again.")}
+                  </div>
+                </div>
+              )}
             </>}
           </section>
         )}

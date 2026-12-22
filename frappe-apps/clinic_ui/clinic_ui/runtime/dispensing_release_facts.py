@@ -18,6 +18,8 @@ _REQUEST_FIELDS = (
 _TIME = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}[ T][0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?")
 _DIFF_FIELDS = {"changed", "added", "removed", "row_changed"}
 _PROVENANCE_FIELDS = {"data_import", "updater_reference", "impersonated_by", "audit_user"}
+# Exact en/th Version labels in the pinned "Medication Request" translation context.
+_BILLING_TRANSITIONS = (("Pending", "Invoiced"), ("รอดำเนินการ", "Invoiced"))
 
 
 def _text(value):
@@ -62,12 +64,20 @@ def _share_rows(shares, owner, name):
 def release_marker(request, shares, prior_version):
     """Fingerprint exact native facts with the pre-save request timestamp."""
     try:
+        if type(request.qty_invoiced) not in (float, int) or request.qty_invoiced != 0:
+            raise ValueError(_INVALID)
+        return _prebilling_marker(request, shares, prior_version)
+    except AttributeError:
+        raise ValueError(_INVALID) from None
+
+
+def _prebilling_marker(request, shares, prior_version):
+    try:
         request_fields = {field: getattr(request, field) for field in _REQUEST_FIELDS}
         if (
             request.doctype != _DOCTYPE or request.status != _ACTIVE
             or not isinstance(request.docstatus, int) or isinstance(request.docstatus, bool)
             or request.docstatus != 1
-            or type(request.qty_invoiced) not in (float, int) or request.qty_invoiced != 0
             or type(request.quantity) is not int or request.quantity <= 0
             or not all(map(_text, request_fields.values()))
             or (request.comment is not None and not isinstance(request.comment, str))
@@ -156,6 +166,13 @@ def _touches_release_field(diff):
     return any(change[0] == _FIELD for key in _DIFF_FIELDS for change in diff[key])
 
 
+def _marker_only(diff, marker):
+    return (
+        diff["changed"] in ([[_FIELD, None, marker]], [[_FIELD, "", marker]])
+        and not any(diff[key] for key in ("added", "removed", "row_changed"))
+    )
+
+
 def require_blank_release_history(versions):
     """Reject conflicting marker evidence within the native Version window."""
     if any(_touches_release_field(diff) for _, _, diff in _version_diffs(versions)):
@@ -179,16 +196,59 @@ def verify_release_marker(request, shares, versions):
             raise ValueError(_INVALID)
 
         for index, (owner, creation, diff) in enumerate(_version_diffs(versions)):
-            changed = diff["changed"]
             if index == 0:
-                if (
-                    owner != request.owner or creation < modified
-                    or changed not in ([[_FIELD, None, marker]], [[_FIELD, "", marker]])
-                    or any(diff[key] for key in ("added", "removed", "row_changed"))
-                ):
+                if owner != request.owner or creation < modified or not _marker_only(diff, marker):
                     raise ValueError(_INVALID)
             elif _touches_release_field(diff):
                 raise ValueError(_INVALID)
+    except (AttributeError, TypeError, ValueError, RecursionError):
+        raise ValueError(_INVALID) from None
+    return True
+
+
+def _billing_only(diff, quantity):
+    if len(diff["changed"]) != 2 or any(diff[key] for key in ("added", "removed", "row_changed")):
+        return False
+    changes = {field: (old, new) for field, old, new in diff["changed"]}
+    if changes.keys() != {"billing_status", "qty_invoiced"} or changes["billing_status"] not in _BILLING_TRANSITIONS:
+        return False
+    old, new = changes["qty_invoiced"]
+    if type(old) not in (int, float) or old != 0 or not isinstance(new, str):
+        return False
+    # Frappe v16 leaves falsy zero numeric, but formats a nonzero whole Float
+    # without decimal digits, using the active number format's grouping.
+    digits = str(quantity)
+    grouped = format(quantity, ",")
+    indian_grouped = re.sub(r"(?<=[0-9])(?=(?:[0-9]{2})*[0-9]{3}$)", ",", digits)
+    return new in {digits, indian_grouped, *(grouped.replace(",", sep) for sep in (",", ".", " ", "'", ", "))}
+
+
+def verify_billed_release_marker(request, shares, versions, *, invoice_actor):
+    """Require owner authorization followed only by the supplied actor's full billing update."""
+    try:
+        marker = request.custom_dispensing_release
+        if (
+            not _text(invoice_actor) or request.modified_by != invoice_actor
+            or request.billing_status != "Invoiced"
+            or type(request.qty_invoiced) not in (float, int) or request.qty_invoiced != request.quantity
+            or not _text(marker) or len(marker) > 140 or not marker.startswith("v1:")
+        ):
+            raise ValueError(_INVALID)
+        prior, _digest = marker[3:].rsplit(":", 1)
+        if marker != _prebilling_marker(request, shares, prior):
+            raise ValueError(_INVALID)
+        modified = _timestamp(request.modified)
+        history = list(_version_diffs(versions))
+        if len(history) < 2:
+            raise ValueError(_INVALID)
+        (billing_actor, billing_at, billing), (release_actor, release_at, release) = history[:2]
+        if (
+            not _timestamp(prior) < release_at < modified <= billing_at
+            or billing_actor != invoice_actor or not _billing_only(billing, request.quantity)
+            or release_actor != request.owner or not _marker_only(release, marker)
+            or any(at >= release_at or _touches_release_field(diff) for _, at, diff in history[2:])
+        ):
+            raise ValueError(_INVALID)
     except (AttributeError, TypeError, ValueError, RecursionError):
         raise ValueError(_INVALID) from None
     return True

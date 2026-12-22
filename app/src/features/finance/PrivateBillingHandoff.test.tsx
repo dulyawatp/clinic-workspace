@@ -17,12 +17,19 @@ const read = "/api/method/clinic_ui.api.cashier_billing_handoff.read";
 const queue = "/api/method/clinic_ui.api.cashier_billing_handoff.queue";
 const estimate = "/api/method/clinic_ui.api.cashier_billing_handoff.estimate";
 const preview = "/api/method/clinic_ui.api.cashier_billing_handoff.preview";
+const issue = "/api/method/clinic_ui.api.cashier_billing_handoff.issue";
+const issueStatus = "/api/method/clinic_ui.api.cashier_billing_handoff.issue_status";
 const publish = "/api/method/clinic_ui.api.cashier_billing_handoff.publish";
 const invoices = "/api/resource/Sales%20Invoice";
 const number = "APT-011";
 const focused = `${ROUTES.invoices}?view=billing-handoff`;
 const openQueue = "Load billing handoffs";
 const second = "APT-012";
+const issueReview = "a7".repeat(32);
+const issued = {
+  state: "issued", appointment_number: number, invoice: "SINV-011",
+  currency: "THB", grand_total: "139.10",
+};
 function snapshot(appointment_number = number, service_display = "Complete Blood Count") {
   return {
     state: "ready", appointment_number,
@@ -586,6 +593,7 @@ it("shows a separate native invoice preview only on explicit action without issu
   expect(within(result).getByText(/No invoice was issued.*not an amount due.*no payment was taken/i)).toBeVisible();
   expect(within(result).getByText("Invoice preview total")).toBeVisible();
   expect(within(result).getByText("139.10")).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Review and issue invoice" })).not.toBeInTheDocument();
   const lines = within(result).getByRole("table", { name: "Invoice preview lines" });
   expect(within(lines).getAllByRole("cell").map((cell) => cell.textContent)).toEqual([
     "Lab", "Complete Blood Count", "1", "130.00", "130.00",
@@ -595,6 +603,228 @@ it("shows a separate native invoice preview only on explicit action without issu
   expect(fetch.mock.calls.map(([url, init]) => [url, init?.method ?? "GET"])).toEqual([
     [NATIVE_BOOTSTRAP, "GET"], [queue, "POST"], [read, "POST"], [estimate, "POST"], [preview, "POST"],
   ]);
+});
+
+it("issues once only after explicit review and confirmation, and shows the returned invoice without taking payment", async () => {
+  const fetch = vi.spyOn(globalThis, "fetch");
+  const requests: unknown[] = [];
+  let release!: () => void;
+  const waiting = new Promise<void>((resolve) => { release = resolve; });
+  server.use(
+    http.post(read, () => HttpResponse.json({ message: snapshot() })),
+    http.post(preview, () => HttpResponse.json({ message: { ...previewSnapshot(), issue_review: issueReview } })),
+    http.post(issue, async ({ request }) => {
+      requests.push([await request.json(), request.headers.get("X-Clinic-Workspace"),
+        request.headers.get("X-Clinic-Session-Epoch"), request.headers.get("X-Frappe-CSRF-Token")]);
+      await waiting;
+      return HttpResponse.json({ message: issued });
+    }),
+  );
+  cashier();
+  const user = userEvent.setup();
+  await user.click(await screen.findByRole("button", { name: openQueue }));
+  await user.click(await screen.findByRole("button", { name: `Open handoff for ${number}` }));
+  await user.click(await screen.findByRole("button", { name: "Preview invoice" }));
+  try {
+    await user.click(await screen.findByRole("button", { name: "Review and issue invoice" }));
+    const review = screen.getByRole("region", { name: "Review invoice before issuing" });
+    expect(review).toHaveTextContent(/APT-011.*139.10 THB.*does not take payment/);
+    await user.click(within(review).getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByRole("button", { name: "Confirm and issue invoice" })).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Review and issue invoice" }));
+    expect(fetch.mock.calls.map(([url]) => url)).toEqual([NATIVE_BOOTSTRAP, queue, read, preview]);
+    await user.dblClick(screen.getByRole("button", { name: "Confirm and issue invoice" }));
+    await waitFor(() => expect(requests).toEqual([[{ appointment_number: number, issue_review: issueReview },
+      "CAS", "native-epoch", "native-csrf"]]));
+    expect(screen.queryByText(issued.invoice)).not.toBeInTheDocument();
+  } finally {
+    await act(async () => release());
+  }
+  expect(await screen.findByText(issued.invoice)).toBeVisible();
+  expect(screen.getByText("No payment was taken.")).toBeVisible();
+  expect(screen.queryByText("Unsaved invoice preview")).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Review and issue invoice" })).not.toBeInTheDocument();
+  expect(fetch.mock.calls.map(([url]) => url)).toEqual([NATIVE_BOOTSTRAP, queue, read, preview, issue]);
+});
+
+it("reads issue status once with the exact confirmed body after an ambiguous issue", async () => {
+  const fetch = vi.spyOn(globalThis, "fetch");
+  const requests: unknown[] = [];
+  server.use(
+    http.post(read, () => HttpResponse.json({ message: snapshot() })),
+    http.post(preview, () => HttpResponse.json({ message: { ...previewSnapshot(), issue_review: issueReview } })),
+    http.post(issue, async ({ request }) => {
+      requests.push(await request.json());
+      return HttpResponse.json({ message: { code: "WRITE_UNCERTAIN" } }, { status: 409 });
+    }),
+    http.post(issueStatus, async ({ request }) => {
+      requests.push([await request.json(), request.headers.get("X-Clinic-Workspace"),
+        request.headers.get("X-Clinic-Session-Epoch"), request.headers.get("X-Frappe-CSRF-Token")]);
+      return HttpResponse.json({ message: issued });
+    }),
+  );
+  cashier();
+  const user = userEvent.setup();
+  await user.click(await screen.findByRole("button", { name: openQueue }));
+  await user.click(await screen.findByRole("button", { name: `Open handoff for ${number}` }));
+  await user.click(await screen.findByRole("button", { name: "Preview invoice" }));
+  await user.click(await screen.findByRole("button", { name: "Review and issue invoice" }));
+  await user.click(screen.getByRole("button", { name: "Confirm and issue invoice" }));
+  expect(await screen.findByText(issued.invoice)).toBeVisible();
+  expect(screen.getByText("No payment was taken.")).toBeVisible();
+  const body = { appointment_number: number, issue_review: issueReview };
+  expect(requests).toEqual([body, [body, "CAS", "native-epoch", "native-csrf"]]);
+  expect(fetch.mock.calls.map(([url, init]) => [url, init?.method ?? "GET"])).toEqual([
+    [NATIVE_BOOTSTRAP, "GET"], [queue, "POST"], [read, "POST"], [preview, "POST"],
+    [issue, "POST"], [issueStatus, "POST"],
+  ]);
+});
+
+it.each([
+  { reason: "lost response", reply: () => HttpResponse.error() },
+  { reason: "service unavailable", reply: () => HttpResponse.json({ message: issued }, { status: 503 }) },
+  { reason: "wrong appointment", reply: () => HttpResponse.json({ message: { ...issued, appointment_number: second } }) },
+  { reason: "wrong total", reply: () => HttpResponse.json({ message: { ...issued, grand_total: "139.11" } }) },
+  { reason: "wrong currency", reply: () => HttpResponse.json({ message: { ...issued, currency: "USD" } }) },
+  { reason: "wrong state", reply: () => HttpResponse.json({ message: { ...issued, state: "ready" } }) },
+  { reason: "blank invoice", reply: () => HttpResponse.json({ message: { ...issued, invoice: "  " } }) },
+  { reason: "padded invoice", reply: () => HttpResponse.json({ message: { ...issued, invoice: " SINV-011 " } }) },
+  { reason: "extra message field", reply: () => HttpResponse.json({ message: { ...issued, extra: "unexpected" } }) },
+  { reason: "unavailable status", reply: () => HttpResponse.json({ message: { state: "unavailable" } }) },
+])("does not show or retry an unconfirmed issue when status is also invalid ($reason)", async ({ reply }) => {
+  const fetch = vi.spyOn(globalThis, "fetch");
+  server.use(
+    http.post(read, () => HttpResponse.json({ message: snapshot() })),
+    http.post(preview, () => HttpResponse.json({ message: { ...previewSnapshot(), issue_review: issueReview } })),
+    http.post(issue, reply),
+    http.post(issueStatus, reply),
+  );
+  cashier();
+  const user = userEvent.setup();
+  await user.click(await screen.findByRole("button", { name: openQueue }));
+  await user.click(await screen.findByRole("button", { name: `Open handoff for ${number}` }));
+  await user.click(await screen.findByRole("button", { name: "Preview invoice" }));
+  await user.click(await screen.findByRole("button", { name: "Review and issue invoice" }));
+  await user.click(screen.getByRole("button", { name: "Confirm and issue invoice" }));
+  const notice = /Cannot confirm the issue result.*do not issue again/i;
+  expect(await screen.findByText(notice)).toBeVisible();
+  expect(screen.queryByText(issued.invoice)).not.toBeInTheDocument();
+  await user.click(screen.getByRole("button", { name: `Open handoff for ${number}` }));
+  expect(await screen.findByText(notice)).toBeVisible();
+  expect(screen.queryByRole("button", { name: /Preview invoice|Confirm and issue invoice|Review and issue invoice/ })).not.toBeInTheDocument();
+  expect(fetch.mock.calls.map(([url]) => url)).toEqual([NATIVE_BOOTSTRAP, queue, read, preview, issue, issueStatus, read]);
+});
+
+it.each(["A".repeat(64), `${issueReview}\n`, "a7"])("does not allow issuing with a malformed review reference", async (issue_review) => {
+  server.use(
+    http.post(read, () => HttpResponse.json({ message: snapshot() })),
+    http.post(preview, () => HttpResponse.json({ message: { ...previewSnapshot(), issue_review } })),
+  );
+  cashier();
+  const user = userEvent.setup();
+  await user.click(await screen.findByRole("button", { name: openQueue }));
+  await user.click(await screen.findByRole("button", { name: `Open handoff for ${number}` }));
+  await user.click(await screen.findByRole("button", { name: "Preview invoice" }));
+  expect(await screen.findByText("Invoice preview unavailable.")).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Review and issue invoice" })).not.toBeInTheDocument();
+});
+
+it("reviews and confirms a mixed visit in Thai using the preview total", async () => {
+  localStorage.setItem(LOCALE_KEY, "th");
+  server.use(
+    http.post(read, () => HttpResponse.json({ message: mixedSnapshot() })),
+    http.post(preview, () => HttpResponse.json({ message: { ...previewMixedSnapshot(), issue_review: issueReview } })),
+    http.post(issue, () => HttpResponse.json({ message: { ...issued, grand_total: "773.00" } })),
+  );
+  cashier();
+  const user = userEvent.setup();
+  await user.click(await screen.findByRole("button", { name: "โหลดรายการส่งต่อค่าบริการ" }));
+  await user.click(await screen.findByRole("button", { name: `เปิดข้อมูลนัด ${number}` }));
+  await user.click(await screen.findByRole("button", { name: "ดูตัวอย่างใบแจ้งหนี้" }));
+  await user.click(await screen.findByRole("button", { name: "ทบทวนก่อนออกใบแจ้งหนี้" }));
+  const review = screen.getByRole("region", { name: "ตรวจสอบก่อนออกใบแจ้งหนี้" });
+  expect(within(review).getByRole("heading")).toHaveFocus();
+  expect(review).toHaveTextContent(/APT-011.*773.00 บาท.*จะไม่รับชำระเงิน/);
+  await user.click(within(review).getByRole("button", { name: "ยืนยันออกใบแจ้งหนี้" }));
+  expect(await screen.findByText(issued.invoice)).toBeVisible();
+});
+
+it.each(["appointment", "session"].flatMap((scope) =>
+  ["late issue success", "late issue failure", "late status success"].map((phase) => ({ scope, phase })),
+))("ignores $phase after changing $scope", async ({ scope, phase }) => {
+  const fetch = vi.spyOn(globalThis, "fetch");
+  const failure = () => HttpResponse.json({ message: { code: "WRITE_UNCERTAIN" } }, { status: 409 });
+  let requestPending = false;
+  let release!: () => void;
+  const waiting = new Promise<void>((resolve) => { release = resolve; });
+  server.use(
+    http.post(read, async ({ request }) => {
+      const body = await request.json() as { appointment_number: string };
+      return HttpResponse.json({ message: snapshot(body.appointment_number) });
+    }),
+    http.post(preview, () => HttpResponse.json({ message: { ...previewSnapshot(), issue_review: issueReview } })),
+    http.post(issue, async () => {
+      if (phase === "late status success") return failure();
+      requestPending = true;
+      await waiting;
+      return phase === "late issue failure" ? failure() : HttpResponse.json({ message: issued });
+    }),
+    http.post(issueStatus, async () => {
+      requestPending = true;
+      await waiting;
+      return HttpResponse.json({ message: issued });
+    }),
+  );
+  cashier(focused, true);
+  const user = userEvent.setup();
+  await user.click(await screen.findByRole("button", { name: openQueue }));
+  await user.click(await screen.findByRole("button", { name: `Open handoff for ${number}` }));
+  await user.click(await screen.findByRole("button", { name: "Preview invoice" }));
+  await user.click(await screen.findByRole("button", { name: "Review and issue invoice" }));
+  try {
+    await user.click(screen.getByRole("button", { name: "Confirm and issue invoice" }));
+    await waitFor(() => expect(requestPending).toBe(true));
+    if (phase === "late status success") expect(screen.getByText("Checking whether the invoice was issued…")).toBeVisible();
+    if (scope === "session") {
+      server.use(http.get(NATIVE_BOOTSTRAP, () => HttpResponse.json({ message: {
+        mode: "live", sessionEpoch: "replacement-epoch",
+        user: { id: "native|cas", displayName: "Cashier", roles: ["CAS"] },
+        capabilities: {}, csrfToken: "next-csrf",
+      } })));
+      await user.click(screen.getByRole("button", { name: "Refresh session" }));
+      await waitFor(() => expect(screen.queryByRole("button", { name: `Open handoff for ${number}` })).not.toBeInTheDocument());
+      await user.click(await screen.findByRole("button", { name: openQueue }));
+    } else {
+      await user.click(screen.getByRole("button", { name: `Open handoff for ${second}` }));
+      expect(await screen.findByText("Complete Blood Count")).toBeVisible();
+    }
+  } finally {
+    await act(async () => release());
+  }
+  expect(screen.queryByText(issued.invoice)).not.toBeInTheDocument();
+  expect(fetch.mock.calls.filter(([url]) => url === issue)).toHaveLength(1);
+  expect(fetch.mock.calls.filter(([url]) => url === issueStatus)).toHaveLength(phase === "late status success" ? 1 : 0);
+  await user.click(await screen.findByRole("button", { name: `Open handoff for ${number}` }));
+  expect(await screen.findByText(/do not issue again/i)).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Preview invoice" })).not.toBeInTheDocument();
+});
+
+it("does not request status after a denied issue", async () => {
+  const fetch = vi.spyOn(globalThis, "fetch");
+  server.use(
+    http.post(read, () => HttpResponse.json({ message: snapshot() })),
+    http.post(preview, () => HttpResponse.json({ message: { ...previewSnapshot(), issue_review: issueReview } })),
+    http.post(issue, () => new HttpResponse(null, { status: 401 })),
+  );
+  cashier();
+  const user = userEvent.setup();
+  await user.click(await screen.findByRole("button", { name: openQueue }));
+  await user.click(await screen.findByRole("button", { name: `Open handoff for ${number}` }));
+  await user.click(await screen.findByRole("button", { name: "Preview invoice" }));
+  await user.click(await screen.findByRole("button", { name: "Review and issue invoice" }));
+  await user.click(screen.getByRole("button", { name: "Confirm and issue invoice" }));
+  expect(await screen.findByText(/cannot confirm the issue result/i)).toBeVisible();
+  expect(fetch.mock.calls.map(([url]) => url)).toEqual([NATIVE_BOOTSTRAP, queue, read, preview, issue]);
 });
 
 it("labels the native draft and its total in Thai without replacing the handoff status", async () => {

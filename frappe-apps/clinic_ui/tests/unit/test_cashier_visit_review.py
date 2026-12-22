@@ -1,0 +1,250 @@
+from dataclasses import replace
+from datetime import date
+from types import SimpleNamespace as NS
+from unittest import TestCase
+from unittest.mock import Mock
+
+from .test_cashier_billing_handoff import inputs, produce, source_row
+from .test_cashier_invoice_review_rows import InvoiceMappingFixture
+
+
+def _handoff(*, shared=True, **overrides):
+    source, producer, recipient = inputs()
+    source.update(overrides)
+    source["sources"] = [
+        source_row(source_ref="APT", kind="consultation", item_ref="VISIT"),
+        source_row(source_ref="SR", item_ref="LAB"),
+    ]
+    source["catalogue"].update(site=source["site"], company=source["company"], entries=[
+        {"item_ref": code, "service_display": label, "source": "authorized_billing_catalogue"}
+        for code, label in (("VISIT", "Visit"), ("LAB", "Lab"))
+    ])
+    for row in source["sources"]:
+        row["appointment_number"] = source["appointment_number"]
+    producer.update(site=source["site"], company=source["company"],
+                    assigned_appointment_number=source["appointment_number"])
+    recipient.update(site=source["site"], company=source["company"])
+    if shared:
+        recipient.update(user=source["company"], role_code="CAS_SHARED")
+    return produce(source, producer, recipient)
+
+
+class CashierVisitReviewTests(InvoiceMappingFixture, TestCase):
+    def setUp(self):
+        from clinic_ui.runtime import cashier_visit_review
+
+        super().setUp()
+        self.review = cashier_visit_review
+        self.actor = "cashier@example.test"
+        self.gateway.site = "marley-sit.local"
+        self.gateway.frappe.session = Mock(user=self.actor)
+        self.gateway.frappe.local = Mock(request=object())
+        self.gateway.frappe.has_permission = Mock(return_value=True)
+        self.gateway.map_cashier_invoice.side_effect = self.map_invoice
+        self.handoff = _handoff()
+
+    def map_invoice(self, **_values):
+        self.mapped = self.accounted()
+        return self.mapped
+
+    def prepare(self, handoff=None):
+        return self.review.prepare_review(self.gateway, self.handoff if handoff is None else handoff)
+
+    def test_returns_exact_native_pair_and_review_bound_to_live_scope(self):
+        evidence, document, token = self.prepare()
+        self.assertIs(document, self.mapped)
+        self.assertTrue(evidence.scope.matches(
+            self.gateway, self.actor, self.gateway.site, "Clinic", self.gateway.frappe.local.request, self.db,
+        ))
+        self.assertRegex(token, r"\A[0-9a-f]{64}\Z")
+        self.assertIsNone(document.name)
+        self.assertEqual(self.db.transaction_writes, 0)
+        self.db.commit.assert_not_called()
+        self.db.sql.assert_not_called()
+
+    def test_rejects_invalid_nonshared_and_cross_site_handoffs_before_mapping(self):
+        for handoff in (
+            _handoff(shared=False), _handoff(site="other.local"),
+            replace(self.handoff, payload_fingerprint="0" * 64),
+        ):
+            with self.subTest(handoff=handoff.recipient_role_code, site=handoff.site):
+                self.assertIsNone(self.prepare(handoff))
+        self.gateway.map_cashier_invoice.assert_not_called()
+
+    def test_rejects_missing_request_before_mapping(self):
+        self.gateway.frappe.local.request = None
+        self.assertIsNone(self.prepare())
+        self.gateway.map_cashier_invoice.assert_not_called()
+
+    def test_requires_each_native_permission_on_type_and_exact_document(self):
+        def permission(doctype, *, ptype, user, doc=None, **_options):
+            self.assertEqual((doctype, user), ("Sales Invoice", self.actor))
+            if doc is not None:
+                self.assertIs(doc, self.mapped)
+            return (ptype, doc is not None) != denied
+
+        self.gateway.frappe.has_permission.side_effect = permission
+        for ptype in ("read", "create", "write", "submit"):
+            for document_level in (False, True):
+                denied = (ptype, document_level)
+                with self.subTest(denied=denied):
+                    self.assertIsNone(self.prepare())
+
+    def test_digest_is_stable_across_request_and_document_identity(self):
+        _, first, token = self.prepare()
+        self.gateway.frappe.local.request = object()
+        _, second, repeated = self.prepare()
+        self.assertIsNot(first, second)
+        self.assertEqual(token, repeated)
+
+    def test_digest_changes_for_handoff_actor_and_native_line_account(self):
+        _, _, token = self.prepare()
+        self.assertNotEqual(token, self.prepare(_handoff(event_id="different-event"))[2])
+        self.gateway.frappe.session.user = "another-cashier@example.test"
+        self.assertNotEqual(token, self.prepare()[2])
+        self.gateway.frappe.session.user = self.actor
+
+        def account_changed(**kwargs):
+            doc = self.map_invoice(**kwargs)
+            doc.items[-1].income_account = "Another Lab Account - C"
+            return doc
+
+        self.gateway.map_cashier_invoice.side_effect = account_changed
+        self.assertNotEqual(token, self.prepare()[2])
+
+    def test_prices_match_only_exact_ordered_thb_preview(self):
+        evidence, _, _ = self.prepare()
+        prices = (("100.00", "100.00"), ("42.50", "42.50"))
+        total = "142.50"
+        match = self.review.prices_match
+        self.assertTrue(match(evidence, prices, total))
+        self.assertFalse(match(evidence, prices[::-1], total))
+        self.assertFalse(match(evidence, prices[:1], total))
+        self.assertFalse(match(evidence, (prices[0], ("42.51", "42.50")), total))
+        self.assertFalse(match(evidence, prices, "142.51"))
+        self.assertFalse(match(evidence, prices, "142.500"))
+        self.assertFalse(match(evidence, prices, 142.50))
+        self.assertFalse(match(replace(evidence, currency="USD"), prices, total))
+
+
+class CashierVisitIssueStatusTests(InvoiceMappingFixture, TestCase):
+    def setUp(self):
+        from clinic_ui.runtime import cashier_visit_review
+
+        super().setUp()
+        self.review = cashier_visit_review
+        self.actor = "cashier@example.test"
+        self.gateway.site = "marley-sit.local"
+        self.gateway.frappe.session = NS(user=self.actor)
+        self.gateway.frappe.local = NS(request=object())
+        self.gateway.frappe.has_permission = Mock(return_value=True)
+        self.handoff = _handoff(appointment_number="APT")
+        self.invoice = self.accounted()
+        self.gateway.map_cashier_invoice.return_value = self.invoice
+        self.gateway.map_cashier_invoice.side_effect = None
+        _, _, self.token = self.review.prepare_review(self.gateway, self.handoff)
+        self.gateway.map_cashier_invoice.reset_mock()
+        vars(self.invoice).update(
+            name="SI-1", owner=self.actor, docstatus=1, update_stock=0, is_return=0,
+            return_against=None, posting_date=date(2026, 12, 17),
+        )
+        for idx, row in enumerate(self.invoice.items, 1):
+            vars(row).update(
+                doctype="Sales Invoice Item", name=f"SII-{idx}", parent="SI-1",
+                parenttype="Sales Invoice", parentfield="items", idx=idx,
+            )
+        self.appointment = dict(name="APT", company="Clinic", patient="Patient", ref_sales_invoice="SI-1")
+        self.db.get_value.side_effect = None
+        self.db.get_value.return_value = self.appointment
+        self.db.get_values.side_effect = None
+        self.db.get_values.return_value = []
+        self.gateway.frappe.get_doc = Mock(return_value=self.invoice)
+        self.gateway.frappe.get_meta = Mock(side_effect=self.meta)
+        self.gateway._fields_readable.return_value = True
+
+    @staticmethod
+    def meta(doctype):
+        fields = {
+            "Sales Invoice": {
+                "items": NS(fieldname="items", fieldtype="Table", options="Sales Invoice Item"),
+            },
+            "Sales Invoice Item": {
+                "reference_dt": NS(fieldname="reference_dt", fieldtype="Link", options="DocType"),
+                "reference_dn": NS(fieldname="reference_dn", fieldtype="Dynamic Link", options="reference_dt"),
+            },
+        }[doctype]
+        return NS(name=doctype, fields=list(fields.values()), get_field=fields.get,
+                  get_masked_fields=lambda **_: [])
+
+    def status(self, token=None):
+        return self.review.read_issue_status(self.gateway, self.handoff, self.token if token is None else token)
+
+    def test_returns_only_exact_submitted_invoice_and_total_without_mapping_or_writes(self):
+        self.assertEqual(self.status(), ("SI-1", "142.50"))
+        self.gateway.map_cashier_invoice.assert_not_called()
+        self.db.sql.assert_not_called()
+        self.db.commit.assert_not_called()
+        self.assertEqual(self.db.transaction_writes, 0)
+
+    def test_requires_native_read_on_header_and_children(self):
+        for denied in ("Sales Invoice", "Sales Invoice Item"):
+            with self.subTest(denied=denied):
+                self.gateway.frappe.has_permission.side_effect = lambda doctype, **_: doctype != denied
+                self.assertIsNone(self.status())
+
+    def test_requires_field_read_on_header_and_children(self):
+        for denied in ("Sales Invoice", "Sales Invoice Item"):
+            with self.subTest(denied=denied):
+                self.gateway._fields_readable.side_effect = lambda meta, *_a, **_kw: meta.name != denied
+                self.assertIsNone(self.status())
+
+    def test_rejects_other_owner_even_when_current_actor_has_read_and_review_token(self):
+        self.invoice.owner = "different-cashier@example.test"
+        self.assertIsNone(self.status())
+
+    def test_rejects_draft_return_stock_or_scope_mismatch(self):
+        for field, wrong in (
+            ("docstatus", 0), ("is_return", 1), ("return_against", "SI-OTHER"),
+            ("update_stock", 1), ("company", "Other Company"), ("patient", "Other Patient"),
+            ("currency", "USD"),
+        ):
+            with self.subTest(field=field):
+                old = getattr(self.invoice, field)
+                setattr(self.invoice, field, wrong)
+                self.assertIsNone(self.status())
+                setattr(self.invoice, field, old)
+
+    def test_rejects_wrong_appointment_and_token(self):
+        self.assertIsNone(self.status("0" * 64))
+        self.appointment["name"] = "apt"
+        self.assertIsNone(self.status())
+
+    def test_rejects_price_and_source_drift_even_if_source_digest_is_recomputed(self):
+        self.invoice.items[-1].rate = 43
+        self.assertIsNone(self.status())
+        self.invoice.items[-1].rate = 42.50
+        self.invoice.items[-1].reference_dn = "OTHER-SR"
+        # A valid-looking digest alone cannot attest source membership.
+        from clinic_ui.runtime.cashier_posting_guard import review_scope
+        from clinic_ui.runtime.cashier_estimate import _invoice_evidence_pair
+        scope = review_scope(
+            gateway=self.gateway, actor=self.actor, site=self.gateway.site, company="Clinic",
+            request=self.gateway.frappe.local.request, transaction=self.db,
+        )
+        evidence, _ = _invoice_evidence_pair(self.invoice, "2026-12-17", "142.50", False, scope)
+        self.assertIsNone(self.status(self.review._fingerprint(self.handoff, evidence)))
+
+    def test_rejects_conflicting_invoice_reference(self):
+        def conflicts(doctype, filters, fields, **_kwargs):
+            if doctype == "Sales Invoice Item" and fields == ["name"] and all(
+                clause in filters for clause in (
+                    ["parent", "!=", "SI-1"],
+                    ["reference_dt", "=", "Service Request"],
+                    ["reference_dn", "in", ["SR"]],
+                )
+            ):
+                return [{"name": "COMPETING-SII"}]
+            return []
+
+        self.db.get_values.side_effect = conflicts
+        self.assertIsNone(self.status())

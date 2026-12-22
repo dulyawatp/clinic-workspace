@@ -1,0 +1,236 @@
+from contextlib import contextmanager
+from copy import deepcopy
+from types import SimpleNamespace
+
+import pytest
+
+from clinic_ui.runtime import cashier_posting_guard as guard
+from tests.unit.test_cashier_posting_guard import mixed_evidence, mixed_invoice
+
+
+class ReadDenied(Exception):
+    pass
+
+
+class Database:
+    def __init__(self, store, events, *, fresh=False):
+        self.store, self.events, self.fresh = store, events, fresh
+        self._conn = object()
+
+    def get_value(self, doctype, filters, fields, **options):
+        if doctype == "Patient Encounter" and isinstance(filters, dict):
+            return "ENC-1"
+        name = filters
+        if options.get("for_update"):
+            assert not self.fresh and isinstance(name, str)
+            self.events.append(("lock", doctype, name))
+        else:
+            assert self.fresh
+        return {field: self.store[doctype, name][field] for field in fields}
+
+    def get_values(self, doctype, filters, fields, **options):
+        assert self.fresh and not options.get("for_update")
+        if doctype == "Patient Encounter":
+            return [{"name": "ENC-1"}]
+        assert doctype == "Sales Invoice Item"
+        assert any("MR-2" in str(group) for group in filters)
+        return [{"name": "DRAFT-ROW"}] if self.store.get("draft") else []
+
+
+@pytest.fixture
+def visit(monkeypatch):
+    from clinic_ui.runtime import cashier_visit_issue as issue
+
+    def record(name, **fields):
+        return dict(name=name, modified="2026-12-12 01:02:03", **fields)
+
+    common = dict(patient="P-1", company="Co-1", practitioner="PR-1")
+    store = {
+        ("Patient Appointment", "A-1"): record(
+            "A-1", docstatus=0, status="Closed", invoiced=0, paid_amount=0,
+            ref_sales_invoice=None, **common,
+        ),
+        ("Patient Encounter", "ENC-1"): record("ENC-1", appointment="A-1", docstatus=1, invoiced=0, **common),
+    }
+    for doctype, name, qty in (
+        ("Service Request", "SR-1", 1.5),
+        ("Medication Request", "MR-1", 2),
+        ("Medication Request", "MR-2", 1),
+    ):
+        store[doctype, name] = record(
+            name, order_group="ENC-1", docstatus=1, qty_invoiced=0, quantity=qty,
+            billing_status="Pending", **common,
+        )
+    events = []
+    db = Database(store, events)
+    fresh = Database(deepcopy(store), events, fresh=True)
+    local = SimpleNamespace(request=SimpleNamespace(), site="clinic.test")
+    frappe = SimpleNamespace(local=local, db=db, session=SimpleNamespace(user="cashier@example.test"))
+    gateway = SimpleNamespace(frappe=frappe, site=local.site)
+    handoff = SimpleNamespace(appointment_number="A-1", company="Co-1", site="clinic.test")
+    scope = dict(
+        gateway=gateway, actor=frappe.session.user, site=local.site, company=handoff.company,
+        request=local.request, transaction=db,
+    )
+    invoice = mixed_invoice()
+    invoice.name = None
+    state = SimpleNamespace(
+        issue=issue, gateway=gateway, handoff=handoff, review="review-1", fresh_review="review-1",
+        events=events, db=db, fresh=fresh, mutate=None, persist=True, update_counters=True,
+        invoice=invoice, mutate_insert=None, mutate_submit=None, deny_read=False,
+    )
+
+    def insert():
+        assert frappe.db is db
+        events.append("insert")
+        invoice.name = "SI-POSTED"
+        for idx, item in enumerate(invoice.items, 1):
+            item.name = f"ROW-{idx}"
+            item.parent, item.parentfield, item.parenttype, item.idx = invoice.name, "items", "Sales Invoice", idx
+        if state.mutate_insert:
+            state.mutate_insert(invoice)
+        return invoice
+
+    def submit():
+        assert frappe.db is db
+        events.append("submit")
+        invoice.docstatus = 1
+        if state.update_counters:
+            store["Patient Appointment", "A-1"].update(invoiced=1, ref_sales_invoice=invoice.name)
+            for item in invoice.items[1:]:
+                store[item.reference_dt, item.reference_dn].update(qty_invoiced=item.qty, billing_status="Invoiced")
+        if state.mutate_submit:
+            state.mutate_submit(invoice)
+        return invoice
+
+    def get_doc(doctype, name, *, for_update, check_permission=None):
+        assert (doctype, name, for_update) == ("Sales Invoice", "SI-POSTED", True)
+        assert frappe.db is db
+        if check_permission == "read" and state.deny_read:
+            raise ReadDenied()
+        posted = deepcopy(invoice)
+        if not state.persist:
+            posted.docstatus = 0
+        if state.mutate:
+            state.mutate(posted)
+        return posted
+
+    @contextmanager
+    def read_only(frappe):
+        assert frappe.db is db
+        events.append("fresh")
+        frappe.db = fresh
+        try:
+            yield
+        finally:
+            frappe.db = db
+
+    def prepare(gateway, handoff):
+        if frappe.db is fresh:
+            return (
+                mixed_evidence({**scope, "transaction": fresh}),
+                deepcopy(invoice),
+                state.fresh_review,
+            ) if state.fresh_review else None
+        return mixed_evidence(scope), invoice, "review-1"
+
+    invoice.insert, invoice.submit, frappe.get_doc = insert, submit, get_doc
+    monkeypatch.setattr(issue, "invoice_review_transaction", read_only)
+    monkeypatch.setattr(issue, "prepare_review", prepare)
+    return state
+
+
+def _issue(visit):
+    return visit.issue.issue_visit(visit.gateway, visit.handoff, visit.review)
+
+
+def test_issues_exact_original_native_document_after_current_checks(visit):
+    assert _issue(visit) == ("SI-POSTED", "520.00")
+    assert visit.events[:8] == [
+        ("lock", "Patient Appointment", "A-1"),
+        ("lock", "Patient Encounter", "ENC-1"),
+        ("lock", "Service Request", "SR-1"),
+        ("lock", "Medication Request", "MR-1"),
+        ("lock", "Medication Request", "MR-2"),
+        "fresh", "insert", "submit",
+    ]
+
+
+@pytest.mark.parametrize("change", ["stale-review", "fresh-digest", "missing-membership", "draft", "revision", "billed"])
+def test_never_inserts_when_confirmation_or_current_sources_disagree(visit, change):
+    if change == "stale-review":
+        visit.review = "other-client-review"
+    if change == "fresh-digest":
+        visit.fresh_review = "new-review"
+    if change == "missing-membership":
+        visit.fresh_review = None
+    if change == "draft":
+        visit.fresh.store["draft"] = True
+    if change == "revision":
+        visit.db.store["Medication Request", "MR-1"]["modified"] = "2026-12-12 01:03:04"
+    if change == "billed":
+        visit.db.store["Medication Request", "MR-1"]["qty_invoiced"] = 1
+    with pytest.raises(guard.PostingDenied):
+        _issue(visit)
+    assert "insert" not in visit.events
+
+
+@pytest.mark.parametrize("change", ["draft", "header", "line", "due", "name", "counters"])
+def test_rejects_unverified_persistence_after_submit(visit, change):
+    if change == "draft":
+        visit.persist = False
+    if change == "header":
+        visit.mutate = lambda doc: setattr(doc, "customer", "WRONG")
+    if change == "line":
+        visit.mutate = lambda doc: setattr(doc.items[-1], "reference_dn", "WRONG")
+    if change == "due":
+        visit.mutate = lambda doc: setattr(doc, "outstanding_amount", 510)
+    if change == "name":
+        visit.mutate = lambda doc: setattr(doc, "name", "WRONG")
+    if change == "counters":
+        visit.update_counters = False
+    with pytest.raises(guard.PostingDenied):
+        _issue(visit)
+    assert "submit" in visit.events
+
+
+def test_rejects_replaced_child_after_submit_reload_even_if_persisted_copy_agrees(visit):
+    def reload_swapped_child(doc):
+        doc.items[-1] = deepcopy(doc.items[-1])
+        doc.items[-1].name = "ROW-REPLACEMENT"
+
+    visit.mutate_submit = reload_swapped_child
+    with pytest.raises(guard.PostingDenied):
+        _issue(visit)
+    assert "submit" in visit.events
+
+
+def test_propagates_native_read_denial_on_exact_submitted_invoice(visit):
+    visit.deny_read = True
+    with pytest.raises(ReadDenied):
+        _issue(visit)
+    assert "submit" in visit.events
+
+
+@pytest.mark.parametrize(("stage", "field"), [
+    ("prepared", "sales_order"),
+    ("inserted", "so_detail"),
+    ("reloaded", "delivery_note"),
+    ("persisted", "dn_detail"),
+])
+def test_never_accepts_order_or_delivery_links(visit, stage, field):
+    def add_link(doc):
+        setattr(doc.items[-1], field, "FOREIGN")
+
+    if stage == "prepared":
+        add_link(visit.invoice)
+    elif stage == "inserted":
+        visit.mutate_insert = add_link
+    elif stage == "reloaded":
+        visit.mutate_submit = add_link
+    else:
+        visit.mutate = add_link
+    with pytest.raises(guard.PostingDenied):
+        _issue(visit)
+    assert ("insert" in visit.events) == (stage != "prepared")
+    assert ("submit" in visit.events) == (stage in ("reloaded", "persisted"))

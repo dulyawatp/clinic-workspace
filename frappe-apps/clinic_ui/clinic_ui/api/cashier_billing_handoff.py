@@ -39,5 +39,15 @@ def preview(**form):
 
 
 @frappe.whitelist(methods=["POST"])
+def issue(**form):
+    return endpoint.issue(Gateway(), _body(form), _csrf_token(form))
+
+
+@frappe.whitelist(methods=["POST"])
+def issue_status(**form):
+    return endpoint.issue_status(Gateway(), _body(form), _csrf_token(form))
+
+
+@frappe.whitelist(methods=["POST"])
 def queue(**form):
     return endpoint.queue(Gateway(), _body(form), _csrf_token(form))

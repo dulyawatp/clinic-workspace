@@ -108,16 +108,27 @@ const mixedEstimateResponse = z.strictObject({ message: z.discriminatedUnion("st
   pricedUnavailable,
   z.strictObject({ ...pricedReadyFields, rows: mixedEstimateRows }),
 ]) });
+const issueReview = z.string().refine((value) => value.length === 64 && /^[0-9a-f]+$/.test(value));
+const previewFields = {
+  ...pricedReadyFields,
+  basis: z.literal("native_mapping"),
+  issue_review: issueReview.optional(),
+};
 const mixedPreviewResponse = z.strictObject({ message: z.discriminatedUnion("state", [
   pricedUnavailable,
-  z.strictObject({
-    ...pricedReadyFields, rows: mixedEstimateRows, basis: z.literal("native_mapping"),
-  }),
+  z.strictObject({ ...previewFields, rows: mixedEstimateRows }),
 ]) });
 const previewResponse = z.object({ message: z.discriminatedUnion("state", [
   pricedUnavailable,
-  z.strictObject({ ...pricedReadyFields, basis: z.literal("native_mapping") }),
+  z.strictObject(previewFields),
 ]) });
+const issueResponse = z.object({ message: z.strictObject({
+  state: z.literal("issued"),
+  appointment_number: number,
+  invoice: z.string().refine((value) => isHandoffIdentifier(value)),
+  currency: z.literal("THB"),
+  grand_total: money,
+}) });
 const publishResponse = z.object({ message: z.strictObject({
   appointment_number: number,
   state: z.literal("published"),
@@ -147,8 +158,8 @@ export type PrivateBillingQueue = { numbers: string[]; truncated: boolean };
 export class HandoffDenied extends Error {}
 
 function post(
-  operation: "read" | "estimate" | "preview" | "publish" | "queue",
-  body: { appointment_number?: string },
+  operation: "read" | "estimate" | "preview" | "issue" | "issue_status" | "publish" | "queue",
+  body: { appointment_number?: string; issue_review?: string },
   signal: AbortSignal,
 ) {
   const csrf = nativeCsrfToken();
@@ -226,6 +237,33 @@ export async function previewPrivateBillingInvoice(snapshot: PrivateBillingSnaps
   const { message } = schema.parse(await requestPrivateBillingPricing("preview", snapshot, signal));
   assertPricingMatchesSnapshot(message, snapshot);
   return message;
+}
+
+type InvoiceIssueReview = Pick<Extract<z.infer<typeof previewResponse>["message"], { state: "ready" }>,
+  "appointment_number" | "grand_total" | "issue_review">;
+
+async function requestInvoiceIssueResult(
+  operation: "issue" | "issue_status",
+  preview: InvoiceIssueReview,
+  signal: AbortSignal,
+) {
+  const { appointment_number, grand_total } = preview;
+  const response = await post(operation, { appointment_number, issue_review: issueReview.parse(preview.issue_review) }, signal);
+  if (response.status === 401 || response.status === 403) throw new HandoffDenied();
+  if (!response.ok) throw new Error("Invoice issue unconfirmed");
+  const { message } = issueResponse.parse(await response.json());
+  if (message.appointment_number !== appointment_number || message.grand_total !== grand_total) {
+    throw new Error("Invoice issue unconfirmed");
+  }
+  return message;
+}
+
+export function issuePrivateBillingInvoice(preview: InvoiceIssueReview, signal: AbortSignal) {
+  return requestInvoiceIssueResult("issue", preview, signal);
+}
+
+export function readPrivateBillingInvoiceIssueStatus(preview: InvoiceIssueReview, signal: AbortSignal) {
+  return requestInvoiceIssueResult("issue_status", preview, signal);
 }
 
 export async function publishPrivateBillingHandoff(

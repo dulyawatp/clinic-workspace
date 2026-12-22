@@ -213,7 +213,14 @@ def test_published_visit_supports_private_mapping_and_complete_public_preview(
             )
 
         cashier.map_cashier_invoice.side_effect = prepared_draft
-        assert api.preview(cashier, body, "csrf") == {
+        cashier.frappe.session = NS(user="cashier@example.test")
+        cashier.frappe.local = NS(request=NS())
+        cashier.frappe.has_permission = lambda dt, **kwargs: dt == "Sales Invoice"
+        preview = api.preview(cashier, body, "csrf")
+        review = preview.pop("issue_review")
+        assert len(review) == 64 and bytes.fromhex(review)
+        assert api.preview(cashier, body, "csrf")["issue_review"] == review
+        assert preview == {
             "state": "ready", "basis": "native_mapping", **body,
             "currency": "THB", "grand_total": "520.00",
             "rows": [
@@ -248,12 +255,15 @@ def test_published_visit_supports_private_mapping_and_complete_public_preview(
         with guard.posting_context(operation="issue", evidence=evidence, **vars(scope)) as context:
             context.allow_invoice(draft, **vars(scope))
             assert draft.is_new() and draft.docstatus == 0 and db.transaction_writes == 0
+        # Each preview maps prices and independently prepares a draft for issue.
+        assert cashier.map_cashier_invoice.call_count == 6
+        cashier.map_cashier_invoice.reset_mock()
         db.update(("Medication Request", "MR-A"), "modified", "2026-12-22 09:00:00")
         assert cashier_estimate.mapped_evidence(cashier, handoff, scope=scope) is None
         assert api.estimate(cashier, body, "csrf") == {"state": "unavailable"}
         assert api.preview(cashier, body, "csrf") == {"state": "unavailable"}
         assert cashier_estimate.review_invoice_rows(cashier, handoff) is None
         cashier.new_cashier_estimate.assert_called_once()
-        assert cashier.map_cashier_invoice.call_count == 3
+        cashier.map_cashier_invoice.assert_not_called()
     finally:
         connection.close()

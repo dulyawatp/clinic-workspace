@@ -177,7 +177,6 @@ def _price_shared_handoff(gateway, body, csrf_token, *, native_mapping):
             from clinic_ui.runtime.cashier_estimate import estimate_rows as price_rows
 
         result = price_rows(gateway, handoff)
-        gateway.strip_message_channels()
         if not isinstance(result, tuple) or len(result) != 2:
             return {"state": "unavailable"}
         prices, grand_total = result
@@ -204,12 +203,86 @@ def _price_shared_handoff(gateway, body, csrf_token, *, native_mapping):
         response = {"state": "ready", **projection, "currency": "THB", "grand_total": grand_total}
         if native_mapping:
             response["basis"] = "native_mapping"
+            review = _issue_review(gateway, handoff, prices, grand_total)
+            if review:
+                response["issue_review"] = review
         return response
     except Exception as exc:
-        gateway.strip_message_channels()
         if gateway.is_native_permission_denial(exc):
             raise
+    finally:
+        gateway.strip_message_channels()
     gateway.deny()
+
+
+def _issue_review(gateway, handoff, prices, total):
+    """A readable preview need not be issuable by this cashier."""
+    from clinic_ui.runtime.cashier_visit_review import prepare_review, prices_match
+
+    if any(row.state == "no_charge" for row in handoff.rows):
+        return None
+    pair = prepare_review(gateway, handoff)
+    if pair is not None and prices_match(pair[0], prices, total):
+        return pair[2]
+    return None
+
+
+def _issue_handoff(gateway, body, csrf_token):
+    common.begin(gateway)
+    session_data = gateway.frappe.session.data
+    if (
+        session_data.get("audit_user") or session_data.get("impersonated_by")
+        or not isinstance(body, dict) or set(body) != {"appointment_number", "issue_review"}
+        or not isinstance(body["issue_review"], str)
+        or not re.fullmatch(r"[0-9a-f]{64}", body["issue_review"])
+    ):
+        gateway.deny()
+    handoff = _authorized_shared_handoff(
+        gateway, {"appointment_number": body["appointment_number"]}, csrf_token,
+    )
+    if handoff is None:
+        gateway.deny()
+    return handoff
+
+
+def _issued(gateway, handoff, invoice, total):
+    if not _positive_money(total):
+        raise ValueError("Invalid submitted total")
+    return {
+        "state": "issued", "appointment_number": handoff.appointment_number,
+        "invoice": _text(gateway, invoice), "currency": "THB", "grand_total": total,
+    }
+
+
+def issue_status(gateway, body, csrf_token=None):
+    """Reconcile one uncertain response without dispatching another write."""
+    from clinic_ui.runtime.cashier_visit_review import read_issue_status
+
+    handoff = _issue_handoff(gateway, body, csrf_token)
+    try:
+        result = read_issue_status(gateway, handoff, body["issue_review"])
+        return {"state": "unavailable"} if result is None else _issued(gateway, handoff, *result)
+    except Exception:
+        gateway.deny()
+    finally:
+        gateway.strip_message_channels()
+
+
+def issue(gateway, body, csrf_token=None):
+    """Issue only the exact shared visit reviewed by the current cashier."""
+    handoff = _issue_handoff(gateway, body, csrf_token)
+    from clinic_ui.runtime.cashier_visit_issue import issue_visit
+
+    try:
+        invoice, total = issue_visit(gateway, handoff, body["issue_review"])
+        return _issued(gateway, handoff, invoice, total)
+    except Exception as exc:
+        gateway.rollback()
+        if gateway.is_native_permission_denial(exc):
+            raise
+        return gateway.respond_write(409, {"code": "WRITE_UNCERTAIN"})
+    finally:
+        gateway.strip_message_channels()
 
 
 def _shared_projection(handoff):

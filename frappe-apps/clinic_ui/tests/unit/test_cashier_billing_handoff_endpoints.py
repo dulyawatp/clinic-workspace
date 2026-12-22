@@ -266,6 +266,7 @@ class CashierBillingHandoffEndpointTests(unittest.TestCase):
 class CashierBillingHandoffEstimateTests(unittest.TestCase):
     def setUp(self):
         self.cashier = gateway("cashier@example.test")
+        self.cashier.frappe.session.data = {}
         self.body = {"appointment_number": "APT-1"}
         self.scope = {
             "user": "cashier@example.test", "role_code": "CAS",
@@ -299,6 +300,9 @@ class CashierBillingHandoffEstimateTests(unittest.TestCase):
         self.price = Mock(return_value=((("5.00", "5.00"), ("0.50", "0.50")), "5.50"))
         self.review_price = Mock(return_value=((("7.00", "7.00"), ("2.00", "2.00")), "9.00"))
         self.enterContext(patch.dict(sys.modules, {
+            "clinic_ui.runtime.cashier_visit_review": types.SimpleNamespace(
+                prepare_review=lambda *_: None, prices_match=lambda *_: False,
+            ),
             "clinic_ui.runtime.cashier_estimate": types.SimpleNamespace(
                 estimate_rows=self.price, review_invoice_rows=self.review_price,
             )
@@ -433,6 +437,77 @@ class CashierBillingHandoffEstimateTests(unittest.TestCase):
         )
         self.store.read_shared_visit.return_value = complete
         return complete
+
+    def test_issue_review_only_on_exact_native_preview(self):
+        review = sys.modules["clinic_ui.runtime.cashier_visit_review"]
+        evidence = object()
+        review.prepare_review = Mock(return_value=(evidence, object(), "a" * 64))
+        review.prices_match = Mock(side_effect=[False, True])
+        self.assertNotIn("issue_review", endpoint.estimate(self.cashier, self.body, "csrf"))
+        review.prepare_review.assert_not_called()
+        self.assertNotIn("issue_review", endpoint.preview(self.cashier, self.body, "csrf"))
+        result = endpoint.preview(self.cashier, self.body, "csrf")
+        self.assertEqual(result.get("issue_review"), "a" * 64)
+        review.prices_match.assert_called_with(evidence, *self.review_price.return_value)
+
+    def test_issue_only_passes_authorized_snapshot_and_review_to_writer(self):
+        body = dict(self.body, issue_review="a" * 64)
+        with patch.dict(sys.modules, {
+            "clinic_ui.runtime.cashier_visit_issue": types.SimpleNamespace(
+                issue_visit=Mock(return_value=("SI-1", "9.00")),
+            ),
+        }):
+            from clinic_ui.runtime.cashier_visit_issue import issue_visit
+            result = endpoint.issue(self.cashier, body, "csrf")
+            self.assertEqual(result, dict(self.body, state="issued", invoice="SI-1",
+                                          currency="THB", grand_total="9.00"))
+            issue_visit.assert_called_once_with(self.cashier, self.handoff, "a" * 64)
+            self.cashier.commit.assert_not_called()
+
+    def test_issue_rejects_client_invoice_fields_or_unreviewed_request(self):
+        body = dict(self.body, issue_review="a" * 64)
+        for invalid in (self.body, dict(body, amount="1"), dict(body, customer="other"),
+                        dict(body, issue_review=True), dict(body, issue_review="f" * 63)):
+            with self.assertRaises(PermissionError):
+                endpoint.issue(self.cashier, invalid, "csrf")
+        self.cashier.csrf_token_valid.return_value = False
+        with self.assertRaises(PermissionError):
+            endpoint.issue(self.cashier, body, "bad")
+        self.store.read_shared_visit.assert_not_called()
+
+    def test_delegated_session_cannot_issue_or_reconcile(self):
+        for key in ("audit_user", "impersonated_by"):
+            self.cashier.frappe.session.data = {key: "other@example.test"}
+            with self.assertRaises(PermissionError):
+                endpoint._issue_handoff(self.cashier, dict(self.body, issue_review="a"*64), "csrf")
+        self.store.read_shared_visit.assert_not_called()
+
+    def test_issue_status_only_reconciles_same_authorized_visit_without_posting(self):
+        review = sys.modules["clinic_ui.runtime.cashier_visit_review"]
+        review.read_issue_status = Mock(side_effect=[None, ("SI-1", "9.00")])
+        body = dict(self.body, issue_review="a" * 64)
+        with self.assertRaises(PermissionError):
+            endpoint.issue_status(self.cashier, dict(body, invoice="SI-1"), "csrf")
+        review.read_issue_status.assert_not_called()
+        self.assertEqual(endpoint.issue_status(self.cashier, body, "csrf"), {"state": "unavailable"})
+        self.assertEqual(endpoint.issue_status(self.cashier, body, "csrf"), {
+            **self.body, "state": "issued", "invoice": "SI-1", "currency": "THB", "grand_total": "9.00",
+        })
+        review.read_issue_status.assert_called_with(self.cashier, self.handoff, body["issue_review"])
+        self.cashier.commit.assert_not_called()
+        self.cashier.rollback.assert_not_called()
+
+    def test_issue_failure_rolls_back_without_disclosing_details_or_replaying(self):
+        writer = Mock(side_effect=RuntimeError("private"))
+        self.cashier.respond_write.side_effect = lambda status, body: (status, body)
+        with patch.dict(sys.modules, {
+            "clinic_ui.runtime.cashier_visit_issue": types.SimpleNamespace(issue_visit=writer),
+        }):
+            result = endpoint.issue(self.cashier, dict(self.body, issue_review="a"*64), "csrf")
+        self.assertEqual(result, (409, {"code": "WRITE_UNCERTAIN"}))
+        writer.assert_called_once()
+        self.cashier.rollback.assert_called_once()
+        self.cashier.strip_message_channels.assert_called()
 
     def test_complete_mixed_snapshot_preview_returns_public_projection_with_native_basis(self):
         handoff = self.complete_mixed_handoff(lab_quantity=0.5)

@@ -154,6 +154,8 @@ EXPECTED_ENDPOINTS = {
     "clinic_ui.api.cashier_billing_handoff.read",
     "clinic_ui.api.cashier_billing_handoff.estimate",
     "clinic_ui.api.cashier_billing_handoff.preview",
+    "clinic_ui.api.cashier_billing_handoff.issue",
+    "clinic_ui.api.cashier_billing_handoff.issue_status",
     "clinic_ui.api.cashier_billing_handoff.queue",
     "clinic_ui.api.dispensing.review_release",
     "clinic_ui.api.dispensing.confirm_release",
@@ -318,6 +320,8 @@ EXPECTED_METHODS = {
     "clinic_ui.api.cashier_billing_handoff.read": ["POST"],
     "clinic_ui.api.cashier_billing_handoff.estimate": ["POST"],
     "clinic_ui.api.cashier_billing_handoff.preview": ["POST"],
+    "clinic_ui.api.cashier_billing_handoff.issue": ["POST"],
+    "clinic_ui.api.cashier_billing_handoff.issue_status": ["POST"],
     "clinic_ui.api.cashier_billing_handoff.queue": ["POST"],
     "clinic_ui.api.dispensing.review_release": ["POST"],
     "clinic_ui.api.dispensing.confirm_release": ["POST"],
@@ -459,6 +463,7 @@ class WhitelistSurfaceTests(unittest.TestCase):
         receipt_adapter = PACKAGE_ROOT / "runtime" / "purchase_receipts.py"
         dispensing_adapter = PACKAGE_ROOT / "runtime" / "dispensing_authorization.py"
         payment_settings_adapter = PACKAGE_ROOT / "runtime" / "payment_settings.py"
+        visit_issue_adapter = PACKAGE_ROOT / "runtime" / "cashier_visit_issue.py"
         for path in sorted(PACKAGE_ROOT.rglob("*.py")):
             tree = _tree_without_docstrings(path)
             for node in ast.walk(tree):
@@ -472,6 +477,9 @@ class WhitelistSurfaceTests(unittest.TestCase):
                 func = node.func
                 if isinstance(func, ast.Attribute):
                     if func.attr in ("insert", "save", "submit", "cancel"):
+                        if (path == visit_issue_adapter and ast.unparse(func) in ("invoice.insert", "invoice.submit")
+                                and not node.args and not node.keywords):
+                            continue
                         if (path == receipt_adapter and ast.unparse(func) in (
                                 "doc.insert", "doc.save", "doc.submit", "bundle.save")
                                 and not node.args and not node.keywords):

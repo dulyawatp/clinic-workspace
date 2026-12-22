@@ -419,7 +419,7 @@ def _exact_cost_center(value):
 
 
 def _build_issue_pair(gateway, handoff, scope):
-    from clinic_ui.runtime.cashier_posting_guard import ReviewedLine, ReviewedPosting, ReviewScope
+    from clinic_ui.runtime.cashier_posting_guard import ReviewScope
     if (
         not isinstance(scope, ReviewScope) or scope.gateway is not gateway
         or scope.site != handoff.site or scope.company != handoff.company
@@ -432,6 +432,12 @@ def _build_issue_pair(gateway, handoff, scope):
     if mapped is None:
         return None
     doc, posting_date, _, total = mapped
+    return _invoice_evidence_pair(doc, posting_date, total, mixed, scope)
+
+
+def _invoice_evidence_pair(doc, posting_date, total, mixed, scope):
+    from clinic_ui.runtime.cashier_posting_guard import ReviewedLine, ReviewedPosting
+
     debit_to = getattr(doc, "debit_to", _MISSING)
     cost_center = _exact_cost_center(getattr(doc, "cost_center", _MISSING))
     grand_total = Decimal(total)

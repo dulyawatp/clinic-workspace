@@ -378,7 +378,7 @@ def _purchase_write_flags(gateway, settings, role):
         return disabled
 
 
-def _finance_write_flags(gateway, settings, role, actor):
+def _finance_write_flags(gateway, settings, role, actor, *, production=False):
     """Return ``(invoice, payment)`` when each finance surface is open.
 
     The converted invoice lane has no site/feature switch or controller pin;
@@ -388,6 +388,7 @@ def _finance_write_flags(gateway, settings, role, actor):
     release, profile, slot, budget and controller checks do not advertise it.
     These flags only advertise that the surface exists.
     """
+    from clinic_ui.runtime import visit_settlement
 
     disabled = (False, False)
     if role not in (INVOICE_ROLE_CODES | PAYMENT_ROLE_CODES):
@@ -412,15 +413,23 @@ def _finance_write_flags(gateway, settings, role, actor):
     except Exception:
         return disabled
     try:
+        ledger_reads = (
+            gateway.native_doctype_can_read("GL Entry") is True
+            and gateway.native_doctype_can_read("Payment Ledger Entry") is True
+        )
+        ordinary_visit = production and gateway.site != sit_payment_slot.SITE and not ledger_reads
         payment_ok = (
             role in PAYMENT_ROLE_CODES
             and actor != write_fence.LATCH_ACTOR
-            and gateway.native_finance_payment_install_problem() is None
-            and gateway.native_finance_can_write("Payment Entry") is True
-            and gateway.native_finance_can_submit("Payment Entry") is True
             and gateway.native_doctype_can_read("Sales Invoice") is True
-            and gateway.native_doctype_can_read("GL Entry") is True
-            and gateway.native_doctype_can_read("Payment Ledger Entry") is True
+            and (
+                visit_settlement.payment_authority(gateway) if ordinary_visit else (
+                    gateway.native_finance_payment_install_problem() is None
+                    and gateway.native_finance_can_write("Payment Entry") is True
+                    and gateway.native_finance_can_submit("Payment Entry") is True
+                    and ledger_reads
+                )
+            )
         )
     except Exception:
         payment_ok = False
@@ -495,7 +504,7 @@ def bootstrap(gateway, workspace=None):
                     "staffActions": [],
                 }
             write_invoice_submit, write_payment_receive = _finance_write_flags(
-                gateway, settings, role, view.user
+                gateway, settings, role, view.user, production=True,
             )
             procurement_workspace = _production_procurement_workspace(
                 gateway, role, view.user

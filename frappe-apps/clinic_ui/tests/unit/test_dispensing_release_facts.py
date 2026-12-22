@@ -1,10 +1,12 @@
 import json
 import re
+from copy import deepcopy
 from datetime import datetime, timezone
 from types import SimpleNamespace
 
 import pytest
 
+from clinic_ui.runtime import dispensing_release_facts
 from clinic_ui.runtime.dispensing_release_facts import release_marker, verify_release_marker
 
 
@@ -110,6 +112,148 @@ def test_rejects_request_drift(evidence, field, value):
     setattr(request, field, value)
     with pytest.raises(ValueError, match="^Invalid dispensing release evidence$"):
         verify_release_marker(request, shares, versions)
+
+
+INVOICE_ACTOR = "cashier@example.test"
+INVOICED_AT = "2026-12-20 08:06:00.000001"
+
+
+def billed_evidence(facts, quantity=4, formatted="4", *, transition=("Pending", "Invoiced")):
+    request, shares = facts
+    request.quantity = quantity
+    marker = release_marker(request, shares, PRIOR)
+    request.custom_dispensing_release = marker
+    request.billing_status = "Invoiced"
+    request.qty_invoiced = float(quantity)
+    request.modified = "2026-12-20 08:06:00"
+    request.modified_by = INVOICE_ACTOR
+    return request, shares, [
+        {
+            "name": "VER-billing", "creation": INVOICED_AT, "owner": INVOICE_ACTOR,
+            "data": json.dumps(native_diff([
+                ["qty_invoiced", 0.0, formatted], ["billing_status", *transition],
+            ])),
+        },
+        {
+            "name": "VER-release", "creation": "2026-12-20 08:05:00", "owner": request.owner,
+            "data": json.dumps(native_diff([[FIELD, "", marker]])),
+        },
+        {
+            "name": "VER-older", "creation": "2026-12-20 08:04:03", "owner": request.owner,
+            "data": json.dumps(native_diff([["comment", "", request.comment]])),
+        },
+    ]
+
+
+@pytest.mark.parametrize(("quantity", "formatted"), [
+    (4, "4"), (1234567, "1,234,567"), (1234567, "12,34,567"), (1234, "1.234"),
+    (1234, "1 234"), (1234, "1'234"), (1234, "1, 234"), (1234, "1234"),
+])
+def test_verifies_one_native_full_billing_version_without_mutation(facts, quantity, formatted):
+    billed = billed_evidence(facts, quantity, formatted)
+    before = deepcopy(billed)
+    assert dispensing_release_facts.verify_billed_release_marker(*billed, invoice_actor=INVOICE_ACTOR) is True
+    assert billed == before
+    with pytest.raises(ValueError, match="^Invalid dispensing release evidence$"):
+        verify_release_marker(*billed)
+
+
+@pytest.mark.parametrize("transition", [("Pending", "Invoiced"), ("รอดำเนินการ", "Invoiced")])
+def test_billed_verifier_accepts_only_documented_locale_pairs(facts, transition):
+    billed = billed_evidence(facts, transition=transition)
+    assert dispensing_release_facts.verify_billed_release_marker(*billed, invoice_actor=INVOICE_ACTOR) is True
+
+
+@pytest.mark.parametrize(("field", "value"), [
+    ("qty_invoiced", 3.0), ("qty_invoiced", 5.0), ("qty_invoiced", "4"),
+    ("qty_invoiced", True), ("qty_invoiced", float("nan")), ("qty_invoiced", float("inf")),
+    ("quantity", 0), ("quantity", -4), ("quantity", 4.0),
+    ("billing_status", "Partly Invoiced"), ("billing_status", "Pending"),
+    ("modified_by", "not-cashier"), ("modified", "2026-12-20 08:06:01"),
+    ("modified", "2026-12-20 08:05:00"), ("comment", "edited"),
+])
+def test_billed_verifier_rejects_current_request_drift(facts, field, value):
+    billed = billed_evidence(facts)
+    setattr(billed[0], field, value)
+    with pytest.raises(ValueError, match="^Invalid dispensing release evidence$"):
+        dispensing_release_facts.verify_billed_release_marker(*billed, invoice_actor=INVOICE_ACTOR)
+
+
+@pytest.mark.parametrize("actor", [None, "", "not-cashier"])
+def test_billed_verifier_requires_invoice_actor(facts, actor):
+    with pytest.raises(ValueError, match="^Invalid dispensing release evidence$"):
+        dispensing_release_facts.verify_billed_release_marker(*billed_evidence(facts), invoice_actor=actor)
+
+
+def test_billed_verifier_rejects_share_drift(facts):
+    billed = billed_evidence(facts)
+    billed[1][0]["modified"] = INVOICED_AT
+    with pytest.raises(ValueError, match="^Invalid dispensing release evidence$"):
+        dispensing_release_facts.verify_billed_release_marker(*billed, invoice_actor=INVOICE_ACTOR)
+
+
+@pytest.mark.parametrize(("field", "old", "new"), [
+    ("qty_invoiced", 0, 4), ("qty_invoiced", False, "4"), ("qty_invoiced", "0", "4"),
+    ("qty_invoiced", None, "4"), ("qty_invoiced", 1, "4"), ("qty_invoiced", 0, "4.0"),
+    ("qty_invoiced", 0, "04"), ("qty_invoiced", 0, " 4"), ("qty_invoiced", 0, "4e0"),
+    ("qty_invoiced", 0, "3"), ("billing_status", "Partly Invoiced", "Invoiced"),
+    ("billing_status", "Pending", "Invoiced "),
+    ("billing_status", "Pending", "bogus-th-status"),
+    ("billing_status", "รอดำเนินการ", "bogus-th-status"),
+    ("billing_status", "รอดำเนินการ ", "Invoiced"),
+])
+def test_billed_verifier_rejects_nonexact_transitions(facts, field, old, new):
+    billed = billed_evidence(facts)
+    latest = billed[2][0]
+    diff = json.loads(latest["data"])
+    change = next(change for change in diff["changed"] if change[0] == field)
+    change[:] = [field, old, new]
+    latest["data"] = json.dumps(diff)
+    with pytest.raises(ValueError, match="^Invalid dispensing release evidence$"):
+        dispensing_release_facts.verify_billed_release_marker(*billed, invoice_actor=INVOICE_ACTOR)
+
+
+@pytest.mark.parametrize("defect", [
+    "no-billing", "no-release", "newer-edit", "between-edit", "billing-owner",
+    "release-owner", "release-time", "release-tie-older", "billing-time", "billing-extra",
+    "billing-duplicate", "billing-child", "billing-import", "release-extra", "older-marker",
+])
+def test_billed_verifier_rejects_ambiguous_version_history(facts, defect):
+    billed = billed_evidence(facts)
+    versions = billed[2]
+    if defect == "no-billing":
+        del versions[0]
+    elif defect == "no-release":
+        del versions[1]
+    elif defect in ("newer-edit", "between-edit"):
+        index, creation = (0, "2026-12-20 08:07:00") if defect == "newer-edit" else (1, "2026-12-20 08:05:30")
+        versions.insert(index, dict(versions[2], name="VER-extra", creation=creation))
+    elif defect == "billing-owner":
+        versions[0]["owner"] = billed[0].owner
+    elif defect == "release-owner":
+        versions[1]["owner"] = INVOICE_ACTOR
+    elif defect == "release-time":
+        versions[1]["creation"] = PRIOR
+    elif defect == "release-tie-older":
+        versions[2]["creation"] = versions[1]["creation"]
+    elif defect == "billing-time":
+        versions[0]["creation"] = "2026-12-20 08:05:30"
+    elif defect == "older-marker":
+        versions[2]["data"] = json.dumps(native_diff([[FIELD, "previous marker", ""]]))
+    else:
+        version = versions[1 if defect == "release-extra" else 0]
+        diff = json.loads(version["data"])
+        if defect == "billing-child":
+            diff["added"] = [["drug", {}]]
+        elif defect == "billing-import":
+            diff["data_import"] = True
+        elif defect == "billing-duplicate":
+            diff["changed"].append(diff["changed"][0])
+        else:
+            diff["changed"].append(["comment", "", "unexpected edit"])
+        version["data"] = json.dumps(diff)
+    with pytest.raises(ValueError, match="^Invalid dispensing release evidence$"):
+        dispensing_release_facts.verify_billed_release_marker(*billed, invoice_actor=INVOICE_ACTOR)
 
 
 @pytest.mark.parametrize(("field", "value"), [
