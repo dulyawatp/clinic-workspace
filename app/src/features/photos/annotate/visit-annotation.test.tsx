@@ -173,7 +173,15 @@ it("recovers server intent, aborts status on slot or auth change, and never appl
     </>;
   }
   renderWithFixtures(<TestSlots />);
-  await user.click(await screen.findByRole("button", { name: "ตรวจสอบการบันทึก" }));
+  async function checkPendingSave() {
+    const button = await waitFor(() => {
+      const current = screen.getByRole("button", { name: "ตรวจสอบการบันทึก" });
+      expect(current).toBeEnabled();
+      return current;
+    });
+    await user.click(button);
+  }
+  await checkPendingSave();
   expect(status.mock.calls[0]![0]).toEqual({ appointment: target.appointment, slot: "Before", request_key: "SYNTH-key" });
   await user.click(screen.getByRole("button", { name: "Switch slot" }));
   expect(status.mock.calls[0]![1].aborted).toBe(true);
@@ -182,7 +190,7 @@ it("recovers server intent, aborts status on slot or auth change, and never appl
   expect(read.mock.calls.every(([input]) => input.version === undefined)).toBe(true);
   expect(screen.queryByText("บันทึกเลเยอร์แยก ต้นฉบับไม่เปลี่ยน")).toBeNull();
   await user.click(screen.getByRole("button", { name: "Switch slot" }));
-  await user.click(await screen.findByRole("button", { name: "ตรวจสอบการบันทึก" }));
+  await checkPendingSave();
   await user.click(screen.getByRole("button", { name: "End session" }));
   await waitFor(() => expect(status.mock.calls[1]![1].aborted).toBe(true));
   await act(async () => resolve({ state: "committed", version: 1, request_key: "SYNTH-key" }));
