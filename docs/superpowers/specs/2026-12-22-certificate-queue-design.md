@@ -16,6 +16,9 @@ The PDF renderer needs Thai glyphs even for an English form. Bundle [Sarabun Reg
 
 ## Access and delivery
 
+- On a verified single-company site the Clinic Admin creates the native `Clinic Cashier` User Group from explicitly selected active cashiers. A cashier may also work in Pharmacy. Group creation does not share documents, replace an existing roster or confer cashier permissions.
+- A separate Admin action grants one selected doctor named read access to the approved `Medical Certificate` Clinical Note Type and the selected generated Print Format. The two grants belong to one transaction. This does not grant access to other templates or any patient records. Recheck active practitioner linkage during issuance, not by expanding the Admin's access to practitioner records.
+- Native shares are not unique per document and recipient. Inspect the existing grants and verify the result after commit. If the outcome is ambiguous or grants conflict, review them before proceeding; do not automatically resubmit or remove shares.
 - The certificate is distinct from general notes. Do not expose it to generic note editing or count it as completion of the clinical documentation. Clinical Note has no native submit/amend lifecycle.
 - Use approved text and print templates, a letterhead and a private PDF. Do not grant Cashier access to Clinical Note, Patient Encounter or other files to support printing. The note can contain information not included in the printout, such as blood group.
 - Use an administrator-maintained native User Group bound to the clinic. Resolve eligible active cashiers under actual native permissions and company scope. A role assignment by itself is not the approved roster. No staff enumeration or recipient selection by the doctor.
