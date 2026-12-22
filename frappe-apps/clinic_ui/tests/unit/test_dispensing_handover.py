@@ -98,12 +98,16 @@ def visit(monkeypatch):
             op, operand = value
             if op == "in":
                 return any(equivalents(row.get(field), item) for item in operand)
+            if op == ">":
+                return row[field].casefold() > operand.casefold()
             assert op == "!="
             return not equivalents(row.get(field), operand)
         return equivalents(row.get(field), value)
 
     def get_values(doctype, filters, fields, *, limit, **kwargs):
         values = [vars(doc) for (kind, _), doc in documents.items() if kind == doctype] + rows.get(doctype, [])
+        if kwargs.get("order_by") == "name asc":
+            values.sort(key=lambda row: row["name"].casefold())
         return [{field: row[field] for field in fields} for row in values
                 if all(matches(row, field, value) for field, value in filters.items())][:limit]
 
@@ -200,6 +204,23 @@ def picked_sibling(visit, sibling):
     )
     sibling.pick = visit.clone(visit.pick, "PL-2", locations=[sibling.pick_row])
     return sibling
+
+
+def test_group_locks_one_visit_and_rechecks_both_before_delivery(visit, picked_sibling):
+    from clinic_ui.runtime import dispensing_handover as handover
+
+    rows = [{"request": r["request"], "review_token": r["review_token"]} for r in review(visit)]
+    visit.events.clear()
+    locked = handover.prepare_handovers(visit.gateway, visit.invoice.name, rows[::-1])
+    assert [docs[2].name for docs in locked] == [visit.line.name, picked_sibling.line.name]
+    assert visit.events.count(("Sales Invoice", visit.invoice.name)) == 1
+    assert visit.events.count(("Payment Entry", visit.payment.name)) == 1
+    assert visit.events.count(("Bin", visit.balance.name)) == 1
+    assert visit.events[-2] == ("Bin", visit.balance.name)
+    assert visit.events.count("fresh") == 1 and visit.events[-1] == "fresh"
+    for invalid in ([rows[0]] * 2, [rows[0], dict(rows[1], review_token=rows[0]["review_token"])]):
+        with pytest.raises(ValueError, match="Handover unavailable"):
+            handover.prepare_handovers(visit.gateway, visit.invoice.name, invalid)
 
 
 def test_two_ready_same_sku_lines_only_prepare_with_their_own_tokens(visit, picked_sibling):
@@ -352,6 +373,17 @@ def test_other_pick_requires_surplus_stock(visit):
     assert review(visit) == []
     visit.balance.actual_qty = 2.0
     assert len(review(visit)) == 1
+
+
+def test_completed_history_does_not_hide_ready_siblings_or_late_active_pick(visit, picked_sibling):
+    for i in range(25):
+        parent = visit.clone(visit.pick, f"DONE-{i}", status="Completed", per_delivered=100)
+        visit.clone(visit.pick_row, f"DONE-ROW-{i}", parent=parent.name, delivered_qty=1,
+                    custom_medication_request=f"DONE-REQUEST-{i}")
+    assert len(review(visit)) == 2
+    parent = visit.clone(visit.pick, "Z-ACTIVE")
+    visit.clone(visit.pick_row, "Z-ROW", parent=parent.name, custom_medication_request="Z-REQUEST")
+    assert review(visit) == []
 
 
 def test_rechecks_new_hidden_delivery_after_locking(visit):

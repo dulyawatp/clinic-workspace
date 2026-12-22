@@ -2,6 +2,7 @@
 
 from clinic_ui.endpoints.linked_encounter import LinkedEncounterError
 from clinic_ui.runtime import dispensing_history, production_linked
+from clinic_ui.runtime.dispensing_billed_prep import matching_billed_invoice
 from clinic_ui.runtime.dispensing_docinfo import release_docinfo
 from clinic_ui.runtime.dispensing_release_facts import verify_release_marker
 
@@ -46,11 +47,11 @@ def _verified_order(gateway, request_name, actor, *, version=None):
         return None
     if not {_MARKER, "qty_invoiced"} <= readable:
         raise ValueError()
-    # A nonzero amount is unresolved, even if equal to prescribed quantity.
-    # Neither billed nor prescribed quantities establish stock units.
-    if type(request.qty_invoiced) not in (int, float) or request.qty_invoiced != 0:
+    if type(request.qty_invoiced) not in (int, float):
         raise ValueError()
     if request.custom_dispensing_release in (None, ""):
+        if request.qty_invoiced != 0:
+            raise ValueError()
         return None
     if not _FACT_FIELDS <= readable or not all(
         production_linked._identity(getattr(request, key)) for key in ("dosage", "dosage_form", "period")
@@ -58,10 +59,14 @@ def _verified_order(gateway, request_name, actor, *, version=None):
         raise ValueError()
 
     frappe = gateway.frappe
-    shares, versions = release_docinfo(frappe, request)
-    verify_release_marker(request, shares, versions)
-    if [row for row in shares if row["user"] == actor] != [named_share]:
-        raise ValueError()
+    invoice = None
+    if request.qty_invoiced == 0:
+        shares, versions = release_docinfo(frappe, request)
+        verify_release_marker(request, shares, versions)
+        if [row for row in shares if row["user"] == actor] != [named_share]:
+            raise ValueError()
+    else:
+        invoice = matching_billed_invoice(gateway, request, actor)
 
     # All matching child rows count, including otherwise invisible notes,
     # and no parent status or name is read. Existence alone is unresolved.
@@ -71,7 +76,7 @@ def _verified_order(gateway, request_name, actor, *, version=None):
     )
     if not isinstance(linked, (tuple, list)) or linked:
         raise ValueError()
-    return {key: item[key] for key in _QUEUE_FIELDS}, request, readable
+    return {key: item[key] for key in _QUEUE_FIELDS}, request, readable, invoice
 
 
 def authorized_orders(gateway, offset):
@@ -100,6 +105,11 @@ def authorized_orders(gateway, offset):
 
 def review_order(gateway, request_name, version):
     """Repeat authorization for one exact version before returning clinical detail."""
+    return review_order_source(gateway, request_name, version)[0]
+
+
+def review_order_source(gateway, request_name, version):
+    """Keep native source documents internal to the pick transaction."""
     try:
         if not production_linked._identity(version):
             raise ValueError()
@@ -107,7 +117,7 @@ def review_order(gateway, request_name, version):
         result = _verified_order(gateway, request_name, actor, version=version)
         if result is None:
             raise ValueError()
-        item, request, readable = result
+        item, request, readable, invoice = result
         if not set(_REVIEW_FIELDS) <= readable or not all(
             production_linked._identity(getattr(request, key)) for key in ("patient", "patient_name")
         ):
@@ -125,6 +135,6 @@ def review_order(gateway, request_name, version):
             raise ValueError()
         return {
             **item, **{key: getattr(request, key) for key in _REVIEW_FIELDS}, "stock_uom": stock_item.stock_uom,
-        }
+        }, request, invoice
     except Exception:
         raise LinkedEncounterError("dispensing order unavailable") from None

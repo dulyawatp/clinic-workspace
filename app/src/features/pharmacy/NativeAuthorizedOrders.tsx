@@ -7,6 +7,8 @@ import {
 } from "../../transport/native/authorizedOrders";
 import { captureClinicRequestContext } from "../../transport/native/frappe";
 import { StatePanel } from "../../ui/StatePanel";
+import { authorizedOrderBatchCopy } from "./authorized-order-batch-copy";
+import { NativeAuthorizedOrderBatch } from "./NativeAuthorizedOrderBatch";
 
 type Loading = { state: "loading" };
 type PageView = { offset: number } & (Loading | Awaited<ReturnType<typeof readAuthorizedOrders>>);
@@ -24,7 +26,8 @@ export function NativeAuthorizedOrders({ target, clearTarget }: {
   target?: PrescriptionTarget;
   clearTarget?: () => void;
 } = {}) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
+  const batchCopy = authorizedOrderBatchCopy(i18n.language);
   const [view, setView] = useState<PageView | null>(null);
   const [detail, setDetail] = useState<DetailView | null>(null);
   const [preparation, setPreparation] = useState<PreparationView | null>(null);
@@ -32,6 +35,13 @@ export function NativeAuthorizedOrders({ target, clearTarget }: {
   const [pick, setPick] = useState<PickView | null>(null);
   const [confirmed, setConfirmed] = useState(false);
   const [writeNotice, setWriteNotice] = useState<WriteNotice | null>(null);
+  const [batchSelection, setBatchSelection] = useState<string[]>([]);
+  const [batch, setBatch] = useState<{ rows: AuthorizedOrderRow[]; isCurrent: () => boolean } | null>(null);
+  const [batchSending, setBatchSending] = useState(false);
+  const batchWriting = useRef(false);
+  const pageContext = useRef<(() => boolean) | null>(null);
+  const batchTrigger = useRef<HTMLButtonElement | null>(null);
+  const restoreBatchFocus = useRef(false);
   const pageRequest = useRef<AbortController | null>(null);
   const detailRequest = useRef<AbortController | null>(null);
   const preparationRequest = useRef<AbortController | null>(null);
@@ -57,6 +67,15 @@ export function NativeAuthorizedOrders({ target, clearTarget }: {
     setPick(null);
     setConfirmed(false);
     setWriteNotice(null);
+  }
+
+  function clearBatch(restoreFocus = false) {
+    restoreBatchFocus.current = restoreFocus;
+    setBatch(null);
+    if (!restoreFocus) {
+      setBatchSelection([]);
+      batchTrigger.current = null;
+    }
   }
 
   async function signAttempt(request: string): Promise<string | undefined> {
@@ -91,6 +110,8 @@ export function NativeAuthorizedOrders({ target, clearTarget }: {
       setDetail(null);
       setPreparation(null);
       clearPicking();
+      clearBatch();
+      pageContext.current = null;
       clearTargetRef.current?.();
     };
     document.addEventListener("visibilitychange", onVisibilityChange);
@@ -137,6 +158,8 @@ export function NativeAuthorizedOrders({ target, clearTarget }: {
       pickRequest.current?.abort();
       pickRequest.current = null;
       clearPicking();
+      clearBatch();
+      pageContext.current = null;
       setPreparation(null);
       setView(null);
       detailRequest.current = controller;
@@ -173,6 +196,13 @@ export function NativeAuthorizedOrders({ target, clearTarget }: {
   useEffect(() => {
     if (writeNotice) writeFeedback.current?.focus();
   }, [writeNotice]);
+  useEffect(() => {
+    if (!batch && restoreBatchFocus.current) {
+      restoreBatchFocus.current = false;
+      batchTrigger.current?.focus();
+      batchTrigger.current = null;
+    }
+  }, [batch]);
   function closeReview(restoreFocus: boolean) {
     detailRequest.current?.abort();
     detailRequest.current = null;
@@ -189,10 +219,12 @@ export function NativeAuthorizedOrders({ target, clearTarget }: {
   }
 
   async function load(offset: number) {
-    if (pageRequest.current || isTabHidden()) return;
+    if (pageRequest.current || batchWriting.current || isTabHidden()) return;
     closeReview(false);
+    clearBatch();
     const controller = new AbortController();
     const isCurrent = captureClinicRequestContext();
+    pageContext.current = isCurrent;
     pageRequest.current = controller;
     setView({ state: "loading", offset });
     const result = await readAuthorizedOrders(offset, controller.signal);
@@ -202,7 +234,8 @@ export function NativeAuthorizedOrders({ target, clearTarget }: {
   }
 
   async function review(row: AuthorizedOrderRow, trigger: HTMLButtonElement) {
-    if (pageRequest.current || isTabHidden() || selectedRequest === row.request) return;
+    if (pageRequest.current || batchWriting.current || isTabHidden() || !pageContext.current?.() || selectedRequest === row.request) return;
+    clearBatch();
     closeReview(false);
     const controller = new AbortController();
     const isCurrent = captureClinicRequestContext();
@@ -283,6 +316,17 @@ export function NativeAuthorizedOrders({ target, clearTarget }: {
 
   const page = view?.state === "ready" ? view.page : null;
   const loading = view?.state === "loading";
+  const canBatch = Boolean(page && page.items.length > 1);
+  function openBatch(trigger: HTMLButtonElement) {
+    const isCurrent = pageContext.current;
+    if (!page || !isCurrent?.() || isTabHidden() || batch || batchWriting.current || pickRequest.current) return;
+    const rows = page.items.filter(({ request }) => batchSelection.includes(request));
+    if (rows.length < 2) return;
+    closeReview(false);
+    batchTrigger.current = trigger;
+    setBatch({ rows, isCurrent });
+  }
+
   const title = t("authorizedOrders.title");
   const columns = [
     ["request", t("sharedPrescriptions.request")], ["medication", t("sharedPrescriptions.medication")],
@@ -290,7 +334,7 @@ export function NativeAuthorizedOrders({ target, clearTarget }: {
   ] as const;
   return (
     <Card title={title} hint={t("authorizedOrders.hint")} flush actions={
-      <Button variant={view ? "secondary" : "primary"} aria-disabled={loading}
+      <Button variant={view ? "secondary" : "primary"} aria-disabled={loading || batchSending}
         onClick={() => void load(view?.offset ?? 0)}>
         {t(view ? "authorizedOrders.refresh" : "authorizedOrders.load")}
       </Button>
@@ -300,9 +344,9 @@ export function NativeAuthorizedOrders({ target, clearTarget }: {
           {t("sharedPrescriptions.page", { number: view.offset / AUTHORIZED_ORDER_PAGE_SIZE + 1 })}
         </span>
         <nav className="shared-prescriptions-pages" aria-label={t("authorizedOrders.pages")}>
-          <Button disabled={view.offset === 0 || loading}
+          <Button disabled={view.offset === 0 || loading || batchSending}
             onClick={() => void load(view.offset - AUTHORIZED_ORDER_PAGE_SIZE)}>{t("sharedPrescriptions.previous")}</Button>
-          <Button disabled={!page?.has_more}
+          <Button disabled={!page?.has_more || batchSending}
             onClick={() => void load(view.offset + AUTHORIZED_ORDER_PAGE_SIZE)}>{t("sharedPrescriptions.next")}</Button>
         </nav>
       </>
@@ -313,23 +357,48 @@ export function NativeAuthorizedOrders({ target, clearTarget }: {
       {page?.manual_review && <p role="status" className="shared-prescriptions-note">{t("authorizedOrders.manual")}</p>}
       {page && !page.manual_review && page.items.length === 0 &&
         <p role="status" className="shared-prescriptions-note">{t("authorizedOrders.empty")}</p>}
+      {canBatch && <div className="authorized-orders-detail">
+        <div className="authorized-orders-detail__header">
+          <div>
+            <p className="pc-note">{batchCopy.queueHint}</p>
+            <p className="pc-note" role="status">{batchCopy.queueCount(batchSelection.length)}</p>
+          </div>
+          <Button disabled={batchSelection.length < 2 || Boolean(batch) || batchSending || pickBusy || writeNotice === "sending"}
+            onClick={(event) => openBatch(event.currentTarget)}>
+            {batchCopy.review}
+          </Button>
+        </div>
+      </div>}
       {page && page.items.length > 0 && (
         <div className="pharmacy-table-wrap">
           <table className="pharmacy-table shared-prescriptions-table" role="table">
             <caption className="shell-sr-only">{title}</caption>
             <thead role="rowgroup"><tr role="row">
+              {canBatch && <th scope="col">{batchCopy.select}</th>}
               {columns.map(([key, label]) => <th key={key} scope="col">{label}</th>)}
               <th scope="col">{t("authorizedOrders.review")}</th>
             </tr></thead>
             <tbody role="rowgroup">
               {page.items.map((row) => <tr key={row.request} role="row">
+                {canBatch && <td role="cell" data-label={batchCopy.select}>
+                  <label className="delivery-items__printed authorized-order-batch__checkbox">
+                    <input type="checkbox" aria-label={batchCopy.selectOrder(row.request)}
+                      disabled={Boolean(batch) || batchSending} checked={batchSelection.includes(row.request)}
+                      onChange={(event) => {
+                        if (!pageContext.current?.() || isTabHidden()) return;
+                        const checked = event.target.checked;
+                        setBatchSelection((previous) => checked ? [...previous, row.request] : previous.filter((request) => request !== row.request));
+                      }} />
+                  </label>
+                </td>}
                 {columns.map(([key, label]) => key === "request"
                   ? <th key={key} scope="row" role="rowheader" data-label={label}><bdi>{row.request}</bdi></th>
                   : <td key={key} role="cell" data-label={label}><bdi>{row[key]}</bdi></td>)}
                 <td role="cell" data-label={t("authorizedOrders.review")}>
                   <Button aria-label={t("authorizedOrders.reviewFor", { request: row.request })}
-                    aria-expanded={selectedRequest === row.request} aria-controls={selectedRequest === row.request ? detailId : undefined}
-                    aria-disabled={selectedRequest === row.request}
+                     aria-expanded={selectedRequest === row.request} aria-controls={selectedRequest === row.request ? detailId : undefined}
+                     aria-disabled={selectedRequest === row.request}
+                     disabled={batchSending}
                     onClick={(event) => void review(row, event.currentTarget)}>
                     {t("authorizedOrders.review")}
                   </Button>
@@ -339,6 +408,25 @@ export function NativeAuthorizedOrders({ target, clearTarget }: {
           </table>
         </div>
       )}
+      {batch && <NativeAuthorizedOrderBatch candidates={batch.rows} language={i18n.language}
+        isCurrent={batch.isCurrent} signAttempt={signAttempt} attempted={attempted.current}
+        close={(restoreFocus) => clearBatch(restoreFocus && batch.isCurrent() && !isTabHidden())}
+        expire={() => {
+          clearBatch();
+          pageContext.current = null;
+          setView((current) => current && { state: "expired", offset: current.offset });
+        }}
+        startWrite={() => {
+          if (batchWriting.current) return false;
+          batchWriting.current = true;
+          setBatchSending(true);
+          return true;
+        }}
+        endWrite={() => {
+          batchWriting.current = false;
+          if (mounted.current) setBatchSending(false);
+        }}
+      />}
       {detail && (
         <section className="authorized-orders-detail" id={detailId} aria-labelledby={`${detailId}-heading`}>
           <div className="authorized-orders-detail__header">

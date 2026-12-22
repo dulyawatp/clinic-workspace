@@ -3,6 +3,7 @@
 from math import isfinite
 
 from clinic_ui.runtime import dispensing_orders
+from clinic_ui.runtime.cashier_estimate_sources import _exists
 from clinic_ui.runtime.medication_billing_evidence import _fields_readable
 from clinic_ui.runtime.production_linked import _identity
 
@@ -93,6 +94,10 @@ def _existing_pick(gateway, order, actor):
         raise ValueError()
     pick = _read_doc(frappe, _PICK, names[0], actor)
     _check_pick(gateway, order, actor, pick)
+    if any(_exists(frappe.db, "Delivery Note Item", {field: value}) for field, value in (
+        ("against_pick_list", pick.name), ("pick_list_item", pick.locations[0].name),
+    )):
+        raise ValueError()
     return pick
 
 
@@ -162,6 +167,10 @@ def _stock_balances(gateway, order, actor):
 def review_preparation(gateway, request_name, version):
     """Reauthorize detail; ambiguity or missing native evidence discloses no stock."""
     detail = dispensing_orders.review_order(gateway, request_name, version)
+    return preparation_for_order(gateway, detail)
+
+
+def preparation_for_order(gateway, detail):
     order = {field: detail[field] for field in _DETAIL_FIELDS}
     try:
         frappe = gateway.frappe

@@ -38,7 +38,7 @@ def rpc(monkeypatch):
         response={}, response_headers={}, message_log=[],
         flags=SimpleNamespace(disable_traceback=False, error_message=None),
     )
-    session = SimpleNamespace(user="pha@example.test", data={"csrf_token": "same-session"})
+    session = SimpleNamespace(user="pha@example.test", sid="test-session", data={"csrf_token": "same-session"})
     frappe = SimpleNamespace(
         whitelist=lambda **options: lambda fn: fn, session=session,
         local=local, PermissionError=PermissionError,
@@ -84,6 +84,8 @@ def rpc(monkeypatch):
     module = ModuleType("clinic_ui.runtime.dispensing_orders")
     module.authorized_orders = orders
     module.review_order = review
+    state.encounter = SimpleNamespace(order_group="ENC-private")
+    module.review_order_source = lambda *args: (review(*args), state.encounter, None)
     monkeypatch.setitem(sys.modules, module.__name__, module)
 
     module = ModuleType("clinic_ui.runtime.dispensing_preparation")
@@ -158,9 +160,22 @@ def test_empty_but_unresolved_page_preserves_pagination_and_manual_review(rpc):
 @pytest.mark.parametrize("comment", [None, "Known <literal> text\nSecond line"])
 def test_review_projections_include_only_explicit_detail_fields(rpc, comment):
     rpc.detail["comment"] = comment
-    assert rpc.invoke("review_order") == {**DETAIL, "comment": comment}
+    detail = rpc.invoke("review_order")
+    group = detail.pop("visit_group")
+    assert len(group) == 64 and group == bytes.fromhex(group).hex()
+    assert detail == {**DETAIL, "comment": comment}
     assert rpc.calls == [("review", "MR-A", ORDER["version"])]
     assert_clean(rpc)
+
+
+def test_group_discriminator_is_scoped_to_encounter_and_session(rpc):
+    first = rpc.invoke("review_order")["visit_group"]
+    assert rpc.invoke("review_order")["visit_group"] == first
+    rpc.encounter.order_group = "ENC-other"
+    assert rpc.invoke("review_order")["visit_group"] != first
+    rpc.encounter.order_group = "ENC-private"
+    rpc.session.sid = "another-session"
+    assert rpc.invoke("review_order")["visit_group"] != first
 
 
 @pytest.mark.parametrize(("state", "balances"), [
@@ -387,6 +402,23 @@ def test_pick_confirmation_acknowledges_without_echoing_native_data_or_token(rpc
     assert rpc.calls == [("pick-confirm", body)]
     assert rpc.rollbacks == []
     assert_clean(rpc)
+
+
+def test_group_pick_confirm_is_one_native_transaction(rpc):
+    body = {"selections": [PICK_CONFIRM, dict(PICK_CONFIRM, request="MR-C", review_token="b" * 64)]}
+    assert rpc.invoke("confirm_pick", body) == {
+        "requests": [PICK_CONFIRM["request"], "MR-C"], "action": "create", "status": "acknowledged",
+    }
+    assert rpc.calls == [("pick-confirm", body)]
+    assert_clean(rpc)
+
+
+@pytest.mark.parametrize("other", [PICK_CONFIRM, dict(PICK_CONFIRM, request="MR-C", qty=1),
+                                    dict(PICK_CONFIRM, request="MR-C", action="submit")])
+def test_invalid_group_pick_does_not_dispatch(rpc, other):
+    with pytest.raises(PermissionError):
+        rpc.invoke("confirm_pick", {"selections": [PICK_CONFIRM, other]})
+    assert not rpc.calls
 
 
 def test_unexpected_pick_confirmation_result_rolls_back_and_denies(rpc):

@@ -1,5 +1,6 @@
 """Transport policy for Doctor dispensing release and Pharmacy shared history."""
 
+import hmac
 import math
 import re
 
@@ -24,13 +25,32 @@ _HANDOVER_TEXT = {"request", "patient_name", "medication", "item_code", "stock_u
 _HANDOVER_FIELDS = _HANDOVER_TEXT | {"quantity", "review_token"}
 
 
+def _valid_handover_group(body):
+    if "selections" in body:
+        rows = body["selections"]
+        if not isinstance(rows, list) or not all(
+            isinstance(row, dict) and row.keys() == {"request", "review_token"}
+            and _valid_review_token(row["review_token"]) for row in rows
+        ):
+            return False
+        requests = [row["request"] for row in rows]
+    else:
+        requests = body["requests"]
+    return (
+        isinstance(requests, list) and len(requests) >= 2
+        and all(production_linked._identity(name) for name in requests)
+        and len(set(requests)) == len(requests)
+    )
+
+
 def _handover_actor(gateway, body, csrf, fields):
     common.begin(gateway)
     session = gateway.frappe.session.data
     if (
         not gateway.csrf_token_valid(csrf) or session.get("impersonated_by") or session.get("audit_user")
         or not isinstance(body, dict) or body.keys() != fields
-        or not all(production_linked._identity(body[key]) for key in fields - {"review_token"})
+        or not all(production_linked._identity(body[key]) for key in fields - {"review_token", "selections", "requests"})
+        or (fields.intersection({"selections", "requests"}) and not _valid_handover_group(body))
         or ("review_token" in fields and not _valid_review_token(body["review_token"]))
     ):
         gateway.deny()
@@ -68,22 +88,32 @@ def review_handover(gateway, body, csrf):
 def _delivered(body, name):
     if not production_linked._identity(name):
         raise ValueError()
-    return {
-        "state": "delivered", "invoice": body["invoice"],
-        "request": body["request"], "delivery_note": name,
-    }
+    result = {"state": "delivered", "invoice": body["invoice"], "delivery_note": name}
+    if "request" in body:
+        result["request"] = body["request"]
+    elif "selections" in body:
+        result["requests"] = [row["request"] for row in body["selections"]]
+    else:
+        result["requests"] = body["requests"]
+    return result
 
 
 def confirm_handover(gateway, body, csrf):
-    actor = _handover_actor(gateway, body, csrf, {"invoice", "request", "review_token"})
-    from clinic_ui.runtime.dispensing_delivery import submit_handover
+    grouped = isinstance(body, dict) and "selections" in body
+    fields = {"invoice", "selections"} if grouped else {"invoice", "request", "review_token"}
+    actor = _handover_actor(gateway, body, csrf, fields)
 
     try:
         # Release the authorization snapshot before taking current document locks.
         gateway.reset_native_read_snapshot()
         if actor != dispensing_history._require_pharmacy_actor(gateway):
             raise ValueError()
-        name = submit_handover(gateway, body["invoice"], body["request"], body["review_token"])
+        if grouped:
+            from clinic_ui.runtime.dispensing_delivery import submit_handovers
+            name = submit_handovers(gateway, body["invoice"], body["selections"])
+        else:
+            from clinic_ui.runtime.dispensing_delivery import submit_handover
+            name = submit_handover(gateway, body["invoice"], body["request"], body["review_token"])
         return _delivered(body, name)
     except Exception:
         gateway.rollback()
@@ -93,11 +123,16 @@ def confirm_handover(gateway, body, csrf):
 
 
 def handover_status(gateway, body, csrf):
-    _handover_actor(gateway, body, csrf, {"invoice", "request"})
-    from clinic_ui.runtime.dispensing_delivery import handover_status as read_status
+    grouped = isinstance(body, dict) and "requests" in body
+    key = "requests" if grouped else "request"
+    _handover_actor(gateway, body, csrf, {"invoice", key})
 
     try:
-        name = read_status(gateway, body["invoice"], body["request"])
+        if grouped:
+            from clinic_ui.runtime.dispensing_delivery import handovers_status as read_status
+        else:
+            from clinic_ui.runtime.dispensing_delivery import handover_status as read_status
+        name = read_status(gateway, body["invoice"], body[key])
         return {"state": "unavailable"} if name is None else _delivered(body, name)
     except Exception:
         gateway.deny()
@@ -335,9 +370,9 @@ def review_order(gateway, body, csrf):
             or not all(production_linked._identity(value) for value in body.values())
         ):
             raise ValueError()
-        from clinic_ui.runtime.dispensing_orders import review_order as read_order
+        from clinic_ui.runtime.dispensing_orders import review_order_source
 
-        detail = read_order(gateway, body["request"], body["version"])
+        detail, request, _ = review_order_source(gateway, body["request"], body["version"])
         projected = _order_projection(detail, _ORDER_DETAIL_FIELDS)
         quantity, comment = detail["quantity"], detail["comment"]
         if (
@@ -346,7 +381,12 @@ def review_order(gateway, body, csrf):
             or (comment is not None and not isinstance(comment, str))
         ):
             raise ValueError()
-        return {**projected, "quantity": quantity, "comment": comment}
+        # A session-local equality hint, never authorization or a client-supplied visit ID.
+        sid = gateway.frappe.session.sid
+        if not sid or not production_linked._identity(request.order_group):
+            raise ValueError()
+        group = hmac.new(sid.encode(), b"clinic:pick-visit:" + request.order_group.encode(), "sha256")
+        return {**projected, "quantity": quantity, "comment": comment, "visit_group": group.hexdigest()}
     except Exception:
         pass
     finally:
@@ -458,18 +498,30 @@ def confirm_pick(gateway, body, csrf):
     common.begin(gateway)
     attempted = False
     try:
-        if (
-            not gateway.csrf_token_valid(csrf) or gateway.frappe.session.data.get("impersonated_by")
-            or not isinstance(body, dict) or body.keys() != _PICK_CONFIRM_FIELDS
-            or not all(production_linked._identity(body[key]) for key in _PICK_REVIEW_FIELDS)
-            or body["action"] not in ("create", "submit") or not _valid_review_token(body["review_token"])
-        ):
+        session = gateway.frappe.session.data
+        if not gateway.csrf_token_valid(csrf) or session.get("impersonated_by") or session.get("audit_user"):
+            raise ValueError()
+        grouped = isinstance(body, dict) and body.keys() == {"selections"}
+        rows = body["selections"] if grouped else [body]
+        if not isinstance(rows, list) or (grouped and not 2 <= len(rows) <= _ORDERS_PAGE_SIZE):
+            raise ValueError()
+        for row in rows:
+            if (
+                not isinstance(row, dict) or row.keys() != _PICK_CONFIRM_FIELDS
+                or not all(production_linked._identity(row[key]) for key in _PICK_REVIEW_FIELDS)
+                or row["action"] not in ("create", "submit") or not _valid_review_token(row["review_token"])
+            ):
+                raise ValueError()
+        requests = [row["request"] for row in rows]
+        if len(set(requests)) != len(rows) or len({row["action"] for row in rows}) != 1:
             raise ValueError()
         from clinic_ui.runtime.dispensing_pick import confirm_pick as confirm
 
         attempted = True
         if confirm(gateway, body.copy()) is not None:
             raise ValueError()
+        if grouped:
+            return {"requests": requests, "action": rows[0]["action"], "status": "acknowledged"}
         return {
             "request": body["request"], "version": body["version"],
             "action": body["action"], "status": "acknowledged",

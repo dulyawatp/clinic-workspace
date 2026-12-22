@@ -2,15 +2,14 @@ import { type FormEvent, useCallback, useEffect, useId, useRef, useState } from 
 import { useTranslation } from "react-i18next";
 import { Button, Card } from "../../design/components";
 import {
-  confirmPaidHandover, type HandoverRow, isHandoverInvoice, readPaidHandoverStatus, reviewPaidHandover,
+  confirmPaidHandover, type HandoverLookup, isHandoverInvoice, readPaidHandoverStatus, reviewPaidHandover,
 } from "../../transport/native/dispensing";
 import { captureClinicRequestContext } from "../../transport/native/frappe";
 
 type Ready = Extract<Awaited<ReturnType<typeof reviewPaidHandover>>, { state: "ready" }>;
 type Result = Awaited<ReturnType<typeof confirmPaidHandover>>;
 type Pending = {
-  invoice: string;
-  request: string;
+  identity: HandoverLookup;
   controller: AbortController;
   isCurrent: () => boolean;
   statusStarted: boolean;
@@ -30,7 +29,7 @@ export function NativePaidHandover() {
   const id = useId();
   const [invoice, setInvoice] = useState("");
   const [view, setView] = useState<View | null>(null);
-  const [checked, setChecked] = useState<string | null>(null);
+  const [checked, setChecked] = useState<string[]>([]);
   const reviewingRequest = useRef<AbortController | null>(null);
   const pending = useRef<Pending | null>(null);
   const feedback = useRef<HTMLDivElement>(null);
@@ -51,7 +50,7 @@ export function NativePaidHandover() {
       return;
     }
     if (!visible()) return;
-    setInvoice(entry.invoice);
+    setInvoice(entry.identity.invoice);
     if (!entry.outcome) {
       setView({ state: "confirming" });
       return;
@@ -62,7 +61,7 @@ export function NativePaidHandover() {
       entry.statusStarted = true;
       delete entry.outcome;
       setView({ state: "confirming" });
-      void readPaidHandoverStatus({ invoice: entry.invoice, request: entry.request }, entry.controller.signal)
+      void readPaidHandoverStatus(entry.identity, entry.controller.signal)
         .then((result) => {
           if (pending.current !== entry) return;
           entry.outcome = result;
@@ -87,7 +86,7 @@ export function NativePaidHandover() {
       cancelReview();
       setInvoice("");
       setView(null);
-      setChecked(null);
+      setChecked([]);
       settle();
     }
     document.addEventListener("visibilitychange", onVisibilityChange);
@@ -109,7 +108,7 @@ export function NativePaidHandover() {
     reviewingRequest.current = null;
     setInvoice(value);
     setView(null);
-    setChecked(null);
+    setChecked([]);
   }
 
   async function review(event: FormEvent<HTMLFormElement>) {
@@ -118,7 +117,7 @@ export function NativePaidHandover() {
     const controller = new AbortController();
     const isCurrent = captureClinicRequestContext();
     reviewingRequest.current = controller;
-    setChecked(null);
+    setChecked([]);
     setView({ state: "reviewing" });
     const result = await reviewPaidHandover(invoice, controller.signal);
     if (reviewingRequest.current !== controller) return;
@@ -128,31 +127,43 @@ export function NativePaidHandover() {
       : { state: "reviewError" });
   }
 
-  function confirm({ request, review_token }: HandoverRow) {
-    if (reviewingRequest.current || pending.current || !visible() || view?.state !== "ready" || checked !== request ||
-        invoice !== view.review.invoice || attempted.current.has(request)) return;
+  const result = view?.state === "result" ? view.result : null;
+  const ready = view?.state === "ready" && view.isCurrent() ? view.review : null;
+  const eligible = ready?.rows.filter(({ request }) => !attempted.current.has(request)) ?? [];
+  const selected = eligible.filter(({ request }) => checked.includes(request));
+  const allChecked = eligible.length > 0 && selected.length === eligible.length;
+  const badInvoice = invoice.length > 0 && !valid;
+
+  function confirm() {
+    if (reviewingRequest.current || pending.current || !visible() || view?.state !== "ready" ||
+        invoice !== view.review.invoice) return;
     if (!view.isCurrent()) {
       edit("");
       return;
     }
+    if (selected.some(({ request }) => attempted.current.has(request))) return;
+    const selections = selected.map(({ request, review_token }) => ({ request, review_token }));
+    const [first] = selections;
+    if (!first) return;
+    const grouped = selections.length > 1;
+    const identity = grouped
+      ? { invoice, requests: selections.map(({ request }) => request) }
+      : { invoice, request: first.request };
+    const evidence = grouped ? { invoice, selections } : { invoice, ...first };
     const { isCurrent } = view;
-    const entry: Pending = { invoice, request, isCurrent, controller: new AbortController(), statusStarted: false };
+    const entry: Pending = { identity, isCurrent, controller: new AbortController(), statusStarted: false };
     pending.current = entry;
-    attempted.current.add(request);
-    setChecked(null);
+    for (const { request } of selections) attempted.current.add(request);
+    setChecked([]);
     // Drop every review token. Handing over another line needs a fresh manual review.
     setView({ state: "confirming" });
-    void confirmPaidHandover({ invoice, request, review_token }, entry.controller.signal)
+    void confirmPaidHandover(evidence, entry.controller.signal)
       .then((result) => {
         if (pending.current !== entry) return;
         entry.outcome = result;
         settle();
       });
   }
-
-  const result = view?.state === "result" ? view.result : null;
-  const ready = view?.state === "ready" && view.isCurrent() ? view.review : null;
-  const badInvoice = invoice.length > 0 && !valid;
 
   return (
     <Card title={copy("title")} hint={copy("hint")}>
@@ -175,7 +186,11 @@ export function NativePaidHandover() {
             {ready && <p className="pc-note">{copy(ready.rows.length ? "ready" : "empty")}</p>}
             {result?.state === "delivered" && (
               <>
-                <p><strong>{copy("recorded")}</strong> <bdi>{result.request}</bdi></p>
+                <p><strong>{copy("recorded")}</strong>{" "}
+                  {"request" in result ? <bdi>{result.request}</bdi> : result.requests.map((request, index) => (
+                    <span key={request}>{index > 0 && ", "}<bdi>{request}</bdi></span>
+                  ))}
+                </p>
                 <p>{copy("deliveryNote")} <strong><bdi>{result.delivery_note}</bdi></strong></p>
                 <p className="pc-note">{copy("reviewAgain")}</p>
               </>
@@ -186,6 +201,18 @@ export function NativePaidHandover() {
           {result?.state === "unavailable" && <p role="alert">{copy("uncertain")}</p>}
         </div>
 
+        {eligible.length > 0 && (
+          <div>
+            <label className="paid-handover__check">
+              <input type="checkbox" checked={allChecked}
+                ref={(input) => { if (input) input.indeterminate = selected.length > 0 && !allChecked; }}
+                aria-describedby={`${id}-select-all-note`}
+                onChange={(event) => setChecked(event.target.checked ? eligible.map(({ request }) => request) : [])} />
+              <span>{copy("selectAll")}</span>
+            </label>
+            <p className="pc-note" id={`${id}-select-all-note`}>{copy("selectAllNote")}</p>
+          </div>
+        )}
         {ready?.rows.map((row, index) => {
           const heading = `${id}-${index}`;
           const sent = attempted.current.has(row.request);
@@ -201,19 +228,26 @@ export function NativePaidHandover() {
               {sent ? <p className="pc-note">{copy("attempted")}</p> : (
                 <div className="paid-handover__action paid-handover__confirm">
                   <label className="paid-handover__check">
-                    <input type="checkbox" checked={checked === row.request}
-                      onChange={(event) => setChecked(event.target.checked ? row.request : null)}
+                    <input type="checkbox" checked={checked.includes(row.request)}
+                      onChange={(event) => {
+                        const next = event.target.checked;
+                        setChecked((current) => next ? [...current, row.request] : current.filter((request) => request !== row.request));
+                      }}
                       aria-labelledby={`${heading}-check ${heading}`} />
                     <span id={`${heading}-check`}>{copy("checked")}</span>
                   </label>
-                  <Button variant="primary" disabled={checked !== row.request}
-                    aria-label={t("paidHandover.confirmFor", { request: row.request })}
-                    onClick={() => confirm(row)}>{copy("confirm")}</Button>
                 </div>
               )}
             </section>
           );
         })}
+        {eligible.length > 0 && (
+          <div className="paid-handover__action">
+            <Button variant="primary" disabled={!selected.length} onClick={confirm}>
+              {t(selected.length === 1 ? "paidHandover.confirmOne" : "paidHandover.confirmMany", { count: selected.length })}
+            </Button>
+          </div>
+        )}
       </div>
     </Card>
   );

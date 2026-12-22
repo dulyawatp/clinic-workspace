@@ -9,7 +9,7 @@ from clinic_ui.endpoints.linked_encounter import LinkedEncounterError
 from clinic_ui.runtime.frappe_gateway import Gateway
 
 from .test_dispensing_history import ACTOR, history
-from .test_dispensing_orders import VERSION, orders
+from .test_dispensing_orders import VERSION, billed, orders
 from .test_dispensing_preparation import preparation
 
 
@@ -151,7 +151,8 @@ def picking(preparation, monkeypatch):
         def insert():
             assert not state.fresh
             state.writes.append(("insert", doc))
-            persisted, row = existing()
+            target = doc.locations[0].custom_medication_request
+            persisted, row = existing("PICK-C" if target == "MR-C" else "PICK", target)
             vars(persisted).update({key: value for key, value in vars(doc).items() if key not in (
                 "name", "locations", "append", "insert", "is_new",
             )})
@@ -199,6 +200,132 @@ def confirmation(preview, action):
 
 def confirm(state, expected):
     return state.runtime.confirm_pick(state.gateway, expected)
+
+
+def group(picking, action):
+    return {"selections": [confirmation(picking.runtime.review_pick(
+        picking.gateway, name, VERSION, "W-A" if action == "create" else None,
+    ), action) for name in ("MR-C", "MR-B")]}
+
+
+def test_group_preparation_separate_native_picks_for_same_sku(picking):
+    picking.build("MR-C", released=True)
+    picking.bin.actual_qty = 8
+    confirm(picking, group(picking, "create"))
+    assert picking.fresh_locks == [("Medication Request", "MR-B"), ("Medication Request", "MR-C"), ("Bin", "BIN-A")]
+    assert [doc.locations[0].custom_medication_request for action, doc in picking.writes] == ["MR-B", "MR-C"]
+    confirm(picking, group(picking, "submit"))
+    assert picking.writes[2:] == [("submit", "PICK"), ("submit", "PICK-C")]
+
+
+def test_group_stock_demand_checked_before_first_pick(picking):
+    picking.build("MR-C", released=True)
+    with pytest.raises(LinkedEncounterError):
+        confirm(picking, group(picking, "create"))
+    assert not picking.writes
+
+
+def test_same_patient_other_encounter_cannot_enter_group(picking):
+    picking.build("MR-C", released=True, encounter="ENC-other")
+    picking.bin.actual_qty = 8
+    expected = group(picking, "create")
+    with pytest.raises(LinkedEncounterError):
+        confirm(picking, expected)
+    assert not picking.writes
+
+
+@pytest.mark.parametrize("action", ["create", "submit"])
+def test_second_pick_failure_denies_and_rolls_back_entire_group(picking, action):
+    from clinic_ui.endpoints import dispensing
+    from unittest.mock import Mock
+
+    picking.build("MR-C", released=True)
+    picking.bin.actual_qty = 8
+    if action == "submit":
+        picking.existing()
+        picking.existing("PICK-C", "MR-C")
+    expected = group(picking, action)
+    gateway = picking.gateway
+    gateway.csrf_token_valid = lambda token: token == "csrf"
+    gateway.mark_no_store = gateway.suppress_traceback = gateway.strip_message_channels = Mock()
+    gateway.rollback = Mock()
+    gateway.deny = Mock(side_effect=PermissionError)
+
+    def fail_second():
+        if len(picking.writes) == 2:
+            raise ValueError()
+
+    picking.after_save = fail_second
+    with pytest.raises(PermissionError):
+        dispensing.confirm_pick(gateway, expected, "csrf")
+    assert len(picking.writes) == 2
+    gateway.rollback.assert_called_once_with()
+
+
+@pytest.mark.parametrize("status", ["Paid", "Unpaid"])
+def test_billed_preparation_creates_and_submits_without_settling(picking, billed, status):
+    billed.invoice.modified = VERSION
+    billed.invoice.status = status
+    version = billed.request.modified
+    confirm(picking, confirmation(review(picking, version=version), "create"))
+    confirm(picking, confirmation(review(picking, None, version=version), "submit"))
+    assert [action for action, _ in picking.writes] == ["insert", "submit"]
+    assert billed.invoice.status == status and billed.line.delivered_qty == 0
+
+
+def test_billed_pick_locks_invoice_before_request_and_detects_fresh_change(picking, billed):
+    billed.invoice.modified = VERSION
+    expected = confirmation(review(picking, version=billed.request.modified), "create")
+    picking.on_fresh = lambda: setattr(billed.invoice, "modified", "2026-12-22 11:00:00")
+    with pytest.raises(LinkedEncounterError):
+        confirm(picking, expected)
+    assert billed.locks == [("Sales Invoice", "SI-1")]
+    assert picking.fresh_locks == [("Medication Request", "MR-B"), ("Bin", "BIN-A")]
+    assert picking.writes == []
+
+
+def test_replaced_invoice_child_invalidates_pick_even_if_header_unchanged(picking, billed):
+    billed.invoice.modified = VERSION
+    expected = confirmation(review(picking, version=billed.request.modified), "create")
+    picking.on_fresh = lambda: setattr(billed.line, "name", "SII-REPLACEMENT")
+    with pytest.raises(LinkedEncounterError):
+        confirm(picking, expected)
+    assert not picking.writes
+
+
+def test_concurrent_hidden_pick_consumes_stock_before_group_write(picking):
+    picking.build("MR-C", released=True)
+    picking.bin.actual_qty = 8
+    expected = group(picking, "create")
+    db = picking.gateway.frappe.db
+    original = db.get_values
+
+    def get_values(doctype, filters, fields, **kwargs):
+        if doctype == "Pick List Item" and picking.fresh:
+            return [dict(name="OTHER-ITEM", parent="OTHER", parenttype="Pick List", parentfield="locations",
+                         item_code="ITEM-A", warehouse="W-A", docstatus=1, stock_uom="Box",
+                         stock_qty=4, picked_qty=4, delivered_qty=0)]
+        if doctype == "Pick List":
+            return [dict(name="OTHER", company="A", docstatus=1)]
+        return original(doctype, filters, fields, **kwargs)
+
+    db.get_values = get_values
+    with pytest.raises(LinkedEncounterError):
+        confirm(picking, expected)
+    assert picking.fresh_locks and not picking.writes
+
+
+@pytest.mark.parametrize("link, value", [("against_pick_list", "PICK"), ("pick_list_item", "PICK-1")])
+def test_hidden_delivery_link_after_draft_review_stops_submit(picking, billed, link, value):
+    billed.invoice.modified = VERSION
+    picking.existing()
+    expected = confirmation(review(picking, None, version=billed.request.modified), "submit")
+    picking.on_fresh = lambda: billed.rows.append(SimpleNamespace(
+        doctype="Delivery Note Item", name="DNI-hidden", **{link: value},
+    ))
+    with pytest.raises(LinkedEncounterError):
+        confirm(picking, expected)
+    assert not picking.writes
 
 
 @pytest.mark.parametrize(

@@ -10,10 +10,14 @@ from typing import NamedTuple
 from clinic_ui.core import policy
 from clinic_ui.endpoints.linked_encounter import LinkedEncounterError
 from clinic_ui.runtime.cashier_review_transaction import invoice_review_transaction
+from clinic_ui.runtime.dispensing_orders import review_order_source
+from clinic_ui.runtime.dispensing_settlement import _exact_doc
+from clinic_ui.runtime.dispensing_stock import outstanding_quantity
+from clinic_ui.runtime.visit_settlement import _money
 from clinic_ui.runtime.dispensing_preparation import (
     _DETAIL_FIELDS, _LINK, _LOCATION, _LOCATION_FIELDS, _PICK, _WAREHOUSE_FIELDS,
     _check_pick, _eligible_warehouse, _existing_pick, _list_names, _numeric_zero,
-    _positive, _read_doc, _require_fields, _require_pick_fields, review_preparation,
+    _positive, _read_doc, _require_fields, _require_pick_fields, preparation_for_order,
 )
 from clinic_ui.runtime.production_linked import _identity
 
@@ -144,6 +148,14 @@ def _stock(gateway, order, actor):
     return balance.name, balance.actual_qty
 
 
+class _Proposal(NamedTuple):
+    review: dict
+    facts: _PickFacts | None
+    stock: tuple | None
+    visit: tuple
+    invoice: tuple | None
+
+
 def _proposal(gateway, request_name, version, warehouse):
     frappe = gateway.frappe
     actor = frappe.session.user
@@ -157,7 +169,14 @@ def _proposal(gateway, request_name, version, warehouse):
         or set(stored_roles) != set(cached_roles).difference(policy.AUTOMATIC_FRAMEWORK_ROLES)
     ):
         raise ValueError()
-    reviewed = review_preparation(gateway, request_name, version)
+    detail, request, invoice = review_order_source(gateway, request_name, version)
+    visit = (request.company, request.patient, request.order_group)
+    billed = (invoice.name, _version(invoice.modified)) if invoice is not None else None
+    child = None
+    if invoice is not None:
+        line, = (row for row in invoice.items if (row.reference_dt, row.reference_dn) == (_REQUEST, request.name))
+        child = (line.name, _version(line.modified))
+    reviewed = preparation_for_order(gateway, detail)
     order = {field: reviewed[field] for field in _DETAIL_FIELDS}
     if (
         order["request"] != request_name or order["version"] != version
@@ -195,16 +214,16 @@ def _proposal(gateway, request_name, version, warehouse):
     if state != "submitted":
         stock = _stock(gateway, order, actor)
         encoded = json.dumps(
-            ["clinic-ui:dispensing-pick:v1", actor, result, stock, _row_values(order), facts],
+            ["clinic-ui:dispensing-pick:v2", actor, result, stock, _row_values(order), facts, visit, billed, child],
             sort_keys=True, separators=(",", ":"),
         )
         result["review_token"] = sha256(encoded.encode()).hexdigest()
-    return result, facts, stock
+    return _Proposal(result, facts, stock, visit, billed)
 
 
 def review_pick(gateway, request_name, version, warehouse):
     try:
-        return _proposal(gateway, request_name, version, warehouse)[0]
+        return _proposal(gateway, request_name, version, warehouse).review
     except Exception:
         raise LinkedEncounterError("dispensing pick review unavailable") from None
 
@@ -212,7 +231,8 @@ def review_pick(gateway, request_name, version, warehouse):
 def prepared_medication(gateway, request_name, version):
     """Read submitted pick and current stock evidence without reserving stock."""
     try:
-        review, facts, _ = _proposal(gateway, request_name, version, None)
+        proposal = _proposal(gateway, request_name, version, None)
+        review, facts = proposal.review, proposal.facts
         if review["state"] != "submitted" or facts is None or facts.docstatus != 1:
             raise ValueError()
         bin_name, actual_qty = _stock(gateway, review, gateway.frappe.session.user)
@@ -249,60 +269,96 @@ def _checked_hydration(gateway, review, name, actor):
     return pick, _pick_facts(gateway, pick)
 
 
-def confirm_pick(gateway, expected):
-    """Reauthorize under exact locks; caller owns commit/rollback and acknowledgement."""
-    try:
-        if not isinstance(expected, dict) or expected.keys() != _CONFIRM_FIELDS:
-            raise ValueError()
-        request, version, warehouse, action, token = (
-            expected[key] for key in ("request", "version", "warehouse", "action", "review_token")
-        )
-        if (
-            not _identity(warehouse) or action not in _ACTION_STATES
-            or not isinstance(token, str) or re.fullmatch("[0-9a-f]{64}", token) is None
-        ):
-            raise ValueError()
-        selected = warehouse if action == "create" else None
-        before = _proposal(gateway, request, version, selected)
-        review, facts, stock = before
-        if (
-            review["state"] != _ACTION_STATES[action] or review["warehouse"] != warehouse
-            or not compare_digest(review["review_token"], token)
-        ):
-            raise ValueError()
+def _review_selection(gateway, expected):
+    if not isinstance(expected, dict) or expected.keys() != _CONFIRM_FIELDS:
+        raise ValueError()
+    request, version, warehouse, action, token = (
+        expected[key] for key in ("request", "version", "warehouse", "action", "review_token")
+    )
+    if (
+        not _identity(warehouse) or action not in _ACTION_STATES
+        or not isinstance(token, str) or re.fullmatch("[0-9a-f]{64}", token) is None
+    ):
+        raise ValueError()
+    selected = warehouse if action == "create" else None
+    before = _proposal(gateway, request, version, selected)
+    review = before.review
+    if (
+        review["state"] != _ACTION_STATES[action] or review["warehouse"] != warehouse
+        or not compare_digest(review["review_token"], token)
+    ):
+        raise ValueError()
+    return before
 
+
+def _write_pick(gateway, actor, action, review, facts):
+    metas = _pick_metas(gateway)
+    if action == "create":
+        pick = _draft(gateway, review)
+        _permit_write(gateway, pick, actor, review, "create", metas)
+        gateway._insert_dispensing_pick(pick)
+        name = pick.name
+    else:
+        name = review["pick"]
+        pick, hydrated = _checked_hydration(gateway, review, name, actor)
+        if hydrated != facts:
+            raise ValueError()
+        _permit_write(gateway, pick, actor, review, "submit", metas)
+        gateway._submit_dispensing_pick(pick)
+    if not _identity(name):
+        raise ValueError()
+    pick, stored = _checked_hydration(gateway, review, name, actor)
+    if pick.docstatus != (0 if action == "create" else 1) or (
+        facts is not None and stored.row != facts.row
+    ):
+        raise ValueError()
+
+
+def confirm_pick(gateway, expected):
+    """Check every selection before the first write; caller owns rollback."""
+    try:
+        rows = expected["selections"] if expected.keys() == {"selections"} else [expected]
+        rows = sorted(rows, key=lambda row: row["request"])
+        if len({row["request"] for row in rows}) != len(rows):
+            raise ValueError()
+        action, = {row["action"] for row in rows}
         frappe = gateway.frappe
         actor = frappe.session.user
-        # This serializes Clinic writers for one prescription, not Desk
-        # writers. Never lock a scan on the custom MR link.
-        _lock(frappe, _REQUEST, request, version=version)
-        if facts is not None:
-            _lock(frappe, _PICK, facts.name, version=facts.version)
-            _lock(frappe, _LOCATION, facts.row)
-        _lock(frappe, _BIN, stock[0])
-        with invoice_review_transaction(frappe):
-            if _proposal(gateway, request, version, selected) != before:
+        proposals = [_review_selection(gateway, row) for row in rows]
+        visit, = {proposal.visit for proposal in proposals}
+        if len(rows) > 1 and not all(map(_identity, visit)):
+            raise ValueError()
+        demand = {}
+        for proposal in proposals:
+            name, available = proposal.stock
+            demand[name] = demand.get(name, 0) + proposal.review["quantity"]
+            if demand[name] > available:
                 raise ValueError()
 
-        metas = _pick_metas(gateway)
-        if action == "create":
-            pick = _draft(gateway, review)
-            _permit_write(gateway, pick, actor, review, "create", metas)
-            gateway._insert_dispensing_pick(pick)
-            name = pick.name
-        else:
-            name = review["pick"]
-            pick, hydrated = _checked_hydration(gateway, review, name, actor)
-            if hydrated != facts:
+        for name, version in sorted({p.invoice for p in proposals if p.invoice}):
+            locked = _exact_doc(frappe, "Sales Invoice", name, for_update=True)
+            if _version(locked.modified) != version:
                 raise ValueError()
-            _permit_write(gateway, pick, actor, review, "submit", metas)
-            gateway._submit_dispensing_pick(pick)
-        if not _identity(name):
-            raise ValueError()
-        pick, stored = _checked_hydration(gateway, review, name, actor)
-        if pick.docstatus != (0 if action == "create" else 1) or (
-            facts is not None and stored.row != facts.row
-        ):
-            raise ValueError()
+        for row in rows:
+            _lock(frappe, _REQUEST, row["request"], version=row["version"])
+        for proposal in proposals:
+            facts = proposal.facts
+            if facts is not None:
+                _lock(frappe, _PICK, facts.name, version=facts.version)
+                _lock(frappe, _LOCATION, facts.row)
+        for name in sorted(demand):
+            _lock(frappe, _BIN, name)
+        with invoice_review_transaction(frappe):
+            if [_review_selection(gateway, row) for row in rows] != proposals:
+                raise ValueError()
+            # Other staff's picks may consume this Bin without changing its quantity.
+            # Selected drafts already count in demand; never subtract them twice.
+            selected = {p.facts.row for p in proposals if p.facts is not None}
+            for name, proposal in {p.stock[0]: p for p in proposals}.items():
+                other = outstanding_quantity(frappe.db, proposal.review, selected)
+                if _money(proposal.stock[1]) < demand[name] + other:
+                    raise ValueError()
+        for proposal in proposals:
+            _write_pick(gateway, actor, action, proposal.review, proposal.facts)
     except Exception:
         raise LinkedEncounterError("dispensing pick confirmation unavailable") from None

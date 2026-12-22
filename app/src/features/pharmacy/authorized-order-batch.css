@@ -1,0 +1,22 @@
+.authorized-order-batch__checkbox {
+  display: inline-flex;
+  justify-content: center;
+  min-inline-size: 2.75rem;
+  min-block-size: 2.75rem;
+}
+
+.authorized-order-batch .pc-button {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.authorized-order-batch__confirmation {
+  min-block-size: 2.75rem;
+  max-inline-size: 70ch;
+}
+
+.authorized-order-batch .pc-field,
+.authorized-order-batch select {
+  min-inline-size: 0;
+  max-inline-size: 100%;
+}

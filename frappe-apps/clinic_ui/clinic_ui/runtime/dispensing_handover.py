@@ -5,7 +5,7 @@ import re
 from hashlib import sha256
 from hmac import compare_digest
 
-from clinic_ui.runtime import dispensing_history, dispensing_settlement
+from clinic_ui.runtime import dispensing_history, dispensing_settlement, dispensing_stock
 from clinic_ui.runtime.cashier_estimate_sources import _exists, _one
 from clinic_ui.runtime.cashier_posted_charges import (
     ENCOUNTER, INVOICE, INVOICE_ITEM, MEDICATION_REQUEST, _direct_appointment, _submitted,
@@ -35,7 +35,6 @@ _SI_FIELDS = (
 )
 _LOT_FIELDS = ("batch_no", "serial_no", "serial_and_batch_bundle")
 _ITEM_FIELDS = ("stock_uom", "is_stock_item", "has_batch_no", "has_serial_no", "disabled")
-_MAX_OTHER_PICKS = 20
 
 
 def _stamp(doc):
@@ -117,41 +116,19 @@ def _pick(gateway, order, actor, *, for_update):
     return pick, _pick_facts(gateway, pick)
 
 
-def _stock(gateway, order, pick_row, *, for_update):
+def _stock(gateway, order, pick_row):
     frappe = gateway.frappe
     keys = {"item_code": order["item_code"], "warehouse": order["warehouse"]}
     _require_fields(gateway, _BIN, _BIN_FIELDS)
     match, = frappe.db.get_values(
         _BIN, keys, ["name"], as_dict=True, cache=False, order_by=None, limit=2,
     )
-    balance = dispensing_settlement._exact_doc(frappe, _BIN, match["name"], for_update=for_update)
+    balance = dispensing_settlement._exact_doc(frappe, _BIN, match["name"])
     available = _money(balance.actual_qty)
     if available is None or any(getattr(balance, field) != order[field] for field in _BIN_FIELDS[:-1]):
         raise ValueError()
 
-    # Reserve outstanding stock for other active rows, even if not readable.
-    # Never lock a discovery scan or disclose competing picks.
-    others = frappe.db.get_values(
-        _LOCATION, {**keys, "docstatus": ["in", [0, 1]], "name": ["!=", pick_row.name]},
-        ["name", "parent", "parenttype", "parentfield", "item_code", "warehouse",
-         "docstatus", "stock_qty", "stock_uom", "picked_qty", "delivered_qty"],
-        as_dict=True, cache=False, order_by=None, limit=_MAX_OTHER_PICKS + 1,
-    )
-    if not isinstance(others, (tuple, list)) or len(others) > _MAX_OTHER_PICKS:
-        raise ValueError()
-    for row in others:
-        qty, picked, delivered = (_money(row[field]) for field in ("stock_qty", "picked_qty", "delivered_qty"))
-        parent = _one(frappe.db, _PICK, row["parent"], ("docstatus", "company"), exact=True)
-        if (
-            not _identity(row["name"]) or not parent
-            or (row["parenttype"], row["parentfield"], row["item_code"], row["warehouse"], row["stock_uom"])
-            != (_PICK, "locations", order["item_code"], order["warehouse"], order["stock_uom"])
-            or parent["company"] != order["company"] or parent["docstatus"] != row["docstatus"]
-            or None in (qty, picked, delivered) or qty <= 0 or not 0 <= delivered <= picked <= qty
-            or (row["docstatus"] == 0 and delivered != 0)
-        ):
-            raise ValueError()
-        available -= qty - delivered
+    available -= dispensing_stock.outstanding_quantity(frappe.db, order, {pick_row.name})
     if available < order["quantity"]:
         raise ValueError()
     return balance
@@ -195,7 +172,7 @@ def _proposal(gateway, visit, request_name, actor, *, for_update=False):
         (_LINK, request.name), ("si_detail", line.name), ("pick_list_item", picked.name), ("against_pick_list", pick.name),
     )):
         raise ValueError()
-    balance = _stock(gateway, order | {"warehouse": picked.warehouse}, picked, for_update=for_update)
+    balance = _stock(gateway, order | {"warehouse": picked.warehouse}, picked)
     public = dict(request=request.name, patient_name=request.patient_name, medication=request.medication,
                   item_code=item.name, quantity=quantity, stock_uom=item.stock_uom, warehouse=picked.warehouse)
     evidence = [
@@ -206,7 +183,7 @@ def _proposal(gateway, visit, request_name, actor, *, for_update=False):
     ]
     encoded = json.dumps(evidence, sort_keys=True, separators=(",", ":"), allow_nan=False)
     public["review_token"] = sha256(encoded.encode()).hexdigest()
-    return public, (invoice, payment, line, request, pick)
+    return public, (invoice, payment, line, request, pick), balance
 
 
 def review_handover(gateway, invoice_name):
@@ -220,7 +197,7 @@ def review_handover(gateway, invoice_name):
         for line in visit[0].items:
             if line.reference_dt == MEDICATION_REQUEST:
                 try:
-                    public, documents = _proposal(gateway, visit, line.reference_dn, actor)
+                    public, documents, _ = _proposal(gateway, visit, line.reference_dn, actor)
                 except Exception:
                     continue
                 with invoice_review_transaction(gateway.frappe):
@@ -236,27 +213,54 @@ def review_handover(gateway, invoice_name):
 
 
 def prepare_handover(gateway, invoice_name, request_name, review_token):
-    """Return exact live documents under caller's existing write transaction."""
+    return prepare_handovers(gateway, invoice_name, [{"request": request_name, "review_token": review_token}])[0]
+
+
+def prepare_handovers(gateway, invoice_name, selections):
+    """Lock one visit and return selected whole lines in native invoice order."""
     try:
-        if not isinstance(review_token, str) or re.fullmatch("[0-9a-f]{64}", review_token) is None:
+        tokens = {row["request"]: row["review_token"] for row in selections}
+        if not tokens or len(tokens) != len(selections) or not all(
+            _identity(name) and isinstance(token, str) and re.fullmatch("[0-9a-f]{64}", token)
+            for name, token in tokens.items()
+        ):
             raise ValueError()
         frappe = gateway.frappe
         # Caller authenticated Pharmacy and reset the write connection's
         # snapshot. Start with the SI lock, before any non-locking reads.
         actor = frappe.session.user
         visit = _visit(gateway, invoice_name, actor, for_update=True)
-        public, documents = _proposal(gateway, visit, request_name, actor, for_update=True)
-        if not compare_digest(public["review_token"], review_token):
+        reviewed = {}
+        documents = []
+        balances = {}
+        for line in visit[0].items:
+            if line.reference_dt != MEDICATION_REQUEST or line.reference_dn not in tokens:
+                continue
+            name = line.reference_dn
+            public, docs, balance = _proposal(gateway, visit, name, actor, for_update=True)
+            balances[balance.name] = (_stamp(balance), _money(balance.actual_qty))
+            if not compare_digest(public["review_token"], tokens[name]):
+                raise ValueError()
+            reviewed[name] = public
+            documents.append(docs)
+        if reviewed.keys() != tokens.keys():
             raise ValueError()
+        # Match preparation's Bin order even when two invoices list items in reverse.
+        for name in sorted(balances):
+            locked = dispensing_settlement._exact_doc(frappe, _BIN, name, for_update=True)
+            if (_stamp(locked), _money(locked.actual_qty)) != balances[name]:
+                raise ValueError()
 
         # The write connection may hold an earlier read snapshot after a lock
         # wait. Reauthorize and check hidden conflicts from a fresh connection.
         with invoice_review_transaction(frappe):
             if dispensing_history._require_pharmacy_actor(gateway) != actor:
                 raise ValueError()
-            fresh, _ = _proposal(gateway, _visit(gateway, invoice_name, actor), request_name, actor)
-            if fresh != public:
-                raise ValueError()
+            current = _visit(gateway, invoice_name, actor)
+            for name, public in reviewed.items():
+                fresh, _, _ = _proposal(gateway, current, name, actor)
+                if fresh != public:
+                    raise ValueError()
         return documents
     except Exception:
         raise ValueError(_ERROR) from None

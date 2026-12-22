@@ -59,7 +59,8 @@ def native(monkeypatch):
               "Pick List Item": ("Pick List", "locations")}
     state = Doc(actor=actor, docs=docs, draft=draft, invoice=invoice, source=invoice_item, payment=payment, mr=mr,
                  pick=pick, item=item, flags={"selected_children": {"items": ["old"]}},
-                 selections=[], writes=[], locks=[], deny=set(), level_two=True, map_error=False, after_insert=lambda: None,
+                  selections=[], writes=[], locks=[], deny=set(), level_two=True, map_error=False, after_insert=lambda: None,
+                  batch=None,
                 after_submit=lambda: None, shared=True, paid=True, hidden=[])
 
     def stored_rows(doctype):
@@ -99,7 +100,8 @@ def native(monkeypatch):
     def mapped(name):
         assert name == invoice.name
         selection = frappe.flags["selected_children"]
-        assert selection == {"items": [state.source.name]}
+        expected = [entry[2].name for entry in state.batch] if state.batch else [state.source.name]
+        assert selection["items"] == expected
         state.selections.append(deepcopy(selection))
         if state.map_error:
             raise RuntimeError("mapper failed")
@@ -107,33 +109,35 @@ def native(monkeypatch):
 
     def insert():
         draft = state.draft
-        line, = draft.items
         state.writes.append("insert")
-        draft.name, line.name = f"DN-{state.source.idx}", f"DN-L{state.source.idx}"
-        line.parent = draft.name
+        draft.name = f"DN-{state.source.idx}"
+        for row in draft.items:
+            row.name = f"{draft.name}-L{row.idx}"
+            row.parent = draft.name
         docs[(draft.doctype, draft.name)] = deepcopy(draft)
         state.after_insert()
         return draft
 
     def submit():
         draft = state.draft
-        line, = draft.items
         state.writes.append("submit")
-        draft.docstatus = line.docstatus = 1
-        line.billed_amt = line.amount
+        draft.docstatus = 1
+        for row in draft.items:
+            row.docstatus = 1
+            row.billed_amt = row.amount
+            stored_invoice_item, = (entry for entry in docs[(invoice.doctype, row.against_sales_invoice)].items
+                                    if entry.name == row.si_detail)
+            stored_invoice_item.delivered_qty += row.qty
+            stored_invoice_item.modified, stored_invoice_item.modified_by = "after", actor
+            stored_pick = docs[(pick.doctype, row.against_pick_list)]
+            stored_location, = (entry for entry in stored_pick.locations if entry.name == row.pick_list_item)
+            stored_location.delivered_qty += row.stock_qty
+            stored_pick.delivery_status, stored_pick.per_delivered = "Fully Delivered", 100
+            docs[(balance.doctype, balance.name)].actual_qty -= row.stock_qty
         docs[(draft.doctype, draft.name)] = deepcopy(draft)
-        stored_invoice_item, = (row for row in docs[(invoice.doctype, line.against_sales_invoice)].items
-                                if row.name == line.si_detail)
-        stored_invoice_item.delivered_qty += line.qty
-        stored_invoice_item.modified, stored_invoice_item.modified_by = "after", actor
-        stored_pick = docs[(pick.doctype, line.against_pick_list)]
-        stored_location, = (row for row in stored_pick.locations if row.name == line.pick_list_item)
-        stored_location.delivered_qty += line.stock_qty
-        stored_pick.delivery_status, stored_pick.per_delivered = "Fully Delivered", 100
-        docs[(balance.doctype, balance.name)].actual_qty -= line.stock_qty
         state.after_submit()
         # Simulate native billing reload replacing the original child object.
-        draft.items = [deepcopy(by_name(draft.doctype, draft.name).items[0])]
+        draft.items = deepcopy(by_name(draft.doctype, draft.name).items)
         return draft
 
     def by_name(doctype, name):
@@ -150,10 +154,10 @@ def native(monkeypatch):
             raise ValueError()
         return get_doc(invoice.doctype, name), get_doc(payment.doctype, payment.name)
 
-    def shared(*args, **kwargs):
+    def shared(gateway, request_name, *args, **kwargs):
         if not state.shared:
             raise ValueError()
-        return {}, mr, {}, {"patient", "quantity"}, "PHA-Clinic"
+        return {}, get_doc(mr.doctype, request_name), {}, {"patient", "quantity"}, "PHA-Clinic"
 
     for path, attr, function in (
         ("erpnext.accounts.doctype.sales_invoice.sales_invoice", "make_delivery_note", mapped),
@@ -190,8 +194,7 @@ def test_native_mapper_posts_exact_whole_line_and_restores_selection(native):
     assert native.docs[("Bin", "BIN-1")].actual_qty == 5
 
 
-@pytest.fixture
-def second_medication(native):
+def _add_medication(native):
     request = Doc(**{**vars(native.mr), "name": "MR-2"})
     source = Doc(**{**vars(native.source), "name": "SI-L2", "idx": 2, "reference_dn": request.name})
     pick = deepcopy(native.pick)
@@ -199,19 +202,131 @@ def second_medication(native):
     pick.name = location.parent = "PICK-2"
     location.name = "PICK-L2"
     location.custom_medication_request = request.name
-    second_draft = deepcopy(native.draft)
-    second_draft.items[0].si_detail = source.name
     native.invoice.items[1].idx = 3
     native.invoice.items[1].name = "SI-L3"
     native.invoice.items.insert(1, source)
     for doc in (native.invoice, request, pick):
         native.docs[(doc.doctype, doc.name)] = deepcopy(doc)
+    return request, source, pick
 
+
+@pytest.fixture
+def second_medication(native):
+    request, source, pick = _add_medication(native)
+    second_draft = deepcopy(native.draft)
+    second_draft.items[0].si_detail = source.name
     assert native.submit() == "DN-1"
     native.invoice = deepcopy(native.docs[("Sales Invoice", "SI-1")])
     native.source = native.invoice.items[1]
     native.mr, native.pick, native.draft = request, pick, second_draft
     return native
+
+
+@pytest.fixture
+def batch(native, monkeypatch):
+    from clinic_ui.runtime import dispensing_delivery as runtime
+
+    request, source, pick = _add_medication(native)
+    first, = native.draft.items
+    native.draft.items = [first, Doc(**{**vars(first), "si_detail": source.name, "idx": 2})]
+    # Mapper emits invoice order even if caller selected rows in reverse.
+    native.batch = [
+        (native.invoice, native.payment, source, request, pick),
+        (native.invoice, native.payment, native.source, native.mr, native.pick),
+    ]
+    selections = [{"request": "MR-2", "review_token": "b" * 64},
+                  {"request": "MR-1", "review_token": "a" * 64}]
+
+    def prepare(gateway, invoice_name, selected):
+        assert (gateway, invoice_name, selected) == (native.gateway, "SI-1", selections)
+        return native.batch
+
+    monkeypatch.setattr(sys.modules["clinic_ui.runtime.dispensing_handover"], "prepare_handovers",
+                        prepare, raising=False)
+    native.submit_batch = lambda: runtime.submit_handovers(native.gateway, "SI-1", selections)
+    native.batch_status = lambda requests: runtime.handovers_status(native.gateway, "SI-1", requests)
+    return native
+
+
+def test_batch_posts_one_note_for_distinct_picks_and_one_aggregate_bin(batch):
+    service = deepcopy(batch.invoice.items[2])
+    assert batch.submit_batch() == "DN-1"
+    assert batch.selections == [{"items": ["SI-L2", "SI-L1"]}]
+    assert batch.flags == {"selected_children": {"items": ["old"]}}
+    assert batch.writes == ["insert", "submit"]
+    assert batch.locks == [("Bin", "BIN-1")]
+    note = batch.docs[("Delivery Note", "DN-1")]
+    assert [(row.si_detail, row.custom_medication_request, row.against_pick_list,
+             row.pick_list_item, row.warehouse, row.billed_amt) for row in note.items] == [
+        ("SI-L1", "MR-1", "PICK-1", "PICK-L1", "Pharmacy", 100),
+        ("SI-L2", "MR-2", "PICK-2", "PICK-L2", "Pharmacy", 100),
+    ]
+    first, second, sibling = batch.docs[("Sales Invoice", "SI-1")].items
+    assert (first.delivered_qty, second.delivered_qty, sibling) == (2, 2, service)
+    assert [batch.docs[("Pick List", name)].locations[0].delivered_qty for name in ("PICK-1", "PICK-2")] == [2, 2]
+    assert batch.docs[("Bin", "BIN-1")].actual_qty == 3
+
+
+def test_batch_rejects_individually_sufficient_but_aggregate_insufficient_stock(batch):
+    batch.docs[("Bin", "BIN-1")].actual_qty = 3
+    with pytest.raises(ValueError, match="Delivery unavailable"):
+        batch.submit_batch()
+    assert batch.writes == []
+
+
+@pytest.mark.parametrize("issue", ["duplicate-mapped-row", "repeated-pick", "inserted-link", "posted-child",
+                                   "sibling-audit", "billed", "returned", "counter", "stock"])
+def test_batch_rejects_wrong_mapping_or_native_readback(batch, issue):
+    def drift():
+        docs = batch.docs
+        row = docs[("Delivery Note", "DN-1")].items[1]
+        if issue == "posted-child":
+            row.name = "REPLACED"
+        elif issue == "billed":
+            row.billed_amt = 0
+        elif issue == "returned":
+            row.returned_qty = 1
+        elif issue == "sibling-audit":
+            docs[("Sales Invoice", "SI-1")].items[2].modified_by = "unexpected"
+        elif issue == "counter":
+            docs[("Pick List", "PICK-2")].locations[0].delivered_qty = 1
+        elif issue == "stock":
+            docs[("Bin", "BIN-1")].actual_qty = 5
+
+    if issue == "duplicate-mapped-row":
+        batch.draft.items[1].si_detail = "SI-L1"
+    elif issue == "repeated-pick":
+        batch.batch[0][-1].name = "PICK-1"
+    elif issue == "inserted-link":
+        def change_link():
+            batch.docs[("Delivery Note", "DN-1")].items[1].pick_list_item = "PICK-L1"
+
+        batch.after_insert = change_link
+    else:
+        batch.after_submit = drift
+
+    with pytest.raises(ValueError, match="Delivery unavailable"):
+        batch.submit_batch()
+    assert batch.writes == ([] if issue in ("duplicate-mapped-row", "repeated-pick") else
+                            ["insert"] if issue == "inserted-link" else ["insert", "submit"])
+
+
+def test_batch_status_requires_full_set_regardless_of_order(batch):
+    assert batch.batch_status(["MR-1", "MR-2"]) is None
+    assert batch.submit_batch() == "DN-1"
+    assert batch.batch_status(["MR-1", "MR-2"]) == batch.batch_status(["MR-2", "MR-1"]) == "DN-1"
+    for requests in ([], ["MR-1"], ["MR-1", "MR-1"], ["MR-1", "MR-other"]):
+        assert batch.batch_status(requests) is None
+    assert batch.status() is None
+    assert batch.writes == ["insert", "submit"]
+
+
+def test_batch_status_rejects_requests_delivered_on_separate_notes(second_medication):
+    native = second_medication
+    assert native.submit() == "DN-2"
+    from clinic_ui.runtime.dispensing_delivery import handovers_status
+
+    assert handovers_status(native.gateway, "SI-1", ["MR-1", "MR-2"]) is None
 
 
 def test_second_same_sku_handover_selects_exact_row_and_preserves_first(second_medication):

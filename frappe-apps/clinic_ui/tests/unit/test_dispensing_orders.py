@@ -99,7 +99,7 @@ def orders(history, monkeypatch):
             rows = db.execute(query.replace("%s", "?"), params)
             return [dict(row) if as_dict else tuple(row) for row in rows]
 
-        def build(request_name, *, released):
+        def build(request_name, *, released, encounter="ENC-private"):
             request = state.docs.get(("Medication Request", request_name))
             if request is None:
                 request = state.docs["Medication Request", request_name] = SimpleNamespace(
@@ -107,7 +107,7 @@ def orders(history, monkeypatch):
                 )
             vars(request).update(
                 doctype="Medication Request", status="active-Medication Request Status", modified=VERSION,
-                owner="doc@example.test", modified_by="doc@example.test", order_group="ENC-private",
+                owner="doc@example.test", modified_by="doc@example.test", order_group=encounter,
                 practitioner="DOC-private", patient="PAT-synthetic", patient_name="Patient Synthetic",
                 quantity=4, qty_invoiced=0.0, dosage="DOS-A", dosage_form="FORM-A", period="PER-A",
                 comment="  preserve instructions\n", phone="private phone", dob="private birth date",
@@ -150,6 +150,201 @@ def queue(orders, offset=0):
 
 def detail(orders, request="MR-B", version=VERSION):
     return dispensing_orders.review_order(orders.gateway, request, version)
+
+
+@pytest.fixture
+def billed(orders, monkeypatch):
+    from clinic_ui.runtime import dispensing_handover
+
+    frappe = orders.gateway.frappe
+    request = orders.request
+    request.modified = "2026-12-20 08:06:00"
+    request.modified_by = "cashier@example.test"
+    request.billing_status = "Invoiced"
+    request.qty_invoiced = 4.0
+    orders.permitted.add("billing_status")
+    orders.versions[request.name].insert(0, dict(
+        name="VER-billing", owner=request.modified_by, creation=request.modified,
+        data=json.dumps(dict(
+            changed=[["billing_status", "Pending", "Invoiced"], ["qty_invoiced", 0.0, "4"]],
+            added=[], removed=[], row_changed=[],
+        )),
+    ))
+
+    invoice = SimpleNamespace(
+        doctype="Sales Invoice", name="SI-1", docstatus=1, status="Unpaid", is_return=0,
+        return_against=None, update_stock=0, patient=request.patient, company=request.company,
+        owner=request.modified_by,
+    )
+    appointment = SimpleNamespace(
+        doctype="Sales Invoice Item", name="SII-APT", parent=invoice.name, parenttype=invoice.doctype,
+        parentfield="items", docstatus=1, reference_dt="Patient Appointment", reference_dn="APT-1",
+    )
+    line = SimpleNamespace(
+        doctype=appointment.doctype, name="SII-MR", modified=VERSION, parent=invoice.name, parenttype=invoice.doctype,
+        parentfield="items", docstatus=1, reference_dt=request.doctype, reference_dn=request.name,
+        qty=4.0, stock_qty=4.0, conversion_factor=1, uom="Box", stock_uom="Box", item_code="ITEM-A",
+        delivered_qty=0.0, delivery_note=None, dn_detail=None, sales_order=None, so_detail=None,
+    )
+    invoice.items = [appointment, line]
+    encounter = SimpleNamespace(
+        doctype="Patient Encounter", name=request.order_group, appointment=appointment.reference_dn,
+        patient=request.patient, company=request.company, docstatus=1,
+    )
+    rows = [invoice, line, appointment, encounter]
+    locks = []
+    base_doc, base_meta = frappe.get_doc, frappe.get_meta
+    base_permission, base_fields = frappe.permissions.has_permission, orders.gateway._fields_readable
+
+    def get_doc(doctype, name, *, for_update=False):
+        if (doctype, name) == (invoice.doctype, invoice.name):
+            if for_update:
+                locks.append((doctype, name))
+            return invoice
+        if for_update:
+            return base_doc(doctype, name, for_update=True)
+        return base_doc(doctype, name)
+
+    def get_meta(doctype, **kwargs):
+        if doctype not in (invoice.doctype, line.doctype):
+            return base_meta(doctype, **kwargs)
+        schema = {
+            "items": ("Table", line.doctype), "reference_dt": ("Link", "DocType"),
+            "reference_dn": ("Dynamic Link", "reference_dt"),
+        }
+        return SimpleNamespace(
+            get_field=lambda name: SimpleNamespace(fieldtype=schema[name][0], options=schema[name][1]),
+            get_masked_fields=lambda **kwargs: [],
+        )
+
+    def has_permission(doctype, *, ptype, user, **kwargs):
+        if doctype in (invoice.doctype, line.doctype):
+            return ptype == "read" and user == ACTOR and (doctype, ptype) not in orders.denied
+        return base_permission(doctype, ptype=ptype, user=user, **kwargs)
+
+    def fields_readable(meta, fields, *, parenttype=None, **kwargs):
+        if isinstance(meta, SimpleNamespace) and not hasattr(meta, "get_permlevel_access"):
+            return not orders.denied_fields.intersection(fields)
+        return base_fields(meta, fields, parenttype=parenttype, **kwargs)
+
+    def matches(actual, expected):
+        if isinstance(expected, list):
+            assert expected[0] == "!="
+            return not matches(actual, expected[1])
+        if isinstance(actual, str) and isinstance(expected, str):
+            return actual.casefold() == expected.casefold()
+        return actual == expected
+
+    def get_values(doctype, filters, fields, *, as_dict, cache, order_by=None, limit):
+        assert as_dict and not cache
+        return [
+            {field: getattr(row, field) for field in fields}
+            for row in rows if row.doctype == doctype
+            and all(matches(getattr(row, key, None), value) for key, value in filters.items())
+        ][:limit]
+
+    frappe.get_doc, frappe.get_meta = get_doc, get_meta
+    frappe.has_permission = frappe.permissions.has_permission = has_permission
+    orders.gateway._fields_readable = fields_readable
+    frappe.db.get_values = get_values
+    frappe.db.get_value = lambda doctype, name, fields, **kw: next(
+        iter(get_values(doctype, {"name": name}, fields, limit=1, **kw)), None,
+    )
+    monkeypatch.setattr(dispensing_handover, "release_docinfo", dispensing_orders.release_docinfo)
+    return SimpleNamespace(
+        orders=orders, request=request, invoice=invoice, line=line, encounter=encounter, rows=rows, locks=locks,
+    )
+
+
+def test_unpaid_billed_order_admits_exact_released_request_for_prep(billed):
+    expected = {**QUEUE_ROW, "version": billed.request.modified}
+    assert queue(billed.orders) == {"items": [expected], "has_more": False, "manual_review": False}
+    review = detail(billed.orders, version=billed.request.modified)
+    assert review == {
+        **expected, "patient": "PAT-synthetic", "patient_name": "Patient Synthetic", "quantity": 4,
+        "dosage": "DOS-A", "dosage_form": "FORM-A", "period": "PER-A",
+        "comment": "  preserve instructions\n", "stock_uom": "Box",
+    }
+    with pytest.raises(LinkedEncounterError, match="^dispensing order unavailable$"):
+        detail(billed.orders)
+    assert not billed.locks
+
+
+def test_billed_prep_helper_locks_only_the_matching_invoice(billed):
+    from clinic_ui.runtime.dispensing_billed_prep import matching_billed_invoice
+
+    gateway = billed.orders.gateway
+    assert matching_billed_invoice(gateway, billed.request, ACTOR, for_update=True) is billed.invoice
+    assert billed.locks == [("Sales Invoice", "SI-1")]
+    assert matching_billed_invoice(gateway, billed.orders.docs["Medication Request", "MR-A"], ACTOR,
+                                   for_update=True) is None
+    assert billed.locks == [("Sales Invoice", "SI-1")]
+
+
+@pytest.mark.parametrize("defect", ["different-uom", "unreadable-item", "inexact-item", "masked-item-uom"])
+def test_billed_prep_requires_exact_readable_current_item_uom(billed, defect, monkeypatch):
+    state = billed.orders
+    if defect == "different-uom":
+        assert billed.line.uom == billed.line.stock_uom == "Box"
+        state.item.stock_uom = "Nos"
+    elif defect == "unreadable-item":
+        state.denied.add(("Item", "read"))
+    elif defect == "inexact-item":
+        state.item.name = "item-a"
+    else:
+        readable = state.gateway._fields_readable
+
+        def fields_readable(meta, fields, *, parenttype=None):
+            return meta != "Item" and readable(meta, fields, parenttype=parenttype)
+
+        monkeypatch.setattr(state.gateway, "_fields_readable", fields_readable)
+    assert queue(state) == {"items": [], "has_more": False, "manual_review": True}
+    with pytest.raises(LinkedEncounterError, match="^dispensing order unavailable$"):
+        detail(state, version=billed.request.modified)
+
+
+@pytest.mark.parametrize("defect", [
+    "draft", "wrong-patient", "wrong-encounter", "unreadable-invoice", "unreadable-line", "masked-line",
+    "collated-reference", "duplicate-reference", "wrong-quantity", "wrong-item", "damaged-release",
+    "return", "returned", "stock-updated", "delivered", "linked-delivery", "invoice-line-delivery",
+])
+def test_billed_order_rejects_unverifiable_or_delivered_prescription(billed, defect):
+    state, invoice, line = billed.orders, billed.invoice, billed.line
+    if defect == "draft":
+        invoice.docstatus = 0
+    elif defect == "wrong-patient":
+        invoice.patient = "different-patient"
+    elif defect == "wrong-encounter":
+        billed.encounter.appointment = "different-appointment"
+    elif defect in ("unreadable-invoice", "unreadable-line"):
+        state.denied.add(((invoice if defect == "unreadable-invoice" else line).doctype, "read"))
+    elif defect == "masked-line":
+        state.denied_fields.add("delivered_qty")
+    elif defect == "collated-reference":
+        line.reference_dn = line.reference_dn.lower()
+    elif defect == "duplicate-reference":
+        billed.rows.append(SimpleNamespace(**(vars(line) | {"name": "SII-unreadable", "parent": "SI-other"})))
+    elif defect == "wrong-quantity":
+        line.qty = 3
+    elif defect == "wrong-item":
+        line.item_code = "ITEM-other"
+    elif defect == "damaged-release":
+        state.versions[line.reference_dn].pop()
+    elif defect == "return":
+        invoice.is_return = 1
+    elif defect == "returned":
+        billed.rows.append(SimpleNamespace(doctype=invoice.doctype, name="SI-return", return_against=invoice.name))
+    elif defect == "stock-updated":
+        invoice.update_stock = 1
+    elif defect == "delivered":
+        line.delivered_qty = 4
+    elif defect == "invoice-line-delivery":
+        billed.rows.append(SimpleNamespace(doctype="Delivery Note Item", name="DNI-1", si_detail=line.name))
+    else:
+        state.add_link(line.reference_dn, 1, "submitted")
+    assert queue(state) == {"items": [], "has_more": False, "manual_review": True}
+    with pytest.raises(LinkedEncounterError, match="^dispensing order unavailable$"):
+        detail(state, version=billed.request.modified)
 
 
 def test_queue_minimizes_projection_and_distinguishes_same_sku_orders(orders):

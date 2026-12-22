@@ -3920,13 +3920,15 @@
   "paidHandover.stock_uom": "Stock unit",
   "paidHandover.warehouse": "Warehouse",
   "paidHandover.checked": "I handed over this full quantity to the named patient.",
-  "paidHandover.confirm": "Confirm handover",
-  "paidHandover.confirmFor": "Confirm handover for {{request}}",
+  "paidHandover.selectAll": "Select all ready lines",
+  "paidHandover.selectAllNote": "Select all only after handing over the full quantity for every ready line to the patient shown.",
+  "paidHandover.confirmOne": "Confirm handover ({{count}} line)",
+  "paidHandover.confirmMany": "Confirm handover ({{count}} lines)",
   "paidHandover.recorded": "Handover recorded for",
   "paidHandover.deliveryNote": "Delivery Note:",
   "paidHandover.reviewAgain": "To hand over another line, review the invoice again.",
   "paidHandover.reviewError": "Could not review this invoice. Check the invoice number and your access before reviewing again.",
-  "paidHandover.rejected": "Handover was not accepted. Ask your supervisor to check this line before taking further action.",
+  "paidHandover.rejected": "Handover was not accepted. Ask your supervisor to check the selected lines before taking further action.",
   "paidHandover.uncertain": "Handover could not be verified. Do not hand out medication again. Ask your supervisor to check the Delivery Note.",
   "paidHandover.attempted": "Confirmation was already attempted for this line. Do not hand out medication again."
 }

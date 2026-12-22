@@ -27,8 +27,50 @@ def context(monkeypatch):
     monkeypatch.setitem(sys.modules, "clinic_ui.runtime.dispensing_handover",
                         SimpleNamespace(review_handover=review))
     monkeypatch.setitem(sys.modules, "clinic_ui.runtime.dispensing_delivery",
-                        SimpleNamespace(submit_handover=submit, handover_status=status))
+                        SimpleNamespace(submit_handover=submit, handover_status=status,
+                                        submit_handovers=submit, handovers_status=status))
     return gateway, review, submit, status
+
+
+SELECTIONS = [{"request": "MR-2", "review_token": "b" * 64},
+              {"request": "MR-1", "review_token": "a" * 64}]
+
+
+def test_group_confirm_once_and_reconcile_exact_set(context):
+    gateway, _, submit, status = context
+    lookup = dict(REVIEW, requests=["MR-2", "MR-1"])
+    expected = dict(lookup, state="delivered", delivery_note="DN-1")
+    assert dispensing.confirm_handover(gateway, dict(REVIEW, selections=SELECTIONS), "csrf") == expected
+    assert dispensing.handover_status(gateway, lookup, "csrf") == expected
+    status.assert_called_once_with(gateway, "INV-1", lookup["requests"])
+    status.return_value = None
+    assert dispensing.handover_status(gateway, lookup, "csrf") == {"state": "unavailable"}
+    submit.assert_called_once_with(gateway, "INV-1", SELECTIONS)
+    gateway.reset_native_read_snapshot.assert_called_once()
+
+
+@pytest.mark.parametrize("body", [
+    dict(REVIEW, selections=[]), dict(CONFIRM, selections=SELECTIONS),
+    dict(REVIEW, selections=[*SELECTIONS, SELECTIONS[0]]),
+    dict(REVIEW, selections=[SELECTIONS[0], dict(SELECTIONS[1], qty=2)]),
+    dict(REVIEW, selections=[SELECTIONS[0], dict(SELECTIONS[1], review_token="")]),
+    dict(REVIEW, requests=["MR-1", "MR-1"]), dict(REVIEW, requests=["MR-1", None]),
+])
+def test_invalid_group_never_dispatches(context, body):
+    gateway, _, submit, status = context
+    method = dispensing.handover_status if "requests" in body else dispensing.confirm_handover
+    with pytest.raises(PermissionError):
+        method(gateway, body, "csrf")
+    submit.assert_not_called()
+    status.assert_not_called()
+
+
+def test_group_failure_rolls_back_all_lines(context):
+    gateway, _, submit, _ = context
+    submit.side_effect = ValueError
+    with pytest.raises(PermissionError):
+        dispensing.confirm_handover(gateway, dict(REVIEW, selections=SELECTIONS), "csrf")
+    gateway.rollback.assert_called_once()
 
 
 def test_review_then_confirm_exact_whole_line(context):

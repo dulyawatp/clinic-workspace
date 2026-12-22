@@ -1,5 +1,8 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { checkDispensingRelease, confirmDispensingAuthorization, confirmDispensingRelease, reviewDispensingAuthorization, reviewDispensingRelease } from "./dispensing";
+import {
+  checkDispensingRelease, confirmDispensingAuthorization, confirmDispensingRelease, confirmPaidHandover,
+  readPaidHandoverStatus, reviewDispensingAuthorization, reviewDispensingRelease,
+} from "./dispensing";
 import { setClinicRequestContext } from "./frappe";
 import { nativeCsrfToken } from "./session";
 
@@ -25,6 +28,52 @@ const authorization = {
   ...ready, quantity: 12, dosage: "1 tablet", dosage_form: "Tablet", period: "5 days",
   comment: "Line 1\nLine 2", review_token: "a".repeat(64),
 };
+
+describe("grouped paid handover", () => {
+  const selection = { request: "MR-2", review_token: "b".repeat(64) };
+  const other = { request: "MR-1", review_token: "a".repeat(64) };
+  const evidence = { invoice: "SI-1", selections: [selection, other] };
+  const lookup = { invoice: "SI-1", requests: ["MR-2", "MR-1"] };
+  const delivered = { ...lookup, state: "delivered", delivery_note: "DN-1" };
+
+  it("posts the ordered selections and reads back using only the ordered request identifiers", async () => {
+    const signal = new AbortController().signal;
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async () => Response.json({ message: delivered }));
+    await expect(confirmPaidHandover(evidence, signal)).resolves.toEqual(delivered);
+    await expect(readPaidHandoverStatus(lookup, signal)).resolves.toEqual(delivered);
+    expect(fetchMock).toHaveBeenNthCalledWith(1, "/api/method/clinic_ui.api.dispensing.confirm_handover",
+      expect.objectContaining({ method: "POST", signal, body: JSON.stringify(evidence) }));
+    expect(fetchMock).toHaveBeenNthCalledWith(2, "/api/method/clinic_ui.api.dispensing.handover_status",
+      expect.objectContaining({ method: "POST", signal, body: JSON.stringify(lookup) }));
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    { requests: ["MR-1", "MR-2"] },
+    { requests: ["MR-2"] },
+    { requests: ["MR-2", "MR-2"] },
+    { invoice: "SI-2" },
+    { requests: undefined, request: "MR-2" },
+    { request: "MR-2" },
+  ])("does not accept mismatched grouped delivery evidence (%j)", async (changes) => {
+    const signal = new AbortController().signal;
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async () =>
+      Response.json({ message: { ...delivered, ...changes } }));
+    await expect(confirmPaidHandover(evidence, signal)).resolves.toEqual(unavailable);
+    await expect(readPaidHandoverStatus(lookup, signal)).resolves.toEqual(unavailable);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not post duplicate grouped request identifiers", async () => {
+    const signal = new AbortController().signal;
+    const fetchMock = vi.spyOn(globalThis, "fetch");
+    await expect(confirmPaidHandover({ ...evidence, selections: [selection, selection] }, signal))
+      .resolves.toEqual({ state: "rejected" });
+    await expect(readPaidHandoverStatus({ ...lookup, requests: ["MR-2", "MR-2"] }, signal))
+      .resolves.toEqual(unavailable);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+});
 
 it("reviews authorization with only appointment and request and confirms only the exact seven fields", async () => {
   setClinicRequestContext({ workspace: "DOC", sessionEpoch: "epoch" });

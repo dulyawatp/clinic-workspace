@@ -27,6 +27,53 @@ const proposal = {
 const draft = { ...proposal, state: "draft" as const, pick: "PICK-1", pick_version: "draft-version" };
 const submitted = { ...draft, state: "submitted" as const, pick_version: "submitted-version", review_token: null };
 
+const peer = { ...proposal, request: "MR-B", review_token: "b".repeat(64) };
+it("accepts opaque visit-group evidence on an exact order review", async () => {
+  const reviewed = { ...detail, visit_group: "c".repeat(64) };
+  vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ message: reviewed }));
+  await expect(reviewAuthorizedOrder(row, signal())).resolves.toEqual({ state: "ready", order: reviewed });
+});
+
+it.each(["F".repeat(64), "f".repeat(63), `${"f".repeat(64)}\n`, null])("rejects malformed visit-group evidence (%j)", async (visit_group) => {
+  vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ message: { ...detail, visit_group } }));
+  await expect(reviewAuthorizedOrder(row, signal())).resolves.toEqual({ state: "unavailable" });
+});
+
+it("sends exactly one confirm POST with the chosen requests in order", async () => {
+  const fetch = vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({
+    message: { status: "acknowledged", requests: ["MR-B", "MR-A"], action: "create" },
+  }));
+  await expect(orders.confirmPickBatch([peer, proposal], "create", signal())).resolves.toEqual({ state: "acknowledged" });
+  expect(fetch).toHaveBeenCalledExactlyOnceWith("/api/method/clinic_ui.api.dispensing.confirm_pick", expect.objectContaining({
+    method: "POST",
+    body: JSON.stringify({ selections: [
+      { request: peer.request, version: peer.version, warehouse: peer.warehouse, action: "create", review_token: peer.review_token },
+      { request: proposal.request, version: proposal.version, warehouse: proposal.warehouse, action: "create", review_token: token },
+    ] }),
+  }));
+});
+
+it.each([
+  [proposal], [proposal, proposal], [proposal, { ...draft, request: "MR-B" }],
+  Array.from({ length: 21 }, (_, i) => ({ ...proposal, request: `MR-${i}` })),
+].map((selections) => ({ selections })))("rejects invalid grouped selections before sending", async ({ selections }) => {
+  const fetch = vi.spyOn(globalThis, "fetch");
+  await expect(orders.confirmPickBatch(selections, "create", signal())).resolves.toEqual({ state: "unavailable" });
+  expect(fetch).not.toHaveBeenCalled();
+});
+
+it.each([
+  { requests: ["MR-B", "MR-A"], action: "create" },
+  { requests: ["MR-A", "MR-B"], action: "submit" },
+  { requests: ["MR-A", "MR-X"], action: "create" },
+])("does not accept or replay a mismatched grouped acknowledgement (%j)", async (ack) => {
+  const fetch = vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({
+    message: { status: "acknowledged", ...ack },
+  }));
+  await expect(orders.confirmPickBatch([proposal, peer], "create", signal())).resolves.toEqual({ state: "stale" });
+  expect(fetch).toHaveBeenCalledTimes(1);
+});
+
 afterEach(() => {
   setClinicRequestContext(undefined);
   vi.mocked(nativeCsrfToken).mockReturnValue("csrf");

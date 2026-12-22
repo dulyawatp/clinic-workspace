@@ -58,6 +58,242 @@ afterEach(() => {
   localStorage.removeItem(LOCALE_KEY);
 });
 
+const groupUnits = /I checked that the prescribed unit matches the stock unit one-to-one/;
+const groupPicked = /I physically picked the full quantity shown/;
+const groupAcknowledged = "Confirmation received. Recheck preparation to verify what was saved.";
+const groupExpired = "Could not verify your session. Sign in again to view authorized orders.";
+const visitGroupA = "0123456789abcdef".repeat(4);
+const visitGroupB = "fedcba9876543210".repeat(4);
+
+function groupedOrders(options: {
+  drafts?: boolean;
+  loseWrite?: boolean;
+  expiredAt?: "order" | "preparation" | "pick";
+  visitGroups?: Record<string, string>;
+} = {}) {
+  const rows = ["MR-A", "MR-B", "MR-C", "MR-D", "MR-E"].map((request) => ({ ...row, request }));
+  const reviewRequests: string[] = [];
+  const writes: unknown[] = [];
+  server.use(
+    http.post(listEndpoint, () => page(rows)),
+    http.post(detailEndpoint, async ({ request }) => {
+      const body = await request.json() as { request: string; version: string };
+      reviewRequests.push(body.request);
+      expect(body).toEqual({ request: body.request, version: row.version });
+      if (body.request === "MR-B" && options.expiredAt === "order") return new HttpResponse(null, { status: 401 });
+      return HttpResponse.json({ message: {
+        ...detail, request: body.request,
+        visit_group: options.visitGroups ? options.visitGroups[body.request] : visitGroupA,
+        ...(body.request === "MR-D" ? { patient: "OTHER-PATIENT", patient_name: "Other Person" } : {}),
+      } });
+    }),
+    http.post(preparationEndpoint, async ({ request }) => {
+      const { request: name } = await request.json() as { request: string };
+      if (name === "MR-B" && options.expiredAt === "preparation") return new HttpResponse(null, { status: 401 });
+      const isDraft = options.drafts && name !== "MR-C";
+      return HttpResponse.json({ message: {
+        ...preparation, request: name, state: isDraft ? "draft" : "unpicked",
+        balances: isDraft ? [] : [{ warehouse: "Front shelf", actual_qty: name === "MR-E" ? 2 : 20 }],
+      } });
+    }),
+    http.post(pickEndpoint, async ({ request }) => {
+      const { request: name, warehouse } = await request.json() as { request: string; warehouse: string | null };
+      if (name === "MR-B" && options.expiredAt === "pick") return new HttpResponse(null, { status: 401 });
+      const { balances: _, ...identity } = preparation;
+      const isDraft = options.drafts && name !== "MR-C";
+      expect(warehouse).toBe(isDraft ? null : "Front shelf");
+      return HttpResponse.json({ message: {
+        ...identity, request: name, warehouse: "Front shelf", state: isDraft ? "draft" : "unpicked",
+        pick: isDraft ? `PICK-${name}` : null, pick_version: isDraft ? "draft-version" : null,
+        review_token: "a".repeat(64),
+      } });
+    }),
+    http.post(confirmEndpoint, async ({ request }) => {
+      const body = await request.json() as
+        { selections: { request: string; action: string }[] } | { request: string; version: string; action: string };
+      writes.push(body);
+      if (options.loseWrite) return HttpResponse.error();
+      if (!("selections" in body)) return HttpResponse.json({
+        message: { status: "acknowledged", request: body.request, version: body.version, action: body.action },
+      });
+      const [first] = body.selections;
+      if (!first) return HttpResponse.error();
+      return HttpResponse.json({ message: {
+        status: "acknowledged", requests: body.selections.map((selection) => selection.request),
+        action: first.action,
+      } });
+    }),
+  );
+  return { rows, reviewRequests, writes };
+}
+
+async function startGrouped(names: string[]) {
+  const user = userEvent.setup();
+  const queue = within(await screen.findByRole("region", { name: "Authorized orders" }));
+  if (queue.queryByRole("button", { name: loadName })) await user.click(queue.getByRole("button", { name: loadName }));
+  for (const name of names) await user.click(await queue.findByRole("checkbox", { name: `Select order ${name}` }));
+  await user.click(queue.getByRole("button", { name: "Review selected orders" }));
+  return { user, queue };
+}
+
+async function openGrouped(names: string[]) {
+  const { user, queue } = await startGrouped(names);
+  const panel = within(await queue.findByRole("region", { name: "Group preparation" }));
+  return { user, panel };
+}
+
+it("creates drafts in one POST for a reviewed subset, leaving other patients and shortages pending", async () => {
+  const { rows, reviewRequests, writes } = groupedOrders();
+  open();
+  const { user, panel } = await openGrouped(rows.map(({ request }) => request));
+  expect(await panel.findByText("Different patient or clinic — review separately.")).toBeVisible();
+  expect(panel.getByText("Not enough stock in one warehouse.")).toBeVisible();
+  expect(panel.queryByText("Other Person")).not.toBeInTheDocument();
+  expect(reviewRequests).toEqual(["MR-A", "MR-B", "MR-C", "MR-D", "MR-E"]);
+  expect(panel.getByRole("button", { name: "Create drafts" })).toBeDisabled();
+  for (const name of ["MR-A", "MR-B", "MR-C"]) {
+    await user.selectOptions(panel.getByRole("combobox", { name: `Warehouse for ${name}` }), "Front shelf");
+    expect(await panel.findByRole("checkbox", { name: `Include order ${name}` })).toBeEnabled();
+  }
+  expect(writes).toHaveLength(0);
+  await user.click(panel.getByRole("button", { name: "Select all ready" }));
+  const confirmed = panel.getByRole("checkbox", { name: groupUnits });
+  expect(confirmed).not.toBeChecked();
+  await user.click(panel.getByRole("button", { name: "Create drafts" }));
+  expect(writes).toHaveLength(0);
+  await user.click(confirmed);
+  await user.click(panel.getByRole("checkbox", { name: "Include order MR-B" }));
+  expect(confirmed).not.toBeChecked();
+  expect(panel.getByText("2 selected for this action")).toBeVisible();
+  expect(panel.getByText(/The system checks the total when you confirm/)).toBeVisible();
+  const order = within(panel.getByRole("row", { name: /MR-A Demo medication/ }));
+  expect(order.getByText("ITEM-A")).toBeVisible();
+  expect(order.getByText("Clinic A")).toBeVisible();
+  await user.click(confirmed);
+  await user.click(panel.getByRole("button", { name: "Create drafts" }));
+  expect(await panel.findByText(groupAcknowledged)).toBeVisible();
+  expect(writes).toEqual([{ selections: ["MR-A", "MR-C"].map((request) => ({
+    request, version: row.version, warehouse: "Front shelf", action: "create", review_token: "a".repeat(64),
+  })) }]);
+  expect(panel.getByText("Different patient or clinic — review separately.")).toBeVisible();
+});
+
+it("only includes existing drafts in submit mode and blocks an uncertain replay after hiding the tab", async () => {
+  const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+  const { writes } = groupedOrders({ drafts: true, loseWrite: true });
+  open();
+  let { user, panel } = await openGrouped(["MR-A", "MR-B", "MR-C"]);
+  await panel.findByRole("combobox", { name: "Warehouse for MR-C" });
+  await user.selectOptions(panel.getByRole("combobox", { name: "Batch action" }), "submit");
+  expect(panel.getByText("PICK-MR-A")).toBeVisible();
+  await user.click(panel.getByRole("button", { name: "Select all ready" }));
+  expect(panel.getByText("2 selected for this action")).toBeVisible();
+  expect(panel.queryByRole("checkbox", { name: "Include order MR-C" })).not.toBeInTheDocument();
+  const confirmed = panel.getByRole("checkbox", { name: groupPicked });
+  expect(confirmed).not.toBeChecked();
+  expect(panel.getByRole("button", { name: "Submit existing drafts" })).toBeDisabled();
+  await user.click(confirmed);
+  await user.selectOptions(panel.getByRole("combobox", { name: "Batch action" }), "create");
+  await user.selectOptions(panel.getByRole("combobox", { name: "Batch action" }), "submit");
+  await user.click(panel.getByRole("button", { name: "Select all ready" }));
+  expect(panel.getByRole("checkbox", { name: groupPicked })).not.toBeChecked();
+  await user.click(panel.getByRole("checkbox", { name: groupPicked }));
+  await user.click(panel.getByRole("button", { name: "Submit existing drafts" }));
+  expect(await panel.findByText("Result unknown. Check preparation again before any further action.")).toBeVisible();
+  expect(writes).toEqual([{ selections: ["MR-A", "MR-B"].map((request) => ({
+    request, version: row.version, warehouse: "Front shelf", action: "submit", review_token: "a".repeat(64),
+  })) }]);
+  visibility.mockReturnValue("hidden");
+  fireEvent(document, new Event("visibilitychange"));
+  expect(screen.queryByRole("region", { name: "Group preparation" })).not.toBeInTheDocument();
+  visibility.mockReturnValue("visible");
+  ({ user, panel } = await openGrouped(["MR-A", "MR-B"]));
+  await panel.findByText("PICK-MR-A");
+  await user.selectOptions(panel.getByRole("combobox", { name: "Batch action" }), "submit");
+  expect(panel.getByRole("button", { name: "Select all ready" })).toBeDisabled();
+  expect(panel.getByRole("button", { name: "Submit existing drafts" })).toBeDisabled();
+  expect(writes).toHaveLength(1);
+});
+
+it("returns focus to the selected-order review control without losing the editable selection", async () => {
+  groupedOrders({ drafts: true });
+  open();
+  const { user, panel } = await openGrouped(["MR-A", "MR-B"]);
+  await panel.findByText("PICK-MR-A");
+  await user.click(panel.getByRole("button", { name: "Close group review" }));
+  const trigger = screen.getByRole("button", { name: "Review selected orders" });
+  expect(trigger).toBeEnabled();
+  expect(trigger).toHaveFocus();
+  expect(screen.getByRole("checkbox", { name: "Select order MR-A" })).toBeChecked();
+});
+
+it("uses the single confirmation when only one reviewed order is ready", async () => {
+  const { writes } = groupedOrders();
+  open();
+  const { user, panel } = await openGrouped(["MR-A", "MR-E"]);
+  expect(await panel.findByText("Not enough stock in one warehouse.")).toBeVisible();
+  await user.selectOptions(panel.getByRole("combobox", { name: "Warehouse for MR-A" }), "Front shelf");
+  await user.click(await panel.findByRole("checkbox", { name: "Include order MR-A" }));
+  expect(panel.queryByText(/The system checks the total when you confirm/)).not.toBeInTheDocument();
+  expect(panel.getByRole("button", { name: /^Create draft$/ })).toBeDisabled();
+  expect(panel.getByRole("checkbox", { name: groupUnits })).not.toBeChecked();
+  await user.click(panel.getByRole("checkbox", { name: groupUnits }));
+  await user.click(panel.getByRole("button", { name: /^Create draft$/ }));
+  expect(await panel.findByText(groupAcknowledged)).toBeVisible();
+  expect(writes).toEqual([{
+    request: "MR-A", version: row.version, warehouse: "Front shelf", action: "create", review_token: "a".repeat(64),
+  }]);
+});
+
+it.each(["order", "preparation", "pick"] as const)("stops the batch after a later %s review expires", async (expiredAt) => {
+  const { reviewRequests, writes } = groupedOrders({ drafts: true, expiredAt });
+  open();
+  await startGrouped(["MR-A", "MR-B", "MR-C"]);
+  expect(await screen.findByText(groupExpired)).toBeVisible();
+  expect(screen.queryByRole("region", { name: "Group preparation" })).not.toBeInTheDocument();
+  expect(reviewRequests).toEqual(["MR-A", "MR-B"]);
+  expect(writes).toHaveLength(0);
+});
+
+it("clears already-ready proposals when a later warehouse review expires", async () => {
+  const { writes } = groupedOrders({ expiredAt: "pick" });
+  open();
+  const { user, panel } = await openGrouped(["MR-A", "MR-B"]);
+  await user.selectOptions(await panel.findByRole("combobox", { name: "Warehouse for MR-A" }), "Front shelf");
+  await user.click(await panel.findByRole("checkbox", { name: "Include order MR-A" }));
+  await user.selectOptions(panel.getByRole("combobox", { name: "Warehouse for MR-B" }), "Front shelf");
+  expect(await screen.findByText(groupExpired)).toBeVisible();
+  expect(screen.queryByRole("region", { name: "Group preparation" })).not.toBeInTheDocument();
+  expect(writes).toHaveLength(0);
+});
+
+it.each([
+  [visitGroupA, visitGroupB], [visitGroupA, ""],
+])("keeps same-patient rows pending when encounter evidence differs or is missing on one row", async (first, third) => {
+  groupedOrders({ visitGroups: { ...(first ? { "MR-A": first, "MR-B": first } : {}), ...(third ? { "MR-C": third } : {}) } });
+  open();
+  const { panel } = await openGrouped(["MR-A", "MR-B", "MR-C"]);
+  expect(await panel.findByText("Same visit could not be verified — review separately.")).toBeVisible();
+  expect(panel.getByRole("combobox", { name: "Warehouse for MR-A" })).toBeEnabled();
+  expect(panel.getByRole("combobox", { name: "Warehouse for MR-B" })).toBeEnabled();
+  expect(panel.queryByRole("combobox", { name: "Warehouse for MR-C" })).not.toBeInTheDocument();
+});
+
+it("does not write a batch when two same-patient orders lack visit-group evidence", async () => {
+  const { writes } = groupedOrders({ drafts: true, visitGroups: {} });
+  open();
+  const { user, panel } = await openGrouped(["MR-A", "MR-B"]);
+  await panel.findByRole("combobox", { name: "Batch action" });
+  await user.selectOptions(panel.getByRole("combobox", { name: "Batch action" }), "submit");
+  await user.click(panel.getByRole("button", { name: "Select all ready" }));
+  const confirmation = panel.getByRole("checkbox", { name: groupPicked });
+  await user.click(confirmation);
+  await user.click(panel.getByRole("button", { name: "Submit existing drafts" }));
+  expect(writes).toHaveLength(0);
+  expect(panel.getAllByText("Same visit could not be verified — review separately.")).toHaveLength(2);
+  expect(confirmation).toBeDisabled();
+});
+
 it.each([
   ["en", "Authorized orders", loadName, "Review order", "Order review", "Close review", "Prescribed quantity", "Stock unit of measure", "No instructions provided."],
   ["th", "คำสั่งยาที่ได้รับอนุญาต", "โหลดคำสั่งยาที่ได้รับอนุญาต", "ตรวจสอบคำสั่งยา", "รายละเอียดคำสั่งยา", "ปิดรายละเอียด", "จำนวนที่สั่ง", "หน่วยนับในคลัง", "ไม่ได้ระบุคำแนะนำ"],

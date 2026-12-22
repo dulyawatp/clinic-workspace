@@ -1,4 +1,4 @@
-"""Native issue of one whole, paid, picked prescription."""
+"""Native issue of whole, paid, picked prescriptions."""
 
 from copy import deepcopy
 
@@ -122,25 +122,29 @@ def _payment_matches(invoice, payment):
     )
 
 
-def _note_line(note, invoice, source, docstatus):
+def _note_rows(note, invoice, sources, docstatus):
     _require(
         _matches(note, {"doctype": _NOTE, "company": invoice.company, "customer": invoice.customer,
                         "currency": invoice.currency})
         and _status(note, docstatus) and _empty(note, _NOTE_EMPTY)
         and all(_money(getattr(note, field)) == 0 for field in
                 ("is_return", "issue_credit_note", "is_internal_customer"))
-        and note.packed_items == [] and len(note.items) == 1
+        and note.packed_items == [] and len(note.items) == len(sources)
     )
-    row = note.items[0]
-    _require(
-        _matches(row, {"doctype": _LINE, "against_sales_invoice": invoice.name, "si_detail": source.name})
-        and _empty(row, _LINE_EMPTY) and all(getattr(row, field) == getattr(source, field) for field in _STOCK)
-        and all(_money(getattr(row, field)) == _money(getattr(source, field)) is not None
-                for field in ("rate", "amount"))
-    )
-    if docstatus == 1:
-        _require(_money(row.billed_amt) == _money(row.amount) and _money(row.returned_qty) == 0)
-    return row
+    rows = {}
+    for row in note.items:
+        source = sources.get(row.si_detail)
+        _require(source is not None and row.si_detail not in rows)
+        _require(
+            _matches(row, {"doctype": _LINE, "against_sales_invoice": invoice.name})
+            and _empty(row, _LINE_EMPTY) and all(getattr(row, field) == getattr(source, field) for field in _STOCK)
+            and all(_money(getattr(row, field)) == _money(getattr(source, field)) is not None
+                    for field in ("rate", "amount"))
+        )
+        if docstatus == 1:
+            _require(_money(row.billed_amt) == _money(row.amount) and _money(row.returned_qty) == 0)
+        rows[row.si_detail] = row
+    return rows
 
 
 def _note_permissions(gateway, note, actor, *, writing=False):
@@ -171,11 +175,11 @@ def _bin(gateway, invoice, location, *, lock=False):
     return balance.name, _money(balance.actual_qty)
 
 
-def _invoice_rows(invoice, target):
+def _invoice_rows(invoice, targets):
     rows = []
     for row in invoice.items:
         snapshot = deepcopy(row.as_dict())
-        if row.name == target:
+        if row.name in targets:
             # Native status updater touches audit fields on the target child.
             for field in ("modified", "modified_by"):
                 snapshot.pop(field, None)
@@ -183,41 +187,55 @@ def _invoice_rows(invoice, target):
     return rows
 
 
-def _persisted_note(gateway, name, actor, invoice, source, links, docstatus):
+def _persisted_note(gateway, name, actor, invoice, sources, docstatus):
     frappe = gateway.frappe
     note = _exact_doc(frappe, _NOTE, name)
-    row = _note_line(note, invoice, source, docstatus)
-    _require(note.owner == actor and _matches(row, links))
-    _child(note, row, _LINE, "items", 1)
-    _stored_identity(frappe, row)
-    return note, row
+    _require(note.owner == actor)
+    rows = _note_rows(note, invoice, sources, docstatus)
+    _require(len({row.name for row in rows.values()}) == len(rows))
+    for idx, row in enumerate(note.items, 1):
+        _child(note, row, _LINE, "items", idx)
+        _stored_identity(frappe, row)
+    return note, rows
 
 
 def preflight_delivery(gateway, invoice, payment, source, request, pick):
     """Map and authorize an unsaved draft without writes or locks."""
+    note, picked = _preflight_deliveries(gateway, invoice, payment, [(source, request, pick)])
+    return note, *picked[source.name]
+
+
+def _preflight_deliveries(gateway, invoice, payment, lines):
     from erpnext.accounts.doctype.sales_invoice.sales_invoice import make_delivery_note
 
     frappe = gateway.frappe
     actor = frappe.session.user
     _source_fields(gateway)
-    _require(_invoice_line(invoice, request.name).name == source.name)
     _payment_matches(invoice, payment)
-    location, qty = _whole_line(gateway, invoice, source, request, pick, delivered=False)
     _require_fields(gateway, "Warehouse", ("company", "is_group", "disabled"))
-    _require(_eligible_warehouse(frappe, location.warehouse, invoice.company, actor))
     _require_fields(gateway, "Item", ("is_stock_item", "has_batch_no", "has_serial_no", "disabled", "stock_uom"))
-    item = _exact_doc(frappe, "Item", source.item_code)
-    _require(item.stock_uom == source.stock_uom and all(
-        _money(getattr(item, field)) == value for field, value in
-        (("is_stock_item", 1), ("has_batch_no", 0), ("has_serial_no", 0), ("disabled", 0))
-    ))
-    links = {"against_pick_list": pick.name, "pick_list_item": location.name,
-             _MR_LINK: request.name, "warehouse": location.warehouse}
+    sources, picked = {}, {}
+    for source, request, pick in lines:
+        _require(_invoice_line(invoice, request.name).as_dict() == source.as_dict()
+                 and source.name not in sources and _identity(pick.name))
+        location, qty = _whole_line(gateway, invoice, source, request, pick, delivered=False)
+        _require(_eligible_warehouse(frappe, location.warehouse, invoice.company, actor))
+        item = _exact_doc(frappe, "Item", source.item_code)
+        _require(item.stock_uom == source.stock_uom and all(
+            _money(getattr(item, field)) == value for field, value in
+            (("is_stock_item", 1), ("has_batch_no", 0), ("has_serial_no", 0), ("disabled", 0))
+        ))
+        links = {"against_pick_list": pick.name, "pick_list_item": location.name,
+                 _MR_LINK: request.name, "warehouse": location.warehouse}
+        sources[source.name] = source
+        picked[source.name] = location, qty, links
+    for field in ("against_pick_list", "pick_list_item"):
+        _require(len({links[field] for _, _, links in picked.values()}) == len(lines))
 
     flags = frappe.flags
     previous = flags.get("selected_children")
     was_set = "selected_children" in flags
-    flags["selected_children"] = {"items": [source.name]}
+    flags["selected_children"] = {"items": list(sources)}
     try:
         note = make_delivery_note(invoice.name)
     finally:
@@ -226,57 +244,93 @@ def preflight_delivery(gateway, invoice, payment, source, request, pick):
         else:
             flags.pop("selected_children", None)
 
-    row = _note_line(note, invoice, source, 0)
+    rows = _note_rows(note, invoice, sources, 0)
     _require(note.is_new())
-    _require(all(getattr(row, field, None) in (None, "", value)
-                 for field, value in links.items() if field != "warehouse"))
-    for field, value in links.items():
-        setattr(row, field, value)
+    for key, row in rows.items():
+        _, _, links = picked[key]
+        _require(all(getattr(row, field, None) in (None, "", value)
+                     for field, value in links.items() if field != "warehouse"))
+        for field, value in links.items():
+            setattr(row, field, value)
     _note_permissions(gateway, note, actor, writing=True)
-    return note, location, qty, links
+    return note, picked
 
 
 def submit_handover(gateway, invoice_name, request_name, review_token):
     """Insert/submit once. Any failure belongs to the endpoint's rollback."""
     from clinic_ui.runtime.dispensing_handover import prepare_handover
 
+    documents = prepare_handover(gateway, invoice_name, request_name, review_token)
+    return _submit_deliveries(gateway, invoice_name, [request_name], [documents])
+
+
+def submit_handovers(gateway, invoice_name, selections):
+    """Submit one native Delivery Note for the exact selected prescriptions."""
+    from clinic_ui.runtime.dispensing_handover import prepare_handovers
+
+    documents = prepare_handovers(gateway, invoice_name, selections)
+    return _submit_deliveries(gateway, invoice_name, [row["request"] for row in selections], documents)
+
+
+def _submit_deliveries(gateway, invoice_name, requests, documents):
+    _require(documents and len(documents) == len(requests) == len(set(requests))
+             and {entry[3].name for entry in documents} == set(requests))
     frappe = gateway.frappe
-    invoice, payment, source, request, pick = prepare_handover(gateway, invoice_name, request_name, review_token)
     actor = frappe.session.user
-    _require(invoice.name == invoice_name and request.name == request_name)
-    note, location, qty, links = preflight_delivery(gateway, invoice, payment, source, request, pick)
-    bin_name, stock_before = _bin(gateway, invoice, location, lock=True)
-    _require(stock_before >= qty)
+    invoice, payment, *_ = documents[0]
     payment_name = payment.name
     invoice_identity = {field: getattr(invoice, field) for field in _INVOICE_ID}
-    invoice_rows = _invoice_rows(invoice, source.name)
-    invoice_rows[source.idx - 1]["delivered_qty"] = qty
+    _require(invoice.name == invoice_name and all(_matches(doc, invoice_identity) and paid.name == payment_name
+                                                for doc, paid, *_ in documents))
+    lines = [entry[2:] for entry in documents]
+    note, picked = _preflight_deliveries(gateway, invoice, payment, lines)
+    sources = {source.name: source for source, _, _ in lines}
+    invoice_rows = _invoice_rows(invoice, sources)
+    demand = {}
+    for key, (location, qty, _) in picked.items():
+        invoice_rows[sources[key].idx - 1]["delivered_qty"] = qty
+        bin_key = location.item_code, location.warehouse
+        _, previous = demand.get(bin_key, (location, 0))
+        demand[bin_key] = location, previous + qty
+
+    expected_stock = []
+    for key in sorted(demand):
+        location, qty = demand[key]
+        bin_name, stock_before = _bin(gateway, invoice, location, lock=True)
+        _require(stock_before >= qty)
+        expected_stock.append((location, bin_name, stock_before - qty))
 
     note.insert()
-    name, row_name = note.name, note.items[0].name
-    _require(_identity(name) and _identity(row_name))
-    inserted, inserted_row = _persisted_note(gateway, name, actor, invoice, source, links, 0)
-    _require(inserted_row.name == row_name)
+    name = note.name
+    child_ids = [(row.si_detail, row.name) for row in note.items]
+    inserted, rows = _persisted_note(gateway, name, actor, invoice, sources, 0)
+    _require([(key, row.name) for key, row in rows.items()] == child_ids
+             and all(_matches(row, picked[key][2]) for key, row in rows.items()))
     _note_permissions(gateway, inserted, actor, writing=True)
     inserted.submit()
 
     # Native on_submit reloads the DN at billing. Never trust a retained
     # child object (or a name read back from the mutable post-submit object).
-    _, posted_row = _persisted_note(gateway, name, actor, invoice, source, links, 1)
-    _require(posted_row.name == row_name)
+    _, rows = _persisted_note(gateway, name, actor, invoice, sources, 1)
+    _require([(key, row.name) for key, row in rows.items()] == child_ids
+             and all(_matches(row, picked[key][2]) for key, row in rows.items()))
     paid_invoice, paid_payment = paid_visit(gateway, invoice_name)
     _require(_matches(paid_invoice, invoice_identity) and paid_payment.name == payment_name)
     _payment_matches(paid_invoice, paid_payment)
-    paid_row = _invoice_line(paid_invoice, request_name)
-    _require(_invoice_rows(paid_invoice, source.name) == invoice_rows)
-    posted_pick = _exact_doc(frappe, _PICK, pick.name)
-    posted_location, _ = _whole_line(gateway, paid_invoice, paid_row, request, posted_pick, delivered=True)
-    _require(posted_location.name == location.name and posted_location.warehouse == location.warehouse)
-    _require(_bin(gateway, invoice, location) == (bin_name, stock_before - qty))
+    _require(_invoice_rows(paid_invoice, sources) == invoice_rows)
+    for source, request, pick in lines:
+        paid_row = _invoice_line(paid_invoice, request.name)
+        posted_pick = _exact_doc(frappe, _PICK, pick.name)
+        posted_location, _ = _whole_line(gateway, paid_invoice, paid_row, request, posted_pick, delivered=True)
+        _, _, links = picked[source.name]
+        _require(posted_location.name == links["pick_list_item"] and posted_location.warehouse == links["warehouse"])
+    for location, bin_name, stock_after in expected_stock:
+        _require(_bin(gateway, invoice, location) == (bin_name, stock_after))
     return name
 
 
 def _unique_note_line(db, field, value):
+    _require(_identity(value))
     rows = db.get_values(_LINE, {field: value}, ["name", "parent", field],
                          as_dict=True, cache=False, order_by=None, limit=2)
     _require(len(rows) == 1 and rows[0][field] == value)
@@ -284,33 +338,45 @@ def _unique_note_line(db, field, value):
 
 
 def handover_status(gateway, invoice_name, request_name):
+    return handovers_status(gateway, invoice_name, [request_name])
+
+
+def handovers_status(gateway, invoice_name, requests):
     """Resolve ambiguous response by exact readback, never by another write."""
     try:
+        _require(isinstance(requests, list) and requests and all(map(_identity, requests))
+                 and len(set(requests)) == len(requests))
         frappe = gateway.frappe
         actor = dispensing_history._require_pharmacy_actor(gateway)
-        _, request, _, readable, group = dispensing_history._project_shared_request(
-            gateway, request_name, actor, with_evidence=True,
-        )
-        _require({"patient", "quantity"} <= readable and request.name == request_name
-                 and dispensing_orders._is_current_member(gateway, group, actor))
+        authorized = []
+        for request_name in requests:
+            _, request, _, readable, group = dispensing_history._project_shared_request(
+                gateway, request_name, actor, with_evidence=True,
+            )
+            _require({"patient", "quantity"} <= readable and request.name == request_name
+                     and dispensing_orders._is_current_member(gateway, group, actor))
+            authorized.append(request)
         invoice, payment = paid_visit(gateway, invoice_name)
         _payment_matches(invoice, payment)
         _source_fields(gateway)
-        source = _invoice_line(invoice, request_name)
-        name, row_name = _unique_note_line(frappe.db, _MR_LINK, request_name)
-        _require(_unique_note_line(frappe.db, "si_detail", source.name) == (name, row_name))
-        note = _exact_doc(frappe, _NOTE, name)
-        _require(note.owner == actor)
+        sources, expected = {}, {}
+        for request in authorized:
+            source = _invoice_line(invoice, request.name)
+            ref = _unique_note_line(frappe.db, _MR_LINK, request.name)
+            _require(_unique_note_line(frappe.db, "si_detail", source.name) == ref)
+            sources[source.name] = source
+            expected[source.name] = request, ref
+        name, = {parent for _, (parent, _) in expected.values()}
+        note, rows = _persisted_note(gateway, name, actor, invoice, sources, 1)
         _note_permissions(gateway, note, actor)
-        row = _note_line(note, invoice, source, 1)
-        _child(note, row, _LINE, "items", 1)
-        _stored_identity(frappe, row)
-        _require(row.name == row_name and row.custom_medication_request == request_name
-                 and _unique_note_line(frappe.db, "pick_list_item", row.pick_list_item) == (name, row_name)
-                 and _unique_note_line(frappe.db, "against_pick_list", row.against_pick_list) == (name, row_name))
-        pick = _exact_doc(frappe, _PICK, row.against_pick_list)
-        location, _ = _whole_line(gateway, invoice, source, request, pick, delivered=True)
-        _require(row.pick_list_item == location.name and row.warehouse == location.warehouse)
+        for key, row in rows.items():
+            request, ref = expected[key]
+            _require(row.name == ref[1] and row.custom_medication_request == request.name
+                     and _unique_note_line(frappe.db, "pick_list_item", row.pick_list_item) == ref
+                     and _unique_note_line(frappe.db, "against_pick_list", row.against_pick_list) == ref)
+            pick = _exact_doc(frappe, _PICK, row.against_pick_list)
+            location, _ = _whole_line(gateway, invoice, sources[key], request, pick, delivered=True)
+            _require(row.pick_list_item == location.name and row.warehouse == location.warehouse)
         _require(not frappe.db.get_values(_NOTE, {"return_against": name}, ["name"],
                                           cache=False, order_by=None, limit=1))
         return name

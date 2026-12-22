@@ -117,12 +117,12 @@ def preparation(orders):
             normalized = " ".join(query.split())
             if normalized.startswith("SELECT 1 "):
                 state.pick_checks.append(params)
-                assert params == ("MR-B",)
+                assert params in (("MR-B",), ("MR-C",))
                 assert normalized == (
                     "SELECT 1 FROM `tabPick List Item` WHERE custom_medication_request = %s LIMIT 2"
                 )
             else:
-                assert params == ("PICK-1",) and "PICK" in state.readable_picks
+                assert params in (("PICK-1",), ("PICK-C-1",)) and params[0][:-2] in state.readable_picks
                 state.stored_checks.append(params)
                 assert normalized == (
                     "SELECT name, parent, parenttype, parentfield, custom_medication_request "
@@ -134,12 +134,13 @@ def preparation(orders):
             assert fields == ["name"] and order_by == "name asc"
             state.lists.append(doctype)
             if doctype == "Pick List":
-                assert filters == {"locations.custom_medication_request": "MR-B"}
+                target = filters["locations.custom_medication_request"]
+                assert filters == {"locations.custom_medication_request": target} and target in ("MR-B", "MR-C")
                 assert limit_page_length == 2
                 parents = [
                     parent for (parent,) in db.execute(
                         "SELECT parent FROM `tabPick List Item` WHERE custom_medication_request = ? "
-                        "AND parenttype = 'Pick List' AND parentfield = 'locations' ORDER BY parent", ("MR-B",),
+                        "AND parenttype = 'Pick List' AND parentfield = 'locations' ORDER BY parent", (target,),
                     )
                 ]
                 names = [
@@ -154,6 +155,15 @@ def preparation(orders):
                 names = sorted(state.bin_names)
             return [{"name": name} for name in names[:limit_page_length]]
 
+        def delivery_links(doctype, filters, fields, *, as_dict, cache, order_by, limit):
+            if doctype == "Pick List Item":
+                return []
+            assert doctype == "Delivery Note Item" and fields == ["name"]
+            assert filters.keys() in ({"against_pick_list"}, {"pick_list_item"})
+            assert as_dict and not cache and order_by is None and limit == 1
+            return []
+
+        frappe.db.get_values = delivery_links
         frappe.db.sql, frappe.get_list, frappe.get_meta = sql, get_list, meta
         frappe.permissions.has_permission = has_permission
         state.gateway._fields_readable = fields_readable

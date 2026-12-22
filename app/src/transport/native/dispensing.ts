@@ -53,13 +53,30 @@ const handoverReview = z.object({
   }),
 });
 const handoverIdentity = { invoice: identifier, request: identifier };
-const handoverLookup = z.strictObject(handoverIdentity);
-const handoverEvidence = z.strictObject({ ...handoverIdentity, review_token: reviewToken });
-const handoverDelivered = z.strictObject({
-  ...handoverIdentity,
+const handoverRequests = z.array(identifier).min(2)
+  .refine((requests) => new Set(requests).size === requests.length);
+const handoverSelection = z.strictObject({ request: identifier, review_token: reviewToken });
+const handoverBatchIdentity = { invoice: identifier, requests: handoverRequests };
+const handoverLookup = z.union([
+  z.strictObject(handoverIdentity),
+  z.strictObject(handoverBatchIdentity),
+]);
+const handoverEvidence = z.union([
+  z.strictObject({ ...handoverIdentity, review_token: reviewToken }),
+  z.strictObject({
+    invoice: identifier,
+    selections: z.array(handoverSelection).min(2)
+      .refine((selections) => new Set(selections.map(({ request }) => request)).size === selections.length),
+  }),
+]);
+const deliveryFields = {
   state: z.literal("delivered"),
   delivery_note: identifier,
-});
+};
+const handoverDelivered = z.union([
+  z.strictObject({ ...handoverIdentity, ...deliveryFields }),
+  z.strictObject({ ...handoverBatchIdentity, ...deliveryFields }),
+]);
 const handoverResult = z.object({ message: handoverDelivered });
 const handoverStatus = z.object({
   message: z.union([handoverDelivered, z.strictObject({ state: z.literal("unavailable") })]),
@@ -67,11 +84,18 @@ const handoverStatus = z.object({
 const handoverUnavailable = { state: "unavailable" } as const;
 
 export const isHandoverInvoice = isWireIdentifier;
-export type HandoverRow = z.infer<typeof handoverRow>;
+export type HandoverLookup = z.infer<typeof handoverLookup>;
+
+function matchesHandover(delivered: z.infer<typeof handoverDelivered>, identity: HandoverLookup) {
+  if (delivered.invoice !== identity.invoice) return false;
+  if ("request" in identity) return "request" in delivered && delivered.request === identity.request;
+  return "requests" in delivered && delivered.requests.length === identity.requests.length &&
+    delivered.requests.every((request, index) => request === identity.requests[index]);
+}
 
 function postHandover(
   method: "review_handover" | "confirm_handover" | "handover_status",
-  body: { invoice: string; request?: string; review_token?: string },
+  body: { invoice: string } | z.infer<typeof handoverEvidence> | HandoverLookup,
   csrf: string,
   signal: AbortSignal,
 ) {
@@ -105,13 +129,16 @@ export async function confirmPaidHandover(
   const csrf = nativeCsrfToken();
   const parsed = handoverEvidence.safeParse(evidence);
   if (!parsed.success || !csrf || signal.aborted) return { state: "rejected" } as const;
-  const { invoice, request } = parsed.data;
+  const evidenceToSend = parsed.data;
+  const identity = "selections" in evidenceToSend
+    ? { invoice: evidenceToSend.invoice, requests: evidenceToSend.selections.map(({ request }) => request) }
+    : evidenceToSend;
   try {
-    const response = await postHandover("confirm_handover", parsed.data, csrf, signal);
+    const response = await postHandover("confirm_handover", evidenceToSend, csrf, signal);
     if (response.status === 401 || response.status === 403) return { state: "rejected" } as const;
     if (response.ok && !signal.aborted && isCurrent()) {
       const { message } = handoverResult.parse(await response.json());
-      if (!signal.aborted && isCurrent() && message.invoice === invoice && message.request === request) return message;
+      if (!signal.aborted && isCurrent() && matchesHandover(message, identity)) return message;
     }
   } catch {
     // The write may have committed. Let the workspace reconcile without resending it.
@@ -120,20 +147,19 @@ export async function confirmPaidHandover(
 }
 
 export async function readPaidHandoverStatus(
-  identity: z.infer<typeof handoverLookup>,
+  identity: HandoverLookup,
   signal: AbortSignal,
 ) {
   const isCurrent = captureClinicRequestContext();
   const csrf = nativeCsrfToken();
   const parsed = handoverLookup.safeParse(identity);
   if (!parsed.success || !csrf || signal.aborted) return handoverUnavailable;
-  const { invoice, request } = parsed.data;
   try {
-    const response = await postHandover("handover_status", { invoice, request }, csrf, signal);
+    const response = await postHandover("handover_status", parsed.data, csrf, signal);
     if (!response.ok || signal.aborted || !isCurrent()) return handoverUnavailable;
     const { message } = handoverStatus.parse(await response.json());
     if (!signal.aborted && isCurrent() && message.state === "delivered" &&
-        message.invoice === invoice && message.request === request) return message;
+        matchesHandover(message, parsed.data)) return message;
   } catch {
     // Fail closed without a retry.
   }
