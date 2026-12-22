@@ -15,6 +15,7 @@ import { coreData } from "../../fixtures/data";
 import { type RevenueDay, opsData, periodKeys } from "../../fixtures/data-ops";
 import { useLocale } from "../../i18n/LocaleProvider";
 import { nativeTransportEnabled } from "../../transport/native/flag";
+import { NativeManagerFinance } from "./NativeManagerFinance";
 import { SurfaceIcon } from "../clinical/SurfaceIcon";
 import { useOpsCopy } from "../operations/ops-copy";
 import {
@@ -63,6 +64,7 @@ function NativeManagementHome() {
         </Link>
       )} />
       <div className="pc-page__body">
+        {authority && <NativeManagerFinance />}
         <NativeManagerAppointments />
         {authority ? (
           <Fragment key={authority}>

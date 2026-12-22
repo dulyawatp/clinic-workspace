@@ -22,6 +22,7 @@ import {
 } from "../../fixtures/data-ops";
 import { useLocale } from "../../i18n/LocaleProvider";
 import { nativeTransportEnabled } from "../../transport/native/flag";
+import { financeOverviewPath, NativeManagerFinance } from "./NativeManagerFinance";
 import { useOpsCopy } from "../operations/ops-copy";
 import {
   itemName,
@@ -87,6 +88,7 @@ function NativeManagementReports() {
   const [params] = useSearchParams();
   const authority = useNativeManagerAuthority();
   const payables = params.get("tab") === "payables";
+  const finance = params.get("tab") === "finance";
   const scope = authority && !params.has("anchor") ? JSON.stringify([authority, params.toString()]) : null;
   const [resolved, setResolved] = useState<{ scope: string; anchor: string } | null>(null);
   // Never retain a period after its filters or workspace have changed, even on a later return to that URL.
@@ -94,21 +96,21 @@ function NativeManagementReports() {
   const onResolvedAnchor = useCallback((anchor: string) => {
     if (scope !== null) setResolved({ scope, anchor });
   }, [scope]);
-  const home = managementHomeWithFilters(params, resolved?.scope === scope ? resolved.anchor : undefined);
+  const home = finance ? financeOverviewPath(params) : managementHomeWithFilters(params, resolved?.scope === scope ? resolved.anchor : undefined);
 
   return (
     <div data-surface="MGR-02" data-testid="management-reports">
       <PageHeader
         breadcrumb={<Link to={home}>{t("surface.MGR-01")}</Link>}
         title={t("surface.MGR-02")}
-        actions={authority && (
+        actions={authority && !finance && (
           <Link className="pc-button pc-button--secondary" to={payables ? ROUTES.managementReports : `${ROUTES.managementReports}?tab=payables`}>
             {t(payables ? "managerAppointments.drilldown" : "managerPayables.title")}
           </Link>
         )}
       />
       <div className="pc-page__body">
-        {payables
+        {finance ? <NativeManagerFinance detail /> : payables
           ? <NativeManagerPayables authority={authority} />
           : <NativeManagerAppointments detail onResolvedAnchor={onResolvedAnchor} />}
       </div>

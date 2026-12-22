@@ -16,10 +16,15 @@ import { ManagementHomePage } from "./ManagementHomePage";
 import { ManagementReportsPage } from "./ManagementReportsPage";
 
 const reportMethod = "/api/method/clinic_ui.api.manager_appointments.report";
+const financeMethod = "/api/method/clinic_ui.api.manager_finance.report";
 
 beforeEach(() => {
   vi.stubEnv("VITE_CLINIC_NATIVE", "1");
   localStorage.setItem(LOCALE_KEY, "en");
+  server.use(http.get(financeMethod, () => HttpResponse.json({ message: {
+    state: "unpublished", today: "2026-12-22", start: "2026-12-22", end: "2026-12-22",
+    revision: "a".repeat(64),
+  } })));
 });
 
 afterEach(() => {
@@ -36,10 +41,10 @@ function open(page: ReactElement, path: string, caps: CapabilityMap, staffAction
     path,
     role: "MGR",
   });
-  return () => {
+  return (allowFinance = false) => {
     expect(
       fetchSpy.mock.calls.map(([url, init]) => [url, init?.method ?? "GET"]),
-    ).toEqual([[NATIVE_BOOTSTRAP, "GET"]]);
+    ).toEqual([[NATIVE_BOOTSTRAP, "GET"], ...(allowFinance ? [[financeMethod, "GET"]] : [])]);
   };
 }
 
@@ -85,7 +90,7 @@ it("links the shared staff route from MGR-01 when a staff action is advertised",
     <ManagementHomePage />, `${ROUTES.management}?period=invalid`, {}, ["create"],
   );
   expect(await screen.findByRole("link", { name: "Staff & roles" })).toHaveAttribute("href", ROUTES.ownerStaff);
-  expectNoRequests();
+  expectNoRequests(true);
 });
 
 it("native MGR-02 does not offer report rows or export even on the former exports tab", async () => {

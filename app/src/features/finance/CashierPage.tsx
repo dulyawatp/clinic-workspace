@@ -13,6 +13,7 @@ import { cashierShift } from "../../fixtures/data-authored";
 import { opsData } from "../../fixtures/data-ops";
 import { useLocale } from "../../i18n/LocaleProvider";
 import { nativeTransportEnabled } from "../../transport/native/flag";
+import { CashierFinancePublication } from "../management/NativeManagerFinance";
 import { useOpsCopy } from "../operations/ops-copy";
 import {
   companyDisplayKey,
@@ -85,6 +86,7 @@ function NativeCashierPage() {
           </dl>
         </Card>
         <CashierAppointmentBilling />
+        <CashierFinancePublication />
       </div>
     </div>
   );

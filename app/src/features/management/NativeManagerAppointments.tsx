@@ -15,6 +15,7 @@ import {
   managerAppointmentStatuses,
   readNativeManagerAppointments,
 } from "../../transport/native/manager-appointments";
+import { financePeriodKeys } from "../../transport/native/manager-finance";
 import { FilterBar, FilterField } from "../operations/ops-ui";
 import "./native-manager-appointments.css";
 
@@ -99,7 +100,7 @@ function AppointmentScope({ detail, filters, onResolvedAnchor }: {
   onResolvedAnchor?: (anchor: string) => void;
 }) {
   const { t } = useTranslation();
-  const [, setParams] = useSearchParams();
+  const [params, setParams] = useSearchParams();
   const [resolved, setResolved] = useState<ResolvedPeriod | null>(null);
   const resolve = useCallback((value: ResolvedPeriod) => {
     setResolved(value);
@@ -108,7 +109,14 @@ function AppointmentScope({ detail, filters, onResolvedAnchor }: {
   const query = managerAppointmentQuery(filters).toString();
   function select(next: ManagerAppointmentFilters) {
     setResolved(null);
-    setParams(managerAppointmentQuery(next), { replace: true });
+    const query = managerAppointmentQuery(next);
+    if (!detail) {
+      for (const key of financePeriodKeys) {
+        const value = params.get(key);
+        if (value !== null) query.set(key, value);
+      }
+    }
+    setParams(query, { replace: true });
   }
   const resolvedAnchor = resolved?.query === query ? resolved.anchor : undefined;
 
