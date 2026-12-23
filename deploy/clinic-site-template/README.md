@@ -26,6 +26,24 @@ Verify staff workflows and company restrictions with the site's own users.
 This metadata check neither provisions employees nor qualifies the whole
 release. Retain approval and readback evidence outside the repository.
 
+### Cashier customer read
+
+The base `Clinic Cashier` role grants all current and future holders native
+Customer Read at permission level 0, without an owner or visit restriction
+on the grant. Existing native restrictions still apply. This adds no other
+Customer permission and does not change staff memberships, the Owner
+assignment catalog, or the optional Customer Select supplement.
+
+Deploy the backend that accepts both Cashier definitions before applying
+the grant. Rolling back the backend does not revoke Customer Read.
+
+For an installed Cashier role, the planner reports `upgrade` and adds only
+Customer Read when both existing grants (Company Read and Sales Invoice
+Read) are the exact previous, effective custom rows. Hidden, duplicate,
+extra, foreign, or modified Cashier permissions block apply. Inspect the
+plan, approve `--apply`, then require a ready readback with no pending grants.
+Stock permissions and existing custom overlays are preserved.
+
 ### Cashier bank selection
 
 `Clinic Cashier Bank Selector` is a separate non-Desk supplement: Bank

@@ -12458,10 +12458,12 @@ class Gateway(OwnerAssignmentGatewayMixin):
                     return None
                 native_rows.append(normalized)
             effective = assignment.effective_role_definition(role, native_rows)
-            if effective != {
+            base_permissions = {
                 "Company": {"read"},
                 "Sales Invoice": {"read"},
-            }:
+            }
+            # Accept both exact definitions during the Customer Read rollout.
+            if effective not in (base_permissions, {**base_permissions, "Customer": {"read"}}):
                 return None
             return role
         except Exception:

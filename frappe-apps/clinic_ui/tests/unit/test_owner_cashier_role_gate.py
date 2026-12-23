@@ -40,8 +40,20 @@ def gateway():
 
 
 class OwnerCashierRoleGateTests(unittest.TestCase):
-    def test_cashier_role_effects_allow_only_company_and_sales_invoice_read(self):
+    def test_cashier_role_accepts_legacy_company_and_sales_invoice_read(self):
         value = gateway()
+        value.owner_role_choices = Mock(return_value=())
+        self.assertEqual(
+            value.owner_cashier_create_role({"CAS": ("Clinic Cashier",)}),
+            "Clinic Cashier",
+        )
+
+    def test_cashier_role_accepts_unconditional_customer_read_with_base_grants(self):
+        value = gateway()
+        value.frappe.permissions.get_all_perms.return_value.append(
+            {"role": "Clinic Cashier", "parent": "Customer", "read": 1,
+             "permlevel": 0, "if_owner": 0, "mask": 0, "match": ""}
+        )
         value.owner_role_choices = Mock(return_value=())
         self.assertEqual(
             value.owner_cashier_create_role({"CAS": ("Clinic Cashier",)}),
@@ -50,16 +62,45 @@ class OwnerCashierRoleGateTests(unittest.TestCase):
 
     def test_cashier_role_rejects_missing_required_financial_or_company_read(self):
         for permitted in (
-            [{"parent": "Company", "read": 1}],
-            [{"parent": "Sales Invoice", "read": 1}],
-            [],
+            ("Company",),
+            ("Sales Invoice",),
+            (),
+            ("Company", "Customer"),
+            ("Sales Invoice", "Customer"),
+            ("Customer",),
         ):
-            value = gateway()
-            value.frappe.permissions.get_all_perms.return_value = permitted
-            value.owner_role_choices = Mock(return_value=())
-            self.assertIsNone(
-                value.owner_cashier_create_role({"CAS": ("Clinic Cashier",)})
-            )
+            with self.subTest(permitted=permitted):
+                value = gateway()
+                value.frappe.permissions.get_all_perms.return_value = [
+                    {"role": "Clinic Cashier", "parent": parent, "read": 1}
+                    for parent in permitted
+                ]
+                value.owner_role_choices = Mock(return_value=())
+                self.assertIsNone(
+                    value.owner_cashier_create_role({"CAS": ("Clinic Cashier",)})
+                )
+
+    def test_cashier_role_rejects_non_read_only_or_restricted_customer_grants(self):
+        for extra in (
+            {"write": 1},
+            {"create": 1},
+            {"select": 1},
+            {"delete": 1},
+            {"if_owner": 1},
+            {"permlevel": 1},
+            {"mask": 1},
+            {"match": "restricted"},
+            {"unknown_constraint": 1},
+        ):
+            with self.subTest(extra=extra):
+                value = gateway()
+                value.frappe.permissions.get_all_perms.return_value.append(
+                    {"role": "Clinic Cashier", "parent": "Customer", "read": 1, **extra}
+                )
+                value.owner_role_choices = Mock(return_value=())
+                self.assertIsNone(
+                    value.owner_cashier_create_role({"CAS": ("Clinic Cashier",)})
+                )
 
     def test_cashier_role_rejects_clinical_supplier_payment_write_and_export_rights(self):
         for extra in (
@@ -68,16 +109,19 @@ class OwnerCashierRoleGateTests(unittest.TestCase):
             {"parent": "Payment Entry", "write": 1},
             {"parent": "Sales Invoice", "export": 1},
         ):
-            value = gateway()
-            value.frappe.permissions.get_all_perms.return_value = [
-                {"role": "Clinic Cashier", "parent": "Company", "read": 1},
-                {"role": "Clinic Cashier", "parent": "Sales Invoice", "read": 1},
-                {"role": "Clinic Cashier", **extra},
-            ]
-            value.owner_role_choices = Mock(return_value=())
-            self.assertIsNone(
-                value.owner_cashier_create_role({"CAS": ("Clinic Cashier",)})
-            )
+            for upgraded in (False, True):
+                with self.subTest(extra=extra, upgraded=upgraded):
+                    value = gateway()
+                    rows = value.frappe.permissions.get_all_perms.return_value
+                    if upgraded:
+                        rows.append(
+                            {"role": "Clinic Cashier", "parent": "Customer", "read": 1}
+                        )
+                    rows.append({"role": "Clinic Cashier", **extra})
+                    value.owner_role_choices = Mock(return_value=())
+                    self.assertIsNone(
+                        value.owner_cashier_create_role({"CAS": ("Clinic Cashier",)})
+                    )
 
     def test_cashier_role_effect_query_is_bounded(self):
         value = gateway()

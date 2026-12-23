@@ -10,7 +10,7 @@ Read-only inventory on 2026-12-23: 36 Clinic-prefixed roles on the reference UAT
 | --- | --- | --- |
 | Clinic Finance Reader / Clinic Finance Publisher | App DocPerm on Clinic Financial Summary | Verify after app migration; not an automatic assignment |
 | Clinic UI Handoff Internal | Internal app role | Verify app definition; never offer in staff editor |
-| Clinic Cashier | Company and Sales Invoice read | Preserve approved CAS workspace mapping separately |
+| Clinic Cashier | Company, Sales Invoice and Customer read | [Dec 24 upgrade](2026-12-24-cashier-customer-read-design.md); preserve approved CAS workspace mapping separately |
 | Clinic Doctor Lab Template Reader | Lab Test Template read | Verify supplemental grant |
 | Clinic Owner Practitioner Creator / Clinic Owner Practitioner Editor | Healthcare Practitioner create / read and write | Preserve separate owner provisioning and workspace policy |
 | Clinic Payment Settings Maintainer | Account read/create, Mode of Payment read/write | Preserve legacy definition without automatic membership; separate from Accounting Setup |

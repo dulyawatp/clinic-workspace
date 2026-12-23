@@ -34,8 +34,10 @@ ACCOUNTING_SETUP = {
     },
 }
 STANDARD_CATALOG_ROLES = {"REC_PATIENT_CREATOR", "CLINICAL_MASTER_MAINTAINER"}
+CASHIER = "Clinic Cashier"
+CASHIER_PREVIOUS_PERMISSIONS = {"Company": ("read",), "Sales Invoice": ("read",)}
 EXTRA_ROLES = {
-    "Clinic Cashier": (1, {"Company": ("read",), "Sales Invoice": ("read",)}),
+    CASHIER: (1, {**CASHIER_PREVIOUS_PERMISSIONS, "Customer": ("read",)}),
     "Clinic Cashier Bank Selector": (0, {"Bank Account": ("select",)}),
     "Clinic Doctor Lab Template Reader": (0, {"Lab Test Template": ("read",)}),
     "Clinic Owner Practitioner Creator": (0, {"Healthcare Practitioner": ("create",)}),
@@ -238,6 +240,17 @@ def _observe(frappe, manifest, *, check_cached):
                 new_roles[name] = {"role_name": name, "is_custom": custom, "desk_access": desk, "disabled": 0}
                 for row in reviewed:
                     additions[row[0]][row] += reviewed[row]
+        elif name == CASHIER and status == "ready":
+            previous = _rows(name, CASHIER_PREVIOUS_PERMISSIONS)
+            # The prior provisioner installed both rows as native custom grants.
+            # Do not upgrade hidden stock, merged grants or unrelated Role links.
+            if stock or overlay != effective or _has_foreign_role_links(frappe, name):
+                status = "conflict"
+            elif effective == previous:
+                status = "upgrade"
+                additions["Customer"].update(reviewed - previous)
+            elif effective != reviewed:
+                status = "conflict"
         elif (effective != reviewed or stock - reviewed or overlay - reviewed):
             status = "conflict"
         report["roles"][name] = status

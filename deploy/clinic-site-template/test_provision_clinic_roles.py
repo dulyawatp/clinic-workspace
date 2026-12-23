@@ -25,6 +25,7 @@ ACCOUNTING = {
 PICK = "Clinic Pharmacy Pick List Link"
 LEGACY = "Clinic Pharmacy Batch PO Reader"
 PAYMENT = "Clinic Payment Settings Maintainer"
+CASHIER = "Clinic Cashier"
 BANK_SELECTOR = "Clinic Cashier Bank Selector"
 HANDOFF = "Clinic UI Handoff Internal"
 APP = {
@@ -220,6 +221,108 @@ def run(site, manifest, *, apply=False):
             pytest.fail("Cross-site clinic role reconciler does not exist")
         raise
     return reconcile(site, manifest, site=SITE, apply=apply)
+
+
+def cashier_before_customer_read(site):
+    site.add_role(CASHIER, desk=1, custom=1)
+    for doctype in ("Company", "Sales Invoice"):
+        site.overlay.extend(site.effective(doctype))
+        site.overlay.append(perm(doctype, CASHIER, "read"))
+    site.memberships.append({"parent": "existing-cashier", "role": CASHIER,
+                             "parenttype": "User", "parentfield": "roles"})
+
+
+@pytest.mark.parametrize("upgrade", [False, True], ids=["fresh-stock", "upgrade-overlay"])
+def test_cashier_customer_read_plan_apply_noop(site, manifest, upgrade):
+    selector = "Clinic Cashier Customer Selector"
+    selector_row = perm("Customer", selector, "select")
+    if upgrade:
+        cashier_before_customer_read(site)
+        site.add_role(selector, desk=0, custom=1)
+        site.overlay.extend([selector_row, perm("Customer", "Accounts User", "read", owner=1)])
+    stock = copy.deepcopy(site.stock)
+    roles, overlays, memberships, config = site.snapshot()
+    prior_customer = copy.deepcopy(site.effective("Customer"))
+    customer_grant = {
+        "doctype": "Customer", "role": CASHIER, "permlevel": 0,
+        "if_owner": False, "rights": ["read"],
+    }
+    expected = [customer_grant]
+    if not upgrade:
+        expected = [{**customer_grant, "doctype": doctype}
+                    for doctype in ("Company", "Customer", "Sales Invoice")]
+
+    plan = run(site, manifest)
+    assert plan["status"] == "pending"
+    assert [grant for grant in plan["planned_grants"] if grant["role"] == CASHIER] == expected
+    assert site.snapshot() == (roles, overlays, memberships, config)
+    assert not site.changes and not site.commits
+
+    report = run(site, manifest, apply=True)
+    assert report["status"] == report["roles"][CASHIER] == "ready"
+    assert [grant for grant in report["applied_grants"] if grant["role"] == CASHIER] == expected
+    assert (CASHIER in report["applied_roles"]) is not upgrade
+    if upgrade:
+        assert site.roles[CASHIER] == roles[CASHIER]
+    assert site.stock == stock and site.overlay[:len(overlays)] == overlays
+    assert site.memberships == memberships and site.conf == config
+    assert site.effective("Customer") == (
+        prior_customer + [perm("Customer", CASHIER, "read")] + ([] if upgrade else [selector_row])
+    )
+    assert sorted(site.role_perms(CASHIER), key=lambda row: row["parent"]) == [
+        perm(doctype, CASHIER, "read") for doctype in ("Company", "Customer", "Sales Invoice")
+    ]
+    assert grant_bits(site, "Customer", selector) == {(0, 0, frozenset({"select"}))}
+    n = len(site.changes)
+    for apply in (False, True):
+        readback = run(site, manifest, apply=apply)
+        assert readback["status"] == readback["roles"][CASHIER] == "ready"
+        assert not readback["planned_grants"]
+    assert site.commits == 1 and len(site.changes) == n
+
+
+@pytest.mark.parametrize("drift", [
+    "hidden-customer", "hidden-identical", "duplicate", "excess", "foreign-doctype",
+    "modified", "missing", "role", "foreign-link",
+])
+def test_cashier_customer_read_blocks_noncanonical_upgrade(site, manifest, drift):
+    cashier_before_customer_read(site)
+    company = next(row for row in site.overlay if row["role"] == CASHIER)
+    if drift == "hidden-customer":
+        site.overlay.append(perm("Customer", STOCK_ROLE, "read"))
+        site.stock.append(perm("Customer", CASHIER, "read"))
+    elif drift == "hidden-identical":
+        site.stock.append(dict(company))
+    elif drift == "duplicate":
+        site.overlay.append(dict(company))
+    elif drift == "excess":
+        site.overlay.append(perm("Customer", CASHIER, "read", "write"))
+    elif drift == "foreign-doctype":
+        site.stock.append(perm("Unmanaged DocType", CASHIER, "read"))
+    elif drift == "modified":
+        company["if_owner"] = 1
+    elif drift == "missing":
+        site.overlay.remove(company)
+    elif drift == "role":
+        site.roles[CASHIER]["desk_access"] = 0
+    else:
+        get_all = site.get_all
+
+        def with_foreign_link(doctype, *, filters=None, fields=None):
+            if doctype == "Custom Field" and filters == {"fieldtype": "Link", "options": "Role"}:
+                return [{"dt": "Unmanaged DocType", "fieldname": "allowed_role"}]
+            if doctype == "Unmanaged DocType":
+                return [{"name": "foreign-role-reference"}] if filters == {"allowed_role": CASHIER} else []
+            return get_all(doctype, filters=filters, fields=fields)
+
+        site.get_all = with_foreign_link
+    before = site.snapshot()
+    for apply in (False, True):
+        report = run(site, manifest, apply=apply)
+        assert report["status"] == "blocked"
+        assert report["roles"][CASHIER] == "conflict"
+        assert not any(grant["role"] == CASHIER for grant in report["planned_grants"])
+    assert site.snapshot() == before and not site.changes and not site.commits
 
 
 def test_dry_run_reports_missing_roles_without_site_writes(site, manifest):
