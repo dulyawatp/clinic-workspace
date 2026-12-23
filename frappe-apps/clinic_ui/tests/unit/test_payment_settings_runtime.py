@@ -394,6 +394,15 @@ def transfer(gateway):
         frappe.add("Bank Account", f"{label} - Synthetic", company="Clinic", account=label,
                    bank="Synthetic", account_name=label, is_company_account=1, disabled=0,
                    is_credit_card=0, bank_account_no="123456789", modified=MODIFIED)
+        frappe.add("User Permission", f"Scope {label}", user=frappe.session.user, allow="Bank Account",
+                   for_value=f"{label} - Synthetic", applicable_for=None)
+
+    def user_permissions(user):
+        return {"Bank Account": [{"doc": doc.for_value, "applicable_for": doc.applicable_for}
+                                 for (table, _), doc in frappe.docs.items()
+                                 if table == "User Permission" and doc.user == user]}
+
+    frappe.permissions = SimpleNamespace(get_user_permissions=user_permissions)
 
     def values(doctype, filters, fields, *, for_update, **kwargs):
         if isinstance(filters, str):
@@ -495,6 +504,48 @@ def test_cas_native_select_is_enough_without_broad_master_reads(transfer):
     assert len(options) == 2
     choice = options[0]
     assert transfer_destinations.resolve_destination(transfer, "Clinic", choice["name"], choice["revision"]).name == choice["name"]
+
+
+def test_cas_native_select_without_explicit_scope_cannot_offer_or_resolve(transfer):
+    from clinic_ui.runtime import transfer_destinations
+
+    frappe = transfer.frappe
+    choice = transfer_destinations.destinations(transfer, "Clinic")[0]
+    del frappe.docs["User Permission", "Scope East"]
+    del frappe.docs["User Permission", "Scope West"]
+    # Native selection remains available when strict User Permissions is off.
+    assert transfer_destinations.destinations(transfer, "Clinic") == []
+    with pytest.raises(transfer_destinations.FinanceTargetNotEligible):
+        transfer_destinations.resolve_destination(transfer, "Clinic", choice["name"], choice["revision"])
+
+
+def test_cas_scope_must_match_account_and_bank_account_doctype(transfer):
+    from clinic_ui.runtime import transfer_destinations
+
+    frappe = transfer.frappe
+    east, west = transfer_destinations.destinations(transfer, "Clinic")
+    frappe.docs["User Permission", "Scope East"].applicable_for = "Bank Account"
+    frappe.docs["User Permission", "Scope West"].applicable_for = "Payment Entry"
+    frappe.add("User Permission", "Other cashier scope", user="other@example.test", allow="Bank Account",
+               for_value=west["name"], applicable_for=None)
+    assert transfer_destinations.destinations(transfer, "Clinic") == [east]
+    with pytest.raises(transfer_destinations.FinanceTargetNotEligible):
+        transfer_destinations.resolve_destination(transfer, "Clinic", west["name"], west["revision"])
+
+
+def test_cas_resolver_refuses_deleted_rule_despite_warm_native_permission_cache(transfer):
+    from clinic_ui.runtime import transfer_destinations
+
+    frappe = transfer.frappe
+    choice = transfer_destinations.destinations(transfer, "Clinic")[0]
+    cached = frappe.permissions.get_user_permissions(frappe.session.user)
+    frappe.permissions.get_user_permissions = lambda user: cached
+    del frappe.docs["User Permission", "Scope East"]
+    assert all(row["name"] != choice["name"] for row in transfer_destinations.destinations(transfer, "Clinic"))
+    with pytest.raises(transfer_destinations.FinanceTargetNotEligible):
+        transfer_destinations.resolve_destination(transfer, "Clinic", choice["name"], choice["revision"])
+    assert ("User Permission", {"user": frappe.session.user, "allow": "Bank Account",
+                                 "for_value": choice["name"]}) in frappe.locked
 
 
 @pytest.mark.parametrize("case", ["no_default", "duplicate", "card", "foreign", "frozen", "permission", "query", "numeric"])

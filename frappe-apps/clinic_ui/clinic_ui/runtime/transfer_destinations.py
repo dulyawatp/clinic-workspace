@@ -125,6 +125,25 @@ def _names(frappe, table, filters, *, lock=False):
     return result.for_update().run(as_dict=True) if lock else result
 
 
+def _account_scope(frappe, name, rules, *, lock=False):
+    # With strict User Permissions off, native Select can allow every value
+    # when there are no rules. Require an explicit applicable native rule.
+    applicable = (None, "", BANK_ACCOUNT)
+    scopes = {rule.get("applicable_for") or None for rule in rules
+              if rule.get("doc") == name and rule.get("applicable_for") in applicable}
+    if not scopes:
+        raise FinanceTargetNotEligible()
+    # The native projection can be cached after removal. Read only this actor
+    # and destination, holding the matching rows through the posting transaction.
+    filters = {"user": frappe.session.user, "allow": BANK_ACCOUNT, "for_value": name}
+    rows = _facts(frappe, "User Permission", filters, (*filters, "applicable_for"), lock=lock, limit=LIMIT + 1)
+    if len(rows) > LIMIT or not any(
+        settings._matches(row, filters) and row.get("applicable_for") in applicable
+        and (row.get("applicable_for") or None) in scopes for row in rows
+    ):
+        raise FinanceTargetNotEligible()
+
+
 def _allowed_doc(frappe, row, *, lock=False):
     name = row["name"]
     doc = frappe.get_doc(BANK_ACCOUNT, name, for_update=lock)
@@ -156,9 +175,10 @@ def _anchor(frappe, company, *, lock=False):
     return (wire["modified"], row["name"], default, group, link, card)
 
 
-def _choice(frappe, company, name, anchor, *, lock=False):
+def _choice(frappe, company, name, anchor, rules, *, lock=False):
     if not safe_label(name):
         raise FinanceTargetNotEligible()
+    _account_scope(frappe, name, rules, lock=lock)
     group = anchor[3]["name"]
     # Name must already be in a permission-filtered query constrained to the
     # server-derived ledger scope before the document is loaded.
@@ -174,6 +194,9 @@ def _choice(frappe, company, name, anchor, *, lock=False):
 def destinations(gateway, company):
     frappe = gateway.frappe
     try:
+        rules = frappe.permissions.get_user_permissions(frappe.session.user).get(BANK_ACCOUNT, ())
+        if not rules:
+            return []
         anchor = _anchor(frappe, company)
         filters = {**settings._account_filters(company, "THB", BANK, group=False),
                    "parent_account": anchor[3]["name"]}
@@ -191,7 +214,7 @@ def destinations(gateway, company):
     choices = []
     for row in rows:
         try:
-            doc, reviewed = _choice(frappe, company, row.get("name"), anchor)
+            doc, reviewed = _choice(frappe, company, row.get("name"), anchor, rules)
             choices.append({"name": doc.name, "label": doc.name, "revision": reviewed})
         except (FinanceTargetNotEligible, frappe.PermissionError, frappe.DoesNotExistError, ValueError):
             continue
@@ -204,13 +227,16 @@ def resolve_destination(gateway, company, name, revision):
     if not safe_label(name):
         raise FinanceTargetNotEligible()
     try:
+        rules = frappe.permissions.get_user_permissions(frappe.session.user).get(BANK_ACCOUNT, ())
+        if not rules:
+            raise FinanceTargetNotEligible()
         anchor = _anchor(frappe, company, lock=True)
         # The first lookup is permission-filtered and keyed by the exact name,
         # with the authorized company, before any caller-named document read.
         rows = _names(frappe, BANK_ACCOUNT, {"company": company, "name": name}, lock=True)
         if rows != [{"name": name}]:
             raise FinanceTargetNotEligible()
-        doc, current = _choice(frappe, company, name, anchor, lock=True)
+        doc, current = _choice(frappe, company, name, anchor, rules, lock=True)
     except (frappe.DoesNotExistError, frappe.PermissionError, ValueError):
         raise FinanceTargetNotEligible() from None
     if revision != current:
