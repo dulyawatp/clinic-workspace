@@ -40,6 +40,14 @@ _SETTINGS = (
     "margin_top", "margin_bottom", "margin_left", "margin_right", "font_size",
     "page_number", "show_label_colon", "paper_size",
 )
+_PREVIEW_SIZE_FIELDS = ("font_size", "margin_top", "margin_bottom", "margin_left", "margin_right")
+_PREVIEW_COLOR_FIELDS = ("label_color", "value_color")
+_PREVIEW_FLAG_FIELDS = (
+    "align_labels_right", "show_section_headings", "line_breaks", "absolute_value", "show_label_colon",
+)
+_PREVIEW_NAMED_FIELDS = (
+    *_PREVIEW_SIZE_FIELDS, *_PREVIEW_COLOR_FIELDS, *_PREVIEW_FLAG_FIELDS, "page_number", "paper_size",
+)
 
 
 class LayoutConflict(Exception):
@@ -74,12 +82,25 @@ def _fields(layout):
     )
 
 
-def _parse(gateway, raw):
+def _refresh_preview_permissions(frappe, doctype):
+    # Uncached metadata reloads native DocPerm/DocField rules and refreshes
+    # Frappe's metadata cache. Role and mask decisions are cached separately.
+    meta = frappe.get_meta(doctype, cached=False)
+    user = frappe.session.user
+    for is_owner in (False, True):
+        frappe.local.role_permissions.pop((doctype, user, is_owner), None)
+    frappe.cache.delete_value(f"masked_fields::{doctype}::::{user}")  # no parenttype
+    return meta
+
+
+def _parse(gateway, raw, *, preview=False):
     if not isinstance(raw, str) or len(raw) > 131_072:
         raise ValueError
     layout = parse_print_layout(raw)
     links = {field["fieldname"]: field["options"] for field in _fields(layout) if field["fieldtype"] == "Link"}
     if links:
+        if preview:
+            _refresh_preview_permissions(gateway.frappe, "Clinical Note")
         _require(gateway, "Clinical Note", "read", tuple(links))
         meta = gateway.frappe.get_meta("Clinical Note")
         for name, options in links.items():
@@ -89,12 +110,12 @@ def _parse(gateway, raw):
     return layout
 
 
-def _published(gateway, get):
+def _published(gateway, get, *, preview=False):
     _check_name(get("name"))
     for field, value in _NATIVE.items():
         if get(field) not in ((None, "") if value is None else (value,)):
             raise ValueError
-    return _parse(gateway, get("format_data"))
+    return _parse(gateway, get("format_data"), preview=preview)
 
 
 def _draft_object(pairs):
@@ -103,7 +124,7 @@ def _draft_object(pairs):
     return dict(pairs)
 
 
-def _draft(gateway, get):
+def _draft(gateway, get, *, preview=False):
     raw = get("draft_data")
     if raw in (None, ""):
         return None
@@ -115,7 +136,7 @@ def _draft(gateway, get):
         raise ValueError from None
     if not isinstance(payload, dict) or payload.keys() != {"format_data"}:
         raise ValueError
-    _parse(gateway, payload["format_data"])
+    _parse(gateway, payload["format_data"], preview=preview)
     return payload["format_data"]
 
 
@@ -201,7 +222,14 @@ def load_layout(gateway, name, write_enabled):
 
 
 def prepare_preview(gateway, format_data, *, name=None, modified=None):
-    _require(gateway, _DOCTYPE, "read", _READ_FIELDS)
+    meta = _refresh_preview_permissions(gateway.frappe, _DOCTYPE)
+    fields = _READ_FIELDS
+    if name is not None:
+        fields += _PREVIEW_NAMED_FIELDS
+        # Native Browser also checks this optional Print Designer app field.
+        if meta.has_field("print_designer"):
+            fields += ("print_designer",)
+    _require(gateway, _DOCTYPE, "read", fields)
     settings = {}
     if name is None:
         _require_create(gateway)
@@ -212,20 +240,18 @@ def prepare_preview(gateway, format_data, *, name=None, modified=None):
         doc = _doc(gateway, name)
         if not doc.modified or modified != str(doc.modified):
             raise LayoutConflict
-        _published(gateway, doc.get)
-        _draft(gateway, doc.get)
+        _published(gateway, doc.get, preview=True)
+        _draft(gateway, doc.get, preview=True)
         # Native templates interpolate these into CSS, not just HTML text.
-        for field in ("font_size", "margin_top", "margin_bottom", "margin_left", "margin_right"):
+        for field in _PREVIEW_SIZE_FIELDS:
             value = doc.get(field)
             if type(value) in (int, float) and 0 <= value <= 1000 and math.isfinite(value):
                 settings[field] = value
-        for field in ("label_color", "value_color"):
+        for field in _PREVIEW_COLOR_FIELDS:
             value = doc.get(field)
             if isinstance(value, str) and re.fullmatch(r"#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})", value):
                 settings[field] = value
-        for field in (
-            "align_labels_right", "show_section_headings", "line_breaks", "absolute_value", "show_label_colon",
-        ):
+        for field in _PREVIEW_FLAG_FIELDS:
             value = doc.get(field)
             if type(value) in (bool, int) and value in (0, 1):
                 settings[field] = value
@@ -234,7 +260,7 @@ def prepare_preview(gateway, format_data, *, name=None, modified=None):
             "Top Left", "Top Center", "Top Right", "Bottom Left", "Bottom Center", "Bottom Right",
         ):
             settings["page_number"] = page_number
-    return _parse(gateway, format_data), settings
+    return _parse(gateway, format_data, preview=True), settings
 
 
 def _preview_text_tokens(layout, prefix):

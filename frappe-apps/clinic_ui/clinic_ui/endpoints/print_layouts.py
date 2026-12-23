@@ -58,6 +58,8 @@ def preview_pdf(gateway, payload, csrf_token):
     f = gateway.frappe
     try:
         layout, settings = layouts.prepare_preview(gateway, **payload)
+        # Release initial authorization's User/Has Role locks before Chromium.
+        gateway.rollback()
         try:
             pdf = layouts.render_preview(gateway, layout, settings, payload.get("name"))
         except (f.PermissionError, f.DoesNotExistError):

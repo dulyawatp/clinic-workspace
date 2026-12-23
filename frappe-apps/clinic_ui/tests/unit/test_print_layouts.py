@@ -80,6 +80,8 @@ class PrintLayoutsTests(unittest.TestCase):
         self.f.local.flags = SimpleNamespace()
         self.f.local.response = {}
         self.f.local.message_log = []
+        self.f.local.role_permissions = {}
+        self.f.cache = Mock()
         self.f.PermissionError = master_tests.Denied
         for error in (
             "ValidationError", "DuplicateEntryError", "UniqueValidationError",
@@ -135,8 +137,12 @@ class PrintLayoutsTests(unittest.TestCase):
             override.start()
             self.addCleanup(override.stop)
 
-    def get_meta(self, doctype):
-        fields = {"patient", "practitioner"} if doctype == "Clinical Note" else set(self.defaults)
+    def get_meta(self, doctype, *, cached=True):
+        fields = {"patient", "practitioner"} if doctype == "Clinical Note" else set(self.defaults) | {
+            "font_size", "margin_top", "margin_bottom", "margin_left", "margin_right",
+            "label_color", "value_color", "align_labels_right", "show_section_headings",
+            "line_breaks", "absolute_value", "show_label_colon", "page_number", "paper_size",
+        }
         return SimpleNamespace(
             has_field=lambda field: field in fields,
             get_permitted_fieldnames=lambda *, user, permission_type: (
@@ -261,6 +267,85 @@ class PrintLayoutsTests(unittest.TestCase):
             self.call("preview_pdf", name=self.name, modified=self.original, format_data=layout())
         self.f.new_doc.assert_not_called()
 
+    def test_named_preview_requires_unmasked_read_access_to_native_render_settings(self):
+        self.masked.add("margin_left")
+        with self.assertRaises(self.f.PermissionError):
+            self.call("preview_pdf", name=self.name, modified=self.original, format_data=layout())
+        self.masked.clear()
+        self.blocked[("Print Format", "read")] = {"label_color"}
+        with self.assertRaises(self.f.PermissionError):
+            self.call("preview_pdf", name=self.name, modified=self.original, format_data=layout())
+        self.f.new_doc.assert_not_called()
+
+    def test_named_preview_withholds_pdf_if_setting_becomes_masked(self):
+        cache = {}
+        key = f"masked_fields::Print Format::::{self.f.session.user}"
+        self.f.cache.delete_value.side_effect = lambda key: cache.pop(key, None)
+
+        def get_meta(doctype, *, cached=True):
+            meta = self.get_meta(doctype, cached=cached)
+            if doctype == "Print Format":
+                native_masks = meta.get_masked_fields
+                meta.get_masked_fields = lambda: cache.setdefault(key, native_masks())
+            return meta
+
+        def render(_renderer):
+            self.masked.add("margin_left")
+            return b"%PDF-not-for-delivery"
+
+        with (
+            patch.object(self.f, "get_meta", get_meta),
+            patch.object(PreviewRenderer, "render_pdf", render),
+            self.assertRaises(self.f.PermissionError),
+        ):
+            self.call("preview_pdf", name=self.name, modified=self.original, format_data=layout())
+
+    def test_preview_refreshes_cached_native_read_without_role_change(self):
+        for target in ("Print Format", "Clinical Note"):
+            with self.subTest(doctype=target):
+                grant = {"current": True, "meta": True}
+                actor = self.f.session.user
+                role_rows = self.f.db.get_values.return_value[:]
+                self.f.local.role_permissions.clear()
+                unrelated = ("Patient", actor, False)
+                self.f.local.role_permissions[unrelated] = True
+
+                def get_meta(doctype, *, cached=True):
+                    if not cached and doctype == target:
+                        grant["meta"] = grant["current"]
+                    return self.get_meta(doctype, cached=cached)
+
+                def has_permission(doctype, *, ptype, doc, user):
+                    if doctype != target or ptype != "read":
+                        return True
+                    return self.f.local.role_permissions.setdefault((doctype, user, False), grant["meta"])
+
+                def render(_renderer):
+                    self.assertTrue(self.f.local.role_permissions[(target, actor, False)])
+                    self.f.local.role_permissions[(target, actor, True)] = True
+                    grant["current"] = False
+                    return b"%PDF-not-for-delivery"
+
+                with (
+                    patch.object(self.f, "get_meta", get_meta),
+                    patch.object(self.f, "has_permission", has_permission),
+                    patch.object(PreviewRenderer, "render_pdf", render),
+                    self.assertRaises(self.f.PermissionError),
+                ):
+                    self.call("preview_pdf", name=self.name, modified=self.original, format_data=layout())
+                self.assertNotIn((target, actor, True), self.f.local.role_permissions)
+                self.assertTrue(self.f.local.role_permissions[unrelated])
+                self.assertEqual(self.f.db.get_values.return_value, role_rows)
+
+    def test_preview_releases_authorization_transaction_before_chromium(self):
+        def render(_renderer):
+            self.assertEqual(self.rollbacks.call_count, 1)
+            return b"%PDF-sample"
+
+        with patch.object(PreviewRenderer, "render_pdf", render):
+            self.assertEqual(self.call("preview_pdf", format_data=layout()), b"%PDF-sample")
+        self.assertEqual(self.rollbacks.call_count, 2)
+
     def test_named_preview_rejects_unsupported_shared_draft(self):
         self.rows[self.name]["draft_data"] = json.dumps({"format_data": layout(fieldname="unapproved")})
         self.assert_error(self.call("preview_pdf", name=self.name, modified=self.original, format_data=layout()),
@@ -379,7 +464,7 @@ class PrintLayoutsTests(unittest.TestCase):
     def test_preview_renderer_failure_has_safe_error_envelope(self):
         with patch.object(PreviewRenderer, "render_pdf", side_effect=RuntimeError("native renderer details")):
             self.assert_error(self.call("preview_pdf", format_data=layout()), 503, "UNAVAILABLE")
-        self.rollbacks.assert_called_once_with()
+        self.assertEqual(self.rollbacks.call_count, 2)
 
     def test_preview_discards_non_pdf_or_unexpected_transaction_write(self):
         for pdf, writes in ((b"not a PDF", 0), (b"%PDF-not-for-delivery", 1)):
@@ -391,7 +476,7 @@ class PrintLayoutsTests(unittest.TestCase):
 
             with patch.object(PreviewRenderer, "render_pdf", render):
                 self.assert_error(self.call("preview_pdf", format_data=layout()), 503, "UNAVAILABLE")
-            self.rollbacks.assert_called_once_with()
+            self.assertEqual(self.rollbacks.call_count, 2)
 
     def test_preview_api_returns_pdf_bytes_and_does_not_wrap_errors(self):
         fake_framework = SimpleNamespace(whitelist=lambda **options: lambda fn: fn)
