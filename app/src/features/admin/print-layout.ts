@@ -1,0 +1,137 @@
+type FieldFormat = {
+  align?: "left" | "center" | "right";
+  bold?: 0 | 1;
+  font_size?: number;
+};
+
+export type PrintField = FieldFormat & { label: string } & (
+  | { fieldtype: "Static Text"; fieldname: string; custom: 1; text: string }
+  | ({ fieldtype: "Link"; show_label?: 0 | 1; custom?: 0 } & (
+    | { fieldname: "patient"; options: "Patient" }
+    | { fieldname: "practitioner"; options: "Healthcare Practitioner" }
+  ))
+);
+export type PrintColumn = { label: string; fields: PrintField[] };
+export type PrintSection = { label: string; columns: PrintColumn[] };
+export type PrintLayout = {
+  header: { columns: [] };
+  footer: { columns: [] };
+  sections: PrintSection[];
+};
+export type FieldAddress = { section: number; column: number; index: number };
+
+function unsupported(): never {
+  throw new Error("Unsupported native print layout");
+}
+
+function object(value: unknown, keys: readonly string[]): Record<string, unknown> {
+  if (value === null || typeof value !== "object" || Array.isArray(value) ||
+      Object.keys(value).some((key) => !keys.includes(key))) {
+    unsupported();
+  }
+  return value as Record<string, unknown>;
+}
+
+function plainText(value: unknown): boolean {
+  // Disallow markup, template directives and non-printing control characters.
+  return typeof value === "string" &&
+    !/[<>]|\{[{%#]|[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/u.test(value);
+}
+
+function flag(value: unknown): boolean {
+  return value === 0 || value === 1;
+}
+
+function validateField(value: unknown): void {
+  const common = ["label", "fieldtype", "fieldname", "align", "bold", "font_size", "custom"];
+  const field = object(value, [...common, "text", "options", "show_label"]);
+  if (!plainText(field.label) ||
+      ("align" in field && field.align !== "left" && field.align !== "center" && field.align !== "right") ||
+      ("bold" in field && !flag(field.bold)) ||
+      ("font_size" in field && (typeof field.font_size !== "number" ||
+        !Number.isSafeInteger(field.font_size) || field.font_size < 1))) {
+    unsupported();
+  }
+  if (field.fieldtype === "Static Text") {
+    if ("options" in field || "show_label" in field || field.custom !== 1 ||
+        typeof field.fieldname !== "string" || !/^static_text(?:_[A-Za-z0-9]+)*$/u.test(field.fieldname) ||
+        !plainText(field.text)) {
+      unsupported();
+    }
+    return;
+  }
+  if (field.fieldtype !== "Link" || "text" in field ||
+      ("custom" in field && field.custom !== 0) ||
+      ("show_label" in field && !flag(field.show_label)) ||
+      !((field.fieldname === "patient" && field.options === "Patient") ||
+        (field.fieldname === "practitioner" && field.options === "Healthcare Practitioner"))) {
+    unsupported();
+  }
+}
+
+/** Validate without normalizing or dropping native values. Serialize with JSON.stringify. */
+export function parsePrintLayout(raw: string): PrintLayout {
+  const layout = object(JSON.parse(raw) as unknown, ["header", "footer", "sections"]);
+  for (const value of [layout.header, layout.footer]) {
+    const { columns } = object(value, ["columns"]);
+    if (!Array.isArray(columns) || columns.length !== 0) unsupported();
+  }
+  if (!Array.isArray(layout.sections)) unsupported();
+  for (const value of layout.sections) {
+    const section = object(value, ["label", "columns"]);
+    if (!plainText(section.label) || !Array.isArray(section.columns) ||
+        section.columns.length < 1 || section.columns.length > 2) {
+      unsupported();
+    }
+    for (const value of section.columns) {
+      const column = object(value, ["label", "fields"]);
+      if (!plainText(column.label) || !Array.isArray(column.fields)) unsupported();
+      column.fields.forEach(validateField);
+    }
+  }
+  return layout as PrintLayout;
+}
+
+/** Destination index is final position (length also means append). Invalid/canceled drops are no-ops. */
+export function moveField(layout: PrintLayout, from: FieldAddress, to: FieldAddress | null | undefined): PrintLayout {
+  if (!to || ![from.section, from.column, from.index, to.section, to.column, to.index]
+    .every((index) => Number.isInteger(index) && index >= 0)) return layout;
+
+  const source = layout.sections[from.section]?.columns[from.column];
+  const target = layout.sections[to.section]?.columns[to.column];
+  const field = source?.fields[from.index];
+  if (!source || !target || !field || to.index > target.fields.length) return layout;
+  const sameColumn = from.section === to.section && from.column === to.column;
+  if (sameColumn && from.index === Math.min(to.index, target.fields.length - 1)) return layout;
+
+  return {
+    ...layout,
+    sections: layout.sections.map((section, s) => {
+      if (s !== from.section && s !== to.section) return section;
+      return {
+        ...section,
+        columns: section.columns.map((column, c) => {
+          const take = s === from.section && c === from.column;
+          const put = s === to.section && c === to.column;
+          if (!take && !put) return column;
+          const fields = [...column.fields];
+          if (take) fields.splice(from.index, 1);
+          if (put) fields.splice(to.index, 0, field);
+          return { ...column, fields };
+        }),
+      };
+    }),
+  };
+}
+
+/** Only an empty non-final column may be removed. */
+export function removeColumn(layout: PrintLayout, sectionIndex: number, columnIndex: number): PrintLayout {
+  const section = layout.sections[sectionIndex];
+  const column = section?.columns[columnIndex];
+  if (!section || !column || section.columns.length < 2 || column.fields.length > 0) {
+    throw new Error("Only an empty column in a two-column section can be removed");
+  }
+  const sections = [...layout.sections];
+  sections[sectionIndex] = { ...section, columns: section.columns.filter((_, index) => index !== columnIndex) };
+  return { ...layout, sections };
+}

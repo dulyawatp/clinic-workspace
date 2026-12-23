@@ -1,0 +1,55 @@
+{
+  "header": { "columns": [] },
+  "footer": { "columns": [] },
+  "sections": [
+    {
+      "label": "",
+      "columns": [
+        {
+          "label": "",
+          "fields": [
+            {
+              "label": "Text",
+              "fieldname": "static_text",
+              "fieldtype": "Static Text",
+              "align": "center",
+              "custom": 1,
+              "text": "ใบรับรองแพทย์ SAMPLE",
+              "bold": 1,
+              "font_size": 18
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "label": "",
+      "columns": [
+        {
+          "label": "",
+          "fields": [
+            {
+              "label": "ผู้ป่วย",
+              "fieldname": "patient",
+              "fieldtype": "Link",
+              "options": "Patient",
+              "show_label": 1
+            }
+          ]
+        },
+        {
+          "label": "",
+          "fields": [
+            {
+              "label": "แพทย์",
+              "fieldname": "practitioner",
+              "fieldtype": "Link",
+              "options": "Healthcare Practitioner",
+              "show_label": 1
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}
