@@ -160,11 +160,47 @@
 }
 
 .ple-workspace,
-.ple-work {
+.ple-work,
+.ple-editing:not([hidden]),
+.ple-pdf {
   display: grid;
   align-items: start;
   gap: var(--pc-sp-4);
   min-inline-size: 0;
+}
+.ple-pdf__toolbar .ple-actions {
+  gap: var(--pc-sp-2);
+}
+.ple-pdf__notice {
+  padding: var(--pc-sp-2) var(--pc-sp-3);
+  border: var(--pc-hair);
+  border-radius: var(--pc-radius-m);
+  background: var(--pc-warn-wash);
+  color: var(--pc-fg);
+  font-size: var(--pc-fs-small);
+}
+.ple-pdf__frame {
+  display: block;
+  inline-size: 100%;
+  block-size: clamp(24rem, 66dvh, 52rem);
+  border: var(--pc-hair-strong);
+  border-radius: var(--pc-radius-m);
+  background: var(--pc-field);
+}
+.ple-pdf .pc-button:focus-visible {
+  outline: 2px solid var(--pc-primary);
+  outline-offset: 2px;
+}
+@container (max-width: 32rem) {
+  .ple-pdf__toolbar .ple-actions {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    inline-size: 100%;
+  }
+  .ple-pdf__toolbar button {
+    grid-column: 1 / -1;
+    justify-self: start;
+  }
 }
 
 .ple-builder > .pc-note {

@@ -50,10 +50,10 @@ export type LayoutPage = z.infer<typeof layoutPage>;
 type Outcome<T> =
   | { kind: "ready"; value: T }
   | { kind: "denied" | "expired" | "forbidden" | "invalid" | "conflict" | "unavailable" | "uncertain" };
-type Method = "list_layouts" | "load_layout" | "create_layout" | "save_draft" | "apply_draft";
+type Method = "list_layouts" | "load_layout" | "create_layout" | "save_draft" | "apply_draft" | "preview_pdf";
 
 async function request<T>(
-  method: Method, body: object, schema: z.ZodType<T>, signal: AbortSignal,
+  method: Method, body: object, reader: z.ZodType<T> | ((response: Response) => Promise<T | undefined>), signal: AbortSignal,
 ): Promise<Outcome<T>> {
   const token = nativeCsrfToken();
   if (!token) return { kind: "denied" };
@@ -61,12 +61,16 @@ async function request<T>(
   const active = () => !signal.aborted && isCurrent();
   if (!active()) return { kind: "unavailable" };
   const fallback = {
-    kind: method === "list_layouts" || method === "load_layout" ? "unavailable" : "uncertain",
+    kind: method === "list_layouts" || method === "load_layout" || method === "preview_pdf" ? "unavailable" : "uncertain",
   } as const;
   try {
     const response = await frappeRequest(`clinic_ui.api.print_layouts.${method}`, {
       method: "POST",
-      headers: { "Content-Type": "application/json", [FRAPPE_CSRF_HEADER]: token },
+      headers: {
+        "Content-Type": "application/json",
+        [FRAPPE_CSRF_HEADER]: token,
+        ...(method === "preview_pdf" ? { accept: "application/pdf" } : {}),
+      },
       body: JSON.stringify(body),
       signal,
     });
@@ -82,13 +86,32 @@ async function request<T>(
       if (response.status === 503 && code === "UNAVAILABLE") return { kind: "unavailable" };
     }
     if (response.ok) {
-      const parsed = z.strictObject({ message: schema }).safeParse(await response.json());
-      if (active() && parsed.success) return { kind: "ready", value: parsed.data.message };
+      const value = typeof reader === "function" ? await reader(response)
+        : z.strictObject({ message: reader }).safeParse(await response.json()).data?.message;
+      if (active() && value !== undefined) return { kind: "ready", value };
     }
   } catch {
     // A failed or unreadable reply cannot establish whether a write committed.
   }
   return fallback;
+}
+
+export async function previewPrintLayout(
+  format_data: string, source: Pick<LayoutRecord, "name" | "modified"> | undefined, signal: AbortSignal,
+): Promise<Outcome<Blob>> {
+  if (!parsedLayout(format_data) || (source &&
+    (!layoutName.safeParse(source.name).success || !singleLine.safeParse(source.modified).success))) {
+    return { kind: "invalid" };
+  }
+  return request("preview_pdf", { format_data, ...(source ? { name: source.name, modified: source.modified } : {}) }, async (response) => {
+    const mime = response.headers.get("Content-Type")?.split(";")[0]?.trim().toLowerCase();
+    if (response.status !== 200 || response.redirected || mime !== "application/pdf") return undefined;
+    const bytes = await response.arrayBuffer();
+    const signature = [0x25, 0x50, 0x44, 0x46, 0x2d]; // %PDF-
+    const prefix = new Uint8Array(bytes, 0, Math.min(bytes.byteLength, signature.length));
+    if (!signature.every((byte, index) => prefix[index] === byte)) return undefined;
+    return new Blob([bytes], { type: mime });
+  }, signal);
 }
 
 function sameLayout(raw: string, expected: string): boolean {

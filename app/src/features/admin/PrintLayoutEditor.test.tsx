@@ -1,6 +1,6 @@
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { LocaleProvider } from "../../i18n/LocaleProvider";
 import { PrintLayoutSettings } from "./AdminClinicalPage";
 
@@ -11,6 +11,7 @@ const transport = vi.hoisted(() => ({
   createPrintLayout: vi.fn<Transport["createPrintLayout"]>(),
   savePrintLayoutDraft: vi.fn<Transport["savePrintLayoutDraft"]>(),
   applyPrintLayoutDraft: vi.fn<Transport["applyPrintLayoutDraft"]>(),
+  previewPrintLayout: vi.fn<Transport["previewPrintLayout"]>(),
 }));
 vi.mock("../../transport/native/print-layouts", () => transport);
 
@@ -243,4 +244,159 @@ it("aborts pending reads and closes the editor across workspace changes", async 
   expect(signal?.aborted).toBe(true);
   expect(screen.getByRole("button", { name: "Open print layout editor" })).toBeVisible();
   expect(screen.queryByRole("heading", { name })).not.toBeInTheDocument();
+});
+
+const pdf = new Blob(["%PDF-1.7\nSynthetic preview"], { type: "application/pdf" });
+const previewButton = () => screen.getByRole("button", { name: "Preview PDF" });
+const backToEditing = () => screen.getByRole("button", { name: "Back to editing" });
+
+function previewEnvironment(inline = true) {
+  Object.defineProperty(navigator, "pdfViewerEnabled", { configurable: true, value: inline });
+  const create = vi.fn(() => "blob:sample-preview");
+  const revoke = vi.fn();
+  class PreviewURL extends URL {
+    static override createObjectURL = create;
+    static override revokeObjectURL = revoke;
+  }
+  vi.stubGlobal("URL", PreviewURL);
+  transport.previewPrintLayout.mockResolvedValue(ready(pdf));
+  return { create, revoke };
+}
+
+afterEach(() => {
+  Reflect.deleteProperty(navigator, "pdfViewerEnabled");
+  vi.unstubAllGlobals();
+});
+
+it("previews only on explicit request using current edits and preserves the canvas and revision on return", async () => {
+  const { create, revoke } = previewEnvironment();
+  const user = await openExisting();
+  await user.click(screen.getAllByRole("button", { name: "Edit Text" })[0]!);
+  const field = screen.getByRole("textbox", { name: "Text content" });
+  await user.clear(field);
+  await user.type(field, "Unsaved sample text");
+  expect(transport.previewPrintLayout).not.toHaveBeenCalled();
+  previewButton().focus();
+  await user.keyboard("{Enter}");
+
+  const region = await screen.findByRole("region", { name: "PDF preview" });
+  expect(within(region).getByRole("heading")).toHaveFocus();
+  expect(within(region).getByText(/sample data/i)).toBeVisible();
+  expect(within(region).getByTitle("PDF preview")).toHaveAttribute("src", expect.stringMatching(/^blob:sample-preview/));
+  expect(field).not.toBeVisible();
+  const [raw, source, s] = transport.previewPrintLayout.mock.calls[0]!;
+  expect(JSON.parse(raw).sections[0].columns[0].fields[0].text).toBe("Unsaved sample text");
+  expect(source).toEqual({ name, modified: "r1" });
+  expect(s).toBeInstanceOf(AbortSignal);
+  expect(create).toHaveBeenCalledExactlyOnceWith(pdf);
+  expect(transport.createPrintLayout).not.toHaveBeenCalled();
+  expect(transport.savePrintLayoutDraft).not.toHaveBeenCalled();
+  expect(transport.applyPrintLayoutDraft).not.toHaveBeenCalled();
+
+  await user.tab();
+  expect(backToEditing()).toHaveFocus();
+  await user.keyboard("{Enter}");
+  expect(previewButton()).toHaveFocus();
+  expect(field).toBeVisible();
+  expect(field).toHaveValue("Unsaved sample text");
+  expect(screen.getByText("Unsaved changes")).toBeVisible();
+  expect(revoke).toHaveBeenCalledExactlyOnceWith("blob:sample-preview");
+});
+
+it("previews a new format without sending its title or selecting a saved format", async () => {
+  previewEnvironment();
+  const user = userEvent.setup();
+  render(panel(1, "th"));
+  await user.click(screen.getByRole("button", { name: "เปิดตัวแก้ไขรูปแบบการพิมพ์" }));
+  await user.click(await screen.findByRole("button", { name: "รูปแบบใหม่" }));
+  const title = screen.getByRole("textbox", { name: "ชื่อรูปแบบ" });
+  await user.type(title, "Local title");
+  await user.click(screen.getByRole("button", { name: "เพิ่มส่วน" }));
+  await user.click(screen.getByRole("button", { name: "ดูตัวอย่าง PDF" }));
+
+  const [raw, source] = transport.previewPrintLayout.mock.calls[0]!;
+  expect(JSON.parse(raw).sections).toHaveLength(2);
+  expect(source).toBeUndefined();
+  expect(transport.loadPrintLayout).not.toHaveBeenCalled();
+  expect(transport.createPrintLayout).not.toHaveBeenCalled();
+  await user.click(await screen.findByRole("button", { name: "กลับไปแก้ไข" }));
+  expect(title).toHaveValue("Local title");
+});
+
+it.each([
+  ["expired", /session expired/i],
+  ["conflict", /saved format changed/i],
+  ["unavailable", /could not generate/i],
+] as const)("distinguishes %s preview failures and keeps edits", async (kind, message) => {
+  const { create } = previewEnvironment();
+  transport.previewPrintLayout.mockResolvedValueOnce({ kind });
+  const user = await openExisting();
+  await user.click(screen.getByRole("button", { name: "Add section" }));
+  await user.click(previewButton());
+
+  expect(await screen.findByRole("alert")).toHaveTextContent(message);
+  expect(transport.previewPrintLayout).toHaveBeenCalledTimes(1);
+  expect(create).not.toHaveBeenCalled();
+  await user.click(backToEditing());
+  expect(screen.getByRole("group", { name: "Section 2, Column 1" })).toBeVisible();
+});
+
+it("does not offer preview until the shared draft choice is resolved", async () => {
+  previewEnvironment();
+  transport.loadPrintLayout.mockResolvedValueOnce(ready({ ...record, hasDraft: true }));
+  const user = await openExisting();
+  expect(screen.queryByRole("button", { name: "Preview PDF" })).not.toBeInTheDocument();
+  expect(transport.previewPrintLayout).not.toHaveBeenCalled();
+  await user.click(screen.getByRole("button", { name: "Continue with shared draft" }));
+  await user.click(previewButton());
+  await user.click(backToEditing());
+  expect(screen.getByText("Saved draft")).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Continue with shared draft" })).not.toBeInTheDocument();
+});
+
+it.each(["return", "workspace"] as const)("ignores delayed preview bytes after %s and does not leak a URL", async (exit) => {
+  const { create, revoke } = previewEnvironment();
+  let finish!: (result: ReturnType<typeof ready<Blob>>) => void;
+  transport.previewPrintLayout.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+  const user = userEvent.setup();
+  const { rerender } = render(panel(1));
+  await user.click(screen.getByRole("button", { name: "Open print layout editor" }));
+  await user.click(await screen.findByRole("button", { name }));
+  await user.click(await screen.findByRole("button", { name: "Preview PDF" }));
+  expect(within(screen.getByRole("region", { name: "PDF preview" })).getByRole("status")).toHaveTextContent(/generating/i);
+  const s = transport.previewPrintLayout.mock.calls[0]![2];
+
+  if (exit === "workspace") rerender(panel(2));
+  else await user.click(backToEditing());
+  await act(async () => finish(ready(pdf)));
+
+  expect(s.aborted).toBe(true);
+  expect(screen.queryByRole("region", { name: "PDF preview" })).not.toBeInTheDocument();
+  expect(create).not.toHaveBeenCalled();
+  expect(revoke).not.toHaveBeenCalled();
+});
+
+it.each([false, true])("keeps same-byte print and download available when inline preview fails (enabled: %s)", async (inline) => {
+  const { revoke } = previewEnvironment(inline);
+  const user = userEvent.setup();
+  const { rerender } = render(panel(1));
+  await user.click(screen.getByRole("button", { name: "Open print layout editor" }));
+  await user.click(await screen.findByRole("button", { name }));
+  await user.click(await screen.findByRole("button", { name: "Preview PDF" }));
+  if (inline) fireEvent.error(await screen.findByTitle("PDF preview"));
+  expect(await screen.findByText(/cannot display.*here/i)).toBeVisible();
+  expect(screen.queryByTitle("PDF preview")).not.toBeInTheDocument();
+  const open = screen.getByRole("link", { name: "Open to print" });
+  const download = screen.getByRole("link", { name: "Download" });
+  expect(open).toHaveAttribute("href", "blob:sample-preview");
+  expect(open).toHaveAttribute("target", "_blank");
+  expect(download).toHaveAttribute("href", "blob:sample-preview");
+  expect(download).toHaveAttribute("download", expect.stringMatching(/\.pdf$/));
+  for (const link of [open, download]) {
+    link.addEventListener("click", (event) => event.preventDefault(), { once: true });
+    await user.click(link);
+  }
+  expect(transport.previewPrintLayout).toHaveBeenCalledTimes(1);
+  rerender(panel(2));
+  expect(revoke).toHaveBeenCalledExactlyOnceWith("blob:sample-preview");
 });

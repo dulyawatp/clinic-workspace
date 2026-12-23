@@ -7,6 +7,7 @@ import {
   type LayoutRecord,
   listPrintLayouts,
   loadPrintLayout,
+  previewPrintLayout,
   savePrintLayoutDraft,
 } from "../../transport/native/print-layouts";
 import { PrintLayoutCanvas } from "./PrintLayoutCanvas";
@@ -17,6 +18,10 @@ import "./print-layout-editor.css";
 type Failure = Exclude<Awaited<ReturnType<typeof loadPrintLayout>>["kind"], "ready">;
 type Issue = Failure | "unsupported" | "content" | "title";
 type Action = "create" | "save" | "apply";
+type Preview =
+  | { kind: "loading" }
+  | { kind: "ready"; url: string; inline: boolean }
+  | { kind: "failed"; failure: Failure };
 
 function blankLayout(): PrintLayout {
   return { header: { columns: [] }, footer: { columns: [] }, sections: [{ label: "", columns: [{ label: "", fields: [] }] }] };
@@ -28,6 +33,11 @@ export default function PrintLayoutEditor() {
   const heading = useRef<HTMLHeadingElement>(null);
   const sharedDraftHeading = useRef<HTMLHeadingElement>(null);
   const sharedDraftHeadingId = useId();
+  const previewHeading = useRef<HTMLHeadingElement>(null);
+  const previewHeadingId = useId();
+  const previewTrigger = useRef<HTMLButtonElement | null>(null);
+  const restorePreviewFocus = useRef(false);
+  const previewUrl = useRef<string>();
   const search = useRef<HTMLInputElement>(null);
   const [pending, setPending] = useState(false);
   const [listing, setListing] = useState<LayoutPage>();
@@ -48,6 +58,8 @@ export default function PrintLayoutEditor() {
   const [unknownCreation, setUnknownCreation] = useState("");
   const [notice, setNotice] = useState<Action>();
   const [confirm, setConfirm] = useState<"reload" | "back">();
+  const [preview, setPreview] = useState<Preview>();
+  const showingPreview = Boolean(preview);
 
   const start = useCallback(() => {
     request.current?.abort();
@@ -76,16 +88,30 @@ export default function PrintLayoutEditor() {
     else setIssue(result.kind);
   }, [finish, start]);
 
+  const clearPreviewUrl = useCallback(() => {
+    if (previewUrl.current) URL.revokeObjectURL(previewUrl.current);
+    previewUrl.current = undefined;
+  }, []);
   useEffect(() => {
     void list(1, "");
-    return () => request.current?.abort();
-  }, [list]);
+    return () => {
+      request.current?.abort();
+      clearPreviewUrl();
+    };
+  }, [list, clearPreviewUrl]);
 
   useEffect(() => {
     if (sharedDraft) sharedDraftHeading.current?.focus();
     else if (view === "list") search.current?.focus();
     else heading.current?.focus();
   }, [view, sharedDraft]);
+  useEffect(() => {
+    if (showingPreview) previewHeading.current?.focus();
+    else if (restorePreviewFocus.current) {
+      restorePreviewFocus.current = false;
+      previewTrigger.current?.focus();
+    }
+  }, [showingPreview]);
 
   function accept(next: LayoutRecord) {
     setSharedDraft(undefined);
@@ -151,6 +177,32 @@ export default function PrintLayoutEditor() {
   const permissionLost = issue === "denied" || issue === "expired" || issue === "forbidden";
   const writable = !permissionLost && (view === "new" || Boolean(record?.canWrite));
   const canApply = !permissionLost && Boolean(record?.canApply);
+  async function openPreview() {
+    if (request.current || preview || recovery || confirm || sharedDraft || permissionLost || !layout) return;
+    const controller = start();
+    setPreview({ kind: "loading" });
+    const result = await previewPrintLayout(raw, record && { name: record.name, modified: record.modified }, controller.signal);
+    if (!finish(controller)) return;
+    if (result.kind !== "ready") {
+      setPreview({ kind: "failed", failure: result.kind });
+      return;
+    }
+    try {
+      const url = URL.createObjectURL(result.value);
+      previewUrl.current = url;
+      setPreview({ kind: "ready", url, inline: navigator.pdfViewerEnabled === true });
+    } catch {
+      setPreview({ kind: "failed", failure: "unavailable" });
+    }
+  }
+  function closePreview() {
+    request.current?.abort();
+    request.current = null;
+    setPending(false);
+    clearPreviewUrl();
+    restorePreviewFocus.current = true;
+    setPreview(undefined);
+  }
 
   async function write(action: Action) {
     if (request.current || recovery || confirm || sharedDraft || !layout) return;
@@ -224,6 +276,16 @@ export default function PrintLayoutEditor() {
   } satisfies Record<Action, string>)[notice];
   const reloadTarget = view === "format" ? name : createRecoveryTarget;
   const blocked = pending || Boolean(recovery) || Boolean(confirm);
+  const previewTitle = copy("ตัวอย่าง PDF", "PDF preview");
+  const previewFailure = preview?.kind === "failed" && ({
+    expired: copy("เซสชันหมดอายุ โปรดเข้าสู่ระบบใหม่", "Your session expired. Sign in again."),
+    forbidden: copy("คุณไม่มีสิทธิ์ดูตัวอย่าง PDF นี้", "You do not have permission to preview this PDF."),
+    denied: copy("พื้นที่ทำงานนี้ไม่มีสิทธิ์ดูตัวอย่าง PDF", "PDF preview is not available in this workspace."),
+    conflict: copy("รูปแบบที่บันทึกไว้เปลี่ยนแล้ว โปรดตรวจสอบการแก้ไขก่อนโหลดรูปแบบใหม่", "The saved format changed. Review your edits before reloading the saved format."),
+    invalid: copy("ไม่สามารถใช้รูปแบบนี้สร้างตัวอย่างได้ โปรดตรวจสอบเนื้อหารูปแบบ", "This layout cannot be previewed. Check the layout content."),
+    unavailable: copy("สร้างตัวอย่าง PDF ไม่ได้ โปรดกลับไปแก้ไขแล้วลองอีกครั้ง", "Could not generate the PDF preview. Go back to editing and try again."),
+    uncertain: copy("สร้างตัวอย่าง PDF ไม่ได้ โปรดกลับไปแก้ไขแล้วลองอีกครั้ง", "Could not generate the PDF preview. Go back to editing and try again."),
+  } satisfies Record<Failure, string>)[preview.failure];
 
   return (
     <div className="print-layout-editor">
@@ -270,9 +332,9 @@ export default function PrintLayoutEditor() {
       </> : (
         <header className="ple-toolbar ple-toolbar--editor">
           <div>
-            <Button variant="ghost" disabled={pending || Boolean(confirm) || Boolean(sharedDraft)} onClick={() => dirty ? setConfirm("back") : back()}>
+            {!preview && <Button variant="ghost" disabled={pending || Boolean(confirm) || Boolean(sharedDraft)} onClick={() => dirty ? setConfirm("back") : back()}>
               {copy("กลับไปรายการรูปแบบ", "Back to formats")}
-            </Button>
+            </Button>}
             <h3 ref={heading} tabIndex={-1}>{view === "new" ? copy("รูปแบบใหม่", "New format") : name}</h3>
           </div>
           <div className="ple-actions">
@@ -283,9 +345,9 @@ export default function PrintLayoutEditor() {
           </div>
         </header>
       )}
-      <div role="status" className="ple-status">
+      {!preview && <div role="status" className="ple-status">
         {pending ? copy("กำลังดำเนินการ…", "Working…") : status}
-      </div>
+      </div>}
       {sharedDraft && (
         <section className="ple-feedback" aria-labelledby={sharedDraftHeadingId}>
           <h4 ref={sharedDraftHeading} id={sharedDraftHeadingId} tabIndex={-1}>
@@ -301,7 +363,7 @@ export default function PrintLayoutEditor() {
           </div>
         </section>
       )}
-      {!sharedDraft && (problem || recovery || confirm) && (
+      {!preview && !sharedDraft && (problem || recovery || confirm) && (
         <div className="ple-feedback">
           {(problem || recovery) && <p role="alert">{problem ?? copy("โปรดตรวจสอบรูปแบบที่บันทึกไว้ก่อนทำต่อ", "Reload the saved format before continuing.")}</p>}
           {recovery && !pending && !confirm && (
@@ -324,7 +386,45 @@ export default function PrintLayoutEditor() {
             <Button onClick={() => void read(name)}>{copy("โหลดรูปแบบที่บันทึกไว้อีกครั้ง", "Reload saved format")}</Button>}
         </div>
       )}
-      {layout && !permissionLost && !sharedDraft && <>
+      {preview && (
+        <section className="ple-pdf" aria-labelledby={previewHeadingId} onKeyDown={(event) => {
+          if (event.key === "Escape") closePreview();
+        }}>
+          <div className="ple-toolbar ple-pdf__toolbar">
+            <h4 ref={previewHeading} id={previewHeadingId} tabIndex={-1}>{previewTitle}</h4>
+            <div className="ple-actions">
+              <Button onClick={closePreview}>{copy("กลับไปแก้ไข", "Back to editing")}</Button>
+              {preview.kind === "ready" && <>
+                <a className="pc-button pc-button--secondary" href={preview.url} download="sample-print-layout.pdf">
+                  {copy("ดาวน์โหลด", "Download")}
+                </a>
+                <a className="pc-button pc-button--primary" href={preview.url} target="_blank" rel="noopener noreferrer">
+                  {copy("เปิดเพื่อพิมพ์", "Open to print")}
+                </a>
+              </>}
+            </div>
+          </div>
+          {preview.kind === "failed" ? <div className="ple-feedback"><p role="alert">{previewFailure}</p></div> : (
+            <div className={preview.kind === "ready" ? "ple-pdf__notice" : "pc-note"} role="status">
+              {preview.kind === "loading" ? copy("กำลังสร้างตัวอย่าง PDF…", "Generating PDF preview…") : copy(
+                "ใช้ข้อมูลตัวอย่างเท่านั้น การดูตัวอย่างจะไม่บันทึกหรือนำการแก้ไขไปใช้",
+                "Sample data only. Previewing does not save or apply changes.",
+              )}
+            </div>
+          )}
+          {preview.kind === "ready" && (preview.inline ? (
+            <iframe className="ple-pdf__frame" src={`${preview.url}#view=Fit`} title={previewTitle}
+              referrerPolicy="no-referrer" onErrorCapture={() => setPreview((current) =>
+                current === preview ? { ...preview, inline: false } : current)} />
+          ) : (
+            <p className="pc-note">{copy(
+              "เบราว์เซอร์ไม่สามารถแสดง PDF ที่นี่ได้ เปิดเพื่อพิมพ์หรือดาวน์โหลดไฟล์เดียวกันได้",
+              "This browser cannot display the PDF here. Open it to print or download the same file.",
+            )}</p>
+          ))}
+        </section>
+      )}
+      {layout && !permissionLost && !sharedDraft && <div className="ple-editing" hidden={showingPreview}>
         {view === "new" && (
           <label className="ple-control ple-title">
             {copy("ชื่อรูปแบบ", "Format title")}
@@ -335,27 +435,31 @@ export default function PrintLayoutEditor() {
           </label>
         )}
         {view === "format" && !writable && <p className="pc-note">{copy("ดูได้เท่านั้น คุณไม่มีสิทธิ์แก้ไขรูปแบบนี้", "Read only. You cannot edit this format.")}</p>}
-        <PrintLayoutCanvas key={canvasVersion} layout={layout} disabled={blocked || !writable} readOnly={!writable} onChange={(next) => {
+        <PrintLayoutCanvas key={canvasVersion} layout={layout} disabled={showingPreview || blocked || !writable} readOnly={!writable} onChange={(next) => {
           setLayout(next);
           setNotice(undefined);
           if (issue === "content" || issue === "invalid") setIssue(undefined);
         }} />
-        {(writable || canApply) && (
-          <footer className="ple-toolbar ple-save">
-            <p>{view === "new"
-              ? copy("สร้างรูปแบบฉบับแรกโดยยังไม่เปิดใช้งาน ไม่ตั้งเป็นค่าเริ่มต้นหรือกำหนดให้แพทย์", "Creates an initial saved format, disabled for clinical use. It does not set a default or assign a physician.")
-              : copy("บันทึกฉบับร่างก่อนนำไปใช้ การนำไปใช้เปลี่ยนเฉพาะการจัดวางที่บันทึกไว้ ไม่ได้เปิดใช้งานทางคลินิก", "Save changes as a draft before applying. Applying only updates the saved layout; it does not enable clinical use.")}</p>
-            <div className="ple-actions">
-              {view === "new"
-                ? <Button variant="primary" disabled={blocked || !title.trim()} onClick={() => void write("create")}>{copy("สร้างรูปแบบ", "Create format")}</Button>
-                : <>
-                  {writable && <Button variant={dirty ? "primary" : "secondary"} disabled={blocked || !dirty} onClick={() => void write("save")}>{copy("บันทึกฉบับร่าง", "Save draft")}</Button>}
-                  {canApply && <Button variant={!dirty && record?.hasDraft ? "primary" : "secondary"} disabled={blocked || dirty || !record?.hasDraft} onClick={() => void write("apply")}>{copy("นำฉบับร่างที่บันทึกไปใช้", "Apply saved draft")}</Button>}
-                </>}
-            </div>
-          </footer>
-        )}
-      </>}
+        <footer className="ple-toolbar ple-save">
+          {(writable || canApply) && <p>{view === "new"
+            ? copy("สร้างรูปแบบฉบับแรกโดยยังไม่เปิดใช้งาน ไม่ตั้งเป็นค่าเริ่มต้นหรือกำหนดให้แพทย์", "Creates an initial saved format, disabled for clinical use. It does not set a default or assign a physician.")
+            : copy("บันทึกฉบับร่างก่อนนำไปใช้ การนำไปใช้เปลี่ยนเฉพาะการจัดวางที่บันทึกไว้ ไม่ได้เปิดใช้งานทางคลินิก", "Save changes as a draft before applying. Applying only updates the saved layout; it does not enable clinical use.")}</p>}
+          <div className="ple-actions">
+            <Button disabled={blocked} onClick={(event) => {
+              previewTrigger.current = event.currentTarget;
+              void openPreview();
+            }}>
+              {copy("ดูตัวอย่าง PDF", "Preview PDF")}
+            </Button>
+            {view === "new"
+              ? <Button variant="primary" disabled={blocked || !title.trim()} onClick={() => void write("create")}>{copy("สร้างรูปแบบ", "Create format")}</Button>
+              : <>
+                {writable && <Button variant={dirty ? "primary" : "secondary"} disabled={blocked || !dirty} onClick={() => void write("save")}>{copy("บันทึกฉบับร่าง", "Save draft")}</Button>}
+                {canApply && <Button variant={!dirty && record?.hasDraft ? "primary" : "secondary"} disabled={blocked || dirty || !record?.hasDraft} onClick={() => void write("apply")}>{copy("นำฉบับร่างที่บันทึกไปใช้", "Apply saved draft")}</Button>}
+              </>}
+          </div>
+        </footer>
+      </div>}
     </div>
   );
 }

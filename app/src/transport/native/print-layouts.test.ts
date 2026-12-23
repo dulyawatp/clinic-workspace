@@ -2,7 +2,7 @@ import fixture from "@clinic/contracts/fixtures/clinical-note-layout.json";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { setClinicRequestContext } from "./frappe";
 import {
-  applyPrintLayoutDraft, createPrintLayout, listPrintLayouts, loadPrintLayout, savePrintLayoutDraft,
+  applyPrintLayoutDraft, createPrintLayout, listPrintLayouts, loadPrintLayout, previewPrintLayout, savePrintLayoutDraft,
 } from "./print-layouts";
 
 const session = vi.hoisted(() => ({ token: "print-csrf" as string | null }));
@@ -101,6 +101,94 @@ it.each(operations)("$endpoint does not retry a network failure", async ({ call,
   const fetch = vi.spyOn(globalThis, "fetch").mockRejectedValue(new TypeError("Network failure"));
 
   expect(await call(signal())).toEqual({ kind: fallback });
+  expect(fetch).toHaveBeenCalledTimes(1);
+});
+
+const pdf = "%PDF-1.7\nSynthetic preview";
+const pdfResponse = () => new Response(pdf, { headers: { "Content-Type": "application/pdf" } });
+
+it.each([undefined, { name, modified }])("posts the current preview with an optional paired revision: %j", async (source) => {
+  const fetch = vi.spyOn(globalThis, "fetch").mockResolvedValue(pdfResponse());
+  const s = signal();
+  const result = await previewPrintLayout(format_data, source, s);
+
+  expect(result.kind).toBe("ready");
+  if (result.kind !== "ready") throw new Error("Expected PDF");
+  expect(result.value.type).toBe("application/pdf");
+  expect(await new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result);
+    reader.onerror = reject;
+    reader.readAsText(result.value);
+  })).toBe(pdf);
+  expect(fetch).toHaveBeenCalledExactlyOnceWith(`${rpc}preview_pdf`, expect.objectContaining({
+    method: "POST", signal: s, body: JSON.stringify({ format_data, ...source }),
+    headers: expect.objectContaining({
+      "Content-Type": "application/json",
+      "X-Clinic-Workspace": "ADM",
+      "X-Clinic-Session-Epoch": "print-epoch",
+      "X-Frappe-CSRF-Token": "print-csrf",
+    }),
+  }));
+});
+
+it.each([
+  [200, "text/html", "<html>Sign in</html>"],
+  [200, "application/pdf", '{"message":{"code":"UNAVAILABLE"}}'],
+  [200, "application/pdf", "%PDF"],
+  [206, "application/pdf", pdf],
+  [503, "application/pdf", pdf],
+] as const)("rejects non-PDF success or error bytes: %i %s %s", async (status, mime, body) => {
+  const fetch = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(body, { status, headers: { "Content-Type": mime } }));
+
+  expect(await previewPrintLayout(format_data, undefined, signal())).toEqual({ kind: "unavailable" });
+  expect(fetch).toHaveBeenCalledTimes(1);
+});
+
+it("rejects redirected PDF bytes", async () => {
+  const response = pdfResponse();
+  vi.spyOn(response, "redirected", "get").mockReturnValue(true);
+  vi.spyOn(globalThis, "fetch").mockResolvedValue(response);
+
+  expect(await previewPrintLayout(format_data, undefined, signal())).toEqual({ kind: "unavailable" });
+});
+
+it.each([
+  [401, {}, "expired"],
+  [403, {}, "forbidden"],
+  [409, { message: { code: "OPERATION_CONFLICT" } }, "conflict"],
+  [422, { code: "VALIDATION" }, "invalid"],
+  [503, { code: "UNAVAILABLE" }, "unavailable"],
+] as const)("reports preview HTTP %i with %j as %s without retry", async (status, body, kind) => {
+  const fetch = vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json(body, { status }));
+
+  expect(await previewPrintLayout(format_data, { name, modified }, signal())).toEqual({ kind });
+  expect(fetch).toHaveBeenCalledTimes(1);
+});
+
+it("does not dispatch a preview with malformed layout, incomplete revision or missing CSRF", async () => {
+  const fetch = vi.spyOn(globalThis, "fetch");
+  const s = signal();
+
+  expect(await previewPrintLayout("{}", undefined, s)).toEqual({ kind: "invalid" });
+  expect(await previewPrintLayout(format_data, { name, modified: "" }, s)).toEqual({ kind: "invalid" });
+  session.token = null;
+  expect(await previewPrintLayout(format_data, undefined, s)).toEqual({ kind: "denied" });
+  expect(fetch).not.toHaveBeenCalled();
+});
+
+it.each(["abort", "context"] as const)("ignores a PDF after %s during binary body read", async (cause) => {
+  const controller = new AbortController();
+  const response = pdfResponse();
+  const read = response.arrayBuffer.bind(response);
+  vi.spyOn(response, "arrayBuffer").mockImplementation(async () => {
+    if (cause === "abort") controller.abort();
+    else setClinicRequestContext({ workspace: "ADM", sessionEpoch: "new-epoch" });
+    return read();
+  });
+  const fetch = vi.spyOn(globalThis, "fetch").mockResolvedValue(response);
+
+  expect(await previewPrintLayout(format_data, undefined, controller.signal)).toEqual({ kind: "unavailable" });
   expect(fetch).toHaveBeenCalledTimes(1);
 });
 
