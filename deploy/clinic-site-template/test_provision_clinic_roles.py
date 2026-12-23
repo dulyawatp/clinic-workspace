@@ -25,6 +25,7 @@ ACCOUNTING = {
 PICK = "Clinic Pharmacy Pick List Link"
 LEGACY = "Clinic Pharmacy Batch PO Reader"
 PAYMENT = "Clinic Payment Settings Maintainer"
+BANK_SELECTOR = "Clinic Cashier Bank Selector"
 HANDOFF = "Clinic UI Handoff Internal"
 APP = {
     "Clinic Finance Reader": ("Clinic Financial Summary", ("read",)),
@@ -249,11 +250,44 @@ def test_apply_preserves_stock_and_custom_overlays_and_second_run_is_noop(site, 
     assert site.roles["Clinic Clinical Master Maintainer"]["is_custom"] == 0
     assert site.roles["Clinic Reception Patient Creator"]["is_custom"] == 0
     assert site.roles["Clinic Cashier"]["desk_access"] == 1
-    assert sum(name.startswith("Clinic ") for name in site.roles) == 37
+    assert sum(name.startswith("Clinic ") for name in site.roles) == 38
     assert len(site.changes) > 0 and site.commits == 1
     before = len(site.changes)
     run(site, manifest, apply=True)
     assert len(site.changes) == before and site.commits == 1
+
+
+@pytest.mark.parametrize("has_overlay", [False, True], ids=["fresh", "upgrade"])
+def test_cashier_bank_selector_installs_only_select_without_assignments(site, manifest, has_overlay):
+    if has_overlay:
+        site.overlay.append(perm("Bank Account", "Accounts User", "read", "write"))
+    previous = site.effective("Bank Account")
+    memberships = copy.deepcopy(site.memberships)
+    plan = run(site, manifest)
+    assert plan["roles"][BANK_SELECTOR] == "missing"
+    assert [grant for grant in plan["planned_grants"] if grant["role"] == BANK_SELECTOR] == [{
+        "doctype": "Bank Account", "role": BANK_SELECTOR, "permlevel": 0,
+        "if_owner": False, "rights": ["select"],
+    }]
+    assert not site.changes
+
+    report = run(site, manifest, apply=True)
+    assert report["roles"][BANK_SELECTOR] == "ready"
+    assert (site.roles[BANK_SELECTOR]["is_custom"], site.roles[BANK_SELECTOR]["desk_access"]) == (1, 0)
+    assert site.role_perms(BANK_SELECTOR) == [perm("Bank Account", BANK_SELECTOR, "select")]
+    assert all(row in site.effective("Bank Account") for row in previous)
+    assert all(definition["role"] != BANK_SELECTOR for definition in manifest["owner_assignment_catalog"].values())
+    assert site.memberships == memberships
+    assert {document["doctype"] for document in site.changes} == {"Role", "Custom DocPerm"}
+
+
+def test_cashier_bank_selector_refuses_existing_read_grant(site, manifest):
+    site.add_role(BANK_SELECTOR, desk=0, custom=1)
+    site.overlay.append(perm("Bank Account", BANK_SELECTOR, "select", "read"))
+    report = run(site, manifest, apply=True)
+    assert report["status"] == "blocked"
+    assert report["roles"][BANK_SELECTOR] == "conflict"
+    assert not site.changes and not site.commits
 
 
 def test_approved_grants_keep_exact_scope(site, manifest):

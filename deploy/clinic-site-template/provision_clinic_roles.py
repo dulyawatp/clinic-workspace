@@ -36,6 +36,7 @@ ACCOUNTING_SETUP = {
 STANDARD_CATALOG_ROLES = {"REC_PATIENT_CREATOR", "CLINICAL_MASTER_MAINTAINER"}
 EXTRA_ROLES = {
     "Clinic Cashier": (1, {"Company": ("read",), "Sales Invoice": ("read",)}),
+    "Clinic Cashier Bank Selector": (0, {"Bank Account": ("select",)}),
     "Clinic Doctor Lab Template Reader": (0, {"Lab Test Template": ("read",)}),
     "Clinic Owner Practitioner Creator": (0, {"Healthcare Practitioner": ("create",)}),
     "Clinic Owner Practitioner Editor": (0, {"Healthcare Practitioner": ("read", "write")}),
