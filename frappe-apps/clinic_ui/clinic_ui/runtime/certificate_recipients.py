@@ -8,6 +8,15 @@ from clinic_ui.runtime.doctor_billing_handoff_source import _recipient_evidence
 _CASHIER_ROLE = "Clinic Cashier"
 
 
+def single_operating_company(f) -> bool:
+    """Check operating-company cardinality without resolving a company name."""
+    try:
+        count = f.db.count("Company", {"is_group": 0})
+        return type(count) is int and count == 1
+    except Exception:
+        return False
+
+
 def _require_cashier_map(gateway):
     roles = dict(config._role_map(gateway.setting("clinic_ui_production_role_map")) or ())
     if _CASHIER_ROLE not in roles.get("CAS", ()):
@@ -61,7 +70,7 @@ def _verify_cashier(gateway, user, company):
 def resolve_recipients(gateway, company) -> tuple[str, ...]:
     """Return every verified recipient, or refuse without exposing the roster."""
     try:
-        if not is_wire_safe_text(company) or staff_access.single_company(gateway) != company:
+        if not is_wire_safe_text(company) or not single_operating_company(gateway.frappe):
             raise access.UnverifiedAccess
         _require_cashier_map(gateway)
         f = gateway.frappe

@@ -42,7 +42,7 @@ class CertificateRecipientsTests(unittest.TestCase):
         }
         self.frappe = SimpleNamespace(
             session=SimpleNamespace(user="doctor@example.test"),
-            db=SimpleNamespace(count=lambda *_: 1, get_value=self.get_value, get_values=self.get_values),
+            db=SimpleNamespace(count=Mock(return_value=1), get_value=self.get_value, get_values=self.get_values),
             get_doc=self.get_doc, get_list=lambda *_, **__: [self.company],
             get_all=self.get_all, get_meta=self.get_meta, get_cached_value=self.get_cached_value,
             has_permission=self.has_permission,
@@ -78,14 +78,14 @@ class CertificateRecipientsTests(unittest.TestCase):
             ],
         )
 
-    def has_permission(self, doctype, *, ptype, doc=None, parent_doctype=None, **_):
+    def has_permission(self, doctype, *, ptype, doc=None, parent_doctype=None, user=None, **_):
         self.assertNotEqual(doctype, "User")
         self.assertEqual(ptype, "read")
         if doctype == "User Group Member":
             self.assertEqual(parent_doctype, "User Group")
             if doc is not None and doc["user"] in self.denied:
                 return False
-        return doctype not in self.denied
+        return doctype not in self.denied and (doctype, user) not in self.denied
 
     def get_all(self, doctype, **_):
         if doctype == "Company":
@@ -126,9 +126,32 @@ class CertificateRecipientsTests(unittest.TestCase):
     def test_returns_complete_sorted_roster_with_mixed_cas_map_and_dual_workspace_cashier(self):
         self.assertEqual(self.resolve(), (self.a, self.b))
 
-    def test_requires_exact_single_company(self):
+    def test_doctor_without_company_read_resolves_verified_cashiers(self):
+        self.denied.add(("Company", self.frappe.session.user))
+        self.frappe.get_list = Mock(return_value=[])
+        self.assertEqual(self.resolve(), (self.a, self.b))
+        self.frappe.get_list.assert_not_called()
+        self.frappe.db.count.assert_called_once_with("Company", {"is_group": 0})
+
+    def test_requires_exact_encounter_company_even_without_doctor_company_read(self):
+        self.denied.add(("Company", self.frappe.session.user))
+        self.assertEqual(self.resolve(), (self.a, self.b))
         self.assert_unverified("Another Clinic")
-        self.frappe.db.count = lambda *_: 2
+
+    def test_requires_one_operating_company(self):
+        for count in (0, 2, True, 1.0, "1", None):
+            with self.subTest(count=count):
+                self.frappe.db.count.return_value = count
+                self.assert_unverified()
+
+    def test_company_count_failure_is_unverified(self):
+        self.frappe.db.count.side_effect = RuntimeError("count unavailable")
+        self.assert_unverified()
+
+    def test_rechecks_cashiers_native_company_read_after_drift(self):
+        self.denied.add(("Company", self.frappe.session.user))
+        self.assertEqual(self.resolve(), (self.a, self.b))
+        self.denied.add(("Company", self.b))
         self.assert_unverified()
 
     def test_rejects_missing_or_wrong_group(self):
@@ -211,6 +234,12 @@ class CertificateRecipientsTests(unittest.TestCase):
         self.accounts[self.a]["enabled"] = 0
         self.assertEqual(certificate_recipients.authorize_reprint_actor(self.gateway, self.b), "Clinic")
         self.denied.add(self.a)
+        with self.assertRaises(UnverifiedAccess):
+            certificate_recipients.authorize_reprint_actor(self.gateway, self.b)
+
+    def test_reprint_actor_still_requires_permission_filtered_company_list(self):
+        self.frappe.session.user = self.b
+        self.frappe.get_list = Mock(return_value=[])
         with self.assertRaises(UnverifiedAccess):
             certificate_recipients.authorize_reprint_actor(self.gateway, self.b)
 

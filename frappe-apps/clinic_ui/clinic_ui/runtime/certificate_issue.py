@@ -6,10 +6,11 @@ from html import escape
 
 from clinic_ui.core.certificate_format import validate_config
 from clinic_ui.core.text import is_wire_safe_text
-from clinic_ui.runtime import doctor_certificates, staff_access
+from clinic_ui.runtime import certificate_recipients, doctor_certificates
 
 _NOTE = "Clinical Note"
 _ENCOUNTER = "Patient Encounter"
+_APPOINTMENT = "Patient Appointment"
 _KEYS = {"appointment", "encounter", "format", "config", "license", "opinion", "leaveFrom", "leaveTo"}
 _DISPLAY_FIELDS = ("patient_name", "practitioner_name", "encounter_date", "company")
 
@@ -95,12 +96,26 @@ def issue(gateway, actor, context, current, payload):
         or str(encounter.modified) != current["modified"] or f.session.user != actor
     ):
         raise f.PermissionError
-    gateway._linked_fields(_ENCOUNTER, _DISPLAY_FIELDS)
-    company = staff_access.single_company(gateway)
+    encounter_meta = gateway._linked_fields(_ENCOUNTER, _DISPLAY_FIELDS)
+    try:
+        appointment = f.get_doc(_APPOINTMENT, encounter.appointment)
+    except f.DoesNotExistError:
+        raise f.PermissionError from None
+    appointment.check_permission("read")
+    appointment_meta = gateway._linked_fields(_APPOINTMENT, ("patient", "practitioner", "company"))
+    for meta in (encounter_meta, appointment_meta):
+        field = meta.get_field("company")
+        if field is None or field.fieldtype != "Link" or field.options != "Company":
+            raise f.PermissionError
+    company = encounter.company
     patient, practitioner = encounter.patient_name, encounter.practitioner_name
     if (
-        not is_wire_safe_text(company, 140) or encounter.company != company
+        appointment.doctype != _APPOINTMENT
+        or not (appointment.name == encounter.appointment == context["appointment"])
+        or appointment.patient != encounter.patient or appointment.practitioner != encounter.practitioner
+        or not is_wire_safe_text(company, 140) or appointment.company != company
         or not is_wire_safe_text(patient, 140) or not is_wire_safe_text(practitioner, 140)
+        or certificate_recipients.single_operating_company(f) is not True
     ):
         raise f.PermissionError
 

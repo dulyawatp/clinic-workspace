@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from clinic_ui.endpoints import doctor_certificates
+from clinic_ui.runtime.frappe_gateway import Gateway
 
 from . import test_doctor_certificates as options_tests
 
@@ -22,6 +23,25 @@ class CertificateIssueTests(unittest.TestCase):
         self.encounter.practitioner_name = "Doctor Example"
         self.encounter.encounter_date = date(2026, 12, 20)
         self.encounter.company = "Clinic Co"
+        self.appointment = SimpleNamespace(
+            doctype="Patient Appointment", name="APT-1", patient="PAT-1",
+            practitioner="HP-1", company="Clinic Co", check_permission=Mock(),
+        )
+        self.appointment_missing = False
+        self.company_fields = {
+            doctype: SimpleNamespace(fieldtype="Link", options="Company", permlevel=0)
+            for doctype in ("Patient Encounter", "Patient Appointment")
+        }
+        self.masked_company = set()
+        get_meta = self.f.get_meta
+        self.f.get_meta = Mock(side_effect=lambda doctype: (
+            self.visit_meta(doctype) if doctype in self.company_fields else get_meta(doctype)
+        ))
+        self.gateway._linked_fields.side_effect = lambda doctype, fields, *args: (
+            Gateway._linked_fields(self.gateway, doctype, fields, *args)
+            if doctype in self.company_fields else None
+        )
+        self.f.db.count = Mock(return_value=1)
         self.posted = datetime(2026, 12, 23, 9, 41, 3, 564321)
         self.f.utils = SimpleNamespace(
             now_datetime=lambda: self.posted, sanitize_html=lambda value, *, linkify: value,
@@ -40,9 +60,6 @@ class CertificateIssueTests(unittest.TestCase):
         self.insert_calls = []
         self.release_pdf = Mock()
         self.release_pdf.return_value = None
-        self.patch(
-            "clinic_ui.runtime.staff_access.single_company", return_value="Clinic Co",
-        )
         modules = patch.dict(sys.modules, {
             "clinic_ui.runtime.certificate_release": SimpleNamespace(release_pdf=self.release_pdf),
         })
@@ -50,13 +67,19 @@ class CertificateIssueTests(unittest.TestCase):
         self.addCleanup(modules.stop)
         self.payload = self.use_format()
 
-    def patch(self, target, **kwargs):
-        override = patch(target, **kwargs)
-        self.addCleanup(override.stop)
-        return override.start()
-
     def rollback(self):
         self.pending.clear()
+
+    def visit_meta(self, doctype):
+        return SimpleNamespace(
+            get_permlevel_access=lambda ptype, *, user: [0],
+            get_masked_fields=lambda: (
+                [SimpleNamespace(fieldname="company")] if doctype in self.masked_company else []
+            ),
+            get_field=lambda name: (
+                self.company_fields[doctype] if name == "company" else SimpleNamespace(permlevel=0)
+            ),
+        )
 
     def use_format(self, kind="visit"):
         item = self.fixture.add_format(f"Format {kind}")
@@ -71,6 +94,8 @@ class CertificateIssueTests(unittest.TestCase):
         }
 
     def read_rows(self, doctype, **kwargs):
+        if doctype == "Company":
+            raise self.f.PermissionError
         if doctype == "Clinical Note":
             return [
                 {"name": name} for name, data in self.notes.items()
@@ -80,6 +105,8 @@ class CertificateIssueTests(unittest.TestCase):
         return self.fixture.read_rows(doctype, **kwargs)
 
     def get_document(self, doctype, name=None):
+        if doctype == "Company":
+            raise self.f.PermissionError
         if isinstance(doctype, dict):
             self.assertIsNone(name)
             values = doctype
@@ -94,6 +121,11 @@ class CertificateIssueTests(unittest.TestCase):
             doc = SimpleNamespace(**values)
             doc.check_permission = lambda permission: self.check_permission(permission, saved=True)
             return doc
+        if doctype == "Patient Appointment":
+            self.assertEqual(name, "APT-1")
+            if self.appointment_missing:
+                raise self.f.DoesNotExistError
+            return self.appointment
         return self.fixture.get_document(doctype, name)
 
     def check_permission(self, permission, *, saved):
@@ -195,6 +227,7 @@ class CertificateIssueTests(unittest.TestCase):
         required = self.use_format("leave")
         for payload in (
             self.payload | {"unknown": "value"}, self.payload | {"license": None},
+            self.payload | {"company": "Clinic Co"},
             self.payload | {"license": "x" * 81}, self.payload | {"opinion": "x" * 501},
             self.payload | {"opinion": "one\n two"}, self.payload | {"leaveFrom": "2026-12-23"},
             {key: value for key, value in self.payload.items() if key != "opinion"},
@@ -240,6 +273,54 @@ class CertificateIssueTests(unittest.TestCase):
         self.encounter.patient_name = "Patient Example"
         from clinic_ui.endpoints.linked_encounter import LinkedEncounterError
         self.gateway._linked_fields.side_effect = LinkedEncounterError("masked")
+        with self.assertRaises(self.f.PermissionError):
+            self.issue()
+        self.assertEqual(self.insert_calls, [])
+
+    def test_matching_native_company_links_issue_without_company_master_read(self):
+        self.encounter.company = self.appointment.company = "Native Clinic"
+        result = self.issue()
+        self.assertTrue(result["issued"])
+        self.appointment.check_permission.assert_called_once_with("read")
+        self.assertEqual(self.release_pdf.call_args.kwargs["company"], "Native Clinic")
+        for reader in (self.f.get_meta, self.f.get_list, self.f.get_doc):
+            self.assertFalse(any(call.args[0] == "Company" for call in reader.call_args_list))
+
+    def test_reloaded_appointment_identity_must_match_exactly(self):
+        for field, wrong in (
+            ("doctype", "Patient Encounter"), ("name", "apt-1"), ("patient", "PAT-other"),
+            ("practitioner", "HP-other"), ("company", "clinic co"),
+        ):
+            with self.subTest(field=field), patch.object(self.appointment, field, wrong):
+                with self.assertRaises(self.f.PermissionError):
+                    self.issue()
+        self.assertEqual(self.insert_calls, [])
+
+    def test_missing_or_unreadable_appointment_denies(self):
+        self.appointment_missing = True
+        with self.assertRaises(self.f.PermissionError):
+            self.issue()
+        self.appointment_missing = False
+        self.appointment.check_permission.side_effect = self.f.PermissionError
+        with self.assertRaises(self.f.PermissionError):
+            self.issue()
+        self.assertEqual(self.insert_calls, [])
+
+    def test_both_company_fields_must_be_readable_unmasked_company_links(self):
+        for doctype, definition in self.company_fields.items():
+            for attribute, wrong in (("fieldtype", "Data"), ("options", "Patient"), ("permlevel", 1)):
+                with self.subTest(doctype=doctype, attribute=attribute):
+                    with patch.object(definition, attribute, wrong), self.assertRaises(self.f.PermissionError):
+                        self.issue()
+            with self.subTest(doctype=doctype, masked=True):
+                self.masked_company = {doctype}
+                with self.assertRaises(self.f.PermissionError):
+                    self.issue()
+                self.masked_company = set()
+        self.assertEqual(self.insert_calls, [])
+
+    def test_multiple_operating_companies_deny_even_when_links_match(self):
+        self.f.db.count.return_value = 2
         with self.assertRaises(self.f.PermissionError):
             self.issue()
         self.assertEqual(self.insert_calls, [])
