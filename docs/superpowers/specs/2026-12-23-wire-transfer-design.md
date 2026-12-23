@@ -8,6 +8,7 @@ Use ERPNext `Wire Transfer` (UI: เงินโอน / Bank Transfer). The nat
 
 ## Roles and configuration
 
+- `Clinic Accounting Setup` is an optional, separately assignable supplement. It does not grant a workspace and is not bundled with ADM. Provision the role definition and verified permission mappings on each deployment, never copy site users or user grants. See [site role portability](2026-12-23-site-role-portability-design.md).
 - Only the ADM workspace may administer transfer destinations, subject to native rights. Do not remove existing Cash/Card capabilities or grant new roles implicitly. Manager gets aggregate transfer reports only.
 - Provide Clinic UI setup for native Bank, Account, Bank Account and the default mode binding. Use a dedicated receiving group of THB Asset/Bank ledgers; the default's parent anchors eligible sibling ledgers. Never infer eligibility from Bank type alone. Exclude the card ledger, group, disabled, frozen, cross-company, non-THB, personal and ambiguous mappings. One active company Bank Account per destination ledger. Do not silently use another destination.
 - Cashier sees only permitted destination choices for the authorized visit/company, using non-sensitive distinct display labels. Do not expose account numbers or list all ledgers. If setup or rights are missing, show transfer unavailable independently of Cash/Card. No automatic UAT account creation or grants.

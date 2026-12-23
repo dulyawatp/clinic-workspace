@@ -26,6 +26,17 @@ Paths below use `P=frappe-apps/clinic_ui/clinic_ui`, `T=frappe-apps/clinic_ui/te
 
 ---
 
+### Task 0: Cross-site role prerequisites
+
+**Files:** `deploy/clinic-site-template/{manifest.json,validate_manifest.py,test_validate_manifest.py,README.md}`, new `deploy/clinic-site-template/{provision_clinic_roles,test_provision_clinic_roles}.py`, `P/core/owner_clinic_role_assignment.py`, `T/test_owner_clinic_role_assignment.py`, `A/features/owner-staff/{GenericStaffRoleEditor,StaffRoleEditor.test}.tsx`, `A/transport/native/owner-staff.ts`, `A/i18n/catalog/{th,en}.json`.
+
+**Interfaces:** [Role portability design](../specs/2026-12-23-site-role-portability-design.md); `ACCOUNTING_SETUP` is a selectable supplement, never a workspace. Expose a site-targeted check and explicit apply step for fresh installs and upgrades.
+
+- [ ] Test missing roles, excess rights, classification mismatch, owner-only and level-2 rows, stale catalog pins, preservation of standard grants, second-run idempotence, and no staff membership changes.
+- [ ] Run site-template, owner-assignment and staff-editor focused tests. Verify new tests fail before implementation.
+- [ ] Reuse reviewed native provisioners, verify app-managed roles after migration, and reconcile explicit workspace and permission mappings. Resolve the legacy-role policy before enabling deployment. Add optional, audited accounting supplement assignment/removal without bundling other privileges.
+- [ ] Repeat focused tests and inspect the read-only UAT comparison. Verify no new permissions applied during checks. Commit `feat(deploy): reconcile clinic role definitions across sites`.
+
 ### Task 1: Native destination configuration
 
 **Files:** `P/{api,endpoints,runtime}/payment_settings.py`, new `P/runtime/transfer_destinations.py`, `T/test_payment_settings_{runtime,endpoints}.py`, `T/test_whitelist_surface.py`, `A/features/admin/{AdminSettingsPage,PaymentAccountSettings,PaymentAccountSettings.test}.tsx`, `A/transport/native/payment-settings.ts`, `A/i18n/catalog/{th,en}.json`.
