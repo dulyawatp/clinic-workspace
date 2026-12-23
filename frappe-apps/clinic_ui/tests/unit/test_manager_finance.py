@@ -26,6 +26,7 @@ class Meta:
         self.links = {"company": "Company"} if name in (SI, PE) else {}
         if name == PE:
             self.links["mode_of_payment"] = "Mode of Payment"
+            self.links.update(paid_to="Account", bank_account="Bank Account")
         self.tables = {"items": ITEM} if name == SI else {"references": REF} if name == PE else {}
 
     def get_field(self, field):
@@ -157,11 +158,11 @@ def payment(native, name="receipt", day=DATE, allocations=(("inv", "10.10"),), *
         **kwargs))
 
 
-def collect(native, start=DATE, end=DATE):
+def collect(native, start=DATE, end=DATE, company=COMPANY):
     from clinic_ui.runtime.manager_finance import collect_summary
 
     return collect_summary(SimpleNamespace(frappe=native, _fields_readable=native._fields_readable),
-                           COMPANY, start, end)
+                           company, start, end, label_secret=b"opaque revision secret")
 
 
 @pytest.mark.parametrize("restriction", [
@@ -253,15 +254,75 @@ def test_reads_all_pages_counts_split_payment_once_and_keeps_posting_dates(monke
     assert collect(native, EARLIER) == {
         "company": COMPANY, "start": EARLIER, "end": DATE, "currency": "THB", "days": [
             {"date": EARLIER, "invoiced": "6.01", "invoiced_count": 1, "received": "0", "received_count": 0,
-             "outstanding": "0", "outstanding_count": 0, "channels": [],
+              "outstanding": "0", "outstanding_count": 0, "channels": [],
+              "transfer_accounts": [],
              "categories": [{"category": "consultation", "amount": "6.01", "count": 1}]},
             {"date": DATE, "invoiced": "5.09", "invoiced_count": 1, "received": "10.10", "received_count": 1,
              "outstanding": "1.00", "outstanding_count": 1,
-             "channels": [{"mode": "Cash", "amount": "10.10", "count": 1}],
+              "channels": [{"mode": "Cash", "amount": "10.10", "count": 1}],
+              "transfer_accounts": [],
              "categories": [{"category": "service", "amount": "5.09", "count": 1}]},
         ],
     }
     assert not any(doctype == "Mode of Payment" for doctype, _ in native.doc_calls)
+
+
+def test_groups_verified_posted_ledgers_with_distinct_safe_company_labels():
+    native = Native()
+    ledger_a, ledger_b = "Same Bank 1234567890 - A", "Same Bank 9876543210 - B"
+    mode = native.add("Mode of Payment", "Wire Transfer", default_account=ledger_a)
+    inv = invoice(native, amount="30.30")
+    receipts = [
+        payment(native, f"private-receipt-{index}", mode_of_payment="Wire Transfer",
+                paid_to=account, bank_account="private-bank-link", reference_no="private-bank-reference",
+                party="private-patient")
+        for index, account in enumerate((ledger_a, ledger_a, ledger_b))
+    ]
+    payment(native, "draft-transfer", mode_of_payment="Wire Transfer", paid_to="unposted", docstatus=0)
+    payment(native, "cancelled-transfer", mode_of_payment="Wire Transfer", paid_to="unposted", docstatus=2)
+    payment(native, "supplier-transfer", mode_of_payment="Wire Transfer", paid_to="supplier", party_type="Supplier")
+
+    day, = collect(native)["days"]
+    accounts = day["transfer_accounts"]
+    assert sorted((row["count"], row["amount"]) for row in accounts) == [(1, "10.10"), (2, "20.20")]
+    assert len({row["label"] for row in accounts}) == 2
+    assert all(set(row) == {"label", "count", "amount"} for row in accounts)
+    assert day["channels"] == [{"mode": "Wire Transfer", "count": 3, "amount": "30.30"}]
+    assert not any(value in repr(day) for value in (
+        "private-", "1234567890", "9876543210", ledger_a, ledger_b, "paid_to", "bank_account", "reference_no",
+    ))
+    mode["default_account"] = "Some newly configured default"
+    assert collect(native)["days"] == [day]
+    assert {doctype for doctype, _ in native.doc_calls} == {"Company", SI, PE}
+
+    native.add("Company", "Other", is_group=0, default_currency="THB")
+    for doc in (inv, *receipts):
+        doc["company"] = "Other"
+    other, = collect(native, company="Other")["days"]
+    assert {row["label"] for row in accounts}.isdisjoint(row["label"] for row in other["transfer_accounts"])
+
+
+@pytest.mark.parametrize("missing", ["paid_to", "bank_account", "field_permission", "link_schema"])
+def test_missing_wire_destination_detail_preserves_channel_but_not_partial_account_totals(missing):
+    native = Native()
+    invoice(native, amount="30.30")
+    payment(native, "verified", mode_of_payment="Wire Transfer", paid_to="Ledger A", bank_account="Bank A")
+    receipt = payment(native, "unverifiable", mode_of_payment="Wire Transfer",
+                      paid_to="Ledger B", bank_account="Bank B")
+    payment(native, "ordinary-cash", paid_to="Cash ledger")
+    if missing == "field_permission":
+        native.field_denied[PE] = {"paid_to"}
+    elif missing == "link_schema":
+        native.get_meta(PE).links["bank_account"] = "Not Bank Account"
+    else:
+        del receipt[missing]
+    day, = collect(native)["days"]
+    assert day["transfer_accounts"] is None
+    assert day["received"] == "30.30"
+    assert day["channels"] == [
+        {"mode": "Cash", "count": 1, "amount": "10.10"},
+        {"mode": "Wire Transfer", "count": 2, "amount": "20.20"},
+    ]
 
 
 def test_delayed_receipt_does_not_rebucket_older_invoice():
@@ -346,7 +407,7 @@ def test_ordinary_cashier_can_collect_verified_zero():
     day, = collect(native)["days"]
     assert day == {
         "date": DATE, "invoiced": "0", "invoiced_count": 0, "received": "0", "received_count": 0,
-        "outstanding": "0", "outstanding_count": 0, "channels": [], "categories": [],
+        "outstanding": "0", "outstanding_count": 0, "channels": [], "categories": [], "transfer_accounts": [],
     }
 
 

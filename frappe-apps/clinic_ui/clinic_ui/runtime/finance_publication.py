@@ -11,11 +11,14 @@ from hashlib import sha256
 SUMMARY = "Clinic Financial Summary"
 PUBLISHER = "Clinic Finance Publisher"
 READER = "Clinic Finance Reader"
+TRANSFER_MODE = "Wire Transfer"
 
 _METRICS = ("invoiced", "received", "outstanding")
-_GROUPS = (("channels", "mode"), ("categories", "category"))
+_GROUPS = (("channels", "mode"), ("categories", "category"), ("transfer_accounts", "label"))
 _CATEGORIES = {"consultation", "service", "medication"}
 _DAY_FIELDS = {"date", "channels", "categories", *_METRICS, *(f"{key}_count" for key in _METRICS)}
+_TRANSFER_LABEL_PREFIX = "Bank account "
+_TRANSFER_LABEL = re.compile(r"Bank account [0-9a-f]{16}")
 _INSERT_DOC = ContextVar("clinic_finance_publication_doc", default=None)
 _HEADER_FIELDS = ("company", "start_date", "end_date", "generation", "coverage")
 FIELDS = (*_HEADER_FIELDS, "currency", "published_at", "daily_buckets")
@@ -36,6 +39,11 @@ def day(value):
 def revision(secret, audience, company, start, end, generation, *, sid=None):
     value = json.dumps([audience, company, start.isoformat(), end.isoformat(), generation, sid])
     return hmac.new(secret, value.encode("utf-8"), "sha256").hexdigest()
+
+
+def transfer_label(secret, company, ledger):
+    value = json.dumps(["transfer-account", company, ledger])
+    return _TRANSFER_LABEL_PREFIX + hmac.new(secret, value.encode("utf-8"), "sha256").hexdigest()[:16]
 
 
 def _publication_name(company, generation):
@@ -135,7 +143,7 @@ def _groups(rows, label, totals):
             raise ValueError("Invalid finance breakdown")
         seen.add(key)
         group_amount, group_count = _amount(row["amount"]), _count(row["count"])
-        if not group_count:
+        if not group_count or (label == "label" and (not _TRANSFER_LABEL.fullmatch(key) or group_amount <= 0)):
             raise ValueError("Invalid finance breakdown")
         prior_amount, prior_count = totals.get(key, (Decimal(0), 0))
         totals[key] = (prior_amount + group_amount, prior_count + group_count)
@@ -151,13 +159,15 @@ def project(days, start, end, *, select_start=None, select_end=None):
     selected = []
     totals = dict.fromkeys(_METRICS, Decimal(0))
     totals.update(dict.fromkeys((f"{key}_count" for key in _METRICS), 0))
-    totals.update(channels={}, categories={})
+    totals.update(channels={}, categories={}, transfer_accounts={})
     categories_available = True
+    transfers_available = True
     with localcontext() as context:
         context.prec = 64
         for index, bucket in enumerate(days):
             expected = start + timedelta(days=index)
-            if not isinstance(bucket, dict) or set(bucket) != _DAY_FIELDS or bucket["date"] != expected.isoformat():
+            if (not isinstance(bucket, dict) or set(bucket) - {"transfer_accounts"} != _DAY_FIELDS
+                    or bucket["date"] != expected.isoformat()):
                 raise ValueError("Invalid finance bucket")
             include = (select_start or start) <= expected <= (select_end or end)
             for metric in _METRICS:
@@ -170,6 +180,16 @@ def project(days, start, end, *, select_start=None, select_end=None):
             channel_amount, channel_count = _groups(bucket["channels"], "mode", totals["channels"] if include else {})
             if channel_amount != _amount(bucket["received"]) or channel_count != bucket["received_count"]:
                 raise ValueError("Unreconciled finance channels")
+            wire = next((row for row in bucket["channels"] if row["mode"] == TRANSFER_MODE), None)
+            # Legacy snapshots have no destination evidence. Only a channel
+            # total proving no transfers can establish an empty breakdown.
+            accounts = bucket.get("transfer_accounts", [] if wire is None else None)
+            if accounts is not None:
+                account_total = _groups(accounts, "label", totals["transfer_accounts"] if include else {})
+                if account_total != ((_amount(wire["amount"]), wire["count"]) if wire else (Decimal(0), 0)):
+                    raise ValueError("Unreconciled finance transfer accounts")
+            elif include:
+                transfers_available = False
             if bucket["categories"] is not None:
                 category_amount, _ = _groups(bucket["categories"], "category", totals["categories"] if include else {})
                 if category_amount != _amount(bucket["invoiced"]):
@@ -177,7 +197,7 @@ def project(days, start, end, *, select_start=None, select_end=None):
             elif include:
                 categories_available = False
             if include:
-                selected.append(bucket)
+                selected.append({**bucket, "transfer_accounts": accounts})
     for metric in _METRICS:
         totals[metric] = format(totals[metric], "f")
     for group, label in _GROUPS:
@@ -187,6 +207,8 @@ def project(days, start, end, *, select_start=None, select_end=None):
         ]
     if not categories_available:
         totals["categories"] = None
+    if not transfers_available:
+        totals["transfer_accounts"] = None
     return selected, totals
 
 

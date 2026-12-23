@@ -115,7 +115,7 @@ def _respond(gateway, *, publisher, body=None, csrf_token=None):
         if not hmac.compare_digest(supplied, result["revision"]):
             return response("stale", generation)
         try:
-            collected = collector.collect_summary(gateway, company, start, end)
+            collected = collector.collect_summary(gateway, company, start, end, label_secret=settings.epoch_secret)
         except collector.FinanceSummaryUnavailable:
             return response("incomplete", generation)
         ready = response("ready", generation + 1)

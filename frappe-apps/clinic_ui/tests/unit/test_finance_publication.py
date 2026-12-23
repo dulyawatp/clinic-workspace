@@ -194,6 +194,7 @@ def test_publishes_aggregate_only_four_pair_cohort(ledger):
         "outstanding": "0", "outstanding_count": 0,
         "channels": [{"mode": "Card", "amount": "1320", "count": 1}, {"mode": "Cash", "amount": "1560", "count": 3}],
         "categories": [{"category": "consultation", "amount": "2880", "count": 4}],
+        "transfer_accounts": [],
     }
     first, second = report["days"]
     assert (first["date"], first["invoiced"], first["received"]) == (EARLIER, "2880", "0")
@@ -201,6 +202,59 @@ def test_publishes_aggregate_only_four_pair_cohort(ledger):
     assert not native.list_calls and {doctype for doctype, _ in native.doc_calls} == {"Company", SUMMARY}
     serialized = json.dumps(report)
     assert not any(text in serialized for text in (COMPANY, "cashier", "private-", *native.docs[SUMMARY]))
+
+
+def test_reports_old_wire_buckets_without_rewriting_or_misattributing(ledger):
+    gateway, rpc, read, publish = ledger
+    native = gateway.frappe
+    invoice(native, EARLIER, EARLIER)
+    invoice(native)
+    payment(native, "early-wire", EARLIER, allocations=((EARLIER, "10.10"),),
+            mode_of_payment="Wire Transfer", paid_to="Old ledger", bank_account="Old bank")
+    payment(native, mode_of_payment="Wire Transfer", paid_to="Old ledger", bank_account="Old bank")
+    assert publish(read(rpc.preview, FIRST, DATE))["state"] == "ready"
+    current = read(rpc.report, FIRST, DATE)
+    account, = current["totals"]["transfer_accounts"]
+    assert (account["count"], account["amount"]) == (2, "20.20")
+    row, = native.docs[SUMMARY].values()
+    days = json.loads(row["daily_buckets"])
+    assert days[0].pop("transfer_accounts") == []
+    assert len(days[1].pop("transfer_accounts")) == 1
+    old_storage = row["daily_buckets"] = json.dumps(days)
+
+    report = read(rpc.report, FIRST, DATE)
+    empty, first, second = report["days"]
+    assert empty["transfer_accounts"] == []
+    assert first["transfer_accounts"] is report["totals"]["transfer_accounts"] is None
+    assert report["totals"]["channels"] == [{"mode": "Wire Transfer", "count": 2, "amount": "20.20"}]
+    account, = second["transfer_accounts"]
+    assert (account["count"], account["amount"]) == (1, "10.10")
+    assert read(rpc.report)["totals"]["transfer_accounts"] == [account]
+    assert row["daily_buckets"] == old_storage
+
+
+@pytest.mark.parametrize("invalid", ["amount", "count", "duplicates", "raw_label", "private_field", "without_wire"])
+def test_transfer_projection_rejects_unreconciled_or_unsafe_persisted_detail(ledger, invalid):
+    gateway, rpc, read, publish = ledger
+    invoice(gateway.frappe)
+    payment(gateway.frappe, mode_of_payment="Wire Transfer", paid_to="Ledger", bank_account="Bank")
+    assert publish(read(rpc.preview))["state"] == "ready"
+    row, = gateway.frappe.docs[SUMMARY].values()
+    days = json.loads(row["daily_buckets"])
+    accounts = days[0]["transfer_accounts"]
+    if invalid == "duplicates":
+        accounts.append(accounts[0].copy())
+    elif invalid == "raw_label":
+        accounts[0]["label"] = "Ledger 1234567890"
+    elif invalid == "private_field":
+        accounts[0]["payment"] = "private-receipt"
+    elif invalid == "without_wire":
+        days[0]["channels"][0]["mode"] = "Cash"
+    else:
+        accounts[0][invalid] = "0.01" if invalid == "amount" else 2
+    row["daily_buckets"] = json.dumps(days)
+    with pytest.raises(Native.PermissionError, match="not permitted"):
+        read(rpc.report)
 
 
 def test_no_merge_partial_then_stale_then_replacement(ledger):

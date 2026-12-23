@@ -4,6 +4,8 @@ from collections.abc import Mapping
 from datetime import date, timedelta
 from decimal import Decimal, DecimalException, localcontext
 
+from clinic_ui.runtime.finance_publication import TRANSFER_MODE, identifier, transfer_label
+
 
 _SI = "Sales Invoice"
 _PE = "Payment Entry"
@@ -273,6 +275,19 @@ def _category_fields(gateway, meta):
         return False
 
 
+def _transfer_fields(gateway):
+    frappe = gateway.frappe
+    try:
+        meta = frappe.get_meta(_PE)
+        fields = {"paid_to": "Account", "bank_account": "Bank Account"}
+        return _fields(gateway, meta, fields) and all(
+            (definition := meta.get_field(field)).fieldtype == "Link" and definition.options == target
+            for field, target in fields.items()
+        )
+    except (frappe.DoesNotExistError, frappe.PermissionError, AttributeError):
+        return False
+
+
 def _categories(doc, posted):
     try:
         _require(not doc.get("taxes") and _zero_effects(doc, _CATEGORY_INVOICE_AMOUNTS))
@@ -293,6 +308,7 @@ def _bucket(day, category_fields):
     return {
         "date": day.isoformat(), "invoiced": _ZERO, "invoiced_count": 0, "received": _ZERO, "received_count": 0,
         "outstanding": _ZERO, "outstanding_count": 0, "channels": {}, "categories": {} if category_fields else None,
+        "transfer_accounts": {},
     }
 
 
@@ -304,14 +320,14 @@ def _increment(bucket, key, amount):
 def _serialize(bucket):
     for metric in ("invoiced", "received", "outstanding"):
         bucket[metric] = format(bucket[metric], "f")
-    for field, label in (("channels", "mode"), ("categories", "category")):
+    for field, label in (("channels", "mode"), ("categories", "category"), ("transfer_accounts", "label")):
         if bucket[field] is not None:
             bucket[field] = [{label: key, "amount": format(amount, "f"), "count": count}
                              for key, (amount, count) in sorted(bucket[field].items())]
     return bucket
 
 
-def _collect(gateway, company, start, end):
+def _collect(gateway, company, start, end, label_secret):
     _require(_identifier(company))
     start, end = _day(start), _day(end)
     _require(start <= end)
@@ -322,6 +338,8 @@ def _collect(gateway, company, start, end):
     dates = (start + timedelta(days=offset) for offset in range((end - start).days + 1))
     days = {day: _bucket(day, category_fields) for day in dates}
     known_invoices = {}
+    transfer_fields = None
+    ledger_by_label = {}
 
     def resolve_invoice(name, amount, receipt_day):
         _require(_identifier(name))
@@ -364,6 +382,18 @@ def _collect(gateway, company, start, end):
         bucket["received"] += received
         bucket["received_count"] += 1
         _increment(bucket["channels"], mode, received)
+        if mode == TRANSFER_MODE and bucket["transfer_accounts"] is not None:
+            if transfer_fields is None:
+                transfer_fields = _transfer_fields(gateway)
+            # Use only the submitted receipt's destination links. Today's
+            # mode default and bank account configuration are not evidence.
+            ledger = doc.get("paid_to") if transfer_fields else None
+            if not identifier(ledger) or not identifier(doc.get("bank_account")):
+                bucket["transfer_accounts"] = None
+                continue
+            label = transfer_label(label_secret, company, ledger)
+            _require(ledger_by_label.setdefault(label, ledger) == ledger)
+            _increment(bucket["transfer_accounts"], label, received)
 
     _require(frappe.session.user == actor)
     return {
@@ -372,7 +402,7 @@ def _collect(gateway, company, start, end):
     }
 
 
-def collect_summary(gateway, company, start, end):
+def collect_summary(gateway, company, start, end, *, label_secret):
     """Return inclusive daily totals; caller owns admission and the native transaction."""
     frappe = gateway.frappe
     mute_messages = frappe.flags.mute_messages
@@ -380,7 +410,7 @@ def collect_summary(gateway, company, start, end):
     try:
         with localcontext() as context:
             context.prec = 50
-            return _collect(gateway, company, start, end)
+            return _collect(gateway, company, start, end, label_secret)
     except FinanceSummaryUnavailable:
         raise
     except Exception:
