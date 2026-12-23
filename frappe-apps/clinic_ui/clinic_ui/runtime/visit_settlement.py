@@ -169,18 +169,21 @@ def payment_detail(gateway, invoice, company, payload):
     ):
         raise finance.FinanceTargetNotEligible()
     name = payload["mode_of_payment"]
-    mode = gateway._finance_mode_of_payment(name, company)
-    account = mode.get("account")
-    mappings = frappe.db.get_values("Mode of Payment Account", {
-        "parent": name, "parenttype": "Mode of Payment", "parentfield": "accounts", "company": company,
-    }, ["default_account"], as_dict=True, cache=False, order_by=None, limit=2)
-    if (
-        name not in MODE_TYPES or not mappings or len(mappings) != 1
-        or mappings[0].get("default_account") != account
-        or not _valid_account(frappe.db, account, company, MODE_TYPES[name])
-        or not _valid_account(frappe.db, invoice.debit_to, company, "Receivable")
-    ):
+    if not _valid_account(frappe.db, invoice.debit_to, company, "Receivable"):
         raise finance.FinanceTargetNotEligible()
+    mode = None
+    if name != finance.WIRE_TRANSFER_MODE:
+        mode = gateway._finance_mode_of_payment(name, company)
+        account = mode.get("account")
+        mappings = frappe.db.get_values("Mode of Payment Account", {
+            "parent": name, "parenttype": "Mode of Payment", "parentfield": "accounts", "company": company,
+        }, ["default_account"], as_dict=True, cache=False, order_by=None, limit=2)
+        if (
+            name not in MODE_TYPES or not mappings or len(mappings) != 1
+            or mappings[0].get("default_account") != account
+            or not _valid_account(frappe.db, account, company, MODE_TYPES[name])
+        ):
+            raise finance.FinanceTargetNotEligible()
     return {
         "today": gateway.site_today(), "company": company, "currency": "THB", "mode": mode,
         "receivable_account": invoice.debit_to,
@@ -200,8 +203,12 @@ def verify_payment(gateway, reference, prepared, identity, actor):
         "doctype": PAYMENT, "name": reference, "docstatus": 1, "owner": actor,
     }) or not _readable(gateway, payment):
         raise patient_write.WriteUncertain()
-    gateway._linked_fields(PAYMENT, PAYMENT_FIELDS)
     text_fields = ("company", "party", "party_type", "payment_type", "mode_of_payment", "paid_from", "paid_to")
+    fields = PAYMENT_FIELDS
+    if "bank_account" in prepared:
+        fields += ("bank_account",)
+        text_fields += ("bank_account",)
+    gateway._linked_fields(PAYMENT, fields)
     prepared_row, = prepared["references"]
     amount = _money(prepared["paid_amount"])
     if (

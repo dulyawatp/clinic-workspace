@@ -1,8 +1,10 @@
+import sys
 import unittest
 from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest import mock
 
+from clinic_ui.core import finance_contract
 from clinic_ui.endpoints import finance_write, session
 from clinic_ui.runtime import doctor_billing_handoff_source
 
@@ -75,6 +77,7 @@ class VisitSettlementTests(unittest.TestCase):
         self.child_unreadable = set()
         self.frozen_account = None
         self.in_review = False
+        self.payment_after_post = {}
 
     @contextmanager
     def review_transaction(self, frappe):
@@ -159,6 +162,7 @@ class VisitSettlementTests(unittest.TestCase):
                 outstanding_amount=self.reference_balance_after, total_amount=20,
             )],
         )
+        vars(self.payment).update(self.payment_after_post)
         self.invoice.outstanding_amount = self.balance_after
         self.invoice.status = "Paid"
         self.customer.update(self.customer_after_payment)
@@ -185,6 +189,78 @@ class VisitSettlementTests(unittest.TestCase):
         self.assertEqual(result["payment"], "PAY-1")
         self.assertEqual(self.prepared["paid_to"], "Credit Card THB")
         self.assertEqual(self.prepared["reference_no"], "terminal-ref")
+
+    def wire_body(self, **overrides):
+        return payment_body(**{
+            "mode_of_payment": "Wire Transfer", "destination": "Secondary Bank",
+            "destination_revision": "reviewed", "reference_no": "BANK-REF-1",
+            "reference_date": "2026-12-21", **overrides,
+        })
+
+    def wire_resolver(self, error=None):
+        def resolve(gateway, company, name, revision):
+            self.assertIs(gateway, self.g)
+            self.assertEqual((company, name, revision), ("Clinic", "Secondary Bank", "reviewed"))
+            self.assertFalse(self.in_review)
+            self.assertEqual(self.trace[-1], ("invoice", True))
+            self.trace.append("resolve")
+            if error:
+                raise error
+            return SimpleNamespace(name="Secondary Bank", account="Secondary Ledger THB")
+
+        patcher = mock.patch.dict(sys.modules, {
+            "clinic_ui.runtime.transfer_destinations": SimpleNamespace(resolve_destination=resolve),
+        })
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_wire_uses_reviewed_nondefault_bank_and_cannot_post_twice(self):
+        self.wire_resolver()
+        body = self.wire_body()
+        self.assertEqual(self.receive(body), {
+            "status": "received", "payment": "PAY-1", "invoice": "SINV-1", "outstanding": 0,
+        })
+        self.assertEqual(self.prepared["paid_to"], "Secondary Ledger THB")
+        self.assertEqual(self.prepared["bank_account"], "Secondary Bank")
+        self.assertEqual(self.prepared["reference_no"], "BANK-REF-1")
+        self.assertEqual(self.prepared["reference_date"], "2026-12-21")
+        self.assertEqual(self.prepared["posting_date"], "2026-12-22")
+        self.assertEqual(self.receive(body), {"code": "VALIDATION"})
+        self.assertEqual(self.trace.count("post"), 1)
+        self.assertEqual(self.trace.count("commit"), 1)
+
+    def test_wire_with_future_reference_date_never_posts(self):
+        self.wire_resolver()
+        self.assertEqual(self.receive(self.wire_body(reference_date="2026-12-23")), {"code": "VALIDATION"})
+        self.assertEqual(self.trace, ["reset", ("invoice", True), "rollback"])
+
+    def test_stale_wire_destination_never_falls_back(self):
+        self.wire_resolver(finance_contract.FinanceTargetNotEligible())
+        self.assertEqual(self.receive(self.wire_body()), {"code": "VALIDATION"})
+        self.assertEqual(self.trace, ["reset", ("invoice", True), "resolve", "rollback"])
+
+    def test_wire_destination_permission_denial_never_posts(self):
+        self.wire_resolver(Denied())
+        with self.assertRaises(Denied):
+            self.receive(self.wire_body())
+        self.assertEqual(self.trace, ["reset", ("invoice", True), "resolve", "rollback"])
+
+    def test_wire_readback_mismatch_rolls_back_as_uncertain(self):
+        self.wire_resolver()
+        for field, value in (
+            ("bank_account", "Other Bank"), ("paid_to", "Other Ledger THB"),
+            ("mode_of_payment", "Cash"), ("reference_no", "DIFFERENT"),
+            ("reference_date", "2026-12-20"), ("posting_date", "2026-12-21"),
+            ("paid_amount", 19), ("received_amount", 19),
+        ):
+            with self.subTest(field=field):
+                self.invoice.outstanding_amount = 20
+                self.invoice.status = "Unpaid"
+                self.payment_after_post = {field: value}
+                self.assertEqual(self.receive(self.wire_body()), {"code": "WRITE_UNCERTAIN"})
+                self.assertEqual(self.trace[-1], "rollback")
+        self.assertEqual(self.trace.count("post"), 8)
+        self.assertNotIn("commit", self.trace)
 
     def test_refuses_inexact_native_inputs(self):
         for name, value in (("company", "Other"), ("docstatus", 0), ("update_stock", 1),

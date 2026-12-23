@@ -1300,6 +1300,26 @@ class PaymentReceiveTests(unittest.TestCase):
         self.assertEqual(fake.finance_fence_calls, [])
         self.assertEqual(fake.finance_payment_calls, [])
 
+    def test_wire_transfer_refused_in_legacy_and_shared_sit_lanes(self):
+        slot = finance_write.sit_payment_slot
+        for profile, receive in (
+            ("legacy", finance_write.receive_payment),
+            ("shared_slot_v1", finance_write._receive_shared_sit_payment),
+        ):
+            with self.subTest(profile=profile), mock.patch.object(
+                slot, "shared_sit_payment_identity", return_value=slot.DEPLOYMENT_ID,
+            ), mock.patch.object(finance_write, "_post_shared_sit_payment") as shared_post:
+                fake = gateway(settings=write_settings(clinic_ui_payment_deployment_profile=profile))
+                fake.finance_payment_detail = payment_detail(
+                    mode={"exists": True, "account": "Bank - SITCO", "accepted": True}
+                )
+                body = payment_body(mode_of_payment="Wire Transfer", reference_no="REF-1")
+                result = receive(fake, body, CSRF)
+                self.assertEqual(result, {"code": "VALIDATION"})
+                self.assertEqual(fake.finance_fence_calls, [])
+                self.assertEqual(fake.finance_payment_calls, [])
+                shared_post.assert_not_called()
+
     def test_the_payment_body_is_strict(self):
         for candidate in (
             payment_body(amount=0),

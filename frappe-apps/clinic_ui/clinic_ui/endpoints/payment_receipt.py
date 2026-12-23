@@ -5,7 +5,9 @@ from decimal import Decimal, InvalidOperation
 
 from jinja2 import Environment, StrictUndefined
 
+from clinic_ui.core import finance_contract
 from clinic_ui.endpoints import common, production_read
+from clinic_ui.runtime import sit_payment_slot
 TEMPLATE = """<h1>Payment receipt</h1>
 <p>Payment: {{ payment }}</p>
 <p>Invoice: {{ invoice }}</p>
@@ -52,8 +54,11 @@ def render_receipt(gateway, payment, validate_print_permission, audit):
     amount = _amount(doc.paid_amount)
     refs = doc.references
     party = doc.party
+    modes = finance_contract.ACCEPTED_PAYMENT_MODES
+    if gateway.site != sit_payment_slot.SITE:
+        modes += (finance_contract.WIRE_TRANSFER_MODE,)
     if (doc.doctype != "Payment Entry" or doc.name != payment or doc.docstatus != 1
-            or doc.payment_type != "Receive" or doc.mode_of_payment not in ("Cash", "Credit Card")
+            or doc.payment_type != "Receive" or doc.mode_of_payment not in modes
             or doc.party_type != "Customer" or not isinstance(party, str) or not party.strip()
             or not doc.posting_date or not re.fullmatch(r"[A-Z]{3}", doc.paid_from_account_currency or "")
             or doc.paid_from_account_currency != doc.paid_to_account_currency

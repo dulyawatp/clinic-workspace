@@ -59,6 +59,7 @@ import hmac
 import json
 import re
 from dataclasses import dataclass
+from datetime import date
 from decimal import Decimal
 
 from clinic_ui.core import procedure_contract, write_budgets
@@ -99,6 +100,7 @@ INVOICE_DRAFT_STATUS = "Draft"
 # R3:472 overrides SPEC's Bank Transfer: these two modes and no other.
 ACCEPTED_PAYMENT_MODES = ("Cash", "Credit Card")
 CARD_PAYMENT_MODE = "Credit Card"
+WIRE_TRANSFER_MODE = "Wire Transfer"
 REFUSED_PAYMENT_MODES = ("Bank Transfer",)
 
 # The fortune rule: a submitted invoice must never move stock.
@@ -825,6 +827,12 @@ def validate_invoice(body):
 
 def validate_payment(body):
     body = _require_body(body, PAYMENT_KEYS)
+    if body.get("mode_of_payment") == WIRE_TRANSFER_MODE:
+        raise FinanceContractError("wire transfers require visit settlement")
+    return _validate_payment(body)
+
+
+def _validate_payment(body):
     for required in (
         "operation_key",
         "invoice",
@@ -876,6 +884,33 @@ def validate_payment(body):
         "allocations": allocations,
         "reference_no": _optional_text(body.get("reference_no"), "reference_no"),
     }
+
+
+def validate_visit_payment(body):
+    transfer_fields = {"destination", "destination_revision", "reference_date"}
+    body = _require_body(body, PAYMENT_KEYS | transfer_fields)
+    mode = body.get("mode_of_payment")
+    if mode in ACCEPTED_PAYMENT_MODES:
+        return validate_payment(body)
+    if mode != WIRE_TRANSFER_MODE:
+        raise FinanceContractError("mode_of_payment is invalid")
+
+    reference = body.get("reference_no")
+    reference = _require_text(reference.strip() if isinstance(reference, str) else reference, "reference_no")
+    reference_date = _require_date(body.get("reference_date"), "reference_date")
+    try:
+        date.fromisoformat(reference_date)
+    except ValueError:
+        raise FinanceContractError("reference_date is invalid") from None
+    payload = _validate_payment({**body, "reference_no": reference})
+    if len(payload["allocations"]) != 1 or payload["allocations"][0]["amount"] != payload["amount"]:
+        raise FinanceContractError("one full payment allocation is required")
+    payload.update(
+        destination=_require_text(body.get("destination"), "destination"),
+        destination_revision=_require_text(body.get("destination_revision"), "destination_revision"),
+        reference_date=reference_date,
+    )
+    return payload
 
 
 # -- pre-fence decisions ---------------------------------------------------

@@ -478,6 +478,51 @@ class PaymentBodyTests(unittest.TestCase):
                     finance_contract.validate_payment(candidate)
 
 
+class VisitPaymentBodyTests(unittest.TestCase):
+    def transfer(self, **overrides):
+        return payment_body(**{
+            "mode_of_payment": "Wire Transfer", "destination": "Bank - Secondary",
+            "destination_revision": "revision", "reference_no": "  BANK-REF-1  ",
+            "reference_date": "2024-02-29", **overrides,
+        })
+
+    def test_valid_wire_reference_is_trimmed(self):
+        result = finance_contract.validate_visit_payment(self.transfer())
+        self.assertEqual(result["mode_of_payment"], "Wire Transfer")
+        self.assertEqual(result["reference_no"], "BANK-REF-1")
+        self.assertEqual(result["reference_date"], "2024-02-29")
+        self.assertEqual(result["destination"], "Bank - Secondary")
+        self.assertEqual(result["destination_revision"], "revision")
+
+    def test_invalid_wire_fields_are_refused(self):
+        for field, invalid in (
+            ("reference_no", None), ("reference_no", "  "), ("reference_no", "x" * 141),
+            ("reference_date", None), ("reference_date", "2026-02-29"),
+            ("reference_date", "2026-1-09"), ("destination", None),
+            ("destination_revision", ""), ("destination_revision", None),
+            ("paid_to", "Tampered"), ("bank_account", "Tampered"),
+            ("party", "Tampered"), ("posting_date", "2024-02-29"),
+            ("amount", 21), ("allocations", [{"invoice": "OTHER", "amount": 20}]),
+        ):
+            with self.subTest(field=field, invalid=invalid):
+                with self.assertRaises(finance_contract.FinanceContractError):
+                    finance_contract.validate_visit_payment(self.transfer(**{field: invalid}))
+        for field in ("destination", "destination_revision", "reference_no", "reference_date"):
+            with self.subTest(missing=field):
+                body = self.transfer()
+                del body[field]
+                with self.assertRaises(finance_contract.FinanceContractError):
+                    finance_contract.validate_visit_payment(body)
+
+    def test_visit_modes_do_not_accept_mixed_fields_or_aliases(self):
+        for mode in ("Cash", "Credit Card", "Bank Transfer"):
+            with self.subTest(mode=mode):
+                with self.assertRaises(finance_contract.FinanceContractError):
+                    finance_contract.validate_visit_payment(self.transfer(mode_of_payment=mode))
+        with self.assertRaises(finance_contract.FinanceContractError):
+            finance_contract.validate_visit_payment(payment_body(mode_of_payment="Bank Transfer"))
+
+
 class InvoiceProblemTests(unittest.TestCase):
     def problems(self, detail=None, body=None):
         return finance_contract.invoice_problems(

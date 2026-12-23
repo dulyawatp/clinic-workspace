@@ -1047,7 +1047,7 @@ def _visit_payment_actor(gateway, csrf_token, *, current_actor=False):
 def _receive_visit_payment(gateway, body, csrf_token):
     binding = _visit_payment_actor(gateway, csrf_token)
     try:
-        payload = finance_contract.validate_payment(body)
+        payload = finance_contract.validate_visit_payment(body)
     except finance_contract.FinanceContractError:
         return _respond_error(gateway, HTTP_UNPROCESSABLE, VALIDATION_CODE)
     if (
@@ -1073,7 +1073,19 @@ def _receive_visit_payment(gateway, body, csrf_token):
         with invoice_review_transaction(gateway.frappe):
             scope = doctor_billing_handoff_source.authorize_shared_handoff_scope(gateway, actor)
             detail, identity = visit_settlement.payment_detail(gateway, invoice, scope["company"], payload)
+        bank = None
+        if payload["mode_of_payment"] == finance_contract.WIRE_TRANSFER_MODE:
+            from clinic_ui.runtime.transfer_destinations import resolve_destination
+
+            if not detail["today"] or payload["reference_date"] > detail["today"]:
+                raise finance_contract.FinanceTargetNotEligible()
+            # Resolve the reviewed destination on the locking/write connection.
+            bank = resolve_destination(gateway, detail["company"], payload["destination"],
+                                       payload["destination_revision"])
+            detail["mode"] = {"exists": True, "accepted": True, "account": bank.account}
         prepared = _prepare_payment(detail, payload)
+        if bank is not None:
+            prepared.update(bank_account=bank.name, reference_date=payload["reference_date"])
         if (
             finance_contract.payment_problems(detail, payload)
             or finance_contract.prepared_problem(finance_contract.PAYMENT_KIND, prepared) is not None

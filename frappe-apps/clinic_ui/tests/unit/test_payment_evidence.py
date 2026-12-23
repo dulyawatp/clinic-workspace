@@ -185,6 +185,18 @@ def test_exact_current_cashier_can_insert_original_bytes(rpc, fmt, kind, extensi
     rpc.db.get_all.assert_not_called()
 
 
+def test_wire_slip_attachment_does_not_repost_payment(rpc):
+    rpc.payment.mode_of_payment = "Wire Transfer"
+    rpc.payment.paid_to = "Secondary Ledger THB"
+    rpc.payment.bank_account = "Secondary Bank"
+    rpc.payment.reference_no = "BANK-REF-1"
+    rpc.payment.reference_date = "2026-12-21"
+    assert rpc.api.attach() == {"state": "attached", "kind": "slip"}
+    assert [args[0]["doctype"] for args, _ in rpc.frappe.get_doc.call_args_list
+            if isinstance(args[0], dict)] == ["File"]
+    rpc.db.commit.assert_not_called()
+
+
 @pytest.mark.parametrize("actual", ["transformed", "original", "wrong_bytes", "wrong_size"])
 def test_native_jpeg_policy_controls_persisted_content_not_insert_input(rpc, actual):
     exif = Image.Exif()

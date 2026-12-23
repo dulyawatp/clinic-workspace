@@ -123,6 +123,27 @@ class ReceiptTests(unittest.TestCase):
         self.assertNotIn('<script>', html)
         self.assertIn('THB', html)
 
+    def test_wire_receipt_stays_narrow(self):
+        self.doc.mode_of_payment = "Wire Transfer"
+        self.doc.bank_account = "PRIVATE BANK LINK"
+        self.doc.paid_to = "Bank - Secondary"
+        self.doc.reference_no = "PRIVATE TRANSFER REFERENCE"
+        self.doc.reference_date = "2026-11-28"
+        html = self.run_receipt()
+        self.assertIn("Wire Transfer", html)
+        self.assertIn("100 THB", html)
+        self.assertNotIn("PRIVATE", html)
+        self.assertNotIn("Bank - Secondary", html)
+        self.audit.assert_called_once()
+
+    def test_wire_receipt_refused_on_shared_sit(self):
+        self.doc.mode_of_payment = "Wire Transfer"
+        self.gateway.site = "marley-sit.local"
+        with self.assertRaises(PermissionError):
+            self.run_receipt()
+        self.render.assert_not_called()
+        self.audit.assert_not_called()
+
     def test_template_has_no_doc_request_or_frappe_globals(self):
         for name in ("doc", "request", "frappe"):
             with self.subTest(name=name), patch.object(payment_receipt, "TEMPLATE", "{{ " + name + " }}"):
