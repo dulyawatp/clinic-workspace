@@ -34,6 +34,7 @@ import { AdminMasterWriteForm } from "./admin-write";
 import { AdminWarehouseList } from "./AdminWarehouseList";
 import { NativeAdminPage } from "./NativeAdminPage";
 import { PaymentAccountSettings } from "./PaymentAccountSettings";
+import { TransferAccountSettings } from "./TransferAccountSettings";
 
 const TABS = [
   { id: "thresholds", th: "จุดสั่งซื้อ", en: "Reorder threshold" },
@@ -71,6 +72,7 @@ function NativeAdminSettings() {
       )}
       {isAdmin && (
         <>
+          <TransferAccountSettings key={authGeneration} />
           <AdminWarehouseList key={authGeneration} />
           <Card title={locale === "th" ? "การตั้งค่าอื่น ๆ" : "Other setup sections"}>
             <p className="pc-note">{t("common.unavailable")}</p>

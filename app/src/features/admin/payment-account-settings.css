@@ -43,6 +43,28 @@
   font-weight: 600;
 }
 
+.transfer-account-settings {
+  overflow-wrap: anywhere;
+}
+
+.transfer-account-settings__destinations {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.transfer-account-settings__row-actions {
+  min-width: 0;
+}
+
+.transfer-account-settings__fields {
+  align-items: start;
+}
+
+.transfer-account-settings__choice {
+  min-width: 0;
+}
+
 @media (max-width: 480px) {
   .payment-account-settings__review {
     grid-template-columns: minmax(0, 1fr);

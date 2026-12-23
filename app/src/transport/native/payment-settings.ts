@@ -22,7 +22,30 @@ const options = z.object({
 });
 const receipt = z.object({ company: text, mode, account: text, modified: text, created: z.boolean() });
 const staleVersion = z.object({ code: z.literal("STALE_VERSION") });
+const transferSetup = z.object({
+  company: text,
+  currency: z.literal("THB"),
+  revision: text,
+  default_destination: text.nullable(),
+  groups: z.array(text),
+  banks: z.array(text),
+  ledgers: z.array(z.object({ name: text, parent: text })),
+  destinations: z.array(z.object({ name: text, label: text, account: text, enabled: z.boolean() })),
+  can_write: z.boolean(),
+  can_create_bank: z.boolean(),
+  can_create_ledger: z.boolean(),
+  can_create_destination: z.boolean(),
+  can_toggle_destination: z.boolean(),
+});
 
+export type TransferSetup = z.infer<typeof transferSetup>;
+export type TransferSetupAction =
+  | { action: "set_default"; destination: string }
+  | { action: "create_bank"; bank_name: string }
+  | { action: "create_ledger" | "create_group"; parent: string; account_name: string }
+  | { action: "create_destination"; account: string; bank: string; account_name: string }
+  | { action: "set_destination_enabled"; destination: string; enabled: boolean };
+export type TransferSetupChange = { company: string; revision: string } & TransferSetupAction;
 export type PaymentSettings = z.infer<typeof options>;
 export type PaymentMethod = z.infer<typeof method>;
 export type PaymentSettingsChange = {
@@ -35,7 +58,7 @@ type Failure = "auth" | "forbidden" | "conflict" | "validation" | "unavailable";
 type Result<T> = { ok: true; value: T } | { ok: false; reason: Failure };
 
 async function request<T>(
-  action: "options" | "save",
+  action: "options" | "save" | "transfer_setup" | "save_transfer_setup",
   body: object,
   schema: z.ZodType<T>,
 ): Promise<Result<T>> {
@@ -78,4 +101,19 @@ export function savePaymentSettings(change: PaymentSettingsChange) {
   return request("save", change, receipt.refine((saved) =>
     saved.company === change.company && saved.mode === change.mode &&
     ("account" in change ? !saved.created && saved.account === change.account : saved.created)));
+}
+
+export function loadTransferSetup() {
+  return request("transfer_setup", {}, transferSetup);
+}
+
+export function saveTransferSetup(change: TransferSetupChange) {
+  return request("save_transfer_setup", change, transferSetup.refine((fresh) => {
+    if (fresh.company !== change.company) return false;
+    if (change.action === "set_default") return fresh.default_destination === change.destination;
+    if (change.action === "set_destination_enabled") {
+      return fresh.destinations.some((row) => row.name === change.destination && row.enabled === change.enabled);
+    }
+    return true;
+  }));
 }
