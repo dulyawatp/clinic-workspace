@@ -8,6 +8,7 @@ from clinic_ui.core.patient_registration_roles import (
     ORDINARY_RECEPTION_READER_ROLE,
 )
 from clinic_ui.core.policy import (
+    ACCOUNTING_SETUP_ROLE,
     CASHIER_ACCOUNT_SELECTOR_ROLE, CASHIER_CUSTOMER_SELECTOR_ROLE, CASHIER_INVOICE_POSTER_ROLE,
     CASHIER_ITEM_READER_ROLE, CASHIER_OWN_PAYMENT_PRINTER_ROLE, CASHIER_PAYMENT_POSTER_ROLE,
     DOCTOR_ITEM_READER_ROLE, DOCTOR_MEDICATION_READER_ROLE, DOCTOR_OWN_MEDICATION_SUBMITTER_ROLE,
@@ -113,7 +114,7 @@ REVIEWED_CATALOG = {
         },
     },
     "ACCOUNTING_SETUP": {
-        "role": "Clinic Accounting Setup",
+        "role": ACCOUNTING_SETUP_ROLE,
         "desk_access": 0,
         "permlevel": 0,
         "permissions": {

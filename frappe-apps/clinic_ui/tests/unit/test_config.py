@@ -16,6 +16,14 @@ def getter(values):
     return values.get
 
 
+def test_bank_supplements_never_qualify_as_workspace_roles():
+    for role in ("Clinic Accounting Setup", "Clinic Cashier Bank Selector"):
+        for code in ("ADM", "CAS", "MGR", "DOC", "REC", "PHA"):
+            assert config._role_map({code: [role]}) is None
+            assert config._role_map({code: ["Primary", f" {role.lower()} "]}) is None
+    assert config._role_map({"ADM": ["Item Manager"]}) == (("ADM", ("Item Manager",)),)
+
+
 def load(values, site=SITE):
     return config.load_settings(getter(values), site)
 

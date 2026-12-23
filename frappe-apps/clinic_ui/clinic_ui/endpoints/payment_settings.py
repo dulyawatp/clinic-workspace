@@ -3,6 +3,7 @@
 from clinic_ui.core.finance_contract import ACCEPTED_PAYMENT_MODES, FinanceTargetNotEligible
 from clinic_ui.core.text import is_wire_safe_text
 from clinic_ui.core.write_fence import LATCH_ACTOR
+from clinic_ui.core.policy import ACCOUNTING_SETUP_ROLE
 from clinic_ui.endpoints import common, production_read
 from clinic_ui.endpoints.linked_encounter import LinkedEncounterError
 from clinic_ui.runtime import payment_settings as native
@@ -11,7 +12,6 @@ from clinic_ui.runtime import doctor_billing_handoff_source, sit_payment_slot, t
 
 _WORKSPACES = ("MGR", "ADM")
 _FIELDS = {"company", "mode", "modified"}
-_TRANSFER_SETUP_ROLE = "Clinic Accounting Setup"
 _TRANSFER_FIELDS = {"company", "revision", "action"}
 _TRANSFER_ACTIONS = {
     "set_default": {"destination"},
@@ -59,7 +59,7 @@ def _company(gateway, csrf):
 
 def _transfer_admin(gateway, csrf):
     settings, _, roles = _actor(gateway, csrf, ("ADM",), transfer=True)
-    if _TRANSFER_SETUP_ROLE not in roles:
+    if ACCOUNTING_SETUP_ROLE not in roles:
         gateway.deny()
     return _admin_company(gateway), settings.epoch_secret
 
