@@ -123,6 +123,7 @@ it.each([
     } else if (surface === "ADM-04") {
       expect(screen.getAllByRole("button")).toEqual([
         screen.getByRole("button", { name: "Load accounts" }),
+        screen.getByRole("button", { name: "Load bank transfer settings" }),
       ]);
     } else {
       expect(screen.queryByRole("button")).not.toBeInTheDocument();
