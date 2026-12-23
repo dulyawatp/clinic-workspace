@@ -1,6 +1,11 @@
 """Permissioned native storage for editable, disabled Clinical Note layouts."""
 
 import json
+import math
+import re
+from copy import deepcopy
+from html import escape
+from secrets import token_hex
 from unicodedata import category
 
 from clinic_ui.core.print_layout import parse_print_layout
@@ -193,6 +198,114 @@ def load_layout(gateway, name, write_enabled):
     doc = _doc(gateway, name)
     _published(gateway, doc.get)
     return _record(gateway, doc, write_enabled)
+
+
+def prepare_preview(gateway, format_data, *, name=None, modified=None):
+    _require(gateway, _DOCTYPE, "read", _READ_FIELDS)
+    settings = {}
+    if name is None:
+        _require_create(gateway)
+    else:
+        _check_name(name)
+        if not isinstance(modified, str) or not modified or len(modified) > 80:
+            raise ValueError
+        doc = _doc(gateway, name)
+        if not doc.modified or modified != str(doc.modified):
+            raise LayoutConflict
+        _published(gateway, doc.get)
+        _draft(gateway, doc.get)
+        # Native templates interpolate these into CSS, not just HTML text.
+        for field in ("font_size", "margin_top", "margin_bottom", "margin_left", "margin_right"):
+            value = doc.get(field)
+            if type(value) in (int, float) and 0 <= value <= 1000 and math.isfinite(value):
+                settings[field] = value
+        for field in ("label_color", "value_color"):
+            value = doc.get(field)
+            if isinstance(value, str) and re.fullmatch(r"#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})", value):
+                settings[field] = value
+        for field in (
+            "align_labels_right", "show_section_headings", "line_breaks", "absolute_value", "show_label_colon",
+        ):
+            value = doc.get(field)
+            if type(value) in (bool, int) and value in (0, 1):
+                settings[field] = value
+        page_number = doc.get("page_number")
+        if page_number in (
+            "Top Left", "Top Center", "Top Right", "Bottom Left", "Bottom Center", "Bottom Right",
+        ):
+            settings["page_number"] = page_number
+    return _parse(gateway, format_data), settings
+
+
+def _preview_text_tokens(layout, prefix):
+    # Native template versions differ in autoescaping. Keep request text out of
+    # Jinja entirely, then insert escaped literals once into its HTML output.
+    escaped = {}
+
+    def tokenize(text):
+        if not text.strip():
+            return text
+        key = f"{prefix}{len(escaped)}Z"
+        escaped[key] = escape(text)
+        return key
+
+    for section in layout["sections"]:
+        section["label"] = tokenize(section["label"])
+        for column in section["columns"]:
+            column["label"] = tokenize(column["label"])
+            for field in column["fields"]:
+                field["label"] = tokenize(field["label"])
+                if field["fieldtype"] == "Static Text":
+                    field["text"] = "\n".join(tokenize(line) for line in field["text"].split("\n"))
+    return escaped
+
+
+def render_preview(gateway, layout, settings, name=None):
+    from frappe.utils.print_format_generator import PrintFormatGenerator
+
+    frappe = gateway.frappe
+    layout = deepcopy(layout)
+    identity = token_hex(16)
+    prefix = f"ClinicPreview{identity}T"
+    escaped = _preview_text_tokens(layout, prefix)
+    layout["footer"] = {"columns": [{"label": "", "fields": [{
+        "label": "", "fieldtype": "Static Text", "fieldname": "static_text_preview_sample", "custom": 1,
+        "text": "ตัวอย่างเท่านั้น — SAMPLE ONLY", "bold": 1,
+    }]}]}
+
+    class PreviewGenerator(PrintFormatGenerator):
+        def get_main_html(self):
+            # Site-wide Print Style can include arbitrary CSS or external URLs.
+            self.context.print_style = None
+            html = super().get_main_html()
+            return re.sub(rf"{prefix}[0-9]+Z", lambda match: escaped[match[0]], html)
+
+    format_doc = frappe.new_doc("Print Format")
+    format_doc.update({
+        **_NATIVE, **settings, "font": None, "name": name if name is not None else f"preview-{identity}",
+        "format_data": json.dumps(layout, ensure_ascii=False),
+    })
+    sample = frappe.get_doc({
+        "doctype": "Clinical Note", "name": f"preview-{identity}",
+        "patient": "SAMPLE-PATIENT", "practitioner": "SAMPLE-DOCTOR",
+    })
+    renderer = PreviewGenerator(format_doc, sample, no_letterhead=1)
+    renderer.print_settings.repeat_header_footer = 1
+    # Frappe's Chromium Page copies the SID only when this context has a
+    # request. Match native offline rendering without changing session identity.
+    local = frappe.local
+    has_request = hasattr(local, "request")
+    if has_request:
+        request = local.request
+        del local.request
+    try:
+        pdf = renderer.render_pdf()
+    finally:
+        if has_request:
+            local.request = request
+    if frappe.db.transaction_writes or not isinstance(pdf, bytes) or not pdf.startswith(b"%PDF-"):
+        raise LayoutUnavailable
+    return pdf
 
 
 def _preview_guard(frappe):

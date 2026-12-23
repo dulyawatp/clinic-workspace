@@ -23,6 +23,7 @@ EXPECTED_ENDPOINTS = {
     "clinic_ui.api.certificate_formats.create_format",
     "clinic_ui.api.print_layouts.list_layouts",
     "clinic_ui.api.print_layouts.load_layout",
+    "clinic_ui.api.print_layouts.preview_pdf",
     "clinic_ui.api.print_layouts.create_layout",
     "clinic_ui.api.print_layouts.save_draft",
     "clinic_ui.api.print_layouts.apply_draft",
@@ -215,6 +216,7 @@ EXPECTED_METHODS = {
     "clinic_ui.api.certificate_formats.create_format": ["POST"],
     "clinic_ui.api.print_layouts.list_layouts": ["POST"],
     "clinic_ui.api.print_layouts.load_layout": ["POST"],
+    "clinic_ui.api.print_layouts.preview_pdf": ["POST"],
     "clinic_ui.api.print_layouts.create_layout": ["POST"],
     "clinic_ui.api.print_layouts.save_draft": ["POST"],
     "clinic_ui.api.print_layouts.apply_draft": ["POST"],
@@ -588,6 +590,8 @@ class WhitelistSurfaceTests(unittest.TestCase):
                 ):
                     if (path == receipt_adapter and len(node.args) == 1 and not node.keywords
                             and isinstance(node.args[0], ast.Constant) and node.args[0].value == "Supplier"):
+                        continue
+                    if path == print_layout_adapter and ast.unparse(node) == "frappe.new_doc('Print Format')":
                         continue
                     self.fail(f"{path}: forbidden frappe.new_doc")
 

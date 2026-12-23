@@ -49,6 +49,39 @@ def load_layout(gateway, payload, csrf_token):
     return result
 
 
+def preview_pdf(gateway, payload, csrf_token):
+    _authorize(gateway, csrf_token, clinical_note_type_admin=True)
+    if not isinstance(payload, dict) or payload.keys() not in (
+        {"format_data"}, {"name", "modified", "format_data"},
+    ) or ("name" in payload and not isinstance(payload["name"], str)):
+        return _error(gateway, 422, "VALIDATION")
+    f = gateway.frappe
+    try:
+        layout, settings = layouts.prepare_preview(gateway, **payload)
+        try:
+            pdf = layouts.render_preview(gateway, layout, settings, payload.get("name"))
+        except (f.PermissionError, f.DoesNotExistError):
+            raise
+        except Exception:
+            raise layouts.LayoutUnavailable from None
+        finally:
+            # Never allow implicit POST commit after native rendering. End the
+            # read snapshot too, so the final gate can see intervening changes.
+            gateway.rollback()
+        _authorize(gateway, csrf_token, clinical_note_type_admin=True)
+        layouts.prepare_preview(gateway, **payload)
+    except layouts.LayoutConflict:
+        return _error(gateway, 409, "OPERATION_CONFLICT")
+    except (f.PermissionError, f.DoesNotExistError):
+        gateway.deny()
+    except (ValueError, f.ValidationError):
+        return _error(gateway, 422, "VALIDATION")
+    except Exception:
+        return _error(gateway, 503, "UNAVAILABLE")
+    gateway.strip_message_channels()
+    return pdf
+
+
 def _write(gateway, payload, csrf_token, fields, action):
     _authorize(gateway, csrf_token, write=True, clinical_note_type_admin=True)
     if not isinstance(payload, dict) or payload.keys() != fields:

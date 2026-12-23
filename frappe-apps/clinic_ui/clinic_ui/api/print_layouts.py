@@ -1,6 +1,7 @@
 """Clinic Admin native Clinical Note print layout RPCs."""
 
 import frappe
+from werkzeug.wrappers import Response
 
 from clinic_ui.api.patients import _body, _csrf_token
 from clinic_ui.endpoints import print_layouts as endpoint
@@ -15,6 +16,19 @@ def list_layouts(**form):
 @frappe.whitelist(methods=["POST"])
 def load_layout(**form):
     return endpoint.load_layout(Gateway(), _body(form), _csrf_token(form))
+
+
+@frappe.whitelist(methods=["POST"])
+def preview_pdf(**form):
+    result = endpoint.preview_pdf(Gateway(), _body(form), _csrf_token(form))
+    if not isinstance(result, bytes):
+        return result
+    return Response(result, content_type="application/pdf", headers={
+        "Cache-Control": "no-store, private",
+        "Pragma": "no-cache",
+        "X-Content-Type-Options": "nosniff",
+        "Content-Disposition": 'inline; filename="clinical-note-preview.pdf"',
+    })
 
 
 @frappe.whitelist(methods=["POST"])

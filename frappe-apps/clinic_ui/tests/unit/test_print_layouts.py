@@ -3,6 +3,7 @@ import sys
 import unittest
 from contextlib import contextmanager
 from dataclasses import replace
+from importlib import import_module
 from types import SimpleNamespace
 from unittest.mock import Mock, PropertyMock, patch
 
@@ -18,6 +19,43 @@ def layout(label="Patient label", fieldname="patient"):
             {"label": label, "fieldtype": "Link", "fieldname": fieldname, "options": "Patient"}
         ]}]}],
     })
+
+
+def static_layout(label="Section", text="Static text"):
+    return json.dumps({"header": {"columns": []}, "footer": {"columns": []},
+                       "sections": [{"label": label, "columns": [{"label": "", "fields": [
+                           {"label": "", "fieldtype": "Static Text", "fieldname": "static_text",
+                            "custom": 1, "text": text},
+                       ]}]}]})
+
+
+class PreviewRenderer:
+    """Model native rendering with no implicit escaping at the browser boundary."""
+
+    def __init__(self, print_format, doc, no_letterhead):
+        self.print_format = print_format
+        self.doc = doc
+        self.no_letterhead = no_letterhead
+        self.context = SimpleNamespace(print_style=SimpleNamespace(css="site style"))
+        self.print_settings = SimpleNamespace(repeat_header_footer=0)
+        self.layout = json.loads(print_format.format_data)
+
+    def get_main_html(self):
+        chunks = []
+        if self.print_settings.repeat_header_footer:
+            for column in self.layout["footer"]["columns"]:
+                for field in column["fields"]:
+                    chunks.append(f'<footer>{field["text"]}</footer>')
+        for section in self.layout["sections"]:
+            chunks.append(f'<h1>{section["label"]}</h1>')
+            for column in section["columns"]:
+                for field in column["fields"]:
+                    text = field.get("text", self.doc.get(field["fieldname"])).replace("\n", "<br>")
+                    chunks.append(f'<p>{field["label"]}{text}</p>')
+        return "".join(chunks)
+
+    def render_pdf(self):
+        return b"%PDF-" + self.get_main_html().encode()
 
 
 class PrintLayoutsTests(unittest.TestCase):
@@ -69,6 +107,7 @@ class PrintLayoutsTests(unittest.TestCase):
         self.preview_scope = None
         self.rollbacks = Mock()
         self.f.db.rollback = self.rollbacks
+        self.f.db.transaction_writes = 0
         self.f.get_doc = Mock(side_effect=self.get_doc)
         self.f.get_list = Mock(side_effect=self.get_list)
         self.f.get_meta = self.get_meta
@@ -83,7 +122,9 @@ class PrintLayoutsTests(unittest.TestCase):
                 without_sample_preview=self.without_sample_preview,
                 sample_preview_suppression_available=self.preview_available,
             ),
+            "frappe.utils.print_format_generator": SimpleNamespace(PrintFormatGenerator=PreviewRenderer),
         }
+        self.f.new_doc = Mock(side_effect=self.new_doc)
         for override in (
             patch.object(Gateway, "current_session", new_callable=PropertyMock,
                          side_effect=lambda: self.active_session),
@@ -109,6 +150,8 @@ class PrintLayoutsTests(unittest.TestCase):
 
     def get_doc(self, doctype, name=None, *, for_update=False):
         if isinstance(doctype, dict):
+            if doctype["doctype"] == "Clinical Note":
+                return doctype
             self.assertEqual(doctype["doctype"], "Print Format")
             row = doctype
         else:
@@ -133,6 +176,13 @@ class PrintLayoutsTests(unittest.TestCase):
 
         doc.check_permission = check_permission
         doc.insert = insert
+        return doc
+
+    def new_doc(self, doctype):
+        self.assertEqual(doctype, "Print Format")
+        doc = SimpleNamespace(margin_left=15)
+        doc.get = vars(doc).get
+        doc.update = vars(doc).update
         return doc
 
     def get_list(self, doctype, *, fields, filters, order_by, limit_start, limit_page_length):
@@ -178,6 +228,190 @@ class PrintLayoutsTests(unittest.TestCase):
     def assert_error(self, result, status, code):
         self.assertEqual(result, {"code": code})
         self.assertEqual(self.f.local.response["http_status_code"], status)
+
+    def test_preview_requires_an_exact_revision_pair(self):
+        for pair in ({"name": self.name}, {"modified": self.original},
+                     {"name": None, "modified": None}, {"name": self.name, "modified": ""}):
+            with self.subTest(pair=pair):
+                self.assert_error(self.call("preview_pdf", format_data=layout(), **pair), 422, "VALIDATION")
+        self.f.new_doc.assert_not_called()
+
+    def test_named_preview_rejects_stale_revision_before_render(self):
+        self.assert_error(self.call("preview_pdf", name=self.name, modified="stale", format_data=layout()),
+                          409, "OPERATION_CONFLICT")
+        self.f.new_doc.assert_not_called()
+
+    def test_preview_requires_csrf_and_current_adm_role(self):
+        for roles, token in ((self.f.db.get_values.return_value, "wrong"), ([], "csrf")):
+            self.f.db.get_values.return_value = roles
+            self.csrf = token
+            with self.assertRaises(self.f.PermissionError):
+                self.call("preview_pdf", format_data=layout())
+        self.f.new_doc.assert_not_called()
+
+    def test_unnamed_preview_requires_native_create(self):
+        self.allowed.remove("create")
+        with self.assertRaises(self.f.PermissionError):
+            self.call("preview_pdf", format_data=static_layout())
+        self.f.new_doc.assert_not_called()
+
+    def test_named_preview_requires_record_read(self):
+        self.hidden.add(self.name)
+        with self.assertRaises(self.f.PermissionError):
+            self.call("preview_pdf", name=self.name, modified=self.original, format_data=layout())
+        self.f.new_doc.assert_not_called()
+
+    def test_named_preview_rejects_unsupported_shared_draft(self):
+        self.rows[self.name]["draft_data"] = json.dumps({"format_data": layout(fieldname="unapproved")})
+        self.assert_error(self.call("preview_pdf", name=self.name, modified=self.original, format_data=layout()),
+                          422, "VALIDATION")
+        self.f.new_doc.assert_not_called()
+
+    def test_preview_rejects_unsafe_fields_and_template_text(self):
+        for raw in (layout(fieldname="unapproved"), layout(label="{{ 1 }}"),
+                    static_layout(text="<b>not plain</b>"), static_layout(label="{% raw %}"),
+                    static_layout(text="{# comment #}"), static_layout()[:-1] + ', "background": {}}'):
+            with self.subTest(raw=raw):
+                self.assert_error(self.call("preview_pdf", format_data=raw), 422, "VALIDATION")
+        self.f.new_doc.assert_not_called()
+
+    def test_unnamed_static_preview_includes_sample_notice_without_loading_a_record(self):
+        result = self.call("preview_pdf", format_data=static_layout())
+        self.assertIn("ตัวอย่างเท่านั้น — SAMPLE ONLY</footer>".encode(), result)
+        self.assertIn(b"Static text", result)
+        self.assertEqual(self.f.get_doc.call_count, 1)
+        self.assertEqual(self.f.get_doc.call_args.args[0]["doctype"], "Clinical Note")
+        self.f.get_list.assert_not_called()
+        self.assertEqual(self.events, [])
+
+    def test_named_preview_accepts_read_only_and_does_not_mutate_draft_or_request(self):
+        from clinic_ui.endpoints import print_layouts
+
+        self.allowed = {"read"}
+        self.rows[self.name]["draft_data"] = json.dumps({"format_data": layout(label="Shared draft")})
+        stored = self.rows[self.name].copy()
+        payload = {"name": self.name, "modified": self.original, "format_data": layout(label="Dirty label")}
+        original = payload.copy()
+        result = print_layouts.preview_pdf(self.gateway, payload, self.csrf)
+        self.assertIn(b"Dirty label", result)
+        self.assertIn(b"SAMPLE-PATIENT", result)
+        self.assertNotIn(b"Shared draft", result)
+        self.assertEqual(payload, original)
+        self.assertEqual(self.rows[self.name], stored)
+        self.assertEqual(self.events, [])
+
+    def test_preview_escapes_text_and_labels_before_browser(self):
+        result = self.call("preview_pdf", format_data=static_layout(
+            'Section "A" & B', "Literal &lt; & 'quotes'\nSecond line",
+        ))
+        self.assertIn(b"Section &quot;A&quot; &amp; B", result)
+        self.assertIn(b"Literal &amp;lt; &amp; &#x27;quotes&#x27;<br>Second line", result)
+        self.assertIn(b"Label &amp; label", self.call("preview_pdf", format_data=layout("Label & label")))
+
+    def test_render_preserves_parsed_layout_and_settings(self):
+        from clinic_ui.runtime import print_layouts
+
+        raw = static_layout('A & B', '"literal" &lt;\nSecond line')
+        layout_data, settings = print_layouts.prepare_preview(
+            self.gateway, raw, name=self.name, modified=self.original,
+        )
+        original_settings = settings.copy()
+        print_layouts.render_preview(self.gateway, layout_data, settings, self.name)
+        self.assertEqual(layout_data, json.loads(raw))
+        self.assertEqual(settings, original_settings)
+
+    def test_renderer_omits_request_credentials_and_restores_request_even_on_failure(self):
+        request = self.f.local.request
+        session = self.f.session
+        seen = []
+
+        def render(_renderer):
+            seen.append((hasattr(self.f.local, "request"), self.f.session is session))
+            raise RuntimeError
+
+        with patch.object(PreviewRenderer, "render_pdf", render):
+            self.assert_error(self.call("preview_pdf", format_data=layout()), 503, "UNAVAILABLE")
+        self.assertEqual(seen, [(False, True)])
+        self.assertIs(self.f.local.request, request)
+        self.assertIs(self.f.session, session)
+
+    def test_preview_uses_ephemeral_names_and_disables_native_styling_sources(self):
+        seen = []
+        native_render = PreviewRenderer.render_pdf
+
+        def capture(renderer):
+            original = native_render(renderer)
+            seen.append((renderer.print_format.name, renderer.print_format.get("font"),
+                         renderer.print_format.get("label_color"), renderer.no_letterhead,
+                         renderer.context.print_style))
+            return original
+
+        self.rows[self.name]["label_color"] = "unsupported-css-value"
+        with patch.object(PreviewRenderer, "render_pdf", capture):
+            self.call("preview_pdf", format_data=static_layout())
+            self.call("preview_pdf", format_data=static_layout())
+            self.call("preview_pdf", name=self.name, modified=self.original, format_data=layout())
+        self.assertNotEqual(seen[0][0], seen[1][0])
+        self.assertNotIn(seen[0][0], self.rows)
+        self.assertEqual(seen[2][0], self.name)
+        for _, *settings in seen:
+            self.assertEqual(settings, [None, None, 1, None])
+
+    def test_preview_withholds_pdf_if_revision_changes_during_render(self):
+        def render(_renderer):
+            self.rows[self.name]["modified"] = "changed"
+            return b"%PDF-not-for-delivery"
+
+        with patch.object(PreviewRenderer, "render_pdf", render):
+            self.assert_error(
+                self.call("preview_pdf", name=self.name, modified=self.original, format_data=layout()),
+                409, "OPERATION_CONFLICT",
+            )
+
+    def test_preview_withholds_pdf_if_authority_is_revoked_during_render(self):
+        def render(_renderer):
+            self.f.db.get_values.return_value = []
+            return b"%PDF-not-for-delivery"
+
+        with patch.object(PreviewRenderer, "render_pdf", render), self.assertRaises(self.f.PermissionError):
+            self.call("preview_pdf", format_data=layout())
+
+    def test_preview_renderer_failure_has_safe_error_envelope(self):
+        with patch.object(PreviewRenderer, "render_pdf", side_effect=RuntimeError("native renderer details")):
+            self.assert_error(self.call("preview_pdf", format_data=layout()), 503, "UNAVAILABLE")
+        self.rollbacks.assert_called_once_with()
+
+    def test_preview_discards_non_pdf_or_unexpected_transaction_write(self):
+        for pdf, writes in ((b"not a PDF", 0), (b"%PDF-not-for-delivery", 1)):
+            self.rollbacks.reset_mock()
+
+            def render(_renderer):
+                self.f.db.transaction_writes = writes
+                return pdf
+
+            with patch.object(PreviewRenderer, "render_pdf", render):
+                self.assert_error(self.call("preview_pdf", format_data=layout()), 503, "UNAVAILABLE")
+            self.rollbacks.assert_called_once_with()
+
+    def test_preview_api_returns_pdf_bytes_and_does_not_wrap_errors(self):
+        fake_framework = SimpleNamespace(whitelist=lambda **options: lambda fn: fn)
+        fake_response = Mock()
+        modules = {
+            "frappe": fake_framework,
+            "werkzeug.wrappers": SimpleNamespace(Response=fake_response),
+            "clinic_ui.api.patients": SimpleNamespace(_body=lambda form: form, _csrf_token=lambda _: self.csrf),
+        }
+        with patch.dict(sys.modules, modules):
+            api = import_module("clinic_ui.api.print_layouts")
+            with patch.object(api, "Gateway", return_value=self.gateway):
+                self.assertIs(api.preview_pdf(format_data=layout()), fake_response.return_value)
+                pdf, = fake_response.call_args.args
+                self.assertTrue(pdf.startswith(b"%PDF-"))
+                self.assertEqual(fake_response.call_args.kwargs["content_type"], "application/pdf")
+                self.assertIn("no-store", fake_response.call_args.kwargs["headers"]["Cache-Control"])
+                fake_response.reset_mock()
+                self.assert_error(api.preview_pdf(format_data="bad"), 422, "VALIDATION")
+                fake_response.assert_not_called()
 
     def test_list_search_paginates_and_excludes_foreign_native_formats(self):
         for index in range(21):
