@@ -36,12 +36,31 @@ class PreviewRenderer:
         self.print_format = print_format
         self.doc = doc
         self.no_letterhead = no_letterhead
+        self.build_context()
+        self.layout = self.get_layout()
+
+    def build_context(self):
+        # Installed Frappe resolves document links in build_context, even if
+        # none of those links are present in the requested layout.
+        self.before_print_links = {field: self.doc.get(field) for field in ("patient", "practitioner")}
+        for field, value in self.before_print_links.items():
+            if value:
+                self.lookup_link_title(field, value)
         self.context = SimpleNamespace(print_style=SimpleNamespace(css="site style"))
         self.print_settings = SimpleNamespace(repeat_header_footer=0)
-        self.layout = json.loads(print_format.format_data)
+
+    def lookup_link_title(self, field, value):
+        pass
+
+    def get_layout(self):
+        self.layout_links = {field: self.doc.get(field) for field in ("patient", "practitioner")}
+        return json.loads(self.print_format.format_data)
 
     def get_main_html(self):
-        chunks = []
+        chunks = ["<!DOCTYPE html><html><head><style>"
+                  f".print-format-doc .field .value {{color:{self.print_format.get('value_color')};"
+                  f"font-size:{self.print_format.get('font_size')}px}}"
+                  "</style></head><body>"]
         if self.print_settings.repeat_header_footer:
             for column in self.layout["footer"]["columns"]:
                 for field in column["fields"]:
@@ -52,7 +71,7 @@ class PreviewRenderer:
                 for field in column["fields"]:
                     text = field.get("text", self.doc.get(field["fieldname"])).replace("\n", "<br>")
                     chunks.append(f'<p>{field["label"]}{text}</p>')
-        return "".join(chunks)
+        return "".join(chunks) + "</body></html>"
 
     def render_pdf(self):
         return b"%PDF-" + self.get_main_html().encode()
@@ -150,7 +169,9 @@ class PrintLayoutsTests(unittest.TestCase):
             ),
             get_masked_fields=lambda: [SimpleNamespace(fieldname=field) for field in self.masked],
             get_field=lambda field: (
-                SimpleNamespace(fieldtype="Link", options=self.options) if field == "patient" else None
+                SimpleNamespace(fieldtype="Link", options={
+                    "patient": self.options, "practitioner": "Healthcare Practitioner",
+                }[field]) if field in ("patient", "practitioner") else None
             ),
         )
 
@@ -368,6 +389,55 @@ class PrintLayoutsTests(unittest.TestCase):
         self.assertEqual(self.f.get_doc.call_args.args[0]["doctype"], "Clinical Note")
         self.f.get_list.assert_not_called()
         self.assertEqual(self.events, [])
+
+    def test_preview_links_are_empty_during_title_resolution_and_ready_for_layout(self):
+        native_render = PreviewRenderer.render_pdf
+        at_render = []
+
+        def render(renderer):
+            at_render.append((renderer.before_print_links, renderer.layout_links))
+            return native_render(renderer)
+
+        patient = b"SAMPLE-PATIENT"
+        doctor = b"SAMPLE-DOCTOR"
+        for requested in ({}, {"patient": patient}, {"practitioner": doctor},
+                          {"patient": patient, "practitioner": doctor}):
+            with self.subTest(requested=tuple(requested)):
+                raw = json.loads(static_layout())
+                fields = raw["sections"][0]["columns"][0]["fields"]
+                for field in requested:
+                    fields.append({
+                        "label": field, "fieldtype": "Link", "fieldname": field,
+                        "options": "Patient" if field == "patient" else "Healthcare Practitioner",
+                    })
+                with (
+                    patch.object(PreviewRenderer, "lookup_link_title") as lookup,
+                    patch.object(PreviewRenderer, "render_pdf", render),
+                ):
+                    result = self.call("preview_pdf", format_data=json.dumps(raw))
+                lookup.assert_not_called()
+                expected_links = {
+                    field: requested[field].decode() if field in requested else None
+                    for field in ("patient", "practitioner")
+                }
+                self.assertEqual(at_render[-1], ({"patient": None, "practitioner": None}, expected_links))
+                for value in (patient, doctor):
+                    self.assertEqual(value in result, value in requested.values())
+
+    def test_named_preview_keeps_sample_footer_readable_with_white_tiny_body_settings(self):
+        self.rows[self.name].update(value_color="#ffffff", font_size=1)
+        result = self.call(
+            "preview_pdf", name=self.name, modified=self.original, format_data=static_layout(),
+        )
+        head, separator, _ = result.partition(b"</head>")
+        self.assertTrue(separator)
+        self.assertIn(b".print-format-doc .field .value {color:#ffffff;font-size:1px}", head)
+        self.assertRegex(
+            head,
+            rb'\.document-footer-content \[data-fieldname="static_text_preview_sample"\] > \.value\s*\{'
+            rb'\s*color:\s*#111\s*!important;\s*background:\s*#fff\s*!important;'
+            rb'\s*font-size:\s*12px\s*!important;',
+        )
 
     def test_named_preview_accepts_read_only_and_does_not_mutate_draft_or_request(self):
         from clinic_ui.endpoints import print_layouts

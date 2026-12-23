@@ -291,6 +291,11 @@ def render_preview(gateway, layout, settings, name=None):
 
     frappe = gateway.frappe
     layout = deepcopy(layout)
+    sample_values = {"patient": "SAMPLE-PATIENT", "practitioner": "SAMPLE-DOCTOR"}
+    sample_links = {
+        field["fieldname"]: sample_values[field["fieldname"]]
+        for field in _fields(layout) if field["fieldtype"] == "Link"
+    }
     identity = token_hex(16)
     prefix = f"ClinicPreview{identity}T"
     escaped = _preview_text_tokens(layout, prefix)
@@ -300,10 +305,25 @@ def render_preview(gateway, layout, settings, name=None):
     }]}]}
 
     class PreviewGenerator(PrintFormatGenerator):
+        def build_context(self):
+            # Native before_print resolves link titles during this call.
+            # Keep links empty until it finishes, then supply only rendered links.
+            super().build_context()
+            self.doc.update(sample_links)
+
         def get_main_html(self):
             # Site-wide Print Style can include arbitrary CSS or external URLs.
             self.context.print_style = None
-            html = super().get_main_html()
+            head, end_head, body = super().get_main_html().partition("</head>")
+            if not end_head:
+                raise LayoutUnavailable
+            # Native Chromium copies head styles into its repeated footer.
+            # Saved body colors and font size must not hide the sample notice.
+            html = (
+                head + '<style>.document-footer-content [data-fieldname="static_text_preview_sample"] > .value {'
+                'color: #111 !important; background: #fff !important; font-size: 12px !important;'
+                'line-height: 1.4 !important;}</style>' + end_head + body
+            )
             return re.sub(rf"{prefix}[0-9]+Z", lambda match: escaped[match[0]], html)
 
     format_doc = frappe.new_doc("Print Format")
@@ -311,10 +331,7 @@ def render_preview(gateway, layout, settings, name=None):
         **_NATIVE, **settings, "font": None, "name": name if name is not None else f"preview-{identity}",
         "format_data": json.dumps(layout, ensure_ascii=False),
     })
-    sample = frappe.get_doc({
-        "doctype": "Clinical Note", "name": f"preview-{identity}",
-        "patient": "SAMPLE-PATIENT", "practitioner": "SAMPLE-DOCTOR",
-    })
+    sample = frappe.get_doc({"doctype": "Clinical Note", "name": f"preview-{identity}"})
     renderer = PreviewGenerator(format_doc, sample, no_letterhead=1)
     renderer.print_settings.repeat_header_footer = 1
     # Frappe's Chromium Page copies the SID only when this context has a
