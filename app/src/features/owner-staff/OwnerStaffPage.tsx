@@ -434,14 +434,14 @@ function StaffWorkspace({ actions, roleModes, reviewKey }: {
           loadFailure={editing.failure}
           onReload={() => openRoleOperation("generic", editing.staff)}
           onCancel={cancelRoleOperation}
-          onSave={async (options, desired, desiredSystemManager, desiredClinicalMasterMaintainer) => {
+          onSave={async (options, desired, desiredSystemManager, desiredClinicalMasterMaintainer, desiredAccountingSetup) => {
             if (!ownsReview.current || !mayEdit || readPendingReview(reviewKey) !== null) return "validation";
             const release = beginStaffGenericWrite();
             if (!release) return "validation";
             try {
-              const status = desiredClinicalMasterMaintainer === undefined
-                ? await updateNativeGenericRoles(options, desired, desiredSystemManager)
-                : await updateNativeGenericRoles(options, desired, desiredSystemManager, desiredClinicalMasterMaintainer);
+              const status = await updateNativeGenericRoles(
+                options, desired, desiredSystemManager, desiredClinicalMasterMaintainer, desiredAccountingSetup,
+              );
               if (ownsReview.current && status === "saved") loadAt();
               return status;
             } finally {

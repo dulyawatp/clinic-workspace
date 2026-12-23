@@ -12,6 +12,8 @@ export const systemManagerMembership = z.object({ assigned: z.boolean() });
 export type SystemManagerChange = { expected: boolean; desired: boolean };
 export const CLINICAL_MASTER_MAINTAINER_ROLE = "Clinic Clinical Master Maintainer";
 const clinicalMasterMaintainerMembership = z.object({ assigned: z.boolean() });
+export const ACCOUNTING_SETUP_ROLE = "Clinic Accounting Setup";
+const accountingSetupMembership = z.object({ assigned: z.boolean() });
 
 export function isSystemManagerRole(name: string) {
   return name.trim().toLowerCase() === SYSTEM_MANAGER_ROLE.toLowerCase();
@@ -19,6 +21,10 @@ export function isSystemManagerRole(name: string) {
 
 function isClinicalMasterMaintainerRole(name: string) {
   return name.trim().toLowerCase() === CLINICAL_MASTER_MAINTAINER_ROLE.toLowerCase();
+}
+
+function isAccountingSetupRole(name: string) {
+  return name.trim().toLowerCase() === ACCOUNTING_SETUP_ROLE.toLowerCase();
 }
 
 const protectedRoleNames = new Set([
@@ -113,6 +119,7 @@ const genericOptionsEnvelope = z.object({
     editContract: text.optional(),
     systemManager: systemManagerMembership.optional(),
     clinicalMasterMaintainer: clinicalMasterMaintainerMembership.optional(),
+    accountingSetup: accountingSetupMembership.optional(),
   }),
 });
 const genericUpdateEnvelope = z.object({
@@ -127,6 +134,7 @@ const genericUpdateEnvelope = z.object({
     afterUserType: z.literal("System User"),
     systemManager: systemManagerMembership.optional(),
     clinicalMasterMaintainer: clinicalMasterMaintainerMembership.optional(),
+    accountingSetup: accountingSetupMembership.optional(),
   }),
 });
 
@@ -230,7 +238,7 @@ export async function loadNativeGenericRoleOptions(userId: string, signal: Abort
     const choices = options.choices.map(({ role }) => role);
     if (options.userId === userId && cleanWireText(userId) && cleanWireText(options.version) &&
       validMembership(options.roles) && validMembership(choices) &&
-      !choices.some(isClinicalMasterMaintainerRole) &&
+      !choices.some((role) => isClinicalMasterMaintainerRole(role) || isAccountingSetupRole(role)) &&
       options.choices.every(({ role, label, clinicRole }) => role === label && (
         !isProtectedStaffRoleName(role) ||
         (options.editContract === "checked-membership-v1" &&
@@ -243,23 +251,29 @@ export async function loadNativeGenericRoleOptions(userId: string, signal: Abort
 
 export async function updateNativeGenericRoles(
   options: GenericRoleOptions, desired: string[], desiredSystemManager?: boolean,
-  desiredClinicalMasterMaintainer?: boolean,
+  desiredClinicalMasterMaintainer?: boolean, desiredAccountingSetup?: boolean,
 ): Promise<GenericRoleResult> {
   const {
-    userId, version, roles: expectedRoles, choices, systemManager, clinicalMasterMaintainer,
+    userId, version, roles: expectedRoles, choices, systemManager, clinicalMasterMaintainer, accountingSetup,
   } = options;
   if (desiredSystemManager !== undefined && !systemManager) return "validation";
   if (desiredClinicalMasterMaintainer !== undefined && !clinicalMasterMaintainer) return "validation";
+  if (desiredAccountingSetup !== undefined && !accountingSetup) return "validation";
   const change = systemManager && desiredSystemManager !== undefined && desiredSystemManager !== systemManager.assigned
     ? { expected: systemManager.assigned, desired: desiredSystemManager } : undefined;
   const maintainerChange = clinicalMasterMaintainer && desiredClinicalMasterMaintainer !== undefined &&
     desiredClinicalMasterMaintainer !== clinicalMasterMaintainer.assigned
     ? { expected: clinicalMasterMaintainer.assigned, desired: desiredClinicalMasterMaintainer } : undefined;
+  const accountingChange = accountingSetup && desiredAccountingSetup !== undefined &&
+    desiredAccountingSetup !== accountingSetup.assigned
+    ? { expected: accountingSetup.assigned, desired: desiredAccountingSetup } : undefined;
+  const ordinaryChanged = !sameMembership(desired, expectedRoles);
   const editable = new Set(choices.map(({ role }) => role));
   if (options.editContract !== "checked-membership-v1" || !validMembership(desired) ||
-    (!change && !maintainerChange && sameMembership(desired, expectedRoles)) ||
+    (!change && !maintainerChange && !accountingChange && !ordinaryChanged) ||
+    (accountingChange && (ordinaryChanged || change || maintainerChange)) ||
     desired.some((role) => isSystemManagerRole(role) || isClinicalMasterMaintainerRole(role) ||
-      !editable.has(role))) return "validation";
+      isAccountingSetupRole(role) || !editable.has(role))) return "validation";
   const token = nativeCsrfToken();
   if (!token) return "expired";
 
@@ -268,8 +282,8 @@ export async function updateNativeGenericRoles(
       method: "POST",
       headers: { "content-type": "application/json", [FRAPPE_CSRF_HEADER]: token },
       body: JSON.stringify({
-        userId, version, expectedRoles, roles: desired, systemManager: change,
-        clinicalMasterMaintainer: maintainerChange,
+        userId, version, expectedRoles, roles: accountingChange ? expectedRoles : desired, systemManager: change,
+        clinicalMasterMaintainer: maintainerChange, accountingSetup: accountingChange,
       }),
     });
     if (response.status === 401) return "expired";
@@ -285,15 +299,18 @@ export async function updateNativeGenericRoles(
       if (parsed.success) {
         const {
           beforeRoles, afterRoles, systemManager: membership,
-          clinicalMasterMaintainer: maintainerMembership,
+          clinicalMasterMaintainer: maintainerMembership, accountingSetup: accountingMembership,
         } = parsed.data.message;
         const assignedBefore = beforeRoles.includes(SYSTEM_MANAGER_ROLE);
         const assignedAfter = afterRoles.includes(SYSTEM_MANAGER_ROLE);
         const maintainerBefore = beforeRoles.includes(CLINICAL_MASTER_MAINTAINER_ROLE);
         const maintainerAfter = afterRoles.includes(CLINICAL_MASTER_MAINTAINER_ROLE);
+        const accountingBefore = beforeRoles.includes(ACCOUNTING_SETUP_ROLE);
+        const accountingAfter = afterRoles.includes(ACCOUNTING_SETUP_ROLE);
         const unrelated = (role: string) => !editable.has(role) &&
           (!change || role !== SYSTEM_MANAGER_ROLE) &&
-          (!maintainerChange || role !== CLINICAL_MASTER_MAINTAINER_ROLE);
+          (!maintainerChange || role !== CLINICAL_MASTER_MAINTAINER_ROLE) &&
+          (!accountingChange || role !== ACCOUNTING_SETUP_ROLE);
         if (parsed.data.message.userId === userId && parsed.data.message.version !== version &&
           cleanWireText(parsed.data.message.version) &&
           validMembership(beforeRoles) && validMembership(afterRoles) &&
@@ -303,10 +320,14 @@ export async function updateNativeGenericRoles(
           (!systemManager || assignedBefore === systemManager.assigned) &&
           (!membership || membership.assigned === assignedAfter) &&
           (!change || (membership?.assigned === change.desired && assignedAfter === change.desired)) &&
-          (!clinicalMasterMaintainer || maintainerBefore === clinicalMasterMaintainer.assigned) &&
-          (!maintainerMembership || maintainerMembership.assigned === maintainerAfter) &&
-          (!maintainerChange || (maintainerMembership?.assigned === maintainerChange.desired &&
-            maintainerAfter === maintainerChange.desired))) return "saved";
+           (!clinicalMasterMaintainer || maintainerBefore === clinicalMasterMaintainer.assigned) &&
+           (!maintainerMembership || maintainerMembership.assigned === maintainerAfter) &&
+           (!maintainerChange || (maintainerMembership?.assigned === maintainerChange.desired &&
+             maintainerAfter === maintainerChange.desired)) &&
+           (!accountingSetup || accountingBefore === accountingSetup.assigned) &&
+           (accountingChange
+             ? accountingMembership?.assigned === accountingChange.desired && accountingAfter === accountingChange.desired
+             : accountingMembership === undefined)) return "saved";
       }
     }
   } catch {

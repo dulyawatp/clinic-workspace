@@ -3,18 +3,19 @@ import { useTranslation } from "react-i18next";
 import { Link } from "react-router-dom";
 import { ROUTES } from "../../app/routes";
 import { Button } from "../../design/components";
-import { SYSTEM_MANAGER_ROLE, type GenericRoleResult, type loadNativeGenericRoleOptions } from "../../transport/native/owner-staff";
+import { ACCOUNTING_SETUP_ROLE, SYSTEM_MANAGER_ROLE, type GenericRoleResult, type loadNativeGenericRoleOptions } from "../../transport/native/owner-staff";
 import { ClinicRoleChoices, RoleGrantPreview, SystemManagerChoice, SystemManagerReview } from "./ClinicRoleChoices";
 import { MembershipList, type RoleOptionsFailure, type StaffIdentity } from "./StaffRoleEditor";
 
 type Options = Awaited<ReturnType<typeof loadNativeGenericRoleOptions>>;
 const clinicalMasterMaintainerRole = "Clinic Clinical Master Maintainer";
 
-function memberships(roles: string[], systemManager?: boolean, clinicalMasterMaintainer?: boolean) {
+function memberships(roles: string[], systemManager?: boolean, clinicalMasterMaintainer?: boolean, accountingSetup?: boolean) {
   return [
     ...roles,
     ...(systemManager ? [SYSTEM_MANAGER_ROLE] : []),
     ...(clinicalMasterMaintainer ? [clinicalMasterMaintainerRole] : []),
+    ...(accountingSetup ? [ACCOUNTING_SETUP_ROLE] : []),
   ];
 }
 
@@ -25,7 +26,7 @@ export function GenericStaffRoleEditor({ staff, options, loadFailure, onReload, 
   onReload: () => void;
   onCancel: () => void;
   onSave: (options: Options, desired: string[], desiredSystemManager?: boolean,
-    desiredClinicalMasterMaintainer?: boolean) => Promise<GenericRoleResult>;
+    desiredClinicalMasterMaintainer?: boolean, desiredAccountingSetup?: boolean) => Promise<GenericRoleResult>;
 }) {
   const { t } = useTranslation();
   const id = useId();
@@ -39,6 +40,7 @@ export function GenericStaffRoleEditor({ staff, options, loadFailure, onReload, 
   const [desired, setDesired] = useState<string[] | null>(null);
   const [desiredSystemManager, setDesiredSystemManager] = useState<boolean>();
   const [desiredClinicalMasterMaintainer, setDesiredClinicalMasterMaintainer] = useState<boolean>();
+  const [desiredAccountingSetup, setDesiredAccountingSetup] = useState<boolean>();
   const [reviewing, setReviewing] = useState(false);
   const [saving, setSaving] = useState(false);
   const [result, setResult] = useState<GenericRoleResult | null>(null);
@@ -54,8 +56,16 @@ export function GenericStaffRoleEditor({ staff, options, loadFailure, onReload, 
   const clinicalChanged = clinicalAssigned !== undefined && clinicalSelection !== clinicalAssigned;
   const needsClinicalWithdrawal = clinicalAssigned !== undefined && clinicalSelection === true &&
     removed.includes("Item Manager");
+  const accountingAssigned = options?.accountingSetup?.assigned;
+  const accountingSelection = desiredAccountingSetup ?? accountingAssigned;
+  const accountingChanged = accountingAssigned !== undefined && accountingSelection !== accountingAssigned;
   const ordinaryChanged = added.length > 0 || removed.length > 0;
-  const changed = ordinaryChanged || systemManagerChanged || clinicalChanged;
+  const removesAdmin = accountingAssigned === true &&
+    options?.choices.some(({ role, clinicRole }) => clinicRole === "ADM" && removed.includes(role));
+  const accountingBlock = removesAdmin ? "ownerStaff.accountingSetup.revokeFirst"
+    : accountingChanged && (ordinaryChanged || systemManagerChanged || clinicalChanged)
+      ? "ownerStaff.accountingSetup.saveSeparately" : undefined;
+  const changed = ordinaryChanged || systemManagerChanged || clinicalChanged || accountingChanged;
   const editable = options?.editContract === "checked-membership-v1";
   const failure = loadFailure ?? (result === "saved" ? null : result);
 
@@ -69,21 +79,22 @@ export function GenericStaffRoleEditor({ staff, options, loadFailure, onReload, 
     else if (restoreChoices.current) {
       restoreChoices.current = false;
       const field = editor.current;
-      const choice = !ordinaryChanged && clinicalChanged ? 'input[name="clinicalMasterMaintainer"]'
+      const choice = accountingChanged ? 'input[name="accountingSetup"]'
+        : !ordinaryChanged && clinicalChanged ? 'input[name="clinicalMasterMaintainer"]'
         : !ordinaryChanged && systemManagerChanged ? 'input[name="systemManager"]' : "input:checked";
       (field?.querySelector<HTMLInputElement>(choice) ?? field?.querySelector<HTMLInputElement>("input"))?.focus();
     }
-  }, [reviewing, ordinaryChanged, systemManagerChanged, clinicalChanged]);
+  }, [reviewing, ordinaryChanged, systemManagerChanged, clinicalChanged, accountingChanged]);
   useEffect(() => { if (result || loadFailure) outcome.current?.focus(); }, [result, loadFailure]);
 
   async function confirm() {
-    if (!options || !editable || !reviewing || !changed || needsClinicalWithdrawal || failure || result || sending.current) return;
+    if (!options || !editable || !reviewing || !changed || needsClinicalWithdrawal || accountingBlock || failure || result || sending.current) return;
     sending.current = true;
     setSaving(true);
-    const systemChange = systemManagerChanged ? systemManagerSelection : undefined;
-    const status = clinicalChanged
-      ? await onSave(options, selection, systemChange, clinicalSelection)
-      : await onSave(options, selection, systemChange);
+    const status = await onSave(options, selection,
+      systemManagerChanged ? systemManagerSelection : undefined,
+      clinicalChanged ? clinicalSelection : undefined,
+      accountingChanged ? accountingSelection : undefined);
     if (!mounted.current) return;
     setResult(status);
     setReviewing(false);
@@ -100,7 +111,7 @@ export function GenericStaffRoleEditor({ staff, options, loadFailure, onReload, 
       {options && !failure && !result && (
         <>
           <h4>{t("ownerStaff.generic.current")}</h4>
-          <MembershipList roles={memberships(original, assigned, clinicalAssigned)} />
+          <MembershipList roles={memberships(original, assigned, clinicalAssigned, accountingAssigned)} />
           {!editable && <p role="status" data-testid="owner-staff-generic-readonly">{t("ownerStaff.generic.readOnly")}</p>}
           {editable && !reviewing && (
             options.choices.length ? (
@@ -116,7 +127,8 @@ export function GenericStaffRoleEditor({ staff, options, loadFailure, onReload, 
                   });
                 }} />
               </fieldset>
-            ) : assigned === undefined && clinicalAssigned === undefined ? <p>{t("ownerStaff.generic.none")}</p> : null
+            ) : assigned === undefined && clinicalAssigned === undefined && accountingAssigned === undefined
+              ? <p>{t("ownerStaff.generic.none")}</p> : null
           )}
           {editable && !reviewing && systemManagerSelection !== undefined &&
             <SystemManagerChoice checked={systemManagerSelection} onChange={setDesiredSystemManager} />}
@@ -141,6 +153,27 @@ export function GenericStaffRoleEditor({ staff, options, loadFailure, onReload, 
               </div>
             </fieldset>
           )}
+          {editable && !reviewing && accountingSelection !== undefined && (
+            <fieldset className="owner-staff-choices">
+              <legend>{t("ownerStaff.accountingSetup.section")}</legend>
+              <label className="owner-staff-choice">
+                <input type="checkbox" name="accountingSetup" checked={accountingSelection}
+                  aria-describedby={`${id}-accounting-scope${accountingBlock ? ` ${id}-accounting-block` : ""}`}
+                  onChange={(event) => setDesiredAccountingSetup(event.currentTarget.checked)} />
+                <strong>{ACCOUNTING_SETUP_ROLE}</strong>
+              </label>
+              <p id={`${id}-accounting-scope`} className="owner-staff-choice-scope">
+                {t("ownerStaff.accountingSetup.effect")}
+              </p>
+              <div role="status">
+                {accountingBlock && (
+                  <p id={`${id}-accounting-block`} className="owner-staff-choice-scope">
+                    <strong>{t(accountingBlock)}</strong>
+                  </p>
+                )}
+              </div>
+            </fieldset>
+          )}
           {reviewing && (
             <section className="owner-staff-delta" aria-labelledby={`${id}-delta`} data-testid="owner-staff-generic-delta">
               <h4 ref={deltaHeading} tabIndex={-1} id={`${id}-delta`}>{t("ownerStaff.generic.review")}</h4>
@@ -160,6 +193,12 @@ export function GenericStaffRoleEditor({ staff, options, loadFailure, onReload, 
                   <p>{t(clinicalSelection ? "ownerStaff.clinicalMasterMaintainer.effect" : "ownerStaff.clinicalMasterMaintainer.removal")}</p>
                 </div>
               )}
+              {accountingChanged && (
+                <div className="owner-staff-role-group">
+                  <h4>{t(accountingSelection ? "ownerStaff.accountingSetup.grant" : "ownerStaff.accountingSetup.remove")}</h4>
+                  <p>{t(accountingSelection ? "ownerStaff.accountingSetup.effect" : "ownerStaff.accountingSetup.removal")}</p>
+                </div>
+              )}
             </section>
           )}
         </>
@@ -174,7 +213,7 @@ export function GenericStaffRoleEditor({ staff, options, loadFailure, onReload, 
         <div className="owner-staff-delta" data-testid="owner-staff-generic-result">
           <p ref={outcome} tabIndex={-1} role="status" data-testid="owner-staff-generic-saved">{t("ownerStaff.generic.saved")}</p>
           <h4>{t("ownerStaff.generic.current")}</h4>
-          <MembershipList roles={memberships(selection, systemManagerSelection, clinicalSelection)} />
+          <MembershipList roles={memberships(selection, systemManagerSelection, clinicalSelection, accountingSelection)} />
         </div>
       )}
       <div className="owner-staff-page-buttons">
@@ -189,8 +228,11 @@ export function GenericStaffRoleEditor({ staff, options, loadFailure, onReload, 
             }}>{t("ownerStaff.changeSelection")}</Button>
           </>
         ) : (
-          <Button variant="primary" disabled={!changed || needsClinicalWithdrawal}
-            aria-describedby={needsClinicalWithdrawal ? `${id}-clinical-withdrawal` : undefined}
+          <Button variant="primary" disabled={!changed || needsClinicalWithdrawal || !!accountingBlock}
+            aria-describedby={[
+              ...(needsClinicalWithdrawal ? [`${id}-clinical-withdrawal`] : []),
+              ...(accountingBlock ? [`${id}-accounting-block`] : []),
+            ].join(" ") || undefined}
             onClick={() => setReviewing(true)} data-testid="owner-staff-generic-review">
             {t("ownerStaff.generic.review")}
           </Button>
