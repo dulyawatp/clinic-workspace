@@ -6,6 +6,12 @@ each. The deployed site volume remains authoritative. Never copy an example
 over an existing config: it would discard other settings, including credentials
 and signing keys. Keep real site and common config files out of Git.
 
+For every new site **and every upgrade**, run the [clinic role
+inventory](../clinic-site-template/README.md#site-role-deployment) after
+app migration and before accepting the release. Check the actual target
+site, not a template or another environment's result. Do not copy staff
+assignments or grant accounting permissions as part of image promotion.
+
 UAT uses site `clinic-18093-uat.local` and origin
 `https://clinic-uat.home.local`. A private UAT reverse proxy terminates TLS on
 port 443 and forwards HTTP to port 18093. The relay still exposes HTTP on the

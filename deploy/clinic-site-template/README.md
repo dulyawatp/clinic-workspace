@@ -4,6 +4,43 @@
 site configuration, a deployment, or a sign-off. The reference site remains
 interactive and blockers remain open. No production parity is claimed.
 
+## Site role deployment
+
+After migration on each new or upgraded site, run the following from the
+Bench root with its own interpreter and this release's template directory.
+
+```sh
+env/bin/python /absolute/path/to/provision_clinic_roles.py --site EXACT_SITE
+```
+
+Review missing roles and grants separately from conflicting definitions.
+Check that the site is backed up, that the target and mappings are correct,
+and that metadata changes are approved. Only then repeat with `--apply`.
+Run the read-only command again and require `release_ready: true` and no
+pending changes before accepting this role check. A successful metadata
+update alone is insufficient. Reconcile site-specific workspace mappings
+and reviewed catalog pins separately; do not overwrite the site's config.
+Never replay an uncertain write before checking the site's actual state.
+
+Verify staff workflows and company restrictions with the site's own users.
+This metadata check neither provisions employees nor qualifies the whole
+release. Retain approval and readback evidence outside the repository.
+
+### Cashier bank selection
+
+`Clinic Cashier Bank Selector` is a separate non-Desk supplement: Bank
+Account Select at level zero only. It is not a workspace or a grant of
+Accounts User. On each site configure native User Permissions for the
+named cashier and each approved company Bank Account **before** assigning
+the selector. Validate the account search and receipt workflow with that
+cashier, including a disallowed destination. Do not derive the list from
+the default payment method or import another site's account names.
+
+Remove the selector before removing the last account restriction: absence
+of User Permissions need not mean denial in native searches. Verify other
+roles separately and retest supplier payments for dual-role staff. Check
+native search as well as Clinic UI. Do not use bank numbers in aliases.
+
 ## Default Pharmacy stock setup
 
 On a new Clinic site, run `env/bin/python
@@ -392,6 +429,24 @@ These are DocType permissions, not limited to the two modes shown in the UI.
 No Production grant or assignment is implied. Do not grant Accounts Manager
 or ledger access just to configure payment defaults.
 
+### Clinic Admin: accounting setup (optional)
+
+The `ACCOUNTING_SETUP` supplement is a distinct role, not a seventh
+workspace or a replacement for Pharmacy Purchasing. Its level-zero grants
+are Company Read, Account and Bank Read/Create, Mode of Payment Read/Write,
+and Bank Account Read/Create/Write. It grants no posting, cancellation,
+journal, or ledger permissions. These are native DocType grants, not row
+filters: check company restrictions and other effective grants separately.
+Never attach this supplement to all Clinic Admin users on installation.
+
+Keep `Clinic Pharmacy Purchasing` for Pharmacy staff who purchase and pay
+suppliers. Check their effective Purchase Receipt access separately. The
+legacy `Clinic Pharmacy Batch PO Reader` is **not read-only**: in addition
+to Batch Read it grants Read/Create/Write/Submit on Purchase Order, Purchase
+Invoice and Payment Entry. Preserve existing assignments; for Batch Read
+alone choose `Clinic Pharmacy Batch Reader`. A Payment Entry grant by itself
+does not limit transactions to supplier payments.
+
 ### Clinic Admin: permanent clinical master permissions
 
 Use the site-local Frappe Role `Clinic Clinical Master Maintainer` for the two
@@ -651,6 +706,14 @@ The Clinic receipt endpoint checks native non-share Read and Print and
 validates the submitted Customer Receive; this is not a restriction on
 other native interfaces. Do not certify the workflow from role rows alone.
 
+**Optional Clinic Accounting Setup (28-key release)**
+
+Add only `ACCOUNTING_SETUP` to the complete 27-key catalog when preparing a
+new reviewed site setting and corresponding marker. The 27-key configuration
+remains valid without this option. A role definition in the deployment
+inventory is not a staff assignment. Never use the accounting supplement
+as a workspace mapping, or automatically add the other 27 roles to a user.
+
 The site setting and private
 read-only release marker must contain the same complete definitions, never
 just role names. Unknown rights, inaccessible metadata or grant drift in
@@ -688,6 +751,7 @@ DocPerms. The catalog does not authorize any site write by itself.
 | `CAS_INVOICE_POSTER` | `Clinic Cashier Invoice Poster` | Optional, Desk off, Sales Invoice Read/Create/Write/Submit only at level 0. |
 | `CAS_PAYMENT_POSTER` | `Clinic Cashier Payment Poster` | Optional, Desk off, Payment Entry Read/Create/Write/Submit only at level 0. |
 | `CAS_OWN_PAYMENT_PRINTER` | `Clinic Cashier Own Payment Printer` | Optional, Desk off, owner-only Payment Entry Read/Print at level 0. |
+| `ACCOUNTING_SETUP` | `Clinic Accounting Setup` | Optional, Desk off, company and bank setup only; no Payment Entry rights. |
 | `PHA_ITEM_CREATOR` | `Clinic Pharmacy Item Creator` | Item Create |
 | `PHA_ITEM_PRICE_CREATOR` | `Clinic Pharmacy Item Price Creator` | Item Price Create |
 | `PHA_PRICE_LIST_READER` | `Clinic Pharmacy Price List Reader` | Price List Read |
