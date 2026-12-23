@@ -541,20 +541,22 @@ def staff_creation_current(gateway, connection, actor, assigned_roles, *, tables
 
 
 def staff_role_edit_current(gateway, connection, actor, doc, before, choices, company, *,
-                            system_manager=False, clinical_master_maintainer_add=False):
+                            system_manager=False, clinical_master_maintainer_add=False, accounting_setup_add=False):
     """Corroborate native authority on the generic role writer, without User Create."""
     return _staff_user_edit_current(
         gateway, connection, actor, doc, before, company, operation="roles", choices=choices,
         system_manager=system_manager, clinical_master_maintainer_add=clinical_master_maintainer_add,
+        accounting_setup_add=accounting_setup_add,
     )
 
 
-def _maintainer_permissions_current(frappe, cursor):
-    from clinic_ui.runtime import staff_maintainer
+def _supplement_permissions_current(frappe, cursor, key):
+    from clinic_ui.core.owner_clinic_role_assignment import REVIEWED_CATALOG
     from clinic_ui.runtime.owner_assignment_freshness import MAX_DOCPERM_ROWS, _resolved_verified_catalog
 
     # Use the same complete bounded reads as reviewed assignment: a new
-    # permission on any parent must be fenced, not just on the expected five.
+    # permission on any parent must be fenced, not just on the expected ones.
+    definition = REVIEWED_CATALOG[key]
     standard, custom = TABLES[3:5]
     for table in (standard, custom):
         _lock_index(cursor, table, "name")
@@ -562,11 +564,11 @@ def _maintainer_permissions_current(frappe, cursor):
         lock_bounded_primary_rows(cursor, table, cap=MAX_DOCPERM_ROWS) for table in (standard, custom)
     )
     if _resolved_verified_catalog(
-        standard_rows, custom_rows, (staff_maintainer.KEY,),
-    ) != {staff_maintainer.KEY: (staff_maintainer.ROLE,)}:
+        standard_rows, custom_rows, (key,),
+    ) != {key: (definition["role"],)}:
         return False
     index = None
-    for parent in sorted({row["parent"] for row in custom_rows} & staff_maintainer.DEFINITION["permissions"].keys()):
+    for parent in sorted({row["parent"] for row in custom_rows} & definition["permissions"].keys()):
         index = _lock_custom_overlay_shape(frappe, cursor, parent, frappe.get_meta(parent), index)
         if index is None:
             return False
@@ -629,7 +631,7 @@ def _user_edit_levels_current(gateway, meta, actor, acl, *, owns_target, operati
 
 def _staff_user_edit_current(
     gateway, connection, actor, doc, before, company, *, operation, choices=(), enabled=None,
-    system_manager=False, clinical_master_maintainer_add=False,
+    system_manager=False, clinical_master_maintainer_add=False, accounting_setup_add=False,
 ):
     from clinic_ui.runtime.owner_assignment_freshness import lock_assignment_native_policy_facts
     from clinic_ui.runtime import staff_maintainer
@@ -659,10 +661,16 @@ def _staff_user_edit_current(
             if SYSTEM_MANAGER in candidates:
                 return False
             candidates.add(SYSTEM_MANAGER)
-        if clinical_master_maintainer_add:
-            if not system_manager or staff_maintainer.ROLE in candidates:
+        supplements = {
+            key: role for adding, key, role in (
+                (clinical_master_maintainer_add, staff_maintainer.KEY, staff_maintainer.ROLE),
+                (accounting_setup_add, staff_maintainer.ACCOUNTING_KEY, staff_maintainer.ACCOUNTING_ROLE),
+            ) if adding
+        }
+        for role in supplements.values():
+            if not system_manager or role in candidates:
                 return False
-            candidates.add(staff_maintainer.ROLE)
+            candidates.add(role)
         evidence = _lock_evidence(
             frappe, connection, actor, native_roles, candidates, TABLES,
             observed=_role_set(tuple(before)), system_manager=system_manager,
@@ -729,7 +737,7 @@ def _staff_user_edit_current(
                 )
             ):
                 return False
-            if clinical_master_maintainer_add and not _maintainer_permissions_current(frappe, cursor):
+            if not all(_supplement_permissions_current(frappe, cursor, key) for key in supplements):
                 return False
         finally:
             cursor.close()

@@ -263,6 +263,16 @@ def role_options(gateway, user_id):
             and (gateway.frappe.session.user, gateway.frappe.session.sid) == (view.user, view.sid)
         )):
             result["clinicalMasterMaintainer"] = {"assigned": maintainer}
+        accounting = staff_maintainer.ACCOUNTING_ROLE in roles
+        if elevated and staff_access.safe_discovery_probe(gateway, lambda: (
+            staff_maintainer.accounting_target_allowed(gateway, doc, roles, role_map)
+            and (accounting or (
+                staff_maintainer.accounting_grant_allowed(gateway)
+                and gateway._staff_role_addition_allowed(doc, staff_maintainer.ACCOUNTING_ROLE, view.user)
+            ))
+            and (gateway.frappe.session.user, gateway.frappe.session.sid) == (view.user, view.sid)
+        )):
+            result["accountingSetup"] = {"assigned": accounting}
         return result
     except Exception:
         gateway.deny()
@@ -428,9 +438,11 @@ def update_roles(gateway, body, csrf):
     settings, view, workspace, choices = _role_gate(gateway, csrf, write=True)
     if (
         not isinstance(body, dict)
-        or set(body) - {"systemManager", "clinicalMasterMaintainer"} != {"userId", "version", "expectedRoles", "roles"}
+        or set(body) - {"systemManager", "clinicalMasterMaintainer", "accountingSetup"}
+            != {"userId", "version", "expectedRoles", "roles"}
         or not staff_access.system_manager_intent(body)
         or not staff_access.role_membership_intent(body, "clinicalMasterMaintainer")
+        or not staff_access.role_membership_intent(body, "accountingSetup")
         or not isinstance(body["userId"], str)
         or not body["userId"] or len(body["userId"]) > 140
         or not isinstance(body["version"], str)
@@ -441,6 +453,10 @@ def update_roles(gateway, body, csrf):
             or len(set(roles)) != len(roles)
             for roles in (body["expectedRoles"], body["roles"])
         )
+        or ("accountingSetup" in body and (
+            {"systemManager", "clinicalMasterMaintainer"}.intersection(body)
+            or set(body["expectedRoles"]) != set(body["roles"])
+        ))
     ):
         return gateway.respond_write(422, {"code": "VALIDATION"})
     role_map = settings.as_role_map()

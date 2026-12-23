@@ -847,7 +847,10 @@ class Gateway(OwnerAssignmentGatewayMixin):
         requested = set(body["roles"])
         intent = body.get("systemManager")
         maintainer_intent = body.get("clinicalMasterMaintainer")
+        accounting_intent = body.get("accountingSetup")
         add_maintainer = maintainer_intent is not None and maintainer_intent["desired"]
+        add_accounting = accounting_intent is not None and accounting_intent["desired"]
+        accounting_role = staff_maintainer.ACCOUNTING_ROLE
         adm_role = MGR_ADM_GENERIC_ROLES["ADM"]
         started = False
         try:
@@ -856,7 +859,7 @@ class Gateway(OwnerAssignmentGatewayMixin):
                 self.deny()
             self.frappe.db.savepoint("clinic_staff_role_edit")
             allowed = system_manager_allowed(self, actor, sid, workspace, role_map)
-            if (intent is not None or maintainer_intent is not None) and not allowed:
+            if any(change is not None for change in (intent, maintainer_intent, accounting_intent)) and not allowed:
                 self.deny()
             lane = {"system_manager": True} if allowed else {}
             doc, before = self.staff_role_edit_target(user, actor, role_map, lock=True, **lane)
@@ -869,6 +872,10 @@ class Gateway(OwnerAssignmentGatewayMixin):
                 self, doc, before, role_map, adding=add_maintainer,
             ):
                 self.deny()
+            if accounting_intent is not None and not staff_maintainer.accounting_target_allowed(
+                self, doc, before, role_map,
+            ):
+                self.deny()
             before = set(before)
             # GET always shows existing catalog memberships; its proposal
             # checks can hide only additions. Compare before deciding removals.
@@ -876,6 +883,7 @@ class Gateway(OwnerAssignmentGatewayMixin):
                 str(doc.modified) != version or expected_roles != before.intersection(choices)
                 or (intent is not None and intent["expected"] != assigned)
                 or (maintainer_intent is not None and maintainer_intent["expected"] != maintainer_assigned)
+                or (accounting_intent is not None and accounting_intent["expected"] != (accounting_role in before))
             ):
                 self.rollback()
                 return self.respond_write(409, {"code": "STALE_VERSION"})
@@ -899,20 +907,27 @@ class Gateway(OwnerAssignmentGatewayMixin):
                     expected.add(staff_maintainer.ROLE)
                 else:
                     expected.remove(staff_maintainer.ROLE)
+            if accounting_intent is not None:
+                if add_accounting:
+                    expected.add(accounting_role)
+                else:
+                    expected.remove(accounting_role)
             if (
                 not staff_direct_role_count_valid(expected)
                 or (SYSTEM_MANAGER in expected and not self.staff_system_manager_target(doc, expected, role_map))
                 or (add_maintainer and SYSTEM_MANAGER not in expected)
                 or (adm_role in before and adm_role not in expected and staff_maintainer.ROLE in expected)
-                or not self.owner_roles_keep_desk(expected)
+                or (adm_role in before and adm_role not in expected and accounting_role in expected)
+                or not self.owner_roles_keep_desk(expected - {accounting_role} if add_accounting else expected)
             ):
                 self.rollback()
                 return self.respond_write(422, {"code": "VALIDATION"})
             company = single_company(self)
             if not company or not staff_role_edit_current(
                 self, connection, actor, doc, before, choices, company,
-                **({"system_manager": True} if elevated else {}),
+                **({"system_manager": True} if elevated or accounting_intent is not None else {}),
                 **({"clinical_master_maintainer_add": True} if add_maintainer else {}),
+                **({"accounting_setup_add": True} if add_accounting else {}),
             ):
                 self.deny()
             self.refresh_site_config()
@@ -927,6 +942,9 @@ class Gateway(OwnerAssignmentGatewayMixin):
                 or other_fields != self._staff_role_other_fields(doc)
                 or (maintainer_intent is not None and not staff_maintainer.target_allowed(
                     self, current, roles, role_map, adding=add_maintainer,
+                ))
+                or (accounting_intent is not None and not staff_maintainer.accounting_target_allowed(
+                    self, current, roles, role_map,
                 ))
                 or self.frappe.db._conn is not connection
                 or self.frappe.session.user != actor or self.frappe.session.sid != sid
@@ -950,10 +968,12 @@ class Gateway(OwnerAssignmentGatewayMixin):
                 # Role link even when the current User is readable/writable.
                 if (
                     not self._staff_role_proposal_allowed(current, actor)
-                    or ((elevated or maintainer_intent is not None) and not system_manager_allowed(
+                    or ((elevated or maintainer_intent is not None or accounting_intent is not None)
+                        and not system_manager_allowed(
                         self, actor, sid, workspace, role_map, lock=True,
                     ))
                     or (add_maintainer and not staff_maintainer.grant_allowed(self, lock=True))
+                    or (add_accounting and not staff_maintainer.accounting_grant_allowed(self, lock=True))
                     or self.frappe.db._conn is not connection
                     or (self.frappe.session.user, self.frappe.session.sid) != (actor, sid)
                 ):
@@ -1000,6 +1020,8 @@ class Gateway(OwnerAssignmentGatewayMixin):
                 result["systemManager"] = {"assigned": SYSTEM_MANAGER in expected}
             if maintainer_intent is not None:
                 result["clinicalMasterMaintainer"] = {"assigned": staff_maintainer.ROLE in expected}
+            if accounting_intent is not None:
+                result["accountingSetup"] = {"assigned": accounting_role in expected}
             return result
         except Exception as exc:
             self.rollback()
@@ -11927,6 +11949,8 @@ class Gateway(OwnerAssignmentGatewayMixin):
                 "mode_of_payment": prepared["mode_of_payment"],
                 "references": references,
             }
+            if prepared["mode_of_payment"] == "Wire Transfer":
+                document["bank_account"] = prepared["bank_account"]
             payment = self.frappe.get_doc(document)
             payment.insert()
             payment.submit()
@@ -12217,7 +12241,7 @@ class Gateway(OwnerAssignmentGatewayMixin):
         from clinic_ui.core.patient_registration_roles import (
             ORDINARY_RECEPTION_CREATOR_ROLE, ORDINARY_RECEPTION_READER_ROLE,
         )
-        from clinic_ui.runtime.staff_maintainer import ROLE as CLINICAL_MASTER_MAINTAINER
+        from clinic_ui.runtime.staff_maintainer import ACCOUNTING_ROLE, ROLE as CLINICAL_MASTER_MAINTAINER
         from clinic_ui.runtime.staff_access import (
             MGR_ADM_GENERIC_ROLES, REC_HEALTHCARE_ADMINISTRATOR,
             mgr_adm_role_assignable, rec_healthcare_administrator_assignable,
@@ -12241,6 +12265,7 @@ class Gateway(OwnerAssignmentGatewayMixin):
                 return None
             supplements = {role.casefold() for role in (
                 ORDINARY_RECEPTION_CREATOR_ROLE, ORDINARY_RECEPTION_READER_ROLE, CLINICAL_MASTER_MAINTAINER,
+                ACCOUNTING_ROLE,
             )}
             mgr_adm_names = {role.casefold() for role in MGR_ADM_GENERIC_ROLES.values()}
             blocked = {"all", "guest", "desk user", "healthcare administrator"}

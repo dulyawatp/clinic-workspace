@@ -774,6 +774,14 @@ def enable_staff_system_manager(value, eligible, workspace="ADM"):
 
 MAINTAINER = "Clinic Clinical Master Maintainer"
 HEALTHCARE_ADMIN = "Healthcare Administrator"
+ACCOUNTING_SETUP = "Clinic Accounting Setup"
+ACCOUNTING_GRANTS = {
+    "Company": ("read",),
+    "Account": ("read", "create"),
+    "Mode of Payment": ("read", "write"),
+    "Bank": ("read", "create"),
+    "Bank Account": ("read", "create", "write"),
+}
 MAINTAINER_GRANTS = {
     "Healthcare Practitioner": ("read", "write"),
     "Lab Test Template": ("read", "create"),
@@ -808,6 +816,141 @@ def install_maintainer_catalog(value, eligible):
     get_perms = f.permissions.get_all_perms
     f.permissions.get_all_perms = lambda role: rows[role] if role in rows else get_perms(role)
     return rows[MAINTAINER]
+
+
+def install_accounting_catalog(value, eligible):
+    from clinic_ui.core.owner_clinic_role_assignment import site_catalog_definition
+
+    f = value.frappe
+    value._site_config.update({
+        "clinic_ui_owner_role_assignment_enabled": True,
+        "clinic_ui_owner_role_assignment_site": value.site,
+        "clinic_ui_owner_role_assignment_catalog": site_catalog_definition(),
+    })
+    add_staff_role_doc(value, eligible, ACCOUNTING_SETUP).update(desk_access=0, two_factor_auth=0, is_custom=1)
+    rows = [
+        {"role": ACCOUNTING_SETUP, "parent": parent, "permlevel": 0, "if_owner": 0, **dict.fromkeys(rights, 1)}
+        for parent, rights in ACCOUNTING_GRANTS.items()
+    ]
+    for row in rows:
+        f.meta.setdefault(row["parent"], Meta({}, {})).permissions.append(dict(row))
+    get_perms = f.permissions.get_all_perms
+    f.permissions.get_all_perms = lambda role: rows if role == ACCOUNTING_SETUP else get_perms(role)
+    return rows
+
+
+@pytest.fixture
+def accounting_edit(enrolled_role_edit):
+    value, eligible, events, body = enrolled_role_edit
+    enable_staff_system_manager(value, eligible)
+    install_accounting_catalog(value, eligible)
+    target = value.frappe.documents[("User", body["userId"])]
+    target["roles"].append(SimpleNamespace(role="Item Manager"))
+    body.update(expectedRoles=["Item Manager"], roles=["Item Manager"],
+                accountingSetup={"expected": False, "desired": True})
+    return value, target, events, body
+
+
+def test_accounting_setup_checked_membership_keeps_ordinary_roles_and_native_audit(accounting_edit):
+    value, target, events, body = accounting_edit
+    options = owner_staff.role_options(value, body["userId"])
+    assert options["accountingSetup"] == {"assigned": False}
+    assert ACCOUNTING_SETUP not in {row["role"] for row in options["choices"]}
+    result = owner_staff.update_roles(value, body, "csrf")
+    assert result["accountingSetup"] == {"assigned": True}
+    assert result["beforeRoles"] == ["Clinic Cashier", "Item Manager"]
+    assert result["afterRoles"] == ["Clinic Accounting Setup", "Clinic Cashier", "Item Manager"]
+    assert target["modified_by"] == value.frappe.session.user
+    assert events.count("save") == events.count("commit") == 1
+
+    options = owner_staff.role_options(value, body["userId"])
+    assert options["accountingSetup"] == {"assigned": True}
+    body["version"] = options["version"]
+    assert owner_staff.update_roles(value, body, "csrf") == {"code": "STALE_VERSION"}
+
+    value._site_config.pop("clinic_ui_owner_role_assignment_catalog")
+    assert owner_staff.role_options(value, body["userId"])["accountingSetup"] == {"assigned": True}
+    body.pop("accountingSetup")
+    body["roles"] = ["Item Manager", "Clinic Reception"]
+    result = owner_staff.update_roles(value, body, "csrf")
+    assert result["afterRoles"] == ["Clinic Accounting Setup", "Clinic Cashier", "Clinic Reception", "Item Manager"]
+    assert "accountingSetup" not in result
+
+    options = owner_staff.role_options(value, body["userId"])
+    body.update(version=options["version"], expectedRoles=options["roles"], roles=options["roles"],
+                accountingSetup={"expected": True, "desired": False})
+    result = owner_staff.update_roles(value, body, "csrf")
+    assert result["accountingSetup"] == {"assigned": False}
+    assert result["afterRoles"] == ["Clinic Cashier", "Clinic Reception", "Item Manager"]
+    assert "accountingSetup" not in owner_staff.role_options(value, body["userId"])
+
+
+@pytest.mark.parametrize("drift", [
+    "non ADM", "protected owner", "old catalog", "missing native role", "native extra right",
+    "native meta drift", "revoked actor", "late revoked actor", "late catalog drift",
+])
+def test_accounting_setup_rejects_stale_authority_or_unavailable_grants(accounting_edit, monkeypatch, drift):
+    from clinic_ui.core.owner_clinic_role_assignment import release_catalog_definition
+
+    value, target, events, body = accounting_edit
+    f = value.frappe
+    settings = value._site_config
+    if drift == "non ADM":
+        target["roles"].pop()
+        body.update(expectedRoles=[], roles=[])
+    elif drift == "protected owner":
+        settings["clinic_ui_owner_role_assignment_owner_user"] = body["userId"]
+    elif drift == "old catalog":
+        settings["clinic_ui_owner_role_assignment_catalog"] = release_catalog_definition()
+    elif drift == "missing native role":
+        f.documents.pop(("Role", ACCOUNTING_SETUP))
+    elif drift == "native extra right":
+        f.permissions.get_all_perms(ACCOUNTING_SETUP)[-1]["delete"] = 1
+    elif drift == "native meta drift":
+        f.meta["Bank Account"].permissions[-1]["submit"] = 1
+    elif drift == "revoked actor":
+        f.role_rows[f.session.user].remove("System Manager")
+    if drift.startswith("late"):
+        assert owner_staff.role_options(value, body["userId"])["accountingSetup"] == {"assigned": False}
+        if drift == "late revoked actor":
+            monkeypatch.setattr(value, "refresh_site_config", lambda: f.role_rows[f.session.user].remove("System Manager"))
+        else:
+            monkeypatch.setattr(value, "refresh_site_config", lambda: settings.update(
+                clinic_ui_owner_role_assignment_catalog=release_catalog_definition(),
+            ))
+    elif drift != "revoked actor":
+        assert "accountingSetup" not in owner_staff.role_options(value, body["userId"])
+    with pytest.raises(PermissionError):
+        owner_staff.update_roles(value, body, "csrf")
+    assert not {"save", "commit"}.intersection(events)
+
+
+@pytest.mark.parametrize("other_intent", [
+    {"roles": ["Item Manager", "Clinic Reception"]},
+    {"roles": ["Item Manager", ACCOUNTING_SETUP]},
+    {"systemManager": {"expected": False, "desired": True}},
+    {"clinicalMasterMaintainer": {"expected": False, "desired": True}},
+])
+def test_accounting_setup_cannot_bundle_other_role_changes(accounting_edit, other_intent):
+    value, _, events, body = accounting_edit
+    body.update(other_intent)
+    assert owner_staff.update_roles(value, body, "csrf") == {"code": "VALIDATION"}
+    assert not {"save", "commit"}.intersection(events)
+
+
+def test_accounting_setup_prevents_orphaning_when_role_intent_omitted(accounting_edit):
+    value, target, events, body = accounting_edit
+    target["roles"].append(SimpleNamespace(role=ACCOUNTING_SETUP))
+    body.pop("accountingSetup")
+    body["roles"] = []
+    assert owner_staff.update_roles(value, body, "csrf") == {"code": "VALIDATION"}
+    assert not {"save", "commit"}.intersection(events)
+
+
+def test_accounting_setup_cannot_be_configured_as_generic_create_choice(delegated_create):
+    value, eligible = delegated_create
+    add_generic_rec_role(value, eligible, ACCOUNTING_SETUP)
+    assert value.owner_role_choices(value._site_config["clinic_ui_production_role_map"], create=True) is None
 
 
 @pytest.fixture
@@ -2645,6 +2788,7 @@ def test_generic_roles_rechecks_current_evidence_before_save(enrolled_role_edit,
     "exempt doctype overlay", "exempt module overlay", "exempt table overlay",
     "stale table shape", "system manager", "system manager locked removal", "system manager impersonate",
     "maintainer complete overlay", "maintainer locked extra right", "maintainer locked extra parent",
+    "accounting complete overlay", "accounting locked extra parent",
     "maintainer locked overlay shape", "maintainer locked actor revoked",
 ])
 def test_generic_roles_writer_corroborates_current_acl_actor_and_target(enrolled_role_edit, drift, monkeypatch):
@@ -2719,7 +2863,7 @@ def test_generic_roles_writer_corroborates_current_acl_actor_and_target(enrolled
                                 for row in writer.permission_types
                             ),
                         })
-    if drift and drift.startswith(("system manager", "maintainer")):
+    if drift and drift.startswith(("system manager", "maintainer", "accounting")):
         direct = enable_staff_system_manager(value, eligible)
         writer.role_docs["Purchase User"] = dict(f.documents[("Role", "Purchase User")])
         for role in direct:
@@ -2737,7 +2881,27 @@ def test_generic_roles_writer_corroborates_current_acl_actor_and_target(enrolled
             manager_acl["impersonate"] = 1
         writer.standard["User"].append(manager_acl)
         f.meta["User"].permissions.append(dict(manager_acl))
-        if drift.startswith("maintainer"):
+        if drift.startswith("accounting"):
+            native_rows = install_accounting_catalog(value, eligible)
+            row["roles"].append(SimpleNamespace(role="Item Manager"))
+            writer.grants[target].append({
+                "parent": target, "parenttype": "User", "parentfield": "roles", "role": "Item Manager",
+            })
+            writer.role_docs[ACCOUNTING_SETUP] = dict(f.documents[("Role", ACCOUNTING_SETUP)])
+            for permission in native_rows:
+                parent = permission["parent"]
+                writer.doctype_tables[parent] = 0
+                if parent == "Bank Account":
+                    writer.custom[parent] = [dict(permission)]
+                else:
+                    writer.standard.setdefault(parent, []).append({
+                        **permission, "parenttype": "DocType", "parentfield": "permissions",
+                    })
+            if drift == "accounting locked extra parent":
+                writer.custom["Patient"] = [{"parent": "Patient", "role": ACCOUNTING_SETUP, "read": 1}]
+            body.update(expectedRoles=["Item Manager"], roles=["Item Manager"],
+                        accountingSetup={"expected": False, "desired": True})
+        elif drift.startswith("maintainer"):
             native_rows = install_maintainer_catalog(value, eligible)
             add_generic_rec_role(value, eligible, HEALTHCARE_ADMIN)
             row["roles"].extend(SimpleNamespace(role=role) for role in ("Item Manager", "System Manager"))
@@ -2862,7 +3026,12 @@ def test_generic_roles_writer_corroborates_current_acl_actor_and_target(enrolled
                 [f.meta["User"].permissions[-1]] if role == candidate["role"] else original_role_rows(role)
             )
 
-    if drift == "maintainer complete overlay":
+    if drift == "accounting complete overlay":
+        result = owner_staff.update_roles(value, body, "csrf")
+        assert result["afterRoles"] == ["Clinic Accounting Setup", "Clinic Cashier", "Item Manager"]
+        assert result["accountingSetup"] == {"assigned": True}
+        assert events.count("commit") == 1
+    elif drift == "maintainer complete overlay":
         result = owner_staff.update_roles(value, body, "csrf")
         assert result["afterRoles"] == sorted([
             "Clinic Cashier", "Item Manager", "System Manager", HEALTHCARE_ADMIN, MAINTAINER,
