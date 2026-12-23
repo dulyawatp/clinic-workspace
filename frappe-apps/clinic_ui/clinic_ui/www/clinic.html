@@ -5,6 +5,9 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <meta name="robots" content="noindex" />
     <title>{{ title }}</title>
+    {%- if ui_available %}
+    <link rel="icon" type="image/x-icon" href="/favicon.ico" />
+    {%- endif %}
     {%- for href in ui_styles %}
     <link rel="stylesheet" crossorigin href="{{ href }}" />
     {%- endfor %}
