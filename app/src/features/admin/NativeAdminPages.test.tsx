@@ -116,7 +116,11 @@ it.each([
   async (surface, title, path, page) => {
     const expectReads = open(page, path);
     await expectNoSampleData(title, surface === "ADM-04");
-    if (surface === "ADM-04") {
+    if (surface === "ADM-03") {
+      expect(screen.getAllByRole("button")).toEqual([
+        screen.getByRole("button", { name: "Open print layout editor" }),
+      ]);
+    } else if (surface === "ADM-04") {
       expect(screen.getAllByRole("button")).toEqual([
         screen.getByRole("button", { name: "Load accounts" }),
       ]);

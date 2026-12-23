@@ -21,6 +21,11 @@ EXPECTED_ENDPOINTS = {
     "clinic_ui.api.clinical_master_forms.create_note_type",
     "clinic_ui.api.certificate_formats.list_formats",
     "clinic_ui.api.certificate_formats.create_format",
+    "clinic_ui.api.print_layouts.list_layouts",
+    "clinic_ui.api.print_layouts.load_layout",
+    "clinic_ui.api.print_layouts.create_layout",
+    "clinic_ui.api.print_layouts.save_draft",
+    "clinic_ui.api.print_layouts.apply_draft",
     "clinic_ui.api.certificate_access.share_format",
     "clinic_ui.api.certificate_access.create_cashier_group",
     "clinic_ui.api.doctor_certificates.options",
@@ -208,6 +213,11 @@ EXPECTED_METHODS = {
     "clinic_ui.api.clinical_master_forms.create_note_type": ["POST"],
     "clinic_ui.api.certificate_formats.list_formats": ["POST"],
     "clinic_ui.api.certificate_formats.create_format": ["POST"],
+    "clinic_ui.api.print_layouts.list_layouts": ["POST"],
+    "clinic_ui.api.print_layouts.load_layout": ["POST"],
+    "clinic_ui.api.print_layouts.create_layout": ["POST"],
+    "clinic_ui.api.print_layouts.save_draft": ["POST"],
+    "clinic_ui.api.print_layouts.apply_draft": ["POST"],
     "clinic_ui.api.certificate_access.share_format": ["POST"],
     "clinic_ui.api.certificate_access.create_cashier_group": ["POST"],
     "clinic_ui.api.doctor_certificates.options": ["POST"],
@@ -509,6 +519,7 @@ class WhitelistSurfaceTests(unittest.TestCase):
         delivery_adapter = PACKAGE_ROOT / "runtime" / "dispensing_delivery.py"
         finance_adapter = PACKAGE_ROOT / "runtime" / "finance_publication.py"
         certificate_adapter = PACKAGE_ROOT / "runtime" / "certificate_formats.py"
+        print_layout_adapter = PACKAGE_ROOT / "runtime" / "print_layouts.py"
         certificate_access_adapter = PACKAGE_ROOT / "runtime" / "certificate_access.py"
         certificate_issue_adapter = PACKAGE_ROOT / "runtime" / "certificate_issue.py"
         certificate_release_adapter = PACKAGE_ROOT / "runtime" / "certificate_release.py"
@@ -528,7 +539,8 @@ class WhitelistSurfaceTests(unittest.TestCase):
                     if func.attr in ("insert", "save", "submit", "cancel"):
                         if path == finance_adapter and ast.unparse(node) == "doc.insert(set_name=name)":
                             continue
-                        if path in (certificate_adapter, certificate_access_adapter) and ast.unparse(node) == "doc.insert()":
+                        if (path in (certificate_adapter, certificate_access_adapter, print_layout_adapter)
+                                and ast.unparse(node) == "doc.insert()"):
                             continue
                         if path == certificate_issue_adapter and ast.unparse(node) == "doc.insert(set_name=number)":
                             continue
@@ -557,6 +569,7 @@ class WhitelistSurfaceTests(unittest.TestCase):
                     if path in (
                         certificate_adapter, certificate_access_adapter, certificate_issue_adapter,
                         certificate_release_adapter,
+                        print_layout_adapter,
                     ) and func.attr in ("sql", "commit"):
                         self.fail(f"{path}: forbidden raw SQL or commit")
                     if path in (certificate_access_adapter, certificate_release_adapter) and func.attr == "add_docshare":

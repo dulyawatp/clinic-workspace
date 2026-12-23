@@ -1,0 +1,203 @@
+import fixture from "@clinic/contracts/fixtures/clinical-note-layout.json";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { setClinicRequestContext } from "./frappe";
+import {
+  applyPrintLayoutDraft, createPrintLayout, listPrintLayouts, loadPrintLayout, savePrintLayoutDraft,
+} from "./print-layouts";
+
+const session = vi.hoisted(() => ({ token: "print-csrf" as string | null }));
+vi.mock("./session", () => ({ nativeCsrfToken: () => session.token }));
+
+const rpc = "/api/method/clinic_ui.api.print_layouts.";
+const title = "Clinical Note ไทย";
+const name = `Clinic Layout - ${title}`;
+const modified = "2026-12-23 10:00:00.000001";
+const format_data = JSON.stringify(fixture);
+const record = { name, modified, format_data, hasDraft: false, canWrite: true, canApply: false };
+const draft = { ...record, modified: "2026-12-23 10:00:00.000002", hasDraft: true, canApply: true };
+const published = { ...record, modified: "2026-12-23 10:00:00.000003" };
+const page = { items: [{ name, hasDraft: true }], hasNext: true, canCreate: false };
+const signal = () => new AbortController().signal;
+
+const operations = [
+  { endpoint: "list_layouts", call: (s: AbortSignal) => listPrintLayouts(2, s, "ไทย %_"), body: { page: 2, query: "ไทย %_" }, message: page, fallback: "unavailable" },
+  { endpoint: "load_layout", call: (s: AbortSignal) => loadPrintLayout(name, s), body: { name }, message: draft, fallback: "unavailable" },
+  { endpoint: "create_layout", call: (s: AbortSignal) => createPrintLayout(` ${title} `, format_data, s), body: { title, format_data }, message: record, fallback: "uncertain" },
+  { endpoint: "save_draft", call: (s: AbortSignal) => savePrintLayoutDraft(name, modified, format_data, s), body: { name, modified, format_data }, message: draft, fallback: "uncertain" },
+  { endpoint: "apply_draft", call: (s: AbortSignal) => applyPrintLayoutDraft(name, draft.modified, format_data, s), body: { name, modified: draft.modified }, message: published, fallback: "uncertain" },
+] as const;
+
+beforeEach(() => {
+  session.token = "print-csrf";
+  setClinicRequestContext({ workspace: "ADM", sessionEpoch: "print-epoch" });
+});
+
+afterEach(() => {
+  setClinicRequestContext(undefined);
+  vi.restoreAllMocks();
+});
+
+it.each(operations)("posts only $endpoint inputs with scope, CSRF and caller signal", async ({ endpoint, call, body, message }) => {
+  const fetch = vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ message }));
+  const s = signal();
+
+  expect(await call(s)).toEqual({ kind: "ready", value: message });
+  expect(fetch).toHaveBeenCalledExactlyOnceWith(`${rpc}${endpoint}`, expect.objectContaining({
+    method: "POST", body: JSON.stringify(body), signal: s,
+    headers: expect.objectContaining({
+      "Content-Type": "application/json",
+      "X-Clinic-Workspace": "ADM",
+      "X-Clinic-Session-Epoch": "print-epoch",
+      "X-Frappe-CSRF-Token": "print-csrf",
+    }),
+  }));
+});
+
+it("omits a blank search query", async () => {
+  const fetch = vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ message: page }));
+
+  expect(await listPrintLayouts(1, signal(), "  ")).toEqual({ kind: "ready", value: page });
+  expect(fetch).toHaveBeenCalledExactlyOnceWith(`${rpc}list_layouts`, expect.objectContaining({ body: '{"page":1}' }));
+});
+
+it.each(operations)("$endpoint never dispatches without CSRF", async ({ call }) => {
+  session.token = null;
+  const fetch = vi.spyOn(globalThis, "fetch");
+
+  expect(await call(signal())).toEqual({ kind: "denied" });
+  expect(fetch).not.toHaveBeenCalled();
+});
+
+it.each([
+  [401, {}, "expired"],
+  [403, {}, "forbidden"],
+  [409, { message: { code: "OPERATION_CONFLICT" } }, "conflict"],
+  [422, { code: "VALIDATION" }, "invalid"],
+  [503, { code: "UNAVAILABLE" }, "unavailable"],
+  [503, { message: { code: "UNAVAILABLE" } }, "unavailable"],
+] as const)("maps HTTP %i with %j to %s without retry", async (status, body, kind) => {
+  const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async () => Response.json(body, { status }));
+
+  for (const { call } of operations) expect(await call(signal())).toEqual({ kind });
+  expect(fetch).toHaveBeenCalledTimes(operations.length);
+});
+
+it.each([
+  [409, { code: "UNKNOWN" }],
+  [422, { message: { code: "UNKNOWN" } }],
+  [500, {}],
+  [500, { code: "UNAVAILABLE" }],
+  [503, { code: "UNKNOWN" }],
+  [503, {}],
+] as const)("does not replay writes after inconclusive HTTP %i", async (status, body) => {
+  const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async () => Response.json(body, { status }));
+  const writes = operations.slice(2);
+
+  for (const { call } of writes) expect(await call(signal())).toEqual({ kind: "uncertain" });
+  expect(fetch).toHaveBeenCalledTimes(writes.length);
+});
+
+it.each(operations)("$endpoint does not retry a network failure", async ({ call, fallback }) => {
+  const fetch = vi.spyOn(globalThis, "fetch").mockRejectedValue(new TypeError("Network failure"));
+
+  expect(await call(signal())).toEqual({ kind: fallback });
+  expect(fetch).toHaveBeenCalledTimes(1);
+});
+
+it("rejects invalid payloads locally", async () => {
+  const fetch = vi.spyOn(globalThis, "fetch");
+  const s = signal();
+
+  expect(await listPrintLayouts(0, s)).toEqual({ kind: "invalid" });
+  expect(await createPrintLayout("<unsafe>", format_data, s)).toEqual({ kind: "invalid" });
+  expect(await createPrintLayout("x".repeat(91), format_data, s)).toEqual({ kind: "invalid" });
+  expect(await createPrintLayout(title, "{}", s)).toEqual({ kind: "invalid" });
+  expect(await savePrintLayoutDraft(name, modified, "{}", s)).toEqual({ kind: "invalid" });
+  expect(await applyPrintLayoutDraft(name, "", format_data, s)).toEqual({ kind: "invalid" });
+  expect(await applyPrintLayoutDraft(name, modified, "{}", s)).toEqual({ kind: "invalid" });
+  expect(await loadPrintLayout("Legacy format", s)).toEqual({ kind: "invalid" });
+  expect(fetch).not.toHaveBeenCalled();
+});
+
+it.each([
+  { ...page, items: Array.from({ length: 21 }, () => page.items[0]) },
+  { ...page, items: [{ name: "Clinic MC - Visit", hasDraft: false }] },
+  { ...page, items: [{ ...page.items[0], html: "<p>not native layout data</p>" }] },
+])("rejects a malformed or overbroad list", async (message) => {
+  vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ message }));
+
+  expect(await listPrintLayouts(1, signal())).toEqual({ kind: "unavailable" });
+});
+
+it.each([
+  { ...draft, name: "Clinic Layout - Other" },
+  { ...draft, format_data: "{}" },
+  { ...draft, format_data: "{not-json" },
+  { ...draft, html: "<p>not native layout data</p>" },
+  { ...draft, canWrite: 1 },
+  { ...draft, canApply: 1 },
+  { ...draft, canApply: undefined },
+])("rejects wrong identity, unsupported effective layout or extra fields on load", async (message) => {
+  vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ message }));
+
+  expect(await loadPrintLayout(name, signal())).toEqual({ kind: "unavailable" });
+});
+
+it("allows equivalent JSON despite object order and whitespace differences", async () => {
+  const message = {
+    ...record, format_data: JSON.stringify({ sections: fixture.sections, footer: fixture.footer, header: fixture.header }, null, 2),
+  };
+  vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ message }));
+
+  expect(await createPrintLayout(title, format_data, signal())).toEqual({ kind: "ready", value: message });
+});
+
+it("applies the expected saved draft even when object keys or whitespace differ", async () => {
+  const message = {
+    ...published, format_data: JSON.stringify({ sections: fixture.sections, footer: fixture.footer, header: fixture.header }, null, 2),
+  };
+  vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ message }));
+
+  expect(await applyPrintLayoutDraft(name, draft.modified, format_data, signal())).toEqual({ kind: "ready", value: message });
+});
+
+it.each([
+  ["create_layout", { ...record, name: "Clinic Layout - Other" }],
+  ["create_layout", { ...record, hasDraft: true }],
+  ["save_draft", { ...draft, format_data: JSON.stringify({ ...fixture, sections: [...fixture.sections].reverse() }) }],
+  ["save_draft", { ...draft, modified }],
+  ["save_draft", { ...draft, hasDraft: false }],
+  ["apply_draft", { ...published, hasDraft: true }],
+  ["apply_draft", { ...published, format_data: "{}" }],
+  ["apply_draft", { ...published, format_data: JSON.stringify({ ...fixture, sections: [...fixture.sections].reverse() }) }],
+] as const)("%s treats a mismatched receipt as uncertain without retry", async (endpoint, message) => {
+  const fetch = vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ message }));
+  const operation = operations.find((operation) => operation.endpoint === endpoint)!;
+
+  expect(await operation.call(signal())).toEqual({ kind: "uncertain" });
+  expect(fetch).toHaveBeenCalledTimes(1);
+});
+
+it("does not dispatch a pre-aborted write", async () => {
+  const fetch = vi.spyOn(globalThis, "fetch");
+  const controller = new AbortController();
+  controller.abort();
+
+  expect(await applyPrintLayoutDraft(name, modified, format_data, controller.signal)).toEqual({ kind: "unavailable" });
+  expect(fetch).not.toHaveBeenCalled();
+});
+
+it.each(["abort", "context"] as const)("ignores a write receipt after %s during body read", async (cause) => {
+  const controller = new AbortController();
+  const response = Response.json({ message: draft });
+  const json = response.json.bind(response);
+  vi.spyOn(response, "json").mockImplementation(async () => {
+    if (cause === "abort") controller.abort();
+    else setClinicRequestContext({ workspace: "ADM", sessionEpoch: "new-epoch" });
+    return json();
+  });
+  const fetch = vi.spyOn(globalThis, "fetch").mockResolvedValue(response);
+
+  expect(await savePrintLayoutDraft(name, modified, format_data, controller.signal)).toEqual({ kind: "uncertain" });
+  expect(fetch).toHaveBeenCalledTimes(1);
+});

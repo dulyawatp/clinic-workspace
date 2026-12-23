@@ -31,6 +31,11 @@ app_version = "0.0.1"
 before_request = ["clinic_ui.runtime.traceback.suppress_api_tracebacks"]
 after_request = ["clinic_ui.runtime.traceback.sanitize_api_error_response"]
 
+# Only the Clinic UI create/apply scope suppresses sample-document previews.
+extend_doctype_class = {
+    "Print Format": ["clinic_ui.runtime.print_layout_preview.PrintFormatPreviewMixin"],
+}
+
 # `website_route_rules` is the documented Frappe v16 website hook: the rules are
 # compiled by `frappe.website.path_resolver.resolve_from_map` through Werkzeug
 # and only run after `/api`, `/app`, `/desk`, `/assets` and static files have

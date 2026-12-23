@@ -1,10 +1,11 @@
-import { useCallback, useState } from "react";
+import { lazy, Suspense, useCallback, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { useTranslation } from "react-i18next";
 import { ROUTES } from "../../app/routes";
 import { useSession } from "../../app/SessionProvider";
 import {
   Badge,
+  Button,
   Card,
   DataTable,
   PageHeader,
@@ -32,6 +33,7 @@ import { ClinicalMasterForms } from "./ClinicalMasterForms";
 import { ClinicalNoteTypes } from "./ClinicalNoteTypes";
 import { LabCatalogue, useLabCatalogueAccess } from "./LabCatalogue";
 import { NativeAdminPage } from "./NativeAdminPage";
+import { usePrintLayoutCopy } from "./print-layout-copy";
 
 const TABS = [
   { id: "types", th: "ประเภทนัด", en: "Appointment type" },
@@ -46,6 +48,37 @@ const TABS = [
 
 type TabId = (typeof TABS)[number]["id"];
 
+const LazyPrintLayoutEditor = lazy(() => import("./PrintLayoutEditor"));
+
+export function PrintLayoutSettings({ workspaceKey }: { workspaceKey: number }) {
+  return <PrintLayoutLauncher key={workspaceKey} />;
+}
+
+function PrintLayoutLauncher() {
+  const copy = usePrintLayoutCopy();
+  const [open, setOpen] = useState(false);
+
+  return (
+    <Card title={copy("รูปแบบการพิมพ์บันทึกทางคลินิก", "Clinical Note print layouts")}>
+      {open ? (
+        <Suspense fallback={<p role="status">{copy("กำลังเปิดตัวแก้ไข…", "Opening editor…")}</p>}>
+          <LazyPrintLayoutEditor />
+        </Suspense>
+      ) : (
+        <>
+          <p className="pc-note">{copy(
+            "จัดวางช่องข้อมูลและข้อความในรูปแบบการพิมพ์ โดยไม่เปลี่ยนเอกสารที่ออกแล้ว",
+            "Arrange fields and text in a print format without changing previously issued documents.",
+          )}</p>
+          <Button onClick={() => setOpen(true)}>
+            {copy("เปิดตัวแก้ไขรูปแบบการพิมพ์", "Open print layout editor")}
+          </Button>
+        </>
+      )}
+    </Card>
+  );
+}
+
 export function AdminClinicalPage() {
   const showCatalogue = useLabCatalogueAccess();
   const { status, authGeneration } = useSession();
@@ -53,6 +86,7 @@ export function AdminClinicalPage() {
     <NativeAdminPage surface="ADM-03" testId="admin-clinical" unavailableTitle="clinicalMasters.listsTitle" showUnavailable={!showCatalogue}>
       {showCatalogue && <LabCatalogue />}
       {status === "authenticated" && <ClinicalDocumentMasters key={authGeneration} />}
+      {status === "authenticated" && <PrintLayoutSettings workspaceKey={authGeneration} />}
       <ClinicalMasterForms />
       <AdminMasterWriteForm masterType="procedure_template" />
       <AdminMasterWriteForm masterType="practitioner" />
