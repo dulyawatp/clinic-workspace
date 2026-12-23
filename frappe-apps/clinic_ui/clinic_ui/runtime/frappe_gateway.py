@@ -27,6 +27,7 @@ from dataclasses import dataclass
 from datetime import date as _date, datetime as _datetime
 from decimal import Decimal, InvalidOperation
 from clinic_ui.endpoints.linked_encounter import LinkedEncounterError
+from clinic_ui.runtime.payment_failure import NativePaymentUncertain
 from clinic_ui.runtime.production_read_gateway import (
     MEDICAL_CERTIFICATE_NOTE_TYPE,
     _projected_fields_readable,
@@ -11917,6 +11918,7 @@ class Gateway(OwnerAssignmentGatewayMixin):
     def create_native_payment_entry(self, prepared):
         """One ``Payment Entry`` Receive with the server-built allocation."""
 
+        stage = "insert"
         try:
             references = []
             for row in prepared["references"]:
@@ -11953,10 +11955,11 @@ class Gateway(OwnerAssignmentGatewayMixin):
                 document["bank_account"] = prepared["bank_account"]
             payment = self.frappe.get_doc(document)
             payment.insert()
+            stage = "submit"
             payment.submit()
             return self._text_value(payment.name)
-        except Exception:
-            raise patient_write.WriteUncertain() from None
+        except Exception as exc:
+            raise NativePaymentUncertain(stage, exc) from None
 
     def _finance_gl_rows(self, doctype, reference):
         rows = self.frappe.db.get_all(

@@ -36,6 +36,7 @@ from clinic_ui.endpoints import aliases, common, production_read
 from clinic_ui.endpoints.linked_encounter import LinkedEncounterError
 from clinic_ui.runtime import doctor_billing_handoff_source, sit_payment_slot, visit_settlement
 from clinic_ui.runtime.cashier_review_transaction import invoice_review_transaction
+from clinic_ui.runtime.payment_failure import log_uncertain
 
 HTTP_OK = 200
 HTTP_REFUSED = finance_contract.HTTP_REFUSED
@@ -1057,6 +1058,7 @@ def _receive_visit_payment(gateway, body, csrf_token):
         gateway.deny()
 
     dispatched = False
+    stage = "review"
     try:
         # Start with the invoice lock before any ordinary reads of settlement
         # facts. A second call through this lane must see the preceding write.
@@ -1080,8 +1082,10 @@ def _receive_visit_payment(gateway, body, csrf_token):
             if not detail["today"] or payload["reference_date"] > detail["today"]:
                 raise finance_contract.FinanceTargetNotEligible()
             # Resolve the reviewed destination on the locking/write connection.
+            stage = "destination"
             bank = resolve_destination(gateway, detail["company"], payload["destination"],
                                        payload["destination_revision"])
+            stage = "review"
             detail["mode"] = {"exists": True, "accepted": True, "account": bank.account}
         prepared = _prepare_payment(detail, payload)
         if bank is not None:
@@ -1092,19 +1096,26 @@ def _receive_visit_payment(gateway, body, csrf_token):
         ):
             raise finance_contract.FinanceTargetNotEligible()
         dispatched = True
+        stage = "insert"
         reference = gateway.create_native_payment_entry(prepared)
+        stage = "verification"
         visit_settlement.verify_payment(gateway, reference, prepared, identity, actor)
+        stage = "commit"
         gateway.commit()
     except Exception as exc:
-        _rollback_or_raise(gateway)
-        if dispatched:
-            return _respond_error(gateway, HTTP_CONFLICT, UNCERTAIN_CODE)
-        if gateway.is_native_permission_denial(exc):
+        try:
+            _rollback_or_raise(gateway)
+        except RollbackFailed as rollback_error:
+            log_uncertain(gateway, "rollback", rollback_error.__cause__)
             raise
-        if isinstance(exc, LinkedEncounterError):
-            return _respond_error(gateway, HTTP_FORBIDDEN, DENIED_CODE)
-        if isinstance(exc, finance_contract.FinanceTargetNotEligible):
-            return _respond_error(gateway, HTTP_UNPROCESSABLE, VALIDATION_CODE)
+        if not dispatched:
+            if gateway.is_native_permission_denial(exc):
+                raise
+            if isinstance(exc, LinkedEncounterError):
+                return _respond_error(gateway, HTTP_FORBIDDEN, DENIED_CODE)
+            if isinstance(exc, finance_contract.FinanceTargetNotEligible):
+                return _respond_error(gateway, HTTP_UNPROCESSABLE, VALIDATION_CODE)
+        log_uncertain(gateway, stage, exc)
         return _respond_error(gateway, HTTP_CONFLICT, UNCERTAIN_CODE)
 
     try:
@@ -1113,7 +1124,8 @@ def _receive_visit_payment(gateway, body, csrf_token):
             "status": RECEIVED_RESULT, "payment": reference, "invoice": payload["invoice"],
             "outstanding": 0,
         })
-    except Exception:
+    except Exception as exc:
+        log_uncertain(gateway, "post_commit_response", exc)
         return _respond_error(gateway, HTTP_CONFLICT, UNCERTAIN_CODE)
 
 

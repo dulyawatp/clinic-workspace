@@ -7,6 +7,7 @@ from unittest import mock
 from clinic_ui.core import finance_contract
 from clinic_ui.endpoints import finance_write, session
 from clinic_ui.runtime import doctor_billing_handoff_source
+from clinic_ui.runtime.frappe_gateway import Gateway
 
 from .fake_gateway import Denied
 from .test_endpoints_finance_write import CSRF, gateway, payment_body
@@ -28,6 +29,7 @@ class VisitSettlementTests(unittest.TestCase):
             get_doc=self.get_doc,
             has_permission=self.permitted,
             DoesNotExistError=KeyError,
+            logger=mock.Mock(),
         )
         self.view = self.g.current_session
         self.auth = self.patch(finance_write.production_read, "authorize_if_selected",
@@ -172,6 +174,125 @@ class VisitSettlementTests(unittest.TestCase):
     def receive(self, body=None):
         return finance_write.receive_payment(self.g, body or payment_body(), CSRF)
 
+    def assert_failure_event(self, stage, category):
+        logger = self.g.frappe.logger
+        self.assertEqual(logger.mock_calls, [
+            mock.call("clinic_ui_payment", with_more_info=False, allow_site=False),
+            mock.call().error("stage=%s category=%s", stage, category),
+        ])
+
+    def assert_uncertain(self, body=None):
+        self.assertEqual(self.receive(body), {"code": "WRITE_UNCERTAIN"})
+        self.assertEqual(self.g.write_responses, [(409, {"code": "WRITE_UNCERTAIN"})])
+
+    def fail_at(self, stage, error):
+        def fail(*_args):
+            self.trace.append(stage)
+            raise error
+
+        return fail
+
+    def use_native_payment_gateway(self, *, insert_error=None, submit_error=None):
+        def get_doc(dt, *args, **kwargs):
+            if not isinstance(dt, dict):
+                return self.get_doc(dt, *args, **kwargs)
+            return SimpleNamespace(
+                name="PAY-1",
+                insert=self.fail_at("insert", insert_error) if insert_error
+                else lambda: self.trace.append("insert"),
+                submit=self.fail_at("submit", submit_error) if submit_error
+                else lambda: self.post({key: value for key, value in dt.items() if key != "doctype"}),
+            )
+
+        self.g.frappe.get_doc = get_doc
+        self.g.create_native_payment_entry = Gateway(self.g.frappe).create_native_payment_entry
+
+    def test_uncertain_review_logs_unknown_without_formatting_hostile_exception(self):
+        format_error = mock.Mock(side_effect=AssertionError("exception formatted"))
+        error_type = type("SyntheticPatientIdentifier", (TimeoutError,), {
+            "__str__": format_error, "__repr__": format_error,
+        })
+        self.g.reset_native_read_snapshot = self.fail_at("reset", error_type("synthetic private data"))
+        self.assert_uncertain()
+        self.assertEqual(self.trace, ["reset", "rollback"])
+        self.assert_failure_event("review", "unknown")
+        format_error.assert_not_called()
+
+    def test_uncertain_wire_destination_logs_destination(self):
+        self.wire_resolver(ConnectionError("synthetic private reference"))
+        self.assert_uncertain(self.wire_body())
+        self.assertEqual(self.trace, ["reset", ("invoice", True), "resolve", "rollback"])
+        self.assert_failure_event("destination", "connection")
+
+    def test_failed_native_insert_logs_insert_and_never_submits(self):
+        self.use_native_payment_gateway(insert_error=TimeoutError("synthetic private account"))
+        self.assert_uncertain()
+        self.assertEqual(self.trace, ["reset", ("invoice", True), "insert", "rollback"])
+        self.assert_failure_event("insert", "timeout")
+
+    def test_failed_native_submit_logs_submit_and_never_verifies(self):
+        fake_timeout = type("TimeoutError", (Exception,), {})
+        self.use_native_payment_gateway(submit_error=fake_timeout("synthetic private amount"))
+        self.assert_uncertain()
+        self.assertEqual(self.trace, ["reset", ("invoice", True), "insert", "submit", "rollback"])
+        self.assert_failure_event("submit", "unknown")
+
+    def test_failed_readback_logs_verification_and_never_commits(self):
+        self.use_native_payment_gateway()
+        self.allocation_after = 19
+        self.assert_uncertain()
+        self.assertEqual(self.trace, [
+            "reset", ("invoice", True), "insert", "post", ("payment", True), "rollback",
+        ])
+        self.assert_failure_event("verification", "write_uncertain")
+
+    def test_failed_commit_logs_commit_after_verification(self):
+        self.use_native_payment_gateway()
+        self.g.commit = self.fail_at("commit", TimeoutError("synthetic private payment"))
+        self.assert_uncertain()
+        self.assertEqual(self.trace, [
+            "reset", ("invoice", True), "insert", "post", ("payment", True), ("invoice", True),
+            "commit", "rollback",
+        ])
+        self.assert_failure_event("commit", "timeout")
+
+    def test_failed_post_commit_response_logs_without_rollback(self):
+        respond = self.g.respond_write
+
+        def fail_success(status, payload):
+            if status == 200:
+                self.trace.append("respond")
+                raise RuntimeError("synthetic private invoice")
+            return respond(status, payload)
+
+        self.g.respond_write = fail_success
+        self.assert_uncertain()
+        self.assertEqual(self.trace, [
+            "reset", ("invoice", True), "post", ("payment", True), ("invoice", True), "commit", "respond",
+        ])
+        self.assert_failure_event("post_commit_response", "unknown")
+
+    def test_broken_logger_does_not_replace_uncertain_response_or_retry(self):
+        self.use_native_payment_gateway(insert_error=TimeoutError("synthetic private payment"))
+        self.g.frappe.logger.side_effect = RuntimeError("logger unavailable")
+        self.assert_uncertain()
+        self.assertEqual(self.trace, ["reset", ("invoice", True), "insert", "rollback"])
+        self.g.frappe.logger.assert_called_once_with(
+            "clinic_ui_payment", with_more_info=False, allow_site=False,
+        )
+
+    def test_failed_rollback_escapes_even_when_logging_fails(self):
+        self.use_native_payment_gateway(insert_error=TimeoutError("synthetic private payment"))
+        rollback_error = ConnectionError("synthetic private rollback detail")
+        self.g.rollback = self.fail_at("rollback", rollback_error)
+        self.g.frappe.logger.return_value.error.side_effect = RuntimeError("logger unavailable")
+        with self.assertRaises(finance_write.RollbackFailed) as caught:
+            self.receive()
+        self.assertIs(caught.exception.__cause__, rollback_error)
+        self.assertEqual(self.g.write_responses, [])
+        self.assertEqual(self.trace, ["reset", ("invoice", True), "insert", "rollback"])
+        self.assert_failure_event("rollback", "connection")
+
     def test_collects_full_cash_visit_without_gl_or_ple_read(self):
         self.assertEqual(self.receive(), {
             "status": "received", "payment": "PAY-1", "invoice": "SINV-1", "outstanding": 0,
@@ -180,6 +301,7 @@ class VisitSettlementTests(unittest.TestCase):
             "reset", ("invoice", True), "post", ("payment", True), ("invoice", True), "commit",
         ])
         self.assertEqual(self.prepared["paid_to"], "Cash THB")
+        self.g.frappe.logger.assert_not_called()
 
     def test_card_requires_reference_and_uses_bank_account(self):
         body = payment_body(mode_of_payment="Credit Card")
@@ -238,12 +360,14 @@ class VisitSettlementTests(unittest.TestCase):
         self.wire_resolver(finance_contract.FinanceTargetNotEligible())
         self.assertEqual(self.receive(self.wire_body()), {"code": "VALIDATION"})
         self.assertEqual(self.trace, ["reset", ("invoice", True), "resolve", "rollback"])
+        self.g.frappe.logger.assert_not_called()
 
     def test_wire_destination_permission_denial_never_posts(self):
         self.wire_resolver(Denied())
         with self.assertRaises(Denied):
             self.receive(self.wire_body())
         self.assertEqual(self.trace, ["reset", ("invoice", True), "resolve", "rollback"])
+        self.g.frappe.logger.assert_not_called()
 
     def test_wire_readback_mismatch_rolls_back_as_uncertain(self):
         self.wire_resolver()
@@ -315,6 +439,7 @@ class VisitSettlementTests(unittest.TestCase):
         self.assertEqual(self.receive(body), {"code": "WRITE_UNCERTAIN"})
         established.assert_called_once_with(self.g, body, CSRF)
         ordinary.assert_not_called()
+        self.g.frappe.logger.assert_not_called()
 
     def test_authority_and_epoch_rechecked_before_dispatch(self):
         self.auth.side_effect = [(None, self.view, "CAS", ("Cashier",)), Denied()]
