@@ -26,10 +26,40 @@ const PAYMENT = {
   allocations: [{ invoice: "SINV-1", amount: 20 }],
 };
 
+const TRANSFER = {
+  ...PAYMENT, mode_of_payment: "Wire Transfer" as const, destination: "BANK-2",
+  destination_revision: "revision-2", reference_no: " TX-123 ", reference_date: "2026-12-22",
+};
+
 describe("native payment writes", () => {
   beforeEach(() => {
     localStorage.clear();
     vi.restoreAllMocks();
+  });
+
+  it("posts only the transfer fields accepted by visit settlement", async () => {
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(received());
+    const input = { ...TRANSFER, posting_date: "1990-01-01", paid_to: "LEDGER-1", bank_account: "BANK-other" };
+    await receivePayment(input, { expectFullSettlement: true });
+    expect(JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body))).toEqual({ ...TRANSFER, reference_no: "TX-123" });
+  });
+
+  it.each([
+    { reference_no: " " }, { reference_no: "x".repeat(141) },
+    { destination: "" }, { destination_revision: "" }, { reference_date: "2026-02-29" },
+  ])("does not dispatch an invalid transfer (%j)", async (overrides) => {
+    const fetchMock = vi.spyOn(globalThis, "fetch");
+    await expect(receivePayment({ ...TRANSFER, ...overrides })).rejects.toMatchObject({ code: "validation" });
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("does not include transfer data in a cash or card payment", async () => {
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(received()).mockResolvedValueOnce(received());
+    await receivePayment({ ...TRANSFER, ...PAYMENT });
+    await receivePayment({ ...TRANSFER, mode_of_payment: "Credit Card" });
+    expect(fetchMock.mock.calls.map(([, init]) => JSON.parse(String(init?.body)))).toEqual([
+      PAYMENT, { ...PAYMENT, mode_of_payment: "Credit Card", reference_no: "TX-123" },
+    ]);
   });
 
   it("confirms independent payments with one request each and no acknowledgement", async () => {

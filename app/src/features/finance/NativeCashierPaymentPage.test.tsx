@@ -20,6 +20,7 @@ const { list } = vi.hoisted(() => ({ list: vi.fn() }));
 const SALES_INVOICE = "/api/resource/Sales%20Invoice";
 const SEARCH_INVOICE = "/api/method/clinic_ui.api.payable_invoice.search";
 const RECEIVE = "/api/method/clinic_ui.api.finance_write.receive_payment";
+const TRANSFER_OPTIONS = "/api/method/clinic_ui.api.payment_settings.transfer_options";
 const ACK = "/api/method/clinic_ui.api.finance_write.ack";
 const PAYMENT_LOCK = "clinic.finance-write.pending.payment_receive";
 const PAYMENT_ID = "PE-TEST-1";
@@ -135,6 +136,180 @@ function setupReceiptFlow() {
     http.post(RECEIVE, received),
   );
 }
+
+const transferChoice = { name: "BANK-2", label: "Clinic receiving bank", revision: "bank-revision-2" };
+const transferReceipt = { bank_account: "BANK-2", reference_no: "TX-123", reference_date: "2026-12-22" };
+const method = () => review().getByRole("combobox", { name: "Payment method" });
+const bank = () => review().getByRole("combobox", { name: "Receiving bank account" });
+const transferDate = () => review().getByLabelText("Transfer date");
+const transferReference = () => review().getByRole("textbox", { name: "Transfer reference" });
+const transferConfirm = () => review().getByRole("button", { name: "Confirm bank transfer" });
+const choices = (destinations = [transferChoice]) => HttpResponse.json({
+  message: { today: "2026-12-23", destinations },
+});
+
+async function selectTransfer() {
+  open();
+  const user = userEvent.setup();
+  await user.click(await selectInvoice(thb.id));
+  await user.selectOptions(method(), "transfer");
+  return user;
+}
+
+async function fillTransfer(user: ReturnType<typeof userEvent.setup>) {
+  await user.selectOptions(bank(), "BANK-2");
+  fireEvent.change(transferDate(), { target: { value: "2026-12-22" } });
+  await user.type(transferReference(), "  TX-123  ");
+}
+
+it("requires an explicit bank, a nonblank reference and a date no later than site today", async () => {
+  setupReceiptFlow();
+  let lookup: unknown;
+  const posts: unknown[] = [];
+  server.use(
+    http.post(TRANSFER_OPTIONS, async ({ request }) => {
+      lookup = await request.json();
+      return choices();
+    }),
+    http.post(RECEIVE, async ({ request }) => { posts.push(await request.json()); return received(); }),
+    http.get(PAYMENT_ENTRY, () => receipt("Wire Transfer", transferReceipt)),
+  );
+  const user = await selectTransfer();
+  await review().findByRole("option", { name: transferChoice.label });
+  expect(lookup).toEqual({ invoice: thb.id });
+  expect(bank()).toHaveValue("");
+  await user.type(transferReference(), "  ");
+  fireEvent.change(transferDate(), { target: { value: "2026-12-24" } });
+  await user.selectOptions(bank(), "BANK-2");
+  expect(transferConfirm()).toBeDisabled();
+  fireEvent.change(transferDate(), { target: { value: "2026-12-22" } });
+  expect(transferConfirm()).toBeDisabled();
+  await user.type(transferReference(), "TX-123  ");
+  fireEvent.change(transferDate(), { target: { value: "2026-12-24" } });
+  expect(transferConfirm()).toBeDisabled();
+  fireEvent.change(transferDate(), { target: { value: "" } });
+  expect(transferConfirm()).toBeDisabled();
+  fireEvent.change(transferDate(), { target: { value: "2026-12-22" } });
+  expect(transferConfirm()).toBeEnabled();
+  await user.click(transferConfirm());
+  await screen.findByRole("link", { name: RECEIPT_NAME });
+  expect(posts).toEqual([{
+    operation_key: expect.any(String), invoice: thb.id, amount: thb.outstanding,
+    allocations: [{ invoice: thb.id, amount: thb.outstanding }],
+    mode_of_payment: "Wire Transfer", destination: "BANK-2", destination_revision: "bank-revision-2",
+    reference_no: "TX-123", reference_date: "2026-12-22",
+  }]);
+  expect(screen.getByRole("region", { name: "Payment images (optional)" })).toBeInTheDocument();
+});
+
+it("clears transfer inputs when the payment mode or selected invoice changes", async () => {
+  setupReceiptFlow();
+  server.use(http.post(TRANSFER_OPTIONS, () => choices()));
+  const user = await selectTransfer();
+  await review().findByRole("option", { name: transferChoice.label });
+  await fillTransfer(user);
+  await user.selectOptions(method(), "card");
+  expect(review().getByRole("textbox", { name: "Card terminal reference" })).toHaveValue("");
+  await user.selectOptions(method(), "transfer");
+  await review().findByRole("option", { name: transferChoice.label });
+  expect(bank()).toHaveValue("");
+  expect(transferDate()).toHaveValue("");
+  expect(transferReference()).toHaveValue("");
+  await fillTransfer(user);
+  await user.click(await selectInvoice(anotherThb.id));
+  await user.selectOptions(method(), "transfer");
+  await review().findByRole("option", { name: transferChoice.label });
+  expect(bank()).toHaveValue("");
+  expect(transferDate()).toHaveValue("");
+  expect(transferReference()).toHaveValue("");
+});
+
+it("ignores transfer options arriving after the invoice changes", async () => {
+  setupReceiptFlow();
+  let resolveOld!: () => void;
+  let started!: () => void;
+  const pending = new Promise<void>((resolve) => { resolveOld = resolve; });
+  const requestStarted = new Promise<void>((resolve) => { started = resolve; });
+  server.use(http.post(TRANSFER_OPTIONS, async ({ request }) => {
+    const { invoice } = await request.json() as { invoice: string };
+    if (invoice === thb.id) {
+      started();
+      await pending;
+      return choices();
+    }
+    return choices([{ name: "BANK-3", label: "Other receiving bank", revision: "bank-revision-3" }]);
+  }));
+  const user = await selectTransfer();
+  await requestStarted;
+  await user.click(await selectInvoice(anotherThb.id));
+  await user.selectOptions(method(), "transfer");
+  await review().findByRole("option", { name: "Other receiving bank" });
+  await act(async () => { resolveOld(); });
+  expect(review().queryByRole("option", { name: transferChoice.label })).toBeNull();
+  expect(bank()).toHaveValue("");
+});
+
+it.each([200, 403])("does not substitute cash when transfer is unavailable (%s)", async (status) => {
+  setupReceiptFlow();
+  const posts: unknown[] = [];
+  server.use(
+    http.post(TRANSFER_OPTIONS, () => status === 200 ? choices([]) : new HttpResponse(null, { status })),
+    http.post(RECEIVE, async ({ request }) => { posts.push(await request.json()); return received(); }),
+  );
+  const user = await selectTransfer();
+  await review().findByText(/Bank transfer is unavailable/);
+  expect(method()).toHaveValue("transfer");
+  expect(transferConfirm()).toBeDisabled();
+  expect(posts).toEqual([]);
+  await user.selectOptions(method(), "card");
+  await user.type(review().getByRole("textbox", { name: "Card terminal reference" }), "CARD-1");
+  expect(confirm()).toBeEnabled();
+  await user.selectOptions(method(), "cash");
+  await user.click(confirm());
+  await waitFor(() => expect(posts).toEqual([expect.objectContaining({ mode_of_payment: "Cash" })]));
+});
+
+it.each(["receipt", "evidence"])("does not collect again after %s failure", async (failure) => {
+  setupReceiptFlow();
+  let posts = 0;
+  let release!: () => void;
+  const pending = new Promise<void>((resolve) => { release = resolve; });
+  server.use(
+    http.post(TRANSFER_OPTIONS, () => choices()),
+    http.post(RECEIVE, async () => { posts++; await pending; return received(); }),
+    http.get(PAYMENT_ENTRY, () => receipt("Wire Transfer", {
+      ...transferReceipt, ...(failure === "receipt" ? { bank_account: "OTHER" } : {}),
+    })),
+  );
+  const user = await selectTransfer();
+  await review().findByRole("option", { name: transferChoice.label });
+  await fillTransfer(user);
+  const button = transferConfirm();
+  const form = button.closest("form")!;
+  act(() => { fireEvent.submit(form); fireEvent.submit(form); });
+  await waitFor(() => expect(posts).toBe(1));
+  expect(button).toBeDisabled();
+  release();
+  if (failure === "receipt") {
+    await review().findByText("Receipt unavailable.");
+    expect(screen.queryByRole("link", { name: RECEIPT_NAME })).toBeNull();
+    expect(screen.queryByRole("region", { name: "Payment images (optional)" })).toBeNull();
+  } else {
+    const fetchNative = globalThis.fetch;
+    vi.spyOn(globalThis, "fetch").mockImplementation((request, init) =>
+      request === "/api/method/clinic_ui.api.payment_evidence.attach"
+        ? Promise.resolve(new Response(null, { status: 500 }))
+        : fetchNative(request, init));
+    await screen.findByRole("link", { name: RECEIPT_NAME });
+    await user.upload(screen.getByLabelText("Choose transfer slip"), new File(["data"], "slip.png", { type: "image/png" }));
+    await user.click(screen.getByRole("button", { name: "Attach transfer slip" }));
+    await screen.findByText(/could not confirm/i);
+    expect(screen.getByRole("link", { name: RECEIPT_NAME })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Choose payment photo" })).toBeEnabled();
+  }
+  fireEvent.submit(form);
+  expect(posts).toBe(1);
+});
 
 it.each([
   { pharmacy: true, result: "verified" },

@@ -7,9 +7,12 @@ import { Card, DataTable, PageHeader } from "../../design/components";
 import { useLocale } from "../../i18n/LocaleProvider";
 import {
   financeWriteLocked,
+  getTransferOptions,
+  isTransferDate,
   NativeFinanceWriteError,
   receivePayment,
   subscribeFinanceWriteLock,
+  type TransferOptions,
 } from "../../transport/native/finance-write";
 import {
   getNativePayableInvoice,
@@ -19,7 +22,7 @@ import {
   PAYABLE_INVOICE_PAGE_SIZE,
   PayableInvoiceReadError,
 } from "../../transport/native/payable-invoice";
-import { getNativePaymentReceipt } from "../../transport/native/payment-receipt";
+import { getNativePaymentReceipt, type ReceiptSettlement } from "../../transport/native/payment-receipt";
 import { ScopedPaymentReceipt } from "./ScopedPaymentReceipt";
 import { getNativePostedInvoiceDetail } from "../../transport/native/posted-invoice";
 import { FilterField } from "../operations/ops-ui";
@@ -30,10 +33,9 @@ import { postedInvoicePaymentIntent, readPostedInvoicePayment } from "./posted-i
 const DEFAULT_CURRENCY = "THB";
 const MAX_BALANCE_FRACTION_DIGITS = 20;
 type InvoiceRequest = { currency: string; search: string; offset: number };
-type PaymentMode = "cash" | "card";
+type PaymentMode = "cash" | "card" | "transfer";
 type Receipt = { kind: "loading" | "unavailable" } | {
-  kind: "ready"; href: string;
-  settlement: { invoice: string; amount: number; currency: string; mode: "Cash" | "Credit Card" };
+  kind: "ready"; href: string; settlement: ReceiptSettlement;
 };
 type Confirmation = { kind: "idle" | "checking" | "posting" | "uncertain" } |
   { kind: "confirmed"; payment: string; receipt: Receipt };
@@ -358,24 +360,55 @@ function PaymentReview({
   const { session, switchWorkspace } = useSession();
   const [mode, setMode] = useState(initialMode);
   const [reference, setReference] = useState("");
+  const [destination, setDestination] = useState("");
+  const [transferDate, setTransferDate] = useState("");
+  const [transferOptions, setTransferOptions] = useState<TransferOptions | "unavailable" | null>(null);
   const [confirmation, setConfirmation] = useState<Confirmation>({ kind: "idle" });
   const attempt = useRef<AbortController | null>(null);
   const unavailableId = useId();
   const referenceHintId = useId();
+  const transferHintId = useId();
   const locked = useSyncExternalStore(subscribeFinanceWriteLock, isPaymentLocked);
   const busy = confirmation.kind === "checking" || confirmation.kind === "posting";
   const uncertain = confirmation.kind === "uncertain" || (locked && !busy && confirmation.kind !== "confirmed");
   const invalidBalance = invoice && (!Number.isFinite(invoice.outstanding) ||
     invoice.outstanding <= 0 || Number(invoice.outstanding.toFixed(MAX_BALANCE_FRACTION_DIGITS)) !== invoice.outstanding);
   const stopped = canSettle && (busy || stale || uncertain || confirmation.kind === "confirmed");
-  const disabled = !canSettle || !invoice || invalidBalance || stopped || (mode === "card" && !reference.trim());
+  const transferChoices = transferOptions && transferOptions !== "unavailable" ? transferOptions : null;
+  const selectedBank = transferChoices?.destinations.find((choice) => choice.name === destination);
+  const trimmedReference = reference.trim();
+  const transfer = mode === "transfer" && selectedBank && transferChoices && trimmedReference &&
+    trimmedReference.length <= 140 && isTransferDate(transferDate) && transferDate <= transferChoices.today
+    ? {
+        destination: selectedBank.name, destination_revision: selectedBank.revision,
+        reference_no: trimmedReference, reference_date: transferDate,
+      }
+    : null;
+  const disabled = !canSettle || !invoice || invalidBalance || stopped ||
+    (mode === "card" && !trimmedReference) || (mode === "transfer" && !transfer);
+  const optionsInvoice = canSettle && mode === "transfer" ? invoice?.id : undefined;
+
+  useEffect(() => {
+    if (!optionsInvoice) return;
+    const controller = new AbortController();
+    void getTransferOptions(optionsInvoice, controller.signal).then(
+      (options) => {
+        if (!controller.signal.aborted) setTransferOptions(options);
+      },
+      () => {
+        if (!controller.signal.aborted) setTransferOptions("unavailable");
+      },
+    );
+    return () => controller.abort();
+  }, [optionsInvoice]);
 
   // Invalidate the review synchronously when the selected invoice or auth
   // view unmounts. A dispatched write continues under its captured auth context.
   useLayoutEffect(() => () => attempt.current?.abort(), []);
 
   async function confirm() {
-    if (disabled || !invoice || attempt.current || isPaymentLocked()) return;
+    if (disabled || !invoice || attempt.current || isPaymentLocked() ||
+      (mode === "transfer" && !transfer)) return;
     const controller = new AbortController();
     attempt.current = controller;
     const { signal } = controller;
@@ -391,7 +424,9 @@ function PaymentReview({
       return;
     }
 
-    const paymentMode = mode === "card" ? "Credit Card" : "Cash";
+    const paymentFields = transfer ? { mode_of_payment: "Wire Transfer", ...transfer } as const
+      : mode === "card" ? { mode_of_payment: "Credit Card", reference_no: trimmedReference } as const
+      : { mode_of_payment: "Cash" } as const;
     let payment: string;
     setConfirmation({ kind: "posting" });
     try {
@@ -400,8 +435,7 @@ function PaymentReview({
         invoice: current.id,
         amount: current.outstanding,
         allocations: [{ invoice: current.id, amount: current.outstanding }],
-        mode_of_payment: paymentMode,
-        ...(mode === "card" ? { reference_no: reference.trim() } : {}),
+        ...paymentFields,
       }, { expectFullSettlement: true });
       payment = result.payment;
     } catch (error) {
@@ -417,12 +451,15 @@ function PaymentReview({
 
     if (signal.aborted) return;
     setConfirmation({ kind: "confirmed", payment, receipt: { kind: "loading" } });
-    const settlement = {
+    const settlement: ReceiptSettlement = {
       invoice: current.id,
       amount: current.outstanding,
       currency: current.currency,
-      mode: paymentMode,
-    } as const;
+      ...(paymentFields.mode_of_payment === "Wire Transfer" ? {
+        mode: paymentFields.mode_of_payment, destination: paymentFields.destination,
+        reference_no: paymentFields.reference_no, reference_date: paymentFields.reference_date,
+      } : { mode: paymentFields.mode_of_payment }),
+    };
     const href = await getNativePaymentReceipt({
       ...settlement, payment, customer: current.customer, company: current.company,
     }, signal).catch(() => null);
@@ -468,12 +505,18 @@ function PaymentReview({
                   value={mode}
                   disabled={stopped}
                   onChange={(event) => {
+                    const next = event.target.value;
+                    if (next !== "cash" && next !== "card" && next !== "transfer") return;
                     setReference("");
-                    setMode(event.target.value === "card" ? "card" : "cash");
+                    setDestination("");
+                    setTransferDate("");
+                    setTransferOptions(null);
+                    setMode(next);
                   }}
                 >
                   <option value="cash">{t("financeWrite.modeCash")}</option>
                   <option value="card">{t("financeWrite.modeCard")}</option>
+                  {canSettle && <option value="transfer">{t("nativePayment.transferMode")}</option>}
                 </select>
               </FilterField>
               {mode === "card" && (
@@ -493,6 +536,58 @@ function PaymentReview({
                 </div>
               )}
             </div>
+            {mode === "transfer" && (
+              <>
+                <p className="pc-note" id={transferHintId}>{t("nativePayment.transferVerify")}</p>
+                {transferOptions === "unavailable" || transferChoices?.destinations.length === 0 ? (
+                  <p className="pc-note" role="status">{t("nativePayment.transferUnavailable")}</p>
+                ) : !transferChoices ? (
+                  <p className="pc-note" role="status">{t("nativePayment.transferLoading")}</p>
+                ) : (
+                  <div className="ops-form__grid" style={{ alignItems: "start" }} role="group" aria-label={t("nativePayment.transferMode")}>
+                    <div>
+                      <FilterField label={t("nativePayment.transferDestination")}>
+                        <select
+                          required
+                          disabled={stopped}
+                          aria-describedby={transferHintId}
+                          value={destination}
+                          onChange={(event) => setDestination(event.target.value)}
+                        >
+                          <option value="" disabled>{t("nativePayment.transferChooseBank")}</option>
+                          {transferChoices.destinations.map((account) => (
+                            <option key={account.name} value={account.name}>{account.label}</option>
+                          ))}
+                        </select>
+                      </FilterField>
+                      {selectedBank && <p className="pc-field__hint" style={{ overflowWrap: "anywhere" }}>
+                        {selectedBank.label}
+                      </p>}
+                    </div>
+                    <FilterField label={t("nativePayment.transferDate")}>
+                      <input
+                        type="date"
+                        required
+                        disabled={stopped}
+                        max={transferChoices.today}
+                        value={transferDate}
+                        onChange={(event) => setTransferDate(event.target.value)}
+                      />
+                    </FilterField>
+                    <FilterField label={t("nativePayment.transferReference")}>
+                      <input
+                        required
+                        autoComplete="off"
+                        maxLength={140}
+                        disabled={stopped}
+                        value={reference}
+                        onChange={(event) => setReference(event.target.value)}
+                      />
+                    </FilterField>
+                  </div>
+                )}
+              </>
+            )}
           </>
         ) : <p className="pc-note">{t("nativePayment.choose")}</p>}
         <div className="ops-form__actions">
@@ -502,14 +597,16 @@ function PaymentReview({
             disabled={disabled}
             aria-describedby={!canSettle ? unavailableId : undefined}
           >
-            {t("nativePayment.confirm")}
+            {t(mode === "transfer" ? "nativePayment.transferConfirm" : "nativePayment.confirm")}
           </button>
           {!canSettle && (
             <p className="pc-field__hint" id={unavailableId}>{t("nativePayment.confirmUnavailable")}</p>
           )}
           {canSettle && (stale || invalidBalance) && !uncertain && (
             <>
-              <p className="pc-error" role="alert">{t("nativePayment.refreshReview")}</p>
+              <p className="pc-error" role="alert">
+                {t(mode === "transfer" ? "nativePayment.transferRefresh" : "nativePayment.refreshReview")}
+              </p>
               <button type="button" className="pc-button pc-button--secondary" onClick={refresh}>
                 {t("nativePayment.refreshInvoices")}
               </button>

@@ -32,13 +32,26 @@ export interface PaymentAllocationInput {
   amount: number;
 }
 
-export interface ReceivePaymentInput {
+export interface TransferPaymentDetails {
+  destination: string;
+  destination_revision: string;
+  reference_no: string;
+  reference_date: string;
+}
+
+export type ReceivePaymentInput = {
   operation_key: string;
   invoice: string;
-  mode_of_payment: "Cash" | "Credit Card";
   amount: number;
   allocations: PaymentAllocationInput[];
-  reference_no?: string;
+} & (
+  { mode_of_payment: "Cash" | "Credit Card"; reference_no?: string } |
+  ({ mode_of_payment: "Wire Transfer" } & TransferPaymentDetails)
+);
+
+export interface TransferOptions {
+  today: string;
+  destinations: { name: string; label: string; revision: string }[];
 }
 
 export interface FinancePaymentResult {
@@ -78,6 +91,40 @@ function hasExactKeys(
 
 function isText(value: unknown): value is string {
   return typeof value === "string" && value.trim() !== "";
+}
+
+export function isTransferDate(value: unknown): value is string {
+  if (typeof value !== "string" || !/^(?!0000)\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const date = new Date(`${value}T00:00:00Z`);
+  return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === value;
+}
+
+/** Invoice-scoped read; never acquire a payment write lock for option discovery. */
+export async function getTransferOptions(invoice: string, signal: AbortSignal): Promise<TransferOptions> {
+  const token = nativeCsrfToken();
+  if (!token) throw new NativeFinanceWriteError("unavailable");
+  const response = await frappeRequest("clinic_ui.api.payment_settings.transfer_options", {
+    method: "POST",
+    headers: { "content-type": "application/json", [FRAPPE_CSRF_HEADER]: token },
+    body: JSON.stringify({ invoice }),
+    signal,
+  });
+  const body: unknown = response.ok ? await response.json() : null;
+  if (!isRecord(body) || !isRecord(body.message) ||
+    !isTransferDate(body.message.today) || !Array.isArray(body.message.destinations)) {
+    throw new NativeFinanceWriteError("unavailable");
+  }
+  const destinations: TransferOptions["destinations"] = [];
+  const names = new Set<string>();
+  for (const choice of body.message.destinations as unknown[]) {
+    if (!isRecord(choice) || !isText(choice.name) || !isText(choice.label) ||
+      !isText(choice.revision) || names.has(choice.name)) {
+      throw new NativeFinanceWriteError("unavailable");
+    }
+    names.add(choice.name);
+    destinations.push({ name: choice.name, label: choice.label, revision: choice.revision });
+  }
+  return { today: body.message.today, destinations };
 }
 
 /** The browser lock is the only persisted write state: no data is stored. */
@@ -242,6 +289,22 @@ export async function receivePayment(
   input: ReceivePaymentInput,
   options?: { expectFullSettlement?: boolean },
 ): Promise<FinancePaymentResult> {
+  const reference = input.reference_no?.trim();
+  let modeFields: Partial<TransferPaymentDetails> = {};
+  if (input.mode_of_payment === "Wire Transfer") {
+    if (!isText(input.destination) || !isText(input.destination_revision) ||
+      !reference || reference.length > 140 || !isTransferDate(input.reference_date)) {
+      throw new NativeFinanceWriteError("validation");
+    }
+    modeFields = {
+      destination: input.destination,
+      destination_revision: input.destination_revision,
+      reference_no: reference,
+      reference_date: input.reference_date,
+    };
+  } else if (input.mode_of_payment === "Credit Card" && reference) {
+    modeFields = { reference_no: reference };
+  }
   return submit("payment_receive", {
     operation_key: input.operation_key,
     invoice: input.invoice,
@@ -251,8 +314,6 @@ export async function receivePayment(
       invoice: row.invoice,
       amount: row.amount,
     })),
-    ...(input.reference_no?.trim()
-      ? { reference_no: input.reference_no.trim() }
-      : {}),
-  }, options?.expectFullSettlement ? input.invoice : undefined);
+    ...modeFields,
+  }, options?.expectFullSettlement || input.mode_of_payment === "Wire Transfer" ? input.invoice : undefined);
 }

@@ -1,20 +1,26 @@
 import { z } from "zod";
 
-type Settlement = {
-  payment: string;
+export type ReceiptSettlement = {
   invoice: string;
-  customer: string;
-  company: string;
   amount: number;
   currency: string;
-  mode: "Cash" | "Credit Card";
+} & (
+  { mode: "Cash" | "Credit Card" } |
+  { mode: "Wire Transfer"; destination: string; reference_no: string; reference_date: string }
+);
+
+type Settlement = ReceiptSettlement & {
+  payment: string;
+  customer: string;
+  company: string;
 };
 
 /** Return a native print link only for the submitted entry that matches the settlement. */
 export async function getNativePaymentReceipt(
-  { payment, invoice, customer, company, amount, currency, mode }: Settlement,
+  settlement: Settlement,
   signal: AbortSignal,
 ): Promise<string | null> {
+  const { payment, invoice, customer, company, amount, currency, mode } = settlement;
   if (!payment || payment.length > 256 || payment !== payment.trim() ||
     payment === "." || payment === ".." || /[/\\%\u0000-\u001f\u007f]/.test(payment)) return null;
 
@@ -31,6 +37,11 @@ export async function getNativePaymentReceipt(
       party: z.literal(customer),
       company: z.literal(company),
       mode_of_payment: z.literal(mode),
+      ...(settlement.mode === "Wire Transfer" ? {
+        bank_account: z.literal(settlement.destination),
+        reference_no: z.literal(settlement.reference_no),
+        reference_date: z.literal(settlement.reference_date),
+      } : {}),
       paid_from_account_currency: z.literal(currency),
       paid_to_account_currency: z.literal(currency),
       paid_amount: z.literal(amount),
