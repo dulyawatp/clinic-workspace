@@ -6,7 +6,7 @@ type FieldFormat = {
 
 export type PrintField = FieldFormat & { label: string } & (
   | { fieldtype: "Static Text"; fieldname: string; custom: 1; text: string }
-  | ({ fieldtype: "Link"; show_label?: 0 | 1; custom?: 0 } & (
+  | ({ fieldtype: "Link"; show_label?: 1; custom?: 0 } & (
     | { fieldname: "patient"; options: "Patient" }
     | { fieldname: "practitioner"; options: "Healthcare Practitioner" }
   ))
@@ -24,6 +24,22 @@ function unsupported(): never {
   throw new Error("Unsupported native print layout");
 }
 
+function requireUniqueKeys(raw: string): void {
+  // JSON.parse already checked syntax. Scan whole strings and braces so quoted
+  // punctuation never changes object scope, and decode keys to catch aliases.
+  const objects: Set<string>[] = [];
+  for (const [token, quoted, colon] of raw.matchAll(/("(?:[^"\\]|\\.)*")(\s*:)?|[{}]/gu)) {
+    if (token === "{") objects.push(new Set());
+    else if (token === "}") objects.pop();
+    else if (quoted && colon) {
+      const key = JSON.parse(quoted) as string;
+      const keys = objects.at(-1);
+      if (!keys || keys.has(key)) unsupported();
+      keys.add(key);
+    }
+  }
+}
+
 function object(value: unknown, keys: readonly string[]): Record<string, unknown> {
   if (value === null || typeof value !== "object" || Array.isArray(value) ||
       Object.keys(value).some((key) => !keys.includes(key))) {
@@ -33,9 +49,9 @@ function object(value: unknown, keys: readonly string[]): Record<string, unknown
 }
 
 function plainText(value: unknown): boolean {
-  // Disallow markup, template directives and non-printing control characters.
+  // Unicode regex matches lone surrogates, but not supplementary code points.
   return typeof value === "string" &&
-    !/[<>]|\{[{%#]|[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/u.test(value);
+    !/[<>]|\{[{%#]|[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f\ud800-\udfff]/u.test(value);
 }
 
 function flag(value: unknown): boolean {
@@ -49,7 +65,7 @@ function validateField(value: unknown): void {
       ("align" in field && field.align !== "left" && field.align !== "center" && field.align !== "right") ||
       ("bold" in field && !flag(field.bold)) ||
       ("font_size" in field && (typeof field.font_size !== "number" ||
-        !Number.isSafeInteger(field.font_size) || field.font_size < 1))) {
+        !Number.isInteger(field.font_size) || field.font_size < 1 || field.font_size > 144))) {
     unsupported();
   }
   if (field.fieldtype === "Static Text") {
@@ -62,7 +78,7 @@ function validateField(value: unknown): void {
   }
   if (field.fieldtype !== "Link" || "text" in field ||
       ("custom" in field && field.custom !== 0) ||
-      ("show_label" in field && !flag(field.show_label)) ||
+      ("show_label" in field && field.show_label !== 1) ||
       !((field.fieldname === "patient" && field.options === "Patient") ||
         (field.fieldname === "practitioner" && field.options === "Healthcare Practitioner"))) {
     unsupported();
@@ -71,7 +87,9 @@ function validateField(value: unknown): void {
 
 /** Validate without normalizing or dropping native values. Serialize with JSON.stringify. */
 export function parsePrintLayout(raw: string): PrintLayout {
-  const layout = object(JSON.parse(raw) as unknown, ["header", "footer", "sections"]);
+  const parsed: unknown = JSON.parse(raw);
+  requireUniqueKeys(raw);
+  const layout = object(parsed, ["header", "footer", "sections"]);
   for (const value of [layout.header, layout.footer]) {
     const { columns } = object(value, ["columns"]);
     if (!Array.isArray(columns) || columns.length !== 0) unsupported();

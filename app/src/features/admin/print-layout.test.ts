@@ -22,6 +22,21 @@ it("preserves supported native text controls and empty columns", () => {
 });
 
 it.each([
+  JSON.stringify(fixture).replace('"sections":', '"sections":null,"sections":'),
+  JSON.stringify(fixture).replace('"label":', '"label":"discarded","\\u006cabel":'),
+])("rejects duplicate keys before returning normalized JSON", (raw) => {
+  expect(() => parsePrintLayout(raw)).toThrow();
+});
+
+it("accepts escaped Unicode pairs and key-like text inside strings", () => {
+  const raw = JSON.stringify(fixture).replace(
+    "ใบรับรองแพทย์ SAMPLE", String.raw`Quoted \"label\": {Sample} \uD83D\uDE00`,
+  );
+  const field = parsePrintLayout(raw).sections[0]!.columns[0]!.fields[0]!;
+  expect(field).toMatchObject({ text: 'Quoted "label": {Sample} 😀' });
+});
+
+it.each([
   ["malformed JSON", "{"],
   ["wrong root", "[]"],
   ["native style", JSON.stringify({ ...fixture, custom_style: "" })],
@@ -39,11 +54,14 @@ it.each([
   { text: "{% statement %}" },
   { text: "{# comment #}" },
   { text: "<b>heading</b>" },
+  { text: "\uD83D" },
+  { label: "\uDE00" },
   { label: "{{ value }}" },
   { align: "inherit" },
   { bold: true },
   { font_size: "18px" },
   { font_size: 0 },
+  { font_size: 145 },
   { html: "" },
   { id: "drag-id" },
   { remove: 1 },
@@ -58,11 +76,22 @@ it.each([
   { fieldtype: "Data" },
   { options: "User" },
   { custom: 1 },
+  { show_label: 0 },
   { link_path: "name" },
 ])("rejects unsupported Link field data: %o", (patch) => {
   const draft = structuredClone(fixture);
   Object.assign(draft.sections[1]!.columns[0]!.fields[0]!, patch);
   expect(() => parsePrintLayout(JSON.stringify(draft))).toThrow();
+});
+
+it("accepts omitted Link show_label and inclusive font size limits", () => {
+  const draft = structuredClone(fixture);
+  for (const [index, size] of [1, 144].entries()) {
+    const field = draft.sections[1]!.columns[index]!.fields[0]!;
+    Reflect.deleteProperty(field, "show_label");
+    Object.assign(field, { font_size: size });
+  }
+  expect(parsePrintLayout(JSON.stringify(draft))).toStrictEqual(draft);
 });
 
 it("moves one field into an empty column without mutating native input", () => {

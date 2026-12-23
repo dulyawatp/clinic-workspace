@@ -4,8 +4,18 @@ import json
 import re
 
 _ERROR = "Unsupported native print layout"
-_UNSAFE_TEXT = re.compile(r"[<>]|\{[{%#]|[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+# JSON decoding combines valid escaped pairs into supplementary code points.
+_UNSAFE_TEXT = re.compile(r"[<>]|\{[{%#]|[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\ud800-\udfff]")
 _STATIC_NAME = re.compile(r"static_text(?:_[A-Za-z0-9]+)*")
+
+
+def _unique_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(_ERROR)
+        result[key] = value
+    return result
 
 
 def _object(value, keys):
@@ -32,7 +42,7 @@ def _validate_field(value):
             or ("align" in field and field["align"] not in ("left", "center", "right"))
             or ("bold" in field and not _flag(field["bold"]))
             or ("font_size" in field and not (
-                type(size) in (int, float) and 1 <= size <= 2**53 - 1 and size % 1 == 0
+                type(size) in (int, float) and 1 <= size <= 144 and size % 1 == 0
             ))):
         raise ValueError(_ERROR)
 
@@ -48,7 +58,7 @@ def _validate_field(value):
 
     if (field.get("fieldtype") != "Link" or "text" in field
             or ("custom" in field and (not _flag(field["custom"]) or field["custom"] != 0))
-            or ("show_label" in field and not _flag(field["show_label"]))
+            or ("show_label" in field and (not _flag(field["show_label"]) or field["show_label"] != 1))
             or (name, field.get("options")) not in (
                 ("patient", "Patient"), ("practitioner", "Healthcare Practitioner"),
             )):
@@ -56,9 +66,9 @@ def _validate_field(value):
 
 
 def parse_print_layout(raw: str) -> dict:
-    """Return validated JSON unchanged; installed Link metadata is checked by the caller."""
+    """Return validated JSON unchanged; Task 2 checks installed Link metadata."""
     try:
-        layout = json.loads(raw)
+        layout = json.loads(raw, object_pairs_hook=_unique_object)
     except (ValueError, RecursionError):
         raise ValueError(_ERROR) from None
 
