@@ -382,6 +382,8 @@ def test_save_does_not_acknowledge_unpersisted_mapping(gateway):
 @pytest.fixture
 def transfer(gateway):
     frappe = gateway.frappe
+    frappe.add("Has Role", "Cashier selector", role="Clinic Cashier Bank Selector",
+               parent=frappe.session.user, parenttype="User", parentfield="roles")
     frappe.add(MODE, "Wire Transfer", mode_of_payment="Wire Transfer", type="Bank",
                enabled=1, modified=datetime.fromisoformat(MODIFIED), accounts=[])
     frappe.docs[MODE, "Wire Transfer"].append("accounts", {"company": "Clinic", "default_account": "East"})
@@ -402,7 +404,11 @@ def transfer(gateway):
                                  for (table, _), doc in frappe.docs.items()
                                  if table == "User Permission" and doc.user == user]}
 
-    frappe.permissions = SimpleNamespace(get_user_permissions=user_permissions)
+    def doc_permissions(doc, *, user, ptype):
+        assert doc.doctype == "Bank Account" and ptype == "select"
+        return {"select": int(frappe.has_permission(doc.doctype, ptype, doc=doc, user=user))}
+
+    frappe.permissions = SimpleNamespace(get_user_permissions=user_permissions, get_doc_permissions=doc_permissions)
 
     def values(doctype, filters, fields, *, for_update, **kwargs):
         if isinstance(filters, str):
@@ -546,6 +552,42 @@ def test_cas_resolver_refuses_deleted_rule_despite_warm_native_permission_cache(
         transfer_destinations.resolve_destination(transfer, "Clinic", choice["name"], choice["revision"])
     assert ("User Permission", {"user": frappe.session.user, "allow": "Bank Account",
                                  "for_value": choice["name"]}) in frappe.locked
+
+
+@pytest.mark.parametrize("other_select", [False, True])
+def test_cas_declines_revoked_selector_role_even_with_inherited_access(transfer, other_select):
+    from clinic_ui.runtime import transfer_destinations
+
+    frappe = transfer.frappe
+    choice = transfer_destinations.destinations(transfer, "Clinic")[0]
+    del frappe.docs["Has Role", "Cashier selector"]
+    # Retain another role's read, and optionally its Select, after revocation.
+    if not other_select:
+        frappe.denied.add(("Bank Account", "select", None))
+    assert transfer_destinations.destinations(transfer, "Clinic") == []
+    with pytest.raises(transfer_destinations.FinanceTargetNotEligible):
+        transfer_destinations.resolve_destination(transfer, "Clinic", choice["name"], choice["revision"])
+    assert ("Has Role", {"parent": frappe.session.user, "parenttype": "User", "parentfield": "roles",
+                           "role": "Clinic Cashier Bank Selector"}) in frappe.locked
+
+
+def test_cas_requires_direct_user_role_not_role_profile_membership(transfer):
+    from clinic_ui.runtime import transfer_destinations
+
+    transfer.frappe.docs["Has Role", "Cashier selector"].parenttype = "Role Profile"
+    assert transfer_destinations.destinations(transfer, "Clinic") == []
+
+
+def test_cas_select_must_be_explicit_despite_native_read_to_select_fallback(transfer):
+    from clinic_ui.runtime import transfer_destinations
+
+    choice = transfer_destinations.destinations(transfer, "Clinic")[0]
+    # has_permission("select") can still be true because native Read implies
+    # Select; the native raw document flags reveal no explicit Select grant.
+    transfer.frappe.permissions.get_doc_permissions = lambda *a, **kw: {"read": 1, "select": 0}
+    assert transfer_destinations.destinations(transfer, "Clinic") == []
+    with pytest.raises(transfer_destinations.FinanceTargetNotEligible):
+        transfer_destinations.resolve_destination(transfer, "Clinic", choice["name"], choice["revision"])
 
 
 @pytest.mark.parametrize("case", ["no_default", "duplicate", "card", "foreign", "frozen", "permission", "query", "numeric"])

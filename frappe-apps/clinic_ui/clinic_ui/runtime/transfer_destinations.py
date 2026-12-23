@@ -4,6 +4,7 @@ import hashlib
 import json
 
 from clinic_ui.core.finance_contract import FinanceTargetNotEligible
+from clinic_ui.core.policy import CASHIER_BANK_SELECTOR_ROLE
 from clinic_ui.core.text import is_wire_safe_text
 from clinic_ui.runtime import payment_settings as settings
 
@@ -125,6 +126,21 @@ def _names(frappe, table, filters, *, lock=False):
     return result.for_update().run(as_dict=True) if lock else result
 
 
+def _cashier_rules(frappe, *, lock=False):
+    user = frappe.session.user
+    if not is_wire_safe_text(user, 140):
+        raise FinanceTargetNotEligible()
+    filters = {"parent": user, "parenttype": "User", "parentfield": "roles", "role": CASHIER_BANK_SELECTOR_ROLE}
+    rows = _facts(frappe, "Has Role", filters, tuple(filters), lock=lock)
+    # Cached roles and inherited native access cannot stand in for direct membership.
+    if len(rows) != 1 or not settings._matches(rows[0], filters):
+        raise FinanceTargetNotEligible()
+    rules = frappe.permissions.get_user_permissions(user).get(BANK_ACCOUNT, ())
+    if not rules:
+        raise FinanceTargetNotEligible()
+    return rules
+
+
 def _account_scope(frappe, name, rules, *, lock=False):
     # With strict User Permissions off, native Select can allow every value
     # when there are no rules. Require an explicit applicable native rule.
@@ -151,8 +167,10 @@ def _allowed_doc(frappe, row, *, lock=False):
         doc.get(field) == row[field] for field in (*BANK_LINK_FIELDS, "modified")
     ):
         raise FinanceTargetNotEligible()
-    if not (settings._can(frappe, BANK_ACCOUNT, "read", doc=doc)
-            or settings._can(frappe, BANK_ACCOUNT, "select", doc=doc)):
+    # has_permission("select") can fall back to Read. Check the native
+    # document-level flags before that fallback instead.
+    rights = frappe.permissions.get_doc_permissions(doc, user=frappe.session.user, ptype="select")
+    if rights.get("select") != 1:
         raise frappe.PermissionError("Transfer destination permission denied")
     return doc
 
@@ -194,9 +212,7 @@ def _choice(frappe, company, name, anchor, rules, *, lock=False):
 def destinations(gateway, company):
     frappe = gateway.frappe
     try:
-        rules = frappe.permissions.get_user_permissions(frappe.session.user).get(BANK_ACCOUNT, ())
-        if not rules:
-            return []
+        rules = _cashier_rules(frappe)
         anchor = _anchor(frappe, company)
         filters = {**settings._account_filters(company, "THB", BANK, group=False),
                    "parent_account": anchor[3]["name"]}
@@ -227,9 +243,7 @@ def resolve_destination(gateway, company, name, revision):
     if not safe_label(name):
         raise FinanceTargetNotEligible()
     try:
-        rules = frappe.permissions.get_user_permissions(frappe.session.user).get(BANK_ACCOUNT, ())
-        if not rules:
-            raise FinanceTargetNotEligible()
+        rules = _cashier_rules(frappe, lock=True)
         anchor = _anchor(frappe, company, lock=True)
         # The first lookup is permission-filtered and keyed by the exact name,
         # with the authorized company, before any caller-named document read.
