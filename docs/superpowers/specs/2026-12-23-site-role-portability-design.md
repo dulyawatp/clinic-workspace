@@ -30,6 +30,8 @@ These native grants can cover other records of the same DocType beyond the setup
 
 Also provision `Clinic Cashier Bank Selector`, a non-Desk, level-zero Bank Account Select-only role outside the owner assignment catalog. Pair it with native per-user Bank Account permissions for the approved destinations on that site. Never grant it automatically. Test standalone Cashier and Pharmacy plus Cashier, including revocation, without changing supplier permissions.
 
+The Cashier must still hold the selector when listing or posting. Read or Select inherited from another role cannot substitute for the selector. Neither bank supplement is a valid workspace mapping, even alongside a valid primary role.
+
 Use a versioned deployment step with read-only plan, explicit application and post-migration readback. Site-template validation alone cannot install metadata. Preserve unrelated native grants when introducing the first Custom DocPerm overlay. Verify enabled role, role classification, Desk access, DocType, permlevel, if_owner, all rights, field restrictions, app-defined permissions and workspace mapping separately. Detect excess rights as well as missing ones. Report mismatch; never silently delete or broaden an existing grant. Repeat application must be a no-op on a compliant site.
 
 Do not copy site identifiers, secrets, staff memberships, DocShare, bank records, Company links or business data. Validate local dependencies and owner-assignment catalog pins on each site. No Production change or new site is authorized by this design.
