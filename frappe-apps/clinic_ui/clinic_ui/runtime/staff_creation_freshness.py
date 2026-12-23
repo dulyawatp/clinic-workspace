@@ -540,12 +540,37 @@ def staff_creation_current(gateway, connection, actor, assigned_roles, *, tables
         return False
 
 
-def staff_role_edit_current(gateway, connection, actor, doc, before, choices, company, *, system_manager=False):
+def staff_role_edit_current(gateway, connection, actor, doc, before, choices, company, *,
+                            system_manager=False, clinical_master_maintainer_add=False):
     """Corroborate native authority on the generic role writer, without User Create."""
     return _staff_user_edit_current(
         gateway, connection, actor, doc, before, company, operation="roles", choices=choices,
-        system_manager=system_manager,
+        system_manager=system_manager, clinical_master_maintainer_add=clinical_master_maintainer_add,
     )
+
+
+def _maintainer_permissions_current(frappe, cursor):
+    from clinic_ui.runtime import staff_maintainer
+    from clinic_ui.runtime.owner_assignment_freshness import MAX_DOCPERM_ROWS, _resolved_verified_catalog
+
+    # Use the same complete bounded reads as reviewed assignment: a new
+    # permission on any parent must be fenced, not just on the expected five.
+    standard, custom = TABLES[3:5]
+    for table in (standard, custom):
+        _lock_index(cursor, table, "name")
+    standard_rows, custom_rows = (
+        lock_bounded_primary_rows(cursor, table, cap=MAX_DOCPERM_ROWS) for table in (standard, custom)
+    )
+    if _resolved_verified_catalog(
+        standard_rows, custom_rows, (staff_maintainer.KEY,),
+    ) != {staff_maintainer.KEY: (staff_maintainer.ROLE,)}:
+        return False
+    index = None
+    for parent in sorted({row["parent"] for row in custom_rows} & staff_maintainer.DEFINITION["permissions"].keys()):
+        index = _lock_custom_overlay_shape(frappe, cursor, parent, frappe.get_meta(parent), index)
+        if index is None:
+            return False
+    return True
 
 
 def staff_profile_edit_current(gateway, connection, actor, doc, before, company):
@@ -604,9 +629,10 @@ def _user_edit_levels_current(gateway, meta, actor, acl, *, owns_target, operati
 
 def _staff_user_edit_current(
     gateway, connection, actor, doc, before, company, *, operation, choices=(), enabled=None,
-    system_manager=False,
+    system_manager=False, clinical_master_maintainer_add=False,
 ):
     from clinic_ui.runtime.owner_assignment_freshness import lock_assignment_native_policy_facts
+    from clinic_ui.runtime import staff_maintainer
     from clinic_ui.runtime.staff_access import SYSTEM_MANAGER
 
     try:
@@ -633,6 +659,10 @@ def _staff_user_edit_current(
             if SYSTEM_MANAGER in candidates:
                 return False
             candidates.add(SYSTEM_MANAGER)
+        if clinical_master_maintainer_add:
+            if not system_manager or staff_maintainer.ROLE in candidates:
+                return False
+            candidates.add(staff_maintainer.ROLE)
         evidence = _lock_evidence(
             frappe, connection, actor, native_roles, candidates, TABLES,
             observed=_role_set(tuple(before)), system_manager=system_manager,
@@ -698,6 +728,8 @@ def _staff_user_edit_current(
                     frappe, cursor, actor, set().union(*scopes.values()), scopes=scopes,
                 )
             ):
+                return False
+            if clinical_master_maintainer_add and not _maintainer_permissions_current(frappe, cursor):
                 return False
         finally:
             cursor.close()

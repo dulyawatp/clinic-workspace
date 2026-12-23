@@ -8,6 +8,15 @@ import { ClinicRoleChoices, RoleGrantPreview, SystemManagerChoice, SystemManager
 import { MembershipList, type RoleOptionsFailure, type StaffIdentity } from "./StaffRoleEditor";
 
 type Options = Awaited<ReturnType<typeof loadNativeGenericRoleOptions>>;
+const clinicalMasterMaintainerRole = "Clinic Clinical Master Maintainer";
+
+function memberships(roles: string[], systemManager?: boolean, clinicalMasterMaintainer?: boolean) {
+  return [
+    ...roles,
+    ...(systemManager ? [SYSTEM_MANAGER_ROLE] : []),
+    ...(clinicalMasterMaintainer ? [clinicalMasterMaintainerRole] : []),
+  ];
+}
 
 export function GenericStaffRoleEditor({ staff, options, loadFailure, onReload, onCancel, onSave }: {
   staff: StaffIdentity;
@@ -15,7 +24,8 @@ export function GenericStaffRoleEditor({ staff, options, loadFailure, onReload, 
   loadFailure: RoleOptionsFailure | null;
   onReload: () => void;
   onCancel: () => void;
-  onSave: (options: Options, desired: string[], desiredSystemManager?: boolean) => Promise<GenericRoleResult>;
+  onSave: (options: Options, desired: string[], desiredSystemManager?: boolean,
+    desiredClinicalMasterMaintainer?: boolean) => Promise<GenericRoleResult>;
 }) {
   const { t } = useTranslation();
   const id = useId();
@@ -28,6 +38,7 @@ export function GenericStaffRoleEditor({ staff, options, loadFailure, onReload, 
   const sending = useRef(false);
   const [desired, setDesired] = useState<string[] | null>(null);
   const [desiredSystemManager, setDesiredSystemManager] = useState<boolean>();
+  const [desiredClinicalMasterMaintainer, setDesiredClinicalMasterMaintainer] = useState<boolean>();
   const [reviewing, setReviewing] = useState(false);
   const [saving, setSaving] = useState(false);
   const [result, setResult] = useState<GenericRoleResult | null>(null);
@@ -38,8 +49,13 @@ export function GenericStaffRoleEditor({ staff, options, loadFailure, onReload, 
   const assigned = options?.systemManager?.assigned;
   const systemManagerSelection = desiredSystemManager ?? assigned;
   const systemManagerChanged = systemManagerSelection !== assigned;
+  const clinicalAssigned = options?.clinicalMasterMaintainer?.assigned;
+  const clinicalSelection = desiredClinicalMasterMaintainer ?? clinicalAssigned;
+  const clinicalChanged = clinicalAssigned !== undefined && clinicalSelection !== clinicalAssigned;
+  const needsClinicalWithdrawal = clinicalAssigned !== undefined && clinicalSelection === true &&
+    removed.includes("Item Manager");
   const ordinaryChanged = added.length > 0 || removed.length > 0;
-  const changed = ordinaryChanged || systemManagerChanged;
+  const changed = ordinaryChanged || systemManagerChanged || clinicalChanged;
   const editable = options?.editContract === "checked-membership-v1";
   const failure = loadFailure ?? (result === "saved" ? null : result);
 
@@ -53,17 +69,21 @@ export function GenericStaffRoleEditor({ staff, options, loadFailure, onReload, 
     else if (restoreChoices.current) {
       restoreChoices.current = false;
       const field = editor.current;
-      (field?.querySelector<HTMLInputElement>(!ordinaryChanged && systemManagerChanged
-        ? 'input[name="systemManager"]' : "input:checked") ?? field?.querySelector<HTMLInputElement>("input"))?.focus();
+      const choice = !ordinaryChanged && clinicalChanged ? 'input[name="clinicalMasterMaintainer"]'
+        : !ordinaryChanged && systemManagerChanged ? 'input[name="systemManager"]' : "input:checked";
+      (field?.querySelector<HTMLInputElement>(choice) ?? field?.querySelector<HTMLInputElement>("input"))?.focus();
     }
-  }, [reviewing, ordinaryChanged, systemManagerChanged]);
+  }, [reviewing, ordinaryChanged, systemManagerChanged, clinicalChanged]);
   useEffect(() => { if (result || loadFailure) outcome.current?.focus(); }, [result, loadFailure]);
 
   async function confirm() {
-    if (!options || !editable || !reviewing || !changed || failure || result || sending.current) return;
+    if (!options || !editable || !reviewing || !changed || needsClinicalWithdrawal || failure || result || sending.current) return;
     sending.current = true;
     setSaving(true);
-    const status = await onSave(options, selection, systemManagerChanged ? systemManagerSelection : undefined);
+    const systemChange = systemManagerChanged ? systemManagerSelection : undefined;
+    const status = clinicalChanged
+      ? await onSave(options, selection, systemChange, clinicalSelection)
+      : await onSave(options, selection, systemChange);
     if (!mounted.current) return;
     setResult(status);
     setReviewing(false);
@@ -80,7 +100,7 @@ export function GenericStaffRoleEditor({ staff, options, loadFailure, onReload, 
       {options && !failure && !result && (
         <>
           <h4>{t("ownerStaff.generic.current")}</h4>
-          <MembershipList roles={assigned ? [...original, SYSTEM_MANAGER_ROLE] : original} />
+          <MembershipList roles={memberships(original, assigned, clinicalAssigned)} />
           {!editable && <p role="status" data-testid="owner-staff-generic-readonly">{t("ownerStaff.generic.readOnly")}</p>}
           {editable && !reviewing && (
             options.choices.length ? (
@@ -96,10 +116,31 @@ export function GenericStaffRoleEditor({ staff, options, loadFailure, onReload, 
                   });
                 }} />
               </fieldset>
-            ) : assigned === undefined ? <p>{t("ownerStaff.generic.none")}</p> : null
+            ) : assigned === undefined && clinicalAssigned === undefined ? <p>{t("ownerStaff.generic.none")}</p> : null
           )}
           {editable && !reviewing && systemManagerSelection !== undefined &&
             <SystemManagerChoice checked={systemManagerSelection} onChange={setDesiredSystemManager} />}
+          {editable && !reviewing && clinicalSelection !== undefined && (
+            <fieldset className="owner-staff-choices" data-testid="owner-staff-clinical-master-maintainer">
+              <legend>{t("ownerStaff.clinicalMasterMaintainer.section")}</legend>
+              <label className="owner-staff-choice">
+                <input type="checkbox" name="clinicalMasterMaintainer" checked={clinicalSelection}
+                  aria-describedby={`${id}-clinical-scope${needsClinicalWithdrawal ? ` ${id}-clinical-withdrawal` : ""}`}
+                  onChange={(event) => setDesiredClinicalMasterMaintainer(event.currentTarget.checked)} />
+                <strong>{clinicalMasterMaintainerRole}</strong>
+              </label>
+              <p id={`${id}-clinical-scope`} className="owner-staff-choice-scope">
+                {t("ownerStaff.clinicalMasterMaintainer.effect")}
+              </p>
+              <div role="status">
+                {needsClinicalWithdrawal && (
+                  <p id={`${id}-clinical-withdrawal`} className="owner-staff-choice-scope">
+                    <strong>{t("ownerStaff.clinicalMasterMaintainer.withdrawWithAdmin")}</strong>
+                  </p>
+                )}
+              </div>
+            </fieldset>
+          )}
           {reviewing && (
             <section className="owner-staff-delta" aria-labelledby={`${id}-delta`} data-testid="owner-staff-generic-delta">
               <h4 ref={deltaHeading} tabIndex={-1} id={`${id}-delta`}>{t("ownerStaff.generic.review")}</h4>
@@ -113,6 +154,12 @@ export function GenericStaffRoleEditor({ staff, options, loadFailure, onReload, 
                 <p>{t("ownerStaff.generic.preserve")}</p>
               </>}
               {systemManagerChanged && <SystemManagerReview assigned={systemManagerSelection === true} />}
+              {clinicalChanged && (
+                <div className="owner-staff-role-group">
+                  <h4>{t(clinicalSelection ? "ownerStaff.clinicalMasterMaintainer.grant" : "ownerStaff.clinicalMasterMaintainer.remove")}</h4>
+                  <p>{t(clinicalSelection ? "ownerStaff.clinicalMasterMaintainer.effect" : "ownerStaff.clinicalMasterMaintainer.removal")}</p>
+                </div>
+              )}
             </section>
           )}
         </>
@@ -127,7 +174,7 @@ export function GenericStaffRoleEditor({ staff, options, loadFailure, onReload, 
         <div className="owner-staff-delta" data-testid="owner-staff-generic-result">
           <p ref={outcome} tabIndex={-1} role="status" data-testid="owner-staff-generic-saved">{t("ownerStaff.generic.saved")}</p>
           <h4>{t("ownerStaff.generic.current")}</h4>
-          <MembershipList roles={systemManagerSelection ? [...selection, SYSTEM_MANAGER_ROLE] : selection} />
+          <MembershipList roles={memberships(selection, systemManagerSelection, clinicalSelection)} />
         </div>
       )}
       <div className="owner-staff-page-buttons">
@@ -142,7 +189,9 @@ export function GenericStaffRoleEditor({ staff, options, loadFailure, onReload, 
             }}>{t("ownerStaff.changeSelection")}</Button>
           </>
         ) : (
-          <Button variant="primary" disabled={!changed} onClick={() => setReviewing(true)} data-testid="owner-staff-generic-review">
+          <Button variant="primary" disabled={!changed || needsClinicalWithdrawal}
+            aria-describedby={needsClinicalWithdrawal ? `${id}-clinical-withdrawal` : undefined}
+            onClick={() => setReviewing(true)} data-testid="owner-staff-generic-review">
             {t("ownerStaff.generic.review")}
           </Button>
         ))}

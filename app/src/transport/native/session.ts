@@ -200,7 +200,8 @@ function parseBootstrap(body: unknown): {
   }
 
   const staffActions = roles.length === 1 && eligible && Array.isArray(advertisedActions)
-    ? STAFF_ACTIONS.filter((action) => advertisedActions.includes(action))
+    ? STAFF_ACTIONS.filter((action) => advertisedActions.includes(action) &&
+        (action !== "activeSchedule" || roles[0] === "ADM" || roles[0] === "MGR"))
     : [];
   const staffRoleModes = staffActions.includes("roles") && Array.isArray(advertisedModes)
     ? STAFF_ROLE_MODES.filter((mode) => advertisedModes.includes(mode))

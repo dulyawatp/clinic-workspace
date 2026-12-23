@@ -22,6 +22,7 @@ import {
 } from "../../transport/native/owner-staff";
 import { StatePanel } from "../../ui/StatePanel";
 import { canViewOwnerStaff, staffRoleModesFor } from "./access";
+import { ActiveDoctorHours } from "./ActiveDoctorHours";
 import { AddCashier } from "./AddCashier";
 import { AddDoctor } from "./AddDoctor";
 import { AddStaff } from "./AddStaffForm";
@@ -433,12 +434,14 @@ function StaffWorkspace({ actions, roleModes, reviewKey }: {
           loadFailure={editing.failure}
           onReload={() => openRoleOperation("generic", editing.staff)}
           onCancel={cancelRoleOperation}
-          onSave={async (options, desired, desiredSystemManager) => {
+          onSave={async (options, desired, desiredSystemManager, desiredClinicalMasterMaintainer) => {
             if (!ownsReview.current || !mayEdit || readPendingReview(reviewKey) !== null) return "validation";
             const release = beginStaffGenericWrite();
             if (!release) return "validation";
             try {
-              const status = await updateNativeGenericRoles(options, desired, desiredSystemManager);
+              const status = desiredClinicalMasterMaintainer === undefined
+                ? await updateNativeGenericRoles(options, desired, desiredSystemManager)
+                : await updateNativeGenericRoles(options, desired, desiredSystemManager, desiredClinicalMasterMaintainer);
               if (ownsReview.current && status === "saved") loadAt();
               return status;
             } finally {
@@ -627,6 +630,7 @@ function StaffWorkspace({ actions, roleModes, reviewKey }: {
 
   return (
     <>
+      {actions.includes("activeSchedule") && <ActiveDoctorHours />}
       {(mayDraft || maySchedule) && (
         <AddDoctor mayDraft={mayDraft} maySchedule={maySchedule} onFinished={() => loadAt(0)} />
       )}

@@ -134,6 +134,9 @@ EXPECTED_ENDPOINTS = {
     "clinic_ui.api.owner_staff.confirm_role_assignment",
     "clinic_ui.api.owner_staff.reconcile_role_assignment",
     "clinic_ui.api.owner_staff.close_unused_role_assignment",
+    "clinic_ui.api.active_doctor_hours.search",
+    "clinic_ui.api.active_doctor_hours.detail",
+    "clinic_ui.api.active_doctor_hours.add_slot",
     "clinic_ui.api.owner_doctor_hours.lookup",
     "clinic_ui.api.owner_doctor_hours.stage",
     "clinic_ui.api.doctor_hours.get",
@@ -318,6 +321,9 @@ EXPECTED_METHODS = {
     "clinic_ui.api.owner_staff.confirm_role_assignment": ["POST"],
     "clinic_ui.api.owner_staff.reconcile_role_assignment": ["GET"],
     "clinic_ui.api.owner_staff.close_unused_role_assignment": ["POST"],
+    "clinic_ui.api.active_doctor_hours.search": ["POST"],
+    "clinic_ui.api.active_doctor_hours.detail": ["POST"],
+    "clinic_ui.api.active_doctor_hours.add_slot": ["POST"],
     "clinic_ui.api.owner_doctor_hours.lookup": ["GET"],
     "clinic_ui.api.owner_doctor_hours.stage": ["POST"],
     "clinic_ui.api.doctor_hours.get": ["GET"],
@@ -506,6 +512,7 @@ class WhitelistSurfaceTests(unittest.TestCase):
         certificate_access_adapter = PACKAGE_ROOT / "runtime" / "certificate_access.py"
         certificate_issue_adapter = PACKAGE_ROOT / "runtime" / "certificate_issue.py"
         certificate_release_adapter = PACKAGE_ROOT / "runtime" / "certificate_release.py"
+        active_doctor_hours_adapter = PACKAGE_ROOT / "runtime" / "active_doctor_hours.py"
         for path in sorted(PACKAGE_ROOT.rglob("*.py")):
             tree = _tree_without_docstrings(path)
             for node in ast.walk(tree):
@@ -541,6 +548,9 @@ class WhitelistSurfaceTests(unittest.TestCase):
                                 and not node.args and not node.keywords):
                             continue
                         if (path == payment_settings_adapter and ast.unparse(func) in ("account.insert", "doc.save")
+                                and not node.args and not node.keywords):
+                            continue
+                        if (path == active_doctor_hours_adapter and ast.unparse(func) == "schedule.save"
                                 and not node.args and not node.keywords):
                             continue
                         self.fail(f"{path}: forbidden mutation call .{func.attr}")

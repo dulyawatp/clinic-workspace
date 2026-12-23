@@ -295,16 +295,22 @@ class CurrentStaffEvidence:
                 self.rows = self.domains
             else:
                 assert table in ("tabDocPerm", "tabCustom DocPerm")
-                self.rows = (self.standard if table == "tabDocPerm" else self.custom).get(params[-1], [])
-                columns = set(re.findall(r"`([^`]+)`", sql.split(" FROM ")[0]))
-                if sql.startswith("SELECT *, "):
-                    columns.update(("write", "create", "delete", "share", "submit", "cancel", "amend", "import"))
-                assigned = {name.casefold() for name in params[:-1]}
-                self.rows = [{
-                    **{key: 0 for key in columns}, "parenttype": "DocType",
-                    "parentfield": "permissions", "requested": int(row["role"].casefold() in assigned),
-                    **row,
-                } for row in self.rows]
+                grants = self.standard if table == "tabDocPerm" else self.custom
+                if "ORDER BY name LIMIT" in sql:
+                    assert params == () and "FORCE INDEX (PRIMARY)" in sql and "WHERE" not in sql
+                    cap = int(re.search(r"LIMIT (\d+)", sql)[1])
+                    self.rows = [row for rows in grants.values() for row in rows][:cap]
+                else:
+                    self.rows = grants.get(params[-1], [])
+                    columns = set(re.findall(r"`([^`]+)`", sql.split(" FROM ")[0]))
+                    if sql.startswith("SELECT *, "):
+                        columns.update(("write", "create", "delete", "share", "submit", "cancel", "amend", "import"))
+                    assigned = {name.casefold() for name in params[:-1]}
+                    self.rows = [{
+                        **{key: 0 for key in columns}, "parenttype": "DocType",
+                        "parentfield": "permissions", "requested": int(row["role"].casefold() in assigned),
+                        **row,
+                    } for row in self.rows]
             self.description = ()
 
     def fetchone(self):
@@ -764,6 +770,236 @@ def enable_staff_system_manager(value, eligible, workspace="ADM"):
     for permission in ("read", "write"):
         grant(f, "Has Role", permission, parent_doctype="User")
     return direct
+
+
+MAINTAINER = "Clinic Clinical Master Maintainer"
+HEALTHCARE_ADMIN = "Healthcare Administrator"
+MAINTAINER_GRANTS = {
+    "Healthcare Practitioner": ("read", "write"),
+    "Lab Test Template": ("read", "create"),
+    "Item Price": ("read", "create"),
+    "Medical Department": ("read",),
+    "Price List": ("read",),
+}
+
+
+def install_maintainer_catalog(value, eligible):
+    from clinic_ui.core.owner_clinic_role_assignment import release_catalog_definition
+
+    f = value.frappe
+    value._site_config.update({
+        "clinic_ui_owner_role_assignment_enabled": True,
+        "clinic_ui_owner_role_assignment_site": value.site,
+        "clinic_ui_owner_role_assignment_catalog": release_catalog_definition(),
+    })
+    grants = {
+        MAINTAINER: MAINTAINER_GRANTS, "Clinic Reception Patient Reader": {"Patient": ("read",)},
+    }
+    rows = {}
+    for role, permissions in grants.items():
+        add_staff_role_doc(value, eligible, role).update(desk_access=0, two_factor_auth=0)
+        rows[role] = [
+            {"role": role, "parent": parent, "permlevel": 0, "if_owner": 0,
+             **dict.fromkeys(rights, 1)}
+            for parent, rights in permissions.items()
+        ]
+        for row in rows[role]:
+            f.meta.setdefault(row["parent"], Meta({}, {})).permissions.append(dict(row))
+    get_perms = f.permissions.get_all_perms
+    f.permissions.get_all_perms = lambda role: rows[role] if role in rows else get_perms(role)
+    return rows[MAINTAINER]
+
+
+@pytest.fixture
+def maintainer_edit(enrolled_role_edit, request):
+    value, eligible, events, body = enrolled_role_edit
+    enable_staff_system_manager(value, eligible, getattr(request, "param", "ADM"))
+    add_generic_rec_role(value, eligible, HEALTHCARE_ADMIN)
+    install_maintainer_catalog(value, eligible)
+    target = value.frappe.documents[("User", body["userId"])]
+    target["roles"].extend(SimpleNamespace(role=role) for role in ("Item Manager", "System Manager"))
+    body.update(
+        expectedRoles=["Item Manager"], roles=["Item Manager", HEALTHCARE_ADMIN],
+        clinicalMasterMaintainer={"expected": False, "desired": True},
+    )
+    return value, target, events, body
+
+
+@pytest.mark.parametrize("maintainer_edit", ["ADM", "MGR"], indirect=True)
+def test_maintainer_checked_membership_combines_with_rec_and_preserves_unrelated(maintainer_edit):
+    value, target, events, body = maintainer_edit
+    options = owner_staff.role_options(value, body["userId"])
+    assert options["clinicalMasterMaintainer"] == {"assigned": False}
+    assert options["systemManager"] == {"assigned": True}
+    assert {row["role"]: row["clinicRole"] for row in options["choices"]}[HEALTHCARE_ADMIN] == "REC"
+    assert MAINTAINER not in {row["role"] for row in options["choices"]}
+    result = owner_staff.update_roles(value, body, "csrf")
+    assert result["clinicalMasterMaintainer"] == {"assigned": True}
+    assert result["afterRoles"] == sorted([
+        "Clinic Cashier", "Item Manager", "System Manager", HEALTHCARE_ADMIN, MAINTAINER,
+    ])
+    assert "systemManager" not in result
+    assert events.count("save") == events.count("commit") == 1
+
+    options = owner_staff.role_options(value, body["userId"])
+    assert options["clinicalMasterMaintainer"] == {"assigned": True}
+    body.update(version=options["version"], expectedRoles=options["roles"], roles=options["roles"])
+    assert owner_staff.update_roles(value, body, "csrf") == {"code": "STALE_VERSION"}
+    body.pop("clinicalMasterMaintainer")
+    body["roles"] = ["Item Manager"]
+    result = owner_staff.update_roles(value, body, "csrf")
+    assert MAINTAINER in result["afterRoles"] and "System Manager" in result["afterRoles"]
+    assert "clinicalMasterMaintainer" not in result
+
+    value._site_config.pop("clinic_ui_owner_role_assignment_catalog")
+    options = owner_staff.role_options(value, body["userId"])
+    assert options["clinicalMasterMaintainer"] == {"assigned": True}
+    body.update(version=options["version"], expectedRoles=options["roles"], roles=options["roles"],
+                clinicalMasterMaintainer={"expected": True, "desired": False})
+    assert owner_staff.update_roles(value, body, "csrf")["clinicalMasterMaintainer"] == {"assigned": False}
+    assert sorted(row.role for row in target["roles"]) == ["Clinic Cashier", "Item Manager", "System Manager"]
+    assert events.count("save") == events.count("commit") == 3
+
+
+@pytest.mark.parametrize("drift", [
+    "no Item Manager", "no System Manager", "actor revoked", "Owner", "self",
+    "workspace alias", "mapped supplement", "catalog missing", "native extra right",
+    "native Meta drift", "stale catalog", "proposal denied",
+])
+def test_maintainer_grant_refuses_stale_or_out_of_scope_requests(maintainer_edit, monkeypatch, drift):
+    value, target, events, body = maintainer_edit
+    f = value.frappe
+    if drift.startswith("no "):
+        target["roles"] = [row for row in target["roles"] if row.role != drift[3:]]
+    elif drift == "actor revoked":
+        f.role_rows[f.session.user].remove("System Manager")
+    elif drift == "Owner":
+        value._site_config["clinic_ui_owner_role_assignment_owner_user"] = body["userId"].upper()
+    elif drift == "self":
+        body["userId"] = f.session.user
+    elif drift == "workspace alias":
+        value._site_config["clinic_ui_production_role_map"]["REC"].append("item manager")
+    elif drift == "mapped supplement":
+        value._site_config["clinic_ui_production_role_map"]["REC"].append(MAINTAINER.lower())
+    elif drift == "catalog missing":
+        value._site_config.pop("clinic_ui_owner_role_assignment_catalog")
+    elif drift == "native extra right":
+        f.permissions.get_all_perms(MAINTAINER)[0]["create"] = 1
+    elif drift == "native Meta drift":
+        f.meta["Medical Department"].permissions[0]["write"] = 1
+    elif drift == "stale catalog":
+        assert owner_staff.role_options(value, body["userId"])["clinicalMasterMaintainer"] == {"assigned": False}
+        monkeypatch.setattr(value, "refresh_site_config", lambda: value._site_config.pop(
+            "clinic_ui_owner_role_assignment_catalog", None,
+        ))
+    elif drift == "proposal denied":
+        native = f.has_permission
+        f.has_permission = lambda doctype, ptype="read", doc=None, **kwargs: (
+            not (doctype == "User" and {HEALTHCARE_ADMIN, MAINTAINER}.issubset(
+                row.role for row in getattr(doc, "roles", ())
+            )) and native(doctype, ptype, doc, **kwargs)
+        )
+    if drift in ("no Item Manager", "no System Manager", "mapped supplement",
+                 "catalog missing", "native extra right", "native Meta drift"):
+        assert "clinicalMasterMaintainer" not in owner_staff.role_options(value, body["userId"])
+    with pytest.raises(PermissionError):
+        owner_staff.update_roles(value, body, "csrf")
+    assert not {"save", "commit"}.intersection(events)
+
+
+@pytest.mark.parametrize("intent", [None, {}, {"expected": 0, "desired": True},
+                                   {"expected": False, "desired": False}])
+def test_maintainer_update_rejects_invalid_intent(maintainer_edit, intent):
+    value, _, events, body = maintainer_edit
+    body["clinicalMasterMaintainer"] = intent
+    assert owner_staff.update_roles(value, body, "csrf") == {"code": "VALIDATION"}
+    assert events == []
+
+
+def test_maintainer_grant_cannot_change_unrelated_ordinary_roles(maintainer_edit):
+    value, _, events, body = maintainer_edit
+    body["roles"].append("Purchase User")
+    assert owner_staff.update_roles(value, body, "csrf") == {"code": "VALIDATION"}
+    assert not {"save", "commit"}.intersection(events)
+
+
+def test_maintainer_can_be_removed_after_system_manager_is_revoked(maintainer_edit):
+    value, _, events, body = maintainer_edit
+    result = owner_staff.update_roles(value, body, "csrf")
+    options = owner_staff.role_options(value, body["userId"])
+    body.pop("clinicalMasterMaintainer")
+    body.update(version=result["version"], expectedRoles=options["roles"], roles=options["roles"],
+                systemManager={"expected": True, "desired": False})
+    result = owner_staff.update_roles(value, body, "csrf")
+    assert result["systemManager"] == {"assigned": False}
+    assert MAINTAINER in result["afterRoles"]
+    assert "System Manager" not in result["afterRoles"]
+
+    options = owner_staff.role_options(value, body["userId"])
+    assert options["clinicalMasterMaintainer"] == {"assigned": True}
+    body.pop("systemManager")
+    body.update(version=result["version"], clinicalMasterMaintainer={"expected": True, "desired": False})
+    result = owner_staff.update_roles(value, body, "csrf")
+    assert result["clinicalMasterMaintainer"] == {"assigned": False}
+    assert result["afterRoles"] == sorted(["Clinic Cashier", HEALTHCARE_ADMIN, "Item Manager"])
+    assert "clinicalMasterMaintainer" not in owner_staff.role_options(value, body["userId"])
+    assert events.count("save") == events.count("commit") == 3
+
+
+def test_maintainer_prevents_item_manager_removal_when_intent_is_omitted(maintainer_edit):
+    value, target, events, body = maintainer_edit
+    result = owner_staff.update_roles(value, body, "csrf")
+    options = owner_staff.role_options(value, body["userId"])
+    body.pop("clinicalMasterMaintainer")
+    body.update(version=result["version"], expectedRoles=options["roles"], roles=[HEALTHCARE_ADMIN])
+    assert owner_staff.update_roles(value, body, "csrf") == {"code": "VALIDATION"}
+    assert sorted(row.role for row in target["roles"]) == result["afterRoles"]
+    assert events.count("save") == events.count("commit") == 1
+
+
+def test_maintainer_and_item_manager_can_be_withdrawn_atomically(maintainer_edit):
+    value, _, events, body = maintainer_edit
+    result = owner_staff.update_roles(value, body, "csrf")
+    options = owner_staff.role_options(value, body["userId"])
+    body.update(version=result["version"], expectedRoles=options["roles"], roles=[HEALTHCARE_ADMIN],
+                clinicalMasterMaintainer={"expected": True, "desired": False})
+    result = owner_staff.update_roles(value, body, "csrf")
+    assert result["clinicalMasterMaintainer"] == {"assigned": False}
+    assert result["afterRoles"] == ["Clinic Cashier", HEALTHCARE_ADMIN, "System Manager"]
+    assert events.count("save") == events.count("commit") == 2
+
+
+def test_existing_non_adm_maintainer_keeps_generic_role_editor_behavior(maintainer_edit):
+    value, target, events, body = maintainer_edit
+    target["roles"] = [SimpleNamespace(role=role) for role in ("Clinic Cashier", MAINTAINER, HEALTHCARE_ADMIN)]
+    options = owner_staff.role_options(value, body["userId"])
+    assert "clinicalMasterMaintainer" not in options
+    body.pop("clinicalMasterMaintainer")
+    body.update(expectedRoles=options["roles"], roles=[])
+    result = owner_staff.update_roles(value, body, "csrf")
+    assert result["afterRoles"] == ["Clinic Cashier", MAINTAINER]
+    assert events.count("save") == events.count("commit") == 1
+
+
+def test_maintainer_grant_rolls_back_on_native_readback_mismatch(maintainer_edit, monkeypatch):
+    value, _, events, body = maintainer_edit
+    readback = value.owner_role_readback
+
+    def drift(user):
+        doc, roles = readback(user)
+        return doc, [role for role in roles if role != MAINTAINER]
+
+    monkeypatch.setattr(value, "owner_role_readback", drift)
+    assert owner_staff.update_roles(value, body, "csrf") == {"code": "WRITE_UNCERTAIN"}
+    assert events.count("save") == events.count("rollback") == 1
+    assert "commit" not in events
+
+
+def test_maintainer_is_never_a_generic_create_choice(delegated_create):
+    value, eligible = delegated_create
+    add_generic_rec_role(value, eligible, MAINTAINER)
+    # Desk-enabled malformed metadata must not bypass the supplement boundary.
+    assert not staff_allowed(value, "create", fields=CREATE_FIELDS, roles=(MAINTAINER,))
 
 
 @pytest.mark.parametrize("workspace", ["MGR", "ADM"])
@@ -2408,6 +2644,8 @@ def test_generic_roles_rechecks_current_evidence_before_save(enrolled_role_edit,
     "native candidate workspace", "native observed user",
     "exempt doctype overlay", "exempt module overlay", "exempt table overlay",
     "stale table shape", "system manager", "system manager locked removal", "system manager impersonate",
+    "maintainer complete overlay", "maintainer locked extra right", "maintainer locked extra parent",
+    "maintainer locked overlay shape", "maintainer locked actor revoked",
 ])
 def test_generic_roles_writer_corroborates_current_acl_actor_and_target(enrolled_role_edit, drift, monkeypatch):
     value, eligible, events, body = enrolled_role_edit
@@ -2481,12 +2719,14 @@ def test_generic_roles_writer_corroborates_current_acl_actor_and_target(enrolled
                                 for row in writer.permission_types
                             ),
                         })
-    if drift and drift.startswith("system manager"):
+    if drift and drift.startswith(("system manager", "maintainer")):
         direct = enable_staff_system_manager(value, eligible)
         writer.role_docs["Purchase User"] = dict(f.documents[("Role", "Purchase User")])
         for role in direct:
             writer.role_docs[role] = dict(f.documents[("Role", role)])
-            if not (role == "System Manager" and drift == "system manager locked removal"):
+            if not (role == "System Manager" and drift in (
+                "system manager locked removal", "maintainer locked actor revoked",
+            )):
                 writer.grants[actor].append({
                     "parent": actor, "parenttype": "User", "parentfield": "roles", "role": role,
                 })
@@ -2497,7 +2737,35 @@ def test_generic_roles_writer_corroborates_current_acl_actor_and_target(enrolled
             manager_acl["impersonate"] = 1
         writer.standard["User"].append(manager_acl)
         f.meta["User"].permissions.append(dict(manager_acl))
-        body.update(roles=[], systemManager={"expected": False, "desired": True})
+        if drift.startswith("maintainer"):
+            native_rows = install_maintainer_catalog(value, eligible)
+            add_generic_rec_role(value, eligible, HEALTHCARE_ADMIN)
+            row["roles"].extend(SimpleNamespace(role=role) for role in ("Item Manager", "System Manager"))
+            writer.grants[target].extend({
+                "parent": target, "parenttype": "User", "parentfield": "roles", "role": role,
+            } for role in ("Item Manager", "System Manager"))
+            for role in (HEALTHCARE_ADMIN, MAINTAINER):
+                writer.role_docs[role] = dict(f.documents[("Role", role)])
+            for permission in native_rows:
+                parent = permission["parent"]
+                writer.doctype_tables[parent] = 0
+                writer.standard[parent] = [
+                    {**permission, "delete": 1, "parenttype": "DocType", "parentfield": "permissions"},
+                ]
+                writer.custom[parent] = [dict(permission), {
+                    "parent": parent, "role": "Separate Clerk", "permlevel": 0, "if_owner": 0, "read": 1,
+                }]
+            if drift == "maintainer locked extra right":
+                writer.custom["Medical Department"][0]["create"] = 1
+            elif drift == "maintainer locked extra parent":
+                writer.custom["Patient"] = [{"parent": "Patient", "role": MAINTAINER, "read": 1}]
+            elif drift == "maintainer locked overlay shape":
+                writer.doctype_tables["Medical Department"] = 1
+            assert owner_staff.role_options(value, target)["clinicalMasterMaintainer"] == {"assigned": False}
+            body.update(expectedRoles=["Item Manager"], roles=["Item Manager", HEALTHCARE_ADMIN],
+                        clinicalMasterMaintainer={"expected": False, "desired": True})
+        else:
+            body.update(roles=[], systemManager={"expected": False, "desired": True})
     elif drift in ("native candidate workspace", "native observed user"):
         parent, role = (
             ("Workspace", "Clinic Reception") if drift == "native candidate workspace" else ("User", "Clinic Cashier")
@@ -2594,7 +2862,14 @@ def test_generic_roles_writer_corroborates_current_acl_actor_and_target(enrolled
                 [f.meta["User"].permissions[-1]] if role == candidate["role"] else original_role_rows(role)
             )
 
-    if drift == "system manager":
+    if drift == "maintainer complete overlay":
+        result = owner_staff.update_roles(value, body, "csrf")
+        assert result["afterRoles"] == sorted([
+            "Clinic Cashier", "Item Manager", "System Manager", HEALTHCARE_ADMIN, MAINTAINER,
+        ])
+        assert result["clinicalMasterMaintainer"] == {"assigned": True}
+        assert events.count("commit") == 1
+    elif drift == "system manager":
         result = owner_staff.update_roles(value, body, "csrf")
         assert result["afterRoles"] == ["Clinic Cashier", "System Manager"]
         assert result["systemManager"] == {"assigned": True}
@@ -2612,6 +2887,12 @@ def test_generic_roles_writer_corroborates_current_acl_actor_and_target(enrolled
             owner_staff.update_roles(value, body, "csrf")
         assert events[-1:] == ["rollback"]
         assert "save" not in events and "commit" not in events
+    if drift and drift.startswith("maintainer") and drift != "maintainer locked actor revoked":
+        locked_catalog_tables = [
+            table for sql in writer.statements for table in ("tabDocPerm", "tabCustom DocPerm")
+            if f"FROM `{table}`" in sql and "ORDER BY name LIMIT 2049 LOCK IN SHARE MODE" in sql
+        ]
+        assert locked_catalog_tables == ["tabDocPerm", "tabCustom DocPerm"]
     if drift == "proposed role denied":
         assert {"Clinic Cashier", "Clinic Reception"} in checked_role_sets
     if drift in restrictions and drift != "denied target":
@@ -3400,18 +3681,24 @@ def test_mgr_adm_directory_reopens_created_account_for_generic_removal(mgr_adm_d
     assert events.count("commit") == 2 and events.count("save") == 1
 
 
+@pytest.mark.parametrize("maintainer", [False, True])
 def test_staff_system_manager_directory_only_reopens_for_authorized_actor(
-    mgr_adm_directory_account, monkeypatch,
+    mgr_adm_directory_account, monkeypatch, maintainer,
 ):
     value, target, _ = mgr_adm_directory_account
     catalog = sys.modules["frappe.core.doctype.user.user"]
     eligible = catalog.get_all_roles()
     enable_staff_system_manager(value, eligible)
+    if maintainer:
+        install_maintainer_catalog(value, eligible)
+        target["roles"].append(SimpleNamespace(role=MAINTAINER))
     monkeypatch.setattr(catalog, "get_all_roles", lambda: list(eligible))
     target["roles"].append(SimpleNamespace(role="System Manager"))
     row, = owner_staff.list_staff(value)["staff"]
     assert row["userId"] == target["name"] and row["editable"] is False
-    assert owner_staff.role_options(value, target["name"])["systemManager"] == {"assigned": True}
+    options = owner_staff.role_options(value, target["name"])
+    assert options["systemManager"] == {"assigned": True}
+    assert options.get("clinicalMasterMaintainer") == ({"assigned": True} if maintainer else None)
     f = value.frappe
     f.role_rows[f.session.user].remove("System Manager")
     f.cached_roles[f.session.user] = tuple(

@@ -155,10 +155,14 @@ SYSTEM_MANAGER = "System Manager"
 
 
 def system_manager_intent(body):
+    return role_membership_intent(body, "systemManager")
+
+
+def role_membership_intent(body, key):
     """Omission is the only no-op; explicit requests must change membership."""
-    if "systemManager" not in body:
+    if key not in body:
         return True
-    intent = body["systemManager"]
+    intent = body[key]
     return (
         isinstance(intent, dict) and set(intent) == {"expected", "desired"}
         and all(type(value) is bool for value in intent.values())

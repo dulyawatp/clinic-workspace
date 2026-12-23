@@ -1,0 +1,184 @@
+.active-hours [hidden] {
+  display: none;
+}
+
+.active-hours-picker,
+.active-hours-workspace {
+  display: grid;
+  gap: var(--pc-sp-4);
+  padding: var(--pc-sp-4) var(--pc-sp-5) var(--pc-sp-5);
+}
+
+.active-hours-picker > .pc-field,
+.active-hours-results,
+.active-hours-search {
+  inline-size: min(100%, 37rem);
+}
+
+.active-hours-search {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: end;
+  gap: var(--pc-sp-2);
+}
+
+.active-hours-feedback:empty {
+  display: none;
+}
+
+.active-hours-feedback,
+.active-hours-context,
+.active-hours-pager {
+  color: var(--pc-ink-3);
+  font-size: var(--pc-fs-small);
+}
+
+.active-hours-pager,
+.active-hours-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--pc-sp-2);
+}
+
+.active-hours-workspace {
+  border-block-start: 1px solid var(--pc-border);
+  align-items: start;
+  gap: var(--pc-sp-5);
+}
+
+.active-hours-workspace h3,
+.active-hours-results h3 {
+  margin: 0 0 var(--pc-sp-1);
+  font-size: var(--pc-fs-body);
+}
+
+.active-hours-current,
+.active-hours-add,
+.active-hours .pc-field {
+  min-inline-size: 0;
+}
+
+.active-hours-context {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.active-hours-list {
+  list-style: none;
+  margin: var(--pc-sp-3) 0 0;
+  padding: 0;
+  border-block-start: 1px solid var(--pc-border);
+}
+
+.active-hours-doctors {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 13rem), 1fr));
+  gap: var(--pc-sp-2);
+  list-style: none;
+  padding: 0;
+  margin: var(--pc-sp-2) 0 0;
+}
+
+.active-hours .active-hours-doctor {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: var(--pc-sp-1) var(--pc-sp-3);
+  width: 100%;
+  text-align: start;
+  overflow-wrap: anywhere;
+}
+
+.active-hours-doctor span {
+  font-size: var(--pc-fs-small);
+}
+
+.active-hours .active-hours-doctor[aria-pressed="true"] {
+  border-color: var(--pc-primary);
+  color: var(--pc-primary);
+  background: var(--pc-sage);
+}
+
+.active-hours-list li {
+  padding: var(--pc-sp-2) 0;
+  border-block-end: 1px solid var(--pc-border);
+}
+
+.active-hours-slot {
+  margin: 0;
+  font-size: var(--pc-fs-small);
+  font-variant-numeric: tabular-nums;
+}
+
+.active-hours-add {
+  padding: var(--pc-sp-4);
+  border: 1px solid var(--pc-border);
+  border-radius: var(--pc-radius-l);
+  background: var(--pc-sage);
+}
+
+.active-hours-add > .pc-note {
+  margin: var(--pc-sp-2) 0 0;
+}
+
+.active-hours-add > .active-hours-slot,
+.active-hours-add > .active-hours-actions,
+.active-hours-editor {
+  margin-block-start: var(--pc-sp-3);
+}
+
+.active-hours-editor {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--pc-sp-3) var(--pc-sp-2);
+}
+
+.active-hours-editor .pc-field {
+  align-self: end;
+}
+
+.active-hours-editor input {
+  min-inline-size: 0;
+  inline-size: 100%;
+}
+
+.active-hours-day,
+.active-hours-inline-error,
+.active-hours-editor .active-hours-actions {
+  grid-column: 1 / -1;
+}
+
+.active-hours-error,
+.active-hours-inline-error {
+  border: 1px solid var(--pc-border);
+  border-radius: var(--pc-radius-m);
+  background: var(--pc-danger-wash);
+  color: var(--pc-danger);
+  padding: var(--pc-sp-3);
+}
+
+.active-hours-error {
+  margin: 0 var(--pc-sp-5) var(--pc-sp-4);
+}
+
+.active-hours-inline-error {
+  margin: 0;
+}
+
+.active-hours p[data-testid="active-hours-saved"] {
+  margin-block-end: 0;
+}
+
+@media (max-width: 24rem) {
+  .active-hours-editor {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (min-width: 55rem) {
+  .active-hours-workspace {
+    grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr);
+    gap: var(--pc-sp-6);
+  }
+}

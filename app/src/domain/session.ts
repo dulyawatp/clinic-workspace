@@ -1,6 +1,6 @@
 import type { CapabilityMap, RoleCode } from "./capability";
 
-export const STAFF_ACTIONS = ["list", "create", "roles", "practitioner", "schedule"] as const;
+export const STAFF_ACTIONS = ["list", "create", "roles", "practitioner", "schedule", "activeSchedule"] as const;
 export type StaffAction = (typeof STAFF_ACTIONS)[number];
 export const STAFF_ROLE_MODES = ["generic", "reviewed"] as const;
 export type StaffRoleMode = (typeof STAFF_ROLE_MODES)[number];
