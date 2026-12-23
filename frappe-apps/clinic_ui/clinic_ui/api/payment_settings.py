@@ -15,3 +15,18 @@ def options(**form):
 @frappe.whitelist(methods=["POST"])
 def save(**form):
     return payment_settings.save_settings(Gateway(), _body(form), _csrf_token(form))
+
+
+@frappe.whitelist(methods=["POST"])
+def transfer_setup(**form):
+    return payment_settings.transfer_setup(Gateway(), _body(form), _csrf_token(form))
+
+
+@frappe.whitelist(methods=["POST"])
+def save_transfer_setup(**form):
+    return payment_settings.save_transfer_setup(Gateway(), _body(form), _csrf_token(form))
+
+
+@frappe.whitelist(methods=["POST"])
+def transfer_options(**form):
+    return payment_settings.transfer_options(Gateway(), _body(form), _csrf_token(form))

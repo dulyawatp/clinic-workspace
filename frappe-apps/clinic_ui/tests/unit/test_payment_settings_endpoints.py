@@ -30,9 +30,10 @@ def settings(monkeypatch):
     gateway.respond_write.side_effect = lambda status, body: (status, body)
     gateway.frappe.PermissionError = PermissionError
     gateway.frappe.ValidationError = ValueError
+    gateway.frappe.DoesNotExistError = LookupError
     gateway.frappe.DuplicateEntryError = DuplicateEntryError
     view = SimpleNamespace(user="staff", sid="sid")
-    authorize = Mock(return_value=(object(), view, "MGR", ("Manager",)))
+    authorize = Mock(return_value=(SimpleNamespace(epoch_secret=b"test-epoch-secret"), view, "MGR", ("Manager",)))
     monkeypatch.setattr(endpoint.common, "begin", Mock())
     monkeypatch.setattr(endpoint.production_read, "authorize_if_selected", authorize)
     monkeypatch.setattr(endpoint.native, "options", Mock(return_value={"methods": []}))
@@ -117,3 +118,83 @@ def test_stale_payment_settings_require_reload(settings):
     endpoint.native.save_settings.side_effect = endpoint.native.StaleSettings()
     assert endpoint.save_settings(gateway, CASH, "csrf") == (409, {"code": "STALE_VERSION"})
     gateway.rollback.assert_called_once()
+
+
+def test_transfer_setup_denies_manager_even_with_optional_role(settings):
+    endpoint, gateway, authorize = settings
+    roles = ("Manager", "Clinic Accounting Setup")
+    gateway.frappe.permissions.get_roles.return_value = roles
+    authorize.return_value = (*authorize.return_value[:3], roles)
+    with pytest.raises(PermissionError):
+        endpoint.transfer_setup(gateway, {}, "csrf")
+    with pytest.raises(PermissionError):
+        endpoint.save_transfer_setup(gateway, {}, "csrf")
+
+
+def test_only_adm_with_optional_supplement_receives_transfer_setup(settings, monkeypatch):
+    endpoint, gateway, authorize = settings
+    _, view, *_ = authorize.return_value
+    authorize.return_value = (*authorize.return_value[:1], view, "ADM", ("Manager",))
+    with pytest.raises(PermissionError):
+        endpoint.transfer_setup(gateway, {}, "csrf")
+    roles = ("Manager", "Clinic Accounting Setup")
+    authorize.return_value = (*authorize.return_value[:1], view, "ADM", roles)
+    gateway.frappe.permissions.get_roles.return_value = roles
+    native = Mock(return_value={"destinations": []})
+    monkeypatch.setattr(endpoint.native, "transfer_setup", native)
+    assert endpoint.transfer_setup(gateway, {}, "csrf") == {"destinations": []}
+    native.assert_called_once_with(gateway, "Clinic", b"test-epoch-secret")
+    endpoint.native.options.assert_not_called()
+
+
+def test_transfer_options_denies_invoice_without_native_authority(settings):
+    endpoint, gateway, authorize = settings
+    authorize.return_value = (*authorize.return_value[:2], "CAS", ("Manager",))
+    gateway.native_finance_can_read_invoice.return_value = False
+    with pytest.raises(PermissionError):
+        endpoint.transfer_options(gateway, {"invoice": "Invoice"}, "csrf")
+    gateway.native_finance_can_read_invoice.assert_called_once_with("Invoice")
+
+
+def test_transfer_options_rechecks_exact_invoice_and_uses_server_visit_scope(settings, monkeypatch):
+    from decimal import Decimal
+
+    endpoint, gateway, authorize = settings
+    authorize.return_value = (*authorize.return_value[:2], "CAS", ("Manager",))
+    gateway.native_finance_can_read_invoice.return_value = True
+    gateway.site_today.return_value = "2026-12-23"
+    invoice = SimpleNamespace(doctype="Sales Invoice", name="Invoice", status="Unpaid", outstanding_amount=100)
+    gateway.frappe.get_doc.return_value = invoice
+    visit = endpoint.visit_settlement
+    monkeypatch.setattr(visit, "payment_authority", lambda gw: True)
+    identity = Mock(return_value=(Decimal("100"), Decimal("100")))
+    monkeypatch.setattr(visit, "_visit_identity", identity)
+    monkeypatch.setattr(visit, "_has_conflict", lambda db, name: False)
+    monkeypatch.setattr(endpoint.doctor_billing_handoff_source, "authorize_shared_handoff_scope",
+                        lambda gw, actor: {"company": "Scoped Clinic"})
+    destinations = Mock(return_value=[])
+    monkeypatch.setattr(endpoint.transfer_destinations, "destinations", destinations)
+    assert endpoint.transfer_options(gateway, {"invoice": "Invoice", "company": "Another"}, "csrf")[0] == 422
+    assert endpoint.transfer_options(gateway, {"invoice": "Invoice"}, "csrf") == {
+        "today": "2026-12-23", "destinations": [],
+    }
+    identity.assert_called_once_with(gateway, invoice, "Scoped Clinic", before_payment=True)
+    destinations.assert_called_once_with(gateway, "Scoped Clinic")
+    invoice.name = "Another"
+    with pytest.raises(PermissionError):
+        endpoint.transfer_options(gateway, {"invoice": "Invoice"}, "csrf")
+    assert destinations.call_count == 1
+
+
+def test_transfer_save_stale_version_rolls_back_without_cash_card_writer(settings, monkeypatch):
+    endpoint, gateway, authorize = settings
+    roles = ("Manager", "Clinic Accounting Setup")
+    gateway.frappe.permissions.get_roles.return_value = roles
+    authorize.return_value = (*authorize.return_value[:2], "ADM", roles)
+    save = Mock(side_effect=endpoint.native.StaleSettings())
+    monkeypatch.setattr(endpoint.native, "save_transfer_setup", save)
+    payload = dict(company="Clinic", revision="old", action="set_default", destination="East - Synthetic")
+    assert endpoint.save_transfer_setup(gateway, payload, "csrf") == (409, {"code": "STALE_VERSION"})
+    save.assert_called_once_with(gateway, "Clinic", payload, b"test-epoch-secret")
+    gateway.rollback.assert_called_once()
+    endpoint.native.save_settings.assert_not_called()

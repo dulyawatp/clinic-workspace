@@ -70,8 +70,9 @@ def _company_allows_creation(frappe, native):
     )
 
 
-def _mode(frappe, mode, *, lock=False):
-    if mode not in MODE_TYPES:
+def _mode(frappe, mode, *, lock=False, expected_type=None):
+    expected_type = expected_type or MODE_TYPES.get(mode)
+    if expected_type is None:
         raise ValueError("Unsupported payment mode")
     doc = _load(frappe, MODE, mode, lock=lock)
     _require(frappe, _fields_allowed(frappe, MODE, ("mode_of_payment", "type", "enabled", "accounts")))
@@ -79,7 +80,7 @@ def _mode(frappe, mode, *, lock=False):
     table = frappe.get_meta(MODE).get_field("accounts")
     if (table.fieldtype, table.options) != ("Table", MAPPING):
         raise ValueError("Unexpected payment mapping table")
-    if (doc.mode_of_payment, doc.type) != (mode, MODE_TYPES[mode]) or not doc.modified:
+    if (doc.mode_of_payment, doc.type) != (mode, expected_type) or not doc.modified:
         raise ValueError("Unexpected native payment mode")
     return doc
 
@@ -259,3 +260,218 @@ def save_settings(gateway, company, payload):
         raise ValueError("Payment mapping readback mismatch")
     return {"company": company, "mode": mode, "account": account_name_native,
             "modified": str(saved.modified), "created": created}
+
+
+def _wire_setup(frappe, company, secret, *, lock=False):
+    from clinic_ui.runtime import transfer_destinations as transfer
+    from clinic_ui.runtime.finance_publication import transfer_label
+
+    doc = _mode(frappe, transfer.WIRE, lock=lock, expected_type="Bank")
+    row, foreign = _mapping(frappe, doc, company)
+    _, card_group = transfer.card_scope(frappe, company, lock=lock)
+    native = _company(frappe, company, lock=lock)
+    if native.default_currency != "THB":
+        raise ValueError("Transfer setup requires THB")
+    for table, fields in (
+        (ACCOUNT, transfer.LEDGER_FIELDS), (transfer.BANK, ("bank_name",)),
+        (transfer.BANK_ACCOUNT, transfer.BANK_LINK_FIELDS),
+    ):
+        _require(frappe, _can(frappe, table, "read") and _fields_allowed(frappe, table, fields))
+
+    groups = {}
+    banks = {}
+    ledgers = {}
+    destinations = {}
+    versions = {}
+
+    def names(table, query):
+        rows = transfer._names(frappe, table, query)
+        if len(rows) > transfer.LIMIT:
+            raise ValueError("Transfer setup inventory too large")
+        return rows
+
+    filters = _account_filters(company, "THB", "Bank", group=True)
+    for item in names(ACCOUNT, filters):
+        account = _load(frappe, ACCOUNT, item["name"])
+        if transfer.valid_ledger(account, company, group=True):
+            groups[account.name] = None
+            versions[(ACCOUNT, account.name)] = account.get("modified")
+    for item in names(transfer.BANK, {}):
+        bank = _load(frappe, transfer.BANK, item["name"])
+        if bank.name == bank.bank_name and transfer.safe_label(bank.name):
+            banks[bank.name] = None
+            versions[(transfer.BANK, bank.name)] = bank.modified
+
+    receiving = [group for group in groups if group != card_group]
+    if receiving:
+        filters.update(is_group=0, parent_account=["in", receiving])
+        for item in names(ACCOUNT, filters):
+            account = _load(frappe, ACCOUNT, item["name"])
+            if account.parent_account in receiving and transfer.valid_ledger(account, company, group=False):
+                ledgers[account.name] = {"name": account.name, "parent": account.parent_account}
+                versions[(ACCOUNT, account.name)] = account.get("modified")
+    if ledgers:
+        for item in names(transfer.BANK_ACCOUNT, {"company": company, "account": ["in", list(ledgers)]}):
+            bank_account = _load(frappe, transfer.BANK_ACCOUNT, item["name"])
+            if (
+                bank_account.account not in ledgers or bank_account.bank not in banks
+                or not transfer.valid_link(bank_account, company, enabled=False)
+                or transfer.links(frappe, bank_account.account) != [
+                    {"name": bank_account.name, "account": bank_account.account}
+                ]
+            ):
+                continue
+            label = bank_account.name
+            if secret is not None:
+                label = f"{label} · {transfer_label(secret, company, bank_account.account)}"
+            destinations[bank_account.name] = {
+                "name": bank_account.name, "label": label, "account": bank_account.account,
+                "enabled": bank_account.disabled == 0,
+            }
+            versions[(transfer.BANK_ACCOUNT, bank_account.name)] = bank_account.modified
+
+    default = next((item["name"] for item in destinations.values() if row is not None
+                    and item["account"] == row.default_account), None)
+    can_create_ledger = _can_create(frappe) and _company_allows_creation(frappe, native)
+    bank_fields = ("bank_name",)
+    setup = {
+        "company": company, "currency": "THB", "default_destination": default,
+        "groups": list(groups), "banks": list(banks), "ledgers": list(ledgers.values()),
+        "destinations": list(destinations.values()),
+        "can_write": bool(doc.enabled and _can_write(frappe, doc, row)),
+        "can_create_bank": bool(_can(frappe, transfer.BANK, "create")
+                                and _fields_allowed(frappe, transfer.BANK, bank_fields, "create")),
+        "can_create_ledger": bool(can_create_ledger and groups),
+        "can_create_destination": bool(_can(frappe, transfer.BANK_ACCOUNT, "create")
+                                       and _fields_allowed(frappe, transfer.BANK_ACCOUNT,
+                                                           transfer.LINK_CREATE_FIELDS, "create")),
+        "can_toggle_destination": bool(_can(frappe, transfer.BANK_ACCOUNT, "write")
+                                       and _fields_allowed(frappe, transfer.BANK_ACCOUNT, ("disabled",), "write")),
+    }
+    setup["revision"] = transfer.revision(
+        setup, doc.modified, row.default_account if row is not None else None, card_group,
+        sorted((key, value) for key, value in versions.items()),
+    )
+    return setup, doc, row, foreign, versions, card_group
+
+
+def transfer_setup(gateway, company, secret=None):
+    return _wire_setup(gateway.frappe, company, secret)[0]
+
+
+def save_transfer_setup(gateway, company, payload, secret=None):
+    from clinic_ui.runtime import transfer_destinations as transfer
+
+    frappe = gateway.frappe
+    setup, doc, row, foreign, versions, card_group = _wire_setup(frappe, company, secret, lock=True)
+    if payload["company"] != company:
+        raise ValueError("Transfer setup company mismatch")
+    if payload["revision"] != setup["revision"]:
+        raise StaleSettings()
+    mode_enabled = doc.enabled
+
+    def reviewed(table, name):
+        key = (table, name)
+        if key not in versions:
+            raise ValueError("Not a reviewed transfer setup choice")
+        native = _load(frappe, table, name, lock=True)
+        if native.get("modified") != versions[key]:
+            raise StaleSettings()
+        return native
+
+    def insert(values):
+        native = frappe.get_doc(values)
+        _require(frappe, _can(frappe, native.doctype, "create", doc=native))
+        native.insert()
+        saved = _load(frappe, native.doctype, native.name, lock=True)
+        if not _matches(saved, values):
+            raise ValueError("Transfer setup creation readback mismatch")
+        return saved.name
+
+    action = payload["action"]
+    name = payload.get("destination")
+    if action in ("set_default", "set_destination_enabled"):
+        destination = reviewed(transfer.BANK_ACCOUNT, name)
+        account = reviewed(ACCOUNT, destination.account)
+        parent = reviewed(ACCOUNT, account.parent_account)
+        reviewed(transfer.BANK, destination.bank)
+        if (
+            not transfer.valid_link(destination, company, enabled=False)
+            or not transfer.valid_ledger(account, company, group=False)
+            or not transfer.valid_ledger(parent, company, group=True)
+            or parent.name == card_group
+            or transfer.links(frappe, account.name, lock=True) != [{"name": name, "account": account.name}]
+        ):
+            raise ValueError("Ineligible transfer destination")
+        if action == "set_default":
+            _require(frappe, setup["can_write"])
+            if destination.disabled != 0:
+                raise ValueError("Cannot select a disabled transfer destination")
+            if row is None:
+                doc.append("accounts", {"company": company, "default_account": account.name})
+            else:
+                row.default_account = account.name
+            doc.save()
+        else:
+            _require(frappe, setup["can_toggle_destination"]
+                     and _can(frappe, transfer.BANK_ACCOUNT, "write", doc=destination))
+            if row is not None and row.default_account == account.name and not payload["enabled"]:
+                raise ValueError("Choose a different transfer default first")
+            # The native controller can unset other is_default rows on save.
+            # This screen never changes or propagates the Bank Account default.
+            if destination.get("is_default"):
+                raise ValueError("Cannot edit a native default Bank Account")
+            destination.disabled = int(not payload["enabled"])
+            destination.save()
+    elif action == "create_bank":
+        _require(frappe, setup["can_create_bank"])
+        if not transfer.safe_label(payload["bank_name"]):
+            raise ValueError("Bank label must not contain account numbers")
+        name = insert({"doctype": transfer.BANK, "bank_name": payload["bank_name"]})
+    elif action in ("create_group", "create_ledger"):
+        _require(frappe, setup["can_create_ledger"])
+        parent = reviewed(ACCOUNT, payload["parent"])
+        group = action == "create_group"
+        if (not transfer.valid_ledger(parent, company, group=True) or (not group and parent.name == card_group)
+                or not transfer.safe_label(payload["account_name"])):
+            raise ValueError("Ineligible receiving parent or ledger label")
+        name = insert({"doctype": ACCOUNT, "parent_account": parent.name, "company": company,
+                       "account_name": payload["account_name"], "account_type": "Bank",
+                       "account_currency": "THB", "is_group": int(group), "disabled": 0})
+    elif action == "create_destination":
+        _require(frappe, setup["can_create_destination"])
+        account = reviewed(ACCOUNT, payload["account"])
+        parent = reviewed(ACCOUNT, account.get("parent_account"))
+        bank = reviewed(transfer.BANK, payload["bank"])
+        if (
+            not transfer.valid_ledger(account, company, group=False)
+            or not transfer.valid_ledger(parent, company, group=True) or parent.name == card_group
+            or not transfer.safe_label(f'{payload["account_name"]} - {bank.name}')
+            or transfer.links(frappe, account.name, lock=True)
+        ):
+            raise ValueError("Ineligible ledger or destination alias")
+        name = insert({"doctype": transfer.BANK_ACCOUNT, "account": account.name, "bank": bank.name,
+                       "company": company, "is_company_account": 1, "disabled": 0,
+                       "account_name": payload["account_name"], "is_default": 0, "is_credit_card": 0})
+    else:
+        raise ValueError("Unsupported transfer setup action")
+
+    result, saved_mode, saved_row, saved_foreign, _, _ = _wire_setup(frappe, company, secret, lock=True)
+    if saved_foreign != foreign or saved_mode.enabled != mode_enabled:
+        raise ValueError("Transfer setup mapping readback mismatch")
+    if action == "set_default":
+        if result["default_destination"] != name:
+            raise ValueError("Transfer default readback mismatch")
+    else:
+        if (saved_row.default_account if saved_row else None) != (row.default_account if row else None):
+            raise ValueError("Transfer default changed unexpectedly")
+        if action in ("create_group", "create_bank"):
+            found = name in result["groups" if action == "create_group" else "banks"]
+        elif action == "create_ledger":
+            found = any(item["name"] == name for item in result["ledgers"])
+        else:
+            found = any(item["name"] == name and item["enabled"] == payload.get("enabled", True)
+                        for item in result["destinations"])
+        if not found:
+            raise ValueError("Transfer setup readback mismatch")
+    return result

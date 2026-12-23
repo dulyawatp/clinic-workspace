@@ -56,6 +56,9 @@ EXPECTED_ENDPOINTS = {
     "clinic_ui.api.payment_evidence.attach",
     "clinic_ui.api.payment_settings.options",
     "clinic_ui.api.payment_settings.save",
+    "clinic_ui.api.payment_settings.save_transfer_setup",
+    "clinic_ui.api.payment_settings.transfer_options",
+    "clinic_ui.api.payment_settings.transfer_setup",
     "clinic_ui.api.payment_receipt.print_receipt",
     "clinic_ui.api.payable_invoice.search",
     "clinic_ui.api.native_invoice.preview",
@@ -249,6 +252,9 @@ EXPECTED_METHODS = {
     "clinic_ui.api.payment_evidence.attach": ["POST"],
     "clinic_ui.api.payment_settings.options": ["POST"],
     "clinic_ui.api.payment_settings.save": ["POST"],
+    "clinic_ui.api.payment_settings.save_transfer_setup": ["POST"],
+    "clinic_ui.api.payment_settings.transfer_options": ["POST"],
+    "clinic_ui.api.payment_settings.transfer_setup": ["POST"],
     "clinic_ui.api.payment_receipt.print_receipt": ["GET"],
     "clinic_ui.api.payable_invoice.search": ["POST"],
     "clinic_ui.api.native_invoice.preview": ["POST"],
@@ -561,7 +567,8 @@ class WhitelistSurfaceTests(unittest.TestCase):
                         if (path == dispensing_adapter and ast.unparse(func) == "request.save"
                                 and not node.args and not node.keywords):
                             continue
-                        if (path == payment_settings_adapter and ast.unparse(func) in ("account.insert", "doc.save")
+                        if (path == payment_settings_adapter and ast.unparse(func) in (
+                                "account.insert", "doc.save", "native.insert", "destination.save")
                                 and not node.args and not node.keywords):
                             continue
                         if (path == active_doctor_hours_adapter and ast.unparse(func) == "schedule.save"

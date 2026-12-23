@@ -43,6 +43,7 @@ class Native:
     def __init__(self):
         self.docs = {}
         self.locked = []
+        self.permission_locks = []
         self.writes = []
         self.hidden = set()
         self.denied = set()
@@ -88,7 +89,7 @@ class Native:
             doc = deepcopy(self.docs[doctype, name])
         except KeyError:
             raise Missing(name) from None
-        if doctype == MODE:
+        if doctype in (MODE, "Bank Account"):
             doc.save = lambda: self._save(doc)
         return doc
 
@@ -113,29 +114,49 @@ class Native:
             ),
         )
 
-    def get_list(self, doctype, *, filters, fields, order_by, limit_start, limit_page_length):
-        assert doctype == "Account" and order_by == "name asc"
+    def get_list(self, doctype, *, filters, fields, order_by, limit_start, limit_page_length, run=True):
+        assert order_by == "name asc"
+        def matches(value, rule):
+            if isinstance(rule, list):
+                assert rule[0] == "in"
+                return value in rule[1]
+            return str(value).casefold() == str(rule).casefold()
+
         rows = [{field: doc.get(field) for field in fields}
                 for (table, name), doc in sorted(self.docs.items())
                 if table == doctype and name not in self.hidden
-                and all(str(doc.get(key)).casefold() == str(value).casefold()
-                        for key, value in filters.items())]
-        return rows[limit_start:limit_start + limit_page_length]
+                and all(matches(doc.get(key), value) for key, value in filters.items())]
+        page = rows[limit_start:limit_start + limit_page_length]
+        if run:
+            return page
+
+        def lock():
+            self.permission_locks.append((doctype, filters))
+            return SimpleNamespace(run=lambda *, as_dict: page)
+
+        return SimpleNamespace(for_update=lock)
 
     def _insert(self, doc):
         self.writes.append("insert")
-        doc.name = f"{doc.account_name} - C"
-        self.docs["Account", doc.name] = Doc(doc, root_type="Asset")
+        if doc.doctype == "Account":
+            doc.name = f"{doc.account_name} - C"
+            doc.root_type = "Asset"
+        elif doc.doctype == "Bank":
+            doc.name = doc.bank_name
+        else:
+            doc.name = f"{doc.account_name} - {doc.bank}"
+        doc.modified = datetime.fromisoformat(SAVED)
+        self.docs[doc.doctype, doc.name] = Doc(doc)
         return doc
 
     def _save(self, doc):
         self.writes.append("save")
-        assert (MODE, doc.name) in self.locked
+        assert (doc.doctype, doc.name) in self.locked
         doc.modified = datetime.fromisoformat(SAVED)
         persisted = deepcopy(doc)
         if self.discard_mapping:
             persisted.accounts = self.docs[MODE, doc.name].accounts
-        self.docs[MODE, doc.name] = persisted
+        self.docs[doc.doctype, doc.name] = persisted
         return doc
 
 
@@ -356,3 +377,150 @@ def test_save_does_not_acknowledge_unpersisted_mapping(gateway):
         settings.save_settings(gateway, "Clinic", dict(
             company="Clinic", mode="Cash", modified=MODIFIED, account="Till",
         ))
+
+
+@pytest.fixture
+def transfer(gateway):
+    frappe = gateway.frappe
+    frappe.add(MODE, "Wire Transfer", mode_of_payment="Wire Transfer", type="Bank",
+               enabled=1, modified=datetime.fromisoformat(MODIFIED), accounts=[])
+    frappe.docs[MODE, "Wire Transfer"].append("accounts", {"company": "Clinic", "default_account": "East"})
+    frappe.docs[MODE, "Credit Card"].append("accounts", {"company": "Clinic", "default_account": "Bank"})
+    frappe.docs["Account", "Bank"].parent_account = "Bank Group"
+    frappe.account("Receiving", account_type="Bank", is_group=1, parent_account="Bank Group")
+    frappe.add("Bank", "Synthetic", bank_name="Synthetic", modified=MODIFIED)
+    for label in ("East", "West"):
+        frappe.account(label, account_type="Bank", parent_account="Receiving", modified=MODIFIED)
+        frappe.add("Bank Account", f"{label} - Synthetic", company="Clinic", account=label,
+                   bank="Synthetic", account_name=label, is_company_account=1, disabled=0,
+                   is_credit_card=0, bank_account_no="123456789", modified=MODIFIED)
+
+    def values(doctype, filters, fields, *, for_update, **kwargs):
+        if isinstance(filters, str):
+            filters = {"name": filters}
+        docs = (row for (table, _), doc in frappe.docs.items() if table == MODE for row in doc.accounts
+                ) if doctype == CHILD else (doc for (table, _), doc in frappe.docs.items() if table == doctype)
+        rows = [{field: doc.get(field) for field in fields}
+                for doc in docs if settings._matches(doc, filters)]
+        if for_update:
+            frappe.locked.append((doctype, filters))
+        return rows[:kwargs["limit"]]
+
+    frappe.db.get_values = values
+    return gateway
+
+
+def test_transfer_setup_uses_one_explicit_default_and_two_bank_accounts(transfer):
+    from clinic_ui.runtime.finance_publication import transfer_label
+
+    secret = b"test-epoch-secret"
+    setup = settings.transfer_setup(transfer, "Clinic", secret)
+    assert setup["default_destination"] == "East - Synthetic"
+    assert [(row["name"], row["account"]) for row in setup["destinations"]] == [
+        ("East - Synthetic", "East"), ("West - Synthetic", "West"),
+    ]
+    assert setup["destinations"][1]["label"] == f"West - Synthetic · {transfer_label(secret, 'Clinic', 'West')}"
+    assert "123456789" not in str(setup)
+
+
+def test_transfer_setup_denies_missing_native_bank_account_rights(transfer):
+    transfer.frappe.denied.add(("Bank Account", "read", None))
+    with pytest.raises(Denied):
+        settings.transfer_setup(transfer, "Clinic")
+
+
+def test_transfer_mapping_verifies_native_readback_and_rejects_stale_save(transfer):
+    setup = settings.transfer_setup(transfer, "Clinic")
+    payload = dict(company="Clinic", revision=setup["revision"], action="set_default",
+                   destination="West - Synthetic")
+    assert settings.save_transfer_setup(transfer, "Clinic", payload)["default_destination"] == "West - Synthetic"
+    with pytest.raises(settings.StaleSettings):
+        settings.save_transfer_setup(transfer, "Clinic", payload)
+    assert transfer.frappe.writes == ["save"]
+
+
+def test_create_transfer_group_ledger_bank_and_link_without_changing_default(transfer):
+    def save(action, **fields):
+        previous = settings.transfer_setup(transfer, "Clinic")
+        return settings.save_transfer_setup(
+            transfer, "Clinic", dict(company="Clinic", revision=previous["revision"], action=action, **fields),
+        )
+    assert "Deposits - C" in save("create_group", account_name="Deposits", parent="Bank Group")["groups"]
+    assert {"name": "North - C", "parent": "Deposits - C"} in save(
+        "create_ledger", account_name="North", parent="Deposits - C",
+    )["ledgers"]
+    assert "Synthetic Other" in save("create_bank", bank_name="Synthetic Other")["banks"]
+    linked = save("create_destination", account="North - C", bank="Synthetic Other", account_name="North")
+    assert linked["default_destination"] == "East - Synthetic"
+    assert any(item["name"] == "North - Synthetic Other" for item in linked["destinations"])
+    assert transfer.frappe.writes == ["insert", "insert", "insert", "insert"]
+
+
+def test_bank_account_write_changes_only_nondefault_destination(transfer):
+    setup = settings.transfer_setup(transfer, "Clinic")
+    payload = dict(company="Clinic", revision=setup["revision"], action="set_destination_enabled", enabled=False)
+    with pytest.raises(ValueError):
+        settings.save_transfer_setup(transfer, "Clinic", dict(payload, destination="East - Synthetic"))
+    assert transfer.frappe.writes == []
+    result = settings.save_transfer_setup(transfer, "Clinic", dict(payload, destination="West - Synthetic"))
+    assert result["default_destination"] == "East - Synthetic"
+    assert result["destinations"][1]["enabled"] is False
+
+
+def test_transfer_resolver_rechecks_choice_under_native_locks(transfer):
+    from clinic_ui.runtime import transfer_destinations
+
+    options = transfer_destinations.destinations(transfer, "Clinic")
+    assert [row["name"] for row in options] == ["East - Synthetic", "West - Synthetic"]
+    assert all(set(row) == {"name", "label", "revision"} for row in options)
+    assert "123456789" not in str(options)
+    selected = options[1]
+    native = transfer_destinations.resolve_destination(transfer, "Clinic", selected["name"], selected["revision"])
+    assert (native.name, native.account) == ("West - Synthetic", "West")
+    assert ("Bank Account", selected["name"]) in transfer.frappe.locked
+    assert ("Bank Account", {"company": "Clinic", "name": selected["name"]}) in transfer.frappe.permission_locks
+    assert (MODE, {"name": "Wire Transfer"}) in transfer.frappe.locked
+    assert (CHILD, {"parent": "Wire Transfer", "parenttype": MODE,
+                    "parentfield": "accounts", "company": "Clinic"}) in transfer.frappe.locked
+    transfer.frappe.docs[MODE, "Wire Transfer"].accounts[0].default_account = "West"
+    with pytest.raises(transfer_destinations.FinanceTargetNotEligible):
+        transfer_destinations.resolve_destination(transfer, "Clinic", selected["name"], selected["revision"])
+
+
+def test_cas_native_select_is_enough_without_broad_master_reads(transfer):
+    from clinic_ui.runtime import transfer_destinations
+
+    transfer.frappe.denied.update((table, "read", None) for table in ("Bank Account", "Bank", "Account", MODE))
+    options = transfer_destinations.destinations(transfer, "Clinic")
+    assert len(options) == 2
+    choice = options[0]
+    assert transfer_destinations.resolve_destination(transfer, "Clinic", choice["name"], choice["revision"]).name == choice["name"]
+
+
+@pytest.mark.parametrize("case", ["no_default", "duplicate", "card", "foreign", "frozen", "permission", "query", "numeric"])
+def test_transfer_choices_fail_closed_for_ineligible_bank_account(transfer, case):
+    from clinic_ui.runtime import transfer_destinations
+
+    frappe = transfer.frappe
+    if case == "no_default":
+        frappe.docs[MODE, "Wire Transfer"].accounts.clear()
+    elif case == "duplicate":
+        frappe.add("Bank Account", "Duplicate", **{
+            key: val for key, val in frappe.docs["Bank Account", "West - Synthetic"].items()
+            if key not in ("doctype", "name")
+        })
+        frappe.hidden.add("Duplicate")
+    elif case == "card":
+        frappe.docs[MODE, "Credit Card"].accounts[0].default_account = "West"
+    elif case == "foreign":
+        frappe.docs["Account", "West"].company = "Another"
+    elif case == "frozen":
+        frappe.docs["Account", "West"].freeze_account = "Yes"
+    elif case == "permission":
+        frappe.denied.update({("Bank Account", right, "West - Synthetic") for right in ("read", "select")})
+    elif case == "query":
+        frappe.hidden.add("West - Synthetic")
+    else:
+        frappe.docs["Bank Account", "West - Synthetic"].account_name = "123456789"
+    options = transfer_destinations.destinations(transfer, "Clinic")
+    assert [row["name"] for row in options] == ([] if case in ("no_default", "card") else ["East - Synthetic"])
