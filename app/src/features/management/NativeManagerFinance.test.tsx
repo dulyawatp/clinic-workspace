@@ -26,14 +26,14 @@ function ready(start = today, rev = revision) {
   return { ...scope(start, start, rev), state: "ready", published_at: `${today}T12:35:00+07:00`,
     currency: "THB", totals, days: [{ date: start, ...totals }] };
 }
-function open(role: "MGR" | "CAS" = "MGR") {
+function open(role: "MGR" | "CAS" = "MGR", search = "") {
   server.use(
     http.get(NATIVE_BOOTSTRAP, () => nativeSession(role, {}, [])),
     http.get("/api/method/clinic_ui.api.manager_appointments.report", () => new HttpResponse(null, { status: 503 })),
     http.get("/api/method/clinic_ui.api.cashier_appointment_billing.queue", () => new HttpResponse(null, { status: 503 })),
   );
   return renderWithDataRouter(appRoutes, {
-    initialEntries: [role === "MGR" ? ROUTES.management : ROUTES.cashier], role,
+    initialEntries: [role === "MGR" ? `${ROUTES.management}${search}` : ROUTES.cashier], role,
   }).router;
 }
 
@@ -66,6 +66,7 @@ it("opens a selected metric, channel and day without losing the overview period 
   expect(cash.getAttribute("href")).not.toContain("Cash");
   fireEvent.click(cash);
   expect(await screen.findByRole("heading", { name: "Cash" })).toBeVisible();
+  expect(screen.queryByRole("heading", { name: "Bank transfer by receiving account" })).not.toBeInTheDocument();
   fireEvent.click(screen.getByRole("link", { name: "21/12/2026" }));
   expect(await screen.findByRole("heading", { name: "21/12/2026" })).toBeVisible();
   await act(async () => { await router.navigate(-3); });
@@ -73,6 +74,68 @@ it("opens a selected metric, channel and day without losing the overview period 
   expect(await screen.findByRole("link", { name: /Received.*2,880.00/ })).toHaveFocus();
   expect(queries).toContain("?start=2026-12-21&end=2026-12-21");
 });
+
+it.each([
+  {
+    locale: "en", channel: /Bank transfer.*1,000.00/, heading: "Bank transfer by receiving account",
+    firstAmount: "THB 350.00", secondAmount: "THB 650.00", zero: "No bank transfers in this period.",
+  },
+  {
+    locale: "th", channel: /(?:เงินโอน|โอนเงิน).*1,000.00/, heading: "ยอดเงินโอนแยกตามบัญชีรับเงิน",
+    firstAmount: "฿350.00", secondAmount: "฿650.00", zero: "ไม่มีรายการโอนเงินในช่วงนี้",
+  },
+])("shows receiving account aggregates, not receipt details, for a selected transfer channel ($locale)", async ({
+  locale, channel, heading, firstAmount, secondAmount, zero,
+}) => {
+  localStorage.setItem(LOCALE_KEY, locale);
+  const transferred = {
+    ...totals, received: "3880.00", received_count: 7,
+    channels: [...totals.channels, { mode: "Wire Transfer", count: 3, amount: "1000.00" }],
+    transfer_accounts: [
+      { label: "Clinic East", count: 1, amount: "350.00", reference: "PRIVATE-REFERENCE" },
+      { label: "Clinic South", count: 2, amount: "650.00", bank_account: "PRIVATE-ACCOUNT" },
+    ],
+  };
+  const noActivity = {
+    invoiced: "0", received: "0", outstanding: "0", channels: [], categories: [], transfer_accounts: [],
+    invoiced_count: 0, received_count: 0, outstanding_count: 0,
+  };
+  server.use(http.get(`${method}report`, () => HttpResponse.json({ message: {
+    ...ready(), ...scope(yesterday, today), totals: transferred,
+    days: [{ date: yesterday, ...noActivity }, { date: today, ...transferred }],
+  } })));
+  open("MGR", `?financePeriod=custom&financeStart=${yesterday}&financeEnd=${today}`);
+  const link = await screen.findByRole("link", { name: new RegExp(`${channel.source}|Wire Transfer.*1,000.00`) });
+  const linkName = link.textContent;
+  fireEvent.click(link);
+  const table = await screen.findByRole("table", { name: heading });
+  expect(linkName).toMatch(channel);
+  for (const [label, count, amount] of [["Clinic East", "1", firstAmount], ["Clinic South", "2", secondAmount]]) {
+    const row = within(table).getByRole("row", { name: `${label} ${count} ${amount}` });
+    expect(within(row).getByRole("rowheader", { name: label })).toBeVisible();
+  }
+  expect(screen.queryByText(/PRIVATE-(REFERENCE|ACCOUNT)/)).not.toBeInTheDocument();
+  fireEvent.click(screen.getByRole("link", { name: "21/12/2026" }));
+  expect(await screen.findByText(zero)).toBeVisible();
+  expect(screen.queryByRole("table", { name: heading })).not.toBeInTheDocument();
+});
+
+it.each([["explicit null", { transfer_accounts: null }], ["omitted field", {}]])(
+  "preserves transfer totals when receiving account detail has %s",
+  async (_kind, detail) => {
+    const legacy = {
+      ...totals, channels: [{ mode: "Wire Transfer", count: 4, amount: "2880.00" }], ...detail,
+    };
+    server.use(http.get(`${method}report`, () => HttpResponse.json({ message: {
+      ...ready(), totals: legacy, days: [{ date: today, ...legacy }],
+    } })));
+    open();
+    fireEvent.click(await screen.findByRole("link", { name: /(?:Bank transfer|Wire Transfer).*2,880.00/ }));
+    expect(await screen.findByText("Receiving account totals are unavailable for this period.")).toBeVisible();
+    expect(screen.queryByText("No bank transfers in this period.")).not.toBeInTheDocument();
+    expect(screen.getAllByText("THB 2,880.00").length).toBeGreaterThan(0);
+  },
+);
 
 it("shows verified category totals and the zero outstanding balance as of publication", async () => {
   server.use(http.get(`${method}report`, () => HttpResponse.json({ message: ready() })));

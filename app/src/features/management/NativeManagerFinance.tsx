@@ -21,6 +21,7 @@ import { useNativeManagerAuthority } from "./NativeManagerAppointments";
 import "./native-manager-finance.css";
 
 const metrics = ["invoiced", "received", "outstanding"] as const;
+const transferMode = "Wire Transfer";
 type Metric = typeof metrics[number];
 type Selection = { metric: Metric; channel?: number; day?: string };
 const periods = ["today", "yesterday", "week", "month", "custom"] as const;
@@ -78,6 +79,7 @@ function useFinanceLabels() {
     ),
     mode: (mode: string) => {
       // Keep site-defined labels intact. Translate known modes only.
+      if (mode === transferMode) return t("managerFinance.mode.bank transfer");
       const known = ["cash", "card", "credit card", "bank transfer"].find((name) => mode.toLowerCase() === name);
       return known ? t(`managerFinance.mode.${known}`) : mode;
     },
@@ -308,6 +310,18 @@ function ChannelRows({ totals, follow }: { totals: FinanceBuckets; follow: Follo
   </div>;
 }
 
+function TransferAccounts({ accounts }: { accounts: FinanceBuckets["transfer_accounts"] }) {
+  const { t } = useTranslation();
+  const heading = t("managerFinance.transferAccounts");
+  return <div className="pc-finance__group">
+    <h3>{heading}</h3>
+    {!accounts ? <p className="pc-finance__caption">{t("managerFinance.transferAccountsUnavailable")}</p>
+      : accounts.length === 0 ? <p className="pc-finance__caption">{t("managerFinance.noAccountTransfers")}</p>
+      : <FinanceTable heading={heading} first={t("managerFinance.transferAccount")} countLabel={t("managerFinance.count.received")}
+          rows={accounts.map((entry) => ({ ...entry, key: entry.label }))} />}
+  </div>;
+}
+
 function FinanceDetail({ report, params, follow, heading, revision }: {
   report: FinanceReport; params: URLSearchParams; follow: Follow; heading: React.RefObject<HTMLHeadingElement>;
   revision?: string;
@@ -338,6 +352,7 @@ function FinanceDetail({ report, params, follow, heading, revision }: {
     </div>
     {metric === "outstanding" && <p className="pc-finance__caption">{t("managerFinance.asOf")}</p>}
     {metric === "received" && !mode && !day && <ChannelRows totals={report.totals} follow={follow} />}
+    {mode === transferMode && <TransferAccounts accounts={(day ?? report.totals).transfer_accounts} />}
     {metric === "invoiced" && <div className="pc-finance__group">
       <h3>{t("managerFinance.categories")}</h3>
       {(day ?? report.totals).categories === null ? <p className="pc-finance__caption">{t("managerFinance.noCategories")}</p>

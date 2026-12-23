@@ -16,6 +16,8 @@ const buckets = {
   invoiced: amount, received: amount, outstanding: amount,
   invoiced_count: count, received_count: count, outstanding_count: count,
   channels: z.array(z.object({ mode: z.string().min(1).max(140), count, amount })),
+  // Older publications omit the breakdown; omission and null both mean unavailable.
+  transfer_accounts: z.array(z.object({ label: z.string().min(1), count, amount })).nullable().optional(),
   categories: z.array(z.object({
     category: z.enum(["consultation", "service", "medication"]), count, amount,
   })).nullable(),
