@@ -127,6 +127,27 @@ class ManifestTests(unittest.TestCase):
              "desk_access": 0},
         )
 
+    def test_accounting_setup_is_optional_and_cannot_post_or_grant_itself(self):
+        key = "ACCOUNTING_SETUP"
+        expected = {
+            "role": "Clinic Accounting Setup", "desk_access": 0, "permlevel": 0,
+            "permissions": {
+                "Company": {"read": True},
+                "Account": {"read": True, "create": True},
+                "Mode of Payment": {"read": True, "write": True},
+                "Bank": {"read": True, "create": True},
+                "Bank Account": {"read": True, "create": True, "write": True},
+            },
+        }
+        self.assertEqual(self.manifest["owner_assignment_catalog"].get(key), expected)
+        self.assertNotIn(expected["role"], repr(self.manifest["role_mappings"]))
+        for doctype, right in (("Payment Entry", "submit"), ("Account", "delete"),
+                               ("Journal Entry", "create"), ("Bank Account", "share")):
+            data = copy.deepcopy(self.manifest)
+            rights = data["owner_assignment_catalog"][key]["permissions"]
+            rights.setdefault(doctype, {})[right] = True
+            self.reject(data)
+
     def test_assignment_catalog_has_exact_reviewed_supplemental_effects(self):
         catalog = self.manifest["owner_assignment_catalog"]
         self.assertEqual(set(catalog), {
@@ -134,14 +155,14 @@ class ManifestTests(unittest.TestCase):
             "CAS_INVOICE_POSTER", "CAS_PAYMENT_POSTER",
             "PHA_ACCOUNT_READER", "PHA_BATCH_CREATOR", "PHA_BATCH_READER",
             "PHA_PAYMENT_METHOD_SELECTOR", "PHA_PURCHASING",
-            "CLINICAL_MASTER_MAINTAINER", "REC_PATIENT_READER", "REC_PATIENT_CREATOR",
+            "CLINICAL_MASTER_MAINTAINER", "ACCOUNTING_SETUP", "REC_PATIENT_READER", "REC_PATIENT_CREATOR",
             "PHA_ITEM_CREATOR", "PHA_ITEM_PRICE_CREATOR", "PHA_PRICE_LIST_READER",
             "PHA_MEDICATION_READER", "PHA_MEDICATION_CREATOR", "PHA_MEDICATION_WRITER",
             "PHA_MEDICATION_CLASS_READER", "PHA_DOSAGE_FORM_READER",
             "DOC_MEDICATION_READER", "DOC_ITEM_READER", "PHA_DISPENSING_LINK",
             "DOC_OWN_MEDICATION_SUBMITTER", "PHA_PICK_LIST_LINK", "CAS_OWN_PAYMENT_PRINTER",
         })
-        self.assertEqual(len(catalog), 27)
+        self.assertEqual(len(catalog), 28)
         self.assertEqual(catalog["REC_PATIENT_CREATOR"], {
             "role": "Clinic Reception Patient Creator", "desk_access": 0,
             "permlevel": 0, "permissions": {"Patient": {"create": True}},

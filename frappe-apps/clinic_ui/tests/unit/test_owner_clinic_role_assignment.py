@@ -108,7 +108,7 @@ class OwnerClinicRoleAssignmentTest(unittest.TestCase):
         manifest = json.loads(Path("deploy/clinic-site-template/manifest.json").read_text())
         self.assertEqual(manifest["owner_assignment_catalog"], assignment.site_catalog_definition())
         self.assertEqual(manifest["owner_assignment_catalog"], assignment.release_catalog_definition(
-            **self._PICK_LIST_FLAGS, include_own_payment_printer=True,
+            **self._PICK_LIST_FLAGS, include_own_payment_printer=True, include_accounting_setup=True,
         ))
         dispensing_release = {
             key: manifest["owner_assignment_catalog"][key]
@@ -116,6 +116,22 @@ class OwnerClinicRoleAssignmentTest(unittest.TestCase):
         }
         self.assertEqual(len(dispensing_release), 24)
         self.assertTrue(assignment.release_catalog_matches(json.loads(json.dumps(dispensing_release))))
+
+    def test_optional_accounting_setup_does_not_reinterpret_previous_pins(self):
+        old = assignment.release_catalog_definition(**self._PICK_LIST_FLAGS, include_own_payment_printer=True)
+        self.assertEqual(len(old), 27)
+        self.assertNotIn("ACCOUNTING_SETUP", old)
+        self.assertTrue(assignment.release_catalog_matches(old))
+        new = assignment.site_catalog_definition()
+        self.assertTrue(assignment.release_catalog_matches(new))
+        self.assertEqual({k: v for k, v in new.items() if k != "ACCOUNTING_SETUP"}, old)
+        self.assertFalse(assignment.release_catalog_matches({"ACCOUNTING_SETUP": new["ACCOUNTING_SETUP"]}))
+        new["ACCOUNTING_SETUP"]["permissions"]["Payment Entry"] = {"submit": True}
+        self.assertFalse(assignment.release_catalog_matches(new))
+        for flags in ({"include_accounting_setup": True},
+                      {**self._PICK_LIST_FLAGS, "include_own_payment_printer": True, "include_accounting_setup": 1}):
+            with self.assertRaises(ValueError):
+                assignment.release_catalog_definition(**flags)
 
     def test_manifest_has_exact_25_key_own_medication_submitter_release(self):
         catalog = json.loads(Path("deploy/clinic-site-template/manifest.json").read_text())["owner_assignment_catalog"]
@@ -445,6 +461,7 @@ class OwnerClinicRoleAssignmentTest(unittest.TestCase):
             assignment.DISPENSING_RELEASE_KEYS | {"DOC_OWN_MEDICATION_SUBMITTER"},
             assignment.OWN_MEDICATION_SUBMITTER_RELEASE_KEYS | {"PHA_PICK_LIST_LINK"},
             assignment.PICK_LIST_LINK_RELEASE_KEYS | {"CAS_OWN_PAYMENT_PRINTER"},
+            assignment.OWN_PAYMENT_PRINTER_RELEASE_KEYS | {"ACCOUNTING_SETUP"},
         ))
         with self.assertRaises(ValueError):
             assignment.release_catalog_definition(include_pharmacy=True)

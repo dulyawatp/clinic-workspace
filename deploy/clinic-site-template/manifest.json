@@ -133,6 +133,18 @@
         "Price List": {"read": true}
       }
     },
+    "ACCOUNTING_SETUP": {
+      "role": "Clinic Accounting Setup",
+      "desk_access": 0,
+      "permlevel": 0,
+      "permissions": {
+        "Company": {"read": true},
+        "Account": {"read": true, "create": true},
+        "Mode of Payment": {"read": true, "write": true},
+        "Bank": {"read": true, "create": true},
+        "Bank Account": {"read": true, "create": true, "write": true}
+      }
+    },
     "REC_PATIENT_READER": {
       "role": "Clinic Reception Patient Reader",
       "desk_access": 0,

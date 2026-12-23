@@ -112,6 +112,18 @@ REVIEWED_CATALOG = {
             "Price List": {"read"},
         },
     },
+    "ACCOUNTING_SETUP": {
+        "role": "Clinic Accounting Setup",
+        "desk_access": 0,
+        "permlevel": 0,
+        "permissions": {
+            "Company": {"read"},
+            "Account": {"read", "create"},
+            "Mode of Payment": {"read", "write"},
+            "Bank": {"read", "create"},
+            "Bank Account": {"read", "create", "write"},
+        },
+    },
     "REC_PATIENT_READER": {
         "role": ORDINARY_RECEPTION_READER_ROLE,
         "desk_access": 0,
@@ -273,6 +285,7 @@ PHARMACY_PICK_LIST_LINK_SUPPLEMENT_KEYS = PHARMACY_DISPENSING_SUPPLEMENT_KEYS | 
 PICK_LIST_LINK_RELEASE_KEYS = OWN_MEDICATION_SUBMITTER_RELEASE_KEYS | {PICK_LIST_LINK_KEY}
 CASHIER_OWN_PAYMENT_PRINTER_SUPPLEMENT_KEYS = CASHIER_POSTING_SUPPLEMENT_KEYS | {OWN_PAYMENT_PRINTER_KEY}
 OWN_PAYMENT_PRINTER_RELEASE_KEYS = PICK_LIST_LINK_RELEASE_KEYS | {OWN_PAYMENT_PRINTER_KEY}
+ACCOUNTING_SETUP_RELEASE_KEYS = OWN_PAYMENT_PRINTER_RELEASE_KEYS | {"ACCOUNTING_SETUP"}
 CASHIER_SUPPLEMENT_KEY_SETS = (
     CASHIER_SELECTOR_SUPPLEMENT_KEYS, CASHIER_ITEM_READER_SUPPLEMENT_KEYS, CASHIER_ACCOUNT_SELECTOR_SUPPLEMENT_KEYS,
     CASHIER_POSTING_SUPPLEMENT_KEYS, CASHIER_OWN_PAYMENT_PRINTER_SUPPLEMENT_KEYS,
@@ -282,7 +295,7 @@ PHARMACY_RELEASE_KEY_SETS = (
     PHARMACY_ACCOUNT_READER_RELEASE_KEYS, CASHIER_SELECTOR_RELEASE_KEYS, CASHIER_ITEM_READER_RELEASE_KEYS,
     CASHIER_ACCOUNT_SELECTOR_RELEASE_KEYS, CASHIER_POSTING_RELEASE_KEYS, MEDICATION_RELEASE_KEYS,
     DISPENSING_RELEASE_KEYS, OWN_MEDICATION_SUBMITTER_RELEASE_KEYS, PICK_LIST_LINK_RELEASE_KEYS,
-    OWN_PAYMENT_PRINTER_RELEASE_KEYS,
+    OWN_PAYMENT_PRINTER_RELEASE_KEYS, ACCOUNTING_SETUP_RELEASE_KEYS,
 )
 PHARMACY_SUPPLEMENT_KEY_SETS = (
     PHARMACY_SUPPLEMENT_KEYS, PHARMACY_READER_SUPPLEMENT_KEYS, PHARMACY_SELECTOR_SUPPLEMENT_KEYS,
@@ -432,8 +445,11 @@ def release_catalog_definition(
     include_customer_selector=False, include_item_reader=False, include_account_selector=False,
     include_cashier_posting=False, include_medication_catalog=False, include_dispensing_link=False,
     include_own_medication_submitter=False, include_pick_list_link=False, include_own_payment_printer=False,
+    include_accounting_setup=False,
 ):
     """Exact JSON definitions for the keys verified for Owner assignment."""
+    if type(include_accounting_setup) is not bool or (include_accounting_setup and not include_own_payment_printer):
+        raise ValueError("Accounting Setup requires the Own Payment Printer catalog release")
     if type(include_own_payment_printer) is not bool:
         raise ValueError("Own Payment Printer release flag must be a boolean")
     if type(include_pick_list_link) is not bool:
@@ -475,6 +491,8 @@ def release_catalog_definition(
         )):
             raise ValueError("Pick List Link release dependencies must be boolean True")
         keys = OWN_PAYMENT_PRINTER_RELEASE_KEYS if include_own_payment_printer else PICK_LIST_LINK_RELEASE_KEYS
+        if include_accounting_setup:
+            keys = ACCOUNTING_SETUP_RELEASE_KEYS
     elif include_own_medication_submitter:
         keys = OWN_MEDICATION_SUBMITTER_RELEASE_KEYS
     elif include_dispensing_link:
@@ -531,6 +549,7 @@ def release_catalog_matches(catalog):
                 include_own_medication_submitter=OWN_MEDICATION_SUBMITTER_KEY in keys,
                 include_pick_list_link=PICK_LIST_LINK_KEY in keys,
                 include_own_payment_printer=OWN_PAYMENT_PRINTER_KEY in keys,
+                include_accounting_setup="ACCOUNTING_SETUP" in keys,
             ),
             sort_keys=True,
         )
