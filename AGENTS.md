@@ -2,9 +2,8 @@
 
 ## Native Frappe/ERPNext first
 
-- Before changing a workflow, check what the installed versions of Frappe,
-  ERPNext and Marley Health already support through configuration, permissions
-  and native APIs. Use Clinic UI to present and coordinate those workflows.
+- Check the installed Frappe, ERPNext and Marley Health versions for native
+  configuration, permissions and APIs before implementing a clinic workflow.
 - Use native DocTypes, Document ORM, validation, transactions and the document
   lifecycle. Do not modify core, bypass permissions, duplicate business rules,
   or add raw SQL or custom locks to business workflows.
@@ -12,9 +11,41 @@
   or backend. Resolve sites, hosts, companies, users and master data from
   native configuration and authorized records. Keep test fixtures and UAT
   assumptions out of application logic.
-- If native behavior cannot meet a requirement, explain the gap, affected
-  users and alternatives. Obtain approval before adding a new custom rule.
-  Scope it to the approved requirement and test both allowed and denied cases.
+- If native behavior falls short, explain the gap, impact and alternatives.
+  Get approval before adding a custom rule; test allowed and denied cases.
 - Before removing an existing guard, verify that the replacement preserves
   access controls, patient privacy, accounting and stock accuracy, and
   protection against duplicate transactions.
+
+## Trace the active path
+
+- `/clinic` and its deep links share `frappe-apps/clinic_ui/clinic_ui/www/clinic.py`.
+  Trace React features through `app/src/transport/native/` to `clinic_ui/api/`
+  (RPC), `endpoints/` (authorization and workflow), then `runtime/` (Frappe).
+  Visit photos use the separate `clinic_photos.api` app. A proxy or legacy
+  change alone does not fix the Frappe-hosted UI.
+- For capability changes, check `contracts/capabilities.json`, the app and
+  proxy consumers, and `clinic_ui`'s `test_capabilities.py` parity checks.
+- `pnpm --filter @clinic/app build:native` selects native transport and replaces
+  generated `frappe-apps/clinic_ui/clinic_ui/public/ui/`. The Frappe shell
+  returns 503 without a valid manifest. Default `build` writes `app/dist/` instead.
+
+## Verify from the repository root
+
+- Use the Node range and pnpm version in `package.json`. `pnpm lint` (Biome),
+  `pnpm typecheck` and `pnpm test` do not cover the Python apps.
+- Focused Vitest paths are package-relative:
+  `pnpm --filter @clinic/app test src/transport/native/visit-annotations.test.ts`.
+- Run pytest separately for each app. To focus, replace all paths after `-q`
+  with one test file or `file.py::test_name`. Photo tests import both apps and
+  sibling test helpers; keep all three import paths.
+
+```sh
+PYTHONPATH=frappe-apps/clinic_ui:deploy/clinic-site-template python3 -m pytest -q frappe-apps/clinic_ui/tests deploy/clinic-site-template
+PYTHONPATH=frappe-apps/clinic_ui:frappe-apps/clinic_photos:frappe-apps/clinic_photos/tests/unit python3 -m pytest -q frappe-apps/clinic_photos/tests/unit
+```
+
+- `pnpm --filter @clinic/app e2e` uses fixtures, not a live site. For native
+  acceptance use authorized staff accounts and synthetic data through Clinic UI
+  on the approved private UAT. Verify document and ledger effects before
+  declaring success. If a write result is uncertain, read back before any retry.
