@@ -132,7 +132,6 @@ def _read_form(doc, name):
         or not _has_docstatus(doc, 0)
         or not isinstance(rows, (list, tuple))
         or not rows
-        or len(rows) > purchase_contract.MAX_ROWS
     ):
         return None
     items = []
@@ -206,11 +205,7 @@ def _validate_edit_body(body):
     ):
         return None
     rows = body.get("items")
-    if (
-        not isinstance(rows, list)
-        or not rows
-        or len(rows) > purchase_contract.MAX_ROWS
-    ):
+    if not isinstance(rows, list) or not rows:
         return None
     normalized = {}
     for row in rows:

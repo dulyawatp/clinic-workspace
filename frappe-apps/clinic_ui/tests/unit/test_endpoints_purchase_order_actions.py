@@ -121,6 +121,18 @@ def prepared_gateway(order=None):
     return fake, fake_order, fake_docs
 
 
+def twenty_one_line_order():
+    order = FakeOrder()
+    order.items.extend(
+        FakeRow(
+            name=f"POI-{index}", parent=order.name, parenttype=order.doctype,
+            parentfield="items", item_code=f"ITEM-{index}", qty=2.0, rate=3.0,
+        )
+        for index in range(3, 22)
+    )
+    return order
+
+
 class EnrolledReadTests(unittest.TestCase):
     def test_draft_status_requires_integer_not_boolean_or_coercion(self):
         for status in (False, 0.0, "0", None, NativeDocStatus(1)):
@@ -162,6 +174,21 @@ class EnrolledReadTests(unittest.TestCase):
         )
         self.assertEqual(docs[0][:2], ("Purchase Order", "PO-TEST-1"))
         self.assertEqual(order.permission_denials, set())
+
+    def test_form_returns_the_final_line_of_a_twenty_one_line_order(self):
+        fake, order, _ = prepared_gateway(twenty_one_line_order())
+        with mock.patch(
+            "clinic_ui.endpoints.production_read.authorize_if_selected",
+            return_value=(object(), fake.current_session, "PHA"),
+        ):
+            result = purchase_order_actions.form(fake, order.name)
+        self.assertEqual([row["line_id"] for row in result["items"]],
+                         [row.name for row in order.items])
+        self.assertEqual(
+            result["items"][-1],
+            {"line_id": "POI-21", "item_code": "ITEM-21", "qty": 2.0, "rate": 3.0},
+        )
+        self.assertEqual(order.permission_calls, ["read"])
 
     def test_form_requires_selected_production_authorization_without_legacy_fallback(self):
         fake, _, docs = prepared_gateway()
@@ -231,6 +258,70 @@ class EnrolledEditTests(unittest.TestCase):
         )
         self.assertEqual(fake.commit_calls, 1)
         self.assertEqual(fake.strip_calls, 1)
+
+    def test_final_line_edit_requires_its_new_revision_for_submit(self):
+        fake, order, _ = prepared_gateway(twenty_one_line_order())
+        revision = {"purchase_order": order.name, "modified": str(order.modified)}
+        body = {
+            **revision,
+            "items": [
+                {"line_id": row.name, "qty": row.qty, "rate": row.rate}
+                for row in order.items
+            ],
+        }
+        body["items"][-1].update(qty=7, rate=8.5)
+        with mock.patch(
+            "clinic_ui.endpoints.production_read.authorize_if_selected",
+            return_value=(object(), fake.current_session, "MGR"),
+        ):
+            saved = purchase_order_actions.save(fake, body, "csrf-token-value")
+            self.assertEqual(saved.get("modified"), "2026-12-01 10:01:00.234567", saved)
+            self.assertEqual(len(saved["items"]), 21)
+            self.assertEqual(
+                saved["items"][-1],
+                {"line_id": "POI-21", "item_code": "ITEM-21", "qty": 7.0, "rate": 8.5},
+            )
+            self.assertEqual((order.items[-1].qty, order.items[-1].rate), (7.0, 8.5))
+            stale = purchase_order_actions.submit(fake, revision, "csrf-token-value")
+            self.assertEqual(stale, {"code": "STALE_VERSION"})
+            self.assertEqual(fake.write_responses[-1][0], 409)
+            self.assertEqual(order.submit_calls, 0)
+            submitted = purchase_order_actions.submit(
+                fake, {**revision, "modified": saved["modified"]}, "csrf-token-value"
+            )
+        self.assertEqual(
+            submitted,
+            {"purchase_order": order.name, "modified": "2026-12-01 10:02:00.345678",
+             "docstatus": 1},
+        )
+        self.assertEqual(order.save_calls, 1)
+        self.assertEqual(order.submit_calls, 1)
+        self.assertEqual(fake.commit_calls, 2)
+
+    def test_missing_or_duplicate_final_line_is_refused_without_mutation(self):
+        for duplicate in (False, True):
+            with self.subTest(duplicate=duplicate):
+                fake, order, docs = prepared_gateway(twenty_one_line_order())
+                edits = [
+                    {"line_id": row.name, "qty": 7, "rate": 8.5}
+                    for row in order.items[:-1]
+                ]
+                if duplicate:
+                    edits.append(edits[0].copy())
+                body = {"purchase_order": order.name, "modified": str(order.modified),
+                        "items": edits}
+                original_values = [(row.qty, row.rate) for row in order.items]
+                with mock.patch(
+                    "clinic_ui.endpoints.production_read.authorize_if_selected",
+                    return_value=(object(), fake.current_session, "PHA"),
+                ):
+                    result = purchase_order_actions.save(fake, body, "csrf-token-value")
+                self.assertEqual(result, {"code": "VALIDATION"})
+                self.assertEqual(fake.write_responses, [(422, {"code": "VALIDATION"})])
+                self.assertEqual(len(docs), 0 if duplicate else 1)
+                self.assertEqual([(row.qty, row.rate) for row in order.items], original_values)
+                self.assertEqual(order.save_calls, 0)
+                self.assertEqual(fake.commit_calls, 0)
 
     def test_stale_version_refuses_before_mutation(self):
         fake, order, _ = prepared_gateway()

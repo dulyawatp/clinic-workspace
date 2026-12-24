@@ -20,11 +20,6 @@ const draft = {
   supplier: "SUP-1",
   items: [{ line_id: "LINE-1", item_code: "ITEM-1", qty: 2, rate: 12 }],
 };
-const saved = {
-  ...draft,
-  modified: "reviewed-2",
-  items: [{ ...draft.items[0], qty: 3, rate: 15 }],
-};
 
 beforeEach(() => {
   vi.stubEnv("VITE_CLINIC_NATIVE", "1");
@@ -62,15 +57,31 @@ async function load(user: ReturnType<typeof userEvent.setup>) {
   return panel;
 }
 
-it("saves exact reviewed native lines, then submits the same PO with the saved revision", async () => {
+it.each([1, 21])("edits the last of %i lines and submits the saved revision", async (count) => {
   const user = userEvent.setup();
+  const order = {
+    ...draft,
+    items: Array.from({ length: count }, (_, index) => ({
+      line_id: `LINE-${index + 1}`,
+      item_code: `ITEM-${index + 1}`,
+      qty: index + 2,
+      rate: index + 12,
+    })),
+  };
+  const saved = {
+    ...order,
+    modified: "reviewed-2",
+    items: order.items.map((line) =>
+      line.line_id === `LINE-${count}` ? { ...line, qty: 3, rate: 15 } : line,
+    ),
+  };
   const effects: unknown[] = [];
   let release!: () => void;
   const pending = new Promise<void>((resolve) => { release = resolve; });
   server.use(
     http.get(`${ACTIONS}form`, ({ request }) => {
       effects.push(["load", new URL(request.url).searchParams.get("purchase_order")]);
-      return HttpResponse.json({ message: draft });
+      return HttpResponse.json({ message: order });
     }),
     http.get(PERMISSION, async ({ request }) => {
       const query = new URL(request.url).searchParams;
@@ -89,13 +100,13 @@ it("saves exact reviewed native lines, then submits the same PO with the saved r
   );
   open();
   const panel = await load(user);
-  expect(panel.getByText("LINE-1")).toBeVisible();
-  expect(panel.getByText("ITEM-1")).toBeVisible();
+  expect(panel.getByText(`LINE-${count}`)).toBeVisible();
+  expect(panel.getByText(`ITEM-${count}`)).toBeVisible();
   expect(screen.queryByTestId("purchase-submit-form")).not.toBeInTheDocument();
-  const qty = panel.getByRole("spinbutton", { name: "Quantity (LINE-1)" });
-  const rate = panel.getByRole("spinbutton", { name: "Rate (LINE-1)" });
-  expect(qty).toHaveValue(2);
-  expect(rate).toHaveValue(12);
+  const qty = panel.getByRole("spinbutton", { name: `Quantity (LINE-${count})` });
+  const rate = panel.getByRole("spinbutton", { name: `Rate (LINE-${count})` });
+  expect(qty).toHaveValue(count + 1);
+  expect(rate).toHaveValue(count + 11);
   await user.clear(qty);
   await user.type(qty, "3");
   await user.clear(rate);
@@ -116,7 +127,18 @@ it("saves exact reviewed native lines, then submits the same PO with the saved r
   expect(effects).toEqual([
     ["load", "PO-1"],
     ["write", "Purchase Order", "PO-1"],
-    ["save", { purchase_order: "PO-1", modified: "reviewed-1", items: [{ line_id: "LINE-1", qty: 3, rate: 15 }] }],
+    [
+      "save",
+      {
+        purchase_order: "PO-1",
+        modified: "reviewed-1",
+        items: saved.items.map(({ line_id, qty, rate }) => ({
+          line_id,
+          qty,
+          rate,
+        })),
+      },
+    ],
     ["submit", "Purchase Order", "PO-1"],
     ["submit", { purchase_order: "PO-1", modified: "reviewed-2" }],
   ]);

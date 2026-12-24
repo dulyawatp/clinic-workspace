@@ -209,12 +209,23 @@ class BodyValidationTests(unittest.TestCase):
                     }
                 )
 
-    def test_more_than_the_reviewed_row_count_is_refused(self):
+    def test_a_draft_preserves_twenty_one_lines_in_order(self):
         lines = [
             {"item_code": f"ITEM-{index}", "qty": 1, "rate": 1}
-            for index in range(purchase_contract.MAX_ROWS + 1)
+            for index in range(1, 22)
         ]
-        with self.assertRaises(purchase_contract.PurchaseContractError):
+        payload = purchase_contract.validate_draft(
+            {"operation_key": KEY, "supplier": "SUP-1", "items": lines}
+        )
+        self.assertEqual(payload["items"], lines)
+
+    def test_an_invalid_final_line_in_a_twenty_one_line_draft_is_refused(self):
+        lines = [
+            {"item_code": f"ITEM-{index}", "qty": 1, "rate": 1}
+            for index in range(1, 22)
+        ]
+        lines[-1]["qty"] = purchase_contract.MAX_QTY + 1
+        with self.assertRaisesRegex(purchase_contract.PurchaseContractError, "^qty is invalid$"):
             purchase_contract.validate_draft(
                 {"operation_key": KEY, "supplier": "SUP-1", "items": lines}
             )

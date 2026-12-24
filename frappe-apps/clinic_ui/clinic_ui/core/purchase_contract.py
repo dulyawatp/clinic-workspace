@@ -144,7 +144,6 @@ GL_ROWS_PER_ENTRY = 2
 
 MAX_TEXT_LENGTH = 140
 MAX_REASON_LENGTH = 280
-MAX_ROWS = 20
 MAX_QTY = 1_000_000.0
 MAX_RATE = 1_000_000.0
 
@@ -504,8 +503,6 @@ def validate_draft(body):
     raw_items = body["items"]
     if not isinstance(raw_items, (list, tuple)) or not raw_items:
         raise PurchaseContractError("items must be a non-empty list")
-    if len(raw_items) > MAX_ROWS:
-        raise PurchaseContractError("too many itemized lines")
     lines = []
     for raw in raw_items:
         if not isinstance(raw, dict):

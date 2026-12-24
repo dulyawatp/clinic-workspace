@@ -297,6 +297,25 @@ class DraftTests(unittest.TestCase):
         self.assertEqual(line["rate"], 2.5)
         self.assertEqual(line["schedule_date"], "2026-11-16")
 
+    def test_a_twenty_one_line_draft_is_inserted_in_request_order(self):
+        fake = gateway()
+        lines = [
+            {"item_code": f"ITEM-{index}", "qty": index, "rate": index + 0.5}
+            for index in range(21, 0, -1)
+        ]
+        fake.purchase_draft_detail = draft_detail(
+            items={line["item_code"]: item(item_code=line["item_code"]) for line in reversed(lines)}
+        )
+        result = purchase_write.save_po_draft(fake, draft_body(items=lines), CSRF)
+        self.assertEqual(result["status"], "created")
+        self.assertEqual(len(fake.purchase_draft_calls), 1)
+        self.assertEqual(
+            [{key: row[key] for key in ("item_code", "qty", "rate")}
+             for row in fake.purchase_draft_calls[0]["items"]],
+            lines,
+        )
+        self.assertEqual(fake.commit_calls, 1)
+
     def test_the_baseline_and_facts_prove_no_stock_effect(self):
         fake = gateway()
 
@@ -354,6 +373,20 @@ class DraftTests(unittest.TestCase):
         with self.assertRaises(Denied):
             purchase_write.save_po_draft(fake, draft_body(), CSRF)
         self.assertEqual(fake.purchase_draft_calls, [])
+
+    def test_a_denied_final_item_refuses_the_entire_twenty_one_line_draft(self):
+        fake = gateway()
+        lines = [
+            {"item_code": f"ITEM-{index}", "qty": 1, "rate": 1}
+            for index in range(1, 22)
+        ]
+        items = {line["item_code"]: item(item_code=line["item_code"]) for line in lines}
+        items["ITEM-21"] = item(item_code="ITEM-21", exists=False, denied=True)
+        fake.purchase_draft_detail = draft_detail(items=items)
+        with self.assertRaises(Denied):
+            purchase_write.save_po_draft(fake, draft_body(items=lines), CSRF)
+        self.assertEqual(fake.purchase_draft_calls, [])
+        self.assertEqual(fake.commit_calls, 0)
 
     def test_an_unset_company_default_is_refused_not_guessed(self):
         fake = gateway()
