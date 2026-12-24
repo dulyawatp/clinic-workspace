@@ -1951,6 +1951,21 @@ class Gateway(OwnerAssignmentGatewayMixin):
             self.suppress_traceback()
             return None
 
+    def medication_tracking_fields_available(self):
+        frappe = self.frappe
+        meta = frappe.get_meta("Item")
+        write_levels = meta.get_permlevel_access("write")
+
+        def permitted(fields):
+            # Create is checked at the endpoint. Native insert only needs
+            # Write at higher levels; it may silently reset fields otherwise.
+            return self._fields_readable(meta, fields) and all(
+                (level := meta.get_field(field).permlevel) == 0 or level in write_levels for field in fields
+            )
+
+        batch = permitted(("has_batch_no", "create_new_batch"))
+        return batch, batch and permitted(("has_expiry_date", "shelf_life_in_days"))
+
     def create_inventory_product(self, payload, currency):
         frappe = self.frappe
         code = payload["code"]
@@ -1969,10 +1984,16 @@ class Gateway(OwnerAssignmentGatewayMixin):
                 "is_orderable": 1, "price_list": payload["price_list"],
             })
             self._require_inventory_precision(medication, "strength", "Strength")
+        tracking = {}
+        if payload.get("has_batch_no"):
+            tracking = {"has_batch_no": 1, "create_new_batch": 0}
+            if payload.get("has_expiry_date"):
+                tracking.update(has_expiry_date=1, shelf_life_in_days=payload["shelf_life_in_days"])
         item = frappe.get_doc({
             "doctype": "Item", "item_code": code, "item_name": payload["name"],
             "item_group": payload["group"], "stock_uom": payload["uom"],
             "is_stock_item": 1, "is_sales_item": 1, "opening_stock": 0, "standard_rate": 0,
+            **tracking,
         })
         # The unique insert is the first write. An escaping exception leaves
         # Frappe's request transaction to roll back every write on failure.
@@ -1997,6 +2018,16 @@ class Gateway(OwnerAssignmentGatewayMixin):
         price.insert()
         if price.currency != currency or price.selling != 1:
             frappe.throw("The selling price list changed. Reload product setup options.", frappe.ValidationError)
+        if tracking:
+            saved_item = frappe.get_doc("Item", code)
+            expected = {"name": code, "item_code": code, "is_stock_item": 1, "has_serial_no": 0,
+                        "has_expiry_date": 0, **tracking}
+            saved_medication = frappe.get_doc("Medication", medication.name)
+            links = saved_medication.get("linked_items") or []
+            if (any(saved_item.get(field) != value for field, value in expected.items())
+                    or len(links) != 1 or links[0].get("is_billable") != 1
+                    or links[0].get("item") != code or links[0].get("item_code") != code):
+                frappe.throw("Saved medication tracking or linkage did not match.", frappe.ValidationError)
         return {"item_code": code, "medication": medication.name if medication is not None else None,
                 "item_price": price.name}
 

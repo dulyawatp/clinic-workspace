@@ -64,6 +64,9 @@ def _options(gateway, include_medication):
     if not price_lists or not price_lists[0].get("currency"):
         gateway.deny()
     price_list = price_lists[0]
+    batch, expiry = (False, False)
+    if include_medication and _stock_batch_available(frappe):
+        batch, expiry = gateway.medication_tracking_fields_available()
     return {
         "price_list": price_list["name"],
         "currency": price_list["currency"],
@@ -71,6 +74,8 @@ def _options(gateway, include_medication):
         "uoms": _choices(frappe, "UOM", {"enabled": 1}),
         "medication_classes": _optional_choices(gateway, "Medication Class") if include_medication else [],
         "dosage_forms": _optional_choices(gateway, "Dosage Form") if include_medication else [],
+        "batch_tracking_available": batch,
+        "expiry_tracking_available": expiry,
     }
 
 
@@ -95,14 +100,28 @@ def create_product(gateway, payload, csrf_token):
         gateway.deny()
     is_medication = payload.get("is_medication")
     expected = _PRODUCT_FIELDS | _MEDICATION_FIELDS if is_medication is True else _PRODUCT_FIELDS
+    text_fields = expected - {"rate", "strength", "is_medication"}
+    track_batch = is_medication is True and "has_batch_no" in payload
+    track_expiry = track_batch and "has_expiry_date" in payload
+    if track_batch:
+        expected |= {"has_batch_no"}
+    if track_expiry:
+        expected |= {"has_expiry_date", "shelf_life_in_days"}
     if (type(is_medication) is not bool or payload.keys() != expected
-            or not all(_text(payload[field]) for field in expected - {"rate", "strength", "is_medication"})
+            or not all(_text(payload[field]) for field in text_fields)
             or not _positive_number(payload["rate"])
-            or (is_medication and not _positive_number(payload["strength"]))):
+            or (is_medication and not _positive_number(payload["strength"]))
+            or (track_batch and payload["has_batch_no"] is not True)
+            or (track_expiry and (payload["has_expiry_date"] is not True
+                                 or type(payload["shelf_life_in_days"]) is not int
+                                 or payload["shelf_life_in_days"] < 0))):
         frappe.throw("Invalid product setup fields.", frappe.ValidationError)
     if is_medication and not _can_create_medication(frappe):
         gateway.deny()
     options = _options(gateway, is_medication)
+    if ((track_batch and not options["batch_tracking_available"])
+            or (track_expiry and not options["expiry_tracking_available"])):
+        gateway.deny()
     if (payload["price_list"] != options["price_list"]
             or payload["group"] not in options["item_groups"]
             or payload["uom"] not in options["uoms"]

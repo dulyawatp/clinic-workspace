@@ -154,10 +154,15 @@ const medicationInput = {
 const medicationReceipt = { item_code: "RX-TEST", medication: "MED-TEST", item_price: "PRICE-TEST" };
 const medicationAction = "Set up medication";
 
-function mockMedicationOptions() {
+const trackingOptions = { batch_tracking_available: true, expiry_tracking_available: true };
+const lotLabel = "Track lot numbers";
+const expiryLabel = "Track expiry dates";
+const shelfLifeLabel = "Shelf life (days)";
+
+function mockMedicationOptions(tracking: Partial<typeof trackingOptions> = {}) {
   rows("Item", []);
   enrolledPharmacy();
-  server.use(http.get(`${productAPI}product_setup_options`, () => HttpResponse.json({ message: medicationOptions })));
+  server.use(http.get(`${productAPI}product_setup_options`, () => HttpResponse.json({ message: { ...medicationOptions, ...tracking } })));
 }
 
 async function fillMedication(user: ReturnType<typeof userEvent.setup>, drawer: ReturnType<typeof within>) {
@@ -233,6 +238,125 @@ it("sets up an orderable medication beside the purchase-only stock action and re
 });
 
 it.each([
+  { mode: "ordinary", tracking: { batch_tracking_available: false, expiry_tracking_available: true }, expected: {} },
+  { mode: "off", tracking: trackingOptions, expected: {} },
+  { mode: "lot-only", tracking: { batch_tracking_available: true, expiry_tracking_available: false }, expected: { has_batch_no: true } },
+  { mode: "positive shelf life", tracking: trackingOptions, days: "90",
+    expected: { has_batch_no: true, has_expiry_date: true, shelf_life_in_days: 90 } },
+  { mode: "manual expiry", tracking: trackingOptions, days: "0",
+    expected: { has_batch_no: true, has_expiry_date: true, shelf_life_in_days: 0 } },
+  { mode: "expiry turned off", tracking: trackingOptions, days: "90", expected: { has_batch_no: true } },
+  { mode: "lot turned off", tracking: trackingOptions, days: "90", expected: {} },
+])("sends only active tracking fields for $mode medication", async ({ mode, tracking, days, expected }) => {
+  const restore = installDialogMethods();
+  try {
+    mockMedicationOptions(tracking);
+    const write = vi.fn();
+    server.use(http.post(`${productAPI}create_product`, async ({ request }) => {
+      write(await request.json());
+      return HttpResponse.json({ message: medicationReceipt });
+    }));
+    open(ROUTES.pharmacyItems);
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole("button", { name: medicationAction }));
+    const drawer = within(screen.getByRole("dialog", { name: medicationAction }));
+    expect(drawer.queryByRole("checkbox", { name: expiryLabel })).not.toBeInTheDocument();
+    if (tracking.batch_tracking_available) {
+      const lot = drawer.getByRole("checkbox", { name: lotLabel });
+      expect(lot).not.toBeChecked();
+      if (mode !== "off") await user.click(lot);
+      if (days !== undefined) {
+        const expiry = drawer.getByRole("checkbox", { name: expiryLabel });
+        expect(expiry).not.toBeChecked();
+        await user.click(expiry);
+        const shelfLife = drawer.getByRole("spinbutton", { name: shelfLifeLabel });
+        expect(shelfLife).toHaveValue(null);
+        await user.type(shelfLife, days);
+        if (mode === "expiry turned off" || mode === "lot turned off") {
+          await user.click(mode === "expiry turned off" ? expiry : lot);
+          expect(drawer.queryByRole("spinbutton", { name: shelfLifeLabel })).not.toBeInTheDocument();
+          if (mode === "lot turned off") {
+            expect(drawer.queryByRole("checkbox", { name: expiryLabel })).not.toBeInTheDocument();
+            await user.click(lot);
+            expect(drawer.getByRole("checkbox", { name: expiryLabel })).not.toBeChecked();
+          }
+          await user.click(drawer.getByRole("checkbox", { name: expiryLabel }));
+          expect(drawer.getByRole("spinbutton", { name: shelfLifeLabel })).toHaveValue(null);
+          await user.click(mode === "expiry turned off" ? drawer.getByRole("checkbox", { name: expiryLabel }) : lot);
+        }
+      } else {
+        expect(drawer.queryByRole("checkbox", { name: expiryLabel })).not.toBeInTheDocument();
+      }
+    } else {
+      expect(drawer.queryByRole("checkbox", { name: lotLabel })).not.toBeInTheDocument();
+    }
+    await fillMedication(user, drawer);
+    await user.click(drawer.getByRole("button", { name: "Create medication" }));
+    expect(await drawer.findByRole("status")).toHaveTextContent(/does not add stock/i);
+    expect(write).toHaveBeenCalledExactlyOnceWith({ ...medicationInput, ...expected });
+    const body = write.mock.calls[0]?.[0];
+    if (mode === "expiry turned off" || mode === "lot turned off") {
+      expect(body).not.toHaveProperty("shelf_life_in_days");
+    }
+  } finally { restore(); }
+});
+
+it("blocks blank, negative and fractional shelf life when expiry is on", async () => {
+  const restore = installDialogMethods();
+  try {
+    mockMedicationOptions(trackingOptions);
+    const write = vi.fn();
+    server.use(http.post(`${productAPI}create_product`, () => {
+      write();
+      return HttpResponse.json({ message: medicationReceipt });
+    }));
+    open(ROUTES.pharmacyItems);
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole("button", { name: medicationAction }));
+    const drawer = within(screen.getByRole("dialog", { name: medicationAction }));
+    await user.click(drawer.getByRole("checkbox", { name: lotLabel }));
+    await user.click(drawer.getByRole("checkbox", { name: expiryLabel }));
+    await fillMedication(user, drawer);
+    const shelfLife = drawer.getByRole("spinbutton", { name: shelfLifeLabel });
+    for (const invalid of ["", "-1", "1.5"]) {
+      await user.clear(shelfLife);
+      if (invalid) await user.type(shelfLife, invalid);
+      expect(shelfLife).toBeInvalid();
+      await user.click(drawer.getByRole("button", { name: "Create medication" }));
+      expect(write).not.toHaveBeenCalled();
+    }
+    await user.clear(shelfLife);
+    await user.type(shelfLife, "0");
+    expect(shelfLife).toBeValid();
+    await user.click(drawer.getByRole("button", { name: "Create medication" }));
+    expect(await drawer.findByRole("status")).toBeVisible();
+    expect(write).toHaveBeenCalledOnce();
+  } finally { restore(); }
+});
+
+it.each([expiryLabel, lotLabel])("clears the shelf life error when turning off %s", async (label) => {
+  const restore = installDialogMethods();
+  try {
+    mockMedicationOptions(trackingOptions);
+    open(ROUTES.pharmacyItems);
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole("button", { name: medicationAction }));
+    const drawer = within(screen.getByRole("dialog", { name: medicationAction }));
+    await user.click(drawer.getByRole("checkbox", { name: lotLabel }));
+    await user.click(drawer.getByRole("checkbox", { name: expiryLabel }));
+    await fillMedication(user, drawer);
+    const formId = drawer.getByRole("button", { name: "Create medication" }).getAttribute("form");
+    const form = formId && document.getElementById(formId);
+    if (!(form instanceof HTMLFormElement)) throw new Error("Medication form not found");
+    // Exercise the submit guard directly, without native constraint validation.
+    fireEvent.submit(form);
+    expect(drawer.getByRole("alert")).toHaveTextContent(/whole number of days, 0 or more/i);
+    await user.click(drawer.getByRole("checkbox", { name: label }));
+    expect(drawer.queryByRole("alert")).not.toBeInTheDocument();
+  } finally { restore(); }
+});
+
+it.each([
   new HttpResponse(null, { status: 403 }),
   new HttpResponse(null, { status: 503 }),
   HttpResponse.json({ message: { ...medicationOptions, medication_classes: [] } }),
@@ -259,12 +383,17 @@ it("uses Thai copy for the dedicated medication form", async () => {
   const restore = installDialogMethods();
   try {
     localStorage.setItem(LOCALE_KEY, "th");
-    mockMedicationOptions();
+    mockMedicationOptions(trackingOptions);
     open(ROUTES.pharmacyItems);
-    await userEvent.setup().click(await screen.findByRole("button", { name: "ตั้งค่ายา" }));
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole("button", { name: "ตั้งค่ายา" }));
     const drawer = within(screen.getByRole("dialog", { name: "ตั้งค่ายา" }));
     expect(drawer.getByRole("group", { name: "รายละเอียดยา" })).toBeVisible();
     expect(drawer.getByRole("button", { name: "สร้างรายการยา" })).toBeVisible();
+    await user.click(drawer.getByRole("checkbox", { name: "ติดตามหมายเลขล็อต" }));
+    await user.click(drawer.getByRole("checkbox", { name: "ติดตามวันหมดอายุ" }));
+    expect(drawer.getByRole("spinbutton", { name: "อายุยา (วัน)" })).toHaveAccessibleDescription(/0.*กรอกวันหมดอายุเอง/);
+    expect(drawer.getByText(/ระบุหมายเลขล็อตและวันหมดอายุจริงตอนรับสินค้า/)).toBeVisible();
   } finally { restore(); }
 });
 
@@ -301,15 +430,15 @@ it("aborts pending medication options on session renewal and ignores late availa
 it.each(["duplicate", "lost", "item-only", "wrong-code"] as const)("never replays medication creation after %s", async (mode) => {
   const restore = installDialogMethods();
   try {
-    mockMedicationOptions();
+    mockMedicationOptions(trackingOptions);
     const writes = vi.fn();
     server.use(
       http.get("/api/resource/Item", ({ request }) => HttpResponse.json({
         data: new URL(request.url).searchParams.get("filters") === '{"item_code":"RX-TEST"}'
           ? [{ item_code: "RX-TEST", item_name: "Existing item", stock_uom: "Tablet" }] : [],
       })),
-      http.post(`${productAPI}create_product`, () => {
-        writes();
+      http.post(`${productAPI}create_product`, async ({ request }) => {
+        writes(await request.json());
         if (mode === "duplicate") return new HttpResponse(null, { status: 409 });
         if (mode === "lost") return HttpResponse.error();
         return HttpResponse.json({ message: mode === "item-only" ? { ...medicationReceipt, medication: null }
@@ -322,11 +451,15 @@ it.each(["duplicate", "lost", "item-only", "wrong-code"] as const)("never replay
     await user.click(trigger);
     let drawer = within(screen.getByRole("dialog", { name: medicationAction }));
     await fillMedication(user, drawer);
+    await user.click(drawer.getByRole("checkbox", { name: lotLabel }));
+    await user.click(drawer.getByRole("checkbox", { name: expiryLabel }));
+    await user.type(drawer.getByRole("spinbutton", { name: shelfLifeLabel }), "0");
     await user.click(drawer.getByRole("button", { name: "Create medication" }));
     const alert = await drawer.findByRole("alert");
     expect(alert).toHaveTextContent(mode === "duplicate" ? /code already exists/i : /couldn’t be confirmed/i);
     expect(alert).toHaveFocus();
     expect(drawer.getByRole("button", { name: "Create medication" })).toBeDisabled();
+    if (mode !== "duplicate") expect(drawer.getByRole("checkbox", { name: lotLabel })).toBeDisabled();
     await user.click(drawer.getByRole("button", { name: "Check catalog" }));
     expect(await drawer.findByRole("status")).toHaveTextContent(/does not confirm medication setup/i);
     expect(drawer.queryByText(/MED-TEST/)).not.toBeInTheDocument();
@@ -338,7 +471,9 @@ it.each(["duplicate", "lost", "item-only", "wrong-code"] as const)("never replay
       await user.click(drawer.getByRole("button", { name: "Create medication" }));
       expect(await drawer.findByRole("alert")).toHaveTextContent(/do not submit this code again/i);
     }
-    expect(writes).toHaveBeenCalledOnce();
+    expect(writes).toHaveBeenCalledExactlyOnceWith({
+      ...medicationInput, has_batch_no: true, has_expiry_date: true, shelf_life_in_days: 0,
+    });
   } finally { restore(); }
 });
 

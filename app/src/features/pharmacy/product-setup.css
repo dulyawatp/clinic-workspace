@@ -47,6 +47,31 @@
   accent-color: var(--pc-primary);
 }
 
+.product-setup-fields.product-setup-tracking {
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--pc-sp-1);
+}
+
+.product-setup-tracking .product-setup-toggle input {
+  flex: none;
+  inline-size: 1.125rem;
+  block-size: 1.125rem;
+}
+
+.product-setup-tracking__expiry {
+  display: grid;
+  gap: var(--pc-sp-1);
+  padding-inline-start: var(--pc-sp-5);
+}
+
+.product-setup-tracking > .pc-note {
+  margin: var(--pc-sp-2) 0 0;
+}
+
+.product-setup-tracking input[type="number"] {
+  inline-size: min(100%, 10rem);
+}
+
 .product-setup-price {
   display: grid;
   gap: var(--pc-sp-2);

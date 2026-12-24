@@ -17,7 +17,7 @@ function writeKey(code: string) {
   return `clinic.product-setup.pending.${hash.toString(16)}`;
 }
 
-type Outcome = "denied" | "rejected" | "conflict" | "unknown" | "locked";
+type Outcome = "denied" | "rejected" | "conflict" | "unknown" | "locked" | "shelfLifeInvalid";
 
 type MedicationAuthority = { options: ProductSetupOptions; current: () => boolean };
 
@@ -53,6 +53,11 @@ export function ProductSetup({ authority, close, onCreated }: {
   const id = useId();
   const { options } = authority;
   const [stockUnit, setStockUnit] = useState("");
+  const [tracking, setTracking] = useState<"none" | "lot" | "expiry">("none");
+  const lotAvailable = options.batch_tracking_available === true;
+  const expiryAvailable = options.expiry_tracking_available === true;
+  const trackLots = lotAvailable && tracking !== "none";
+  const trackExpiry = trackLots && expiryAvailable && tracking === "expiry";
   const [busy, setBusy] = useState(false);
   const [outcome, setOutcome] = useState<Outcome>();
   const [receipt, setReceipt] = useState<ProductReceipt>();
@@ -84,6 +89,13 @@ export function ProductSetup({ authority, close, onCreated }: {
     setExisting(undefined);
   }
 
+  function updateTracking(next: typeof tracking) {
+    setTracking(next);
+    if (trackExpiry && next !== "expiry") {
+      setOutcome((current) => current === "shelfLifeInvalid" ? undefined : current);
+    }
+  }
+
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const signal = lifetime.current?.signal;
@@ -101,16 +113,25 @@ export function ProductSetup({ authority, close, onCreated }: {
     const strength = Number(field("strength"));
     const strengthUnit = field("strength_uom");
     const dosageForm = field("dosage_form");
+    const shelfLife = field("shelf_life_in_days");
+    const days = Number(shelfLife);
     if (!code || !name || !options.item_groups.includes(group) || !options.uoms.includes(uom) ||
       !Number.isFinite(rate) || rate <= 0 || !options.medication_classes.includes(medicationClass) ||
       !Number.isFinite(strength) || strength <= 0 || !options.uoms.includes(strengthUnit) || !options.dosage_forms.includes(dosageForm)) {
       setOutcome("rejected");
       return;
     }
-    const input: ProductInput = {
+    if (trackExpiry && (!shelfLife || !Number.isInteger(days) || days < 0)) {
+      setOutcome("shelfLifeInvalid");
+      return;
+    }
+    const medication = {
       code, name, group, uom, price_list: options.price_list, rate, is_medication: true,
       medication_class: medicationClass, strength, strength_uom: strengthUnit, dosage_form: dosageForm,
-    };
+    } satisfies ProductInput;
+    const input: ProductInput = trackExpiry
+      ? { ...medication, has_batch_no: true, has_expiry_date: true, shelf_life_in_days: days }
+      : trackLots ? { ...medication, has_batch_no: true } : medication;
     const key = writeKey(code);
     setAttemptCode(code);
     try {
@@ -210,6 +231,30 @@ export function ProductSetup({ authority, close, onCreated }: {
           {select("strength_uom", options.uoms)}
           {select("dosage_form", options.dosage_forms)}
         </fieldset>
+        {lotAvailable && <fieldset className="product-setup-fields product-setup-tracking" disabled={frozen}>
+          <legend>{t("productSetup.stockTracking")}</legend>
+          <label className="product-setup-toggle">
+            <input type="checkbox" checked={trackLots} aria-describedby={`${id}-receipt-tracking`}
+              onChange={(event) => updateTracking(event.target.checked ? "lot" : "none")} />
+            {t("productSetup.trackLots")}
+          </label>
+          {trackLots && expiryAvailable && <div className="product-setup-tracking__expiry">
+            <label className="product-setup-toggle">
+              <input type="checkbox" checked={trackExpiry}
+                onChange={(event) => updateTracking(event.target.checked ? "expiry" : "lot")} />
+              {t("productSetup.trackExpiry")}
+            </label>
+            {trackExpiry && <div className="pc-field">
+              <label className="pc-field__label" htmlFor={`${id}-shelf-life`}>{t("productSetup.shelfLifeDays")}</label>
+              <input id={`${id}-shelf-life`} name="shelf_life_in_days" type="number" min="0" step="1" inputMode="numeric" required
+                aria-describedby={`${id}-shelf-life-help`} />
+              <span className="pc-note" id={`${id}-shelf-life-help`}>{t("productSetup.shelfLifeHelp")}</span>
+            </div>}
+          </div>}
+          <p className="pc-note" id={`${id}-receipt-tracking`}>
+            {t(trackExpiry ? "productSetup.expiryAtReceipt" : "productSetup.lotAtReceipt")}
+          </p>
+        </fieldset>}
         {outcome && <p ref={alert} className="pc-error" role="alert" tabIndex={-1}>{t(`productSetup.${outcome}`)}</p>}
         {(outcome === "unknown" || outcome === "conflict") && <div>
           <Button disabled={checking} onClick={() => void checkCatalog()}>{t(checking ? "common.loading" : "productSetup.check")}</Button>

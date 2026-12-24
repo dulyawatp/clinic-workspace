@@ -7,13 +7,20 @@ const text = z.string().min(1).refine((value) => value === value.trim());
 const options = z.strictObject({
   price_list: text, currency: text, item_groups: z.array(text), uoms: z.array(text),
   medication_classes: z.array(text), dosage_forms: z.array(text),
+  batch_tracking_available: z.boolean().default(false),
+  expiry_tracking_available: z.boolean().default(false),
 });
 const receipt = z.strictObject({ item_code: text, medication: text.nullable(), item_price: text });
 
-export type ProductSetupOptions = z.infer<typeof options>;
+export type ProductSetupOptions = z.input<typeof options>;
+type UntrackedProduct = { has_batch_no?: never; has_expiry_date?: never; shelf_life_in_days?: never };
 export type ProductInput = { code: string; name: string; group: string; uom: string; price_list: string; rate: number } & (
-  { is_medication: false } |
-  { is_medication: true; medication_class: string; strength: number; strength_uom: string; dosage_form: string }
+  ({ is_medication: false } & UntrackedProduct) |
+  ({ is_medication: true; medication_class: string; strength: number; strength_uom: string; dosage_form: string } & (
+    UntrackedProduct |
+    { has_batch_no: true; has_expiry_date?: never; shelf_life_in_days?: never } |
+    { has_batch_no: true; has_expiry_date: true; shelf_life_in_days: number }
+  ))
 );
 export type ProductReceipt = z.infer<typeof receipt>;
 
