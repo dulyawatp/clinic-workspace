@@ -4,7 +4,7 @@ from collections.abc import Mapping
 from datetime import date, timedelta
 from decimal import Decimal, DecimalException, localcontext
 
-from clinic_ui.runtime.finance_publication import TRANSFER_MODE, identifier, transfer_label
+from clinic_ui.runtime.finance_publication import SUMMARY, TRANSFER_MODE, identifier, transfer_label
 
 
 _SI = "Sales Invoice"
@@ -151,13 +151,26 @@ def _prove_scope(gateway, actor, company):
     _require(_identifier(actor) and actor not in ("Guest", "Administrator"))
     _prove_hooks(frappe, ("Company", _SI, _PE, _REF, _ITEM))
     rules = frappe.permissions.get_user_permissions(actor)
-    _require(isinstance(rules, Mapping) and not (set(rules) - {"Company"}))
+    _require(isinstance(rules, Mapping) and not (set(rules) - {"Company", "Bank Account"}))
     company_rules = rules.get("Company", [])
     _require(isinstance(company_rules, list) and all(
-        isinstance(rule, Mapping) and _identifier(rule.get("doc"))
-        and (not rule.get("applicable_for") or _identifier(rule["applicable_for"]))
+        isinstance(rule, Mapping) and identifier(rule.get("doc"))
+        and ((target := rule.get("applicable_for")) in (None, "") or identifier(target))
         for rule in company_rules
     ))
+    if "Bank Account" in rules:
+        bank_rules = rules["Bank Account"]
+        _require(isinstance(bank_rules, list) and bank_rules and all(
+            isinstance(rule, Mapping) and identifier(rule.get("doc"))
+            and rule.get("applicable_for") == "Bank Account"
+            for rule in bank_rules
+        ))
+        # Native checks parent and child link fields. A Bank Account selection
+        # must not restrict any source or hide the latest publication.
+        _require(not any(
+            frappe.permissions.get_allowed_docs_for_doctype(bank_rules, doctype)
+            for doctype in ("Company", _SI, _PE, _REF, _ITEM, SUMMARY)
+        ))
     metas = {}
     for doctype, fields in (("Company", ("is_group", "default_currency")), (_SI, _INVOICE_FIELDS), (_PE, _PAYMENT_FIELDS)):
         meta = frappe.get_meta(doctype)

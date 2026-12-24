@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from tests.unit.test_manager_finance import COMPANY, DATE, EARLIER, Native, invoice, payment
+from tests.unit.test_manager_finance import COMPANY, DATE, EARLIER, ITEM, PE, REF, SI, Native, invoice, payment
 
 SUMMARY = "Clinic Financial Summary"
 PUBLISHER = "Clinic Finance Publisher"
@@ -397,6 +397,145 @@ def test_report_rejects_bad_period_and_company_input(ledger, args):
     gateway.frappe.local.request.args = args
     with pytest.raises(Native.PermissionError):
         rpc.report(gateway)
+
+
+@pytest.mark.parametrize("applicable_for", [None, "", "Company", SI, PE, REF, ITEM, SUMMARY, "Customer", "Unknown"])
+def test_unsafe_bank_scope(ledger, applicable_for):
+    gateway, rpc, read, publish = ledger
+    native = gateway.frappe
+    preview = read(rpc.preview)
+    native.user_rules["Bank Account"] = [
+        {"doc": "East", "applicable_for": "Bank Account"},
+        {"doc": "West", "applicable_for": applicable_for},
+    ]
+    with pytest.raises(Native.PermissionError, match="not permitted"):
+        read(rpc.preview)
+    with pytest.raises(Native.PermissionError, match="not permitted"):
+        publish(preview)
+    assert not native.docs[SUMMARY]
+
+
+@pytest.mark.parametrize("scope", [
+    {"Customer": [{"doc": "customer", "applicable_for": SI}]},
+    {"Unknown": [{"doc": "unknown", "applicable_for": None}]},
+    {"Bank Account": "East"},
+    {"Bank Account": []},
+    {"Bank Account": ["East"]},
+    {"Bank Account": [{"applicable_for": "Bank Account"}]},
+    {"Bank Account": [{"doc": "East ", "applicable_for": "Bank Account"}]},
+    {"Bank Account": [{"doc": "East\x00", "applicable_for": "Bank Account"}]},
+    {"Bank Account": [{"doc": "East"}]},
+    {"Bank Account": [{"doc": "East", "applicable_for": []}]},
+])
+def test_unknown_or_malformed_scope_fails_closed(ledger, scope):
+    from clinic_ui.runtime.manager_finance import FinanceSummaryUnavailable, _prove_scope
+
+    gateway, rpc, read, publish = ledger
+    native = gateway.frappe
+    preview = read(rpc.preview)
+    native.user_rules.update(scope)
+    with pytest.raises(FinanceSummaryUnavailable):
+        _prove_scope(gateway, native.session.user, COMPANY)
+    with pytest.raises(Native.PermissionError, match="not permitted"):
+        read(rpc.preview)
+    with pytest.raises(Native.PermissionError, match="not permitted"):
+        publish(preview)
+    assert not native.docs[SUMMARY]
+
+
+@pytest.mark.parametrize("target", ["Company", SI, PE, REF, ITEM, SUMMARY])
+def test_native_effective_bank_scope_denies_publication(ledger, monkeypatch, target):
+    gateway, rpc, read, publish = ledger
+    native = gateway.frappe
+    bank_rules = native.user_rules["Bank Account"] = [{"doc": "East", "applicable_for": "Bank Account"}]
+    preview = read(rpc.preview)
+    original = native.get_allowed_docs_for_doctype
+
+    def effective_filter(rules, doctype):
+        if rules is bank_rules and doctype == target:
+            return ["East"]
+        return original(rules, doctype)
+
+    monkeypatch.setattr(native, "get_allowed_docs_for_doctype", effective_filter)
+    with pytest.raises(Native.PermissionError, match="not permitted"):
+        read(rpc.preview)
+    with pytest.raises(Native.PermissionError, match="not permitted"):
+        publish(preview)
+    assert not native.docs[SUMMARY]
+
+
+def test_bank_only_publisher(ledger):
+    gateway, rpc, read, publish = ledger
+    native = gateway.frappe
+    native.user_rules["Bank Account"] = [
+        {"doc": name, "applicable_for": "Bank Account"} for name in ("East", "West")
+    ]
+    preview = read(rpc.preview)
+    assert set(preview) == BASE_KEYS and preview["state"] == "unpublished"
+    assert not native.list_calls and all(doctype == "Company" for doctype, _ in native.doc_calls)
+    assert not native.docs[SUMMARY]
+    invoice(native)
+    payment(native, mode_of_payment="Wire Transfer", paid_to="private-ledger", bank_account="East")
+    result = publish(preview)
+    assert set(result) == BASE_KEYS and result["state"] == "ready"
+    assert result["revision"] != preview["revision"]
+    assert publish(preview)["state"] == "stale"
+    assert len(native.docs[SUMMARY]) == 1
+    row, = native.docs[SUMMARY].values()
+    assert not any(name in row["daily_buckets"] for name in ("East", "West", "private-ledger"))
+    native.doc_calls.clear()
+    native.list_calls.clear()
+    report = read(rpc.report)
+    assert report["state"] == "ready" and report["totals"]["invoiced"] == "10.10"
+    assert report["totals"]["received"] == "10.10" and report["totals"]["outstanding"] == "0"
+    account, = report["totals"]["transfer_accounts"]
+    assert (account["count"], account["amount"]) == (1, "10.10")
+    assert not native.list_calls and {doctype for doctype, _ in native.doc_calls} == {"Company", SUMMARY}
+    assert len(native.docs[SUMMARY]) == 1
+    serialized = json.dumps((preview, result, report))
+    assert not any(name in serialized for name in ("East", "West", "private-ledger"))
+
+
+def test_bank_scope_changed_after_preview(ledger):
+    gateway, rpc, read, publish = ledger
+    native = gateway.frappe
+    native.user_rules["Bank Account"] = [
+        {"doc": name, "applicable_for": "Bank Account"} for name in ("East", "West")
+    ]
+    invoice(native)
+    payment(native)
+    preview = read(rpc.preview)
+    assert preview["state"] == "unpublished"
+    native.user_rules["Bank Account"] = [
+        {"doc": name, "applicable_for": "Sales Invoice"} for name in ("East", "West")
+    ]
+    with pytest.raises(Native.PermissionError):
+        publish(preview)
+    assert not native.docs[SUMMARY]
+
+
+@pytest.mark.parametrize("operation", ["preview", "publish"])
+@pytest.mark.parametrize("rule", [
+    pytest.param({"doc": COMPANY, "applicable_for": []}, id="list-target"),
+    pytest.param({"doc": COMPANY, "applicable_for": False}, id="bool-target"),
+    pytest.param({"doc": COMPANY, "applicable_for": 0}, id="int-target"),
+    pytest.param({"doc": COMPANY, "applicable_for": {}}, id="mapping-target"),
+    pytest.param({"doc": COMPANY, "applicable_for": f"{SI}\x00"}, id="control-in-target"),
+    pytest.param({"doc": f"{COMPANY}\x00", "applicable_for": SI}, id="control-in-doc"),
+])
+def test_malformed_company_scope_denied_with_valid_bank_scope(ledger, operation, rule):
+    gateway, rpc, read, publish = ledger
+    native = gateway.frappe
+    native.user_rules["Bank Account"] = [{"doc": "East", "applicable_for": "Bank Account"}]
+    preview = read(rpc.preview)
+    assert preview["state"] == "unpublished"
+    native.user_rules["Company"].append(rule)
+    with pytest.raises(Native.PermissionError, match="not permitted"):
+        if operation == "preview":
+            read(rpc.preview)
+        else:
+            publish(preview)
+    assert not native.docs[SUMMARY]
 
 
 def test_native_summary_permissions_and_mutation_controller(monkeypatch):

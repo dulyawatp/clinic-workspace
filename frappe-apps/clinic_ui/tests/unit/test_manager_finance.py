@@ -87,7 +87,8 @@ class Native:
         return self.user_rules
 
     def get_allowed_docs_for_doctype(self, rules, doctype):
-        return [rule["doc"] for rule in rules if rule["applicable_for"] in (None, doctype)]
+        return [rule.get("doc") for rule in rules
+                if not rule.get("applicable_for") or rule["applicable_for"] == doctype]
 
     def get_hooks(self, key, default=None):
         return self.hooks.get(key, default)
@@ -305,6 +306,7 @@ def test_groups_verified_posted_ledgers_with_distinct_safe_company_labels():
 @pytest.mark.parametrize("missing", ["paid_to", "bank_account", "field_permission", "link_schema"])
 def test_missing_wire_destination_detail_preserves_channel_but_not_partial_account_totals(missing):
     native = Native()
+    native.user_rules = {"Bank Account": [{"doc": "Bank A", "applicable_for": "Bank Account"}]}
     invoice(native, amount="30.30")
     payment(native, "verified", mode_of_payment="Wire Transfer", paid_to="Ledger A", bank_account="Bank A")
     receipt = payment(native, "unverifiable", mode_of_payment="Wire Transfer",
@@ -409,6 +411,19 @@ def test_ordinary_cashier_can_collect_verified_zero():
         "date": DATE, "invoiced": "0", "invoiced_count": 0, "received": "0", "received_count": 0,
         "outstanding": "0", "outstanding_count": 0, "channels": [], "categories": [], "transfer_accounts": [],
     }
+
+
+@pytest.mark.parametrize("target", [{}, {"applicable_for": None}, {"applicable_for": ""}, {"applicable_for": SI}])
+def test_valid_company_scope_with_bank_selection(target):
+    native = Native()
+    native.user_rules = {
+        "Company": [{"doc": COMPANY, **target}],
+        "Bank Account": [{"doc": "East", "applicable_for": "Bank Account"}],
+    }
+    invoice(native)
+    payment(native)
+    day, = collect(native)["days"]
+    assert (day["invoiced"], day["received"]) == ("10.10", "10.10")
 
 
 def test_reviewed_marley_invoice_extension_does_not_restrict_reads():
