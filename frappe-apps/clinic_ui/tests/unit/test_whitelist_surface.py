@@ -195,6 +195,8 @@ EXPECTED_ENDPOINTS = {
     "clinic_ui.api.dispensing.review_preparation",
     "clinic_ui.api.dispensing.review_pick",
     "clinic_ui.api.dispensing.confirm_pick",
+    "clinic_ui.api.dispensing.review_pick_recovery",
+    "clinic_ui.api.dispensing.confirm_pick_recovery",
     "clinic_ui.api.dispensing.review_handover",
     "clinic_ui.api.dispensing.confirm_handover",
     "clinic_ui.api.dispensing.handover_status",
@@ -391,6 +393,8 @@ EXPECTED_METHODS = {
     "clinic_ui.api.dispensing.review_preparation": ["POST"],
     "clinic_ui.api.dispensing.review_pick": ["POST"],
     "clinic_ui.api.dispensing.confirm_pick": ["POST"],
+    "clinic_ui.api.dispensing.review_pick_recovery": ["POST"],
+    "clinic_ui.api.dispensing.confirm_pick_recovery": ["POST"],
     "clinic_ui.api.dispensing.review_handover": ["POST"],
     "clinic_ui.api.dispensing.confirm_handover": ["POST"],
     "clinic_ui.api.dispensing.handover_status": ["POST"],
@@ -522,6 +526,7 @@ class WhitelistSurfaceTests(unittest.TestCase):
         adapter = PACKAGE_ROOT / "runtime" / "frappe_gateway.py"
         receipt_adapter = PACKAGE_ROOT / "runtime" / "purchase_receipts.py"
         dispensing_adapter = PACKAGE_ROOT / "runtime" / "dispensing_authorization.py"
+        recovery_adapter = PACKAGE_ROOT / "runtime" / "dispensing_pick_recovery.py"
         payment_settings_adapter = PACKAGE_ROOT / "runtime" / "payment_settings.py"
         visit_issue_adapter = PACKAGE_ROOT / "runtime" / "cashier_visit_issue.py"
         delivery_adapter = PACKAGE_ROOT / "runtime" / "dispensing_delivery.py"
@@ -544,7 +549,16 @@ class WhitelistSurfaceTests(unittest.TestCase):
                     continue
                 func = node.func
                 if isinstance(func, ast.Attribute):
-                    if func.attr in ("insert", "save", "submit", "cancel"):
+                    if (
+                        func.attr in ("set_value", "delete")
+                        and isinstance(func.value, ast.Attribute)
+                        and func.value.attr == "db"
+                    ):
+                        self.fail(f"{path}: forbidden mutation call frappe.db.{func.attr}")
+                    if func.attr in ("insert", "save", "submit", "cancel", "delete"):
+                        if (path == recovery_adapter and ast.unparse(func) in ("pick.cancel", "pick.delete")
+                                and not node.args and not node.keywords):
+                            continue
                         if path == finance_adapter and ast.unparse(node) == "doc.insert(set_name=name)":
                             continue
                         if (path in (certificate_adapter, certificate_access_adapter, print_layout_adapter)
@@ -579,16 +593,11 @@ class WhitelistSurfaceTests(unittest.TestCase):
                         certificate_adapter, certificate_access_adapter, certificate_issue_adapter,
                         certificate_release_adapter,
                         print_layout_adapter,
+                        recovery_adapter,
                     ) and func.attr in ("sql", "commit"):
                         self.fail(f"{path}: forbidden raw SQL or commit")
                     if path in (certificate_access_adapter, certificate_release_adapter) and func.attr == "add_docshare":
                         self.assertFalse({arg.arg for arg in node.keywords} & {None, "flags"})
-                    if (
-                        func.attr in ("set_value", "delete")
-                        and isinstance(func.value, ast.Attribute)
-                        and func.value.attr == "db"
-                    ):
-                        self.fail(f"{path}: forbidden mutation call frappe.db.{func.attr}")
                 if (
                     isinstance(func, ast.Attribute)
                     and func.attr == "new_doc"

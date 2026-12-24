@@ -15,7 +15,7 @@ from clinic_ui.runtime.dispensing_docinfo import release_docinfo
 from clinic_ui.runtime.dispensing_orders import _FACT_FIELDS, _is_current_member
 from clinic_ui.runtime.dispensing_pick import _BIN_FIELDS, _pick_facts, _version
 from clinic_ui.runtime.dispensing_preparation import (
-    _LINK, _LOCATION, _PICK, _check_pick, _flag, _read_doc, _require_fields, _require_pick_fields,
+    _LINK, _PICK, _active_pick_hit, _check_pick, _flag, _read_doc, _require_fields, _require_pick_fields,
 )
 from clinic_ui.runtime.dispensing_release_facts import verify_billed_release_marker
 from clinic_ui.runtime.production_linked import _identity
@@ -98,20 +98,12 @@ def _pick(gateway, order, actor, *, for_update):
     frappe = gateway.frappe
     _require_fields(gateway, _PICK, ("locations",))
     _require_pick_fields(gateway)
-    # Internal conflict lookup includes unreadable rows. Only a single exact,
-    # native-readable parent can authorize use of the result.
-    hit, = frappe.db.get_values(
-        _LOCATION, {_LINK: order["request"]}, ["name", "parent", "parenttype", "parentfield", _LINK],
-        as_dict=True, cache=False, order_by=None, limit=2,
-    )
-    if (
-        (hit["parenttype"], hit["parentfield"], hit[_LINK]) != (_PICK, "locations", order["request"])
-        or not _identity(hit["name"])
-    ):
+    hit = _active_pick_hit(frappe.db, order["request"])
+    if hit is None:
         raise ValueError()
     pick = dispensing_settlement._exact_doc(frappe, _PICK, hit["parent"], for_update=for_update)
     _check_pick(gateway, order, actor, pick)
-    if not _submitted(pick) or pick.locations[0].name != hit["name"]:
+    if not _submitted(pick) or pick.docstatus != hit["docstatus"] or pick.locations[0].name != hit["name"]:
         raise ValueError()
     return pick, _pick_facts(gateway, pick)
 

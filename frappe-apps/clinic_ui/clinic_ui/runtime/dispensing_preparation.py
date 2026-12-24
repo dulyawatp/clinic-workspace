@@ -21,6 +21,7 @@ _LOCATION_FIELDS = (
 )
 _WAREHOUSE_FIELDS = ("company", "is_group", "disabled")
 _MAX_BALANCES = 20
+_PICK_PAGE_SIZE = 20
 
 
 def _positive(value):
@@ -86,14 +87,64 @@ def _require_pick_fields(gateway, *, parent_meta=None, location_meta=None):
     _require_fields(gateway, _LOCATION, _LOCATION_FIELDS, parenttype=_PICK, meta=location_meta)
 
 
-def _existing_pick(gateway, order, actor):
+def _active_pick_hit(db, request):
+    # Internal conflict evidence includes hidden and malformed rows. Never use
+    # it in place of authorizing the exact active parent and child fields.
+    filters = {_LINK: request}
+    fields = ["name", "parent", "parenttype", "parentfield", _LINK, "docstatus"]
+    active = cursor = None
+    while True:
+        page = db.get_values(
+            _LOCATION, filters, fields, as_dict=True, cache=False, order_by="name asc", limit=_PICK_PAGE_SIZE,
+        )
+        if not isinstance(page, (list, tuple)) or len(page) > _PICK_PAGE_SIZE:
+            raise ValueError()
+        seen = {cursor}
+        for hit in page:
+            name, parent, status = hit["name"], hit["parent"], hit["docstatus"]
+            if (
+                not _identity(name) or not _identity(parent) or name in seen
+                or (hit["parenttype"], hit["parentfield"], hit[_LINK]) != (_PICK, "locations", request)
+            ):
+                raise ValueError()
+            seen.add(name)
+            if isinstance(status, int) and status == 2:
+                cancelled, = db.get_values(
+                    _PICK, {"name": parent}, ["name", "docstatus", "status"],
+                    as_dict=True, cache=False, order_by=None, limit=2,
+                )
+                if (
+                    cancelled["name"] != parent or not isinstance(cancelled["docstatus"], int)
+                    or cancelled["docstatus"] != 2 or cancelled["status"] != "Cancelled"
+                ):
+                    raise ValueError()
+            elif active is not None or not _pick_status(status):
+                raise ValueError()
+            else:
+                active = hit
+        if len(page) < _PICK_PAGE_SIZE:
+            return active
+        cursor = page[-1]["name"]
+        filters["name"] = [">", cursor]
+
+
+def _existing_pick(gateway, order, actor, *, required=True):
     frappe = gateway.frappe
+    hit = _active_pick_hit(frappe.db, order["request"])
+    if hit is None:
+        if required:
+            raise ValueError()
+        return None
     _require_pick_fields(gateway)
-    names = _list_names(frappe, _PICK, {f"locations.{_LINK}": order["request"]}, 2)
-    if len(names) != 1:
+    names = _list_names(
+        frappe, _PICK, {"name": hit["parent"], f"locations.{_LINK}": order["request"]}, 2,
+    )
+    if names != [hit["parent"]]:
         raise ValueError()
     pick = _read_doc(frappe, _PICK, names[0], actor)
     _check_pick(gateway, order, actor, pick)
+    if pick.docstatus != hit["docstatus"] or pick.locations[0].name != hit["name"]:
+        raise ValueError()
     if any(_exists(frappe.db, "Delivery Note Item", {field: value}) for field, value in (
         ("against_pick_list", pick.name), ("pick_list_item", pick.locations[0].name),
     )):
@@ -190,16 +241,8 @@ def preparation_for_order(gateway, detail):
         ):
             raise ValueError()
 
-        # Only anonymous presence, including hidden or malformed rows. Native
-        # collation can widen this probe; exact identity is checked on readback.
-        matches = frappe.db.sql(
-            "SELECT 1 FROM `tabPick List Item` WHERE custom_medication_request = %s LIMIT 2",
-            (order["request"],),
-        )
-        if not isinstance(matches, (list, tuple)) or len(matches) > 1:
-            raise ValueError()
-        if matches:
-            pick = _existing_pick(gateway, order, actor)
+        pick = _existing_pick(gateway, order, actor, required=False)
+        if pick is not None:
             return {**order, "state": "draft" if pick.docstatus == 0 else "submitted", "balances": []}
         return {**order, "state": "unpicked", "balances": _stock_balances(gateway, order, actor)}
     except Exception:

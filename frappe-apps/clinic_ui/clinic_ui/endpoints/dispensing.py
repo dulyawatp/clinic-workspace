@@ -21,6 +21,12 @@ _PICK_REVIEW_FIELDS = {"request", "version", "warehouse"}
 _PICK_CONFIRM_FIELDS = _PICK_REVIEW_FIELDS | {"action", "review_token"}
 _PICK_REVIEW_IDS = _PREPARATION_IDS + ("warehouse",)
 _PICK_RESULT_FIELDS = set(_PICK_REVIEW_IDS) | {"quantity", "state", "pick", "pick_version", "review_token"}
+_PICK_RECOVERY_REVIEW_FIELDS = {"request", "version"}
+_PICK_RECOVERY_PICK_IDS = ("pick", "pick_version")
+_PICK_RECOVERY_CONFIRM_FIELDS = _PICK_RECOVERY_REVIEW_FIELDS | {"pick", "pick_version", "action", "review_token"}
+_PICK_RECOVERY_RESULT_IDS = _PICK_REVIEW_IDS + _PICK_RECOVERY_PICK_IDS
+_PICK_RECOVERY_RESULT_FIELDS = set(_PICK_RECOVERY_RESULT_IDS) | {"quantity", "batch_no", "action", "review_token"}
+_PICK_RECOVERY_ACTIONS = ("delete", "cancel")
 _HANDOVER_TEXT = {"request", "patient_name", "medication", "item_code", "stock_uom", "warehouse"}
 _HANDOVER_FIELDS = _HANDOVER_TEXT | {"quantity", "review_token"}
 
@@ -532,6 +538,70 @@ def confirm_pick(gateway, body, csrf):
                 gateway.rollback()
             except Exception:
                 # Still fail the native request if an explicit rollback fails.
+                pass
+    finally:
+        gateway.strip_message_channels()
+    gateway.deny()
+
+
+def _require_pick_recovery_body(gateway, body, csrf, fields):
+    session = gateway.frappe.session.data
+    if (
+        not gateway.csrf_token_valid(csrf) or session.get("impersonated_by") or session.get("audit_user")
+        or not isinstance(body, dict) or body.keys() != fields
+        or not all(production_linked._identity(body[key]) for key in fields - {"action", "review_token"})
+    ):
+        raise ValueError()
+
+
+def review_pick_recovery(gateway, body, csrf):
+    common.begin(gateway)
+    try:
+        _require_pick_recovery_body(gateway, body, csrf, _PICK_RECOVERY_REVIEW_FIELDS)
+        from clinic_ui.runtime.dispensing_pick_recovery import review_pick_recovery as review
+
+        result = review(gateway, body["request"], body["version"])
+        if not isinstance(result, dict) or result.keys() != _PICK_RECOVERY_RESULT_FIELDS:
+            raise ValueError()
+        projected = _order_projection(result, _PICK_RECOVERY_RESULT_IDS)
+        quantity, batch_no = result["quantity"], result["batch_no"]
+        action, token = result["action"], result["review_token"]
+        if (
+            any(projected[key] != value for key, value in body.items())
+            or type(quantity) is not int or quantity < 1
+            or (batch_no is not None and not production_linked._identity(batch_no))
+            or type(action) is not str or action not in _PICK_RECOVERY_ACTIONS or not _valid_review_token(token)
+        ):
+            raise ValueError()
+        return {**projected, "quantity": quantity, "batch_no": batch_no, "action": action, "review_token": token}
+    except Exception:
+        pass
+    finally:
+        gateway.strip_message_channels()
+    gateway.deny()
+
+
+def confirm_pick_recovery(gateway, body, csrf):
+    common.begin(gateway)
+    attempted = False
+    try:
+        _require_pick_recovery_body(gateway, body, csrf, _PICK_RECOVERY_CONFIRM_FIELDS)
+        if body["action"] not in _PICK_RECOVERY_ACTIONS or not _valid_review_token(body["review_token"]):
+            raise ValueError()
+        from clinic_ui.runtime.dispensing_pick_recovery import confirm_pick_recovery as confirm
+
+        attempted = True
+        if confirm(gateway, body.copy()) is not None:
+            raise ValueError()
+        return {
+            "request": body["request"], "version": body["version"],
+            "action": body["action"], "status": "acknowledged",
+        }
+    except Exception:
+        if attempted:
+            try:
+                gateway.rollback()
+            except Exception:
                 pass
     finally:
         gateway.strip_message_channels()

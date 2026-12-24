@@ -81,7 +81,7 @@ def preparation(orders):
         db.execute(
             "CREATE TABLE `tabPick List Item` (name TEXT COLLATE NOCASE, parent TEXT COLLATE NOCASE, "
             "parenttype TEXT COLLATE NOCASE, parentfield TEXT COLLATE NOCASE, "
-            "custom_medication_request TEXT COLLATE NOCASE)"
+            "custom_medication_request TEXT COLLATE NOCASE, docstatus INTEGER)"
         )
 
         def pick(name="PICK", request="MR-B", status=0, *, visible=True, stored=None):
@@ -101,33 +101,31 @@ def preparation(orders):
             )
             identity = {
                 field: getattr(row, field)
-                for field in ("name", "parent", "parenttype", "parentfield", "custom_medication_request")
+                for field in ("name", "parent", "parenttype", "parentfield", "custom_medication_request", "docstatus")
             } | (stored or {})
             db.execute("PRAGMA query_only = OFF")
-            db.execute("INSERT INTO `tabPick List Item` VALUES (?, ?, ?, ?, ?)", tuple(identity.values()))
+            db.execute("INSERT INTO `tabPick List Item` VALUES (?, ?, ?, ?, ?, ?)", tuple(identity.values()))
             db.execute("PRAGMA query_only = ON")
             if not visible:
                 state.native_denied.add(("Pick List", name))
             return doc, row
+
+        def set_stored_pick_docstatus(name, status):
+            db.execute("PRAGMA query_only = OFF")
+            db.execute("UPDATE `tabPick List Item` SET docstatus = ? WHERE name = ?", (status, name))
+            db.execute("PRAGMA query_only = ON")
 
         def sql(query, params, **kwargs):
             if "`tabPick List Item`" not in query:
                 return base_sql(query, params, **kwargs)
             assert not kwargs
             normalized = " ".join(query.split())
-            if normalized.startswith("SELECT 1 "):
-                state.pick_checks.append(params)
-                assert params in (("MR-B",), ("MR-C",))
-                assert normalized == (
-                    "SELECT 1 FROM `tabPick List Item` WHERE custom_medication_request = %s LIMIT 2"
-                )
-            else:
-                assert params in (("PICK-1",), ("PICK-C-1",)) and params[0][:-2] in state.readable_picks
-                state.stored_checks.append(params)
-                assert normalized == (
-                    "SELECT name, parent, parenttype, parentfield, custom_medication_request "
-                    "FROM `tabPick List Item` WHERE name = %s LIMIT 2"
-                )
+            assert params in (("PICK-1",), ("PICK-C-1",)) and params[0][:-2] in state.readable_picks
+            state.stored_checks.append(params)
+            assert normalized == (
+                "SELECT name, parent, parenttype, parentfield, custom_medication_request "
+                "FROM `tabPick List Item` WHERE name = %s LIMIT 2"
+            )
             return db.execute(query.replace("%s", "?"), params).fetchall()
 
         def get_list(doctype, *, filters, fields, limit_page_length, order_by):
@@ -135,7 +133,7 @@ def preparation(orders):
             state.lists.append(doctype)
             if doctype == "Pick List":
                 target = filters["locations.custom_medication_request"]
-                assert filters == {"locations.custom_medication_request": target} and target in ("MR-B", "MR-C")
+                assert filters.keys() == {"name", "locations.custom_medication_request"} and target in ("MR-B", "MR-C")
                 assert limit_page_length == 2
                 parents = [
                     parent for (parent,) in db.execute(
@@ -145,7 +143,8 @@ def preparation(orders):
                 ]
                 names = [
                     name for parent in parents for dt, name in state.docs
-                    if dt == doctype and name.lower() == parent.lower() and (dt, name) not in state.native_denied
+                    if dt == doctype and name.lower() == parent.lower() == filters["name"].lower()
+                    and (dt, name) not in state.native_denied
                 ]
             else:
                 assert doctype == "Bin" and limit_page_length == 21
@@ -155,19 +154,48 @@ def preparation(orders):
                 names = sorted(state.bin_names)
             return [{"name": name} for name in names[:limit_page_length]]
 
-        def delivery_links(doctype, filters, fields, *, as_dict, cache, order_by, limit):
+        def get_values(doctype, filters, fields, *, as_dict, cache, order_by, limit):
+            assert as_dict and not cache
+            if doctype == "Pick List":
+                assert fields == ["name", "docstatus", "status"] and order_by is None and limit == 2
+                assert filters.keys() == {"name"}
+                return [
+                    {field: getattr(doc, field) for field in fields}
+                    for (kind, name), doc in state.docs.items()
+                    if kind == doctype and name.lower() == filters["name"].lower()
+                ][:limit]
             if doctype == "Pick List Item":
-                return []
+                if "custom_medication_request" not in filters:
+                    return []
+                assert fields == ["name", "parent", "parenttype", "parentfield", "custom_medication_request", "docstatus"]
+                assert order_by == "name asc" and limit == 20
+                assert filters.keys() in ({"custom_medication_request"}, {"custom_medication_request", "name"})
+                params = (filters["custom_medication_request"],)
+                assert params in (("MR-B",), ("MR-C",))
+                state.pick_checks.append(params)
+                query = (
+                    "SELECT name, parent, parenttype, parentfield, custom_medication_request, docstatus "
+                    "FROM `tabPick List Item` WHERE custom_medication_request = ?"
+                )
+                if "name" in filters:
+                    assert filters["name"][0] == ">"
+                    query += " AND name > ?"
+                    params += (filters["name"][1],)
+                return [
+                    dict(zip(fields, row, strict=True))
+                    for row in db.execute(query + " ORDER BY name ASC LIMIT ?", (*params, limit))
+                ]
             assert doctype == "Delivery Note Item" and fields == ["name"]
             assert filters.keys() in ({"against_pick_list"}, {"pick_list_item"})
             assert as_dict and not cache and order_by is None and limit == 1
             return []
 
-        frappe.db.get_values = delivery_links
+        frappe.db.get_values = get_values
         frappe.db.sql, frappe.get_list, frappe.get_meta = sql, get_list, meta
         frappe.permissions.has_permission = has_permission
         state.gateway._fields_readable = fields_readable
         state.pick, state.warehouse, state.bin_row = pick, warehouse, bin_row
+        state.set_stored_pick_docstatus = set_stored_pick_docstatus
         warehouse("W-A")
         yield state
 
@@ -211,10 +239,39 @@ def test_unpicked_can_have_no_visible_balance(preparation):
     assert result["balances"] == []
 
 
-@pytest.mark.parametrize(("status", "expected"), [(0, "draft"), (1, "submitted"), (2, "manual_review")])
+@pytest.mark.parametrize(("status", "expected"), [(0, "draft"), (1, "submitted")])
 def test_full_readable_exact_pick_uses_native_docstatus(preparation, status, expected):
     preparation.pick(status=status)
     assert_state(preparation, expected)
+
+
+def test_verified_cancelled_history_alone_allows_new_preparation(preparation):
+    preparation.pick(status=2, visible=False)
+    preparation.bin_row("BIN-A", "W-A", 5)
+    result = review(preparation)
+    assert result["state"] == "unpicked"
+    assert result["balances"] == [{"warehouse": "W-A", "actual_qty": 5}]
+
+
+def test_verified_cancelled_history_does_not_hide_late_active_pick(preparation):
+    for index in range(25):
+        preparation.pick(name=f"A-HISTORY-{index:02}", status=2)
+    preparation.pick(status=1)
+    assert_state(preparation, "submitted")
+
+
+@pytest.mark.parametrize("defect", ["parent-docstatus", "parent-status", "stored-parentfield", "orphan"])
+def test_unverified_cancelled_history_refuses_preparation(preparation, defect):
+    pick, _ = preparation.pick(
+        status=2, stored={"parentfield": "other"} if defect == "stored-parentfield" else None,
+    )
+    if defect == "parent-docstatus":
+        pick.docstatus = 1
+    elif defect == "parent-status":
+        pick.status = "Open"
+    elif defect == "orphan":
+        del preparation.docs["Pick List", pick.name]
+    assert_state(preparation, "manual_review")
 
 
 @pytest.mark.parametrize(("docstatus", "status"), [
@@ -254,7 +311,7 @@ def test_active_pick_with_unverifiable_parent_delivery_requires_manual_review(pr
 def test_hydrated_location_cannot_hide_inexact_persisted_identity(preparation, field, value):
     preparation.pick(status=1, stored={field: value})
     assert_state(preparation, "manual_review")
-    assert preparation.stored_checks == [("PICK-1",)]
+    assert preparation.stored_checks == ([("PICK-1",)] if field == "name" else [])
 
 
 @pytest.mark.parametrize("conflict", ["hidden", "duplicate", "case-collision", "denied-readback"])

@@ -86,6 +86,16 @@ def confirm_pick(**form):
 
 
 @frappe.whitelist(methods=["POST"])
+def review_pick_recovery(**form):
+    return dispensing.review_pick_recovery(Gateway(), _exact_json_body(form), _registration_header_csrf())
+
+
+@frappe.whitelist(methods=["POST"])
+def confirm_pick_recovery(**form):
+    return dispensing.confirm_pick_recovery(Gateway(), _exact_json_body(form), _registration_header_csrf())
+
+
+@frappe.whitelist(methods=["POST"])
 def review_handover(**form):
     return dispensing.review_handover(Gateway(), _exact_json_body(form), _registration_header_csrf())
 

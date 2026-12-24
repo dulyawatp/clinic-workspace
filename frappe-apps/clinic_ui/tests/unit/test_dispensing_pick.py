@@ -9,7 +9,7 @@ from clinic_ui.endpoints.linked_encounter import LinkedEncounterError
 from clinic_ui.runtime.frappe_gateway import Gateway
 
 from .test_dispensing_history import ACTOR, history
-from .test_dispensing_orders import VERSION, billed, orders
+from .test_dispensing_orders import VERSION, billed as orders_billed, orders
 from .test_dispensing_preparation import preparation
 
 
@@ -34,6 +34,7 @@ def picking(preparation, monkeypatch):
     state.stored_roles = state.cached_roles[:-1]
     state.link_changes = {}
     state.fresh_masks = set()
+    state.pick_values = frappe.db.get_values
     base_get, base_meta, base_sql = frappe.get_doc, frappe.get_meta, frappe.db.sql
     base_permission, base_list = frappe.permissions.has_permission, frappe.get_list
 
@@ -134,6 +135,7 @@ def picking(preparation, monkeypatch):
             assert not state.fresh
             state.writes.append(("submit", name))
             persisted.docstatus = persisted.locations[0].docstatus = 1
+            state.set_stored_pick_docstatus(persisted.locations[0].name, 1)
             persisted.status = "Open"
             persisted.modified = "2026-12-21 10:00:00"
             state.after_save()
@@ -188,6 +190,19 @@ def picking(preparation, monkeypatch):
         setattr(state.gateway, name, MethodType(getattr(Gateway, name), state.gateway))
     state.existing = existing
     return state
+
+
+@pytest.fixture
+def billed(picking, orders_billed, monkeypatch):
+    db = picking.gateway.frappe.db
+    billed_values = db.get_values
+
+    def get_values(doctype, *args, **kwargs):
+        lookup = picking.pick_values if doctype in ("Pick List", "Pick List Item") else billed_values
+        return lookup(doctype, *args, **kwargs)
+
+    monkeypatch.setattr(db, "get_values", get_values)
+    return orders_billed
 
 
 def review(state, warehouse="W-A", *, version=VERSION):
@@ -293,25 +308,36 @@ def test_replaced_invoice_child_invalidates_pick_even_if_header_unchanged(pickin
     assert not picking.writes
 
 
-def test_concurrent_hidden_pick_consumes_stock_before_group_write(picking):
+def test_concurrent_hidden_pick_consumes_stock_before_group_write(picking, monkeypatch):
     picking.build("MR-C", released=True)
     picking.bin.actual_qty = 8
     expected = group(picking, "create")
     db = picking.gateway.frappe.db
     original = db.get_values
+    stock_demand = []
+    outstanding_quantity = picking.runtime.outstanding_quantity
+
+    def record_outstanding(*args):
+        quantity = outstanding_quantity(*args)
+        stock_demand.append(quantity)
+        return quantity
+    monkeypatch.setattr(picking.runtime, "outstanding_quantity", record_outstanding)
 
     def get_values(doctype, filters, fields, **kwargs):
-        if doctype == "Pick List Item" and picking.fresh:
+        if picking.fresh and doctype == "Pick List Item" and filters == {
+            "item_code": "ITEM-A", "warehouse": "W-A", "docstatus": ["in", [0, 1]],
+        }:
             return [dict(name="OTHER-ITEM", parent="OTHER", parenttype="Pick List", parentfield="locations",
                          item_code="ITEM-A", warehouse="W-A", docstatus=1, stock_uom="Box",
                          stock_qty=4, picked_qty=4, delivered_qty=0)]
-        if doctype == "Pick List":
+        if picking.fresh and doctype == "Pick List" and filters == {"name": ["in", ["OTHER"]]}:
             return [dict(name="OTHER", company="A", docstatus=1)]
         return original(doctype, filters, fields, **kwargs)
 
     db.get_values = get_values
     with pytest.raises(LinkedEncounterError):
         confirm(picking, expected)
+    assert stock_demand == [4]
     assert picking.fresh_locks and not picking.writes
 
 

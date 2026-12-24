@@ -375,6 +375,35 @@ def test_other_pick_requires_surplus_stock(visit):
     assert len(review(visit)) == 1
 
 
+def cancelled_history(visit):
+    row = visit.clone(visit.pick_row, "HISTORY-ROW", parent="HISTORY", docstatus=2)
+    parent = visit.clone(visit.pick, "HISTORY", locations=[row], docstatus=2, status="Cancelled")
+    return parent, row
+
+
+def test_verified_cancelled_history_does_not_hide_active_handover(visit):
+    parent, _ = cancelled_history(visit)
+    visit.denied.add(("Pick List", "read", parent.name))
+    ready, = review(visit)
+    assert confirm(visit, ready["review_token"])[-1] is visit.pick
+
+
+@pytest.mark.parametrize("conflict", ["unverified-history", "hidden-duplicate", "malformed-link", "hidden-active"])
+def test_cancelled_history_does_not_clear_handover_conflicts(visit, conflict):
+    parent, row = cancelled_history(visit)
+    if conflict == "unverified-history":
+        parent.docstatus = 1
+    elif conflict == "hidden-duplicate":
+        row.docstatus = parent.docstatus = 1
+        parent.status = "Open"
+        visit.denied.add(("Pick List", "read", parent.name))
+    elif conflict == "malformed-link":
+        row.custom_medication_request = "mr-1"
+    else:
+        visit.denied.add(("Pick List", "read", visit.pick.name))
+    assert review(visit) == []
+
+
 def test_completed_history_does_not_hide_ready_siblings_or_late_active_pick(visit, picked_sibling):
     for i in range(25):
         parent = visit.clone(visit.pick, f"DONE-{i}", status="Completed", per_delivered=100)
