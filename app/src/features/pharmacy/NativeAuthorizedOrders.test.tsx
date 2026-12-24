@@ -17,6 +17,8 @@ const detailEndpoint = "/api/method/clinic_ui.api.dispensing.review_order";
 const preparationEndpoint = "/api/method/clinic_ui.api.dispensing.review_preparation";
 const pickEndpoint = "/api/method/clinic_ui.api.dispensing.review_pick";
 const confirmEndpoint = "/api/method/clinic_ui.api.dispensing.confirm_pick";
+const recoveryEndpoint = "/api/method/clinic_ui.api.dispensing.review_pick_recovery";
+const confirmRecoveryEndpoint = "/api/method/clinic_ui.api.dispensing.confirm_pick_recovery";
 const row = { request: "MR-A", version: "2026-12-20 06:00:00", company: "Clinic A", medication: "Demo medication", item_code: "ITEM-A" };
 const detail = {
   ...row, patient: "DEMO-PATIENT", patient_name: "Demo Person", quantity: 12, dosage: "DEMO-DOSE",
@@ -32,6 +34,47 @@ const page = (items: unknown[], has_more = false, manual_review = false) =>
 const loadName = "Load authorized orders";
 const reviewName = "Review order MR-A";
 const checkName = "Check preparation";
+const recoveryReview = "Review Pick List recovery";
+const recoveryCheck = "I checked this exact Pick List and want to continue.";
+
+function recoveryFixture(state: "draft" | "submitted", options: {
+  batch?: string;
+  mismatch?: boolean;
+  denied?: boolean;
+  uncertain?: boolean;
+  repick?: boolean;
+} = {}) {
+  const { balances: _, state: __, ...identity } = preparation;
+  const action = state === "draft" ? "delete" : "cancel";
+  const proposal = {
+    ...identity, warehouse: "Recovery Warehouse", pick: "EXACT-PICK", pick_version: "pick-revision",
+    batch_no: options.batch ?? null, action: options.mismatch ? (action === "delete" ? "cancel" : "delete") : action,
+    review_token: "b".repeat(64),
+  };
+  let current: string = state;
+  const writes = vi.fn();
+  server.use(
+    http.post(listEndpoint, () => page([row, { ...row, request: "MR-B" }])),
+    http.post(detailEndpoint, () => HttpResponse.json({ message: detail })),
+    http.post(preparationEndpoint, () => HttpResponse.json({ message: {
+      ...preparation, state: current,
+      balances: current === "unpicked" ? [{ warehouse: "Recovery Warehouse", actual_qty: 12 }] : [],
+    } })),
+    // The ordinary inspection may fail when the lot has expired or stock is no longer available.
+    http.post(pickEndpoint, () => new HttpResponse(null, { status: 503 })),
+    http.post(recoveryEndpoint, async ({ request }) => {
+      expect(await request.json()).toEqual({ request: row.request, version: row.version });
+      return options.denied ? new HttpResponse(null, { status: 403 }) : HttpResponse.json({ message: proposal });
+    }),
+    http.post(confirmRecoveryEndpoint, async ({ request }) => {
+      writes(await request.json());
+      if (options.uncertain) return HttpResponse.error();
+      if (options.repick) current = "unpicked";
+      return HttpResponse.json({ message: { request: row.request, version: row.version, action, status: "acknowledged" } });
+    }),
+  );
+  return { writes, action };
+}
 
 function RefreshSession() {
   const { refresh } = useSession();
@@ -64,6 +107,74 @@ const groupAcknowledged = "Confirmation received. Recheck preparation to verify 
 const groupExpired = "Could not verify your session. Sign in again to view authorized orders.";
 const visitGroupA = "0123456789abcdef".repeat(4);
 const visitGroupB = "fedcba9876543210".repeat(4);
+
+it.each([
+  ["draft", "Delete Pick List draft", "LOT-A"],
+  ["submitted", "Cancel submitted Pick List", undefined],
+] as const)("recovers an exact %s Pick List without depending on stock inspection", async (state, buttonName, batch) => {
+  const { writes, action } = recoveryFixture(state, { batch, repick: true });
+  const { user, check } = await openOrderReview();
+  expect(screen.queryByRole("button", { name: recoveryReview })).not.toBeInTheDocument();
+  await user.click(check);
+  await user.click(await screen.findByRole("button", { name: "Inspect Pick List" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent("Could not verify Pick List details");
+  await user.click(screen.getByRole("checkbox", { name: "Select order MR-A" }));
+  await user.click(screen.getByRole("checkbox", { name: "Select order MR-B" }));
+  await user.click(screen.getByRole("button", { name: recoveryReview }));
+  const panel = within(await screen.findByRole("region", { name: buttonName }));
+  for (const fact of ["EXACT-PICK", "ITEM-A", "Recovery Warehouse", "12 DEMO-STOCK-UOM", ...(batch ? [batch] : [])]) {
+    expect(panel.getByText(fact)).toBeVisible();
+  }
+  expect(panel.queryByText("Lot", { exact: true }) !== null).toBe(Boolean(batch));
+  expect(panel.queryByText("pick-revision")).not.toBeInTheDocument();
+  const confirm = panel.getByRole("button", { name: buttonName });
+  expect(confirm).toBeDisabled();
+  expect(writes).not.toHaveBeenCalled();
+  await user.click(panel.getByRole("checkbox", { name: recoveryCheck }));
+  await user.click(confirm);
+  expect(await screen.findByText("Recovery confirmed. Check preparation again before picking.")).toBeVisible();
+  expect(writes).toHaveBeenCalledExactlyOnceWith({
+    request: row.request, version: row.version, pick: "EXACT-PICK", pick_version: "pick-revision", action,
+    review_token: "b".repeat(64),
+  });
+  expect(screen.queryByText("EXACT-PICK")).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Inspect Pick List" })).not.toBeInTheDocument();
+  expect(screen.getByRole("checkbox", { name: "Select order MR-A" })).not.toBeChecked();
+  expect(screen.getByRole("checkbox", { name: "Select order MR-B" })).not.toBeChecked();
+  await user.click(screen.getByRole("button", { name: "Recheck preparation" }));
+  expect(await screen.findByRole("combobox", { name: "Picking warehouse" })).toBeEnabled();
+  expect(screen.queryByRole("button", { name: recoveryReview })).not.toBeInTheDocument();
+});
+
+it.each([{ mismatch: true }, { denied: true }])("does not show an unauthorized or state-mismatched recovery proposal: %j", async (options) => {
+  const { writes } = recoveryFixture("draft", options);
+  const { user, check } = await openOrderReview();
+  await user.click(check);
+  await user.click(await screen.findByRole("button", { name: recoveryReview }));
+  expect(await screen.findByRole("alert")).toHaveTextContent("Could not verify Pick List recovery.");
+  expect(screen.queryByText("EXACT-PICK")).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Delete Pick List draft" })).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Cancel submitted Pick List" })).not.toBeInTheDocument();
+  expect(writes).not.toHaveBeenCalled();
+});
+
+it("does not resend uncertain recovery after closing and freshly reviewing the same Pick List", async () => {
+  const { writes } = recoveryFixture("draft", { uncertain: true });
+  const { user, check } = await openOrderReview();
+  await user.click(check);
+  await user.click(await screen.findByRole("button", { name: recoveryReview }));
+  await user.click(await screen.findByRole("checkbox", { name: recoveryCheck }));
+  await user.click(screen.getByRole("button", { name: "Delete Pick List draft" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent("Could not verify whether recovery was saved.");
+  expect(screen.queryByRole("button", { name: recoveryReview })).not.toBeInTheDocument();
+  await user.click(screen.getByRole("button", { name: "Close review" }));
+  await user.click(screen.getByRole("button", { name: reviewName }));
+  await user.click(await screen.findByRole("button", { name: checkName }));
+  await user.click(await screen.findByRole("button", { name: recoveryReview }));
+  expect(await screen.findByRole("alert")).toHaveTextContent("Do not confirm recovery for this Pick List again.");
+  expect(screen.queryByText("EXACT-PICK")).not.toBeInTheDocument();
+  expect(writes).toHaveBeenCalledTimes(1);
+});
 
 function groupedOrders(options: {
   drafts?: boolean;
@@ -711,6 +822,67 @@ it("requires explicit review and confirmation for each write, then verifies subm
   expect(writes).toEqual([
     { request: pick.request, version: pick.version, warehouse, action: "create", review_token: token },
     { request: pick.request, version: pick.version, warehouse, action: "submit", review_token: draft.review_token },
+  ]);
+});
+
+it("allows explicit recovery of a new draft that reuses an acknowledged deleted Pick List number", async () => {
+  let state = "unpicked";
+  const ordinaryWrites = vi.fn();
+  const recoveryWrites = vi.fn();
+  const currentDraft = () => ({
+    ...draft, pick_version: ordinaryWrites.mock.calls.length === 1 ? draft.pick_version : "reused-number-revision",
+  });
+  pickingOrders(() => state);
+  server.use(
+    http.post(pickEndpoint, () => HttpResponse.json({ message: state === "unpicked" ? unpicked : currentDraft() })),
+    http.post(confirmEndpoint, async ({ request }) => {
+      const body = await request.json() as { action: "create" };
+      ordinaryWrites(body.action);
+      state = "draft";
+      return HttpResponse.json({ message: { request: row.request, version: row.version, action: body.action, status: "acknowledged" } });
+    }),
+    http.post(recoveryEndpoint, () => {
+      const { state: _state, ...facts } = currentDraft();
+      return HttpResponse.json({ message: { ...facts, action: "delete", batch_no: null } });
+    }),
+    http.post(confirmRecoveryEndpoint, async ({ request }) => {
+      recoveryWrites(await request.json());
+      state = "unpicked";
+      return HttpResponse.json({ message: { request: row.request, version: row.version, action: "delete", status: "acknowledged" } });
+    }),
+  );
+  const { user, check } = await openOrderReview();
+  await user.click(check);
+  await previewUnpicked(user);
+  await user.click(await screen.findByRole("checkbox", { name: unitCheck }));
+  await user.click(screen.getByRole("button", { name: saveName }));
+  await screen.findByText(groupAcknowledged);
+  await user.click(screen.getByRole("button", { name: recheckName }));
+  await user.click(await screen.findByRole("button", { name: recoveryReview }));
+  await user.click(await screen.findByRole("checkbox", { name: recoveryCheck }));
+  await user.click(screen.getByRole("button", { name: "Delete Pick List draft" }));
+  await screen.findByText("Recovery confirmed. Check preparation again before picking.");
+  expect(screen.queryByRole("combobox", { name: "Picking warehouse" })).not.toBeInTheDocument();
+  expect(ordinaryWrites).toHaveBeenCalledTimes(1);
+  await user.click(screen.getByRole("button", { name: recheckName }));
+  await previewUnpicked(user);
+  await user.click(await screen.findByRole("checkbox", { name: unitCheck }));
+  await user.click(screen.getByRole("button", { name: saveName }));
+  await screen.findByText(groupAcknowledged);
+  expect(ordinaryWrites).toHaveBeenCalledTimes(2);
+  await user.click(screen.getByRole("button", { name: recheckName }));
+  await user.click(await screen.findByRole("button", { name: recoveryReview }));
+  const second = within(await screen.findByRole("region", { name: "Delete Pick List draft" }));
+  expect(second.getByText(draft.pick)).toBeVisible();
+  const confirm = second.getByRole("button", { name: "Delete Pick List draft" });
+  expect(confirm).toBeDisabled();
+  expect(recoveryWrites).toHaveBeenCalledTimes(1);
+  await user.click(second.getByRole("checkbox", { name: recoveryCheck }));
+  await user.click(confirm);
+  await screen.findByText("Recovery confirmed. Check preparation again before picking.");
+  expect(recoveryWrites.mock.calls.map(([body]) => [body.pick, body.pick_version])).toEqual([
+    [draft.pick, draft.pick_version],
+    [draft.pick, "reused-number-revision"],
   ]);
 });
 

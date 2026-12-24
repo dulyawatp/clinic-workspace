@@ -28,6 +28,34 @@ const draft = { ...proposal, state: "draft" as const, pick: "PICK-1", pick_versi
 const submitted = { ...draft, state: "submitted" as const, pick_version: "submitted-version", review_token: null };
 
 const peer = { ...proposal, request: "MR-B", review_token: "b".repeat(64) };
+const { state: _draftState, ...pickFields } = draft;
+const recovery = { ...pickFields, batch_no: "LOT-1", action: "delete" as const };
+
+it.each(["delete", "cancel"] as const)("reviews and confirms only the selected pick: %s", async (action) => {
+  const message = { ...recovery, action };
+  const { request, version, pick, pick_version, review_token } = message;
+  const fetch = vi.spyOn(globalThis, "fetch")
+    .mockResolvedValueOnce(Response.json({ message }))
+    .mockResolvedValueOnce(Response.json({ message: { request, version, action, status: "acknowledged" } }));
+  expect(await orders.reviewPickRecovery(detail, signal())).toEqual({ state: "ready", proposal: message });
+  expect(await orders.confirmPickRecovery(message, signal())).toEqual({ state: "acknowledged" });
+  expect(fetch).toHaveBeenNthCalledWith(1, "/api/method/clinic_ui.api.dispensing.review_pick_recovery",
+    expect.objectContaining({ method: "POST", body: JSON.stringify({ request, version }) }));
+  expect(fetch).toHaveBeenNthCalledWith(2, "/api/method/clinic_ui.api.dispensing.confirm_pick_recovery",
+    expect.objectContaining({ method: "POST", body: JSON.stringify({ request, version, pick, pick_version, action, review_token }) }));
+});
+
+it("refuses stale or overbroad recovery proposals and never retries uncertain deletion", async () => {
+  const fetch = vi.spyOn(globalThis, "fetch")
+    .mockResolvedValueOnce(Response.json({ message: { ...recovery, quantity: 1 } }))
+    .mockResolvedValueOnce(Response.json({ message: { ...recovery, ...patient } }))
+    .mockRejectedValueOnce(new TypeError("Failed to fetch"));
+  expect(await orders.reviewPickRecovery(detail, signal())).toEqual({ state: "stale" });
+  expect(await orders.reviewPickRecovery(detail, signal())).toEqual({ state: "unavailable" });
+  expect(await orders.confirmPickRecovery(recovery, signal())).toEqual({ state: "lost" });
+  expect(fetch).toHaveBeenCalledTimes(3);
+});
+
 it("accepts opaque visit-group evidence on an exact order review", async () => {
   const reviewed = { ...detail, visit_group: "c".repeat(64) };
   vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ message: reviewed }));

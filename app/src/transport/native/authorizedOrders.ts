@@ -51,6 +51,19 @@ const pickProposal = z.strictObject({
   (state === "unpicked" ? pick === null && pick_version === null : pick !== null && pick_version !== null) &&
   (state === "submitted" ? review_token === null : review_token !== null));
 const pickResponse = z.object({ message: pickProposal });
+const recoveryAction = z.enum(["delete", "cancel"]);
+const recoveryProposal = z.strictObject({
+  ...stockIdentity,
+  warehouse: exactText, pick: exactText, pick_version: exactText,
+  batch_no: exactText.nullable(), action: recoveryAction, review_token: opaqueToken,
+});
+export type PickRecovery = z.infer<typeof recoveryProposal>;
+const recoveryResponse = z.object({ message: recoveryProposal });
+const recoveryAcknowledgement = z.object({
+  message: z.strictObject({
+    request: exactText, version: exactText, action: recoveryAction, status: z.literal("acknowledged"),
+  }),
+});
 const pickAction = z.enum(["create", "submit"]);
 const acknowledgement = z.object({
   message: z.strictObject({
@@ -72,7 +85,8 @@ type Wire = Failure | { state: "response"; body: unknown };
 type Confirmation = { request: string; version: string; warehouse: string; action: PickAction; review_token: string };
 
 async function postOrder(
-  method: "authorized_orders" | "review_order" | "review_preparation" | "review_pick" | "confirm_pick",
+  method: "authorized_orders" | "review_order" | "review_preparation" | "review_pick" | "confirm_pick" |
+    "review_pick_recovery" | "confirm_pick_recovery",
   body: { offset: number } | { request: string; version: string; warehouse?: string | null } |
     Confirmation | { selections: Confirmation[] },
   signal: AbortSignal,
@@ -182,6 +196,35 @@ export async function reviewPick(order: OrderIdentity, warehouse: string | null,
     return { state: "stale" };
   }
   return { state: "ready", proposal };
+}
+
+export async function reviewPickRecovery(order: OrderIdentity, signal: AbortSignal): Promise<
+  Failure | { state: "ready"; proposal: PickRecovery }
+> {
+  const { request, version } = order;
+  if (!exactText.safeParse(request).success || !exactText.safeParse(version).success) return { state: "unavailable" };
+  const result = await postOrder("review_pick_recovery", { request, version }, signal);
+  if (result.state !== "response") return result;
+  const parsed = recoveryResponse.safeParse(result.body);
+  if (!parsed.success) return { state: "unavailable" };
+  if (!matchesOrder(parsed.data.message, order)) return { state: "stale" };
+  return { state: "ready", proposal: parsed.data.message };
+}
+
+export async function confirmPickRecovery(proposal: PickRecovery, signal: AbortSignal): Promise<
+  Failure | { state: "acknowledged" }
+> {
+  const parsed = recoveryProposal.safeParse(proposal);
+  if (!parsed.success) return { state: "unavailable" };
+  const { request, version, pick, pick_version, action, review_token } = parsed.data;
+  const body = { request, version, pick, pick_version, action, review_token };
+  const result = await postOrder("confirm_pick_recovery", body, signal);
+  if (result.state !== "response") return result;
+  const reply = recoveryAcknowledgement.safeParse(result.body);
+  if (!reply.success) return { state: "unavailable" };
+  const ack = reply.data.message;
+  if (ack.request !== request || ack.version !== version || ack.action !== action) return { state: "stale" };
+  return { state: "acknowledged" };
 }
 
 function confirmation(proposal: PickProposal, action: PickAction): Confirmation | null {

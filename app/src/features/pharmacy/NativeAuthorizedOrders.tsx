@@ -2,8 +2,9 @@ import { useEffect, useId, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Button, Card } from "../../design/components";
 import {
-  AUTHORIZED_ORDER_PAGE_SIZE, confirmPick, readAuthorizedOrders, reviewAuthorizedOrder, reviewPick, reviewPreparation,
-  reviewTargetOrder, type AuthorizedOrderRow, type PickAction, type PickProposal,
+  AUTHORIZED_ORDER_PAGE_SIZE, confirmPick, confirmPickRecovery, readAuthorizedOrders, reviewAuthorizedOrder,
+  reviewPick, reviewPickRecovery, reviewPreparation, reviewTargetOrder,
+  type AuthorizedOrderRow, type PickAction, type PickProposal, type PickRecovery,
 } from "../../transport/native/authorizedOrders";
 import { captureClinicRequestContext } from "../../transport/native/frappe";
 import { StatePanel } from "../../ui/StatePanel";
@@ -18,9 +19,12 @@ type Order = Extract<DetailView, { state: "ready" }>["order"];
 type PreparationView = Loading | Awaited<ReturnType<typeof reviewPreparation>>;
 type PickView = Loading | Awaited<ReturnType<typeof reviewPick>>;
 type WriteNotice = "sending" | "acknowledged" | "unknown";
+type RecoveryView = { state: "ready"; proposal: PickRecovery; key: string } |
+  { state: "loading" | "unavailable" | "attempted" | WriteNotice };
 type PrescriptionTarget = { request: string; version: string };
 const isTabHidden = () => document.visibilityState === "hidden";
 const pickCopy = "authorizedOrders.picking";
+const recoveryCopy = "authorizedOrders.recovery";
 
 export function NativeAuthorizedOrders({ target, clearTarget }: {
   target?: PrescriptionTarget;
@@ -35,6 +39,7 @@ export function NativeAuthorizedOrders({ target, clearTarget }: {
   const [pick, setPick] = useState<PickView | null>(null);
   const [confirmed, setConfirmed] = useState(false);
   const [writeNotice, setWriteNotice] = useState<WriteNotice | null>(null);
+  const [recovery, setRecovery] = useState<RecoveryView | null>(null);
   const [batchSelection, setBatchSelection] = useState<string[]>([]);
   const [batch, setBatch] = useState<{ rows: AuthorizedOrderRow[]; isCurrent: () => boolean } | null>(null);
   const [batchSending, setBatchSending] = useState(false);
@@ -49,10 +54,12 @@ export function NativeAuthorizedOrders({ target, clearTarget }: {
   // Only opaque, session-local request keys and attempted actions survive tab hide.
   const attemptSecret = useRef<Promise<CryptoKey> | null>(null);
   const attempted = useRef(new Map<string, Set<PickAction>>());
+  const recoveryAttempts = useRef(new Set<string>());
   const detailTrigger = useRef<HTMLButtonElement | null>(null);
   const detailHeading = useRef<HTMLHeadingElement>(null);
   const pickHeading = useRef<HTMLHeadingElement>(null);
   const writeFeedback = useRef<HTMLParagraphElement>(null);
+  const recoveryFocus = useRef<HTMLHeadingElement | HTMLParagraphElement | null>(null);
   const clearTargetRef = useRef(clearTarget);
   clearTargetRef.current = clearTarget;
   const mounted = useRef(false);
@@ -67,6 +74,7 @@ export function NativeAuthorizedOrders({ target, clearTarget }: {
     setPick(null);
     setConfirmed(false);
     setWriteNotice(null);
+    setRecovery(null);
   }
 
   function clearBatch(restoreFocus = false) {
@@ -119,6 +127,7 @@ export function NativeAuthorizedOrders({ target, clearTarget }: {
       document.removeEventListener("visibilitychange", onVisibilityChange);
       cancel();
       attempted.current.clear();
+      recoveryAttempts.current.clear();
       attemptSecret.current = null;
     };
   }, []);
@@ -197,6 +206,9 @@ export function NativeAuthorizedOrders({ target, clearTarget }: {
     if (writeNotice) writeFeedback.current?.focus();
   }, [writeNotice]);
   useEffect(() => {
+    if (recovery && recovery.state !== "loading") recoveryFocus.current?.focus();
+  }, [recovery]);
+  useEffect(() => {
     if (!batch && restoreBatchFocus.current) {
       restoreBatchFocus.current = false;
       batchTrigger.current?.focus();
@@ -268,8 +280,64 @@ export function NativeAuthorizedOrders({ target, clearTarget }: {
   }
   const prep = preparation?.state === "ready" ? preparation.preparation : null;
   const eligible = prep?.state === "unpicked" ? prep.balances.filter(({ actual_qty }) => actual_qty >= prep.quantity) : [];
-  const pickBusy = pick?.state === "loading";
+  const pickBusy = pick?.state === "loading" || recovery?.state === "loading" || recovery?.state === "sending";
   const prepBusy = preparation?.state === "loading";
+  const recoveryAction = prep?.state === "draft" ? "delete" : prep?.state === "submitted" ? "cancel" : null;
+
+  async function previewRecovery() {
+    if (detail?.state !== "ready" || !recoveryAction || !attemptKey || recovery || pickRequest.current ||
+        preparationRequest.current || isTabHidden()) return;
+    const controller = new AbortController();
+    const isCurrent = captureClinicRequestContext();
+    pickRequest.current = controller;
+    const inspected = pick?.state === "ready" ? pick.proposal : null;
+    setPick(null);
+    setConfirmed(false);
+    setRecovery({ state: "loading" });
+    const result = await reviewPickRecovery(detail.order, controller.signal);
+    const proposal = result.state === "ready" && result.proposal.action === recoveryAction &&
+      (!inspected || (inspected.pick === result.proposal.pick &&
+        inspected.pick_version === result.proposal.pick_version && inspected.warehouse === result.proposal.warehouse))
+      ? result.proposal : null;
+    const key = proposal && isCurrent() && !isTabHidden()
+      ? await signAttempt(JSON.stringify(["pick-recovery", proposal.pick])) : undefined;
+    if (pickRequest.current !== controller) return;
+    pickRequest.current = null;
+    if (!isCurrent() || isTabHidden()) {
+      clearPicking();
+      return;
+    }
+    setRecovery(!proposal || !key ? { state: "unavailable" } :
+      recoveryAttempts.current.has(key) ? { state: "attempted" } : { state: "ready", proposal, key });
+  }
+
+  async function writeRecovery() {
+    if (recovery?.state !== "ready" || recovery.proposal.action !== recoveryAction || !attemptKey ||
+        pickRequest.current || preparationRequest.current || isTabHidden() || recoveryAttempts.current.has(recovery.key)) return;
+    const controller = new AbortController();
+    const isCurrent = captureClinicRequestContext();
+    pickRequest.current = controller;
+    recoveryAttempts.current.add(recovery.key);
+    clearPicking();
+    clearBatch();
+    setPreparation(null);
+    setRecovery({ state: "sending" });
+    const result = await confirmPickRecovery(recovery.proposal, controller.signal);
+    if (pickRequest.current !== controller) return;
+    pickRequest.current = null;
+    if (!isCurrent() || isTabHidden()) {
+      setRecovery(null);
+      return;
+    }
+    if (result.state === "acknowledged") {
+      // A confirmed deletion frees the number for a new Pick List. An uncertain write keeps it blocked.
+      if (recovery.proposal.action === "delete") recoveryAttempts.current.delete(recovery.key);
+      attempted.current.delete(attemptKey);
+      clearBatch();
+    }
+    setRecovery({ state: result.state === "acknowledged" ? "acknowledged" : "unknown" });
+  }
+
   async function previewPick() {
     if (detail?.state !== "ready" || !prep || prep.state === "manual_review" ||
         pickRequest.current || preparationRequest.current || isTabHidden()) return;
@@ -278,6 +346,7 @@ export function NativeAuthorizedOrders({ target, clearTarget }: {
     const controller = new AbortController();
     const isCurrent = captureClinicRequestContext();
     pickRequest.current = controller;
+    setRecovery(null);
     setPick({ state: "loading" });
     setConfirmed(false);
     const result = await reviewPick(detail.order, selected, controller.signal);
@@ -445,7 +514,8 @@ export function NativeAuthorizedOrders({ target, clearTarget }: {
               <div>
                 <Button variant="secondary" aria-disabled={prepBusy || pickBusy || writeNotice === "sending"}
                   onClick={() => void checkPreparation()}>
-                  {t(hasAttempt && writeNotice !== "sending" ? `${pickCopy}.recheck` : "authorizedOrders.preparation.check")}
+                  {t((hasAttempt && writeNotice !== "sending") || recovery?.state === "acknowledged" ||
+                    recovery?.state === "unknown" ? `${pickCopy}.recheck` : "authorizedOrders.preparation.check")}
                 </Button>
               </div>
               {preparation && <PreparationResult result={preparation} />}
@@ -471,7 +541,12 @@ export function NativeAuthorizedOrders({ target, clearTarget }: {
                       onClick={() => void previewPick()}>{t(`${pickCopy}.preview`)}</Button></div>
                   </>)}
               {(prep?.state === "draft" || prep?.state === "submitted") &&
-                <div><Button disabled={pickBusy} onClick={() => void previewPick()}>{t(`${pickCopy}.inspect`)}</Button></div>}
+                <div className="authorized-orders-detail__header">
+                  <Button disabled={pickBusy} onClick={() => void previewPick()}>{t(`${pickCopy}.inspect`)}</Button>
+                  {attemptKey && !recovery && <Button disabled={pickBusy} onClick={() => void previewRecovery()}>
+                    {t(`${recoveryCopy}.review`)}
+                  </Button>}
+                </div>}
               {pick?.state === "loading" && <p role="status" className="pc-note">{t(`${pickCopy}.loading`)}</p>}
               {pick && pick.state !== "loading" && pick.state !== "ready" && <p role="alert">
                 {t(`${pickCopy}.${pick.state === "stale" ? "stale" : "failed"}`)}
@@ -495,6 +570,12 @@ export function NativeAuthorizedOrders({ target, clearTarget }: {
                       </Button></div>
                     </>)}
                 </section>}
+              {recovery?.state === "ready" ?
+                <PickRecoveryPanel proposal={recovery.proposal} headingId={`${detailId}-recovery`}
+                  focus={(node) => { recoveryFocus.current = node; }} confirm={() => void writeRecovery()} /> :
+                recovery && <p ref={(node) => { recoveryFocus.current = node; }} tabIndex={-1}
+                  role={["unavailable", "attempted", "unknown"].includes(recovery.state) ? "alert" : "status"}
+                  className="pc-note">{t(`${recoveryCopy}.${recovery.state}`)}</p>}
             </> :
               <StatePanel kind="error" title={t(`authorizedOrders.reviewState.${detail.state}`)} />}
         </section>
@@ -502,6 +583,38 @@ export function NativeAuthorizedOrders({ target, clearTarget }: {
     </Card>
   );
 }
+function PickRecoveryPanel({ proposal, headingId, focus, confirm }: {
+  proposal: PickRecovery;
+  headingId: string;
+  focus: (node: HTMLHeadingElement | null) => void;
+  confirm: () => void;
+}) {
+  const { t } = useTranslation();
+  const [checked, setChecked] = useState(false);
+  const action = t(`${recoveryCopy}.${proposal.action}`);
+  const facts: [string, string][] = [
+    [`${pickCopy}.pickId`, proposal.pick],
+    ["pharmacy.code", proposal.item_code],
+    [`${pickCopy}.warehouse`, proposal.warehouse],
+    [`${pickCopy}.quantity`, `${proposal.quantity} ${proposal.stock_uom}`],
+  ];
+  if (proposal.batch_no) facts.push([`${recoveryCopy}.lot`, proposal.batch_no]);
+  return (
+    <section className="authorized-orders-detail__stock pc-stack" aria-labelledby={headingId}>
+      <h3 id={headingId} ref={focus} tabIndex={-1}>{action}</h3>
+      <p className="pc-note">{t(`${recoveryCopy}.${proposal.action}Hint`)}</p>
+      <dl className="authorized-orders-detail__facts">
+        {facts.map(([label, value]) => <div key={label}><dt>{t(label)}</dt><dd><bdi>{value}</bdi></dd></div>)}
+      </dl>
+      <label className="delivery-items__printed">
+        <input type="checkbox" checked={checked} onChange={(event) => setChecked(event.target.checked)} />
+        <span>{t(`${recoveryCopy}.confirm`)}</span>
+      </label>
+      <div><Button variant="danger" disabled={!checked} onClick={confirm}>{action}</Button></div>
+    </section>
+  );
+}
+
 function PickFacts({ proposal }: { proposal: PickProposal }) {
   const { t } = useTranslation();
   const facts: [string, string][] = [
