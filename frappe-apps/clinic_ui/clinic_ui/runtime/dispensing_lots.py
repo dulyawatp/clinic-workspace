@@ -1,14 +1,22 @@
 """Read-only native availability for dispensing lots."""
 
-from datetime import date
+from datetime import date, datetime
 from decimal import Decimal
 from math import isfinite
+from typing import NamedTuple
 
 from clinic_ui.runtime.production_linked import _identity
 from clinic_ui.runtime.visit_settlement import _money
 
 
 _BATCH_FIELDS = ("item", "disabled", "expiry_date")
+
+
+class BatchEvidence(NamedTuple):
+    batch_no: str
+    version: str
+    expiry_date: str | None
+    available: Decimal
 
 
 def _authorize_scope(gateway, order):
@@ -44,8 +52,7 @@ def _authorize_scope(gateway, order):
     _require_fields(gateway, "Batch", _BATCH_FIELDS)
 
 
-def batch_available(gateway, order, batch_no) -> Decimal:
-    """Return native availability in stock UOM; raise when evidence is unavailable."""
+def _authorized_batch(gateway, order, batch_no):
     from clinic_ui.runtime.dispensing_preparation import _flag, _read_doc
 
     if not _identity(batch_no):
@@ -55,12 +62,16 @@ def batch_available(gateway, order, batch_no) -> Decimal:
     batch = _read_doc(frappe, "Batch", batch_no, frappe.session.user)
     if batch is None or batch.item != order["item_code"] or not _flag(batch.disabled, 0):
         raise ValueError()
-    if batch.expiry_date not in (None, ""):
+    expiry = None if batch.expiry_date in (None, "") else date.fromisoformat(str(batch.expiry_date))
+    if expiry is not None:
         from frappe.utils import today
 
-        if date.fromisoformat(str(batch.expiry_date)) < date.fromisoformat(today()):
+        if expiry < date.fromisoformat(today()):
             raise ValueError()
+    return batch, expiry
 
+
+def _batch_quantity(order, batch_no):
     from erpnext.stock.doctype.batch.batch import get_batch_qty
 
     qty = get_batch_qty(batch_no=batch_no, warehouse=order["warehouse"], item_code=order["item_code"])
@@ -70,6 +81,25 @@ def batch_available(gateway, order, batch_no) -> Decimal:
     if not available.is_finite():
         raise ValueError()
     return available
+
+
+def batch_available(gateway, order, batch_no) -> Decimal:
+    """Return native availability in stock UOM; raise when evidence is unavailable."""
+    _authorized_batch(gateway, order, batch_no)
+    return _batch_quantity(order, batch_no)
+
+
+def batch_evidence(gateway, order, batch_no) -> BatchEvidence:
+    """Bind current availability to the selected Batch and its native revision."""
+    batch, expiry = _authorized_batch(gateway, order, batch_no)
+    version = getattr(batch, "modified", None)
+    if isinstance(version, datetime):
+        version = str(version)
+    if not _identity(version):
+        raise ValueError()
+    return BatchEvidence(
+        batch.name, version, expiry.isoformat() if expiry is not None else None, _batch_quantity(order, batch_no),
+    )
 
 
 def _finite_qty(raw):

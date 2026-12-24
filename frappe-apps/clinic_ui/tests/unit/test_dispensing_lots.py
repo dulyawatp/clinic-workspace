@@ -1,6 +1,6 @@
 import json
 import sys
-from datetime import date
+from datetime import date, datetime
 from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -51,7 +51,7 @@ def lots(monkeypatch):
         )
 
     frappe = SimpleNamespace(
-        session=SimpleNamespace(user=ACTOR), get_meta=meta, get_doc=get_doc,
+        session=SimpleNamespace(user=ACTOR), get_meta=meta, get_doc=Mock(side_effect=get_doc),
         permissions=SimpleNamespace(has_permission=Mock(side_effect=permission)),
     )
     get_batch_qty = Mock(return_value=2.125)
@@ -67,6 +67,72 @@ def available(lots, batch_no="LOT-A"):
     from clinic_ui.runtime.dispensing_lots import batch_available
 
     return batch_available(lots.gateway, lots.order, batch_no)
+
+
+def evidence(lots, batch_no="LOT-A"):
+    from clinic_ui.runtime.dispensing_lots import batch_evidence
+
+    return batch_evidence(lots.gateway, lots.order, batch_no)
+
+
+@pytest.mark.parametrize(("expiry", "revision", "expected_expiry", "expected_version"), [
+    (date(2026, 12, 24), datetime(2026, 12, 24, 8, 5, 30, 123456), "2026-12-24", "2026-12-24 08:05:30.123456"),
+    (None, "2026-12-24 08:05:30.000000", None, "2026-12-24 08:05:30.000000"),
+    ("", "2026-12-24 08:05:30", None, "2026-12-24 08:05:30"),
+])
+def test_batch_evidence_preserves_exact_identity_and_normalizes_expiry(
+    lots, expiry, revision, expected_expiry, expected_version,
+):
+    batch = lots.docs["Batch"]
+    batch.expiry_date, batch.modified = expiry, revision
+
+    result = evidence(lots)
+
+    assert isinstance(result, tuple)
+    assert (result.batch_no, result.version, result.expiry_date, result.available) == (
+        "LOT-A", expected_version, expected_expiry, Decimal("2.125"),
+    )
+    with pytest.raises(AttributeError):
+        result.version = "another"
+    assert [call.args for call in lots.gateway.frappe.get_doc.call_args_list if call.args[0] == "Batch"] == [
+        ("Batch", "LOT-A"),
+    ]
+    lots.quantity.assert_called_once_with(batch_no="LOT-A", warehouse="W-A", item_code="ITEM-A")
+
+
+def test_batch_evidence_changes_when_revision_changes_at_same_quantity(lots):
+    batch = lots.docs["Batch"]
+    batch.modified = "2026-12-24 08:00:00"
+    before = evidence(lots)
+    batch.modified = "2026-12-24 08:00:01"
+    after = evidence(lots)
+
+    assert before != after
+    assert before.available == after.available
+
+
+@pytest.mark.parametrize("invalid", ["missing", "blank", "padded", "disabled", "denied", "wrong-name", "expired"])
+def test_ineligible_batch_cannot_provide_token_evidence(lots, invalid):
+    batch = lots.docs["Batch"]
+    batch.modified = "2026-12-24 08:00:00"
+    if invalid == "missing":
+        del batch.modified
+    elif invalid == "blank":
+        batch.modified = ""
+    elif invalid == "padded":
+        batch.modified = " 2026-12-24 08:00:00"
+    elif invalid == "disabled":
+        batch.disabled = 1
+    elif invalid == "denied":
+        lots.denied.add("Batch")
+    elif invalid == "wrong-name":
+        batch.name = "lot-a"
+    else:
+        batch.expiry_date = "2026-12-23"
+
+    with pytest.raises(ValueError):
+        evidence(lots)
+    lots.quantity.assert_not_called()
 
 
 @pytest.mark.parametrize(("expiry", "native_qty", "expected"), [

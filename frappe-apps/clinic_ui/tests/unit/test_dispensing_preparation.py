@@ -4,8 +4,8 @@ from types import SimpleNamespace
 import pytest
 
 from clinic_ui.endpoints.linked_encounter import LinkedEncounterError
-from clinic_ui.runtime import dispensing_lots, dispensing_orders
-from clinic_ui.runtime.dispensing_preparation import review_preparation
+from clinic_ui.runtime import dispensing_bundles, dispensing_lots, dispensing_orders
+from clinic_ui.runtime.dispensing_preparation import _check_pick, _read_doc, review_preparation
 from clinic_ui.runtime.frappe_gateway import Gateway
 
 from .test_dispensing_history import ACTOR, history
@@ -55,7 +55,7 @@ def preparation(orders):
         assert user == ACTOR and print_logs is False
         if doctype in ("Medication Request", "Company", "User Group", "Item"):
             return base_permission(doctype, ptype=ptype, doc=doc, user=user, print_logs=print_logs)
-        assert doctype in ("Pick List", "Bin", "Warehouse") and ptype == "read"
+        assert doctype in ("Pick List", "Bin", "Warehouse", "Batch") and ptype == "read"
         if doc is None and doctype == "Pick List":
             assert ignore_share_permissions
         allowed = (doctype, getattr(doc, "name", None)) not in state.native_denied
@@ -422,6 +422,131 @@ def test_second_unlinked_location_is_also_ambiguous(preparation):
     values = vars(row) | {"name": "EXTRA", "custom_medication_request": None}
     pick.locations.append(SimpleNamespace(**values))
     assert_state(preparation, "manual_review")
+
+
+@pytest.fixture
+def tracked_structure(preparation, monkeypatch):
+    state = preparation
+    frappe = state.gateway.frappe
+    state.tracked_order = dict(
+        request="MR-B", company="A", item_code="ITEM-A", stock_uom="Box", quantity=4, batch_no="LOT-A",
+    )
+    state.batch = state.docs["Batch", "LOT-A"] = SimpleNamespace(
+        doctype="Batch", name="LOT-A", item="ITEM-A", expiry_date="2000-01-01",
+    )
+    state.bundle_checks = []
+    state.allocation_reads = []
+    native_values = frappe.db.get_values
+
+    def make_tracked(status):
+        pick, row = state.pick(status=status)
+        row.batch_no, row.use_serial_batch_fields = "LOT-A", 1
+        row.serial_and_batch_bundle = "OUTBOUND" if status == 1 else None
+        state.stored_allocation = vars(row).copy()
+        return _read_doc(frappe, "Pick List", pick.name, ACTOR), row
+
+    def get_values(doctype, filters, fields, **kwargs):
+        if doctype == "Pick List Item" and filters == {"name": "PICK-1"}:
+            assert kwargs == dict(as_dict=True, cache=False, order_by=None, limit=2)
+            assert "PICK" in state.readable_picks
+            state.allocation_reads.append(fields)
+            return [{field: state.stored_allocation[field] for field in fields}]
+        return native_values(doctype, filters, fields, **kwargs)
+
+    def verify_bundle(gateway, pick, row, batch_no, quantity):
+        state.bundle_checks.append((gateway, pick, row, batch_no, quantity))
+
+    monkeypatch.setattr(frappe.db, "get_values", get_values)
+    monkeypatch.setattr(dispensing_bundles, "verify_outward_bundle", verify_bundle)
+    state.make_tracked = make_tracked
+    return state
+
+
+def test_expired_batch_still_has_valid_draft_structure(tracked_structure):
+    state = tracked_structure
+    pick, _ = state.make_tracked(0)
+    assert _check_pick(state.gateway, state.tracked_order, ACTOR, pick) is None
+    assert len(state.allocation_reads) == 1
+    assert not state.bundle_checks
+
+
+def test_submitted_batch_requires_full_structure_and_verified_bundle(tracked_structure, monkeypatch):
+    state = tracked_structure
+    pick, row = state.make_tracked(1)
+    assert _check_pick(state.gateway, state.tracked_order, ACTOR, pick) is None
+    assert state.bundle_checks == [(state.gateway, pick, row, "LOT-A", 4)]
+    row.picked_qty = state.stored_allocation["picked_qty"] = 3
+    with pytest.raises(ValueError):
+        _check_pick(state.gateway, state.tracked_order, ACTOR, pick)
+    assert len(state.bundle_checks) == 1
+    row.picked_qty = state.stored_allocation["picked_qty"] = 4
+
+    def invalid_bundle(*args):
+        raise ValueError()
+
+    monkeypatch.setattr(dispensing_bundles, "verify_outward_bundle", invalid_bundle)
+    with pytest.raises(ValueError):
+        _check_pick(state.gateway, state.tracked_order, ACTOR, pick)
+
+
+@pytest.mark.parametrize(("status", "target", "field", "value"), [
+    (0, "row", "batch_no", "lot-a"),
+    (0, "row", "use_serial_batch_fields", 0),
+    (0, "row", "use_serial_batch_fields", True),
+    (0, "row", "serial_no", "SERIAL"),
+    (0, "row", "sales_order", "SO-1"),
+    (0, "row", "serial_and_batch_bundle", "OUTBOUND"),
+    (1, "row", "serial_and_batch_bundle", None),
+    (0, "batch", "item", "OTHER-ITEM"),
+    (0, "batch", "name", "lot-a"),
+])
+def test_invalid_tracked_structure_refuses_before_bundle(tracked_structure, status, target, field, value):
+    state = tracked_structure
+    pick, row = state.make_tracked(status)
+    setattr(row if target == "row" else state.batch, field, value)
+    if target == "row":
+        state.stored_allocation[field] = value
+    with pytest.raises(ValueError):
+        _check_pick(state.gateway, state.tracked_order, ACTOR, pick)
+    assert not state.bundle_checks
+
+
+@pytest.mark.parametrize("defect", ["batch-read", "batch-field", "location-mode"])
+def test_tracked_structure_requires_native_permissions(tracked_structure, defect):
+    state = tracked_structure
+    pick, _ = state.make_tracked(0)
+    if defect == "batch-read":
+        state.native_denied.add(("Batch", "LOT-A"))
+    elif defect == "batch-field":
+        state.masks.add(("Batch", "item"))
+    else:
+        state.masks.add(("Pick List Item", "use_serial_batch_fields"))
+    with pytest.raises(ValueError):
+        _check_pick(state.gateway, state.tracked_order, ACTOR, pick)
+    assert not state.allocation_reads and not state.bundle_checks
+
+
+@pytest.mark.parametrize(("field", "value"), [
+    ("batch_no", "LOT-B"), ("warehouse", "W-B"), ("stock_qty", 3),
+    ("serial_and_batch_bundle", "DIFFERENT"), ("use_serial_batch_fields", 0),
+])
+def test_hydration_cannot_hide_stored_allocation_drift(tracked_structure, field, value):
+    state = tracked_structure
+    pick, _ = state.make_tracked(1)
+    state.stored_allocation[field] = value
+    with pytest.raises(ValueError):
+        _check_pick(state.gateway, state.tracked_order, ACTOR, pick)
+    assert len(state.allocation_reads) == 1
+    assert not state.bundle_checks
+
+
+@pytest.mark.parametrize("batch", [None, ""])
+def test_ordinary_check_does_not_accept_tracked_rows(tracked_structure, batch):
+    state = tracked_structure
+    pick, _ = state.make_tracked(0)
+    with pytest.raises(ValueError):
+        _check_pick(state.gateway, {**state.tracked_order, "batch_no": batch}, ACTOR, pick)
+    assert not state.allocation_reads and not state.bundle_checks
 
 
 def test_link_outside_native_locations_is_conflict_not_visible_candidate(preparation):

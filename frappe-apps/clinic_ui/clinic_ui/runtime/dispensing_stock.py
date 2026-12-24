@@ -2,6 +2,7 @@
 
 from decimal import Decimal
 
+from clinic_ui.runtime.dispensing_bundles import _BUNDLE, _ENTRY, _ENTRY_FIELDS, _outward_fields, _outward_total, _single_batch
 from clinic_ui.runtime.dispensing_preparation import _LOCATION, _PICK
 from clinic_ui.runtime.doctor_billing_handoff_source import _identifier
 from clinic_ui.runtime.production_linked import _identity
@@ -16,7 +17,6 @@ _STOCK_FIELDS = [
 _LOT_FIELDS = [
     "batch_no", "serial_no", "serial_and_batch_bundle", "stock_reserved_qty", "sales_order", "sales_order_item",
 ]
-_BUNDLE = "Serial and Batch Bundle"
 
 
 def outstanding_quantity(db, order, excluded):
@@ -101,41 +101,19 @@ def _bundle_batch(db, order, row, qty, picked):
     name = row["serial_and_batch_bundle"]
     if not _identity(name):
         raise ValueError()
-    fields = {
-        "name": name, "voucher_type": _PICK, "voucher_no": row["parent"], "voucher_detail_no": row["name"],
-        "company": order["company"], "item_code": row["item_code"], "warehouse": row["warehouse"],
-        "type_of_transaction": "Outward", "docstatus": row["docstatus"], "is_cancelled": 0,
-        "has_batch_no": 1, "has_serial_no": 0,
-    }
+    fields = _outward_fields(
+        name, _PICK, row["parent"], row["name"], order["company"], row["item_code"], row["warehouse"], row["docstatus"],
+    )
     bundle = db.get_value(_BUNDLE, name, [*fields, "total_qty"], as_dict=True, cache=False)
-    if not bundle or any(bundle[field] != value for field, value in fields.items()):
-        raise ValueError()
     # Native manual Submit bundles stock_qty, even if picked_qty differs.
     allowed = (-qty,) if row["docstatus"] == 0 else (-qty, -picked)
-    total = _money(bundle["total_qty"])
-    if total not in allowed:
-        raise ValueError()
+    total = _outward_total(bundle, fields, allowed)
     entries = db.get_values(
-        "Serial and Batch Entry", {"parent": name, "parenttype": _BUNDLE, "parentfield": "entries"},
-        ["batch_no", "serial_no", "qty", "docstatus", "warehouse", "is_cancelled"],
+        _ENTRY, {"parent": name, "parenttype": _BUNDLE, "parentfield": "entries"}, list(_ENTRY_FIELDS),
         as_dict=True, cache=False, order_by=None,
     )
-    batches = set()
-    entry_total = 0
-    for entry in entries:
-        amount = _money(entry["qty"])
-        if (
-            not _identity(entry["batch_no"]) or entry["serial_no"] or amount is None or amount >= 0
-            or entry["docstatus"] != row["docstatus"] or entry["warehouse"] != row["warehouse"]
-            or entry["is_cancelled"] != 0
-        ):
-            raise ValueError()
-        batches.add(entry["batch_no"])
-        entry_total += amount
     # A split bundle does not prove which lot retains the undelivered quantity.
-    if len(batches) != 1 or entry_total != total:
-        raise ValueError()
-    return batches.pop()
+    return _single_batch(entries, row["docstatus"], row["warehouse"], total)
 
 
 def _check_reservation_overlap(db, row):

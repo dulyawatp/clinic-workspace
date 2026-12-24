@@ -15,6 +15,7 @@ _OTHER_REFERENCES = (
     "batch_no", "serial_no", "serial_and_batch_bundle",
     "sales_order", "sales_order_item", "material_request", "material_request_item", "product_bundle_item",
 )
+_BATCH_REFERENCES = ("batch_no", "serial_and_batch_bundle")
 _LOCATION_FIELDS = (
     _LINK, "item_code", "qty", "stock_qty", "picked_qty", "conversion_factor",
     "uom", "stock_uom", "warehouse", "delivered_qty", *_OTHER_REFERENCES,
@@ -154,6 +155,8 @@ def _existing_pick(gateway, order, actor, *, required=True):
 
 def _check_pick(gateway, order, actor, pick, *, for_update=False):
     frappe = gateway.frappe
+    batch_no = order.get("batch_no")
+    tracked = batch_no not in (None, "")
     if (
         pick is None or pick.company != order["company"] or pick.purpose != "Delivery"
         or not _flag(pick.pick_manually, 1) or not _pick_status(pick.docstatus)
@@ -173,7 +176,10 @@ def _check_pick(gateway, order, actor, pick, *, for_update=False):
         or not _positive(row.conversion_factor) or row.conversion_factor != 1
         or any(not _positive(qty) or qty != order["quantity"] for qty in (row.qty, row.stock_qty, row.picked_qty))
         or not _numeric_zero(row.delivered_qty)
-        or any(getattr(row, field) not in (None, "") for field in _OTHER_REFERENCES)
+        or any(
+            getattr(row, field) not in (None, "")
+            for field in _OTHER_REFERENCES if not tracked or field not in _BATCH_REFERENCES
+        )
     ):
         raise ValueError()
     _require_fields(gateway, "Warehouse", _WAREHOUSE_FIELDS)
@@ -189,6 +195,38 @@ def _check_pick(gateway, order, actor, pick, *, for_update=False):
     expected = (row.name, pick.name, _PICK, "locations", order["request"])
     if not isinstance(stored, (list, tuple)) or tuple(stored) != (expected,):
         raise ValueError()
+    if tracked:
+        _check_batch_structure(gateway, order, actor, pick, row, batch_no)
+
+
+def _check_batch_structure(gateway, order, actor, pick, row, batch_no):
+    fields = (*_LOCATION_FIELDS, "use_serial_batch_fields")
+    _require_fields(gateway, _LOCATION, fields, parenttype=_PICK)
+    _require_fields(gateway, "Batch", ("item",))
+    frappe = gateway.frappe
+    batch = _read_doc(frappe, "Batch", batch_no, actor)
+    bundle = row.serial_and_batch_bundle
+    if (
+        batch is None or batch.item != order["item_code"] or row.batch_no != batch_no
+        or not _flag(getattr(row, "use_serial_batch_fields", None), 1)
+        or (bundle not in (None, "") if pick.docstatus == 0 else not _identity(bundle))
+    ):
+        raise ValueError()
+    # Verify the persisted allocation separately from the existing identity/lock check.
+    stored_fields = ["name", "parent", "parenttype", "parentfield", "docstatus", *fields]
+    stored, = frappe.db.get_values(
+        _LOCATION, {"name": row.name}, stored_fields,
+        as_dict=True, cache=False, order_by=None, limit=2,
+    )
+    if (
+        stored != {field: getattr(row, field) for field in stored_fields}
+        or not _flag(stored["use_serial_batch_fields"], 1) or not _pick_status(stored["docstatus"])
+    ):
+        raise ValueError()
+    if pick.docstatus == 1:
+        from clinic_ui.runtime.dispensing_bundles import verify_outward_bundle
+
+        verify_outward_bundle(gateway, pick, row, batch_no, order["quantity"])
 
 
 def _stock_balances(gateway, order, actor):
