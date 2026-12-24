@@ -50,6 +50,11 @@ DRAFT = {
     "lots": [{"batch_no": "LOT-A", "qty": 6}, {"batch_no": "LOT-B", "qty": 4}],
 }
 EDIT = {**DRAFT, "name": "PR-1", "version": "version-1"}
+BANK_RULE = {"doc": "Clinic Bank", "applicable_for": "Bank Account", "is_default": 0}
+RECEIPT_SCOPE = (
+    "Purchase Receipt", "Purchase Receipt Item", "Batch", "Item",
+    "Serial and Batch Bundle", "Serial and Batch Entry", "Company", "Supplier", "Warehouse",
+)
 
 
 class LotReceiptTest(unittest.TestCase):
@@ -334,6 +339,13 @@ class LotReceiptTest(unittest.TestCase):
         self.frappe.has_permission.side_effect = lambda doctype, ptype, **kw: not (
             doctype == "Batch" and ptype == "read")
 
+    def bank_only_user_permission(self):
+        permissions = self.frappe.permissions
+        permissions.get_user_permissions.return_value = {"Bank Account": [BANK_RULE]}
+        permissions.get_allowed_docs_for_doctype.side_effect = lambda rules, doctype: [
+            rule["doc"] for rule in rules if not rule.get("applicable_for") or rule["applicable_for"] == doctype
+        ]
+
     # --- lookup ---------------------------------------------------------
 
     def test_lot_options_uses_selector_scope_and_returns_visible_lots_only(self):
@@ -349,6 +361,68 @@ class LotReceiptTest(unittest.TestCase):
                        {"item": "SKU", "disabled": 0}), self.events)
         self.assertNotIn(("list", "Batch", {"item": "SKU", "disabled": 0}), self.events)
         self.frappe.db.commit.assert_not_called()
+
+    def test_bank_only_permission_keeps_batch_selector_complete(self):
+        self.bank_only_user_permission()
+        self.select_only()
+        result = self.api.lot_options(self.gateway, {"item_code": "SKU"}, "token")
+        self.assertEqual(result["lots"], [{"name": "LOT-A", "expiry_date": None},
+                                          {"name": "LOT-B", "expiry_date": None}])
+        self.assertFalse(result["may_have_more"])
+        checked = self.frappe.permissions.get_allowed_docs_for_doctype.call_args_list
+        self.assertEqual({call.args[1] for call in checked}, set(RECEIPT_SCOPE))
+        self.assertTrue(all(call.args[0] == [BANK_RULE] for call in checked))
+
+    def test_receipt_scope_preserves_empty_user_permissions(self):
+        for rules in ({}, {"Company": [], "Bank Account": []}):
+            with self.subTest(rules=rules):
+                self.frappe.permissions.get_user_permissions.return_value = rules
+                self.assertTrue(self.api._delivery_scope(self.frappe))
+                self.assertTrue(self.api._batch_selector_complete_scope(self.frappe))
+        self.frappe.permissions.get_allowed_docs_for_doctype.assert_not_called()
+
+    def test_receipt_scope_rejects_unproven_user_permissions(self):
+        for rules in (
+            None, [], {"Bank Account": None}, {"Bank Account": (BANK_RULE,)},
+            {"Bank Account": ["Clinic Bank"]},
+            {"Bank Account": [{"applicable_for": "Bank Account"}]},
+            {"Bank Account": [{**BANK_RULE, "doc": "Clinic Bank "}]},
+            {"Bank Account": [{**BANK_RULE, "doc": "Clinic\x00Bank"}]},
+            {"Bank Account": [{"doc": "Clinic Bank"}]},
+            {"Bank Account": [BANK_RULE, {**BANK_RULE, "applicable_for": ""}]},
+            {"Bank Account": [{**BANK_RULE, "applicable_for": "Purchase Receipt"}]},
+            {"Bank Account": [{**BANK_RULE, "applicable_for": "Purchase Receipt Item"}]},
+            {"Bank Account": [{**BANK_RULE, "applicable_for": "Serial and Batch Entry"}]},
+            {"Bank Account": [{**BANK_RULE, "applicable_for": "Batch"}]},
+            {"Bank Account": [{**BANK_RULE, "applicable_for": "Payment Entry"}]},
+            {"Bank Account": [BANK_RULE], "Company": [{"doc": "Clinic"}]},
+            {"Warehouse": [{"doc": "Stores", "applicable_for": "Purchase Receipt"}]},
+        ):
+            with self.subTest(rules=rules):
+                self.frappe.permissions.get_user_permissions.return_value = rules
+                self.assertFalse(self.api._delivery_scope(self.frappe))
+                self.assertFalse(self.api._batch_selector_complete_scope(self.frappe))
+
+    def test_bank_only_permission_requires_native_proof_from_each_doctype(self):
+        permissions = self.frappe.permissions
+        permissions.get_user_permissions.return_value = {"Bank Account": [BANK_RULE]}
+        for doctype in RECEIPT_SCOPE:
+            with self.subTest(doctype=doctype):
+                permissions.get_allowed_docs_for_doctype.side_effect = (
+                    lambda rules, target: ["Clinic Bank"] if target == doctype else []
+                )
+                self.assertFalse(self.api._delivery_scope(self.frappe))
+                self.assertFalse(self.api._batch_selector_complete_scope(self.frappe))
+        for uncertain in (None, "", {}, RuntimeError("native permission lookup failed")):
+            with self.subTest(uncertain=uncertain):
+                def uncertain_filter(rules, target):
+                    if isinstance(uncertain, Exception):
+                        raise uncertain
+                    return uncertain
+
+                permissions.get_allowed_docs_for_doctype.side_effect = uncertain_filter
+                self.assertFalse(self.api._delivery_scope(self.frappe))
+                self.assertFalse(self.api._batch_selector_complete_scope(self.frappe))
 
     def test_lot_options_search_finds_exact_id_outside_the_first_window(self):
         self.batch_rows[:] = [Row(name=f"LOT-{index:03d}", item="SKU",
@@ -515,6 +589,24 @@ class LotReceiptTest(unittest.TestCase):
         self.matching = ["PR-1"]
         self.assertEqual(self.api.save_lot_draft(self.gateway, DRAFT, "token"),
                          {"code": "OPERATION_CONFLICT"})
+        self.assertNotIn("insert", [event[0] for event in self.events])
+        self.assertNotIn("allocate", [event[0] for event in self.events])
+
+    def test_bank_only_permission_allows_recovery_but_preserves_duplicate_privacy(self):
+        self.bank_only_user_permission()
+        key = {field: DRAFT[field] for field in ("company", "supplier", "supplier_delivery_note")}
+        self.assertIsNone(self.api.lot_status(self.gateway, key, "token"))
+        self.matching = ["PR-1"]
+        self.assertEqual(self.api.lot_status(self.gateway, key, "token")["name"], "PR-1")
+        self.assertEqual(self.api.save_lot_draft(self.gateway, DRAFT, "token"),
+                         {"code": "OPERATION_CONFLICT"})
+        self.frappe.has_permission.side_effect = lambda doctype, ptype, doc=None, **kw: not (
+            doctype == "Purchase Receipt" and ptype == "read" and doc is not None
+        )
+        with self.assertRaises(Denied):
+            self.api.lot_status(self.gateway, key, "token")
+        with self.assertRaises(Denied):
+            self.api.save_lot_draft(self.gateway, DRAFT, "token")
         self.assertNotIn("insert", [event[0] for event in self.events])
         self.assertNotIn("allocate", [event[0] for event in self.events])
 

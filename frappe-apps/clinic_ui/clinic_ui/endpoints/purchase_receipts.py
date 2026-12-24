@@ -5,6 +5,7 @@ import hmac
 import json
 import math
 import re
+from collections.abc import Mapping
 from datetime import date
 from decimal import Decimal
 
@@ -176,6 +177,34 @@ def _has_doc_override(frappe, doctype, *extra_hooks):
     return False
 
 
+def _unrestricted_receipt_user_permissions(frappe, user):
+    rules = frappe.permissions.get_user_permissions(user)
+    if not isinstance(rules, Mapping) or any(
+        not _text(doctype) or not isinstance(entries, list) for doctype, entries in rules.items()
+    ):
+        return False
+    if not any(rules.values()):
+        return True
+    if set(rules) != {"Bank Account"}:
+        return False
+    bank_rules = rules["Bank Account"]
+    if not all(
+        isinstance(rule, Mapping) and _text(rule.get("doc"))
+        and rule.get("applicable_for") == "Bank Account"
+        for rule in bank_rules
+    ):
+        return False
+    # Native User Permissions apply to parent and child links. Accept only an
+    # explicit Bank Account selector rule proven neutral across this workflow.
+    for doctype in (
+        RECEIPT, LINE, "Batch", "Item", BUNDLE, ENTRY, "Company", "Supplier", "Warehouse",
+    ):
+        allowed = frappe.permissions.get_allowed_docs_for_doctype(bank_rules, doctype)
+        if not isinstance(allowed, list) or allowed:
+            return False
+    return True
+
+
 def _delivery_scope(frappe, *, strict=False):
     """Only unrestricted receipt readers can learn a delivery-key collision.
 
@@ -188,7 +217,7 @@ def _delivery_scope(frappe, *, strict=False):
         user = frappe.session.user
         role = frappe.permissions.get_role_permissions(meta, user=user, is_owner=False)
         if (not role.get("read") or "read" in role.get("if_owner", {})
-                or any(frappe.permissions.get_user_permissions(user).values())):
+                or not _unrestricted_receipt_user_permissions(frappe, user)):
             return False
         if (set(DELIVERY_KEY).intersection(_masked_fields(meta))
                 or any((df := meta.get_field(field)) is None or df.permlevel
@@ -649,7 +678,7 @@ def _batch_selector_complete_scope(frappe):
         )
         return bool((roles.get("select") or roles.get("read"))
                     and not {"select", "read"}.intersection(roles.get("if_owner", {}))
-                    and not any(frappe.permissions.get_user_permissions(user).values())
+                    and _unrestricted_receipt_user_permissions(frappe, user)
                     and not _has_doc_override(frappe, "Batch", "standard_queries"))
     except Exception:
         return False
