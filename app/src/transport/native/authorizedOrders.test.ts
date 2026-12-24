@@ -269,6 +269,84 @@ it("reviews preparation with one scoped POST containing only request and version
     }));
 });
 
+const lotPreview = {
+  batch_no: "LOT-A", expiry_date: "2028-02-29", available_qty: 4.25, outstanding_qty: 5, pickable_qty: 0,
+};
+
+it("preserves unavailable, empty and populated lot evidence without a lot count limit", async () => {
+  const tracked = {
+    ...preparation,
+    balances: [
+      { ...balance, lots: null },
+      { ...balance, warehouse: "WH-B", lots: [] },
+      { ...balance, warehouse: "WH-C", lots: Array.from({ length: 25 }, (_, i) => ({
+        ...lotPreview, batch_no: `LOT-${i}`,
+      })) },
+      { ...balance, warehouse: "WH-D", lots: [
+        { ...lotPreview, batch_no: "LOT-0", expiry_date: null, available_qty: 0 },
+      ] },
+    ],
+  };
+  vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ message: tracked }));
+  await expect(reviewPreparation(detail, signal())).resolves.toEqual({ state: "ready", preparation: tracked });
+});
+
+it.each([
+  ["non-array lots", {}],
+  ["null entry", [null]],
+  ["duplicate lots", [lotPreview, lotPreview]],
+  ["private field", [{ ...lotPreview, patient: "PRIVATE" }]],
+  ["inexact batch", [{ ...lotPreview, batch_no: "LOT-A " }]],
+  ["missing expiry", [{ ...lotPreview, expiry_date: undefined }]],
+  ["impossible date", [{ ...lotPreview, expiry_date: "2027-02-29" }]],
+  ["compact date", [{ ...lotPreview, expiry_date: "20280229" }]],
+  ["datetime", [{ ...lotPreview, expiry_date: "2028-02-29T00:00:00" }]],
+  ["year zero", [{ ...lotPreview, expiry_date: "0000-01-01" }]],
+  ["boolean quantity", [{ ...lotPreview, available_qty: false }]],
+  ["negative quantity", [{ ...lotPreview, outstanding_qty: -1 }]],
+  ["string quantity", [{ ...lotPreview, pickable_qty: "0" }]],
+  ["pickable above available", [{ ...lotPreview, available_qty: 0.5, pickable_qty: 1 }]],
+  ["pickable above actual", [{ ...lotPreview, pickable_qty: 4 }]],
+])("rejects malformed lot evidence: %s", async (_label, lots) => {
+  const message = { ...preparation, balances: [{ ...balance, lots }] };
+  vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ message }));
+  await expect(reviewPreparation(detail, signal())).resolves.toEqual({ state: "unavailable" });
+});
+
+it("rejects lot quantities that overflow a finite number", async () => {
+  const message = { ...preparation, balances: [{ ...balance, lots: [lotPreview] }] };
+  const body = JSON.stringify({ message }).replace('"available_qty":4.25', '"available_qty":1e309');
+  vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(body));
+  await expect(reviewPreparation(detail, signal())).resolves.toEqual({ state: "unavailable" });
+});
+
+it.each([
+  [2, 4, 1, false],
+  [2, 2, Number.MIN_VALUE, false],
+  [2, 4, Number.MIN_VALUE, false],
+  [4, 3, 2, false],
+  [0.3, 0.2, 0.10000000000000002, false],
+  [1, Number.MIN_VALUE, 1, false],
+  [2, 4, 0, true],
+  [2, 2, 0, true],
+  [4, 3, 1, true],
+  [0.3, 0.2, 0.1, true],
+  [3e-10, 2e-10, 1e-10, true],
+])("caps lot pickable at decimal remainder (%s, %s, %s, %s)", async (available, outstanding, pickable, allowed) => {
+  const lot = { ...lotPreview, available_qty: available, outstanding_qty: outstanding, pickable_qty: pickable };
+  const message = { ...preparation, balances: [{ ...balance, actual_qty: 5, lots: [lot] }] };
+  vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ message }));
+  await expect(reviewPreparation(detail, signal())).resolves.toEqual(
+    allowed ? { state: "ready", preparation: message } : { state: "unavailable" },
+  );
+});
+
+it("rejects mixed tracked and untracked warehouse balances", async () => {
+  const message = { ...preparation, balances: [balance, { ...balance, warehouse: "WH-B", lots: null }] };
+  vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ message }));
+  await expect(reviewPreparation(detail, signal())).resolves.toEqual({ state: "unavailable" });
+});
+
 it.each([
   ["patient field", { patient: "PRIVATE" }],
   ["unknown state", { state: "picked" }],

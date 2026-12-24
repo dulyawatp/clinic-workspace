@@ -33,12 +33,46 @@ const detailResponse = z.object({
     visit_group: opaqueToken.optional(),
   }),
 });
+const lotQuantity = z.number().finite().nonnegative();
+const preparationLot = z.strictObject({
+  batch_no: exactText,
+  expiry_date: z.iso.date().refine((value) => value.length === 10 && !value.startsWith("0000")).nullable(),
+  available_qty: lotQuantity, outstanding_qty: lotQuantity, pickable_qty: lotQuantity,
+});
+
+function decimalParts(quantity: number) {
+  const [mantissa = "", exponent = "0"] = quantity.toString().split("e");
+  const places = mantissa.split(".")[1]?.length ?? 0;
+  return { digits: BigInt(mantissa.replace(".", "")), exponent: Number(exponent) - places };
+}
+
+function withinLotRemainder(available: number, outstanding: number, pickable: number) {
+  if (pickable === 0) return true;
+  // Compare on a common decimal scale without binary subtraction or a tolerance.
+  const a = decimalParts(available);
+  const o = decimalParts(outstanding);
+  const p = decimalParts(pickable);
+  const exponent = Math.min(a.exponent, o.exponent, p.exponent);
+  const scaled = (part: ReturnType<typeof decimalParts>) => part.digits * 10n ** BigInt(part.exponent - exponent);
+  return scaled(p) + scaled(o) <= scaled(a);
+}
+
+const preparationBalance = z.strictObject({
+  warehouse: exactText, actual_qty: z.number().finite().positive(),
+  lots: z.array(preparationLot).nullable().optional(),
+}).refine(({ lots, actual_qty }) => !lots || (
+  new Set(lots.map(({ batch_no }) => batch_no)).size === lots.length &&
+  lots.every(({ pickable_qty, available_qty, outstanding_qty }) =>
+    pickable_qty <= Math.min(available_qty, actual_qty) &&
+    withinLotRemainder(available_qty, outstanding_qty, pickable_qty))
+));
 const preparationResponse = z.object({
   message: z.strictObject({
     ...stockIdentity,
     state: z.enum(["unpicked", "draft", "submitted", "manual_review"]),
-    balances: z.array(z.strictObject({ warehouse: exactText, actual_qty: z.number().finite().positive() }))
-      .max(20).refine((rows) => new Set(rows.map(({ warehouse }) => warehouse)).size === rows.length),
+    balances: z.array(preparationBalance).max(20).refine((rows) =>
+      new Set(rows.map(({ warehouse }) => warehouse)).size === rows.length &&
+      rows.every(({ lots }) => (lots !== undefined) === (rows[0]?.lots !== undefined))),
   }).refine(({ state, balances }) => state === "unpicked" || balances.length === 0),
 });
 type PreparationReview = z.infer<typeof preparationResponse>["message"];

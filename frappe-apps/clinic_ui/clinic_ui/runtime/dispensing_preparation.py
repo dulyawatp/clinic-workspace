@@ -2,7 +2,7 @@
 
 from math import isfinite
 
-from clinic_ui.runtime import dispensing_orders
+from clinic_ui.runtime import dispensing_lots, dispensing_orders
 from clinic_ui.runtime.cashier_estimate_sources import _exists
 from clinic_ui.runtime.medication_billing_evidence import _fields_readable
 from clinic_ui.runtime.production_linked import _identity
@@ -218,10 +218,10 @@ def _stock_balances(gateway, order, actor):
 def review_preparation(gateway, request_name, version):
     """Reauthorize detail; ambiguity or missing native evidence discloses no stock."""
     detail = dispensing_orders.review_order(gateway, request_name, version)
-    return preparation_for_order(gateway, detail)
+    return preparation_for_order(gateway, detail, discover_lots=True)
 
 
-def preparation_for_order(gateway, detail):
+def preparation_for_order(gateway, detail, *, discover_lots=False):
     order = {field: detail[field] for field in _DETAIL_FIELDS}
     try:
         frappe = gateway.frappe
@@ -236,14 +236,28 @@ def preparation_for_order(gateway, detail):
         item = _read_doc(frappe, "Item", order["item_code"], actor)
         if (
             item is None or item.stock_uom != order["stock_uom"] or not _flag(item.is_stock_item, 1)
-            or not _flag(item.has_batch_no, 0) or not _flag(item.has_serial_no, 0)
-            or not _flag(item.disabled, 0)
+            or not _flag(item.has_serial_no, 0) or not _flag(item.disabled, 0)
         ):
+            raise ValueError()
+        tracked = discover_lots and _flag(item.has_batch_no, 1)
+        if not tracked and not _flag(item.has_batch_no, 0):
             raise ValueError()
 
         pick = _existing_pick(gateway, order, actor, required=False)
         if pick is not None:
+            if tracked:
+                raise ValueError()
             return {**order, "state": "draft" if pick.docstatus == 0 else "submitted", "balances": []}
-        return {**order, "state": "unpicked", "balances": _stock_balances(gateway, order, actor)}
+        balances = _stock_balances(gateway, order, actor)
+        if tracked:
+            for balance in balances:
+                try:
+                    lots = dispensing_lots.available_lots(
+                        gateway, {**order, "warehouse": balance["warehouse"]}, balance["actual_qty"],
+                    )
+                except Exception:
+                    lots = None
+                balance["lots"] = lots if isinstance(lots, list) else None
+        return {**order, "state": "unpicked", "balances": balances}
     except Exception:
         return {**order, "state": "manual_review", "balances": []}

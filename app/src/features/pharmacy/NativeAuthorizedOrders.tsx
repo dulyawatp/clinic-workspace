@@ -10,6 +10,7 @@ import { captureClinicRequestContext } from "../../transport/native/frappe";
 import { StatePanel } from "../../ui/StatePanel";
 import { authorizedOrderBatchCopy } from "./authorized-order-batch-copy";
 import { NativeAuthorizedOrderBatch } from "./NativeAuthorizedOrderBatch";
+import { type LotBalance, PickLotPreview, trackedLotBalances } from "./PickLotPreview";
 
 type Loading = { state: "loading" };
 type PageView = { offset: number } & (Loading | Awaited<ReturnType<typeof readAuthorizedOrders>>);
@@ -279,7 +280,9 @@ export function NativeAuthorizedOrders({ target, clearTarget }: {
     setPreparation(isCurrent() && !isTabHidden() ? result : null);
   }
   const prep = preparation?.state === "ready" ? preparation.preparation : null;
-  const eligible = prep?.state === "unpicked" ? prep.balances.filter(({ actual_qty }) => actual_qty >= prep.quantity) : [];
+  const lotBalances = prep?.state === "unpicked" ? trackedLotBalances(prep.balances) : [];
+  const eligible = prep?.state === "unpicked" && lotBalances.length === 0
+    ? prep.balances.filter(({ actual_qty }) => actual_qty >= prep.quantity) : [];
   const pickBusy = pick?.state === "loading" || recovery?.state === "loading" || recovery?.state === "sending";
   const prepBusy = preparation?.state === "loading";
   const recoveryAction = prep?.state === "draft" ? "delete" : prep?.state === "submitted" ? "cancel" : null;
@@ -518,8 +521,8 @@ export function NativeAuthorizedOrders({ target, clearTarget }: {
                     recovery?.state === "unknown" ? `${pickCopy}.recheck` : "authorizedOrders.preparation.check")}
                 </Button>
               </div>
-              {preparation && <PreparationResult result={preparation} />}
-              {prep?.state === "unpicked" && (!attemptKey
+              {preparation && <PreparationResult result={preparation} lotBalances={lotBalances} />}
+              {prep?.state === "unpicked" && lotBalances.length === 0 && (!attemptKey
                 ? <p role="status">{t(`${pickCopy}.guardUnavailable`)}</p>
                 : hasAttempt
                 ? <p role="status">{t(`${pickCopy}.noRepeat`)}</p>
@@ -632,7 +635,7 @@ function PickFacts({ proposal }: { proposal: PickProposal }) {
     </dl>
   </>;
 }
-function PreparationResult({ result }: { result: PreparationView }) {
+function PreparationResult({ result, lotBalances }: { result: PreparationView; lotBalances: LotBalance[] }) {
   const { t } = useTranslation();
   if (result.state === "loading") {
     return <p className="pc-note" role="status">{t("authorizedOrders.preparation.loading")}</p>;
@@ -647,7 +650,8 @@ function PreparationResult({ result }: { result: PreparationView }) {
       <strong>{t(`authorizedOrders.preparation.${state}`)}</strong>
       {state === "unpicked" && balances.length === 0 && <> {t("authorizedOrders.preparation.empty")}</>}
     </p>
-    {state === "unpicked" && <>
+    {state === "unpicked" && (lotBalances.length > 0 ?
+      <PickLotPreview balances={lotBalances} quantity={result.preparation.quantity} stockUom={stock_uom} /> : <>
       {balances.length > 0 && <>
         <p><strong>{t("authorizedOrders.preparation.actualStock")}</strong></p>
         <dl className="authorized-orders-detail__facts">
@@ -657,7 +661,7 @@ function PreparationResult({ result }: { result: PreparationView }) {
         </dl>
       </>}
       <p className="pc-note">{t("authorizedOrders.preparation.notReserved")}</p>
-    </>}
+    </>)}
   </>;
 }
 

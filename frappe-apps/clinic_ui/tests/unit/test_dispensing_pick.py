@@ -223,6 +223,28 @@ def group(picking, action):
     ), action) for name in ("MR-C", "MR-B")]}
 
 
+@pytest.mark.parametrize("grouped", [False, True])
+def test_batch_discovery_cannot_enable_warehouse_only_pick(picking, monkeypatch, grouped):
+    from clinic_ui.runtime import dispensing_lots
+
+    def unexpected(*args):
+        pytest.fail("write proposals must not opt into lot discovery")
+
+    monkeypatch.setattr(dispensing_lots, "available_lots", unexpected, raising=False)
+    if grouped:
+        picking.build("MR-C", released=True)
+        picking.bin.actual_qty = 8
+        expected = group(picking, "create")
+    else:
+        expected = confirmation(review(picking), "create")
+    picking.item.has_batch_no = 1
+    with pytest.raises(LinkedEncounterError, match="pick review unavailable"):
+        review(picking)
+    with pytest.raises(LinkedEncounterError, match="pick confirmation unavailable"):
+        confirm(picking, expected)
+    assert not picking.locks and not picking.writes
+
+
 def test_group_preparation_separate_native_picks_for_same_sku(picking):
     picking.build("MR-C", released=True)
     picking.bin.actual_qty = 8

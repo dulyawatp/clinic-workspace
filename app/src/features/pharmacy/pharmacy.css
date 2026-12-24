@@ -97,6 +97,33 @@
   padding-block-start: var(--pc-sp-3);
   border-block-start: 1px solid var(--pc-border);
 }
+.pick-lot-preview {
+  display: grid;
+  gap: var(--pc-sp-2);
+  min-inline-size: 0;
+}
+.pick-lot-preview h4 {
+  margin: 0;
+}
+.pick-lot-preview__list {
+  display: grid;
+  gap: var(--pc-sp-2);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.pick-lot-preview__list > li {
+  display: grid;
+  gap: var(--pc-sp-1);
+  padding-block-start: var(--pc-sp-2);
+  border-block-start: 1px solid var(--pc-border);
+}
+.pick-lot-preview__facts {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 7rem), 1fr));
+  gap: var(--pc-sp-1) var(--pc-sp-2);
+  font-size: var(--pc-fs-small);
+}
 .paid-handover__action {
   display: flex;
   flex-wrap: wrap;
@@ -192,6 +219,9 @@
   }
   .shared-prescriptions-table th[scope="row"]::before {
     font-weight: 400;
+  }
+  .pharmacy-table .pick-lot-preview {
+    grid-column: 1 / -1;
   }
   .pharmacy-tag {
     justify-self: start;

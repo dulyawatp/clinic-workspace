@@ -3,6 +3,8 @@
 import hmac
 import math
 import re
+from datetime import date
+from fractions import Fraction
 
 from clinic_ui.endpoints import common
 from clinic_ui.runtime import dispensing, dispensing_history, dispensing_status, production_linked
@@ -17,6 +19,8 @@ _ORDERS_PAGE_SIZE = 20
 _PREPARATION_IDS = ("request", "version", "company", "item_code", "stock_uom")
 _PREPARATION_FIELDS = set(_PREPARATION_IDS) | {"quantity", "state", "balances"}
 _PREPARATION_BALANCE_LIMIT = 20
+_LOT_QUANTITIES = ("available_qty", "outstanding_qty", "pickable_qty")
+_LOT_FIELDS = set(_LOT_QUANTITIES) | {"batch_no", "expiry_date"}
 _PICK_REVIEW_FIELDS = {"request", "version", "warehouse"}
 _PICK_CONFIRM_FIELDS = _PICK_REVIEW_FIELDS | {"action", "review_token"}
 _PICK_REVIEW_IDS = _PREPARATION_IDS + ("warehouse",)
@@ -400,6 +404,35 @@ def review_order(gateway, body, csrf):
     gateway.deny()
 
 
+def _lot_projection(lots, actual_qty):
+    if lots is None:
+        return None
+    if not isinstance(lots, list):
+        raise ValueError()
+    seen, projected = set(), []
+    for lot in lots:
+        if not isinstance(lot, dict) or lot.keys() != _LOT_FIELDS:
+            raise ValueError()
+        batch_no, expiry = lot["batch_no"], lot["expiry_date"]
+        quantities = {key: lot[key] for key in _LOT_QUANTITIES}
+        if (
+            not production_linked._identity(batch_no) or batch_no in seen
+            or (expiry is not None and (type(expiry) is not str or date.fromisoformat(expiry).isoformat() != expiry))
+            or any(type(qty) not in (int, float) or not math.isfinite(qty) or qty < 0 for qty in quantities.values())
+            or lot["pickable_qty"] > min(lot["available_qty"], actual_qty)
+        ):
+            raise ValueError()
+        # Compare exact decimal quantities, avoiding binary subtraction and a tolerance.
+        if lot["pickable_qty"] and (
+            Fraction(str(lot["pickable_qty"])) + Fraction(str(lot["outstanding_qty"]))
+            > Fraction(str(lot["available_qty"]))
+        ):
+            raise ValueError()
+        seen.add(batch_no)
+        projected.append({"batch_no": batch_no, "expiry_date": expiry, **quantities})
+    return projected
+
+
 def _preparation_projection(review, requested):
     if not isinstance(review, dict) or review.keys() != _PREPARATION_FIELDS:
         raise ValueError()
@@ -417,16 +450,23 @@ def _preparation_projection(review, requested):
     warehouses = set()
     projected_balances = []
     for balance in balances:
-        if not isinstance(balance, dict) or balance.keys() != {"warehouse", "actual_qty"}:
+        if not isinstance(balance, dict) or balance.keys() not in (
+            {"warehouse", "actual_qty"}, {"warehouse", "actual_qty", "lots"},
+        ):
             raise ValueError()
         warehouse, actual_qty = balance["warehouse"], balance["actual_qty"]
+        has_lots = "lots" in balance
         if (
             not production_linked._identity(warehouse) or warehouse in warehouses
             or type(actual_qty) not in (int, float) or not math.isfinite(actual_qty) or actual_qty <= 0
+            or (projected_balances and has_lots != ("lots" in projected_balances[0]))
         ):
             raise ValueError()
         warehouses.add(warehouse)
-        projected_balances.append({"warehouse": warehouse, "actual_qty": actual_qty})
+        projected_balance = {"warehouse": warehouse, "actual_qty": actual_qty}
+        if has_lots:
+            projected_balance["lots"] = _lot_projection(balance["lots"], actual_qty)
+        projected_balances.append(projected_balance)
     return {**projected, "quantity": quantity, "state": state, "balances": projected_balances}
 
 

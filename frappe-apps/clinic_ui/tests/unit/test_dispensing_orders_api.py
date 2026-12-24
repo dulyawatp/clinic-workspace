@@ -23,6 +23,10 @@ PREPARATION = {
     **IDENTITY, "company": "COMP-A", "item_code": "ITEM-A", "quantity": 2, "stock_uom": "Pack",
     "state": "unpicked", "balances": [{"warehouse": "WH-A", "actual_qty": 1.5}],
 }
+LOT_PREVIEW = {
+    "batch_no": "LOT-A", "expiry_date": "2028-02-29",
+    "available_qty": 2.25, "outstanding_qty": 4, "pickable_qty": 0,
+}
 PICK_REVIEW = {**IDENTITY, "warehouse": "WH-A"}
 PICK_CONFIRM = {**PICK_REVIEW, "action": "create", "review_token": "a" * 64}
 PICK = {
@@ -208,6 +212,16 @@ def test_group_discriminator_is_scoped_to_encounter_and_session(rpc):
     ("unpicked", [{"warehouse": "WH-A", "actual_qty": 1.5}, {"warehouse": "WH-B", "actual_qty": 2}]),
     ("unpicked", [{"warehouse": f"WH-{i}", "actual_qty": 1} for i in range(20)]),
     ("unpicked", []), ("draft", []), ("submitted", []), ("manual_review", []),
+    ("unpicked", [
+        {"warehouse": "WH-A", "actual_qty": 1.5, "lots": None},
+        {"warehouse": "WH-B", "actual_qty": 1.5, "lots": []},
+        {"warehouse": "WH-C", "actual_qty": 1.5, "lots": [
+            {**LOT_PREVIEW, "batch_no": f"LOT-{i}"} for i in range(25)
+        ]},
+        {"warehouse": "WH-D", "actual_qty": 2, "lots": [
+            {**LOT_PREVIEW, "batch_no": "LOT-0", "expiry_date": None, "available_qty": 0},
+        ]},
+    ]),
 ])
 def test_preparation_returns_exact_review_without_private_native_messages(rpc, state, balances):
     rpc.preparation.update(state=state, balances=balances)
@@ -217,6 +231,64 @@ def test_preparation_returns_exact_review_without_private_native_messages(rpc, s
         "company": "COMP-A", "item_code": "ITEM-A", "quantity": 2, "stock_uom": "Pack",
         "state": state, "balances": balances,
     }
+    assert rpc.calls == [("preparation", "MR-A", ORDER["version"])]
+    assert_clean(rpc)
+
+
+@pytest.mark.parametrize("lots", [
+    {}, True, [None], [LOT_PREVIEW, LOT_PREVIEW],
+    [{**LOT_PREVIEW, "patient": PRIVATE}], [{**LOT_PREVIEW, "batch_no": " LOT-A"}],
+    [{key: value for key, value in LOT_PREVIEW.items() if key != "expiry_date"}],
+    [{**LOT_PREVIEW, "expiry_date": "2027-02-29"}], [{**LOT_PREVIEW, "expiry_date": "20280229"}],
+    [{**LOT_PREVIEW, "expiry_date": "2028-02-29T00:00:00"}],
+    [{**LOT_PREVIEW, "expiry_date": "0000-01-01"}],
+    [{**LOT_PREVIEW, "available_qty": True}], [{**LOT_PREVIEW, "outstanding_qty": float("inf")}],
+    [{**LOT_PREVIEW, "outstanding_qty": -1}], [{**LOT_PREVIEW, "pickable_qty": float("nan")}],
+    [{**LOT_PREVIEW, "pickable_qty": "1"}],
+    [{**LOT_PREVIEW, "available_qty": 0.5, "pickable_qty": 1}],
+    [{**LOT_PREVIEW, "pickable_qty": 2}],
+])
+def test_preparation_rejects_malformed_lots(rpc, lots):
+    rpc.preparation["balances"] = [{"warehouse": "WH-A", "actual_qty": 1.5, "lots": lots}]
+    with pytest.raises(PermissionError, match="^Not permitted$") as denied:
+        rpc.invoke("review_preparation")
+    assert denied.value.__context__ is None
+    assert rpc.calls == [("preparation", "MR-A", ORDER["version"])]
+    assert_clean(rpc)
+
+
+@pytest.mark.parametrize(("available", "outstanding", "pickable", "allowed"), [
+    (2, 4, 1, False),
+    (2, 2, 5e-324, False),
+    (2, 4, 5e-324, False),
+    (4, 3, 2, False),
+    (0.3, 0.2, 0.10000000000000002, False),
+    (1, 5e-324, 1, False),
+    (2, 4, 0, True),
+    (2, 2, 0, True),
+    (4, 3, 1, True),
+    (0.3, 0.2, 0.1, True),
+    (3e-10, 2e-10, 1e-10, True),
+])
+def test_preparation_caps_pickable_at_decimal_remainder(rpc, available, outstanding, pickable, allowed):
+    rpc.preparation["balances"] = [{"warehouse": "WH-A", "actual_qty": 5, "lots": [{
+        **LOT_PREVIEW, "available_qty": available, "outstanding_qty": outstanding, "pickable_qty": pickable,
+    }]}]
+    if allowed:
+        assert rpc.invoke("review_preparation") == rpc.preparation
+    else:
+        with pytest.raises(PermissionError, match="^Not permitted$"):
+            rpc.invoke("review_preparation")
+    assert_clean(rpc)
+
+
+def test_preparation_rejects_mixed_tracked_and_untracked_balances(rpc):
+    rpc.preparation["balances"] = [
+        {"warehouse": "WH-A", "actual_qty": 1.5, "lots": None},
+        {"warehouse": "WH-B", "actual_qty": 1.5},
+    ]
+    with pytest.raises(PermissionError, match="^Not permitted$"):
+        rpc.invoke("review_preparation")
     assert rpc.calls == [("preparation", "MR-A", ORDER["version"])]
     assert_clean(rpc)
 

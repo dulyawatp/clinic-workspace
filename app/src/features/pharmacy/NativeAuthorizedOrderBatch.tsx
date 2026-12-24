@@ -5,12 +5,14 @@ import {
   type AuthorizedOrderRow, type PickAction, type PickProposal,
 } from "../../transport/native/authorizedOrders";
 import { authorizedOrderBatchCopy } from "./authorized-order-batch-copy";
+import { type LotBalance, PickLotPreview, trackedLotBalances } from "./PickLotPreview";
 import "./authorized-order-batch.css";
 
 type Order = Extract<Awaited<ReturnType<typeof reviewAuthorizedOrder>>, { state: "ready" }>["order"];
 type PendingReason = "pending" | "different" | "differentVisit" | "shortage" | "manual" | "submitted" | "blocked";
 type ReviewRow = { row: AuthorizedOrderRow } & (
   { reason: PendingReason } |
+  { reason: "lotPreview"; lotBalances: LotBalance[]; quantity: number; stockUom: string } |
   { order: Order; attemptKey: string; warehouses: string[]; proposal: PickProposal | null }
 );
 type Notice = "sending" | "acknowledged" | "unknown";
@@ -107,6 +109,11 @@ export function NativeAuthorizedOrderBatch({ candidates, language, isCurrent, si
       const { preparation } = result;
       if (preparation.state === "manual_review" || preparation.state === "submitted") {
         next.push({ row, reason: preparation.state === "submitted" ? "submitted" : "manual" });
+        continue;
+      }
+      const lotBalances = trackedLotBalances(preparation.balances);
+      if (lotBalances.length > 0) {
+        next.push({ row, reason: "lotPreview", lotBalances, quantity: preparation.quantity, stockUom: preparation.stock_uom });
         continue;
       }
       const attemptKey = await signAttempt(row.request);
@@ -259,11 +266,12 @@ export function NativeAuthorizedOrderBatch({ candidates, language, isCurrent, si
                     <p className="pc-note">{copy.itemCode}: <bdi>{row.item_code}</bdi></p>
                     <p className="pc-note">{copy.company}: <bdi>{row.company}</bdi></p>
                     {"order" in entry && <p className="pc-note"><bdi>{entry.order.quantity} {entry.order.stock_uom}</bdi></p>}
+                    {"lotBalances" in entry && <p className="pc-note"><bdi>{entry.quantity} {entry.stockUom}</bdi></p>}
                   </div>
                 </th>
                 <td role="cell" data-label={copy.status}>
                   <div>
-                    {"reason" in entry ? copy[entry.reason] : notice ? copy.recheckRow : isChecking ?
+                    {"lotBalances" in entry && notice ? copy.recheckRow : "reason" in entry ? copy[entry.reason] : notice ? copy.recheckRow : isChecking ?
                       <span role="status">{copy.checkingWarehouse}</span> : proposal?.state === "draft" ?
                         (blocked(attempted.get(entry.attemptKey), "submit") ? copy.blocked : copy.draft) :
                         action === "submit" ? copy.needsDraft : proposal ? copy.ready : copy.chooseWarehouse}
@@ -271,7 +279,9 @@ export function NativeAuthorizedOrderBatch({ candidates, language, isCurrent, si
                   </div>
                 </td>
                 <td role="cell" data-label={copy.warehouse}>
-                  {"order" in entry && !notice && action === "create" && entry.warehouses.length > 0 ? (
+                  {"lotBalances" in entry && !notice ?
+                    <PickLotPreview balances={entry.lotBalances} quantity={entry.quantity} stockUom={entry.stockUom} /> :
+                  "order" in entry && !notice && action === "create" && entry.warehouses.length > 0 ? (
                     <div className="pc-field">
                       <select aria-label={copy.warehouseFor(request)} disabled={busy}
                         value={isChecking ? checking.warehouse : proposal?.warehouse ?? ""}

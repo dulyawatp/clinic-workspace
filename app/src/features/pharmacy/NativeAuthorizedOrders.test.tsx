@@ -34,6 +34,11 @@ const page = (items: unknown[], has_more = false, manual_review = false) =>
 const loadName = "Load authorized orders";
 const reviewName = "Review order MR-A";
 const checkName = "Check preparation";
+const lotPreview = [{
+  batch_no: "LOT-ALPHA", expiry_date: "2027-01-13", available_qty: 20, outstanding_qty: 11, pickable_qty: 9,
+}, {
+  batch_no: "LOT-BETA", expiry_date: null, available_qty: 15, outstanding_qty: 0, pickable_qty: 15,
+}];
 const recoveryReview = "Review Pick List recovery";
 const recoveryCheck = "I checked this exact Pick List and want to continue.";
 
@@ -252,6 +257,103 @@ async function openGrouped(names: string[]) {
   const panel = within(await queue.findByRole("region", { name: "Group preparation" }));
   return { user, panel };
 }
+
+it("previews tracked lots by warehouse without making the order pickable", async () => {
+  const picks = vi.fn();
+  server.use(
+    http.post(listEndpoint, () => page([row])),
+    http.post(detailEndpoint, () => HttpResponse.json({ message: detail })),
+    http.post(preparationEndpoint, () => HttpResponse.json({ message: {
+      ...preparation,
+      balances: [
+        { warehouse: "Tracked warehouse", actual_qty: 90, lots: lotPreview },
+        { warehouse: "Second warehouse", actual_qty: 91, lots: null },
+      ],
+    } })),
+    http.post(pickEndpoint, () => { picks(); return HttpResponse.error(); }),
+  );
+  const { user, check } = await openOrderReview();
+  await user.click(check);
+  const preview = within(await screen.findByRole("region", { name: "Lot availability preview" }));
+  for (const text of [
+    "Tracked warehouse", "Second warehouse", "LOT-ALPHA", "LOT-BETA", "2027-01-13", "No expiry date",
+    "20 DEMO-STOCK-UOM", "11 DEMO-STOCK-UOM", "9 DEMO-STOCK-UOM", "3 DEMO-STOCK-UOM",
+  ]) expect(preview.getByText(text)).toBeVisible();
+  for (const label of ["Available after reservations", "In open picks", "Pickable", "Shortage"]) {
+    expect(preview.getAllByText(label)).toHaveLength(lotPreview.length);
+  }
+  expect(preview.getAllByText("Physical warehouse stock")).toHaveLength(2);
+  expect(preview.getAllByText("90 DEMO-STOCK-UOM")).toHaveLength(1);
+  expect(preview.getAllByText("91 DEMO-STOCK-UOM")).toHaveLength(1);
+  expect(screen.queryByRole("combobox", { name: "Picking warehouse" })).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: /review draft proposal|save pick list draft/i })).not.toBeInTheDocument();
+  expect(picks).not.toHaveBeenCalled();
+});
+
+it.each([
+  [null, "Lot availability could not be verified."],
+  [[], "No eligible lots are visible in this warehouse."],
+] as const)("keeps a tracked order read-only when lots is %j", async (lots, message) => {
+  server.use(
+    http.post(listEndpoint, () => page([row])),
+    http.post(detailEndpoint, () => HttpResponse.json({ message: detail })),
+    http.post(preparationEndpoint, () => HttpResponse.json({ message: {
+      ...preparation, balances: [{ warehouse: "Tracked warehouse", actual_qty: 90, lots }],
+    } })),
+  );
+  const { user, check } = await openOrderReview();
+  await user.click(check);
+  expect(await screen.findByText(message)).toBeVisible();
+  expect(screen.queryByText("No visible warehouse has enough stock for the full prescribed quantity.")).not.toBeInTheDocument();
+  expect(screen.queryByRole("combobox", { name: "Picking warehouse" })).not.toBeInTheDocument();
+});
+
+it("groups tracked lot previews without including tracked orders alongside an ordinary draft", async () => {
+  const { writes } = groupedOrders();
+  const pickReads: string[] = [];
+  server.use(
+    http.post(preparationEndpoint, async ({ request }) => {
+      const { request: name } = await request.json() as { request: string };
+      const lots = name === "MR-A" ? lotPreview : name === "MR-B" ? null : name === "MR-C" ? [] : undefined;
+      return HttpResponse.json({ message: {
+        ...preparation, request: name, balances: [{ warehouse: "Front shelf", actual_qty: 90, lots }],
+      } });
+    }),
+    http.post(pickEndpoint, async ({ request }) => {
+      const { request: name } = await request.json() as { request: string };
+      pickReads.push(name);
+      const { balances: _, ...identity } = preparation;
+      return HttpResponse.json({ message: {
+        ...identity, request: name, warehouse: "Front shelf",
+        pick: null, pick_version: null, review_token: "a".repeat(64),
+      } });
+    }),
+  );
+  open();
+  const { user, panel } = await openGrouped(["MR-A", "MR-B", "MR-C", "MR-E"]);
+  expect(await panel.findByText("LOT-ALPHA")).toBeVisible();
+  expect(panel.getByText("3 DEMO-STOCK-UOM")).toBeVisible();
+  expect(panel.getByText("Lot availability could not be verified.")).toBeVisible();
+  expect(panel.getByText("No eligible lots are visible in this warehouse.")).toBeVisible();
+  for (const name of ["MR-A", "MR-B", "MR-C"]) {
+    const tracked = within(panel.getByRole("row", { name: new RegExp(`${name} Demo medication`) }));
+    expect(tracked.getAllByText("Physical warehouse stock")).toHaveLength(1);
+    expect(tracked.getAllByText("90 DEMO-STOCK-UOM")).toHaveLength(1);
+    expect(panel.queryByRole("combobox", { name: `Warehouse for ${name}` })).not.toBeInTheDocument();
+    expect(panel.queryByRole("checkbox", { name: `Include order ${name}` })).not.toBeInTheDocument();
+  }
+  await user.selectOptions(panel.getByRole("combobox", { name: "Warehouse for MR-E" }), "Front shelf");
+  await panel.findByRole("checkbox", { name: "Include order MR-E" });
+  await user.click(panel.getByRole("button", { name: "Select all ready" }));
+  expect(panel.getByText("1 selected for this action")).toBeVisible();
+  await user.click(panel.getByRole("checkbox", { name: groupUnits }));
+  await user.click(panel.getByRole("button", { name: "Create draft" }));
+  await panel.findByText(groupAcknowledged);
+  expect(pickReads).toEqual(["MR-E"]);
+  expect(writes).toEqual([{
+    request: "MR-E", version: row.version, warehouse: "Front shelf", action: "create", review_token: "a".repeat(64),
+  }]);
+});
 
 it("creates drafts in one POST for a reviewed subset, leaving other patients and shortages pending", async () => {
   const { rows, reviewRequests, writes } = groupedOrders();

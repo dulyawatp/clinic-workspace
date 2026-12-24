@@ -4,7 +4,7 @@ from types import SimpleNamespace
 import pytest
 
 from clinic_ui.endpoints.linked_encounter import LinkedEncounterError
-from clinic_ui.runtime import dispensing_orders
+from clinic_ui.runtime import dispensing_lots, dispensing_orders
 from clinic_ui.runtime.dispensing_preparation import review_preparation
 from clinic_ui.runtime.frappe_gateway import Gateway
 
@@ -239,6 +239,52 @@ def test_unpicked_can_have_no_visible_balance(preparation):
     assert result["balances"] == []
 
 
+def test_batch_preview_projects_only_authorized_warehouse_lots(preparation, monkeypatch):
+    preparation.item.has_batch_no = 1
+    for warehouse, qty in (("W-A", 5), ("W-B", 6), ("W-C", 7), ("W-HIDDEN", 20)):
+        preparation.warehouse(warehouse)
+        preparation.bin_row(f"BIN-{warehouse}", warehouse, qty)
+    preparation.native_denied.add(("Warehouse", "W-HIDDEN"))
+    calls = []
+    lots = [{"batch_no": "LOT-A", "available_qty": 4}]
+
+    def available_lots(gateway, order, actual_qty):
+        assert gateway is preparation.gateway
+        calls.append((order, actual_qty))
+        if order["warehouse"] == "W-B":
+            raise ValueError("private native evidence")
+        return lots if order["warehouse"] == "W-A" else []
+
+    monkeypatch.setattr(dispensing_lots, "available_lots", available_lots, raising=False)
+    result = review(preparation)
+    assert result["state"] == "unpicked"
+    assert result["balances"] == [
+        {"warehouse": "W-A", "actual_qty": 5, "lots": lots},
+        {"warehouse": "W-B", "actual_qty": 6, "lots": None},
+        {"warehouse": "W-C", "actual_qty": 7, "lots": []},
+    ]
+    order = dict(request="MR-B", version=VERSION, company="A", item_code="ITEM-A", stock_uom="Box", quantity=4)
+    assert calls == [({**order, "warehouse": name}, qty) for name, qty in (("W-A", 5), ("W-B", 6), ("W-C", 7))]
+
+
+@pytest.mark.parametrize("tracked", [True, False])
+def test_batch_lookup_is_never_used_for_existing_or_untracked_pick(preparation, monkeypatch, tracked):
+    def unexpected(*args):
+        pytest.fail("plain stock and existing picks must not use lot discovery")
+
+    monkeypatch.setattr(dispensing_lots, "available_lots", unexpected, raising=False)
+    if tracked:
+        preparation.item.has_batch_no = 1
+        # Even an otherwise valid pick without a lot cannot authorize this path.
+        preparation.pick(status=1)
+        assert_state(preparation, "manual_review")
+    else:
+        preparation.bin_row("BIN-A", "W-A", 5)
+        result = review(preparation)
+        assert result["state"] == "unpicked"
+        assert result["balances"] == [{"warehouse": "W-A", "actual_qty": 5}]
+
+
 @pytest.mark.parametrize(("status", "expected"), [(0, "draft"), (1, "submitted")])
 def test_full_readable_exact_pick_uses_native_docstatus(preparation, status, expected):
     preparation.pick(status=status)
@@ -436,9 +482,10 @@ def test_requires_native_pick_read_and_child_permlevel_before_conflict_probe(pre
 
 
 @pytest.mark.parametrize(("field", "value"), [
-    ("is_stock_item", 0), ("has_batch_no", 1), ("has_serial_no", 1), ("has_serial_no", "0"),
+    ("is_stock_item", 0), ("has_batch_no", True), ("has_batch_no", "1"),
+    ("has_serial_no", 1), ("has_serial_no", "0"),
 ])
-def test_only_native_nontracked_stock_items_can_be_reviewed(preparation, field, value):
+def test_unverifiable_or_serial_stock_items_cannot_be_reviewed(preparation, field, value):
     setattr(preparation.item, field, value)
     assert_state(preparation, "manual_review")
 
