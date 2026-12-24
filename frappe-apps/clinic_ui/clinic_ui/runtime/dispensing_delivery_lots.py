@@ -1,6 +1,10 @@
 """Internal evidence of a posted lot delivery against an authorized Pick List."""
 
-from clinic_ui.runtime.dispensing_bundles import verify_outward_bundle
+from clinic_ui.runtime.dispensing_bundles import (
+    _BUNDLE, _ENTRY, _ENTRY_FIELDS, _ENTRY_MIRRORS, _outward_fields, _outward_total,
+    _readable, _single_batch, _values, verify_outward_bundle,
+)
+from clinic_ui.runtime.dispensing_preparation import _read_doc, _require_fields
 from clinic_ui.runtime.production_linked import _identity
 from clinic_ui.runtime.visit_settlement import _matches, _money
 
@@ -30,6 +34,58 @@ def _submitted_child(parent, row, doctype, table):
         and isinstance(children, (list, tuple))
         and [child for child in children if getattr(child, "name", None) == name] == [row]
     )
+
+
+def verify_draft_delivery_bundle(gateway, note, row, location, quantity) -> None:
+    """Verify native DN allocation after insert and before submit binds its voucher."""
+    frappe = gateway.frappe
+    actor = frappe.session.user
+    name = getattr(row, "serial_and_batch_bundle", None)
+    _require(_identity(name) and name != location.serial_and_batch_bundle)
+
+    # DeliveryNote.validate duplicates after SellingController binds existing bundles.
+    # duplicate_package retains Pick List type but clears both no-copy voucher IDs.
+    expected = _outward_fields(name, _PICK, None, None, note.company, row.item_code, row.warehouse, 0)
+    unbound = ("voucher_no", "voucher_detail_no")
+    _require_fields(gateway, _BUNDLE, (*[key for key in expected if key not in ("name", "docstatus")],
+                                      "total_qty", "entries"))
+    _require_fields(gateway, _ENTRY, (*[key for key in _ENTRY_FIELDS if key != "docstatus"], *_ENTRY_MIRRORS),
+                    parenttype=_BUNDLE)
+    try:
+        bundle = _read_doc(frappe, _BUNDLE, name, actor)
+    except (frappe.DoesNotExistError, frappe.PermissionError):
+        raise ValueError("Delivery unavailable") from None
+    _require(
+        bundle is not None and getattr(bundle, "owner", None) == actor
+        and all(getattr(bundle, key, None) in (None, "") for key in unbound)
+    )
+    allowed = {key: value for key, value in expected.items() if key not in unbound}
+    total = _outward_total(_values(bundle, (*allowed, "total_qty")), allowed, (-quantity,))
+    mirrors = {key: value for key, value in allowed.items() if key in _ENTRY_MIRRORS}
+    entries = getattr(bundle, "entries", None)
+    _require(isinstance(entries, (list, tuple)))
+    seen, values = set(), []
+    for entry in entries:
+        entry_name = getattr(entry, "name", None)
+        _require(
+            _identity(entry_name) and entry_name not in seen
+            and _matches(entry, {"doctype": _ENTRY, "parent": name, "parenttype": _BUNDLE,
+                                 "parentfield": "entries", **mirrors})
+            and all(getattr(entry, key, None) in (None, "") for key in unbound)
+        )
+        _readable(frappe, _ENTRY, entry, actor, parent_doctype=_BUNDLE)
+        seen.add(entry_name)
+        values.append(_values(entry, _ENTRY_FIELDS))
+    _require(_single_batch(values, 0, row.warehouse, total) == location.batch_no)
+
+    db = frappe.db
+    active = {"docstatus": ["in", [0, 1]], "serial_and_batch_bundle": name}
+    for doctype, links in (("Delivery Note Item", [{"name": row.name}]), ("Pick List Item", [])):
+        _require(db.get_values(doctype, active, ["name"], as_dict=True, cache=False, order_by=None, limit=2) == links)
+    _require(not db.get_values(
+        _LEDGER, {"serial_and_batch_bundle": name, "is_cancelled": 0}, ["name"],
+        as_dict=True, cache=False, order_by=None, limit=1,
+    ))
 
 
 def verify_delivery_lot(gateway, note, row, pick, location, batch_no, quantity) -> None:

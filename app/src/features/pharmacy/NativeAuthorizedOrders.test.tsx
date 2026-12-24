@@ -45,6 +45,7 @@ const recoveryCheck = "I checked this exact Pick List and want to continue.";
 function recoveryFixture(state: "draft" | "submitted", options: {
   batch?: string;
   mismatch?: boolean;
+  mismatchBatch?: boolean;
   denied?: boolean;
   uncertain?: boolean;
   repick?: boolean;
@@ -53,7 +54,8 @@ function recoveryFixture(state: "draft" | "submitted", options: {
   const action = state === "draft" ? "delete" : "cancel";
   const proposal = {
     ...identity, warehouse: "Recovery Warehouse", pick: "EXACT-PICK", pick_version: "pick-revision",
-    batch_no: options.batch ?? null, action: options.mismatch ? (action === "delete" ? "cancel" : "delete") : action,
+    batch_no: options.mismatchBatch ? "DIFFERENT-LOT" : options.batch ?? null,
+    action: options.mismatch ? (action === "delete" ? "cancel" : "delete") : action,
     review_token: "b".repeat(64),
   };
   let current: string = state;
@@ -64,9 +66,15 @@ function recoveryFixture(state: "draft" | "submitted", options: {
     http.post(preparationEndpoint, () => HttpResponse.json({ message: {
       ...preparation, state: current,
       balances: current === "unpicked" ? [{ warehouse: "Recovery Warehouse", actual_qty: 12 }] : [],
+      ...(current !== "unpicked" && options.batch ? { batch_no: options.batch, expiry_date: "2026-12-01" } : {}),
     } })),
     // The ordinary inspection may fail when the lot has expired or stock is no longer available.
-    http.post(pickEndpoint, () => new HttpResponse(null, { status: 503 })),
+    http.post(pickEndpoint, async ({ request }) => {
+      expect(await request.json()).toEqual({
+        request: row.request, version: row.version, warehouse: null, ...(options.batch ? { batch_no: options.batch } : {}),
+      });
+      return new HttpResponse(null, { status: 503 });
+    }),
     http.post(recoveryEndpoint, async ({ request }) => {
       expect(await request.json()).toEqual({ request: row.request, version: row.version });
       return options.denied ? new HttpResponse(null, { status: 403 }) : HttpResponse.json({ message: proposal });
@@ -121,6 +129,7 @@ it.each([
   const { user, check } = await openOrderReview();
   expect(screen.queryByRole("button", { name: recoveryReview })).not.toBeInTheDocument();
   await user.click(check);
+  if (batch) expect(await screen.findByText("2026-12-01")).toBeVisible();
   await user.click(await screen.findByRole("button", { name: "Inspect Pick List" }));
   expect(await screen.findByRole("alert")).toHaveTextContent("Could not verify Pick List details");
   await user.click(screen.getByRole("checkbox", { name: "Select order MR-A" }));
@@ -151,17 +160,47 @@ it.each([
   expect(screen.queryByRole("button", { name: recoveryReview })).not.toBeInTheDocument();
 });
 
-it.each([{ mismatch: true }, { denied: true }])("does not show an unauthorized or state-mismatched recovery proposal: %j", async (options) => {
-  const { writes } = recoveryFixture("draft", options);
+it("reopens a tracked draft using the persisted lot with no warehouse or lot selector", async () => {
+  const reads = vi.fn();
+  const allocation = { batch_no: "PERSISTED-LOT", expiry_date: "2027-01-13" };
+  pickingOrders(() => "draft");
+  server.use(
+    http.post(preparationEndpoint, () => HttpResponse.json({ message: {
+      ...preparation, state: "draft", balances: [], ...allocation,
+    } })),
+    http.post(pickEndpoint, async ({ request }) => {
+      reads(await request.json());
+      return HttpResponse.json({ message: { ...draft, ...allocation } });
+    }),
+  );
   const { user, check } = await openOrderReview();
   await user.click(check);
-  await user.click(await screen.findByRole("button", { name: recoveryReview }));
-  expect(await screen.findByRole("alert")).toHaveTextContent("Could not verify Pick List recovery.");
-  expect(screen.queryByText("EXACT-PICK")).not.toBeInTheDocument();
-  expect(screen.queryByRole("button", { name: "Delete Pick List draft" })).not.toBeInTheDocument();
-  expect(screen.queryByRole("button", { name: "Cancel submitted Pick List" })).not.toBeInTheDocument();
-  expect(writes).not.toHaveBeenCalled();
+  expect(await screen.findByText("PERSISTED-LOT")).toBeVisible();
+  await user.click(screen.getByRole("button", { name: "Inspect Pick List" }));
+  const review = within(await screen.findByRole("region", { name: "Pick List review" }));
+  expect(review.getByText("PERSISTED-LOT")).toBeVisible();
+  expect(review.getByText("2027-01-13")).toBeVisible();
+  expect(review.getByRole("button", { name: "Submit Pick List" })).toBeDisabled();
+  expect(screen.queryByRole("combobox")).not.toBeInTheDocument();
+  expect(reads).toHaveBeenCalledExactlyOnceWith({
+    request: row.request, version: row.version, warehouse: null, batch_no: "PERSISTED-LOT",
+  });
 });
+
+it.each([{ mismatch: true }, { denied: true }, { batch: "PERSISTED-LOT", mismatchBatch: true }])(
+  "does not show an unauthorized or mismatched recovery proposal: %j", async (options) => {
+    const { writes } = recoveryFixture("draft", options);
+    const { user, check } = await openOrderReview();
+    await user.click(check);
+    await user.click(await screen.findByRole("button", { name: recoveryReview }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Could not verify Pick List recovery.");
+    expect(screen.queryByText("EXACT-PICK")).not.toBeInTheDocument();
+    expect(screen.queryByText("DIFFERENT-LOT")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Delete Pick List draft" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Cancel submitted Pick List" })).not.toBeInTheDocument();
+    expect(writes).not.toHaveBeenCalled();
+  },
+);
 
 it("does not resend uncertain recovery after closing and freshly reviewing the same Pick List", async () => {
   const { writes } = recoveryFixture("draft", { uncertain: true });
@@ -258,7 +297,7 @@ async function openGrouped(names: string[]) {
   return { user, panel };
 }
 
-it("previews tracked lots by warehouse without making the order pickable", async () => {
+it("requires an explicit warehouse then lot even when only one lot can cover the order, and rejects substitution", async () => {
   const picks = vi.fn();
   server.use(
     http.post(listEndpoint, () => page([row])),
@@ -270,7 +309,14 @@ it("previews tracked lots by warehouse without making the order pickable", async
         { warehouse: "Second warehouse", actual_qty: 91, lots: null },
       ],
     } })),
-    http.post(pickEndpoint, () => { picks(); return HttpResponse.error(); }),
+    http.post(pickEndpoint, async ({ request }) => {
+      picks(await request.json());
+      const { balances: _, ...identity } = preparation;
+      return HttpResponse.json({ message: {
+        ...identity, warehouse: "Tracked warehouse", pick: null, pick_version: null, review_token: "a".repeat(64),
+        batch_no: "LOT-ALPHA", expiry_date: "2027-01-13",
+      } });
+    }),
   );
   const { user, check } = await openOrderReview();
   await user.click(check);
@@ -285,9 +331,79 @@ it("previews tracked lots by warehouse without making the order pickable", async
   expect(preview.getAllByText("Physical warehouse stock")).toHaveLength(2);
   expect(preview.getAllByText("90 DEMO-STOCK-UOM")).toHaveLength(1);
   expect(preview.getAllByText("91 DEMO-STOCK-UOM")).toHaveLength(1);
-  expect(screen.queryByRole("combobox", { name: "Picking warehouse" })).not.toBeInTheDocument();
-  expect(screen.queryByRole("button", { name: /review draft proposal|save pick list draft/i })).not.toBeInTheDocument();
+  const warehouse = screen.getByRole("combobox", { name: "Picking warehouse" });
+  expect(warehouse).toHaveValue("");
+  expect(within(warehouse).getByRole("option", { name: "Second warehouse" })).toBeDisabled();
+  expect(screen.queryByRole("combobox", { name: "Lot" })).not.toBeInTheDocument();
+  await user.selectOptions(warehouse, "Tracked warehouse");
+  const lot = screen.getByRole("combobox", { name: "Lot" });
+  const review = screen.getByRole("button", { name: "Review draft proposal" });
+  expect(lot).toHaveValue("");
+  expect(within(lot).getByRole("option", { name: "LOT-ALPHA" })).toBeDisabled();
+  expect(review).toBeDisabled();
   expect(picks).not.toHaveBeenCalled();
+  await user.selectOptions(lot, "LOT-BETA");
+  await user.click(review);
+  expect(await screen.findByRole("alert")).toHaveTextContent(/may have changed/i);
+  expect(picks).toHaveBeenCalledExactlyOnceWith({
+    request: row.request, version: row.version, warehouse: "Tracked warehouse", batch_no: "LOT-BETA",
+  });
+  expect(screen.queryByRole("button", { name: "Save Pick List draft" })).not.toBeInTheDocument();
+});
+
+it("clears prior review and confirmation on lot and warehouse changes, then saves only the freshly reviewed lot", async () => {
+  const lots = ["LOT-BETA", "LOT-GAMMA"].map((batch_no) => ({
+    batch_no, expiry_date: "2027-02-13", available_qty: 30, outstanding_qty: 0, pickable_qty: 30,
+  }));
+  const writes = vi.fn();
+  server.use(
+    http.post(listEndpoint, () => page([row])),
+    http.post(detailEndpoint, () => HttpResponse.json({ message: detail })),
+    http.post(preparationEndpoint, () => HttpResponse.json({ message: {
+      ...preparation,
+      balances: ["First warehouse", "Second warehouse"].map((warehouse) => ({ warehouse, actual_qty: 60, lots })),
+    } })),
+    http.post(pickEndpoint, async ({ request }) => {
+      const { batch_no, warehouse } = await request.json() as { batch_no: string; warehouse: string };
+      const { balances: _, ...identity } = preparation;
+      return HttpResponse.json({ message: {
+        ...identity, warehouse, batch_no, expiry_date: lots.find((lot) => lot.batch_no === batch_no)?.expiry_date,
+        pick: null, pick_version: null, review_token: "d".repeat(64),
+      } });
+    }),
+    http.post(confirmEndpoint, async ({ request }) => {
+      writes(await request.json());
+      return HttpResponse.json({ message: { request: row.request, version: row.version, action: "create", status: "acknowledged" } });
+    }),
+  );
+  const { user, check } = await openOrderReview();
+  await user.click(check);
+  const warehouse = await screen.findByRole("combobox", { name: "Picking warehouse" });
+  await user.selectOptions(warehouse, "First warehouse");
+  await user.selectOptions(screen.getByRole("combobox", { name: "Lot" }), "LOT-BETA");
+  await user.click(screen.getByRole("button", { name: "Review draft proposal" }));
+  await user.click(await screen.findByRole("checkbox", { name: unitCheck }));
+  expect(screen.getByRole("button", { name: "Save Pick List draft" })).toBeEnabled();
+  await user.selectOptions(screen.getByRole("combobox", { name: "Lot" }), "LOT-GAMMA");
+  expect(screen.queryByRole("region", { name: "Pick List review" })).not.toBeInTheDocument();
+  await user.click(screen.getByRole("button", { name: "Review draft proposal" }));
+  expect(await screen.findByRole("checkbox", { name: unitCheck })).not.toBeChecked();
+  await user.selectOptions(warehouse, "Second warehouse");
+  expect(screen.getByRole("combobox", { name: "Lot" })).toHaveValue("");
+  expect(screen.getByRole("button", { name: "Review draft proposal" })).toBeDisabled();
+  expect(writes).not.toHaveBeenCalled();
+  await user.selectOptions(screen.getByRole("combobox", { name: "Lot" }), "LOT-GAMMA");
+  await user.click(screen.getByRole("button", { name: "Review draft proposal" }));
+  const review = within(await screen.findByRole("region", { name: "Pick List review" }));
+  expect(review.getByText("LOT-GAMMA")).toBeVisible();
+  expect(review.getByText("2027-02-13")).toBeVisible();
+  await user.click(review.getByRole("checkbox", { name: unitCheck }));
+  await user.click(review.getByRole("button", { name: "Save Pick List draft" }));
+  expect(await screen.findByText(groupAcknowledged)).toBeVisible();
+  expect(writes).toHaveBeenCalledExactlyOnceWith({
+    request: row.request, version: row.version, warehouse: "Second warehouse",
+    batch_no: "LOT-GAMMA", action: "create", review_token: "d".repeat(64),
+  });
 });
 
 it.each([
@@ -305,7 +421,8 @@ it.each([
   await user.click(check);
   expect(await screen.findByText(message)).toBeVisible();
   expect(screen.queryByText("No visible warehouse has enough stock for the full prescribed quantity.")).not.toBeInTheDocument();
-  expect(screen.queryByRole("combobox", { name: "Picking warehouse" })).not.toBeInTheDocument();
+  expect(within(screen.getByRole("combobox", { name: "Picking warehouse" }))
+    .getByRole("option", { name: "Tracked warehouse" })).toBeDisabled();
 });
 
 it("groups tracked lot previews without including tracked orders alongside an ordinary draft", async () => {
@@ -339,7 +456,9 @@ it("groups tracked lot previews without including tracked orders alongside an or
     const tracked = within(panel.getByRole("row", { name: new RegExp(`${name} Demo medication`) }));
     expect(tracked.getAllByText("Physical warehouse stock")).toHaveLength(1);
     expect(tracked.getAllByText("90 DEMO-STOCK-UOM")).toHaveLength(1);
-    expect(panel.queryByRole("combobox", { name: `Warehouse for ${name}` })).not.toBeInTheDocument();
+    const warehouse = panel.getByRole("combobox", { name: `Warehouse for ${name}` });
+    expect(warehouse).toHaveValue("");
+    if (name !== "MR-A") expect(within(warehouse).getByRole("option", { name: "Front shelf" })).toBeDisabled();
     expect(panel.queryByRole("checkbox", { name: `Include order ${name}` })).not.toBeInTheDocument();
   }
   await user.selectOptions(panel.getByRole("combobox", { name: "Warehouse for MR-E" }), "Front shelf");
@@ -353,6 +472,66 @@ it("groups tracked lot previews without including tracked orders alongside an or
   expect(writes).toEqual([{
     request: "MR-E", version: row.version, warehouse: "Front shelf", action: "create", review_token: "a".repeat(64),
   }]);
+});
+
+it.each([90, 23])("checks combined tracked demand against per-lot and physical Bin bounds (Bin %i)", async (actual_qty) => {
+  const { writes } = groupedOrders();
+  const lots = ["LOT-BETA", "LOT-GAMMA"].map((batch_no) => ({
+    batch_no, expiry_date: "2027-02-13", available_qty: 15, outstanding_qty: 0, pickable_qty: 15,
+  }));
+  const reads = vi.fn();
+  server.use(
+    http.post(preparationEndpoint, async ({ request }) => {
+      const { request: name } = await request.json() as { request: string };
+      return HttpResponse.json({ message: {
+        ...preparation, request: name, balances: [{ warehouse: "Front shelf", actual_qty, lots }],
+      } });
+    }),
+    http.post(pickEndpoint, async ({ request }) => {
+      const body = await request.json() as { request: string; batch_no: string };
+      reads(body);
+      const { balances: _, ...identity } = preparation;
+      const lot = lots.find(({ batch_no }) => batch_no === body.batch_no);
+      return HttpResponse.json({ message: {
+        ...identity, request: body.request, warehouse: "Front shelf",
+        pick: null, pick_version: null, review_token: "a".repeat(64),
+        batch_no: lot?.batch_no, expiry_date: lot?.expiry_date,
+      } });
+    }),
+  );
+  open();
+  const { user, panel } = await openGrouped(["MR-A", "MR-B"]);
+  const firstWarehouse = await panel.findByRole("combobox", { name: "Warehouse for MR-A" });
+  expect(panel.getByRole("button", { name: "Select all ready" })).toBeDisabled();
+  await user.selectOptions(firstWarehouse, "Front shelf");
+  await user.selectOptions(panel.getByRole("combobox", { name: "Warehouse for MR-B" }), "Front shelf");
+  for (const name of ["MR-A", "MR-B"]) expect(panel.getByRole("combobox", { name: `Lot for ${name}` })).toHaveValue("");
+  expect(reads).not.toHaveBeenCalled();
+  for (const name of ["MR-A", "MR-B"]) {
+    await user.selectOptions(panel.getByRole("combobox", { name: `Lot for ${name}` }), "LOT-BETA");
+    await panel.findByRole("checkbox", { name: `Include order ${name}` });
+  }
+  await user.click(panel.getByRole("button", { name: "Select all ready" }));
+  expect(panel.getByRole("alert")).toHaveTextContent(/not enough stock/i);
+  expect(panel.getByRole("button", { name: "Create drafts" })).toBeDisabled();
+  await user.selectOptions(panel.getByRole("combobox", { name: "Lot for MR-B" }), "LOT-GAMMA");
+  const second = await panel.findByRole("checkbox", { name: "Include order MR-B" });
+  expect(panel.getByRole("checkbox", { name: "Include order MR-A" })).toBeChecked();
+  expect(second).not.toBeChecked();
+  await user.click(second);
+  if (actual_qty === 23) {
+    expect(panel.getByRole("alert")).toHaveTextContent(/not enough stock/i);
+    expect(panel.getByRole("button", { name: "Create drafts" })).toBeDisabled();
+  } else {
+    expect(panel.queryByRole("alert")).not.toBeInTheDocument();
+    const check = panel.getByRole("checkbox", { name: groupUnits });
+    await user.click(check);
+    expect(panel.getByRole("button", { name: "Create drafts" })).toBeEnabled();
+    await user.selectOptions(panel.getByRole("combobox", { name: "Lot for MR-B" }), "LOT-BETA");
+    expect(panel.getByRole("checkbox", { name: groupUnits })).not.toBeChecked();
+    expect(panel.getByRole("checkbox", { name: "Include order MR-A" })).toBeChecked();
+  }
+  expect(writes).toHaveLength(0);
 });
 
 it("creates drafts in one POST for a reviewed subset, leaving other patients and shortages pending", async () => {

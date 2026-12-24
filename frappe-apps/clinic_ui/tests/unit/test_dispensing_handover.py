@@ -1,4 +1,5 @@
 import json
+import sys
 from contextlib import contextmanager
 from types import SimpleNamespace as Doc
 from unittest.mock import Mock
@@ -104,7 +105,7 @@ def visit(monkeypatch):
             return not equivalents(row.get(field), operand)
         return equivalents(row.get(field), value)
 
-    def get_values(doctype, filters, fields, *, limit, **kwargs):
+    def get_values(doctype, filters, fields, *, limit=None, **kwargs):
         values = [vars(doc) for (kind, _), doc in documents.items() if kind == doctype] + rows.get(doctype, [])
         if kwargs.get("order_by") == "name asc":
             values.sort(key=lambda row: row["name"].casefold())
@@ -176,7 +177,7 @@ def visit(monkeypatch):
                balance=balance, during_refresh=during_refresh, after_refresh=after_refresh, preflight=preflight,
                stock_item=stock_item, versions=evidence[request.name][1],
                fields=fields, member=member, denied=denied, documents=documents,
-               clone=clone, release_and_bill=release_and_bill)
+               add=add, clone=clone, release_and_bill=release_and_bill)
 
 
 def review(visit):
@@ -204,6 +205,163 @@ def picked_sibling(visit, sibling):
     )
     sibling.pick = visit.clone(visit.pick, "PL-2", locations=[sibling.pick_row])
     return sibling
+
+
+@pytest.fixture
+def tracked(visit, monkeypatch):
+    from clinic_ui.runtime import dispensing_bundles
+
+    monkeypatch.setattr(dispensing_bundles, "_require_fields", lambda *args, **kwargs: None)
+    monkeypatch.setitem(sys.modules, "frappe.utils", Doc(today=lambda: "2026-12-24"))
+    amounts = {"LOT-A": 1, "LOT-B": 1}
+    quantity = Mock(side_effect=lambda *, batch_no, warehouse, item_code: amounts[batch_no])
+    monkeypatch.setitem(sys.modules, "erpnext.stock.doctype.batch.batch", Doc(get_batch_qty=quantity))
+    batch = visit.add("Batch", "LOT-A", item="ITEM", disabled=0, expiry_date="2026-12-24")
+    visit.add("Batch", "LOT-B", item="ITEM", disabled=0, expiry_date=None)
+    visit.stock_item.has_batch_no = 1
+    roles = ["Pharmacy Workspace", "Clinic Pharmacy Batch Reader"]
+    visit.gateway.fresh_user_roles = Mock(return_value=roles)
+    visit.gateway.frappe.get_roles = Mock(return_value=[*roles, "All", "Desk User"])
+
+    def attach(pick, row, lot):
+        row.batch_no, row.serial_and_batch_bundle, row.use_serial_batch_fields = lot, f"BUNDLE-{pick.name}", 1
+        fields = dispensing_bundles._outward_fields(
+            row.serial_and_batch_bundle, pick.doctype, pick.name, row.name, pick.company, row.item_code, row.warehouse, 1,
+        )
+        name = fields.pop("name")
+        entry = visit.add(
+            "Serial and Batch Entry", f"ENTRY-{row.name}", batch_no=lot, serial_no=None, qty=-row.stock_qty,
+            parent=name, parenttype="Serial and Batch Bundle", parentfield="entries",
+            **{key: fields[key] for key in (
+                "voucher_type", "voucher_no", "voucher_detail_no", "type_of_transaction", "item_code",
+                "warehouse", "docstatus", "is_cancelled",
+            )},
+        )
+        visit.add("Serial and Batch Bundle", name, **fields, entries=[entry], total_qty=-row.stock_qty)
+        return entry
+
+    entry = attach(visit.pick, visit.pick_row, batch.name)
+    return Doc(batch=batch, entry=entry, attach=attach, amounts=amounts, quantity=quantity)
+
+
+def test_tracked_handover_projects_only_lot_and_expiry(visit, tracked):
+    row, = review(visit)
+    assert row == {
+        "request": "MR-1", "patient_name": "Patient One", "medication": "Medicine", "item_code": "ITEM",
+        "quantity": 1, "stock_uom": "Nos", "warehouse": "Stores",
+        "batch_no": "LOT-A", "expiry_date": "2026-12-24", "review_token": row["review_token"],
+    }
+    visit.preflight.assert_called_once_with(
+        visit.gateway, visit.invoice, visit.payment, visit.line, visit.request, visit.pick,
+    )
+    tracked.quantity.assert_called_once_with(batch_no="LOT-A", warehouse="Stores", item_code="ITEM")
+    assert confirm(visit, row["review_token"])[-1] is visit.pick
+
+
+def test_tracked_confirmation_denies_revoked_batch_reader_before_fresh_lot_read(visit, tracked):
+    row, = review(visit)
+    tracked.quantity.reset_mock()
+
+    def revoke():
+        visit.gateway.fresh_user_roles.return_value.remove("Clinic Pharmacy Batch Reader")
+        assert visit.gateway.fresh_user_roles.return_value == ["Pharmacy Workspace"]
+        assert "Clinic Pharmacy Batch Reader" in visit.gateway.frappe.get_roles.return_value
+        assert visit.gateway.frappe.permissions.has_permission("Batch", ptype="read", doc=tracked.batch)
+
+    visit.during_refresh.append(revoke)
+    with pytest.raises(ValueError, match="^Handover unavailable$"):
+        confirm(visit, row["review_token"])
+    assert visit.events[-1] == "fresh"
+    visit.gateway.fresh_user_roles.assert_called_once_with(visit.actor)
+    visit.gateway.frappe.get_roles.assert_called_once_with(visit.actor)
+    tracked.quantity.assert_called_once_with(batch_no="LOT-A", warehouse="Stores", item_code="ITEM")
+
+
+@pytest.mark.parametrize("invalid", ["bundle", "stored-row", "batch", "serial", "shortage", "expired"])
+def test_tracked_handover_requires_exact_readable_selected_allocation(visit, tracked, monkeypatch, invalid):
+    assert len(review(visit)) == 1
+    if invalid == "bundle":
+        tracked.entry.batch_no = "LOT-B"
+    elif invalid == "stored-row":
+        db = visit.gateway.frappe.db
+        original = db.get_values
+
+        def get_values(doctype, filters, fields, **kwargs):
+            rows = original(doctype, filters, fields, **kwargs)
+            if doctype == "Pick List Item" and "use_serial_batch_fields" in fields:
+                rows[0]["batch_no"] = "LOT-B"
+            return rows
+
+        monkeypatch.setattr(db, "get_values", get_values)
+    elif invalid == "batch":
+        visit.denied.add(("Batch", "read", "LOT-A"))
+    elif invalid == "serial":
+        visit.stock_item.has_serial_no = 1
+    elif invalid == "shortage":
+        tracked.amounts["LOT-A"] = 0.5
+    else:
+        tracked.batch.expiry_date = "2026-12-23"
+    visit.preflight.reset_mock()
+    assert review(visit) == []
+    visit.preflight.assert_not_called()
+
+
+@pytest.mark.parametrize("changed", ["revision", "expiry", "quantity", "competing"])
+def test_tracked_confirmation_rechecks_lot_and_competing_stock_after_locks(visit, tracked, changed):
+    visit.balance.actual_qty = tracked.amounts["LOT-A"] = 3
+    row, = review(visit)
+
+    def mutate():
+        if changed == "revision":
+            tracked.batch.modified = "2026-12-22 10:00:00"
+        elif changed == "expiry":
+            tracked.batch.expiry_date = None
+        elif changed == "quantity":
+            tracked.amounts["LOT-A"] = 2
+        else:
+            parent = visit.clone(visit.pick, "PL-HIDDEN", docstatus=0)
+            visit.clone(visit.pick_row, "PLI-HIDDEN", parent=parent.name, custom_medication_request="MR-HIDDEN",
+                        docstatus=0, serial_and_batch_bundle=None)
+            visit.denied.add(("Pick List", "read", parent.name))
+
+    visit.during_refresh.append(mutate)
+    with pytest.raises(ValueError, match="^Handover unavailable$"):
+        confirm(visit, row["review_token"])
+    assert visit.events[-1] == "fresh"
+    visit.during_refresh.clear()
+    changed_review, = review(visit)
+    assert changed_review["review_token"] != row["review_token"]
+
+
+@pytest.mark.parametrize("sibling_lot", ["LOT-A", "LOT-B"])
+def test_tracked_group_checks_aggregate_with_exact_exclusions_in_fresh_scope(
+    visit, tracked, picked_sibling, monkeypatch, sibling_lot,
+):
+    from clinic_ui.runtime import dispensing_stock
+
+    tracked.attach(picked_sibling.pick, picked_sibling.pick_row, sibling_lot)
+    tracked.amounts[sibling_lot] += int(sibling_lot == "LOT-A")
+    rows = [{"request": row["request"], "review_token": row["review_token"]} for row in review(visit)]
+    assert len(rows) == 2
+    outstanding = dispensing_stock.outstanding_quantities
+    scanned = []
+    block_aggregate = False
+
+    def scan(db, order, excluded, *, tracked):
+        if len(excluded) == 2:
+            assert visit.events[-1] == "fresh"
+            scanned.append(excluded)
+            if block_aggregate:
+                return 1, {}
+        return outstanding(db, order, excluded, tracked=tracked)
+
+    monkeypatch.setattr(dispensing_stock, "outstanding_quantities", scan)
+    prepared = visit.handover.prepare_handovers(visit.gateway, visit.invoice.name, rows[::-1])
+    assert [docs[-1] for docs in prepared] == [visit.pick, picked_sibling.pick]
+    block_aggregate = True
+    with pytest.raises(ValueError, match="^Handover unavailable$"):
+        visit.handover.prepare_handovers(visit.gateway, visit.invoice.name, rows)
+    assert scanned == [{"PLI-1", "PLI-2"}] * 2
 
 
 def test_group_locks_one_visit_and_rechecks_both_before_delivery(visit, picked_sibling):

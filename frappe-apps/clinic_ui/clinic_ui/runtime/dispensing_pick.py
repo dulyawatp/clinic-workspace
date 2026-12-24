@@ -9,6 +9,7 @@ from typing import NamedTuple
 
 from clinic_ui.core import policy
 from clinic_ui.endpoints.linked_encounter import LinkedEncounterError
+from clinic_ui.runtime import dispensing_lot_demand, dispensing_lots, dispensing_stock
 from clinic_ui.runtime.cashier_review_transaction import invoice_review_transaction
 from clinic_ui.runtime.dispensing_orders import review_order_source
 from clinic_ui.runtime.dispensing_settlement import _exact_doc
@@ -55,11 +56,14 @@ def _version(value):
 
 def _row_values(order):
     quantity = order["quantity"]
-    return {
+    values = {
         _LINK: order["request"], "item_code": order["item_code"], "warehouse": order["warehouse"],
         "qty": quantity, "stock_qty": quantity, "picked_qty": quantity, "conversion_factor": 1,
         "uom": order["stock_uom"], "stock_uom": order["stock_uom"],
     }
+    if "batch_no" in order:
+        values.update(batch_no=order["batch_no"], use_serial_batch_fields=1)
+    return values
 
 
 def _draft(gateway, order):
@@ -156,10 +160,14 @@ class _Proposal(NamedTuple):
     invoice: tuple | None
 
 
-def _proposal(gateway, request_name, version, warehouse):
+def _proposal(gateway, request_name, version, warehouse, batch_no=None):
     frappe = gateway.frappe
     actor = frappe.session.user
-    if not _identity(request_name) or not _identity(version) or (warehouse is not None and not _identity(warehouse)):
+    if (
+        not _identity(request_name) or not _identity(version)
+        or warehouse is not None and not _identity(warehouse)
+        or batch_no is not None and not _identity(batch_no)
+    ):
         raise ValueError()
     stored_roles = gateway.fresh_user_roles(actor)
     cached_roles = frappe.get_roles(actor)
@@ -176,7 +184,7 @@ def _proposal(gateway, request_name, version, warehouse):
     if invoice is not None:
         line, = (row for row in invoice.items if (row.reference_dt, row.reference_dn) == (_REQUEST, request.name))
         child = (line.name, _version(line.modified))
-    reviewed = preparation_for_order(gateway, detail)
+    reviewed = preparation_for_order(gateway, detail, batch_no=batch_no)
     order = {field: reviewed[field] for field in _DETAIL_FIELDS}
     if (
         order["request"] != request_name or order["version"] != version
@@ -185,6 +193,8 @@ def _proposal(gateway, request_name, version, warehouse):
     ):
         raise ValueError()
     order["quantity"] = int(order["quantity"])
+    if batch_no is not None:
+        order["batch_no"] = batch_no
     metas = _pick_metas(gateway)
     state = reviewed["state"]
     facts = None
@@ -199,7 +209,7 @@ def _proposal(gateway, request_name, version, warehouse):
     else:
         if warehouse is not None:
             raise ValueError()
-        pick = _existing_pick(gateway, order, actor)
+        pick = _existing_pick(gateway, order, actor, allow_tracked=batch_no is not None)
         if pick.docstatus != (0 if state == "draft" else 1):
             raise ValueError()
         order["warehouse"] = pick.locations[0].warehouse
@@ -210,20 +220,34 @@ def _proposal(gateway, request_name, version, warehouse):
         **order, "state": state, "pick": facts.name if facts else None,
         "pick_version": facts.version if facts else None, "review_token": None,
     }
+    batch = None
+    if batch_no is not None:
+        batch = dispensing_lots.batch_evidence(gateway, order, batch_no)
+        if batch.batch_no != batch_no:
+            raise ValueError()
+        result["expiry_date"] = batch.expiry_date
     stock = None
     if state != "submitted":
         stock = _stock(gateway, order, actor)
-        encoded = json.dumps(
-            ["clinic-ui:dispensing-pick:v2", actor, result, stock, _row_values(order), facts, visit, billed, child],
-            sort_keys=True, separators=(",", ":"),
-        )
+        evidence = ["clinic-ui:dispensing-pick:v2", actor, result, stock, _row_values(order), facts, visit, billed, child]
+        if batch is not None:
+            excluded = {facts.row} if facts is not None else set()
+            other_bin, other_lots = dispensing_stock.outstanding_quantities(frappe.db, order, excluded, tracked=True)
+            if (
+                _money(stock[1]) < order["quantity"] + other_bin
+                or batch.available < order["quantity"] + other_lots.get(batch_no, 0)
+            ):
+                raise ValueError()
+            evidence.append((batch.version, batch.expiry_date, str(batch.available), str(other_bin),
+                             {name: str(qty) for name, qty in other_lots.items()}))
+        encoded = json.dumps(evidence, sort_keys=True, separators=(",", ":"))
         result["review_token"] = sha256(encoded.encode()).hexdigest()
     return _Proposal(result, facts, stock, visit, billed)
 
 
-def review_pick(gateway, request_name, version, warehouse):
+def review_pick(gateway, request_name, version, warehouse, batch_no=None):
     try:
-        return _proposal(gateway, request_name, version, warehouse).review
+        return _proposal(gateway, request_name, version, warehouse, batch_no).review
     except Exception:
         raise LinkedEncounterError("dispensing pick review unavailable") from None
 
@@ -270,7 +294,7 @@ def _checked_hydration(gateway, review, name, actor):
 
 
 def _review_selection(gateway, expected):
-    if not isinstance(expected, dict) or expected.keys() != _CONFIRM_FIELDS:
+    if not isinstance(expected, dict) or expected.keys() not in (_CONFIRM_FIELDS, _CONFIRM_FIELDS | {"batch_no"}):
         raise ValueError()
     request, version, warehouse, action, token = (
         expected[key] for key in ("request", "version", "warehouse", "action", "review_token")
@@ -278,10 +302,11 @@ def _review_selection(gateway, expected):
     if (
         not _identity(warehouse) or action not in _ACTION_STATES
         or not isinstance(token, str) or re.fullmatch("[0-9a-f]{64}", token) is None
+        or "batch_no" in expected and not _identity(expected["batch_no"])
     ):
         raise ValueError()
     selected = warehouse if action == "create" else None
-    before = _proposal(gateway, request, version, selected)
+    before = _proposal(gateway, request, version, selected, expected.get("batch_no"))
     review = before.review
     if (
         review["state"] != _ACTION_STATES[action] or review["warehouse"] != warehouse
@@ -353,11 +378,20 @@ def confirm_pick(gateway, expected):
                 raise ValueError()
             # Other staff's picks may consume this Bin without changing its quantity.
             # Selected drafts already count in demand; never subtract them twice.
-            selected = {p.facts.row for p in proposals if p.facts is not None}
-            for name, proposal in {p.stock[0]: p for p in proposals}.items():
+            tracked = [p for p in proposals if "batch_no" in p.review]
+            ordinary = [p for p in proposals if "batch_no" not in p.review]
+            plain_bins = {p.stock[0]: p for p in ordinary}
+            if any(p.stock[0] in plain_bins for p in tracked):
+                raise ValueError()
+            selected = {p.facts.row for p in ordinary if p.facts is not None}
+            for name, proposal in plain_bins.items():
                 other = outstanding_quantity(frappe.db, proposal.review, selected)
                 if _money(proposal.stock[1]) < demand[name] + other:
                     raise ValueError()
+            if tracked:
+                dispensing_lot_demand.check_lot_demand(gateway, [
+                    (p.review, p.stock[1], p.facts.row if p.facts is not None else None) for p in tracked
+                ])
         for proposal in proposals:
             _write_pick(gateway, actor, action, proposal.review, proposal.facts)
     except Exception:

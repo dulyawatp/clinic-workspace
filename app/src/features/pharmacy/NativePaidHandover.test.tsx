@@ -80,6 +80,26 @@ const call = (method: string, body: object) => [
   }),
 ];
 
+it("shows the confirmed lot and expiry as read-only facts on paid handover", async () => {
+  const fetch = vi.spyOn(globalThis, "fetch")
+    .mockResolvedValueOnce(response({
+      ...batchReady, rows: [{ ...row, batch_no: "CONFIRMED-LOT", expiry_date: "2027-01-13" }, second],
+    }))
+    .mockResolvedValueOnce(response(delivered));
+  page();
+  review();
+  const tracked = within(await screen.findByRole("region", { name: "MR-001" }));
+  expect(tracked.getByText("CONFIRMED-LOT")).toBeVisible();
+  expect(tracked.getByText("2027-01-13")).toBeVisible();
+  expect(tracked.queryByRole("combobox")).not.toBeInTheDocument();
+  expect(within(await screen.findByRole("region", { name: "MR-002" })).queryByText("Lot")).not.toBeInTheDocument();
+  fireEvent.click(await selectLine());
+  expect(await screen.findByText("DN-0007")).toBeVisible();
+  expect(fetch).toHaveBeenNthCalledWith(2, ...call("confirm_handover", {
+    invoice, request: row.request, review_token: row.review_token,
+  }));
+});
+
 it("confirms a grouped subset of same-SKU lines in review order with one action", async () => {
   const fetch = vi.spyOn(globalThis, "fetch")
     .mockResolvedValueOnce(response(batchReady))

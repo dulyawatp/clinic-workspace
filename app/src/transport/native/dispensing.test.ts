@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   checkDispensingRelease, confirmDispensingAuthorization, confirmDispensingRelease, confirmPaidHandover,
-  readPaidHandoverStatus, reviewDispensingAuthorization, reviewDispensingRelease,
+  readPaidHandoverStatus, reviewDispensingAuthorization, reviewDispensingRelease, reviewPaidHandover,
 } from "./dispensing";
 import { setClinicRequestContext } from "./frappe";
 import { nativeCsrfToken } from "./session";
@@ -35,6 +35,49 @@ describe("grouped paid handover", () => {
   const evidence = { invoice: "SI-1", selections: [selection, other] };
   const lookup = { invoice: "SI-1", requests: ["MR-2", "MR-1"] };
   const delivered = { ...lookup, state: "delivered", delivery_note: "DN-1" };
+  const row = { ...selection, patient_name: "Demo Patient", medication: "Demo Medication", item_code: "ITEM-A",
+    quantity: 2, stock_uom: "Unit", warehouse: "Demo Warehouse" };
+  const lot = { batch_no: "ล็อต ก-๑", expiry_date: "2028-02-29" };
+
+  it("reviews mixed lot evidence and confirms using only ordered tokens", async () => {
+    const signal = new AbortController().signal;
+    const message = { state: "ready", invoice: evidence.invoice, rows: [
+      { ...row, ...lot }, { ...row, ...other },
+      { ...row, request: "MR-3", ...lot, expiry_date: null },
+    ] };
+    const fetchMock = vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(Response.json({ message }))
+      .mockResolvedValueOnce(Response.json({ message: delivered }));
+    await expect(reviewPaidHandover(evidence.invoice, signal)).resolves.toEqual(message);
+    await expect(confirmPaidHandover(evidence, signal)).resolves.toEqual(delivered);
+    expect(fetchMock).toHaveBeenNthCalledWith(1, "/api/method/clinic_ui.api.dispensing.review_handover",
+      expect.objectContaining({ method: "POST", signal, body: JSON.stringify({ invoice: evidence.invoice }) }));
+    expect(fetchMock).toHaveBeenNthCalledWith(2, "/api/method/clinic_ui.api.dispensing.confirm_handover",
+      expect.objectContaining({ method: "POST", signal, body: JSON.stringify(evidence) }));
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    { batch_no: lot.batch_no }, { expiry_date: null }, { ...lot, batch_no: null },
+    { ...lot, batch_no: `${lot.batch_no} ` }, { ...lot, expiry_date: "2027-02-29" },
+    { ...lot, expiry_date: "2028-02-29T00:00:00" }, { ...lot, expiry_date: "0000-01-01" },
+    { ...lot, pick: "PRIVATE" },
+  ])("rejects malformed or overbroad handover lot (%j)", async (fields) => {
+    const message = { state: "ready", invoice: evidence.invoice, rows: [{ ...row, ...fields }] };
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ message }));
+    await expect(reviewPaidHandover(evidence.invoice, new AbortController().signal)).resolves.toEqual(unavailable);
+  });
+
+  it("rejects lot fields in single or grouped confirmation evidence", async () => {
+    const signal = new AbortController().signal;
+    const invoice = evidence.invoice;
+    const trackedSelection = { ...selection, ...lot };
+    const fetchMock = vi.spyOn(globalThis, "fetch");
+    await expect(confirmPaidHandover({ invoice, ...trackedSelection }, signal)).resolves.toEqual({ state: "rejected" });
+    await expect(confirmPaidHandover({ invoice, selections: [trackedSelection, other] }, signal))
+      .resolves.toEqual({ state: "rejected" });
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
 
   it("posts the ordered selections and reads back using only the ordered request identifiers", async () => {
     const signal = new AbortController().signal;

@@ -1,10 +1,12 @@
+from copy import deepcopy
 import sys
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 
 import pytest
 
+from clinic_ui.endpoints import dispensing
 from clinic_ui.endpoints.linked_encounter import LinkedEncounterError
-from clinic_ui.runtime import dispensing_handover, dispensing_pick_recovery
+from clinic_ui.runtime import dispensing_handover, dispensing_pick_recovery, dispensing_preparation
 from .test_dispensing_history import history
 from .test_dispensing_orders import VERSION, orders, billed as orders_billed
 from .test_dispensing_pick import billed, confirmation, confirm, picking, review
@@ -158,3 +160,123 @@ def test_changed_child_revision_in_fresh_recovery_blocks_old_token(flow):
     renewed = recovery_review(flow)
     assert renewed["pick_version"] == preview["pick_version"]
     assert renewed["review_token"] != preview["review_token"]
+
+
+@pytest.fixture
+def tracked_draft(flow, monkeypatch):
+    state = flow
+    gateway = state.gateway
+    frappe = gateway.frappe
+    draft, row = state.historical, state.historical_child
+    draft.docstatus = row.docstatus = 0
+    draft.status = "Draft"
+    state.item.has_batch_no = row.use_serial_batch_fields = 1
+    row.batch_no = "LOT-A"
+    state.set_stored_pick_docstatus(row.name, 0)
+    state.stored_pick_rows[row.name].update(vars(row))
+    state.docs["Batch", row.batch_no] = SimpleNamespace(
+        doctype="Batch", name=row.batch_no, item=row.item_code, disabled=0, expiry_date="2000-01-01",
+    )
+    state.bin.actual_qty = 0
+    state.flow_rollbacks = []
+    state.flow_deleted = set()
+    get_doc, get_list = frappe.get_doc, frappe.get_list
+    get_values, get_value, sql = frappe.db.get_values, frappe.db.get_value, frappe.db.sql
+
+    def no_availability(*args, **kwargs):
+        pytest.fail("reloading or releasing a saved draft must not query availability")
+
+    def get_doc_with_delete(doctype, name, *, for_update=False):
+        doc = get_doc(doctype, name, for_update=for_update)
+        if (doctype, name) == ("Pick List", draft.name):
+            def delete():
+                assert for_update and not state.fresh and draft.docstatus == 0
+                state.writes.append(("delete", name))
+                del state.docs[doctype, name]
+                del state.stored_pick_rows[row.name]
+                state.flow_deleted.add(row.name)
+
+            doc.delete = delete
+        return doc
+
+    def get_values_after_delete(doctype, filters, fields, **kwargs):
+        values = get_values(doctype, filters, fields, **kwargs)
+        # Existing SQLite identity fixture has no DELETE hook. Mirror the native
+        # child-table delete on that indexed lookup; stored allocation is removed above.
+        if doctype == "Pick List Item" and "custom_medication_request" in filters:
+            return [value for value in values if value["name"] not in state.flow_deleted]
+        return values
+
+    def get_value_after_delete(doctype, name, fields, **kwargs):
+        if doctype in ("Pick List", "Pick List Item"):
+            assert fields == "name" and kwargs == {"cache": False, "for_update": True}
+            exists = (doctype, name) in state.docs if doctype == "Pick List" else name in state.stored_pick_rows
+            return name if exists else None
+        return get_value(doctype, name, fields, **kwargs)
+
+    def get_list_without_availability(doctype, **kwargs):
+        if doctype in ("Bin", "Batch"):
+            no_availability()
+        return get_list(doctype, **kwargs)
+
+    def sql_without_availability(query, *args, **kwargs):
+        if "`tabBin`" in query:
+            no_availability()
+        return sql(query, *args, **kwargs)
+
+    native_batch = ModuleType("erpnext.stock.doctype.batch.batch")
+    native_batch.get_batch_qty = no_availability
+    monkeypatch.setitem(sys.modules, native_batch.__name__, native_batch)
+    monkeypatch.setattr(frappe, "get_doc", get_doc_with_delete)
+    monkeypatch.setattr(frappe, "get_list", get_list_without_availability)
+    monkeypatch.setattr(frappe.db, "get_values", get_values_after_delete)
+    monkeypatch.setattr(frappe.db, "get_value", get_value_after_delete)
+    monkeypatch.setattr(frappe.db, "sql", sql_without_availability)
+    monkeypatch.setattr(gateway, "csrf_token_valid", lambda token: token == "csrf", raising=False)
+    monkeypatch.setattr(gateway, "strip_message_channels", lambda: None, raising=False)
+    monkeypatch.setattr(gateway, "rollback", lambda: state.flow_rollbacks.append(True), raising=False)
+    state.review_body = {"request": state.flow_request.name, "version": state.flow_request.modified}
+    return state
+
+
+def recovery_confirm_body(preview):
+    return {key: preview[key] for key in ("request", "version", "pick", "pick_version", "action", "review_token")}
+
+
+def test_saved_expired_tracked_draft_reloads_and_deletes_without_availability_or_posting(tracked_draft):
+    state = tracked_draft
+    gateway = state.gateway
+    snapshot = deepcopy({
+        key: doc for key, doc in state.docs.items() if key[0] not in ("Pick List", "Pick List Item")
+    })
+    prepared = dispensing.review_preparation(gateway, state.review_body, "csrf")
+    assert (prepared["state"], prepared["batch_no"], prepared["expiry_date"], prepared["balances"]) == (
+        "draft", "LOT-A", "2000-01-01", [],
+    )
+    preview = dispensing.review_pick_recovery(gateway, state.review_body, "csrf")
+    assert (preview["pick"], preview["batch_no"], preview["action"]) == (state.historical.name, "LOT-A", "delete")
+    assert dispensing.confirm_pick_recovery(gateway, recovery_confirm_body(preview), "csrf") == {
+        **state.review_body, "action": "delete", "status": "acknowledged",
+    }
+    assert state.writes == [("delete", state.historical.name)] and not state.flow_rollbacks
+    assert ("Pick List", state.historical.name) not in state.docs
+    assert state.historical_child.name not in state.stored_pick_rows
+    assert state.docs == snapshot
+    with pytest.raises(LinkedEncounterError, match="review unavailable"):
+        recovery_review(state)
+
+
+def test_stored_malformed_batch_refuses_stale_recovery_confirmation(tracked_draft):
+    state = tracked_draft
+    gateway = state.gateway
+    preview = dispensing.review_pick_recovery(gateway, state.review_body, "csrf")
+    state.stored_pick_rows[state.historical_child.name]["batch_no"] = "lot-a"
+    prepared = dispensing_preparation.review_preparation(
+        gateway, state.review_body["request"], state.review_body["version"],
+    )
+    assert prepared["state"] == "manual_review" and "batch_no" not in prepared
+    assert dispensing.review_preparation(gateway, state.review_body, "csrf") == prepared
+    with pytest.raises(PermissionError, match="private permission detail"):
+        dispensing.confirm_pick_recovery(gateway, recovery_confirm_body(preview), "csrf")
+    assert not state.writes and state.flow_rollbacks == [True]
+    assert state.historical_child.batch_no == "LOT-A"

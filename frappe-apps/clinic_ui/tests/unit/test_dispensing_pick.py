@@ -1,4 +1,5 @@
 from contextlib import contextmanager
+from decimal import Decimal
 from copy import deepcopy
 import re
 from types import MethodType, SimpleNamespace
@@ -134,8 +135,12 @@ def picking(preparation, monkeypatch):
         def submit():
             assert not state.fresh
             state.writes.append(("submit", name))
-            persisted.docstatus = persisted.locations[0].docstatus = 1
-            state.set_stored_pick_docstatus(persisted.locations[0].name, 1)
+            row = persisted.locations[0]
+            persisted.docstatus = row.docstatus = 1
+            state.set_stored_pick_docstatus(row.name, 1)
+            if row.batch_no:
+                row.serial_and_batch_bundle = f"BUNDLE-{row.name}"
+                state.stored_pick_rows[row.name]["serial_and_batch_bundle"] = row.serial_and_batch_bundle
             persisted.status = "Open"
             persisted.modified = "2026-12-21 10:00:00"
             state.after_save()
@@ -159,6 +164,7 @@ def picking(preparation, monkeypatch):
                 "name", "locations", "append", "insert", "is_new",
             )})
             vars(row).update(vars(doc.locations[0]))
+            state.stored_pick_rows[row.name].update(vars(doc.locations[0]))
             doc.name = persisted.name
             state.after_save()
             return doc
@@ -242,6 +248,134 @@ def test_batch_discovery_cannot_enable_warehouse_only_pick(picking, monkeypatch,
         review(picking)
     with pytest.raises(LinkedEncounterError, match="pick confirmation unavailable"):
         confirm(picking, expected)
+    assert not picking.locks and not picking.writes
+
+
+@pytest.fixture
+def lot_picking(picking, monkeypatch):
+    from clinic_ui.runtime import dispensing_bundles, dispensing_lots, dispensing_stock
+
+    picking.item.has_batch_no = 1
+    picking.docs["Batch", "LOT-A"] = SimpleNamespace(doctype="Batch", name="LOT-A", item="ITEM-A")
+    picking.lot_available = Decimal(8)
+    picking.lot_revision = VERSION
+    picking.lot_expiry = "2027-02-01"
+    picking.other_lot_qty = Decimal(0)
+    picking.lot_scans = []
+    picking.bundle_checks = []
+
+    def evidence(gateway, order, batch):
+        assert gateway is picking.gateway and batch == order["batch_no"] == "LOT-A"
+        return dispensing_lots.BatchEvidence(batch, picking.lot_revision, picking.lot_expiry, picking.lot_available)
+
+    def competing(db, order, excluded, *, tracked):
+        assert db is picking.gateway.frappe.db and tracked
+        picking.lot_scans.append((picking.fresh, frozenset(excluded)))
+        return picking.other_lot_qty, {"LOT-A": picking.other_lot_qty}
+
+    def bundle(gateway, pick, row, batch, qty):
+        assert (gateway, row.batch_no, batch, qty) == (picking.gateway, "LOT-A", "LOT-A", row.stock_qty)
+        if row.serial_and_batch_bundle != f"BUNDLE-{row.name}":
+            raise ValueError()
+        picking.bundle_checks.append((pick.name, row.name))
+
+    monkeypatch.setattr(dispensing_lots, "batch_evidence", evidence)
+    monkeypatch.setattr(dispensing_lots, "batch_available", lambda gateway, order, batch: evidence(gateway, order, batch).available)
+    monkeypatch.setattr(dispensing_stock, "outstanding_quantities", competing)
+    monkeypatch.setattr(dispensing_bundles, "verify_outward_bundle", bundle)
+    return picking
+
+
+def tracked_review(picking, request="MR-B", warehouse="W-A"):
+    return picking.runtime.review_pick(picking.gateway, request, VERSION, warehouse, batch_no="LOT-A")
+
+
+def tracked_confirmation(preview, action):
+    return {**confirmation(preview, action), "batch_no": preview["batch_no"]}
+
+
+def test_explicit_lot_create_and_submit_preserve_same_allocation(lot_picking):
+    state = lot_picking
+    preview = tracked_review(state)
+    assert (preview["state"], preview["batch_no"], preview["expiry_date"]) == ("unpicked", "LOT-A", state.lot_expiry)
+    confirm(state, tracked_confirmation(preview, "create"))
+    draft = tracked_review(state, warehouse=None)
+    pick = state.docs["Pick List", draft["pick"]]
+    row, = pick.locations
+    assert (row.batch_no, row.use_serial_batch_fields, row.serial_and_batch_bundle) == ("LOT-A", 1, None)
+    with pytest.raises(LinkedEncounterError, match="pick review unavailable"):
+        review(state, None)
+    with pytest.raises(LinkedEncounterError, match="pick review unavailable"):
+        state.runtime.review_pick(state.gateway, "MR-B", VERSION, None, batch_no="LOT-WRONG")
+    with pytest.raises(LinkedEncounterError, match="confirmation unavailable"):
+        confirm(state, confirmation(draft, "submit"))
+    confirm(state, tracked_confirmation(draft, "submit"))
+    submitted = tracked_review(state, warehouse=None)
+    assert (submitted["state"], submitted["pick"], submitted["batch_no"], submitted["review_token"]) == (
+        "submitted", pick.name, "LOT-A", None,
+    )
+    assert state.bundle_checks and set(state.bundle_checks) == {(pick.name, row.name)}
+    assert [action for action, _ in state.writes] == ["insert", "submit"]
+
+
+def test_tracked_create_requires_fresh_child_field_permission(lot_picking):
+    state = lot_picking
+    token = tracked_confirmation(tracked_review(state), "create")
+    state.on_fresh = lambda: state.fresh_masks.add("use_serial_batch_fields")
+    with pytest.raises(LinkedEncounterError, match="confirmation unavailable"):
+        confirm(state, token)
+    assert state.fresh_locks and not state.writes
+
+
+def test_tracked_insert_refuses_mismatched_persisted_allocation(lot_picking):
+    state = lot_picking
+    token = tracked_confirmation(tracked_review(state), "create")
+    state.after_save = lambda: state.stored_pick_rows["PICK-1"].update(batch_no="OTHER")
+    with pytest.raises(LinkedEncounterError, match="confirmation unavailable"):
+        confirm(state, token)
+    # Native insert ran once; existing caller owns rollback on failed readback.
+    assert [action for action, _ in state.writes] == ["insert"]
+
+
+@pytest.mark.parametrize("field", ["lot_revision", "lot_expiry", "lot_available", "other_lot_qty"])
+def test_tracked_review_token_binds_fresh_native_evidence(lot_picking, field):
+    state = lot_picking
+    before = tracked_confirmation(tracked_review(state), "create")
+    value = {"lot_revision": "2026-12-21 08:00:00", "lot_expiry": "2027-02-02",
+             "lot_available": Decimal(7), "other_lot_qty": Decimal(1)}[field]
+    state.on_fresh = lambda: setattr(state, field, value)
+    with pytest.raises(LinkedEncounterError, match="confirmation unavailable"):
+        confirm(state, before)
+    assert state.fresh_locks and not state.writes
+
+
+def test_tracked_group_checks_total_lot_and_excludes_only_exact_drafts(lot_picking):
+    state = lot_picking
+    state.build("MR-C", released=True)
+    state.bin.actual_qty = 8
+    state.lot_available = Decimal(4)
+    expected = {"selections": [tracked_confirmation(tracked_review(state, name), "create") for name in ("MR-B", "MR-C")]}
+    with pytest.raises(LinkedEncounterError, match="confirmation unavailable"):
+        confirm(state, expected)
+    assert state.fresh_locks and not state.writes
+    state.lot_available = Decimal(8)
+    expected = {"selections": [tracked_confirmation(tracked_review(state, name), "create") for name in ("MR-B", "MR-C")]}
+    confirm(state, expected)
+    expected = {"selections": [
+        tracked_confirmation(tracked_review(state, name, warehouse=None), "submit") for name in ("MR-B", "MR-C")
+    ]}
+    confirm(state, expected)
+    assert state.lot_scans[-1] == (True, {"PICK-1", "PICK-C-1"})
+    assert [action for action, _ in state.writes] == ["insert", "insert", "submit", "submit"]
+
+
+def test_ordinary_pick_rejects_an_explicit_lot(picking):
+    preview = review(picking)
+    token = {**confirmation(preview, "create"), "batch_no": "LOT-A"}
+    with pytest.raises(LinkedEncounterError, match="pick review unavailable"):
+        tracked_review(picking)
+    with pytest.raises(LinkedEncounterError, match="confirmation unavailable"):
+        confirm(picking, token)
     assert not picking.locks and not picking.writes
 
 

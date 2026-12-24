@@ -5,6 +5,7 @@ import {
   confirmPaidHandover, type HandoverLookup, isHandoverInvoice, readPaidHandoverStatus, reviewPaidHandover,
 } from "../../transport/native/dispensing";
 import { captureClinicRequestContext } from "../../transport/native/frappe";
+import { PickLotAllocation } from "./PickLotPreview";
 
 type Ready = Extract<Awaited<ReturnType<typeof reviewPaidHandover>>, { state: "ready" }>;
 type Result = Awaited<ReturnType<typeof confirmPaidHandover>>;
@@ -224,6 +225,7 @@ export function NativePaidHandover() {
               </header>
               <dl className="authorized-orders-detail__facts">
                 {facts.map((key) => <div key={key}><dt>{copy(key)}</dt><dd><bdi>{row[key]}</bdi></dd></div>)}
+                <PickLotAllocation batchNo={row.batch_no} expiryDate={row.expiry_date} />
               </dl>
               {sent ? <p className="pc-note">{copy("attempted")}</p> : (
                 <div className="paid-handover__action paid-handover__confirm">

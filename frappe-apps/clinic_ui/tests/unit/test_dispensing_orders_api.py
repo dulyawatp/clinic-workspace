@@ -27,6 +27,7 @@ LOT_PREVIEW = {
     "batch_no": "LOT-A", "expiry_date": "2028-02-29",
     "available_qty": 2.25, "outstanding_qty": 4, "pickable_qty": 0,
 }
+SELECTED_LOT = {key: LOT_PREVIEW[key] for key in ("batch_no", "expiry_date")}
 PICK_REVIEW = {**IDENTITY, "warehouse": "WH-A"}
 PICK_CONFIRM = {**PICK_REVIEW, "action": "create", "review_token": "a" * 64}
 PICK = {
@@ -105,9 +106,9 @@ def rpc(monkeypatch):
     module.review_preparation = review_preparation
     monkeypatch.setitem(sys.modules, module.__name__, module)
 
-    def review_pick(gateway, request_name, version, warehouse):
+    def review_pick(gateway, request_name, version, warehouse, *batch_args):
         assert gateway.frappe.session is session
-        native_call("pick-review", request_name, version, warehouse)
+        native_call("pick-review", request_name, version, warehouse, *batch_args)
         return state.pick
 
     def confirm_pick(gateway, expected):
@@ -231,6 +232,30 @@ def test_preparation_returns_exact_review_without_private_native_messages(rpc, s
         "company": "COMP-A", "item_code": "ITEM-A", "quantity": 2, "stock_uom": "Pack",
         "state": state, "balances": balances,
     }
+    assert rpc.calls == [("preparation", "MR-A", ORDER["version"])]
+    assert_clean(rpc)
+
+
+@pytest.mark.parametrize(("state", "expiry"), [("draft", "2028-02-29"), ("submitted", None)])
+def test_preparation_returns_selected_lot_only_for_existing_pick(rpc, state, expiry):
+    rpc.preparation.update(SELECTED_LOT, state=state, balances=[], expiry_date=expiry)
+    assert rpc.invoke("review_preparation") == rpc.preparation
+    assert rpc.calls == [("preparation", "MR-A", ORDER["version"])]
+    assert_clean(rpc)
+
+
+@pytest.mark.parametrize(("state", "lot"), [
+    ("unpicked", SELECTED_LOT), ("manual_review", SELECTED_LOT),
+    ("draft", {"batch_no": "LOT-A"}), ("submitted", {"expiry_date": None}),
+    ("draft", {**SELECTED_LOT, "batch_no": None}),
+    ("draft", {**SELECTED_LOT, "expiry_date": "2027-02-29"}),
+    ("submitted", {**SELECTED_LOT, "expiry_date": "20280229"}),
+    ("submitted", {**SELECTED_LOT, "patient": PRIVATE}),
+])
+def test_preparation_rejects_unexpected_selected_lot_evidence(rpc, state, lot):
+    rpc.preparation.update(lot, state=state, balances=[])
+    with pytest.raises(PermissionError, match="^Not permitted$"):
+        rpc.invoke("review_preparation")
     assert rpc.calls == [("preparation", "MR-A", ORDER["version"])]
     assert_clean(rpc)
 
@@ -419,6 +444,9 @@ def test_impersonation_refused_before_runtime(rpc, rpc_method):
     ("review_pick", {**PICK_REVIEW, "version": None}),
     ("review_pick", {**PICK_REVIEW, "warehouse": "WH-A "}),
     ("review_pick", {**PICK_REVIEW, "warehouse": []}),
+    ("review_pick", {**PICK_REVIEW, "batch_no": ""}),
+    ("review_pick", {**PICK_REVIEW, "batch_no": None}),
+    ("review_pick", {**PICK_REVIEW, **SELECTED_LOT}),
     ("confirm_pick", {**PICK_REVIEW, "action": "create"}),
     ("confirm_pick", {**PICK_CONFIRM, "pick": "PICK-A"}),
     ("confirm_pick", {**PICK_CONFIRM, "price": 1}),
@@ -427,6 +455,9 @@ def test_impersonation_refused_before_runtime(rpc, rpc_method):
     ("confirm_pick", {**PICK_CONFIRM, "version": None}),
     ("confirm_pick", {**PICK_CONFIRM, "warehouse": None}),
     ("confirm_pick", {**PICK_CONFIRM, "warehouse": " WH-A"}),
+    ("confirm_pick", {**PICK_CONFIRM, "batch_no": None}),
+    ("confirm_pick", {**PICK_CONFIRM, "batch_no": " LOT-A"}),
+    ("confirm_pick", {**PICK_CONFIRM, **SELECTED_LOT}),
     ("confirm_pick", {**PICK_CONFIRM, "action": "Create"}),
     ("confirm_pick", {**PICK_CONFIRM, "review_token": "A" * 64}),
     ("confirm_pick", {**PICK_CONFIRM, "review_token": "a" * 63}),
@@ -484,8 +515,35 @@ def test_pick_review_returns_exact_evidence(rpc, warehouse, existing):
     assert_clean(rpc)
 
 
+@pytest.mark.parametrize(("warehouse", "existing", "expiry"), [
+    ("WH-A", {}, "2028-02-29"),
+    (None, {"state": "draft", "pick": "PICK-A", "pick_version": "draft-version"}, None),
+    (None, {"state": "submitted", "pick": "PICK-A", "pick_version": "v", "review_token": None}, None),
+])
+def test_pick_review_passes_exact_selected_lot_to_native(rpc, warehouse, existing, expiry):
+    body = {**IDENTITY, "warehouse": warehouse, "batch_no": "LOT-A"}
+    rpc.pick.update(existing, batch_no="LOT-A", expiry_date=expiry)
+    assert rpc.invoke("review_pick", body) == rpc.pick
+    assert rpc.calls == [("pick-review", "MR-A", ORDER["version"], warehouse, "LOT-A")]
+    assert_clean(rpc)
+
+
+@pytest.mark.parametrize("lot", [
+    {}, {"batch_no": "LOT-A"}, {"expiry_date": None},
+    {**SELECTED_LOT, "batch_no": "lot-a"}, {**SELECTED_LOT, "expiry_date": "2027-02-29"},
+    {**SELECTED_LOT, "expiry_date": False}, {**SELECTED_LOT, "patient": PRIVATE},
+])
+def test_pick_review_rejects_missing_substituted_or_malformed_selected_lot(rpc, lot):
+    rpc.pick.update(lot)
+    with pytest.raises(PermissionError, match="^Not permitted$"):
+        rpc.invoke("review_pick", {**PICK_REVIEW, "batch_no": "LOT-A"})
+    assert rpc.calls == [("pick-review", "MR-A", ORDER["version"], "WH-A", "LOT-A")]
+    assert_clean(rpc)
+
+
 @pytest.mark.parametrize(("warehouse", "preview"), [
     ("WH-A", None), ("WH-A", {}), ("WH-A", {**PICK, "patient": PRIVATE}),
+    ("WH-A", {**PICK, **SELECTED_LOT}),
     ("WH-A", {**PICK, "request": "mr-a"}), ("WH-A", {**PICK, "version": "stale"}),
     ("WH-A", {**PICK, "warehouse": "WH-B"}), ("WH-A", {**PICK, "warehouse": None}),
     ("WH-A", {**PICK, "company": ""}), ("WH-A", {**PICK, "item_code": {}}),
@@ -512,8 +570,9 @@ def test_pick_review_denies_malformed_or_mismatched_runtime_evidence(rpc, wareho
 
 
 @pytest.mark.parametrize("action", ["create", "submit"])
-def test_pick_confirmation_acknowledges_without_echoing_native_data_or_token(rpc, action):
-    body = {**PICK_CONFIRM, "action": action}
+@pytest.mark.parametrize("lot", [{}, {"batch_no": "LOT-A"}])
+def test_pick_confirmation_acknowledges_without_echoing_native_data_or_token(rpc, action, lot):
+    body = {**PICK_CONFIRM, **lot, "action": action}
     form = {"cmd": "clinic_ui.api.dispensing.confirm_pick", **body}
     assert rpc.invoke("confirm_pick", body, dispatched=form) == {
         **IDENTITY, "action": action, "status": "acknowledged",
@@ -523,8 +582,9 @@ def test_pick_confirmation_acknowledges_without_echoing_native_data_or_token(rpc
     assert_clean(rpc)
 
 
-def test_group_pick_confirm_is_one_native_transaction(rpc):
-    body = {"selections": [PICK_CONFIRM, dict(PICK_CONFIRM, request="MR-C", review_token="b" * 64)]}
+@pytest.mark.parametrize("lot", [{}, {"batch_no": "LOT-A"}])
+def test_group_pick_confirm_is_one_native_transaction(rpc, lot):
+    body = {"selections": [PICK_CONFIRM, {**PICK_CONFIRM, **lot, "request": "MR-C", "review_token": "b" * 64}]}
     assert rpc.invoke("confirm_pick", body) == {
         "requests": [PICK_CONFIRM["request"], "MR-C"], "action": "create", "status": "acknowledged",
     }
@@ -533,6 +593,8 @@ def test_group_pick_confirm_is_one_native_transaction(rpc):
 
 
 @pytest.mark.parametrize("other", [PICK_CONFIRM, dict(PICK_CONFIRM, request="MR-C", qty=1),
+                                    dict(PICK_CONFIRM, **SELECTED_LOT, request="MR-C"),
+                                    dict(PICK_CONFIRM, request="MR-C", batch_no=""),
                                     dict(PICK_CONFIRM, request="MR-C", action="submit")])
 def test_invalid_group_pick_does_not_dispatch(rpc, other):
     with pytest.raises(PermissionError):

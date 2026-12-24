@@ -5,13 +5,15 @@ import re
 from hashlib import sha256
 from hmac import compare_digest
 
-from clinic_ui.runtime import dispensing_history, dispensing_settlement, dispensing_stock
+from clinic_ui.core import policy
+from clinic_ui.runtime import dispensing_history, dispensing_lots, dispensing_settlement, dispensing_stock
 from clinic_ui.runtime.cashier_estimate_sources import _exists, _one
 from clinic_ui.runtime.cashier_posted_charges import (
     ENCOUNTER, INVOICE, INVOICE_ITEM, MEDICATION_REQUEST, _direct_appointment, _submitted,
 )
 from clinic_ui.runtime.cashier_review_transaction import invoice_review_transaction
 from clinic_ui.runtime.dispensing_docinfo import release_docinfo
+from clinic_ui.runtime.dispensing_lot_demand import check_lot_demand
 from clinic_ui.runtime.dispensing_orders import _FACT_FIELDS, _is_current_member
 from clinic_ui.runtime.dispensing_pick import _BIN_FIELDS, _pick_facts, _version
 from clinic_ui.runtime.dispensing_preparation import (
@@ -94,7 +96,7 @@ def _billed_request(gateway, invoice, appointment, request_name, actor, *, for_u
     return request
 
 
-def _pick(gateway, order, actor, *, for_update):
+def _pick(gateway, order, actor, *, for_update, tracked=False):
     frappe = gateway.frappe
     _require_fields(gateway, _PICK, ("locations",))
     _require_pick_fields(gateway)
@@ -102,8 +104,15 @@ def _pick(gateway, order, actor, *, for_update):
     if hit is None:
         raise ValueError()
     pick = dispensing_settlement._exact_doc(frappe, _PICK, hit["parent"], for_update=for_update)
+    if not _submitted(pick) or pick.docstatus != hit["docstatus"]:
+        raise ValueError()
+    if tracked:
+        row, = pick.locations
+        if row.name != hit["name"] or not _identity(row.batch_no):
+            raise ValueError()
+        order = order | {"batch_no": row.batch_no}
     _check_pick(gateway, order, actor, pick)
-    if not _submitted(pick) or pick.docstatus != hit["docstatus"] or pick.locations[0].name != hit["name"]:
+    if pick.locations[0].name != hit["name"]:
         raise ValueError()
     return pick, _pick_facts(gateway, pick)
 
@@ -120,10 +129,18 @@ def _stock(gateway, order, pick_row):
     if available is None or any(getattr(balance, field) != order[field] for field in _BIN_FIELDS[:-1]):
         raise ValueError()
 
-    available -= dispensing_stock.outstanding_quantity(frappe.db, order, {pick_row.name})
-    if available < order["quantity"]:
+    excluded = {pick_row.name}
+    if "batch_no" not in order:
+        if available - dispensing_stock.outstanding_quantity(frappe.db, order, excluded) < order["quantity"]:
+            raise ValueError()
+        return balance, None
+
+    batch = dispensing_lots.batch_evidence(gateway, order, order["batch_no"])
+    bin_outstanding, lots = dispensing_stock.outstanding_quantities(frappe.db, order, excluded, tracked=True)
+    lot_outstanding = lots.get(batch.batch_no, 0)
+    if min(available - bin_outstanding, batch.available - lot_outstanding) < order["quantity"]:
         raise ValueError()
-    return balance
+    return balance, (batch, bin_outstanding, lot_outstanding)
 
 
 def _proposal(gateway, visit, request_name, actor, *, for_update=False):
@@ -145,7 +162,8 @@ def _proposal(gateway, visit, request_name, actor, *, for_update=False):
     quantity = request.quantity
     if (
         item is None or not _flag(item.is_stock_item, 1)
-        or any(not _flag(getattr(item, field), 0) for field in ("has_batch_no", "has_serial_no", "disabled"))
+        or not (_flag(item.has_batch_no, 0) or _flag(item.has_batch_no, 1))
+        or not _flag(item.has_serial_no, 0) or not _flag(item.disabled, 0)
         or not _identity(item.stock_uom)
         or line.item_code != item.name or line.uom != item.stock_uom or line.stock_uom != item.stock_uom
         or type(quantity) is not int or quantity <= 0
@@ -156,7 +174,8 @@ def _proposal(gateway, visit, request_name, actor, *, for_update=False):
         raise ValueError()
     order = dict(request=request.name, company=request.company, item_code=item.name,
                  quantity=quantity, stock_uom=item.stock_uom)
-    pick, pick_facts = _pick(gateway, order, actor, for_update=for_update)
+    tracked = _flag(item.has_batch_no, 1)
+    pick, pick_facts = _pick(gateway, order, actor, for_update=for_update, tracked=tracked)
     picked, = pick.locations
     # Any single competing reference is sufficient, including on draft
     # rows and regardless of the other references or parent permissions.
@@ -164,7 +183,10 @@ def _proposal(gateway, visit, request_name, actor, *, for_update=False):
         (_LINK, request.name), ("si_detail", line.name), ("pick_list_item", picked.name), ("against_pick_list", pick.name),
     )):
         raise ValueError()
-    balance = _stock(gateway, order | {"warehouse": picked.warehouse}, picked)
+    order["warehouse"] = picked.warehouse
+    if tracked:
+        order["batch_no"] = picked.batch_no
+    balance, lot_stock = _stock(gateway, order, picked)
     public = dict(request=request.name, patient_name=request.patient_name, medication=request.medication,
                   item_code=item.name, quantity=quantity, stock_uom=item.stock_uom, warehouse=picked.warehouse)
     evidence = [
@@ -173,9 +195,13 @@ def _proposal(gateway, visit, request_name, actor, *, for_update=False):
         _stamp(invoice), _stamp(payment), _stamp(payment.references[0]), _stamp(line), _stamp(request),
         pick_facts, _stamp(balance), str(_money(balance.actual_qty)),
     ]
+    if lot_stock is not None:
+        batch, bin_outstanding, lot_outstanding = lot_stock
+        public.update(batch_no=batch.batch_no, expiry_date=batch.expiry_date)
+        evidence.append((batch.version, str(batch.available), str(bin_outstanding), str(lot_outstanding)))
     encoded = json.dumps(evidence, sort_keys=True, separators=(",", ":"), allow_nan=False)
     public["review_token"] = sha256(encoded.encode()).hexdigest()
-    return public, (invoice, payment, line, request, pick), balance
+    return public, (invoice, payment, line, request, pick), balance, order
 
 
 def review_handover(gateway, invoice_name):
@@ -189,7 +215,7 @@ def review_handover(gateway, invoice_name):
         for line in visit[0].items:
             if line.reference_dt == MEDICATION_REQUEST:
                 try:
-                    public, documents, _ = _proposal(gateway, visit, line.reference_dn, actor)
+                    public, documents, _, _ = _proposal(gateway, visit, line.reference_dn, actor)
                 except Exception:
                     continue
                 with invoice_review_transaction(gateway.frappe):
@@ -229,7 +255,7 @@ def prepare_handovers(gateway, invoice_name, selections):
             if line.reference_dt != MEDICATION_REQUEST or line.reference_dn not in tokens:
                 continue
             name = line.reference_dn
-            public, docs, balance = _proposal(gateway, visit, name, actor, for_update=True)
+            public, docs, balance, _ = _proposal(gateway, visit, name, actor, for_update=True)
             balances[balance.name] = (_stamp(balance), _money(balance.actual_qty))
             if not compare_digest(public["review_token"], tokens[name]):
                 raise ValueError()
@@ -248,11 +274,25 @@ def prepare_handovers(gateway, invoice_name, selections):
         with invoice_review_transaction(frappe):
             if dispensing_history._require_pharmacy_actor(gateway) != actor:
                 raise ValueError()
+            if any("batch_no" in public for public in reviewed.values()):
+                stored_roles = gateway.fresh_user_roles(actor)
+                cached_roles = frappe.get_roles(actor)
+                if (
+                    stored_roles is None or not isinstance(cached_roles, (tuple, list))
+                    or any(not isinstance(role, str) or not role for role in cached_roles)
+                    or set(stored_roles) != set(cached_roles).difference(policy.AUTOMATIC_FRAMEWORK_ROLES)
+                ):
+                    raise ValueError()
             current = _visit(gateway, invoice_name, actor)
+            tracked = []
             for name, public in reviewed.items():
-                fresh, _, _ = _proposal(gateway, current, name, actor)
+                fresh, docs, balance, order = _proposal(gateway, current, name, actor)
                 if fresh != public:
                     raise ValueError()
+                if "batch_no" in order:
+                    tracked.append((order, balance.actual_qty, docs[-1].locations[0].name))
+            if tracked:
+                check_lot_demand(gateway, tracked)
         return documents
     except Exception:
         raise ValueError(_ERROR) from None

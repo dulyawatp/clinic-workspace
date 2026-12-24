@@ -1,5 +1,6 @@
 """Read-only native preparation evidence for one authorized prescription."""
 
+from datetime import date
 from math import isfinite
 
 from clinic_ui.runtime import dispensing_lots, dispensing_orders
@@ -129,7 +130,7 @@ def _active_pick_hit(db, request):
         filters["name"] = [">", cursor]
 
 
-def _existing_pick(gateway, order, actor, *, required=True):
+def _existing_pick(gateway, order, actor, *, required=True, allow_tracked=False):
     frappe = gateway.frappe
     hit = _active_pick_hit(frappe.db, order["request"])
     if hit is None:
@@ -143,6 +144,22 @@ def _existing_pick(gateway, order, actor, *, required=True):
     if names != [hit["parent"]]:
         raise ValueError()
     pick = _read_doc(frappe, _PICK, names[0], actor)
+    if allow_tracked:
+        if pick is None:
+            raise ValueError()
+        fields = ["name", "parent", "parenttype", "parentfield", _LINK, "docstatus"]
+        stored, = frappe.db.get_values(
+            _LOCATION, {"name": hit["name"]}, [*fields, "batch_no"],
+            as_dict=True, cache=False, order_by=None, limit=2,
+        )
+        if any(stored[field] != hit[field] for field in fields):
+            raise ValueError()
+        batch = stored["batch_no"]
+        if order.get("batch_no") not in (None, "", batch):
+            raise ValueError()
+        order = {**order, "batch_no": batch}
+    elif order.get("batch_no") not in (None, ""):
+        raise ValueError()
     _check_pick(gateway, order, actor, pick)
     if pick.docstatus != hit["docstatus"] or pick.locations[0].name != hit["name"]:
         raise ValueError()
@@ -259,7 +276,7 @@ def review_preparation(gateway, request_name, version):
     return preparation_for_order(gateway, detail, discover_lots=True)
 
 
-def preparation_for_order(gateway, detail, *, discover_lots=False):
+def preparation_for_order(gateway, detail, *, discover_lots=False, batch_no=None):
     order = {field: detail[field] for field in _DETAIL_FIELDS}
     try:
         frappe = gateway.frappe
@@ -277,17 +294,31 @@ def preparation_for_order(gateway, detail, *, discover_lots=False):
             or not _flag(item.has_serial_no, 0) or not _flag(item.disabled, 0)
         ):
             raise ValueError()
-        tracked = discover_lots and _flag(item.has_batch_no, 1)
-        if not tracked and not _flag(item.has_batch_no, 0):
+        tracked = _flag(item.has_batch_no, 1)
+        if (
+            not tracked and not _flag(item.has_batch_no, 0)
+            or batch_no is not None and (not tracked or not _identity(batch_no))
+            or tracked and not (discover_lots or batch_no is not None)
+        ):
             raise ValueError()
 
-        pick = _existing_pick(gateway, order, actor, required=False)
+        selected = {**order, "batch_no": batch_no} if batch_no is not None else order
+        pick = _existing_pick(gateway, selected, actor, required=False, allow_tracked=tracked)
         if pick is not None:
-            if tracked:
+            batch = pick.locations[0].batch_no
+            if tracked != _identity(batch):
                 raise ValueError()
-            return {**order, "state": "draft" if pick.docstatus == 0 else "submitted", "balances": []}
+            result = {**order, "state": "draft" if pick.docstatus == 0 else "submitted", "balances": []}
+            if tracked and discover_lots:
+                _require_fields(gateway, "Batch", ("item", "expiry_date"))
+                batch_doc = _read_doc(frappe, "Batch", batch, actor)
+                if batch_doc is None or batch_doc.item != order["item_code"]:
+                    raise ValueError()
+                expiry = batch_doc.expiry_date
+                result.update(batch_no=batch, expiry_date=None if expiry in (None, "") else date.fromisoformat(str(expiry)).isoformat())
+            return result
         balances = _stock_balances(gateway, order, actor)
-        if tracked:
+        if tracked and discover_lots:
             for balance in balances:
                 try:
                     lots = dispensing_lots.available_lots(

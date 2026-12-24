@@ -5,16 +5,21 @@ import {
   type AuthorizedOrderRow, type PickAction, type PickProposal,
 } from "../../transport/native/authorizedOrders";
 import { authorizedOrderBatchCopy } from "./authorized-order-batch-copy";
-import { type LotBalance, PickLotPreview, trackedLotBalances } from "./PickLotPreview";
+import { type LotBalance, PickLotAllocation, PickLotPreview, PickLotSelect, trackedLotBalances } from "./PickLotPreview";
 import "./authorized-order-batch.css";
 
 type Order = Extract<Awaited<ReturnType<typeof reviewAuthorizedOrder>>, { state: "ready" }>["order"];
 type PendingReason = "pending" | "different" | "differentVisit" | "shortage" | "manual" | "submitted" | "blocked";
-type ReviewRow = { row: AuthorizedOrderRow } & (
+type ReviewRow = {
+  row: AuthorizedOrderRow;
+  preview?: { lotBalances: LotBalance[]; quantity: number; stockUom: string };
+  allocation?: { batch_no: string; expiry_date: string | null | undefined };
+} & (
   { reason: PendingReason } |
-  { reason: "lotPreview"; lotBalances: LotBalance[]; quantity: number; stockUom: string } |
-  { order: Order; attemptKey: string; warehouses: string[]; proposal: PickProposal | null }
+  { order: Order; attemptKey: string; warehouses: string[]; proposal: PickProposal | null;
+    warehouse?: string; batchNo?: string; failed?: boolean }
 );
+type PickRow = Extract<ReviewRow, { order: Order }>;
 type Notice = "sending" | "acknowledged" | "unknown";
 
 function blocked(actions: Set<PickAction> | undefined, action: PickAction) {
@@ -107,29 +112,30 @@ export function NativeAuthorizedOrderBatch({ candidates, language, isCurrent, si
         continue;
       }
       const { preparation } = result;
+      const allocation = preparation.batch_no === undefined ? undefined :
+        { batch_no: preparation.batch_no, expiry_date: preparation.expiry_date };
       if (preparation.state === "manual_review" || preparation.state === "submitted") {
-        next.push({ row, reason: preparation.state === "submitted" ? "submitted" : "manual" });
-        continue;
-      }
-      const lotBalances = trackedLotBalances(preparation.balances);
-      if (lotBalances.length > 0) {
-        next.push({ row, reason: "lotPreview", lotBalances, quantity: preparation.quantity, stockUom: preparation.stock_uom });
+        next.push({ row, allocation, reason: preparation.state === "submitted" ? "submitted" : "manual" });
         continue;
       }
       const attemptKey = await signAttempt(row.request);
       if (!stillCurrent(controller)) return;
       if (preparation.state === "unpicked") {
-        const warehouses = preparation.balances.filter(({ actual_qty }) => actual_qty >= order.quantity).map(({ warehouse }) => warehouse);
-        if (!attemptKey || blocked(attempted.get(attemptKey), "create")) next.push({ row, reason: "blocked" });
+        const lotBalances = trackedLotBalances(preparation.balances);
+        const preview = lotBalances.length > 0 ? { lotBalances, quantity: preparation.quantity, stockUom: preparation.stock_uom } : undefined;
+        const warehouses = preview ? [] :
+          preparation.balances.filter(({ actual_qty }) => actual_qty >= order.quantity).map(({ warehouse }) => warehouse);
+        if (!attemptKey || blocked(attempted.get(attemptKey), "create")) next.push({ row, preview, reason: "blocked" });
+        else if (preview) next.push({ row, order, attemptKey, preview, warehouses: [], proposal: null });
         else if (warehouses.length === 0) next.push({ row, reason: "shortage" });
         else next.push({ row, order, attemptKey, warehouses, proposal: null });
         continue;
       }
-      const pick = await reviewPick(order, null, controller.signal);
+      const pick = await reviewPick(order, null, controller.signal, preparation.batch_no);
       if (!canUseReview(controller, pick.state)) return;
-      if (pick.state !== "ready") next.push({ row, reason: "pending" });
-      else if (pick.proposal.state === "submitted") next.push({ row, reason: "submitted" });
-      else if (!attemptKey) next.push({ row, reason: "blocked" });
+      if (pick.state !== "ready") next.push({ row, allocation, reason: "pending" });
+      else if (pick.proposal.state === "submitted") next.push({ row, allocation, reason: "submitted" });
+      else if (!attemptKey) next.push({ row, allocation, reason: "blocked" });
       else next.push({ row, order, attemptKey, warehouses: [], proposal: pick.proposal });
     }
     operation.current = null;
@@ -155,35 +161,73 @@ export function NativeAuthorizedOrderBatch({ candidates, language, isCurrent, si
     if (notice && notice !== "sending") feedback.current?.focus();
   }, [notice]);
 
-  async function checkWarehouse(entry: Extract<ReviewRow, { order: Order }>, warehouse: string) {
-    if (operation.current || notice || !entry.warehouses.includes(warehouse)) return;
+  function clearRowConfirmation(request: string) {
+    setIncluded((previous) => previous.filter((name) => name !== request));
+    setConfirmed(false);
+  }
+
+  function selectWarehouse(entry: PickRow, warehouse: string) {
+    if (operation.current || notice) return;
+    if (!entry.preview) {
+      if (entry.warehouses.includes(warehouse)) void checkPick(entry, warehouse);
+      return;
+    }
+    const lots = entry.preview.lotBalances.find((balance) => balance.warehouse === warehouse)?.lots;
+    if (!lots?.some((lot) => lot.pickable_qty >= entry.order.quantity)) return;
+    clearRowConfirmation(entry.row.request);
+    setRows((previous) => previous.map((row) => row === entry
+      ? { ...entry, warehouse, batchNo: undefined, proposal: null, failed: false } : row));
+  }
+
+  async function checkPick(entry: PickRow, warehouse: string, batchNo?: string) {
+    if (operation.current || notice) return;
+    if (entry.preview && !entry.preview.lotBalances.find((balance) => balance.warehouse === warehouse)?.lots
+      ?.some((lot) => lot.batch_no === batchNo && lot.pickable_qty >= entry.order.quantity)) return;
     const controller = new AbortController();
     operation.current = controller;
     if (!stillCurrent(controller)) return;
     setChecking({ request: entry.row.request, warehouse });
-    setIncluded((previous) => previous.filter((request) => request !== entry.row.request));
-    setConfirmed(false);
-    const result = await reviewPick(entry.order, warehouse, controller.signal);
+    clearRowConfirmation(entry.row.request);
+    setRows((previous) => previous.map((row) => row === entry
+      ? { ...entry, warehouse, batchNo, proposal: null, failed: false } : row));
+    const result = await reviewPick(entry.order, warehouse, controller.signal, batchNo);
     if (!canUseReview(controller, result.state)) return;
     operation.current = null;
     setChecking(null);
-    setRows((previous) => previous.map((row) => row === entry
-      ? result.state === "ready" ? { ...entry, proposal: result.proposal } : { row: entry.row, reason: "pending" }
+    setRows((previous) => previous.map((row) => row.row.request === entry.row.request && "order" in row
+      ? result.state === "ready" ? { ...row, proposal: result.proposal } :
+        entry.preview ? { ...row, failed: true } : { row: entry.row, reason: "pending" }
       : row));
   }
 
   const ready = rows.flatMap((entry) =>
     "order" in entry && entry.proposal?.state === (action === "create" ? "unpicked" : "draft") &&
-    !blocked(attempted.get(entry.attemptKey), action) ? [{ key: entry.attemptKey, proposal: entry.proposal }] : []);
+    !blocked(attempted.get(entry.attemptKey), action) ? [{ key: entry.attemptKey, proposal: entry.proposal, preview: entry.preview }] : []);
   const readyRequests = new Set(ready.map(({ proposal }) => proposal.request));
   const selected = ready.filter(({ proposal }) => included.includes(proposal.request));
   const allIncluded = ready.length > 0 && selected.length === ready.length;
   const sharesStock = new Set(selected.map(({ proposal }) =>
     JSON.stringify([proposal.item_code, proposal.warehouse]))).size < selected.length;
+  // Preview proves each selected lot's net limit and the physical Bin cap for new drafts.
+  // The server alone can revalidate the net Bin and exclude the right rows for existing drafts.
+  const combinedShortage = action === "create" && selected.some(({ proposal, preview }) => {
+    if (proposal.batch_no === undefined) return false;
+    const balance = preview?.lotBalances.find(({ warehouse }) => warehouse === proposal.warehouse);
+    const lot = balance?.lots?.find(({ batch_no }) => batch_no === proposal.batch_no);
+    if (!balance || !lot) return true;
+    let binDemand = 0;
+    let lotDemand = 0;
+    for (const { proposal: other } of selected) {
+      if (other.item_code !== proposal.item_code || other.warehouse !== proposal.warehouse) continue;
+      binDemand += other.quantity;
+      if (other.batch_no === proposal.batch_no) lotDemand += other.quantity;
+    }
+    return binDemand > balance.actual_qty || lotDemand > lot.pickable_qty;
+  });
 
   async function write() {
     const [first] = selected;
-    if (operation.current || locked || !confirmed || !first ||
+    if (operation.current || locked || !confirmed || !first || combinedShortage ||
         selected.some(({ key }) => blocked(attempted.get(key), action))) return;
     const controller = new AbortController();
     operation.current = controller;
@@ -257,8 +301,13 @@ export function NativeAuthorizedOrderBatch({ candidates, language, isCurrent, si
             <tbody role="rowgroup">{rows.map((entry) => {
               const { row } = entry;
               const proposal = "order" in entry ? entry.proposal : null;
+              const allocation = proposal ?? entry.allocation;
               const request = row.request;
               const isChecking = checking?.request === request;
+              const warehouse = "order" in entry ? entry.warehouse ?? proposal?.warehouse ?? "" : "";
+              const warehouseLots = entry.preview?.lotBalances.find((balance) => balance.warehouse === warehouse)?.lots;
+              const hasEligibleLot = entry.preview?.lotBalances.some(({ lots }) =>
+                lots?.some((lot) => lot.pickable_qty >= (entry.preview?.quantity ?? 0)));
               return <tr key={request} role="row">
                 <th scope="row" role="rowheader" data-label={copy.order}>
                   <div>
@@ -266,29 +315,41 @@ export function NativeAuthorizedOrderBatch({ candidates, language, isCurrent, si
                     <p className="pc-note">{copy.itemCode}: <bdi>{row.item_code}</bdi></p>
                     <p className="pc-note">{copy.company}: <bdi>{row.company}</bdi></p>
                     {"order" in entry && <p className="pc-note"><bdi>{entry.order.quantity} {entry.order.stock_uom}</bdi></p>}
-                    {"lotBalances" in entry && <p className="pc-note"><bdi>{entry.quantity} {entry.stockUom}</bdi></p>}
                   </div>
                 </th>
                 <td role="cell" data-label={copy.status}>
                   <div>
-                    {"lotBalances" in entry && notice ? copy.recheckRow : "reason" in entry ? copy[entry.reason] : notice ? copy.recheckRow : isChecking ?
+                    {notice && entry.preview ? copy.recheckRow : "reason" in entry ? copy[entry.reason] : notice ? copy.recheckRow : isChecking ?
                       <span role="status">{copy.checkingWarehouse}</span> : proposal?.state === "draft" ?
                         (blocked(attempted.get(entry.attemptKey), "submit") ? copy.blocked : copy.draft) :
-                        action === "submit" ? copy.needsDraft : proposal ? copy.ready : copy.chooseWarehouse}
+                        action === "submit" ? copy.needsDraft : proposal ? copy.ready :
+                          entry.failed ? copy.pending : entry.preview && !hasEligibleLot ? copy.noEligibleLot :
+                            entry.preview && warehouse ? copy.chooseLot : copy.chooseWarehouse}
                     {proposal?.pick && <p className="pc-note"><bdi>{proposal.pick}</bdi></p>}
+                    {allocation?.batch_no && <dl className="pick-lot-preview__facts">
+                      <PickLotAllocation batchNo={allocation.batch_no} expiryDate={allocation.expiry_date} />
+                    </dl>}
                   </div>
                 </td>
                 <td role="cell" data-label={copy.warehouse}>
-                  {"lotBalances" in entry && !notice ?
-                    <PickLotPreview balances={entry.lotBalances} quantity={entry.quantity} stockUom={entry.stockUom} /> :
-                  "order" in entry && !notice && action === "create" && entry.warehouses.length > 0 ? (
-                    <div className="pc-field">
-                      <select aria-label={copy.warehouseFor(request)} disabled={busy}
-                        value={isChecking ? checking.warehouse : proposal?.warehouse ?? ""}
-                        onChange={(event) => void checkWarehouse(entry, event.target.value)}>
-                        <option value="" disabled>{copy.chooseWarehouse}</option>
-                        {entry.warehouses.map((warehouse) => <option key={warehouse}>{warehouse}</option>)}
-                      </select>
+                  {!notice && (entry.preview || ("order" in entry && action === "create" && entry.warehouses.length > 0)) ? (
+                    <div className="pick-lot-controls">
+                      {entry.preview && <PickLotPreview balances={entry.preview.lotBalances}
+                        quantity={entry.preview.quantity} stockUom={entry.preview.stockUom} />}
+                      {"order" in entry && action === "create" && <div className="pc-field">
+                        <select aria-label={copy.warehouseFor(request)} disabled={busy}
+                          value={isChecking ? checking.warehouse : warehouse}
+                          onChange={(event) => selectWarehouse(entry, event.target.value)}>
+                          <option value="" disabled>{copy.chooseWarehouse}</option>
+                          {entry.preview ? entry.preview.lotBalances.map(({ warehouse, lots }) =>
+                            <option key={warehouse} value={warehouse}
+                              disabled={!lots?.some((lot) => lot.pickable_qty >= entry.order.quantity)}>{warehouse}</option>) :
+                            entry.warehouses.map((warehouse) => <option key={warehouse}>{warehouse}</option>)}
+                        </select>
+                        {warehouseLots && <PickLotSelect lots={warehouseLots} quantity={entry.order.quantity} disabled={busy}
+                          label={copy.lotFor(request)} value={entry.batchNo ?? ""}
+                          change={(batch) => void checkPick(entry, warehouse, batch)} />}
+                      </div>}
                     </div>
                   ) : proposal && <bdi>{proposal.warehouse}</bdi>}
                 </td>
@@ -317,14 +378,15 @@ export function NativeAuthorizedOrderBatch({ candidates, language, isCurrent, si
               {allIncluded ? copy.clearAll : copy.selectAll}
             </Button>
           </div>
-          {sharesStock && <p className="pc-note" role="status">{copy.combinedStock}</p>}
+          {combinedShortage ? <p role="alert">{copy.combinedShortage}</p> :
+            sharesStock && <p className="pc-note" role="status">{copy.combinedStock}</p>}
           <label className="delivery-items__printed authorized-order-batch__confirmation">
-            <input type="checkbox" checked={confirmed} disabled={locked || selected.length === 0}
+            <input type="checkbox" checked={confirmed} disabled={locked || selected.length === 0 || combinedShortage}
               onChange={(event) => setConfirmed(event.target.checked)} />
             <span>{action === "create" ? copy.confirmUnits : copy.confirmPicked}</span>
           </label>
           <div>
-            <Button variant="primary" disabled={locked || selected.length === 0 || !confirmed} onClick={() => void write()}>
+            <Button variant="primary" disabled={locked || selected.length === 0 || !confirmed || combinedShortage} onClick={() => void write()}>
               {action === "create" ? (selected.length === 1 ? copy.createOne : copy.createAction) :
                 (selected.length === 1 ? copy.submitOne : copy.submitAction)}
             </Button>

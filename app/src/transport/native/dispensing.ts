@@ -44,7 +44,9 @@ const handoverRow = z.strictObject({
   stock_uom: identifier,
   warehouse: identifier,
   review_token: reviewToken,
-});
+  batch_no: identifier.optional(),
+  expiry_date: z.iso.date().refine((value) => value.length === 10 && !value.startsWith("0000")).nullable().optional(),
+}).refine(({ batch_no, expiry_date }) => (batch_no === undefined) === (expiry_date === undefined));
 const handoverReview = z.object({
   message: z.strictObject({
     state: z.literal("ready"),

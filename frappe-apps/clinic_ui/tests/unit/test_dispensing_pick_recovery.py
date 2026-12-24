@@ -15,12 +15,13 @@ FIELDS = ("request", "version", "pick", "pick_version", "action", "review_token"
 
 @pytest.fixture
 def recovery(monkeypatch):
-    from clinic_ui.runtime import dispensing_pick_recovery as runtime
+    from clinic_ui.runtime import dispensing_bundle_recovery, dispensing_pick_recovery as runtime
 
     state = SimpleNamespace(
         locks=[], writes=[], conflicts=[], invoice_links=[], denied=set(), roles=["Pharmacy"],
         stored_roles=["Pharmacy"], fresh=False, on_fresh=lambda: None, on_pick_lock=lambda: None,
         authorized=True, external=False, write_result="persisted", rollbacks=[],
+        bundle_checks=[], bundle_link_unsafe=False, bundle_readback_unsafe=False, tracked_lookups=[],
     )
     request = SimpleNamespace(
         doctype="Medication Request", name="MR", modified=VERSION, company="A", patient="PAT",
@@ -37,6 +38,7 @@ def recovery(monkeypatch):
         item_code="MED", warehouse="W", qty=4, stock_qty=4, picked_qty=4,
         conversion_factor=1, stock_uom="Box", uom="Box", delivered_qty=0,
         serial_no=None, batch_no=None, serial_and_batch_bundle=None,
+        use_serial_batch_fields=0,
         sales_order=None, sales_order_item=None, material_request=None, material_request_item=None,
         product_bundle_item=None, transferred_qty=0, stock_reserved_qty=0, docstatus=0,
     )
@@ -80,6 +82,13 @@ def recovery(monkeypatch):
                     stored.docstatus = stored.locations[0].docstatus = 2
                     stored.status = "Cancelled"
                     stored.modified = NEXT
+                    stored_row = stored.locations[0]
+                    if stored_row.serial_and_batch_bundle and state.write_result != "retained_bundle":
+                        stored_row.serial_and_batch_bundle = "OTHER" if state.write_result == "swapped_bundle" else None
+                    if state.write_result == "row_changed":
+                        stored_row.qty += 1
+                    if state.write_result == "tracking_changed":
+                        stored_row.use_serial_batch_fields = 0
                 if state.write_result == "error":
                     raise RuntimeError("failed after native write")
 
@@ -148,9 +157,20 @@ def recovery(monkeypatch):
         ):
             raise ValueError()
         assert actor == frappe.session.user and doc.locations[0].custom_medication_request == order["request"]
+        child = doc.locations[0]
+        if child.batch_no != order.get("batch_no"):
+            raise ValueError()
+        if child.batch_no and (
+            child.use_serial_batch_fields != 1 or bool(child.serial_and_batch_bundle) != (doc.docstatus == 1)
+        ):
+            raise ValueError()
 
-    def existing_pick(gateway, order, actor):
+    def existing_pick(gateway, order, actor, *, required=True, allow_tracked=False):
+        assert required
         doc = get_doc("Pick List", state.pick.name)
+        state.tracked_lookups.append(allow_tracked)
+        if allow_tracked:
+            order = order | {"batch_no": doc.locations[0].batch_no}
         check_pick(gateway, order, actor, doc)
         return doc
 
@@ -172,6 +192,20 @@ def recovery(monkeypatch):
         if state.external:
             raise ValueError()
 
+    def verify_bundle_release(gateway, doc):
+        assert gateway is state.gateway and doc.docstatus == 1
+        assert doc.locations[0].serial_and_batch_bundle == state.row.serial_and_batch_bundle
+        state.bundle_checks.append(("release", doc.locations[0].serial_and_batch_bundle))
+        if state.bundle_link_unsafe:
+            raise ValueError()
+
+    def verify_bundle_cancelled(gateway, doc, bundle_name):
+        assert gateway is state.gateway and doc.docstatus == 2
+        assert doc.locations[0].serial_and_batch_bundle is None
+        state.bundle_checks.append(("cancelled", bundle_name))
+        if state.bundle_readback_unsafe:
+            raise ValueError()
+
     def deny():
         raise LinkedEncounterError("denied")
 
@@ -191,6 +225,8 @@ def recovery(monkeypatch):
     monkeypatch.setattr(runtime, "_check_external_links", check_external_links)
     monkeypatch.setattr(runtime, "_exists", linked)
     monkeypatch.setattr(runtime, "invoice_review_transaction", fresh_review)
+    monkeypatch.setattr(dispensing_bundle_recovery, "verify_bundle_release", verify_bundle_release)
+    monkeypatch.setattr(dispensing_bundle_recovery, "verify_bundle_cancelled", verify_bundle_cancelled)
     state.gateway = SimpleNamespace(
         frappe=frappe, fresh_user_roles=lambda actor: state.stored_roles,
         csrf_token_valid=lambda token: token == "csrf", deny=deny, rollback=rollback,
@@ -209,6 +245,12 @@ def test_recovery_specific_native_action_without_stock(recovery, status, action)
     # No stock access in the fixture; shared check accepts an existing direct lot.
     state.row.batch_no = "EXPIRED"
     state.item.has_batch_no = 1
+    state.row.use_serial_batch_fields = 1
+    if status:
+        state.row.serial_and_batch_bundle = "SABB"
+        # Generic checks would reject the reciprocal backlink and owning bundle.
+        state.external = True
+        state.conflicts.append(("Serial and Batch Bundle", {"voucher_type": "Pick List", "voucher_no": "PICK"}))
     review = state.review()
     assert {k: v for k, v in review.items() if k != "review_token"} == dict(
         request="MR", version=VERSION, item_code="MED", quantity=4, stock_uom="Box", company="A",
@@ -217,10 +259,64 @@ def test_recovery_specific_native_action_without_stock(recovery, status, action)
     assert state.confirm(review) is None
     assert state.locks[:3] == [("Sales Invoice", "SI"), ("Medication Request", "MR"), ("Pick List", "PICK")]
     assert state.writes == [(action, "PICK")]
+    assert state.tracked_lookups == [True] * 3
     if status:
         assert state.pick.docstatus == state.row.docstatus == 2
+        assert state.bundle_checks == [("release", "SABB")] * 3 + [("cancelled", "SABB")]
     else:
+        assert not state.bundle_checks
         assert ("Pick List", "PICK") not in state.docs and ("Pick List Item", "PICK-ROW") not in state.docs
+
+
+def submitted_batch(state):
+    state.pick.docstatus = state.row.docstatus = 1
+    state.pick.status = "Open"
+    state.item.has_batch_no = state.row.use_serial_batch_fields = 1
+    state.row.batch_no = "EXPIRED"
+    state.row.serial_and_batch_bundle = "SABB"
+
+
+@pytest.mark.parametrize("change", ["bundle", "revision", "permission", "external", "delivery", "sre", "sle"])
+def test_submitted_batch_rechecks_identity_authority_and_conflicts_before_cancel(recovery, change):
+    state = recovery
+    submitted_batch(state)
+    review = state.review()
+
+    def change_while_waiting():
+        if change == "bundle":
+            state.row.serial_and_batch_bundle = "OTHER"
+        elif change == "revision":
+            state.row.modified = NEXT
+        elif change == "permission":
+            state.denied.add("cancel")
+        elif change == "external":
+            state.bundle_link_unsafe = True
+        elif change == "delivery":
+            state.conflicts.append(("Delivery Note Item", {"si_detail": "SI-ROW"}))
+        elif change == "sre":
+            state.conflicts.append(("Stock Reservation Entry", {"voucher_type": "Pick List", "voucher_no": "PICK"}))
+        else:
+            state.conflicts.append(("Stock Ledger Entry", {"voucher_type": "Pick List", "voucher_no": "PICK"}))
+
+    state.on_fresh = change_while_waiting
+    with pytest.raises(LinkedEncounterError):
+        state.confirm(review)
+    assert not state.writes
+
+
+@pytest.mark.parametrize("result", ["retained_bundle", "swapped_bundle", "row_changed", "tracking_changed", "unsafe"])
+def test_submitted_batch_cancel_readback_requires_only_expected_changes(recovery, result):
+    state = recovery
+    submitted_batch(state)
+    state.write_result = result
+    state.bundle_readback_unsafe = result == "unsafe"
+    state.before = deepcopy(state.docs)
+    review = state.review()
+    with pytest.raises(LinkedEncounterError, match="denied"):
+        dispensing.confirm_pick_recovery(state.gateway, {key: review[key] for key in FIELDS}, "csrf")
+    assert state.writes == [("cancel", "PICK")]
+    assert state.rollbacks == [True]
+    assert state.docs["Pick List Item", "PICK-ROW"].serial_and_batch_bundle == "SABB"
 
 
 @pytest.mark.parametrize(("status", "denied"), [(0, "read"), (0, "delete"), (1, "write"), (1, "cancel")])

@@ -53,6 +53,8 @@ def test_group_confirm_once_and_reconcile_exact_set(context):
     dict(REVIEW, selections=[]), dict(CONFIRM, selections=SELECTIONS),
     dict(REVIEW, selections=[*SELECTIONS, SELECTIONS[0]]),
     dict(REVIEW, selections=[SELECTIONS[0], dict(SELECTIONS[1], qty=2)]),
+    dict(REVIEW, selections=[SELECTIONS[0], dict(SELECTIONS[1], batch_no="LOT-A")]),
+    dict(REVIEW, selections=[SELECTIONS[0], dict(SELECTIONS[1], expiry_date=None)]),
     dict(REVIEW, selections=[SELECTIONS[0], dict(SELECTIONS[1], review_token="")]),
     dict(REVIEW, requests=["MR-1", "MR-1"]), dict(REVIEW, requests=["MR-1", None]),
 ])
@@ -73,9 +75,14 @@ def test_group_failure_rolls_back_all_lines(context):
     gateway.rollback.assert_called_once()
 
 
-def test_review_then_confirm_exact_whole_line(context):
+@pytest.mark.parametrize("lot", [{}, {"batch_no": "LOT-A", "expiry_date": "2028-02-29"},
+                                 {"batch_no": "LOT-A", "expiry_date": None}])
+def test_review_then_confirm_exact_whole_line(context, lot):
     gateway, review, submit, status = context
-    assert dispensing.review_handover(gateway, REVIEW, "csrf") == dict(REVIEW, state="ready", rows=[ROW])
+    row = {**ROW, **lot}
+    review.return_value = [row]
+    assert dispensing.review_handover(gateway, REVIEW, "csrf") == dict(
+        REVIEW, state="ready", rows=[row])
     review.assert_called_once_with(gateway, "INV-1")
     submit.assert_not_called()
     assert dispensing.confirm_handover(gateway, CONFIRM, "csrf") == dict(
@@ -114,8 +121,14 @@ def test_handover_requires_current_pharmacy_employee(context, problem):
         operation.assert_not_called()
 
 
-@pytest.mark.parametrize("rows", [[dict(ROW, amount=1)], [dict(ROW, quantity=True)], [ROW, ROW],
-                                  [dict(ROW, review_token="bad")], [dict(ROW, quantity=0)]])
+@pytest.mark.parametrize("rows", [
+    [dict(ROW, amount=1)], [dict(ROW, quantity=True)], [ROW, ROW],
+    [dict(ROW, review_token="bad")], [dict(ROW, quantity=0)],
+    [dict(ROW, batch_no="LOT-A")], [dict(ROW, expiry_date=None)],
+    [dict(ROW, batch_no=" LOT-A", expiry_date=None)],
+    [dict(ROW, batch_no="LOT-A", expiry_date="2027-02-29")],
+    [dict(ROW, batch_no="LOT-A", expiry_date=None, amount=1)],
+])
 def test_review_denies_unverified_or_private_fields(context, rows):
     gateway, review, _, _ = context
     review.return_value = rows
@@ -123,10 +136,12 @@ def test_review_denies_unverified_or_private_fields(context, rows):
         dispensing.review_handover(gateway, REVIEW, "csrf")
 
 
-def test_confirmation_rejects_invalid_token_before_submit(context):
+@pytest.mark.parametrize("body", [dict(CONFIRM, review_token="bad"),
+                                  dict(CONFIRM, batch_no="LOT-A"), dict(CONFIRM, expiry_date=None)])
+def test_confirmation_rejects_invalid_evidence_before_submit(context, body):
     gateway, _, submit, _ = context
     with pytest.raises(PermissionError):
-        dispensing.confirm_handover(gateway, dict(CONFIRM, review_token="bad"), "csrf")
+        dispensing.confirm_handover(gateway, body, "csrf")
     submit.assert_not_called()
 
 

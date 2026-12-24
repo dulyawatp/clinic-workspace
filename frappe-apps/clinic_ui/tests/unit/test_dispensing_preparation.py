@@ -5,7 +5,7 @@ import pytest
 
 from clinic_ui.endpoints.linked_encounter import LinkedEncounterError
 from clinic_ui.runtime import dispensing_bundles, dispensing_lots, dispensing_orders
-from clinic_ui.runtime.dispensing_preparation import _check_pick, _read_doc, review_preparation
+from clinic_ui.runtime.dispensing_preparation import _check_pick, _existing_pick, _read_doc, review_preparation
 from clinic_ui.runtime.frappe_gateway import Gateway
 
 from .test_dispensing_history import ACTOR, history
@@ -20,6 +20,7 @@ def preparation(orders):
     base_meta, base_fields = frappe.get_meta, state.gateway._fields_readable
     state.native_denied, state.masks, state.lists, state.pick_checks = set(), set(), [], []
     state.stored_checks, state.readable_picks = [], set()
+    state.stored_pick_rows = {}
     state.link_level = True
     state.bin_names = []
     state.missing_fields = set()
@@ -103,6 +104,7 @@ def preparation(orders):
                 field: getattr(row, field)
                 for field in ("name", "parent", "parenttype", "parentfield", "custom_medication_request", "docstatus")
             } | (stored or {})
+            state.stored_pick_rows[row.name] = vars(row) | identity
             db.execute("PRAGMA query_only = OFF")
             db.execute("INSERT INTO `tabPick List Item` VALUES (?, ?, ?, ?, ?, ?)", tuple(identity.values()))
             db.execute("PRAGMA query_only = ON")
@@ -114,6 +116,7 @@ def preparation(orders):
             db.execute("PRAGMA query_only = OFF")
             db.execute("UPDATE `tabPick List Item` SET docstatus = ? WHERE name = ?", (status, name))
             db.execute("PRAGMA query_only = ON")
+            state.stored_pick_rows[name]["docstatus"] = status
 
         def sql(query, params, **kwargs):
             if "`tabPick List Item`" not in query:
@@ -165,6 +168,12 @@ def preparation(orders):
                     if kind == doctype and name.lower() == filters["name"].lower()
                 ][:limit]
             if doctype == "Pick List Item":
+                if filters.keys() == {"name"} and "batch_no" in fields:
+                    assert order_by is None and limit == 2
+                    return [
+                        {field: row[field] for field in fields}
+                        for row in state.stored_pick_rows.values() if row["name"].lower() == filters["name"].lower()
+                    ][:limit]
                 if "custom_medication_request" not in filters:
                     return []
                 assert fields == ["name", "parent", "parenttype", "parentfield", "custom_medication_request", "docstatus"]
@@ -258,6 +267,7 @@ def test_batch_preview_projects_only_authorized_warehouse_lots(preparation, monk
     monkeypatch.setattr(dispensing_lots, "available_lots", available_lots, raising=False)
     result = review(preparation)
     assert result["state"] == "unpicked"
+    assert result.keys().isdisjoint({"batch_no", "expiry_date"})
     assert result["balances"] == [
         {"warehouse": "W-A", "actual_qty": 5, "lots": lots},
         {"warehouse": "W-B", "actual_qty": 6, "lots": None},
@@ -468,6 +478,37 @@ def test_expired_batch_still_has_valid_draft_structure(tracked_structure):
     assert _check_pick(state.gateway, state.tracked_order, ACTOR, pick) is None
     assert len(state.allocation_reads) == 1
     assert not state.bundle_checks
+
+
+def test_tracking_opt_in_also_accepts_plain_existing_pick(preparation):
+    pick, _ = preparation.pick()
+    order = dict(request="MR-B", company="A", item_code="ITEM-A", stock_uom="Box", quantity=4)
+    assert _existing_pick(preparation.gateway, order, ACTOR, allow_tracked=True) is pick
+    assert "batch_no" not in order
+    assert review(preparation).keys().isdisjoint({"batch_no", "expiry_date"})
+
+
+@pytest.mark.parametrize(("status", "expected"), [(0, "draft"), (1, "submitted")])
+def test_public_preparation_recognizes_existing_expired_tracked_pick(tracked_structure, status, expected):
+    state = tracked_structure
+    state.item.has_batch_no = 1
+    pick, _ = state.make_tracked(status)
+    order = {key: value for key, value in state.tracked_order.items() if key != "batch_no"}
+    found = _existing_pick(state.gateway, order, ACTOR, allow_tracked=True)
+    assert found is pick and "batch_no" not in order
+    result = review(state)
+    assert (result["state"], result["batch_no"], result["expiry_date"], result["balances"]) == (
+        expected, "LOT-A", "2000-01-01", [],
+    )
+    state.masks.add(("Batch", "expiry_date"))
+    assert "batch_no" not in review(state)
+    assert_state(state, "manual_review")
+    assert _existing_pick(state.gateway, order, ACTOR, allow_tracked=True) is pick
+    state.masks.clear()
+    state.batch.expiry_date = None
+    assert review(state)["expiry_date"] is None
+    state.item.has_batch_no = 0
+    assert_state(state, "manual_review")
 
 
 def test_submitted_batch_requires_full_structure_and_verified_bundle(tracked_structure, monkeypatch):

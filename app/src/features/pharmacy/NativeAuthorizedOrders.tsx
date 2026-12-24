@@ -10,7 +10,7 @@ import { captureClinicRequestContext } from "../../transport/native/frappe";
 import { StatePanel } from "../../ui/StatePanel";
 import { authorizedOrderBatchCopy } from "./authorized-order-batch-copy";
 import { NativeAuthorizedOrderBatch } from "./NativeAuthorizedOrderBatch";
-import { type LotBalance, PickLotPreview, trackedLotBalances } from "./PickLotPreview";
+import { type LotBalance, PickLotAllocation, PickLotPreview, PickLotSelect, trackedLotBalances } from "./PickLotPreview";
 
 type Loading = { state: "loading" };
 type PageView = { offset: number } & (Loading | Awaited<ReturnType<typeof readAuthorizedOrders>>);
@@ -37,6 +37,7 @@ export function NativeAuthorizedOrders({ target, clearTarget }: {
   const [detail, setDetail] = useState<DetailView | null>(null);
   const [preparation, setPreparation] = useState<PreparationView | null>(null);
   const [warehouse, setWarehouse] = useState("");
+  const [batchNo, setBatchNo] = useState("");
   const [pick, setPick] = useState<PickView | null>(null);
   const [confirmed, setConfirmed] = useState(false);
   const [writeNotice, setWriteNotice] = useState<WriteNotice | null>(null);
@@ -72,6 +73,7 @@ export function NativeAuthorizedOrders({ target, clearTarget }: {
 
   function clearPicking() {
     setWarehouse("");
+    setBatchNo("");
     setPick(null);
     setConfirmed(false);
     setWriteNotice(null);
@@ -283,6 +285,8 @@ export function NativeAuthorizedOrders({ target, clearTarget }: {
   const lotBalances = prep?.state === "unpicked" ? trackedLotBalances(prep.balances) : [];
   const eligible = prep?.state === "unpicked" && lotBalances.length === 0
     ? prep.balances.filter(({ actual_qty }) => actual_qty >= prep.quantity) : [];
+  const warehouseLots = lotBalances.find((balance) => balance.warehouse === warehouse)?.lots;
+  const selectedLot = warehouseLots?.find((lot) => lot.batch_no === batchNo && lot.pickable_qty >= (prep?.quantity ?? 0));
   const pickBusy = pick?.state === "loading" || recovery?.state === "loading" || recovery?.state === "sending";
   const prepBusy = preparation?.state === "loading";
   const recoveryAction = prep?.state === "draft" ? "delete" : prep?.state === "submitted" ? "cancel" : null;
@@ -299,6 +303,7 @@ export function NativeAuthorizedOrders({ target, clearTarget }: {
     setRecovery({ state: "loading" });
     const result = await reviewPickRecovery(detail.order, controller.signal);
     const proposal = result.state === "ready" && result.proposal.action === recoveryAction &&
+      result.proposal.batch_no === (prep?.batch_no ?? null) &&
       (!inspected || (inspected.pick === result.proposal.pick &&
         inspected.pick_version === result.proposal.pick_version && inspected.warehouse === result.proposal.warehouse))
       ? result.proposal : null;
@@ -345,14 +350,16 @@ export function NativeAuthorizedOrders({ target, clearTarget }: {
     if (detail?.state !== "ready" || !prep || prep.state === "manual_review" ||
         pickRequest.current || preparationRequest.current || isTabHidden()) return;
     const selected = prep.state === "unpicked" ? warehouse : null;
-    if (prep.state === "unpicked" && (!attemptKey || hasAttempt || !eligible.some(({ warehouse }) => warehouse === selected))) return;
+    const batch = prep.state === "unpicked" ? selectedLot?.batch_no : prep.batch_no;
+    if (prep.state === "unpicked" && (!attemptKey || hasAttempt || (lotBalances.length > 0
+      ? batch === undefined : !eligible.some(({ warehouse }) => warehouse === selected)))) return;
     const controller = new AbortController();
     const isCurrent = captureClinicRequestContext();
     pickRequest.current = controller;
     setRecovery(null);
     setPick({ state: "loading" });
     setConfirmed(false);
-    const result = await reviewPick(detail.order, selected, controller.signal);
+    const result = await reviewPick(detail.order, selected, controller.signal, batch);
     if (pickRequest.current !== controller) return;
     pickRequest.current = null;
     if (!isCurrent() || isTabHidden()) {
@@ -521,26 +528,37 @@ export function NativeAuthorizedOrders({ target, clearTarget }: {
                     recovery?.state === "unknown" ? `${pickCopy}.recheck` : "authorizedOrders.preparation.check")}
                 </Button>
               </div>
-              {preparation && <PreparationResult result={preparation} lotBalances={lotBalances} />}
-              {prep?.state === "unpicked" && lotBalances.length === 0 && (!attemptKey
+              {preparation && <PreparationResult result={preparation} lotBalances={lotBalances}
+                showAllocation={pick?.state !== "ready"} />}
+              {prep?.state === "unpicked" && (!attemptKey
                 ? <p role="status">{t(`${pickCopy}.guardUnavailable`)}</p>
                 : hasAttempt
                 ? <p role="status">{t(`${pickCopy}.noRepeat`)}</p>
-                : eligible.length === 0
+                : eligible.length === 0 && lotBalances.length === 0
                   ? prep.balances.length > 0 && <p className="pc-note">{t(`${pickCopy}.insufficient`)}</p>
                   : <>
                     <label className="pc-field">
                       <span className="pc-field__label">{t(`${pickCopy}.warehouse`)}</span>
                       <select value={warehouse} disabled={pickBusy} onChange={(event) => {
                         setWarehouse(event.target.value);
+                        setBatchNo("");
                         setPick(null);
                         setConfirmed(false);
                       }}>
                         <option value="" disabled>{t(`${pickCopy}.chooseWarehouse`)}</option>
-                        {eligible.map(({ warehouse }) => <option key={warehouse} value={warehouse}>{warehouse}</option>)}
+                        {lotBalances.length > 0 ? lotBalances.map(({ warehouse, lots }) =>
+                          <option key={warehouse} value={warehouse}
+                            disabled={!lots?.some((lot) => lot.pickable_qty >= prep.quantity)}>{warehouse}</option>) :
+                          eligible.map(({ warehouse }) => <option key={warehouse} value={warehouse}>{warehouse}</option>)}
                       </select>
                     </label>
-                    <div><Button disabled={!warehouse || pickBusy}
+                    {warehouseLots && <PickLotSelect lots={warehouseLots} quantity={prep.quantity}
+                      value={batchNo} disabled={pickBusy} change={(batch) => {
+                        setBatchNo(batch);
+                        setPick(null);
+                        setConfirmed(false);
+                      }} />}
+                    <div><Button disabled={!warehouse || pickBusy || (lotBalances.length > 0 && !selectedLot)}
                       onClick={() => void previewPick()}>{t(`${pickCopy}.preview`)}</Button></div>
                   </>)}
               {(prep?.state === "draft" || prep?.state === "submitted") &&
@@ -632,10 +650,15 @@ function PickFacts({ proposal }: { proposal: PickProposal }) {
     <p><strong>{t(`${pickCopy}.${proposal.state}`)}</strong></p>
     <dl className="authorized-orders-detail__facts">
       {facts.map(([label, value]) => <div key={label}><dt>{t(label)}</dt><dd><bdi>{value}</bdi></dd></div>)}
+      <PickLotAllocation batchNo={proposal.batch_no} expiryDate={proposal.expiry_date} />
     </dl>
   </>;
 }
-function PreparationResult({ result, lotBalances }: { result: PreparationView; lotBalances: LotBalance[] }) {
+function PreparationResult({ result, lotBalances, showAllocation }: {
+  result: PreparationView;
+  lotBalances: LotBalance[];
+  showAllocation: boolean;
+}) {
   const { t } = useTranslation();
   if (result.state === "loading") {
     return <p className="pc-note" role="status">{t("authorizedOrders.preparation.loading")}</p>;
@@ -644,12 +667,15 @@ function PreparationResult({ result, lotBalances }: { result: PreparationView; l
     const message = result.state === "stale" || result.state === "expired" ? result.state : "failed";
     return <p role="alert">{t(`authorizedOrders.preparation.${message}`)}</p>;
   }
-  const { state, balances, stock_uom } = result.preparation;
+  const { state, balances, stock_uom, batch_no, expiry_date } = result.preparation;
   return <>
     <p role="status">
       <strong>{t(`authorizedOrders.preparation.${state}`)}</strong>
       {state === "unpicked" && balances.length === 0 && <> {t("authorizedOrders.preparation.empty")}</>}
     </p>
+    {showAllocation && batch_no && <dl className="authorized-orders-detail__facts">
+      <PickLotAllocation batchNo={batch_no} expiryDate={expiry_date} />
+    </dl>}
     {state === "unpicked" && (lotBalances.length > 0 ?
       <PickLotPreview balances={lotBalances} quantity={result.preparation.quantity} stockUom={stock_uom} /> : <>
       {balances.length > 0 && <>

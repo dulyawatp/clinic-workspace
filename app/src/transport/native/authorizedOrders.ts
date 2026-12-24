@@ -34,9 +34,11 @@ const detailResponse = z.object({
   }),
 });
 const lotQuantity = z.number().finite().nonnegative();
+const lotExpiry = z.iso.date().refine((value) => value.length === 10 && !value.startsWith("0000")).nullable();
+const optionalLot = { batch_no: exactText.optional(), expiry_date: lotExpiry.optional() };
 const preparationLot = z.strictObject({
   batch_no: exactText,
-  expiry_date: z.iso.date().refine((value) => value.length === 10 && !value.startsWith("0000")).nullable(),
+  expiry_date: lotExpiry,
   available_qty: lotQuantity, outstanding_qty: lotQuantity, pickable_qty: lotQuantity,
 });
 
@@ -70,10 +72,14 @@ const preparationResponse = z.object({
   message: z.strictObject({
     ...stockIdentity,
     state: z.enum(["unpicked", "draft", "submitted", "manual_review"]),
+    ...optionalLot,
     balances: z.array(preparationBalance).max(20).refine((rows) =>
       new Set(rows.map(({ warehouse }) => warehouse)).size === rows.length &&
       rows.every(({ lots }) => (lots !== undefined) === (rows[0]?.lots !== undefined))),
-  }).refine(({ state, balances }) => state === "unpicked" || balances.length === 0),
+  }).refine(({ state, balances, batch_no, expiry_date }) =>
+    (state === "unpicked" || balances.length === 0) &&
+    (batch_no === undefined) === (expiry_date === undefined) &&
+    (batch_no === undefined || state === "draft" || state === "submitted")),
 });
 type PreparationReview = z.infer<typeof preparationResponse>["message"];
 const pickProposal = z.strictObject({
@@ -81,9 +87,11 @@ const pickProposal = z.strictObject({
   warehouse: exactText, state: z.enum(["unpicked", "draft", "submitted"]),
   pick: z.union([exactText, z.null()]), pick_version: z.union([exactText, z.null()]),
   review_token: z.union([opaqueToken, z.null()]),
-}).refine(({ state, pick, pick_version, review_token }) =>
+  ...optionalLot,
+}).refine(({ state, pick, pick_version, review_token, batch_no, expiry_date }) =>
   (state === "unpicked" ? pick === null && pick_version === null : pick !== null && pick_version !== null) &&
-  (state === "submitted" ? review_token === null : review_token !== null));
+  (state === "submitted" ? review_token === null : review_token !== null) &&
+  (batch_no === undefined) === (expiry_date === undefined));
 const pickResponse = z.object({ message: pickProposal });
 const recoveryAction = z.enum(["delete", "cancel"]);
 const recoveryProposal = z.strictObject({
@@ -116,12 +124,12 @@ export type PickAction = z.infer<typeof pickAction>;
 
 type Failure = { state: "denied" | "expired" | "unavailable" | "lost" | "stale" };
 type Wire = Failure | { state: "response"; body: unknown };
-type Confirmation = { request: string; version: string; warehouse: string; action: PickAction; review_token: string };
+type Confirmation = { request: string; version: string; warehouse: string; action: PickAction; review_token: string; batch_no?: string };
 
 async function postOrder(
   method: "authorized_orders" | "review_order" | "review_preparation" | "review_pick" | "confirm_pick" |
     "review_pick_recovery" | "confirm_pick_recovery",
-  body: { offset: number } | { request: string; version: string; warehouse?: string | null } |
+  body: { offset: number } | { request: string; version: string; warehouse?: string | null; batch_no?: string } |
     Confirmation | { selections: Confirmation[] },
   signal: AbortSignal,
 ): Promise<Wire> {
@@ -214,18 +222,21 @@ export async function reviewPreparation(order: OrderIdentity, signal: AbortSigna
   return { state: "ready", preparation };
 }
 
-export async function reviewPick(order: OrderIdentity, warehouse: string | null, signal: AbortSignal): Promise<
+export async function reviewPick(order: OrderIdentity, warehouse: string | null, signal: AbortSignal, batchNo?: string): Promise<
   Failure | { state: "ready"; proposal: PickProposal }
 > {
   const { request, version } = order;
   if (!exactText.safeParse(request).success || !exactText.safeParse(version).success ||
-      (warehouse !== null && !exactText.safeParse(warehouse).success)) return { state: "unavailable" };
-  const result = await postOrder("review_pick", { request, version, warehouse }, signal);
+      (warehouse !== null && !exactText.safeParse(warehouse).success) ||
+      (batchNo !== undefined && !exactText.safeParse(batchNo).success)) return { state: "unavailable" };
+  const result = await postOrder("review_pick", {
+    request, version, warehouse, ...(batchNo === undefined ? {} : { batch_no: batchNo }),
+  }, signal);
   if (result.state !== "response") return result;
   const parsed = pickResponse.safeParse(result.body);
   if (!parsed.success) return { state: "unavailable" };
   const proposal = parsed.data.message;
-  if (!matchesOrder(proposal, order) ||
+  if (!matchesOrder(proposal, order) || proposal.batch_no !== batchNo ||
       (warehouse === null ? proposal.state === "unpicked" : proposal.state !== "unpicked" || proposal.warehouse !== warehouse)) {
     return { state: "stale" };
   }
@@ -264,11 +275,11 @@ export async function confirmPickRecovery(proposal: PickRecovery, signal: AbortS
 function confirmation(proposal: PickProposal, action: PickAction): Confirmation | null {
   const parsedProposal = pickProposal.safeParse(proposal);
   if (!parsedProposal.success || !pickAction.safeParse(action).success) return null;
-  const { request, version, warehouse, review_token, state } = parsedProposal.data;
+  const { request, version, warehouse, review_token, state, batch_no } = parsedProposal.data;
   if (review_token === null || (action === "create" ? state !== "unpicked" : state !== "draft")) {
     return null;
   }
-  return { request, version, warehouse, action, review_token };
+  return { request, version, warehouse, action, review_token, ...(batch_no === undefined ? {} : { batch_no }) };
 }
 
 export async function confirmPick(proposal: PickProposal, action: PickAction, signal: AbortSignal): Promise<

@@ -16,6 +16,43 @@ export function trackedLotBalances(balances: readonly (Omit<LotBalance, "lots"> 
 
 const copy = "authorizedOrders.lotPreview";
 
+export function PickLotSelect({ lots, quantity, value, disabled, label, change }: {
+  lots: LotBalance["lots"];
+  quantity: number;
+  value: string;
+  disabled: boolean;
+  label?: string;
+  change: (batch: string) => void;
+}) {
+  const { t } = useTranslation();
+  return (
+    <label className="pc-field">
+      <span className="pc-field__label">{t(`${copy}.lot`)}</span>
+      <select aria-label={label} value={value} disabled={disabled}
+        onChange={(event) => change(event.target.value)}>
+        <option value="" disabled>{t(`${copy}.chooseLot`)}</option>
+        {lots?.map((lot) => (
+          <option key={lot.batch_no} value={lot.batch_no} disabled={lot.pickable_qty < quantity}>{lot.batch_no}</option>
+        ))}
+      </select>
+    </label>
+  );
+}
+
+export function PickLotAllocation({ batchNo, expiryDate }: {
+  batchNo: string | undefined;
+  expiryDate: string | null | undefined;
+}) {
+  const { t } = useTranslation();
+  return batchNo === undefined ? null : <>
+    <div><dt>{t(`${copy}.lot`)}</dt><dd><bdi>{batchNo}</bdi></dd></div>
+    <div>
+      <dt>{t(`${copy}.expiry`)}</dt>
+      <dd>{expiryDate ? <time dateTime={expiryDate}>{expiryDate}</time> : t(`${copy}.noExpiry`)}</dd>
+    </div>
+  </>;
+}
+
 export function PickLotPreview({ balances, quantity, stockUom }: {
   balances: readonly LotBalance[];
   quantity: number;

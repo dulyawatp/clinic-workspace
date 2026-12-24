@@ -97,7 +97,8 @@
   padding-block-start: var(--pc-sp-3);
   border-block-start: 1px solid var(--pc-border);
 }
-.pick-lot-preview {
+.pick-lot-preview,
+.pick-lot-controls {
   display: grid;
   gap: var(--pc-sp-2);
   min-inline-size: 0;
@@ -220,7 +221,7 @@
   .shared-prescriptions-table th[scope="row"]::before {
     font-weight: 400;
   }
-  .pharmacy-table .pick-lot-preview {
+  .pharmacy-table .pick-lot-controls {
     grid-column: 1 / -1;
   }
   .pharmacy-tag {

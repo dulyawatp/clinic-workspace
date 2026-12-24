@@ -74,7 +74,8 @@ def native(monkeypatch):
         if doctype == "Delivery Note Item":
             source = [*source, *state.hidden]
         return [{f: getattr(row, f, None) for f in fields} for row in source if all(
-            getattr(row, k, None) == v for k, v in filters.items()
+            getattr(row, k, None) in v[1] if isinstance(v, list) else getattr(row, k, None) == v
+            for k, v in filters.items()
         )][:kwargs.get("limit")]
 
     def value(doctype, name, fields, **kwargs):
@@ -88,14 +89,17 @@ def native(monkeypatch):
 
     def get_meta(doctype, **kwargs):
         return Doc(get_field=lambda key: Doc(permlevel=2 if doctype == line.doctype and
-                                             key == "custom_medication_request" else 0),
-                   get_permlevel_access=lambda *args, **kwargs: [0, 2] if state.level_two else [0])
+                                             key in state.level_two_fields else 0),
+                   get_permlevel_access=lambda *args, **kwargs: [0, 2] if state.level_two else [0],
+                   get_masked_fields=lambda **kwargs: [])
 
     frappe = Doc(session=Doc(user=actor), flags=state.flags, get_doc=get_doc, get_meta=get_meta,
+                 DoesNotExistError=KeyError, PermissionError=PermissionError,
                  permissions=Doc(has_permission=lambda doctype, *, ptype, **kw:
                                  (doctype, ptype) not in state.deny),
                  db=Doc(get_value=value, get_values=values))
-    state.gateway = Doc(frappe=frappe)
+    state.gateway = Doc(frappe=frappe, _fields_readable=lambda *_args, **_kwargs: True)
+    state.level_two_fields = {"custom_medication_request"}
 
     def mapped(name):
         assert name == invoice.name
@@ -114,6 +118,21 @@ def native(monkeypatch):
         for row in draft.items:
             row.name = f"{draft.name}-L{row.idx}"
             row.parent = draft.name
+            location = docs[("Pick List", row.against_pick_list)].locations[0]
+            if getattr(location, "batch_no", None):
+                assert row.use_serial_batch_fields == 0
+                assert all(getattr(row, f, None) in (None, "") for f in
+                           ("batch_no", "serial_no", "serial_and_batch_bundle"))
+                # DN.validate duplicates after SellingController.validate processes existing bundles.
+                original = docs[("Serial and Batch Bundle", location.serial_and_batch_bundle)]
+                bundle = deepcopy(original)
+                bundle.name = row.serial_and_batch_bundle = f"BUNDLE-{row.name}"
+                bundle.owner = actor
+                bundle.docstatus, bundle.voucher_no, bundle.voucher_detail_no = 0, "", None
+                for entry in bundle.entries:
+                    entry.name, entry.parent, entry.docstatus = f"ENTRY-{row.name}", bundle.name, 0
+                    entry.voucher_no, entry.voucher_detail_no = "", None
+                docs[(bundle.doctype, bundle.name)] = bundle
         docs[(draft.doctype, draft.name)] = deepcopy(draft)
         state.after_insert()
         return draft
@@ -133,7 +152,24 @@ def native(monkeypatch):
             stored_location, = (entry for entry in stored_pick.locations if entry.name == row.pick_list_item)
             stored_location.delivered_qty += row.stock_qty
             stored_pick.delivery_status, stored_pick.per_delivered = "Fully Delivered", 100
-            docs[(balance.doctype, balance.name)].actual_qty -= row.stock_qty
+            stored_bin, = (doc for (kind, _), doc in docs.items()
+                           if kind == "Bin" and (doc.item_code, doc.warehouse) == (row.item_code, row.warehouse))
+            stored_bin.actual_qty -= row.stock_qty
+            if getattr(stored_location, "batch_no", None):
+                stored_row = docs[(draft.doctype, draft.name)].items[row.idx - 1]
+                row.serial_and_batch_bundle = stored_row.serial_and_batch_bundle
+                bundle = docs[("Serial and Batch Bundle", row.serial_and_batch_bundle)]
+                for doc in (bundle, *bundle.entries):
+                    doc.docstatus = 1
+                    doc.voucher_type, doc.voucher_no, doc.voucher_detail_no = draft.doctype, draft.name, row.name
+                posting = Doc(
+                    doctype="Stock Ledger Entry", name=f"SLE-{row.name}", docstatus=1, is_cancelled=0,
+                    voucher_type=draft.doctype, voucher_no=draft.name, voucher_detail_no=row.name,
+                    item_code=row.item_code, warehouse=row.warehouse, company=draft.company,
+                    stock_uom=row.stock_uom, actual_qty=-row.stock_qty,
+                    serial_and_batch_bundle=bundle.name, serial_no=None, batch_no=None,
+                )
+                docs[(posting.doctype, posting.name)] = posting
         docs[(draft.doctype, draft.name)] = deepcopy(draft)
         state.after_submit()
         # Simulate native billing reload replacing the original child object.
@@ -173,7 +209,6 @@ def native(monkeypatch):
     monkeypatch.setattr(runtime.dispensing_history, "_project_shared_request", shared)
     monkeypatch.setattr(runtime.dispensing_orders, "_is_current_member", lambda *args: True)
     monkeypatch.setattr(runtime, "paid_visit", paid)
-    monkeypatch.setattr(runtime, "_require_fields", lambda *args, **kwargs: None)
     draft.insert, draft.submit = insert, submit
     state.preflight = lambda: runtime.preflight_delivery(state.gateway, invoice, payment, invoice_item, mr, pick)
     state.submit = lambda: runtime.submit_handover(state.gateway, invoice.name, state.mr.name, "a" * 64)
@@ -192,6 +227,124 @@ def test_native_mapper_posts_exact_whole_line_and_restores_selection(native):
     )
     assert native.writes == ["insert", "submit"]
     assert native.docs[("Bin", "BIN-1")].actual_qty == 5
+
+
+def _track_primary(native):
+    native.docs[("Item", "Med")].has_batch_no = 1
+    row = native.draft.items[0]
+    row.use_serial_batch_fields, row.batch_no, row.serial_no, row.serial_and_batch_bundle = 0, None, None, None
+    pick = native.pick
+    pick.owner = "picker@example.test"
+    location, = pick.locations
+    location.batch_no, location.serial_no, location.serial_and_batch_bundle = "LOT", None, "PICK-BUNDLE"
+    native.docs[(pick.doctype, pick.name)] = deepcopy(pick)
+    fields = dict(
+        docstatus=1, is_cancelled=0, item_code=location.item_code, warehouse=location.warehouse,
+        type_of_transaction="Outward", voucher_type=pick.doctype, voucher_no=pick.name,
+        voucher_detail_no=location.name,
+    )
+    bundle = Doc(
+        doctype="Serial and Batch Bundle", name="PICK-BUNDLE", company=pick.company, total_qty=-2,
+        owner=pick.owner,
+        has_serial_no=0, has_batch_no=1, entries=[Doc(
+            doctype="Serial and Batch Entry", name="PICK-ENTRY", parent="PICK-BUNDLE",
+            parenttype="Serial and Batch Bundle", parentfield="entries", qty=-2, batch_no="LOT",
+            serial_no=None, **fields,
+        )], **fields,
+    )
+    native.docs[(bundle.doctype, bundle.name)] = bundle
+
+
+@pytest.fixture
+def tracked(native):
+    _track_primary(native)
+    return native
+
+
+def test_native_batch_posts_using_own_bundle_and_status_uses_posted_facts(tracked):
+    assert tracked.submit() == "DN-1"
+    row, = tracked.docs[("Delivery Note", "DN-1")].items
+    assert row.serial_and_batch_bundle == "BUNDLE-DN-1-L1"
+    assert tracked.docs[("Bin", "BIN-1")].actual_qty == 5
+    assert getattr(tracked.docs[("Sales Invoice", "SI-1")].items[0], "batch_no", None) is None
+    # A later change in catalog/expiry is not reason to deny exact posted facts.
+    del tracked.docs[("Item", "Med")]
+    tracked.docs[("Serial and Batch Bundle", row.serial_and_batch_bundle)].owner = "other@example.test"
+    assert tracked.status() == "DN-1"
+    tracked.docs[("Stock Ledger Entry", "SLE-DN-1-L1")].actual_qty = -1
+    assert tracked.status() is None
+    assert tracked.writes == ["insert", "submit"]
+
+
+@pytest.mark.parametrize("issue", ["ambiguous_source", "mapped_bundle", "mapped_direct_batch",
+                                   "mapped_legacy_mode", "legacy_mode_not_writable", "invoice_batch"])
+def test_tracked_mapping_rejects_unsafe_native_inputs_before_insert(tracked, issue):
+    row, = tracked.draft.items
+    if issue == "ambiguous_source":
+        duplicate = deepcopy(tracked.docs[("Serial and Batch Bundle", "PICK-BUNDLE")])
+        duplicate.name, duplicate.docstatus, duplicate.is_cancelled = "CANCELLED", 2, 1
+        tracked.docs[(duplicate.doctype, duplicate.name)] = duplicate
+    elif issue == "mapped_bundle":
+        row.serial_and_batch_bundle = "PICK-BUNDLE"
+    elif issue == "mapped_direct_batch":
+        row.batch_no = "LOT"
+    elif issue == "mapped_legacy_mode":
+        row.use_serial_batch_fields = 1
+    elif issue == "legacy_mode_not_writable":
+        tracked.level_two_fields = {"use_serial_batch_fields"}
+        tracked.level_two = False
+    else:
+        tracked.source.batch_no = "LOT"
+    with pytest.raises(ValueError):
+        tracked.submit()
+    assert tracked.writes == []
+
+
+@pytest.mark.parametrize("issue", ["substituted_lot", "wrong_amount", "bound_voucher", "bound_detail",
+                                   "reused_bundle", "already_posted"])
+def test_tracked_draft_allocation_is_proved_before_submit(tracked, issue):
+    def change_draft():
+        row, = tracked.docs[("Delivery Note", "DN-1")].items
+        bundle = tracked.docs[("Serial and Batch Bundle", row.serial_and_batch_bundle)]
+        if issue == "substituted_lot":
+            bundle.entries[0].batch_no = "OTHER"
+        elif issue == "wrong_amount":
+            bundle.entries[0].qty = bundle.total_qty = -1
+        elif issue == "bound_voucher":
+            bundle.voucher_type, bundle.voucher_no = "Delivery Note", "DN-1"
+        elif issue == "bound_detail":
+            bundle.voucher_detail_no = row.name
+        elif issue == "reused_bundle":
+            row.serial_and_batch_bundle = "PICK-BUNDLE"
+        else:
+            tracked.docs[("Stock Ledger Entry", "EARLY")] = Doc(
+                name="EARLY", is_cancelled=0, serial_and_batch_bundle=bundle.name,
+            )
+
+    tracked.after_insert = change_draft
+    with pytest.raises(ValueError):
+        tracked.submit()
+    assert tracked.writes == ["insert"]
+    assert tracked.docs[("Bin", "BIN-1")].actual_qty == 7
+
+
+def test_tracked_post_submit_rejects_missing_stock_evidence(tracked):
+    tracked.after_submit = lambda: tracked.docs.pop(("Stock Ledger Entry", "SLE-DN-1-L1"))
+    with pytest.raises(ValueError):
+        tracked.submit()
+    assert tracked.writes == ["insert", "submit"]
+
+
+def test_foreign_readable_draft_bundle_owner_blocks_submit(tracked):
+    def change_owner():
+        row, = tracked.docs[("Delivery Note", "DN-1")].items
+        tracked.docs[("Serial and Batch Bundle", row.serial_and_batch_bundle)].owner = "other@example.test"
+
+    tracked.after_insert = change_owner
+    with pytest.raises(ValueError, match="Delivery unavailable"):
+        tracked.submit()
+    assert tracked.writes == ["insert"]
+    assert tracked.docs[("Bin", "BIN-1")].actual_qty == 7
 
 
 def _add_medication(native):
@@ -265,6 +418,34 @@ def test_batch_posts_one_note_for_distinct_picks_and_one_aggregate_bin(batch):
     assert (first.delivered_qty, second.delivered_qty, sibling) == (2, 2, service)
     assert [batch.docs[("Pick List", name)].locations[0].delivered_qty for name in ("PICK-1", "PICK-2")] == [2, 2]
     assert batch.docs[("Bin", "BIN-1")].actual_qty == 3
+
+
+def test_mixed_tracked_untracked_group_posts_distinct_allocations(batch):
+    _track_primary(batch)
+    _, _, source, request, pick = batch.batch[0]
+    source.item_code = request.medication_item = pick.locations[0].item_code = batch.draft.items[1].item_code = "Plain"
+    for doc in (batch.invoice, request, pick):
+        batch.docs[(doc.doctype, doc.name)] = deepcopy(doc)
+    batch.docs[("Item", "Plain")] = Doc(**{**vars(batch.item), "name": "Plain"})
+    batch.docs[("Bin", "BIN-2")] = Doc(**{
+        **vars(batch.docs[("Bin", "BIN-1")]), "name": "BIN-2", "item_code": "Plain", "actual_qty": 5,
+    })
+
+    assert batch.submit_batch() == "DN-1"
+    tracked, ordinary = batch.docs[("Delivery Note", "DN-1")].items
+    assert [(row.si_detail, row.custom_medication_request, row.against_pick_list, row.pick_list_item)
+            for row in (tracked, ordinary)] == [
+        ("SI-L1", "MR-1", "PICK-1", "PICK-L1"), ("SI-L2", "MR-2", "PICK-2", "PICK-L2"),
+    ]
+    pick_bundle = batch.docs[("Serial and Batch Bundle", "PICK-BUNDLE")]
+    delivery_bundle = batch.docs[("Serial and Batch Bundle", tracked.serial_and_batch_bundle)]
+    assert pick_bundle.name != delivery_bundle.name
+    assert (delivery_bundle.voucher_detail_no, delivery_bundle.entries[0].batch_no) == (tracked.name, "LOT")
+    assert getattr(ordinary, "serial_and_batch_bundle", None) is None
+    assert [batch.docs[("Bin", name)].actual_qty for name in ("BIN-1", "BIN-2")] == [5, 3]
+    assert [batch.docs[("Pick List", name)].locations[0].delivered_qty for name in ("PICK-1", "PICK-2")] == [2, 2]
+    assert batch.batch_status(["MR-2", "MR-1"]) == "DN-1"
+    assert batch.writes == ["insert", "submit"]
 
 
 def test_batch_rejects_individually_sufficient_but_aggregate_insufficient_stock(batch):

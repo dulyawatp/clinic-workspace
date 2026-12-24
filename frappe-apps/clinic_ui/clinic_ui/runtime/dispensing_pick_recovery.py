@@ -8,12 +8,14 @@ from typing import NamedTuple
 
 from clinic_ui.core import policy
 from clinic_ui.endpoints.linked_encounter import LinkedEncounterError
+from clinic_ui.runtime import dispensing_bundle_recovery
 from clinic_ui.runtime.cashier_estimate_sources import _exists
 from clinic_ui.runtime.cashier_review_transaction import invoice_review_transaction
 from clinic_ui.runtime.dispensing_orders import review_order_source
 from clinic_ui.runtime.dispensing_pick import _pick_facts, _pick_metas, _version
 from clinic_ui.runtime.dispensing_preparation import (
-    _DETAIL_FIELDS, _LINK, _LOCATION, _PICK, _check_pick, _existing_pick, _flag, _positive, _require_fields,
+    _DETAIL_FIELDS, _LINK, _LOCATION, _LOCATION_FIELDS, _PICK, _check_pick, _existing_pick, _flag,
+    _numeric_zero, _positive, _require_fields,
 )
 from clinic_ui.runtime.dispensing_settlement import _exact_doc
 from clinic_ui.runtime.production_linked import _identity
@@ -22,6 +24,7 @@ from clinic_ui.runtime.production_linked import _identity
 _REQUEST = "Medication Request"
 _INVOICE = "Sales Invoice"
 _DN_ITEM = "Delivery Note Item"
+_BUNDLE = "Serial and Batch Bundle"
 _CONFIRM_FIELDS = {"request", "version", "pick", "pick_version", "action", "review_token"}
 _ACTIONS = {0: "delete", 1: "cancel"}
 
@@ -30,6 +33,7 @@ class _Proposal(NamedTuple):
     review: dict
     facts: tuple
     invoice: tuple | None
+    bundle: str | None
 
 
 def _check_external_links(doc):
@@ -88,12 +92,10 @@ def _check_item(gateway, order, row):
     return batch
 
 
-def _check_conflicts(gateway, request, invoice, pick):
+def _check_conflicts(gateway, request, invoice, pick, bundle):
     db = gateway.frappe.db
     row = pick.locations[0]
-    if row.serial_and_batch_bundle not in (None, "") or row.serial_no not in (None, ""):
-        # No native release of a child-linked bundle without verified ownership,
-        # allocation, ledger and backlink evidence.
+    if row.serial_no not in (None, ""):
         raise ValueError()
     delivery_refs = {_LINK: request, "against_pick_list": pick.name, "pick_list_item": row.name}
     billed = None
@@ -123,12 +125,18 @@ def _check_conflicts(gateway, request, invoice, pick):
     # Native on_cancel/on_trash can bypass or change these references.
     for doctype, prefix in (
         ("Stock Reservation Entry", ""), ("Stock Reservation Entry", "from_"),
-        ("Stock Ledger Entry", ""), ("Serial and Batch Bundle", ""),
+        ("Stock Ledger Entry", ""),
     ):
         if any(_exists(db, doctype, {f"{prefix}voucher_type": _PICK, f"{prefix}{field}": value})
                for field, value in (("voucher_no", pick.name), ("voucher_detail_no", row.name))):
             raise ValueError()
-    _check_external_links(pick)
+    if bundle is not None:
+        dispensing_bundle_recovery.verify_bundle_release(gateway, pick)
+    else:
+        if any(_exists(db, _BUNDLE, {"voucher_type": _PICK, field: value})
+               for field, value in (("voucher_no", pick.name), ("voucher_detail_no", row.name))):
+            raise ValueError()
+        _check_external_links(pick)
     return billed
 
 
@@ -155,13 +163,20 @@ def _proposal(gateway, request_name, version):
     order["quantity"] = int(order["quantity"])
     fresh, _ = _pick_metas(gateway)
     _refresh_pick_permissions(frappe, actor, fresh)
-    pick = _existing_pick(gateway, order, actor)
+    pick = _existing_pick(gateway, order, actor, allow_tracked=True)
     facts = _pick_facts(gateway, pick)
     action = _ACTIONS[facts.docstatus]
     _permit(frappe, actor, pick, action)
     row = pick.locations[0]
     batch = _check_item(gateway, order, row)
-    billed = _check_conflicts(gateway, request_name, invoice, pick)
+    bundle = row.serial_and_batch_bundle
+    if bundle in (None, ""):
+        bundle = None
+    if (batch is not None and action == "cancel") != (bundle is not None) or (
+        bundle is not None and not _identity(bundle)
+    ):
+        raise ValueError()
+    billed = _check_conflicts(gateway, request_name, invoice, pick, bundle)
     review = {
         **order, "warehouse": row.warehouse, "pick": facts.name, "pick_version": facts.version,
         "batch_no": batch, "action": action,
@@ -172,7 +187,7 @@ def _proposal(gateway, request_name, version):
         sort_keys=True, separators=(",", ":"),
     )
     review["review_token"] = sha256(evidence.encode()).hexdigest()
-    return _Proposal(review, facts, billed[:2] if billed else None)
+    return _Proposal(review, facts, billed[:2] if billed else None, bundle)
 
 
 def review_pick_recovery(gateway, request_name, version):
@@ -205,12 +220,27 @@ def _verify_recovery(gateway, proposal):
         raise ValueError()
     row = stored.locations[0]
     result = _pick_facts(gateway, stored)
+    row_values = facts.row_values
+    if proposal.bundle is not None:
+        if (
+            row.serial_and_batch_bundle not in (None, "") or not _flag(row.use_serial_batch_fields, 1)
+            or stored.company != proposal.review["company"] or stored.purpose != "Delivery"
+            or not _flag(stored.pick_manually, 1) or not _numeric_zero(stored.per_delivered)
+            or stored.delivery_status != "Not Delivered"
+        ):
+            raise ValueError()
+        index = _LOCATION_FIELDS.index("serial_and_batch_bundle")
+        row_values = (*row_values[:index], row.serial_and_batch_bundle, *row_values[index + 1:])
     if (
-        result != facts._replace(version=result.version, row_version=result.row_version, docstatus=2)
+        result != facts._replace(
+            version=result.version, row_version=result.row_version, docstatus=2, row_values=row_values,
+        )
         or (row.doctype, row.parent, row.parenttype, row.parentfield, row.docstatus)
         != (_LOCATION, facts.name, _PICK, "locations", 2)
     ):
         raise ValueError()
+    if proposal.bundle is not None:
+        dispensing_bundle_recovery.verify_bundle_cancelled(gateway, stored, proposal.bundle)
 
 
 def confirm_pick_recovery(gateway, expected):

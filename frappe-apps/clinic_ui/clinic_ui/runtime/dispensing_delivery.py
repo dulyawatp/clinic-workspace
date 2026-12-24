@@ -3,6 +3,8 @@
 from copy import deepcopy
 
 from clinic_ui.runtime import dispensing_history, dispensing_orders
+from clinic_ui.runtime.dispensing_bundles import verify_outward_bundle
+from clinic_ui.runtime.dispensing_delivery_lots import verify_delivery_lot, verify_draft_delivery_bundle
 from clinic_ui.runtime.dispensing_preparation import _eligible_warehouse, _require_fields
 from clinic_ui.runtime.dispensing_settlement import _exact_doc, paid_visit
 from clinic_ui.runtime.production_linked import _identity
@@ -15,16 +17,19 @@ _PICK, _PICK_LINE = "Pick List", "Pick List Item"
 _REQUEST = "Medication Request"
 _MR_LINK = "custom_medication_request"
 _STOCK = ("item_code", "uom", "stock_uom", "qty", "stock_qty", "conversion_factor")
-_BATCH = ("batch_no", "serial_no", "serial_and_batch_bundle")
+_BUNDLE_LINK = "serial_and_batch_bundle"
+_LEGACY_BATCH_FIELDS = "use_serial_batch_fields"
+_DIRECT_BATCH = ("batch_no", "serial_no")
+_BATCH = (*_DIRECT_BATCH, _BUNDLE_LINK)
 _NOTE_EMPTY = ("return_against", "amended_from", "inter_company_reference", "represents_company")
 _LINE_EMPTY = (
     "against_sales_order", "so_detail", "dn_detail", "target_warehouse",
-    "purchase_order", "purchase_order_item", "material_request", "material_request_item", *_BATCH,
+    "purchase_order", "purchase_order_item", "material_request", "material_request_item", *_DIRECT_BATCH,
 )
 _NOTE_FIELDS = ("company", "customer", "currency", "items", "packed_items",
                 "is_return", "issue_credit_note", "is_internal_customer", *_NOTE_EMPTY)
 _LINE_WRITE = ("against_sales_invoice", "si_detail", "against_pick_list", "pick_list_item",
-               _MR_LINK, "warehouse", "rate", "amount", *_STOCK, *_LINE_EMPTY)
+               _MR_LINK, "warehouse", "rate", "amount", *_STOCK, *_LINE_EMPTY, _BUNDLE_LINK)
 _CHILD_ID = ("name", "parent", "parenttype", "parentfield", "idx", "docstatus")
 _INVOICE_ID = ("name", "owner", "company", "patient", "customer", "currency")
 
@@ -36,6 +41,10 @@ def _require(condition):
 
 def _empty(doc, fields):
     return all(getattr(doc, field, None) in (None, "") for field in fields)
+
+
+def _selected_batch(location):
+    return getattr(location, "batch_no", None) or None
 
 
 def _status(doc, expected):
@@ -99,7 +108,7 @@ def _whole_line(gateway, invoice, source, request, pick, *, delivered):
         location.custom_medication_request == request.name
         and _identity(location.warehouse) and _identity(source.item_code) and _identity(source.stock_uom)
         and source.stock_uom == source.uom and _money(source.conversion_factor) == 1
-        and _empty(location, (*_BATCH, "sales_order", "sales_order_item", "product_bundle_item",
+        and _empty(location, ("sales_order", "sales_order_item", "product_bundle_item",
                               "material_request", "material_request_item"))
     )
     qty = _money(source.qty)
@@ -109,7 +118,28 @@ def _whole_line(gateway, invoice, source, request, pick, *, delivered):
     _require(_money(source.delivered_qty) == _money(location.delivered_qty) == (qty if delivered else 0))
     _stored_identity(frappe, source)
     _stored_identity(frappe, location)
+    if not _empty(location, _BATCH):
+        batch = _selected_batch(location)
+        _require(_identity(batch) and _empty(location, ("serial_no",)))
+        verify_outward_bundle(gateway, pick, location, batch, qty)
     return location, qty
+
+
+def _unique_native_pick_bundle(db, pick, location):
+    # Native selling controller selects on precisely these four fields, with no status filter.
+    filters = {"voucher_type": _PICK, "voucher_no": pick.name, "voucher_detail_no": location.name,
+               "item_code": location.item_code}
+    bundles = db.get_values("Serial and Batch Bundle", filters, ["name"],
+                            as_dict=True, cache=False, order_by=None, limit=2)
+    _require(bundles == [{"name": location.serial_and_batch_bundle}])
+
+
+def _verify_posted_lot(gateway, note, row, pick, location, qty):
+    if batch := _selected_batch(location):
+        _require(_money(getattr(row, _LEGACY_BATCH_FIELDS, None)) == 0)
+        verify_delivery_lot(gateway, note, row, pick, location, batch, qty)
+    else:
+        _require(_empty(row, (_BUNDLE_LINK,)))
 
 
 def _payment_matches(invoice, payment):
@@ -147,19 +177,20 @@ def _note_rows(note, invoice, sources, docstatus):
     return rows
 
 
-def _note_permissions(gateway, note, actor, *, writing=False):
+def _note_permissions(gateway, note, actor, *, writing=False, tracked=False):
     frappe = gateway.frappe
     parent = frappe.get_meta(_NOTE, cached=False)
     child = frappe.get_meta(_LINE, cached=False)
     _require_fields(gateway, _NOTE, _NOTE_FIELDS, meta=parent)
-    _require_fields(gateway, _LINE, (*_LINE_WRITE, "billed_amt", "returned_qty"), parenttype=_NOTE, meta=child)
+    line_write = (*_LINE_WRITE, _LEGACY_BATCH_FIELDS) if tracked else _LINE_WRITE
+    _require_fields(gateway, _LINE, (*line_write, "billed_amt", "returned_qty"), parenttype=_NOTE, meta=child)
     rights = ("read", "create", "write", "submit") if writing else ("read",)
     for right in rights:
         _require(frappe.permissions.has_permission(_NOTE, ptype=right, doc=note, user=actor, print_logs=False))
     if writing:
         levels = parent.get_permlevel_access("write", user=actor)
         _require(all(meta.get_field(field).permlevel in levels
-                     for meta, fields in ((parent, _NOTE_FIELDS), (child, _LINE_WRITE)) for field in fields))
+                     for meta, fields in ((parent, _NOTE_FIELDS), (child, line_write)) for field in fields))
 
 
 def _bin(gateway, invoice, location, *, lock=False):
@@ -219,12 +250,15 @@ def _preflight_deliveries(gateway, invoice, payment, lines):
         _require(_invoice_line(invoice, request.name).as_dict() == source.as_dict()
                  and source.name not in sources and _identity(pick.name))
         location, qty = _whole_line(gateway, invoice, source, request, pick, delivered=False)
+        tracked = _selected_batch(location) is not None
         _require(_eligible_warehouse(frappe, location.warehouse, invoice.company, actor))
         item = _exact_doc(frappe, "Item", source.item_code)
         _require(item.stock_uom == source.stock_uom and all(
             _money(getattr(item, field)) == value for field, value in
-            (("is_stock_item", 1), ("has_batch_no", 0), ("has_serial_no", 0), ("disabled", 0))
+            (("is_stock_item", 1), ("has_batch_no", int(tracked)), ("has_serial_no", 0), ("disabled", 0))
         ))
+        if tracked:
+            _unique_native_pick_bundle(frappe.db, pick, location)
         links = {"against_pick_list": pick.name, "pick_list_item": location.name,
                  _MR_LINK: request.name, "warehouse": location.warehouse}
         sources[source.name] = source
@@ -247,12 +281,16 @@ def _preflight_deliveries(gateway, invoice, payment, lines):
     rows = _note_rows(note, invoice, sources, 0)
     _require(note.is_new())
     for key, row in rows.items():
-        _, _, links = picked[key]
+        location, _, links = picked[key]
+        _require(_empty(row, (_BUNDLE_LINK,)))
+        if _selected_batch(location):
+            _require(_money(getattr(row, _LEGACY_BATCH_FIELDS, None)) == 0)
         _require(all(getattr(row, field, None) in (None, "", value)
                      for field, value in links.items() if field != "warehouse"))
         for field, value in links.items():
             setattr(row, field, value)
-    _note_permissions(gateway, note, actor, writing=True)
+    _note_permissions(gateway, note, actor, writing=True,
+                      tracked=any(_selected_batch(location) for location, _, _ in picked.values()))
     return note, picked
 
 
@@ -306,12 +344,20 @@ def _submit_deliveries(gateway, invoice_name, requests, documents):
     inserted, rows = _persisted_note(gateway, name, actor, invoice, sources, 0)
     _require([(key, row.name) for key, row in rows.items()] == child_ids
              and all(_matches(row, picked[key][2]) for key, row in rows.items()))
-    _note_permissions(gateway, inserted, actor, writing=True)
+    _note_permissions(gateway, inserted, actor, writing=True,
+                      tracked=any(_selected_batch(location) for location, _, _ in picked.values()))
+    for key, row in rows.items():
+        location, qty, _ = picked[key]
+        if _selected_batch(location):
+            _require(_money(getattr(row, _LEGACY_BATCH_FIELDS, None)) == 0)
+            verify_draft_delivery_bundle(gateway, inserted, row, location, qty)
+        else:
+            _require(_empty(row, (_BUNDLE_LINK,)))
     inserted.submit()
 
     # Native on_submit reloads the DN at billing. Never trust a retained
     # child object (or a name read back from the mutable post-submit object).
-    _, rows = _persisted_note(gateway, name, actor, invoice, sources, 1)
+    posted_note, rows = _persisted_note(gateway, name, actor, invoice, sources, 1)
     _require([(key, row.name) for key, row in rows.items()] == child_ids
              and all(_matches(row, picked[key][2]) for key, row in rows.items()))
     paid_invoice, paid_payment = paid_visit(gateway, invoice_name)
@@ -321,9 +367,13 @@ def _submit_deliveries(gateway, invoice_name, requests, documents):
     for source, request, pick in lines:
         paid_row = _invoice_line(paid_invoice, request.name)
         posted_pick = _exact_doc(frappe, _PICK, pick.name)
-        posted_location, _ = _whole_line(gateway, paid_invoice, paid_row, request, posted_pick, delivered=True)
-        _, _, links = picked[source.name]
-        _require(posted_location.name == links["pick_list_item"] and posted_location.warehouse == links["warehouse"])
+        posted_location, qty = _whole_line(gateway, paid_invoice, paid_row, request, posted_pick, delivered=True)
+        location, _, links = picked[source.name]
+        batch = _selected_batch(location)
+        _require(posted_location.name == links["pick_list_item"] and posted_location.warehouse == links["warehouse"]
+                 and _selected_batch(posted_location) == batch
+                 and (batch is None or posted_location.serial_and_batch_bundle == location.serial_and_batch_bundle))
+        _verify_posted_lot(gateway, posted_note, rows[source.name], posted_pick, posted_location, qty)
     for location, bin_name, stock_after in expected_stock:
         _require(_bin(gateway, invoice, location) == (bin_name, stock_after))
     return name
@@ -368,15 +418,17 @@ def handovers_status(gateway, invoice_name, requests):
             expected[source.name] = request, ref
         name, = {parent for _, (parent, _) in expected.values()}
         note, rows = _persisted_note(gateway, name, actor, invoice, sources, 1)
-        _note_permissions(gateway, note, actor)
+        _note_permissions(gateway, note, actor,
+                          tracked=any(not _empty(row, (_BUNDLE_LINK,)) for row in rows.values()))
         for key, row in rows.items():
             request, ref = expected[key]
             _require(row.name == ref[1] and row.custom_medication_request == request.name
                      and _unique_note_line(frappe.db, "pick_list_item", row.pick_list_item) == ref
                      and _unique_note_line(frappe.db, "against_pick_list", row.against_pick_list) == ref)
             pick = _exact_doc(frappe, _PICK, row.against_pick_list)
-            location, _ = _whole_line(gateway, invoice, sources[key], request, pick, delivered=True)
+            location, qty = _whole_line(gateway, invoice, sources[key], request, pick, delivered=True)
             _require(row.pick_list_item == location.name and row.warehouse == location.warehouse)
+            _verify_posted_lot(gateway, note, row, pick, location, qty)
         _require(not frappe.db.get_values(_NOTE, {"return_against": name}, ["name"],
                                           cache=False, order_by=None, limit=1))
         return name

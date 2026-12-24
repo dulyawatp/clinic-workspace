@@ -20,7 +20,8 @@ _PREPARATION_IDS = ("request", "version", "company", "item_code", "stock_uom")
 _PREPARATION_FIELDS = set(_PREPARATION_IDS) | {"quantity", "state", "balances"}
 _PREPARATION_BALANCE_LIMIT = 20
 _LOT_QUANTITIES = ("available_qty", "outstanding_qty", "pickable_qty")
-_LOT_FIELDS = set(_LOT_QUANTITIES) | {"batch_no", "expiry_date"}
+_SELECTED_LOT_FIELDS = {"batch_no", "expiry_date"}
+_LOT_FIELDS = set(_LOT_QUANTITIES) | _SELECTED_LOT_FIELDS
 _PICK_REVIEW_FIELDS = {"request", "version", "warehouse"}
 _PICK_CONFIRM_FIELDS = _PICK_REVIEW_FIELDS | {"action", "review_token"}
 _PICK_REVIEW_IDS = _PREPARATION_IDS + ("warehouse",)
@@ -33,6 +34,12 @@ _PICK_RECOVERY_RESULT_FIELDS = set(_PICK_RECOVERY_RESULT_IDS) | {"quantity", "ba
 _PICK_RECOVERY_ACTIONS = ("delete", "cancel")
 _HANDOVER_TEXT = {"request", "patient_name", "medication", "item_code", "stock_uom", "warehouse"}
 _HANDOVER_FIELDS = _HANDOVER_TEXT | {"quantity", "review_token"}
+
+
+def _valid_lot_identity(batch_no, expiry_date):
+    return production_linked._identity(batch_no) and (
+        expiry_date is None or (type(expiry_date) is str and date.fromisoformat(expiry_date).isoformat() == expiry_date)
+    )
 
 
 def _valid_handover_group(body):
@@ -81,7 +88,8 @@ def review_handover(gateway, body, csrf):
         seen = set()
         for row in rows:
             if (
-                not isinstance(row, dict) or row.keys() != _HANDOVER_FIELDS
+                not isinstance(row, dict) or row.keys() not in (_HANDOVER_FIELDS, _HANDOVER_FIELDS | _SELECTED_LOT_FIELDS)
+                or ("batch_no" in row and not _valid_lot_identity(row["batch_no"], row["expiry_date"]))
                 or not all(production_linked._identity(row[key]) for key in _HANDOVER_TEXT)
                 or row["request"] in seen or not _valid_review_token(row["review_token"])
                 or type(row["quantity"]) is not int or not 1 <= row["quantity"] <= 9007199254740991
@@ -416,8 +424,7 @@ def _lot_projection(lots, actual_qty):
         batch_no, expiry = lot["batch_no"], lot["expiry_date"]
         quantities = {key: lot[key] for key in _LOT_QUANTITIES}
         if (
-            not production_linked._identity(batch_no) or batch_no in seen
-            or (expiry is not None and (type(expiry) is not str or date.fromisoformat(expiry).isoformat() != expiry))
+            not _valid_lot_identity(batch_no, expiry) or batch_no in seen
             or any(type(qty) not in (int, float) or not math.isfinite(qty) or qty < 0 for qty in quantities.values())
             or lot["pickable_qty"] > min(lot["available_qty"], actual_qty)
         ):
@@ -434,7 +441,9 @@ def _lot_projection(lots, actual_qty):
 
 
 def _preparation_projection(review, requested):
-    if not isinstance(review, dict) or review.keys() != _PREPARATION_FIELDS:
+    if not isinstance(review, dict) or review.keys() not in (
+        _PREPARATION_FIELDS, _PREPARATION_FIELDS | _SELECTED_LOT_FIELDS,
+    ):
         raise ValueError()
     projected = _order_projection(review, _PREPARATION_IDS)
     quantity, state, balances = review["quantity"], review["state"], review["balances"]
@@ -446,6 +455,10 @@ def _preparation_projection(review, requested):
         or (state != "unpicked" and balances)
     ):
         raise ValueError()
+    if "batch_no" in review:
+        if state not in ("draft", "submitted") or not _valid_lot_identity(review["batch_no"], review["expiry_date"]):
+            raise ValueError()
+        projected.update({key: review[key] for key in _SELECTED_LOT_FIELDS})
 
     warehouses = set()
     projected_balances = []
@@ -490,9 +503,15 @@ def review_preparation(gateway, body, csrf):
 
 
 def _pick_projection(review, requested):
-    if not isinstance(review, dict) or review.keys() != _PICK_RESULT_FIELDS:
+    has_lot = "batch_no" in requested
+    fields = _PICK_RESULT_FIELDS | _SELECTED_LOT_FIELDS if has_lot else _PICK_RESULT_FIELDS
+    if not isinstance(review, dict) or review.keys() != fields:
         raise ValueError()
     projected = _order_projection(review, _PICK_REVIEW_IDS)
+    if has_lot:
+        if review["batch_no"] != requested["batch_no"] or not _valid_lot_identity(review["batch_no"], review["expiry_date"]):
+            raise ValueError()
+        projected.update({key: review[key] for key in _SELECTED_LOT_FIELDS})
     quantity, state = review["quantity"], review["state"]
     pick, pick_version, token = review["pick"], review["pick_version"], review["review_token"]
     if (
@@ -525,14 +544,16 @@ def review_pick(gateway, body, csrf):
     try:
         if (
             not gateway.csrf_token_valid(csrf) or gateway.frappe.session.data.get("impersonated_by")
-            or not isinstance(body, dict) or body.keys() != _PICK_REVIEW_FIELDS
+            or not isinstance(body, dict) or body.keys() not in (_PICK_REVIEW_FIELDS, _PICK_REVIEW_FIELDS | {"batch_no"})
             or not all(production_linked._identity(body[key]) for key in ("request", "version"))
             or (body["warehouse"] is not None and not production_linked._identity(body["warehouse"]))
+            or ("batch_no" in body and not production_linked._identity(body["batch_no"]))
         ):
             raise ValueError()
         from clinic_ui.runtime.dispensing_pick import review_pick as review
 
-        return _pick_projection(review(gateway, body["request"], body["version"], body["warehouse"]), body)
+        batch_args = (body["batch_no"],) if "batch_no" in body else ()
+        return _pick_projection(review(gateway, body["request"], body["version"], body["warehouse"], *batch_args), body)
     except Exception:
         pass
     finally:
@@ -553,8 +574,9 @@ def confirm_pick(gateway, body, csrf):
             raise ValueError()
         for row in rows:
             if (
-                not isinstance(row, dict) or row.keys() != _PICK_CONFIRM_FIELDS
+                not isinstance(row, dict) or row.keys() not in (_PICK_CONFIRM_FIELDS, _PICK_CONFIRM_FIELDS | {"batch_no"})
                 or not all(production_linked._identity(row[key]) for key in _PICK_REVIEW_FIELDS)
+                or ("batch_no" in row and not production_linked._identity(row["batch_no"]))
                 or row["action"] not in ("create", "submit") or not _valid_review_token(row["review_token"])
             ):
                 raise ValueError()

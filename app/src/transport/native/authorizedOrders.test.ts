@@ -26,6 +26,12 @@ const proposal = {
 };
 const draft = { ...proposal, state: "draft" as const, pick: "PICK-1", pick_version: "draft-version" };
 const submitted = { ...draft, state: "submitted" as const, pick_version: "submitted-version", review_token: null };
+const selectedLot = { batch_no: "ล็อต ก-๑", expiry_date: "2028-02-29" };
+const invalidLots = [
+  { batch_no: selectedLot.batch_no }, { expiry_date: null },
+  { ...selectedLot, batch_no: null }, { ...selectedLot, batch_no: `${selectedLot.batch_no} ` },
+  { ...selectedLot, expiry_date: "2027-02-29" }, { ...selectedLot, expiry_date: "0000-01-01" },
+];
 
 const peer = { ...proposal, request: "MR-B", review_token: "b".repeat(64) };
 const { state: _draftState, ...pickFields } = draft;
@@ -81,6 +87,22 @@ it("sends exactly one confirm POST with the chosen requests in order", async () 
   }));
 });
 
+it("preserves grouped order and sends lot evidence only for tracked selections", async () => {
+  const fetch = vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({
+    message: { status: "acknowledged", requests: [peer.request, proposal.request], action: "create" },
+  }));
+  await expect(orders.confirmPickBatch([peer, { ...proposal, ...selectedLot }], "create", signal()))
+    .resolves.toEqual({ state: "acknowledged" });
+  expect(fetch).toHaveBeenCalledExactlyOnceWith("/api/method/clinic_ui.api.dispensing.confirm_pick", expect.objectContaining({
+    method: "POST",
+    body: JSON.stringify({ selections: [
+      { request: peer.request, version: peer.version, warehouse: peer.warehouse, action: "create", review_token: peer.review_token },
+      { request: proposal.request, version: proposal.version, warehouse: proposal.warehouse, action: "create",
+        review_token: token, batch_no: selectedLot.batch_no },
+    ] }),
+  }));
+});
+
 it.each([
   [proposal], [proposal, proposal], [proposal, { ...draft, request: "MR-B" }],
   Array.from({ length: 21 }, (_, i) => ({ ...proposal, request: `MR-${i}` })),
@@ -124,6 +146,43 @@ it.each([[proposal.warehouse, proposal], [null, draft], [null, submitted]] as co
   },
 );
 
+it.each([[proposal.warehouse, proposal, selectedLot.expiry_date], [null, draft, null], [null, submitted, null]] as const)(
+  "reviews exact selected lot for warehouse %s", async (warehouse, reviewed, expiry_date) => {
+    const message = { ...reviewed, ...selectedLot, expiry_date };
+    const fetch = vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ message }));
+    await expect(orders.reviewPick(detail, warehouse, signal(), selectedLot.batch_no))
+      .resolves.toEqual({ state: "ready", proposal: message });
+    expect(fetch).toHaveBeenCalledExactlyOnceWith("/api/method/clinic_ui.api.dispensing.review_pick",
+      expect.objectContaining({
+        method: "POST", body: JSON.stringify({ request: row.request, version: row.version, warehouse, batch_no: selectedLot.batch_no }),
+      }));
+  },
+);
+
+it.each([
+  [proposal, selectedLot.batch_no],
+  [{ ...proposal, ...selectedLot }, undefined],
+  [{ ...proposal, ...selectedLot }, "OTHER"],
+  [{ ...draft, ...selectedLot }, undefined],
+  [draft, selectedLot.batch_no],
+] as const)("rejects unrequested, missing or different lot (%j)", async (message, batchNo) => {
+  vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ message }));
+  await expect(orders.reviewPick(detail, message.state === "unpicked" ? message.warehouse : null, signal(), batchNo))
+    .resolves.toEqual({ state: "stale" });
+});
+
+it.each(["", `${selectedLot.batch_no} `, "A\u0000B"])("does not send inexact lot identity (%j)", async (batchNo) => {
+  const fetch = vi.spyOn(globalThis, "fetch");
+  await expect(orders.reviewPick(detail, proposal.warehouse, signal(), batchNo)).resolves.toEqual({ state: "unavailable" });
+  expect(fetch).not.toHaveBeenCalled();
+});
+
+it.each(invalidLots)("rejects malformed Pick List lot (%j)", async (lot) => {
+  vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ message: { ...proposal, ...lot } }));
+  await expect(orders.reviewPick(detail, proposal.warehouse, signal(), selectedLot.batch_no))
+    .resolves.toEqual({ state: "unavailable" });
+});
+
 it.each([
   [{ patient: "PRIVATE" }, "unavailable"], [{ state: "manual_review" }, "unavailable"],
   [{ pick: "PICK-1" }, "unavailable"], [{ pick_version: "old" }, "unavailable"],
@@ -158,6 +217,27 @@ it.each([[proposal, "create"], [draft, "submit"]] as const)(
       expect.objectContaining({ method: "POST", body: JSON.stringify({ request, version, warehouse, action, review_token }) }));
   },
 );
+
+it.each([[proposal, "create"], [draft, "submit"]] as const)(
+  "confirms %s tracked pick using batch number, not expiry or private fields", async (reviewed, action) => {
+    const { request, version, warehouse, review_token } = reviewed;
+    const { batch_no } = selectedLot;
+    const fetch = vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({
+      message: { request, version, action, status: "acknowledged" },
+    }));
+    await expect(orders.confirmPick({ ...reviewed, ...selectedLot }, action, signal())).resolves.toEqual({ state: "acknowledged" });
+    expect(fetch).toHaveBeenCalledExactlyOnceWith("/api/method/clinic_ui.api.dispensing.confirm_pick",
+      expect.objectContaining({ method: "POST", body: JSON.stringify({ request, version, warehouse, action, review_token, batch_no }) }));
+  },
+);
+
+it("does not confirm a partial lot pair individually or in a group", async () => {
+  const fetch = vi.spyOn(globalThis, "fetch");
+  const partial = { ...proposal, batch_no: selectedLot.batch_no };
+  await expect(orders.confirmPick(partial, "create", signal())).resolves.toEqual({ state: "unavailable" });
+  await expect(orders.confirmPickBatch([peer, partial], "create", signal())).resolves.toEqual({ state: "unavailable" });
+  expect(fetch).not.toHaveBeenCalled();
+});
 
 it("does not retry a lost confirmation or trust malformed, stale, or replaced-session acknowledgements", async () => {
   const ack = { request: row.request, version: row.version, action: "create", status: "acknowledged" };
@@ -267,6 +347,26 @@ it("reviews preparation with one scoped POST containing only request and version
         "X-Clinic-Workspace": "PHA", "X-Clinic-Session-Epoch": "current", "X-Frappe-CSRF-Token": "csrf",
       }),
     }));
+});
+
+it.each([["draft", selectedLot.expiry_date], ["submitted", null]] as const)(
+  "preserves stored lot and expiry for %s preparation", async (state, expiry_date) => {
+    const message = { ...preparation, state, balances: [], ...selectedLot, expiry_date };
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ message }));
+    await expect(reviewPreparation(detail, signal())).resolves.toEqual({ state: "ready", preparation: message });
+  },
+);
+
+it.each(invalidLots)("rejects malformed stored preparation lot (%j)", async (lot) => {
+  const message = { ...preparation, state: "draft", balances: [], ...lot };
+  vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ message }));
+  await expect(reviewPreparation(detail, signal())).resolves.toEqual({ state: "unavailable" });
+});
+
+it.each(["unpicked", "manual_review"])("rejects stored lot on %s preparation", async (state) => {
+  const message = { ...preparation, state, balances: [], ...selectedLot };
+  vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ message }));
+  await expect(reviewPreparation(detail, signal())).resolves.toEqual({ state: "unavailable" });
 });
 
 const lotPreview = {
