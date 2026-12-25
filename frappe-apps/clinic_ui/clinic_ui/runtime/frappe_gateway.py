@@ -3706,13 +3706,9 @@ class Gateway(OwnerAssignmentGatewayMixin):
                 names.append(name.strip())
         return names
 
-    def list_readable_appointments_for_date(self, clinic_date, limit, *, company=None, service_units=None):
-        """Discover a complete bounded site-day slice with native permissions."""
-        if (
-            not isinstance(clinic_date, str)
-            or not isinstance(limit, int) or isinstance(limit, bool)
-            or not 1 <= limit <= 1000
-        ):
+    def list_readable_appointments_for_date(self, clinic_date, *, company=None, service_units=None):
+        """Discover a complete site-day slice with native permissions."""
+        if not isinstance(clinic_date, str):
             return None
         filters = {"appointment_date": clinic_date}
         if company is not None or service_units is not None:
@@ -3729,7 +3725,7 @@ class Gateway(OwnerAssignmentGatewayMixin):
             rows = self.frappe.get_list(
                 APPOINTMENT_DOCTYPE, filters=filters,
                 fields=["name"], order_by="modified desc, name asc",
-                limit_page_length=limit,
+                limit_page_length=0,
             )
         except Exception:
             return None

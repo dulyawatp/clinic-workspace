@@ -12,7 +12,7 @@
 
 ## Global Constraints
 
-- Native live REC only. Keep non-native, sample and other-role behavior. Use authorized field projections, the validated 200-item bound and `clinic_date` without assuming browser-local day, timezone, or the clinic’s operating hours.
+- Native live REC only. Keep non-native, sample and other-role behavior. Use authorized field projections and `clinic_date` without assuming browser-local day, timezone, or the clinic’s operating hours. The 26 December native-first revision supersedes the 200-item bound only for the complete authorized clinic day and its detail eligibility check, not general appointment history.
 - Show start times only; no default duration, implied availability, provider filters, drag-and-drop, or automatic check-in. V1 omits the “now” line because the current queue projection provides a date, not an authoritative site time and timezone.
 - Keep booking, patient lookup, Add Patient, queue, and all-appointments entry points. Existing details remain the gateway for check-in and reschedule; keep confirmation, conflict, version, authorization and private-photo behavior unchanged.
 - Do not broaden reads, label a scheduled visit as arrived, promote appointment refs into patient refs, add patient data to URLs, or render cached rows from an earlier session/day while data is being verified.

@@ -312,7 +312,6 @@ export function parseNativeAppointmentRead(
 export type NativeAppointmentProjection = "doctor_assigned";
 
 const RECEPTION_QUEUE = "reception_queue";
-const MAX_RECEPTION_QUEUE_ITEMS = 200;
 const MAX_QUEUE_APPOINTMENT_ID_LENGTH = 140;
 
 interface NativeReceptionQueue {
@@ -330,8 +329,7 @@ export async function fetchNativeReceptionQueue(
     body.projection !== RECEPTION_QUEUE ||
     !isCalendarDate(body.clinic_date) ||
     body.clinic_date.length !== 10 ||
-    !Array.isArray(body.items) ||
-    body.items.length > MAX_RECEPTION_QUEUE_ITEMS
+    !Array.isArray(body.items)
   )
     throw unavailable();
 

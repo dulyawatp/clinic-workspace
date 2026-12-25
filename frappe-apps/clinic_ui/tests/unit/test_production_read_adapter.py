@@ -187,8 +187,37 @@ class ProductionReadTests(unittest.TestCase):
             "can_checkin": False, "reception_intake_eligible": True,
         })
         self.assertEqual(fake.list_readable_appointments_for_date.call_args_list, [
-            (("2026-11-25", 201), {"company": "Clinic", "service_units": ["Room A"]}),
+            (("2026-11-25",), {"company": "Clinic", "service_units": ["Room A"]}),
         ] * 2)
+
+    def test_reception_queue_and_detail_include_last_of_201_readable_appointments(self):
+        fake, _ = self.native_reception_gateway()
+        names = [f"APT-{i:03}" for i in range(201)]
+        fake.readable_appointments = names
+        fake.list_readable_appointments_for_date.return_value = names
+        with patch.object(production_enrollment, "verify_production_enrollment", return_value=True):
+            items = appointments.synthetic_appointments(fake, projection="reception_queue")["items"]
+            self.assertEqual([item["appointment_id"] for item in items], names)
+            self.assertEqual(fake.queue_patient_creation.call_count, len(names))
+            detail = appointments.appointment_detail(fake, names[-1])
+            self.assertEqual(detail["appointment_id"], names[-1])
+            self.assertIs(detail["reception_intake_eligible"], True)
+
+    def test_reception_rejects_late_invalid_names_before_queue_reads_or_detail_membership(self):
+        fake, _ = self.native_reception_gateway()
+        names = ["APT-1", *(f"APT-{i:03}" for i in range(199))]
+        with patch.object(production_enrollment, "verify_production_enrollment", return_value=True):
+            for tail in ("APT-1", "wsa1_alias", "APT-\n", None):
+                with self.subTest(tail=tail):
+                    fake.list_readable_appointments_for_date.return_value = [*names, tail]
+                    fake.native_reception_appointment.reset_mock()
+                    with self.assertRaises(Denied):
+                        appointments.synthetic_appointments(fake, projection="reception_queue")
+                    fake.native_reception_appointment.assert_not_called()
+                    detail = appointments.appointment_detail(fake, "APT-1")
+                    self.assertEqual(detail["appointment_id"], "APT-1")
+                    self.assertNotIn("reception_intake_eligible", detail)
+                    fake.native_reception_appointment.assert_called_once_with("APT-1", detail=True, strict=True)
 
     def test_native_reception_profile_requires_exact_opt_in(self):
         fake, profile = self.native_reception_gateway()
@@ -316,6 +345,7 @@ class ProductionReadTests(unittest.TestCase):
         fake.list_readable_appointments_for_date.return_value = ["APT-1"]
         with patch.object(production_enrollment, "verify_production_enrollment", return_value=True):
             result = appointments.appointment_detail(fake, "APT-1")
+            fake.list_readable_appointments_for_date.assert_called_once_with("2026-11-25")
             self.assertIs(result["reception_intake_eligible"], True)
             self.assertNotIn("workspace_patient_id", result)
             fake.list_readable_appointments_for_date.return_value = []
@@ -348,9 +378,9 @@ class ProductionReadTests(unittest.TestCase):
                     result = appointments.synthetic_appointments(fake, projection="reception_queue")
                     if limited:
                         fake.list_readable_appointments_for_date.assert_called_once_with(
-                            "2026-11-25", 201, company="Clinic", service_units=["Room A"])
+                            "2026-11-25", company="Clinic", service_units=["Room A"])
                     else:
-                        fake.list_readable_appointments_for_date.assert_called_once_with("2026-11-25", 201)
+                        fake.list_readable_appointments_for_date.assert_called_once_with("2026-11-25")
                     self.assertEqual(result["clinic_date"], "2026-11-25")
                     self.assertEqual(result["projection"], "reception_queue")
                     self.assertEqual([item["appointment_id"] for item in result["items"]], ["A", "B"])
@@ -368,7 +398,7 @@ class ProductionReadTests(unittest.TestCase):
                "appointment_time": "09:30", "status": "Open"}
         fake.appointment_view_detail = {"A": row}
         with patch.object(production_enrollment, "verify_production_enrollment", return_value=True):
-            for names in (None, ["A"] * 201, ["A", "A"], [""] , ["A"]):
+            for names in (None, ["A", "A"], [""], ["A"]):
                 with self.subTest(names=names):
                     fake.list_readable_appointments_for_date.return_value = names
                     with self.assertRaises(Denied):
@@ -406,6 +436,21 @@ class ProductionReadTests(unittest.TestCase):
             fake.readable_appointments = []
             self.assertEqual(appointments.synthetic_appointments(fake, projection="doctor_assigned"),
                              {"projection": "doctor_assigned", "items": []})
+
+    def test_general_appointment_discovery_keeps_200_row_overflow_guard(self):
+        fake = self.queue_gateway()
+        names = [f"APT-{i:03}" for i in range(201)]
+        row = {"patient": "PAT-1", "appointment_date": "2026-11-25",
+               "appointment_time": "09:30", "status": "Open"}
+        fake.appointment_view_detail = dict.fromkeys(names, row)
+        with patch.object(production_enrollment, "verify_production_enrollment", return_value=True):
+            fake.readable_appointments = names[:-1]
+            self.assertEqual(len(appointments.synthetic_appointments(fake)["items"]), 200)
+            fake.readable_appointments = names
+            with self.assertRaises(Denied):
+                appointments.synthetic_appointments(fake)
+        self.assertEqual(fake.readable_appointment_calls, [201, 201])
+        fake.list_readable_appointments_for_date.assert_not_called()
 
     def test_qualified_projection_denies_before_discovery(self):
         for role, selector, enabled in (("Doctor", "unknown", True), ("Doctor", "", True),

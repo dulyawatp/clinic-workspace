@@ -34,6 +34,10 @@ const limitedRow = {
   patient_number: "HLC-PAT-2026-01234",
   patient_display_name: "ณิชา ทดสอบ",
 };
+const busyQueue = Array.from({ length: 201 }, (_, i) => ({
+  ...row,
+  appointment_id: `APPT-BUSY-${i}`,
+}));
 const session = {
   mode: "live",
   sessionEpoch: "native-epoch-1",
@@ -170,6 +174,16 @@ it("shows a marked empty queue with the server date, not an error", async () => 
   expect(screen.queryByRole("table")).not.toBeInTheDocument();
 });
 
+it("renders every appointment in a native queue beyond 200 rows", async () => {
+  serveQueue(envelope(busyQueue));
+  renderWithFixtures(<QueuePage />, { path: ROUTES.queue });
+
+  const table = within(await screen.findByRole("table"));
+  expect(table.getAllByText(/^APPT-BUSY-/).map((cell) => cell.textContent))
+    .toEqual(busyQueue.map((item) => item.appointment_id));
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+});
+
 it.each([
   ["unmarked", { items: [] }],
   ["wrong projection", { ...envelope([]), projection: "reception_read_only" }],
@@ -204,14 +218,10 @@ it.each([
   ["invalid status", envelope([{ ...row, status: "Open\n" }])],
   ["overlong ID", envelope([{ ...row, appointment_id: "X".repeat(141) }])],
   [
-    "overbound",
-    envelope(
-      Array.from({ length: 201 }, (_, i) => ({
-        ...row,
-        appointment_id: `A-${i}`,
-      })),
-    ),
+    "invalid row after 201 valid rows",
+    envelope([...busyQueue, { ...row, can_checkin: true }]),
   ],
+  ["duplicate ID after 201 valid rows", envelope([...busyQueue, busyQueue[0]])],
 ])("fails closed for %s", async (_label, message) => {
   const requests = serveQueue(message);
   renderWithFixtures(<QueuePage />, { path: ROUTES.queue });
@@ -219,6 +229,7 @@ it.each([
   expect(requests).toHaveBeenCalledOnce();
   expect(screen.queryByRole("table")).not.toBeInTheDocument();
   expect(screen.queryByText(row.appointment_id)).not.toBeInTheDocument();
+  expect(screen.queryByText(/^APPT-BUSY-/)).not.toBeInTheDocument();
 });
 
 it("treats a missing endpoint as unavailable, not empty", async () => {

@@ -1946,41 +1946,50 @@ class ReadableAppointmentListAdapterTests(GatewayTestCase):
         )
         return stub
 
-    def test_scoped_same_day_discovery_excludes_legacy_before_limit(self):
+    def test_scoped_same_day_discovery_returns_all_permitted_rows(self):
         stub = self.doctor()
+        names = [f"APT-{i:03}" for i in range(201)]
         rows = [
             {"name": "legacy", "appointment_date": "2026-11-25", "company": "Clinic", "service_unit": None},
             {"name": "other", "appointment_date": "2026-11-25", "company": "Other", "service_unit": "Room A"},
-            {"name": "valid", "appointment_date": "2026-11-25", "company": "Clinic", "service_unit": "Room A"},
+            {"name": "denied", "appointment_date": "2026-11-25", "company": "Clinic", "service_unit": "Room A"},
+            {"name": "tomorrow", "appointment_date": "2026-11-26", "company": "Clinic", "service_unit": "Room A"},
+            *({"name": name, "appointment_date": "2026-11-25", "company": "Clinic", "service_unit": "Room A"}
+              for name in names),
         ]
         def permission_list(doctype, *, filters, fields, order_by, limit_page_length):
-            return [{"name": row["name"]} for row in rows
-                    if row["appointment_date"] == filters["appointment_date"]
-                    and row["company"] == filters["company"]
-                    and row["service_unit"] in filters["service_unit"][1]][:limit_page_length]
+            self.assertEqual((doctype, fields, order_by), ("Patient Appointment", ["name"], "modified desc, name asc"))
+            matches = [{"name": row["name"]} for row in rows
+                       if row["name"] != "denied"
+                       and row["appointment_date"] == filters["appointment_date"]
+                       and row["company"] == filters["company"]
+                       and row["service_unit"] in filters["service_unit"][1]]
+            return matches[:limit_page_length or None]
         stub.get_list = permission_list
         gateway = self.gateway(stub)
         self.assertEqual(gateway.list_readable_appointments_for_date(
-            "2026-11-25", 2, company="Clinic", service_units=["Room A"]), ["valid"])
+            "2026-11-25", company="Clinic", service_units=["Room A"]), names)
         self.assertEqual(gateway.list_readable_appointments_for_date(
-            "2026-11-25", 2, company="Clinic", service_units=["Empty"]), [])
+            "2026-11-25", company="Clinic", service_units=["Empty"]), [])
+        self.assertEqual(gateway.list_readable_appointments_for_date(
+            "2026-11-26", company="Clinic", service_units=["Room A"]), ["tomorrow"])
         for company, units in ((None, ["Room A"]), ("Clinic", []), ("Clinic", [""])):
             self.assertIsNone(gateway.list_readable_appointments_for_date(
-                "2026-11-25", 2, company=company, service_units=units))
-        self.assertIsNone(gateway.list_readable_appointments_for_date(
-            "2026-11-25", 0, company="Clinic", service_units=["Room A"]))
+                "2026-11-25", company=company, service_units=units))
 
-    def test_same_day_discovery_filters_before_bound_and_rejects_malformed_rows(self):
+    def test_same_day_discovery_uses_zero_limit_and_rejects_malformed_rows(self):
         stub = self.doctor()
         stub.get_list_rows = [{"name": "APPT-1"}]
         gateway = self.gateway(stub)
-        self.assertEqual(gateway.list_readable_appointments_for_date("2026-11-25", 201), ["APPT-1"])
-        self.assertEqual(stub.get_list_calls[0][3], 201)
+        self.assertEqual(gateway.list_readable_appointments_for_date("2026-11-25"), ["APPT-1"])
+        self.assertEqual(stub.get_list_calls[0][3], 0)
         self.assertEqual(stub.get_list_calls[0][4]["filters"], {"appointment_date": "2026-11-25"})
         stub.get_list_rows = [{"name": "APPT-1"}, {}]
-        self.assertIsNone(gateway.list_readable_appointments_for_date("2026-11-25", 201))
+        self.assertIsNone(gateway.list_readable_appointments_for_date("2026-11-25"))
+        stub.get_list_error = FakePermissionError("denied")
+        self.assertIsNone(gateway.list_readable_appointments_for_date("2026-11-25"))
 
-    def test_site_day_rollover_filters_future_before_limit(self):
+    def test_site_day_rollover_filters_out_future(self):
         from datetime import datetime, timezone
         from zoneinfo import ZoneInfo
 
@@ -1990,12 +1999,12 @@ class ReadableAppointmentListAdapterTests(GatewayTestCase):
         rows = [{"name": f"future-{i}", "appointment_date": "2026-11-26"} for i in range(205)]
         rows.append({"name": "today", "appointment_date": "2026-11-25"})
         def permission_list(doctype, *, filters, fields, order_by, limit_page_length):
-            return [{"name": row["name"]} for row in rows if row["appointment_date"] == filters["appointment_date"]][:limit_page_length]
+            return [{"name": row["name"]} for row in rows if row["appointment_date"] == filters["appointment_date"]][:limit_page_length or None]
         stub.get_list = permission_list
         gateway = self.gateway(stub)
         self.assertEqual(instant.date().isoformat(), "2026-11-24")
         self.assertEqual(gateway.site_today(), "2026-11-25")
-        self.assertEqual(gateway.list_readable_appointments_for_date(gateway.site_today(), 201), ["today"])
+        self.assertEqual(gateway.list_readable_appointments_for_date(gateway.site_today()), ["today"])
 
     def test_uses_the_permission_aware_native_list_with_a_hard_limit(self):
         stub = self.doctor()

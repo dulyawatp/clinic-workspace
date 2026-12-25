@@ -936,6 +936,22 @@ def _production_appointment(gateway, appointment_id, *, detail=False, reception=
         return None
 
 
+def _native_appointment_name_set(names):
+    if not isinstance(names, (list, tuple)):
+        return None
+    seen = set()
+    for name in names:
+        if (
+            not is_valid_text(name, appointment_write.MAX_APPOINTMENT_ID_LENGTH)
+            or name != name.strip()
+            or name.startswith(appointment_write.ALIAS_PREFIX)
+            or name in seen
+        ):
+            return None
+        seen.add(name)
+    return seen
+
+
 def synthetic_appointments(gateway, projection=None):
     from clinic_ui.endpoints import production_read
 
@@ -967,26 +983,20 @@ def synthetic_appointments(gateway, projection=None):
             except ValueError:
                 gateway.deny()
             if profile is None:
-                names = gateway.list_readable_appointments_for_date(clinic_date, MAX_NATIVE_APPOINTMENTS + 1)
+                names = gateway.list_readable_appointments_for_date(clinic_date)
             else:
                 names = gateway.list_readable_appointments_for_date(
-                    clinic_date, MAX_NATIVE_APPOINTMENTS + 1,
+                    clinic_date,
                     company=profile["company"], service_units=profile["service_units"],
                 )
         else:
             names = gateway.list_readable_appointments(MAX_NATIVE_APPOINTMENTS + 1)
-        if not isinstance(names, (list, tuple)) or len(names) > MAX_NATIVE_APPOINTMENTS:
+            if not isinstance(names, (list, tuple)) or len(names) > MAX_NATIVE_APPOINTMENTS:
+                gateway.deny()
+        if _native_appointment_name_set(names) is None:
             gateway.deny()
         items = []
-        seen = set()
         for name in names:
-            if (
-                not is_valid_text(name, appointment_write.MAX_APPOINTMENT_ID_LENGTH)
-                or name.startswith(appointment_write.ALIAS_PREFIX)
-                or name in seen
-            ):
-                gateway.deny()
-            seen.add(name)
             item = _production_appointment(gateway, name, practitioner=practitioner, profile=profile,
                                            strict=projection == "reception_queue")
             if item is not None:
@@ -1130,13 +1140,10 @@ def appointment_detail(gateway, workspace_appointment_id=None, include_encounter
                 if not isinstance(clinic_date, str) or date.fromisoformat(clinic_date).isoformat() != clinic_date:
                     raise ValueError("invalid clinic date")
                 filters = {"company": profile["company"], "service_units": profile["service_units"]} if native else {}
-                names = gateway.list_readable_appointments_for_date(clinic_date, MAX_NATIVE_APPOINTMENTS + 1, **filters)
-                if (not isinstance(names, (list, tuple)) or len(names) > MAX_NATIVE_APPOINTMENTS
-                    or any(not is_valid_text(name, appointment_write.MAX_APPOINTMENT_ID_LENGTH)
-                           or name.startswith(appointment_write.ALIAS_PREFIX) for name in names)
-                    or len(set(names)) != len(names)):
-                    raise ValueError("invalid queue")
-                if appointment_id in names:
+                names = _native_appointment_name_set(
+                    gateway.list_readable_appointments_for_date(clinic_date, **filters)
+                )
+                if names is not None and appointment_id in names:
                     if native:
                         queue_item, queue_identity = _reception_appointment(gateway, appointment_id, profile, strict=True)
                     else:

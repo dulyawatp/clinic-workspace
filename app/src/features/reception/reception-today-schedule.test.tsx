@@ -38,6 +38,10 @@ function row(id: string, time: string, clinicDate = date) {
   };
 }
 
+const busySchedule = Array.from({ length: 201 }, (_, i) =>
+  row(`APPT-BUSY-${String(i).padStart(3, "0")}`, "09:05"),
+);
+
 function envelope(items: unknown[], clinicDate = date) {
   return { projection: "reception_queue", clinic_date: clinicDate, items };
 }
@@ -232,12 +236,26 @@ it("reserves the empty state for a valid zero with the confirmed clinic date", a
   expect(screen.queryByRole("alert")).not.toBeInTheDocument();
 });
 
+it("renders every appointment in a native schedule beyond 200 rows", async () => {
+  serve(() => HttpResponse.json({ message: envelope(busySchedule) }));
+  renderSchedule();
+
+  const schedule = within(await screen.findByRole("region", { name: title }));
+  const entries = await schedule.findByRole("list", { name: "Appointments" });
+  expect(within(entries).getAllByRole("link").map((link) => link.getAttribute("href")))
+    .toEqual(busySchedule.map((item) => ROUTES.appointment(item.appointment_id)));
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+});
+
 it.each([
   ["expired", () => HttpResponse.json({}, { status: 401 }), /expired/],
   ["denied", () => HttpResponse.json({}, { status: 403 }), /permission/],
   ["malformed", () => HttpResponse.json({ message: { items: [] } }), /unavailable/],
-  ["oversized", () => HttpResponse.json({
-    message: envelope(Array.from({ length: 201 }, (_, i) => row(`APPT-${i}`, "09:05"))),
+  ["invalid row after 201 valid rows", () => HttpResponse.json({
+    message: envelope([...busySchedule, row("APPT-WRONG-DAY", "09:05", nextDate)]),
+  }), /unavailable/],
+  ["duplicate ID after 201 valid rows", () => HttpResponse.json({
+    message: envelope([...busySchedule, busySchedule[0]]),
   }), /unavailable/],
   ["network", () => HttpResponse.error(), /unavailable/],
 ] as const)("fails closed instead of presenting %s as empty", async (_kind, respond, error) => {
@@ -250,6 +268,8 @@ it.each([
   ).toHaveTextContent(error);
   expect(screen.queryByText(empty)).not.toBeInTheDocument();
   expect(screen.queryByText(`Clinic date: ${date}`)).not.toBeInTheDocument();
+  expect(screen.queryByRole("list", { name: "Appointments" })).not.toBeInTheDocument();
+  expect(screen.queryByText(/^APPT-BUSY-/)).not.toBeInTheDocument();
   expect(requests).toHaveBeenCalledExactlyOnceWith("GET", "?projection=reception_queue", "REC");
 });
 
