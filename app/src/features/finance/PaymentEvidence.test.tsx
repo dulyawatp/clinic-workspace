@@ -1,16 +1,18 @@
-import { act, fireEvent, screen, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { http, HttpResponse } from "msw";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { ROUTES } from "../../app/routes";
 import { LOCALE_KEY } from "../../i18n/locale-storage";
+import { LocaleProvider } from "../../i18n/LocaleProvider";
 import { server } from "../../test/msw/server";
 import { NATIVE_BOOTSTRAP } from "../../test/network-spy";
 import { renderWithDataRouter } from "../../test/render";
-import { clearNativeCsrfToken } from "../../transport/native/session";
+import * as nativeSession from "../../transport/native/session";
+import { PaymentEvidence, PaymentEvidenceScope } from "./PaymentEvidence";
 import { PaymentsPage } from "./PaymentsPage";
 
-const invoices = ["INV-EVIDENCE-1", "INV-EVIDENCE-2"];
+const invoices = ["INV-EVIDENCE-1", "INV-EVIDENCE-2"] as const;
 const salesInvoice = "/api/resource/Sales%20Invoice";
 const attachPath = "/api/method/clinic_ui.api.payment_evidence.attach";
 const evidenceName = "Payment images (optional)";
@@ -41,6 +43,33 @@ function deferred() {
   let release!: () => void;
   const promise = new Promise<void>((resolve) => { release = resolve; });
   return { promise, release };
+}
+
+function holdSlipUpload() {
+  const response = deferred();
+  const fetchNative = globalThis.fetch;
+  const upload = vi.fn(async (_init?: RequestInit) => {
+    await response.promise;
+    return Response.json({ message: { state: "attached", kind: "slip" } });
+  });
+  // Keep the real transport's multipart request pending at fetch. Node's
+  // Undici can reject forwarded jsdom FormData before an MSW handler replies.
+  vi.spyOn(globalThis, "fetch").mockImplementation((request, init) =>
+    request === attachPath ? upload(init) : fetchNative(request, init));
+  return {
+    response,
+    signal: () => {
+      expect(upload).toHaveBeenCalledTimes(1);
+      const init = upload.mock.calls[0]?.[0];
+      expect(init?.method).toBe("POST");
+      const body = init?.body as FormData;
+      expect(body.get("payment")).toBe(paymentId(invoices[0]));
+      expect(body.get("invoice")).toBe(invoices[0]);
+      expect(body.get("kind")).toBe("slip");
+      expect(init?.signal?.aborted).toBe(false);
+      return init?.signal;
+    },
+  };
 }
 
 function setup({ receiptWait = Promise.resolve(), validReceipt = true } = {}) {
@@ -101,7 +130,7 @@ beforeEach(() => {
 afterEach(() => {
   vi.unstubAllEnvs();
   vi.restoreAllMocks();
-  clearNativeCsrfToken();
+  nativeSession.clearNativeCsrfToken();
   localStorage.removeItem(LOCALE_KEY);
   localStorage.removeItem("clinic.finance-write.pending.payment_receive");
   sessionStorage.removeItem("clinic.workspace");
@@ -129,6 +158,34 @@ it.each([true, false])("reveals optional images only after a matching receipt (%
   expect(input("photo")).not.toBeRequired();
   expect(attachSlip()).toBeDisabled();
   expect(attachPhoto()).toBeDisabled();
+});
+
+it("restores only tracked upload status, not an unsubmitted file from a previous panel", async () => {
+  vi.spyOn(nativeSession, "nativeCsrfToken").mockReturnValue("csrf");
+  const request = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(new Response(null, { status: 500 }));
+  const sessionUser = {};
+  const panelFor = (invoice?: string) => (
+    <LocaleProvider initial="en">
+      <PaymentEvidenceScope sessionUser={sessionUser} authGeneration={1}>
+        {invoice && <PaymentEvidence key={invoice} payment="PE-1" invoice={invoice} />}
+      </PaymentEvidenceScope>
+    </LocaleProvider>
+  );
+  const view = render(panelFor("INV-1"));
+  pick("photo");
+  expect(attachPhoto()).toBeEnabled();
+  pick("slip");
+  await userEvent.click(attachSlip());
+  expect(await slip().findByRole("alert")).toHaveTextContent(/could not confirm/i);
+  view.rerender(panelFor("INV-2"));
+  expect(slip().queryByRole("alert")).toBeNull();
+  expect(slip().getByRole("button", { name: "Choose transfer slip" })).toBeEnabled();
+  view.rerender(panelFor("INV-1"));
+  expect(slip().getByRole("alert")).toHaveTextContent(/could not confirm/i);
+  expect(slip().getByRole("button", { name: "Choose transfer slip" })).toBeDisabled();
+  expect(photo().getByRole("button", { name: "Choose payment photo" })).toBeEnabled();
+  expect(attachPhoto()).toBeDisabled();
+  expect(request).toHaveBeenCalledTimes(1);
 });
 
 it("only posts explicitly, once per kind, with neither kind required", async () => {
@@ -211,56 +268,41 @@ it("keeps payment and receipt intact after an uncertain upload", async () => {
 });
 
 it("discards selected files and ignores an old completion when switching invoices", async () => {
-  const fetcher = vi.spyOn(globalThis, "fetch");
-  const response = deferred();
-  const started = deferred();
-  server.use(http.post(attachPath, async () => {
-    started.release();
-    await response.promise;
-    return HttpResponse.json({ message: { state: "attached", kind: "slip" } });
-  }));
+  const upload = holdSlipUpload();
   setup();
   await confirmAndVerify();
   pick("slip");
   pick("photo");
   await userEvent.click(attachSlip());
-  await started.promise;
-  const signal = fetcher.mock.calls.find(([url]) => url === attachPath)?.[1]?.signal;
-  expect(signal?.aborted).toBe(false);
+  expect(slip().getByRole("status")).toHaveTextContent("Attaching…");
+  const signal = upload.signal();
   await select(1);
   expect(signal?.aborted).toBe(true);
   expect(screen.queryByRole("region", { name: evidenceName })).toBeNull();
   await userEvent.click(confirm());
   await screen.findByRole("link", { name: receiptName });
-  await act(async () => { response.release(); });
+  await act(async () => { upload.response.release(); });
   expect(attachSlip()).toBeDisabled();
   expect(attachPhoto()).toBeDisabled();
   expect(panel().queryByText("Attached.")).toBeNull();
 });
 
 it("clears unsent images and keeps a canceled upload locked when the tab is hidden", async () => {
-  const fetcher = vi.spyOn(globalThis, "fetch");
   const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
-  const response = deferred();
-  const started = deferred();
-  server.use(http.post(attachPath, async () => {
-    started.release();
-    await response.promise;
-    return HttpResponse.json({ message: { state: "attached", kind: "slip" } });
-  }));
+  const upload = holdSlipUpload();
   setup();
   await confirmAndVerify();
   pick("slip");
   pick("photo");
   await userEvent.click(attachSlip());
-  await started.promise;
-  const signal = fetcher.mock.calls.find(([url]) => url === attachPath)?.[1]?.signal;
+  expect(slip().getByRole("status")).toHaveTextContent("Attaching…");
+  const signal = upload.signal();
   visibility.mockReturnValue("hidden");
   fireEvent(document, new Event("visibilitychange"));
   expect(signal?.aborted).toBe(true);
   visibility.mockReturnValue("visible");
   fireEvent(document, new Event("visibilitychange"));
-  await act(async () => { response.release(); });
+  await act(async () => { upload.response.release(); });
   expect(attachSlip()).toBeDisabled();
   expect(attachPhoto()).toBeDisabled();
   expect(slip().getByRole("alert")).toHaveTextContent("Could not confirm attachment.");

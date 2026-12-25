@@ -26,6 +26,23 @@ const PAYMENT_LOCK = "clinic.finance-write.pending.payment_receive";
 const PAYMENT_ID = "PE-TEST-1";
 const PAYMENT_ENTRY = `/api/resource/Payment%20Entry/${PAYMENT_ID}`;
 const RECEIPT_NAME = "Open receipt (new tab)";
+const HISTORY = "/api/method/clinic_ui.api.payment_receipt.history";
+const EVIDENCE = "/api/method/clinic_ui.api.payment_evidence.attach";
+const HISTORY_PAYMENT = "PE-PRIOR-SHIFT";
+const HISTORY_INVOICE = "INV-PRIOR-SHIFT";
+const historyRow = {
+  payment: HISTORY_PAYMENT, invoice: HISTORY_INVOICE, posting_date: "2026-12-26",
+  customer: "Prior shift billing customer", mode: "Cash", amount: 150, currency: "THB", can_attach: true,
+};
+const otherHistoryRow = {
+  ...historyRow, payment: "PE-OTHER", invoice: "INV-OTHER", customer: "Other billing customer", can_attach: false,
+};
+const history = () => within(screen.getByRole("region", { name: "Receipt history" }));
+const historyEvidence = () => within(screen.getByRole("region", { name: "Payment images (optional)" }));
+const searchHistory = () => history().getByRole("button", { name: "Search receipts" });
+const selectReceipt = (id: string) => history().findByRole("button", { name: `Select receipt ${id}` });
+const historyPage = (items = [historyRow, otherHistoryRow], has_more = false) =>
+  HttpResponse.json({ message: { items, has_more } });
 
 vi.mock("../../transport/native/payable-invoice", async (importOriginal) => ({
   ...await importOriginal<typeof import("../../transport/native/payable-invoice")>(),
@@ -58,13 +75,23 @@ const anotherThb = {
 };
 
 function RefreshSession() {
-  const { refresh } = useSession();
-  return <button type="button" onClick={() => void refresh()}>Refresh session</button>;
+  const { refresh, session, authGeneration } = useSession();
+  return (
+    <>
+      <button type="button" onClick={() => void refresh()}>Refresh session</button>
+      <span hidden data-testid="cashier-test-session" data-generation={authGeneration}>
+        {session?.eligibleWorkspaces?.join("|")}
+      </span>
+    </>
+  );
 }
 
 function open(path: string = ROUTES.payments) {
   return renderWithDataRouter(
-    [{ path: ROUTES.payments, element: <><RefreshSession /><PaymentsPage /></> }],
+    [
+      { path: ROUTES.payments, element: <><RefreshSession /><PaymentsPage /></> },
+      { path: "/receipt-test-away", element: <p>Outside cashier</p> },
+    ],
     { initialEntries: [path], role: "CAS" },
   );
 }
@@ -80,7 +107,8 @@ function optIn({
   capability = "enabled",
   role = "CAS",
   sessionEpoch = "native-epoch",
-}: { marker?: unknown; capability?: unknown; role?: string; sessionEpoch?: string } = {}) {
+  eligibleWorkspaces,
+}: { marker?: unknown; capability?: unknown; role?: string; sessionEpoch?: string; eligibleWorkspaces?: string[] } = {}) {
   server.use(http.get(NATIVE_BOOTSTRAP, () => HttpResponse.json({
     message: {
       mode: "live", sessionEpoch,
@@ -88,6 +116,7 @@ function optIn({
       capabilities: { "write.payment.receive": capability },
       csrfToken: "native-csrf",
       paymentSettlement: marker,
+      eligibleWorkspaces,
     },
   })));
 }
@@ -379,6 +408,273 @@ afterEach(() => {
   sessionStorage.removeItem("clinic.workspace");
 });
 
+it("searches receipts explicitly, opens the exact selected receipt and leaves the unpaid draft in place", async () => {
+  setupReceiptFlow();
+  const requests: unknown[] = [];
+  const writes = vi.fn(received);
+  const prints = vi.fn((_request: Request) => new HttpResponse(
+    `<h1>Payment receipt</h1><p>Payment: ${HISTORY_PAYMENT}</p><p>Invoice: ${HISTORY_INVOICE}</p>` +
+    "<p>Date: 2026-12-26</p><p>Mode: Cash</p><p>Amount: 150 USD</p>",
+    { headers: { "Content-Type": "text/html; charset=utf-8" } },
+  ));
+  server.use(
+    http.post(HISTORY, async ({ request }) => {
+      const payload = await request.json();
+      requests.push(payload);
+      return historyPage([{ ...historyRow, currency: "USD" }, otherHistoryRow], requests.length === 1);
+    }),
+    http.get("/api/method/clinic_ui.api.payment_receipt.print_receipt", ({ request }) => prints(request)),
+    http.post(RECEIVE, writes),
+  );
+  const doc = document.implementation.createHTMLDocument();
+  vi.spyOn(window, "open").mockReturnValue({
+    document: doc, location: { href: "about:blank" }, opener: window, closed: false, close: vi.fn(),
+  } as unknown as Window);
+  open();
+  const user = userEvent.setup();
+  await user.click(await selectInvoice(thb.id));
+  await user.selectOptions(method(), "card");
+  const draft = review().getByLabelText("Card terminal reference");
+  await user.type(draft, "CARD-DRAFT");
+  const query = history().getByRole("searchbox");
+  await user.type(query, " Prior shift ");
+  fireEvent.change(history().getByLabelText("Receipt date (optional)"), { target: { value: "2026-12-26" } });
+  expect(requests).toEqual([]);
+  await user.click(searchHistory());
+  await user.click(await selectReceipt(otherHistoryRow.payment));
+  expect(screen.queryByRole("region", { name: "Payment images (optional)" })).toBeNull();
+  await user.click(await selectReceipt(HISTORY_PAYMENT));
+  expect(history().getByText("Prior shift billing customer")).toBeInTheDocument();
+  expect(history().getByText("USD 150.00")).toBeInTheDocument();
+  expect(history().getByText("THB 150.00")).toBeInTheDocument();
+  expect(history().queryByRole("button", { name: /confirm .*payment|collect/i })).toBeNull();
+  await user.click(history().getByRole("button", { name: RECEIPT_NAME }));
+  await waitFor(() => expect(doc.body.textContent).toContain(`Invoice: ${HISTORY_INVOICE}`));
+  expect(prints).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+    url: new URL(`/api/method/clinic_ui.api.payment_receipt.print_receipt?payment=${HISTORY_PAYMENT}`, window.location.origin).href,
+  }));
+  await user.type(query, "not submitted");
+  await user.click(history().getByRole("button", { name: "Next" }));
+  await waitFor(() => expect(requests).toEqual([
+    { query: "Prior shift", date: "2026-12-26", offset: 0 },
+    { query: "Prior shift", date: "2026-12-26", offset: 20 },
+  ]));
+  expect(review().getByLabelText("Card terminal reference")).toBe(draft);
+  expect(draft).toHaveValue("CARD-DRAFT");
+  expect(writes).not.toHaveBeenCalled();
+});
+
+it("discards stale history when the authenticated session changes", async () => {
+  optIn();
+  list.mockResolvedValue({ rows: [], hasMore: false });
+  let release!: () => void;
+  const pending = new Promise<void>((resolve) => { release = resolve; });
+  const search = vi.fn(async () => { await pending; return historyPage(); });
+  server.use(http.post(HISTORY, search));
+  const user = userEvent.setup();
+  open();
+  await screen.findByRole("region", { name: "Receipt history" });
+  await user.type(history().getByRole("searchbox"), HISTORY_PAYMENT);
+  await user.click(searchHistory());
+  await waitFor(() => expect(search).toHaveBeenCalledTimes(1));
+  optIn({ sessionEpoch: "new-epoch" });
+  await user.click(screen.getByRole("button", { name: "Refresh session" }));
+  await waitFor(() => expect(history().getByRole("searchbox")).toHaveValue(""));
+  await act(async () => release());
+  expect(history().queryByText(HISTORY_PAYMENT)).not.toBeInTheDocument();
+  expect(search).toHaveBeenCalledTimes(1);
+});
+
+it("keeps an in-flight collection mounted while using receipt history", async () => {
+  setupReceiptFlow();
+  let release!: () => void;
+  const pending = new Promise<void>((resolve) => { release = resolve; });
+  const collect = vi.fn(async () => { await pending; return received(); });
+  server.use(
+    http.post(RECEIVE, collect),
+    http.get(PAYMENT_ENTRY, () => receipt()),
+    http.post(HISTORY, () => historyPage()),
+  );
+  const user = userEvent.setup();
+  open();
+  await user.click(await selectInvoice(thb.id));
+  const paymentButton = confirm();
+  await user.click(paymentButton);
+  try {
+    await waitFor(() => expect(collect).toHaveBeenCalledTimes(1));
+    await user.click(searchHistory());
+    await user.click(await selectReceipt(HISTORY_PAYMENT));
+    expect(confirm()).toBe(paymentButton);
+    expect(paymentButton).toBeDisabled();
+  } finally {
+    release();
+  }
+  await review().findByText("Payment received. Payment ID: PE-TEST-1.");
+  expect(collect).toHaveBeenCalledTimes(1);
+});
+
+it("does not retry or forget an uncertain history upload on search or receipt switch", async () => {
+  optIn();
+  list.mockResolvedValue({ rows: [], hasMore: false });
+  let release!: () => void;
+  const pending = new Promise<void>((resolve) => { release = resolve; });
+  const uploads: FormData[] = [];
+  let canAttach = true;
+  server.use(http.post(HISTORY, () => historyPage([{ ...historyRow, can_attach: canAttach }, otherHistoryRow])));
+  const fetchNative = globalThis.fetch;
+  vi.spyOn(globalThis, "fetch").mockImplementation(async (request, init) => {
+    if (request !== EVIDENCE) return fetchNative(request, init);
+    uploads.push(init?.body as FormData);
+    await pending;
+    return new Response(null, { status: 500 });
+  });
+  const user = userEvent.setup();
+  open();
+  await screen.findByRole("region", { name: "Receipt history" });
+  await user.click(searchHistory());
+  await user.click(await selectReceipt(HISTORY_PAYMENT));
+  await user.upload(historyEvidence().getByLabelText("Choose transfer slip"), new File(["data"], "slip.png", { type: "image/png" }));
+  await user.click(historyEvidence().getByRole("button", { name: "Attach transfer slip" }));
+  await waitFor(() => expect(uploads).toHaveLength(1));
+  expect(uploads[0]?.get("payment")).toBe(HISTORY_PAYMENT);
+  expect(uploads[0]?.get("invoice")).toBe(HISTORY_INVOICE);
+  await user.click(await selectReceipt(otherHistoryRow.payment));
+  canAttach = false;
+  await user.click(searchHistory());
+  await user.click(await selectReceipt(HISTORY_PAYMENT));
+  expect(screen.queryByRole("region", { name: "Payment images (optional)" })).toBeNull();
+  canAttach = true;
+  await user.click(searchHistory());
+  await user.click(await selectReceipt(HISTORY_PAYMENT));
+  expect(historyEvidence().getByRole("button", { name: "Choose transfer slip" })).toBeDisabled();
+  release();
+  await historyEvidence().findByText(/could not confirm/i);
+  expect(historyEvidence().getByRole("button", { name: "Choose transfer slip" })).toBeDisabled();
+  expect(historyEvidence().getByRole("button", { name: "Choose payment photo" })).toBeEnabled();
+  expect(uploads).toHaveLength(1);
+});
+
+it.each([
+  { first: "immediate", acknowledgement: "unconfirmed" },
+  { first: "history", acknowledgement: "attached" },
+] as const)("shares receipt evidence when $first starts first ($acknowledgement)", async ({ first, acknowledgement }) => {
+  setupReceiptFlow();
+  const sameReceipt = { ...historyRow, payment: PAYMENT_ID, invoice: thb.id, amount: thb.outstanding, currency: "THB" };
+  server.use(
+    http.get(PAYMENT_ENTRY, () => receipt()),
+    http.post(HISTORY, () => historyPage([sameReceipt, otherHistoryRow])),
+  );
+  let respond!: (response: Response) => void;
+  const pending = new Promise<Response>((resolve) => { respond = resolve; });
+  const upload = vi.fn(() => pending);
+  const fetchNative = globalThis.fetch;
+  vi.spyOn(globalThis, "fetch").mockImplementation((request, init) =>
+    request === EVIDENCE ? upload() : fetchNative(request, init));
+  const user = userEvent.setup();
+  const { router } = open();
+  await user.click(await selectInvoice(thb.id));
+  await user.click(confirm());
+  await review().findByRole("link", { name: RECEIPT_NAME });
+  await user.click(searchHistory());
+  await user.click(await selectReceipt(PAYMENT_ID));
+
+  const panels = () => screen.getAllByRole("region", { name: "Payment images (optional)" }).map((panel) => within(panel));
+  const chooseSlip = (panel: ReturnType<typeof within>) => panel.getByLabelText("Choose transfer slip");
+  const attachSlip = (panel: ReturnType<typeof within>) => panel.getByRole("button", { name: "Attach transfer slip" });
+  const slip = new File(["image"], "private.png", { type: "image/png" });
+  const [immediate, historical] = panels();
+  if (!immediate || !historical) throw new Error("Expected both evidence panels");
+  await user.upload(chooseSlip(immediate), slip);
+  await user.upload(chooseSlip(historical), slip);
+  const buttons = [attachSlip(immediate), attachSlip(historical)];
+  for (const button of buttons) expect(button).toBeEnabled();
+  if (first === "history") buttons.reverse();
+  act(() => {
+    buttons.forEach((button) => { fireEvent.click(button); });
+  });
+  expect(upload).toHaveBeenCalledTimes(1);
+  for (const panel of panels()) {
+    expect(panel.getByText("Attaching…")).toBeInTheDocument();
+    expect(panel.getByRole("button", { name: "Choose transfer slip" })).toBeDisabled();
+    expect(panel.getByRole("button", { name: "Choose payment photo" })).toBeEnabled();
+  }
+  await user.click(await selectReceipt(otherHistoryRow.payment));
+  await user.click(await selectReceipt(PAYMENT_ID));
+  expect(panels().at(-1)?.getByText("Attaching…")).toBeInTheDocument();
+  await act(async () => respond(acknowledgement === "attached"
+    ? Response.json({ message: { state: "attached", kind: "slip" } })
+    : new Response(null, { status: 500 })));
+  const outcome = acknowledgement === "attached" ? "Attached." : /could not confirm/i;
+  for (const panel of panels()) {
+    expect(panel.getByText(outcome)).toBeInTheDocument();
+    expect(attachSlip(panel)).toBeDisabled();
+  }
+  expect(upload).toHaveBeenCalledTimes(1);
+
+  await act(async () => { await router.navigate("/receipt-test-away"); });
+  await act(async () => { await router.navigate(ROUTES.payments); });
+  await user.click(searchHistory());
+  await user.click(await selectReceipt(PAYMENT_ID));
+  expect(historyEvidence().getByText(outcome)).toBeInTheDocument();
+  expect(attachSlip(historyEvidence())).toBeDisabled();
+
+  optIn({ sessionEpoch: "new-epoch" });
+  await user.click(screen.getByRole("button", { name: "Refresh session" }));
+  await waitFor(() => expect(history().queryByText(PAYMENT_ID)).not.toBeInTheDocument());
+  await user.click(searchHistory());
+  await user.click(await selectReceipt(PAYMENT_ID));
+  expect(historyEvidence().queryByText(outcome)).toBeNull();
+  expect(historyEvidence().getByRole("button", { name: "Choose transfer slip" })).toBeEnabled();
+  expect(attachSlip(historyEvidence())).toBeDisabled();
+  expect(upload).toHaveBeenCalledTimes(1);
+});
+
+it("keeps an aborted receipt upload locked when reopening cashier in the same session", async () => {
+  optIn({ eligibleWorkspaces: ["CAS"] });
+  vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+  list.mockResolvedValue({ rows: [], hasMore: false });
+  server.use(http.post(HISTORY, () => historyPage()));
+  let respond!: (response: Response) => void;
+  const pending = new Promise<Response>((resolve) => { respond = resolve; });
+  const upload = vi.fn((_signal?: AbortSignal | null) => pending);
+  const fetchNative = globalThis.fetch;
+  vi.spyOn(globalThis, "fetch").mockImplementation((request, init) =>
+    request === EVIDENCE ? upload(init?.signal) : fetchNative(request, init));
+  const user = userEvent.setup();
+  const { router } = open();
+  await screen.findByRole("region", { name: "Receipt history" });
+  async function selectPastReceipt() {
+    await user.click(searchHistory());
+    await user.click(await selectReceipt(HISTORY_PAYMENT));
+  }
+  await selectPastReceipt();
+  await user.upload(historyEvidence().getByLabelText("Choose transfer slip"), new File(["image"], "private.png", { type: "image/png" }));
+  await user.click(historyEvidence().getByRole("button", { name: "Attach transfer slip" }));
+  expect(upload).toHaveBeenCalledTimes(1);
+  const generation = screen.getByTestId("cashier-test-session").getAttribute("data-generation");
+  optIn({ eligibleWorkspaces: ["CAS", "PHA"] });
+  fireEvent.focus(window);
+  await waitFor(() => expect(screen.getByTestId("cashier-test-session")).toHaveTextContent("CAS|PHA"));
+  expect(screen.getByTestId("cashier-test-session")).toHaveAttribute("data-generation", generation);
+  expect(historyEvidence().getByText("Attaching…")).toBeInTheDocument();
+  await act(async () => { await router.navigate("/receipt-test-away"); });
+  expect(screen.getByText("Outside cashier")).toBeInTheDocument();
+  expect(upload.mock.calls[0]?.[0]?.aborted).toBe(true);
+  await act(async () => { await router.navigate(ROUTES.payments); });
+  await selectPastReceipt();
+  expect(historyEvidence().getByText(/could not confirm/i)).toBeInTheDocument();
+  expect(historyEvidence().getByRole("button", { name: "Choose transfer slip" })).toBeDisabled();
+
+  optIn({ sessionEpoch: "new-epoch" });
+  await user.click(screen.getByRole("button", { name: "Refresh session" }));
+  await waitFor(() => expect(history().queryByText(HISTORY_PAYMENT)).not.toBeInTheDocument());
+  await selectPastReceipt();
+  await act(async () => respond(Response.json({ message: { state: "attached", kind: "slip" } })));
+  expect(historyEvidence().queryByText("Attached.")).not.toBeInTheDocument();
+  expect(historyEvidence().getByRole("button", { name: "Choose transfer slip" })).toBeEnabled();
+  expect(upload).toHaveBeenCalledTimes(1);
+});
+
 function openFromPostedInvoice({ generationOffset = 0, marker }: { generationOffset?: number; marker?: string } = {}) {
   list.mockResolvedValue({ rows: [], hasMore: false });
   function PostedInvoiceSource() {
@@ -411,7 +707,7 @@ it("opens review for only the confirmed invoice and never submits automatically"
 
   expect(await screen.findByDisplayValue(/USD\s*82\.50/)).toBeVisible();
   expect(confirm()).toBeEnabled();
-  expect(screen.queryByRole("search")).not.toBeInTheDocument();
+  expect(screen.queryByRole("search", { name: "" })).not.toBeInTheDocument();
   expect(list).not.toHaveBeenCalled();
   expect(router.state.location.pathname).toBe(ROUTES.payments);
   expect(router.state.location.search).toBe("?review=posted");
@@ -431,7 +727,7 @@ it.each([200, 403])("never falls back to the invoice list when exact lookup fail
 
   expect(await screen.findByRole("alert")).toBeVisible();
   expect(screen.queryByRole("button", { name: "Confirm full payment" })).not.toBeInTheDocument();
-  expect(screen.queryByRole("search")).not.toBeInTheDocument();
+  expect(screen.queryByRole("search", { name: "" })).not.toBeInTheDocument();
   expect(read).toHaveBeenCalledTimes(1);
   expect(list).not.toHaveBeenCalled();
 });
@@ -447,7 +743,7 @@ it.each([
   await userEvent.click(await screen.findByRole("link", { name: "Open payment" }));
 
   expect(await screen.findByRole("alert")).toHaveTextContent("This invoice is unavailable");
-  expect(screen.queryByRole("search")).not.toBeInTheDocument();
+  expect(screen.queryByRole("search", { name: "" })).not.toBeInTheDocument();
   expect(list).not.toHaveBeenCalled();
   expect(fetchSpy.mock.calls.some(([url]) => String(url).startsWith(SALES_INVOICE))).toBe(false);
 });
@@ -459,7 +755,7 @@ it.each(["", `&invoice=${thb.id}`])("fails closed when the posted-review URL ope
   open(`${ROUTES.payments}?review=posted${extraQuery}`);
 
   expect(await screen.findByRole("alert")).toHaveTextContent("This invoice is unavailable");
-  expect(screen.queryByRole("search")).not.toBeInTheDocument();
+  expect(screen.queryByRole("search", { name: "" })).not.toBeInTheDocument();
   expect(screen.queryByRole("button", { name: "Confirm full payment" })).not.toBeInTheDocument();
   expect(list).not.toHaveBeenCalled();
   expect(fetchSpy.mock.calls.some(([url]) => String(url).startsWith(SALES_INVOICE))).toBe(false);
@@ -1031,7 +1327,7 @@ it("keeps billing identity separate from unavailable patient details and never d
   expect(review().queryByText(thb.customer)).not.toBeInTheDocument();
   expect(review().queryByText(/TERM-492218/)).not.toBeInTheDocument();
   expect(screen.queryByTestId("payment-write-form")).not.toBeInTheDocument();
-  expect(screen.queryByRole("button", { name: /print|receipt/i })).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: RECEIPT_NAME })).not.toBeInTheDocument();
   expect(screen.queryByText("Demo data", { exact: true })).not.toBeInTheDocument();
   expect(fetchSpy.mock.calls.map(([url, init]) => [url, init?.method ?? "GET"]))
     .toEqual([[NATIVE_BOOTSTRAP, "GET"]]);

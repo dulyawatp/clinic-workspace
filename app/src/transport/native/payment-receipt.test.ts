@@ -1,5 +1,65 @@
-import { expect, it, vi } from "vitest";
-import { getNativePaymentReceipt } from "./payment-receipt";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { setClinicRequestContext } from "./frappe";
+import { getNativePaymentReceipt, searchNativePaymentHistory } from "./payment-receipt";
+import * as session from "./session";
+
+describe("receipt history", () => {
+  const request = { query: "PE & INV", date: "2026-12-26", offset: 20 };
+  const item = {
+    payment: "PE-1", invoice: "INV-1", posting_date: "2026-12-26", customer: "Authorized customer",
+    mode: "Cash", amount: 500, currency: "USD", can_attach: false,
+  };
+  const message = { items: [item], has_more: true };
+
+  function mockFetch() {
+    setClinicRequestContext({ workspace: "CAS", sessionEpoch: "cashier-epoch" });
+    vi.spyOn(session, "nativeCsrfToken").mockReturnValue("cashier-csrf");
+    return vi.spyOn(globalThis, "fetch");
+  }
+
+  afterEach(() => {
+    setClinicRequestContext(undefined);
+    vi.restoreAllMocks();
+  });
+
+  it("sends an exact scoped JSON POST and parses the approved receipt shape", async () => {
+    const fetch = mockFetch().mockResolvedValueOnce(Response.json({ message }));
+    const signal = new AbortController().signal;
+    await expect(searchNativePaymentHistory(request, signal)).resolves.toEqual(message);
+    expect(fetch).toHaveBeenCalledExactlyOnceWith("/api/method/clinic_ui.api.payment_receipt.history", expect.objectContaining({
+      method: "POST", body: JSON.stringify(request), signal, cache: "no-store", redirect: "error",
+      headers: expect.objectContaining({
+        "Content-Type": "application/json",
+        "X-Frappe-CSRF-Token": "cashier-csrf",
+        "X-Clinic-Workspace": "CAS",
+        "X-Clinic-Session-Epoch": "cashier-epoch",
+      }),
+    }));
+  });
+
+  it("discards a body decoded after the request context changes without replaying", async () => {
+    const response = Response.json({ message });
+    const json = vi.spyOn(response, "json").mockImplementation(async () => {
+      setClinicRequestContext({ workspace: "PHA", sessionEpoch: "pharmacy-epoch" });
+      return { message };
+    });
+    const fetch = mockFetch().mockResolvedValueOnce(response);
+    await expect(searchNativePaymentHistory(request, new AbortController().signal)).rejects.toBeDefined();
+    expect(json).toHaveBeenCalledTimes(1);
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    { ...item, bank_account: "not part of the receipt" },
+    { ...item, currency: "usd" },
+    { ...item, currency: "USDX" },
+    { ...item, currency: "USD\n" },
+    { ...item, can_attach: "true" },
+  ])("rejects a history row outside the approved shape (%j)", async (row) => {
+    mockFetch().mockResolvedValueOnce(Response.json({ message: { items: [row], has_more: false } }));
+    await expect(searchNativePaymentHistory(request, new AbortController().signal)).rejects.toBeDefined();
+  });
+});
 
 it.each([
   ["matches", {}, true],

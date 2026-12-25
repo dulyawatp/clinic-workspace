@@ -27,8 +27,9 @@ import { ScopedPaymentReceipt } from "./ScopedPaymentReceipt";
 import { getNativePostedInvoiceDetail } from "../../transport/native/posted-invoice";
 import { FilterField } from "../operations/ops-ui";
 import { CertificateQueue } from "./CertificateQueue";
-import { PaymentEvidence } from "./PaymentEvidence";
+import { PaymentEvidence, PaymentEvidenceScope } from "./PaymentEvidence";
 import { postedInvoicePaymentIntent, readPostedInvoicePayment } from "./posted-invoice-payment";
+import { ReceiptHistory } from "./ReceiptHistory";
 
 const DEFAULT_CURRENCY = "THB";
 const MAX_BALANCE_FRACTION_DIGITS = 20;
@@ -68,19 +69,29 @@ export function NativeCashierPaymentPage() {
         subtitle={t("nativePayment.intro")}
       />
       <div className="pc-page__body">
-        {canRead && handoff ? (
-          <PostedInvoiceReview
-            key={`${authGeneration}:${canSettle}:${location.key}`}
-            target={handoff}
-            canSettle={canSettle}
-          />
-        ) : canRead ? (
-          <PayableInvoicePicker
-            key={`${authGeneration}:${canSettle}:${params.toString()}`}
-            initialSearch={params.get("invoice") ?? ""}
-            initialMode={params.get("mode") === "card" ? "card" : "cash"}
-            canSettle={canSettle}
-          />
+        {canRead ? (
+          <PaymentEvidenceScope
+            key={JSON.stringify([authGeneration, session.sessionEpoch, session.user.id])}
+            sessionUser={session.user}
+            authGeneration={authGeneration}
+          >
+            {handoff ? (
+              <PostedInvoiceReview
+                key={`${canSettle}:${location.key}`}
+                target={handoff}
+                canSettle={canSettle}
+              />
+            ) : (
+              <PayableInvoicePicker
+                key={`${canSettle}:${params.toString()}`}
+                initialSearch={params.get("invoice") ?? ""}
+                initialMode={params.get("mode") === "card" ? "card" : "cash"}
+                canSettle={canSettle}
+              />
+            )}
+            <ReceiptHistory />
+            <CertificateQueue />
+          </PaymentEvidenceScope>
         ) : (
           <Card title={t("nativePayment.invoices")}>
             {status === "loading" ? (
@@ -92,7 +103,6 @@ export function NativeCashierPaymentPage() {
             )}
           </Card>
         )}
-        {canRead && <CertificateQueue key={JSON.stringify([authGeneration, session.sessionEpoch, session.user.id])} />}
       </div>
     </div>
   );

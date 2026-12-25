@@ -1,4 +1,47 @@
 import { z } from "zod";
+import { captureClinicRequestContext, FRAPPE_CSRF_HEADER, frappeRequest } from "./frappe";
+import { nativeCsrfToken } from "./session";
+
+export const RECEIPT_HISTORY_PAGE_SIZE = 20;
+export type ReceiptHistoryRequest = { query: string; date: string; offset: number };
+
+const historyItem = z.strictObject({
+  payment: z.string().min(1),
+  invoice: z.string().min(1),
+  posting_date: z.iso.date(),
+  customer: z.string(),
+  mode: z.enum(["Cash", "Credit Card", "Wire Transfer"]),
+  amount: z.number().positive(),
+  currency: z.string().length(3).regex(/^[A-Z]{3}$/),
+  can_attach: z.boolean(),
+});
+const historyResponse = z.object({
+  message: z.strictObject({
+    items: z.array(historyItem).max(RECEIPT_HISTORY_PAGE_SIZE),
+    has_more: z.boolean(),
+  }),
+});
+
+export type ReceiptHistoryItem = z.infer<typeof historyItem>;
+
+export async function searchNativePaymentHistory(
+  { query, date, offset }: ReceiptHistoryRequest,
+  signal: AbortSignal,
+) {
+  const token = nativeCsrfToken();
+  const isCurrent = captureClinicRequestContext();
+  if (!token || signal.aborted) throw new Error("Receipt history unavailable");
+  const response = await frappeRequest("clinic_ui.api.payment_receipt.history", {
+    method: "POST",
+    body: JSON.stringify({ query, date, offset }),
+    signal,
+    headers: { "Content-Type": "application/json", [FRAPPE_CSRF_HEADER]: token },
+  });
+  if (!response.ok || signal.aborted || !isCurrent()) throw new Error("Receipt history unavailable");
+  const body = historyResponse.safeParse(await response.json());
+  if (!body.success || signal.aborted || !isCurrent()) throw new Error("Receipt history unavailable");
+  return body.data.message;
+}
 
 export type ReceiptSettlement = {
   invoice: string;

@@ -80,19 +80,9 @@ def _children(gateway, parent, table, doctype, fields):
     return rows
 
 
-def _visit_identity(gateway, invoice, company, *, before_payment=False):
-    if not _readable(gateway, invoice):
-        gateway.deny()
-    gateway._linked_fields(INVOICE, INVOICE_FIELDS)
-    if not _matches(invoice, {
-        "docstatus": 1, "company": company, "currency": "THB", "party_account_currency": "THB",
-        "update_stock": 0, "is_return": 0, "is_pos": 0,
-    }) or (
-        invoice.return_against not in (None, "") or invoice.amended_from not in (None, "")
-        or _money(invoice.conversion_rate) != 1
-        or _money(invoice.write_off_amount) != 0 or invoice.advances != [] or invoice.payments != []
-        or not all(_identifier(value) for value in (invoice.patient, invoice.customer, invoice.debit_to))
-    ):
+def _visit_link(gateway, invoice, company, *, before_payment=False):
+    """Verify internal visit links after the caller authorizes the invoice fields."""
+    if not _identifier(invoice.patient):
         raise finance.FinanceTargetNotEligible()
     rows = _children(gateway, invoice, "items", finance.INVOICE_ITEM_DOCTYPE,
                      ("reference_dt", "reference_dn"))
@@ -113,12 +103,30 @@ def _visit_identity(gateway, invoice, company, *, before_payment=False):
         or not patient or patient["customer"] != invoice.customer
     ):
         raise finance.FinanceTargetNotEligible()
+    return appointment
+
+
+def _visit_identity(gateway, invoice, company, *, before_payment=False):
+    if not _readable(gateway, invoice):
+        gateway.deny()
+    gateway._linked_fields(INVOICE, INVOICE_FIELDS)
+    if not _matches(invoice, {
+        "docstatus": 1, "company": company, "currency": "THB", "party_account_currency": "THB",
+        "update_stock": 0, "is_return": 0, "is_pos": 0,
+    }) or (
+        invoice.return_against not in (None, "") or invoice.amended_from not in (None, "")
+        or _money(invoice.conversion_rate) != 1
+        or _money(invoice.write_off_amount) != 0 or invoice.advances != [] or invoice.payments != []
+        or not all(_identifier(value) for value in (invoice.patient, invoice.customer, invoice.debit_to))
+    ):
+        raise finance.FinanceTargetNotEligible()
+    appointment = _visit_link(gateway, invoice, company, before_payment=before_payment)
     customer = gateway.frappe.get_doc("Customer", invoice.customer)
     if not _matches(customer, {"doctype": "Customer", "name": invoice.customer}) or not (
         _readable(gateway, customer, "select") or _readable(gateway, customer)
     ):
         gateway.deny()
-    customer_facts = _one(db, "Customer", invoice.customer, ("disabled", "customer_type"), exact=True)
+    customer_facts = _one(gateway.frappe.db, "Customer", invoice.customer, ("disabled", "customer_type"), exact=True)
     if not customer_facts or customer_facts["disabled"] != 0 or customer_facts["customer_type"] != "Individual":
         raise finance.FinanceTargetNotEligible()
     return (appointment, invoice.patient, invoice.customer, invoice.debit_to,

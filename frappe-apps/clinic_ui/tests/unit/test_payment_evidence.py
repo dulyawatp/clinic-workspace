@@ -55,7 +55,7 @@ def rpc(monkeypatch):
     upload = SimpleNamespace(filename="patient-private.png", stream=Mock(wraps=BytesIO(image())))
     request.files = Parts([("file", upload)])
     reference = SimpleNamespace(
-        doctype="Payment Entry Reference", docstatus=1, parent="PAY-1",
+        doctype="Payment Entry Reference", name="ROW-1", docstatus=1, parent="PAY-1",
         parenttype="Payment Entry", parentfield="references",
         reference_doctype="Sales Invoice", reference_name="INV-1",
         allocated_amount=60, outstanding_amount=0,
@@ -64,6 +64,7 @@ def rpc(monkeypatch):
         doctype="Payment Entry", name="PAY-1", owner=ACTOR, docstatus=1,
         company="Clinic", party_type="Customer", party="CUST-1",
         payment_type="Receive", paid_from_account_currency="THB",
+        mode_of_payment="Cash", posting_date="2026-12-21",
         paid_to_account_currency="THB", paid_amount=60, received_amount=60,
         difference_amount=0, unallocated_amount=0, references=[reference],
     )
@@ -71,10 +72,21 @@ def rpc(monkeypatch):
     # allocated the final 60 and ERPNext persisted zero remaining on submit.
     invoice = SimpleNamespace(
         doctype="Sales Invoice", name="INV-1", docstatus=1, status="Paid",
-        company="Clinic", customer="CUST-1", currency="THB", party_account_currency="THB",
-        is_return=0, outstanding_amount=0, grand_total=100,
+        company="Clinic", customer="CUST-1", customer_name="Straße Patient [A]",
+        patient="PAT-1", currency="THB",
+        party_account_currency="THB", is_return=0, return_against=None, outstanding_amount=0,
+        grand_total=100, rounded_total=0, disable_rounded_total=1,
+        items=[SimpleNamespace(
+            doctype="Sales Invoice Item", name="ITEM-1", docstatus=1,
+            parent="INV-1", parenttype="Sales Invoice", parentfield="items",
+            reference_dt="Patient Appointment", reference_dn="VISIT-1",
+        )],
     )
     customer = SimpleNamespace(doctype="Customer", name="CUST-1")
+    company = SimpleNamespace(doctype="Company", name="Clinic")
+    visit = dict(name="VISIT-1", patient="PAT-1", company="Clinic", docstatus=0,
+                 invoiced=1, ref_sales_invoice="INV-1")
+    patient = dict(name="PAT-1", customer="CUST-1")
     draft = Mock()
     draft.name = "FILE-1"
     persisted = SimpleNamespace(
@@ -88,15 +100,24 @@ def rpc(monkeypatch):
     meta.get_masked_fields.return_value = []
     meta.get_field.side_effect = lambda field: SimpleNamespace(fieldname=field, permlevel=0)
     db = Mock()
-    db.get_value.side_effect = lambda kind, actor, field, **kw: {
-        "full_name": "Cashier", "enabled": 1,
-    }.get(field) if isinstance(field, str) else {
-        "name": ACTOR, "enabled": 1, "user_type": "System User",
-    }
+    def get_value(kind, name, field, **kw):
+        if (kind, name) == ("User", ACTOR):
+            if isinstance(field, str):
+                return {"full_name": "Cashier", "enabled": 1}.get(field)
+            return {"name": ACTOR, "enabled": 1, "user_type": "System User"}
+        if (kind, name, field) == ("Currency", "THB", "enabled"):
+            return 1
+        if (kind, name) == ("Patient Appointment", "VISIT-1"):
+            return visit
+        if (kind, name) == ("Patient", "PAT-1"):
+            return patient
+
+    db.get_value.side_effect = get_value
     db.get_values.return_value = [("Clinic Cashier",)]
     docs = {
         ("Payment Entry", "PAY-1"): payment, ("Sales Invoice", "INV-1"): invoice,
-        ("Customer", "CUST-1"): customer, ("File", "FILE-1"): persisted,
+        ("Customer", "CUST-1"): customer, ("Company", "Clinic"): company,
+        ("File", "FILE-1"): persisted,
     }
 
     def get_doc(doctype, name=None, **kwargs):
@@ -114,7 +135,7 @@ def rpc(monkeypatch):
                             response={}, message_log=["do not leak"])
     frappe = SimpleNamespace(
         whitelist=lambda **kw: lambda fn: fn, local=local, session=session, request=request,
-        get_request_header=request.headers.get, PermissionError=Denied, db=db,
+        get_request_header=request.headers.get, PermissionError=Denied, DoesNotExistError=KeyError, db=db,
         get_site_path=lambda name: f"/{name}", get_roles=lambda user: ["Clinic Cashier"],
         has_permission=Mock(return_value=True), get_doc=Mock(side_effect=get_doc),
         get_meta=Mock(return_value=meta), get_system_settings=Mock(return_value=0),
@@ -148,7 +169,7 @@ def rpc(monkeypatch):
         api=api, gateway=gateway, frappe=frappe, db=db, request=request, upload=upload,
         payment=payment, invoice=invoice, reference=reference, persisted=persisted,
         draft=draft, meta=meta, settings=settings, limit=limit, authorize=authorize,
-        strip_exif=strip_exif,
+        strip_exif=strip_exif, visit=visit, patient=patient, customer=customer, company=company,
     )
 
 
@@ -196,6 +217,57 @@ def test_wire_slip_attachment_does_not_repost_payment(rpc):
             if isinstance(args[0], dict)] == ["File"]
     rpc.db.commit.assert_not_called()
 
+
+def test_peer_cashier_upload(rpc):
+    rpc.payment.owner = "disabled-collector@example.test"
+    assert rpc.api.attach() == {"state": "attached", "kind": "slip"}
+    assert rpc.payment.owner == "disabled-collector@example.test"
+    assert rpc.persisted.owner == ACTOR
+    assert rpc.persisted.is_private == 1
+    rpc.draft.insert.assert_called_once_with()
+    assert not any(dt == "User" and user == rpc.payment.owner
+                   for (dt, user, *_), _ in rpc.db.get_value.call_args_list)
+
+
+@pytest.mark.parametrize("owner,mode,allowed", [
+    (ACTOR, "Cash", True), ("other@example.test", "Cash", False),
+    (ACTOR, "Wire Transfer", False),
+])
+def test_shared_sit_upload_requires_owner_and_supported_mode(rpc, owner, mode, allowed):
+    from clinic_ui.core.epoch import session_epoch
+    from clinic_ui.runtime.sit_payment_slot import SITE as shared_site
+
+    rpc.frappe.local.site = shared_site
+    rpc.settings["clinic_ui_production_site"] = shared_site
+    rpc.request.headers["X-Clinic-Session-Epoch"] = session_epoch(SECRET.encode(), shared_site, SID)
+    rpc.payment.owner = owner
+    rpc.payment.mode_of_payment = mode
+    if allowed:
+        assert rpc.api.attach() == {"state": "attached", "kind": "slip"}
+        rpc.draft.insert.assert_called_once_with()
+    else:
+        with pytest.raises(Denied, match="^Not permitted$"):
+            rpc.api.attach()
+        rpc.draft.insert.assert_not_called()
+
+
+@pytest.mark.parametrize("case", ["missing_visit", "wrong_company", "reversed", "share_only", "revoked"])
+def test_non_patient_or_revoked_denied(rpc, case):
+    if case == "missing_visit":
+        rpc.invoice.items = []
+    elif case == "wrong_company":
+        rpc.visit["company"] = "Other"
+    elif case == "reversed":
+        rpc.invoice.status = "Credit Note Issued"
+    elif case == "share_only":
+        rpc.frappe.has_permission.side_effect = lambda kind, **kw: (
+            kind != "Payment Entry" or kw["ptype"] != "write" or not kw["ignore_share_permissions"]
+        )
+    elif case == "revoked":
+        rpc.frappe.has_permission.side_effect = lambda kind, **kw: kind != "Sales Invoice"
+    with pytest.raises(Denied, match="^Not permitted$"):
+        rpc.api.attach()
+    rpc.draft.insert.assert_not_called()
 
 @pytest.mark.parametrize("actual", ["transformed", "original", "wrong_bytes", "wrong_size"])
 def test_native_jpeg_policy_controls_persisted_content_not_insert_input(rpc, actual):
@@ -251,7 +323,7 @@ def test_invalid_native_jpeg_transform_refused_before_locks(rpc, case):
 
 
 @pytest.mark.parametrize("case", [
-    "guest", "workspace", "epoch", "cookie", "token_auth", "csrf", "impersonated",
+    "guest", "workspace", "epoch", "cookie", "token_auth", "csrf", "impersonated", "audit_user",
     "disabled", "revoked", "legacy",
 ])
 def test_wrong_session_denies_before_any_documents(rpc, case):
@@ -270,6 +342,8 @@ def test_wrong_session_denies_before_any_documents(rpc, case):
         del request.headers["X-Frappe-CSRF-Token"]
     if case == "impersonated":
         rpc.frappe.session.data["impersonated_by"] = "manager@example.test"
+    if case == "audit_user":
+        rpc.frappe.session.data["audit_user"] = "manager@example.test"
     if case == "disabled":
         rpc.db.get_value.return_value = None
         rpc.db.get_value.side_effect = lambda *args, **kw: 0
@@ -327,7 +401,7 @@ def test_invalid_image_never_inserts(rpc, case):
 
 
 @pytest.mark.parametrize("doc,field,value", [
-    ("payment", "name", "PAY-2"), ("payment", "owner", "other@example.test"),
+    ("payment", "name", "PAY-2"), ("payment", "mode_of_payment", "Cheque"),
     ("payment", "docstatus", 2), ("payment", "payment_type", "Pay"),
     ("payment", "party_type", "Supplier"), ("payment", "party", "CUST-2"),
     ("payment", "paid_amount", 0), ("payment", "paid_amount", float("nan")),
@@ -351,7 +425,7 @@ def test_payment_and_invoice_must_be_exact_current_settlement(rpc, doc, field, v
 
 @pytest.mark.parametrize("doctype,ptype", [
     ("Payment Entry", "read"), ("Payment Entry", "write"), ("Sales Invoice", "read"),
-    ("Customer", "read"),
+    ("Customer", "read"), ("Company", "read"),
 ])
 def test_native_document_permissions_required(rpc, doctype, ptype):
     rpc.frappe.has_permission.side_effect = lambda kind, **kw: (kind, kw["ptype"]) != (doctype, ptype)
@@ -377,7 +451,7 @@ def test_file_create_permission_failed_before_insert(rpc):
 
 @pytest.mark.parametrize("case", [
     "insert_error", "public", "public_url", "unrelated_private_url",
-    "wrong_target", "wrong_bytes", "read_denied",
+    "wrong_target", "wrong_bytes", "read_denied", "wrong_owner",
 ])
 def test_failed_native_write_or_persisted_verification_raises_for_request_rollback(rpc, case):
     sensitive = f"native message about {rpc.upload.filename}"
@@ -395,6 +469,8 @@ def test_failed_native_write_or_persisted_verification_raises_for_request_rollba
         rpc.persisted.get_content.side_effect = lambda **kw: b"changed"
     if case == "read_denied":
         rpc.persisted.check_permission.side_effect = Denied(sensitive)
+    if case == "wrong_owner":
+        rpc.persisted.owner = "previous-shift@example.test"
     with pytest.raises(Denied, match="^Not permitted$"):
         rpc.api.attach()
     rpc.draft.insert.assert_called_once_with()
