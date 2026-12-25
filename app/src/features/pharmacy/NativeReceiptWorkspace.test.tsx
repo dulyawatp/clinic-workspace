@@ -58,7 +58,8 @@ const masterPolicy = { name: review.item_code, has_batch_no: true, has_expiry_da
   shelf_life_in_days: 30, naming: "manual", can_create: true };
 const reply = (message: unknown) => HttpResponse.json({ message });
 const open = (search = "") => renderWithDataRouter(
-  [{ path, element: <PharmacyReceivePage /> }], { initialEntries: [path + search], role: "PHA", sessionMode: "live" },
+  [{ path, element: <PharmacyReceivePage /> }, { path: ROUTES.home, element: <h2>Home</h2> }],
+  { initialEntries: [path + search], role: "PHA", sessionMode: "live" },
 );
 const detail = (value = review, state = "available", matches = false) => reply({
   summary: { ...summary, name: value.name, docstatus: value.docstatus }, review: value, review_state: state,
@@ -66,12 +67,16 @@ const detail = (value = review, state = "available", matches = false) => reply({
 });
 const rowName = (id: string) => new RegExp(` ${id}$`);
 
-function splitHandlers(get: () => typeof splitReview, available: unknown = true) {
+function splitHandlers(get: () => typeof splitReview, available: unknown = true, getModified?: () => string) {
   server.use(
     http.post(`${method}receipt_detail`, () => {
       const current = get();
       return reply({ summary: { ...summary, posting_date: current.posting_date, docstatus: current.docstatus }, review: null, review_state: "unsupported",
-        items: [{ ...gauze, qty: current.qty, matches_query: true }], lot_review_available: available });
+        items: [{ ...gauze, qty: current.qty, matches_query: true }], lot_review_available: available,
+        ...(getModified && current.docstatus === 1 && {
+          invoice_source: { receipt: name, receipt_modified: getModified() },
+        }),
+      });
     }),
     http.post(`${method}lot_status`, async ({ request }) => {
       expect(await request.json()).toEqual({ name });
@@ -687,14 +692,22 @@ it.each(["lost", "duplicate", "confirmed", "signed native dates"] as const)("che
 
 it.each(["lost", "already posted"])("never replays a %s lot post and checks the exact saved allocations", async (outcome) => {
   let current = splitReview;
-  splitHandlers(() => current);
+  let modified = "2026-12-07 10:00:00.123456";
+  splitHandlers(() => current, true, () => modified);
   const submits = vi.fn();
-  server.use(http.post(`${method}submit_lot_draft`, async ({ request }) => {
-    submits(await request.json());
-    current = { ...current, docstatus: 1, can_save: false, can_submit: false, version: "posted-v2" };
-    return outcome === "lost" ? HttpResponse.error() :
-      HttpResponse.json({ code: "STALE_VERSION" }, { status: 409 });
-  }));
+  const preview = vi.fn();
+  server.use(
+    http.post(`${method}submit_lot_draft`, async ({ request }) => {
+      submits(await request.json());
+      current = { ...current, docstatus: 1, can_save: false, can_submit: false, version: "posted-v2" };
+      return outcome === "lost" ? HttpResponse.error() :
+        HttpResponse.json({ code: "STALE_VERSION" }, { status: 409 });
+    }),
+    http.post(`${invoiceMethod}preview`, async ({ request }) => {
+      preview(await request.json());
+      return reply(null);
+    }),
+  );
   const { router } = open(`?receipt=${name}`);
   const user = userEvent.setup();
   await user.click(await screen.findByRole("button", { name: "Post receipt" }));
@@ -707,16 +720,22 @@ it.each(["lost", "already posted"])("never replays a %s lot post and checks the 
   await act(() => router.navigate(path));
   await act(() => router.navigate(`${path}?receipt=${name}`));
   expect(await screen.findByText(/earlier posting attempt hasn’t been verified/)).toBeVisible();
+  expect(screen.queryByRole("region", invoicePanel)).not.toBeInTheDocument();
   const check = screen.getByRole("button", { name: "Check receipt status" });
   await user.click(check);
   expect(await screen.findByRole("alert")).toHaveTextContent(/posting couldn’t be confirmed/i);
   expect(localStorage.getItem(postKey)).toBe(marker);
   expect(screen.queryByRole("button", { name: "Post receipt" })).not.toBeInTheDocument();
+  expect(screen.queryByRole("region", invoicePanel)).not.toBeInTheDocument();
   current = { ...current, lots: splitReview.lots };
+  modified = "2026-12-07 10:00:01.123456";
   await user.click(check);
-  await waitFor(() => expect(localStorage.getItem(postKey)).toBeNull());
+  const panel = within(await screen.findByRole("region", invoicePanel));
+  expect(localStorage.getItem(postKey)).toBeNull();
   expect(screen.getByRole("heading", { name: "Posted · Read-only" })).toBeVisible();
   expect(submits).toHaveBeenCalledExactlyOnceWith({ name, version: splitReview.version });
+  await user.click(panel.getByRole("button", { name: "Preview supplier invoice" }));
+  await waitFor(() => expect(preview).toHaveBeenCalledExactlyOnceWith({ receipt: name, receipt_modified: modified }));
 });
 
 it.each([
@@ -943,6 +962,144 @@ it("preserves native fractional precision in list and summary-only detail totals
   await user.click(screen.getByRole("link", { name: rowName(name) }));
   expect(await screen.findByRole("heading", { name: "Draft · Read-only" })).toBeVisible();
   expect(screen.getByText("KWD 87.395")).toBeVisible();
+});
+
+const invoiceSource = { receipt: name, receipt_modified: "2026-12-07 10:00:00.123456" };
+const invoiceMethod = "/api/method/clinic_ui.api.supplier_invoices.";
+const postedLots = { ...splitReview, ...posted, can_save: false, qty: splitReview.qty };
+const invoicePanel = { name: "Supplier invoice draft" };
+
+function postedDetail(overrides: Record<string, unknown> = {}) {
+  return reply({
+    summary: { ...summary, docstatus: 1 }, items: [{ ...gauze, matches_query: false }],
+    review: null, review_state: "unsupported", invoice_source: invoiceSource, ...overrides,
+  });
+}
+
+it.each(["summary", "direct review", "lot review"])("shares one invoice draft on posted %s detail", async (variant) => {
+  const preview = vi.fn();
+  server.use(
+    http.post(`${method}receipt_detail`, () => postedDetail(
+      variant === "direct review" ? { review: posted, review_state: "available" } :
+        variant === "lot review" ? {
+          lot_review_available: true, items: [{ ...gauze, qty: postedLots.qty, matches_query: true }],
+        } : {},
+    )),
+    http.post(`${method}lot_status`, () => reply(postedLots)),
+    http.post(`${invoiceMethod}preview`, async ({ request }) => {
+      preview(await request.json());
+      return reply(null);
+    }),
+  );
+  open(`?receipt=${name}`);
+  const panel = within(await screen.findByRole("region", invoicePanel));
+  expect(preview).not.toHaveBeenCalled();
+  await userEvent.setup().click(panel.getByRole("button", { name: "Preview supplier invoice" }));
+  await waitFor(() => expect(preview).toHaveBeenCalledExactlyOnceWith(invoiceSource));
+});
+
+it.each([
+  ["absent source", { invoice_source: undefined }],
+  ["wrong source", { invoice_source: { ...invoiceSource, receipt: "PR-OTHER" } }],
+  ["mismatched direct review", { review: { ...posted, item_code: "OTHER" }, review_state: "available" }],
+  ["mismatched lot review", { lot_review_available: true }],
+  ["unavailable lot review", { lot_review_available: true }],
+] as const)("does not offer invoice draft with %s", async (scenario, overrides) => {
+  server.use(
+    http.post(`${method}receipt_detail`, () => postedDetail(overrides)),
+    http.post(`${method}lot_status`, () => reply(scenario === "unavailable lot review" ? null : postedLots)),
+  );
+  open(`?receipt=${name}`);
+  expect(await screen.findByRole("heading", { name: "Posted · Read-only" })).toBeVisible();
+  if ("lot_review_available" in overrides) expect(screen.getByRole("button", { name: "Try again" })).toBeVisible();
+  expect(screen.queryByRole("region", invoicePanel)).not.toBeInTheDocument();
+});
+
+it("withholds invoice while an earlier lot posting is unconfirmed", async () => {
+  const postKey = guard("post", [name]);
+  localStorage.setItem(postKey, `lot-post-v1:${"a".repeat(64)}:${"b".repeat(64)}`);
+  server.use(
+    http.post(`${method}receipt_detail`, () => postedDetail({
+      lot_review_available: true, items: [{ ...gauze, qty: postedLots.qty, matches_query: true }],
+    })),
+    http.post(`${method}lot_status`, () => reply(postedLots)),
+  );
+  open(`?receipt=${name}`);
+  expect(await screen.findByText(/earlier posting attempt hasn’t been verified/)).toBeVisible();
+  expect(screen.queryByRole("region", invoicePanel)).not.toBeInTheDocument();
+});
+
+it.each(["leave for home", "revisit details through browser history", "check invoice status"])(
+  "keeps local source locked but lets staff %s after an uncertain invoice save", async (next) => {
+  const invoice = {
+    ...invoiceSource, receipt_item: "PRI-FICTIONAL", company: review.company, supplier: review.supplier,
+    item_code: review.item_code, currency: review.currency, qty: review.qty, rate: review.rate,
+    grand_total: review.grand_total, uom: review.stock_uom, docstatus: 0,
+  };
+  const save = vi.fn();
+  const status = vi.fn();
+  let confirmed = false;
+  server.use(
+    http.post(`${method}receipt_detail`, () => postedDetail({ delivery_review_available: true })),
+    http.post(`${method}list_receipts`, () => reply({ rows: [], next_offset: null })),
+    http.post(`${invoiceMethod}preview`, () => reply({
+      ...invoice, name: null, modified: null, bill_no: null, bill_date: null,
+    })),
+    http.post(`${invoiceMethod}save`, () => { save(); return HttpResponse.error(); }),
+    http.post(`${invoiceMethod}status`, async ({ request }) => {
+      status(await request.json());
+      return reply(confirmed ? { ...invoice, name: "PINV-FICTIONAL", modified: "invoice-version",
+        bill_no: "BILL-1", bill_date: "2026-12-16" } : null);
+    }),
+  );
+  const { router } = open(`?receipt=${name}`);
+  const user = userEvent.setup();
+  const panel = within(await screen.findByRole("region", invoicePanel));
+  await user.click(panel.getByRole("button", { name: "Preview supplier invoice" }));
+  await user.type(await panel.findByLabelText("Supplier bill number"), "BILL-1");
+  await user.type(panel.getByLabelText("Supplier bill date"), "2026-12-16");
+  await user.click(panel.getByRole("button", { name: "Review invoice draft" }));
+  await user.click(panel.getByRole("button", { name: "Confirm and save draft" }));
+  expect(await panel.findByRole("alert")).toHaveTextContent("Save result unknown.");
+  expect(screen.getByRole("button", { name: "Open delivery receipt" })).toBeDisabled();
+  await user.click(screen.getByRole("link", { name: "Back to receipts" }));
+  expect(router.state.location.search).toBe(`?receipt=${name}`);
+
+  if (next === "leave for home") {
+    await act(() => router.navigate(ROUTES.home));
+    expect(router.state.location.pathname).toBe(ROUTES.home);
+    expect(screen.getByRole("heading", { name: "Home" })).toBeVisible();
+    expect(save).toHaveBeenCalledTimes(1);
+    expect(status).not.toHaveBeenCalled();
+    return;
+  }
+
+  if (next === "revisit details through browser history") {
+    await act(() => router.navigate(path));
+    await screen.findByRole("heading", { name: "Receipts" });
+    await act(() => router.navigate(-1));
+    await screen.findByRole("region", invoicePanel);
+    expect(screen.getByRole("button", { name: "Open delivery receipt" })).toBeEnabled();
+    expect(save).toHaveBeenCalledTimes(1);
+    return;
+  }
+
+  expect(fireEvent(window, new Event("beforeunload", { cancelable: true }))).toBe(true);
+
+  const check = panel.getByRole("button", { name: "Check invoice status" });
+  await user.click(check);
+  expect(await panel.findByText(/Save result still unknown/)).toBeVisible();
+  expect(panel.queryByRole("button", { name: "Confirm and save draft" })).not.toBeInTheDocument();
+
+  confirmed = true;
+  await user.click(check);
+  expect(await panel.findByText("PINV-FICTIONAL")).toBeVisible();
+  expect(save).toHaveBeenCalledTimes(1);
+  expect(status).toHaveBeenCalledTimes(2);
+  expect(screen.getByRole("button", { name: "Open delivery receipt" })).toBeEnabled();
+  expect(fireEvent(window, new Event("beforeunload", { cancelable: true }))).toBe(true);
+  await user.click(screen.getByRole("link", { name: "Back to receipts" }));
+  expect(await screen.findByRole("heading", { name: "Receipts" })).toBeVisible();
 });
 
 it("keeps an explicit purchase-order route separate from native receipt browsing", async () => {

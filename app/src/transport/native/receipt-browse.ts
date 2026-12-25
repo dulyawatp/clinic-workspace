@@ -24,6 +24,12 @@ const item = z.object({
 });
 const row = summary.extend({ items: z.array(item).max(5) });
 const page = z.object({ rows: z.array(row).max(25), next_offset: z.number().int().positive().nullable() });
+const invoiceSource = z.strictObject({
+  receipt: name.refine((value) => value.length <= 140),
+  receipt_modified: z.string()
+    .regex(/^\d{4}-\d{2}-\d{2} (?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d{1,6})?$/)
+    .refine((value) => z.iso.date().safeParse(value.slice(0, 10)).success),
+});
 const detail = z.object({
   summary,
   items: z.array(item.extend({ matches_query: z.boolean() })),
@@ -31,6 +37,7 @@ const detail = z.object({
   review_state: z.enum(["available", "stale", "unsupported", "unavailable"]),
   lot_review_available: z.boolean().optional().catch(undefined),
   delivery_review_available: z.boolean().optional().catch(undefined),
+  invoice_source: invoiceSource.optional().catch(undefined),
 });
 
 export type ReceiptFilter = "all" | "draft" | "posted";
@@ -56,6 +63,9 @@ export async function readReceiptDetail(receiptName: string, query: string, sign
   if (result.summary.name !== receiptName ||
       (result.review && (result.review.name !== receiptName || result.review.docstatus !== result.summary.docstatus))) {
     throw new ReceiptRequestError("unavailable");
+  }
+  if (result.invoice_source?.receipt !== result.summary.name || result.summary.docstatus !== 1 || result.items.length !== 1) {
+    delete result.invoice_source;
   }
   return result;
 }

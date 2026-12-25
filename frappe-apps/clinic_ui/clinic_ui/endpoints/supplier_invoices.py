@@ -16,6 +16,7 @@ BILL = ("bill_no", "bill_date")
 BILL_KEY = (*PARTY, "bill_no")
 REVIEW = (*SOURCE, "receipt_item", *PARTY, "item_code", "currency", *AMOUNTS, *BILL)
 HEADER = (*PARTY, "currency", "items")
+RECEIPT_HEADER = (*HEADER, "is_return", "return_against", "status")
 UNSUPPORTED = (
     "is_return", "return_against", "is_paid", "paid_amount", "base_paid_amount",
     "advances", "total_advance", "allocate_advances_automatically", "write_off_amount",
@@ -94,10 +95,19 @@ def _child(row, parent, doctype):
             and po._docstatus(row, parent.get("docstatus")))
 
 
+def _po_pair(frappe, row, detail_field):
+    pair = row.get("purchase_order"), row.get(detail_field)
+    if all(value is None or (isinstance(value, str) and value == "") for value in pair):
+        return None
+    if not all(receipts._text(value) for value in pair):
+        _invalid(frappe)
+    return pair
+
+
 def _source(gateway, payload, *, lock=False, reconcile=False):
     frappe = gateway.frappe
     pr = _named(gateway, receipts.RECEIPT, payload["receipt"], lock=lock)
-    _visible(gateway, pr, receipts.RECEIPT, (*HEADER, "is_return", "status"),
+    _visible(gateway, pr, receipts.RECEIPT, RECEIPT_HEADER,
              receipts.LINE, (*LINE, "purchase_order", "purchase_order_item"))
     if not reconcile and po._version(pr.get("modified")) != payload["receipt_modified"]:
         raise _Stale()
@@ -110,9 +120,7 @@ def _source(gateway, payload, *, lock=False, reconcile=False):
         _invalid(frappe)
     row, = items
     if (not _child(row, pr, receipts.LINE)
-            or not all(receipts._text(row.get(field)) for field in (
-                "item_code", "uom", "purchase_order", "purchase_order_item",
-            ))
+            or not all(receipts._text(row.get(field)) for field in ("item_code", "uom"))
             or not receipts._positive(row.get("rate")) or not receipts._positive(row.get("qty"))):
         _invalid(frappe)
     receipts._require_doc_permission(gateway, receipts.LINE, row, "read")
@@ -122,14 +130,16 @@ def _source(gateway, payload, *, lock=False, reconcile=False):
     for field in source.keys() & payload.keys():
         if source[field] != payload[field]:
             _invalid(frappe)
-    order = _named(gateway, po.PURCHASE_ORDER, row.get("purchase_order"), lock=lock)
-    _visible(gateway, order, po.PURCHASE_ORDER, HEADER, po.PURCHASE_ORDER_ITEM, ("item_code", "uom"))
-    matches = [item for item in order.get("items") or () if item.get("name") == row.get("purchase_order_item")]
-    if (not po._docstatus(order, 1) or any(order.get(field) != source[field] for field in (*PARTY, "currency"))
-            or len(matches) != 1 or not _child(matches[0], order, po.PURCHASE_ORDER_ITEM)
-            or any(matches[0].get(field) != row.get(field) for field in ("item_code", "uom"))):
-        _invalid(frappe)
-    receipts._require_doc_permission(gateway, po.PURCHASE_ORDER_ITEM, matches[0], "read")
+    pair = _po_pair(frappe, row, "purchase_order_item")
+    if pair is not None:
+        order = _named(gateway, po.PURCHASE_ORDER, pair[0], lock=lock)
+        _visible(gateway, order, po.PURCHASE_ORDER, HEADER, po.PURCHASE_ORDER_ITEM, ("item_code", "uom"))
+        matches = [item for item in order.get("items") or () if item.get("name") == pair[1]]
+        if (not po._docstatus(order, 1) or any(order.get(field) != source[field] for field in (*PARTY, "currency"))
+                or len(matches) != 1 or not _child(matches[0], order, po.PURCHASE_ORDER_ITEM)
+                or any(matches[0].get(field) != row.get(field) for field in ("item_code", "uom"))):
+            _invalid(frappe)
+        receipts._require_doc_permission(gateway, po.PURCHASE_ORDER_ITEM, matches[0], "read")
     return source, row
 
 
@@ -160,8 +170,7 @@ def _review(gateway, doc, source, row, *, persisted=False, reconcile=False):
     if (line.get("doctype") != INVOICE_ITEM
             or line.get("purchase_receipt") != source["receipt"]
             or line.get("pr_detail") != source["receipt_item"]
-            or line.get("purchase_order") != row.get("purchase_order")
-            or line.get("po_detail") != row.get("purchase_order_item")
+            or _po_pair(frappe, line, "po_detail") != _po_pair(frappe, row, "purchase_order_item")
             or any(line.get(field) != row.get(field) for field in ("item_code", "uom", "rate"))
             or any(line.get(field) for field in ("is_fixed_asset", "serial_and_batch_bundle", "from_warehouse"))
             or not all(receipts._positive(line.get(field)) for field in ("qty", "rate"))
@@ -188,7 +197,10 @@ def _map(gateway, source, row):
     if not receipts._item_price_safe(frappe):
         _invalid(frappe)
     doc = native.map_invoice(frappe, source["receipt"], row.get("name"))
-    return doc, _review(gateway, doc, source, row)
+    reviewed = _review(gateway, doc, source, row)
+    if _po_pair(frappe, row, "purchase_order_item") is None:
+        doc.po_required()
+    return doc, reviewed
 
 
 def preview(gateway, payload, csrf_token):

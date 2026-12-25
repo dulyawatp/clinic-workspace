@@ -4,7 +4,10 @@ from unittest.mock import Mock
 
 import pytest
 
-from clinic_ui.endpoints import supplier_invoices, supplier_payments
+from clinic_ui.endpoints import supplier_invoices, supplier_payments, supplier_settlement
+
+from .test_supplier_invoices import PI, PO, lane, standalone
+from .test_supplier_settlement import post, prepare
 
 
 REVIEWED = "2026-12-16 10:00:00.100000"
@@ -65,12 +68,12 @@ def payments(monkeypatch):
             rows = [{"name": name} for name in names if filters.get("name", name) == name]
             return rows[start:start + page_length]
         assert doctype == "Account" and link_fieldname == "paid_from"
-        assert filters["company"] == "C"
+        assert filters["company"] == invoice["company"]
         return [{"name": "Bank - C"}] if filters["name"] == "Bank - C" else []
 
     def mapping(doctype, filters, field):
         assert doctype == "Mode of Payment Account" and field == "default_account"
-        assert filters["company"] == "C" and filters["parenttype"] == "Mode of Payment"
+        assert filters["company"] == invoice["company"] and filters["parenttype"] == "Mode of Payment"
         return {"Wire": "Bank - C", "Hidden account": "Hidden - C"}.get(filters["parent"])
 
     def candidates(doctype, filters, field, *, for_update, limit=None):
@@ -131,6 +134,59 @@ def test_partial_payment_posts_single_native_allocation_and_returns_fresh_balanc
     assert draft["reference_no"] == "P-123"
     gateway.post_supplier_payment.assert_called_once()
     gateway.frappe.db.commit.assert_not_called()
+
+
+@pytest.fixture
+def standalone_payment_invoice(standalone):
+    s = prepare(standalone)
+    posted = post(s, s.invoice, s.invoice["grand_total"])
+    posted["modified"] = REVIEWED
+    return s, posted, supplier_invoices._visible
+
+
+def test_partial_payment_and_recovery_load_exact_standalone_invoice(
+    standalone_payment_invoice, payments, monkeypatch,
+):
+    s, posted, require_visible = standalone_payment_invoice
+    s.po_required.reset_mock()
+    s.po_required.side_effect = AssertionError("unexpected policy check")
+    s.frappe.get_attr.reset_mock()
+
+    api, gateway, native_invoice, draft, _, locks = payments
+    outstanding = posted["outstanding_amount"]
+    native_invoice.update(company=posted["company"], supplier=posted["supplier"], outstanding=outstanding)
+    draft.update(company=posted["company"], party=posted["supplier"],
+                 paid_amount=outstanding, received_amount=outstanding)
+    draft["references"][0]["allocated_amount"] = outstanding
+
+    def load_invoice(_gateway, name, *, lock=False):
+        locks.append(lock)
+        with monkeypatch.context() as scope:
+            scope.setattr(supplier_invoices, "_visible", require_visible)
+            return supplier_settlement.load_invoice(s.gateway, name, lock=lock)
+
+    monkeypatch.setattr(api, "_load_invoice", load_invoice)
+    post_payment = gateway.post_supplier_payment.side_effect
+
+    def pay_native(doc):
+        post_payment(doc)
+        remaining = Decimal(str(outstanding)) - Decimal(str(doc["paid_amount"]))
+        native_invoice["outstanding"] = float(remaining)
+        posted.update(modified=native_invoice["modified"], outstanding_amount=float(remaining))
+
+    gateway.post_supplier_payment.side_effect = pay_native
+    request = {**REQUEST, "outstanding": outstanding}
+    expected = {**request, "modified": "after", "outstanding": 9.85, "payment": "PE-1"}
+    assert api.pay(gateway, request, "csrf") == expected
+    assert api.payment_status(gateway, request, "csrf") == expected
+    assert locks == [True, True, False]
+    assert [(event[1], event[2]) for event in s.events if event[0] == PI] == [
+        ("PI-1", True), ("PI-1", True), ("PI-1", False),
+    ]
+    assert not any(event[0] == PO for event in s.events)
+    s.frappe.get_attr.assert_not_called()
+    s.po_required.assert_not_called()
+    gateway.post_supplier_payment.assert_called_once()
 
 
 @pytest.mark.parametrize("change", [

@@ -344,6 +344,37 @@ def _delivery_review_available(gateway, name, docstatus, csrf_token):
             and type(status.get("docstatus")) is int and status["docstatus"] == docstatus)
 
 
+def _standalone_invoice_source(frappe, doc, items, access):
+    """Offer a preview, not write authority. The mapper checks current billable quantity."""
+    from clinic_ui.endpoints import po_receipts as po, supplier_invoices as invoices
+
+    lines = doc.get("items") or ()
+    if not po._docstatus(doc, 1) or len(lines) != 1 or len(items) != 1:
+        return None
+    line = lines[0]
+    links = ("purchase_order", "purchase_order_item")
+    header = invoices.RECEIPT_HEADER
+    fields = (*invoices.LINE, *links)
+    prior_messages = list(frappe.local.message_log)
+    try:
+        if (not invoices._child(line, doc, native.LINE)
+                or not frappe.permissions.has_user_permission(line, user=frappe.session.user, ptype="read")
+                or not all(frappe.has_permission(invoices.INVOICE, ptype=p) for p in ("read", "create"))
+                or set(header) != _visible_fields(doc.meta, header, access)
+                or set(fields) != _visible_fields(frappe.get_meta(native.LINE), fields, access, parenttype=native.RECEIPT)
+                or any(line.get(key) not in (None, "") for key in links)
+                or doc.get("is_return") or doc.get("return_against") or doc.get("status") == "Closed"):
+            return None
+    except (frappe.PermissionError, frappe.ValidationError):
+        return None
+    finally:
+        frappe.local.message_log = prior_messages
+    modified = po._version(doc.get("modified"))
+    if modified:
+        return {"receipt": doc.get("name"), "receipt_modified": modified}
+    return None
+
+
 def receipt_detail(gateway, payload, csrf_token):
     frappe = native._authorize(gateway, csrf_token)
     name = payload.get("name")
@@ -368,4 +399,7 @@ def receipt_detail(gateway, payload, csrf_token):
     }
     if _delivery_review_available(gateway, name, summary["docstatus"], csrf_token):
         detail["delivery_review_available"] = True
+    source = _standalone_invoice_source(frappe, doc, items, access)
+    if source:
+        detail["invoice_source"] = source
     return detail

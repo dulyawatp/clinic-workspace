@@ -5,12 +5,16 @@ from copy import deepcopy
 
 import pytest
 
-from .test_supplier_invoices import PI, PO, PR, REVIEW, lane
+from .test_supplier_invoices import PI, PO, PR, REVIEW, lane, standalone
 from .test_po_receipts import Denied, Invalid
 
 
 @pytest.fixture
 def settlement(lane):
+    return prepare(lane)
+
+
+def prepare(lane):
     module = importlib.import_module("clinic_ui.endpoints.supplier_settlement")
     saved = lane.ep.save_draft(lane.gateway, REVIEW, "token")
     lane.invoice = lane.docs[PI, saved["name"]]
@@ -167,3 +171,50 @@ def test_native_submit_rejection_propagates(settlement):
     s.gateway.submit_supplier_invoice = dispatch
     with pytest.raises(Invalid, match="native billed amount rejection"):
         submit(s)
+
+
+def test_standalone_submit_checks_fresh_links_without_rechecking_draft_policy(standalone):
+    s = prepare(standalone)
+    s.po_required.reset_mock()
+    s.po_required.side_effect = AssertionError("unexpected policy check")
+    s.frappe.get_attr.reset_mock()
+
+    def dispatch(doc):
+        assert doc is s.invoice
+        line, = doc["items"]
+        assert (line["purchase_receipt"], line["pr_detail"]) == ("PR-1", "PRI-1")
+        fresh = post(s, doc, 30)
+        fresh["items"][0].update(purchase_order=None, po_detail="")
+
+    s.gateway.submit_supplier_invoice = dispatch
+    assert detail(s) == s.expected
+    assert submit(s) == {**s.expected, "docstatus": 1, "modified": "v-posted",
+                         "outstanding": 30, "can_submit": False, "can_pay": True}
+    assert s.events.count((PI, "PI-1", True)) == 2
+    assert not any(event[0] == PO for event in s.events)
+    s.frappe.get_attr.assert_not_called()
+    s.po_required.assert_not_called()
+
+
+@pytest.mark.parametrize("changed_links", [
+    {"purchase_order": "PO-1", "po_detail": "POI-1"},
+    {"purchase_order": "PO-1"},
+    {"po_detail": " "},
+    {"purchase_order": False, "po_detail": 0},
+    {"purchase_receipt": "PR-2"},
+    {"pr_detail": "PRI-2"},
+])
+def test_standalone_submit_rejects_changed_readback_links(standalone, changed_links):
+    s = prepare(standalone)
+    s.gateway.submit_supplier_invoice = lambda doc: post(s, doc, 30)["items"][0].update(changed_links)
+    with pytest.raises((Denied, Invalid)):
+        submit(s)
+    assert s.docs[PI, "PI-1"]["docstatus"] == 1
+    s.frappe.db.commit.assert_not_called()
+
+
+def test_standalone_detail_still_denies_hidden_empty_po_fields(standalone):
+    s = prepare(standalone)
+    s.masks[f"{PI} Item"] = {"po_detail"}
+    with pytest.raises(Denied):
+        detail(s)

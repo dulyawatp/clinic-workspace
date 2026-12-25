@@ -380,6 +380,62 @@ class PurchaseReceiptBrowseTest(unittest.TestCase):
         self.assertFalse(any(item["matches_query"] for item in self.detail("PR-1")["items"]))
         self.assert_no_writes()
 
+    def test_posted_standalone_invoice_source_uses_native_modified_not_review_hash(self):
+        doc = self.docs["PR-1"].data
+        doc.update(doctype="Purchase Receipt", docstatus=1, status="To Bill")
+        line = doc["items"][0]
+        line.update(doctype="Purchase Receipt Item", docstatus=1, purchase_order="", purchase_order_item=None)
+        detail = self.detail("PR-1")
+        self.assertEqual(detail.get("invoice_source"), {
+            "receipt": "PR-1", "receipt_modified": "2026-11-30 10:20:30.000001",
+        })
+        self.assertNotIn("invoice_source", self.list()["rows"][0])
+        for record, field, value in (
+            (doc, "docstatus", 0), (doc, "status", "Closed"), (doc, "is_return", 1),
+            (line, "purchase_order", "PO-1"), (line, "purchase_order_item", "POI-1"),
+            (line, "purchase_order", False), (line, "docstatus", 0),
+            (doc, "items", [line, line]),
+        ):
+            with self.subTest(field=field, value=value):
+                old = record.get(field)
+                record[field] = value
+                self.assertNotIn("invoice_source", self.detail("PR-1"))
+                record[field] = old
+        self.assert_no_writes()
+
+    def test_invoice_source_respects_child_field_and_invoice_permissions(self):
+        doc = self.docs["PR-1"].data
+        doc.update(doctype="Purchase Receipt", docstatus=1, status="To Bill")
+        doc["items"][0].update(doctype="Purchase Receipt Item", docstatus=1)
+        self.assertIn("invoice_source", self.detail("PR-1"))
+        self.user_denied.add("LINE")
+        self.assertNotIn("invoice_source", self.detail("PR-1"))
+        self.user_denied.clear()
+        doc_meta = self.docs["PR-1"].meta
+        for field in ("status", "return_against"):
+            doc_meta.get_masked_fields.return_value = [fixtures.Row(fieldname=field)]
+            self.assertNotIn("invoice_source", self.detail("PR-1"))
+        doc_meta.get_masked_fields.return_value = []
+        prior = self.frappe.has_permission.side_effect
+
+        def denied(dt, ptype, **kw):
+            if dt == "Purchase Invoice":
+                self.frappe.local.message_log.append("Invoice denial")
+                raise self.frappe.PermissionError()
+            return prior(dt, ptype, **kw)
+
+        self.frappe.has_permission.side_effect = denied
+        self.assertNotIn("invoice_source", self.detail("PR-1"))
+        self.assertEqual(self.frappe.local.message_log, [])
+        self.frappe.has_permission.side_effect = prior
+        self.frappe.get_meta.return_value.get_masked_fields.return_value = [fixtures.Row(fieldname="purchase_order")]
+        self.assertNotIn("invoice_source", self.detail("PR-1"))
+        self.frappe.get_meta.return_value.get_masked_fields.return_value = []
+        for denied in ("read", "create"):
+            self.frappe.has_permission.side_effect = lambda dt, ptype, **kw: (dt, ptype) != ("Purchase Invoice", denied)
+            self.assertNotIn("invoice_source", self.detail("PR-1"))
+        self.assert_no_writes()
+
     def test_denied_linked_item_is_not_disclosed_in_browse_review(self):
         doc = self.docs["PR-1"]
         permission = self.frappe.has_permission.side_effect

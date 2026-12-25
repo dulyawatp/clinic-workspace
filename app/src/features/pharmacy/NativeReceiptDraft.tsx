@@ -112,7 +112,7 @@ function hasPendingPost(receipt: ReceiptRecord) {
 
 type DirectReview = {
   receipt: ReceiptRecord; canPost: boolean; stockVerified: boolean; explanation?: string; postingDate: ReactNode;
-  itemIdentity?: ReactNode; onReload?: () => void;
+  itemIdentity?: ReactNode; onReload?: () => void; postedInvoiceDraft?: ReactNode;
 };
 type Props = {
   item?: InventoryRows["items"]; lockItem: (locked: boolean) => void; showReview: (reviewing: boolean) => void;
@@ -637,6 +637,7 @@ export function NativeReceiptDraft({ item, lockItem, showReview, itemEntry, dire
         }
         setReceipt(result);
         setPostBlocked(undefined);
+        if (isLotReceipt(receipt)) directReview?.onReload?.();
       } catch { if (!signal.aborted) setFeedback("postUnknown"); }
     });
   }
@@ -827,6 +828,7 @@ export function NativeReceiptDraft({ item, lockItem, showReview, itemEntry, dire
             (lotReceipt ? lotWriteAllowed : directReview?.canPost !== false) && receipt.can_submit &&
             <Button key="post" variant="primary" disabled={busy} onClick={post}>{label("post")}</Button>}
         </div>}
+        {posted && !postBlocked && directReview?.postedInvoiceDraft}
       </div>
     </section>;
   }

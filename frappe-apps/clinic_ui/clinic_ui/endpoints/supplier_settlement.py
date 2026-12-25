@@ -9,7 +9,8 @@ from clinic_ui.endpoints import supplier_invoices as invoices
 INVOICE = invoices.INVOICE
 ITEM = invoices.INVOICE_ITEM
 PAYMENT = "Payment Entry"
-BINDING = ("purchase_receipt", "pr_detail", "purchase_order", "po_detail")
+RECEIPT_BINDING = ("purchase_receipt", "pr_detail")
+BINDING = (*RECEIPT_BINDING, "purchase_order", "po_detail")
 SUBMIT_RIGHTS = ("write", "submit")
 EMBEDDED_SETTLEMENT = (
     "is_paid", "paid_amount", "base_paid_amount", "advances", "total_advance",
@@ -56,18 +57,18 @@ def load_invoice(gateway, name, *, lock=False):
         invoices._invalid(frappe)
     item, = items
     if (not invoices._child(item, doc, ITEM)
-            or not all(receipts._text(item.get(field)) for field in BINDING)
+            or not all(receipts._text(item.get(field)) for field in RECEIPT_BINDING)
             or not receipts._positive(item.get("qty")) or not receipts._positive(item.get("rate"))
             or not receipts._positive(doc.get("grand_total"))):
         invoices._invalid(frappe)
     receipts._require_doc_permission(gateway, ITEM, item, "read")
+    pair = invoices._po_pair(frappe, item, "po_detail")
     _, source_item = invoices._source(gateway, {
         "receipt": item.get("purchase_receipt"), "receipt_modified": None,
         "receipt_item": item.get("pr_detail"), "item_code": item.get("item_code"),
         **{field: doc.get(field) for field in (*invoices.PARTY, "currency")},
     }, lock=lock, reconcile=True)
-    if (item.get("purchase_order") != source_item.get("purchase_order")
-            or item.get("po_detail") != source_item.get("purchase_order_item")
+    if (pair != invoices._po_pair(frappe, source_item, "purchase_order_item")
             or item.get("uom") != source_item.get("uom")):
         invoices._invalid(frappe)
     outstanding = doc.get("outstanding_amount") if posted else None
@@ -94,9 +95,10 @@ def detail(gateway, payload, csrf_token):
     return result
 
 
-def _line_identity(doc):
+def _line_identity(frappe, doc):
     item, = doc.get("items")
-    return tuple(item.get(field) for field in ("name", *BINDING))
+    return (item.get("name"), item.get("purchase_receipt"), item.get("pr_detail"),
+            invoices._po_pair(frappe, item, "po_detail"))
 
 
 def submit_invoice(gateway, payload, csrf_token):
@@ -107,14 +109,14 @@ def submit_invoice(gateway, payload, csrf_token):
         return po._stale(gateway)
     if not reviewed["can_submit"]:
         gateway.deny()
-    links = _line_identity(doc)
+    links = _line_identity(frappe, doc)
     gateway.submit_supplier_invoice(doc)
     # Exceptions after native dispatch escape so the request rolls back.
     saved, result = load_invoice(gateway, payload["invoice"], lock=True)
     changing = {"docstatus", "modified", "outstanding", "can_submit", "can_pay"}
     if (result["docstatus"] != 1 or result["modified"] == reviewed["modified"]
             or _has_embedded_settlement(saved)
-            or _line_identity(saved) != links
+            or _line_identity(frappe, saved) != links
             or any(result[key] != reviewed[key] for key in reviewed.keys() - changing)):
         invoices._invalid(frappe)
     gateway.strip_message_channels()

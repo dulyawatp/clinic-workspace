@@ -3,12 +3,14 @@ import { useTranslation } from "react-i18next";
 import { Link, useLocation, useNavigate, useSearchParams } from "react-router-dom";
 import { Badge, Button, Card } from "../../design/components";
 import { ROUTES } from "../../app/routes";
+import { captureClinicRequestContext } from "../../transport/native/frappe";
 import {
   readReceiptDetail, readReceipts, type ReceiptDetail, type ReceiptFilter, type ReceiptItem, type ReceiptPage, type ReceiptSummary,
 } from "../../transport/native/receipt-browse";
 import { type LotReceipt, readReceiptLotStatus, standaloneLotReceipt } from "../../transport/native/receipt-lots";
 import { NativeReceiptDraft } from "./NativeReceiptDraft";
 import { NativeDeliveryWorkspace } from "./NativeDeliveryWorkspace";
+import { SupplierInvoiceDraft } from "./SupplierInvoiceDraft";
 import "./receipt-items.css";
 
 const receipts = ROUTES.pharmacyReceive;
@@ -52,7 +54,6 @@ function ItemLine({ item, matches }: { item: ReceiptItem; matches?: boolean }) {
 }
 
 export function NativeReceiptWorkspace() {
-  const { t } = useTranslation();
   const [params] = useSearchParams();
   const receiptName = params.get("receipt");
   const entering = params.get("view") === "new";
@@ -69,15 +70,11 @@ export function NativeReceiptWorkspace() {
     void navigate(-1);
   }
 
-  const back = <div><Link to={receipts} replace onClick={goBack}>{t("receiptList.back")}</Link></div>;
   const source = returnFocus.current;
   const detailQuery = source && source.origin === state?.receiptsOrigin && source.row === receiptName ? source.query : "";
-  if (receiptName !== null) return <>
-    {back}
-    <ReceiptDetailView key={key} name={receiptName} query={detailQuery} />
-  </>;
+  if (receiptName !== null) return <ReceiptDetailVisit key={key} name={receiptName} query={detailQuery} onBack={goBack} />;
   if (entering) return <>
-    {back}
+    <ReceiptBack onBack={goBack} />
     <NativeDeliveryWorkspace key={key} />
   </>;
 
@@ -210,7 +207,35 @@ function ReceiptList({ input, setInput, selection, setSelection, origin, remembe
   </Card>;
 }
 
-function ReceiptDetailView({ name, query }: { name: string; query: string }) {
+function ReceiptBack({ onBack, locked }: { onBack: (event: MouseEvent<HTMLAnchorElement>) => void; locked?: boolean }) {
+  const { t } = useTranslation();
+  return <div><Link to={receipts} replace onClick={onBack} aria-disabled={locked || undefined}>
+    {t("receiptList.back")}
+  </Link></div>;
+}
+
+function ReceiptDetailVisit({ name, query, onBack }: {
+  name: string; query: string; onBack: (event: MouseEvent<HTMLAnchorElement>) => void;
+}) {
+  const invoiceLock = useRef(false);
+  const [invoiceLocked, setInvoiceLocked] = useState(false);
+  return <>
+    <ReceiptBack locked={invoiceLocked} onBack={(event) => {
+      if (invoiceLock.current) event.preventDefault();
+      else onBack(event);
+    }} />
+    <ReceiptDetailView name={name} query={query} invoiceLocked={invoiceLocked}
+      onInvoiceLock={(locked) => {
+        invoiceLock.current = locked;
+        setInvoiceLocked(locked);
+      }}
+    />
+  </>;
+}
+
+function ReceiptDetailView({ name, query, invoiceLocked, onInvoiceLock }: {
+  name: string; query: string; invoiceLocked: boolean; onInvoiceLock: (locked: boolean) => void;
+}) {
   const { t, i18n } = useTranslation();
   const [result, setResult] = useState<Read<ReceiptDetail & { lotReview?: LotReceipt; lotUnavailable?: boolean }>>("loading");
   const [revision, setRevision] = useState(0);
@@ -218,11 +243,14 @@ function ReceiptDetailView({ name, query }: { name: string; query: string }) {
   const heading = useRef<HTMLHeadingElement>(null);
   useEffect(() => {
     const controller = new AbortController();
+    const sessionCurrent = captureClinicRequestContext();
+    const current = () => !controller.signal.aborted && sessionCurrent();
     void readReceiptDetail(name, query, controller.signal).then(async (detail) => {
-      if (detail.lot_review_available === true && !controller.signal.aborted) {
+      if (!current()) return;
+      if (detail.lot_review_available === true) {
         try {
           const lotReview = await readReceiptLotStatus({ name }, controller.signal);
-          if (!controller.signal.aborted) {
+          if (current()) {
             const item = detail.items.length === 1 ? detail.items[0] : undefined;
             const matches = lotReview && standaloneLotReceipt(lotReview) &&
               lotReview.docstatus === detail.summary.docstatus && item?.item_code === lotReview.item_code &&
@@ -231,13 +259,13 @@ function ReceiptDetailView({ name, query }: { name: string; query: string }) {
             setResult(matches ? { ...detail, lotReview } : { ...detail, lotUnavailable: true });
           }
         } catch {
-          if (!controller.signal.aborted) setResult({ ...detail, lotUnavailable: true });
+          if (current()) setResult({ ...detail, lotUnavailable: true });
         }
         return;
       }
-      if (!controller.signal.aborted) setResult(detail);
+      setResult(detail);
     }).catch(() => {
-      if (!controller.signal.aborted) setResult("unavailable");
+      if (current()) setResult("unavailable");
     });
     return () => controller.abort();
   }, [name, query, revision]);
@@ -246,6 +274,7 @@ function ReceiptDetailView({ name, query }: { name: string; query: string }) {
   }, [result]);
 
   function retry() {
+    if (invoiceLocked) return;
     setResult("loading");
     setRevision((value) => value + 1);
   }
@@ -257,29 +286,35 @@ function ReceiptDetailView({ name, query }: { name: string; query: string }) {
     <div><Button onClick={retry}>{t("action.retry")}</Button></div>
   </div></Card>;
 
-  const { summary, items, review, review_state: state } = result;
+  const { summary, items, review, review_state: state, invoice_source } = result;
   const deliveryAvailable = summary.name === name &&
     "delivery_review_available" in result && result.delivery_review_available === true;
   if (deliveryAvailable && openedDelivery === name) return <NativeDeliveryWorkspace receiptName={name} />;
   const openDelivery = deliveryAvailable && <div>
-    <Button onClick={() => setOpenedDelivery(name)}>{t("receiptList.openDelivery")}</Button>
+    <Button disabled={invoiceLocked} onClick={() => setOpenedDelivery(name)}>{t("receiptList.openDelivery")}</Button>
   </div>;
+  const explanation = state !== "available" ? t(`receiptList.${state}Review`) : undefined;
+  const reviewItem = items.length === 1 && items[0]?.item_code === review?.item_code ? items[0] : undefined;
+  const reviewMatches = !review || (reviewItem && reviewItem.qty === review.qty && reviewItem.uom === review.stock_uom);
+  const invoiceDraft = invoice_source && !result.lotUnavailable && reviewMatches &&
+    <SupplierInvoiceDraft key={JSON.stringify([invoice_source.receipt, invoice_source.receipt_modified])}
+      source={invoice_source} onLock={onInvoiceLock} />;
   if (result.lotReview) return <>
     <NativeReceiptDraft directReview={{
       receipt: result.lotReview, canPost: result.lotReview.can_submit, stockVerified: false,
       postingDate: dateValue(summary.posting_date),
       itemIdentity: items[0] && <ItemIdentity item={items[0]} matches={items[0].matches_query} />,
       onReload: retry,
+      postedInvoiceDraft: invoiceDraft,
     }} />
     {openDelivery}
   </>;
-  const explanation = state !== "available" ? t(`receiptList.${state}Review`) : undefined;
-  const reviewItem = items.length === 1 && items[0]?.item_code === review?.item_code ? items[0] : undefined;
   if (review && !result.lotUnavailable) return <>
     <NativeReceiptDraft directReview={{
       receipt: review, canPost: state === "available", stockVerified: state === "available" || state === "stale",
       explanation, postingDate: dateValue(summary.posting_date),
       itemIdentity: reviewItem && <ItemIdentity item={reviewItem} matches={reviewItem.matches_query} />,
+      postedInvoiceDraft: invoiceDraft,
     }} />
     {openDelivery}
   </>;
@@ -306,5 +341,6 @@ function ReceiptDetailView({ name, query }: { name: string; query: string }) {
       <p role="alert" className="pc-note">{t("receiptLots.unavailable")}</p>
       <div><Button onClick={retry}>{t("action.retry")}</Button></div>
     </div> : <p className="pc-note">{explanation ?? t("receiptList.unavailableReview")}</p>}
+    {invoiceDraft}
   </div></Card>;
 }

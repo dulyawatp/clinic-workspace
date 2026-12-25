@@ -61,6 +61,7 @@ def lane(monkeypatch):
             (f"{PO} Item", "POI-1"): po_line}
     events, matches, masks, effects, hidden = [], [], {}, {}, set()
     changes = Mock()
+    po_required = Mock(side_effect=lambda: events.append(("po_required",)))
 
     def get_list(dt, filters, **kw):
         if dt == PI:
@@ -98,12 +99,15 @@ def lane(monkeypatch):
         draft = deepcopy(mapped)
         draft.insert = Mock(side_effect=lambda: insert(draft))
         draft.submit = Mock(side_effect=AssertionError("draft was posted"))
+        draft.validate = Mock(side_effect=AssertionError("unexpected full validation"))
+        draft.po_required = po_required
         return draft
 
     def insert(doc):
         events.append(("insert", doc["bill_no"]))
         doc.update(name="PI-1")
-        fresh = deepcopy(RowDoc({k: v for k, v in doc.items() if k not in ("insert", "submit")}))
+        fresh = deepcopy(RowDoc({k: v for k, v in doc.items()
+                                 if k not in ("insert", "submit", "validate", "po_required")}))
         fresh.update(modified="v-pi", owner=frappe.session.user,
                      bill_date=date.fromisoformat(doc["bill_date"]))
         fresh["items"][0].update(name="PII-1", parent="PI-1", parenttype=PI,
@@ -127,7 +131,15 @@ def lane(monkeypatch):
     return SimpleNamespace(ep=supplier_invoices, gateway=gateway, frappe=frappe,
                            mapped=mapped, docs=docs, events=events, auth=auth, pr=pr,
                            po=po, pr_line=pr_line, po_line=po_line, matches=matches,
-                           masks=masks, changes=changes, effects=effects, hidden=hidden)
+                           masks=masks, changes=changes, effects=effects, hidden=hidden,
+                           po_required=po_required)
+
+
+@pytest.fixture
+def standalone(lane):
+    lane.pr_line.update(purchase_order=None, purchase_order_item="")
+    lane.mapped["items"][0].update(purchase_order="", po_detail=None)
+    return lane
 
 
 def invoke(lane, action, body=None, token="token"):
@@ -146,6 +158,91 @@ def test_preview_only_maps_exact_native_child_and_preserves_remaining_qty(lane):
     lane.auth.assert_called_once_with(lane.gateway, ("PHA",), begun=True,
                                       strict_selection=True, current_actor=True)
     assert not any(event[0] == "insert" for event in lane.events)
+    lane.po_required.assert_not_called()
+
+
+def test_standalone_preview_and_save_check_native_policy_without_fetching_order(standalone):
+    s = standalone
+    assert invoke(s, "preview") == {
+        **SOURCE, **FACTS, "uom": "Box", "bill_no": None, "bill_date": None,
+        "name": None, "modified": None, "docstatus": 0,
+    }
+    s.po_required.assert_called_once_with()
+    assert not s.matches
+    s.changes.side_effect = lambda doc: doc["items"][0].update(purchase_order=None, po_detail="")
+    assert invoke(s, "save") == {
+        **REVIEW, "uom": "Box", "name": "PI-1", "modified": "v-pi", "docstatus": 0,
+    }
+    line = s.docs[PI, "PI-1"]["items"][0]
+    assert (line["purchase_receipt"], line["pr_detail"]) == ("PR-1", "PRI-1")
+    assert s.po_required.call_count == 2
+    insert = s.events.index(("insert", "BILL-1"))
+    assert s.events[insert - 1] == ("po_required",)
+    assert not any(event[0] in (PO, f"{PO} Item") for event in s.events)
+
+
+def test_standalone_native_refusal_propagates_in_preview_and_after_policy_change(standalone):
+    s = standalone
+    rejection = Invalid("Purchase Order Required for item MED-1")
+    s.po_required.side_effect = rejection
+    with pytest.raises(Invalid) as refused:
+        invoke(s, "preview")
+    assert refused.value is rejection
+
+    s.po_required.side_effect = None
+    invoke(s, "preview")
+    s.po_required.side_effect = rejection
+    with pytest.raises(Invalid) as refused:
+        invoke(s, "save")
+    assert refused.value is rejection
+    assert not s.matches
+    assert s.po_required.call_count == 3
+
+
+@pytest.mark.parametrize("pair", [("PO-1", None), ("", "POI-1"), (" ", ""), (False, None), (None, 0)])
+@pytest.mark.parametrize("stage", ["receipt", "mapped", "readback"])
+def test_standalone_rejects_malformed_po_pairs(standalone, stage, pair):
+    s = standalone
+    if stage == "receipt":
+        s.pr_line.update(purchase_order=pair[0], purchase_order_item=pair[1])
+    elif stage == "mapped":
+        s.mapped["items"][0].update(purchase_order=pair[0], po_detail=pair[1])
+    else:
+        s.changes.side_effect = lambda doc: doc["items"][0].update(purchase_order=pair[0], po_detail=pair[1])
+    with pytest.raises(Invalid):
+        invoke(s, "save" if stage == "readback" else "preview")
+    assert bool(s.matches) == (stage == "readback")
+    assert s.po_required.call_count == (stage == "readback")
+    if stage == "receipt":
+        s.frappe.get_attr.assert_not_called()
+    assert not any(event[0] in (PO, f"{PO} Item") for event in s.events)
+
+
+@pytest.mark.parametrize("dt,field", [(f"{PR} Item", "purchase_order_item"), (f"{PI} Item", "po_detail")])
+def test_standalone_still_requires_po_field_visibility(standalone, dt, field):
+    standalone.masks[dt] = {field}
+    with pytest.raises(Denied):
+        invoke(standalone, "preview")
+    standalone.po_required.assert_not_called()
+
+
+def test_standalone_stale_duplicate_and_posted_recovery_skip_remapping(standalone):
+    s = standalone
+    saved = invoke(s, "save")
+    s.frappe.get_attr.reset_mock()
+    s.po_required.reset_mock(side_effect=True)
+    s.po_required.side_effect = AssertionError("unexpected policy check")
+    assert invoke(s, "save") == {"code": "OPERATION_CONFLICT"}
+    s.pr["modified"] = "changed-by-native-post"
+    assert invoke(s, "save") == {"code": "STALE_VERSION"}
+    posted = s.docs[PI, "PI-1"]
+    posted.update(docstatus=1, modified="posted")
+    posted["items"][0].update(docstatus=1, purchase_order=None, po_detail="")
+    assert invoke(s, "status") == {**saved, "docstatus": 1, "modified": "posted"}
+    posted["items"][0].update(purchase_order="PO-1", po_detail="POI-1")
+    assert invoke(s, "status") == {"code": "OPERATION_CONFLICT"}
+    s.frappe.get_attr.assert_not_called()
+    s.po_required.assert_not_called()
 
 
 @pytest.mark.parametrize("action", ["preview", "save", "status"])
@@ -198,7 +295,7 @@ def test_preview_rejects_unsupported_or_unbound_native_mapping(lane, mutate):
 
 
 @pytest.mark.parametrize("doctype,field", [
-    (PR, "supplier"), (f"{PR} Item", "purchase_order_item"),
+    (PR, "supplier"), (PR, "return_against"), (f"{PR} Item", "purchase_order_item"),
     (PO, "currency"), (f"{PO} Item", "item_code"),
     (PI, "grand_total"), (f"{PI} Item", "rate"),
 ])
