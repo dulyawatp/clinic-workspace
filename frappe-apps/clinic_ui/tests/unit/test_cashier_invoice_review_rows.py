@@ -1,5 +1,6 @@
 from datetime import date, datetime
 from decimal import Decimal
+from sys import modules
 from types import SimpleNamespace as NS
 from unittest import TestCase
 from unittest.mock import Mock, patch
@@ -35,12 +36,18 @@ class InvoiceMappingFixture:
         ))
         self.db = Mock(transaction_writes=0)
         self.db.rollback.side_effect = lambda *, save_point: setattr(self.db, "transaction_writes", 0)
-        self.db.get_value.side_effect = lambda dt, *_a, **_kw: (
-            "THB" if dt == "Company" else NS(disabled=0, is_sales_item=1, is_stock_item=0, stock_uom="Unit")
-        )
+        self.db.get_value.side_effect = self.get_value
         self.db.get_values.side_effect = self.query_prices
         self.db.sql.side_effect = AssertionError("cashier pricing must not call raw SQL")
-        self.gateway = Mock(frappe=NS(db=self.db, _dict=dict, utils=NS(nowdate=lambda: "2026-12-17")))
+        self.gateway = Mock(frappe=NS(
+            db=self.db, _dict=dict, utils=NS(nowdate=lambda: "2026-12-17"),
+            get_doc=lambda _doctype, name: NS(name=name), has_permission=lambda *_a, **_kw: True,
+            only_has_select_perm=lambda _doctype: False,
+        ))
+        self.gateway.cashier_default_selling_price_list.return_value = "Retail"
+        self.enterContext(patch.dict(modules, {"erpnext.accounts.party": NS(
+            set_price_list=lambda details, _party, _party_type, given, **_: details.update(selling_price_list=given),
+        )}))
         self.gateway.map_cashier_invoice.side_effect = lambda **_: self.draft()
         self.sources = self.enterContext(patch.object(
             pricing, "_sources", return_value=("Patient", "Buyer", 100, "Doctor"),
@@ -51,10 +58,18 @@ class InvoiceMappingFixture:
 
     def query_prices(self, doctype, filters, fields, **options):
         code = assert_price_query(self, doctype, filters, fields, options, self.stock_uoms)
-        if doctype == "Price List":
-            return [NS(name="Retail", price_not_uom_dependent=0, currency="THB")]
         return [NS(item_code=code, price_list="Retail", currency="THB", customer="", batch_no="", supplier="",
                    price_list_rate=self.rates[code], packing_unit=1, uom=self.stock_uoms[code])]
+
+    def get_value(self, doctype, name, *_args, **_options):
+        if doctype == "Company":
+            return "THB"
+        if doctype == "Price List":
+            return NS(name="Retail", enabled=1, selling=1, price_not_uom_dependent=0, currency="THB")
+        if doctype == "UOM":
+            return NS(name=name, enabled=1, must_be_whole_number=0)
+        return NS(name=name, item_code=name, disabled=0, is_sales_item=1, is_stock_item=int(name == "MED"),
+                  stock_uom=self.stock_uoms[name])
 
     def draft(self):
         items = [
@@ -92,7 +107,7 @@ class InvoiceReviewRowsTests(InvoiceMappingFixture, TestCase):
         return pricing.review_invoice_rows(self.gateway, self.handoff)
 
     def test_native_draft_returns_immutable_prices_in_source_order(self):
-        self.assertEqual(self.review(), ((("100.00", "100.00"), ("42.50", "42.50")), "142.50"))
+        self.assertEqual(self.review(), ((("100.00", "100.00"), ("42.50", "42.50")), "142.50", "Retail"))
         args = self.gateway.map_cashier_invoice.call_args.kwargs.copy()
         lines = args.pop("lines")
         self.assertEqual(args, dict(company="Clinic", patient="Patient", customer="Buyer",
@@ -135,7 +150,7 @@ class InvoiceReviewRowsTests(InvoiceMappingFixture, TestCase):
         draft = self.draft()
         draft.conversion_rate = draft.plc_conversion_rate = True
         self.gateway.map_cashier_invoice.side_effect = lambda **_: draft
-        self.assertEqual(self.review(), ((("100.00", "100.00"), ("42.50", "42.50")), "142.50"))
+        self.assertEqual(self.review(), ((("100.00", "100.00"), ("42.50", "42.50")), "142.50", "Retail"))
 
     def test_rejects_rebound_or_adjusted_invoices_and_divergent_totals(self):
         for key, value in (
@@ -220,11 +235,6 @@ class MixedInvoiceMappingFixture(InvoiceMappingFixture):
             cashier_estimate_sources, "resolve_estimate_sources",
             return_value=("Patient", "Buyer", 500, "Doctor"),
         ))
-        self.db.get_value.side_effect = lambda dt, name, *_a, **_kw: (
-            "THB" if dt == "Company" else NS(name=name, enabled=1, must_be_whole_number=0) if dt == "UOM" else
-            NS(name=name, item_code=name, disabled=0, is_sales_item=1, is_stock_item=int(name == "MED"),
-               stock_uom=self.stock_uoms[name])
-        )
 
     def draft(self):
         draft = super().draft()
@@ -267,7 +277,7 @@ class MixedInvoiceReviewRowsTests(MixedInvoiceMappingFixture, TestCase):
     def test_mixed_review_returns_immutable_native_prices_in_exact_source_order(self):
         self.assertEqual(self.review(), (
             (("500.00", "500.00"), ("20.00", "10.00"), ("10.00", "20.00"), ("10.00", "10.00")),
-            "540.00",
+            "540.00", "Retail",
         ))
         lines = self.gateway.map_cashier_invoice.call_args.kwargs["lines"]
         self.assertEqual(
@@ -314,7 +324,8 @@ class MixedInvoiceReviewRowsTests(MixedInvoiceMappingFixture, TestCase):
             setattr(draft, key, 520)
         self.gateway.map_cashier_invoice.side_effect = lambda **_: draft
         self.assertEqual(self.review(), (
-            (("500.00", "500.00"), ("20.00", "10.00"), ("0.00", "0.00"), ("10.00", "10.00")), "520.00",
+            (("500.00", "500.00"), ("20.00", "10.00"), ("0.00", "0.00"), ("10.00", "10.00")),
+            "520.00", "Retail",
         ))
         for key in fields:
             with self.subTest(field=key), patch.object(free, key, 1):
@@ -463,7 +474,7 @@ class MappedEvidenceTests(InvoiceReviewRowsTests):
         self.assertIs(evidence.scope, self.scope)
         self.gateway.map_cashier_invoice.assert_called_once()
         self.assertEqual(self.evidence(), evidence)
-        self.assertEqual(self.review(), ((("100.00", "100.00"), ("42.50", "42.50")), "142.50"))
+        self.assertEqual(self.review(), ((("100.00", "100.00"), ("42.50", "42.50")), "142.50", "Retail"))
 
     def test_native_accounts_and_ordered_lines_become_exact_evidence(self):
         self.gateway.map_cashier_invoice.side_effect = lambda **_: self.accounted()
@@ -566,7 +577,7 @@ class MappedEvidenceTests(InvoiceReviewRowsTests):
     def test_estimate_contract_is_unchanged_without_accounts(self):
         self.assertEqual(pricing.estimate_rows(self.gateway, self.handoff),
                          ((("100.00", "100.00"), ("42.50", "42.50")), "142.50"))
-        self.assertEqual(self.review(), ((("100.00", "100.00"), ("42.50", "42.50")), "142.50"))
+        self.assertEqual(self.review(), ((("100.00", "100.00"), ("42.50", "42.50")), "142.50", "Retail"))
         self.assertIsNone(self.evidence())
 
 
@@ -636,7 +647,7 @@ class MixedMappedEvidenceTests(MixedInvoiceMappingFixture, TestCase):
             del item.stock_qty
         self.assertEqual(pricing.review_invoice_rows(self.gateway, self.handoff), (
             (("500.00", "500.00"), ("20.00", "10.00"), ("10.00", "20.00"), ("10.00", "10.00")),
-            "540.00",
+            "540.00", "Retail",
         ))
 
     def test_mixed_evidence_rejects_incomplete_accounting(self):
@@ -736,7 +747,7 @@ class MixedMappedEvidenceTests(MixedInvoiceMappingFixture, TestCase):
         self.assert_rejects_evidence(draft)
         self.assertEqual(pricing.review_invoice_rows(self.gateway, self.handoff), (
             (("500.00", "500.00"), ("20.00", "10.00"), ("10.00", "20.00"), ("10.00", "10.00")),
-            "540.00",
+            "540.00", "Retail",
         ))
 
     def test_mixed_evidence_requires_exact_native_price_list_rate(self):

@@ -97,6 +97,11 @@ class CashierVisitReviewTests(InvoiceMappingFixture, TestCase):
         self.assertIsNot(first, second)
         self.assertEqual(token, repeated)
 
+    def test_equal_prices_on_another_selling_list_require_new_review(self):
+        evidence, _, token = self.prepare()
+        other = replace(evidence, selling_price_list="Another list")
+        self.assertNotEqual(token, self.review._fingerprint(self.handoff, other))
+
     def test_digest_changes_for_handoff_actor_and_native_line_account(self):
         _, _, token = self.prepare()
         self.assertNotEqual(token, self.prepare(_handoff(event_id="different-event"))[2])
@@ -217,6 +222,10 @@ class CashierVisitIssueStatusTests(InvoiceMappingFixture, TestCase):
     def test_rejects_wrong_appointment_and_token(self):
         self.assertIsNone(self.status("0" * 64))
         self.appointment["name"] = "apt"
+        self.assertIsNone(self.status())
+
+    def test_status_requires_the_reviewed_selling_list_even_if_amounts_match(self):
+        self.invoice.selling_price_list = "Another list"
         self.assertIsNone(self.status())
 
     def test_rejects_price_and_source_drift_even_if_source_digest_is_recomputed(self):

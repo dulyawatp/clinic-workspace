@@ -1,6 +1,7 @@
 """Doctor publication through storage and the private Cashier estimate boundary."""
 
 import sqlite3
+from sys import modules
 from types import SimpleNamespace as NS
 from unittest.mock import Mock
 
@@ -20,12 +21,11 @@ class EstimateDB(SourceDB):
         if doctype == "UOM" and name in ("Unit", "Nos"):
             return NS(name=name, enabled=1, must_be_whole_number=1)
         result = super().get_value(doctype, name, fields, **options)
-        return NS(**result) if doctype == "Item" and result else result
+        return NS(**result) if doctype in ("Item", "Price List") and result else result
 
     def get_values(self, doctype, filters, fields, **options):
         if doctype != "Item Price":
-            rows = super().get_values(doctype, filters, fields, **options)
-            return [NS(**row) for row in rows] if doctype == "Price List" else rows
+            return super().get_values(doctype, filters, fields, **options)
         assert options == dict(as_dict=True, cache=False, limit=2, order_by=None)
         assert set(fields) <= set(self.tables[doctype])
         args = []
@@ -88,6 +88,7 @@ def seed_visit(db, doctor, visit):
     db.add("Medication Linked Item", "LINK-A", parent="MED-A", parenttype="Medication",
            parentfield="linked_items", item="ITEM-A", is_billable=1, stock_uom="Nos")
     db.add("Price List", "Retail", selling=1, enabled=1, currency="THB", price_not_uom_dependent=0)
+    db.add("Price List", "Special", selling=1, enabled=1, currency="THB", price_not_uom_dependent=0)
     for code, label, stock, unit, rate in (("CONSULT", "Consultation", 0, "Unit", 500),
                                          ("ITEM-A", "Tablet A", 1, "Nos", 10)):
         db.add("Item", code, item_code=code, item_name=label, disabled=0, is_sales_item=1,
@@ -95,6 +96,26 @@ def seed_visit(db, doctor, visit):
         db.add("Item Price", f"Price {code}", item_code=code, uom=unit, price_list="Retail",
                selling=1, currency="THB", price_list_rate=rate, packing_unit=0,
                batch_no=None, supplier=None, customer=None, valid_from=None, valid_upto=None)
+
+
+def pricing_frappe(db, monkeypatch):
+    def get_doc(doctype, name):
+        assert doctype == "Customer"
+        return NS(**db.get_value(doctype, name, ["name"], as_dict=True, cache=False))
+
+    def has_permission(doctype, *, doc=None, ptype, **_):
+        if doctype == "Sales Invoice":
+            return ptype in ("read", "create", "write", "submit")
+        assert doctype == "Customer"
+        return doc.name == "CUST-A" and ptype == "read"
+
+    def select_list(details, _party, _party_type, given, **_):
+        details["selling_price_list"] = given
+
+    monkeypatch.setitem(modules, "erpnext.accounts.party", NS(set_price_list=select_list))
+    return NS(db=db, _dict=dict, utils=NS(nowdate=lambda: "2026-12-22"),
+              get_doc=get_doc, has_permission=has_permission,
+              only_has_select_perm=lambda _doctype: False)
 
 
 def test_published_nonbillable_medication_stays_visible_without_price_or_issue(
@@ -114,7 +135,8 @@ def test_published_nonbillable_medication_stays_visible_without_price_or_issue(
         db._conn = store
         db.update(("Medication Linked Item", "LINK-A"), "is_billable", 0)
         db.delete("Item Price", "Price ITEM-A")
-        cashier.frappe = NS(db=db, _dict=dict, utils=NS(nowdate=lambda: "2026-12-22"))
+        cashier.frappe = pricing_frappe(db, monkeypatch)
+        cashier.cashier_default_selling_price_list = lambda: "Retail"
         cashier.new_cashier_estimate = Mock(side_effect=lambda **kw: NS(
             name=None, is_new=lambda: True, taxes=[], items=[NS(**row) for row in kw["lines"]],
         ))
@@ -159,7 +181,8 @@ def test_published_visit_supports_private_mapping_and_complete_public_preview(
             db.add("Item Price", key, item_code="ITEM-A", price_list="Retail", selling=1, currency="THB",
                    uom="Nos", price_list_rate=99, packing_unit=1, **{key: boundary})
         db._conn = store_connection
-        cashier.frappe = NS(db=db, _dict=dict, utils=NS(nowdate=lambda: "2026-12-22"))
+        cashier.frappe = pricing_frappe(db, monkeypatch)
+        cashier.cashier_default_selling_price_list = lambda: "Retail"
         cashier.new_cashier_estimate = Mock(side_effect=lambda **kw: NS(
             name=None, is_new=lambda: True, taxes=[], items=[NS(**row) for row in kw["lines"]],
         ))
@@ -215,7 +238,6 @@ def test_published_visit_supports_private_mapping_and_complete_public_preview(
         cashier.map_cashier_invoice.side_effect = prepared_draft
         cashier.frappe.session = NS(user="cashier@example.test")
         cashier.frappe.local = NS(request=NS())
-        cashier.frappe.has_permission = lambda dt, **kwargs: dt == "Sales Invoice"
         preview = api.preview(cashier, body, "csrf")
         review = preview.pop("issue_review")
         assert len(review) == 64 and bytes.fromhex(review)
@@ -235,7 +257,7 @@ def test_published_visit_supports_private_mapping_and_complete_public_preview(
         assert db.transaction_writes == 0
         handoff = api._authorized_shared_handoff(cashier, body, "csrf")
         assert cashier_estimate.review_invoice_rows(cashier, handoff) == (
-            (("500.00", "500.00"), ("10.00", "20.00")), "520.00",
+            (("500.00", "500.00"), ("10.00", "20.00")), "520.00", "Retail",
         )
         scope = guard.review_scope(
             gateway=cashier, actor="cashier@example.test", site=cashier.site,

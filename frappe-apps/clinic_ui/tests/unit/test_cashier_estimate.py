@@ -1,4 +1,5 @@
 from decimal import Decimal
+from sys import modules
 from types import SimpleNamespace as NS
 from unittest import TestCase
 from unittest.mock import Mock, call, patch
@@ -10,11 +11,6 @@ from clinic_ui.runtime.frappe_gateway import Gateway
 
 def assert_price_query(test, doctype, filters, fields, options, stock_uoms):
     test.assertEqual(options, dict(as_dict=True, cache=False, order_by=None, limit=2))
-    if doctype == "Price List":
-        test.assertEqual(filters, {"enabled": 1, "selling": 1, "currency": "THB"})
-        test.assertCountEqual(fields, ["name", "price_not_uom_dependent", "currency"])
-        return None
-
     test.assertEqual(doctype, "Item Price")
     code = filters[0][2]
     today = "2026-12-17"
@@ -44,14 +40,15 @@ class EstimateTests(TestCase):
             NS(kind="lab", item_ref="TEST", source_ref="SR", quantity=1, service_display="Test"),
         ))
         self.db = Mock(transaction_writes=0)
-        self.db.get_value.side_effect = lambda dt, *_a, **_kw: (
-            "THB" if dt == "Company" else NS(disabled=0, is_sales_item=1, is_stock_item=0, stock_uom="Unit")
-        )
+        self.db.get_value.side_effect = self.get_value
         self.db.count.return_value = 0
-        self.prices = {"VISIT": [NS(price_list_rate=100, packing_unit=0, uom="Unit")],
-                       "TEST": [NS(price_list_rate=42.50, packing_unit=1, uom="Unit")]}
-        self.price_list = NS(name="Retail", price_not_uom_dependent=0, currency="THB")
-        self.price_lists = [self.price_list]
+        self.prices = {
+            code: [NS(item_code=code, price_list="Retail", currency="THB", customer=None, batch_no=None,
+                      supplier=None, price_list_rate=rate, packing_unit=1, uom="Unit")]
+            for code, rate in (("VISIT", 100), ("TEST", 42.50))
+        }
+        self.price_list = NS(name="Retail", price_not_uom_dependent=0, currency="THB", enabled=1, selling=1)
+        self.price_lists = {"Retail": self.price_list}
         self.stock_uoms = {"VISIT": "Unit", "TEST": "Unit"}
         self.db.get_values.side_effect = self.query
         self.db.sql.side_effect = AssertionError("cashier pricing must not call raw SQL")
@@ -65,7 +62,16 @@ class EstimateTests(TestCase):
         self.invoice.update.side_effect = update
         self.frappe = Mock(db=self.db, _dict=dict)
         self.frappe.utils.nowdate.return_value = "2026-12-17"
+        self.invoice.selling_price_list = "Invoice default"
         self.frappe.new_doc.return_value = self.invoice
+        self.customer = NS(name="Buyer", default_price_list="Retail")
+        self.frappe.get_doc.return_value = self.customer
+        self.frappe.has_permission.return_value = True
+        self.frappe.only_has_select_perm.return_value = False
+        self.frappe.defaults.get_user_default.return_value = "User default"
+        self.select_list = Mock(side_effect=lambda details, party, *_a, **_kw:
+            details.update(selling_price_list=party.default_price_list))
+        self.enterContext(patch.dict(modules, {"erpnext.accounts.party": NS(set_price_list=self.select_list)}))
         self.gateway = Gateway(self.frappe)
         self.fields = self.enterContext(patch.object(self.gateway, "_fields_readable", return_value=True))
         self.sources = self.enterContext(patch.object(pricing, "_sources", return_value=("Patient", "Buyer", 100, "Doctor")))
@@ -75,7 +81,17 @@ class EstimateTests(TestCase):
 
     def query(self, doctype, filters, fields, **options):
         code = assert_price_query(self, doctype, filters, fields, options, self.stock_uoms)
-        return self.price_lists if doctype == "Price List" else self.prices[code]
+        return self.prices[code]
+
+    def get_value(self, doctype, name, fields, **options):
+        if doctype == "Company":
+            return "THB"
+        if doctype == "Price List":
+            self.assertCountEqual(fields, ["name", "enabled", "selling", "currency", "price_not_uom_dependent"])
+            self.assertEqual(options, dict(as_dict=True, cache=False))
+            return self.price_lists.get(name)
+        self.assertEqual(doctype, "Item")
+        return NS(disabled=0, is_sales_item=1, is_stock_item=0, stock_uom="Unit")
 
     def native_totals(self, doc):
         for line in doc.items:
@@ -118,14 +134,13 @@ class EstimateTests(TestCase):
                 batch_no=None, supplier="",
             )
 
-        def get_value(doctype, name, fields, *, as_dict=False, **_kwargs):
-            if doctype == "Company":
-                return "THB"
+        def get_value(doctype, name, fields, **options):
             if doctype == "UOM":
                 uom = self.uoms[name]
-                return uom if as_dict else getattr(uom, fields, None)
-            self.assertEqual(doctype, "Item")
-            return self.items[name]
+                return uom if options.get("as_dict") else getattr(uom, fields, None)
+            if doctype == "Item":
+                return self.items[name]
+            return self.get_value(doctype, name, fields, **options)
 
         self.db.get_value.side_effect = get_value
         self.rate.side_effect = lambda _ctx, code: self.prices[code][0].price_list_rate
@@ -354,7 +369,7 @@ class EstimateTests(TestCase):
 
     def test_missing_duplicate_or_mismatched_price_rejects_whole_visit(self):
         price = self.prices["TEST"][0]
-        for prices in ([], [price, price], [NS(price_list_rate=12, packing_unit=1, uom="Unit")]):
+        for prices in ([], [price, price], [NS(**(vars(price) | {"price_list_rate": 12}))]):
             with self.subTest(prices=prices):
                 self.prices["TEST"] = prices
                 self.assertIsNone(self.estimate())
@@ -372,9 +387,69 @@ class EstimateTests(TestCase):
         self.calculate.side_effect = changed
         self.assertIsNone(self.estimate())
 
-    def test_multiple_selling_lists_are_not_guessed(self):
-        self.price_lists.append(NS(name="Special", price_not_uom_dependent=0, currency="THB"))
-        self.assertIsNone(self.estimate())
+    def test_native_customer_selection_with_multiple_price_lists(self):
+        self.price_lists["Special"] = NS(**(vars(self.price_list) | {"name": "Special"}))
+        self.assertEqual(pricing._priced_visit(self.gateway, self.handoff)["price_list"], "Retail")
+        self.frappe.get_doc.assert_called_once_with("Customer", "Buyer")
+        self.frappe.only_has_select_perm.assert_called_once_with("Customer")
+        self.frappe.has_permission.assert_called_once_with("Customer", ptype="read", doc=self.customer)
+        self.frappe.new_doc.assert_called_once_with("Sales Invoice")
+        args, kwargs = self.select_list.call_args
+        self.assertIs(args[1], self.customer)
+        self.assertEqual(args[2:], ("Customer", "Invoice default"))
+        self.assertEqual(kwargs, dict(pos=None, doctype="Sales Invoice"))
+        self.frappe.defaults.get_user_default.assert_not_called()
+        self.assertEqual([args[0]["price_list"] for args, _ in self.rate.call_args_list], ["Retail", "Retail"])
+
+    def test_native_invoice_user_default_and_customer_select_permission(self):
+        self.invoice.selling_price_list = None
+        self.frappe.only_has_select_perm.return_value = True
+        self.frappe.has_permission.side_effect = lambda _doctype, *, ptype, **_: ptype == "select"
+        self.price_list.price_not_uom_dependent = 1
+        self.assertIsNotNone(pricing._priced_visit(self.gateway, self.handoff))
+        self.frappe.defaults.get_user_default.assert_called_once_with("selling_price_list")
+        self.assertEqual(self.select_list.call_args.args[3], "User default")
+        self.frappe.only_has_select_perm.assert_called_once_with("Customer")
+        self.assertEqual([entry.kwargs["ptype"] for entry in self.frappe.has_permission.call_args_list],
+                         ["select"])
+        self.assertFalse(self.rate.call_args.args[0]["price_list_uom_dependant"])
+
+    def test_unauthorized_or_inexact_customer_never_reaches_native_selection(self):
+        with self.subTest("denied"):
+            self.frappe.has_permission.return_value = False
+            self.assertIsNone(pricing._priced_visit(self.gateway, self.handoff))
+        with self.subTest("inexact"):
+            self.frappe.has_permission.return_value = True
+            self.customer.name = "buyer"
+            self.assertIsNone(pricing._priced_visit(self.gateway, self.handoff))
+        self.select_list.assert_not_called()
+        self.rate.assert_not_called()
+
+    def test_read_denial_cannot_fall_back_to_customer_select(self):
+        self.frappe.has_permission.side_effect = lambda _doctype, *, ptype, **_: ptype == "select"
+        self.assertIsNone(pricing._priced_visit(self.gateway, self.handoff))
+        self.assertEqual([entry.kwargs["ptype"] for entry in self.frappe.has_permission.call_args_list], ["read"])
+        self.select_list.assert_not_called()
+        self.rate.assert_not_called()
+
+    def test_invalid_selected_price_list_never_falls_back_to_another_list(self):
+        for change in (
+            {"name": "RETAIL"}, {"enabled": 0}, {"selling": 0}, {"currency": "thb"},
+            {"price_not_uom_dependent": None}, {"price_not_uom_dependent": 2},
+        ):
+            with self.subTest(change=change):
+                self.price_lists["Retail"] = NS(**(vars(self.price_list) | change))
+                self.assertIsNone(pricing._priced_visit(self.gateway, self.handoff))
+        self.price_lists["Retail"] = self.price_list
+        for selected in (None, "Missing"):
+            with self.subTest(selected=selected):
+                self.customer.default_price_list = selected
+                self.assertIsNone(pricing._priced_visit(self.gateway, self.handoff))
+        self.rate.assert_not_called()
+
+    def test_service_price_list_mismatch_is_rejected_even_when_rates_match(self):
+        self.prices["VISIT"][0].price_list = "retail"
+        self.assertIsNone(pricing._priced_visit(self.gateway, self.handoff))
         self.rate.assert_not_called()
 
     def test_unknown_amounts_or_precision_never_round_or_default_to_zero(self):

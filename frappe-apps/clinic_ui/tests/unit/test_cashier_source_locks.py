@@ -129,6 +129,7 @@ class SourceLockTests(unittest.TestCase):
                 ReviewedLine("LAB-ITEM", "Service Request", "REQ", 2, 5, 10, "INC", "CC"),
             ),
             type("Scope", (), {"site": "SITE", "company": "CO"})(),
+            "Standard Selling",
         )
         handoff.site = "SITE"
         handoff.company = "CO"

@@ -177,9 +177,9 @@ def _price_shared_handoff(gateway, body, csrf_token, *, native_mapping):
             from clinic_ui.runtime.cashier_estimate import estimate_rows as price_rows
 
         result = price_rows(gateway, handoff)
-        if not isinstance(result, tuple) or len(result) != 2:
+        if not isinstance(result, tuple) or len(result) != (3 if native_mapping else 2):
             return {"state": "unavailable"}
-        prices, grand_total = result
+        prices, grand_total = result[:2]
         if (
             not isinstance(prices, tuple)
             or not prices
@@ -203,7 +203,7 @@ def _price_shared_handoff(gateway, body, csrf_token, *, native_mapping):
         response = {"state": "ready", **projection, "currency": "THB", "grand_total": grand_total}
         if native_mapping:
             response["basis"] = "native_mapping"
-            review = _issue_review(gateway, handoff, prices, grand_total)
+            review = _issue_review(gateway, handoff, prices, grand_total, result[2])
             if review:
                 response["issue_review"] = review
         return response
@@ -215,14 +215,14 @@ def _price_shared_handoff(gateway, body, csrf_token, *, native_mapping):
     gateway.deny()
 
 
-def _issue_review(gateway, handoff, prices, total):
+def _issue_review(gateway, handoff, prices, total, selling_price_list):
     """A readable preview need not be issuable by this cashier."""
     from clinic_ui.runtime.cashier_visit_review import prepare_review, prices_match
 
     if any(row.state == "no_charge" for row in handoff.rows):
         return None
     pair = prepare_review(gateway, handoff)
-    if pair is not None and prices_match(pair[0], prices, total):
+    if pair is not None and pair[0].selling_price_list == selling_price_list and prices_match(pair[0], prices, total):
         return pair[2]
     return None
 

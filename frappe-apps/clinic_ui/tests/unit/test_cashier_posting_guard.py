@@ -24,7 +24,7 @@ def issue_evidence(scope, **changes):
         invoice_lines=(
             guard.ReviewedLine("CONSULT", "Patient Appointment", "A-1", 1, 10, 10, "Income - Co", "Clinic - Co"),
             guard.ReviewedLine("LAB", "Service Request", "SR-1", 2, 5, 10, "Income - Co", "Clinic - Co"),
-        ), scope=guard.review_scope(**scope),
+        ), scope=guard.review_scope(**scope), selling_price_list="Standard Selling",
     )
     values.update(changes)
     return guard.ReviewedPosting(**values)
@@ -33,7 +33,7 @@ def issue_evidence(scope, **changes):
 def invoice(*, posted=False):
     return row(
         doctype="Sales Invoice", name="SI-1", customer="C-1", company="Co-1",
-        currency="USD", patient="P-1", is_return=0,
+        currency="USD", patient="P-1", is_return=0, selling_price_list="Standard Selling",
         return_against=None, discount_amount=0, apply_discount_on="Grand Total",
         additional_discount_percentage=0, update_stock=0, is_pos=0,
         posting_date="2026-12-12", cost_center="Clinic - Co",
@@ -80,6 +80,7 @@ def mixed_evidence(scope, **changes):
         currency="THB", grand_total=Decimal("520.00"), debit_to="Debtors - Co",
         cost_center="Clinic - Co", posting_date="2026-12-12",
         invoice_lines=mixed_lines(), scope=guard.review_scope(**scope),
+        selling_price_list="Standard Selling",
     )
     values.update(changes)
     return guard.ReviewedPosting(**values)
@@ -104,6 +105,7 @@ def mixed_invoice(*, posted=False):
     return row(
         doctype="Sales Invoice", name="SI-M", customer="C-1", company="Co-1",
         currency="THB", price_list_currency="THB", patient="P-1", is_return=0,
+        selling_price_list="Standard Selling",
         return_against=None, discount_amount=0, apply_discount_on="Grand Total",
         additional_discount_percentage=0, update_stock=0, is_pos=0,
         posting_date="2026-12-12", cost_center="Clinic - Co",
@@ -183,6 +185,49 @@ class CashierPostingGuardTests(unittest.TestCase):
                 auth.allow_invoice(doc, **self.live_check(auth))
             with self.assertRaises(guard.PostingDenied):
                 auth.allow_payment(payment(), invoice(posted=True), **self.live_check(auth))
+
+    def test_issue_rejects_equal_money_price_list_substitution_at_each_stage(self):
+        for build in (invoice, mixed_invoice):
+            evidence_for = issue_evidence if build is invoice else mixed_evidence
+            for stage in ("draft", "insert", "submit"):
+                with self.subTest(invoice=build.__name__, stage=stage):
+                    self.scope["request"] = row()
+                    doc = build()
+                    name, doc.name = doc.name, None
+                    with self.context("issue", evidence_for(self.scope)) as auth:
+                        live = self.live_check(auth)
+                        if stage != "draft":
+                            auth.allow_invoice(doc, **live)
+                            doc.name = name
+                        if stage == "submit":
+                            auth.record_invoice(doc, name, **live)
+                            doc.docstatus = 1
+                        doc.selling_price_list = "Other Selling"
+                        with self.assertRaises(guard.PostingDenied):
+                            if stage == "insert":
+                                auth.record_invoice(doc, name, **live)
+                            else:
+                                auth.allow_invoice(doc, **live)
+
+    def test_issue_rejects_missing_or_invalid_invoice_price_list(self):
+        for value in (None, "", " ", " Standard Selling", False, StringSubclass("Standard Selling")):
+            with self.subTest(value=value):
+                self.scope["request"] = row()
+                doc = invoice()
+                if value is None:
+                    del doc.selling_price_list
+                else:
+                    doc.selling_price_list = value
+                with self.context("issue", issue_evidence(self.scope)) as auth:
+                    with self.assertRaises(guard.PostingDenied):
+                        auth.allow_invoice(doc, **self.live_check(auth))
+
+    def test_issue_rejects_missing_or_invalid_reviewed_price_list(self):
+        for value in (None, "", " ", " Standard Selling", False, StringSubclass("Standard Selling")):
+            with self.subTest(value=value):
+                evidence = issue_evidence(self.scope, selling_price_list=value)
+                with self.assertRaises(guard.PostingDenied):
+                    self.context("issue", evidence)
 
     def test_first_submitted_invoice_is_denied_and_does_not_bind_identity(self):
         with self.context("issue", issue_evidence(self.scope)) as auth:

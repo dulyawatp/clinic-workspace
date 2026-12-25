@@ -122,7 +122,7 @@ def _price_line(frappe, row, customer, price_list, today, *, mixed):
     if getattr(price, "uom", None) != item.stock_uom or price.packing_unit not in (None, 0, 1):
         return None
     # SQL filters narrow the candidates, but collation can equate different identifiers.
-    if mixed and (
+    if (
         getattr(price, "item_code", None) != row.item_ref
         or getattr(price, "price_list", None) != price_list.name
         or getattr(price, "currency", None) != "THB"
@@ -158,15 +158,28 @@ def _priced_visit(gateway, handoff, *, estimate=False):
     patient, customer, charge, practitioner = sources
     if not patient or not practitioner or not customer or db.get_value("Company", handoff.company, "default_currency") != "THB":
         return None
-    price_lists = db.get_values(
-        "Price List", {"enabled": 1, "selling": 1, "currency": "THB"},
-        ["name", "price_not_uom_dependent", "currency"],
-        as_dict=True, cache=False, order_by=None, limit=2,
-    )
-    if len(price_lists) != 1:
+    party = frappe.get_doc("Customer", customer)
+    ptype = "select" if frappe.only_has_select_perm("Customer") else "read"
+    if party.name != customer or not frappe.has_permission("Customer", ptype=ptype, doc=party):
         return None
-    price_list = price_lists[0]
-    if mixed and (not getattr(price_list, "name", None) or getattr(price_list, "currency", None) != "THB"):
+    from erpnext.accounts.party import set_price_list
+
+    given_price_list = gateway.cashier_default_selling_price_list()
+    party_details = frappe._dict()
+    set_price_list(party_details, party, "Customer", given_price_list, pos=None, doctype="Sales Invoice")
+    selected = party_details.get("selling_price_list")
+    if not selected:
+        return None
+    price_list = db.get_value(
+        "Price List", selected, ["name", "enabled", "selling", "currency", "price_not_uom_dependent"],
+        as_dict=True, cache=False,
+    )
+    if (
+        not price_list or price_list.name != selected or price_list.enabled != 1
+        or price_list.selling != 1 or price_list.currency != "THB"
+        or type(price_list.price_not_uom_dependent) is not int
+        or price_list.price_not_uom_dependent not in (0, 1)
+    ):
         return None
     today = frappe.utils.nowdate()
     lines = []
@@ -380,7 +393,7 @@ def _read_mapping(gateway, point, read):
 
 
 def review_invoice_rows(gateway, handoff):
-    """Only prices leave the private mapping boundary."""
+    """Keep the native list identity internal for comparison with issue review."""
     mixed = any(row.kind == "medication" for row in handoff.rows)
     # Savepoint rollback can reset the write counter for preexisting writes.
     if mixed and gateway.frappe.db.transaction_writes != 0:
@@ -390,7 +403,10 @@ def review_invoice_rows(gateway, handoff):
         return _mapped_invoice(gateway, handoff, mixed=mixed)
 
     mapped = _read_mapping(gateway, "clinic_cashier_invoice_review", read)
-    return None if mapped is None else mapped[2:]
+    if mapped is None:
+        return None
+    doc, _, prices, total = mapped
+    return prices, total, doc.selling_price_list
 
 
 _MISSING = object()
@@ -439,6 +455,9 @@ def _invoice_evidence_pair(doc, posting_date, total, mixed, scope):
     from clinic_ui.runtime.cashier_posting_guard import ReviewedLine, ReviewedPosting
 
     debit_to = getattr(doc, "debit_to", _MISSING)
+    selling_price_list = getattr(doc, "selling_price_list", None)
+    if not isinstance(selling_price_list, str) or not selling_price_list.strip():
+        return None
     cost_center = _exact_cost_center(getattr(doc, "cost_center", _MISSING))
     grand_total = Decimal(total)
     if not isinstance(debit_to, str) or not debit_to.strip() or cost_center is _MISSING:
@@ -473,6 +492,7 @@ def _invoice_evidence_pair(doc, posting_date, total, mixed, scope):
         appointment=appointments[0], customer=doc.customer, patient=doc.patient, company=doc.company,
         currency=doc.currency, grand_total=grand_total, debit_to=debit_to, cost_center=cost_center,
         posting_date=posting_date, invoice_lines=tuple(lines), scope=scope,
+        selling_price_list=selling_price_list,
     )
     return evidence, doc
 

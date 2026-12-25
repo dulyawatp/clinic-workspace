@@ -17,7 +17,7 @@ from clinic_ui.runtime.doctor_billing_handoff_source import _identifier
 _INVOICE_PERMISSIONS = ("read", "create", "write", "submit")
 _STATUS_HEADER_FIELDS = (
     "items", "company", "patient", "customer", "currency", "grand_total", "debit_to",
-    "cost_center", "posting_date", "is_return", "return_against", "update_stock",
+    "cost_center", "posting_date", "is_return", "return_against", "update_stock", "selling_price_list",
 )
 _STATUS_ITEM_FIELDS = (
     "item_code", "qty", "rate", "amount", "income_account", "cost_center",
@@ -52,6 +52,7 @@ def _fingerprint(handoff, evidence):
         "customer": evidence.customer,
         "patient": evidence.patient,
         "currency": evidence.currency,
+        "selling_price_list": evidence.selling_price_list,
         "grand_total": _money(evidence.grand_total),
         "debit_to": evidence.debit_to,
         "cost_center": evidence.cost_center,

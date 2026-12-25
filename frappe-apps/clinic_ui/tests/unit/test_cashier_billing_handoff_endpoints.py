@@ -298,7 +298,7 @@ class CashierBillingHandoffEstimateTests(unittest.TestCase):
         ))
         self.enterContext(patch.object(endpoint, "_store", return_value=self.store))
         self.price = Mock(return_value=((("5.00", "5.00"), ("0.50", "0.50")), "5.50"))
-        self.review_price = Mock(return_value=((("7.00", "7.00"), ("2.00", "2.00")), "9.00"))
+        self.review_price = Mock(return_value=((("7.00", "7.00"), ("2.00", "2.00")), "9.00", "Retail"))
         self.enterContext(patch.dict(sys.modules, {
             "clinic_ui.runtime.cashier_visit_review": types.SimpleNamespace(
                 prepare_review=lambda *_: None, prices_match=lambda *_: False,
@@ -348,7 +348,7 @@ class CashierBillingHandoffEstimateTests(unittest.TestCase):
             (endpoint.preview, self.review_price, {"basis": "native_mapping"}),
         ):
             with self.subTest(endpoint=price.__name__):
-                resolver.return_value = (pairs, "540.00")
+                resolver.return_value = (pairs, "540.00", "Retail") if basis else (pairs, "540.00")
                 self.assertEqual(price(self.cashier, self.body, "csrf"), {
                     "state": "ready", "appointment_number": "APT-1", "currency": "THB",
                     "grand_total": "540.00", **basis,
@@ -377,16 +377,17 @@ class CashierBillingHandoffEstimateTests(unittest.TestCase):
             (endpoint.estimate, self.price),
             (endpoint.preview, self.review_price),
         ):
+            suffix = ("Retail",) if price is endpoint.preview else ()
             for pair in (
                 ("1.00", "1.00"), ("0.00", "1.00"), ("1.00", "0.00"),
                 ("0.0", "0.00"), (0, 0), ["0.00", "0.00"], ("0.00",),
             ):
                 with self.subTest(endpoint=price.__name__, pair=pair):
-                    resolver.return_value = ((*priced, pair), "540.00")
+                    resolver.return_value = ((*priced, pair), "540.00", *suffix)
                     self.assertEqual(price(self.cashier, self.body, "csrf"), {"state": "unavailable"})
             for index in range(len(priced)):
                 with self.subTest(endpoint=price.__name__, zero_row=index):
-                    resolver.return_value = ((*priced[:index], zero, *priced[index + 1:], zero), "540.00")
+                    resolver.return_value = ((*priced[:index], zero, *priced[index + 1:], zero), "540.00", *suffix)
                     self.assertEqual(price(self.cashier, self.body, "csrf"), {"state": "unavailable"})
             with self.subTest(endpoint=price.__name__, zero_total=True):
                 resolver.return_value = ((*priced, zero), "0.00")
@@ -440,7 +441,7 @@ class CashierBillingHandoffEstimateTests(unittest.TestCase):
 
     def test_issue_review_only_on_exact_native_preview(self):
         review = sys.modules["clinic_ui.runtime.cashier_visit_review"]
-        evidence = object()
+        evidence = types.SimpleNamespace(selling_price_list="Retail")
         review.prepare_review = Mock(return_value=(evidence, object(), "a" * 64))
         review.prices_match = Mock(side_effect=[False, True])
         self.assertNotIn("issue_review", endpoint.estimate(self.cashier, self.body, "csrf"))
@@ -448,7 +449,17 @@ class CashierBillingHandoffEstimateTests(unittest.TestCase):
         self.assertNotIn("issue_review", endpoint.preview(self.cashier, self.body, "csrf"))
         result = endpoint.preview(self.cashier, self.body, "csrf")
         self.assertEqual(result.get("issue_review"), "a" * 64)
-        review.prices_match.assert_called_with(evidence, *self.review_price.return_value)
+        review.prices_match.assert_called_with(evidence, *self.review_price.return_value[:2])
+
+    def test_list_changed_between_preview_and_issue_review_with_equal_money(self):
+        review = sys.modules["clinic_ui.runtime.cashier_visit_review"]
+        evidence = types.SimpleNamespace(selling_price_list="Special")
+        review.prepare_review = Mock(return_value=(evidence, object(), "a" * 64))
+        review.prices_match = lambda *_: True
+        result = endpoint.preview(self.cashier, self.body, "csrf")
+        self.assertEqual(result["state"], "ready")
+        self.assertNotIn("issue_review", result)
+        self.assertNotIn("selling_price_list", result)
 
     def test_issue_only_passes_authorized_snapshot_and_review_to_writer(self):
         body = dict(self.body, issue_review="a" * 64)
@@ -512,7 +523,7 @@ class CashierBillingHandoffEstimateTests(unittest.TestCase):
     def test_complete_mixed_snapshot_preview_returns_public_projection_with_native_basis(self):
         handoff = self.complete_mixed_handoff(lab_quantity=0.5)
         self.review_price.return_value = (
-            (("500.00", "500.00"), ("20.00", "10.00"), ("10.00", "20.00")), "530.00",
+            (("500.00", "500.00"), ("20.00", "10.00"), ("10.00", "20.00")), "530.00", "Retail",
         )
         self.assertEqual(endpoint.preview(self.cashier, self.body, "csrf"), {
             "state": "ready", "basis": "native_mapping",
@@ -562,8 +573,8 @@ class CashierBillingHandoffEstimateTests(unittest.TestCase):
         handoff = self.complete_mixed_handoff(lab_quantity=0.5)
         for result in (
             None,
-            ((("500.00", "500.00"), ("20.00", "10.00")), "530.00"),
-            ((("500.00", "500.00"), ("20.00", "10.00"), ("10.00", "0.00")), "530.00"),
+            ((("500.00", "500.00"), ("20.00", "10.00")), "530.00", "Retail"),
+            ((("500.00", "500.00"), ("20.00", "10.00"), ("10.00", "0.00")), "530.00", "Retail"),
         ):
             with self.subTest(result=result):
                 self.review_price.return_value = result
@@ -713,7 +724,7 @@ class CashierBillingHandoffEstimateTests(unittest.TestCase):
         self.price.assert_not_called()
 
     def test_preview_unavailable_has_no_basis_or_prices(self):
-        for result in (None, ((("7.00", "7.00"), ("2.00", "3.00")), "10.00")):
+        for result in (None, ((("7.00", "7.00"), ("2.00", "3.00")), "10.00", "Retail")):
             with self.subTest(result=result):
                 self.review_price.return_value = result
                 self.assertEqual(endpoint.preview(self.cashier, self.body, "csrf"), {

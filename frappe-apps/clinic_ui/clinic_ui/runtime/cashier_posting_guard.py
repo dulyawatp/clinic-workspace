@@ -56,6 +56,7 @@ class ReviewedPosting:
     posting_date: str
     invoice_lines: tuple
     scope: object
+    selling_price_list: str
 
 
 @dataclass(frozen=True)
@@ -352,6 +353,8 @@ class PostingContext:
         if operation == "issue":
             if not evidence.appointment or not evidence.patient or not evidence.customer:
                 raise PostingDenied("incomplete invoice review")
+            if type(evidence.selling_price_list) is not str or not _exact_text(evidence.selling_price_list):
+                raise PostingDenied("invalid reviewed selling price list")
             _header_cost_center(evidence.cost_center)
             if (
                 _amount(evidence.grand_total) <= 0 or not evidence.currency
@@ -433,6 +436,9 @@ class PostingContext:
             raise PostingDenied("invoice document identity changed")
         _check_flags(doc)
         e = self.evidence
+        selling_price_list = _value(doc, "selling_price_list")
+        if type(selling_price_list) is not str or selling_price_list != e.selling_price_list:
+            raise PostingDenied("invoice selling price list differs from review")
         posting_date = _canonical_posting_date(_value(doc, "posting_date"))
         if posting_date != e.posting_date or any(_value(doc, key) != value for key, value in {
             "doctype": "Sales Invoice", "customer": e.customer, "company": e.company,
