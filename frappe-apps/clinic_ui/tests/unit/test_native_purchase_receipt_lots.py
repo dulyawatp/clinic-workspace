@@ -70,6 +70,7 @@ class LotReceiptTest(unittest.TestCase):
         self.frappe.has_permission = create_autospec(_has_permission, return_value=True)
         self.frappe.permissions.has_user_permission.return_value = True
         self.frappe.permissions.get_user_permissions.return_value = {}
+        self.frappe.permissions.filter_allowed_docs_for_doctype.return_value = ([], None)
         self.frappe.permissions.get_role_permissions.return_value = {"read": 1}
         self.frappe.get_hooks.return_value = {}
         self.frappe.db.exists.return_value = False
@@ -93,8 +94,17 @@ class LotReceiptTest(unittest.TestCase):
         self.frappe.db.get_value.side_effect = self.get_value
         self.frappe.db.get_values.side_effect = self.get_values
         self.batch_setting = 1
+        self.buying_default = None
+        self.actor_default = None
+        self.price_lists = {}
+        self.frappe.defaults.get_defaults.return_value = {}
+        self.frappe.get_attr.side_effect = {
+            "frappe.model.create_new.get_user_default_value": lambda *args: self.actor_default,
+        }.__getitem__
         self.frappe.db.get_single_value.side_effect = lambda dt, field, **kw: (
-            self.batch_setting if field == "enable_serial_and_batch_no_for_item" else None
+            self.batch_setting if field == "enable_serial_and_batch_no_for_item"
+            else self.buying_default if (dt, field) == ("Buying Settings", "buying_price_list")
+            else None
         )
         self.frappe.get_doc.side_effect = self.get_doc
         self.gateway = Gateway(self.frappe)
@@ -184,6 +194,8 @@ class LotReceiptTest(unittest.TestCase):
             return filters
         if doctype == "Purchase Taxes and Charges Template":
             return self.default_tax
+        if doctype == "Price List":
+            return self.price_lists.get(filters)
         raise AssertionError(doctype)
 
     def get_values(self, doctype, filters, *fields, **kwargs):
@@ -206,7 +218,10 @@ class LotReceiptTest(unittest.TestCase):
         doc.precision.return_value = 6
         doc.meta.get_field.return_value = Row(permlevel=0)
         doc.meta.get_field.side_effect = lambda field: (
-            None if field in ("docstatus", "name", "modified") else Row(permlevel=0)
+            None if field in ("docstatus", "name", "modified")
+            else Row(permlevel=0, fieldname=field, fieldtype="Link", options="Price List",
+                     parent=doctype)
+            if field == "buying_price_list" else Row(permlevel=0)
         )
         doc.meta.get_masked_fields.return_value = []
         doc.get_permlevel_access.return_value = [0]
@@ -338,6 +353,16 @@ class LotReceiptTest(unittest.TestCase):
         """Ordinary actor from the disposable gate: Batch select only, no read."""
         self.frappe.has_permission.side_effect = lambda doctype, ptype, **kw: not (
             doctype == "Batch" and ptype == "read")
+
+    def set_buying_default(self, name):
+        self.buying_default = self.actor_default = name
+        self.price_lists[name] = Row(enabled=1, buying=1, currency="THB")
+
+    def set_header_buying_list(self, name):
+        if name:
+            self.set_buying_default(name)
+        self.doc.data.update(buying_price_list=name, price_list_currency="THB",
+                             plc_conversion_rate=1)
 
     def bank_only_user_permission(self):
         permissions = self.frappe.permissions
@@ -496,6 +521,123 @@ class LotReceiptTest(unittest.TestCase):
         self.frappe.has_permission.side_effect = lambda _, ptype, **kw: ptype != "read" or "doc" not in kw
         with self.assertRaises(Denied):
             self.api.lot_options(self.gateway, {"item_code": "SKU"}, "token")
+
+    def test_valid_actor_buying_default_reviews_and_round_trips_lot_draft(self):
+        self.set_buying_default("Clinic Buying")
+        self.doc.data.update(buying_price_list="Clinic Buying", price_list_currency="THB",
+                             plc_conversion_rate=1)
+        self.matching = ["PR-1"]
+        review = self.api.lot_status(self.gateway, {"name": "PR-1"}, "token")
+        self.assertTrue(review["can_save"])
+        self.assertTrue(review["can_submit"])
+        self.assertFalse({"buying_price_list", "price_list_currency", "plc_conversion_rate"}
+                         & review.keys())
+        edited = self.api.save_lot_draft(
+            self.gateway, {**EDIT, "version": review["version"],
+                           "lots": [{"batch_no": "LOT-A", "qty": 7},
+                                    {"batch_no": "LOT-B", "qty": 3}]}, "token")
+        self.assertEqual(edited["lots"], [
+            {"batch_no": "LOT-A", "qty": 7, "expiry_date": "2027-11-30"},
+            {"batch_no": "LOT-B", "qty": 3, "expiry_date": "2028-11-29"},
+        ])
+        self.assertEqual(self.doc.data.buying_price_list, "Clinic Buying")
+        self.assertFalse({"buying_price_list", "price_list_currency", "plc_conversion_rate"}
+                         & edited.keys())
+        posted = self.api.submit_lot_draft(
+            self.gateway, {"name": "PR-1", "version": edited["version"]}, "token")
+        self.assertEqual((posted["docstatus"], posted["can_submit"]), (1, False))
+        self.assertFalse({"buying_price_list", "price_list_currency", "plc_conversion_rate"}
+                         & posted.keys())
+        self.assertIn(("save", "PR-1"), self.events)
+        self.assertIn(("submit", "PR-1"), self.events)
+        self.assertNotIn("insert", [event[0] for event in self.events])
+        self.frappe.db.commit.assert_not_called()
+
+    def test_create_accepts_valid_actor_buying_default_without_returning_it(self):
+        self.set_buying_default("Clinic Buying")
+        insert_receipt = self.insert_receipt
+
+        def insert_with_default(doc):
+            insert_receipt(doc)
+            doc.data.update(buying_price_list="Clinic Buying", price_list_currency="THB",
+                            plc_conversion_rate=1)
+
+        with patch.object(self, "insert_receipt", side_effect=insert_with_default):
+            result = self.api.save_lot_draft(self.gateway, DRAFT, "token")
+        self.assertEqual((result["name"], result["docstatus"]), ("PR-1", 0))
+        self.assertFalse({"buying_price_list", "price_list_currency", "plc_conversion_rate"}
+                         & result.keys())
+        self.assertEqual(self.doc.data.buying_price_list, "Clinic Buying")
+        self.assertIn("insert", [event[0] for event in self.events])
+        self.assertNotIn("submit", [event[0] for event in self.events])
+        self.assertEqual(self.ledger, [])
+        self.frappe.db.commit.assert_not_called()
+
+    def test_empty_buying_list_reviews_without_price_list_fields(self):
+        review = self.api.lot_status(self.gateway, {"name": "PR-1"}, "token")
+        self.assertTrue(review["can_save"])
+        self.assertFalse({"buying_price_list", "price_list_currency", "plc_conversion_rate"}
+                         & review.keys())
+
+    def test_invalid_buying_list_is_rejected_in_lot_review_before_reads_or_writes(self):
+        for source, field, value in (
+            ("settings", "buying_default", "Other"),
+            ("settings", "actor_default", "Other"),
+            ("settings", "actor_default", None),
+            ("lists", "Clinic Buying", None),
+            ("list", "enabled", 0),
+            ("list", "buying", 0),
+            ("list", "currency", "USD"),
+            ("doc", "price_list_currency", "USD"),
+            ("doc", "plc_conversion_rate", 2),
+            ("doc", "plc_conversion_rate", None),
+        ):
+            with self.subTest(source=source, field=field, value=value):
+                self.price_lists.clear()
+                self.set_buying_default("Clinic Buying")
+                self.doc = self.make_receipt()
+                self.doc.data.update(buying_price_list="Clinic Buying", price_list_currency="THB",
+                                     plc_conversion_rate=1)
+                if source == "settings":
+                    setattr(self, field, value)
+                else:
+                    {"lists": self.price_lists, "list": self.price_lists["Clinic Buying"],
+                     "doc": self.doc.data}[source][field] = value
+                self.events.clear()
+                self.ledger = []
+                with self.assertRaises(Invalid):
+                    self.api.lot_status(self.gateway, {"name": "PR-1"}, "token")
+                self.assertFalse({"insert", "save", "submit", "allocate", "ledger_read"}
+                                 & {event[0] for event in self.events})
+                self.assertEqual(self.ledger, [])
+                self.frappe.db.commit.assert_not_called()
+
+    def test_invalid_buying_list_blocks_lot_edit_and_submit_before_any_write(self):
+        for action in ("edit", "submit"):
+            with self.subTest(action=action):
+                self.price_lists.clear()
+                self.set_buying_default("Clinic Buying")
+                self.doc = self.make_receipt()
+                self.bundle = self.make_bundle()
+                self.bundle_docs = {"SBB-1": self.bundle}
+                self.ledger = []
+                self.matching = ["PR-1"]
+                self.doc.data.update(buying_price_list="Clinic Buying", price_list_currency="THB",
+                                     plc_conversion_rate=1)
+                version = self.api.lot_status(self.gateway, {"name": "PR-1"}, "token")["version"]
+                self.price_lists["Clinic Buying"].enabled = 0
+                self.events.clear()
+                with self.assertRaises(Invalid):
+                    if action == "edit":
+                        self.api.save_lot_draft(
+                            self.gateway, {**EDIT, "version": version}, "token")
+                    else:
+                        self.api.submit_lot_draft(
+                            self.gateway, {"name": "PR-1", "version": version}, "token")
+                self.assertFalse({"insert", "save", "submit", "allocate", "ledger_read"}
+                                 & {event[0] for event in self.events})
+                self.assertEqual(self.ledger, [])
+                self.frappe.db.commit.assert_not_called()
 
     # --- create ---------------------------------------------------------
 
@@ -698,6 +840,61 @@ class LotReceiptTest(unittest.TestCase):
         self.assertNotIn("allocate", [event[0] for event in self.events])
         self.assertNotIn("save", [event[0] for event in self.events])
 
+    def test_buying_default_switch_invalidates_lot_version_with_same_rate(self):
+        for action in ("edit", "submit"):
+            with self.subTest(action=action):
+                self.doc = self.make_receipt()
+                self.bundle = self.make_bundle()
+                self.bundle_docs = {"SBB-1": self.bundle}
+                self.ledger = []
+                self.matching = ["PR-1"]
+                self.set_buying_default("Clinic Buying")
+                self.doc.data.update(buying_price_list="Clinic Buying", price_list_currency="THB",
+                                     plc_conversion_rate=1)
+                review = self.api.lot_status(self.gateway, {"name": "PR-1"}, "token")
+                self.set_buying_default("Other Buying")
+                self.doc.data.buying_price_list = "Other Buying"
+                self.events.clear()
+                if action == "edit":
+                    result = self.api.save_lot_draft(
+                        self.gateway, {**EDIT, "version": review["version"]}, "token")
+                else:
+                    result = self.api.submit_lot_draft(
+                        self.gateway, {"name": "PR-1", "version": review["version"]}, "token")
+                self.assertEqual(result, {"code": "STALE_VERSION"})
+                self.assertFalse({"allocate", "save", "submit", "insert"}
+                                 & {event[0] for event in self.events})
+                self.assertEqual(self.ledger, [])
+                self.frappe.db.commit.assert_not_called()
+
+    def test_buying_list_change_during_lot_edit_raises_for_rollback(self):
+        for before, after in ((None, "Clinic Buying"),
+                              ("Clinic Buying", None),
+                              ("Clinic Buying", "Other Buying")):
+            with self.subTest(before=before, after=after):
+                self.doc = self.make_receipt()
+                self.bundle = self.make_bundle()
+                self.bundle_docs = {"SBB-1": self.bundle}
+                self.ledger = []
+                self.matching = ["PR-1"]
+                self.events.clear()
+                self.set_header_buying_list(before)
+                version = self.api.lot_status(self.gateway, {"name": "PR-1"}, "token")["version"]
+
+                def save_then_change(doc):
+                    self.save_receipt(doc)
+                    self.set_header_buying_list(after)
+
+                with patch.object(native, "save_draft", side_effect=save_then_change):
+                    with self.assertRaises(Invalid):
+                        self.api.save_lot_draft(
+                            self.gateway, {**EDIT, "version": version}, "token")
+                self.assertIn(("save", "PR-1"), self.events)
+                self.assertNotIn("insert", [event[0] for event in self.events])
+                self.assertNotIn("submit", [event[0] for event in self.events])
+                self.assertEqual(self.ledger, [])
+                self.frappe.db.commit.assert_not_called()
+
     def test_lost_edit_response_recovers_same_name_and_never_replays_old_version(self):
         self.matching = ["PR-1"]
         request = {**EDIT, "version": self.version(),
@@ -897,6 +1094,33 @@ class LotReceiptTest(unittest.TestCase):
         self.assertEqual(self.api.submit_lot_draft(
             self.gateway, {"name": "PR-2", "version": original_version}, "token"), {"code": "STALE_VERSION"})
         self.assertNotIn("submit", [event[0] for event in self.events])
+
+    def test_buying_list_change_during_lot_submit_raises_for_rollback(self):
+        for before, after in ((None, "Clinic Buying"),
+                              ("Clinic Buying", None),
+                              ("Clinic Buying", "Other Buying")):
+            with self.subTest(before=before, after=after):
+                self.doc = self.make_receipt()
+                self.bundle = self.make_bundle()
+                self.bundle_docs = {"SBB-1": self.bundle}
+                self.ledger = []
+                self.matching = ["PR-1"]
+                self.events.clear()
+                self.set_header_buying_list(before)
+                review = self.api.lot_status(self.gateway, {"name": "PR-1"}, "token")
+                native_post = self.doc.submit.side_effect
+
+                def post_then_change():
+                    native_post()
+                    self.set_header_buying_list(after)
+
+                self.doc.submit.side_effect = post_then_change
+                with self.assertRaises(Invalid):
+                    self.api.submit_lot_draft(
+                        self.gateway, {"name": "PR-1", "version": review["version"]}, "token")
+                self.doc.submit.assert_called_once_with()
+                self.assertNotIn("insert", [event[0] for event in self.events])
+                self.frappe.db.commit.assert_not_called()
 
     def test_submit_rejects_changed_bundle_and_wrong_site_date(self):
         self.matching = ["PR-1"]

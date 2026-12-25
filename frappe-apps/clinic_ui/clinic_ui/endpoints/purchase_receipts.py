@@ -966,7 +966,8 @@ def _lot_ledger_matches(frappe, doc, line, *, posted):
             and rows[0].get("serial_and_batch_bundle") == line.get("serial_and_batch_bundle"))
 
 
-def _lot_review(gateway, doc, *, lock=False, key=None, source="exact-review", invalid=_invalid):
+def _lot_review_with_price_list(gateway, doc, *, lock=False, key=None, source="exact-review",
+                                invalid=_invalid):
     frappe = gateway.frappe
     _lot_visible(gateway, doc)
     items = doc.get("items")
@@ -974,7 +975,7 @@ def _lot_review(gateway, doc, *, lock=False, key=None, source="exact-review", in
         invalid(frappe)
     if (not all(_text(doc.get(field)) for field in DELIVERY_KEY)
             or not _currency(doc.get("currency")) or doc.get("conversion_rate") != 1
-            or any(doc.get(field) for field in HEADER_EXCLUDED)):
+            or any(doc.get(field) for field in HEADER_EXCLUDED if field != "buying_price_list")):
         invalid(frappe)
     line = items[0]
     if (line.get("parent") != doc.get("name") or line.get("parenttype") != RECEIPT
@@ -991,6 +992,7 @@ def _lot_review(gateway, doc, *, lock=False, key=None, source="exact-review", in
     _require_choice(gateway, "Company", doc.get("company"))
     _require_choice(gateway, "Supplier", doc.get("supplier"))
     _require_choice(gateway, "Warehouse", line.get("warehouse"), company=doc.get("company"))
+    price_list_facts = _buying_price_list_facts(frappe, doc, invalid=invalid)
     _lot_item(gateway, line.get("item_code"), line.get("stock_uom"), invalid=invalid)
     purchase_order, purchase_order_item = _lot_po(
         gateway, company=doc.get("company"), supplier=doc.get("supplier"),
@@ -1037,9 +1039,18 @@ def _lot_review(gateway, doc, *, lock=False, key=None, source="exact-review", in
         claims = ["clinic-ui-receipt-lot-review-v1", source, frappe.session.user,
                   str(doc.get("modified")), posting_date, line.get("name"),
                   bundle.get("name"), str(bundle.get("modified")), result]
+        if price_list_facts is not None:
+            claims.append(price_list_facts)
         result["version"] = hmac.new(key, json.dumps(
             claims, sort_keys=True, separators=(",", ":"), default=str,
         ).encode(), hashlib.sha256).hexdigest()
+    return result, price_list_facts
+
+
+def _lot_review(gateway, doc, *, lock=False, key=None, source="exact-review", invalid=_invalid):
+    result, _ = _lot_review_with_price_list(
+        gateway, doc, lock=lock, key=key, source=source, invalid=invalid,
+    )
     return result
 
 
@@ -1158,13 +1169,15 @@ def _lot_draft_doc(gateway, name, version, signing_key):
     _require_choice(gateway, "Supplier", key["supplier"])
     _lock_supplier(gateway, key["supplier"])
     doc = _named(gateway, name, lock=True)
-    reviewed = _lot_review(gateway, doc, lock=True, key=signing_key)
+    reviewed, price_list_facts = _lot_review_with_price_list(
+        gateway, doc, lock=True, key=signing_key,
+    )
     if reviewed["docstatus"] != 0:
         _invalid(frappe)
     if (not _lot_version_matches(reviewed["version"], version)
             or any(reviewed[field] != key[field] for field in DELIVERY_KEY)):
-        return None, None
-    return doc, reviewed
+        return None, None, None
+    return doc, reviewed, price_list_facts
 
 
 def save_lot_draft(gateway, payload, csrf_token):
@@ -1188,7 +1201,9 @@ def save_lot_draft(gateway, payload, csrf_token):
         gateway.strip_message_channels()
         return result
 
-    doc, reviewed = _lot_draft_doc(gateway, parsed["name"], parsed["version"], signing_key)
+    doc, reviewed, price_list_facts = _lot_draft_doc(
+        gateway, parsed["name"], parsed["version"], signing_key,
+    )
     if doc is None:
         return gateway.respond_write(409, {"code": "STALE_VERSION"})
     if not reviewed["can_save"]:
@@ -1229,10 +1244,13 @@ def save_lot_draft(gateway, payload, csrf_token):
     native.allocate_bundle(frappe, doc, line, parsed["lots"], parsed["warehouse"], bundle=bundle)
     native.save_draft(doc)
     doc = _named(gateway, parsed["name"], lock=True)
-    result = _lot_review(gateway, doc, lock=True, key=signing_key)
+    result, posted_price_list_facts = _lot_review_with_price_list(
+        gateway, doc, lock=True, key=signing_key,
+    )
     if (result["version"] == parsed["version"]
             or doc.get("items")[0].get("name") != old_line
-            or str(doc.get("posting_date")) != old_date):
+            or str(doc.get("posting_date")) != old_date
+            or posted_price_list_facts != price_list_facts):
         _invalid(frappe)
     _lot_readback(gateway, doc, result, parsed, bundle.get("name"), reviewed["currency"])
     gateway.strip_message_channels()
@@ -1280,7 +1298,9 @@ def submit_lot_draft(gateway, payload, csrf_token):
     doc = _named(gateway, payload["name"], lock=True)
     if doc.get("docstatus") == 1:
         return gateway.respond_write(409, {"code": "STALE_VERSION"})
-    reviewed = _lot_review(gateway, doc, lock=True, key=signing_key)
+    reviewed, price_list_facts = _lot_review_with_price_list(
+        gateway, doc, lock=True, key=signing_key,
+    )
     posting_date = str(doc.get("posting_date"))
     if (not _lot_version_matches(reviewed["version"], payload["version"])
             or posting_date != frappe.utils.nowdate()
@@ -1304,7 +1324,9 @@ def submit_lot_draft(gateway, payload, csrf_token):
         return gateway.respond_write(409, {"code": "OPERATION_CONFLICT"})
     native.post_receipt(doc)
     doc = _named(gateway, reviewed["name"], lock=True)
-    result = _lot_review(gateway, doc, lock=True, key=signing_key)
+    result, posted_price_list_facts = _lot_review_with_price_list(
+        gateway, doc, lock=True, key=signing_key,
+    )
     if (result["docstatus"] != 1 or str(doc.get("posting_date")) != posting_date
             or any(result[field] != reviewed[field] for field in
                    ("company", "supplier", "supplier_delivery_note", "currency",
@@ -1312,6 +1334,7 @@ def submit_lot_draft(gateway, payload, csrf_token):
                     "net_total", "grand_total", "purchase_order", "purchase_order_item"))
             or doc.get("items")[0].get("name") != old_line
             or doc.get("items")[0].get("serial_and_batch_bundle") != old_bundle
+            or posted_price_list_facts != price_list_facts
             or sorted(result["lots"], key=lambda lot: lot["batch_no"])
             != sorted(reviewed["lots"], key=lambda lot: lot["batch_no"])):
         _invalid(frappe)
