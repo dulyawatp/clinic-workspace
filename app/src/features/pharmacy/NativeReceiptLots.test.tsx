@@ -4,7 +4,7 @@ import userEvent from "@testing-library/user-event";
 import { I18nextProvider } from "react-i18next";
 import { describe, expect, it, vi } from "vitest";
 import { initI18n, type Locale } from "../../i18n";
-import { NativeReceiptLots, canSaveReceiptLots, type LotWorkingCopy } from "./NativeReceiptLots";
+import { NativeReceiptLots, canSaveReceiptLots, remainingReceiptLots, type LotWorkingCopy } from "./NativeReceiptLots";
 import { NativeLotRecordDetails } from "./NativeLotRecordDetails";
 
 const initial: LotWorkingCopy = { received: 2, rows: [
@@ -13,13 +13,16 @@ const initial: LotWorkingCopy = { received: 2, rows: [
 ] };
 const search = vi.fn(async () => ({ choices: [{ lot: "LOT-C", expiry: "2031-01-01" }], hasMore: false }));
 
-function Editor({ readOnly = false, factor = 5, locale = "en" }: {
-  readOnly?: boolean; factor?: number; locale?: Locale;
+function Editor({ readOnly = false, factor = 5, locale = "en", startingValue = initial }: {
+  readOnly?: boolean; factor?: number; locale?: Locale; startingValue?: LotWorkingCopy;
 }) {
-  const [value, setValue] = useState(initial);
+  const [value, setValue] = useState(startingValue);
   const [i18n] = useState(() => initI18n(locale));
-  return <I18nextProvider i18n={i18n}><NativeReceiptLots value={value} onChange={setValue} search={search}
-    stockUnit="boxes" receiveUnit="packs" factor={factor} readOnly={readOnly} /></I18nextProvider>;
+  return <I18nextProvider i18n={i18n}>
+    <NativeReceiptLots value={value} onChange={setValue} search={search}
+      stockUnit="boxes" receiveUnit="packs" factor={factor} readOnly={readOnly} />
+    {!readOnly && <button type="button" disabled={!canSaveReceiptLots(value, factor)}>Save</button>}
+  </I18nextProvider>;
 }
 
 describe("receipt lot assignments", () => {
@@ -38,6 +41,47 @@ describe("receipt lot assignments", () => {
     await user.click(await screen.findByRole("button", { name: /LOT-C.*2031-01-01/ }));
     expect(screen.getByText("10 of 10 boxes assigned")).toBeInTheDocument();
     expect(screen.queryByLabelText("Expiry date", { selector: "input" })).not.toBeInTheDocument();
+  });
+
+  it("adds the 51st lot with exactly 0.1 and enables saving", async () => {
+    const user = userEvent.setup();
+    const rows = Array.from({ length: 50 }, (_, i) => ({
+      key: i + 1, lot: `LOT-${i + 1}`, expiry: null, qty: i === 0 ? "64" : "0.1",
+    }));
+    render(<Editor factor={1} startingValue={{ received: 69, rows }} />);
+    const save = screen.getByRole("button", { name: "Save" });
+    const add = screen.getByRole("button", { name: "Add lot" });
+    expect(save).toBeDisabled();
+    expect(add).toBeEnabled();
+    await user.click(add);
+    await user.click(await screen.findByRole("button", { name: /LOT-C.*2031-01-01/ }));
+    const quantities = screen.getAllByRole("spinbutton");
+    expect(quantities).toHaveLength(51);
+    expect(quantities[50]).toHaveValue(0.1);
+    expect(screen.getByText("69 of 69 boxes assigned")).toBeInTheDocument();
+    expect(save).toBeEnabled();
+  });
+
+  it.each([
+    [69, true],
+    [69.01, false],
+  ])("validates 64 plus fifty 0.1 lots against received quantity %s", (received, complete) => {
+    const rows = Array.from({ length: 51 }, (_, i) => ({
+      key: i + 1, lot: `LOT-${i + 1}`, expiry: null, qty: i === 0 ? "64" : "0.1",
+    }));
+    const value = { received, rows };
+    expect(canSaveReceiptLots(value, 1)).toBe(complete);
+    if (complete) expect(remainingReceiptLots(value, 1)).toBe(0);
+    else expect(remainingReceiptLots(value, 1)).toBe(0.01);
+  });
+
+  it.each([
+    [0.1, 3, "0.2", 0.1],
+    [0.1, 3, "0.4", -0.1],
+    [3e-8, 1, "2e-8", 1e-8],
+  ])("computes the exact remainder for %s received × %s with %s assigned", (received, factor, qty, remainder) => {
+    expect(remainingReceiptLots({ received, rows: [{ key: 1, lot: "LOT-A", expiry: "2030-03-01", qty }] }, factor))
+      .toBe(remainder);
   });
 
   it("requires explicit reduction confirmation and expresses both units", async () => {

@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { decimalQuantitySum, quantityNumber } from "../../domain/receipt-quantity";
 import { type Delivery, type DraftInput, receiptReview, ReceiptRequestError, requestReceipt, sameDelivery, sameReceipt } from "./receipt-draft";
 
 const id = receiptReview.shape.name.refine((value) => Array.from(value).length <= 140);
@@ -6,14 +7,13 @@ const date = z.string().regex(/^\d{4}-\d{2}-\d{2}$/).nullable();
 const lotAllocation = z.object({ batch_no: id, qty: receiptReview.shape.qty });
 const lotWithExpiry = lotAllocation.extend({ expiry_date: date });
 function totalMatches(qty: number, lots: Array<{ batch_no: string; qty: number }>) {
-  const sum = lots.reduce((total, row) => total + row.qty, 0);
+  const sum = quantityNumber(decimalQuantitySum(lots, (row) => row.qty));
   return Number.isFinite(sum) && Math.abs(sum - qty) <= Number.EPSILON * 16 * Math.max(qty, sum) &&
     new Set(lots.map(({ batch_no }) => batch_no)).size === lots.length;
 }
-export const MAX_RECEIPT_LOTS = 50;
 const receiptLots = receiptReview.extend({
   posting_date: z.iso.date(),
-  purchase_order: id.nullable(), purchase_order_item: id.nullable(), lots: z.array(lotWithExpiry).min(1).max(MAX_RECEIPT_LOTS),
+  purchase_order: id.nullable(), purchase_order_item: id.nullable(), lots: z.array(lotWithExpiry).min(1),
   can_save: z.boolean(),
 }).refine((receipt) => totalMatches(receipt.qty, receipt.lots) &&
   (!!receipt.purchase_order === !!receipt.purchase_order_item) &&
@@ -55,7 +55,7 @@ export function sameReceiptRecord(a: ReceiptRecord, b: ReceiptRecord) {
 }
 
 export async function saveReceiptLotDraft(input: LotDraftInput, currency: string, current?: LotReceipt) {
-  if (!totalMatches(input.qty, input.lots) || !input.lots.length || input.lots.length > MAX_RECEIPT_LOTS || (current && (!standaloneLotReceipt(current) ||
+  if (!totalMatches(input.qty, input.lots) || !input.lots.length || (current && (!standaloneLotReceipt(current) ||
       !current.can_save || current.docstatus !== 0))) throw new ReceiptRequestError("rejected");
   const result = await requestReceipt("save_lot_draft",
     { ...input, ...(current && { name: current.name, version: current.version }) }, receiptLots);

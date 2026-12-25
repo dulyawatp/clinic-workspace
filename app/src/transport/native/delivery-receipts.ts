@@ -2,7 +2,6 @@ import { z } from "zod";
 import { ReceiptRequestError, requestReceipt } from "./receipt-draft";
 
 const MAX_ROWS = 50;
-const MAX_LOTS = 50;
 const text = z.string().min(1).max(140).refine((value) => value.trim() === value && !/[\p{C}]/u.test(value));
 const positive = z.number().finite().positive();
 const nonnegative = z.number().finite().nonnegative();
@@ -12,7 +11,7 @@ const reviewedLot = lot.extend({ expiry_date: z.iso.date().nullable() }).strict(
 const deliveryRow = z.object({
   line_id: text, item_code: text, stock_uom: text, qty: positive, rate: positive,
   allocation_state: z.enum(["not_required", "unallocated", "allocated"]),
-  lots: z.array(reviewedLot).max(MAX_LOTS),
+  lots: z.array(reviewedLot),
 }).strict().refine((row) => {
   const batches = row.lots.map(({ batch_no }) => batch_no);
   return (row.allocation_state === "allocated") === (row.lots.length > 0) && new Set(batches).size === batches.length;
@@ -59,11 +58,11 @@ export const deliverySubmitReview = submitEligibleReview;
 
 export const deliveryDraftInput = z.object({
   company: text, supplier: text, supplier_delivery_note: text, warehouse: text,
-  items: z.array(z.object({ item_code: text, qty: positive, rate: positive, lots: z.array(lot).max(MAX_LOTS) }).strict())
+  items: z.array(z.object({ item_code: text, qty: positive, rate: positive, lots: z.array(lot) }).strict())
     .min(1).max(MAX_ROWS),
 }).strict();
 const editInputSchema = z.object({
-  items: z.array(z.object({ line_id: text, item_code: text, qty: positive, rate: positive, lots: z.array(lot).max(MAX_LOTS) }).strict())
+  items: z.array(z.object({ line_id: text, item_code: text, qty: positive, rate: positive, lots: z.array(lot) }).strict())
     .min(1).max(MAX_ROWS),
 }).strict();
 

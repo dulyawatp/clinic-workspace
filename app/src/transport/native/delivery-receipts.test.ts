@@ -1,7 +1,10 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { frappeRequest } from "./frappe";
 import { ReceiptRequestError } from "./receipt-draft";
-import { createDeliveryDraft, deliveryDraftInput, readDeliveryStatus, type DeliveryDraftInput } from "./delivery-receipts";
+import {
+  createDeliveryDraft, deliveryDraftInput, readDeliveryStatus, saveDeliveryDraft, submitDeliveryDraft,
+  type DeliveryDraftInput,
+} from "./delivery-receipts";
 
 vi.mock("./session", () => ({ nativeCsrfToken: () => "csrf" }));
 vi.mock("./frappe", async (importOriginal) => ({
@@ -191,6 +194,70 @@ const posted = (source: Record<string, any> = actionableReview()) => {
   const { submit_version: _submitVersion, ...data } = source;
   return { ...data, docstatus: 1 as const, can_save: false as const, can_submit: false as const };
 };
+
+describe("delivery with 64 plus fifty 0.1 lots on one item", () => {
+  const [plainItem, trackedItem] = input.items;
+  if (!plainItem || !trackedItem) throw new Error("Expected plain and tracked delivery item fixtures");
+  const lots = Array.from({ length: 51 }, (_, i) => ({ batch_no: `LOT-${i + 1}`, qty: i === 0 ? 64 : 0.1 }));
+  const item = { ...trackedItem, qty: 69, lots };
+  const delivery = { ...input, items: [item] };
+  const expectedItem = { currency: "THB", stockUoms: ["Nos"], tracked: [true] };
+  const editItem = { ...item, line_id: "row-2" };
+  const reviewedLots = [...lots].reverse().map((lot) => ({ ...lot, expiry_date: null }));
+  const [firstReviewedLot, secondReviewedLot] = reviewedLots;
+  if (!firstReviewedLot || !secondReviewedLot) throw new Error("Expected two reviewed lot fixtures");
+  const row = { ...editItem, stock_uom: "Nos", allocation_state: "allocated" as const, lots: reviewedLots };
+  const created = {
+    ...review(), items: [row], net_total: 690, grand_total: 690,
+    docstatus: 0 as const, can_save: false as const, can_submit: false as const,
+  };
+  const editable = { ...created, can_save: true as const };
+  const actionable = { ...editable, can_submit: true as const, submit_version: "b".repeat(64) };
+
+  it("creates a delivery and sends all 51 allocations", async () => {
+    mocked.mockResolvedValue(reply(200, { message: created }));
+    await expect(createDeliveryDraft(delivery, expectedItem)).resolves.toEqual(created);
+    expect(JSON.parse(String(mocked.mock.calls[0]?.[1]?.body)).items).toEqual([{ ...item, line_id: null }]);
+  });
+
+  it("saves an authorized edit without truncating allocations", async () => {
+    const unallocated = { ...editable, items: [{ ...row, allocation_state: "unallocated" as const, lots: [] }] };
+    mocked.mockResolvedValue(reply(200, { message: actionable }));
+    await expect(saveDeliveryDraft(unallocated, { items: [editItem] }, expectedItem)).resolves.toEqual(actionable);
+    expect(JSON.parse(String(mocked.mock.calls[0]?.[1]?.body)).items).toEqual([editItem]);
+  });
+
+  it("reads and submits an exact 51-lot snapshot", async () => {
+    const submitted = posted(actionable);
+    mocked.mockResolvedValueOnce(reply(200, { message: actionable }))
+      .mockResolvedValueOnce(reply(200, { message: submitted }));
+    await expect(readDeliveryStatus({ name: created.name })).resolves.toEqual(actionable);
+    await expect(submitDeliveryDraft(actionable)).resolves.toEqual(submitted);
+    expect(JSON.parse(String(mocked.mock.calls[1]?.[1]?.body))).toEqual({
+      name: created.name, version: actionable.submit_version,
+    });
+  });
+
+  it.each([
+    ["duplicate batch", { lots: [...reviewedLots.slice(1), secondReviewedLot] }],
+    ["changed allocation state", { allocation_state: "unallocated" }],
+    ["changed lot split", { lots: [...reviewedLots.slice(2),
+      { ...firstReviewedLot, qty: 0.05 }, { ...secondReviewedLot, qty: 0.15 }] }],
+    ["changed item identity", { item_code: "OTHER" }],
+  ])("rejects a create response with %s", async (_label, overrides) => {
+    mocked.mockResolvedValue(reply(200, { message: { ...created, items: [{ ...row, ...overrides }] } }));
+    await expect(createDeliveryDraft(delivery, expectedItem)).rejects.toMatchObject({ kind: "unavailable" });
+    expect(mocked).toHaveBeenCalledTimes(1);
+  });
+
+  it("still rejects more than 50 delivery items before sending", async () => {
+    const items = Array.from({ length: 51 }, (_, i) => ({ ...plainItem, item_code: `ITEM-${i + 1}` }));
+    await expect(createDeliveryDraft({ ...delivery, items }, {
+      ...expectedItem, stockUoms: items.map(() => "Nos"), tracked: items.map(() => false),
+    })).rejects.toMatchObject({ kind: "rejected" });
+    expect(mocked).not.toHaveBeenCalled();
+  });
+});
 
 describe("edit and submit delivery drafts", () => {
   it("edits only an authorized frozen draft and preserves row identity", async () => {

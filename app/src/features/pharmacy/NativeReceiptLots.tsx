@@ -1,8 +1,8 @@
 import { type ReactNode, useEffect, useId, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Button } from "../../design/components";
+import { decimalQuantityRemaining, decimalQuantitySum, quantityNumber } from "../../domain/receipt-quantity";
 import type { ReceiptBatchCreationPolicy } from "../../transport/native/receipt-batch-master";
-import { MAX_RECEIPT_LOTS } from "../../transport/native/receipt-lots";
 import "./receipt-lots.css";
 
 export type ReceiptLotChoice = { lot: string; expiry: string | null };
@@ -30,18 +30,22 @@ function equal(a: number, b: number) {
   return Number.isFinite(a) && Number.isFinite(b) && Math.abs(a - b) <= Number.EPSILON * 16 * Math.max(Math.abs(a), Math.abs(b));
 }
 function assigned(rows: LotAllocation[]) {
-  return rows.reduce((sum, row) => sum + (positive(Number(row.qty)) ? Number(row.qty) : 0), 0);
+  return decimalQuantitySum(rows, (row) => {
+    const qty = Number(row.qty);
+    return positive(qty) ? qty : 0;
+  });
+}
+function remainingFromAssigned(total: ReturnType<typeof assigned>, received: number, factor: number) {
+  return equal(quantityNumber(total), received * factor) ? 0 : decimalQuantityRemaining(total, received, factor);
 }
 export function remainingReceiptLots({ received, rows }: LotWorkingCopy, factor: number) {
-  const total = assigned(rows);
-  const required = received * factor;
-  return equal(total, required) ? 0 : required - total;
+  return remainingFromAssigned(assigned(rows), received, factor);
 }
 export function canSaveReceiptLots(value: LotWorkingCopy, factor: number) {
-  return positive(factor) && positive(value.received) && value.rows.length > 0 && value.rows.length <= MAX_RECEIPT_LOTS &&
+  return positive(factor) && positive(value.received) && value.rows.length > 0 &&
     new Set(value.rows.map((row) => row.lot.trim())).size === value.rows.length &&
     value.rows.every((row) => row.lot.trim() && positive(Number(row.qty))) &&
-    equal(assigned(value.rows), value.received * factor);
+    equal(quantityNumber(assigned(value.rows)), value.received * factor);
 }
 
 export function ReceiptLotProgress({ value, factor, stockUnit, receiveUnit, readOnly, unsaved, action }: {
@@ -53,9 +57,10 @@ export function ReceiptLotProgress({ value, factor, stockUnit, receiveUnit, read
   if (!positive(factor)) return <div className="receipt-lots__progress">
     <p className="pc-note">{copy("conversionUnknown")}</p>{action}
   </div>;
-  const total = assigned(value.rows);
+  const allocation = assigned(value.rows);
+  const total = quantityNumber(allocation);
   const required = value.received * factor;
-  const remaining = remainingReceiptLots(value, factor);
+  const remaining = remainingFromAssigned(allocation, value.received, factor);
   const format = new Intl.NumberFormat(i18n.language, { maximumSignificantDigits: 14 });
   const unit = stockUnit;
   const summary = <div className="receipt-lots__summary" role="status">
@@ -111,12 +116,11 @@ export function NativeReceiptLots({ value, onChange, stockUnit, receiveUnit, fac
   const canChange = !readOnly && positive(factor) && !disabled;
   const editable = canChange && !masterView;
   const canChoose = !readOnly && editMode !== "quantitiesOnly";
-  const limit = value.rows.length >= MAX_RECEIPT_LOTS;
-  const total = assigned(value.rows);
-  const remaining = remainingReceiptLots(value, factor);
+  const allocation = assigned(value.rows);
+  const total = quantityNumber(allocation);
+  const remaining = remainingFromAssigned(allocation, value.received, factor);
   const format = new Intl.NumberFormat(i18n.language, { maximumSignificantDigits: 14 });
   const qty = (n: number) => format.format(n);
-  const shown = (n: number) => String(Number(n.toPrecision(16)));
   const units = { unit: stockUnit };
   const expiryText = (expiry: string | null) => expiry ? copy("expiryValue", { expiry }) : copy("expiryUnavailable");
   const canReduce = editMode === undefined && remaining > 0 && positive(total) &&
@@ -153,7 +157,7 @@ export function NativeReceiptLots({ value, onChange, stockUnit, receiveUnit, fac
     if (value.rows.some((row) => row.key !== replacing && row.lot === choice.lot)) return false;
     const previous = value.rows.find((row) => row.key === replacing);
     const key = previous?.key ?? nextKey();
-    const quantity = previous?.qty ?? (remaining > 0 ? shown(remaining) : "");
+    const quantity = previous?.qty ?? (remaining > 0 ? String(remaining) : "");
     const row: LotAllocation = { ...choice, key, qty: quantity };
     pendingFocus.current = `${id}-${key}-qty`;
     if (previous) replace(key, row);
@@ -177,7 +181,7 @@ export function NativeReceiptLots({ value, onChange, stockUnit, receiveUnit, fac
     }
   }
   const completeMiss = results && !results.hasMore && !results.mayHaveMore && !results.choices.length;
-  const addLot = canChoose && <span ref={add}><Button disabled={!editable || limit} onClick={() => open()}>
+  const addLot = canChoose && <span ref={add}><Button disabled={!editable} onClick={() => open()}>
     {copy(inlineActions && value.rows.length ? "addAnother" : "add")}
   </Button></span>;
   const recount = !readOnly && canReduce && (reduce ?
@@ -194,7 +198,6 @@ export function NativeReceiptLots({ value, onChange, stockUnit, receiveUnit, fac
       <h3 id={`${id}-title`}>{copy("title")}</h3>
       {!inlineActions && addLot}
     </div>
-    {canChoose && limit && <p className="pc-note">{copy("allocationLimit", { count: String(MAX_RECEIPT_LOTS) })}</p>}
     <ReceiptLotProgress {...{ value, factor, stockUnit, receiveUnit, readOnly, unsaved }} action={inlineActions && addLot} />
     {value.rows.length > 0 && <ul className="receipt-lots__rows" aria-label={copy("title")}>
       {value.rows.map((row, index) => {

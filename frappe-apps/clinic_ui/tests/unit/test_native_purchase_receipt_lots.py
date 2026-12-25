@@ -664,6 +664,42 @@ class LotReceiptTest(unittest.TestCase):
                          [("LOT-A", None), ("LOT-B", None)])
         self.assertIn("insert", [event[0] for event in self.events])
 
+    def test_51_lots_round_trip_create_reopen_edit_and_submit(self):
+        lots = [{"batch_no": f"LOT-{idx}", "qty": 2} for idx in range(51)]
+        self.batch_rows.extend(Row(name=lot["batch_no"], item="SKU", disabled=0) for lot in lots)
+        draft = {**DRAFT, "qty": 102, "lots": lots}
+
+        def allocation(result):
+            return [{key: lot[key] for key in ("batch_no", "qty")} for lot in result["lots"]]
+
+        created = self.api.save_lot_draft(self.gateway, draft, "token")
+        self.assertEqual(allocation(created), lots)
+        self.bundle = self.bundle_docs[self.doc.get("items")[0]["serial_and_batch_bundle"]]
+        self.matching = ["PR-1"]
+        reopened = self.api.lot_status(self.gateway, {"name": "PR-1"}, "token")
+        self.assertEqual(reopened, created)
+
+        duplicate = [*lots[:-1], dict(lots[-2])]
+        with self.assertRaises(Invalid):
+            self.api.save_lot_draft(
+                self.gateway, {**draft, "name": "PR-1", "version": reopened["version"], "lots": duplicate}, "token")
+
+        edited_lots = [*lots[:-2], {**lots[-2], "qty": 1}, {**lots[-1], "qty": 3}]
+        edited = self.api.save_lot_draft(
+            self.gateway, {**draft, "name": "PR-1", "version": reopened["version"], "lots": edited_lots}, "token")
+        self.assertEqual(allocation(edited), edited_lots)
+        request = {"name": "PR-1", "version": edited["version"]}
+        entries = self.bundle.get("entries")
+        old_quantities = [entry["qty"] for entry in entries[-2:]]
+        entries[-2]["qty"], entries[-1]["qty"] = old_quantities[::-1]
+        self.assertEqual(self.api.submit_lot_draft(self.gateway, request, "token"), {"code": "STALE_VERSION"})
+        self.assertNotIn("submit", [event[0] for event in self.events])
+        entries[-2]["qty"], entries[-1]["qty"] = old_quantities
+
+        submitted = self.api.submit_lot_draft(self.gateway, request, "token")
+        self.assertEqual((submitted["docstatus"], submitted["can_submit"]), (1, False))
+        self.assertEqual(allocation(submitted), edited_lots)
+
     def test_create_rejects_partial_and_over_allocated_sums(self):
         for lots in ([{"batch_no": "LOT-A", "qty": 6}, {"batch_no": "LOT-B", "qty": 2}],
                      [{"batch_no": "LOT-A", "qty": 6}, {"batch_no": "LOT-B", "qty": 6}]):

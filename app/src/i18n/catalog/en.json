@@ -4165,7 +4165,6 @@
   "receiptLots.checkExact": "Check lot record",
   "receiptLots.useFound": "Use existing lot",
   "receiptLots.stale": "This receipt changed. Reload the saved receipt before making another change.",
-  "receiptLots.allocationLimit": "This receipt supports up to {{count}} lot assignments per item.",
   "receiptLots.discovered": "Found receipt {{name}} for this delivery. Open it to review what was saved.",
   "receiptLots.openDiscovered": "Open receipt",
   "receiptLots.postedUnconfirmed": "This receipt is posted, but the earlier posting attempt hasn’t been verified against what you reviewed.",

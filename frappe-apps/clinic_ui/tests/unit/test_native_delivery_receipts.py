@@ -152,12 +152,12 @@ class DeliveryPayloadTests(unittest.TestCase):
         parsed = _delivery_payload(Frappe, _payload(_row(qty=0.3, lots=lots)), edit=False)
         self.assertEqual(parsed["items"][0]["lots"], lots)
 
-    def test_lot_limit_and_batch_uniqueness_apply_per_row(self):
-        lots = [{"batch_no": f"LOT-{idx}", "qty": 1} for idx in range(50)]
-        row = _row(qty=50, lots=lots)
+    def test_51_lots_and_batch_uniqueness_apply_per_row(self):
+        lots = [{"batch_no": f"LOT-{idx}", "qty": 1} for idx in range(51)]
+        row = _row(qty=51, lots=lots)
         parsed = _delivery_payload(Frappe, _payload(row, row), edit=False)
         self.assertEqual(parsed["items"], [row, row])
-        self.assert_invalid(_payload(_row(qty=51, lots=[*lots, {"batch_no": "LOT-50", "qty": 1}])))
+        self.assert_invalid(_payload(_row(qty=51, lots=[*lots[:-1], lots[0]])))
 
     def test_parser_rejects_a_split_that_only_matches_after_decimal_rounding(self):
         lots = [{"batch_no": "LOT-1", "qty": 1}, {"batch_no": "LOT-2", "qty": 1e-29}]
@@ -626,6 +626,15 @@ class DeliveryCreateTests(DeliveryWriterFixture, unittest.TestCase):
         self.assertEqual([lot["qty"] for lot in result["items"][1]["lots"]], [6, 4])
         self.assertIn(("bundle", "SBB-NEW", True), f.events)
 
+    def test_create_delivery_with_51_lots_reopens_exact_bundle(self):
+        f = self.fixture
+        lots = [{"batch_no": f"LOT-{idx}", "qty": 1} for idx in range(51)]
+        f.batch_rows.extend(legacy.Row(name=lot["batch_no"], item="SKU", disabled=0) for lot in lots)
+        result = self.save(_payload(_row(qty=51, lots=lots)))
+        self.assertEqual(self.status(), result)
+        self.assertEqual([(lot["batch_no"], lot["qty"]) for lot in result["items"][0]["lots"]],
+                         [(lot["batch_no"], lot["qty"]) for lot in lots])
+
     def test_duplicate_recovery_and_supplied_id_never_insert(self):
         f = self.fixture
         f.matching = ["PR-1"]
@@ -1018,6 +1027,26 @@ class DeliveryEditTests(DeliveryWriterFixture, unittest.TestCase):
                          [[[7, 2.5]], [[7, 2.5], [3, 2.5]]])
         self.assertEqual([entry["posting_datetime"] for entry in entries],
                          [datetime(2026, 11, 30, 10, 20, 30)] * 2)
+
+    def test_queue_accepts_cumulative_json_over_6400_with_strict_matching(self):
+        frappe = self.fixture.frappe
+        expected = [(idx, 0.7000000000000001) for idx in range(1, 301)]
+        raw = json.dumps(expected)
+        self.assertGreater(len(raw), 6400)
+        self.assertTrue(delivery_receipts._queue_matches(frappe, raw, expected))
+        self.assertFalse(delivery_receipts._queue_matches(frappe, raw, expected[:-1]))
+        for mismatch in (
+            [*expected[:-2], expected[-1], expected[-2]],
+            [*expected[:-1], (300.0000001, 0.7)],
+            [*expected[:-1], (300, 0.700002)],
+        ):
+            with self.subTest(tail=mismatch[-2:]):
+                self.assertFalse(delivery_receipts._queue_matches(frappe, json.dumps(mismatch), expected))
+
+    def test_queue_rejects_oversized_malformed_json_before_decoding(self):
+        with patch.object(delivery_receipts.json, "loads") as loads:
+            self.assertFalse(delivery_receipts._queue_matches(self.fixture.frappe, "[" * 129, [(1, 2.5)]))
+            loads.assert_not_called()
 
     def test_incorrect_queue_on_readback_fails_even_when_numeric_values_match(self):
         self.attach_queue_bundle()

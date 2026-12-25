@@ -64,7 +64,7 @@ def _identifier(value):
 
 
 def _delivery_lots(frappe, lots, qty):
-    if type(lots) is not list or len(lots) > receipts.LOT_MAX_ENTRIES:
+    if type(lots) is not list:
         _invalid(frappe)
     entries, seen = [], set()
     for lot in lots:
@@ -639,7 +639,7 @@ def _queue_matches(frappe, raw, expected):
     if expected is None:
         # Even "[]" is a populated field to the stock ledger's last-entry lookup.
         return raw is None or raw == ""
-    if type(raw) is not str or len(raw) > receipts.LOT_MAX_ENTRIES * 128:
+    if type(raw) is not str or len(raw) > len(expected) * 128:
         return False
     try:
         queue = json.loads(raw)

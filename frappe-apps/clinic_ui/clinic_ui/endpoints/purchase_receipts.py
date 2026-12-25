@@ -47,7 +47,6 @@ LINE_EXCLUDED = (
     "sales_incoming_rate", "bom", "rm_supp_cost",
 )
 LOT_MAX = 200
-LOT_MAX_ENTRIES = 50
 _UNSELECTABLE = object()
 LOT_PAYLOAD = {*DELIVERY_KEY, "item_code", "stock_uom", "warehouse", "qty", "rate", "lots"}
 LOT_PO_FIELDS = {"purchase_order", "purchase_order_item"}
@@ -712,7 +711,7 @@ def _lot_expiry(gateway, item_code, batch_no, *, selected=False):
 
 
 def _lot_entries(frappe, value, qty):
-    if type(value) is not list or not 1 <= len(value) <= LOT_MAX_ENTRIES:
+    if type(value) is not list or not value:
         _invalid(frappe)
     entries, seen = [], set()
     for row in value:
@@ -900,7 +899,7 @@ def _lot_bundle(gateway, doc, line, *, lock=False):
 def _lot_allocations(gateway, line, bundle):
     frappe = gateway.frappe
     entries = bundle.get("entries") or ()
-    if not 1 <= len(entries) <= LOT_MAX_ENTRIES:
+    if not entries:
         _invalid(frappe)
     lots, seen = [], set()
     _require_lot_fields(gateway, frappe.get_meta(ENTRY), bundle.get_permlevel_access("read"),
