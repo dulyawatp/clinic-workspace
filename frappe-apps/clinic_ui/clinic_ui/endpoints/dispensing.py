@@ -18,7 +18,6 @@ _ORDER_DETAIL_FIELDS = _ORDER_FIELDS + ("patient", "patient_name", "dosage", "do
 _ORDERS_PAGE_SIZE = 20
 _PREPARATION_IDS = ("request", "version", "company", "item_code", "stock_uom")
 _PREPARATION_FIELDS = set(_PREPARATION_IDS) | {"quantity", "state", "balances"}
-_PREPARATION_BALANCE_LIMIT = 20
 _LOT_QUANTITIES = ("available_qty", "outstanding_qty", "pickable_qty")
 _SELECTED_LOT_FIELDS = {"batch_no", "expiry_date"}
 _LOT_FIELDS = set(_LOT_QUANTITIES) | _SELECTED_LOT_FIELDS
@@ -451,7 +450,7 @@ def _preparation_projection(review, requested):
         any(projected[key] != value for key, value in requested.items())
         or type(quantity) is not int or quantity < 1
         or type(state) is not str or state not in ("unpicked", "draft", "submitted", "manual_review")
-        or not isinstance(balances, list) or len(balances) > _PREPARATION_BALANCE_LIMIT
+        or not isinstance(balances, list)
         or (state != "unpicked" and balances)
     ):
         raise ValueError()

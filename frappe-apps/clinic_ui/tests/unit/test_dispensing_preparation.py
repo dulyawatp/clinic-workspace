@@ -150,12 +150,12 @@ def preparation(orders):
                     and (dt, name) not in state.native_denied
                 ]
             else:
-                assert doctype == "Bin" and limit_page_length == 21
+                assert doctype == "Bin" and limit_page_length == 0
                 assert filters == {"item_code": "ITEM-A", "company": "A", "actual_qty": [">", 0]}
                 # Default fixture rows are native list candidates. Some tests change the
                 # loaded docs to show why the list's filters are not readback evidence.
                 names = sorted(state.bin_names)
-            return [{"name": name} for name in names[:limit_page_length]]
+            return [{"name": name} for name in names[:limit_page_length or None]]
 
         def get_values(doctype, filters, fields, *, as_dict, cache, order_by, limit):
             assert as_dict and not cache
@@ -688,13 +688,21 @@ def test_invalid_listed_bin_cannot_supply_stock_evidence(preparation, field, val
     assert result["balances"] == []
 
 
-def test_bin_overflow_abandons_all_balances_without_reading_documents(preparation):
-    for i in range(21):
-        preparation.bin_row(f"BIN-{i}", f"W-{i}", 5)
+def test_large_balance_list_checks_every_bin_and_warehouse(preparation):
+    for i in range(25):
+        preparation.warehouse(f"W-{i:02}")
+        preparation.bin_row(f"BIN-{i:02}", f"W-{i:02}", i + 1)
+    preparation.native_denied.update({("Bin", "BIN-21"), ("Warehouse", "W-22")})
     result = review(preparation)
-    assert result["state"] == "manual_review"
-    assert result["balances"] == []
-    assert not any(doctype == "Bin" for doctype, _ in preparation.loaded_names)
+    assert result["state"] == "unpicked"
+    assert result["balances"] == [
+        {"warehouse": f"W-{i:02}", "actual_qty": i + 1}
+        for i in range(25) if i not in (21, 22)
+    ]
+    preparation.bin_row("BIN-25", "W-00", 2)
+    duplicate = review(preparation)
+    assert duplicate["state"] == "manual_review"
+    assert duplicate["balances"] == []
 
 
 def test_duplicate_bins_cannot_supply_balance_for_same_warehouse(preparation):

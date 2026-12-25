@@ -22,7 +22,6 @@ _LOCATION_FIELDS = (
     "uom", "stock_uom", "warehouse", "delivered_qty", *_OTHER_REFERENCES,
 )
 _WAREHOUSE_FIELDS = ("company", "is_group", "disabled")
-_MAX_BALANCES = 20
 _PICK_PAGE_SIZE = 20
 
 
@@ -252,9 +251,7 @@ def _stock_balances(gateway, order, actor):
     _require_fields(gateway, "Bin", ("item_code", "company", "warehouse", "stock_uom", "actual_qty"))
     names = _list_names(frappe, "Bin", {
         "item_code": order["item_code"], "company": order["company"], "actual_qty": [">", 0],
-    }, _MAX_BALANCES + 1)
-    if len(names) > _MAX_BALANCES:
-        raise ValueError()
+    }, 0)
     balances = {}
     for name in names:
         bin_doc = _read_doc(frappe, "Bin", name, actor)

@@ -441,6 +441,13 @@ it.each([
   );
 });
 
+it("keeps all authorized warehouse balances beyond the order page size", async () => {
+  const balances = Array.from({ length: 25 }, (_, i) => ({ ...balance, warehouse: `WH-${i}` }));
+  const message = { ...preparation, balances };
+  vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ message }));
+  await expect(reviewPreparation(detail, signal())).resolves.toEqual({ state: "ready", preparation: message });
+});
+
 it("rejects mixed tracked and untracked warehouse balances", async () => {
   const message = { ...preparation, balances: [balance, { ...balance, warehouse: "WH-B", lots: null }] };
   vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ message }));
@@ -454,7 +461,6 @@ it.each([
   ["missing balances", { balances: undefined }],
   ["extra balance field", { balances: [{ ...balance, reserved_qty: 2 }] }],
   ["duplicate warehouse", { balances: [balance, { ...balance, actual_qty: 4 }] }],
-  ["too many warehouses", { balances: Array.from({ length: 21 }, (_, i) => ({ ...balance, warehouse: `WH-${i}` })) }],
   ["blank warehouse", { balances: [{ ...balance, warehouse: " " }] }],
   ["string balance", { balances: [{ ...balance, actual_qty: "3.5" }] }],
   ["zero balance", { balances: [{ ...balance, actual_qty: 0 }] }],

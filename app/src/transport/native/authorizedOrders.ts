@@ -73,7 +73,7 @@ const preparationResponse = z.object({
     ...stockIdentity,
     state: z.enum(["unpicked", "draft", "submitted", "manual_review"]),
     ...optionalLot,
-    balances: z.array(preparationBalance).max(20).refine((rows) =>
+    balances: z.array(preparationBalance).refine((rows) =>
       new Set(rows.map(({ warehouse }) => warehouse)).size === rows.length &&
       rows.every(({ lots }) => (lots !== undefined) === (rows[0]?.lots !== undefined))),
   }).refine(({ state, balances, batch_no, expiry_date }) =>

@@ -211,7 +211,7 @@ def test_group_discriminator_is_scoped_to_encounter_and_session(rpc):
 
 @pytest.mark.parametrize(("state", "balances"), [
     ("unpicked", [{"warehouse": "WH-A", "actual_qty": 1.5}, {"warehouse": "WH-B", "actual_qty": 2}]),
-    ("unpicked", [{"warehouse": f"WH-{i}", "actual_qty": 1} for i in range(20)]),
+    ("unpicked", [{"warehouse": f"WH-{i}", "actual_qty": 1} for i in range(25)]),
     ("unpicked", []), ("draft", []), ("submitted", []), ("manual_review", []),
     ("unpicked", [
         {"warehouse": "WH-A", "actual_qty": 1.5, "lots": None},
@@ -326,7 +326,6 @@ def test_preparation_rejects_mixed_tracked_and_untracked_balances(rpc):
     {**PREPARATION, "stock_uom": " Pack"}, {**PREPARATION, "state": "available"},
     {**PREPARATION, "state": "draft"}, {**PREPARATION, "state": "submitted"},
     {**PREPARATION, "state": "manual_review"}, {**PREPARATION, "balances": {}},
-    {**PREPARATION, "balances": [{"warehouse": f"WH-{i}", "actual_qty": 1} for i in range(21)]},
     {**PREPARATION, "balances": PREPARATION["balances"] * 2},
     {**PREPARATION, "balances": [{"warehouse": "WH-A", "actual_qty": 1, "note": PRIVATE}]},
     {**PREPARATION, "balances": [{"warehouse": "", "actual_qty": 1}]},
