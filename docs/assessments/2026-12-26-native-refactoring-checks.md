@@ -101,3 +101,37 @@ is distinct from cloning a Print Format with its settings and draft.
   screen refresh alone cannot prove correct cancellation. Before exposing
   this action verify native write authority and all applicable linked
   effects and rollback, including stock and accounting, on synthetic cases.
+
+## Staff: Contact identity after worker startup
+
+For one synthetic Pharmacy account on the existing UAT, a read-only
+transaction found one matching Contact Email row, one Contact by user,
+and one Contact by primary email, all referring to the same Contact.
+This is a point-in-time observation, not a profile edit test.
+
+Frappe 16.54.0 `core/doctype/user/user.py:329–343` queues `create_contact`
+after commit. `contacts/doctype/contact/contact.py:480–486` returns the
+first existing parent for an email, not proof that the match is unique.
+`user.py:1484–1548` can create or update a Contact and retry a timestamp
+conflict. A successful User save cannot certify the later Contact state.
+The Clinic gateway's `_staff_profile_edit_deployment_ready` and
+`_staff_profile_contact_trust` remain unqualified. Do not enable profile
+editing on the strength of a running worker or this single match.
+
+## Role reads and photo qualification
+
+Frappe 16.54.0 `database/database.py:595–709` supports `get_values` with
+ordering, uncached projection and optional blocking row locks. With
+`run=False` the installed builder emitted the expected `role` projection
+ordered by `name ASC FOR UPDATE` without a limit, `NOWAIT` or `SKIP LOCKED`.
+Appointment and visit checks filter on `parent` and `parenttype`; the
+dispensing recipient check additionally specifies `parentfield=roles`.
+Separate nonlocking reads for the synthetic account returned one-element
+tuples for both shapes. This matters for the Before reader's exact role
+comparisons. No lock contention was exercised by these probes.
+
+Requalify the photo package before release. Its native case runner binds
+evidence to the package source digest (`clinic_photos/tests/run_isolated_cases.py`,
+`source_inputs` and `source_digest`). Unit results do not replace native
+evidence for the changed source. The annotation child and worker lifecycle
+are outside this change.
