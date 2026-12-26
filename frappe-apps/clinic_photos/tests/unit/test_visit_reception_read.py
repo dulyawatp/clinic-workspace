@@ -4,7 +4,7 @@ import hashlib
 import sys
 import types
 from dataclasses import replace
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 import pytest
 
@@ -58,7 +58,8 @@ def env(monkeypatch):
            "kind": VISIT_ORIGINAL_CREATE, "state": "PUBLISHED"}
     frappe.db.get_value = Mock(side_effect=lambda dt, name, fields, **kw:
         user if dt == "User" else row if dt == "Clinic Photo Save Operation" else None)
-    frappe.db.sql = Mock(return_value=[("Receptionist",)])
+    roles = Mock(return_value=[("Receptionist",)])
+    frappe.db.get_values = roles
     consent = {"name": "A", "appointment": "A", "patient": "P",
                "appointment_snapshot": "A", "patient_snapshot": "P",
                "appointment_creation": "ac", "patient_creation": "pc",
@@ -77,16 +78,31 @@ def env(monkeypatch):
     monkeypatch.setattr(module, "frappe", frappe)
     return types.SimpleNamespace(module=module, frappe=frappe, slot=slot, photo=photo,
         file=file, row=row, user=user, operation=operation, verify=verify, read=read,
-        consent=consent, audit=audit, appointment=appointment)
+        consent=consent, audit=audit, appointment=appointment, roles=roles)
 
 
 def test_own_before_resolves_exact_proof_and_rechecks(env):
     assert env.module.read_own_before("A") == (PNG_BYTES, "image/png")
     assert env.verify.call_count == 2
-    env.read.assert_called_once()
+    reservation = env.operation.published.reservation
+    env.read.assert_called_once_with(
+        "site", reservation.key, reservation.expected_size,
+        env.operation.published.creation_identity, reservation.expected_sha256,
+    )
+
+
+def test_own_before_reads_native_roles_twice(env):
+    assert env.module.read_own_before("A") == (PNG_BYTES, "image/png")
+
+    role_read = call(
+        "Has Role", {"parent": "reception", "parenttype": "User"}, "role",
+        order_by="name asc", cache=False,
+    )
+    assert env.frappe.db.get_values.call_args_list == [role_read, role_read]
+
 
 def test_enrolled_reception_without_legacy_role_rechecks_proof(env):
-    env.frappe.db.sql.return_value = [("Healthcare Administrator",)]
+    env.roles.return_value = [("Healthcare Administrator",)]
     current = Mock()
     assert env.module.read_own_before("A", enrolled_reception=True, current_authority=current) == (PNG_BYTES, "image/png")
     assert env.verify.call_count == 2
@@ -102,7 +118,7 @@ def covering_reception(env):
     viewer = "reception-covering-shift"
     env.frappe.session.user = viewer
     env.user["name"] = viewer
-    env.frappe.db.sql.return_value = [("Healthcare Administrator",)]
+    env.roles.return_value = [("Healthcare Administrator",)]
     _set_before_scope(env, BeforeScope(1, "REC", "2026-11-22", "Clinic One"))
     return env
 
@@ -161,7 +177,9 @@ def covering_route(covering_reception, monkeypatch):
         return "2026-12-05", locked.company
 
     env.frappe.db.get_value.side_effect = lookup
-    env.frappe.db.get_values = Mock(side_effect=sessions)
+    env.sessions = Mock(side_effect=sessions)
+    reads = {"Has Role": env.roles, "Sessions": env.sessions}
+    env.frappe.db.get_values = lambda doctype, *args, **kwargs: reads[doctype](doctype, *args, **kwargs)
     env.frappe.get_doc.side_effect = doc
     wrappers = types.ModuleType("werkzeug.wrappers")
     wrappers.Response = lambda data, content_type: types.SimpleNamespace(
@@ -189,7 +207,7 @@ def test_enrolled_reception_can_read_same_visit_before_from_another_uploader(cov
 def test_cross_uploader_queries_session_without_default_ordering(covering_route):
     env = covering_route
     assert env.request().data == PNG_BYTES
-    env.frappe.db.get_values.assert_called_once_with(
+    env.sessions.assert_called_once_with(
         "Sessions", {"sid": "test-session"}, ["sid", "user", "status"],
         as_dict=True, cache=False, for_update=True, wait=False, order_by=None, limit=2,
     )
@@ -308,7 +326,7 @@ def test_cross_uploader_read_denies_inconsistent_uploader_proof(covering_route, 
 def test_legacy_reception_cannot_read_another_upload(covering_route):
     env = covering_route
     env.frappe.conf["clinic_ui_production_read_enabled"] = False
-    env.frappe.db.sql.return_value = [("Receptionist",)]
+    env.roles.return_value = [("Receptionist",)]
     with pytest.raises(PermissionError, match="^Visit photo request unavailable$"):
         env.request()
     env.read.assert_not_called()
@@ -355,11 +373,11 @@ def test_enrolled_final_locks_follow_io_and_second_proof(env):
 
 @pytest.mark.parametrize("failure", ["other", "unreadable", "privileged", "administrator", "file_owner"])
 def test_enrolled_reception_still_denies_ineligible_reads(env, failure):
-    env.frappe.db.sql.return_value = [("Healthcare Administrator",)]
+    env.roles.return_value = [("Healthcare Administrator",)]
     if failure == "other": env.row["actor"] = "other"
     if failure == "unreadable": env.frappe.has_permission.return_value = False
-    if failure == "privileged": env.frappe.db.sql.return_value.append(("System Manager",))
-    if failure == "administrator": env.frappe.db.sql.return_value.append(("Administrator",))
+    if failure == "privileged": env.roles.return_value.append(("System Manager",))
+    if failure == "administrator": env.roles.return_value.append(("Administrator",))
     if failure == "file_owner": env.file.owner = "other"
     with pytest.raises(ValueError):
         env.module.read_own_before("A", enrolled_reception=True, current_authority=Mock())
@@ -367,9 +385,9 @@ def test_enrolled_reception_still_denies_ineligible_reads(env, failure):
 
 
 def test_enrolled_reception_rechecks_authority_after_bytes(env):
-    env.frappe.db.sql.return_value = [("Healthcare Administrator",)]
+    env.roles.return_value = [("Healthcare Administrator",)]
     def read(*args):
-        env.frappe.db.sql.return_value.append(("System Manager",))
+        env.roles.return_value.append(("System Manager",))
         return PNG_BYTES
     env.read.side_effect = read
     with pytest.raises(ValueError):
@@ -381,7 +399,7 @@ def test_enrolled_reception_rechecks_authority_after_bytes(env):
                                      "pending", "tamper"])
 def test_denies_ineligible_or_tampered_read_before_bytes(env, failure):
     if failure == "other": env.row["actor"] = "other"
-    if failure == "role": env.frappe.db.sql.return_value = [("Physician",)]
+    if failure == "role": env.roles.return_value = [("Physician",)]
     if failure == "disabled": env.user["enabled"] = 0
     if failure == "query": env.frappe.get_list.side_effect = lambda *args, **kwargs: []
     if failure == "doc": env.frappe.has_permission.return_value = False

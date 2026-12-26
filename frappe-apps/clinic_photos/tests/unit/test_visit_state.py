@@ -23,7 +23,7 @@ class VisitStateTests(unittest.TestCase):
         self.frappe.throw = lambda message, exc=ValueError: (_ for _ in ()).throw(exc(message))
         self.frappe.db = types.SimpleNamespace(
             get_value=lambda *a, **kw: 1, get_all=lambda *a, **kw: ["Physician"],
-            sql=lambda *a, **kw: [(role,) for role in self.frappe.get_roles(self.frappe.session.user)],
+            get_values=lambda *a, **kw: [(role,) for role in self.frappe.get_roles(self.frappe.session.user)],
             savepoint=lambda name: None, rollback=lambda **kw: None,
         )
         self.modules = patch.dict(sys.modules, {"frappe": self.frappe})
@@ -275,7 +275,7 @@ class VisitStateTests(unittest.TestCase):
 
     def test_consent_denies_disabled_user_even_if_cached_role_permits(self):
         self.frappe.db.get_value = Mock(return_value=0)
-        self.frappe.db.sql = Mock(return_value=[("Physician",)])
+        self.frappe.db.get_values = Mock(return_value=[("Physician",)])
         doc = types.SimpleNamespace(name="A", patient="P")
         visit = types.SimpleNamespace(consent_granted=1)
         with patch.object(self.state, "lock_visit", return_value=(doc, visit)), \
@@ -286,7 +286,7 @@ class VisitStateTests(unittest.TestCase):
             insert.assert_not_called()
 
     def test_consent_denies_removed_role_even_if_session_cache_stale(self):
-        self.frappe.db.sql = Mock(return_value=[])
+        self.frappe.db.get_values = Mock(return_value=[])
         doc = types.SimpleNamespace(name="A", patient="P")
         with patch.object(self.state, "lock_visit", return_value=(doc, None)) as lock, \
              patch.object(self.state.bookkeeping, "insert") as insert:

@@ -44,9 +44,9 @@ def _proof(appointment_name, user, site, enrolled_reception):
     account = frappe.db.get_value("User", user, ["name", "enabled", "user_type"], as_dict=True)
     _require(account and account.get("name") == user and account.get("enabled") == 1 and
              account.get("user_type") == "System User")
-    roles = frappe.db.sql(
-        "select role from `tabHas Role` where parent = %s and parenttype = 'User' order by name",
-        (user,),
+    roles = frappe.db.get_values(
+        "Has Role", {"parent": user, "parenttype": "User"}, "role",
+        order_by="name asc", cache=False,
     )
     _require((enrolled_reception is True or any(row == ("Receptionist",) for row in roles)) and
              not any(row in (("System Manager",), ("Administrator",)) for row in roles))

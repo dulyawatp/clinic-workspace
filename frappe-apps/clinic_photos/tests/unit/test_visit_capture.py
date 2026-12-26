@@ -25,7 +25,7 @@ def visit():
     frappe.get_roles = Mock(return_value=["Physician"])
     frappe.db = types.SimpleNamespace(
         get_value=Mock(return_value=1),
-        sql=Mock(side_effect=lambda *a, **kw: [(role,) for role in frappe.get_roles(frappe.session.user)]),
+        get_values=Mock(side_effect=lambda *a, **kw: [(role,) for role in frappe.get_roles(frappe.session.user)]),
     )
     frappe.has_permission = Mock(return_value=True)
     encounter = types.SimpleNamespace(
@@ -191,23 +191,24 @@ def test_capture_does_not_require_clinic_photo_create(visit):
 
 def test_disabled_user_is_denied_despite_cached_physician_role(visit):
     visit.frappe.db = types.SimpleNamespace(
-        get_value=Mock(return_value=0), sql=Mock(return_value=[("Physician",)]),
+        get_value=Mock(return_value=0), get_values=Mock(return_value=[("Physician",)]),
     )
     with pytest.raises(PermissionError):
         visit.capture.check_visit_authority(visit.binding)
 
 
 def test_current_db_role_revocation_overrides_cached_roles(visit):
-    visit.frappe.db.sql.side_effect = None
-    visit.frappe.db.sql.return_value = []
+    visit.frappe.db.get_values.side_effect = None
+    visit.frappe.db.get_values.return_value = []
     with pytest.raises(PermissionError):
         visit.capture.check_visit_authority(visit.binding)
     visit.frappe.db.get_value.assert_called_once_with(
         "User", "doctor@example.test", "enabled", for_update=True
     )
-    sql_call = visit.frappe.db.sql.call_args
-    assert "for update" in sql_call.args[0].lower()
-    assert sql_call.args[1] == ("doctor@example.test",)
+    visit.frappe.db.get_values.assert_called_once_with(
+        "Has Role", {"parent": "doctor@example.test", "parenttype": "User"}, "role",
+        order_by="name asc", for_update=True, cache=False,
+    )
 
 
 @pytest.fixture

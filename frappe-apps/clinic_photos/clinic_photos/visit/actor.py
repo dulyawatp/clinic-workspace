@@ -19,11 +19,9 @@ def require_visit_actor(*, doctor=False, for_update=True, enrolled_doctor=False)
         enabled = frappe.db.get_value("User", user, "enabled", for_update=for_update)
     if enabled != 1:
         frappe.throw("Not permitted", frappe.PermissionError)
-    rows = frappe.db.sql(
-        """select role from `tabHas Role`
-           where parent = %s and parenttype = 'User'
-           order by name""" + (" for update" if for_update else ""),
-        (user,),
+    rows = frappe.db.get_values(
+        "Has Role", {"parent": user, "parenttype": "User"}, "role",
+        order_by="name asc", for_update=for_update, cache=False,
     )
     roles = {row[0] for row in rows}
     allowed = {"Physician"} if doctor else {"Physician", "Healthcare Administrator", "Receptionist"}

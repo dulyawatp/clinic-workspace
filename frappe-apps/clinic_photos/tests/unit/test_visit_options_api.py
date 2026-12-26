@@ -69,7 +69,7 @@ def test_receptionist_options_respect_file_create_and_doctor_boundary(env):
     env.frappe.db.get_value.side_effect = lambda doctype, *args, **kwargs: (
         1 if doctype == "User" else "STATE"
     )
-    env.frappe.db.sql = Mock(return_value=[("Receptionist",)])
+    env.frappe.db.get_values = Mock(return_value=[("Receptionist",)])
     env.api.actor.require_visit_actor.side_effect = require_visit_actor
     with patch.dict(sys.modules, {"frappe": env.frappe}):
         result = env.api.capture_options({"appointment": "APT"})

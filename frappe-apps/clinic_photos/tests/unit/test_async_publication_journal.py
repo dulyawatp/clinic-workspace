@@ -361,7 +361,7 @@ class SubmittedDurabilityTests(unittest.TestCase):
             request_key="visit-role-key-0001", visit_binding=binding, image_bytes=PNG_1X1_BYTES)
         with fake_frappe(roles=("Healthcare Administrator",)) as fake:
             from clinic_photos.visit import capture
-            with patch.object(fake.db, "sql", return_value=[("Healthcare Administrator",)], create=True), \
+            with patch.object(fake.db, "get_values", return_value=[("Healthcare Administrator",)], create=True), \
                  patch.object(capture, "check_visit_authority",
                               side_effect=lambda b: actor.require_visit_actor(doctor=b.slot == "After")):
                 journal.require_visit_authorization(request, ACTOR, SITE)
