@@ -64,3 +64,40 @@ Check both visual output and text extraction on a **new** synthetic issue,
 not just the editor preview. Confirm actual renderer, glyphs, page breaks,
 private access, recipient scope and audit. Never rewrite or re-sign an
 existing certificate as a font fix.
+
+## Layout versions and defaults
+
+The editor loads a saved draft instead of the applied layout when one
+exists (`runtime/print_layouts.py:_record`). Frappe 16.54.0
+`printing/doctype/print_format/print_format.py:558–609` stores a shared
+draft and clears it on Apply. Applying a Clinic layout keeps it disabled.
+The Doctor's existing certificate path uses a different, canonical Jinja
+format. Applying a layout is not a test of issuance.
+
+`make_default` at line 700 changes the default for the entire DocType, not
+just one certificate type or doctor. Do not use it to select a certificate.
+Likewise, `model/document.py:3828` copies a document including `no_copy`
+fields by default. Reusing visible layout data in a new disabled format
+is distinct from cloning a Print Format with its settings and draft.
+
+## Reception: identify the active write path
+
+- Enrolled booking uses `AppointmentBooking.tsx` →
+  `appointment-booking.ts:createPractitionerAppointment` → Frappe v1
+  `POST /api/resource/Patient Appointment`. The separate
+  `clinic_ui.api.appointments.book` wrapper is **not** this form's target.
+- `endpoints/session.py:559` advertises enrolled booking, not the converted
+  reschedule and cancel actions. `endpoints/appointments.py` returns a
+  limited Reception detail with both action flags false. `LiveAppointmentPage.tsx`
+  renders this detail before the converted actions and uses the separate
+  `ReceptionCheckInController` → `clinic_ui.api.reception_checkin` flow.
+  Tests of the dedicated development patient do not qualify those actions
+  for enrolled staff.
+- In installed Marley `patient_appointment.py:1057–1073`, cancellation
+  invokes fee-validity checks, sets status and calls `cancel_appointment`.
+  Lines 652–697 can affect coverage, service requests, fees, events and
+  in some configurations a submitted single-line invoice. The status
+  function also updates a linked procedure prescription. A successful
+  screen refresh alone cannot prove correct cancellation. Before exposing
+  this action verify native write authority and all applicable linked
+  effects and rollback, including stock and accounting, on synthetic cases.
