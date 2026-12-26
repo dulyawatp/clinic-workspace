@@ -136,17 +136,32 @@
   border-block-end: var(--pc-hair);
 }
 
-.ple-formats li {
+.ple-formats li,
+.ple-format-details {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
+  column-gap: var(--pc-sp-2);
+  min-inline-size: 0;
+}
+
+.ple-formats li {
+  row-gap: var(--pc-sp-1);
   padding: var(--pc-sp-1) 0;
   border-block-start: var(--pc-hair);
 }
 
-.ple-formats button {
+.ple-format-details {
+  flex: 1 1 13rem;
+}
+
+.ple-format-details button {
   text-align: start;
   white-space: normal;
+}
+
+.ple-formats .ple-format-duplicate {
+  margin-inline-start: auto;
 }
 
 .ple-toolbar--editor {

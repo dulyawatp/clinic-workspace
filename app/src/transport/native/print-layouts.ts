@@ -27,10 +27,12 @@ function layoutKey(layout: PrintLayout): string {
       : value);
 }
 
-const layoutRecord = z.strictObject({
+const appliedLayout = z.strictObject({
   name: layoutName,
-  modified: singleLine,
   format_data: z.string().refine((raw) => parsedLayout(raw) !== undefined),
+});
+const layoutRecord = appliedLayout.extend({
+  modified: singleLine,
   hasDraft: z.boolean(),
   canWrite: z.boolean(),
   canApply: z.boolean(),
@@ -50,7 +52,7 @@ export type LayoutPage = z.infer<typeof layoutPage>;
 type Outcome<T> =
   | { kind: "ready"; value: T }
   | { kind: "denied" | "expired" | "forbidden" | "invalid" | "conflict" | "unavailable" | "uncertain" };
-type Method = "list_layouts" | "load_layout" | "create_layout" | "save_draft" | "apply_draft" | "preview_pdf";
+type Method = "list_layouts" | "load_layout" | "load_applied_layout" | "create_layout" | "save_draft" | "apply_draft" | "preview_pdf";
 
 async function request<T>(
   method: Method, body: object, reader: z.ZodType<T> | ((response: Response) => Promise<T | undefined>), signal: AbortSignal,
@@ -61,7 +63,7 @@ async function request<T>(
   const active = () => !signal.aborted && isCurrent();
   if (!active()) return { kind: "unavailable" };
   const fallback = {
-    kind: method === "list_layouts" || method === "load_layout" || method === "preview_pdf" ? "unavailable" : "uncertain",
+    kind: method === "create_layout" || method === "save_draft" || method === "apply_draft" ? "uncertain" : "unavailable",
   } as const;
   try {
     const response = await frappeRequest(`clinic_ui.api.print_layouts.${method}`, {
@@ -128,6 +130,11 @@ export async function listPrintLayouts(page: number, signal: AbortSignal, query?
 export async function loadPrintLayout(name: string, signal: AbortSignal): Promise<Outcome<LayoutRecord>> {
   if (!layoutName.safeParse(name).success) return { kind: "invalid" };
   return request("load_layout", { name }, layoutRecord.refine((record) => record.name === name), signal);
+}
+
+export async function loadAppliedPrintLayout(name: string, signal: AbortSignal): Promise<Outcome<z.infer<typeof appliedLayout>>> {
+  if (!layoutName.safeParse(name).success) return { kind: "invalid" };
+  return request("load_applied_layout", { name }, appliedLayout.refine((source) => source.name === name), signal);
 }
 
 export async function createPrintLayout(title: string, format_data: string, signal: AbortSignal): Promise<Outcome<LayoutRecord>> {

@@ -6,6 +6,7 @@ import {
   type LayoutPage,
   type LayoutRecord,
   listPrintLayouts,
+  loadAppliedPrintLayout,
   loadPrintLayout,
   previewPrintLayout,
   savePrintLayoutDraft,
@@ -16,7 +17,7 @@ import { usePrintLayoutCopy } from "./print-layout-copy";
 import "./print-layout-editor.css";
 
 type Failure = Exclude<Awaited<ReturnType<typeof loadPrintLayout>>["kind"], "ready">;
-type Issue = Failure | "unsupported" | "content" | "title";
+type Issue = Failure | "unsupported" | "applied" | "content" | "title";
 type Action = "create" | "save" | "apply";
 type Preview =
   | { kind: "loading" }
@@ -70,7 +71,7 @@ export default function PrintLayoutEditor() {
   }, []);
 
   const finish = useCallback((controller: AbortController) => {
-    if (controller.signal.aborted) return false;
+    if (request.current !== controller || controller.signal.aborted) return false;
     request.current = null;
     setPending(false);
     return true;
@@ -151,6 +152,7 @@ export default function PrintLayoutEditor() {
   }
 
   function open(target: string) {
+    if (view !== "list" || request.current) return;
     setView("format");
     setName(target);
     setRecord(undefined);
@@ -160,16 +162,47 @@ export default function PrintLayoutEditor() {
     void read(target);
   }
 
-  function create() {
-    if (!listing?.canCreate || unknownCreation) return;
-    const initial = blankLayout();
+  const canStartNew = view === "list" && Boolean(listing?.canCreate) && !unknownCreation;
+  function beginNew(initial: PrintLayout) {
     setView("new");
+    setName("");
     setTitle("");
+    setRecord(undefined);
+    setSharedDraft(undefined);
+    setRecovery(undefined);
+    setCreateRecoveryTarget("");
+    setConfirm(undefined);
     setLayout(initial);
     setBaseline(JSON.stringify(initial));
     setIssue(undefined);
     setNotice(undefined);
     setCanvasVersion((version) => version + 1);
+  }
+
+  function create() {
+    if (!canStartNew || request.current) return;
+    beginNew(blankLayout());
+  }
+
+  async function duplicate(target: string) {
+    if (!canStartNew || request.current) return;
+    const controller = start();
+    setIssue(undefined);
+    const result = await loadAppliedPrintLayout(target, controller.signal);
+    if (!finish(controller)) return;
+    if (result.kind !== "ready") {
+      setIssue(result.kind === "invalid" ? "applied" : result.kind);
+      return;
+    }
+    if (result.value.name !== target) {
+      setIssue("unavailable");
+      return;
+    }
+    try {
+      beginNew(parsePrintLayout(result.value.format_data));
+    } catch {
+      setIssue("applied");
+    }
   }
 
   const raw = layout ? JSON.stringify(layout) : "";
@@ -209,6 +242,7 @@ export default function PrintLayoutEditor() {
     if (action === "apply") {
       if (!canApply || !record?.hasDraft || dirty) return;
     } else if (!writable || (action === "save" && !record)) return;
+    if (action === "create" && (view !== "new" || unknownCreation)) return;
     const trimmed = title.trim();
     if (action === "create" && (!trimmed || trimmed.length > 90)) {
       setIssue("title");
@@ -261,6 +295,7 @@ export default function PrintLayoutEditor() {
     conflict: copy("มีการเปลี่ยนแปลงรูปแบบนี้ที่เซิร์ฟเวอร์ โปรดโหลดรูปแบบที่บันทึกไว้อีกครั้งก่อนทำต่อ", "The saved format changed. Reload it before making another write."),
     uncertain: copy("ยังยืนยันผลการบันทึกไม่ได้ โปรดโหลดรูปแบบที่บันทึกไว้อีกครั้ง อย่าบันทึกซ้ำ", "The write could not be confirmed. Reload the saved format; do not submit it again."),
     unsupported: copy("รูปแบบนี้มีการตั้งค่าที่ตัวแก้ไขไม่รองรับ จึงไม่สามารถแก้ไขได้", "This format uses unsupported settings. It cannot be edited here."),
+    applied: copy("รูปแบบที่นำไปใช้ยังไม่มีข้อมูลที่ทำสำเนาได้", "There is no usable applied layout to duplicate."),
     content: copy("ใช้ข้อความธรรมดาและระบุขนาดเป็นจำนวนเต็มตั้งแต่ 1 ถึง 144", "Use plain text and enter a whole number from 1 to 144 for size."),
     title: copy("ระบุชื่อรูปแบบไม่เกิน 90 ตัวอักษร", "Enter a format title of up to 90 characters."),
     invalid: copy("เซิร์ฟเวอร์ไม่ยอมรับคำขอนี้ โปรดตรวจสอบชื่อและเนื้อหารูปแบบ", "The server did not accept this request. Check the format name and content."),
@@ -298,7 +333,7 @@ export default function PrintLayoutEditor() {
             </label>
             <Button type="submit">{copy("ค้นหา", "Search")}</Button>
           </form>
-          {listing?.canCreate && <Button variant="primary" disabled={Boolean(unknownCreation)} onClick={create}>{copy("รูปแบบใหม่", "New format")}</Button>}
+          {listing?.canCreate && <Button variant="primary" disabled={pending || !canStartNew} onClick={create}>{copy("รูปแบบใหม่", "New format")}</Button>}
         </div>
         {unknownCreation && (
           <div className="ple-feedback">
@@ -311,8 +346,18 @@ export default function PrintLayoutEditor() {
             <ul className="ple-formats">
               {listing.items.map((item) => (
                 <li key={item.name}>
-                  <Button variant="ghost" onClick={() => open(item.name)}>{item.name}</Button>
-                  {item.hasDraft && <Badge tone="warning">{copy("มีฉบับร่าง", "Draft saved")}</Badge>}
+                  <div className="ple-format-details">
+                    <Button variant="ghost" disabled={pending} onClick={() => open(item.name)}>{item.name}</Button>
+                    {item.hasDraft && <Badge tone="warning">{copy("มีฉบับร่าง", "Draft saved")}</Badge>}
+                  </div>
+                  {listing.canCreate && <Button
+                    className="ple-format-duplicate"
+                    disabled={pending || !canStartNew}
+                    aria-label={copy(`ทำสำเนา ${item.name}`, `Duplicate ${item.name}`)}
+                    onClick={() => void duplicate(item.name)}
+                  >
+                    {copy("ทำสำเนา", "Duplicate")}
+                  </Button>}
                 </li>
               ))}
             </ul>

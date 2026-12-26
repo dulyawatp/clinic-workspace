@@ -2,7 +2,7 @@ import fixture from "@clinic/contracts/fixtures/clinical-note-layout.json";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { setClinicRequestContext } from "./frappe";
 import {
-  applyPrintLayoutDraft, createPrintLayout, listPrintLayouts, loadPrintLayout, previewPrintLayout, savePrintLayoutDraft,
+  applyPrintLayoutDraft, createPrintLayout, listPrintLayouts, loadAppliedPrintLayout, loadPrintLayout, previewPrintLayout, savePrintLayoutDraft,
 } from "./print-layouts";
 
 const session = vi.hoisted(() => ({ token: "print-csrf" as string | null }));
@@ -22,6 +22,7 @@ const signal = () => new AbortController().signal;
 const operations = [
   { endpoint: "list_layouts", call: (s: AbortSignal) => listPrintLayouts(2, s, "ไทย %_"), body: { page: 2, query: "ไทย %_" }, message: page, fallback: "unavailable" },
   { endpoint: "load_layout", call: (s: AbortSignal) => loadPrintLayout(name, s), body: { name }, message: draft, fallback: "unavailable" },
+  { endpoint: "load_applied_layout", call: (s: AbortSignal) => loadAppliedPrintLayout(name, s), body: { name }, message: { name, format_data }, fallback: "unavailable" },
   { endpoint: "create_layout", call: (s: AbortSignal) => createPrintLayout(` ${title} `, format_data, s), body: { title, format_data }, message: record, fallback: "uncertain" },
   { endpoint: "save_draft", call: (s: AbortSignal) => savePrintLayoutDraft(name, modified, format_data, s), body: { name, modified, format_data }, message: draft, fallback: "uncertain" },
   { endpoint: "apply_draft", call: (s: AbortSignal) => applyPrintLayoutDraft(name, draft.modified, format_data, s), body: { name, modified: draft.modified }, message: published, fallback: "uncertain" },
@@ -91,7 +92,7 @@ it.each([
   [503, {}],
 ] as const)("does not replay writes after inconclusive HTTP %i", async (status, body) => {
   const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async () => Response.json(body, { status }));
-  const writes = operations.slice(2);
+  const writes = operations.filter(({ fallback }) => fallback === "uncertain");
 
   for (const { call } of writes) expect(await call(signal())).toEqual({ kind: "uncertain" });
   expect(fetch).toHaveBeenCalledTimes(writes.length);
@@ -102,6 +103,26 @@ it.each(operations)("$endpoint does not retry a network failure", async ({ call,
 
   expect(await call(signal())).toEqual({ kind: fallback });
   expect(fetch).toHaveBeenCalledTimes(1);
+});
+
+it.each([
+  { name },
+  { name, format_data: fixture },
+  { name, format_data: "" },
+  { name, format_data: "{}" },
+  { name, format_data, draft_data: format_data },
+  draft,
+  { name: "Clinic Layout - Different", format_data },
+])("rejects unusable or mismatched applied-layout receipts without loading a draft: %j", async (message) => {
+  const fetch = vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ message }));
+  expect(await loadAppliedPrintLayout(name, signal())).toEqual({ kind: "unavailable" });
+  expect(fetch).toHaveBeenCalledTimes(1);
+});
+
+it("rejects an invalid source name before dispatching the applied-layout read", async () => {
+  const fetch = vi.spyOn(globalThis, "fetch");
+  expect(await loadAppliedPrintLayout("Outside the Clinic Layout namespace", signal())).toEqual({ kind: "invalid" });
+  expect(fetch).not.toHaveBeenCalled();
 });
 
 const pdf = "%PDF-1.7\nSynthetic preview";

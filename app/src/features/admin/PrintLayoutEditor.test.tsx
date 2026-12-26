@@ -7,6 +7,7 @@ import { PrintLayoutSettings } from "./AdminClinicalPage";
 type Transport = typeof import("../../transport/native/print-layouts");
 const transport = vi.hoisted(() => ({
   listPrintLayouts: vi.fn<Transport["listPrintLayouts"]>(),
+  loadAppliedPrintLayout: vi.fn<Transport["loadAppliedPrintLayout"]>(),
   loadPrintLayout: vi.fn<Transport["loadPrintLayout"]>(),
   createPrintLayout: vi.fn<Transport["createPrintLayout"]>(),
   savePrintLayoutDraft: vi.fn<Transport["savePrintLayoutDraft"]>(),
@@ -26,6 +27,7 @@ const fixture = {
   ] }],
 };
 const record = { name, modified: "r1", format_data: JSON.stringify(fixture), hasDraft: false, canWrite: true, canApply: true };
+const applied = { name, format_data: record.format_data };
 const ready = <T,>(value: T) => ({ kind: "ready" as const, value });
 const panel = (generation: number, locale: "th" | "en" = "en") => (
   <LocaleProvider initial={locale}><PrintLayoutSettings workspaceKey={generation} /></LocaleProvider>
@@ -321,6 +323,156 @@ it("previews a new format without sending its title or selecting a saved format"
   expect(transport.createPrintLayout).not.toHaveBeenCalled();
   await user.click(await screen.findByRole("button", { name: "กลับไปแก้ไข" }));
   expect(title).toHaveValue("Local title");
+});
+
+async function openList() {
+  const user = userEvent.setup();
+  const mounted = render(panel(1));
+  await user.click(screen.getByRole("button", { name: "Open print layout editor" }));
+  await screen.findByRole("button", { name });
+  return { user, ...mounted };
+}
+
+const duplicate = () => screen.getByRole("button", { name: `Duplicate ${name}` });
+
+it("duplicates only applied fields from a list row, previews without source, and creates once without changing the source", async () => {
+  const { user } = await openList();
+  previewEnvironment();
+  transport.listPrintLayouts.mockResolvedValue(ready({ items: [{ name, hasDraft: true }], canCreate: true, hasNext: false }));
+  await user.click(screen.getByRole("button", { name: "Search" }));
+  const row = within(await screen.findByRole("listitem"));
+  const draft = { ...record, hasDraft: true, format_data: record.format_data.replaceAll("ไทย / English", "Shared draft text") };
+  transport.loadPrintLayout.mockResolvedValue(ready(draft));
+  transport.loadAppliedPrintLayout.mockResolvedValue(ready(applied));
+  let finish!: (result: ReturnType<typeof ready<typeof record>>) => void;
+  transport.createPrintLayout.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+
+  expect(row.getByText("Draft saved")).toBeVisible();
+  await user.click(row.getByRole("button", { name: `Duplicate ${name}` }));
+  expect(transport.loadAppliedPrintLayout).toHaveBeenCalledExactlyOnceWith(name, expect.any(AbortSignal));
+  expect(transport.loadPrintLayout).not.toHaveBeenCalled();
+  expect(transport.createPrintLayout).not.toHaveBeenCalled();
+  expect(screen.getByRole("heading", { name: "New format" })).toHaveFocus();
+  expect(screen.queryByText("Shared draft text")).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: /Duplicate/ })).not.toBeInTheDocument();
+  expect(screen.queryByRole("heading", { name })).not.toBeInTheDocument();
+  expect(within(screen.getByRole("region", { name: "Sample preview" })).getAllByText(text.text)).toHaveLength(2);
+  const title = screen.getByRole("textbox", { name: "Format title" });
+  expect(title).toHaveValue("");
+  const create = screen.getByRole("button", { name: "Create format" });
+  expect(create).toBeDisabled();
+  await user.click(previewButton());
+  expect(transport.previewPrintLayout).toHaveBeenCalledExactlyOnceWith(applied.format_data, undefined, expect.any(AbortSignal));
+  await user.click(await screen.findByRole("button", { name: "Back to editing" }));
+  expect(transport.createPrintLayout).not.toHaveBeenCalled();
+  await user.type(title, "Independent");
+  act(() => {
+    fireEvent.click(create);
+    fireEvent.click(create);
+  });
+  expect(transport.createPrintLayout).toHaveBeenCalledExactlyOnceWith("Independent", applied.format_data, expect.any(AbortSignal));
+  await act(async () => finish(ready({ ...record, name: "Clinic Layout - Independent" })));
+  expect(await screen.findByText(/remains disabled for clinical use/i)).toBeVisible();
+  expect(transport.loadPrintLayout).not.toHaveBeenCalled();
+  expect(transport.savePrintLayoutDraft).not.toHaveBeenCalled();
+  expect(transport.applyPrintLayoutDraft).not.toHaveBeenCalled();
+  await user.click(screen.getByRole("button", { name: "Back to formats" }));
+  await user.click(await screen.findByRole("button", { name }));
+  await user.click(await screen.findByRole("button", { name: "Continue with shared draft" }));
+  expect(within(screen.getByRole("region", { name: "Sample preview" })).getAllByText("Shared draft text")).toHaveLength(2);
+  expect(screen.queryByRole("button", { name: /Duplicate/ })).not.toBeInTheDocument();
+});
+
+it("offers Thai keyboard duplication for a read-only source without requiring an edit load", async () => {
+  transport.loadPrintLayout.mockResolvedValue(ready({ ...record, canWrite: false, canApply: false }));
+  transport.loadAppliedPrintLayout.mockResolvedValue(ready(applied));
+  const user = userEvent.setup();
+  render(panel(1, "th"));
+  await user.click(screen.getByRole("button", { name: "เปิดตัวแก้ไขรูปแบบการพิมพ์" }));
+  const button = await screen.findByRole("button", { name: `ทำสำเนา ${name}` });
+  expect(button).toHaveTextContent("ทำสำเนา");
+  button.focus();
+  await user.keyboard("{Enter}");
+  expect(await screen.findByRole("textbox", { name: "ชื่อรูปแบบ" })).toHaveValue("");
+  expect(transport.loadPrintLayout).not.toHaveBeenCalled();
+  expect(screen.queryByRole("button", { name: /ทำสำเนา/ })).not.toBeInTheDocument();
+});
+
+it("does not offer duplication without Create permission", async () => {
+  transport.listPrintLayouts.mockResolvedValue(ready({ items: [{ name, hasDraft: true }], canCreate: false, hasNext: false }));
+  await openList();
+  expect(screen.queryByRole("button", { name: /Duplicate/ })).not.toBeInTheDocument();
+  expect(transport.loadAppliedPrintLayout).not.toHaveBeenCalled();
+});
+
+it.each([
+  ["missing", { kind: "invalid" } as const, /no usable applied layout/i],
+  ["unavailable", { kind: "unavailable" } as const, /unavailable/i],
+  ["revoked", { kind: "forbidden" } as const, /do not have permission/i],
+  ["malformed", ready({ name, format_data: "{}" }), /no usable applied layout/i],
+  ["mismatched", ready({ ...applied, name: "Clinic Layout - Different" }), /unavailable/i],
+] as const)("does not fall back to a draft for a %s applied read", async (_label, result, message) => {
+  const { user } = await openList();
+  transport.loadAppliedPrintLayout.mockResolvedValueOnce(result);
+  await user.click(duplicate());
+  expect(await screen.findByRole("alert")).toHaveTextContent(message);
+  expect(screen.queryByRole("textbox", { name: "Format title" })).not.toBeInTheDocument();
+  expect(screen.getByRole("button", { name })).toBeVisible();
+  expect(transport.loadPrintLayout).not.toHaveBeenCalled();
+  expect(transport.createPrintLayout).not.toHaveBeenCalled();
+});
+
+it.each(["search", "workspace"] as const)("ignores a pending duplicate after %s replaces it", async (action) => {
+  const { user, rerender } = await openList();
+  let finish!: (result: ReturnType<typeof ready<typeof applied>>) => void;
+  transport.loadAppliedPrintLayout.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+  const button = duplicate();
+  act(() => {
+    fireEvent.click(button);
+    fireEvent.click(button);
+  });
+  expect(transport.loadAppliedPrintLayout).toHaveBeenCalledTimes(1);
+  const signal = transport.loadAppliedPrintLayout.mock.calls[0]?.[1];
+  expect(button).toBeDisabled();
+  expect(screen.getByRole("button", { name })).toBeDisabled();
+  expect(screen.getByRole("button", { name: "New format" })).toBeDisabled();
+  if (action === "workspace") rerender(panel(2));
+  else {
+    await user.click(screen.getByRole("button", { name: "Search" }));
+    await user.click(await screen.findByRole("button", { name: "New format" }));
+    await user.type(screen.getByRole("textbox", { name: "Format title" }), "Newer form");
+  }
+  await act(async () => finish(ready(applied)));
+  expect(signal?.aborted).toBe(true);
+  expect(screen.queryByText(text.text)).not.toBeInTheDocument();
+  if (action === "search") expect(screen.getByRole("textbox", { name: "Format title" })).toHaveValue("Newer form");
+  else expect(screen.queryByRole("textbox", { name: "Format title" })).not.toBeInTheDocument();
+});
+
+it("blocks duplicate and blank creation until the uncertain copy is checked", async () => {
+  const { user } = await openList();
+  transport.loadAppliedPrintLayout.mockResolvedValue(ready(applied));
+  transport.createPrintLayout.mockResolvedValueOnce({ kind: "uncertain" });
+  await user.click(duplicate());
+  await user.type(await screen.findByRole("textbox", { name: "Format title" }), "Independent");
+  await user.click(screen.getByRole("button", { name: "Create format" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent(/do not submit it again/i);
+  expect(screen.getByRole("button", { name: "Create format" })).toBeDisabled();
+  await user.click(screen.getByRole("button", { name: "Back to formats" }));
+  await user.click(screen.getByRole("button", { name: "Discard edits and go back" }));
+  expect(await screen.findByRole("button", { name: "New format" })).toBeDisabled();
+  expect(duplicate()).toBeDisabled();
+  await user.click(duplicate());
+  expect(transport.loadAppliedPrintLayout).toHaveBeenCalledTimes(1);
+  expect(transport.createPrintLayout).toHaveBeenCalledTimes(1);
+
+  const created = { ...record, name: "Clinic Layout - Independent" };
+  transport.loadPrintLayout.mockResolvedValueOnce(ready(created));
+  await user.click(screen.getByRole("button", { name: "Check saved format" }));
+  expect(transport.loadPrintLayout).toHaveBeenCalledExactlyOnceWith(created.name, expect.any(AbortSignal));
+  await screen.findByText("Saved format");
+  await user.click(screen.getByRole("button", { name: "Back to formats" }));
+  expect(await screen.findByRole("button", { name: `Duplicate ${name}` })).toBeEnabled();
 });
 
 it.each([
