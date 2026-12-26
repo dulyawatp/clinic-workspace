@@ -665,7 +665,7 @@ def enrolled_role_edit(delegated_create, monkeypatch):
     install_staff_edit_save(f, target, events)
     f.db._conn = object()
     f.db.savepoint = lambda name: events.append("savepoint")
-    f.db.sql = lambda sql: events.append(sql)
+    f.db.release_savepoint = lambda name: events.append(f"RELEASE SAVEPOINT {name}")
     value.commit = lambda: events.append("commit")
     value.rollback = lambda: events.append("rollback")
     value.strip_message_channels = lambda: None
@@ -718,7 +718,8 @@ def test_generic_roles_reaches_exact_native_save_without_manager_or_create(enrol
     result = owner_staff.update_roles(value, body, "csrf")
     assert result["afterRoles"] == ["Clinic Cashier", "Clinic Reception"]
     assert result["automaticAdded"] == result["automaticRemoved"] == []
-    assert events.index("save") < events.index("commit")
+    release = "RELEASE SAVEPOINT clinic_staff_role_edit"
+    assert events == ["savepoint", release, "savepoint", "save", release, "commit"]
     assert not any(call[1] == "create" for call in value.frappe.calls)
 
 
@@ -3075,11 +3076,12 @@ def test_generic_roles_writer_corroborates_current_acl_actor_and_target(enrolled
 def test_generic_roles_lost_savepoint_is_not_retried(enrolled_role_edit, when):
     value, _, events, body = enrolled_role_edit
 
-    def release(sql):
+    def release(name):
+        assert name == "clinic_staff_role_edit"
         if when == "before save" or "save" in events:
             raise RuntimeError("SAVEPOINT does not exist")
 
-    value.frappe.db.sql = release
+    value.frappe.db.release_savepoint = release
     if when == "before save":
         with pytest.raises(PermissionError):
             owner_staff.update_roles(value, body, "csrf")
@@ -3270,6 +3272,7 @@ def native_create(delegated_create, stock_create_sources, monkeypatch):
     f.cached_roles[f.session.user] += ("Guest",)
     f.db._conn = CurrentStaffEvidence(f)
     f.db.sql = lambda *args: []
+    f.db.release_savepoint = lambda name: None
     f.db.commit = lambda: calls.append("commit")
     f.db.rollback = lambda: calls.append("rollback")
     monkeypatch.setattr(value, "refresh_site_config", lambda: None)
@@ -5664,11 +5667,11 @@ def test_profile_transaction_with_locked_freshness(profile_writer, monkeypatch, 
         savepoint = name
         events.append("savepoint")
 
-    def release_savepoint(statement):
+    def release_savepoint(name):
         nonlocal savepoint
-        assert savepoint is not None and statement == f"RELEASE SAVEPOINT {savepoint}"
+        assert savepoint is not None and name == savepoint
         savepoint = None
-        events.append(statement)
+        events.append(f"RELEASE SAVEPOINT {name}")
 
     def read_mapping(identity):
         assert identity == (record["name"], record["creation"], record["email"])
@@ -5685,7 +5688,7 @@ def test_profile_transaction_with_locked_freshness(profile_writer, monkeypatch, 
         return store, read_mapping(identity), read_mapping
 
     monkeypatch.setattr(value, "_staff_profile_contact_provider", contact_provider)
-    f.db.savepoint, f.db.sql = create_savepoint, release_savepoint
+    f.db.savepoint, f.db.release_savepoint = create_savepoint, release_savepoint
     if scenario == "role drift before":
         writer.grants[target][0]["role"] = "Clinic Reception"
 

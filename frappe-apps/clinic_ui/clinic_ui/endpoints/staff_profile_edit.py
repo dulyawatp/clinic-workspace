@@ -333,7 +333,7 @@ def _update_profile(gateway, body, csrf):
 
         def rearm():
             write_gate()
-            database.sql(f"RELEASE SAVEPOINT {_SAVEPOINT}")
+            database.release_savepoint(_SAVEPOINT)
             require(bound())
             database.savepoint(_SAVEPOINT)
             require(writer_current() and clean_counter())
@@ -434,7 +434,7 @@ def _update_profile(gateway, body, csrf):
         result = {"userId": user, "firstName": after.first_name, "lastName": after.last_name or "",
                   "version": _version(after.modified)}
         require(current_scope() == scope)
-        database.sql(f"RELEASE SAVEPOINT {_SAVEPOINT}")
+        database.release_savepoint(_SAVEPOINT)
         require(writer_current())
         if mutated:
             require(commit_transaction(database) is True and bound() and database.transaction_writes == 0)

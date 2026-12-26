@@ -981,7 +981,7 @@ class Gateway(OwnerAssignmentGatewayMixin):
                     self.deny()
                 # Check transaction continuity after every pre-save check.
                 # Releasing the savepoint keeps the writer evidence locks.
-                self.frappe.db.sql("RELEASE SAVEPOINT clinic_staff_role_edit")
+                self.frappe.db.release_savepoint("clinic_staff_role_edit")
                 self.frappe.db.savepoint("clinic_staff_role_edit")
                 if self.frappe.db._conn is not connection:
                     self.deny()
@@ -1006,7 +1006,7 @@ class Gateway(OwnerAssignmentGatewayMixin):
                 ):
                     raise ValueError("unexpected native User state")
                 # Savepoint disappearing means a native callback ended the transaction.
-                self.frappe.db.sql("RELEASE SAVEPOINT clinic_staff_role_edit")
+                self.frappe.db.release_savepoint("clinic_staff_role_edit")
                 if self.frappe.db._conn is not connection:
                     raise ValueError("writer connection changed")
                 self.commit()

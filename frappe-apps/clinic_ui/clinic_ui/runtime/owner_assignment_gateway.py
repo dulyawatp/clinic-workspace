@@ -482,7 +482,7 @@ class OwnerAssignmentGatewayMixin:
             catalog_digest=review.catalog_digest,
             additions=tuple(requested),
         )
-        self.frappe.db.sql("RELEASE SAVEPOINT clinic_staff_assignment")
+        self.frappe.db.release_savepoint("clinic_staff_assignment")
         self.frappe.db.savepoint("clinic_staff_assignment")
         if self.frappe.db._conn is not connection:
             return (409, {"code": "STALE_REVIEW"})
@@ -494,7 +494,7 @@ class OwnerAssignmentGatewayMixin:
             or (self.frappe.session.user, self.frappe.session.sid) != (actor, sid)
         ):
             raise RuntimeError("assignment writer session changed")
-        self.frappe.db.sql("RELEASE SAVEPOINT clinic_staff_assignment")
+        self.frappe.db.release_savepoint("clinic_staff_assignment")
         self.frappe.db.savepoint("clinic_staff_assignment")
         if (
             self.frappe.db._conn is not connection
@@ -510,7 +510,7 @@ class OwnerAssignmentGatewayMixin:
                 review, request, outcome, now=self._assignment_now()
             ):
                 raise RuntimeError("assignment receipt finalization failed")
-            self.frappe.db.sql("RELEASE SAVEPOINT clinic_staff_assignment")
+            self.frappe.db.release_savepoint("clinic_staff_assignment")
             if (
                 self.frappe.db._conn is not connection
                 or (self.frappe.session.user, self.frappe.session.sid) != (actor, sid)
@@ -542,7 +542,7 @@ class OwnerAssignmentGatewayMixin:
         outcome = self._assignment_outcome(
             review, requested, native, before_roles, after_version
         )
-        self.frappe.db.sql("RELEASE SAVEPOINT clinic_staff_assignment")
+        self.frappe.db.release_savepoint("clinic_staff_assignment")
         self.frappe.db.savepoint("clinic_staff_assignment")
         if (
             self.frappe.db._conn is not connection
@@ -553,7 +553,7 @@ class OwnerAssignmentGatewayMixin:
             review, request, outcome, now=self._assignment_now()
         ):
             raise RuntimeError("assignment receipt finalization failed")
-        self.frappe.db.sql("RELEASE SAVEPOINT clinic_staff_assignment")
+        self.frappe.db.release_savepoint("clinic_staff_assignment")
         if (
             self.frappe.db._conn is not connection
             or (self.frappe.session.user, self.frappe.session.sid) != (actor, sid)

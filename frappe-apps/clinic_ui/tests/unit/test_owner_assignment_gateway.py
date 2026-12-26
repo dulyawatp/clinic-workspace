@@ -225,8 +225,8 @@ class FakeDB:
     def savepoint(self, name):
         self.savepoints.add(name)
 
-    def sql(self, command):
-        self.savepoints.remove(command.removeprefix("RELEASE SAVEPOINT "))
+    def release_savepoint(self, name):
+        self.savepoints.remove(name)
 
     def commit(self):
         self.savepoints.clear()

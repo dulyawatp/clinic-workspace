@@ -144,12 +144,12 @@ def transaction(monkeypatch):
         state.active = True
         state.point = name
 
-    def sql(statement):
+    def release_savepoint(name):
         if state.point is None:
-            assert statement == "RELEASE SAVEPOINT clinic_staff_profile_edit" and state.active
+            assert name == "clinic_staff_profile_edit" and state.active
             state.events.append("release missing")
             raise RuntimeError("synthetic missing savepoint")
-        assert statement == f"RELEASE SAVEPOINT {state.point}"
+        assert name == state.point
         state.events.append("release")
         state.point = None
 
@@ -189,7 +189,8 @@ def transaction(monkeypatch):
 
     connection = SimpleNamespace(rollback=rollback, cursor=cursor)
     db = local.db = SimpleNamespace(
-        _conn=connection, savepoint=savepoint, sql=sql, rollback=rollback, commit=commit,
+        _conn=connection, savepoint=savepoint, release_savepoint=release_savepoint,
+        rollback=rollback, commit=commit,
         _cursor=object(), _disable_transaction_control=0, transaction_writes=0,
         auto_commit_on_many_writes=0,
     )

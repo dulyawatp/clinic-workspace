@@ -420,12 +420,13 @@ def transaction(freshness, monkeypatch):
         assert email == EMAIL and practitioner == NAME
         return state.grant.name if state.grant and state.failure != "missing grant" else None
 
-    statement = "RELEASE SAVEPOINT clinic_staff_practitioner_link"
+    def release_savepoint(name):
+        assert name == "clinic_staff_practitioner_link"
+        if state.token != name:
+            raise RuntimeError("native detail")
+        state.token = None
+
     def sql(query, params=None):
-        if query == statement:
-            if state.token != "clinic_staff_practitioner_link":
-                raise RuntimeError("native detail")
-            state.token = None
         if "`__Auth`" in query and state.user and (state.auth_effect or state.failure == "credential"):
             return [(1,)]
         return []
@@ -538,6 +539,7 @@ def transaction(freshness, monkeypatch):
     original_db = f.db
     f.db = Doc(_conn=freshness.connection, sql=sql, exists=lambda dt, key: None,
                savepoint=lambda name: setattr(state, "token", name),
+               release_savepoint=release_savepoint,
                commit=lambda: events.append("commit"),
                rollback=lambda: events.append("rollback"))
     f.local.db = f.db
@@ -810,15 +812,14 @@ def test_composition_stops_post_insert_db_drift_on_same_writer(
 
         case.tx.gateway.owner_doctor_finish_save_practitioner = save_then_switch
     else:
-        sql = f.db.sql
+        release = f.db.release_savepoint
 
-        def release_then_switch(query, params=None):
-            result = sql(query, params)
-            if query == "RELEASE SAVEPOINT clinic_staff_practitioner_link" and "inverse saved" in events:
+        def release_then_switch(name):
+            release(name)
+            if name == "clinic_staff_practitioner_link" and "inverse saved" in events:
                 switch_database()
-            return result
 
-        f.db.sql = release_then_switch
+        f.db.release_savepoint = release_then_switch
 
     assert create_link(case.tx) == {"code": "WRITE_UNCERTAIN"}
     assert f.db._conn is writer and f.conf["db_name"] == database

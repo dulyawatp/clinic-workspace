@@ -235,7 +235,7 @@ class PractitionerLinkTransaction:
             self.frappe, self.connection, self.actor, self.sid,
         ):
             raise self.frappe.PermissionError
-        self.frappe.db.sql(f"RELEASE SAVEPOINT {_SAVEPOINT}")
+        self.frappe.db.release_savepoint(_SAVEPOINT)
         self._writer()
         if renew:
             self.begin()
