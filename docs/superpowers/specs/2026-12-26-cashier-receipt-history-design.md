@@ -25,20 +25,20 @@ Pharmacy operations.
 
 ### Approved isolation extension
 
-The operator approved restrictive Frappe hooks for Payment Entry, then File
-and DocShare limited to those payments. A picker-only filter leaves direct
-access open. Native User Permissions cannot distinguish the payment direction
-(a Select); Payment Entry hooks alone do not cover sharing or File downloads.
-Use native permission checks plus scoped vetoes, not a second ledger, new
-grants, raw SQL, global sharing changes or Core patches.
+The latest decision supersedes the proposed File and DocShare restrictions:
+use native private files, parent permissions and authorized sharing first.
+The approved Payment Entry hook remains limited to gaps in native role and
+User Permissions, which cannot distinguish payment direction (a Select).
+No new grants, raw SQL, second ledger or Core patches.
 
 Cashier can handle patient receipts, not supplier payments. Pharmacy retains
 supplier payments and the minimum read needed for verified paid dispensing,
 not patient collection or access to slips. Combined staff retain the union of
 independently authorized duties. Protect both persisted and proposed records.
-Do not let a share, file ownership, an alias of private bytes or a role change
-reopen a denied path. Preserve unrelated files, certificate sharing, visit
-photos and site-native permissions.
+Distinguish deliberate native shares from unintended access. Preserve the
+Clinic receipt checks independently of sharing. If testing demonstrates
+unexpected exposure, report the scope and native alternatives before seeking
+approval for any new File or DocShare hook. Do not revoke shares automatically.
 
 Manager publication must reconcile the whole authorized source period.
 Never authorize a filtered subtotal as complete. If proof is unavailable,

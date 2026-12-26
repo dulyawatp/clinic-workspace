@@ -4,7 +4,7 @@
 
 **Goal:** Isolate patient collections and supplier payments without breaking dispensing, cashier coverage or complete financial summaries.
 
-**Architecture:** Apply restrictive Frappe hooks to Payment Entry and its evidence, with a single actor policy. Preserve native permissions and add no grant. Verify native list, document, sharing and download paths separately.
+**Architecture:** Limit custom permission hooks to the verified Payment Entry gap. Use native private File and DocShare behavior without new hooks. Verify list, document, sharing and download paths separately.
 
 **Tech Stack:** Frappe 16.54.0, ERPNext 16.52.1, Marley Health 16.6.1, Python, pytest.
 
@@ -36,14 +36,13 @@
 - [ ] Require exact authorized dispensing linkage for Pharmacy's existing settlement read, not a workspace header or generic patient-payment grant. Check direct native print behavior because Read can authorize Print. Block release if unnecessary details are exposed.
 - [ ] Run focused access, `test_visit_settlement.py` and `test_dispensing_settlement.py` green, covering both roles, partial supplier settlement, cash, card, wire and denial.
 
-### Task 2: Evidence and shares
+### Task 2: Verify native evidence and sharing
 
-**Files:** Create `clinic_ui/runtime/payment_files.py`, `tests/unit/test_payment_files.py`. Review `../clinic_photos/clinic_photos/access/file_mixin.py` and `access/share.py` for composition.
+**Files:** Review `clinic_ui/endpoints/payment_evidence.py` and `tests/unit/test_payment_evidence.py`. Leave existing photo and certificate protections unchanged.
 
-- [ ] Run failing `test_file_scope`, `test_download_alias`, `test_share_validation` covering owner, revoked role, individual/everyone shares, reassignment and private URL aliases.
-- [ ] Implement `file_has_permission(doc, ptype, user, **kwargs)`, `file_query(user, **kwargs)`, `PaymentFileMixin.is_downloadable()` and `validate_docshare(doc, method=None)`. Apply the parent policy to payment evidence only, not the dispensing read exception. Preserve `super()` and native parent Write, File creation and uploader checks.
-- [ ] Test that native sharing cannot reopen a denied record. Check existing conflicting shares separately before rollout; report rather than revoke. Test photo, certificate and unrelated file behavior unchanged.
-- [ ] Run `test_payment_files.py` and `test_payment_evidence.py` green. Verify composition with the separate photo suite.
+- [ ] Run `test_payment_evidence.py` covering private attachment, native parent Write, File Create and uploader ownership. Do not change native sharing or add File hooks.
+- [ ] During Task 4 compare unshared access, owner access and intentional individual/everyone shares where available. Check list metadata separately from direct downloads and aliases. Record missing fixtures as unverified.
+- [ ] If unintended access is demonstrated, stop release, document the affected path and assess native configuration before requesting any custom restriction. Never auto-revoke shares.
 
 ### Task 3: Publication completeness and registration
 
