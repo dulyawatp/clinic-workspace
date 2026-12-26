@@ -58,15 +58,17 @@ def gateway():
     def get_doc(doctype, name, *, for_update=False):
         return (current_docs if for_update else docs)[doctype, name]
 
-    def sql(query, params):
-        assert "`tabHas Role`" in query and "parenttype = 'User'" in query
-        assert query.lower().rstrip().endswith("for update")
-        return current_roles[params[0]]
+    def get_values(doctype, filters, fieldname, *, order_by, for_update, cache):
+        assert doctype == "Has Role" and fieldname == "role"
+        user = filters["parent"]
+        assert filters == {"parent": user, "parenttype": "User", "parentfield": "roles"}
+        assert order_by == "name asc" and for_update is True and cache is False
+        return current_roles[user]
 
     frappe = SimpleNamespace(
         session=SimpleNamespace(user=actor),
         get_doc=get_doc,
-        db=SimpleNamespace(sql=sql),
+        db=SimpleNamespace(get_values=get_values),
         get_meta=lambda doctype: doctype,
         get_roles=roles.__getitem__,
         permissions=SimpleNamespace(has_permission=has_permission),

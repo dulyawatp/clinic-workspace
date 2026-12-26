@@ -1,6 +1,6 @@
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 
 from clinic_ui.endpoints import appointments, lab_reports, production_read
 
@@ -22,7 +22,7 @@ class ReceptionMutationScopeTests(unittest.TestCase):
                                                                       1 if doctype == "User" else
                                                                       {"name": "Room", "company": "Clinic",
                                                                        "is_group": 0, "allow_appointments": 1}),
-                                                                  sql=lambda *a, **kw: [("Receptionist",)])))
+                                                                   get_values=lambda *a, **kw: [("Receptionist",)])))
         self.gateway.deny = lambda: (_ for _ in ()).throw(PermissionError())
         self.production = (SimpleNamespace(as_role_map=lambda: {"REC": ("Receptionist",)}),
                            SimpleNamespace(user="rec"), "REC", ("Receptionist",))
@@ -137,20 +137,22 @@ class ReceptionMutationScopeTests(unittest.TestCase):
             if doctype == "User":
                 return 1
             return {"name": "Room", "company": "Clinic", "is_group": 0, "allow_appointments": 1}
-        def sql(query, params):
-            self.assertIn("for update", query.lower())
-            events.append(("Has Role", params[0]))
+        def get_values(*args, **kwargs):
+            events.append((args, kwargs))
             return [("Receptionist",)]
         self.gateway.frappe.get_doc = get_doc
         self.gateway.frappe.db.get_value = get_value
-        self.gateway.frappe.db.sql = sql
+        self.gateway.frappe.db.get_values = get_values
         with patch.object(production_read, "authorize_if_selected", return_value=self.production), \
              patch.object(appointments, "_reception_profile", return_value=self.profile):
             appointments.require_reception_mutation_scope(
                 self.gateway, "A", authorized_patient=self.locked.patient
             )
         self.assertEqual(events, [
-            ("User", "rec"), ("Has Role", "rec"), ("Patient Appointment", "A"),
+            ("User", "rec"),
+            (("Has Role", {"parent": "rec", "parenttype": "User"}, "role"),
+             {"order_by": "name asc", "for_update": True, "cache": False}),
+            ("Patient Appointment", "A"),
             ("Patient", self.locked.patient), ("patient_permission", "read"),
             ("Healthcare Service Unit", "Room"),
         ])
@@ -164,31 +166,36 @@ class ReceptionMutationScopeTests(unittest.TestCase):
                  patch.object(appointments, "_reception_profile", side_effect=AssertionError):
                 appointments.require_reception_mutation_scope(self.gateway, "A")
 
-    def test_non_rec_lab_rejects_revoked_locked_role(self):
+    def test_non_rec_lab_rejects_revoked_locked_role_or_failed_role_read(self):
         production = (SimpleNamespace(as_role_map=lambda: {"DOC": ("Doctor",)}),
                       SimpleNamespace(user="rec"), "DOC", ("Doctor",))
-        self.gateway.frappe.db = SimpleNamespace(
-            get_value=lambda *a, **kw: 1,
-            sql=lambda *a, **kw: [("Receptionist",)],
-        )
-        with patch.object(production_read, "authorize_if_selected", return_value=production), \
-             self.assertRaises(PermissionError):
-            appointments.require_reception_mutation_scope(self.gateway, "A")
+        for result in ([("Receptionist",)], [("Doctor", "extra")], RuntimeError("role read failed")):
+            get_values = Mock(side_effect=[result])
+            self.gateway.frappe.db = SimpleNamespace(get_value=lambda *a, **kw: 1, get_values=get_values)
+            with self.subTest(result=result):
+                with patch.object(production_read, "authorize_if_selected", return_value=production), \
+                     self.assertRaises(PermissionError):
+                    appointments.require_reception_mutation_scope(self.gateway, "A")
+                get_values.assert_called_once_with(
+                    "Has Role", {"parent": "rec", "parenttype": "User"}, "role",
+                    order_by="name asc", for_update=True, cache=False,
+                )
 
     def test_non_rec_role_locks_user_and_roles_and_rejects_disabled(self):
         production = (SimpleNamespace(as_role_map=lambda: {"DOC": ("Doctor",)}),
                       SimpleNamespace(user="rec"), "DOC", ("Doctor",))
         calls = []
         self.gateway.frappe.db.get_value = lambda *a, **kw: calls.append(("user", kw)) or 1
-        self.gateway.frappe.db.sql = lambda query, params: calls.append(("roles", query)) or [("Doctor",)]
+        self.gateway.frappe.db.get_values = lambda *a, **kw: calls.append(("roles", kw)) or [("Doctor",)]
         with patch.object(production_read, "authorize_if_selected", return_value=production):
             appointments.require_reception_mutation_scope(self.gateway, "A")
             self.assertEqual([call[0] for call in calls], ["user", "roles"])
             self.assertTrue(calls[0][1]["for_update"])
-            self.assertIn("for update", calls[1][1].lower())
+            self.assertTrue(calls[1][1]["for_update"])
             self.gateway.frappe.db.get_value = lambda *a, **kw: 0
             with self.assertRaises(PermissionError):
                 appointments.require_reception_mutation_scope(self.gateway, "A")
+            self.assertEqual(len(calls), 2)
 
     def test_rec_scope_rechecks_current_selected_unit_under_lock(self):
         for unit in ({"name": "Room", "company": "Other", "is_group": 0, "allow_appointments": 1},
@@ -233,7 +240,7 @@ class ReceptionMutationScopeTests(unittest.TestCase):
         fake.frappe.db.get_value = lambda doctype, *a, **kw: (
             1 if doctype == "User" else
             {"name": "Room", "company": "Clinic", "is_group": 0, "allow_appointments": 1})
-        fake.frappe.db.sql = lambda *a, **kw: [("Reception",), ("Doctor",)]
+        fake.frappe.db.get_values = lambda *a, **kw: [("Reception",), ("Doctor",)]
         fake._text_value = lambda value: value
         fake._time_value = lambda value: value
         fake._queue_fields_readable = lambda fields: True
@@ -260,20 +267,28 @@ class ReceptionMutationScopeTests(unittest.TestCase):
         self.gateway.frappe.local = SimpleNamespace(site="site.test")
         self.gateway.frappe.conf = settings
         self.gateway.fresh_user_roles = lambda user: ("Receptionist",)
-        self.gateway.frappe.db = SimpleNamespace(
-            sql=lambda *a, **kw: [("Receptionist",)],
-            get_value=lambda *a, **kw: {"name": "Room", "company": "Clinic",
-                                       "is_group": 0, "allow_appointments": 1})
+        db = self.gateway.frappe.db = Mock(spec=["get_values", "get_value"])
+        db.get_values.return_value = [("Receptionist",)]
+        db.get_value.return_value = {"name": "Room", "company": "Clinic",
+                                     "is_group": 0, "allow_appointments": 1}
         self.gateway.native_reception_appointment_profile_valid = lambda p: True
         scope = SimpleNamespace(clinic_date="2026-11-25", company="Clinic")
         with patch.object(production_site, "enrolled", return_value=True):
             appointments.require_reception_worker_scope(self.gateway, self.locked, scope)
-            get_unit = self.gateway.frappe.db.get_value
-            self.gateway.frappe.db.get_value = lambda *a, **kw: {
-                "name": "Room", "company": "Clinic", "is_group": 0, "allow_appointments": 0}
+            role_read = call.get_values(
+                "Has Role", {"parent": "rec", "parenttype": "User"}, "role",
+                order_by="name asc", for_update=True, cache=False,
+            )
+            self.assertEqual(db.mock_calls, [
+                role_read,
+                call.get_value("Healthcare Service Unit", "Room",
+                               ["name", "company", "is_group", "allow_appointments"],
+                               as_dict=True, for_update=True),
+            ])
+            db.get_value.return_value["allow_appointments"] = 0
             with self.assertRaises(PermissionError):
                 appointments.require_reception_worker_scope(self.gateway, self.locked, scope)
-            self.gateway.frappe.db.get_value = get_unit
+            db.get_value.return_value["allow_appointments"] = 1
             for field, value in (("company", "Other"), ("service_unit", "Other"),
                                  ("appointment_date", "2026-11-24")):
                 original = getattr(self.locked, field)
@@ -281,16 +296,22 @@ class ReceptionMutationScopeTests(unittest.TestCase):
                 with self.subTest(field=field), self.assertRaises(PermissionError):
                     appointments.require_reception_worker_scope(self.gateway, self.locked, scope)
                 setattr(self.locked, field, original)
-            for roles in (("Doctor",), ("Receptionist", "Doctor")):
-                self.gateway.frappe.db.sql = lambda *a, **kw: [(role,) for role in roles]
-                with self.subTest(roles=roles), self.assertRaises(PermissionError):
-                    appointments.require_reception_worker_scope(self.gateway, self.locked, scope)
+            for result in ([("Doctor",)], [("Receptionist",), ("Doctor",)],
+                           [("Receptionist", "extra")], RuntimeError("role read failed")):
+                db.reset_mock()
+                db.get_values.side_effect = [result]
+                with self.subTest(result=result):
+                    with self.assertRaises(PermissionError):
+                        appointments.require_reception_worker_scope(self.gateway, self.locked, scope)
+                    self.assertEqual(db.mock_calls, [role_read])
+            db.get_values.side_effect = None
+            db.get_values.return_value = [("Receptionist",), ("Doctor",)]
             profile["role_bundles"].append(["Receptionist", "Doctor"])
             appointments.require_reception_worker_scope(self.gateway, self.locked, scope)
             settings["clinic_ui_production_role_map"] = {
                 "REC": ["Healthcare Administrator"], "CAS": ["Accounts User"]}
             profile["role_bundles"].append(["Healthcare Administrator", "Accounts User"])
-            self.gateway.frappe.db.sql = lambda *a, **kw: [
+            db.get_values.return_value = [
                 ("Healthcare Administrator",), ("Accounts User",)]
             appointments.require_reception_worker_scope(self.gateway, self.locked, scope)
 

@@ -57,11 +57,13 @@ def pharmacy_recipients(gateway, company: str, *, for_update=False) -> tuple[str
             ):
                 raise ValueError()
             if for_update:
-                rows = frappe.db.sql(
-                    """select role from `tabHas Role`
-                       where parent = %s and parenttype = 'User' and parentfield = 'roles'
-                       order by name for update""",
-                    (user,),
+                rows = frappe.db.get_values(
+                    "Has Role",
+                    {"parent": user, "parenttype": "User", "parentfield": "roles"},
+                    "role",
+                    order_by="name asc",
+                    for_update=True,
+                    cache=False,
                 )
                 if not isinstance(rows, (list, tuple)) or any(
                     not isinstance(row, (list, tuple)) or len(row) != 1

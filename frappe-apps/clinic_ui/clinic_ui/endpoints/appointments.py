@@ -601,11 +601,9 @@ def require_reception_worker_scope(gateway, locked, scope):
             or gateway.setting("clinic_ui_production_read_enabled") is not True
             or production_site.enrolled(frappe, gateway.site, frappe.conf) is not True):
             gateway.deny()
-        rows = frappe.db.sql(
-            """select role from `tabHas Role`
-               where parent = %s and parenttype = 'User'
-               order by name for update""",
-            (actor,),
+        rows = frappe.db.get_values(
+            "Has Role", {"parent": actor, "parenttype": "User"}, "role",
+            order_by="name asc", for_update=True, cache=False,
         )
         if (not isinstance(rows, (list, tuple))
             or any(not isinstance(row, (tuple, list)) or len(row) != 1
@@ -661,11 +659,9 @@ def require_current_production_role(gateway, expected=None):
             gateway.deny()
         if gateway.frappe.db.get_value("User", view.user, "enabled", for_update=True) != 1:
             gateway.deny()
-        rows = gateway.frappe.db.sql(
-            """select role from `tabHas Role`
-               where parent = %s and parenttype = 'User'
-               order by name for update""",
-            (view.user,),
+        rows = gateway.frappe.db.get_values(
+            "Has Role", {"parent": view.user, "parenttype": "User"}, "role",
+            order_by="name asc", for_update=True, cache=False,
         )
         if (not isinstance(rows, (list, tuple))
             or any(not isinstance(row, (tuple, list)) or len(row) != 1

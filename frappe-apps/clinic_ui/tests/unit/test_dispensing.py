@@ -1,5 +1,6 @@
 from copy import deepcopy
 from types import SimpleNamespace
+from unittest.mock import Mock, call
 
 import pytest
 
@@ -376,14 +377,12 @@ def test_confirm_rejects_cached_company_role_revoked_while_pha_role_survives(vis
         "clinic_ui_dispensing_pharmacy_groups": {"A": "Pharmacy A"},
         "clinic_ui_production_role_map": {"PHA": ["Stock Manager"]},
     }
-    get_doc, sql = frappe.get_doc, frappe.db.sql
+    get_doc = frappe.get_doc
     has_permission, fields_readable = frappe.permissions.has_permission, gateway._fields_readable
     frappe.get_doc = lambda dt, name, **kwargs: (
         roster_docs[dt, name] if (dt, name) in roster_docs else get_doc(dt, name, **kwargs)
     )
-    frappe.db.sql = lambda query, params: (
-        [("Stock Manager",)] if "`tabHas Role`" in query else sql(query, params)
-    )
+    frappe.db.get_values = Mock(return_value=[("Stock Manager",)])
     frappe.get_roles = lambda user: (
         ["Stock Manager", "Company Selector"] if user == member else ["Stock Manager"]
     )
@@ -396,6 +395,13 @@ def test_confirm_rejects_cached_company_role_revoked_while_pha_role_survives(vis
     gateway.setting = settings.get
     monkeypatch.setattr(dispensing, "pharmacy_recipients", pharmacy_recipients)
     assert_confirmation_unavailable(visit, expected)
+    assert frappe.db.get_values.call_args_list == [
+        call(
+            "Has Role", {"parent": user, "parenttype": "User", "parentfield": "roles"},
+            "role", order_by="name asc", for_update=True, cache=False,
+        )
+        for user in ("pha-a@example.test", member)
+    ]
 
 
 @pytest.mark.parametrize("field,value", [
