@@ -49,6 +49,23 @@ def load_layout(gateway, payload, csrf_token):
     return result
 
 
+def load_applied_layout(gateway, payload, csrf_token):
+    _authorize(gateway, csrf_token, write=True, clinical_note_type_admin=True)
+    if not isinstance(payload, dict) or payload.keys() != {"name"}:
+        return _error(gateway, 422, "VALIDATION")
+    f = gateway.frappe
+    try:
+        result = layouts.load_applied_layout(gateway, payload["name"])
+    except (f.PermissionError, f.DoesNotExistError):
+        gateway.deny()
+    except (ValueError, f.ValidationError):
+        return _error(gateway, 422, "VALIDATION")
+    except Exception:
+        return _error(gateway, 503, "UNAVAILABLE")
+    gateway.strip_message_channels()
+    return result
+
+
 def preview_pdf(gateway, payload, csrf_token):
     _authorize(gateway, csrf_token, clinical_note_type_admin=True)
     if not isinstance(payload, dict) or payload.keys() not in (

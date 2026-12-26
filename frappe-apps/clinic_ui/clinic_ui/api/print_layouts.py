@@ -19,6 +19,11 @@ def load_layout(**form):
 
 
 @frappe.whitelist(methods=["POST"])
+def load_applied_layout(**form):
+    return endpoint.load_applied_layout(Gateway(), _body(form), _csrf_token(form))
+
+
+@frappe.whitelist(methods=["POST"])
 def preview_pdf(**form):
     result = endpoint.preview_pdf(Gateway(), _body(form), _csrf_token(form))
     if not isinstance(result, bytes):

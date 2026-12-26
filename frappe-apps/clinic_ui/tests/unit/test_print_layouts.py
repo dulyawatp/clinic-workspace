@@ -591,6 +591,108 @@ class PrintLayoutsTests(unittest.TestCase):
             "hasDraft": False, "canWrite": False, "canApply": False,
         })
 
+    def test_load_applied_layout_returns_only_applied_data_without_writes(self):
+        applied = layout("Applied")
+        draft = layout("Shared draft")
+        row = self.rows[self.name]
+        row["format_data"] = applied
+        self.allowed.remove("write")
+        for draft_data in (None, json.dumps({"format_data": draft}), "not valid draft JSON"):
+            row["draft_data"] = draft_data
+            before = {self.name: row.copy()}
+            with self.subTest(draft_data=draft_data):
+                self.assertEqual(self.call("load_applied_layout", name=self.name), {
+                    "name": self.name, "format_data": applied,
+                })
+                self.f.get_doc.assert_called_with("Print Format", self.name, for_update=False)
+                self.assertEqual(self.rows, before)
+        self.f.new_doc.assert_not_called()
+        self.assertEqual(self.events, [])
+        self.assertEqual(self.f.db.transaction_writes, 0)
+
+        row["draft_data"] = json.dumps({"format_data": draft})
+        self.assertEqual(self.call("load_layout", name=self.name), {
+            "name": self.name, "modified": self.original, "format_data": draft,
+            "hasDraft": True, "canWrite": False, "canApply": False,
+        })
+
+    def test_load_applied_layout_rejects_missing_or_invalid_applied_data(self):
+        row = self.rows[self.name]
+        row["draft_data"] = json.dumps({"format_data": layout("Valid draft")})
+        for applied in (None, "", "not valid JSON", layout(fieldname="note")):
+            with self.subTest(applied=applied):
+                row["format_data"] = applied
+                self.assert_error(self.call("load_applied_layout", name=self.name), 422, "VALIDATION")
+        row.update(format_data=layout(), disabled=0)
+        self.assert_error(self.call("load_applied_layout", name=self.name), 422, "VALIDATION")
+
+    def test_load_applied_layout_requires_exact_name_body(self):
+        for payload in ({}, {"name": None}, {"name": []}, {"name": self.name + " "},
+                        {"name": "Other format"}, {"name": self.name, "format_data": layout()}):
+            with self.subTest(payload=payload):
+                self.assert_error(self.call("load_applied_layout", **payload), 422, "VALIDATION")
+        self.f.get_doc.assert_not_called()
+
+    def test_load_applied_layout_denies_revoked_or_missing_source(self):
+        self.hidden.add(self.name)
+        with self.assertRaises(self.f.PermissionError):
+            self.call("load_applied_layout", name=self.name)
+        with self.assertRaises(self.f.PermissionError):
+            self.call("load_applied_layout", name="Clinic Layout - Missing")
+
+    def test_load_applied_layout_requires_read_and_create_field_permissions(self):
+        for permission in ("read", "create"):
+            with self.subTest(permission=permission):
+                self.allowed.remove(permission)
+                with self.assertRaises(self.f.PermissionError):
+                    self.call("load_applied_layout", name=self.name)
+                self.allowed.add(permission)
+                self.blocked[("Print Format", permission)] = {"format_data"}
+                with self.assertRaises(self.f.PermissionError):
+                    self.call("load_applied_layout", name=self.name)
+                self.blocked.clear()
+        self.masked.add("format_data")
+        with self.assertRaises(self.f.PermissionError):
+            self.call("load_applied_layout", name=self.name)
+
+    def test_load_applied_layout_requires_current_adm_csrf_and_write_availability(self):
+        roles = self.f.db.get_values.return_value
+        for fresh_roles, token, enabled in (([], self.csrf, True), (roles, "wrong", True),
+                                             (roles, self.csrf, False)):
+            with self.subTest(fresh_roles=fresh_roles, token=token, enabled=enabled):
+                self.f.db.get_values.return_value = fresh_roles
+                self.csrf = token
+                self.settings["clinic_ui_production_clinical_master_write_enabled"] = enabled
+                with self.assertRaises(self.f.PermissionError):
+                    self.call("load_applied_layout", name=self.name)
+        self.f.get_doc.assert_not_called()
+
+    def test_load_applied_layout_does_not_offer_copy_when_native_guard_unavailable(self):
+        with patch.dict(sys.modules, {"clinic_ui.runtime.print_layout_preview": None}):
+            self.assert_error(self.call("load_applied_layout", name=self.name), 503, "UNAVAILABLE")
+        self.f.get_doc.assert_not_called()
+
+    def test_load_applied_layout_api_is_post_only_and_forwards_body_and_csrf(self):
+        whitelist = Mock(side_effect=lambda **options: lambda fn: fn)
+        body = {"name": self.name}
+        form = {**body, "csrf_token": self.csrf}
+        modules = {
+            "frappe": SimpleNamespace(whitelist=whitelist),
+            "werkzeug.wrappers": SimpleNamespace(Response=Mock()),
+            "clinic_ui.api.patients": SimpleNamespace(
+                _body=Mock(return_value=body), _csrf_token=Mock(return_value=self.csrf),
+            ),
+        }
+        with patch.dict(sys.modules, modules):
+            api = import_module("clinic_ui.api.print_layouts")
+            with patch.object(api, "Gateway", return_value=self.gateway):
+                self.assertEqual(api.load_applied_layout(**form), {
+                    **body, "format_data": self.defaults["format_data"],
+                })
+            self.assertTrue(all(call.kwargs == {"methods": ["POST"]} for call in whitelist.call_args_list))
+        modules["clinic_ui.api.patients"]._body.assert_called_once_with(form)
+        modules["clinic_ui.api.patients"]._csrf_token.assert_called_once_with(form)
+
     def test_missing_authority_cannot_reach_storage(self):
         self.csrf = "wrong"
         with self.assertRaises(self.f.PermissionError):

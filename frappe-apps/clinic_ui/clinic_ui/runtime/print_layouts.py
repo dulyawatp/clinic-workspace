@@ -221,6 +221,16 @@ def load_layout(gateway, name, write_enabled):
     return _record(gateway, doc, write_enabled)
 
 
+def load_applied_layout(gateway, name):
+    _check_name(name)
+    if not can_create(gateway):
+        raise LayoutUnavailable
+    _require(gateway, _DOCTYPE, "read", (*_NATIVE, "format_data"))
+    doc = _doc(gateway, name)
+    _published(gateway, doc.get)
+    return {"name": doc.name, "format_data": doc.get("format_data")}
+
+
 def prepare_preview(gateway, format_data, *, name=None, modified=None):
     meta = _refresh_preview_permissions(gateway.frappe, _DOCTYPE)
     fields = _READ_FIELDS
