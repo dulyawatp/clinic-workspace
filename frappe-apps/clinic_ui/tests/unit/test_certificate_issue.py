@@ -6,8 +6,10 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from clinic_ui.endpoints import doctor_certificates
+from clinic_ui.runtime import certificate_release
 from clinic_ui.runtime.frappe_gateway import Gateway
 
+from . import test_certificate_release as release_tests
 from . import test_doctor_certificates as options_tests
 
 
@@ -360,6 +362,77 @@ class CertificateIssueTests(unittest.TestCase):
         self.assertEqual(len(self.insert_calls), 2)
         self.assertEqual(self.gateway.rollback.call_count, 2)
         self.gateway.strip_message_channels.assert_called()
+
+    def test_second_cashier_share_failure_rolls_back_note_file_and_first_share(self):
+        options_share = sys.modules["frappe"].share
+        release = release_tests.CertificateReleaseTests()
+        self.addCleanup(release.doCleanups)
+        release.setUp()
+        share = release.frappe.share
+        share.get_shared = options_share.get_shared
+        share.get_users = lambda doctype, name: (
+            release.get_users(doctype, name) if doctype == "File"
+            else options_share.get_users(doctype, name)
+        )
+        format_name = self.payload["format"]
+        self.fixture.docs["Print Format", format_name].update(doctype="Print Format", name=format_name)
+        self.fixture.settings["clinic_ui_certificate_signing"] = release.settings
+        self.f._dict, self.f.flags = release.frappe._dict, release.frappe.flags
+        self.f.local.form_dict = release.request
+        self.f.get_print = Mock(return_value=release.pdf)
+        self.f.get_cached_doc = self.f.get_doc
+        get_meta = self.f.get_meta
+        self.f.get_meta = lambda doctype: (
+            release.get_meta(doctype) if doctype == "DocShare" else get_meta(doctype)
+        )
+        self.f.db.count.side_effect = lambda doctype, filters: (
+            release.file_count(doctype, filters) if doctype == "File" else 1
+        )
+
+        def get_document(doctype, name=None):
+            if doctype == "File" or isinstance(doctype, dict) and doctype["doctype"] == "File":
+                return release.get_doc(doctype, name)
+            doc = self.get_document(doctype, name)
+            if doctype == "Clinical Note":
+                return release_tests.Doc(vars(doc), flags=release.note_flags)
+            return doc
+
+        self.f.get_doc.side_effect = get_document
+        pending_at_failure = []
+
+        def add_docshare(doctype, name, *, user, **rights):
+            if user == release.roster[1]:
+                pending_at_failure.append((
+                    tuple(self.pending), release.file.name, release.file.attached_to_name,
+                    [(row.user, row.share_name) for row in release.share_rows],
+                ))
+                raise RuntimeError("private cashier share detail")
+            return release.add_docshare(doctype, name, user=user, **rights)
+
+        def rollback():
+            self.rollback()
+            release.file = None
+            release.share_rows.clear()
+
+        share.add_docshare = Mock(side_effect=add_docshare)
+        self.f.db.rollback.side_effect = rollback
+        self.gateway.rollback.side_effect = lambda: Gateway.rollback(self.gateway)
+        with patch.dict(sys.modules, {"clinic_ui.runtime.certificate_release": certificate_release}):
+            self.assertEqual(self.issue(), (503, {"code": "UNAVAILABLE"}))
+
+        self.assertEqual([call.kwargs["user"] for call in share.add_docshare.call_args_list],
+                         list(release.roster))
+        self.assertEqual(len(pending_at_failure), 1)
+        number, = self.insert_calls
+        file_id = share.add_docshare.call_args.args[1]
+        self.assertEqual(pending_at_failure[0], ((number,), file_id, number, [(release.roster[0], file_id)]))
+        self.assertEqual(
+            (len(self.pending), int(release.file is not None), len(release.share_rows)),
+            (0, 0, 0), "pending Clinical Note, File, DocShare counts after outer rollback",
+        )
+        self.gateway.rollback.assert_called_once_with()
+        self.f.db.rollback.assert_called_once_with()
+        self.f.db.commit.assert_not_called()
 
     def test_release_permission_error_rolls_back_and_denies(self):
         self.release_pdf.side_effect = self.f.PermissionError("private native detail")
