@@ -24,10 +24,10 @@ No core changes, permission bypass, raw SQL, new locks, global grants, automatic
 
 ---
 
-### Task 1: Establish isolation before changing access
+### Task 1: Verify existing ERPNext permissions without changing access
 
 - [x] Compare `clinic_ui/core/owner_clinic_role_assignment.py` grants with native read/write/print/share checks on non-owned Receive and supplier Pay. Existing supplier exposure confirmed.
-- [ ] Prove least privilege on list and direct document paths: Cashier alone must not read or write Pay; Pharmacy must retain supplier posting; combined roles must retain independent permissions. Check File access and linked documents. Inspect `party_type` (Link to DocType) separately from `payment_type` (Select); a Customer-only filter does not establish Receive or patient linkage. Stop for approval if native configuration cannot separate these records. Do not remove posting rights to make a test green.
+- [ ] Record native list, document and File access for Cashier, Pharmacy and combined roles separately from Clinic UI actions. Keep ERPNext permissions unchanged. Verify Clinic UI receipt search, print and attachment exclude supplier payments. Do not infer native Submit or edit capability from Read/Write alone.
 
 ### Task 2: Authorize exact receipts and audit the actor
 

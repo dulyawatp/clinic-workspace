@@ -1,4 +1,10 @@
-# Payment isolation implementation plan
+# Payment isolation implementation plan — superseded
+
+**Do not execute the hook plan below.** The operator chose existing ERPNext
+native permissions for Payment Entry, File and DocShare. No new permission
+hooks or Finance Publisher grants. Follow the [current receipt permission
+boundary](../specs/2026-12-26-cashier-receipt-history-design.md#permission-boundary)
+and verify actual native access separately from Clinic UI workflow tests.
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 

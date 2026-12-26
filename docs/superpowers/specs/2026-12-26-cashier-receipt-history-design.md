@@ -18,27 +18,21 @@ Read-only UAT inspection: Clinic Cashier Payment Poster grants non-owner
 Payment Entry read/write/create/submit. A Cashier-only actor passed document
 read/write for a supplier Pay and another user's Receive; neither passed
 explicit print. This is a pre-existing native exposure, not proof that a
-submitted amount can be edited. A Clinic-only filter cannot fix direct API
-access. Treat native isolation as a release blocker. Verify actual grants,
-including combined roles, before changes. Preserve separately authorized
-Pharmacy operations.
+submitted amount can be edited. Clinic UI filtering does not restrict the
+native API. Verify and report actual native grants, including combined roles,
+separately from the actions offered in Clinic UI.
 
-### Approved isolation extension
+### Decision: use ERPNext native permissions
 
-The latest decision supersedes the proposed File and DocShare restrictions:
-use native private files, parent permissions and authorized sharing first.
-The approved Payment Entry hook remains limited to gaps in native role and
-User Permissions, which cannot distinguish payment direction (a Select).
-No new grants, raw SQL, second ledger or Core patches.
+This supersedes the proposed isolation hooks. Use existing ERPNext roles,
+User Permissions, document permissions, private File and DocShare behavior.
+Do not add Payment Entry, File or DocShare hooks, change existing grants,
+expand Finance Publisher access or automatically revoke shares.
 
-Cashier can handle patient receipts, not supplier payments. Pharmacy retains
-supplier payments and the minimum read needed for verified paid dispensing,
-not patient collection or access to slips. Combined staff retain the union of
-independently authorized duties. Protect both persisted and proposed records.
-Distinguish deliberate native shares from unintended access. Preserve the
-Clinic receipt checks independently of sharing. If testing demonstrates
-unexpected exposure, report the scope and native alternatives before seeking
-approval for any new File or DocShare hook. Do not revoke shares automatically.
+Within Clinic UI, Cashier handles patient receipts and Pharmacy handles
+supplier payments and verifies settlement before dispensing. Keep the
+existing workflow checks, including patient settlement proof for receipts.
+Do not claim these checks isolate all native Payment Entry access.
 
 Manager publication must reconcile the whole authorized source period.
 Never authorize a filtered subtotal as complete. If proof is unavailable,
