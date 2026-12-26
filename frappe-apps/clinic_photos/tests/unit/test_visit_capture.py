@@ -9,6 +9,7 @@ import pytest
 
 from clinic_photos.publication.contracts import VisitBinding
 from clinic_photos.publication.contracts import BeforeScope
+from clinic_photos import visit as visit_package
 
 
 def test_private_capture_module_exists():
@@ -16,7 +17,7 @@ def test_private_capture_module_exists():
 
 
 @pytest.fixture
-def visit():
+def visit(request):
     frappe = types.ModuleType("frappe")
     frappe.session = types.SimpleNamespace(user="doctor@example.test")
     frappe.PermissionError = PermissionError
@@ -46,6 +47,16 @@ def visit():
         body_area="Arm", viewpoint="Front", appointment_creation="ac",
         patient_creation="pc", encounter_creation="ec", grant_audit="G1",
     )
+    previous_capture = getattr(visit_package, "capture", None)
+
+    def restore_capture():
+        # Restoring sys.modules does not restore attributes on the parent package.
+        if previous_capture is None:
+            vars(visit_package).pop("capture", None)
+        else:
+            visit_package.capture = previous_capture
+
+    request.addfinalizer(restore_capture)
     with patch.dict(sys.modules, {"frappe": frappe}):
         sys.modules.pop("clinic_photos.visit.capture", None)
         capture = importlib.import_module("clinic_photos.visit.capture")

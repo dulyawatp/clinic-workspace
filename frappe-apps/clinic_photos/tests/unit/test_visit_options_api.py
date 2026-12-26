@@ -6,11 +6,12 @@ from unittest.mock import Mock, patch
 
 import pytest
 
+from clinic_photos import visit as visit_package
 from clinic_photos.visit.actor import require_visit_actor
 
 
 @pytest.fixture
-def env():
+def env(request):
     frappe = types.ModuleType("frappe")
     frappe.PermissionError = PermissionError
     frappe.ValidationError = ValueError
@@ -34,6 +35,16 @@ def env():
     frappe.has_permission = Mock(return_value=True)
     frappe.db = types.SimpleNamespace(transaction_writes=0, get_value=Mock(return_value="STATE"))
     projection = {"appointment": "APT", "patient": "PAT", "before": None, "after": None}
+    previous_capture = getattr(visit_package, "capture", None)
+
+    def restore_capture():
+        # Restoring sys.modules does not restore attributes on the parent package.
+        if previous_capture is None:
+            vars(visit_package).pop("capture", None)
+        else:
+            visit_package.capture = previous_capture
+
+    request.addfinalizer(restore_capture)
     with patch.dict(sys.modules, {"frappe": frappe}):
         sys.modules.pop("clinic_photos.api.visit_options", None)
         api = importlib.import_module("clinic_photos.api.visit_options")
