@@ -6,7 +6,8 @@ import pytest
 
 from clinic_ui.endpoints import supplier_invoices, supplier_payments, supplier_settlement
 
-from .test_supplier_invoices import PI, PO, lane, standalone
+from .test_po_receipts import Invalid as InvalidInvoice
+from .test_supplier_invoices import MULTI_REVIEW, PI, PO, lane, multi, standalone
 from .test_supplier_settlement import post, prepare
 
 
@@ -137,15 +138,23 @@ def test_partial_payment_posts_single_native_allocation_and_returns_fresh_balanc
 
 
 @pytest.fixture
-def standalone_payment_invoice(standalone):
-    s = prepare(standalone)
+def standalone_payment_invoice(standalone, request):
+    s = prepare(request.getfixturevalue("multi"), MULTI_REVIEW) if request.param else prepare(standalone)
     posted = post(s, s.invoice, s.invoice["grand_total"])
     posted["modified"] = REVIEWED
     return s, posted, supplier_invoices._visible
 
 
-def test_partial_payment_and_recovery_load_exact_standalone_invoice(
-    standalone_payment_invoice, payments, monkeypatch,
+@pytest.mark.parametrize(("standalone_payment_invoice", "scenario", "remaining"), [
+    (False, "partial", 9.85),
+    (True, "partial", 63.85),
+    (True, "full", 0),
+    (True, "lost-response", 63.85),
+    (True, "wrong-receipt", None),
+    (True, "wrong-readback", None),
+], indirect=["standalone_payment_invoice"])
+def test_payment_and_recovery_load_exact_standalone_invoice(
+    standalone_payment_invoice, payments, monkeypatch, scenario, remaining,
 ):
     s, posted, require_visible = standalone_payment_invoice
     s.po_required.reset_mock()
@@ -170,15 +179,36 @@ def test_partial_payment_and_recovery_load_exact_standalone_invoice(
 
     def pay_native(doc):
         post_payment(doc)
-        remaining = Decimal(str(outstanding)) - Decimal(str(doc["paid_amount"]))
-        native_invoice["outstanding"] = float(remaining)
-        posted.update(modified=native_invoice["modified"], outstanding_amount=float(remaining))
+        balance = float(Decimal(str(outstanding)) - Decimal(str(doc["paid_amount"])))
+        native_invoice["outstanding"] = balance
+        posted.update(modified=native_invoice["modified"], outstanding_amount=balance)
+        if scenario == "wrong-readback":
+            posted["items"][1]["qty"] = 1
 
     gateway.post_supplier_payment.side_effect = pay_native
-    request = {**REQUEST, "outstanding": outstanding}
-    expected = {**request, "modified": "after", "outstanding": 9.85, "payment": "PE-1"}
-    assert api.pay(gateway, request, "csrf") == expected
+    amount = outstanding if scenario == "full" else REQUEST["amount"]
+    request = {**REQUEST, "outstanding": outstanding, "amount": amount}
+    if scenario == "wrong-receipt":
+        posted["items"][1]["purchase_receipt"] = "PR-2"
+        with pytest.raises(InvalidInvoice):
+            api.pay(gateway, request, "csrf")
+        gateway.post_supplier_payment.assert_not_called()
+        return
+    if scenario == "wrong-readback":
+        with pytest.raises(InvalidInvoice):
+            api.pay(gateway, request, "csrf")
+        gateway.post_supplier_payment.assert_called_once()
+        gateway.frappe.db.commit.assert_not_called()
+        return
+    expected = {**request, "modified": "after", "outstanding": remaining, "payment": "PE-1"}
+    result = api.pay(gateway, request, "csrf")
+    if scenario != "lost-response":
+        assert result == expected
     assert api.payment_status(gateway, request, "csrf") == expected
+    ref, = draft["references"]
+    assert (ref["reference_doctype"], ref["reference_name"], ref["allocated_amount"]) == (
+        PI, "PI-1", amount,
+    )
     assert locks == [True, True, False]
     assert [(event[1], event[2]) for event in s.events if event[0] == PI] == [
         ("PI-1", True), ("PI-1", True), ("PI-1", False),

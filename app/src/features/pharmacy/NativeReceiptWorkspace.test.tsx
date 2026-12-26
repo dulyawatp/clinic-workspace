@@ -1029,6 +1029,101 @@ it("withholds invoice while an earlier lot posting is unconfirmed", async () => 
   expect(screen.queryByRole("region", invoicePanel)).not.toBeInTheDocument();
 });
 
+it("reviews each multiline receipt row and reconciles a lost invoice save only against the exact reviewed lines", async () => {
+  const first = { receipt_item: "PRI-1", item_code: "GAUZE-BOX", qty: 3, uom: "Box", rate: 29.13 };
+  const second = { receipt_item: "PRI-2", item_code: "GAUZE-BOX", qty: 7, uom: "Pack", rate: 11.25 };
+  const third = { receipt_item: "PRI-3", item_code: "BANDAGE", qty: 1, uom: "Roll", rate: 12 };
+  const items = [first, second, third];
+  const invoiceHeader = {
+    ...invoiceSource, company: review.company, supplier: review.supplier, currency: "THB", grand_total: 160, docstatus: 0,
+  };
+  const input = { ...invoiceSource, company: invoiceHeader.company, supplier: invoiceHeader.supplier, currency: invoiceHeader.currency,
+    grand_total: invoiceHeader.grand_total, items, bill_no: "MULTI-BILL", bill_date: "2026-12-16" };
+  const save = vi.fn();
+  const status = vi.fn();
+  let previewShape: typeof first | { items: typeof items } = first;
+  let lookup = { ...invoiceHeader, name: "PINV-MULTI", modified: "invoice-v1", bill_no: input.bill_no, bill_date: input.bill_date,
+    items: [first, { ...second, uom: "Bag" }, third] };
+  server.use(
+    http.post(`${method}receipt_detail`, () => postedDetail({
+      items: items.map(({ item_code, qty, uom }) => ({ item_code, item_name: null, qty, uom, matches_query: false })),
+    })),
+    http.post(`${invoiceMethod}preview`, () => reply({
+      ...invoiceHeader, name: null, modified: null, bill_no: null, bill_date: null, ...previewShape,
+    })),
+    http.post(`${invoiceMethod}save`, async ({ request }) => {
+      save(await request.json());
+      return HttpResponse.error();
+    }),
+    http.post(`${invoiceMethod}status`, async ({ request }) => {
+      status(await request.json());
+      return reply(lookup);
+    }),
+  );
+  open(`?receipt=${name}`);
+  const user = userEvent.setup();
+  const panel = within(await screen.findByRole("region", invoicePanel));
+  const preview = panel.getByRole("button", { name: "Preview supplier invoice" });
+  for (const mismatched of [
+    first,
+    { items: [first, second] },
+    { items: [second, first, third] },
+    { items: [first, { ...second, qty: 0 }, third] },
+    { items: [first, { ...second, qty: 8 }, third] },
+    { items: [first, { ...second, item_code: "OTHER" }, third] },
+    { items: [first, { ...second, uom: "Bag" }, third] },
+  ]) {
+    previewShape = mismatched;
+    await user.click(preview);
+    expect(await panel.findByRole("alert")).toHaveTextContent("Could not preview");
+    expect(panel.queryByLabelText("Supplier bill number")).not.toBeInTheDocument();
+  }
+  previewShape = { items };
+  await user.click(preview);
+  await user.type(await panel.findByLabelText("Supplier bill number"), input.bill_no);
+  await user.type(panel.getByLabelText("Supplier bill date"), input.bill_date);
+  await user.click(panel.getByRole("button", { name: "Review invoice draft" }));
+  const rows = within(panel.getByRole("list", { name: "Receipt items" })).getAllByRole("listitem");
+  expect(rows).toHaveLength(3);
+  expect(rows[0]).toHaveTextContent(/GAUZE-BOX.*3.*Box.*29\.13/);
+  expect(rows[1]).toHaveTextContent(/GAUZE-BOX.*7.*Pack.*11\.25/);
+  expect(rows[2]).toHaveTextContent(/BANDAGE.*1.*Roll.*12/);
+  expect(panel.getByText("160")).toBeVisible();
+  await user.click(panel.getByRole("button", { name: "Confirm and save draft" }));
+  expect(await panel.findByRole("alert")).toHaveTextContent("Save result unknown.");
+  await user.click(panel.getByRole("button", { name: "Check invoice status" }));
+  expect(await panel.findByRole("alert")).toHaveTextContent("Save result still unknown.");
+  expect(panel.queryByRole("button", { name: "Confirm and save draft" })).not.toBeInTheDocument();
+  lookup = { ...lookup, items };
+  await user.click(panel.getByRole("button", { name: "Check invoice status" }));
+  expect(await panel.findByText("PINV-MULTI")).toBeVisible();
+  expect(save).toHaveBeenCalledExactlyOnceWith(input);
+  expect(status.mock.calls).toEqual([[input], [input]]);
+});
+
+it("rejects multiline preview for a one-line receipt without changing native remaining quantity", async () => {
+  const remaining = { receipt_item: "PRI-1", item_code: gauze.item_code, qty: 1, uom: "Box", rate: 29.13 };
+  const header = { ...invoiceSource, company: review.company, supplier: review.supplier, currency: "THB", grand_total: 29.13,
+    docstatus: 0, name: null, modified: null, bill_no: null, bill_date: null };
+  let previewShape: typeof remaining | { items: typeof remaining[] } = {
+    items: [remaining, { ...remaining, receipt_item: "PRI-2" }],
+  };
+  server.use(
+    http.post(`${method}receipt_detail`, () => postedDetail()),
+    http.post(`${invoiceMethod}preview`, () => reply({ ...header, ...previewShape })),
+  );
+  open(`?receipt=${name}`);
+  const user = userEvent.setup();
+  const panel = within(await screen.findByRole("region", invoicePanel));
+  const preview = panel.getByRole("button", { name: "Preview supplier invoice" });
+  await user.click(preview);
+  expect(await panel.findByRole("alert")).toHaveTextContent("Could not preview");
+  previewShape = remaining;
+  await user.click(preview);
+  expect(await panel.findByLabelText("Supplier bill number")).toBeVisible();
+  expect(panel.getByText("1")).toBeVisible();
+});
+
 it.each(["leave for home", "revisit details through browser history", "check invoice status"])(
   "keeps local source locked but lets staff %s after an uncertain invoice save", async (next) => {
   const invoice = {

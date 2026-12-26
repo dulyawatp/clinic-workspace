@@ -85,13 +85,74 @@ const submitted = {
   docstatus: 1 as const,
 };
 
+const { receipt_item, item_code, qty, rate, ...header } = input;
+const firstLine = { receipt_item, item_code, qty, rate, uom: "Nos" };
+const secondLine = { receipt_item: "PR-ROW-2", item_code, qty: 2, rate: 15, uom: "Box" };
+const lines = [firstLine, secondLine];
+const multiInput = { ...header, items: lines };
+const multiPreview = { ...multiInput, bill_no: null, bill_date: null, name: null, modified: null, docstatus: 0 };
+const multiSaved = { ...multiInput, name: saved.name, modified: saved.modified, docstatus: 0 };
+
 beforeEach(() => {
   vi.clearAllMocks();
+  mocks.request.mockReset();
   mocks.current.mockReturnValue(true);
   mocks.token.mockReturnValue("csrf");
 });
 
 describe("native supplier invoice transport", () => {
+  it("round-trips ordered multiline preview, save and status using all line fields", async () => {
+    mocks.request.mockResolvedValueOnce(response(200, multiPreview))
+      .mockResolvedValueOnce(response(200, multiSaved))
+      .mockResolvedValueOnce(response(200, { ...multiSaved, docstatus: 1 }));
+    await expect(previewSupplierInvoice(source)).resolves.toEqual(multiPreview);
+    await expect(saveSupplierInvoice(multiInput)).resolves.toEqual(multiSaved);
+    await expect(readSupplierInvoice(multiInput)).resolves.toEqual({ ...multiSaved, docstatus: 1 });
+    expect(mocks.request.mock.calls.map(([method, init]) => [method, JSON.parse(init.body)])).toEqual([
+      ["clinic_ui.api.supplier_invoices.preview", source],
+      ["clinic_ui.api.supplier_invoices.save", multiInput],
+      ["clinic_ui.api.supplier_invoices.status", multiInput],
+    ]);
+  });
+
+  it("does not cap the number of native invoice lines", async () => {
+    const items = Array.from({ length: 101 }, (_, index) => ({ ...firstLine, receipt_item: `PR-ROW-${index + 1}` }));
+    mocks.request.mockResolvedValueOnce(response(200, { ...multiPreview, items }));
+    await expect(previewSupplierInvoice(source)).resolves.toEqual({ ...multiPreview, items });
+  });
+
+  it.each([
+    ["only one item", { ...multiPreview, items: lines.slice(0, 1) }],
+    ["mixed cardinality", { ...multiPreview, rate: 10 }],
+    ["duplicate receipt line", { ...multiPreview, items: [lines[0], { ...lines[1], receipt_item }] }],
+    ["invalid second quantity", { ...multiPreview, items: [lines[0], { ...lines[1], qty: Infinity }] }],
+    ["missing second UOM", { ...multiPreview, items: [lines[0], { ...lines[1], uom: undefined }] }],
+    ["extra nested key", { ...multiPreview, items: [lines[0], { ...lines[1], warehouse: "Store" }] }],
+  ])("rejects a malformed multiline preview with %s", async (_, message) => {
+    mocks.request.mockResolvedValueOnce(response(200, message));
+    await expect(previewSupplierInvoice(source)).rejects.toMatchObject({ kind: "unavailable" });
+  });
+
+  it("rejects malformed multiline input without dispatching a write", async () => {
+    const malformed = { ...multiInput, items: [firstLine, { ...secondLine, rate: 0 }] };
+    const mixed = { ...multiInput, qty };
+    await expect(saveSupplierInvoice(malformed)).rejects.toMatchObject({ kind: "rejected" });
+    await expect(saveSupplierInvoice(mixed)).rejects.toMatchObject({ kind: "rejected" });
+    expect(mocks.request).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["changed UOM", [lines[0], { ...lines[1], uom: "Bag" }]],
+    ["changed amount", [lines[0], { ...lines[1], rate: 16 }]],
+    ["changed receipt line", [lines[0], { ...lines[1], receipt_item: "PR-ROW-3" }]],
+    ["reordered lines", [...lines].reverse()],
+  ])("does not confirm a multiline save or status with %s", async (_, items) => {
+    mocks.request.mockResolvedValue(response(200, { ...multiSaved, items }));
+    await expect(saveSupplierInvoice(multiInput)).rejects.toMatchObject({ kind: "uncertain" });
+    await expect(readSupplierInvoice(multiInput)).rejects.toMatchObject({ kind: "unavailable" });
+    expect(mocks.request).toHaveBeenCalledTimes(2);
+  });
+
   it("previews a supplier invoice from the flat source with four nulls", async () => {
     mocks.request.mockResolvedValue(response(200, previewed));
     const signal = new AbortController().signal;

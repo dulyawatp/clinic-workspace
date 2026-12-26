@@ -5,11 +5,11 @@ from clinic_ui.runtime.purchase_receipts import insert_draft
 INVOICE = "Purchase Invoice"
 
 
-def map_invoice(frappe, receipt, row):
+def map_invoice(frappe, receipt, rows):
     mapper = frappe.get_attr(
         "erpnext.stock.doctype.purchase_receipt.purchase_receipt.make_purchase_invoice"
     )
-    return mapper(receipt, args={"filtered_children": [row]})
+    return mapper(receipt, args={"filtered_children": rows})
 
 
 def locked_bill_exists(frappe, key):

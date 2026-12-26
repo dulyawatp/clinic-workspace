@@ -9,8 +9,6 @@ from clinic_ui.endpoints import supplier_invoices as invoices
 INVOICE = invoices.INVOICE
 ITEM = invoices.INVOICE_ITEM
 PAYMENT = "Payment Entry"
-RECEIPT_BINDING = ("purchase_receipt", "pr_detail")
-BINDING = (*RECEIPT_BINDING, "purchase_order", "po_detail")
 SUBMIT_RIGHTS = ("write", "submit")
 EMBEDDED_SETTLEMENT = (
     "is_paid", "paid_amount", "base_paid_amount", "advances", "total_advance",
@@ -45,40 +43,32 @@ def load_invoice(gateway, name, *, lock=False):
     fields = (*invoices.HEADER, *invoices.BILL, "grand_total", "update_stock", "is_return", "return_against")
     if posted:
         fields += ("outstanding_amount",)
-    invoices._visible(gateway, doc, INVOICE, fields, ITEM, (*invoices.LINE, *BINDING))
-    items = doc.get("items")
+    invoices._visible(gateway, doc, INVOICE, fields, ITEM, invoices.INVOICE_LINE)
+    lines = invoices._invoice_rows(gateway, doc, persisted=True)
+    if len(lines) > 1:
+        invoices._visible(gateway, doc, INVOICE, (), ITEM, invoices.UNSUPPORTED_LINE)
     modified = po._version(doc.get("modified"))
     bill_date = str(doc.get("bill_date") or "")
+    receipt = lines[0].get("purchase_receipt")
     if (not (posted or po._docstatus(doc, 0)) or doc.get("update_stock") != 0
             or doc.get("is_return") or doc.get("return_against")
             or not modified or not receipts._text(doc.get("bill_no"))
             or not invoices._bill_date(bill_date)
-            or not isinstance(items, (list, tuple)) or len(items) != 1):
-        invoices._invalid(frappe)
-    item, = items
-    if (not invoices._child(item, doc, ITEM)
-            or not all(receipts._text(item.get(field)) for field in RECEIPT_BINDING)
-            or not receipts._positive(item.get("qty")) or not receipts._positive(item.get("rate"))
+            or not receipts._text(receipt)
             or not receipts._positive(doc.get("grand_total"))):
         invoices._invalid(frappe)
-    receipts._require_doc_permission(gateway, ITEM, item, "read")
-    pair = invoices._po_pair(frappe, item, "po_detail")
-    _, source_item = invoices._source(gateway, {
-        "receipt": item.get("purchase_receipt"), "receipt_modified": None,
-        "receipt_item": item.get("pr_detail"), "item_code": item.get("item_code"),
+    source, rows = invoices._source(gateway, {
+        "receipt": receipt, "receipt_modified": None,
         **{field: doc.get(field) for field in (*invoices.PARTY, "currency")},
     }, lock=lock, reconcile=True)
-    if (pair != invoices._po_pair(frappe, source_item, "purchase_order_item")
-            or item.get("uom") != source_item.get("uom")):
-        invoices._invalid(frappe)
+    items = invoices._bound_items(frappe, lines, source, rows, settlement=True)
     outstanding = doc.get("outstanding_amount") if posted else None
     if posted and (type(outstanding) not in (int, float) or not isfinite(outstanding)):
         invoices._invalid(frappe)
     return doc, {
         "invoice": name, "modified": modified, "docstatus": int(posted),
         **{field: doc.get(field) for field in (*invoices.PARTY, "bill_no", "grand_total", "currency")},
-        "bill_date": bill_date, "receipt": item.get("purchase_receipt"), "receipt_item": item.get("pr_detail"),
-        **{field: item.get(field) for field in invoices.LINE},
+        "bill_date": bill_date, "receipt": receipt, **items,
         "outstanding": outstanding,
         "can_submit": not posted and _can_submit(frappe, doc),
         "can_pay": posted and outstanding > 0 and all(
@@ -96,9 +86,11 @@ def detail(gateway, payload, csrf_token):
 
 
 def _line_identity(frappe, doc):
-    item, = doc.get("items")
-    return (item.get("name"), item.get("purchase_receipt"), item.get("pr_detail"),
-            invoices._po_pair(frappe, item, "po_detail"))
+    return {
+        item.get("pr_detail"): (item.get("name"), item.get("purchase_receipt"),
+                                invoices._po_pair(frappe, item, "po_detail"))
+        for item in doc.get("items")
+    }
 
 
 def submit_invoice(gateway, payload, csrf_token):

@@ -5,7 +5,7 @@ from copy import deepcopy
 
 import pytest
 
-from .test_supplier_invoices import PI, PO, PR, REVIEW, lane, standalone
+from .test_supplier_invoices import MULTI_REVIEW, PI, PO, PR, REVIEW, lane, multi, standalone
 from .test_po_receipts import Denied, Invalid
 
 
@@ -14,18 +14,20 @@ def settlement(lane):
     return prepare(lane)
 
 
-def prepare(lane):
+def prepare(lane, review=REVIEW):
     module = importlib.import_module("clinic_ui.endpoints.supplier_settlement")
-    saved = lane.ep.save_draft(lane.gateway, REVIEW, "token")
+    saved = lane.ep.save_draft(lane.gateway, review, "token")
     lane.invoice = lane.docs[PI, saved["name"]]
     lane.invoice["owner"] = "different-actor"
     lane.events.clear()
     lane.settlement = module
     lane.expected = {
-        **{key: REVIEW[key] for key in REVIEW if key != "receipt_modified"},
+        **{key: review[key] for key in review if key != "receipt_modified"},
         "invoice": saved["name"], "modified": saved["modified"], "docstatus": 0,
         "uom": "Box", "outstanding": None, "can_pay": False, "can_submit": True,
     }
+    if "items" in review:
+        del lane.expected["uom"]
     return lane
 
 
@@ -40,7 +42,8 @@ def submit(s, **kwargs):
 def post(s, doc, outstanding):
     result = deepcopy(doc)
     result.update(docstatus=1, modified="v-posted", outstanding_amount=outstanding)
-    result["items"][0].update(docstatus=1)
+    for line in result["items"]:
+        line.update(docstatus=1)
     s.docs[PI, "PI-1"] = result
     return result
 
@@ -218,3 +221,58 @@ def test_standalone_detail_still_denies_hidden_empty_po_fields(standalone):
     s.masks[f"{PI} Item"] = {"po_detail"}
     with pytest.raises(Denied):
         detail(s)
+
+
+def test_multi_settlement_reads_and_submits_exact_canonical_full_lines(multi):
+    s = prepare(multi, MULTI_REVIEW)
+    s.frappe.get_attr.reset_mock()
+    s.po_required.reset_mock()
+    s.invoice["items"].reverse()
+    assert detail(s) == s.expected
+    assert not any(event[-1] is True for event in s.events)
+
+    def dispatch(doc):
+        assert doc is s.invoice
+        assert (PI, "PI-1", True) in s.events
+        assert [(row["purchase_receipt"], row["pr_detail"]) for row in doc["items"]] == [
+            ("PR-1", "PRI-0"), ("PR-1", "PRI-1"),
+        ]
+        post(s, doc, 84)["items"].reverse()
+
+    s.gateway.submit_supplier_invoice = dispatch
+    expected = {**s.expected, "modified": "v-posted", "docstatus": 1,
+                "outstanding": 84, "can_submit": False, "can_pay": True}
+    assert submit(s) == expected
+    assert detail(s) == expected
+    assert s.events.count((PI, "PI-1", True)) == 2
+    s.po_required.assert_not_called()
+    s.frappe.get_attr.assert_not_called()
+    s.frappe.db.commit.assert_not_called()
+
+
+@pytest.mark.parametrize("mutate", [
+    lambda items: items.pop(),
+    lambda items: items[1].update(name="PII-1"),
+    lambda items: items[1].update(pr_detail="PRI-1"),
+    lambda items: items[1].update(purchase_receipt="PR-2"),
+    lambda items: items[1].update(purchase_order="PO-1", po_detail="POI-1"),
+    lambda items: items[1].update(qty=1),
+    lambda items: items[1].update(rate=21),
+    lambda items: items[1].update(uom="Box"),
+])
+def test_multi_settlement_rejects_off_binding_before_dispatch(multi, mutate):
+    s = prepare(multi, MULTI_REVIEW)
+    mutate(s.invoice["items"])
+    s.gateway.submit_supplier_invoice = lambda _: pytest.fail("off-binding invoice submitted")
+    with pytest.raises(Invalid):
+        submit(s)
+
+
+@pytest.mark.parametrize("changed", [{"qty": 1}, {"name": "PII-3"}, {"pr_detail": "PRI-1"}])
+def test_multi_submit_requires_fresh_identity_and_full_quantity(multi, changed):
+    s = prepare(multi, MULTI_REVIEW)
+    s.gateway.submit_supplier_invoice = lambda doc: post(s, doc, 84)["items"][1].update(changed)
+    with pytest.raises(Invalid):
+        submit(s)
+    assert s.docs[PI, "PI-1"]["docstatus"] == 1
+    s.frappe.db.commit.assert_not_called()

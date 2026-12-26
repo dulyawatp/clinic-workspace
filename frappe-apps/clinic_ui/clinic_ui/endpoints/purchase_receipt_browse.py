@@ -349,22 +349,28 @@ def _standalone_invoice_source(frappe, doc, items, access):
     from clinic_ui.endpoints import po_receipts as po, supplier_invoices as invoices
 
     lines = doc.get("items") or ()
-    if not po._docstatus(doc, 1) or len(lines) != 1 or len(items) != 1:
+    if not po._docstatus(doc, 1) or not lines or len(lines) != len(items):
         return None
-    line = lines[0]
-    links = ("purchase_order", "purchase_order_item")
     header = invoices.RECEIPT_HEADER
-    fields = (*invoices.LINE, *links)
+    fields = invoices.RECEIPT_LINE
     prior_messages = list(frappe.local.message_log)
     try:
-        if (not invoices._child(line, doc, native.LINE)
-                or not frappe.permissions.has_user_permission(line, user=frappe.session.user, ptype="read")
-                or not all(frappe.has_permission(invoices.INVOICE, ptype=p) for p in ("read", "create"))
+        if (not all(frappe.has_permission(invoices.INVOICE, ptype=p) for p in ("read", "create"))
                 or set(header) != _visible_fields(doc.meta, header, access)
                 or set(fields) != _visible_fields(frappe.get_meta(native.LINE), fields, access, parenttype=native.RECEIPT)
-                or any(line.get(key) not in (None, "") for key in links)
                 or doc.get("is_return") or doc.get("return_against") or doc.get("status") == "Closed"):
             return None
+        names = set()
+        for line in lines:
+            name = line.get("name")
+            if (not invoices._child(line, doc, native.LINE) or name in names
+                    or not frappe.permissions.has_user_permission(line, user=frappe.session.user, ptype="read")
+                    or invoices._po_pair(frappe, line, "purchase_order_item") is not None):
+                return None
+            if len(lines) > 1 and (not all(native._text(line.get(field)) for field in ("item_code", "uom"))
+                                  or not all(native._positive(line.get(field)) for field in ("qty", "rate"))):
+                return None
+            names.add(name)
     except (frappe.PermissionError, frappe.ValidationError):
         return None
     finally:

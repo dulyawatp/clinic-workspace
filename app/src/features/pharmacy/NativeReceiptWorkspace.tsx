@@ -298,7 +298,7 @@ function ReceiptDetailView({ name, query, invoiceLocked, onInvoiceLock }: {
   const reviewMatches = !review || (reviewItem && reviewItem.qty === review.qty && reviewItem.uom === review.stock_uom);
   const invoiceDraft = invoice_source && !result.lotUnavailable && reviewMatches &&
     <SupplierInvoiceDraft key={JSON.stringify([invoice_source.receipt, invoice_source.receipt_modified])}
-      source={invoice_source} onLock={onInvoiceLock} />;
+      source={invoice_source} receiptItems={items} onLock={onInvoiceLock} />;
   if (result.lotReview) return <>
     <NativeReceiptDraft directReview={{
       receipt: result.lotReview, canPost: result.lotReview.can_submit, stockVerified: false,

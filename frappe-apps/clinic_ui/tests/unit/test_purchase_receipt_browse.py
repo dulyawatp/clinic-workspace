@@ -436,6 +436,33 @@ class PurchaseReceiptBrowseTest(unittest.TestCase):
             self.assertNotIn("invoice_source", self.detail("PR-1"))
         self.assert_no_writes()
 
+    def test_invoice_source_requires_all_standalone_posted_lines_visible(self):
+        doc = self.docs["PR-1"].data
+        doc.update(doctype="Purchase Receipt", docstatus=1, status="To Bill")
+        first = doc["items"][0]
+        first.update(doctype="Purchase Receipt Item", docstatus=1, purchase_order="", purchase_order_item=None)
+        second = fixtures.Row(first, name="LINE-2")
+        doc["items"].append(second)
+        self.assertEqual(self.detail("PR-1").get("invoice_source"), {
+            "receipt": "PR-1", "receipt_modified": "2026-11-30 10:20:30.000001",
+        })
+        for denied in (self.user_denied, self.doc_denied):
+            denied.add("LINE-2")
+            self.assertNotIn("invoice_source", self.detail("PR-1"))
+            denied.clear()
+        for key, value in (
+            ("name", "LINE"), ("parent", "PR-2"), ("purchase_order", False),
+            ("purchase_order_item", "POI-1"), ("qty", 0),
+        ):
+            with self.subTest(key=key):
+                old = second.get(key)
+                second[key] = value
+                self.assertNotIn("invoice_source", self.detail("PR-1"))
+                second[key] = old
+        second.update(purchase_order="PO-1", purchase_order_item="POI-1")
+        self.assertNotIn("invoice_source", self.detail("PR-1"))
+        self.assert_no_writes()
+
     def test_denied_linked_item_is_not_disclosed_in_browse_review(self):
         doc = self.docs["PR-1"]
         permission = self.frappe.has_permission.side_effect

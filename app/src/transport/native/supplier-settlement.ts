@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { requestSupplierDocument, SupplierInvoiceError } from "./supplier-invoices";
+import { requestSupplierDocument, SupplierInvoiceError, supplierInvoiceItems } from "./supplier-invoices";
 
 const text = z.string().min(1);
 const number = z.number().finite();
@@ -13,24 +13,23 @@ const paymentInput = submitInput.extend({
   date: z.iso.date(),
   reference: z.string(),
 });
-const billShape = submitInput.extend({
+const billHeader = submitInput.extend({
   docstatus: z.union([z.literal(0), z.literal(1)]),
   company: text,
   supplier: text,
   bill_no: text,
   bill_date: z.iso.date(),
   receipt: text,
-  receipt_item: text,
-  item_code: text,
-  uom: text,
-  qty: number,
-  rate: number,
-  grand_total: number,
+  grand_total: number.positive(),
   currency: text,
   outstanding: number.nullable(),
   can_submit: z.boolean(),
   can_pay: z.boolean(),
-}).strict().refine((bill) => (bill.docstatus === 0) === (bill.outstanding === null));
+}).strict();
+const billShape = z.union([
+  billHeader.extend({ receipt_item: text, item_code: text, uom: text, qty: number.positive(), rate: number.positive() }),
+  billHeader.extend({ items: z.lazy(() => supplierInvoiceItems) }),
+]).refine((bill) => (bill.docstatus === 0) === (bill.outstanding === null));
 const methodShape = z.object({ method: text, account: text }).strict();
 const methodsShape = z.array(methodShape);
 const paymentShape = paymentInput.extend({ payment: text }).strict();

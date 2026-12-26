@@ -64,7 +64,7 @@ export async function readReceiptDetail(receiptName: string, query: string, sign
       (result.review && (result.review.name !== receiptName || result.review.docstatus !== result.summary.docstatus))) {
     throw new ReceiptRequestError("unavailable");
   }
-  if (result.invoice_source?.receipt !== result.summary.name || result.summary.docstatus !== 1 || result.items.length !== 1) {
+  if (result.invoice_source?.receipt !== result.summary.name || result.summary.docstatus !== 1 || !result.items.length) {
     delete result.invoice_source;
   }
   return result;

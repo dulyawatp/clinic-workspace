@@ -18,6 +18,14 @@ SOURCE = {"receipt": "PR-1", "receipt_modified": "2026-12-17 09:00:00.123456"}
 FACTS = dict(receipt_item="PRI-1", company="Clinic", supplier="SUP-1",
              item_code="MED-1", currency="THB", qty=3, rate=10, grand_total=30)
 REVIEW = {**SOURCE, **FACTS, "bill_no": "BILL-1", "bill_date": "2026-12-16"}
+MULTI_REVIEW = {
+    **SOURCE, "company": "Clinic", "supplier": "SUP-1", "currency": "THB", "grand_total": 84,
+    "bill_no": "BILL-1", "bill_date": "2026-12-16",
+    "items": [
+        {"receipt_item": "PRI-1", "item_code": "MED-1", "uom": "Box", "qty": 5, "rate": 10},
+        {"receipt_item": "PRI-0", "item_code": "MED-1", "uom": "Each", "qty": 1.5, "rate": 20},
+    ],
+}
 BILL_KEY = {key: REVIEW[key] for key in ("company", "supplier", "bill_no")}
 PI = "Purchase Invoice"
 PR = "Purchase Receipt"
@@ -110,8 +118,8 @@ def lane(monkeypatch):
                                  if k not in ("insert", "submit", "validate", "po_required")}))
         fresh.update(modified="v-pi", owner=frappe.session.user,
                      bill_date=date.fromisoformat(doc["bill_date"]))
-        fresh["items"][0].update(name="PII-1", parent="PI-1", parenttype=PI,
-                                 parentfield="items", docstatus=0)
+        for i, line in enumerate(fresh["items"], 1):
+            line.update(name=f"PII-{i}", parent="PI-1", parenttype=PI, parentfield="items", docstatus=0)
         changes(fresh)
         docs[PI, "PI-1"] = fresh
         matches.append("PI-1")
@@ -140,6 +148,16 @@ def standalone(lane):
     lane.pr_line.update(purchase_order=None, purchase_order_item="")
     lane.mapped["items"][0].update(purchase_order="", po_detail=None)
     return lane
+
+
+@pytest.fixture
+def multi(standalone):
+    s = standalone
+    s.mapped["items"][0]["qty"] = s.pr_line["qty"]
+    s.pr["items"].append(RowDoc(s.pr_line, name="PRI-0", uom="Each", qty=1.5, rate=20))
+    s.mapped["items"].append(RowDoc(s.mapped["items"][0], pr_detail="PRI-0", uom="Each", qty=1.5, rate=20))
+    s.mapped["grand_total"] = MULTI_REVIEW["grand_total"]
+    return s
 
 
 def invoke(lane, action, body=None, token="token"):
@@ -243,6 +261,155 @@ def test_standalone_stale_duplicate_and_posted_recovery_skip_remapping(standalon
     assert invoke(s, "status") == {"code": "OPERATION_CONFLICT"}
     s.frappe.get_attr.assert_not_called()
     s.po_required.assert_not_called()
+
+
+def test_multi_preview_and_save_map_once_and_return_canonical_full_lines(multi):
+    s = multi
+    s.mapped["items"].reverse()
+    assert invoke(s, "preview") == {**MULTI_REVIEW, "bill_no": None, "bill_date": None,
+                                    "name": None, "modified": None, "docstatus": 0}
+    expected_map = ("map", ("PR-1",), {"args": {"filtered_children": ["PRI-1", "PRI-0"]}})
+    assert s.events.count(expected_map) == 1
+    s.po_required.assert_called_once_with()
+    assert not s.matches
+
+    s.events.clear()
+    s.po_required.reset_mock()
+    assert invoke(s, "save", MULTI_REVIEW) == {**MULTI_REVIEW, "name": "PI-1",
+                                               "modified": "v-pi", "docstatus": 0}
+    s.po_required.assert_called_once_with()
+    assert s.events.count(expected_map) == 1
+    assert s.events.count(("insert", "BILL-1")) == 1
+    assert (s.events.index(("Supplier", "SUP-1", True)) < s.events.index((PR, "PR-1", True))
+            < s.events.index((PI, BILL_KEY, True)) < s.events.index(expected_map)
+            < s.events.index(("insert", "BILL-1")) < s.events.index((PI, "PI-1", True)))
+    assert not any(event[0] in (PO, f"{PO} Item") for event in s.events)
+    s.frappe.db.commit.assert_not_called()
+
+
+@pytest.mark.parametrize("mutate", [
+    lambda items: items.pop(),
+    lambda items: items[1].pop("uom"),
+    lambda items: items[1].update(extra=1),
+    lambda items: items[1].update(qty=True),
+    lambda items: items[1].update(rate=float("nan")),
+    lambda items: items[1].update(receipt_item="PRI-1"),
+])
+@pytest.mark.parametrize("action", ["save", "status"])
+def test_multi_review_payload_requires_exact_nested_schema(multi, mutate, action):
+    body = deepcopy(MULTI_REVIEW)
+    mutate(body["items"])
+    with pytest.raises(Invalid):
+        invoke(multi, action, body)
+    assert multi.events == []
+
+
+@pytest.mark.parametrize("mutate", [
+    lambda items: items.reverse(),
+    lambda items: items[1].update(receipt_item="PRI-2"),
+    lambda items: items[1].update(item_code="OTHER"),
+    lambda items: items[1].update(uom="Box"),
+    lambda items: items[1].update(qty=1),
+    lambda items: items[1].update(rate=21),
+])
+def test_multi_changed_review_does_not_insert(multi, mutate):
+    body = deepcopy(MULTI_REVIEW)
+    mutate(body["items"])
+    with pytest.raises(Invalid):
+        invoke(multi, "save", body)
+    assert not multi.matches
+
+
+@pytest.mark.parametrize("mutate", [
+    lambda items: items[1].update(name="PRI-1"),
+    lambda items: items[1].update(parent="PR-2"),
+    lambda items: items[1].update(docstatus=0),
+    lambda items: items[1].update(purchase_order="PO-1"),
+    lambda items: items[1].update(purchase_order="PO-1", purchase_order_item="POI-1"),
+    lambda items: [row.update(purchase_order="PO-1", purchase_order_item="POI-1") for row in items],
+])
+def test_multi_rejects_invalid_duplicate_and_po_linked_source_rows(multi, mutate):
+    mutate(multi.pr["items"])
+    with pytest.raises(Invalid):
+        invoke(multi, "preview")
+    multi.frappe.get_attr.assert_not_called()
+    assert not any(event[0] in (PO, f"{PO} Item") for event in multi.events)
+
+
+@pytest.mark.parametrize("mutate", [
+    lambda items: items.pop(),
+    lambda items: items.append(RowDoc(items[1], pr_detail="PRI-9")),
+    lambda items: items[1].update(pr_detail="PRI-1"),
+    lambda items: items[1].update(purchase_receipt="PR-2"),
+    lambda items: items[1].update(purchase_order="PO-1", po_detail="POI-1"),
+    lambda items: items[1].update(qty=1),
+    lambda items: items[1].update(qty=2),
+    lambda items: items[1].update(rate=21),
+    lambda items: items[1].update(uom="Box"),
+])
+@pytest.mark.parametrize("stage", ["mapping", "readback"])
+def test_multi_rejects_off_binding_or_not_full_lines(multi, mutate, stage):
+    if stage == "mapping":
+        mutate(multi.mapped["items"])
+    else:
+        multi.changes.side_effect = lambda doc: mutate(doc["items"])
+    with pytest.raises(Invalid):
+        invoke(multi, "save", MULTI_REVIEW)
+    assert bool(multi.matches) == (stage == "readback")
+    assert multi.po_required.call_count == (stage == "readback")
+    multi.frappe.db.commit.assert_not_called()
+
+
+def test_multi_checks_second_receipt_and_invoice_row_permissions(multi):
+    s = multi
+    s.frappe.permissions.has_user_permission.side_effect = (
+        lambda doc, **kw: doc.get("name") != "PRI-0"
+    )
+    with pytest.raises(Denied):
+        invoke(s, "preview")
+    s.frappe.get_attr.assert_not_called()
+
+    s.frappe.permissions.has_user_permission.side_effect = (
+        lambda doc, **kw: doc.get("name") != "PII-2"
+    )
+    with pytest.raises(Denied):
+        invoke(s, "save", MULTI_REVIEW)
+    assert s.matches == ["PI-1"]
+    assert invoke(s, "status", MULTI_REVIEW) is None
+
+
+def test_multi_stale_hidden_duplicate_and_posted_recovery_never_remap(multi):
+    s = multi
+    s.matches.append("HIDDEN")
+    s.hidden.add("HIDDEN")
+    assert invoke(s, "status", MULTI_REVIEW) is None
+    assert invoke(s, "save", MULTI_REVIEW) == {"code": "OPERATION_CONFLICT"}
+    s.frappe.get_attr.assert_not_called()
+    s.matches.clear()
+    saved = invoke(s, "save", MULTI_REVIEW)
+    s.frappe.get_attr.reset_mock()
+    s.po_required.reset_mock()
+    s.pr.update(modified="changed-by-native-post", status="Closed")
+    assert invoke(s, "save", MULTI_REVIEW) == {"code": "STALE_VERSION"}
+    fresh = s.docs[PI, "PI-1"]
+    fresh.update(docstatus=1, modified="posted", outstanding_amount=84)
+    for line in fresh["items"]:
+        line.update(docstatus=1)
+    assert invoke(s, "status", MULTI_REVIEW) == {**saved, "docstatus": 1, "modified": "posted"}
+    fresh["items"][1]["name"] = fresh["items"][0]["name"]
+    assert invoke(s, "status", MULTI_REVIEW) == {"code": "OPERATION_CONFLICT"}
+    s.po_required.assert_not_called()
+    s.frappe.get_attr.assert_not_called()
+
+
+def test_multi_save_policy_change_propagates_before_insert(multi):
+    invoke(multi, "preview")
+    rejection = Invalid("native requires a purchase order")
+    multi.po_required.side_effect = rejection
+    with pytest.raises(Invalid) as refused:
+        invoke(multi, "save", MULTI_REVIEW)
+    assert refused.value is rejection
+    assert not multi.matches
 
 
 @pytest.mark.parametrize("action", ["preview", "save", "status"])

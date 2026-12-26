@@ -55,6 +55,15 @@ const submitted: SupplierBill = {
   can_submit: false,
   can_pay: true,
 };
+const { receipt_item, item_code, uom, qty, rate, ...draftHeader } = draft;
+const lines = [
+  { receipt_item, item_code, uom, qty, rate },
+  { receipt_item: "ROW-2", item_code, uom: "Box", qty: 2, rate: 12 },
+];
+const multiDraft = { ...draftHeader, items: lines };
+const multiSubmitted = {
+  ...multiDraft, docstatus: 1, modified: submitted.modified, outstanding: 100, can_submit: false, can_pay: true,
+};
 const method = { method: "Cash", account: "Cash - C" };
 const input: SupplierPaymentInput = {
   ...invoice,
@@ -88,6 +97,27 @@ beforeEach(() => {
 
 describe("native supplier settlement", () => {
   const signal = new AbortController().signal;
+  it("reads and submits a multiline bill without changing settlement requests", async () => {
+    reply(multiDraft);
+    await expect(readSupplierInvoiceDetail(invoice, signal)).resolves.toEqual(multiDraft);
+    reply(multiSubmitted);
+    await expect(submitSupplierInvoice(submitInput)).resolves.toEqual(multiSubmitted);
+    expect(mocks.request.mock.calls.map(([method, init]) => [method, JSON.parse(init.body)])).toEqual([
+      ["clinic_ui.api.supplier_settlement.detail", invoice],
+      ["clinic_ui.api.supplier_settlement.submit_invoice", submitInput],
+    ]);
+  });
+
+  it.each([
+    ["mixed lines", { ...multiDraft, qty: 2 }],
+    ["invalid second UOM", { ...multiDraft, items: [lines[0], { ...lines[1], uom: " " }] }],
+    ["invalid second rate", { ...multiDraft, items: [lines[0], { ...lines[1], rate: -1 }] }],
+    ["duplicate receipt line", { ...multiDraft, items: [lines[0], { ...lines[1], receipt_item }] }],
+  ])("rejects malformed multiline detail with %s", async (_, malformed) => {
+    reply(malformed);
+    await expect(readSupplierInvoiceDetail(invoice, signal)).rejects.toMatchObject({ kind: "unavailable" });
+  });
+
   it.each([
     { suffix: "detail", body: invoice, result: draft, run: () => readSupplierInvoiceDetail(invoice, signal), signal },
     { suffix: "submit_invoice", body: submitInput, result: submitted, run: () => submitSupplierInvoice(submitInput) },

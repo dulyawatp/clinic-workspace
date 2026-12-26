@@ -48,7 +48,7 @@ it.each([
   ["receipt version hash", { ...invoiceSource, receipt_modified: "a".repeat(64) }, 1, [item], undefined],
   ["draft receipt", invoiceSource, 0, [item], undefined],
   ["no visible item", invoiceSource, 1, [], undefined],
-  ["multiple items", invoiceSource, 1, [item, item], undefined],
+  ["multiple items", invoiceSource, 1, [item, { ...item, qty: 2 }], invoiceSource],
 ] as const)("decodes optional invoice source with %s", async (_, invoice_source, docstatus, items, expected) => {
   const summary = { ...postedSummary, docstatus };
   vi.mocked(frappeRequest).mockResolvedValueOnce(new Response(JSON.stringify({

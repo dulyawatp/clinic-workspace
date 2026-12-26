@@ -1,31 +1,10 @@
-import { FRAPPE_CSRF_HEADER, frappeRequest, captureClinicRequestContext } from "./frappe";
+import { z } from "zod";
+import { FRAPPE_CSRF_HEADER, captureClinicRequestContext, frappeRequest } from "./frappe";
 import { nativeCsrfToken } from "./session";
 
 export interface SupplierInvoiceSource {
   receipt: string;
   receipt_modified: string;
-}
-
-export interface SupplierInvoiceInput extends SupplierInvoiceSource {
-  receipt_item: string;
-  company: string;
-  supplier: string;
-  item_code: string;
-  currency: string;
-  qty: number;
-  rate: number;
-  grand_total: number;
-  bill_no: string;
-  bill_date: string;
-}
-
-export interface SupplierInvoice extends Omit<SupplierInvoiceInput, "bill_no" | "bill_date"> {
-  bill_no: string | null;
-  bill_date: string | null;
-  uom: string;
-  name: string | null;
-  modified: string | null;
-  docstatus: 0 | 1;
 }
 
 export class SupplierInvoiceError extends Error {
@@ -34,30 +13,6 @@ export class SupplierInvoiceError extends Error {
     this.name = "SupplierInvoiceError";
   }
 }
-
-const SOURCE_KEYS = ["receipt", "receipt_modified"] as const;
-
-const INPUT_KEYS = [
-  ...SOURCE_KEYS,
-  "receipt_item",
-  "company",
-  "supplier",
-  "item_code",
-  "currency",
-  "qty",
-  "rate",
-  "grand_total",
-  "bill_no",
-  "bill_date",
-] as const;
-
-const INVOICE_KEYS = [
-  ...INPUT_KEYS,
-  "uom",
-  "name",
-  "modified",
-  "docstatus",
-] as const;
 
 function record(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -68,64 +23,48 @@ function identity(value: string): boolean {
     !/[\u0000-\u001f\u007f]/.test(value);
 }
 
-function isIdentity(value: unknown): value is string {
-  return typeof value === "string" && identity(value);
-}
+const id = z.string().refine(identity);
+const positive = z.number().finite().positive();
+const sourceShape = z.strictObject({ receipt: id, receipt_modified: id });
+const lineShape = z.strictObject({ receipt_item: id, item_code: id, uom: id, qty: positive, rate: positive });
+export const supplierInvoiceItems = z.array(lineShape).min(2).refine(
+  (items) => new Set(items.map((item) => item.receipt_item)).size === items.length,
+);
+const inputHeader = sourceShape.extend({
+  company: id, supplier: id, currency: id, grand_total: positive, bill_no: id, bill_date: z.iso.date(),
+});
+const inputShape = z.union([
+  inputHeader.extend(lineShape.omit({ uom: true }).shape),
+  inputHeader.extend({ items: supplierInvoiceItems }),
+]);
+const invoiceHeader = inputHeader.extend({
+  bill_no: id.nullable(),
+  bill_date: z.iso.date().nullable(),
+  name: id.refine((value) => !value.startsWith("new-")).nullable(),
+  modified: id.nullable(),
+  docstatus: z.union([z.literal(0), z.literal(1)]),
+});
+const invoiceShape = z.union([
+  invoiceHeader.extend(lineShape.shape),
+  invoiceHeader.extend({ items: supplierInvoiceItems }),
+]);
 
-function isDate(value: unknown): value is string {
-  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
-  const date = new Date(`${value}T00:00:00Z`);
-  return !Number.isNaN(date.valueOf()) && date.toISOString().slice(0, 10) === value;
-}
+export type SupplierInvoiceLine = z.infer<typeof lineShape>;
+export type SupplierInvoiceInput = z.infer<typeof inputShape>;
+export type SupplierInvoice = z.infer<typeof invoiceShape>;
 
-function positive(value: unknown): value is number {
-  return typeof value === "number" && Number.isFinite(value) && value > 0;
-}
-
-function exactKeys(value: Record<string, unknown>, keys: readonly string[]): boolean {
-  return Object.keys(value).length === keys.length &&
-    keys.every((key) => Object.hasOwn(value, key));
-}
-
-function validSource(source: SupplierInvoiceSource): boolean {
-  return SOURCE_KEYS.every((key) => isIdentity(source[key]));
-}
-
-function validInput(input: SupplierInvoiceInput): boolean {
-  return validSource(input) &&
-    isIdentity(input.receipt_item) &&
-    isIdentity(input.company) &&
-    isIdentity(input.supplier) &&
-    isIdentity(input.item_code) &&
-    isIdentity(input.currency) &&
-    positive(input.qty) &&
-    positive(input.rate) &&
-    positive(input.grand_total) &&
-    isIdentity(input.bill_no) &&
-    isDate(input.bill_date);
+export function sameSupplierInvoiceRows(a: SupplierInvoiceLine[], b: SupplierInvoiceLine[]) {
+  return a.length === b.length && a.every((line, index) => {
+    const other = b[index];
+    return other && line.receipt_item === other.receipt_item && line.item_code === other.item_code &&
+      line.uom === other.uom && line.qty === other.qty && line.rate === other.rate;
+  });
 }
 
 function invoiceRequest(input: SupplierInvoiceInput): SupplierInvoiceInput {
-  const body = {
-    receipt: input.receipt,
-    receipt_modified: input.receipt_modified,
-    receipt_item: input.receipt_item,
-    company: input.company,
-    supplier: input.supplier,
-    item_code: input.item_code,
-    currency: input.currency,
-    qty: input.qty,
-    rate: input.rate,
-    grand_total: input.grand_total,
-    bill_no: input.bill_no,
-    bill_date: input.bill_date,
-  };
-  if (!validInput(body)) throw new SupplierInvoiceError("rejected");
-  return body;
-}
-
-function validSavedName(name: unknown): name is string {
-  return isIdentity(name) && !name.startsWith("new-");
+  const body = inputShape.safeParse(input);
+  if (!body.success) throw new SupplierInvoiceError("rejected");
+  return body.data;
 }
 
 const CONFLICT_CODES: readonly unknown[] = ["STALE_VERSION", "OPERATION_CONFLICT"];
@@ -197,51 +136,18 @@ export async function requestSupplierDocument(
   return record(responseBody) ? responseBody.message : undefined;
 }
 
-function invoiceShape(raw: unknown): SupplierInvoice | null {
-  if (!record(raw) || !exactKeys(raw, INVOICE_KEYS)) return null;
-  if (
-    !SOURCE_KEYS.every((key) => isIdentity(raw[key])) ||
-    !isIdentity(raw.receipt_item) ||
-    !isIdentity(raw.company) ||
-    !isIdentity(raw.supplier) ||
-    !isIdentity(raw.item_code) ||
-    !isIdentity(raw.currency) ||
-    !positive(raw.qty) ||
-    !positive(raw.rate) ||
-    !positive(raw.grand_total) ||
-    (raw.bill_no !== null && !isIdentity(raw.bill_no)) ||
-    (raw.bill_date !== null && !isDate(raw.bill_date)) ||
-    !isIdentity(raw.uom) ||
-    (raw.name !== null && !validSavedName(raw.name)) ||
-    (raw.modified !== null && !isIdentity(raw.modified)) ||
-    (raw.docstatus !== 0 && raw.docstatus !== 1)
-  ) return null;
-  return {
-    receipt: raw.receipt as string,
-    receipt_modified: raw.receipt_modified as string,
-    receipt_item: raw.receipt_item,
-    company: raw.company,
-    supplier: raw.supplier,
-    item_code: raw.item_code,
-    currency: raw.currency,
-    qty: raw.qty,
-    rate: raw.rate,
-    grand_total: raw.grand_total,
-    bill_no: raw.bill_no,
-    bill_date: raw.bill_date,
-    uom: raw.uom,
-    name: raw.name,
-    modified: raw.modified,
-    docstatus: raw.docstatus,
-  };
-}
-
 function sameSource(invoice: SupplierInvoice, source: SupplierInvoiceSource): boolean {
-  return SOURCE_KEYS.every((key) => invoice[key] === source[key]);
+  return invoice.receipt === source.receipt && invoice.receipt_modified === source.receipt_modified;
 }
 
-function sameInput(invoice: SupplierInvoice, input: SupplierInvoiceInput): boolean {
-  return INPUT_KEYS.every((key) => invoice[key] === input[key]);
+export function matchesSupplierInvoiceInput(invoice: SupplierInvoice, input: SupplierInvoiceInput): boolean {
+  return sameSource(invoice, input) &&
+    invoice.company === input.company && invoice.supplier === input.supplier && invoice.currency === input.currency &&
+    invoice.grand_total === input.grand_total && invoice.bill_no === input.bill_no && invoice.bill_date === input.bill_date &&
+    ("items" in input
+      ? "items" in invoice && sameSupplierInvoiceRows(invoice.items, input.items)
+      : !("items" in invoice) && invoice.receipt_item === input.receipt_item && invoice.item_code === input.item_code &&
+        invoice.qty === input.qty && invoice.rate === input.rate);
 }
 
 /** Read the server-mapped draft values for one submitted receipt source. */
@@ -253,9 +159,9 @@ export async function previewSupplierInvoice(
     receipt: source.receipt,
     receipt_modified: source.receipt_modified,
   };
-  if (!validSource(body)) throw new SupplierInvoiceError("rejected");
+  if (!sourceShape.safeParse(body).success) throw new SupplierInvoiceError("rejected");
   const message = await requestSupplierDocument("read", "clinic_ui.api.supplier_invoices.preview", body, signal);
-  const invoice = invoiceShape(message);
+  const invoice = invoiceShape.safeParse(message).data;
   if (
     !invoice ||
     !sameSource(invoice, body) ||
@@ -274,10 +180,10 @@ export async function saveSupplierInvoice(
 ): Promise<SupplierInvoice> {
   const body = invoiceRequest(input);
   const message = await requestSupplierDocument("write", "clinic_ui.api.supplier_invoices.save", body);
-  const invoice = invoiceShape(message);
+  const invoice = invoiceShape.safeParse(message).data;
   if (
     !invoice ||
-    !sameInput(invoice, body) ||
+    !matchesSupplierInvoiceInput(invoice, body) ||
     invoice.name === null ||
     invoice.modified === null ||
     invoice.docstatus !== 0
@@ -293,10 +199,10 @@ export async function readSupplierInvoice(
   const body = invoiceRequest(input);
   const message = await requestSupplierDocument("read", "clinic_ui.api.supplier_invoices.status", body, signal);
   if (message === null) return null;
-  const invoice = invoiceShape(message);
+  const invoice = invoiceShape.safeParse(message).data;
   if (
     !invoice ||
-    !sameInput(invoice, body) ||
+    !matchesSupplierInvoiceInput(invoice, body) ||
     invoice.name === null ||
     invoice.modified === null
   ) throw new SupplierInvoiceError("unavailable");

@@ -24,7 +24,8 @@ vi.mock("../../transport/native/supplier-settlement", () => ({
   readSupplierInvoiceDetail: detail, readSupplierMethods: methods, submitSupplierInvoice: submit,
   paySupplier: pay, readSupplierPayment: status, SupplierSettlementError: SettlementError,
 }));
-vi.mock("../../transport/native/supplier-invoices", () => ({
+vi.mock("../../transport/native/supplier-invoices", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../transport/native/supplier-invoices")>()),
   previewSupplierInvoice: preview, saveSupplierInvoice: save, readSupplierInvoice: vi.fn(),
   SupplierInvoiceError: class extends Error {},
 }));
@@ -259,6 +260,52 @@ it("holds an unknown submission until the same invoice is confirmed submitted", 
   expect(await panel.findByText("Outstanding balance")).toBeVisible();
   expect(detail).toHaveBeenLastCalledWith({ invoice: "PINV-1" }, expect.any(AbortSignal));
   expect(submit).toHaveBeenCalledTimes(1);
+});
+
+it("reviews all invoice rows and keeps a lost submission locked until exact multiline readback", async () => {
+  const { receipt_item, item_code, qty, uom, rate, ...header } = draft;
+  const first = { receipt_item, item_code, qty, uom, rate };
+  const second = { receipt_item: "PRI-2", item_code, qty: 7, uom: "Pack", rate: 11.25 };
+  const items = [first, second];
+  const bill = { ...header, items, grand_total: 173 };
+  const submitted = { ...bill, items: items.map((item) => ({ ...item })), modified: posted.modified,
+    docstatus: 1, outstanding: 173, can_submit: false, can_pay: true };
+  submit.mockRejectedValueOnce(new Error("lost response"));
+  detail.mockResolvedValueOnce(bill)
+    .mockResolvedValueOnce({ ...submitted, items: [first, { ...second, rate: 12.25 }] })
+    .mockResolvedValueOnce({ ...submitted, modified: bill.modified })
+    .mockResolvedValueOnce(submitted);
+  open();
+  const user = userEvent.setup();
+  const panel = await find(user);
+  await user.click(panel.getByRole("button", { name: "Review invoice submission" }));
+  const rows = within(panel.getByRole("list", { name: "Receipt items" })).getAllByRole("listitem");
+  expect(rows).toHaveLength(2);
+  expect(rows[0]).toHaveTextContent(/GAUZE.*2 Box.*50 THB/);
+  expect(rows[1]).toHaveTextContent(/GAUZE.*7 Pack.*11\.25 THB/);
+  expect(panel.getByText("173 THB")).toBeVisible();
+  second.rate = 12.25;
+  await user.click(panel.getByRole("button", { name: "Confirm and submit invoice" }));
+  for (const _ of ["changed line", "stale version"]) {
+    await user.click(await panel.findByRole("button", { name: "Check invoice submission" }));
+    expect(await panel.findByRole("alert")).toHaveTextContent(/still unknown/i);
+    expect(panel.queryByRole("button", { name: "Confirm and submit invoice" })).not.toBeInTheDocument();
+  }
+  await user.click(panel.getByRole("button", { name: "Check invoice submission" }));
+  expect(await panel.findByText("Outstanding balance")).toBeVisible();
+  expect(submit).toHaveBeenCalledExactlyOnceWith({ invoice: bill.invoice, modified: bill.modified });
+});
+
+it("uses existing Thai receipt item labels for each settlement row", async () => {
+  const { receipt_item, item_code, qty, uom, rate, ...header } = draft;
+  const first = { receipt_item, item_code, qty, uom, rate };
+  detail.mockResolvedValueOnce({ ...header, items: [first, { ...first, receipt_item: "PRI-2", uom: "Pack" }] });
+  localStorage.setItem(LOCALE_KEY, "th");
+  open("?invoice=PINV-1");
+  const rows = within(await screen.findByRole("list", { name: "สินค้าในใบรับ" })).getAllByRole("listitem");
+  expect(rows).toHaveLength(2);
+  expect(rows[0]).toHaveTextContent(/สินค้า.*GAUZE.*จำนวน.*2 Box.*ราคาต่อหน่วย.*50 THB/);
+  expect(rows[1]).toHaveTextContent(/สินค้า.*GAUZE.*จำนวน.*2 Pack.*ราคาต่อหน่วย.*50 THB/);
 });
 
 it("blocks a reviewed payment after the active session changes", async () => {

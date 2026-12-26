@@ -2,6 +2,7 @@ import { useId, useLayoutEffect, useRef, useState, useSyncExternalStore } from "
 import { useTranslation } from "react-i18next";
 import { Button, Card } from "../../design/components";
 import { captureClinicRequestContext } from "../../transport/native/frappe";
+import { sameSupplierInvoiceRows } from "../../transport/native/supplier-invoices";
 import {
   paySupplier,
   readSupplierInvoiceDetail,
@@ -14,6 +15,7 @@ import {
   type SupplierPayment,
   type SupplierPaymentInput,
 } from "../../transport/native/supplier-settlement";
+import { SupplierInvoiceRows } from "./SupplierInvoiceDraft";
 
 type Review = { kind: "submit"; bill: SupplierBill } | { kind: "payment"; input: SupplierPaymentInput };
 type Action = "find" | "methods" | "write" | "recover";
@@ -44,13 +46,15 @@ const datePattern = /^\d{4}-\d{2}-\d{2}$/;
 const validId = (value: string) => value.length > 0 && value.length <= 140 && !/[\u0000-\u001f\u007f]/.test(value);
 
 function confirmsInvoice(found: SupplierBill, reviewed: SupplierBill) {
-  return found.docstatus === 1 && !!found.modified &&
+  return found.docstatus === 1 && !!found.modified && found.modified !== reviewed.modified &&
     found.invoice === reviewed.invoice && found.receipt === reviewed.receipt &&
-    found.receipt_item === reviewed.receipt_item && found.company === reviewed.company &&
+    found.company === reviewed.company &&
     found.supplier === reviewed.supplier && found.bill_no === reviewed.bill_no &&
-    found.bill_date === reviewed.bill_date && found.item_code === reviewed.item_code &&
-    found.currency === reviewed.currency && found.qty === reviewed.qty && found.uom === reviewed.uom &&
-    found.rate === reviewed.rate && found.grand_total === reviewed.grand_total;
+    found.bill_date === reviewed.bill_date && found.currency === reviewed.currency && found.grand_total === reviewed.grand_total &&
+    ("items" in reviewed
+      ? "items" in found && sameSupplierInvoiceRows(found.items, reviewed.items)
+      : !("items" in found) && found.receipt_item === reviewed.receipt_item && found.item_code === reviewed.item_code &&
+        found.qty === reviewed.qty && found.uom === reviewed.uom && found.rate === reviewed.rate);
 }
 
 function confirmsPayment(found: SupplierPayment | null, input: SupplierPaymentInput): found is SupplierPayment {
@@ -77,8 +81,8 @@ export function SupplierSettlement({ scope, handoff }: {
   const [problem, setProblem] = useState<Problem | null>(null);
   const [stage, setStage] = useState<Action | null>(null);
   const write = useSyncExternalStore(subscribeToWrite, () => readRetainedWrite(scope));
-  const bill = write?.bill ?? openedBill;
   const review = write?.review ?? plannedReview;
+  const bill = review?.kind === "submit" ? review.bill : write?.bill ?? openedBill;
   const active = useRef<AbortController | null>(null);
   const openFromLink = useRef<(invoice: string) => void>();
   const focusReview = useRef<HTMLHeadingElement>(null);
@@ -237,12 +241,15 @@ export function SupplierSettlement({ scope, handoff }: {
     ["billNumber", bill.bill_no],
     ["billDate", bill.bill_date],
     ["receipt", bill.receipt],
-    ["item", bill.item_code],
-    ["quantity", `${bill.qty} ${bill.uom}`],
-    ["rate", `${bill.rate} ${bill.currency}`],
+    ...("items" in bill ? [] : [
+      ["item", bill.item_code],
+      ["quantity", `${bill.qty} ${bill.uom}`],
+      ["rate", `${bill.rate} ${bill.currency}`],
+    ]),
     ["total", `${bill.grand_total} ${bill.currency}`],
     ...(bill.outstanding === null ? [] : [["outstanding", `${bill.outstanding} ${bill.currency}`]]),
   ];
+  const rows = bill && "items" in bill && <SupplierInvoiceRows items={bill.items} currency={bill.currency} />;
 
   return (
     <Card title={t("supplierSettlement.title")} hint={t("supplierSettlement.hint")}>
@@ -270,6 +277,7 @@ export function SupplierSettlement({ scope, handoff }: {
               <div key={label}><dt>{t(`supplierSettlement.${label}`)}</dt><dd><bdi>{value}</bdi></dd></div>
             ))}
           </dl>
+          {review?.kind !== "submit" && rows}
           {payment && <p role="status" className="pc-note">
             {t("supplierSettlement.paymentRecorded")}: <bdi>{payment.payment}</bdi>
           </p>}
@@ -277,7 +285,10 @@ export function SupplierSettlement({ scope, handoff }: {
           {!review && bill.docstatus === 0 && bill.can_submit && <div className="ops-form__actions">
             <Button type="button" disabled={!!stage} onClick={() => {
               setProblem(null);
-              setReview({ kind: "submit", bill });
+              setReview({
+                kind: "submit",
+                bill: "items" in bill ? { ...bill, items: bill.items.map((item) => ({ ...item })) } : bill,
+              });
             }}>{t("supplierSettlement.reviewSubmit")}</Button>
           </div>}
           {!review && canPay && methods === null && <div className="ops-form__actions">
@@ -326,6 +337,7 @@ export function SupplierSettlement({ scope, handoff }: {
               {t(review.kind === "submit" ? "supplierSettlement.reviewSubmit" : "supplierSettlement.reviewPayment")}
             </h4>
             <p className="pc-note">{t(review.kind === "submit" ? "supplierSettlement.submitNote" : "supplierSettlement.paymentNote")}</p>
+            {review.kind === "submit" && rows}
             {review.kind === "payment" && <dl className="receipt-draft-facts receipt-review-facts">
               {([
                 ["amount", `${review.input.amount} ${bill.currency}`],
