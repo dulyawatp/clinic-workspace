@@ -21,7 +21,29 @@ explicit print. This is a pre-existing native exposure, not proof that a
 submitted amount can be edited. A Clinic-only filter cannot fix direct API
 access. Treat native isolation as a release blocker. Verify actual grants,
 including combined roles, before changes. Preserve separately authorized
-Pharmacy operations. Do not implement custom permission hooks without approval.
+Pharmacy operations.
+
+### Approved isolation extension
+
+The operator approved restrictive Frappe hooks for Payment Entry, then File
+and DocShare limited to those payments. A picker-only filter leaves direct
+access open. Native User Permissions cannot distinguish the payment direction
+(a Select); Payment Entry hooks alone do not cover sharing or File downloads.
+Use native permission checks plus scoped vetoes, not a second ledger, new
+grants, raw SQL, global sharing changes or Core patches.
+
+Cashier can handle patient receipts, not supplier payments. Pharmacy retains
+supplier payments and the minimum read needed for verified paid dispensing,
+not patient collection or access to slips. Combined staff retain the union of
+independently authorized duties. Protect both persisted and proposed records.
+Do not let a share, file ownership, an alias of private bytes or a role change
+reopen a denied path. Preserve unrelated files, certificate sharing, visit
+photos and site-native permissions.
+
+Manager publication must reconcile the whole authorized source period.
+Never authorize a filtered subtotal as complete. If proof is unavailable,
+stop publication and block release; this is not a successful Manager test.
+No automatic changes to existing shares, permissions or transactions.
 
 Frappe 16.54.0 `www/printview.py:544–558` accepts read **or** print.
 Require native non-share document read independently, then call that validator
