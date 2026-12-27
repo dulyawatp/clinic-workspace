@@ -15,8 +15,11 @@ Existing site upgrade (after an approved backup, checksum and review)::
   env/bin/python /absolute/path/to/provision_certificate_fields.py --site EXACT_SITE
   env/bin/python /absolute/path/to/reviewed/checkout/deploy/clinic-site-template/provision_certificate_fields.py --site EXACT_SITE --apply
 
-Check-only reports missing, matching and incompatible fields. Apply inserts
-only missing approved Custom Field definitions through the native
+Check-only reports missing, matching and incompatible fields. Readiness also
+requires the native Clinical Note physical table columns to match stored
+metadata; a missing or stray column is a conflict and is never repaired
+automatically. Apply inserts only missing approved Custom Field definitions
+through the native
 ``frappe.custom.doctype.custom_field.custom_field.create_custom_fields``
 helper with ``ignore_validate=False`` and ``update=False``. Native
 provisioning generates the field records, updates the Clinical Note schema
@@ -36,7 +39,7 @@ from clinic_ui.runtime import certificate_fields as fields
 
 
 class VerificationError(RuntimeError):
-    """Fields may be installed, but effective metadata did not verify."""
+    """Fields may be installed, but metadata or physical columns did not verify."""
 
 
 def _in_setup_wizard(frappe):
@@ -93,7 +96,7 @@ def reconcile(frappe, *, apply=False):
             ):
                 raise VerificationError(
                     "Certificate fields may be installed; effective metadata "
-                    "verification failed. Inspect before retrying."
+                    "or physical columns failed verification. Inspect before retrying."
                 )
             after_commit = getattr(getattr(frappe, "db", None), "after_commit", None)
             add = getattr(after_commit, "add", None)
@@ -145,8 +148,8 @@ def main():
         print(json.dumps(report, sort_keys=True))
         return 0
     except VerificationError:
-        parser.exit(1, "Certificate fields may be installed; effective metadata "
-                       "verification failed. Inspect before retrying.\n")
+        parser.exit(1, "Certificate fields may be installed; metadata or "
+                       "physical columns failed verification. Inspect before retrying.\n")
     except Exception:
         # Never print database errors or other site data.
         parser.exit(1, "Refused: site or Clinical Note certificate field validation failed\n")

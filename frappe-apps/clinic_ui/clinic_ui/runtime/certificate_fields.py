@@ -57,10 +57,13 @@ def _flag_matches(value, expected):
     return type(value) in (int, bool) and value == expected
 
 
+_EMPTY_TEXT_FIELDS = ("options", "default", "fetch_from", "mandatory_depends_on")
+_EXPOSURE_FLAGS = ("hidden", "print_hide", "report_hide")
 _ABSENT_FLAGS = (
     "hidden", "unique", "in_list_view", "in_standard_filter",
     "in_global_search", "in_preview", "search_index", "ignore_xss_filter",
-    "allow_on_submit", "fetch_if_empty",
+    "allow_on_submit", "fetch_if_empty", "print_hide", "report_hide",
+    "is_virtual", "mask",
 )
 
 
@@ -100,60 +103,104 @@ def _note_scope(meta, masked):
         return None, "Clinical Note.note permission level invalid"
     if not _is_unmasked(_value(field, "mask", 0)) or NOTE_FIELD in masked:
         return None, "Clinical Note.note is masked"
+    if any(not _zero_or_none(_value(field, key, 0)) for key in _EXPOSURE_FLAGS):
+        return None, "Clinical Note.note visibility is restricted"
     return permlevel, None
 
 
-def _custom_row_matches(row, definition):
-    if _value(row, "dt") != CLINICAL_NOTE:
-        return False
-    for key in ("fieldname", "label", "fieldtype"):
-        if _value(row, key) != definition[key]:
-            return False
-    if _value(row, "options") not in (None, ""):
-        return False
-    for key in ("reqd", "read_only", "no_copy", "permlevel"):
-        if not _flag_matches(_value(row, key), definition[key]):
-            return False
-    if _value(row, "default") not in (None, "") or _value(row, "fetch_from") not in (None, ""):
-        return False
-    if any(not _zero_or_none(_value(row, key, 0)) for key in _ABSENT_FLAGS):
-        return False
-    if not _is_unmasked(_value(row, "mask", 0)):
-        return False
-    return True
+def _referenced_names(value):
+    if value in (None, ""):
+        return set()
+    if isinstance(value, str):
+        parts = value.replace("\n", ",").split(",")
+    elif isinstance(value, (list, tuple, set)):
+        parts = value
+    else:
+        return None
+    names = set()
+    for part in parts:
+        if not isinstance(part, str):
+            return None
+        name = part.strip()
+        if name:
+            names.add(name)
+    return names
 
 
-def _effective_matches(field, definition, permlevel, masked):
-    if field is None or _value(field, "fieldname") != definition["fieldname"]:
-        return False
+def _exposure_problem(meta):
+    for attr in ("title_field", "search_fields"):
+        names = _referenced_names(_value(meta, attr))
+        if names is None:
+            return f"Clinical Note.{attr} configuration invalid"
+        if names.intersection(_FIELDS_BY_NAME):
+            return f"Clinical Note.{attr} references certificate fields"
+    return None
+
+
+def _table_columns(frappe):
+    db = getattr(frappe, "db", None)
+    describe = getattr(db, "describe", None)
+    if not callable(describe):
+        return None, "Clinical Note table columns unavailable"
+    try:
+        rows = describe(CLINICAL_NOTE)
+    except Exception:
+        return None, "Clinical Note table columns unavailable"
+    if not isinstance(rows, (list, tuple)):
+        return None, "Clinical Note table columns invalid"
+    names = set()
+    for row in rows:
+        if isinstance(row, str) and row:
+            names.add(row)
+        elif (
+            isinstance(row, (list, tuple)) and row
+            and isinstance(row[0], str) and row[0]
+        ):
+            names.add(row[0])
+        else:
+            return None, "Clinical Note table columns invalid"
+    return names, None
+
+
+def _common_matches(record, definition):
     if (
-        _value(field, "fieldtype") != definition["fieldtype"]
-        or _value(field, "label") != definition["label"]
-        or _value(field, "options") not in (None, "")
-        or _value(field, "default") not in (None, "")
-        or _value(field, "fetch_from") not in (None, "")
+        _value(record, "fieldname") != definition["fieldname"]
+        or _value(record, "label") != definition["label"]
+        or _value(record, "fieldtype") != definition["fieldtype"]
     ):
         return False
+    if any(_value(record, key) not in (None, "") for key in _EMPTY_TEXT_FIELDS):
+        return False
     if any(
-        not _flag_matches(_value(field, key), definition[key])
+        not _flag_matches(_value(record, key), definition[key])
         for key in ("reqd", "read_only", "no_copy")
     ):
         return False
-    field_level = _value(field, "permlevel")
-    if type(field_level) is not int or field_level != permlevel:
+    level = _value(record, "permlevel")
+    if type(level) is not int or level != definition["permlevel"]:
         return False
-    if any(not _zero_or_none(_value(field, key, 0)) for key in _ABSENT_FLAGS):
-        return False
-    if (
-        not _is_unmasked(_value(field, "mask", 0))
-        or definition["fieldname"] in masked
-    ):
+    if any(not _zero_or_none(_value(record, key, 0)) for key in _ABSENT_FLAGS):
         return False
     return True
 
 
+def _custom_row_matches(row, definition):
+    return (
+        _value(row, "dt") == CLINICAL_NOTE
+        and _common_matches(row, definition)
+    )
+
+
+def _effective_matches(field, definition, masked):
+    return (
+        field is not None
+        and _common_matches(field, definition)
+        and definition["fieldname"] not in masked
+    )
+
+
 def inspect_fields(frappe):
-    """Classify approved fields against stored and effective native metadata."""
+    """Classify approved fields against stored, effective and physical metadata."""
     def unavailable(reason):
         return {
             "note_permlevel": None,
@@ -170,6 +217,12 @@ def inspect_fields(frappe):
     permlevel, scope_problem = _note_scope(meta, masked)
     if scope_problem is not None:
         return unavailable(scope_problem)
+    exposure_problem = _exposure_problem(meta)
+    if exposure_problem is not None:
+        return unavailable(exposure_problem)
+    columns, column_problem = _table_columns(frappe)
+    if columns is None:
+        return unavailable(column_problem)
 
     custom_rows = frappe.get_all(
         "Custom Field", filters={"dt": CLINICAL_NOTE}, fields=["*"],
@@ -202,20 +255,30 @@ def inspect_fields(frappe):
         custom = custom_by_name.get(name, [])
         system = system_by_name.get(name, [])
         effective = meta.get_field(name)
+        has_column = name in columns
         if not custom and not system and effective is None and name not in property_names:
-            missing.append(name)
+            if has_column:
+                incompatible.append(name)
+                reasons[name] = "Physical column exists without approved metadata"
+            else:
+                missing.append(name)
             continue
-        if (
-            system
-            or name in property_names
-            or len(custom) != 1
-            or not _custom_row_matches(custom[0], definition)
-            or not _effective_matches(effective, definition, permlevel, masked)
-        ):
-            incompatible.append(name)
-            reasons[name] = "Existing metadata differs from the approved definition"
-        else:
+        metadata_matches = (
+            not system
+            and name not in property_names
+            and len(custom) == 1
+            and _custom_row_matches(custom[0], definition)
+            and _effective_matches(effective, definition, masked)
+        )
+        if metadata_matches and has_column:
             matching.append(name)
+        else:
+            incompatible.append(name)
+            reasons[name] = (
+                "Physical column missing for stored metadata"
+                if metadata_matches
+                else "Existing metadata differs from the approved definition"
+            )
     return {
         "note_permlevel": permlevel,
         "missing": missing,
@@ -226,7 +289,7 @@ def inspect_fields(frappe):
 
 
 def certificate_fields_ready(frappe):
-    """True only when every approved field is exact in effective metadata."""
+    """True only when every approved field matches effective and physical metadata."""
     try:
         report = inspect_fields(frappe)
     except Exception:
