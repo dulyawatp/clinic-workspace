@@ -4,12 +4,26 @@ type FieldFormat = {
   font_size?: number;
 };
 
+// Native field names and types match core/certificate_fields.py.
+export const CERTIFICATE_FIELDS = [
+  { fieldname: "custom_clinic_certificate_number", fieldtype: "Data", en: "Certificate number", th: "เลขที่ใบรับรองแพทย์", sample: "SAMPLE-CERT-001" },
+  { fieldname: "custom_clinic_certificate_license", fieldtype: "Data", en: "Medical license number", th: "เลขที่ใบอนุญาตประกอบวิชาชีพเวชกรรม", sample: "SAMPLE-LIC-001" },
+  { fieldname: "custom_clinic_certificate_opinion", fieldtype: "Small Text", en: "Medical opinion", th: "ความเห็นแพทย์", sample: "อาการดีขึ้น พักผ่อนให้เพียงพอ" },
+  { fieldname: "custom_clinic_certificate_issued_on", fieldtype: "Date", en: "Date issued", th: "วันที่ออกใบรับรอง", sample: "2026-12-02" },
+  { fieldname: "custom_clinic_certificate_visit_on", fieldtype: "Date", en: "Visit date", th: "วันที่เข้ารับการตรวจ", sample: "2026-12-01" },
+  { fieldname: "custom_clinic_certificate_leave_from", fieldtype: "Date", en: "Leave start date", th: "วันที่เริ่มลาพัก", sample: "" },
+  { fieldname: "custom_clinic_certificate_leave_to", fieldtype: "Date", en: "Leave end date", th: "วันที่สิ้นสุดการลาพัก", sample: "" },
+] as const;
+
+type NativeField<T> = T extends { fieldtype: string; fieldname: string } ? Pick<T, "fieldtype" | "fieldname"> : never;
+
 export type PrintField = FieldFormat & { label: string } & (
   | { fieldtype: "Static Text"; fieldname: string; custom: 1; text: string }
   | ({ fieldtype: "Link"; show_label?: 1; custom?: 0 } & (
     | { fieldname: "patient"; options: "Patient" }
     | { fieldname: "practitioner"; options: "Healthcare Practitioner" }
   ))
+  | (NativeField<(typeof CERTIFICATE_FIELDS)[number]> & { show_label?: 1; custom?: 0 })
 );
 export type PrintColumn = { label: string; fields: PrintField[] };
 export type PrintSection = { label: string; columns: PrintColumn[] };
@@ -76,13 +90,17 @@ function validateField(value: unknown): void {
     }
     return;
   }
-  if (field.fieldtype !== "Link" || "text" in field ||
+  if ("text" in field ||
       ("custom" in field && field.custom !== 0) ||
-      ("show_label" in field && field.show_label !== 1) ||
-      !((field.fieldname === "patient" && field.options === "Patient") ||
-        (field.fieldname === "practitioner" && field.options === "Healthcare Practitioner"))) {
+      ("show_label" in field && field.show_label !== 1)) {
     unsupported();
   }
+  if (field.fieldtype === "Link") {
+    if ((field.fieldname === "patient" && field.options === "Patient") ||
+        (field.fieldname === "practitioner" && field.options === "Healthcare Practitioner")) return;
+  } else if (!("options" in field) && CERTIFICATE_FIELDS.some(({ fieldname, fieldtype }) =>
+    fieldname === field.fieldname && fieldtype === field.fieldtype)) return;
+  unsupported();
 }
 
 /** Validate without normalizing or dropping native values. Serialize with JSON.stringify. */

@@ -59,6 +59,26 @@ it("opens on demand, searches native names, and uses Thai controls", async () =>
   expect(await screen.findByRole("button", { name })).toBeVisible();
   expect(transport.listPrintLayouts).toHaveBeenLastCalledWith(1, expect.any(AbortSignal), "Sample");
 });
+it.each([undefined, false])("hides certificate fields when availability is %s", async (certificateFields) => {
+  transport.listPrintLayouts.mockResolvedValue(ready({ items: [{ name, hasDraft: false }], canCreate: true, hasNext: false, certificateFields }));
+  const { user } = await openList();
+  await user.click(screen.getByRole("button", { name: "New format" }));
+  expect(screen.queryByRole("button", { name: "Add Medical opinion" })).not.toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Add Patient" })).toBeVisible();
+  expect(screen.getByRole("button", { name: "Add static text" })).toBeVisible();
+});
+it("places a verified certificate field through the Thai picker and previews fictional values", async () => {
+  transport.listPrintLayouts.mockResolvedValue(ready({ items: [], canCreate: true, hasNext: false, certificateFields: true }));
+  const user = userEvent.setup();
+  render(panel(1, "th"));
+  await user.click(screen.getByRole("button", { name: "เปิดตัวแก้ไขรูปแบบการพิมพ์" }));
+  await user.click(await screen.findByRole("button", { name: "รูปแบบใหม่" }));
+  await user.type(screen.getByRole("searchbox", { name: "ค้นหาช่องบันทึกทางคลินิก" }), "ความเห็น");
+  await user.click(screen.getByRole("button", { name: "เพิ่มความเห็นแพทย์" }));
+  expect(within(screen.getByRole("region", { name: "ตัวอย่างรูปแบบ" }))
+    .getByText("อาการดีขึ้น พักผ่อนให้เพียงพอ")).toBeVisible();
+  expect(transport.createPrintLayout).not.toHaveBeenCalled();
+});
 
 it("edits one duplicate and moves it to an empty column with keyboard and click controls", async () => {
   const user = await openExisting();
@@ -357,15 +377,15 @@ it("duplicates only applied fields from a list row, previews without source, and
   expect(screen.queryByRole("button", { name: /Duplicate/ })).not.toBeInTheDocument();
   expect(screen.queryByRole("heading", { name })).not.toBeInTheDocument();
   expect(within(screen.getByRole("region", { name: "Sample preview" })).getAllByText(text.text)).toHaveLength(2);
-  const title = screen.getByRole("textbox", { name: "Format title" });
-  expect(title).toHaveValue("");
+  const duplicateTitle = screen.getByRole("textbox", { name: "Format title" });
+  expect(duplicateTitle).toHaveValue("");
   const create = screen.getByRole("button", { name: "Create format" });
   expect(create).toBeDisabled();
   await user.click(previewButton());
   expect(transport.previewPrintLayout).toHaveBeenCalledExactlyOnceWith(applied.format_data, undefined, expect.any(AbortSignal));
   await user.click(await screen.findByRole("button", { name: "Back to editing" }));
   expect(transport.createPrintLayout).not.toHaveBeenCalled();
-  await user.type(title, "Independent");
+  await user.type(duplicateTitle, "Independent");
   act(() => {
     fireEvent.click(create);
     fireEvent.click(create);

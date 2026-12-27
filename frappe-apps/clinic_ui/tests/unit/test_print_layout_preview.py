@@ -1,3 +1,4 @@
+import json
 from contextvars import copy_context
 from importlib import import_module
 from types import SimpleNamespace
@@ -5,10 +6,42 @@ from types import SimpleNamespace
 import pytest
 
 from clinic_ui import hooks
+from clinic_ui.core.certificate_fields import CERTIFICATE_FIELDS
 from clinic_ui.runtime import print_layouts
+
+from . import test_print_layouts
 
 
 NAME = "Clinic Layout - Visit Summary"
+
+
+def test_fictional_preview(monkeypatch):
+    case = test_print_layouts.PrintLayoutsTests()
+    case.setUp()
+    try:
+        case.certificate_ready = True
+        layout = json.loads(test_print_layouts.static_layout())
+        layout["sections"][0]["columns"][0]["fields"].extend(CERTIFICATE_FIELDS)
+        entries = []
+        render = test_print_layouts.PreviewRenderer.render_pdf
+
+        def capture(renderer):
+            entries.append(renderer.doc.copy())
+            return render(renderer)
+
+        monkeypatch.setattr(test_print_layouts.PreviewRenderer, "render_pdf", capture)
+        pdf = case.call("preview_pdf", format_data=json.dumps(layout))
+        assert "อาการดีขึ้น พักผ่อนให้เพียงพอ".encode() in pdf
+        assert b"<p>Leave start date</p>" in pdf
+        assert b"<p>Leave end date</p>" in pdf
+        assert not entries[0].get("custom_clinic_certificate_leave_from")
+        assert not entries[0].get("custom_clinic_certificate_leave_to")
+        assert len(case.f.get_doc.call_args_list) == 1
+        assert case.f.get_doc.call_args.args[0]["doctype"] == "Clinical Note"
+        case.f.get_list.assert_not_called()
+        assert case.events == []
+    finally:
+        case.doCleanups()
 
 
 class NativePrintFormat:

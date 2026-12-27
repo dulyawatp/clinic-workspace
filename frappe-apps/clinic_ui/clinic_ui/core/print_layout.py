@@ -3,10 +3,13 @@
 import json
 import re
 
+from clinic_ui.core.certificate_fields import CERTIFICATE_FIELDS
+
 _ERROR = "Unsupported native print layout"
 # JSON decoding combines valid escaped pairs into supplementary code points.
 _UNSAFE_TEXT = re.compile(r"[<>]|\{[{%#]|[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\ud800-\udfff]")
 _STATIC_NAME = re.compile(r"static_text(?:_[A-Za-z0-9]+)*")
+_CERTIFICATE_FIELD_TYPES = tuple((field["fieldname"], field["fieldtype"]) for field in CERTIFICATE_FIELDS)
 
 
 def _unique_object(pairs):
@@ -47,7 +50,8 @@ def _validate_field(value):
         raise ValueError(_ERROR)
 
     name = field.get("fieldname")
-    if field.get("fieldtype") == "Static Text":
+    fieldtype = field.get("fieldtype")
+    if fieldtype == "Static Text":
         custom = field.get("custom")
         if ("options" in field or "show_label" in field
                 or not _flag(custom) or custom != 1
@@ -56,17 +60,20 @@ def _validate_field(value):
             raise ValueError(_ERROR)
         return
 
-    if (field.get("fieldtype") != "Link" or "text" in field
+    if ("text" in field
             or ("custom" in field and (not _flag(field["custom"]) or field["custom"] != 0))
-            or ("show_label" in field and (not _flag(field["show_label"]) or field["show_label"] != 1))
-            or (name, field.get("options")) not in (
-                ("patient", "Patient"), ("practitioner", "Healthcare Practitioner"),
-            )):
+            or ("show_label" in field and (not _flag(field["show_label"]) or field["show_label"] != 1))):
         raise ValueError(_ERROR)
+    if fieldtype == "Link":
+        if (name, field.get("options")) in (("patient", "Patient"), ("practitioner", "Healthcare Practitioner")):
+            return
+    elif "options" not in field and (name, fieldtype) in _CERTIFICATE_FIELD_TYPES:
+        return
+    raise ValueError(_ERROR)
 
 
 def parse_print_layout(raw: str) -> dict:
-    """Return validated JSON unchanged; Task 2 checks installed Link metadata."""
+    """Return validated JSON unchanged; runtime checks native availability."""
     try:
         layout = json.loads(raw, object_pairs_hook=_unique_object)
     except (ValueError, RecursionError):

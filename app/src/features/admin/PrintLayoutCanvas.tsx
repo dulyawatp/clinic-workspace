@@ -7,7 +7,7 @@ import {
 } from "@dnd-kit/react";
 import { Fragment, type ReactNode, useEffect, useId, useRef, useState } from "react";
 import { Button } from "../../design/components";
-import { type FieldAddress, moveField, type PrintField, type PrintLayout, removeColumn } from "./print-layout";
+import { CERTIFICATE_FIELDS, type FieldAddress, moveField, type PrintField, type PrintLayout, removeColumn } from "./print-layout";
 import { usePrintLayoutCopy } from "./print-layout-copy";
 
 type Copy = ReturnType<typeof usePrintLayoutCopy>;
@@ -32,9 +32,10 @@ function readFieldAddress(parts: string[]): FieldAddress | undefined {
 }
 
 const LINKS = [
-  { fieldname: "patient", options: "Patient", en: "Patient", th: "ผู้ป่วย", sample: "SAMPLE-PATIENT" },
-  { fieldname: "practitioner", options: "Healthcare Practitioner", en: "Practitioner", th: "แพทย์ผู้รักษา", sample: "SAMPLE-PRACTITIONER" },
+  { fieldtype: "Link", fieldname: "patient", options: "Patient", en: "Patient", th: "ผู้ป่วย", sample: "SAMPLE-PATIENT" },
+  { fieldtype: "Link", fieldname: "practitioner", options: "Healthcare Practitioner", en: "Practitioner", th: "แพทย์ผู้รักษา", sample: "SAMPLE-PRACTITIONER" },
 ] as const;
+const NATIVE_FIELDS = [...LINKS, ...CERTIFICATE_FIELDS];
 
 function Grip({ kind, id, label, disabled, instructions, children }: {
   kind: DragKind; id: string; label: string; disabled: boolean; instructions: string; children: ReactNode;
@@ -79,8 +80,8 @@ function columnName(copy: Copy, section: number, column: number) {
   return copy(`ส่วน ${section + 1} คอลัมน์ ${column + 1}`, `Section ${section + 1}, Column ${column + 1}`);
 }
 
-export function PrintLayoutCanvas({ layout, disabled, readOnly, onChange }: {
-  layout: PrintLayout; disabled: boolean; readOnly: boolean; onChange: (layout: PrintLayout) => void;
+export function PrintLayoutCanvas({ layout, disabled, readOnly, certificateFields, onChange }: {
+  layout: PrintLayout; disabled: boolean; readOnly: boolean; certificateFields: boolean; onChange: (layout: PrintLayout) => void;
 }) {
   const copy = usePrintLayoutCopy();
   const previewId = useId();
@@ -197,7 +198,7 @@ export function PrintLayoutCanvas({ layout, disabled, readOnly, onChange }: {
     if (destination.section === section) setDestination({ section, column: 0 });
   }
 
-  const matchingLinks = LINKS.filter(({ en, th, fieldname }) =>
+  const matchingNative = (certificateFields ? NATIVE_FIELDS : LINKS).filter(({ en, th, fieldname }) =>
     [th, en.toLowerCase(), fieldname].some((value) => value.includes(fieldSearch)));
   const staticMatches = ["static text", "ข้อความคงที่"].some((value) => value.includes(fieldSearch));
   const srInstructions = copy(
@@ -247,7 +248,9 @@ export function PrintLayoutCanvas({ layout, disabled, readOnly, onChange }: {
                         {column.fields.map((field, index) => {
                           const address = { section: s, column: c, index };
                           const key = fieldKey(address);
-                          const label = field.label || (field.fieldtype === "Link" ? field.fieldname : copy("ข้อความ", "Text"));
+                          const certificate = CERTIFICATE_FIELDS.find(({ fieldname }) => fieldname === field.fieldname);
+                          const label = field.label || (certificate ? copy(certificate.th, certificate.en) :
+                            field.fieldtype === "Link" ? field.fieldname : copy("ข้อความ", "Text"));
                           const current = Boolean(selection && fieldKey(selection) === key);
                           return (
                             <Fragment key={index}>
@@ -264,7 +267,8 @@ export function PrintLayoutCanvas({ layout, disabled, readOnly, onChange }: {
                                     }}
                                     aria-label={copy(`แก้ไข ${label}`, `Edit ${label}`)}>
                                     <strong>{label}</strong>
-                                    <span>{field.fieldtype === "Static Text" ? field.text || copy("ข้อความคงที่", "Static text") : field.fieldname}</span>
+                                    <span>{field.fieldtype === "Static Text" ? field.text || copy("ข้อความคงที่", "Static text") :
+                                      certificate ? copy("ช่องใบรับรองแพทย์", "Certificate field") : field.fieldname}</span>
                                   </button>
                                 </Grip>
                               </div>
@@ -325,14 +329,12 @@ export function PrintLayoutCanvas({ layout, disabled, readOnly, onChange }: {
               {staticMatches && <Button size="sm" onClick={() => addField({ label: copy("ข้อความ", "Text"), fieldtype: "Static Text", fieldname: "static_text", custom: 1, text: "" })}>
                 {copy("เพิ่มข้อความคงที่", "Add static text")}
               </Button>}
-              {matchingLinks.map(({ th, en, fieldname }) => (
-                <Button size="sm" key={fieldname} onClick={() => addField({ label: copy(th, en), show_label: 1, fieldtype: "Link",
-                  ...(fieldname === "patient" ? { fieldname, options: "Patient" } : { fieldname, options: "Healthcare Practitioner" }),
-                })}>
+              {matchingNative.map(({ th, en, sample: _sample, ...field }) => (
+                <Button size="sm" key={field.fieldname} onClick={() => addField({ ...field, label: copy(th, en), show_label: 1 })}>
                   {copy(`เพิ่ม${th}`, `Add ${en}`)}
                 </Button>
               ))}
-              {!staticMatches && !matchingLinks.length && <p className="pc-note">{copy("ไม่พบช่องที่ตรงกับคำค้น", "No fields match this search.")}</p>}
+              {!staticMatches && !matchingNative.length && <p className="pc-note">{copy("ไม่พบช่องที่ตรงกับคำค้น", "No fields match this search.")}</p>}
             </div>
           </fieldset>
         )}
@@ -360,7 +362,9 @@ export function PrintLayoutCanvas({ layout, disabled, readOnly, onChange }: {
                     }}>
                       {field.fieldtype === "Static Text" ? field.text : <>
                         <strong>{field.label}</strong>
-                        <span lang="en">{LINKS.find((link) => link.fieldname === field.fieldname)?.sample}</span>
+                        <span lang={field.fieldtype === "Small Text" ? "th" : "en"}>
+                          {NATIVE_FIELDS.find(({ fieldname }) => fieldname === field.fieldname)?.sample}
+                        </span>
                       </>}
                     </div>
                   ))}

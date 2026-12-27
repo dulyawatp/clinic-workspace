@@ -3,9 +3,21 @@ from pathlib import Path
 
 import pytest
 
+from clinic_ui.core.certificate_fields import CERTIFICATE_FIELDS
 from clinic_ui.core.print_layout import parse_print_layout
 
 FIXTURE = Path(__file__).resolve().parents[4] / "contracts/fixtures/clinical-note-layout.json"
+
+
+def test_native_certificate_fields():
+    layout = json.loads(FIXTURE.read_text(encoding="utf-8"))
+    fields = layout["sections"][0]["columns"][0]["fields"]
+    fields.extend({**field, "show_label": 1} for field in CERTIFICATE_FIELDS)
+    assert len(CERTIFICATE_FIELDS) == 7
+    assert parse_print_layout(json.dumps(layout)) == layout
+    fields[-1]["fieldtype"] = "Data"
+    with pytest.raises(ValueError):
+        parse_print_layout(json.dumps(layout))
 
 
 def test_shared_layout_round_trips_native_keys():

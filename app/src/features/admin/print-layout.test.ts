@@ -143,3 +143,13 @@ it("refuses occupied or last-column removal and removes an empty second column",
   expect(removeColumn(moved, 0, 1).sections[0]!.columns).toEqual([{ label: "", fields: [] }]);
   expect(moved.sections[0]!.columns).toHaveLength(2);
 });
+it("round-trips the seven certificate fields with their native types", () => {
+  const fields = [
+    ["number", "Data"], ["license", "Data"], ["opinion", "Small Text"], ["issued_on", "Date"],
+    ["visit_on", "Date"], ["leave_from", "Date"], ["leave_to", "Date"],
+  ].map(([name, fieldtype]) => ({ fieldname: `custom_clinic_certificate_${name}`, fieldtype, label: "ตัวอย่าง", show_label: 1 }));
+  const layout = { header: { columns: [] }, footer: { columns: [] }, sections: [{ label: "", columns: [{ label: "", fields }] }] };
+  expect(parsePrintLayout(JSON.stringify(layout))).toEqual(layout);
+  fields[6]!.fieldtype = "Data";
+  expect(() => parsePrintLayout(JSON.stringify(layout))).toThrow();
+});

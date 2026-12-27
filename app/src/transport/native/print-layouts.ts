@@ -41,6 +41,7 @@ const layoutPage = z.strictObject({
   items: z.array(z.strictObject({ name: layoutName, hasDraft: z.boolean() })).max(20),
   hasNext: z.boolean(),
   canCreate: z.boolean(),
+  certificateFields: z.boolean().optional(),
 });
 const errorEnvelope = z.object({
   code: z.string().optional(),

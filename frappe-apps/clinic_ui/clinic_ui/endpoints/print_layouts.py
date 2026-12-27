@@ -17,7 +17,7 @@ def list_layouts(gateway, payload, csrf_token):
     ):
         return _error(gateway, 422, "VALIDATION")
     try:
-        items, has_next = layouts.list_layouts(gateway, page, query.strip(" "))
+        items, has_next, certificate_fields = layouts.list_layouts(gateway, page, query.strip(" "))
         can_create = False
         if _write_enabled(gateway):
             try:
@@ -29,7 +29,7 @@ def list_layouts(gateway, payload, csrf_token):
     except Exception:
         return _error(gateway, 503, "UNAVAILABLE")
     gateway.strip_message_channels()
-    return {"items": items, "hasNext": has_next, "canCreate": can_create}
+    return {"items": items, "hasNext": has_next, "canCreate": can_create, "certificateFields": certificate_fields}
 
 
 def load_layout(gateway, payload, csrf_token):

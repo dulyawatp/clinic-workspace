@@ -480,7 +480,8 @@ export default function PrintLayoutEditor() {
           </label>
         )}
         {view === "format" && !writable && <p className="pc-note">{copy("ดูได้เท่านั้น คุณไม่มีสิทธิ์แก้ไขรูปแบบนี้", "Read only. You cannot edit this format.")}</p>}
-        <PrintLayoutCanvas key={canvasVersion} layout={layout} disabled={showingPreview || blocked || !writable} readOnly={!writable} onChange={(next) => {
+        <PrintLayoutCanvas key={canvasVersion} layout={layout} disabled={showingPreview || blocked || !writable} readOnly={!writable}
+          certificateFields={listing?.certificateFields === true} onChange={(next) => {
           setLayout(next);
           setNotice(undefined);
           if (issue === "content" || issue === "invalid") setIssue(undefined);

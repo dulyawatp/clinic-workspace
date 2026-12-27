@@ -7,6 +7,7 @@ from importlib import import_module
 from types import SimpleNamespace
 from unittest.mock import Mock, PropertyMock, patch
 
+from clinic_ui.runtime import certificate_fields
 from clinic_ui.runtime.frappe_gateway import Gateway
 
 from . import test_clinical_master_forms as master_tests
@@ -69,7 +70,7 @@ class PreviewRenderer:
             chunks.append(f'<h1>{section["label"]}</h1>')
             for column in section["columns"]:
                 for field in column["fields"]:
-                    text = field.get("text", self.doc.get(field["fieldname"])).replace("\n", "<br>")
+                    text = (field.get("text", self.doc.get(field["fieldname"])) or "").replace("\n", "<br>")
                     chunks.append(f'<p>{field["label"]}{text}</p>')
         return "".join(chunks) + "</body></html>"
 
@@ -124,6 +125,8 @@ class PrintLayoutsTests(unittest.TestCase):
         self.blocked = {}
         self.masked = set()
         self.options = "Patient"
+        self.certificate_ready = False
+        self.certificate_readiness = Mock(side_effect=lambda frappe: self.certificate_ready)
         self.events = []
         self.preview_scope = None
         self.rollbacks = Mock()
@@ -151,6 +154,7 @@ class PrintLayoutsTests(unittest.TestCase):
                          side_effect=lambda: self.active_session),
             patch.object(Gateway, "setting", side_effect=self.settings.get),
             patch.object(Gateway, "csrf_token_valid", side_effect=auth.csrf_token_valid),
+            patch.object(certificate_fields, "certificate_fields_ready", self.certificate_readiness),
             patch.dict(sys.modules, modules),
         ):
             override.start()
@@ -162,6 +166,8 @@ class PrintLayoutsTests(unittest.TestCase):
             "label_color", "value_color", "align_labels_right", "show_section_headings",
             "line_breaks", "absolute_value", "show_label_colon", "page_number", "paper_size",
         }
+        if doctype == "Clinical Note" and self.certificate_ready:
+            fields.update(certificate_fields.FIELD_NAMES)
         return SimpleNamespace(
             has_field=lambda field: field in fields,
             get_permitted_fieldnames=lambda *, user, permission_type: (
@@ -581,8 +587,41 @@ class PrintLayoutsTests(unittest.TestCase):
         self.assertEqual(self.call("list_layouts", page=2, query="patient label"), {
             "items": [{"name": "Clinic Layout - 20", "hasDraft": False},
                       {"name": self.name, "hasDraft": False}],
-            "hasNext": False, "canCreate": True,
+            "hasNext": False, "canCreate": True, "certificateFields": False,
         })
+        self.assertEqual(self.certificate_readiness.call_count, 2)
+
+    def test_list_certificate_fields_requires_fresh_native_read_and_ready_schema(self):
+        self.certificate_ready = True
+        with patch.object(self.f, "get_meta", wraps=self.f.get_meta) as meta:
+            self.assertIs(self.call("list_layouts", page=1).get("certificateFields"), True)
+            meta.assert_any_call("Clinical Note", cached=False)
+        for field in ("custom_clinic_certificate_opinion", "custom_clinic_certificate_leave_to"):
+            self.blocked[("Clinical Note", "read")] = {field}
+            self.assertIs(self.call("list_layouts", page=1).get("certificateFields"), False)
+        self.blocked.clear()
+        self.masked.add("custom_clinic_certificate_number")
+        self.assertIs(self.call("list_layouts", page=1).get("certificateFields"), False)
+
+    def test_certificate_layout_rechecks_schema_and_read_at_use(self):
+        self.certificate_ready = True
+        raw = json.loads(static_layout())
+        raw["sections"][0]["columns"][0]["fields"].extend(certificate_fields.CERTIFICATE_FIELDS)
+        format_data = json.dumps(raw)
+        for index in range(3):
+            name = f"Clinic Layout - Certificate {index}"
+            self.rows[name] = {**self.rows[self.name], "name": name, "format_data": format_data}
+        page = self.call("list_layouts", page=1)
+        self.assertIs(page.get("certificateFields"), True)
+        self.assertEqual(len(page["items"]), 4)
+        self.certificate_readiness.assert_called_once_with(self.f)
+        self.blocked[("Clinical Note", "read")] = {"custom_clinic_certificate_opinion"}
+        with self.assertRaises(master_tests.Denied):
+            self.call("load_layout", name=name)
+        self.blocked.clear()
+        self.certificate_ready = False
+        with self.assertRaises(master_tests.Denied):
+            self.call("preview_pdf", format_data=format_data)
 
     def test_load_does_not_expose_other_fields_and_respects_native_write_permission(self):
         self.allowed.remove("write")

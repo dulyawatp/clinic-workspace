@@ -8,7 +8,9 @@ from html import escape
 from secrets import token_hex
 from unicodedata import category
 
+from clinic_ui.core.certificate_fields import FIELD_NAMES, PREFIX
 from clinic_ui.core.print_layout import parse_print_layout
+from clinic_ui.runtime import certificate_fields
 from clinic_ui.runtime.certificate_formats import _require
 
 
@@ -82,7 +84,7 @@ def _fields(layout):
     )
 
 
-def _refresh_preview_permissions(frappe, doctype):
+def _refresh_read_permissions(frappe, doctype):
     # Uncached metadata reloads native DocPerm/DocField rules and refreshes
     # Frappe's metadata cache. Role and mask decisions are cached separately.
     meta = frappe.get_meta(doctype, cached=False)
@@ -93,14 +95,33 @@ def _refresh_preview_permissions(frappe, doctype):
     return meta
 
 
-def _parse(gateway, raw, *, preview=False):
+def _certificate_fields_available(gateway):
+    frappe = gateway.frappe
+    if not certificate_fields.certificate_fields_ready(frappe):
+        return False
+    _refresh_read_permissions(frappe, "Clinical Note")
+    try:
+        _require(gateway, "Clinical Note", "read", FIELD_NAMES)
+    except frappe.PermissionError:
+        return False
+    return True
+
+
+def _parse(gateway, raw, *, preview=False, certificate_available=None):
     if not isinstance(raw, str) or len(raw) > 131_072:
         raise ValueError
     layout = parse_print_layout(raw)
+    if any(field["fieldname"] in FIELD_NAMES for field in _fields(layout)):
+        # List pages share one readiness check; individual reads and writes
+        # never trust the result from a prior request.
+        if certificate_available is None:
+            certificate_available = _certificate_fields_available(gateway)
+        if not certificate_available:
+            raise gateway.frappe.PermissionError
     links = {field["fieldname"]: field["options"] for field in _fields(layout) if field["fieldtype"] == "Link"}
     if links:
         if preview:
-            _refresh_preview_permissions(gateway.frappe, "Clinical Note")
+            _refresh_read_permissions(gateway.frappe, "Clinical Note")
         _require(gateway, "Clinical Note", "read", tuple(links))
         meta = gateway.frappe.get_meta("Clinical Note")
         for name, options in links.items():
@@ -110,12 +131,12 @@ def _parse(gateway, raw, *, preview=False):
     return layout
 
 
-def _published(gateway, get, *, preview=False):
+def _published(gateway, get, *, preview=False, certificate_available=None):
     _check_name(get("name"))
     for field, value in _NATIVE.items():
         if get(field) not in ((None, "") if value is None else (value,)):
             raise ValueError
-    return _parse(gateway, get("format_data"), preview=preview)
+    return _parse(gateway, get("format_data"), preview=preview, certificate_available=certificate_available)
 
 
 def _draft_object(pairs):
@@ -124,7 +145,7 @@ def _draft_object(pairs):
     return dict(pairs)
 
 
-def _draft(gateway, get, *, preview=False):
+def _draft(gateway, get, *, preview=False, certificate_available=None):
     raw = get("draft_data")
     if raw in (None, ""):
         return None
@@ -136,12 +157,13 @@ def _draft(gateway, get, *, preview=False):
         raise ValueError from None
     if not isinstance(payload, dict) or payload.keys() != {"format_data"}:
         raise ValueError
-    _parse(gateway, payload["format_data"], preview=preview)
+    _parse(gateway, payload["format_data"], preview=preview, certificate_available=certificate_available)
     return payload["format_data"]
 
 
 def list_layouts(gateway, page, query):
     _require(gateway, _DOCTYPE, "read", _READ_FIELDS)
+    certificate_available = _certificate_fields_available(gateway)
     filters = [["name", "like", f"{_PREFIX}%"]]
     items, offset, skip = [], 0, (page - 1) * _PAGE_SIZE
     needle = query.casefold()
@@ -152,8 +174,8 @@ def list_layouts(gateway, page, query):
         )
         for row in rows:
             try:
-                layout = _published(gateway, row.get)
-                draft = _draft(gateway, row.get)
+                layout = _published(gateway, row.get, certificate_available=certificate_available)
+                draft = _draft(gateway, row.get, certificate_available=certificate_available)
                 if draft is not None:
                     layout = parse_print_layout(draft)
             except (ValueError, gateway.frappe.PermissionError):
@@ -165,10 +187,10 @@ def list_layouts(gateway, page, query):
                 skip -= 1
                 continue
             if len(items) == _PAGE_SIZE:
-                return items, True
+                return items, True, certificate_available
             items.append({"name": row["name"], "hasDraft": row.get("draft_data") not in (None, "")})
         if len(rows) < _PAGE_SIZE + 1:
-            return items, False
+            return items, False, certificate_available
         offset += len(rows)
 
 
@@ -232,7 +254,7 @@ def load_applied_layout(gateway, name):
 
 
 def prepare_preview(gateway, format_data, *, name=None, modified=None):
-    meta = _refresh_preview_permissions(gateway.frappe, _DOCTYPE)
+    meta = _refresh_read_permissions(gateway.frappe, _DOCTYPE)
     fields = _READ_FIELDS
     if name is not None:
         fields += _PREVIEW_NAMED_FIELDS
@@ -301,10 +323,20 @@ def render_preview(gateway, layout, settings, name=None):
 
     frappe = gateway.frappe
     layout = deepcopy(layout)
-    sample_values = {"patient": "SAMPLE-PATIENT", "practitioner": "SAMPLE-DOCTOR"}
-    sample_links = {
-        field["fieldname"]: sample_values[field["fieldname"]]
-        for field in _fields(layout) if field["fieldtype"] == "Link"
+    sample_values = {
+        "patient": "SAMPLE-PATIENT",
+        "practitioner": "SAMPLE-DOCTOR",
+        PREFIX + "number": "SAMPLE-CERT-001",
+        PREFIX + "license": "SAMPLE-LIC-001",
+        PREFIX + "opinion": "อาการดีขึ้น พักผ่อนให้เพียงพอ",
+        PREFIX + "issued_on": "2026-12-02",
+        PREFIX + "visit_on": "2026-12-01",
+        PREFIX + "leave_from": None,
+        PREFIX + "leave_to": None,
+    }
+    rendered_values = {
+        name: sample_values[name] for name in (field["fieldname"] for field in _fields(layout))
+        if name in sample_values
     }
     identity = token_hex(16)
     prefix = f"ClinicPreview{identity}T"
@@ -317,9 +349,9 @@ def render_preview(gateway, layout, settings, name=None):
     class PreviewGenerator(PrintFormatGenerator):
         def build_context(self):
             # Native before_print resolves link titles during this call.
-            # Keep links empty until it finishes, then supply only rendered links.
+            # Keep links empty until it finishes, then supply only rendered fields.
             super().build_context()
-            self.doc.update(sample_links)
+            self.doc.update(rendered_values)
 
         def get_main_html(self):
             # Site-wide Print Style can include arbitrary CSS or external URLs.

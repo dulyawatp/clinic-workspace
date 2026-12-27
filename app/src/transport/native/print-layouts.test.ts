@@ -60,6 +60,12 @@ it("omits a blank search query", async () => {
   expect(await listPrintLayouts(1, signal(), "  ")).toEqual({ kind: "ready", value: page });
   expect(fetch).toHaveBeenCalledExactlyOnceWith(`${rpc}list_layouts`, expect.objectContaining({ body: '{"page":1}' }));
 });
+it.each([true, false, "true"])("accepts only boolean certificate field availability: %s", async (certificateFields) => {
+  const message = { ...page, certificateFields };
+  vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ message }));
+  expect(await listPrintLayouts(1, signal())).toEqual(typeof certificateFields === "boolean"
+    ? { kind: "ready", value: message } : { kind: "unavailable" });
+});
 
 it.each(operations)("$endpoint never dispatches without CSRF", async ({ call }) => {
   session.token = null;
