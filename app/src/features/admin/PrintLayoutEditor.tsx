@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { Badge, Button } from "../../design/components";
+import { certificateLayoutPrefix, certificateLayoutTitle } from "../../transport/native/certificate-formats";
 import {
   applyPrintLayoutDraft,
   createPrintLayout,
@@ -9,6 +10,7 @@ import {
   loadAppliedPrintLayout,
   loadPrintLayout,
   previewPrintLayout,
+  publishPrintLayout,
   savePrintLayoutDraft,
 } from "../../transport/native/print-layouts";
 import { PrintLayoutCanvas } from "./PrintLayoutCanvas";
@@ -40,6 +42,11 @@ export default function PrintLayoutEditor() {
   const restorePreviewFocus = useRef(false);
   const previewUrl = useRef<string>();
   const search = useRef<HTMLInputElement>(null);
+  const publicationInput = useRef<HTMLInputElement>(null);
+  const publicationTrigger = useRef<HTMLButtonElement | null>(null);
+  const publishHeadingId = useId();
+  const publishScopeId = useId();
+  const publishTitleErrorId = useId();
   const [pending, setPending] = useState(false);
   const [listing, setListing] = useState<LayoutPage>();
   const [page, setPage] = useState(1);
@@ -49,6 +56,7 @@ export default function PrintLayoutEditor() {
   const [name, setName] = useState("");
   const [title, setTitle] = useState("");
   const [record, setRecord] = useState<LayoutRecord>();
+  const [loaded, setLoaded] = useState(false);
   const [sharedDraft, setSharedDraft] = useState<LayoutRecord>();
   const [layout, setLayout] = useState<PrintLayout>();
   const [baseline, setBaseline] = useState("");
@@ -60,7 +68,11 @@ export default function PrintLayoutEditor() {
   const [notice, setNotice] = useState<Action>();
   const [confirm, setConfirm] = useState<"reload" | "back">();
   const [preview, setPreview] = useState<Preview>();
+  const [publicationTitle, setPublicationTitle] = useState<string>();
+  const [publicationFeedback, setPublicationFeedback] = useState<{ kind: Failure | "ready"; name: string }>();
   const showingPreview = Boolean(preview);
+  const publicationTitleResult = certificateLayoutTitle.safeParse(publicationTitle?.trim());
+  const invalidPublicationTitle = Boolean(publicationTitle?.trim()) && !publicationTitleResult.success;
 
   const start = useCallback(() => {
     request.current?.abort();
@@ -113,6 +125,10 @@ export default function PrintLayoutEditor() {
       previewTrigger.current?.focus();
     }
   }, [showingPreview]);
+  const publishing = publicationTitle !== undefined;
+  useEffect(() => {
+    if (publishing) publicationInput.current?.focus();
+  }, [publishing]);
 
   function accept(next: LayoutRecord) {
     setSharedDraft(undefined);
@@ -142,10 +158,12 @@ export default function PrintLayoutEditor() {
     setIssue(undefined);
     setConfirm(undefined);
     setNotice(undefined);
+    setPublicationFeedback((previous) => previous?.kind === "uncertain" ? previous : undefined);
     const result = await loadPrintLayout(target, controller.signal);
     if (!finish(controller)) return;
     if (result.kind === "ready") {
       const next = result.value;
+      setLoaded(true);
       if (next.hasDraft && (next.canWrite || next.canApply)) setSharedDraft(next);
       else accept(next);
     } else setIssue(result.kind === "invalid" ? "unsupported" : result.kind);
@@ -156,6 +174,7 @@ export default function PrintLayoutEditor() {
     setView("format");
     setName(target);
     setRecord(undefined);
+    setLoaded(false);
     setLayout(undefined);
     setBaseline("");
     setRecovery(unknownCreation === target ? "uncertain" : undefined);
@@ -168,6 +187,7 @@ export default function PrintLayoutEditor() {
     setName("");
     setTitle("");
     setRecord(undefined);
+    setLoaded(false);
     setSharedDraft(undefined);
     setRecovery(undefined);
     setCreateRecoveryTarget("");
@@ -210,13 +230,39 @@ export default function PrintLayoutEditor() {
   const permissionLost = issue === "denied" || issue === "expired" || issue === "forbidden";
   const writable = !permissionLost && (view === "new" || Boolean(record?.canWrite));
   const canApply = !permissionLost && Boolean(record?.canApply);
+  const canPublish = view === "format" && loaded && Boolean(record?.modified.trim()) && Boolean(layout) &&
+    listing?.canCreate === true && listing.certificateFields === true && !permissionLost &&
+    !sharedDraft && !unknownCreation && publicationFeedback?.kind !== "uncertain";
+
+  async function publish() {
+    if (!canPublish || !record || request.current || dirty || recovery || confirm || preview ||
+        publicationTitle === undefined) return;
+    if (!publicationTitleResult.success) return;
+    const controller = start();
+    setIssue(undefined);
+    setNotice(undefined);
+    setPublicationFeedback(undefined);
+    const result = await publishPrintLayout(record.name, record.modified, publicationTitleResult.data, controller.signal)
+      .catch(() => ({ kind: "uncertain" as const }));
+    if (!finish(controller)) return;
+    setPublicationTitle(undefined);
+    setPublicationFeedback({
+      kind: result.kind,
+      name: result.kind === "ready" ? result.value.name : certificateLayoutPrefix + publicationTitleResult.data,
+    });
+    if (result.kind === "conflict") setRecovery("conflict");
+    if (result.kind === "forbidden" || result.kind === "expired" || result.kind === "denied") setIssue(result.kind);
+    heading.current?.focus();
+  }
+
   async function openPreview() {
-    if (request.current || preview || recovery || confirm || sharedDraft || permissionLost || !layout) return;
+    if (request.current || preview || recovery || confirm || sharedDraft || publishing || permissionLost || !layout) return;
     const controller = start();
     setPreview({ kind: "loading" });
     const result = await previewPrintLayout(raw, record && { name: record.name, modified: record.modified }, controller.signal);
     if (!finish(controller)) return;
     if (result.kind !== "ready") {
+      if (record && result.kind === "conflict") setRecovery("conflict");
       setPreview({ kind: "failed", failure: result.kind });
       return;
     }
@@ -238,7 +284,7 @@ export default function PrintLayoutEditor() {
   }
 
   async function write(action: Action) {
-    if (request.current || recovery || confirm || sharedDraft || !layout) return;
+    if (request.current || recovery || confirm || sharedDraft || publishing || !layout) return;
     if (action === "apply") {
       if (!canApply || !record?.hasDraft || dirty) return;
     } else if (!writable || (action === "save" && !record)) return;
@@ -258,6 +304,7 @@ export default function PrintLayoutEditor() {
     const controller = start();
     setIssue(undefined);
     setNotice(undefined);
+    setPublicationFeedback((previous) => previous?.kind === "uncertain" ? previous : undefined);
     const result = action === "create"
       ? await createPrintLayout(trimmed, raw, controller.signal)
       : action === "save"
@@ -282,12 +329,15 @@ export default function PrintLayoutEditor() {
   function back() {
     setView("list");
     setRecord(undefined);
+    setLoaded(false);
     setSharedDraft(undefined);
     setLayout(undefined);
     setRecovery(undefined);
     setCreateRecoveryTarget("");
     setConfirm(undefined);
     setNotice(undefined);
+    setPublicationTitle(undefined);
+    setPublicationFeedback((previous) => previous?.kind === "uncertain" ? previous : undefined);
     void list(page, searchTerm);
   }
 
@@ -310,7 +360,16 @@ export default function PrintLayoutEditor() {
     apply: copy("นำฉบับร่างไปใช้กับรูปแบบแล้ว โดยไม่ได้เปิดใช้งานทางคลินิก", "Draft applied to format. Clinical use was not enabled."),
   } satisfies Record<Action, string>)[notice];
   const reloadTarget = view === "format" ? name : createRecoveryTarget;
-  const blocked = pending || Boolean(recovery) || Boolean(confirm);
+  const blocked = pending || Boolean(recovery) || Boolean(confirm) || publishing;
+  const publicationError = publicationFeedback && (publicationFeedback.kind === "uncertain"
+    ? copy("ยังยืนยันการเผยแพร่ไม่ได้ ตรวจสอบชื่อนี้ในรายการแบบฟอร์มใบรับรองแพทย์ก่อน อย่าเผยแพร่ซ้ำ",
+      "Publication could not be confirmed. Check this name in Medical certificate templates. Do not publish again.")
+    : publicationFeedback.kind === "conflict"
+      ? copy("รูปแบบต้นฉบับเปลี่ยนไปหรือชื่อนี้ถูกใช้แล้ว โหลดต้นฉบับใหม่และตรวจสอบชื่อในรายการแบบฟอร์มใบรับรองแพทย์",
+        "The source changed or this title is already in use. Reload the saved source and check the title in Medical certificate templates.")
+      : publicationFeedback.kind === "invalid" || publicationFeedback.kind === "unavailable"
+        ? copy("เผยแพร่ไม่ได้ ตรวจสอบชื่อและการตั้งค่าใบรับรองแพทย์", "Could not publish. Check the title and certificate settings.")
+        : undefined);
   const previewTitle = copy("ตัวอย่าง PDF", "PDF preview");
   const previewFailure = preview?.kind === "failed" && ({
     expired: copy("เซสชันหมดอายุ โปรดเข้าสู่ระบบใหม่", "Your session expired. Sign in again."),
@@ -377,7 +436,7 @@ export default function PrintLayoutEditor() {
       </> : (
         <header className="ple-toolbar ple-toolbar--editor">
           <div>
-            {!preview && <Button variant="ghost" disabled={pending || Boolean(confirm) || Boolean(sharedDraft)} onClick={() => dirty ? setConfirm("back") : back()}>
+            {!preview && <Button variant="ghost" disabled={pending || Boolean(confirm) || Boolean(sharedDraft) || publishing} onClick={() => dirty ? setConfirm("back") : back()}>
               {copy("กลับไปรายการรูปแบบ", "Back to formats")}
             </Button>}
             <h3 ref={heading} tabIndex={-1}>{view === "new" ? copy("รูปแบบใหม่", "New format") : name}</h3>
@@ -391,7 +450,13 @@ export default function PrintLayoutEditor() {
         </header>
       )}
       {!preview && <div role="status" className="ple-status">
-        {pending ? copy("กำลังดำเนินการ…", "Working…") : status}
+        {pending ? copy("กำลังดำเนินการ…", "Working…") : publicationFeedback?.kind === "ready"
+          ? <>{copy("เผยแพร่แล้ว:", "Published:")} <bdi>{publicationFeedback.name}</bdi></>
+          : status}
+      </div>}
+      {publicationError && <div className="ple-feedback" role="alert">
+        <strong><bdi>{publicationFeedback?.name}</bdi></strong>
+        <p>{publicationError}</p>
       </div>}
       {sharedDraft && (
         <section className="ple-feedback" aria-labelledby={sharedDraftHeadingId}>
@@ -410,7 +475,7 @@ export default function PrintLayoutEditor() {
       )}
       {!preview && !sharedDraft && (problem || recovery || confirm) && (
         <div className="ple-feedback">
-          {(problem || recovery) && <p role="alert">{problem ?? copy("โปรดตรวจสอบรูปแบบที่บันทึกไว้ก่อนทำต่อ", "Reload the saved format before continuing.")}</p>}
+          {(problem || (recovery && !publicationError)) && <p role="alert">{problem ?? copy("โปรดตรวจสอบรูปแบบที่บันทึกไว้ก่อนทำต่อ", "Reload the saved format before continuing.")}</p>}
           {recovery && !pending && !confirm && (
             reloadTarget
               ? <Button onClick={() => dirty ? setConfirm("reload") : void read(reloadTarget)}>{copy("โหลดรูปแบบที่บันทึกไว้อีกครั้ง", "Reload saved format")}</Button>
@@ -502,9 +567,42 @@ export default function PrintLayoutEditor() {
               : <>
                 {writable && <Button variant={dirty ? "primary" : "secondary"} disabled={blocked || !dirty} onClick={() => void write("save")}>{copy("บันทึกฉบับร่าง", "Save draft")}</Button>}
                 {canApply && <Button variant={!dirty && record?.hasDraft ? "primary" : "secondary"} disabled={blocked || dirty || !record?.hasDraft} onClick={() => void write("apply")}>{copy("นำฉบับร่างที่บันทึกไปใช้", "Apply saved draft")}</Button>}
+                {canPublish && <Button disabled={blocked || dirty} aria-expanded={publishing}
+                  onClick={(event) => {
+                    publicationTrigger.current = event.currentTarget;
+                    setPublicationFeedback(undefined);
+                    setPublicationTitle("");
+                  }}>{copy("เผยแพร่รูปแบบใบรับรองแพทย์", "Publish certificate layout")}</Button>}
               </>}
           </div>
         </footer>
+        {publishing && <section className="ple-feedback ple-publication" aria-labelledby={publishHeadingId}>
+          <h4 id={publishHeadingId}>{copy("เผยแพร่เป็นรูปแบบใบรับรองแพทย์ใหม่", "Publish as a new certificate layout")}</h4>
+          <p id={publishScopeId}>{copy(
+            "ระบบจะสร้างรูปแบบใบรับรองแพทย์แยกจากรูปแบบต้นฉบับ โดยใช้เฉพาะรูปแบบที่นำไปใช้แล้ว ไม่ใช่ฉบับร่าง ต้นฉบับและค่าเริ่มต้นจะไม่เปลี่ยน หากต้องการให้แพทย์ใช้ ให้แชร์จากรายการแบบฟอร์มใบรับรองแพทย์",
+            "This creates a separate certificate layout using the applied version, not the draft. It does not change the source or default. Share it with a doctor from Medical certificate templates.",
+          )}</p>
+          <label className="ple-control">
+            {copy("ชื่อใบรับรองแพทย์", "Certificate title")}
+            <input ref={publicationInput} value={publicationTitle} readOnly={pending}
+              aria-invalid={invalidPublicationTitle}
+              aria-describedby={invalidPublicationTitle ? publishTitleErrorId : undefined}
+              onChange={(event) => setPublicationTitle(event.target.value)} />
+          </label>
+          {invalidPublicationTitle && (
+            <p id={publishTitleErrorId} role="status">{copy("ใช้ชื่อเป็นข้อความบรรทัดเดียวไม่เกิน 90 ตัวอักษร", "Use a plain-text title of up to 90 characters on one line.")}</p>
+          )}
+          <div className="ple-actions">
+            <Button variant="primary" disabled={pending || !publicationTitleResult.success}
+              aria-describedby={publishScopeId} onClick={() => void publish()}>
+              {copy("ยืนยันการเผยแพร่", "Confirm publication")}
+            </Button>
+            <Button disabled={pending} onClick={() => {
+              setPublicationTitle(undefined);
+              requestAnimationFrame(() => publicationTrigger.current?.focus());
+            }}>{copy("ยกเลิก", "Cancel")}</Button>
+          </div>
+        </section>}
       </div>}
     </div>
   );

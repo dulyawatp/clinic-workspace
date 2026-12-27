@@ -1,5 +1,10 @@
 import { z } from "zod";
 import { type PrintLayout, parsePrintLayout } from "../../features/admin/print-layout";
+import {
+  certificateLayoutName,
+  certificateLayoutPrefix,
+  certificateLayoutTitle,
+} from "./certificate-formats";
 import { captureClinicRequestContext, FRAPPE_CSRF_HEADER, frappeRequest } from "./frappe";
 import { nativeCsrfToken } from "./session";
 
@@ -47,13 +52,18 @@ const errorEnvelope = z.object({
   code: z.string().optional(),
   message: z.object({ code: z.string() }).optional(),
 });
+const publicationReceipt = z.strictObject({
+  name: certificateLayoutName,
+  modified: singleLine,
+  disabled: z.boolean(),
+});
 
 export type LayoutRecord = z.infer<typeof layoutRecord>;
 export type LayoutPage = z.infer<typeof layoutPage>;
 type Outcome<T> =
   | { kind: "ready"; value: T }
   | { kind: "denied" | "expired" | "forbidden" | "invalid" | "conflict" | "unavailable" | "uncertain" };
-type Method = "list_layouts" | "load_layout" | "load_applied_layout" | "create_layout" | "save_draft" | "apply_draft" | "preview_pdf";
+type Method = "list_layouts" | "load_layout" | "load_applied_layout" | "create_layout" | "save_draft" | "apply_draft" | "preview_pdf" | "publish_layout" | "disable_layout";
 
 async function request<T>(
   method: Method, body: object, reader: z.ZodType<T> | ((response: Response) => Promise<T | undefined>), signal: AbortSignal,
@@ -63,9 +73,9 @@ async function request<T>(
   const isCurrent = captureClinicRequestContext();
   const active = () => !signal.aborted && isCurrent();
   if (!active()) return { kind: "unavailable" };
-  const fallback = {
-    kind: method === "create_layout" || method === "save_draft" || method === "apply_draft" ? "uncertain" : "unavailable",
-  } as const;
+  const write = method === "create_layout" || method === "save_draft" || method === "apply_draft" ||
+    method === "publish_layout" || method === "disable_layout";
+  const fallback = { kind: write ? "uncertain" : "unavailable" } as const;
   try {
     const response = await frappeRequest(`clinic_ui.api.print_layouts.${method}`, {
       method: "POST",
@@ -166,4 +176,21 @@ export async function applyPrintLayoutDraft(name: string, modified: string, expe
   const receipt = layoutRecord.refine((record) =>
     record.name === name && record.modified !== modified && !record.hasDraft && sameLayout(record.format_data, key));
   return request("apply_draft", { name, modified }, receipt, signal);
+}
+
+export async function publishPrintLayout(name: string, modified: string, title: string, signal: AbortSignal) {
+  const parsed = certificateLayoutTitle.safeParse(typeof title === "string" ? title.trim() : title);
+  if (!parsed.success || !layoutName.safeParse(name).success || !singleLine.safeParse(modified).success)
+    return { kind: "invalid" as const };
+  const receipt = publicationReceipt.refine((record) =>
+    record.name === certificateLayoutPrefix + parsed.data && record.disabled === false);
+  return request("publish_layout", { name, modified, title: parsed.data }, receipt, signal);
+}
+
+export async function disablePrintLayout(name: string, modified: string, signal: AbortSignal) {
+  if (!certificateLayoutName.safeParse(name).success || !singleLine.safeParse(modified).success)
+    return { kind: "invalid" as const };
+  const receipt = publicationReceipt.refine((record) =>
+    record.name === name && record.modified !== modified && record.disabled === true);
+  return request("disable_layout", { name, modified }, receipt, signal);
 }

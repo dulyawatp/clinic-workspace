@@ -6,11 +6,15 @@ import re
 from copy import deepcopy
 from html import escape
 from secrets import token_hex
-from unicodedata import category
 
 from clinic_ui.core.certificate_fields import FIELD_NAMES, PREFIX
+from clinic_ui.core.certificate_publication import (
+    INERT_HTML,
+    safe_title,
+)
 from clinic_ui.core.print_layout import parse_print_layout
 from clinic_ui.runtime import certificate_fields
+from clinic_ui.runtime import certificate_publication as publications
 from clinic_ui.runtime.certificate_formats import _require
 
 
@@ -64,12 +68,7 @@ class LayoutWriteUncertain(Exception):
     pass
 
 
-def _safe_title(title):
-    return (
-        0 < len(title) <= 90 and title == title.strip()
-        and not any(token in title for token in ("<", ">", "{{", "{%", "{#"))
-        and not any(category(char) in {"Cc", "Cs", "Zl", "Zp"} for char in title)
-    )
+_safe_title = safe_title
 
 
 def _check_name(name):
@@ -131,12 +130,28 @@ def _parse(gateway, raw, *, preview=False, certificate_available=None):
     return layout
 
 
+def _has_certificate_fields(layout):
+    return any(field["fieldname"] in FIELD_NAMES for field in _fields(layout))
+
+
 def _published(gateway, get, *, preview=False, certificate_available=None):
     _check_name(get("name"))
     for field, value in _NATIVE.items():
+        if field in ("custom_format", "html"):
+            continue
         if get(field) not in ((None, "") if value is None else (value,)):
             raise ValueError
-    return _parse(gateway, get("format_data"), preview=preview, certificate_available=certificate_available)
+    layout = _parse(
+        gateway, get("format_data"), preview=preview, certificate_available=certificate_available,
+    )
+    custom_format, html = get("custom_format"), get("html")
+    if custom_format == 1 and html == INERT_HTML:
+        return layout
+    if _has_certificate_fields(layout):
+        raise ValueError
+    if custom_format != 0 or html not in (None, ""):
+        raise ValueError
+    return layout
 
 
 def _draft_object(pairs):
@@ -449,6 +464,13 @@ def _editable(gateway, name, modified):
     return current, _draft(gateway, locked.get)
 
 
+def _protected_source_settings(settings):
+    values = list(settings)
+    values[_SETTINGS.index("custom_format")] = 1
+    values[_SETTINGS.index("html")] = INERT_HTML
+    return tuple(values)
+
+
 def _readback(gateway, name, expected, *, draft=False, before=None):
     try:
         doc = _doc(gateway, name, lock=True)
@@ -456,13 +478,17 @@ def _readback(gateway, name, expected, *, draft=False, before=None):
         record = _record(gateway, doc, True)
         if record["hasDraft"] != draft or parse_print_layout(record["format_data"]) != expected:
             return None
-        if before is not None and (
-            str(doc.modified) == before["modified"]
-            or doc.get("modified_by") != gateway.frappe.session.user
-            or _settings(doc) != before["settings"]
-            or (draft and doc.get("format_data") != before["format_data"])
-        ):
-            return None
+        if before is not None:
+            settings = before["settings"]
+            if not draft and _has_certificate_fields(expected):
+                settings = _protected_source_settings(settings)
+            if (
+                str(doc.modified) == before["modified"]
+                or doc.get("modified_by") != gateway.frappe.session.user
+                or _settings(doc) != settings
+                or (draft and doc.get("format_data") != before["format_data"])
+            ):
+                return None
         return record
     except Exception:
         # Native mutation dispatched; unreadable or unexpected write must roll back.
@@ -478,7 +504,10 @@ def create_layout(gateway, title, format_data):
     expected = _parse(gateway, format_data)
     frappe = gateway.frappe
     without_sample_preview = _require_preview_guard(frappe)
-    doc = frappe.get_doc({"doctype": _DOCTYPE, "name": name, **_NATIVE, "format_data": format_data})
+    native = dict(_NATIVE)
+    if _has_certificate_fields(expected):
+        native.update(custom_format=1, html=INERT_HTML)
+    doc = frappe.get_doc({"doctype": _DOCTYPE, "name": name, **native, "format_data": format_data})
     doc.check_permission("create")
     with without_sample_preview(frappe, name):
         doc.insert()
@@ -502,8 +531,141 @@ def apply_draft(gateway, name, modified):
     before, draft = _editable(gateway, name, modified)
     if draft is None:
         raise LayoutConflict
+    expected = parse_print_layout(draft)
+    protect_source = (
+        _has_certificate_fields(expected)
+        and before["settings"] != _protected_source_settings(before["settings"])
+    )
+    if protect_source:
+        _require(gateway, _DOCTYPE, "write", ("custom_format", "html"))
     frappe = gateway.frappe
     without_sample_preview = _require_preview_guard(frappe)
-    with without_sample_preview(frappe, name):
+    with without_sample_preview(frappe, name, protect_source=protect_source):
         native_apply_draft(name, modified)
-    return _readback(gateway, name, parse_print_layout(draft), before=before)
+    return _readback(gateway, name, expected, before=before)
+
+
+def _publication_guard(frappe):
+    try:
+        from clinic_ui.runtime.print_layout_preview import (
+            publication_preview_suppression_available,
+            without_publication_preview,
+        )
+
+        if (
+            callable(without_publication_preview)
+            and publication_preview_suppression_available(frappe) is True
+        ):
+            return without_publication_preview
+    except Exception:
+        pass
+    return None
+
+
+def _require_publication_guard(frappe):
+    guard = _publication_guard(frappe)
+    if guard is None:
+        raise LayoutUnavailable
+    return guard
+
+
+def _publication_snapshot(doc):
+    row = publications.publication_row(doc)
+    return {
+        "modified": str(row["modified"]), "modified_by": doc.get("modified_by"),
+        "row": row,
+    }
+
+
+def _publication_readback(gateway, name, expected_layout, *, disabled, before=None):
+    try:
+        doc = _doc(gateway, name, lock=True)
+        row = publications.publication_row(doc)
+        state = publications.publication_state(row, disabled=disabled)
+        if (
+            state is None or state["name"] != name
+            or state["layout"] != expected_layout
+            or doc.get("modified_by") != gateway.frappe.session.user
+        ):
+            return None
+        if before is not None:
+            if state["modified"] == before["modified"]:
+                return None
+            for field in publications.PUBLICATION_FIELDS:
+                if field == "disabled":
+                    continue
+                if row[field] != before["row"][field]:
+                    return None
+            if row["modified"] == before["row"]["modified"]:
+                return None
+        return {"name": name, "modified": state["modified"], "disabled": bool(disabled)}
+    except Exception:
+        return None
+
+
+def publish_layout(gateway, name, modified, title):
+    if not isinstance(title, str) or not _safe_title(title.strip()):
+        raise ValueError
+    title = title.strip()
+    _check_name(name)
+    if not isinstance(modified, str) or not modified or len(modified) > 80:
+        raise ValueError
+    frappe = gateway.frappe
+    _refresh_read_permissions(frappe, _DOCTYPE)
+    certificate_available = _certificate_fields_available(gateway)
+    if not certificate_available:
+        raise frappe.PermissionError
+    _require(gateway, _DOCTYPE, "read", _READ_FIELDS)
+    visible = _doc(gateway, name)
+    if not visible.modified or str(visible.modified) != modified:
+        raise LayoutConflict
+    source = _doc(gateway, name, lock=True)
+    if (
+        not source.modified or str(source.modified) != modified
+        or source.get("format_data") != visible.get("format_data")
+    ):
+        raise LayoutConflict
+    layout = _published(gateway, source.get, certificate_available=certificate_available)
+    publication_name = publications.PREFIX + title
+    _require(gateway, _DOCTYPE, "create", publications.PUBLICATION_FIELDS)
+    guard = _require_publication_guard(frappe)
+    doc = frappe.get_doc({
+        "doctype": _DOCTYPE, "name": publication_name,
+        **publications.NATIVE, "html": publications.render_snapshot(layout),
+    })
+    doc.check_permission("create")
+    with guard(frappe, publication_name):
+        doc.insert()
+    if doc.name != publication_name:
+        return None
+    return _publication_readback(gateway, publication_name, layout, disabled=0)
+
+
+def disable_layout(gateway, name, modified):
+    publications.check_name(name)
+    if not isinstance(modified, str) or not modified or len(modified) > 80:
+        raise ValueError
+    frappe = gateway.frappe
+    _refresh_read_permissions(frappe, _DOCTYPE)
+    _require(gateway, _DOCTYPE, "read", publications.PUBLICATION_FIELDS)
+    visible = _doc(gateway, name)
+    _require(gateway, _DOCTYPE, "write", ("disabled",))
+    visible.check_permission("write")
+    before = _publication_snapshot(visible)
+    publication = frappe.get_doc(_DOCTYPE, name, for_update=True)
+    publication.check_permission("write")
+    current = _publication_snapshot(publication)
+    if before != current:
+        raise LayoutWriteUncertain
+    if modified != current["modified"]:
+        raise LayoutConflict
+    state = publications.publication_state(current["row"], disabled=0)
+    if state is None:
+        raise ValueError
+    guard = _require_publication_guard(frappe)
+    publication.disabled = 1
+    with guard(frappe, name):
+        publication.save()
+    if publication.name != name:
+        return None
+    return _publication_readback(gateway, name, state["layout"], disabled=1, before=current)

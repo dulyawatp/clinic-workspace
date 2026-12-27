@@ -90,6 +90,15 @@
   min-inline-size: 0;
 }
 
+.certificate-formats__disable {
+  flex: 1 1 100%;
+  min-inline-size: 0;
+}
+
+.certificate-formats__disable h3 {
+  margin: 0;
+}
+
 .certificate-formats__rows span {
   color: var(--pc-ink-2);
   font-size: var(--pc-fs-small);

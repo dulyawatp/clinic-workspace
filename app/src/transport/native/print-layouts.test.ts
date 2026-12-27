@@ -2,7 +2,7 @@ import fixture from "@clinic/contracts/fixtures/clinical-note-layout.json";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { setClinicRequestContext } from "./frappe";
 import {
-  applyPrintLayoutDraft, createPrintLayout, listPrintLayouts, loadAppliedPrintLayout, loadPrintLayout, previewPrintLayout, savePrintLayoutDraft,
+  applyPrintLayoutDraft, createPrintLayout, disablePrintLayout, listPrintLayouts, loadAppliedPrintLayout, loadPrintLayout, previewPrintLayout, publishPrintLayout, savePrintLayoutDraft,
 } from "./print-layouts";
 
 const session = vi.hoisted(() => ({ token: "print-csrf" as string | null }));
@@ -18,6 +18,7 @@ const draft = { ...record, modified: "2026-12-23 10:00:00.000002", hasDraft: tru
 const published = { ...record, modified: "2026-12-23 10:00:00.000003" };
 const page = { items: [{ name, hasDraft: true }], hasNext: true, canCreate: false };
 const signal = () => new AbortController().signal;
+const certificateName = `Clinic MC Layout - ${title}`;
 
 const operations = [
   { endpoint: "list_layouts", call: (s: AbortSignal) => listPrintLayouts(2, s, "ไทย %_"), body: { page: 2, query: "ไทย %_" }, message: page, fallback: "unavailable" },
@@ -26,6 +27,8 @@ const operations = [
   { endpoint: "create_layout", call: (s: AbortSignal) => createPrintLayout(` ${title} `, format_data, s), body: { title, format_data }, message: record, fallback: "uncertain" },
   { endpoint: "save_draft", call: (s: AbortSignal) => savePrintLayoutDraft(name, modified, format_data, s), body: { name, modified, format_data }, message: draft, fallback: "uncertain" },
   { endpoint: "apply_draft", call: (s: AbortSignal) => applyPrintLayoutDraft(name, draft.modified, format_data, s), body: { name, modified: draft.modified }, message: published, fallback: "uncertain" },
+  { endpoint: "publish_layout", call: (s: AbortSignal) => publishPrintLayout(name, modified, ` ${title} `, s), body: { name, modified, title }, message: { name: certificateName, modified, disabled: false }, fallback: "uncertain" },
+  { endpoint: "disable_layout", call: (s: AbortSignal) => disablePrintLayout(certificateName, modified, s), body: { name: certificateName, modified }, message: { name: certificateName, modified: draft.modified, disabled: true }, fallback: "uncertain" },
 ] as const;
 
 beforeEach(() => {
@@ -109,6 +112,25 @@ it.each(operations)("$endpoint does not retry a network failure", async ({ call,
 
   expect(await call(signal())).toEqual({ kind: fallback });
   expect(fetch).toHaveBeenCalledTimes(1);
+});
+
+it("does not confirm publication or disable from mismatched receipts", async () => {
+  const fetch = vi.spyOn(globalThis, "fetch")
+    .mockResolvedValueOnce(Response.json({ message: { name, modified, disabled: false } }))
+    .mockResolvedValueOnce(Response.json({ message: { name: certificateName, modified, disabled: false } }))
+    .mockResolvedValueOnce(Response.json({ message: { name: certificateName, modified, disabled: true } }));
+  expect(await publishPrintLayout(name, modified, title, signal())).toEqual({ kind: "uncertain" });
+  expect(await disablePrintLayout(certificateName, modified, signal())).toEqual({ kind: "uncertain" });
+  expect(await disablePrintLayout(certificateName, modified, signal())).toEqual({ kind: "uncertain" });
+  expect(fetch).toHaveBeenCalledTimes(3);
+});
+
+it("rejects source-only names, missing revisions, and titles longer than 90 before writing", async () => {
+  const fetch = vi.spyOn(globalThis, "fetch");
+  expect(await disablePrintLayout(name, modified, signal())).toEqual({ kind: "invalid" });
+  expect(await publishPrintLayout(name, "", title, signal())).toEqual({ kind: "invalid" });
+  expect(await publishPrintLayout(name, modified, "ใ".repeat(91), signal())).toEqual({ kind: "invalid" });
+  expect(fetch).not.toHaveBeenCalled();
 });
 
 it.each([

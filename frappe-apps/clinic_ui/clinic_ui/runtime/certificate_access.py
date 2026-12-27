@@ -4,6 +4,7 @@ from clinic_ui.core import config, policy
 from clinic_ui.core.owner_clinic_role_assignment import DOCTOR_PRODUCTION_ROLE
 from clinic_ui.core.text import is_wire_safe_text
 from clinic_ui.runtime import certificate_formats as formats, staff_access
+from clinic_ui.runtime.certificate_publication import PUBLICATION_FIELDS, check_name, publication_item
 from clinic_ui.runtime.doctor_billing_handoff_source import _recipient_evidence
 
 _NOTE_TYPE = "Clinical Note Type"
@@ -144,16 +145,8 @@ def _share_name(native_share, doctype, name, doctor, additional_checks):
     return target
 
 
-def share_format(gateway, doctor, name, requested_config):
+def _targets(gateway, name, print_format):
     f = gateway.frappe
-    _company(gateway)
-    user = _eligible_user(gateway, doctor, _direct_roles(gateway, "DOC"), doctor=True)
-    formats._require(gateway, formats._DOCTYPE, "read", formats._FIELDS)
-    print_format = _read(gateway, formats._DOCTYPE, name)
-    if print_format is None or formats._item(print_format.as_dict()) != {
-        "name": name, "config": requested_config,
-    }:
-        raise OperationConflict
     formats._require(gateway, _NOTE_TYPE, "read", ("clinical_note_type",))
     note_type = _read(gateway, _NOTE_TYPE, _CERTIFICATE)
     if note_type is None or note_type.get("clinical_note_type") != _CERTIFICATE:
@@ -161,9 +154,13 @@ def share_format(gateway, doctor, name, requested_config):
     targets = ((formats._DOCTYPE, name, print_format), (_NOTE_TYPE, _CERTIFICATE, note_type))
     for doctype, _, doc in targets:
         gateway._clinical_master_permission(doctype, "share", doc)
+    return targets
+
+
+def _share_targets(gateway, doctor, user, name, targets):
     # Frappe also stores custom permission types as DocShare checkboxes.
     additional_checks = {
-        field.fieldname for field in f.get_meta("DocShare").fields if field.fieldtype == "Check"
+        field.fieldname for field in gateway.frappe.get_meta("DocShare").fields if field.fieldtype == "Check"
     }.difference(_READ_ONLY, {"notify_by_email"})
     from frappe import share as native_share
 
@@ -175,8 +172,8 @@ def share_format(gateway, doctor, name, requested_config):
         if existing is not None:
             continue
         # add_docshare can follow the document even with notification disabled.
-        if user.get(_FOLLOW) != 0 or f.get_cached_value("User", doctor, _FOLLOW) != 0:
-            raise f.ValidationError
+        if user.get(_FOLLOW) != 0 or gateway.frappe.get_cached_value("User", doctor, _FOLLOW) != 0:
+            raise gateway.frappe.ValidationError
         receipt = native_share.add_docshare(
             doctype, docname, user=doctor, read=1, write=0, submit=0, share=0, everyone=0, notify=0,
         )
@@ -187,13 +184,46 @@ def share_format(gateway, doctor, name, requested_config):
         expected[doctype, docname] = receipt.get("name")
     try:
         actual = {key: _share_name(native_share, *key, doctor, additional_checks) for key in expected}
-    except f.PermissionError:
+    except gateway.frappe.PermissionError:
         raise
     except Exception as exc:
         raise UnverifiedAccess from exc
     if actual != expected:
         raise UnverifiedAccess
     return {"doctor": doctor, "format": name, "shared": True}
+
+
+def share_format(gateway, doctor, name, requested_config):
+    _company(gateway)
+    user = _eligible_user(gateway, doctor, _direct_roles(gateway, "DOC"), doctor=True)
+    formats._require(gateway, formats._DOCTYPE, "read", formats._FIELDS)
+    print_format = _read(gateway, formats._DOCTYPE, name)
+    if print_format is None or formats._item(print_format.as_dict()) != {
+        "name": name, "config": requested_config,
+    }:
+        raise OperationConflict
+    targets = _targets(gateway, name, print_format)
+    return _share_targets(gateway, doctor, user, name, targets)
+
+
+def share_layout(gateway, doctor, name, modified):
+    f = gateway.frappe
+    try:
+        check_name(name)
+    except ValueError:
+        raise f.ValidationError from None
+    if not is_wire_safe_text(modified, 80):
+        raise f.ValidationError
+    _company(gateway)
+    user = _eligible_user(gateway, doctor, _direct_roles(gateway, "DOC"), doctor=True)
+    formats._refresh_permissions(gateway, formats._DOCTYPE, _NOTE_TYPE)
+    formats._require(gateway, formats._DOCTYPE, "read", PUBLICATION_FIELDS)
+    print_format = _read(gateway, formats._DOCTYPE, name)
+    item = publication_item(print_format) if print_format is not None else None
+    if item is None or item["name"] != name or item["modified"] != modified:
+        raise OperationConflict
+    targets = _targets(gateway, name, print_format)
+    return _share_targets(gateway, doctor, user, name, targets)
 
 
 def _roster(doc):

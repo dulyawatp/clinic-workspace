@@ -67,6 +67,96 @@ async function showFormats() {
   return panel;
 }
 
+it("only offers Disable on allowed published layouts, and refreshes only after confirmation", async () => {
+  const layout = { name: "Clinic MC Layout - Visit", kind: "layout", modified: "r1", canDisable: true };
+  const restricted = { ...layout, name: "Clinic MC Layout - Work", canDisable: false };
+  const calls: unknown[] = [];
+  list(() => calls.length ? [original, restricted] : [original, layout, restricted], false);
+  server.use(http.post("/api/method/clinic_ui.api.print_layouts.disable_layout", async ({ request }) => {
+    calls.push(await request.json());
+    return HttpResponse.json({ message: { name: layout.name, modified: "r2", disabled: true } });
+  }));
+  open();
+  const panel = await showFormats();
+  const user = userEvent.setup();
+  const trigger = panel.getByRole("button", { name: "Disable Visit" });
+  expect(panel.queryByRole("button", { name: "Disable Work" })).not.toBeInTheDocument();
+  expect(panel.queryByRole("button", { name: "Disable Clinic visit" })).not.toBeInTheDocument();
+  await user.click(trigger);
+  expect(panel.getByText(/already issued/i)).toBeVisible();
+  expect(calls).toHaveLength(0);
+  await user.click(panel.getByRole("button", { name: "Confirm disable" }));
+  await panel.findByText("Disabled: Visit");
+  expect(calls).toEqual([{ name: layout.name, modified: "r1" }]);
+  await waitFor(() => expect(trigger).not.toBeInTheDocument());
+});
+
+it("does not replay an unconfirmed disable after checking the list", async () => {
+  const layout = { name: "Clinic MC Layout - Visit", kind: "layout", modified: "r1", canDisable: true };
+  let calls = 0;
+  list(() => [original, layout]);
+  server.use(http.post("/api/method/clinic_ui.api.print_layouts.disable_layout", () => {
+    calls += 1;
+    return HttpResponse.error();
+  }));
+  open();
+  const panel = await showFormats();
+  const user = userEvent.setup();
+  await user.click(panel.getByRole("button", { name: "Disable Visit" }));
+  await user.click(panel.getByRole("button", { name: "Confirm disable" }));
+  expect(await panel.findByRole("alert")).toHaveTextContent(/do not disable it again/i);
+  await user.click(panel.getByRole("button", { name: "Refresh templates" }));
+  expect(await panel.findByRole("button", { name: "Disable Visit" })).toBeDisabled();
+  expect(panel.getByRole("button", { name: "Share with doctor: Visit (published layout)" })).toHaveAttribute("aria-disabled", "true");
+  expect(calls).toBe(1);
+});
+
+it("keeps template search and pagination read-only after a lost layout share response", async () => {
+  const layout = { name: "Clinic MC Layout - Visit", kind: "layout", modified: "r1", canDisable: true };
+  const doctor = "doctor@example.test";
+  const shares: unknown[] = [];
+  const reads: unknown[] = [];
+  server.use(
+    http.post(`${rpc}list_formats`, async ({ request }) => {
+      const body = await request.json() as { page: number; query?: string };
+      reads.push(body);
+      return HttpResponse.json({ message: {
+        items: body.page === 2 || body.query ? [created] : [original, layout],
+        canCreate: true, hasNext: body.page === 1 && !body.query,
+      } });
+    }),
+    http.get("/api/method/clinic_ui.api.owner_staff.list_staff", () => HttpResponse.json({
+      message: { staff: [{
+        userId: doctor, displayName: "Doctor Test", enabled: true, roles: ["DOC"], editable: false,
+        protectedReason: null, onboardingStatus: null, version: "1",
+      }], start: 0, pageSize: 25, hasMore: false },
+    })),
+    http.post("/api/method/clinic_ui.api.certificate_access.share_format", async ({ request }) => {
+      shares.push(await request.json());
+      return HttpResponse.error();
+    }),
+  );
+  open();
+  const panel = await showFormats();
+  const user = userEvent.setup();
+  const layoutRow = panel.getAllByRole("listitem").find((row) => row.textContent?.includes("Published layout"));
+  if (!layoutRow) throw new Error("Missing published layout");
+  await user.click(within(layoutRow).getByTestId("certificate-share-doctor"));
+  await user.type(panel.getByTestId("certificate-access-search"), "Doctor");
+  await user.click(panel.getByTestId("certificate-access-find"));
+  await user.click(await panel.findByTestId("certificate-access-user"));
+  await user.click(panel.getByTestId("certificate-access-confirm"));
+  expect(await panel.findByRole("alert")).toHaveTextContent(/could not confirm sharing/i);
+  expect(panel.getByTestId("certificate-access-confirm")).toBeDisabled();
+  await user.click(panel.getByRole("button", { name: "Next page" }));
+  expect(await panel.findByText("Page 2")).toBeVisible();
+  await user.type(panel.getByTestId("certificate-search"), "Fit");
+  await waitFor(() => expect(reads).toEqual([{ page: 1 }, { page: 2 }, { page: 1, query: "Fit" }]));
+  expect(panel.getByTestId("certificate-access-confirm")).toBeDisabled();
+  expect(panel.getByTestId("certificate-share-doctor")).toHaveAttribute("aria-disabled", "true");
+  expect(shares).toEqual([{ doctor, format: layout.name, kind: "layout", modified: "r1" }]);
+});
+
 async function fillDraft(user: ReturnType<typeof userEvent.setup>, panel: Awaited<ReturnType<typeof showFormats>>) {
   await user.click(panel.getByTestId("certificate-new"));
   for (const key of ["title", "clinicName", "heading", "statement"] as const) {

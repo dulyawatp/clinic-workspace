@@ -1,13 +1,14 @@
 import { type FormEvent, useEffect, useId, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Button } from "../../design/components";
-import type {
-  CertificateFormat,
-  CertificateFormatFailure,
+import {
+  type AdminCertificateFormat,
+  type CertificateFormatFailure,
+  certificateFormatTitle,
 } from "../../transport/native/certificate-formats";
 import { listNativeOwnerStaff, type OwnerStaffPageData } from "../../transport/native/owner-staff";
 
-export type AccessAction = { kind: "doctor"; format: CertificateFormat } | { kind: "cashier" };
+export type AccessAction = { kind: "doctor"; format: AdminCertificateFormat } | { kind: "cashier" };
 export type AccessAccount = OwnerStaffPageData["staff"][number];
 
 type Props = {
@@ -33,6 +34,7 @@ export function CertificateAccess({ action, saving, blocked, loading, error, sha
   const [searching, setSearching] = useState(false);
   const [searchFailed, setSearchFailed] = useState(false);
   const doctor = action.kind === "doctor";
+  const layout = action.kind === "doctor" && "kind" in action.format;
   const locked = saving || blocked;
 
   useEffect(() => {
@@ -98,8 +100,10 @@ export function CertificateAccess({ action, saving, blocked, loading, error, sha
         <h3 id={headingId}>{t(doctor ? "certificateAccess.doctor" : "certificateAccess.cashier")}</h3>
         {action.kind === "doctor" && (
           <p className="certificate-access__subject">
-            {t("certificateAccess.template")}{" "}
-            <strong lang={action.format.config.language}><bdi>{action.format.config.title}</bdi></strong>
+            {layout ? <><span>{t("certificateFormats.layout.published")}</span>{": "}</> : `${t("certificateAccess.template")} `}
+            <strong lang={"config" in action.format ? action.format.config.language : undefined}>
+              <bdi>{certificateFormatTitle(action.format)}</bdi>
+            </strong>
           </p>
         )}
         <p id={scopeId}>{t(doctor ? "certificateAccess.doctorScope" : "certificateAccess.cashierScope")}</p>
@@ -162,7 +166,7 @@ export function CertificateAccess({ action, saving, blocked, loading, error, sha
           </ul>}
       </div>
       {error && <p className="certificate-access__error pc-error" role="alert">
-        {t(error === "uncertain"
+        {t(layout && error === "conflict" ? "certificateAccess.layoutConflict" : error === "uncertain"
           ? doctor ? "certificateAccess.uncertainDoctor" : "certificateAccess.uncertainCashier"
           : `certificateAccess.${error}`)}
       </p>}

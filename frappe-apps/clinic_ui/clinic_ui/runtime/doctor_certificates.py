@@ -1,6 +1,8 @@
 """Permissioned, explicitly shared native certificate options."""
 
+from clinic_ui.core.certificate_publication import PREFIX as _LAYOUT_PREFIX
 from clinic_ui.runtime import certificate_formats as formats
+from clinic_ui.runtime.certificate_publication import PUBLICATION_FIELDS, publication_item
 
 CERTIFICATE_TYPE = "Medical Certificate"
 
@@ -42,8 +44,21 @@ def _format_item(gateway, actor, name):
     return formats._item(doc.as_dict())
 
 
+def _publication_format_item(gateway, actor, name):
+    formats._require(gateway, formats._DOCTYPE, "read", PUBLICATION_FIELDS)
+    doc = gateway._clinical_master_readable(formats._DOCTYPE, name)
+    if not _has_exact_share(formats._DOCTYPE, name, actor):
+        raise gateway.frappe.PermissionError
+    return publication_item(doc)
+
+
 def read_format(gateway, actor, name):
+    layout = isinstance(name, str) and name.startswith(_LAYOUT_PREFIX)
+    if layout:
+        formats._refresh_permissions(gateway, "Clinical Note Type", formats._DOCTYPE)
     _require_certificate_type(gateway, actor)
+    if layout:
+        return _publication_format_item(gateway, actor, name)
     formats._require(gateway, formats._DOCTYPE, "read", formats._FIELDS)
     return _format_item(gateway, actor, name)
 

@@ -7,6 +7,8 @@ import pytest
 
 from clinic_ui import hooks
 from clinic_ui.core.certificate_fields import CERTIFICATE_FIELDS
+from clinic_ui.core.certificate_publication import INERT_HTML, render_snapshot
+from clinic_ui.runtime import certificate_publication as publications
 from clinic_ui.runtime import print_layouts
 
 from . import test_print_layouts
@@ -47,13 +49,10 @@ def test_fictional_preview(monkeypatch):
 class NativePrintFormat:
     def __init__(self, **fields):
         self.__dict__.update({
+            **print_layouts._NATIVE,
             "doctype": "Print Format",
             "name": NAME,
-            "print_format_for": "DocType",
-            "doc_type": "Clinical Note",
-            "standard": "No",
-            "disabled": 1,
-            "print_format_builder_beta": 1,
+            "format_data": test_print_layouts.static_layout(),
             **fields,
         })
         self.events = []
@@ -112,21 +111,30 @@ def test_native_call_without_scope_keeps_enqueue_despite_document_flags(controll
     assert doc.events == ["export", "enqueue"]
 
 
+def test_other_source_delegates_inside_scope(preview, controller):
+    other = controller(name="Clinic Layout - Other")
+    with preview.without_sample_preview(fake_frappe(controller), NAME):
+        assert other.on_update() == "native"
+        controller().on_update()
+    assert other.events == ["export", "enqueue"]
+
+
 @pytest.mark.parametrize("fields", [
-    {"name": "Clinic Layout - Other"},
     {"doctype": "Other"},
     {"print_format_for": "Report"},
     {"doc_type": "Other"},
     {"standard": "Yes"},
     {"disabled": 0},
     {"print_format_builder_beta": 0},
+    {"format_data": "not a layout"},
+    {"html": "<p>Unrelated HTML</p>"},
 ])
-def test_other_documents_delegate_inside_scope(preview, controller, fields):
-    other = controller(**fields)
-    with preview.without_sample_preview(fake_frappe(controller), NAME):
-        assert other.on_update() == "native"
-        controller().on_update()
-    assert other.events == ["export", "enqueue"]
+def test_malformed_scoped_source_rejected_before_enqueue(preview, controller, fields):
+    doc = controller(**fields)
+    with pytest.raises(print_layouts.LayoutWriteUncertain):
+        with preview.without_sample_preview(fake_frappe(controller), NAME):
+            doc.on_update()
+    assert doc.events == ["export"]
 
 
 @pytest.mark.parametrize("kind", ["unregistered", "shadowed", "no-native-method", "resolver-error"])
@@ -182,3 +190,146 @@ def test_scope_does_not_leak_into_other_or_retained_context(preview, controller)
         assert outside.run(controller().on_update) == "native"
         controller().on_update()
     assert inside.run(controller().on_update) == "native"
+
+
+def publication_fields(disabled=0, **changes):
+    snapshot = render_snapshot(json.loads(test_print_layouts.static_layout()))
+    return {
+        **publications.NATIVE,
+        "name": "Clinic MC Layout - Visit",
+        "html": snapshot,
+        "disabled": disabled,
+        **changes,
+    }
+
+
+@pytest.mark.parametrize("disabled", [0, 1])
+def test_publication_scope_suppresses_enqueue_only_for_canonical_publication(preview, controller, disabled):
+    frappe = fake_frappe(controller)
+    assert preview.publication_preview_suppression_available(frappe) is True
+    doc = controller(**publication_fields(disabled=disabled))
+    with preview.without_publication_preview(frappe, "Clinic MC Layout - Visit"):
+        assert doc.on_update() is None
+    assert doc.events == ["export"]
+
+
+@pytest.mark.parametrize("fields", [
+    {"doctype": "Other"},
+    {"custom_format": 0},
+    {"standard": "Yes"},
+    {"doc_type": "Other"},
+    {"print_format_for": "Report"},
+    {"print_format_builder": 1},
+    {"print_format_builder_beta": 1},
+    {"disabled": 2},
+    {"raw_printing": 1},
+    {"pdf_generator": "wkhtmltopdf"},
+    {"format_data": test_print_layouts.static_layout()},
+    {"draft_data": json.dumps({"format_data": test_print_layouts.static_layout()})},
+    {"classic_format_data": test_print_layouts.static_layout()},
+    {"css": "body {}"},
+    {"report": "Report"},
+    {"raw_commands": "command"},
+    {"html": "<p>not a snapshot</p>"},
+])
+def test_malformed_scoped_publication_rejected_before_enqueue(preview, controller, fields):
+    doc = controller(**publication_fields(**fields))
+    with pytest.raises(print_layouts.LayoutWriteUncertain):
+        with preview.without_publication_preview(fake_frappe(controller), "Clinic MC Layout - Visit"):
+            doc.on_update()
+    assert doc.events == ["export"]
+
+
+def test_source_scope_does_not_suppress_publication_and_vice_versa(preview, controller):
+    publication = controller(**publication_fields())
+    source = controller()
+    with preview.without_sample_preview(fake_frappe(controller), NAME):
+        assert publication.on_update() == "native"
+        source.on_update()
+    assert publication.events == ["export", "enqueue"]
+    with preview.without_publication_preview(fake_frappe(controller), "Clinic MC Layout - Visit"):
+        assert source.on_update() == "native"
+        controller(**publication_fields()).on_update()
+    assert source.events == ["export", "export", "enqueue"]
+
+
+def test_publication_scope_requires_acknowledgement_for_exact_target(preview, controller):
+    other = controller(**publication_fields(name="Clinic MC Layout - Other"))
+    with pytest.raises(print_layouts.LayoutWriteUncertain):
+        with preview.without_publication_preview(fake_frappe(controller), "Clinic MC Layout - Visit"):
+            other.on_update()
+    assert other.events == ["export", "enqueue"]
+
+
+@pytest.mark.parametrize("name", ["Clinic Layout - Visit", "Other", "Clinic MC Layout - Visit "])
+def test_publication_scope_rejects_unowned_name_before_mutation(preview, controller, name):
+    with pytest.raises(ValueError):
+        with preview.without_publication_preview(fake_frappe(controller), name):
+            pytest.fail("entered mutation for unowned publication name")
+
+
+def test_publication_scope_clears_and_does_not_leak(preview, controller):
+    failure = RuntimeError("native save failed")
+    frappe = fake_frappe(controller)
+    with pytest.raises(RuntimeError) as caught:
+        with preview.without_publication_preview(frappe, "Clinic MC Layout - Visit"):
+            controller(**publication_fields()).on_update()
+            raise failure
+    assert caught.value is failure
+    assert controller(**publication_fields()).on_update() == "native"
+    outside = copy_context()
+    with preview.without_publication_preview(frappe, "Clinic MC Layout - Visit"):
+        inside = copy_context()
+        assert outside.run(controller(**publication_fields()).on_update) == "native"
+        controller(**publication_fields()).on_update()
+    assert inside.run(controller(**publication_fields()).on_update) == "native"
+
+
+@pytest.fixture
+def certificate_source_data():
+    cert_layout = json.loads(test_print_layouts.static_layout())
+    cert_layout["sections"][0]["columns"][0]["fields"].extend(CERTIFICATE_FIELDS)
+    return json.dumps(cert_layout)
+
+
+@pytest.mark.parametrize("disabled", [0, 1])
+def test_validate_leaves_unscoped_source_untouched(controller, certificate_source_data, disabled):
+    source = controller(format_data=certificate_source_data, disabled=disabled)
+    source.validate()
+    assert (source.custom_format, source.html) == (0, None)
+
+
+def test_validate_protects_only_authorized_scoped_source(preview, controller, certificate_source_data):
+    source = controller(format_data=certificate_source_data)
+    other = controller(name="Clinic Layout - Other", format_data=certificate_source_data)
+    with preview.without_sample_preview(fake_frappe(controller), NAME, protect_source=True):
+        other.validate()
+        source.validate()
+        assert source.on_update() is None
+    assert (source.custom_format, source.html) == (1, INERT_HTML)
+    assert (other.custom_format, other.html) == (0, None)
+
+
+@pytest.mark.parametrize("drift", [
+    {"disabled": 0},
+    {"custom_format": 1, "html": "<p>Unrelated HTML</p>"},
+    {"format_data": "invalid custom_clinic_certificate_opinion"},
+])
+def test_scoped_validate_rejects_malformed_source_without_rewriting(
+    preview, controller, certificate_source_data, drift,
+):
+    source = controller(**{"format_data": certificate_source_data, **drift})
+    original = (source.custom_format, source.html)
+    with pytest.raises(print_layouts.LayoutWriteUncertain):
+        with preview.without_sample_preview(fake_frappe(controller), NAME, protect_source=True):
+            source.validate()
+    assert (source.custom_format, source.html) == original
+    assert source.events == []
+
+
+def test_scoped_validate_rejects_unapproved_source_transition(preview, controller, certificate_source_data):
+    source = controller(format_data=certificate_source_data)
+    with pytest.raises(print_layouts.LayoutWriteUncertain):
+        with preview.without_sample_preview(fake_frappe(controller), NAME):
+            source.validate()
+    assert (source.custom_format, source.html) == (0, None)

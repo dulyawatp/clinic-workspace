@@ -7,6 +7,8 @@ from clinic_ui.core.certificate_format import render_format
 from clinic_ui.runtime import certificate_formats
 from clinic_ui.runtime.frappe_gateway import Gateway
 
+from . import test_certificate_formats as format_tests
+
 
 class NativeDenied(Exception):
     pass
@@ -29,6 +31,18 @@ class Doc(dict):
 
     def as_dict(self):
         return dict(self)
+
+
+class PublicationDoc:
+    def __init__(self, row):
+        self.row = row
+
+    def get(self, field, *, default=None):
+        return self.row.get(field, default)
+
+    def as_dict(self):
+        return {**self.row, "disabled": int(bool(self.row["disabled"])),
+                "custom_format": int(bool(self.row["custom_format"])), "css": self.row.get("css")}
 
 
 class CertificateAccessTests(unittest.TestCase):
@@ -76,12 +90,19 @@ class CertificateAccessTests(unittest.TestCase):
         self.denied = set()
         self.f = SimpleNamespace(
             session=SimpleNamespace(user="admin@example.test"),
+            local=SimpleNamespace(),
             PermissionError=NativeDenied, ValidationError=NativeValidation,
             DoesNotExistError=NativeMissing, DuplicateEntryError=NativeDuplicate,
             get_doc=self.get_doc, get_cached_value=lambda *_: self.cached_follow,
             get_meta=self.get_meta,
-            has_permission=lambda doctype, *, ptype, **kwargs: (doctype, ptype) not in self.denied,
+            has_permission=lambda doctype, *, ptype, user, **kwargs: ptype not in (
+                self.f.local.role_permissions.setdefault(
+                    (doctype, user, False), {right for kind, right in self.denied if kind == doctype},
+                ) if self.use_permission_cache else {right for kind, right in self.denied if kind == doctype}
+            ),
         )
+        self.use_permission_cache = False
+        self.cached_masks = format_tests.permission_cache(self.f)
         self.native_share = ModuleType("frappe.share")
         self.native_share.get_users = self.get_users
         self.native_share.get_share_name = self.get_share_name
@@ -118,13 +139,17 @@ class CertificateAccessTests(unittest.TestCase):
         return SimpleNamespace(fieldname=name, fieldtype=fieldtype, options=options,
                                permlevel=level, hidden=hidden)
 
-    def get_meta(self, doctype):
+    def get_meta(self, doctype, *, cached=True):
         fields = self.field_defs.get(doctype, {})
+        def masked_fields(**_):
+            masks = [field for name, field in fields.items() if (doctype, name) in self.masked]
+            if self.use_permission_cache:
+                return self.cached_masks.setdefault(f"masked_fields::{doctype}::::{self.f.session.user}", masks)
+            return masks
+
         return SimpleNamespace(
             has_field=fields.__contains__, get_field=fields.get,
-            get_masked_fields=lambda **_: [
-                field for name, field in fields.items() if (doctype, name) in self.masked
-            ],
+            get_masked_fields=masked_fields,
             get_permitted_fieldnames=lambda *, permission_type, **_: [
                 name for name, field in fields.items()
                 if field.fieldtype not in ("Table", "Table MultiSelect")
@@ -191,6 +216,20 @@ class CertificateAccessTests(unittest.TestCase):
         return self.endpoint.share_format(
             self.gateway, {"doctor": self.doctor, "format": self.format,
                            "config": self.config, **changes}, "csrf",
+        )
+
+    def layout(self, title="Visit", **changes):
+        row = format_tests.layout_row(title, **changes)
+        name = row["name"]
+        self.docs["Print Format", name] = PublicationDoc(row)
+        return name
+
+    def layout_share(self, name, modified=str(format_tests.LAYOUT_REVISION), **changes):
+        return self.endpoint.share_format(
+            self.gateway,
+            {"doctor": self.doctor, "format": name, "kind": "layout",
+             "modified": modified, **changes},
+            "csrf",
         )
 
     def group(self, **changes):
@@ -397,3 +436,151 @@ class CertificateAccessTests(unittest.TestCase):
         self.assertEqual(self.group(group="Other"), (422, {"code": "VALIDATION"}))
         self.assertEqual(self.shares, {})
         self.assertEqual(self.group_writes, [])
+
+    def test_layout_share_creates_only_exact_readonly_shares_for_publication_and_note_type(self):
+        name = self.layout("Vis\u200dit")
+        modified = str(format_tests.LAYOUT_REVISION)
+        expected = {"doctor": self.doctor, "format": name, "shared": True}
+        self.assertEqual(self.layout_share(name, modified), expected)
+        self.assertEqual(
+            set(self.shares), {("Print Format", name), ("Clinical Note Type", "Medical Certificate")},
+        )
+        for (doctype, docname), rows in self.shares.items():
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(
+                {key: rows[0].get(key) for key in (
+                    "share_doctype", "share_name", "user", "read", "write", "submit",
+                    "share", "everyone",
+                )},
+                {
+                    "share_doctype": doctype, "share_name": docname,
+                    "user": self.doctor, "read": 1, "write": 0, "submit": 0, "share": 0,
+                    "everyone": 0,
+                },
+            )
+        self.assertEqual(len(self.share_writes), 2)
+        self.assertEqual(self.layout_share(name, modified), expected)
+        self.assertEqual(len(self.share_writes), 2)
+        self.auth.assert_called_with(self.gateway, "csrf", write=True, clinical_note_type_admin=True)
+        self.assertNotIn(("Print Format", self.format), self.shares)
+
+    def test_layout_share_reshares_only_revoked_target_and_verifies_both(self):
+        name = self.layout()
+        modified = str(format_tests.LAYOUT_REVISION)
+        self.assertEqual(self.layout_share(name, modified)["shared"], True)
+        target = ("Print Format", name)
+        revoked = self.shares[target].pop()
+        self.share_writes[:] = [write for write in self.share_writes if write[1] is not revoked]
+        self.assertEqual(self.layout_share(name, modified)["shared"], True)
+        self.assertEqual(len(self.shares[target]), 1)
+        self.assertEqual(len(self.shares[("Clinical Note Type", "Medical Certificate")]), 1)
+
+    def test_layout_share_requires_exact_enabled_canonical_revision(self):
+        for changes in (
+            {"modified": "2026-12-27 12:00:01.000000"},
+            {"disabled": 1},
+            {"disabled": 2},
+            {"custom_format": 2},
+            {"draft_data": '{"format_data":"draft"}'},
+            {"format_data": '{"sections":[]}'},
+            {"html": format_tests.INERT_HTML},
+        ):
+            with self.subTest(changes=changes):
+                name = self.layout(**changes)
+                self.assertEqual(
+                    self.layout_share(name),
+                    (409, {"code": "OPERATION_CONFLICT"}),
+                )
+                self.assertEqual(self.shares, {})
+                self.assertEqual(self.share_writes, [])
+        name = self.layout()
+        del self.docs["Print Format", name].row["css"]
+        self.assertEqual(self.layout_share(name), (409, {"code": "OPERATION_CONFLICT"}))
+        self.assertEqual(self.shares, {})
+
+    def test_layout_share_never_accepts_legacy_or_editable_source_names(self):
+        source = Doc(
+            doctype="Print Format", name="Clinic Layout - Visit",
+            **certificate_formats._NATIVE, modified="2026-12-27 12:00:00.000000",
+        )
+        source["format_data"] = '{"header":{"columns":[]},"footer":{"columns":[]},"sections":[]}'
+        self.docs["Print Format", "Clinic Layout - Visit"] = source
+        for name in (self.format, "Clinic Layout - Visit"):
+            with self.subTest(name=name):
+                self.assertEqual(
+                    self.layout_share(name),
+                    (422, {"code": "VALIDATION"}),
+                )
+                self.assertEqual(self.shares, {})
+        # Missing documents are conflicts, not lookups returning source data.
+        self.assertEqual(
+            self.layout_share("Clinic MC Layout - Missing"),
+            (409, {"code": "OPERATION_CONFLICT"}),
+        )
+        self.assertEqual(self.shares, {})
+
+    def test_layout_share_refreshes_cached_native_permissions_without_role_change(self):
+        self.use_permission_cache = True
+        name = self.layout()
+        expected = {"doctor": self.doctor, "format": name, "shared": True}
+        self.assertEqual(self.layout_share(name), expected)
+        self.share_writes.clear()
+        for restriction, item in (
+            (self.denied, ("Print Format", "read")),
+            (self.denied, ("Clinical Note Type", "share")),
+            (self.masked, ("Print Format", "html")),
+        ):
+            with self.subTest(revoked=item):
+                restriction.add(item)
+                with self.assertRaises(NativeDenied):
+                    self.layout_share(name)
+                self.assertEqual(self.share_writes, [])
+                restriction.remove(item)
+                self.assertEqual(self.layout_share(name), expected)
+
+    def test_layout_share_requires_native_share_and_read_permissions(self):
+        name = self.layout()
+        for denied in (
+            {("Print Format", "share")},
+            {("Clinical Note Type", "share")},
+            {("Print Format", "read")},
+        ):
+            with self.subTest(denied=denied):
+                self.denied = set(denied)
+                with self.assertRaises(NativeDenied):
+                    self.layout_share(name)
+                self.assertEqual(self.shares, {})
+        self.denied = set()
+        self.masked.add(("Print Format", "html"))
+        with self.assertRaises(NativeDenied):
+            self.layout_share(name)
+        self.assertEqual(self.shares, {})
+
+    def test_layout_share_requires_physician_role_and_validates_body_before_lookup(self):
+        name = self.layout()
+        self.docs["User", self.doctor].roles[0]["role"] = "Other Physician"
+        self.assertEqual(self.layout_share(name), (422, {"code": "VALIDATION"}))
+        self.assertEqual(self.shares, {})
+        self.docs["User", self.doctor].roles[0]["role"] = "Physician"
+        invalid = [
+            {"doctor": self.doctor, "format": name, "kind": "layout"},
+            {"doctor": self.doctor, "format": name, "kind": "other",
+             "modified": "2026-12-27 12:00:00.000000"},
+            {"doctor": self.doctor, "format": name, "kind": "layout",
+             "modified": "2026-12-27 12:00:00.000000", "config": self.config},
+            {"doctor": self.doctor, "format": name, "kind": "layout", "modified": "bad\n"},
+            {"doctor": self.doctor, "format": name, "kind": "layout", "modified": "x" * 81},
+            {"doctor": "", "format": name, "kind": "layout",
+             "modified": "2026-12-27 12:00:00.000000"},
+            {"doctor": self.doctor, "format": None, "kind": "layout",
+             "modified": "2026-12-27 12:00:00.000000"},
+            {"doctor": self.doctor, "format": name, "kind": "layout",
+             "modified": "2026-12-27 12:00:00.000000", "extra": 1},
+        ]
+        for payload in invalid:
+            with self.subTest(payload=payload):
+                self.assertEqual(
+                    self.endpoint.share_format(self.gateway, payload, "csrf"),
+                    (422, {"code": "VALIDATION"}),
+                )
+        self.assertEqual(self.shares, {})

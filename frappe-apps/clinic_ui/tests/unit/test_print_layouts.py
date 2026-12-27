@@ -7,7 +7,15 @@ from importlib import import_module
 from types import SimpleNamespace
 from unittest.mock import Mock, PropertyMock, patch
 
+from clinic_ui.core.certificate_publication import (
+    INERT_HTML,
+    PREFIX as PUBLICATION_PREFIX,
+    parse_snapshot,
+    render_snapshot,
+    source_has_certificate_fields,
+)
 from clinic_ui.runtime import certificate_fields
+from clinic_ui.runtime import certificate_publication as publications
 from clinic_ui.runtime.frappe_gateway import Gateway
 
 from . import test_clinical_master_forms as master_tests
@@ -129,6 +137,9 @@ class PrintLayoutsTests(unittest.TestCase):
         self.certificate_readiness = Mock(side_effect=lambda frappe: self.certificate_ready)
         self.events = []
         self.preview_scope = None
+        self.preview_kind = None
+        self.preview_protect_source = False
+        self.scope_history = []
         self.rollbacks = Mock()
         self.f.db.rollback = self.rollbacks
         self.f.db.transaction_writes = 0
@@ -145,6 +156,8 @@ class PrintLayoutsTests(unittest.TestCase):
             "clinic_ui.runtime.print_layout_preview": SimpleNamespace(
                 without_sample_preview=self.without_sample_preview,
                 sample_preview_suppression_available=self.preview_available,
+                without_publication_preview=self.without_publication_preview,
+                publication_preview_suppression_available=self.publication_preview_available,
             ),
             "frappe.utils.print_format_generator": SimpleNamespace(PrintFormatGenerator=PreviewRenderer),
         }
@@ -193,7 +206,10 @@ class PrintLayoutsTests(unittest.TestCase):
                 raise self.f.DoesNotExistError
             row = self.rows[name].copy()
         doc = SimpleNamespace(**row)
-        doc.get = row.get
+        doc.get = lambda field, filters=None, limit=None, default=None: row.get(field, default)
+        doc.as_dict = lambda: {
+            **row, "custom_format": int(bool(row["custom_format"])), "disabled": int(bool(row["disabled"])),
+        }
 
         def check_permission(permission):
             if permission not in self.allowed or doc.name in self.hidden:
@@ -201,14 +217,28 @@ class PrintLayoutsTests(unittest.TestCase):
 
         def insert():
             self.assertEqual(self.preview_scope, doc.name)
-            self.events.append(("insert", doc.name))
             if doc.name in self.rows:
                 raise self.f.DuplicateEntryError
+            self.events.append(("insert", doc.name))
             self.rows[doc.name] = {**self.defaults, **row, "modified": self.original,
                                    "modified_by": self.f.session.user}
 
+        def save():
+            self.assertEqual(self.preview_scope, doc.name)
+            self.events.append(("publication_save", doc.name))
+            current = self.rows[doc.name]
+            updates = {key: getattr(doc, key, current[key]) for key in current}
+            if (updates["name"].startswith("Clinic Layout - ")
+                    and source_has_certificate_fields(updates.get("format_data"))):
+                updates["custom_format"] = 1
+                updates["html"] = INERT_HTML
+            updates["modified"] = f"2026-12-23 11:00:{len(self.events):02}"
+            updates["modified_by"] = self.f.session.user
+            self.rows[doc.name] = updates
+
         doc.check_permission = check_permission
         doc.insert = insert
+        doc.save = save
         return doc
 
     def new_doc(self, doctype):
@@ -226,16 +256,38 @@ class PrintLayoutsTests(unittest.TestCase):
                 for row in rows[limit_start:limit_start + limit_page_length]]
 
     @contextmanager
-    def without_sample_preview(self, frappe, name):
+    def without_sample_preview(self, frappe, name, *, protect_source=False):
         self.assertIs(frappe, self.f)
         self.assertIsNone(self.preview_scope)
         self.preview_scope = name
+        self.preview_kind = "source"
+        self.preview_protect_source = protect_source
+        self.scope_history.append(("source", name))
         try:
             yield
         finally:
             self.preview_scope = None
+            self.preview_kind = None
+            self.preview_protect_source = False
+
+    @contextmanager
+    def without_publication_preview(self, frappe, name):
+        self.assertIs(frappe, self.f)
+        self.assertIsNone(self.preview_scope)
+        self.preview_scope = name
+        self.preview_kind = "publication"
+        self.scope_history.append(("publication", name))
+        try:
+            yield
+        finally:
+            self.preview_scope = None
+            self.preview_kind = None
 
     def preview_available(self, frappe):
+        self.assertIs(frappe, self.f)
+        return True
+
+    def publication_preview_available(self, frappe):
         self.assertIs(frappe, self.f)
         return True
 
@@ -252,6 +304,8 @@ class PrintLayoutsTests(unittest.TestCase):
         self.events.append(("apply", name))
         self.rows[name].update(**json.loads(self.rows[name]["draft_data"]), draft_data=None,
                                modified="2026-12-23 10:00:02", modified_by=self.f.session.user)
+        if self.preview_protect_source:
+            self.rows[name].update(custom_format=1, html=INERT_HTML)
 
     def call(self, operation, **payload):
         from clinic_ui.endpoints import print_layouts
@@ -261,6 +315,30 @@ class PrintLayoutsTests(unittest.TestCase):
     def assert_error(self, result, status, code):
         self.assertEqual(result, {"code": code})
         self.assertEqual(self.f.local.response["http_status_code"], status)
+
+    def certificate_format_data(self, label="Certificate"):
+        raw = json.loads(static_layout(label))
+        raw["sections"][0]["columns"][0]["fields"].extend(certificate_fields.CERTIFICATE_FIELDS)
+        return json.dumps(raw)
+
+    @staticmethod
+    def protect_source(row, format_data=None):
+        if format_data is not None:
+            row["format_data"] = format_data
+        if source_has_certificate_fields(row.get("format_data")):
+            row.update(custom_format=1, html=INERT_HTML)
+        return row
+
+    def publication_row(self, name=None, layout_data=None, **changes):
+        layout_data = layout_data or self.certificate_format_data("Published")
+        name = name or f"{PUBLICATION_PREFIX}Visit"
+        row = {
+            **self.defaults, **publications.NATIVE, "name": name,
+            "modified": self.original, "modified_by": self.f.session.user,
+            "html": render_snapshot(json.loads(layout_data)),
+        }
+        row.update(changes)
+        return row
 
     def test_preview_requires_an_exact_revision_pair(self):
         for pair in ({"name": self.name}, {"modified": self.original},
@@ -610,7 +688,10 @@ class PrintLayoutsTests(unittest.TestCase):
         format_data = json.dumps(raw)
         for index in range(3):
             name = f"Clinic Layout - Certificate {index}"
-            self.rows[name] = {**self.rows[self.name], "name": name, "format_data": format_data}
+            self.rows[name] = {
+                **self.rows[self.name], "name": name, "format_data": format_data,
+                "custom_format": 1, "html": INERT_HTML,
+            }
         page = self.call("list_layouts", page=1)
         self.assertIs(page.get("certificateFields"), True)
         self.assertEqual(len(page["items"]), 4)
@@ -875,6 +956,35 @@ class PrintLayoutsTests(unittest.TestCase):
             self.call("save_draft", name=self.name, modified=self.original, format_data=layout())
         self.assertEqual(self.events, [])
 
+    def test_apply_requires_write_for_source_protection_transition_only(self):
+        self.certificate_ready = True
+        cert = self.certificate_format_data()
+        row = self.rows[self.name]
+        row["draft_data"] = json.dumps({"format_data": cert})
+        for field in ("custom_format", "html"):
+            with self.subTest(field=field):
+                self.blocked[("Print Format", "write")] = {field}
+                with self.assertRaises(self.f.PermissionError):
+                    self.call("apply_draft", name=self.name, modified=self.original)
+                self.assertEqual(self.events, [])
+        self.protect_source(row, cert)
+        self.blocked[("Print Format", "write")] = {"custom_format", "html"}
+        applied = self.call("apply_draft", name=self.name, modified=self.original)
+        self.assertEqual(applied["format_data"], cert)
+
+    def test_certificate_draft_save_rejects_applied_protection_drift(self):
+        self.certificate_ready = True
+
+        def unexpected_save(*args):
+            self.native_save(*args)
+            self.rows[self.name].update(custom_format=1, html=INERT_HTML)
+
+        self.native.save_draft = unexpected_save
+        self.assert_error(self.call("save_draft", name=self.name, modified=self.original,
+                                    format_data=self.certificate_format_data()),
+                          409, "WRITE_UNCERTAIN")
+        self.rollbacks.assert_called_once()
+
     def test_dispatched_unverifiable_write_rolls_back_without_retry(self):
         self.native.save_draft = Mock()  # Native call returns without advancing storage revision.
         self.assert_error(self.call("save_draft", name=self.name, modified=self.original,
@@ -955,3 +1065,399 @@ class PrintLayoutsTests(unittest.TestCase):
                           422, "VALIDATION")
         self.rollbacks.assert_called_once()
         self.assertIsNone(self.preview_scope)
+
+    def test_publish_applied_not_draft(self):
+        self.certificate_ready = True
+        applied = self.certificate_format_data("Applied")
+        draft = self.certificate_format_data("Shared draft B")
+        row = self.rows[self.name]
+        self.protect_source(row, applied)
+        row["draft_data"] = json.dumps({"format_data": draft})
+        source_before = row.copy()
+        files = {"FILE-1": b"%PDF-issued"}
+        shares = [{"share_doctype": "Print Format", "share_name": self.name}]
+
+        result = self.call("publish_layout", name=self.name, modified=self.original, title="  Visit (ไทย)  ")
+
+        published_name = PUBLICATION_PREFIX + "Visit (ไทย)"
+        self.assertEqual(result, {
+            "name": published_name, "modified": self.original, "disabled": False,
+        })
+        self.assertEqual(self.events, [("insert", published_name)])
+        self.assertEqual(self.scope_history, [("publication", published_name)])
+        published = self.rows[published_name]
+        self.assertEqual(published["custom_format"], 1)
+        self.assertEqual(published["standard"], "No")
+        self.assertEqual(published["print_format_builder"], 0)
+        self.assertEqual(published["print_format_builder_beta"], 0)
+        self.assertEqual(published["disabled"], 0)
+        self.assertEqual(published["pdf_generator"], "chrome")
+        for field in ("format_data", "draft_data", "classic_format_data", "css", "report"):
+            self.assertIn(published[field], (None, ""))
+        self.assertEqual(published["html"], render_snapshot(json.loads(applied)))
+        self.assertEqual(parse_snapshot(published["html"]), json.loads(applied))
+        self.assertNotEqual(parse_snapshot(published["html"]), json.loads(draft))
+        self.assertIn(INERT_HTML, published["html"])
+        self.assertEqual(self.rows[self.name], source_before)
+        self.assertEqual(row["draft_data"], json.dumps({"format_data": draft}))
+        self.assertEqual(self.certificate_readiness.call_count, 1)
+        self.assertEqual(files, {"FILE-1": b"%PDF-issued"})
+        self.assertEqual(shares, [{"share_doctype": "Print Format", "share_name": self.name}])
+        self.assertEqual(self.preview_scope, None)
+        self.assertEqual(self.f.db.transaction_writes, 0)
+
+    def test_publish_missing_metadata_and_native_authority_are_denied(self):
+        self.certificate_ready = True
+        applied = self.certificate_format_data("Applied")
+        self.protect_source(self.rows[self.name], applied)
+        self.certificate_ready = False
+        with self.assertRaises(self.f.PermissionError):
+            self.call("publish_layout", name=self.name, modified=self.original, title="Visit")
+        self.assertEqual(self.events, [])
+        self.certificate_ready = True
+        for blocked in (
+            ("Clinical Note", "read", "custom_clinic_certificate_opinion"),
+            ("Print Format", "read", "format_data"),
+            ("Print Format", "create", "html"),
+            ("Print Format", "create", "draft_data"),
+        ):
+            with self.subTest(blocked=blocked):
+                doctype, permission, field = blocked
+                self.blocked[(doctype, permission)] = {field}
+                with self.assertRaises(self.f.PermissionError):
+                    self.call("publish_layout", name=self.name, modified=self.original, title="Visit")
+                self.blocked.clear()
+        self.allowed.remove("create")
+        with self.assertRaises(self.f.PermissionError):
+            self.call("publish_layout", name=self.name, modified=self.original, title="Visit")
+        self.assertEqual(self.events, [])
+
+    def test_publish_stale_revision_invalid_payload_and_title(self):
+        self.certificate_ready = True
+        self.protect_source(self.rows[self.name], self.certificate_format_data("Applied"))
+        self.assert_error(self.call("publish_layout", name=self.name, modified="stale", title="Visit"),
+                          409, "OPERATION_CONFLICT")
+        for payload in (
+            {"name": self.name, "modified": self.original},
+            {"name": self.name, "modified": self.original, "title": "Visit", "extra": 1},
+            {"name": self.name, "modified": "", "title": "Visit"},
+            {"name": self.name, "modified": self.original, "title": ""},
+            {"name": self.name, "modified": self.original, "title": "{{ Visit }}"},
+            {"name": self.name, "modified": self.original, "title": "x" * 91},
+            {"name": "Other format", "modified": self.original, "title": "Visit"},
+        ):
+            with self.subTest(payload=payload):
+                self.assert_error(self.call("publish_layout", **payload), 422, "VALIDATION")
+        self.assertEqual(self.events, [])
+
+    def test_publish_duplicate_title_conflict_keeps_existing_publication(self):
+        self.certificate_ready = True
+        self.protect_source(self.rows[self.name], self.certificate_format_data("Applied"))
+        published_name = PUBLICATION_PREFIX + "Visit"
+        existing = self.publication_row(published_name, self.certificate_format_data("Existing"))
+        self.rows[published_name] = existing
+        before = {name: row.copy() for name, row in self.rows.items()}
+        self.assert_error(self.call("publish_layout", name=self.name, modified=self.original, title="Visit"),
+                          409, "OPERATION_CONFLICT")
+        self.assertEqual(self.rows, before)
+        self.assertEqual(self.events, [])
+        self.assertTrue(self.rollbacks.called)
+
+    def test_publish_locks_reviewed_source_with_read_only(self):
+        self.certificate_ready = True
+        self.allowed.remove("write")
+        self.protect_source(self.rows[self.name], self.certificate_format_data())
+        result = self.call("publish_layout", name=self.name, modified=self.original, title="Visit")
+        self.assertEqual(result["name"], PUBLICATION_PREFIX + "Visit")
+        self.f.get_doc.assert_any_call("Print Format", self.name, for_update=True)
+
+    def test_publish_rejects_superseded_revision_when_lock_acquired(self):
+        self.certificate_ready = True
+        self.protect_source(self.rows[self.name], self.certificate_format_data())
+
+        def superseded(doctype, name=None, *, for_update=False):
+            if name == self.name and for_update:
+                self.rows[name]["modified"] = "2026-12-23 11:00:01"
+                self.rows[name]["format_data"] = self.certificate_format_data("Concurrent apply")
+            return self.get_doc(doctype, name, for_update=for_update)
+
+        self.f.get_doc.side_effect = superseded
+        self.assert_error(self.call("publish_layout", name=self.name, modified=self.original, title="Visit"),
+                          409, "OPERATION_CONFLICT")
+        self.assertEqual(self.events, [])
+
+    def test_publish_readback_rejects_raw_check_drift(self):
+        self.certificate_ready = True
+        self.protect_source(self.rows[self.name], self.certificate_format_data())
+        published_name = PUBLICATION_PREFIX + "Visit"
+
+        def drifted(doctype, name=None, *, for_update=False):
+            if name == published_name and for_update:
+                self.rows[name]["custom_format"] = 2
+            return self.get_doc(doctype, name, for_update=for_update)
+
+        self.f.get_doc.side_effect = drifted
+        self.assert_error(self.call("publish_layout", name=self.name, modified=self.original, title="Visit"),
+                          409, "WRITE_UNCERTAIN")
+        self.rollbacks.assert_called_once()
+
+    def test_publish_uncertain_readback_rolls_back(self):
+        self.certificate_ready = True
+        self.protect_source(self.rows[self.name], self.certificate_format_data("Applied"))
+        published_name = PUBLICATION_PREFIX + "Visit"
+
+        def hide_after_insert(doctype, name=None, *, for_update=False):
+            doc = self.get_doc(doctype, name, for_update=for_update)
+            if isinstance(doctype, dict) and doctype.get("name") == published_name:
+                original_insert = doc.insert
+
+                def insert():
+                    original_insert()
+                    self.hidden.add(published_name)
+
+                doc.insert = insert
+            return doc
+
+        self.f.get_doc.side_effect = hide_after_insert
+        self.assert_error(self.call("publish_layout", name=self.name, modified=self.original, title="Visit"),
+                          409, "WRITE_UNCERTAIN")
+        self.assertEqual(self.events, [("insert", published_name)])
+        self.assertTrue(self.rollbacks.called)
+        self.assertTrue(self.rows[published_name]["draft_data"] in (None, ""))
+        self.assertEqual(self.preview_scope, None)
+
+    def test_publish_and_disable_guard_missing_fails_closed_before_mutation(self):
+        self.certificate_ready = True
+        self.protect_source(self.rows[self.name], self.certificate_format_data("Applied"))
+        published_name = PUBLICATION_PREFIX + "Visit"
+        self.rows[published_name] = self.publication_row(published_name)
+        before = {name: row.copy() for name, row in self.rows.items()}
+        with patch.dict(sys.modules, {"clinic_ui.runtime.print_layout_preview": None}):
+            self.assert_error(self.call("publish_layout", name=self.name, modified=self.original, title="Visit"),
+                              503, "UNAVAILABLE")
+            self.assert_error(self.call("disable_layout", name=published_name, modified=self.original),
+                              503, "UNAVAILABLE")
+        self.assertEqual(self.rows, before)
+        self.assertEqual(self.events, [])
+
+    def test_publish_and_disable_guard_unavailable_fails_closed_before_mutation(self):
+        self.certificate_ready = True
+        self.protect_source(self.rows[self.name], self.certificate_format_data("Applied"))
+        published_name = PUBLICATION_PREFIX + "Visit"
+        self.rows[published_name] = self.publication_row(published_name)
+        before = {name: row.copy() for name, row in self.rows.items()}
+        preview = sys.modules["clinic_ui.runtime.print_layout_preview"]
+        preview.publication_preview_suppression_available = lambda frappe: False
+        self.assert_error(self.call("publish_layout", name=self.name, modified=self.original, title="Visit"),
+                          503, "UNAVAILABLE")
+        self.assert_error(self.call("disable_layout", name=published_name, modified=self.original),
+                          503, "UNAVAILABLE")
+        self.assertEqual(self.rows, before)
+        self.assertEqual(self.events, [])
+
+    def test_disable_preserves_files(self):
+        published_name = PUBLICATION_PREFIX + "Visit"
+        layout_data = self.certificate_format_data("Published")
+        self.rows[published_name] = self.publication_row(published_name, layout_data)
+        source_before = self.rows[self.name].copy()
+        publication_before = self.rows[published_name].copy()
+        files = {"FILE-1": b"%PDF-issued", "FILE-2": b"%PDF-other"}
+        shares = [{"share_doctype": "Print Format", "share_name": published_name, "user": "doc@test"}]
+        formats = dict(self.rows)
+
+        result = self.call("disable_layout", name=published_name, modified=self.original)
+
+        self.assertEqual(result, {
+            "name": published_name, "modified": "2026-12-23 11:00:01", "disabled": True,
+        })
+        self.assertEqual(self.events, [("publication_save", published_name)])
+        self.assertEqual(self.scope_history, [("publication", published_name)])
+        disabled = self.rows[published_name]
+        self.assertEqual(disabled["disabled"], 1)
+        self.assertEqual(disabled["html"], publication_before["html"])
+        self.assertEqual(disabled["modified_by"], self.f.session.user)
+        for field in ("format_data", "draft_data", "classic_format_data", "css", "report"):
+            self.assertIn(disabled[field], (None, ""))
+        self.assertEqual(publications.publication_item(disabled), None)
+        self.assertEqual(publications.publication_state(disabled, disabled=1)["layout"],
+                         json.loads(layout_data))
+        self.assertEqual(self.rows[self.name], source_before)
+        self.assertEqual(files, {"FILE-1": b"%PDF-issued", "FILE-2": b"%PDF-other"})
+        self.assertEqual(shares, [{"share_doctype": "Print Format", "share_name": published_name,
+                                   "user": "doc@test"}])
+        self.assertEqual({k: v for k, v in formats.items() if k != published_name},
+                         {k: v for k, v in self.rows.items() if k != published_name})
+        self.assertEqual(self.preview_scope, None)
+
+    def test_disable_requires_recognized_publication_write_and_exact_revision(self):
+        published_name = PUBLICATION_PREFIX + "Visit"
+        self.rows[published_name] = self.publication_row(published_name)
+        self.assert_error(self.call("disable_layout", name=published_name, modified="stale"),
+                          409, "OPERATION_CONFLICT")
+        for payload in (
+            {"name": self.name, "modified": self.original},
+            {"name": "Clinic Layout - Visit", "modified": self.original},
+            {"name": "Clinic MC Layout - Visit ", "modified": self.original},
+            {"name": published_name, "modified": ""},
+            {"name": published_name, "modified": self.original, "title": "Visit"},
+        ):
+            with self.subTest(payload=payload):
+                self.assert_error(self.call("disable_layout", **payload), 422, "VALIDATION")
+        self.assertEqual(self.events, [])
+        self.rows[published_name]["css"] = "body { display: none }"
+        self.assert_error(self.call("disable_layout", name=published_name, modified=self.original),
+                          422, "VALIDATION")
+        self.rows[published_name] = self.publication_row(published_name, disabled=1)
+        self.assert_error(self.call("disable_layout", name=published_name, modified=self.original),
+                          422, "VALIDATION")
+        self.assertEqual(self.events, [])
+
+    def test_disable_denied_without_native_write_or_with_stale_state(self):
+        published_name = PUBLICATION_PREFIX + "Visit"
+        self.rows[published_name] = self.publication_row(published_name)
+        original = self.rows[published_name].copy()
+        self.allowed.remove("write")
+        with self.assertRaises(self.f.PermissionError):
+            self.call("disable_layout", name=published_name, modified=self.original)
+        self.allowed.add("write")
+        self.blocked[("Print Format", "write")] = {"disabled"}
+        with self.assertRaises(self.f.PermissionError):
+            self.call("disable_layout", name=published_name, modified=self.original)
+        self.blocked.clear()
+        self.hidden.add(published_name)
+        with self.assertRaises(self.f.PermissionError):
+            self.call("disable_layout", name=published_name, modified=self.original)
+        self.hidden.clear()
+        self.assertEqual(self.rows[published_name], original)
+        self.assertEqual(self.events, [])
+
+    def test_disable_uncertain_save_or_readback_rolls_back(self):
+        published_name = PUBLICATION_PREFIX + "Visit"
+        self.rows[published_name] = self.publication_row(published_name)
+
+        def corrupt_readback(doctype, name=None, *, for_update=False):
+            doc = self.get_doc(doctype, name, for_update=for_update)
+            if name == published_name and for_update:
+                original_save = doc.save
+
+                def save():
+                    original_save()
+                    self.rows[published_name]["draft_data"] = json.dumps({"format_data": layout()})
+
+                doc.save = save
+            return doc
+
+        self.f.get_doc.side_effect = corrupt_readback
+        self.assert_error(self.call("disable_layout", name=published_name, modified=self.original),
+                          409, "WRITE_UNCERTAIN")
+        self.assertTrue(self.rollbacks.called)
+        self.assertEqual(self.preview_scope, None)
+
+    def test_disable_readback_rejects_raw_disabled_drift(self):
+        name = PUBLICATION_PREFIX + "Visit"
+        self.rows[name] = self.publication_row(name)
+
+        def drifted(doctype, target=None, *, for_update=False):
+            if target == name and self.events:
+                self.rows[name]["disabled"] = 2
+            return self.get_doc(doctype, target, for_update=for_update)
+
+        self.f.get_doc.side_effect = drifted
+        self.assert_error(self.call("disable_layout", name=name, modified=self.original),
+                          409, "WRITE_UNCERTAIN")
+        self.rollbacks.assert_called_once()
+
+    def test_create_and_apply_protect_sources_with_certificate_fields(self):
+        self.certificate_ready = True
+        cert = self.certificate_format_data("Certificate")
+        created = self.call("create_layout", title="Cert", format_data=cert)
+        created_name = "Clinic Layout - Cert"
+        self.assertEqual(created["name"], created_name)
+        self.assertEqual(self.rows[created_name]["custom_format"], 1)
+        self.assertEqual(self.rows[created_name]["html"], INERT_HTML)
+        self.assertEqual(self.rows[created_name]["format_data"], cert)
+        plain = self.call("create_layout", title="Plain", format_data=layout())
+        self.assertEqual(self.rows[plain["name"]]["custom_format"], 0)
+        self.assertIn(self.rows[plain["name"]]["html"], (None, ""))
+        self.assertEqual(self.rows[created_name]["print_format_builder_beta"], 1)
+
+        plain_name = plain["name"]
+        saved = self.call("save_draft", name=plain_name, modified=plain["modified"], format_data=cert)
+        self.assertEqual(self.rows[plain_name]["custom_format"], 0)
+        applied = self.call("apply_draft", name=plain_name, modified=saved["modified"])
+        self.assertEqual(applied["format_data"], cert)
+        self.assertEqual(self.rows[plain_name]["custom_format"], 1)
+        self.assertEqual(self.rows[plain_name]["html"], INERT_HTML)
+        preview = self.call("preview_pdf", name=created_name, modified=created["modified"],
+                            format_data=cert)
+        self.assertTrue(preview.startswith(b"%PDF-"))
+
+        plain_draft = self.call("save_draft", name=created_name, modified=created["modified"],
+                                format_data=layout())
+        self.assertEqual(self.rows[created_name]["custom_format"], 1)
+        reverted = self.call("apply_draft", name=created_name, modified=plain_draft["modified"])
+        self.assertEqual(reverted["format_data"], layout())
+        self.assertEqual(self.rows[created_name]["custom_format"], 1)
+        self.assertEqual(self.rows[created_name]["html"], INERT_HTML)
+
+    def test_unprotected_certificate_source_is_rejected(self):
+        self.certificate_ready = True
+        cert = self.certificate_format_data("Certificate")
+        self.rows[self.name]["format_data"] = cert
+        self.assert_error(self.call("load_layout", name=self.name), 422, "VALIDATION")
+        self.assert_error(self.call("load_applied_layout", name=self.name), 422, "VALIDATION")
+        self.assertEqual(self.call("list_layouts", page=1)["items"], [])
+        self.rows[self.name].update(custom_format=1, html=INERT_HTML)
+        loaded = self.call("load_layout", name=self.name)
+        self.assertEqual(loaded["format_data"], cert)
+        self.assertEqual(self.call("list_layouts", page=1)["items"],
+                         [{"name": self.name, "hasDraft": False}])
+
+    def test_publish_and_disable_api_are_post_only_and_forward_body_and_csrf(self):
+        whitelist = Mock(side_effect=lambda **options: lambda fn: fn)
+        body = {"name": self.name, "modified": self.original, "title": "Visit"}
+        form = {**body, "csrf_token": self.csrf}
+        modules = {
+            "frappe": SimpleNamespace(whitelist=whitelist),
+            "werkzeug.wrappers": SimpleNamespace(Response=Mock()),
+            "clinic_ui.api.patients": SimpleNamespace(
+                _body=Mock(side_effect=lambda form: {k: v for k, v in form.items() if k != "csrf_token"}),
+                _csrf_token=Mock(return_value=self.csrf),
+            ),
+        }
+        self.certificate_ready = True
+        self.protect_source(self.rows[self.name], self.certificate_format_data("Applied"))
+        with patch.dict(sys.modules, modules):
+            api = import_module("clinic_ui.api.print_layouts")
+            with patch.object(api, "Gateway", return_value=self.gateway):
+                self.assertEqual(api.publish_layout(**form)["disabled"], False)
+                published_name = PUBLICATION_PREFIX + "Visit"
+                self.assertEqual(api.disable_layout(name=published_name, modified=self.original,
+                                                    csrf_token=self.csrf)["disabled"], True)
+            self.assertTrue(all(call.kwargs == {"methods": ["POST"]} for call in whitelist.call_args_list))
+        self.assertEqual(modules["clinic_ui.api.patients"]._body.call_count, 2)
+        self.assertEqual(modules["clinic_ui.api.patients"]._csrf_token.call_count, 2)
+
+    def test_publication_native_datetime_revisions_and_stale_wire_values(self):
+        from datetime import datetime
+
+        native_modified = datetime(2026, 12, 23, 10, 0, 0, 1)
+        wire_modified = "2026-12-23 10:00:00.000001"
+        self.certificate_ready = True
+        self.rows[self.name]["modified"] = native_modified
+        self.protect_source(self.rows[self.name], self.certificate_format_data("Applied"))
+        self.assert_error(self.call("publish_layout", name=self.name, modified="2026-12-23 10:00:00.000000",
+                                    title="Visit"), 409, "OPERATION_CONFLICT")
+        result = self.call("publish_layout", name=self.name, modified=wire_modified, title="Visit")
+        self.assertEqual(result["name"], PUBLICATION_PREFIX + "Visit")
+        self.assertFalse(result["disabled"])
+        self.assertEqual(result["modified"], self.original)
+
+        published_name = result["name"]
+        self.rows[published_name]["modified"] = native_modified
+        self.assert_error(self.call("disable_layout", name=published_name, modified=wire_modified + "0"),
+                          409, "OPERATION_CONFLICT")
+        disabled = self.call("disable_layout", name=published_name, modified=wire_modified)
+        self.assertEqual(disabled["name"], published_name)
+        self.assertTrue(disabled["disabled"])
+        self.assertEqual(disabled["modified"], "2026-12-23 11:00:02")

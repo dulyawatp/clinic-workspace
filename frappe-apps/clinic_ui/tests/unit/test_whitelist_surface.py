@@ -28,6 +28,8 @@ EXPECTED_ENDPOINTS = {
     "clinic_ui.api.print_layouts.create_layout",
     "clinic_ui.api.print_layouts.save_draft",
     "clinic_ui.api.print_layouts.apply_draft",
+    "clinic_ui.api.print_layouts.publish_layout",
+    "clinic_ui.api.print_layouts.disable_layout",
     "clinic_ui.api.certificate_access.share_format",
     "clinic_ui.api.certificate_access.create_cashier_group",
     "clinic_ui.api.doctor_certificates.options",
@@ -228,6 +230,8 @@ EXPECTED_METHODS = {
     "clinic_ui.api.print_layouts.create_layout": ["POST"],
     "clinic_ui.api.print_layouts.save_draft": ["POST"],
     "clinic_ui.api.print_layouts.apply_draft": ["POST"],
+    "clinic_ui.api.print_layouts.publish_layout": ["POST"],
+    "clinic_ui.api.print_layouts.disable_layout": ["POST"],
     "clinic_ui.api.certificate_access.share_format": ["POST"],
     "clinic_ui.api.certificate_access.create_cashier_group": ["POST"],
     "clinic_ui.api.doctor_certificates.options": ["POST"],
@@ -567,6 +571,9 @@ class WhitelistSurfaceTests(unittest.TestCase):
                             continue
                         if (path in (certificate_adapter, certificate_access_adapter, print_layout_adapter)
                                 and ast.unparse(node) == "doc.insert()"):
+                            continue
+                        if (path == print_layout_adapter
+                                and ast.unparse(node) in ("publication.save()", "locked.save()")):
                             continue
                         if path == certificate_issue_adapter and ast.unparse(node) == "doc.insert(set_name=number)":
                             continue

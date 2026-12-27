@@ -140,3 +140,11 @@ def save_draft(gateway, payload, csrf_token):
 
 def apply_draft(gateway, payload, csrf_token):
     return _write(gateway, payload, csrf_token, {"name", "modified"}, layouts.apply_draft)
+
+
+def publish_layout(gateway, payload, csrf_token):
+    return _write(gateway, payload, csrf_token, {"name", "modified", "title"}, layouts.publish_layout)
+
+
+def disable_layout(gateway, payload, csrf_token):
+    return _write(gateway, payload, csrf_token, {"name", "modified"}, layouts.disable_layout)

@@ -1,6 +1,7 @@
 """Narrow Clinic Admin list and create for medical certificate formats."""
 
 from clinic_ui.core.certificate_format import validate_config
+from clinic_ui.core.certificate_publication import PREFIX as _LAYOUT_PREFIX, safe_title
 from clinic_ui.core.text import is_wire_safe_text
 from clinic_ui.endpoints.clinical_master_forms import _authorize, _write_enabled
 from clinic_ui.runtime import certificate_formats as formats
@@ -19,13 +20,23 @@ def list_formats(gateway, payload, csrf_token):
     page, query = payload.get("page"), payload.get("query", "")
     if (
         type(page) is not int or page < 1 or type(query) is not str
-        or len(query) > 140 or (query and not is_wire_safe_text(query.strip(" "), 140))
+        or len(query) > 140
     ):
         return _error(gateway, 422, "VALIDATION")
+    if query:
+        term = query.strip(" ")
+        if not (is_wire_safe_text(term, 140) or safe_title(term.removeprefix(_LAYOUT_PREFIX))):
+            return _error(gateway, 422, "VALIDATION")
     try:
         items, has_next = formats.list_formats(gateway, page, query)
+        write_enabled = _write_enabled(gateway)
+        if not write_enabled:
+            items = [
+                {**item, "canDisable": False} if item.get("kind") == "layout" else item
+                for item in items
+            ]
         can_create = False
-        if _write_enabled(gateway):
+        if write_enabled:
             try:
                 can_create = formats.can_create(gateway)
             except gateway.frappe.PermissionError:

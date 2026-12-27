@@ -3,10 +3,13 @@
 import re
 
 from clinic_ui.core.certificate_format import format_name, parse_format, render_format
+from clinic_ui.core.certificate_publication import PREFIX as _LAYOUT_PREFIX
+from clinic_ui.runtime.certificate_publication import PUBLICATION_FIELDS, publication_item
 
 
 _DOCTYPE = "Print Format"
 _PREFIX = "Clinic MC - "
+_DISABLE_FIELDS = ("disabled",)
 _PAGE_SIZE = 20
 _NATIVE = {
     "standard": "No",
@@ -38,6 +41,31 @@ def _require(gateway, doctype, permission, fields):
         raise gateway.frappe.PermissionError
 
 
+def _refresh_permissions(gateway, *doctypes):
+    from clinic_ui.runtime.print_layouts import _refresh_read_permissions
+
+    for doctype in doctypes:
+        _refresh_read_permissions(gateway.frappe, doctype)
+
+
+def _readable_layout(gateway, name):
+    f = gateway.frappe
+    try:
+        return gateway._clinical_master_readable(_DOCTYPE, name)
+    except (f.PermissionError, getattr(f, "DoesNotExistError", f.PermissionError)):
+        return None
+
+
+def _can_disable(gateway, doc):
+    try:
+        doc.check_permission("write")
+        gateway._clinical_master_permission(_DOCTYPE, "write", doc)
+        gateway._clinical_master_fields(_DOCTYPE, "write", _DISABLE_FIELDS)
+    except gateway.frappe.PermissionError:
+        return False
+    return True
+
+
 def _item(row):
     for field, value in _NATIVE.items():
         allowed = (None, "") if value is None else (value,)
@@ -54,22 +82,38 @@ def _item(row):
 
 
 def list_formats(gateway, page, query):
-    _require(gateway, _DOCTYPE, "read", _FIELDS)
-    filters = [["name", "like", f"{_PREFIX}%"]]
+    _refresh_permissions(gateway, _DOCTYPE)
+    _require(gateway, _DOCTYPE, "read", (*_FIELDS, *PUBLICATION_FIELDS))
+    filters = [["name", "like", "Clinic MC%"]]
     if query:
         literal = re.sub(r"([\\%_])", r"\\\1", query)
         filters.append(["name", "like", f"%{literal}%"])
+    fields = tuple(dict.fromkeys(("name", "modified", *_FIELDS, *PUBLICATION_FIELDS)))
     items = []
     skip = (page - 1) * _PAGE_SIZE
     offset = 0
     # Page on canonical records, not on the potentially drifted native candidates.
     while True:
         rows = gateway.frappe.get_list(
-            _DOCTYPE, fields=["name", *_FIELDS], filters=filters, order_by="name asc",
+            _DOCTYPE, fields=fields, filters=filters, order_by="name asc",
             limit_start=offset, limit_page_length=_PAGE_SIZE + 1,
         )
         for row in rows:
-            item = _item(row)
+            name = row.get("name")
+            if not isinstance(name, str):
+                continue
+            doc = None
+            if name.startswith(_LAYOUT_PREFIX):
+                item = publication_item(row)
+                if item is None:
+                    continue
+                doc = _readable_layout(gateway, name)
+                if doc is None:
+                    continue
+            elif name.startswith(_PREFIX):
+                item = _item(row)
+            else:
+                continue
             if item is None:
                 continue
             if skip:
@@ -77,6 +121,8 @@ def list_formats(gateway, page, query):
                 continue
             if len(items) == _PAGE_SIZE:
                 return items, True
+            if doc is not None:
+                item["canDisable"] = _can_disable(gateway, doc)
             items.append(item)
         if len(rows) < _PAGE_SIZE + 1:
             return items, False

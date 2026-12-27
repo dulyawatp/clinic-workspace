@@ -53,6 +53,11 @@
   font-weight: 600;
 }
 
+.ple-publication .ple-control {
+  inline-size: min(100%, 28rem);
+  min-inline-size: 0;
+}
+
 .ple-toolbar form .ple-control,
 .ple-form-line .ple-control {
   flex: 1 1 8rem;
@@ -127,6 +132,14 @@
 
 .ple-feedback [role="alert"] {
   font-weight: 600;
+}
+
+.ple-publication {
+  overflow-wrap: anywhere;
+}
+
+.ple-publication h4 {
+  margin: 0;
 }
 
 .ple-formats {

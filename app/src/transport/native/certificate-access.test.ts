@@ -49,6 +49,15 @@ it("shares the exact listed format in one scoped POST", async () => {
   expect(fetch).toHaveBeenCalledExactlyOnceWith(`${rpc}share_format`,
     post({ doctor, format: format.name, config: format.config }, signal));
 });
+it("shares a published layout by name and revision, without config or permission flags", async () => {
+  const layout = { name: "Clinic MC Layout - Visit", kind: "layout" as const, modified: "r1", canDisable: false };
+  const receipt = { ...shareReceipt, format: layout.name };
+  const fetch = vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ message: receipt }));
+  const signal = new AbortController().signal;
+  expect(await shareCertificateFormat(doctor, layout, signal)).toEqual({ kind: "ready", value: receipt });
+  expect(fetch).toHaveBeenCalledExactlyOnceWith(`${rpc}share_format`,
+    post({ doctor, format: layout.name, kind: "layout", modified: "r1" }, signal));
+});
 
 it("creates the fixed group in one scoped POST and accepts a sorted receipt", async () => {
   const fetch = vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ message: groupReceipt }));

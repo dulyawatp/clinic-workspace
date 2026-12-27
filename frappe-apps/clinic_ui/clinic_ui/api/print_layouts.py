@@ -49,3 +49,13 @@ def save_draft(**form):
 @frappe.whitelist(methods=["POST"])
 def apply_draft(**form):
     return endpoint.apply_draft(Gateway(), _body(form), _csrf_token(form))
+
+
+@frappe.whitelist(methods=["POST"])
+def publish_layout(**form):
+    return endpoint.publish_layout(Gateway(), _body(form), _csrf_token(form))
+
+
+@frappe.whitelist(methods=["POST"])
+def disable_layout(**form):
+    return endpoint.disable_layout(Gateway(), _body(form), _csrf_token(form))

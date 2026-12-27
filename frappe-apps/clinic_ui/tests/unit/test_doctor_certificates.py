@@ -62,7 +62,14 @@ class DoctorCertificateOptionsTests(unittest.TestCase):
         self.f.session = SimpleNamespace(user=self.actor)
         self.f.PermissionError = master_tests.Denied
         self.f.DoesNotExistError = type("NativeMissing", (Exception,), {})
-        self.f.get_meta = lambda _: SimpleNamespace(get_masked_fields=lambda: [])
+        self.masked = set()
+        self.cached_masks = format_tests.permission_cache(self.f)
+        self.f.get_meta = lambda doctype, *, cached=True: SimpleNamespace(
+            get_masked_fields=lambda: self.cached_masks.setdefault(
+                f"masked_fields::{doctype}::::{self.actor}",
+                [SimpleNamespace(fieldname=field) for kind, field in self.masked if kind == doctype],
+            ),
+        )
         self.f.get_list = Mock(side_effect=self.read_rows)
         self.f.get_all = Mock(side_effect=self.find_encounter)
         self.f.get_doc = Mock(side_effect=self.get_document)
@@ -97,7 +104,13 @@ class DoctorCertificateOptionsTests(unittest.TestCase):
         if (doctype, name) not in self.docs:
             raise self.f.DoesNotExistError("private detail")
         row = self.docs[doctype, name]
-        return SimpleNamespace(name=name, get=row.get, as_dict=lambda: {"name": name, **row})
+        return SimpleNamespace(
+            name=name, get=lambda key, *, default=None: row.get(key, default),
+            as_dict=lambda: {
+                "name": name, **row, "custom_format": int(bool(row.get("custom_format"))),
+                "disabled": int(bool(row.get("disabled"))), "css": row.get("css"),
+            },
+        )
 
     def require_native_permission(self, doctype, permission, doc=None):
         self.assertEqual(permission, "read")
@@ -136,6 +149,19 @@ class DoctorCertificateOptionsTests(unittest.TestCase):
         }
         self.shares.append((self.print_format, name, recipient or self.actor, read, everyone))
         return {"name": name, "config": config}
+
+    def add_layout(self, title, modified=format_tests.LAYOUT_REVISION, *,
+                   recipient=None, read=1, everyone=0, **drift):
+        row = format_tests.layout_row(title, modified=modified, **drift)
+        name = row["name"]
+        self.docs[self.print_format, name] = row
+        self.shares.append((self.print_format, name, recipient or self.actor, read, everyone))
+        return name
+
+    def read_format(self, name):
+        from clinic_ui.runtime import doctor_certificates
+
+        return doctor_certificates.read_format(self.gateway, self.actor, name)
 
     def options(self, csrf="csrf", **extra):
         module = importlib.import_module("clinic_ui.endpoints.doctor_certificates")
@@ -256,3 +282,106 @@ class DoctorCertificateOptionsTests(unittest.TestCase):
                 self.assertEqual(self.options(**fields), (422, {"code": "VALIDATION"}))
         self.gateway.linked_context.assert_not_called()
         self.share.assert_not_called()
+
+    def test_read_format_keeps_legacy_and_returns_only_layout_revision(self):
+        legacy = self.add_format("Visit")
+        self.assertEqual(self.read_format(legacy["name"]), legacy)
+        modified = format_tests.LAYOUT_REVISION
+        layout = self.add_layout("Vis\u200dit", modified)
+        self.assertEqual(
+            self.read_format(layout),
+            {"name": layout, "kind": "layout", "modified": str(modified)},
+        )
+        result = self.read_format(layout)
+        self.assertEqual(set(result), {"name", "kind", "modified"})
+        self.assertNotIn("SECRET", repr(result))
+        self.assertNotIn("config", result)
+        self.f.db.sql.assert_not_called()
+        self.f.db.commit.assert_not_called()
+
+    def test_read_format_layout_requires_exact_named_shares_on_note_and_publication(self):
+        note = (self.note_type, self.certificate, self.actor, 1, 0)
+        layout = self.add_layout("Visit")
+        self.shares = [note, (self.print_format, layout, self.actor, 1, 0)]
+        self.assertEqual(
+            self.read_format(layout),
+            {"name": layout, "kind": "layout", "modified": str(format_tests.LAYOUT_REVISION)},
+        )
+        for shares in (
+            [],
+            [note],
+            [(self.print_format, layout, self.actor, 1, 0)],
+            [note, (self.print_format, layout, self.actor, 1, 1)],
+            [note, (self.print_format, layout, self.actor, 0, 0)],
+            [note, (self.print_format, layout, "other@example.test", 1, 0)],
+            [note, (self.print_format, layout, self.actor.upper(), 1, 0)],
+        ):
+            self.shares = shares
+            with self.subTest(shares=shares), self.assertRaises(self.f.PermissionError):
+                self.read_format(layout)
+        self.shares = [note, (self.print_format, layout, self.actor, 1, 0)]
+        self.unreadable.add((self.note_type, self.certificate))
+        with self.assertRaises(self.f.PermissionError):
+            self.read_format(layout)
+        self.unreadable.clear()
+        self.unreadable.add((self.print_format, layout))
+        with self.assertRaises(self.f.PermissionError):
+            self.read_format(layout)
+
+    def test_read_format_layout_returns_none_for_noncanonical_and_never_source(self):
+        note = (self.note_type, self.certificate, self.actor, 1, 0)
+        for changes in (
+            {"disabled": 1},
+            {"disabled": 2},
+            {"custom_format": 2},
+            {"draft_data": '{"format_data":"draft"}'},
+            {"format_data": '{"sections":[]}'},
+            {"html": format_tests.INERT_HTML},
+            {"modified": None},
+        ):
+            with self.subTest(changes=changes):
+                self.shares = [note]
+                layout = self.add_layout("Visit", **changes)
+                self.assertIsNone(self.read_format(layout))
+        layout = self.add_layout("Missing nullable")
+        del self.docs[self.print_format, layout]["css"]
+        self.assertIsNone(self.read_format(layout))
+        self.shares = [
+            note, (self.print_format, "Clinic Layout - Visit", self.actor, 1, 0),
+        ]
+        self.docs[self.print_format, "Clinic Layout - Visit"] = {
+            "doctype": "Print Format", **format_tests.CertificateFormatsTests.native,
+            "html": render_format({
+                **format_tests.CertificateFormatsTests.config, "title": "Visit",
+            }),
+            "modified": "2026-12-27 12:00:00.000000",
+        }
+        self.assertIsNone(self.read_format("Clinic Layout - Visit"))
+
+    def test_read_format_layout_tracks_exact_current_revision_and_native_read_fields(self):
+        layout = self.add_layout("Visit", "rev-1")
+        self.assertEqual(
+            self.read_format(layout),
+            {"name": layout, "kind": "layout", "modified": "rev-1"},
+        )
+        self.docs[self.print_format, layout]["modified"] = "rev-2"
+        self.assertEqual(
+            self.read_format(layout),
+            {"name": layout, "kind": "layout", "modified": "rev-2"},
+        )
+        for mask in ((self.print_format, "html"), (self.note_type, "clinical_note_type")):
+            with self.subTest(mask=mask):
+                self.masked.add(mask)
+                with self.assertRaises(self.f.PermissionError):
+                    self.read_format(layout)
+                self.masked.remove(mask)
+                self.assertEqual(
+                    self.read_format(layout), {"name": layout, "kind": "layout", "modified": "rev-2"},
+                )
+
+    def test_doctor_list_does_not_expose_shared_publications_before_task4(self):
+        legacy = self.add_format("Visit")
+        self.add_layout("Layout Visit")
+        result = self.options()
+        self.assertEqual(result["items"], [legacy])
+        self.assertIs(result["hasNext"], False)

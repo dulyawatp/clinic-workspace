@@ -1,4 +1,4 @@
-import { act, screen } from "@testing-library/react";
+import { act, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { http, HttpResponse } from "msw";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
@@ -62,11 +62,11 @@ afterEach(() => {
   sessionStorage.clear();
 });
 
-function open() {
+function open(items: () => readonly unknown[] = () => [format]) {
   server.use(
     http.get(NATIVE_BOOTSTRAP, () => nativeSession("ADM", {})),
     http.post(`${formatsRpc}list_formats`, () => HttpResponse.json({
-      message: { items: [format], canCreate: true, hasNext: false },
+      message: { items: items(), canCreate: true, hasNext: false },
     })),
   );
   renderWithFixtures(<RequireSession><CertificateFormats /></RequireSession>, {
@@ -94,6 +94,49 @@ async function lookup(user: User, query: string) {
   await user.type(search(), query);
   await user.click(find());
 }
+
+it("distinguishes same-title legacy and published layouts in the share confirmation", async () => {
+  const layout = { name: "Clinic MC Layout - Clinic visit", kind: "layout", modified: "r1", canDisable: false };
+  open(() => [format, layout]);
+  const user = userEvent.setup();
+  await user.click(await screen.findByRole("button", { name: "Share with doctor: Clinic visit" }));
+  let panel = within(screen.getByRole("region", { name: "Share with doctor" }));
+  expect(panel.getByText("Clinic visit")).toBeVisible();
+  expect(panel.queryByText("Published layout")).not.toBeInTheDocument();
+  await user.click(panel.getByRole("button", { name: "Cancel" }));
+  await user.click(screen.getByRole("button", { name: "Share with doctor: Clinic visit (published layout)" }));
+  panel = within(screen.getByRole("region", { name: "Share with doctor" }));
+  expect(panel.getByText("Clinic visit")).toBeVisible();
+  expect(panel.getByText("Published layout")).toBeVisible();
+});
+
+it("shares a named layout with a fresh revision only after a new confirmation", async () => {
+  const layout = { name: "Clinic MC Layout - ใบรับรอง", kind: "layout", modified: "r1", canDisable: true };
+  const writes = captureWrites("share_format", () => writes.length === 1
+    ? HttpResponse.json({ message: { code: "OPERATION_CONFLICT" } }, { status: 409 })
+    : HttpResponse.json({ message: { doctor, format: layout.name, shared: true } }));
+  open(() => [layout]);
+  const user = userEvent.setup();
+  const share = () => screen.findByRole("button", { name: "Share with doctor: ใบรับรอง (published layout)" });
+  await user.click(await share());
+  await lookup(user, "doctor");
+  await user.click(await screen.findByTestId("certificate-access-user"));
+  expect(writes).toEqual([]);
+  await user.click(confirm());
+  expect(await screen.findByRole("alert")).toHaveTextContent(/layout or its access changed/i);
+  expect(confirm()).toBeDisabled();
+  layout.modified = "r2";
+  await user.click(screen.getByRole("button", { name: "Close" }));
+  await user.click(await share());
+  await lookup(user, "doctor");
+  await user.click(await screen.findByTestId("certificate-access-user"));
+  await user.click(confirm());
+  expect(await screen.findByTestId("certificate-access-success")).toHaveTextContent("ใบรับรอง");
+  expect(writes).toEqual([
+    { doctor, format: layout.name, kind: "layout", modified: "r1" },
+    { doctor, format: layout.name, kind: "layout", modified: "r2" },
+  ]);
+});
 
 it("waits for explicit staff lookup and confirmation before sharing with an enabled doctor", async () => {
   const user = userEvent.setup();

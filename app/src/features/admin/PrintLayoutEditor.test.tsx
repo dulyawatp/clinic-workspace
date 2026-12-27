@@ -13,6 +13,7 @@ const transport = vi.hoisted(() => ({
   savePrintLayoutDraft: vi.fn<Transport["savePrintLayoutDraft"]>(),
   applyPrintLayoutDraft: vi.fn<Transport["applyPrintLayoutDraft"]>(),
   previewPrintLayout: vi.fn<Transport["previewPrintLayout"]>(),
+  publishPrintLayout: vi.fn<Transport["publishPrintLayout"]>(),
 }));
 vi.mock("../../transport/native/print-layouts", () => transport);
 
@@ -47,6 +48,97 @@ async function openExisting() {
   await screen.findByRole("heading", { name });
   return user;
 }
+
+it("publishes only by explicit confirmation, even when the editor shows a saved draft", async () => {
+  transport.listPrintLayouts.mockResolvedValue(ready({ items: [{ name, hasDraft: true }], canCreate: true, hasNext: false, certificateFields: true }));
+  transport.loadPrintLayout.mockResolvedValue(ready({ ...record, hasDraft: true }));
+  transport.publishPrintLayout.mockResolvedValue(ready({ name: "Clinic MC Layout - Visit", modified: "r2", disabled: false }));
+  const user = await openExisting();
+  await user.click(await screen.findByRole("button", { name: "Continue with shared draft" }));
+  await user.click(screen.getByRole("button", { name: "Publish certificate layout" }));
+  expect(screen.getByText(/not the draft/i)).toBeVisible();
+  await user.type(screen.getByRole("textbox", { name: "Certificate title" }), " Visit ");
+  expect(transport.publishPrintLayout).not.toHaveBeenCalled();
+  await user.click(screen.getByRole("button", { name: "Confirm publication" }));
+  expect(transport.publishPrintLayout).toHaveBeenCalledExactlyOnceWith(name, "r1", "Visit", expect.any(AbortSignal));
+  expect(await screen.findByText("Published:")).toHaveTextContent("Published: Clinic MC Layout - Visit");
+  expect(screen.getByText("Saved draft")).toBeVisible();
+  expect(transport.applyPrintLayoutDraft).not.toHaveBeenCalled();
+  expect(transport.savePrintLayoutDraft).not.toHaveBeenCalled();
+});
+
+it.each([
+  ["Apply saved draft", "Draft applied to format. Clinical use was not enabled."],
+  ["Save draft", "Draft saved. The applied format has not changed."],
+] as const)("shows %s feedback instead of the earlier publication", async (action, message) => {
+  const savedDraft = { ...record, hasDraft: true, format_data: record.format_data.replaceAll("ไทย / English", "Draft B") };
+  transport.listPrintLayouts.mockResolvedValue(ready({ items: [{ name, hasDraft: true }], canCreate: true, hasNext: false, certificateFields: true }));
+  transport.loadPrintLayout.mockResolvedValue(ready(savedDraft));
+  transport.publishPrintLayout.mockResolvedValue(ready({ name: "Clinic MC Layout - Visit", modified: "r2", disabled: false }));
+  transport.applyPrintLayoutDraft.mockResolvedValueOnce(ready({ ...savedDraft, modified: "r3", hasDraft: false }));
+  transport.savePrintLayoutDraft.mockImplementationOnce(async (_name, _revision, format_data) =>
+    ready({ ...savedDraft, modified: "r3", format_data }));
+  const user = await openExisting();
+  await user.click(await screen.findByRole("button", { name: "Continue with shared draft" }));
+  await user.click(screen.getByRole("button", { name: "Publish certificate layout" }));
+  await user.type(screen.getByRole("textbox", { name: "Certificate title" }), "Visit");
+  await user.click(screen.getByRole("button", { name: "Confirm publication" }));
+  expect(await screen.findByText("Published:")).toBeVisible();
+  if (action === "Save draft") await user.click(screen.getByRole("button", { name: "Add section" }));
+  await user.click(screen.getByRole("button", { name: action }));
+  expect(await screen.findByText(message)).toBeVisible();
+  expect(screen.queryByText("Published:")).not.toBeInTheDocument();
+  expect(transport.publishPrintLayout).toHaveBeenCalledTimes(1);
+});
+
+it.each([[true, false], [false, true]])("requires native Create and certificate metadata", async (canCreate, certificateFields) => {
+  transport.listPrintLayouts.mockResolvedValue(ready({ items: [{ name, hasDraft: false }], canCreate, hasNext: false, certificateFields }));
+  await openExisting();
+  expect(await screen.findByRole("button", { name: "Preview PDF" })).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Publish certificate layout" })).not.toBeInTheDocument();
+});
+
+it("keeps publication out of new formats and blocks it on dirty saved layouts in Thai", async () => {
+  transport.listPrintLayouts.mockResolvedValue(ready({ items: [{ name, hasDraft: false }], canCreate: true, hasNext: false, certificateFields: true }));
+  const user = userEvent.setup();
+  render(panel(1, "th"));
+  const publish = "เผยแพร่รูปแบบใบรับรองแพทย์";
+  await user.click(screen.getByRole("button", { name: "เปิดตัวแก้ไขรูปแบบการพิมพ์" }));
+  await user.click(await screen.findByRole("button", { name: "รูปแบบใหม่" }));
+  expect(screen.queryByRole("button", { name: publish })).not.toBeInTheDocument();
+  await user.click(screen.getByRole("button", { name: "กลับไปรายการรูปแบบ" }));
+  await user.click(await screen.findByRole("button", { name }));
+  await user.click(await screen.findByRole("button", { name: publish }));
+  expect(screen.getByRole("textbox", { name: "ชื่อใบรับรองแพทย์" })).toHaveFocus();
+  expect(screen.getByRole("button", { name: "ยืนยันการเผยแพร่" })).toBeDisabled();
+  await user.click(screen.getByRole("button", { name: "ยกเลิก" }));
+  await user.click(screen.getByRole("button", { name: "เพิ่มส่วน" }));
+  expect(screen.getByRole("button", { name: publish })).toBeDisabled();
+  expect(transport.publishPrintLayout).not.toHaveBeenCalled();
+});
+
+it.each(["conflict", "uncertain"] as const)("does not replay a %s publication", async (kind) => {
+  transport.listPrintLayouts.mockResolvedValue(ready({ items: [{ name, hasDraft: false }], canCreate: true, hasNext: false, certificateFields: true }));
+  transport.publishPrintLayout.mockResolvedValue({ kind });
+  const user = await openExisting();
+  const publish = () => screen.getByRole("button", { name: "Publish certificate layout" });
+  await user.click(publish());
+  await user.type(screen.getByRole("textbox", { name: "Certificate title" }), "Visit");
+  await user.click(screen.getByRole("button", { name: "Confirm publication" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent(kind === "conflict" ? /already in use/i : /do not publish again/i);
+  if (kind === "conflict") {
+    expect(publish()).toBeDisabled();
+    transport.loadPrintLayout.mockResolvedValueOnce(ready({ ...record, modified: "r2" }));
+    await user.click(screen.getByRole("button", { name: "Reload saved format" }));
+    expect(await screen.findByRole("button", { name: "Publish certificate layout" })).toBeEnabled();
+  } else {
+    await user.click(screen.getByRole("button", { name: "Back to formats" }));
+    await user.click(await screen.findByRole("button", { name }));
+    expect(await screen.findByRole("button", { name: "Preview PDF" })).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Publish certificate layout" })).not.toBeInTheDocument();
+  }
+  expect(transport.publishPrintLayout).toHaveBeenCalledTimes(1);
+});
 
 it("opens on demand, searches native names, and uses Thai controls", async () => {
   const user = userEvent.setup();

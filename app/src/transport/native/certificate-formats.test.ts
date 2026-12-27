@@ -158,3 +158,13 @@ it("returns uncertain and does not retry after a network failure", async () => {
   expect(await createCertificateFormat(config, new AbortController().signal)).toEqual({ kind: "uncertain" });
   expect(fetch).toHaveBeenCalledTimes(1);
 });
+it("lists strict published layouts alongside unchanged certificate configs", async () => {
+  const layout = { name: "Clinic MC Layout - ใบรับรอง", kind: "layout", modified: "r1", canDisable: true };
+  const message = { items: [item, layout], hasNext: false, canCreate: false };
+  const fetch = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(Response.json({ message }));
+  expect(await listCertificateFormats(1, new AbortController().signal)).toEqual({ kind: "ready", value: message });
+  for (const row of [{ ...layout, config }, { ...layout, name: "Clinic Layout - Draft" }, { ...layout, modified: "" }]) {
+    fetch.mockResolvedValueOnce(Response.json({ message: { ...message, items: [item, row] } }));
+    expect(await listCertificateFormats(1, new AbortController().signal)).toEqual({ kind: "unavailable" });
+  }
+});

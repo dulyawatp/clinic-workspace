@@ -1,12 +1,39 @@
 import re
 import unittest
 from dataclasses import replace
+from datetime import datetime
 from types import SimpleNamespace
 from unittest.mock import Mock, PropertyMock, patch
 
+from clinic_ui.core.certificate_publication import INERT_HTML, PREFIX as LAYOUT_PREFIX, render_snapshot
+from clinic_ui.runtime.certificate_publication import NATIVE as PUBLICATION_NATIVE
 from clinic_ui.runtime.frappe_gateway import Gateway
 
 from . import test_clinical_master_forms as master_tests
+
+LAYOUT_REVISION = datetime(2026, 12, 27, 12, 0, 0, 1)
+
+
+def layout_row(title, **changes):
+    return {
+        "doctype": "Print Format", "name": f"{LAYOUT_PREFIX}{title}",
+        **PUBLICATION_NATIVE,
+        "modified": LAYOUT_REVISION,
+        "html": render_snapshot({
+            "header": {"columns": []}, "footer": {"columns": []},
+            "sections": [{"label": "", "columns": [{"label": "", "fields": [
+                {"label": "SECRET", "fieldtype": "Link", "fieldname": "patient", "options": "Patient"},
+            ]}]}],
+        }),
+        **changes,
+    }
+
+
+def permission_cache(frappe):
+    frappe.local.role_permissions = {}
+    masks = {}
+    frappe.cache = SimpleNamespace(delete_value=lambda key: masks.pop(key, None))
+    return masks
 
 
 class CertificateFormatsTests(unittest.TestCase):
@@ -48,18 +75,16 @@ class CertificateFormatsTests(unittest.TestCase):
         self.rows, self.pending, self.hidden = {}, {}, set()
         self.note_type = [{"name": "Medical Certificate", "clinical_note_type": "Medical Certificate"}]
         self.doc_grants = {"read", "create"}
-        self.blocked_fields = {"read": set(), "create": set()}
+        self.blocked_fields = {"read": set(), "create": set(), "write": set()}
         self.masked_fields = []
+        self.cached_masks = permission_cache(self.f)
+        self.cached_blocked = {}
         self.f.has_permission = Mock(side_effect=lambda doctype, *, ptype, doc, user: (
-            user == self.f.session.user and ptype in self.doc_grants
+            user == self.f.session.user and ptype in self.f.local.role_permissions.setdefault(
+                (doctype, user, False), self.doc_grants.copy(),
+            )
         ))
-        self.f.get_meta = lambda doctype: SimpleNamespace(
-            has_field=lambda field: field in (*self.native, "html", "clinical_note_type"),
-            get_permitted_fieldnames=lambda *, user, permission_type: (
-                {*self.native, "html", "clinical_note_type"} - self.blocked_fields[permission_type]
-            ),
-            get_masked_fields=lambda: self.masked_fields,
-        )
+        self.f.get_meta = self.get_meta
         self.f.get_list = Mock(side_effect=self.get_list)
         self.f.get_doc = Mock(side_effect=self.get_doc)
         self.f.db.rollback = Mock(side_effect=self.pending.clear)
@@ -75,10 +100,25 @@ class CertificateFormatsTests(unittest.TestCase):
             override.start()
             self.addCleanup(override.stop)
 
+    def get_meta(self, doctype, *, cached=True):
+        if not cached or doctype not in self.cached_blocked:
+            self.cached_blocked[doctype] = {
+                grant: fields.copy() for grant, fields in self.blocked_fields.items()
+            }
+        return SimpleNamespace(
+            has_field=lambda field: field in (*self.native, "html", "clinical_note_type"),
+            get_permitted_fieldnames=lambda *, user, permission_type: (
+                {*self.native, "html", "clinical_note_type"} - self.cached_blocked[doctype][permission_type]
+            ),
+            get_masked_fields=lambda: self.cached_masks.setdefault(
+                f"masked_fields::{doctype}::::{self.f.session.user}", self.masked_fields.copy(),
+            ),
+        )
+
     def print_row(self, title, **changes):
         name = f"Clinic MC - {title}"
-        return {"name": name, **self.native,
-                "html": self.render_format({**self.config, "title": title}), **changes}
+        return {"name": name, "modified": "2026-12-27 09:00:00.000000",
+                **self.native, "html": self.render_format({**self.config, "title": title}), **changes}
 
     def get_list(self, doctype, *, fields, filters, order_by=None, limit_start=0,
                  limit_page_length):
@@ -101,10 +141,20 @@ class CertificateFormatsTests(unittest.TestCase):
                 rows = [row for row in rows if row[key] == value]
         if order_by == "name asc":
             rows.sort(key=lambda row: row["name"])
-        return [{key: row[key] for key in fields}
+        return [{key: row.get(key) for key in fields}
                 for row in rows[limit_start:limit_start + limit_page_length]]
 
-    def get_doc(self, values):
+    def get_doc(self, values, name=None):
+        if name is not None:
+            self.assertEqual(values, "Print Format")
+            row = (self.rows | self.pending).get(name)
+            if row is None:
+                raise self.f.DoesNotExistError
+            return SimpleNamespace(
+                doctype="Print Format", name=name, modified=row.get("modified"),
+                get=row.get, as_dict=lambda: dict(row, name=name),
+                check_permission=Mock(),
+            )
         self.assertEqual(values["doctype"], "Print Format")
         doc = SimpleNamespace(name=values["name"], check_permission=self.check_create)
 
@@ -231,3 +281,150 @@ class CertificateFormatsTests(unittest.TestCase):
         with self.assertRaises(master_tests.Denied):
             self.list_formats()
         self.f.get_list.assert_not_called()
+
+    def add_layout_doc(self, title, **changes):
+        row = layout_row(title, **changes)
+        self.rows[row["name"]] = row
+        return row
+
+    def test_mixed_legacy_and_layout_pages_in_native_name_order_without_snapshots(self):
+        self.doc_grants.add("write")
+        legacy = []
+        for number in range(12):
+            row = self.print_row(f"Legacy {number:02d}")
+            self.rows[row["name"]] = row
+            legacy.append({
+                "name": row["name"],
+                "config": {**self.config, "title": f"Legacy {number:02d}"},
+            })
+        layouts = []
+        for number in range(11):
+            row = self.add_layout_doc(f"Layout {number:02d}")
+            layouts.append({
+                "name": row["name"], "kind": "layout",
+                "modified": str(row["modified"]), "canDisable": True,
+            })
+        for title, changes in (
+            ("Layout 03 Disabled", {"disabled": 1}),
+            ("Layout 04 Draft", {"draft_data": '{"format_data":"draft"}'}),
+            ("Layout 05 Inert", {"html": INERT_HTML}),
+            ("Layout 06 Builder Data", {"format_data": '{"sections":[]}'}),
+            ("Layout 07 Drifted Check", {"disabled": 2}),
+        ):
+            self.add_layout_doc(title, **changes)
+        first = self.list_formats()
+        self.assertEqual(first["items"], [*legacy, *layouts[:8]])
+        self.assertIs(first["hasNext"], True)
+        self.assertIs(first["canCreate"], True)
+        self.assertEqual(self.checked_layouts("write"), [item["name"] for item in layouts[:8]])
+        self.f.has_permission.reset_mock()
+        second = self.list_formats(page=2)
+        self.assertEqual(second["items"], layouts[8:])
+        self.assertIs(second["hasNext"], False)
+        self.assertIs(second["canCreate"], True)
+        self.assertEqual(self.checked_layouts("write"), [item["name"] for item in layouts[8:]])
+        for item in first["items"] + second["items"]:
+            self.assertNotIn("SECRET", repr(item))
+            self.assertNotIn("format_data", item)
+            self.assertNotIn("draft_data", item)
+            self.assertNotIn("html", item)
+            if item["name"].startswith(LAYOUT_PREFIX):
+                self.assertEqual(set(item), {"name", "kind", "modified", "canDisable"})
+            else:
+                self.assertEqual(set(item), {"name", "config"})
+
+    def checked_layouts(self, permission):
+        return [
+            call.kwargs["doc"].name for call in self.f.has_permission.call_args_list
+            if call.kwargs["ptype"] == permission and call.kwargs["doc"] is not None
+        ]
+
+    def test_search_escapes_wildcards_and_matches_only_names_for_both_kinds(self):
+        self.doc_grants.add("write")
+        legacy = self.print_row("Visit_%")
+        self.rows[legacy["name"]] = legacy
+        self.rows[self.print_row("VisitNA")["name"]] = self.print_row("VisitNA")
+        self.rows[self.print_row("Other")["name"]] = self.print_row("Other")
+        layout = self.add_layout_doc("Visit_%")
+        other = self.add_layout_doc("Other Layout")
+        self.assertEqual(
+            [item["name"] for item in self.list_formats(query="_%")["items"]],
+            [legacy["name"], layout["name"]],
+        )
+        self.assertEqual(self.list_formats(query="SECRET")["items"], [])
+        self.assertEqual(self.list_formats(query="Patient attended")["items"], [])
+        self.assertEqual(
+            [item["name"] for item in self.list_formats(query="Other")["items"]],
+            ["Clinic MC - Other", other["name"]],
+        )
+
+    def test_can_disable_is_rechecked_on_fresh_native_permissions_and_document_write(self):
+        row = self.add_layout_doc("Visit")
+        layout = {"name": row["name"], "kind": "layout", "modified": str(row["modified"])}
+        self.assertEqual(self.list_formats()["items"], [{**layout, "canDisable": False}])
+        self.doc_grants.add("write")
+        self.assertEqual(self.list_formats()["items"], [{**layout, "canDisable": True}])
+        self.doc_grants.remove("write")
+        self.assertEqual(self.list_formats()["items"], [{**layout, "canDisable": False}])
+        self.doc_grants.add("write")
+        self.blocked_fields["write"].add("disabled")
+        self.assertEqual(self.list_formats()["items"], [{**layout, "canDisable": False}])
+        self.blocked_fields["write"].discard("disabled")
+        self.assertEqual(self.list_formats()["items"], [{**layout, "canDisable": True}])
+
+    def test_unreadable_layout_is_omitted_by_fresh_native_read_check(self):
+        hidden = self.add_layout_doc("Hidden")
+        visible = self.add_layout_doc("Visible")
+        self.doc_grants.add("write")
+        original = self.f.has_permission.side_effect
+
+        def permission(doctype, *, ptype, doc, user):
+            if doc is not None and ptype == "read" and doc.name == hidden["name"]:
+                return False
+            return original(doctype, ptype=ptype, doc=doc, user=user)
+
+        self.f.has_permission.side_effect = permission
+        self.assertEqual(self.list_formats()["items"], [{
+            "name": visible["name"], "kind": "layout",
+            "modified": str(visible["modified"]), "canDisable": True,
+        }])
+
+    def test_layout_listing_requires_publication_field_read_permission(self):
+        self.add_layout_doc("Visit")
+        self.blocked_fields["read"].add("format_data")
+        with self.assertRaises(master_tests.Denied):
+            self.list_formats()
+        self.f.get_list.assert_not_called()
+
+    def test_layout_can_disable_also_respects_production_write_gate(self):
+        row = self.add_layout_doc("Visit")
+        self.doc_grants.add("write")
+        self.settings["clinic_ui_production_clinical_master_write_enabled"] = False
+        result = self.list_formats()
+        self.assertEqual(result["items"], [{
+            "name": row["name"], "kind": "layout",
+            "modified": str(row["modified"]), "canDisable": False,
+        }])
+        self.assertIs(result["canCreate"], False)
+
+    def test_layout_keeps_approved_title_and_refreshes_cached_read_mask(self):
+        title = "Vis\u200dit"
+        row = self.add_layout_doc(title)
+        expected = [{
+            "name": row["name"], "kind": "layout", "modified": str(row["modified"]),
+            "canDisable": False,
+        }]
+        self.assertEqual(self.list_formats()["items"], expected)
+        self.assertEqual(self.list_formats(query=title)["items"], expected)
+        self.assertEqual(self.list_formats(query=row["name"])["items"], expected)
+        self.masked_fields.append(SimpleNamespace(fieldname="html"))
+        with self.assertRaises(master_tests.Denied):
+            self.list_formats()
+        self.masked_fields.clear()
+        self.assertEqual(self.list_formats()["items"], expected)
+
+    def test_title_search_fallback_preserves_existing_validation(self):
+        self.assertEqual(self.list_formats(query="x" * 140)["items"], [])
+        for query in (" ", "\tVis\u200dit", "Vis\u200dit\x00", "x" * 141):
+            with self.subTest(query=query):
+                self.assertEqual(self.list_formats(query=query), {"code": "VALIDATION"})
