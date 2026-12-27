@@ -150,6 +150,8 @@ it("round-trips the seven certificate fields with their native types", () => {
   ].map(([name, fieldtype]) => ({ fieldname: `custom_clinic_certificate_${name}`, fieldtype, label: "ตัวอย่าง", show_label: 1 }));
   const layout = { header: { columns: [] }, footer: { columns: [] }, sections: [{ label: "", columns: [{ label: "", fields }] }] };
   expect(parsePrintLayout(JSON.stringify(layout))).toEqual(layout);
-  fields[6]!.fieldtype = "Data";
+  const leaveEnd = fields[6];
+  if (!leaveEnd) throw new Error("Missing leave end field");
+  leaveEnd.fieldtype = "Data";
   expect(() => parsePrintLayout(JSON.stringify(layout))).toThrow();
 });
