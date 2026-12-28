@@ -7,7 +7,12 @@ from secrets import token_hex
 
 from clinic_ui.core.certificate_binding import signed_filename
 from clinic_ui.core.text import is_wire_safe_text
-from clinic_ui.runtime import certificate_access as access, certificate_formats as formats, certificate_recipients
+from clinic_ui.runtime import (
+    certificate_access as access,
+    certificate_formats as formats,
+    certificate_publication as publications,
+    certificate_recipients,
+)
 
 _FONT = Path(__file__).resolve().parents[1] / "core" / "fonts" / "Sarabun-Regular.ttf"
 _NOTE = "Clinical Note"
@@ -117,7 +122,35 @@ def _share_file(f, file_id, recipients):
         raise access.UnverifiedAccess
 
 
-def release_pdf(gateway, *, note, company, format_name, config, values) -> None:
+def _render_layout(gateway, note, format_name, layout, names):
+    from clinic_ui.runtime import certificate_layout_render
+
+    f = gateway.frappe
+    if (
+        not isinstance(layout, dict)
+        or type(names) is not tuple or len(names) != 2
+        or not all(type(name) is str for name in names)
+    ):
+        raise access.UnverifiedAccess
+    formats._require(gateway, formats._DOCTYPE, "read", publications.PUBLICATION_FIELDS)
+    fresh = access._read(gateway, formats._DOCTYPE, format_name)
+    if fresh is None:
+        raise access.UnverifiedAccess
+    state = publications.publication_state(fresh.as_dict(), disabled=0)
+    if (
+        state is None or state["name"] != format_name or state["layout"] != layout
+        or f.flags.get("ignore_print_permissions")
+    ):
+        raise access.UnverifiedAccess
+    cached = f.get_cached_doc(formats._DOCTYPE, format_name)
+    if cached.as_dict() != fresh.as_dict():
+        raise access.UnverifiedAccess
+    return certificate_layout_render.render_layout(gateway, note, layout, names, preview=False)
+
+
+def release_pdf(
+    gateway, *, note, company, format_name, config, values, layout=None, names=None,
+) -> None:
     """Render and release an authorized fresh note; caller owns transaction rollback."""
     owner = gateway.frappe.session.user
     name = note.get("name")
@@ -128,7 +161,14 @@ def release_pdf(gateway, *, note, company, format_name, config, values) -> None:
     ):
         raise access.UnverifiedAccess
     recipients = certificate_recipients.resolve_recipients(gateway, company)
-    pdf = _render(gateway, note, format_name, config, values)
+    if config is None:
+        if layout is None or names is None:
+            raise access.UnverifiedAccess
+        pdf = _render_layout(gateway, note, format_name, layout, names)
+    else:
+        if layout is not None or names is not None:
+            raise access.UnverifiedAccess
+        pdf = _render(gateway, note, format_name, config, values)
     file_id = _private_file(gateway, company, owner, name, pdf)
     if certificate_recipients.resolve_recipients(gateway, company) != recipients:
         raise access.UnverifiedAccess

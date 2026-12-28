@@ -1,12 +1,19 @@
 import base64
 import sys
 import unittest
+from copy import deepcopy
 from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock, patch
 
 from clinic_ui.core.certificate_binding import verify_filename
 from clinic_ui.core.certificate_format import render_format
-from clinic_ui.runtime import certificate_formats as formats, certificate_recipients
+from clinic_ui.core.certificate_publication import INERT_HTML, render_snapshot
+from clinic_ui.runtime import (
+    certificate_formats as formats,
+    certificate_publication as publications,
+    certificate_recipients,
+    certificate_release,
+)
 from clinic_ui.runtime.certificate_access import UnverifiedAccess
 from clinic_ui.runtime.certificate_release import release_pdf
 
@@ -253,3 +260,157 @@ class CertificateReleaseTests(unittest.TestCase):
                 self.frappe.share.get_users = lambda *args: mutate(base(*args)) if self.share_rows else []
                 with self.assertRaises(UnverifiedAccess):
                     self.release()
+
+    visual_layout = {
+        "header": {"columns": []},
+        "footer": {"columns": []},
+        "sections": [{
+            "label": "Certificate",
+            "columns": [{"label": "", "fields": [{
+                "label": "Patient", "fieldtype": "Link", "fieldname": "patient",
+                "options": "Patient",
+            }]}],
+        }],
+    }
+    visual_name = "Clinic MC Layout - Visit"
+    visual_names = ("Patient Example", "Doctor Example")
+
+    def configure_visual(self):
+        layout = deepcopy(self.visual_layout)
+        publication = Doc({
+            **publications.NATIVE,
+            "doctype": "Print Format", "name": self.visual_name,
+            "html": render_snapshot(layout), "modified": "2026-12-23 10:00:00.000001",
+            "modified_by": self.owner,
+        })
+        cached = Doc(publication)
+        original_get_doc = self.get_doc
+
+        def get_doc(doctype, name=None):
+            if doctype == "Print Format" and name == self.visual_name:
+                return publication
+            return original_get_doc(doctype, name)
+
+        self.frappe.get_doc = get_doc
+        self.frappe.get_cached_doc = lambda doctype, name: cached
+        render = Mock(return_value=self.pdf)
+        module = SimpleNamespace(render_layout=render)
+        import clinic_ui.runtime as runtime_package
+
+        modules = patch.dict(sys.modules, {
+            "clinic_ui.runtime.certificate_layout_render": module,
+        })
+        modules.start()
+        self.addCleanup(modules.stop)
+        attribute = patch.object(runtime_package, "certificate_layout_render", module, create=True)
+        attribute.start()
+        self.addCleanup(attribute.stop)
+        return layout, publication, cached, render
+
+    def release_visual(self, layout, *, names=None, format_name=None, config=None):
+        return release_pdf(
+            self.gateway, note=self.note, company=self.company,
+            format_name=format_name or self.visual_name, config=config, values=self.values,
+            layout=layout, names=self.visual_names if names is None else names,
+        )
+
+    def test_visual_release_renders_published_layout_into_same_signed_private_file_and_shares(self):
+        layout, publication, cached, render = self.configure_visual()
+        self.assertIsNone(self.release_visual(layout))
+        render.assert_called_once_with(
+            self.gateway, self.note, layout, self.visual_names, preview=False,
+        )
+        self.assertEqual(self.events, ["insert file", "reload file", "share", "share"])
+        self.assertEqual(self.recipients.call_count, 2)
+        self.assertEqual((self.file.owner, self.file.attached_to_doctype, self.file.attached_to_name,
+                          self.file.is_private), (self.owner, "Clinical Note", self.note_id, 1))
+        self.assertTrue(verify_filename(
+            self.settings, self.file.file_name, site="test.clinic", company=self.company,
+            owner=self.owner, note=self.note_id, file_id=self.file.name, pdf=self.pdf,
+        ))
+        self.assertEqual(tuple(row.user for row in self.share_rows), self.roster)
+        self.assertIs(self.frappe.local.form_dict, self.request)
+        self.assertEqual(len(cached), len(publication))
+
+    def test_visual_release_rejects_stale_disabled_or_uncanonical_publication_before_render(self):
+        layout, publication, cached, render = self.configure_visual()
+        for mutate in (
+            lambda: publication.__setitem__("disabled", 1),
+            lambda: publication.__setitem__("html", INERT_HTML),
+            lambda: publication.__setitem__("format_data", "{}"),
+            lambda: cached.__setitem__("modified", "changed"),
+            lambda: cached.__setitem__("html", INERT_HTML),
+        ):
+            saved_publication = Doc(publication)
+            saved_cached = Doc(cached)
+            mutate()
+            if publication["disabled"] == 1:
+                cached["disabled"] = 1
+            with self.subTest(publication=dict(publication)):
+                with self.assertRaises(UnverifiedAccess):
+                    self.release_visual(layout)
+            publication.clear()
+            publication.update(saved_publication)
+            cached.clear()
+            cached.update(saved_cached)
+        # Wrong layout, wrong format name, bypass flag and malformed input.
+        for kwargs in (
+            {"layout": {**layout, "sections": []}},
+            {"layout": layout, "format_name": "Clinic MC - Visit"},
+            {"layout": layout, "names": ("Only",)},
+            {"layout": layout, "names": ["Patient Example", "Doctor Example"]},
+            {"layout": None},
+        ):
+            with self.subTest(kwargs=kwargs):
+                with self.assertRaises(UnverifiedAccess):
+                    if "layout" in kwargs and "format_name" in kwargs:
+                        self.release_visual(kwargs["layout"], format_name=kwargs["format_name"])
+                    elif "names" in kwargs:
+                        self.release_visual(kwargs["layout"], names=kwargs["names"])
+                    else:
+                        self.release_visual(kwargs["layout"])
+        self.frappe.flags.ignore_print_permissions = True
+        with self.assertRaises(UnverifiedAccess):
+            self.release_visual(layout)
+        self.frappe.flags.ignore_print_permissions = False
+        render.assert_not_called()
+        self.assertEqual(self.share_rows, [])
+        self.assertEqual(self.events, [])
+
+    def test_visual_release_keeps_legacy_and_visual_calls_unambiguous(self):
+        layout, publication, cached, render = self.configure_visual()
+        with self.assertRaises(UnverifiedAccess):
+            self.release_visual(layout, config=self.config)
+        with self.assertRaises(UnverifiedAccess):
+            release_pdf(
+                self.gateway, note=self.note, company=self.company, format_name=self.filename,
+                config=None, values=self.values, layout=None, names=None,
+            )
+        with self.assertRaises(UnverifiedAccess):
+            release_pdf(
+                self.gateway, note=self.note, company=self.company, format_name=self.filename,
+                config=self.config, values=self.values, layout=layout, names=self.visual_names,
+            )
+        render.assert_not_called()
+        self.assertEqual(self.events, [])
+
+    def test_visual_release_refuses_changed_recipients_and_second_share_failure(self):
+        layout, publication, cached, render = self.configure_visual()
+        self.recipients.side_effect = [self.roster, (self.roster[0],)]
+        with self.assertRaises(UnverifiedAccess):
+            self.release_visual(layout)
+        self.assertEqual(self.share_rows, [])
+        self.assertNotIn("share", self.events)
+        # Second recipient failure propagates after the first share is attempted.
+        self.recipients.side_effect = None
+        original = self.frappe.share.add_docshare
+
+        def failing(doctype, name, *, user, **rights):
+            if user == self.roster[1]:
+                raise RuntimeError("second recipient failed")
+            return original(doctype, name, user=user, **rights)
+
+        self.frappe.share.add_docshare = failing
+        with self.assertRaises(RuntimeError):
+            self.release_visual(layout)
+        self.assertEqual([row.user for row in self.share_rows], [self.roster[0]])
