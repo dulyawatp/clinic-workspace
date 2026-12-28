@@ -809,5 +809,20 @@ def test_ordinary_create_refuses_invalid_payload(enrolled_create_gateway, body):
         gate.bind_enrolled_registration_create(fake, body, fake.csrf)
 
 
+def test_ordinary_create_binds_phone_without_changing_omitted_digest(enrolled_create_gateway):
+    fake = enrolled_create_gateway
+
+    def bind(**contacts):
+        return gate.bind_enrolled_registration_create(
+            fake, {**ORDINARY_CREATE_BODY, **contacts}, fake.csrf,
+        ).operation
+
+    old = bind()
+    assert bind(phone="") == old
+    assert bind(phone=" +66 2 123 4567 ") == bind(phone="+66 2 123 4567")
+    assert bind(phone="+66 2 123 4567").digest != old.digest
+    assert bind(phone="+66 2 123 4568").digest != bind(phone="+66 2 123 4567").digest
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -980,6 +980,18 @@ class ProductionReadTests(unittest.TestCase):
                      patch.object(fake, "native_doctype_can_read", side_effect=lambda *_: probe("read")):
                     self.assertEqual(session.bootstrap(fake)["capabilities"]["write.appointment.book"], "read_only")
 
+    def test_patient_contacts_discovery_is_ordinary_reception_only(self):
+        from clinic_ui.endpoints import patient_registration_gate
+
+        rec = gateway(clinic_ui_production_role_map={"REC": ["Nurse"]})
+        with patch.object(production_enrollment, "verify_production_enrollment", return_value=True):
+            payload = session.bootstrap(rec)
+            self.assertIs(payload.get("patientContacts"), True)
+            self.assertEqual(payload["capabilities"]["write.patient.register"], "read_only")
+            self.assertNotIn("patientContacts", session.bootstrap(gateway()))
+            with patch.object(patient_registration_gate, "U1_SITE", rec.site):
+                self.assertNotIn("patientContacts", session.bootstrap(rec))
+
     def test_bootstrap_and_directory_use_enrollment_without_synthetic_settings(self):
         fake = gateway()
         with patch.dict(os.environ, {"CLINIC_UI_PRODUCTION_MARKER_PATH": "/proof/marker"}), \
@@ -1298,6 +1310,39 @@ class ProductionReadTests(unittest.TestCase):
         )
         self.assertNotIn("ignore_permissions", kwargs)
         self.assertNotIn("ignore_user_permissions", kwargs)
+
+    def test_contact_search_keeps_names_and_only_authorized_literal_terms(self):
+        gateway = Gateway()
+        calls = []
+        gateway._frappe = SimpleNamespace(
+            get_list=lambda doctype, **kwargs: calls.append((doctype, kwargs)) or [{"name": "PAT-1"}]
+        )
+        self.assertEqual(gateway.search_readable_patients(
+            "a_%@example.test", 21, 40, contact_fields=("email",)
+        ), ["PAT-1"])
+        self.assertEqual(calls, [("Patient", {
+            "or_filters": [
+                ["patient_name", "like", r"%a\_\%@example.test%"],
+                ["email", "like", r"%a\_\%@example.test%"],
+            ],
+            "fields": ["name"], "order_by": "name asc", "limit_start": 40, "limit_page_length": 21,
+        })])
+        self.assertIsNone(gateway.search_readable_patients("test", 1, 0, contact_fields=("medical_history",)))
+        self.assertEqual(len(calls), 1)
+
+    def test_contact_search_matches_formatted_and_compact_phone_digits_in_one_page(self):
+        gateway = Gateway()
+        calls = []
+        gateway._frappe = SimpleNamespace(
+            get_list=lambda doctype, **kwargs: calls.append(kwargs["or_filters"]) or []
+        )
+        self.assertEqual(gateway.search_readable_patients(
+            "(02) 123-4567", 20, 0, contact_fields=("phone", "mobile", "email")
+        ), [])
+        self.assertEqual(len(calls), 1)
+        self.assertCountEqual(calls[0], [
+            [field, "like", "%(02) 123-4567%"] for field in ("patient_name", "mobile", "phone", "email")
+        ] + [[field, "like", "%021234567%"] for field in ("mobile", "phone")])
 
     def test_patient_search_rejects_bad_bounds_and_bad_query_results(self):
         fake = Gateway()

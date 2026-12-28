@@ -335,16 +335,19 @@ def _optional_email(value):
     return text
 
 
-def validate_registration_create(body):
+def validate_registration_create(body, *, ordinary=False):
     """Return the registration create payload or raise ``WriteInputError``.
 
     Separate from ``validate_create`` so the existing create contract keeps its
     keys and behavior. ``mobile`` is required; ``email`` and ``nickname`` are
-    optional and never replace it.
+    optional and never replace it. Only ordinary enrolled registration accepts
+    an optional native telephone number.
     """
 
     body = _require_mapping(body)
     unknown = set(body) - REGISTRATION_CREATE_KEYS
+    if ordinary:
+        unknown.discard("phone")
     if unknown:
         raise WriteInputError("unknown create field")
     if REGISTRATION_REQUIRED_KEYS - set(body):
@@ -370,6 +373,12 @@ def validate_registration_create(body):
             ),
         }
     )
+    if "phone" in body:
+        phone = body["phone"]
+        if not isinstance(phone, str):
+            raise WriteInputError("phone is invalid")
+        if phone := phone.strip():
+            base["fields"]["phone"] = phone
     return base
 
 

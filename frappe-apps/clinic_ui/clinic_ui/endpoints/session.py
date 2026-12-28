@@ -519,6 +519,7 @@ def bootstrap(gateway, workspace=None):
             except Exception:
                 write_stock_transfer = False
             write_patient_register = False
+            patient_contacts = False
             if role == "REC":
                 try:
                     from clinic_ui.endpoints.patient_registration_gate import (
@@ -542,6 +543,8 @@ def bootstrap(gateway, workspace=None):
                             is True
                         )
                     else:
+                        # Discover the ordinary form/search contract independently of Create.
+                        patient_contacts = True
                         from clinic_ui.endpoints.patient_registration import (
                             ordinary_registration_store_if_ready,
                         )
@@ -583,6 +586,8 @@ def bootstrap(gateway, workspace=None):
                 ),
             )
             result["eligibleWorkspaces"] = eligible
+            if patient_contacts:
+                result["patientContacts"] = True
             if _lab_catalogue_read(gateway):
                 result["labCatalogueRead"] = True
             from clinic_ui.endpoints import active_doctor_hours, owner_doctor_hours, owner_doctor_profile, owner_staff

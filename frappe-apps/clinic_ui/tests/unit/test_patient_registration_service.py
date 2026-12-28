@@ -672,6 +672,24 @@ class OrdinaryRegistrationServiceTests(unittest.TestCase):
         self.assertNotIn("commit_write", events)
         self.assertEqual(events[-1], "rollback")
 
+    def test_ordinary_dispatch_rejects_ack_for_changed_phone_before_claim(self):
+        def with_phone(phone):
+            self.body["phone"] = phone
+            # Bind independently of the validator, as if a fresh authorized request.
+            base = validate_registration_create({k: v for k, v in self.body.items() if k != "phone"})
+            base["fields"]["phone"] = phone
+            self.binding = replace(self.binding, operation=replace(
+                self.binding.operation, digest=operation_digest(self.port.context.operation_secret, base),
+            ))
+
+        with_phone("+66 2 123 4567")
+        token = self.get_acknowledgement()
+        with_phone("+66 2 123 4568")
+        self.assertEqual(self.register(duplicate_ack=token)["status"], "rejected")
+        self.assertNotIn("port_claim", self.events())
+        self.assertNotIn("stage_boundary", self.events())
+        self.assertEqual(self.events().count("duplicate_sql"), 1)
+
     def test_ordinary_dispatch_replay_conflict_pending_and_unknown_never_scan_or_claim(self):
         for state, receipt, expected in (
             ("same", RegistrationReceipt(self.port.native_id, self.port.creation, self.port.modified), "committed"),

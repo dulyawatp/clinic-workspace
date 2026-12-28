@@ -22,6 +22,8 @@ export interface SessionDTO {
   capabilities: CapabilityMap;
   /** Native bootstrap only; assigned choices are not active roles. */
   eligibleWorkspaces?: RoleCode[];
+  /** Native discovery for ordinary Reception registration and contact search. */
+  patientContacts?: true;
   /** Set only by the native bootstrap mapper. */
   paymentSettlement?: "full_balance_v1";
   /** Advertised availability only. Each native endpoint rechecks authority. */
@@ -29,6 +31,13 @@ export interface SessionDTO {
   staffRoleModes?: readonly StaffRoleMode[];
   /** Native discovery only; each catalogue request rechecks authority. */
   labCatalogueRead?: true;
+}
+
+export function isSelectedReception(session: SessionDTO | null | undefined): boolean {
+  return session?.mode === "live" &&
+    session.user.roles.length === 1 &&
+    session.user.roles[0] === "REC" &&
+    session.eligibleWorkspaces?.includes("REC") === true;
 }
 
 export function hasLabCatalogueRead(session: SessionDTO | null | undefined): boolean {
@@ -62,7 +71,7 @@ export function isRoleList(value: unknown): value is RoleCode[] {
 /**
  * Validate the shared session fields. Native extensions are mapped separately.
  */
-export function isSessionDTO(value: unknown): value is Omit<SessionDTO, "paymentSettlement" | "staffActions" | "staffRoleModes" | "labCatalogueRead"> {
+export function isSessionDTO(value: unknown): value is Omit<SessionDTO, "patientContacts" | "paymentSettlement" | "staffActions" | "staffRoleModes" | "labCatalogueRead"> {
   if (!isRecord(value) || !isRecord(value.user)) {
     return false;
   }

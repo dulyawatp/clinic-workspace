@@ -13,6 +13,7 @@ import { StatePanel } from "../../ui/StatePanel";
 
 // Native directory contract bounds, including zero-based pages 0–49.
 const MAX_NAME_LENGTH = 80;
+const MAX_CONTACT_LENGTH = 140;
 const LAST_PAGE = 49;
 type Request = { query: string; page: number };
 type Outcome =
@@ -22,7 +23,11 @@ type Outcome =
   | "rate-limited"
   | "unavailable";
 
-export function NativeSearchContent() {
+export function NativeSearchContent({
+  allowContactSearch,
+}: {
+  allowContactSearch: boolean;
+}) {
   const { t } = useTranslation();
   const [text, setText] = useState("");
   const [request, setRequest] = useState<Request | null>(null);
@@ -34,11 +39,15 @@ export function NativeSearchContent() {
   const inputRef = useRef<HTMLInputElement>(null);
   const resultRef = useRef<HTMLElement>(null);
   const inputId = useId();
+  const hintId = useId();
   const titleId = useId();
   const query = text.trim();
+  const maxQueryLength = allowContactSearch
+    ? MAX_CONTACT_LENGTH
+    : MAX_NAME_LENGTH;
   const valid =
     query.length > 0 &&
-    query.length <= MAX_NAME_LENGTH &&
+    query.length <= maxQueryLength &&
     !Array.from(query).some((character) => {
       const code = character.charCodeAt(0);
       return code < 32 || code === 127;
@@ -46,7 +55,7 @@ export function NativeSearchContent() {
   const outcome = result?.request === request ? result.outcome : null;
 
   // RequireSession keys this subtree by authGeneration. Unmount and every new
-  // search/page abort the previous read; neither the name nor rows are cached.
+  // search/page abort the previous read; neither the query nor rows are cached.
   useEffect(() => {
     if (!request) return;
     const controller = new AbortController();
@@ -104,7 +113,11 @@ export function NativeSearchContent() {
             >
               <div className="search-field">
                 <label htmlFor={inputId}>
-                  {t("liveAppointments.patientName")}
+                  {t(
+                    allowContactSearch
+                      ? "patients.searchLabel"
+                      : "liveAppointments.patientName",
+                  )}
                 </label>
                 <input
                   ref={inputRef}
@@ -112,8 +125,14 @@ export function NativeSearchContent() {
                   type="search"
                   autoComplete="off"
                   spellCheck={false}
-                  maxLength={MAX_NAME_LENGTH}
+                  maxLength={maxQueryLength}
                   value={text}
+                  placeholder={
+                    allowContactSearch
+                      ? t("patientContacts.searchPlaceholder")
+                      : undefined
+                  }
+                  aria-describedby={allowContactSearch ? hintId : undefined}
                   onChange={(event) => {
                     setText(event.target.value);
                     load(null);
@@ -144,6 +163,11 @@ export function NativeSearchContent() {
               )}
             </form>
           </search>
+          {allowContactSearch && (
+            <p id={hintId} className="search-hint">
+              {t("patientContacts.searchHint")}
+            </p>
+          )}
           {request && !outcome && (
             <StatePanel kind="loading" title={t("common.loading")} />
           )}

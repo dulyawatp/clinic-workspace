@@ -109,26 +109,32 @@ def _customer_matches(frappe, customer_id, patient_id, actor, creation, checked,
     )
 
 
-def _contact_matches(frappe, contact_id, actor, creation, checked, links, mobile, email, *, ordinary):
+def _contact_matches(frappe, contact_id, actor, creation, checked, links, mobile, email, phone, *, ordinary):
     contact = _exact_value(frappe, "Contact", contact_id, _CONTACT, ordinary=ordinary)
     if not (
         _fresh(contact, actor, creation, checked)
         and contact["mobile_no"] == mobile
         and _optional(contact["email_id"], email)
+        and _optional(contact["phone"], phone)
         and contact["is_primary_contact"] == 1
-        and all(contact[field] in (None, "") for field in ("address", "user", "phone"))
+        and all(contact[field] in (None, "") for field in ("address", "user"))
     ):
         return False
     actual_links = _children(
         frappe, "Dynamic Link", contact_id, "Contact", "links", ("link_doctype", "link_name"), limit=3,
     )
+    if len(actual_links) != len(links) or {(row["link_doctype"], row["link_name"]) for row in actual_links} != links:
+        return False
+    expected_phones = [{"phone": mobile, "is_primary_phone": 0, "is_primary_mobile_no": 1}]
+    if phone is not None:
+        expected_phones.append({"phone": phone, "is_primary_phone": 1, "is_primary_mobile_no": 0})
+    phone_rows = _children(
+        frappe, "Contact Phone", contact_id, "Contact", "phone_nos",
+        ("phone", "is_primary_phone", "is_primary_mobile_no"), limit=len(expected_phones) + 1,
+    )
     return (
-        len(actual_links) == len(links)
-        and {(row["link_doctype"], row["link_name"]) for row in actual_links} == links
-        and _children(
-            frappe, "Contact Phone", contact_id, "Contact", "phone_nos",
-            ("phone", "is_primary_phone", "is_primary_mobile_no"), limit=2,
-        ) == [{"phone": mobile, "is_primary_phone": 0, "is_primary_mobile_no": 1}]
+        len(phone_rows) == len(expected_phones)
+        and all(expected in phone_rows for expected in expected_phones)
         and _children(
             frappe, "Contact Email", contact_id, "Contact", "email_ids",
             ("email_id", "is_primary"), limit=2,
@@ -169,6 +175,7 @@ def verify_registration_effects(
         full_name = first if last is None else f"{first} {last}"
         dob = date.fromisoformat(fields["dob"]) if fields.get("dob") is not None else None
         mobile, email = fields["mobile"], fields.get("email")
+        phone = fields.get("phone") if ordinary else None
         if (
             not _fresh(patient, actor, inserted_creation, checked) or patient["creation"] != inserted_creation
             or patient["first_name"] != first or not _optional(patient["last_name"], last)
@@ -176,9 +183,12 @@ def verify_registration_effects(
             or patient["dob"] != dob
             or not isinstance(mobile, str) or MOBILE_DIGITS_RE.fullmatch(mobile) is None
             or patient["mobile"] != mobile or not _optional(patient["email"], email)
+            # Marley marks both pending rows primary phone when the values are
+            # identical; native set_primary rejects that before Contact save.
+            or phone == mobile or not _optional(patient["phone"], phone)
             or not _optional(patient["custom_nickname"], fields.get("nickname"))
             or patient["invite_user"] != 0
-            or any(patient[field] not in (None, "") for field in ("middle_name", "phone", "user_id", "uid"))
+            or any(patient[field] not in (None, "") for field in ("middle_name", "user_id", "uid"))
             or (ordinary and patient["country"] not in (None, ""))
         ):
             return None
@@ -201,7 +211,7 @@ def verify_registration_effects(
                 return None
             links.add(("Customer", customer_id))
         if not _contact_matches(
-            frappe, contact_id, actor, inserted_creation, checked, links, mobile, email, ordinary=ordinary,
+            frappe, contact_id, actor, inserted_creation, checked, links, mobile, email, phone, ordinary=ordinary,
         ):
             return None
         return RegistrationReceipt(native_patient_id, inserted_creation, patient["modified"])

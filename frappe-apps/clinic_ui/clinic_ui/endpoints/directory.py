@@ -42,12 +42,15 @@ from collections import Counter
 from clinic_ui.core import dto, patient_alias, patient_write
 from clinic_ui.core.policy import DIRECTORY_ROLE_CODES, PATIENT_VIEW_ROLE_CODES
 from clinic_ui.endpoints import aliases, common, production_read
+from clinic_ui.endpoints.patient_registration_gate import U1_SITE
+from clinic_ui.runtime import production_patient_edit
 
 SEARCH_PAGE_SIZE = 20
 SEARCH_MAX_PAGE = 49
 SEARCH_SCAN_BATCH = 100
 SEARCH_MAX_SCAN = 1000
 SEARCH_MAX_QUERY_LENGTH = 80
+SEARCH_REC_MAX_QUERY_LENGTH = 140
 
 # Hard bound on the permission-aware native slice. The combined response is
 # further clamped to ``dto.MAX_DIRECTORY_ITEMS``.
@@ -225,6 +228,24 @@ def synthetic_patients(gateway):
         gateway.deny()
 
 
+def _reception_contact_search_allowed(gateway, production):
+    # The production gate already validates explicit workspace, epoch and
+    # browser session. Its implicit single-role fallback remains name-only.
+    if gateway.site == U1_SITE:
+        return False
+    frappe = gateway.frappe
+    request = getattr(frappe.local, "request", None)
+    if getattr(request, "headers", {}).get("X-Clinic-Workspace") != "REC":
+        return False
+    _, view, role, fresh_roles = production
+    if role != "REC":
+        return False
+    try:
+        return production_patient_edit.roles_match(gateway, view.user, fresh_roles)
+    except Exception:
+        return False
+
+
 def search_patients(gateway, query, page=0):
     """Search at most the first 1000 permission-filtered matches.
 
@@ -233,15 +254,18 @@ def search_patients(gateway, query, page=0):
     does not claim the site has no further matching Patients.
     """
     common.begin(gateway)
-    if production_read.authorize_if_selected(
-        gateway, PATIENT_VIEW_ROLE_CODES, begun=True
-    ) is None:
+    production = production_read.authorize_if_selected(
+        gateway, PATIENT_VIEW_ROLE_CODES, begun=True, include_roles=True
+    )
+    if production is None:
         gateway.deny()
+    contact_search = _reception_contact_search_allowed(gateway, production)
+    max_query_length = SEARCH_REC_MAX_QUERY_LENGTH if contact_search else SEARCH_MAX_QUERY_LENGTH
     if (
         not isinstance(query, str)
         or not query.strip()
         or query != query.strip()
-        or len(query) > SEARCH_MAX_QUERY_LENGTH
+        or len(query) > max_query_length
         or any(ord(char) < 32 or ord(char) == 127 for char in query)
         or isinstance(page, bool)
         or not isinstance(page, int)
@@ -250,19 +274,26 @@ def search_patients(gateway, query, page=0):
     ):
         gateway.deny()
 
-    # Frappe masks projected fields after SQL filtering; refuse before the
-    # query so a masked name cannot be used as a search oracle.
+    # Frappe masks projected fields after SQL filtering. Refuse a masked
+    # name and exclude unavailable contact fields before the list query.
     from clinic_ui.runtime.production_read_gateway import _projected_fields_readable
 
     if not _projected_fields_readable(gateway, "Patient", ("patient_name",)):
         gateway.deny()
+    contact_fields = tuple(
+        field for field in production_patient_edit.CONTACT_FIELDS
+        if contact_search and _projected_fields_readable(gateway, "Patient", (field,))
+    )
     start = page * SEARCH_PAGE_SIZE
     end = start + SEARCH_PAGE_SIZE
     verified = []
     offset = 0
     while offset < SEARCH_MAX_SCAN and len(verified) <= end:
         limit = min(SEARCH_SCAN_BATCH, SEARCH_MAX_SCAN - offset)
-        rows = gateway.search_readable_patients(query, limit, offset)
+        if contact_fields:
+            rows = gateway.search_readable_patients(query, limit, offset, contact_fields=contact_fields)
+        else:
+            rows = gateway.search_readable_patients(query, limit, offset)
         if rows is None:
             gateway.deny()
         if len(rows) > limit:

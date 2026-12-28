@@ -4,6 +4,7 @@ import { RequireSession } from "../../app/guards";
 import { useSession } from "../../app/SessionProvider";
 import { getCapability } from "../../domain/capability";
 import { toI18nKey } from "../../domain/errors";
+import { isSelectedReception } from "../../domain/session";
 import { nativeTransportEnabled } from "../../transport/native/flag";
 import { Button } from "../../ui/Button";
 import { PageHeader } from "../../ui/PageHeader";
@@ -195,6 +196,8 @@ function SearchRouteContent() {
   if (!nativeTransportEnabled()) return <SearchContent />;
 
   if (session?.mode === "live" && session.eligibleWorkspaces) {
+    const allowContactSearch =
+      session.patientContacts === true && isSelectedReception(session);
     const canSearch =
       (caps["read.patient"] === "enabled" ||
         caps["read.patient"] === "read_only") &&
@@ -202,7 +205,10 @@ function SearchRouteContent() {
         (role) => role === "DOC" || role === "REC" || role === "NUR",
       );
     return canSearch ? (
-      <NativeSearchContent />
+      <NativeSearchContent
+        key={allowContactSearch ? "contacts" : "name"}
+        allowContactSearch={allowContactSearch}
+      />
     ) : (
       <PermissionDenied resource="search" />
     );

@@ -298,7 +298,7 @@ def bind_enrolled_registration_create(gateway, body, csrf_token) -> OrdinaryRegi
     if secret is None:
         _deny(gateway)
     try:
-        payload = validate_registration_create(body)
+        payload = validate_registration_create(body, ordinary=True)
         digest = operation_digest(secret, payload)
     except Exception:
         _deny(gateway)

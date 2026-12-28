@@ -10,7 +10,7 @@ import {
   type LivePatientRegistrationSubmitResult,
 } from "./LivePatientRegistrationFlow";
 
-function setup(locale: Locale = "en") {
+function setup(locale: Locale = "en", allowTelephone = false) {
   const port = {
     submit: vi.fn<LivePatientRegistrationPort["submit"]>(),
     status: vi.fn<LivePatientRegistrationPort["status"]>(),
@@ -25,6 +25,7 @@ function setup(locale: Locale = "en") {
         {...port}
         key={mount}
         recovery={recovery}
+        allowTelephone={allowTelephone}
         sexOptions={[{ value: "site-option", label: "Configured option" }]}
       />
     </I18nextProvider>
@@ -135,6 +136,32 @@ it("continues only on explicit review action and reuses the raw draft and key", 
   expect(openExisting).not.toHaveBeenCalled();
   expect(recovery.operationKey).toBeNull();
   expect(screen.queryByText("PAT-0042")).not.toBeInTheDocument();
+});
+
+it("preserves the ordinary telephone and operation key through duplicate review", async () => {
+  const { user, submit } = setup("en", true);
+  submit.mockResolvedValueOnce(review).mockResolvedValueOnce(committed);
+  await fill(user);
+  const telephone = screen.getByLabelText("Telephone (Optional)");
+  await user.type(telephone, "02-345-6789");
+  await user.click(submitButton());
+  expect(
+    screen.getByRole("heading", { name: "Possible duplicate" }),
+  ).toHaveFocus();
+  expect(
+    screen.getByText(/already use this mobile number or email/),
+  ).toBeVisible();
+  expect(telephone).toBeDisabled();
+  const original = submit.mock.calls[0]?.[0];
+  expect(original?.phone).toBe("02-345-6789");
+  expect(submit).toHaveBeenCalledTimes(1);
+  await user.click(
+    screen.getByRole("button", { name: "Continue for a different person" }),
+  );
+  expect(submit.mock.calls[1]?.[0]).toEqual({
+    ...original,
+    ackToken: "opaque-ack",
+  });
 });
 
 it("opens a Thai review candidate explicitly without another write", async () => {

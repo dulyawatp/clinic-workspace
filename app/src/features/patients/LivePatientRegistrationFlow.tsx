@@ -61,6 +61,7 @@ type Props = LivePatientRegistrationPort & {
   recovery: LivePatientRegistrationRecovery;
   sexOptions: readonly { value: string; label: string }[];
   statusOnly?: boolean;
+  allowTelephone?: boolean;
 };
 
 type Phase =
@@ -84,9 +85,10 @@ const emptyDraft: LivePatientRegistrationDraft = {
   mobile: "",
   email: "",
 };
-const draftKeys = Object.keys(
-  emptyDraft,
-) as (keyof LivePatientRegistrationDraft)[];
+const draftKeys = [
+  ...Object.keys(emptyDraft),
+  "phone",
+] as (keyof LivePatientRegistrationDraft)[];
 const uuidV4 =
   /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
@@ -147,6 +149,7 @@ export function LivePatientRegistrationFlow({
   sexOptions,
   recovery,
   statusOnly = false,
+  allowTelephone = false,
   submit,
   status,
   onVerified,
@@ -274,7 +277,7 @@ export function LivePatientRegistrationFlow({
     transition({ kind: "status_only" });
   }
 
-  function start(value: LivePatientRegistrationDraft) {
+  function start(draft: LivePatientRegistrationDraft) {
     if (
       statusOnly ||
       !mounted.current ||
@@ -285,6 +288,9 @@ export function LivePatientRegistrationFlow({
       transition({ kind: "status_only" });
       return;
     }
+    const { phone, ...fields } = draft;
+    const value: LivePatientRegistrationDraft =
+      allowTelephone && phone?.trim() ? { ...fields, phone } : fields;
     const previous = attempt.current;
     const key =
       previous &&
@@ -354,6 +360,7 @@ export function LivePatientRegistrationFlow({
           }}
           onSubmit={start}
           labels={labels}
+          allowTelephone={allowTelephone}
           sexOptions={sexOptions}
           disabled={phase.kind !== "edit" && phase.kind !== "rejected"}
         />
@@ -371,11 +378,23 @@ export function LivePatientRegistrationFlow({
           <h3 id={reviewId} ref={reviewHeading} tabIndex={-1}>
             {t("patientCreate.duplicateTitle")}
           </h3>
-          <p className="patient-create-hint">{labels.reviewBody}</p>
+          <p className="patient-create-hint">
+            {allowTelephone
+              ? t("patientContacts.reviewDescription")
+              : labels.reviewBody}
+          </p>
           <ol>
             {phase.candidates.map((candidate, index) => (
               <li key={candidate.workspacePatientId}>
-                <p>{labels.match[candidate.reason]}</p>
+                <p>
+                  {allowTelephone && candidate.reason !== "email"
+                    ? t(
+                        candidate.reason === "mobile"
+                          ? "patientContacts.reviewMobile"
+                          : "patientContacts.reviewBoth",
+                      )
+                    : labels.match[candidate.reason]}
+                </p>
                 {candidate.maskedMobile && (
                   <p dir="ltr">{candidate.maskedMobile}</p>
                 )}

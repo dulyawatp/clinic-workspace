@@ -557,12 +557,14 @@ class OrdinaryRegistrationPortTests(unittest.TestCase):
                 self.assertIs(port.stage_write_and_receipt(self.bound, {}, self.context), False)
         self.store.stage_receipt.assert_not_called()
 
-    def ordinary_effect_stage_fixture(self):
+    def ordinary_effect_stage_fixture(self, *, phone=None):
         self.frappe.db = self.db
         self.payload = validate_registration_create({
             "operation_key": "op-0123456789abcdef", "first_name": "Mali",
             "sex": "Female", "mobile": "081-234-5678", "email": "mali@example.test",
         })
+        if phone is not None:
+            self.payload["fields"]["phone"] = phone
         self.bound = replace(
             self.bound, operation_key=self.payload["operation_key"],
             digest=operation_digest(self.context.operation_secret, self.payload),
@@ -584,7 +586,7 @@ class OrdinaryRegistrationPortTests(unittest.TestCase):
         return self.ordinary_dispatch_port_at_settings()
 
     def test_ordinary_effect_stage_verified_order_and_one_commit(self):
-        port = self.ordinary_effect_stage_fixture()
+        port = self.ordinary_effect_stage_fixture(phone="+66 2 123 4567")
         order = Mock()
         for name, callback in (
             ("profile", self.ordinary_guard), ("prepare", self.gateway.prepare_native_patient_registration),
@@ -607,8 +609,24 @@ class OrdinaryRegistrationPortTests(unittest.TestCase):
         ])
         self.witness.assert_not_called()
 
+    def test_ordinary_effect_stage_native_same_number_error_never_stages_receipt(self):
+        port = self.ordinary_effect_stage_fixture(phone="0812345678")
+        self.gateway.insert_native_patient_registration.side_effect = ValueError(
+            "Only one Phone can be set as primary."
+        )
+        self.assertIs(port.recheck_duplicates(self.bound, lambda _bound: True), True)
+        self.assertIs(port.stage_write_and_receipt(self.bound, self.payload, self.context), False)
+        self.gateway.prepare_native_patient_registration.assert_called_once_with(
+            self.payload["fields"], ordinary=True,
+        )
+        self.gateway.insert_native_patient_registration.assert_called_once_with(self.prepared, ordinary=True)
+        self.verify_effects.assert_not_called()
+        self.store.stage_receipt.assert_not_called()
+        self.assertIs(port.commit_write(self.bound), False)
+        self.commit_effects.assert_not_called()
+
     def test_ordinary_effect_stage_rejects_prior_phase_or_changed_payload_context(self):
-        for defect in ("prior_phase", "payload", "key", "context", "proxy"):
+        for defect in ("prior_phase", "payload", "phone", "key", "context", "proxy"):
             with self.subTest(defect=defect):
                 self.new_request_database()
                 port = self.ordinary_effect_stage_fixture()
@@ -617,6 +635,8 @@ class OrdinaryRegistrationPortTests(unittest.TestCase):
                     self.assertIs(port.recheck_duplicates(self.bound, lambda _bound: True), True)
                 if defect == "payload":
                     payload = {**payload, "fields": {**payload["fields"], "email": None}}
+                elif defect == "phone":
+                    payload = {**payload, "fields": {**payload["fields"], "phone": "+66 2 123 4568"}}
                 elif defect == "key":
                     payload = {**payload, "operation_key": "op-0123456789abcdef-other"}
                 elif defect == "context":

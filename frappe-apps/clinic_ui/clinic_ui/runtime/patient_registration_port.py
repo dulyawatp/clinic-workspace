@@ -487,7 +487,7 @@ class OrdinaryPatientRegistrationPort(NativePatientRegistrationPort):
         ):
             return False
         normalized = validate_registration_create(
-            {**payload["fields"], "operation_key": bound.operation_key}
+            {**payload["fields"], "operation_key": bound.operation_key}, ordinary=True,
         )
         if (
             normalized != payload

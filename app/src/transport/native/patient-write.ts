@@ -1,3 +1,4 @@
+import type { PatientContactField } from "../../domain/patient";
 import { frappeRequest, FRAPPE_CSRF_HEADER } from "./frappe";
 import { nativeCsrfToken } from "./session";
 
@@ -8,7 +9,7 @@ export interface PatientWriteFields {
   dob: string;
 }
 
-export type PatientWriteInput = PatientWriteFields & {
+export type PatientWriteInput = PatientWriteFields & Partial<Record<PatientContactField, string>> & {
   operation_key: string;
   workspace_patient_id?: string;
   base_modified?: string;
@@ -90,12 +91,15 @@ export async function saveNativePatient(
   const token = nativeCsrfToken();
   if (!token) throw new PatientWriteOutcomeUnknownError();
   const method = input.workspace_patient_id ? "update" : "create";
+  const enrolled = isEnrolledPatientReference(input.workspace_patient_id);
+  const { mobile, phone, email, ...base } = input;
+  const payload = enrolled ? { ...base, mobile, phone, email } : base;
   let response: Response;
   try {
     response = await frappeRequest(`clinic_ui.api.patients.${method}`, {
       method: "POST",
       headers: { "content-type": "application/json", [FRAPPE_CSRF_HEADER]: token },
-      body: JSON.stringify(input),
+      body: JSON.stringify(payload),
     });
   } catch {
     // The request may have reached the server: the outcome is unknown.
@@ -114,7 +118,7 @@ export async function saveNativePatient(
   const patient = message.patient;
   if (
     !isText(patient.workspace_patient_id) ||
-    (isEnrolledPatientReference(input.workspace_patient_id) &&
+    (enrolled &&
       patient.workspace_patient_id !== input.workspace_patient_id) ||
     !isText(patient.display_name) ||
     !isText(patient.modified) ||

@@ -98,11 +98,13 @@ function parseSubmit(body: unknown): LivePatientRegistrationSubmitResult {
 
 export async function registerNativePatient(
   request: LivePatientRegistrationRequest,
+  allowTelephone = false,
 ): Promise<LivePatientRegistrationSubmitResult> {
   const token = nativeCsrfToken();
   if (!token || !text(request.operationKey, 200)) return { kind: "rejected" };
   const current = captureClinicRequestContext();
-  const { firstName, lastName, nickname, sex, dob, mobile, email } = request;
+  const { firstName, lastName, nickname, sex, dob, mobile, phone, email } =
+    request;
   const payload = {
     first_name: firstName,
     last_name: lastName,
@@ -110,6 +112,9 @@ export async function registerNativePatient(
     sex,
     dob,
     mobile,
+    ...(allowTelephone && typeof phone === "string" && phone.trim()
+      ? { phone }
+      : {}),
     email,
     operation_key: request.operationKey,
     ...(request.ackToken ? { duplicate_ack: request.ackToken } : {}),

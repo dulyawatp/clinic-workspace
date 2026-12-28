@@ -32,7 +32,21 @@ Use the same role provisioner on new and upgraded sites. Confirm the plan
 adds `Clinic Reception Patient Editor` with Desk off and one unconditional
 level-0 Patient Write grant. Verify no other changes to Patient permissions
 or staff assignments. Reader and Creator remain separate. Write is a native
-Patient permission, not restricted to the four fields in Clinic UI.
+Patient permission, not restricted to the fields offered by Clinic UI.
+
+For enrolled Reception, registration still requires mobile. Telephone
+and email are optional. Leave telephone blank when it is the same as
+mobile: the installed native Contact controller can reject duplicate
+primary phone rows during registration. The duplicate review uses mobile
+and email, not a shared telephone number.
+
+The profile reads contact values from Patient under the selected Reception
+workspace and native field permissions. Directory search can match permitted
+contact fields without returning the values in the result list. Editing a
+Patient runs the native Customer and Contact hooks. Replacing a value may
+leave historical Contact rows; clearing a Patient value does not remove
+the corresponding Contact value. Check linked records before relying on
+their contact information.
 
 The previous 28-key assignment catalog remains valid and does not offer
 Editor. To opt in, an authorized operator must separately add the exact

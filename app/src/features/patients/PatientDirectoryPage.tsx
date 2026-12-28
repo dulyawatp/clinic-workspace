@@ -35,6 +35,7 @@ import { PATIENTS_PAGE_SIZE, usePatients } from "./usePatients";
 
 // Native name-search contract; UI pages are one-based, POST pages are zero-based.
 const NATIVE_SEARCH_NAME_LIMIT = 80;
+const NATIVE_SEARCH_CONTACT_LIMIT = 140;
 const NATIVE_SEARCH_LAST_PAGE = 50;
 
 function DirectoryRows({
@@ -442,6 +443,7 @@ function DirectoryContent() {
     nativeLive &&
     session.user.roles.length === 1 &&
     session.user.roles[0] === "REC";
+  const useNativeContactSearch = useNativeNameSearch && session.patientContacts === true;
   const strictRegistration =
     nativeLive && patientRegistration?.active
       ? patientRegistration
@@ -528,16 +530,22 @@ function DirectoryContent() {
                 type="search"
                 autoComplete="off"
                 maxLength={
-                  useNativeNameSearch ? NATIVE_SEARCH_NAME_LIMIT : undefined
+                  useNativeContactSearch
+                    ? NATIVE_SEARCH_CONTACT_LIMIT
+                    : useNativeNameSearch
+                      ? NATIVE_SEARCH_NAME_LIMIT
+                      : undefined
                 }
                 spellCheck={useNativeNameSearch ? false : undefined}
                 value={text}
                 placeholder={t(
-                  useNativeNameSearch
-                    ? "liveAppointments.patientName"
-                    : live
-                      ? "patients.liveSearchPlaceholder"
-                      : "search.globalPlaceholder",
+                  useNativeContactSearch
+                    ? "patientContacts.searchPlaceholder"
+                    : useNativeNameSearch
+                      ? "liveAppointments.patientName"
+                      : live
+                        ? "patients.liveSearchPlaceholder"
+                        : "search.globalPlaceholder",
                 )}
                 aria-describedby={hintId}
                 onChange={(event) => changeText(event.target.value)}
@@ -583,7 +591,7 @@ function DirectoryContent() {
             )}
           </form>
           <p id={hintId} className="patients-hint">
-            {useNativeNameSearch
+            {useNativeContactSearch ? t("patientContacts.searchHint") : useNativeNameSearch
               ? thai
                 ? "ค้นหาด้วยชื่อผู้ป่วย"
                 : "Search by patient name."

@@ -10,6 +10,7 @@ export type LivePatientRegistrationDraft = {
   sex: string;
   dob: string;
   mobile: string;
+  phone?: string;
   email: string;
 };
 
@@ -25,6 +26,7 @@ type LivePatientRegistrationFormProps = {
   labels: LivePatientRegistrationLabels;
   sexOptions: readonly { value: string; label: string }[];
   disabled?: boolean;
+  allowTelephone?: boolean;
 };
 
 // Accept national digits and the same formatting separators as the server.
@@ -37,6 +39,7 @@ export function LivePatientRegistrationForm({
   labels,
   sexOptions,
   disabled = false,
+  allowTelephone = false,
 }: LivePatientRegistrationFormProps) {
   const { t } = useTranslation();
   const id = useId();
@@ -73,7 +76,7 @@ export function LivePatientRegistrationForm({
         <input
           {...attributes}
           id={fieldId}
-          value={value[field]}
+          value={value[field] ?? ""}
           disabled={disabled}
           aria-describedby={hint ? hintId : undefined}
           aria-invalid={invalid || undefined}
@@ -155,7 +158,7 @@ export function LivePatientRegistrationForm({
           <div className="patient-create-grid">
             {input(
               "mobile",
-              t("field.phone"),
+              t(allowTelephone ? "patientContacts.mobile" : "field.phone"),
               {
                 required: true,
                 type: "tel",
@@ -164,6 +167,13 @@ export function LivePatientRegistrationForm({
               },
               labels.mobileHint,
             )}
+            {allowTelephone &&
+              input(
+                "phone",
+                optional(t("patientContacts.phone")),
+                { type: "tel" },
+                t("patientContacts.registrationPhoneHint"),
+              )}
             {input("email", t("field.email"), {
               type: "email",
               maxLength: 140,

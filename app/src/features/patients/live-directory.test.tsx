@@ -365,7 +365,7 @@ it.each(["PHA", "CAS", "MGR", "ADM"] as const)(
 const nativeBase = "/api/method/clinic_ui.api.";
 const nativeSearch = `${nativeBase}directory.search_patients`;
 
-function serveNativeReception(epoch: () => string = () => "one") {
+function serveNativeReception(epoch: () => string = () => "one", contacts = false) {
   vi.stubEnv("VITE_CLINIC_NATIVE", "1");
   server.use(
     http.get(`${nativeBase}session.bootstrap`, () =>
@@ -379,6 +379,7 @@ function serveNativeReception(epoch: () => string = () => "one") {
             roles: ["REC"],
           },
           capabilities: { "read.patient": "enabled" },
+          ...(contacts ? { eligibleWorkspaces: ["REC"], patientContacts: true } : {}),
           csrfToken: "directory-csrf",
         },
       }),
@@ -401,6 +402,31 @@ function searchResponse(id: string, name: string, hasMore = false) {
 afterEach(() => {
   vi.unstubAllEnvs();
   clearNativeCsrfToken();
+});
+
+it("searches the full 140-character contact in the POST body only, not in rows or storage", async () => {
+  serveNativeReception(undefined, true);
+  const email = `${"a".repeat(127)}@example.test`;
+  const search = vi.fn();
+  server.use(http.post(nativeSearch, async ({ request }) => {
+    search(new URL(request.url).search, await request.json());
+    return searchResponse("cpr1_contact", "Contact match");
+  }));
+  const { router } = renderWithDataRouter(appRoutes, {
+    initialEntries: [ROUTES.patients],
+    role: "REC",
+    sessionMode: "live",
+  });
+  await screen.findByText("Initial patient one");
+  const input = screen.getByRole("searchbox");
+  expect(input).toHaveAttribute("maxlength", "140");
+  expect(screen.getByText(/ค้นหาด้วยชื่อ.*อีเมล/)).toBeVisible();
+  await userEvent.setup().type(input, email);
+  await screen.findByText("Contact match");
+  expect(search).toHaveBeenLastCalledWith("", { query: email, page: 0 });
+  expect(router.state.location.search).toBe("");
+  expect(JSON.stringify({ ...sessionStorage, ...localStorage })).not.toContain(email);
+  expect(screen.getByRole("table")).not.toHaveTextContent(email);
 });
 
 it("finds patients outside the native browse list and opens only the chosen opaque Profile", async () => {

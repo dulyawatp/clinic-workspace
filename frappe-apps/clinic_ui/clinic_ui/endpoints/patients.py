@@ -70,28 +70,42 @@ def _is_editable(gateway, settings, actor, role, alias, resolved):
 
 def view(gateway, workspace_patient_id):
     from clinic_ui.endpoints import production_read
+    from clinic_ui.endpoints.patient_registration_gate import U1_SITE
     from clinic_ui.runtime import production_patient_edit
 
     production = production_read.authorize_if_selected(
         gateway, PATIENT_VIEW_ROLE_CODES, include_roles=True
     )
     if production is not None:
-        _, view, role, fresh_roles = production
-        patient_id, _ = production_patient_edit.resolve_readable(gateway, workspace_patient_id)
+        _, session, role, fresh_roles = production
+        patient_id, creation = production_patient_edit.resolve_readable(gateway, workspace_patient_id)
         detail = gateway.native_patient_view(patient_id)
         if detail is None:
             gateway.deny()
-        editable = (
+        explicit_reception = (
             role in production_patient_edit.ROLE_CODES
             # The gate already validated workspace, epoch, and cookie if
             # supplied. A no-header single-role fallback only grants read.
             and gateway.frappe.local.request.headers.get("X-Clinic-Workspace") == role
-            and production_patient_edit.writable_fields(gateway, view.user, fresh_roles, patient_id) is not None
+        )
+        editable = (
+            explicit_reception
+            and production_patient_edit.writable_fields(gateway, session.user, fresh_roles, patient_id) is not None
         )
         try:
-            return dto.patient_detail(workspace_patient_id, detail, editable=editable)
+            result = dto.patient_detail(workspace_patient_id, detail, editable=editable)
         except ValueError:
             gateway.deny()
+        if explicit_reception and gateway.site != U1_SITE:
+            contacts = production_patient_edit.read_contacts(
+                gateway, session.user, fresh_roles, patient_id, creation, result["modified"],
+            )
+            result.update(contacts)
+            if editable and contacts:
+                writable = production_patient_edit.writable_contact_fields(gateway, session.user)
+                result["editable_contact_fields"] = [field for field in contacts if field in writable]
+        gateway.strip_message_channels()
+        return result
     settings, session, role = common.authorize(gateway, PATIENT_VIEW_ROLE_CODES)
 
     alias = normalize_identifier(workspace_patient_id)

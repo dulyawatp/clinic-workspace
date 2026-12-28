@@ -57,6 +57,8 @@
 .patients-write form { padding: 20px; border: 1px solid var(--border); border-radius: var(--radius-card); background: var(--surface); }
 .patients-write h3 { margin-top: 0; }
 .patients-write-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 14rem), 1fr)); gap: 16px; }
+.patients-write-contacts { min-width: 0; margin: 20px 0 0; padding: 12px 0 0; border: 0; border-top: 1px solid var(--border); }
+.patients-write-contacts legend { padding: 0 8px 0 0; font-weight: 600; }
 .patients-write-actions { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 20px; }
 
 .patients-native-draft-hint {
@@ -82,6 +84,7 @@
   line-height: 1.7;
   color: var(--muted);
 }
+.patients-write-contacts .patients-hint { margin: 10px 0 0; }
 
 .patients-table-wrap {
   max-width: 100%;

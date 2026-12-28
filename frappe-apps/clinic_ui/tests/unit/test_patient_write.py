@@ -262,6 +262,34 @@ def registration_body(**overrides):
 
 
 class RegistrationCreateValidationTests(unittest.TestCase):
+    def test_enrolled_phone_is_optional_without_changing_legacy_payload_or_digest(self):
+        old = patient_write.validate_registration_create(registration_body())
+        self.assertNotIn("phone", old["fields"])
+        digest = patient_write.operation_digest(b"k" * 32, old)
+        for contact in ({}, {"phone": ""}, {"phone": "   "}):
+            with self.subTest(contact=contact):
+                payload = patient_write.validate_registration_create(
+                    registration_body(**contact), ordinary=True,
+                )
+                self.assertEqual(payload, old)
+                self.assertEqual(patient_write.operation_digest(b"k" * 32, payload), digest)
+
+    def test_enrolled_phone_preserves_native_format_and_allows_same_mobile(self):
+        for phone in ("+66 (2) 123-4567", "0812345678"):
+            with self.subTest(phone=phone):
+                payload = patient_write.validate_registration_create(
+                    registration_body(phone=f" {phone} "), ordinary=True,
+                )
+                self.assertEqual(payload["fields"]["phone"], phone)
+                self.assertEqual(payload["fields"]["mobile"], "0812345678")
+
+    def test_phone_is_not_a_legacy_registration_field_or_numeric_json_value(self):
+        for phone in ("", "+66 2 123 4567"):
+            with self.assertRaises(patient_write.WriteInputError):
+                patient_write.validate_registration_create(registration_body(phone=phone))
+        with self.assertRaises(patient_write.WriteInputError):
+            patient_write.validate_registration_create(registration_body(phone=123), ordinary=True)
+
     def test_mobile_accepts_formatted_thai_equivalents(self):
         for value in (
             "081-234-5678",

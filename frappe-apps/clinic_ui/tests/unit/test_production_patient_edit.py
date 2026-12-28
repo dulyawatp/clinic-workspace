@@ -58,8 +58,27 @@ def lane(monkeypatch):
     fake.levels = {"read": [0], "write": [0]}
     definitions = {
         field: SimpleNamespace(permlevel=0, reqd=field in {"first_name", "sex"})
-        for field in ("first_name", "last_name", "sex", "dob")
+        for field in ("first_name", "last_name", "sex", "dob", "mobile", "phone", "email")
     }
+    initial_contacts = {"mobile": "0812345678", "phone": None, "email": "old@example.test"}
+    fake.contacts = initial_contacts.copy()
+    fake.contact_reads = []
+    get_value = fake.frappe.db.get_value
+
+    def contact_value(doctype, filters, fields, **kwargs):
+        if "modified" not in fields:
+            return get_value(doctype, filters, fields, **kwargs)
+        assert doctype == "Patient" and filters == {"name": name}
+        assert kwargs == {"as_dict": True, "cache": False, "order_by": None}
+        fake.contact_reads.append(tuple(fields))
+        row = {
+            "name": name, "creation": CREATION,
+            "modified": fake.patient_view_detail[name]["modified"],
+            **fake.contacts,
+        }
+        return {field: row[field] for field in fields}
+
+    fake.frappe.db.get_value = contact_value
     fake.frappe.get_meta = lambda _: SimpleNamespace(
         get_field=definitions.get,
         get_permlevel_access=lambda ptype, *, user: fake.levels[ptype],
@@ -84,6 +103,7 @@ def lane(monkeypatch):
         concurrent = False
         nested_mismatch = False
         persisted = True
+        contacts_persisted = True
         save_calls = 0
 
         def set(self, field, value):
@@ -112,6 +132,10 @@ def lane(monkeypatch):
                     last_name=self.last_name, sex=self.sex, dob=self.dob,
                     modified="2026-11-14T09:32:01",  # Native hook updates linked Patient row.
                 )
+            if self.contacts_persisted:
+                fake.contacts.update(
+                    {field: getattr(self, field) for field in initial_contacts if hasattr(self, field)}
+                )
 
     doc = Patient()
     doc.name = name
@@ -123,10 +147,172 @@ def lane(monkeypatch):
     def undo():
         rollback()
         fake.effects.clear()
+        fake.contacts.update(initial_contacts)
         fake.patient_view_detail[name] = dict(DETAIL)
 
     fake.rollback = undo
     return fake, doc, body, definitions
+
+
+def test_profile_projects_readable_contacts_and_individual_writable_fields(lane):
+    fake, _, body, definitions = lane
+    definitions["email"].permlevel = 1
+    fake.levels["read"] = [0, 1]
+    profile = patients.view(fake, body["workspace_patient_id"])
+    assert profile["mobile"] == "0812345678"
+    assert profile["phone"] is None
+    assert profile["email"] == "old@example.test"
+    assert set(profile["editable_contact_fields"]) == {"mobile", "phone"}
+
+
+@pytest.mark.parametrize("restriction", ["masked", "unreadable"])
+def test_inaccessible_profile_contact_is_never_fetched(lane, restriction):
+    fake, _, body, definitions = lane
+    if restriction == "masked":
+        fake.masks = [SimpleNamespace(fieldname="email")]
+    else:
+        definitions["email"].permlevel = 1
+        fake.levels["write"] = [0, 1]
+    profile = patients.view(fake, body["workspace_patient_id"])
+    assert "email" not in profile
+    assert set(profile["editable_contact_fields"]) == {"mobile", "phone"}
+    assert fake.contact_reads and all("email" not in fields for fields in fake.contact_reads)
+
+
+@pytest.mark.parametrize("selection", ["implicit", "doctor", "stale-roles"])
+def test_contacts_require_explicit_reception_with_role_parity(lane, selection):
+    fake, _, body, _ = lane
+    request = fake.frappe.local.request
+    if selection == "implicit":
+        del request.headers["X-Clinic-Workspace"]
+        del request.headers["X-Clinic-Session-Epoch"]
+    elif selection == "doctor":
+        fake.fresh_user_roles = lambda _: ("Physician",)
+        request.headers["X-Clinic-Workspace"] = "DOC"
+    else:
+        fake.fresh_user_roles = lambda _: ("Reception",)
+    profile = patients.view(fake, body["workspace_patient_id"])
+    assert profile["first_name"] == DETAIL["first_name"]
+    assert {"mobile", "phone", "email", "editable_contact_fields"}.isdisjoint(profile)
+    assert fake.contact_reads == []
+
+
+@pytest.mark.parametrize("column", ["creation", "modified"])
+def test_contact_profile_drops_projection_if_row_changed(lane, column):
+    fake, _, body, _ = lane
+    get_value = fake.frappe.db.get_value
+
+    def other_generation(*args, **kwargs):
+        row = get_value(*args, **kwargs)
+        if "modified" in row:
+            row[column] = CREATION + timedelta(seconds=1)
+        return row
+
+    fake.frappe.db.get_value = other_generation
+    profile = patients.view(fake, body["workspace_patient_id"])
+    assert profile["editable"] is True
+    assert {"mobile", "phone", "email", "editable_contact_fields"}.isdisjoint(profile)
+
+
+def test_failed_contact_read_clears_native_messages_from_successful_profile(lane):
+    fake, _, body, _ = lane
+    local = fake.frappe.local
+    local.response = {"safe": "preserved"}
+    local.flags = SimpleNamespace(error_message=None)
+    fake.strip_message_channels = Gateway(fake.frappe).strip_message_channels
+    get_value = fake.frappe.db.get_value
+
+    def fail_contact_read(doctype, filters, fields, **kwargs):
+        if "modified" in fields:
+            local.message_log.append({"message": "private-contact@example.test"})
+            local.response["_server_messages"] = "private-contact@example.test"
+            local.flags.error_message = "private-contact@example.test"
+            raise RuntimeError("native contact read failed")
+        return get_value(doctype, filters, fields, **kwargs)
+
+    fake.frappe.db.get_value = fail_contact_read
+    profile = patients.view(fake, body["workspace_patient_id"])
+    assert profile["first_name"] == DETAIL["first_name"]
+    assert {"mobile", "phone", "email", "editable_contact_fields"}.isdisjoint(profile)
+    assert local.message_log == []
+    assert local.response == {"safe": "preserved"}
+    assert local.flags.error_message is None
+
+
+def test_update_clears_explicit_contact_leaves_omissions_and_accepts_landline(lane):
+    fake, doc, body, _ = lane
+    body.update(phone="02-123-4567", email="")
+    result = patients_write.update(fake, body)
+    assert result["status"] == "updated"
+    assert fake.contacts == {"mobile": "0812345678", "phone": "02-123-4567", "email": None}
+    assert not hasattr(doc, "mobile")
+    assert set(fake.contact_reads[-1]) == {"name", "creation", "modified", "phone", "email"}
+    assert (doc.save_calls, fake.commit_calls, fake.rollback_calls) == (1, 1, 0)
+    assert fake.frappe.local.message_log == []
+
+
+@pytest.mark.parametrize("problem", ["masked", "not-writable", "not-readable", "stale-roles"])
+def test_post_contact_permission_denial_never_dispatches(lane, problem):
+    fake, doc, body, definitions = lane
+    body["email"] = "new@example.test"
+    if problem == "masked":
+        fake.masks = [SimpleNamespace(fieldname="email")]
+    elif problem == "stale-roles":
+        fake.fresh_user_roles = lambda _: ("Reception",)
+    else:
+        definitions["email"].permlevel = 1
+        fake.levels["read" if problem == "not-writable" else "write"] = [0, 1]
+    with pytest.raises(Denied):
+        patients_write.update(fake, body)
+    assert (doc.save_calls, fake.commit_calls) == (0, 0)
+
+
+@pytest.mark.parametrize("value", [None, 123, "", ["address@example.test"]])
+def test_post_rejects_nonstring_contact_or_clearing_native_required_field(lane, value):
+    fake, doc, body, definitions = lane
+    definitions["email"].reqd = True
+    body["email"] = value
+    assert patients_write.update(fake, body) == {"code": "VALIDATION"}
+    assert (doc.save_calls, fake.commit_calls) == (0, 0)
+
+
+def test_contact_post_rolls_back_if_native_readback_does_not_match(lane):
+    fake, doc, body, _ = lane
+    doc.contacts_persisted = False
+    body["mobile"] = "0898765432"
+    assert patients_write.update(fake, body) == {"code": "WRITE_UNCERTAIN"}
+    assert (doc.save_calls, fake.commit_calls, fake.rollback_calls) == (1, 0, 1)
+    assert fake.frappe.local.message_log == [] and fake.effects == []
+
+
+def test_baseline_update_survives_unavailable_contacts(lane):
+    fake, doc, body, definitions = lane
+    for field in ("mobile", "phone", "email"):
+        del definitions[field]
+    assert patients_write.update(fake, body)["status"] == "updated"
+    assert fake.contact_reads == []
+    assert (doc.save_calls, fake.commit_calls) == (1, 1)
+
+
+def test_enrolled_u1_keeps_baseline_profile_and_update_without_contacts(lane):
+    from clinic_ui.endpoints.patient_registration_gate import U1_SITE
+
+    fake, doc, body, _ = lane
+    fake.site = fake.frappe.local.site = U1_SITE
+    fake._settings["clinic_ui_production_site"] = U1_SITE
+    fake.frappe.local.request.headers["X-Clinic-Session-Epoch"] = session_epoch(
+        SECRET.encode(), U1_SITE, fake.current_session.sid,
+    )
+    body["workspace_patient_id"] = production_patient_ref.encode(REF_KEY, U1_SITE, doc.name, CREATION)
+    profile = patients.view(fake, body["workspace_patient_id"])
+    assert profile["editable"] is True
+    assert {"mobile", "phone", "email", "editable_contact_fields"}.isdisjoint(profile)
+    assert fake.contact_reads == []
+    body["phone"] = "02-123-4567"
+    assert patients_write.update(fake, body) == {"code": "VALIDATION"}
+    assert doc.save_calls == 0
+    del body["phone"]
+    assert patients_write.update(fake, body)["status"] == "updated"
 
 
 def test_active_rec_bootstrap_profile_gender_and_update(lane):

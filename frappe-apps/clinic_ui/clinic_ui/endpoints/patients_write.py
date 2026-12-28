@@ -233,6 +233,7 @@ def update(gateway, body, csrf_token=None):
 
 
 def _update_enrolled(gateway, body, actor, fresh_roles):
+    from clinic_ui.endpoints.patient_registration_gate import U1_SITE
     from clinic_ui.runtime import production_patient_edit
     from clinic_ui.runtime.production_read_gateway import exact_readable
 
@@ -252,8 +253,16 @@ def _update_enrolled(gateway, body, actor, fresh_roles):
         valid_transport = False
     if not valid_transport or not isinstance(body, dict):
         gateway.deny()
+    contacts = (
+        {key: body[key] for key in production_patient_edit.CONTACT_FIELDS if key in body}
+        if gateway.site != U1_SITE else {}
+    )
+    if any(not isinstance(value, str) for value in contacts.values()):
+        return _respond_error(gateway, HTTP_UNPROCESSABLE, VALIDATION_CODE)
     try:
-        payload = patient_write.validate_update(body, enrolled=True)
+        payload = patient_write.validate_update(
+            {key: value for key, value in body.items() if key not in contacts}, enrolled=True,
+        )
     except patient_write.WriteInputError:
         return _respond_error(gateway, HTTP_UNPROCESSABLE, VALIDATION_CODE)
 
@@ -262,6 +271,13 @@ def _update_enrolled(gateway, body, actor, fresh_roles):
     definitions = production_patient_edit.writable_fields(gateway, actor, fresh_roles, name)
     if definitions is None or gateway.native_patient_view(name) is None:
         gateway.deny()
+    if contacts:
+        writable_contacts = production_patient_edit.writable_contact_fields(gateway, actor)
+        if not contacts.keys() <= writable_contacts.keys():
+            gateway.deny()
+        if any(value == "" and writable_contacts[key].reqd for key, value in contacts.items()):
+            return _respond_error(gateway, HTTP_UNPROCESSABLE, VALIDATION_CODE)
+        contacts = {key: value or None for key, value in contacts.items()}
     fields = payload["fields"]
     if (
         any(definitions[field].reqd and value is None for field, value in fields.items())
@@ -279,7 +295,7 @@ def _update_enrolled(gateway, body, actor, fresh_roles):
     if not patient_write.modified_matches(doc.modified, base_modified):
         return _respond_error(gateway, HTTP_CONFLICT, STALE_CODE)
     try:
-        gateway.save_enrolled_patient_edit(doc, fields, creation)
+        gateway.save_enrolled_patient_edit(doc, {**fields, **contacts}, creation)
     except patient_write.StaleVersion:
         _rollback_or_raise(gateway)
         return _respond_error(gateway, HTTP_CONFLICT, STALE_CODE)
@@ -297,6 +313,10 @@ def _update_enrolled(gateway, body, actor, fresh_roles):
             or patient_write.modified_matches(base_modified, detail["modified"])
         ):
             raise ValueError("Updated Patient could not be verified")
+        if contacts and production_patient_edit.read_contacts(
+            gateway, actor, fresh_roles, name, creation, detail["modified"], contacts,
+        ) != contacts:
+            raise ValueError("Updated Patient contacts could not be verified")
         result = dto.patient_write_result("updated", ref, detail)
         gateway.commit()
     except Exception:

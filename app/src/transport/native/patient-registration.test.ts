@@ -63,6 +63,19 @@ describe("native patient registration", () => {
     ).toEqual({ kind: "status_only" });
     expect(f).toHaveBeenCalledTimes(1);
   });
+  it.each([true, false])(
+    "includes populated phone only with ordinary discovery (%s)",
+    async (ordinary) => {
+      const fetchMock = vi
+        .spyOn(globalThis, "fetch")
+        .mockRejectedValue(new Error("offline"));
+      const request = { ...draft, phone: "02-345-6789", operationKey: "op" };
+      await registerNativePatient(request, ordinary);
+      const payload = JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body));
+      if (ordinary) expect(payload.phone).toBe(request.phone);
+      else expect(payload).not.toHaveProperty("phone");
+    },
+  );
   it("reads status with only operation key and sealed reference", async () => {
     const f = vi.spyOn(globalThis, "fetch").mockResolvedValue(
       new Response(

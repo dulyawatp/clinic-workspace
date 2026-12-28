@@ -144,6 +144,19 @@ describe("native patient writes", () => {
     expect(JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body))).toEqual(update);
   });
 
+  it.each(["cpr1_target", "legacy-alias"])("sends flat contact changes only for an enrolled update (%s)", async (ref) => {
+    const update = { ...input, workspace_patient_id: ref, base_modified: "v1", phone: "" };
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(success("updated", {
+      workspace_patient_id: ref, display_name: "Patient", modified: "v2", status: null,
+    }));
+    await saveNativePatient(update);
+    const payload = JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body));
+    if (ref.startsWith("cpr1_")) expect(payload.phone).toBe("");
+    else expect(payload).not.toHaveProperty("phone");
+    expect(payload).not.toHaveProperty("mobile");
+    expect(payload).not.toHaveProperty("email");
+  });
+
   it.each([
     ["missing status", { patient: { workspace_patient_id: "alias" } }],
     ["wrong status", { status: "updated", patient: { workspace_patient_id: "alias" } }],

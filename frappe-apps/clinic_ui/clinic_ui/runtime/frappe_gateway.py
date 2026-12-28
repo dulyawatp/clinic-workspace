@@ -3440,10 +3440,11 @@ class Gateway(OwnerAssignmentGatewayMixin):
                 names.append(name.strip())
         return names
 
-    def search_readable_patients(self, query, limit, offset):
-        """Permission-filtered bounded Patient search; never use raw SQL."""
+    def search_readable_patients(self, query, limit, offset, *, contact_fields=()):
+        """Search names and the contact fields authorized by the REC endpoint."""
         if (
             not isinstance(query, str)
+            or any(field not in ("mobile", "phone", "email") for field in contact_fields)
             or not isinstance(limit, int)
             or isinstance(limit, bool)
             or not 1 <= limit <= 100
@@ -3454,10 +3455,23 @@ class Gateway(OwnerAssignmentGatewayMixin):
             return None
         # Escape SQL LIKE metacharacters so user input remains a literal term.
         literal = query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        match = {"filters": {"patient_name": ["like", f"%{literal}%"]}}
+        if contact_fields:
+            terms = [
+                [field, "like", f"%{literal}%"] for field in ("patient_name", *contact_fields)
+            ]
+            # Registered mobile numbers are stored as digits even when entered with separators.
+            compact = re.sub(r"[ ()-]", "", query)
+            if compact != query and re.fullmatch(r"\+?[0-9]+", compact):
+                terms.extend(
+                    [field, "like", f"%{compact}%"]
+                    for field in contact_fields if field in ("mobile", "phone")
+                )
+            match = {"or_filters": terms}
         try:
             rows = self.frappe.get_list(
                 PATIENT_DOCTYPE,
-                filters={"patient_name": ["like", f"%{literal}%"]},
+                **match,
                 fields=["name"],
                 order_by="name asc",
                 limit_start=offset,
@@ -5902,6 +5916,8 @@ class Gateway(OwnerAssignmentGatewayMixin):
         if fields.get("dob") is not None:
             doc.dob = fields["dob"]
         doc.mobile = mobile
+        if ordinary and fields.get("phone") is not None:
+            doc.phone = fields["phone"]
         if fields.get("email") is not None:
             doc.email = fields["email"]
         if fields.get("nickname") is not None:

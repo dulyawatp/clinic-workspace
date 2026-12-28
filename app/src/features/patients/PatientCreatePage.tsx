@@ -134,10 +134,12 @@ function StrictLiveCreate({
   scope,
   authGeneration,
   canRegister,
+  allowTelephone,
 }: {
   scope: PatientRegistrationScope;
   authGeneration: number;
   canRegister: boolean;
+  allowTelephone: boolean;
 }) {
   const { t } = useTranslation();
   const navigate = useNavigate();
@@ -160,15 +162,16 @@ function StrictLiveCreate({
         <p role="alert">{t("errors.UPSTREAM_UNAVAILABLE")}</p>
       )}
       <LivePatientRegistrationFlow
-        key={statusOnly ? "status-only" : "registration"}
+        key={statusOnly ? "status-only" : allowTelephone ? "ordinary" : "registration"}
         recovery={scope.recovery}
         statusOnly={statusOnly}
+        allowTelephone={allowTelephone}
         sexOptions={genders.data ?? []}
         submit={(request) => {
           if (!scope.active || statusOnly)
             return Promise.resolve({ kind: "rejected" });
           scope.saved = null;
-          return registerNativePatient(request);
+          return registerNativePatient(request, allowTelephone);
         }}
         status={(key) =>
           scope.active
@@ -257,6 +260,7 @@ function CreateGate() {
             scope={strictScope}
             authGeneration={authGeneration}
             canRegister={canRegister}
+            allowTelephone={session?.patientContacts === true}
           />
         ) : session?.mode === "live" ? (
           <LiveCreateForm />

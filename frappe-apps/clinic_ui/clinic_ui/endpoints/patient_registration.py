@@ -142,7 +142,7 @@ def _register_enrolled(gateway, body, duplicate_ack, csrf_token):
         binding = bind_enrolled_registration_create(gateway, body, csrf_token)
         if not ordinary_registration_native_preflight(gateway, binding.context.actor):
             gateway.deny()
-        fields = validate_registration_create(body)["fields"]
+        fields = validate_registration_create(body, ordinary=True)["fields"]
         store = ordinary_registration_store_if_ready(gateway)
         if store is None or ordinary_registration_settings_safe(gateway, fields) is not True:
             gateway.deny()

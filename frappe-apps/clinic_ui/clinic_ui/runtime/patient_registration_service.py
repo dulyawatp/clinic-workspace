@@ -129,9 +129,9 @@ def _gender_exists(port, payload):
         return False
 
 
-def _validated_payload(body, context):
+def _validated_payload(body, context, *, ordinary=False):
     try:
-        payload = validate_registration_create(body)
+        payload = validate_registration_create(body, ordinary=ordinary)
         digest = operation_digest(context.operation_secret, payload)
         bound = RegistrationOperation(
             context.site,
@@ -461,7 +461,7 @@ def register_ordinary_patient(port, binding, body, *, duplicate_ack=None):
     context = _load_context(port)
     if context is not binding.context:
         return _rejected()
-    payload, normalized_operation = _validated_payload(body, context)
+    payload, normalized_operation = _validated_payload(body, context, ordinary=True)
     if payload is None:
         return _rejected("invalid")
     bound = binding.operation

@@ -12,7 +12,7 @@ import { PatientCreatePage } from "./PatientCreatePage";
 import { PatientDirectoryPage } from "./PatientDirectoryPage";
 
 const base = "/api/method/clinic_ui.api.";
-function registrationSession(enabled: boolean, epoch = "registration-epoch") {
+function registrationSession(enabled: boolean, epoch = "registration-epoch", ordinary = false) {
   return HttpResponse.json({
     message: {
       mode: "live",
@@ -26,6 +26,7 @@ function registrationSession(enabled: boolean, epoch = "registration-epoch") {
         "read.patient": "enabled",
         ...(enabled ? { "write.patient.register": "enabled" } : {}),
       },
+      ...(ordinary ? { eligibleWorkspaces: ["REC"], patientContacts: true } : {}),
       csrfToken: "registration-csrf",
     },
   });
@@ -49,6 +50,7 @@ function setup(
   enabled: boolean,
   path: string = ROUTES.patientNew,
   committed = true,
+  ordinary = false,
 ) {
   vi.stubEnv("VITE_CLINIC_NATIVE", "1");
   const genders = vi.fn();
@@ -56,7 +58,7 @@ function setup(
   const view = vi.fn();
   const status = vi.fn();
   server.use(
-    http.get(`${base}session.bootstrap`, () => registrationSession(enabled)),
+    http.get(`${base}session.bootstrap`, () => registrationSession(enabled, undefined, ordinary)),
     http.get(`${base}directory.synthetic_patients`, () =>
       HttpResponse.json({ message: { items: [] } }),
     ),
@@ -126,12 +128,33 @@ it("keeps the prior live form and never requests strict registration with capabi
   expect(view).not.toHaveBeenCalled();
 });
 
+it.each(["02-345-6789", ""])("uses a separate optional ordinary telephone (%s)", async (phone) => {
+  const { submit, user } = setup(true, ROUTES.patientNew, true, true);
+  await screen.findByRole("option", { name: "Site option" });
+  const mobile = screen.getByLabelText("โทรศัพท์มือถือ");
+  const telephone = screen.getByLabelText("โทรศัพท์ (ไม่จำเป็น)");
+  expect(mobile).toBeRequired();
+  expect(telephone).not.toBeRequired();
+  expect(telephone).toHaveAttribute("type", "tel");
+  await user.selectOptions(screen.getByLabelText("เพศ"), "SiteValue");
+  await user.type(screen.getByLabelText("ชื่อ"), "อารีย์");
+  await user.type(mobile, "0812345678");
+  if (phone) await user.type(telephone, phone);
+  await user.click(screen.getByRole("button", { name: "ตรวจสอบและลงทะเบียน" }));
+  await waitFor(() => expect(submit).toHaveBeenCalledTimes(1));
+  const payload = submit.mock.calls[0]?.[0];
+  expect(payload.mobile).toBe("0812345678");
+  if (phone) expect(payload.phone).toBe(phone);
+  else expect(payload).not.toHaveProperty("phone");
+});
+
 it("offers Add patient on an empty live list and reveals the authorized saved row only on request", async () => {
   const { user, genders, submit, view } = setup(true, ROUTES.patients);
   const add = await screen.findByRole("link", { name: "เพิ่มผู้ป่วย" });
   expect(add).toHaveAttribute("href", ROUTES.patientNew);
   expect(genders).not.toHaveBeenCalled();
   await user.click(add);
+  expect(screen.queryByLabelText("โทรศัพท์ (ไม่จำเป็น)")).not.toBeInTheDocument();
   await fillAndSubmit(user);
   await waitFor(() => expect(submit).toHaveBeenCalledTimes(1));
   expect(submit).toHaveBeenCalledWith(

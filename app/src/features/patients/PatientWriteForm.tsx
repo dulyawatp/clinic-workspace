@@ -1,6 +1,7 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useQueryClient } from "@tanstack/react-query";
+import { PATIENT_CONTACT_FIELDS, type PatientContactField } from "../../domain/patient";
 import { Button } from "../../ui/Button";
 import { nativeTransportEnabled } from "../../transport/native/flag";
 import {
@@ -38,6 +39,7 @@ export function PatientWriteForm({
   const genders = usePatientGenderOptions(open);
   const genderItems = genders.state === "ready" ? genders.items : null;
   const [dob, setDob] = useState(patient?.dob ?? "");
+  const [contactDraft, setContactDraft] = useState<Partial<Record<PatientContactField, string>>>({});
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState(false);
   const [failure, setFailure] = useState<
@@ -48,6 +50,15 @@ export function PatientWriteForm({
   const firstField = useRef<HTMLInputElement>(null);
   const dobField = useRef<HTMLInputElement>(null);
   const enrolled = isEnrolledPatientReference(patient?.workspace_patient_id);
+  const contactFields = enrolled && original && patient
+    ? PATIENT_CONTACT_FIELDS.filter(
+        (field) =>
+          original[field] !== undefined &&
+          original.editable_contact_fields?.includes(field) &&
+          patient[field] !== undefined &&
+          patient.editable_contact_fields?.includes(field),
+      )
+    : [];
   const title = t(enrolled ? "patientWrite.enrolledEdit" : patient ? "patientWrite.edit" : "patientWrite.create");
   const wrongPatient = original !== undefined &&
     original.workspace_patient_id !== patient?.workspace_patient_id;
@@ -65,6 +76,7 @@ export function PatientWriteForm({
       setLast(record.last_name ?? "");
       setSex(record.sex ?? "");
       setDob(record.dob ?? "");
+      setContactDraft({});
       setFailure(null);
       setInvalid(false);
       setSaved(false);
@@ -127,11 +139,18 @@ export function PatientWriteForm({
     setSaving(true);
     let confirmed = false;
     let reconcile = false;
+    const contactChanges: Partial<Record<PatientContactField, string>> = {};
+    for (const field of contactFields) {
+      const value = contactDraft[field];
+      if (value !== undefined && value !== (original?.[field] ?? ""))
+        contactChanges[field] = value;
+    }
     try {
       await saveNativePatient({
         first_name: first.trim(), last_name: last.trim(), sex, dob,
         operation_key: crypto.randomUUID(),
         ...(original ? { workspace_patient_id: original.workspace_patient_id, base_modified: original.modified } : {}),
+        ...contactChanges,
       });
       confirmed = true;
     } catch (error) {
@@ -182,6 +201,30 @@ export function PatientWriteForm({
             <div className="patients-field"><label htmlFor={`${id}-sex`}>{t("field.sex")}</label><select id={`${id}-sex`} value={sex} required disabled={genderItems === null || editBlocked} onChange={(event) => setSex(event.target.value)}><option value="">{t("patientWrite.select")}</option>{genderItems?.map((value) => { const key = patientGenderLabelKey(value); return <option key={value} value={value}>{key ? t(key) : value}</option>; })}</select></div>
             <div className="patients-field"><label htmlFor={`${id}-dob`}>{t(enrolled ? "patientWrite.optionalDob" : "profile.dob")}</label><input ref={dobField} id={`${id}-dob`} type="date" value={dob} required={!enrolled} readOnly={Boolean(editBlocked)} onChange={(event) => setDob(event.target.value)} /></div>
           </div>
+          {contactFields.length > 0 && (
+            <fieldset className="patients-write-contacts" aria-describedby={`${id}-contact-hint`}>
+              <legend>{t("patientCreate.section.contact")}</legend>
+              <div className="patients-write-fields">
+                {contactFields.map((field) => (
+                  <div className="patients-field" key={field}>
+                    <label htmlFor={`${id}-${field}`}>{t(`patientContacts.${field}`)}</label>
+                    <input
+                      id={`${id}-${field}`}
+                      type={field === "email" ? "email" : "tel"}
+                      autoComplete="off"
+                      value={contactDraft[field] ?? original?.[field] ?? ""}
+                      readOnly={Boolean(editBlocked || saving)}
+                      onChange={(event) => {
+                        const value = event.target.value;
+                        setContactDraft((draft) => ({ ...draft, [field]: value }));
+                      }}
+                    />
+                  </div>
+                ))}
+              </div>
+              <p id={`${id}-contact-hint`} className="patients-hint">{t("patientContacts.clearHint")}</p>
+            </fieldset>
+          )}
           {genders.state === "loading" && <p role="status">{t("patientGenders.loading")}</p>}
           {genders.state === "error" && <p role="alert">{t("patientGenders.error")}</p>}
           {invalid && !needsReview && <p role="alert">{t(enrolled ? "patientWrite.enrolledInvalid" : "patientWrite.invalid")}</p>}

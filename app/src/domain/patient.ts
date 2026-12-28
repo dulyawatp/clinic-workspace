@@ -1,3 +1,6 @@
+export const PATIENT_CONTACT_FIELDS = ["mobile", "phone", "email"] as const;
+export type PatientContactField = (typeof PATIENT_CONTACT_FIELDS)[number];
+
 /**
  * List-row patient DTO. Identity numbers are never part of a summary: the
  * mobile arrives masked and no dialable or national-ID value is returned.

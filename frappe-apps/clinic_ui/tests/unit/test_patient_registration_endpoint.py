@@ -8,6 +8,7 @@ import pytest
 
 from clinic_ui.core import patient_registration_schema, production_patient_ref
 from clinic_ui.endpoints import patient_registration, production_read, session
+from clinic_ui.endpoints.patient_registration_gate import U1_SITE
 from clinic_ui.runtime.frappe_gateway import Gateway
 from clinic_ui.runtime.patient_registration_dispatch import UnsafeRegistrationTransaction
 from clinic_ui.runtime.patient_registration_store import ProductionRegistrationStore
@@ -34,6 +35,16 @@ def test_register_endpoint_module_stays_default_off_without_authority():
     assert patient_registration._registration_native_authority_current(
         gateway, object()
     ) is False
+
+
+@pytest.mark.parametrize("phone", ["", "+66 2 123 4567"])
+def test_u1_registration_refuses_phone_before_operation_binding(monkeypatch, phone):
+    gateway = SimpleNamespace(site=U1_SITE, deny=Mock(side_effect=Denied))
+    bind = Mock()
+    monkeypatch.setattr(patient_registration, "bind_registration_operation", bind)
+    with pytest.raises(Denied):
+        patient_registration.register(gateway, {**ORDINARY_CREATE_BODY, "phone": phone})
+    bind.assert_not_called()
 
 
 @pytest.fixture
@@ -74,9 +85,13 @@ def assert_ordinary_read_scope(gateway):
     gateway.frappe.db.get_values.assert_not_called()
 
 
-def test_ordinary_registration_route_passes_exact_candidate_to_guarded_port(ordinary_route):
+@pytest.mark.parametrize("phone", [None, "+66 2 123 4567"])
+def test_ordinary_registration_route_passes_exact_candidate_to_guarded_port(ordinary_route, phone):
     gateway, cursor, profile, construct, dispatch = ordinary_route
-    body = {**ORDINARY_CREATE_BODY, "duplicate_ack": "signed-ack"}
+    candidate = {**ORDINARY_CREATE_BODY}
+    if phone is not None:
+        candidate["phone"] = phone
+    body = {**candidate, "duplicate_ack": "signed-ack"}
 
     assert patient_registration.register(gateway, body, gateway.csrf) == {"status": "status_only"}
 
@@ -91,7 +106,8 @@ def test_ordinary_registration_route_passes_exact_candidate_to_guarded_port(ordi
     assert (operation.site, operation.actor, operation.kind, operation.operation_key) == (
         gateway.site, gateway.user, "create", STATUS_KEY,
     )
-    assert operation.digest == "8b0a1ae574a4980baf70e265ae3df2a50bdd81dc2ef8fa0e9faa9f010766ba26"
+    if phone is None:
+        assert operation.digest == "8b0a1ae574a4980baf70e265ae3df2a50bdd81dc2ef8fa0e9faa9f010766ba26"
     assert kwargs["csrf_token"] == gateway.csrf
     assert type(kwargs["store"]) is ProductionRegistrationStore
     assert kwargs["store"]._connection is gateway.frappe.db._conn
@@ -99,6 +115,7 @@ def test_ordinary_registration_route_passes_exact_candidate_to_guarded_port(ordi
     profile.assert_called_once()
     assert profile.call_args.args[0] is gateway
     assert profile.call_args.args[1]["mobile"] == "0812345678"
+    assert profile.call_args.args[1].get("phone") == phone
     assert kwargs["preflight_ready"](context) is True
     assert kwargs["preflight_ready"](object()) is False
     assert kwargs["settings_guard"](operation, context) is True
@@ -106,7 +123,7 @@ def test_ordinary_registration_route_passes_exact_candidate_to_guarded_port(ordi
     profile.return_value = False
     assert kwargs["settings_guard"](operation, context) is False
     dispatch.assert_called_once_with(
-        construct.return_value, binding, ORDINARY_CREATE_BODY, duplicate_ack="signed-ack",
+        construct.return_value, binding, candidate, duplicate_ack="signed-ack",
     )
     gateway.strip_message_channels.assert_called_once_with()
     gateway.frappe.db.get_value.assert_called_once()

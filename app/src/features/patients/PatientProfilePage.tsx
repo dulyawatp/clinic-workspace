@@ -15,6 +15,7 @@ import {
 } from "../../domain/capability";
 import { toI18nKey } from "../../domain/errors";
 import {
+  PATIENT_CONTACT_FIELDS,
   type BillingPatientSummary,
   type LatestVitals,
   mapPaymentStatus,
@@ -23,6 +24,7 @@ import {
   type TimelineEntry,
   type TimelineKind,
 } from "../../domain/patient";
+import { isSelectedReception } from "../../domain/session";
 import { mapQueueStatus } from "../../domain/queue";
 import { coreData } from "../../fixtures/data";
 import { formatDate, formatDateTime, formatMoney } from "../../i18n/format";
@@ -681,6 +683,16 @@ function NativePatientProfileContent({
                     : statusLabels.get(detail.status.trim().toLowerCase()) ?? detail.status}
                 </dd>
               </div>
+              {enrolled && isSelectedReception(session) && PATIENT_CONTACT_FIELDS.map((field) => {
+                const value = detail[field];
+                if (value === undefined) return null;
+                return (
+                  <div key={field}>
+                    <dt>{t(`patientContacts.${field}`)}</dt>
+                    <dd>{value ? <bdi>{value}</bdi> : t("patientContacts.empty")}</dd>
+                  </div>
+                );
+              })}
             </dl>
           </div>
           <Link className="ui-button ui-button--secondary" to={ROUTES.patientHistory(detail.workspace_patient_id)}>
@@ -739,7 +751,7 @@ function AddressedProfile() {
           </div>
         </>
       );
-    return <NativePatientProfile key={key} workspacePatientId={patientId} />;
+    return <NativePatientProfile key={JSON.stringify([authGeneration, patientId, isSelectedReception(session)])} workspacePatientId={patientId} />;
   }
 
   // Explicit authored history; never use sample data as a fallback for a

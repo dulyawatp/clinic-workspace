@@ -4,6 +4,7 @@ import userEvent from "@testing-library/user-event";
 import { HttpResponse, http } from "msw";
 import { Link, Route, Routes } from "react-router-dom";
 import { afterEach, expect, it, vi } from "vitest";
+import { useSession } from "../../app/SessionProvider";
 import { server } from "../../test/msw/server";
 import { renderWithFixtures } from "../../test/render";
 import { clearNativeCsrfToken } from "../../transport/native/session";
@@ -26,24 +27,29 @@ function nativeGenders() {
 
 function EnrolledProfileTest() {
   const client = useQueryClient();
+  const { refresh } = useSession();
   return <>
     <button type="button" onClick={() => void client.invalidateQueries({ queryKey: ["live-patient"] })}>Refresh profile</button>
+    <button type="button" onClick={() => void refresh()}>Refresh workspace</button>
     <Link to="/clinic/patients/cpr1_second">Another patient</Link>
     <Link to="/clinic/patients/cpr1_first">Original patient</Link>
     <Routes><Route path="/clinic/patients/:id" element={<PatientProfilePage />} /></Routes>
   </>;
 }
 
-function enrolledProfile(outcome?: "stale" | "unknown", dob: string | null = null) {
+function enrolledProfile(outcome?: "stale" | "unknown", dob: string | null = null, contacts?: Record<string, unknown>) {
   vi.stubEnv("VITE_CLINIC_NATIVE", "1");
   let modified = "v1";
   let firstName = "Original";
   let readError: boolean | "malformed" = false;
+  let role = "REC";
+  let selected = true;
   const writes: unknown[] = [];
   renderWithFixtures(<EnrolledProfileTest />, { path: "/clinic/patients/cpr1_first" });
   server.use(
     http.get("/api/method/clinic_ui.api.session.bootstrap", () => HttpResponse.json({ message: {
-      mode: "live", sessionEpoch: "epoch", user: { id: "u", displayName: "Reception", roles: ["REC"] },
+      mode: "live", sessionEpoch: "epoch", user: { id: "u", displayName: "Reception", roles: [role] },
+      ...(selected ? { eligibleWorkspaces: ["REC", "DOC"] } : {}),
       capabilities: { "read.patient": "enabled", "write.patient.update": "enabled" }, csrfToken: "csrf",
     } })),
     http.get("/api/method/clinic_ui.api.patients.view", ({ request }) => {
@@ -54,6 +60,7 @@ function enrolledProfile(outcome?: "stale" | "unknown", dob: string | null = nul
       return HttpResponse.json({ message: {
         workspace_patient_id: ref, display_name: name, first_name: name,
         last_name: null, sex: "Other", dob, status: "Active", modified, editable: true,
+        ...contacts,
       } });
     }),
     nativeGenders(),
@@ -72,6 +79,7 @@ function enrolledProfile(outcome?: "stale" | "unknown", dob: string | null = nul
     writes,
     refresh: () => { modified = "v2"; firstName = "Current"; },
     failRead: (fail: typeof readError) => { readError = fail; },
+    setWorkspace: (next: string, explicit = true) => { role = next; selected = explicit; },
   };
 }
 
@@ -104,6 +112,87 @@ it("uses enrolled copy and accepts missing optional last name and DOB", async ()
     workspace_patient_id: "cpr1_first", base_modified: "v1", first_name: "Original",
     last_name: "", dob: "", sex: "Other",
   })]);
+});
+
+it("distinguishes absent, empty and read-only contacts and sends only changed visible contacts", async () => {
+  const { writes } = enrolledProfile(undefined, null, {
+    mobile: "0812345678", phone: null, editable_contact_fields: ["mobile", "email"],
+  });
+  const user = userEvent.setup();
+  await screen.findByRole("heading", { name: "Original" });
+  expect(screen.getByText("0812345678")).toBeVisible();
+  expect(screen.getByText("โทรศัพท์", { selector: "dt" })).toBeVisible();
+  expect(screen.getByText("ยังไม่ได้ระบุ")).toBeVisible();
+  expect(screen.queryByText("อีเมล", { selector: "dt" })).not.toBeInTheDocument();
+  await openEnrolled(user);
+  const mobile = screen.getByRole("textbox", { name: "โทรศัพท์มือถือ" });
+  expect(mobile).toHaveValue("0812345678");
+  expect(screen.queryByRole("textbox", { name: "โทรศัพท์" })).not.toBeInTheDocument();
+  expect(screen.queryByRole("textbox", { name: "อีเมล" })).not.toBeInTheDocument();
+  expect(screen.getByText(/ผู้ติดต่อที่เชื่อมโยง/)).toBeVisible();
+  await user.clear(mobile);
+  await user.click(screen.getByRole("button", { name: "บันทึก" }));
+  await waitFor(() => expect(writes).toHaveLength(1));
+  expect(writes[0]).toEqual(expect.objectContaining({ mobile: "", base_modified: "v1" }));
+  expect(writes[0]).not.toHaveProperty("phone");
+  expect(writes[0]).not.toHaveProperty("email");
+});
+
+it("discards stale contact edits and omits fresh unchanged contacts after review", async () => {
+  const contacts = { mobile: "0812345678", phone: "", email: null, editable_contact_fields: ["mobile", "phone", "email"] };
+  const { writes, refresh } = enrolledProfile("stale", null, contacts);
+  const user = userEvent.setup();
+  await openEnrolled(user);
+  await user.type(screen.getByRole("textbox", { name: "โทรศัพท์" }), "023456789");
+  await user.click(screen.getByRole("button", { name: "บันทึก" }));
+  const reload = await screen.findByRole("button", { name: "โหลดข้อมูลผู้ป่วยล่าสุด" });
+  expect(writes[0]).toEqual(expect.objectContaining({ phone: "023456789", base_modified: "v1" }));
+  expect(writes[0]).not.toHaveProperty("mobile");
+  contacts.phone = "02-999-9999";
+  refresh();
+  await user.click(reload);
+  await waitFor(() => expect(screen.getByRole("textbox", { name: "โทรศัพท์" })).toHaveValue(contacts.phone));
+  await user.click(screen.getByRole("button", { name: "บันทึก" }));
+  await waitFor(() => expect(writes).toHaveLength(2));
+  expect(writes[1]).toEqual(expect.objectContaining({ base_modified: "v2" }));
+  expect(writes[1]).not.toHaveProperty("phone");
+  expect(writes[1]).not.toHaveProperty("mobile");
+  expect(writes[1]).not.toHaveProperty("email");
+});
+
+it("drops contact edit access withdrawn on a same-revision read", async () => {
+  const contacts: Record<string, unknown> = {
+    phone: "02-345-6789", editable_contact_fields: ["phone"],
+  };
+  const { writes } = enrolledProfile(undefined, null, contacts);
+  const user = userEvent.setup();
+  await openEnrolled(user);
+  const phone = screen.getByRole("textbox", { name: "โทรศัพท์" });
+  await user.clear(phone);
+  await user.type(phone, "02-999-9999");
+  delete contacts.phone;
+  contacts.email = "readable@example.test";
+  await user.click(screen.getByRole("button", { name: "Refresh profile" }));
+  expect(await screen.findByText("readable@example.test")).toBeVisible();
+  expect(screen.queryByRole("textbox", { name: "โทรศัพท์" })).not.toBeInTheDocument();
+  await user.click(screen.getByRole("button", { name: "บันทึก" }));
+  await waitFor(() => expect(writes).toHaveLength(1));
+  expect(writes[0]).not.toHaveProperty("phone");
+});
+
+it.each([["DOC", true], ["REC", false]] as const)("does not reuse contact values in %s (selected: %s)", async (role, explicit) => {
+  const { setWorkspace } = enrolledProfile(undefined, null, {
+    email: "private@example.test", editable_contact_fields: ["email"],
+  });
+  const user = userEvent.setup();
+  expect(await screen.findByText("private@example.test")).toBeVisible();
+  await openEnrolled(user);
+  expect(screen.getByRole("textbox", { name: "อีเมล" })).toHaveValue("private@example.test");
+  setWorkspace(role, explicit);
+  await user.click(screen.getByRole("button", { name: "Refresh workspace" }));
+  expect(await screen.findByRole("button", { name: "ลองใหม่" })).toBeVisible();
+  expect(screen.queryByText("private@example.test")).not.toBeInTheDocument();
+  expect(screen.queryByRole("textbox", { name: "อีเมล" })).not.toBeInTheDocument();
 });
 
 it.each([true, "malformed"] as const)("does not display cached demographics when a revisit fails (%s)", async (failure) => {

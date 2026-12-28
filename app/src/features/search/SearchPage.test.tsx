@@ -13,13 +13,18 @@ import { Route, Routes } from "react-router-dom";
 import { afterEach, expect, it, vi } from "vitest";
 import { App } from "../../app/App";
 import { RETURN_TO_KEY } from "../../app/return-to";
+import { appRoutes } from "../../app/router";
 import { ROUTES } from "../../app/routes";
 import { useSession } from "../../app/SessionProvider";
 import type { CapabilityMap, RoleCode } from "../../domain/capability";
 import { createHandlers } from "../../test/msw/handlers";
 import { server } from "../../test/msw/server";
 import { NATIVE_BOOTSTRAP, nativeSession } from "../../test/network-spy";
-import { renderWithFixtures, setViewport } from "../../test/render";
+import {
+  renderWithDataRouter,
+  renderWithFixtures,
+  setViewport,
+} from "../../test/render";
 import { CapabilityProvider } from "../shell/CapabilityProvider";
 import { LanguageToggle } from "../shell/LanguageToggle";
 import { SearchPage } from "./SearchPage";
@@ -142,6 +147,10 @@ it.each(["DOC", "REC", "NUR"] as const)(
     const input = await screen.findByRole("searchbox", {
       name: "Patient name",
     });
+    expect(input).toHaveAttribute("maxlength", "80");
+    fireEvent.change(input, { target: { value: "a".repeat(81) } });
+    expect(screen.getByRole("button", { name: "Search" })).toBeDisabled();
+    await user.clear(input);
     await user.type(input, "Somchai");
     expect(screen.queryByRole("link")).not.toBeInTheDocument();
     expect(
@@ -150,6 +159,95 @@ it.each(["DOC", "REC", "NUR"] as const)(
     expect(searchNativeDirectory).not.toHaveBeenCalled();
   },
 );
+
+it("ordinary REC can POST a 140-character email from the actual search route without persisting it", async () => {
+  vi.stubEnv("VITE_CLINIC_NATIVE", "1");
+  const user = userEvent.setup();
+  const email = `${"a".repeat(127)}@example.test`;
+  const transport = await vi.importActual<
+    typeof import("../../transport/native/directory")
+  >("../../transport/native/directory");
+  searchNativeDirectory.mockImplementation(transport.searchNativeDirectory);
+  const requests: unknown[] = [];
+  const id = "cpr1_opaque_contact";
+  server.use(
+    http.get(NATIVE_BOOTSTRAP, () =>
+      HttpResponse.json({
+        message: {
+          mode: "live",
+          sessionEpoch: "ordinary-contact-search",
+          user: { id: "native|REC", displayName: "Reception", roles: ["REC"] },
+          eligibleWorkspaces: ["REC"],
+          capabilities: { "read.patient": "enabled" },
+          csrfToken: "native-csrf",
+          patientContacts: true,
+        },
+      }),
+    ),
+    http.post(
+      "/api/method/clinic_ui.api.directory.search_patients",
+      async ({ request }) => {
+        requests.push([new URL(request.url).search, await request.json()]);
+        return HttpResponse.json({
+          message: {
+            items: [
+              { workspace_patient_id: id, display_name: "Contact match" },
+            ],
+            has_more: false,
+          },
+        });
+      },
+    ),
+  );
+  const { router } = renderWithDataRouter(appRoutes, {
+    initialEntries: [ROUTES.search],
+    role: "REC",
+    sessionMode: "live",
+  });
+  expect(
+    await screen.findByRole("searchbox", { name: "ค้นหาผู้ป่วย" }),
+  ).toHaveAccessibleDescription(
+    "ค้นหาด้วยชื่อผู้ป่วย หมายเลขโทรศัพท์มือถือ โทรศัพท์ หรืออีเมล",
+  );
+  await user.click(screen.getByRole("button", { name: "EN" }));
+  const input = await screen.findByRole("searchbox", {
+    name: "Search patients",
+  });
+  expect(input).toHaveAccessibleDescription(
+    "Search by patient name, mobile number, telephone or email.",
+  );
+  expect(input).toHaveAttribute("maxlength", "140");
+  const form = input.closest("form");
+  if (!form) throw new Error("Search field is outside its form");
+  const search = within(form).getByRole("button", {
+    name: "Search",
+  });
+  const storage = vi.spyOn(Storage.prototype, "setItem");
+  fireEvent.change(input, { target: { value: `${email}a` } });
+  expect(search).toBeDisabled();
+  await user.clear(input);
+  await user.type(input, email);
+  expect(input).toHaveValue(email);
+  expect(requests).toEqual([]);
+  await user.click(search);
+  expect(
+    await screen.findByRole("link", { name: "Contact match" }),
+  ).toHaveAttribute("href", ROUTES.patient(id));
+  expect(requests).toEqual([["", { query: email, page: 0 }]]);
+  expect(router.state.location).toMatchObject({
+    pathname: ROUTES.search,
+    search: "",
+    hash: "",
+  });
+  expect(window.location.href).not.toContain(email);
+  expect(storage).not.toHaveBeenCalled();
+  expect(JSON.stringify({ ...localStorage, ...sessionStorage })).not.toContain(
+    email,
+  );
+  expect(screen.getByRole("region", { name: "Results" })).not.toHaveTextContent(
+    email,
+  );
+});
 
 it("leaves legacy native search unavailable with no request", async () => {
   const expectNoSearch = openNativeSearch("REC", undefined, undefined, false);

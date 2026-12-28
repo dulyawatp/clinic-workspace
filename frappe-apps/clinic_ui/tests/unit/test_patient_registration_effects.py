@@ -93,7 +93,7 @@ class RegistrationEffectsTests(unittest.TestCase):
                 "parentfield": field,
             })
         self.assertTrue(all(set(row) == set(fields) for row in rows))
-        return rows
+        return rows[:limit_page_length]
 
     def verify(self, **overrides):
         from clinic_ui.runtime import patient_registration_effects
@@ -242,6 +242,42 @@ class RegistrationEffectsTests(unittest.TestCase):
         self.assertEqual([call.args[0] for call in self.frappe.db.get_value.call_args_list],
                          ["Patient", "Customer", "Contact"])
         self.frappe.db.sql.assert_not_called()
+
+    def test_ordinary_phone_readback_requires_two_exact_rows_and_parent_values(self):
+        self.ordinary_effect_stage_exact_reads()
+        phone = "+66 2 123 4567"
+        self.fields["phone"] = self.patient["phone"] = self.contact["phone"] = phone
+        phone_row = dict(phone=phone, is_primary_phone=1, is_primary_mobile_no=0)
+        self.phone_rows.insert(0, phone_row)
+        self.assertEqual(
+            self.verify(ordinary=True), RegistrationReceipt(self.patient_id, self.creation, self.modified),
+        )
+        self.phone_rows.append(dict(phone=phone, is_primary_phone=0, is_primary_mobile_no=0))
+        self.assertIsNone(self.verify(ordinary=True))
+        self.phone_rows.pop()
+        for row, key, value in (
+            (self.patient, "phone", None), (self.contact, "phone", None),
+            (phone_row, "phone", self.fields["mobile"]),
+            (phone_row, "is_primary_phone", 0),
+            (phone_row, "is_primary_mobile_no", 1),
+            (self.phone_rows[1], "is_primary_phone", 1),
+        ):
+            with self.subTest(key=key, value=value):
+                saved = row[key]
+                row[key] = value
+                self.assertIsNone(self.verify(ordinary=True))
+                row[key] = saved
+
+    def test_ordinary_identical_phone_does_not_match_a_fabricated_native_success(self):
+        self.ordinary_effect_stage_exact_reads()
+        phone = self.fields["mobile"]
+        self.fields["phone"] = self.patient["phone"] = self.contact["phone"] = phone
+        self.phone_rows.append(dict(phone=phone, is_primary_phone=1, is_primary_mobile_no=0))
+        self.assertIsNone(self.verify(ordinary=True))
+        self.phone_rows[0]["is_primary_phone"] = 1
+        self.assertIsNone(self.verify(ordinary=True))
+        self.phone_rows.pop()
+        self.assertIsNone(self.verify(ordinary=True))
 
     def test_ordinary_effect_stage_refuses_persisted_country_but_accepts_blank(self):
         self.ordinary_effect_stage_exact_reads()

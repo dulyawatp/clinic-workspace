@@ -87,8 +87,18 @@ class PatientRegistrationPrepareTests(unittest.TestCase):
 
         self.assertEqual(doc.last_name, "ใจดี")
         self.assertEqual(doc.mobile, "212345678")
-        for field in ("dob", "email", "custom_nickname"):
+        for field in ("dob", "email", "phone", "custom_nickname"):
             self.assertFalse(hasattr(doc, field), field)
+
+    def test_ordinary_maps_distinct_and_identical_phone_without_applying_mobile_rules(self):
+        for phone in ("+66 2 123 4567", "0812345678"):
+            with self.subTest(phone=phone):
+                self.fresh_doc()
+                doc = self.gateway.prepare_native_patient_registration(
+                    {**self.fields(), "phone": phone}, ordinary=True,
+                )
+                self.assertEqual(doc.phone, phone)
+                self.assertEqual(doc.mobile, "0812345678")
 
     def test_rejects_unusable_nickname_schema_even_without_nickname(self):
         for field in (
