@@ -70,9 +70,22 @@ This is not production approval or completion of all Reception acceptance.
    Payment Entry, GL, Payment Ledger and Stock Ledger digests matched the
    pre-cutover baseline.
 
+## Mobile duplicate review
+
+Reception first verified the cleared profile by its unique mobile. One fresh
+registration submit with that mobile, a distinct synthetic surname and no
+telephone or email showed one masked mobile candidate and a visible review
+notice. No acknowledgement or second submit was sent. The submitted name
+matched zero Patients. The ordinary `clinic_ui_patient_registration_operation`
+store stayed at 18 rows, with zero matching the site, actor, create kind
+and new operation key. Patient, Customer and Contact counts stayed at 17,
+17 and 39. All 17 monitored baseline entries, including the accounting
+and stock digests, matched before and after the review.
+
 ## Outstanding
 
-Live checks did not cover duplicate review, identical mobile and telephone,
+Live checks did not cover email-only matches, duplicate confirmation,
+identical mobile and telephone,
 stale/uncertain edits, permission revocation, shared Contacts, global search
 with a 140-character email, or the Cashier PDF cache header. Do not infer
 these results from automated tests or the successful directory searches.
