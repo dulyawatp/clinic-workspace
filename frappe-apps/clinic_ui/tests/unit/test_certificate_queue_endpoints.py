@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from clinic_ui.runtime.certificate_access import UnverifiedAccess
+from clinic_ui.runtime.frappe_gateway import Gateway
 
 from . import test_clinical_master_forms as master_tests
 
@@ -109,10 +110,13 @@ class CertificateQueueEndpointTests(unittest.TestCase):
         self.queue.list_queue.assert_not_called()
 
     def test_open_returns_private_pdf_and_logs_file_only(self):
+        self.gateway.mark_no_store.side_effect = lambda: Gateway.mark_no_store(self.gateway)
         response = self.api().open_pdf(certificate=self.certificate)
         self.queue.open_pdf.assert_called_once_with(self.gateway, self.actor, self.certificate)
         self.assertEqual(response.data, self.pdf)
         self.assertEqual(response.content_type, "application/pdf")
+        # Installed Frappe app.process_response uses this exact merge.
+        response.headers.update(self.f.local.response_headers)
         self.assertEqual(response.headers["Cache-Control"], "no-store, private")
         self.assertEqual(response.headers["Pragma"], "no-cache")
         self.assertEqual(response.headers["X-Content-Type-Options"], "nosniff")

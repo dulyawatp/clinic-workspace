@@ -16,13 +16,17 @@ def list_queue(**form):
 
 @frappe.whitelist(methods=["POST"])
 def open_pdf(**form):
+    gateway = Gateway()
     payload = _body(form)
-    result = endpoint.open_pdf(Gateway(), payload, _csrf_token(form), make_access_log)
+    result = endpoint.open_pdf(gateway, payload, _csrf_token(form), make_access_log)
     if not isinstance(result, bytes):
         return result
-    return Response(result, content_type="application/pdf", headers={
+    response = Response(result, content_type="application/pdf", headers={
         "Cache-Control": "no-store, private",
         "Pragma": "no-cache",
         "X-Content-Type-Options": "nosniff",
         "Content-Disposition": f'inline; filename="{payload["certificate"]}.pdf"',
     })
+    # Frappe merges request-local response headers after this RPC returns.
+    gateway.frappe.local.response_headers["Cache-Control"] = response.headers["Cache-Control"]
+    return response
