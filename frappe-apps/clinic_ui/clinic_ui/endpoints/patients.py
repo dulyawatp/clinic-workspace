@@ -7,8 +7,8 @@ docname is accepted only after the current user's own native Patient read
 permission check.
 
 ``genders`` is the sibling read used by the patient form: the site's own
-readable ``Gender`` master names, never a built-in list. It shares the gate
-below and the approved development site scope, and refuses on any uncertainty.
+readable ``Gender`` master names, never a built-in list. It serves enrolled
+Reception and the approved development site.
 
 Gate order is the shared one: no-store, session validity, site configuration,
 clinic role, then the native read permission check for the *current* user on
@@ -70,28 +70,26 @@ def _is_editable(gateway, settings, actor, role, alias, resolved):
 
 def view(gateway, workspace_patient_id):
     from clinic_ui.endpoints import production_read
-    from clinic_ui.core import production_patient_ref
-    from clinic_ui.runtime.production_read_gateway import exact_readable, patient_creation
+    from clinic_ui.runtime import production_patient_edit
 
-    production = production_read.authorize_if_selected(gateway, PATIENT_VIEW_ROLE_CODES)
+    production = production_read.authorize_if_selected(
+        gateway, PATIENT_VIEW_ROLE_CODES, include_roles=True
+    )
     if production is not None:
-        decoded = production_patient_ref.decode(
-            production_read.patient_ref_key(gateway), gateway.site, workspace_patient_id
-        )
-        if decoded is None:
-            gateway.deny()
-        patient_id, expected_creation = decoded
-        if not exact_readable(gateway, "Patient", patient_id):
-            gateway.deny()
-        if gateway.native_patient_can_read(patient_id) is not True:
-            gateway.deny()
-        if patient_creation(gateway, patient_id) != expected_creation:
-            gateway.deny()
+        _, view, role, fresh_roles = production
+        patient_id, _ = production_patient_edit.resolve_readable(gateway, workspace_patient_id)
         detail = gateway.native_patient_view(patient_id)
         if detail is None:
             gateway.deny()
+        editable = (
+            role in production_patient_edit.ROLE_CODES
+            # The gate already validated workspace, epoch, and cookie if
+            # supplied. A no-header single-role fallback only grants read.
+            and gateway.frappe.local.request.headers.get("X-Clinic-Workspace") == role
+            and production_patient_edit.writable_fields(gateway, view.user, fresh_roles, patient_id) is not None
+        )
         try:
-            return dto.patient_detail(workspace_patient_id, detail, editable=False)
+            return dto.patient_detail(workspace_patient_id, detail, editable=editable)
         except ValueError:
             gateway.deny()
     settings, session, role = common.authorize(gateway, PATIENT_VIEW_ROLE_CODES)
@@ -131,18 +129,21 @@ def genders(gateway):
 
     The response is ``{"items": [string, ...]}``: exact master names the
     current user may read, never a built-in or inferred list. The surface uses
-    the same no-store, session, site-configuration and clinic-role gate as the
-    patient read, and the native-docname scope: outside the approved
-    development site the legacy behavior is unchanged and the caller is
-    refused. A missing role-level Gender read authority, a failed read or an
-    unexpected shape is the framework's generic 403, so the form never receives
-    a partial or invented option set.
+    no-store, session, site-configuration and clinic-role gates. A missing
+    role-level Gender read authority, a failed read or an unexpected shape
+    is the framework's generic 403.
     """
 
-    common.authorize(gateway, PATIENT_VIEW_ROLE_CODES)
+    from clinic_ui.endpoints import production_read
+    from clinic_ui.runtime import production_patient_edit
 
-    if not aliases.native_read_scope_enabled(gateway):
-        gateway.deny()
+    if production_read.authorize_if_selected(
+        gateway, production_patient_edit.ROLE_CODES, strict_selection=True
+    ) is None:
+        common.authorize(gateway, PATIENT_VIEW_ROLE_CODES)
+
+        if not aliases.native_read_scope_enabled(gateway):
+            gateway.deny()
 
     items = gateway.native_gender_options(MAX_GENDER_OPTIONS)
     if not isinstance(items, (list, tuple)):

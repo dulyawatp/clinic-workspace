@@ -148,7 +148,7 @@ def _operation_key(value):
     return value
 
 
-def _date_of_birth(value):
+def _date_of_birth(value, *, check_future=True):
     if value is None:
         return None
     if not isinstance(value, str):
@@ -164,7 +164,7 @@ def _date_of_birth(value):
         raise WriteInputError("dob is invalid") from exc
     if parsed.isoformat() != text:
         raise WriteInputError("dob is invalid")
-    if parsed > date.today():
+    if check_future and parsed > date.today():
         raise WriteInputError("dob is in the future")
     return text
 
@@ -252,13 +252,18 @@ def validate_create(body):
     return payload
 
 
-def validate_update(body):
+def validate_update(body, *, enrolled=False):
     """Return the normalized update payload or raise ``WriteInputError``.
 
-    As with create, ``operation_key`` is optional and carries no authority.
+    Development accepts partial edits and an optional operation key. The
+    enrolled form sends all fields; the operation key carries no authority.
     """
 
     body = _require_mapping(body)
+    if enrolled and (
+        set(body) != UPDATE_KEYS or any(not isinstance(value, str) for value in body.values())
+    ):
+        raise WriteInputError("invalid enrolled update fields")
     unknown = set(body) - UPDATE_KEYS
     if unknown:
         raise WriteInputError("unknown update field")
@@ -284,14 +289,21 @@ def validate_update(body):
             body["sex"], field="sex", max_length=MAX_SEX_LENGTH
         )
     if "dob" in supplied:
-        fields["dob"] = _date_of_birth(body["dob"])
+        fields["dob"] = _date_of_birth(body["dob"], check_future=not enrolled)
 
+    max_alias_length = MAX_ALIAS_LENGTH
+    if enrolled:
+        from clinic_ui.core.production_patient_ref import REF_MAX_LENGTH
+
+        max_alias_length = REF_MAX_LENGTH
+        if body["workspace_patient_id"] != body["workspace_patient_id"].strip():
+            raise WriteInputError("invalid enrolled patient reference")
     payload = {
         "kind": "update",
         "workspace_patient_id": _require_text(
             body["workspace_patient_id"],
             field="workspace_patient_id",
-            max_length=MAX_ALIAS_LENGTH,
+            max_length=max_alias_length,
         ),
         "base_modified": _base_modified(body["base_modified"]),
         "fields": fields,

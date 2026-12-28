@@ -1,9 +1,10 @@
-import { useEffect, useId, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useQueryClient } from "@tanstack/react-query";
 import { Button } from "../../ui/Button";
 import { nativeTransportEnabled } from "../../transport/native/flag";
 import {
+  isEnrolledPatientReference,
   PatientWriteRejectedError,
   saveNativePatient,
   type PatientWriteFailureKind,
@@ -14,12 +15,23 @@ import {
   usePatientGenderOptions,
 } from "./use-patient-genders";
 
-export function PatientWriteForm({ patient }: { patient?: LivePatientDetail }) {
+export function PatientWriteForm({
+  patient,
+  profileRead,
+}: {
+  patient?: LivePatientDetail;
+  profileRead?: {
+    pending: boolean;
+    failed: boolean;
+    reload: () => Promise<LivePatientDetail | null>;
+  };
+}) {
   const { t } = useTranslation();
   const queryClient = useQueryClient();
   const id = useId();
   const native = nativeTransportEnabled();
   const [open, setOpen] = useState(false);
+  const [original, setOriginal] = useState<LivePatientDetail>();
   const [first, setFirst] = useState(patient?.first_name ?? "");
   const [last, setLast] = useState(patient?.last_name ?? "");
   const [sex, setSex] = useState(patient?.sex ?? "");
@@ -32,7 +44,52 @@ export function PatientWriteForm({ patient }: { patient?: LivePatientDetail }) {
     PatientWriteFailureKind | "unknown" | null
   >(null);
   const [invalid, setInvalid] = useState(false);
-  const title = t(patient ? "patientWrite.edit" : "patientWrite.create");
+  const [reloading, setReloading] = useState(false);
+  const firstField = useRef<HTMLInputElement>(null);
+  const dobField = useRef<HTMLInputElement>(null);
+  const enrolled = isEnrolledPatientReference(patient?.workspace_patient_id);
+  const title = t(enrolled ? "patientWrite.enrolledEdit" : patient ? "patientWrite.edit" : "patientWrite.create");
+  const wrongPatient = original !== undefined &&
+    original.workspace_patient_id !== patient?.workspace_patient_id;
+  const drift = enrolled && open && original?.modified !== patient?.modified;
+  const needsReview = enrolled &&
+    (failure === "stale" || failure === "unknown" || drift || profileRead?.failed);
+  const editBlocked = wrongPatient || (enrolled && (needsReview || reloading || profileRead?.pending));
+  const saveBlocked = saving || editBlocked || genderItems === null ||
+    Boolean(patient && !original?.modified);
+
+  function openEditor(record = patient) {
+    if (record) {
+      setOriginal({ ...record });
+      setFirst(record.first_name ?? "");
+      setLast(record.last_name ?? "");
+      setSex(record.sex ?? "");
+      setDob(record.dob ?? "");
+      setFailure(null);
+      setInvalid(false);
+      setSaved(false);
+    }
+    setOpen(true);
+  }
+
+  useEffect(() => {
+    if (enrolled && open && original) firstField.current?.focus();
+  }, [enrolled, open, original]);
+
+  async function reloadForReview() {
+    if (!profileRead || reloading || saving) return;
+    setReloading(true);
+    try {
+      const current = await profileRead.reload();
+      // Never reopen from cached data after a failed read.
+      if (current?.editable === true && current.modified &&
+          current.workspace_patient_id === patient?.workspace_patient_id) {
+        openEditor(current);
+      }
+    } finally {
+      setReloading(false);
+    }
+  }
 
   // A stored sex the site no longer offers is never rewritten silently: the
   // selection is cleared so the reader must choose from the current list.
@@ -53,13 +110,14 @@ export function PatientWriteForm({ patient }: { patient?: LivePatientDetail }) {
 
   async function submit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (saving) return;
+    if (saveBlocked) return;
     const date = new Date(`${dob}T00:00:00Z`);
-    if (!first.trim() || !last.trim() || genderItems === null ||
-        !genderItems.includes(sex) ||
-        !/^\d{4}-\d{2}-\d{2}$/.test(dob) || Number.isNaN(date.valueOf()) ||
-        date.toISOString().slice(0, 10) !== dob || dob > new Date().toISOString().slice(0, 10) ||
-        (patient && !patient.modified)) {
+    const needsDate = !enrolled || dob !== "";
+    // Native date segments may report an empty value before entry is complete.
+    if (dobField.current?.validity.badInput ||
+        !first.trim() || (!enrolled && !last.trim()) || !genderItems?.includes(sex) ||
+        (needsDate && (!/^\d{4}-\d{2}-\d{2}$/.test(dob) || Number.isNaN(date.valueOf()) ||
+          date.toISOString().slice(0, 10) !== dob || dob > new Date().toISOString().slice(0, 10)))) {
       setInvalid(true);
       return;
     }
@@ -68,60 +126,71 @@ export function PatientWriteForm({ patient }: { patient?: LivePatientDetail }) {
     setFailure(null);
     setSaving(true);
     let confirmed = false;
+    let reconcile = false;
     try {
       await saveNativePatient({
         first_name: first.trim(), last_name: last.trim(), sex, dob,
         operation_key: crypto.randomUUID(),
-        ...(patient ? { workspace_patient_id: patient.workspace_patient_id, base_modified: patient.modified } : {}),
+        ...(original ? { workspace_patient_id: original.workspace_patient_id, base_modified: original.modified } : {}),
       });
       confirmed = true;
     } catch (error) {
       // A deterministic refusal is a known failure; anything else (lost,
       // unreadable) is an unknown outcome. Nothing is retried automatically.
-      setFailure(
-        error instanceof PatientWriteRejectedError ? error.kind : "unknown",
-      );
+      const kind = error instanceof PatientWriteRejectedError ? error.kind : "unknown";
+      setFailure(kind);
+      reconcile = enrolled && (kind === "stale" || kind === "unknown");
     }
     if (confirmed) {
       setSaved(true);
       setOpen(false);
     }
-    // Refresh either way: a confirmed write shows the new record, and an
-    // unknown outcome is reconciled before the reader can repeat it.
-    await refreshRecords();
+    // Stale or uncertain enrolled updates require an explicit fresh read,
+    // never another POST with this draft.
+    if (!reconcile) await refreshRecords();
     setSaving(false);
   }
 
   return (
     <section className="patients-write" aria-label={title}>
-      {!open && <Button variant="secondary" onClick={() => setOpen(true)}>{title}</Button>}
+      {!open && !needsReview && <Button variant="secondary" disabled={enrolled && (saving || profileRead?.pending)} onClick={() => openEditor()}>{title}</Button>}
       {saved && <p role="status">{t("patientWrite.saved")}</p>}
       {failure !== null && (
         <p role="alert">
           {t(
             failure === "unknown"
               ? "patientWrite.uncertain"
-              : `patientWrite.${failure}`,
+              : failure === "stale" && enrolled
+                ? "patientWrite.enrolledStale"
+                : `patientWrite.${failure}`,
           )}
         </p>
       )}
+      {drift && failure !== "stale" && failure !== "unknown" && <p role="alert">{t("patientWrite.drift")}</p>}
+      {profileRead?.failed && <p role="alert">{t("patientWrite.reloadFailed")}</p>}
       {patient && !patient.modified && <p role="status">{t("patientWrite.noVersion")}</p>}
+      {!open && needsReview && profileRead && (
+        <Button onClick={() => void reloadForReview()} disabled={reloading || profileRead.pending}>{t(reloading ? "common.loading" : "patientWrite.reload")}</Button>
+      )}
       {open && (
         <form onSubmit={(event) => void submit(event)} noValidate>
           <h3>{title}</h3>
-          <p>{t("patientWrite.syntheticOnly")}</p>
+          {!enrolled && <p>{t("patientWrite.syntheticOnly")}</p>}
           <div className="patients-write-fields">
-            <div className="patients-field"><label htmlFor={`${id}-first`}>{t("patientWrite.first")}</label><input id={`${id}-first`} value={first} maxLength={140} required onChange={(event) => setFirst(event.target.value)} /></div>
-            <div className="patients-field"><label htmlFor={`${id}-last`}>{t("patientWrite.last")}</label><input id={`${id}-last`} value={last} maxLength={140} required onChange={(event) => setLast(event.target.value)} /></div>
-            <div className="patients-field"><label htmlFor={`${id}-sex`}>{t("field.sex")}</label><select id={`${id}-sex`} value={sex} required disabled={genderItems === null} onChange={(event) => setSex(event.target.value)}><option value="">{t("patientWrite.select")}</option>{genderItems?.map((value) => { const key = patientGenderLabelKey(value); return <option key={value} value={value}>{key ? t(key) : value}</option>; })}</select></div>
-            <div className="patients-field"><label htmlFor={`${id}-dob`}>{t("profile.dob")}</label><input id={`${id}-dob`} type="date" value={dob} required onChange={(event) => setDob(event.target.value)} /></div>
+            <div className="patients-field"><label htmlFor={`${id}-first`}>{t("patientWrite.first")}</label><input ref={firstField} id={`${id}-first`} value={first} maxLength={140} required readOnly={Boolean(editBlocked)} onChange={(event) => setFirst(event.target.value)} /></div>
+            <div className="patients-field"><label htmlFor={`${id}-last`}>{t(enrolled ? "patientWrite.optionalLast" : "patientWrite.last")}</label><input id={`${id}-last`} value={last} maxLength={140} required={!enrolled} readOnly={Boolean(editBlocked)} onChange={(event) => setLast(event.target.value)} /></div>
+            <div className="patients-field"><label htmlFor={`${id}-sex`}>{t("field.sex")}</label><select id={`${id}-sex`} value={sex} required disabled={genderItems === null || editBlocked} onChange={(event) => setSex(event.target.value)}><option value="">{t("patientWrite.select")}</option>{genderItems?.map((value) => { const key = patientGenderLabelKey(value); return <option key={value} value={value}>{key ? t(key) : value}</option>; })}</select></div>
+            <div className="patients-field"><label htmlFor={`${id}-dob`}>{t(enrolled ? "patientWrite.optionalDob" : "profile.dob")}</label><input ref={dobField} id={`${id}-dob`} type="date" value={dob} required={!enrolled} readOnly={Boolean(editBlocked)} onChange={(event) => setDob(event.target.value)} /></div>
           </div>
           {genders.state === "loading" && <p role="status">{t("patientGenders.loading")}</p>}
           {genders.state === "error" && <p role="alert">{t("patientGenders.error")}</p>}
-          {invalid && <p role="alert">{t("patientWrite.invalid")}</p>}
+          {invalid && !needsReview && <p role="alert">{t(enrolled ? "patientWrite.enrolledInvalid" : "patientWrite.invalid")}</p>}
           <div className="patients-write-actions">
-            <Button type="submit" disabled={saving || genderItems === null || Boolean(patient && !patient.modified)}>{saving ? t("patientWrite.saving") : t("patientWrite.save")}</Button>
-            <Button variant="secondary" onClick={() => setOpen(false)} disabled={saving}>{t("patientWrite.close")}</Button>
+            {needsReview && profileRead && (
+              <Button onClick={() => void reloadForReview()} disabled={saving || reloading || profileRead.pending}>{t(reloading ? "common.loading" : "patientWrite.reload")}</Button>
+            )}
+            <Button type="submit" disabled={saveBlocked}>{saving ? t("patientWrite.saving") : t("patientWrite.save")}</Button>
+            <Button variant="secondary" onClick={() => setOpen(false)} disabled={saving || reloading}>{t("patientWrite.close")}</Button>
           </div>
         </form>
       )}

@@ -156,16 +156,21 @@ class ManifestTests(unittest.TestCase):
             "PHA_ACCOUNT_READER", "PHA_BATCH_CREATOR", "PHA_BATCH_READER",
             "PHA_PAYMENT_METHOD_SELECTOR", "PHA_PURCHASING",
             "CLINICAL_MASTER_MAINTAINER", "ACCOUNTING_SETUP", "REC_PATIENT_READER", "REC_PATIENT_CREATOR",
+            "REC_PATIENT_EDITOR",
             "PHA_ITEM_CREATOR", "PHA_ITEM_PRICE_CREATOR", "PHA_PRICE_LIST_READER",
             "PHA_MEDICATION_READER", "PHA_MEDICATION_CREATOR", "PHA_MEDICATION_WRITER",
             "PHA_MEDICATION_CLASS_READER", "PHA_DOSAGE_FORM_READER",
             "DOC_MEDICATION_READER", "DOC_ITEM_READER", "PHA_DISPENSING_LINK",
             "DOC_OWN_MEDICATION_SUBMITTER", "PHA_PICK_LIST_LINK", "CAS_OWN_PAYMENT_PRINTER",
         })
-        self.assertEqual(len(catalog), 28)
+        self.assertEqual(len(catalog), 29)
         self.assertEqual(catalog["REC_PATIENT_CREATOR"], {
             "role": "Clinic Reception Patient Creator", "desk_access": 0,
             "permlevel": 0, "permissions": {"Patient": {"create": True}},
+        })
+        self.assertEqual(catalog["REC_PATIENT_EDITOR"], {
+            "role": "Clinic Reception Patient Editor", "desk_access": 0,
+            "permlevel": 0, "permissions": {"Patient": {"write": True}},
         })
         for key in catalog:
             data = copy.deepcopy(self.manifest)

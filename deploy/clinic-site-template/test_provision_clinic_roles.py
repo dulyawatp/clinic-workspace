@@ -353,7 +353,7 @@ def test_apply_preserves_stock_and_custom_overlays_and_second_run_is_noop(site, 
     assert site.roles["Clinic Clinical Master Maintainer"]["is_custom"] == 0
     assert site.roles["Clinic Reception Patient Creator"]["is_custom"] == 0
     assert site.roles["Clinic Cashier"]["desk_access"] == 1
-    assert sum(name.startswith("Clinic ") for name in site.roles) == 38
+    assert sum(name.startswith("Clinic ") for name in site.roles) == 39
     assert len(site.changes) > 0 and site.commits == 1
     before = len(site.changes)
     run(site, manifest, apply=True)
@@ -382,6 +382,50 @@ def test_cashier_bank_selector_installs_only_select_without_assignments(site, ma
     assert all(definition["role"] != BANK_SELECTOR for definition in manifest["owner_assignment_catalog"].values())
     assert site.memberships == memberships
     assert {document["doctype"] for document in site.changes} == {"Role", "Custom DocPerm"}
+
+
+@pytest.mark.parametrize("upgrade", [False, True], ids=["fresh", "upgrade"])
+def test_reception_editor_provisions_only_patient_write(site, manifest, upgrade, monkeypatch):
+    editor = "Clinic Reception Patient Editor"
+    pin = "clinic_ui_owner_role_assignment_catalog"
+    site.conf["clinic_ui_production_role_map"] = copy.deepcopy(WORKSPACES)
+    if upgrade:
+        prior = copy.deepcopy(manifest)
+        prior["owner_assignment_catalog"].pop("REC_PATIENT_EDITOR", None)
+        site.conf[pin] = copy.deepcopy(prior["owner_assignment_catalog"])
+        assert len(site.conf[pin]) == 28
+        from clinic_ui.core import owner_clinic_role_assignment as assignment
+
+        prior_catalog = assignment.site_catalog_definition
+        with monkeypatch.context() as patch:
+            patch.setattr(assignment, "site_catalog_definition", lambda: {
+                key: value for key, value in prior_catalog().items() if key != "REC_PATIENT_EDITOR"
+            })
+            assert run(site, prior, apply=True)["release_ready"]
+    before = site.snapshot()
+    report = run(site, manifest)
+    assert report["roles"][editor] == "missing"
+    grant = {"doctype": "Patient", "role": editor, "permlevel": 0, "if_owner": False,
+             "rights": ["write"]}
+    assert grant in report["planned_grants"]
+    if upgrade:
+        assert report["planned_grants"] == [grant]
+    assert site.snapshot() == before
+    report = run(site, manifest, apply=True)
+    assert report["status"] == "ready"
+    assert report["release_ready"] is upgrade
+    assert site.roles[editor]["desk_access"] == 0
+    assert grant_bits(site, "Patient", editor) == {(0, 0, frozenset({"write"}))}
+    assert site.memberships == before[2] and site.conf == before[3]
+    if upgrade:
+        assert report["applied_roles"] == [editor]
+        assert site.overlay[:-1] == before[1]
+    site.conf[pin] = copy.deepcopy(manifest["owner_assignment_catalog"])
+    assert len(site.conf[pin]) == 29
+    before = site.snapshot()
+    report = run(site, manifest, apply=True)
+    assert report["release_ready"] and report["planned_grants"] == []
+    assert site.snapshot() == before
 
 
 def test_cashier_bank_selector_refuses_existing_read_grant(site, manifest):
@@ -506,6 +550,7 @@ def test_valid_legacy_pin_still_allows_metadata_apply_without_transfer_readiness
     site.conf["clinic_ui_production_role_map"] = copy.deepcopy(WORKSPACES)
     legacy = copy.deepcopy(manifest["owner_assignment_catalog"])
     legacy.pop("ACCOUNTING_SETUP")
+    legacy.pop("REC_PATIENT_EDITOR")
     site.conf["clinic_ui_owner_role_assignment_catalog"] = legacy
     report = run(site, manifest, apply=True)
     assert report["status"] == "ready" and not report["release_ready"]

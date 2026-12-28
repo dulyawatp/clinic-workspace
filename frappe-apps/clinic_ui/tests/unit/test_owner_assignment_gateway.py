@@ -1112,6 +1112,27 @@ class AssignmentGatewayTests(unittest.TestCase):
                 self.assertEqual(self.gateway.store.claims, 1)
                 self.assertIs(self.gateway.freshness_calls[0][-1], OPTED_IN_CONFIG)
 
+    def test_locked_confirmation_applies_only_selected_editor(self):
+        self.opt_in()
+        key = "REC_PATIENT_EDITOR"
+        editor = "Clinic Reception Patient Editor"
+        definitions = assignment.site_catalog_definition()
+        catalog = {key: (row["role"],) for key, row in definitions.items()}
+        self.assertEqual(len(catalog), 29)
+        self.gateway.catalog = catalog
+        self.gateway.database_catalog = definitions
+        self.gateway.settings["clinic_ui_owner_role_assignment_catalog"] = definitions
+        before = ["Healthcare Administrator", "Clinic Reception Patient Reader"]
+        self.gateway.roles = before.copy()
+        self.gateway.doc.roles = [RoleRow(role) for role in before]
+        review_id = self.issue(catalog=catalog, roles=before)
+        self.assertEqual(set(self.receipt(review_id)["allowedKeys"]),
+                         {"REC_PATIENT_READER", "REC_PATIENT_CREATOR", key})
+        result = self.save(review_id, additions=[key])
+        self.assertEqual(result["added"], [editor])
+        self.assertEqual(set(result["afterRoles"]), {*before, editor})
+        self.assertEqual(self.gateway.store.claims, 1)
+
     def test_confirmation_refuses_different_locked_release_before_claim(self):
         review_id = self.issue()
         self.gateway.database_catalog = OPTED_IN_CONFIG

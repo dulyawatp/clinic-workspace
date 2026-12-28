@@ -44,6 +44,10 @@ function isText(value: unknown): value is string {
   return typeof value === "string" && value.trim() !== "";
 }
 
+export function isEnrolledPatientReference(value: string | undefined): boolean {
+  return value?.startsWith("cpr1_") === true;
+}
+
 function responseCode(body: unknown): string | undefined {
   if (!isRecord(body)) return undefined;
   if (isRecord(body.message) && typeof body.message.code === "string")
@@ -72,9 +76,9 @@ function rejection(response: Response, body: unknown): Error {
  *
  * The success body is the allowlisted `{status, patient}` echo: the backend
  * canonicalises names, sex and dates, so only the identity and version fields
- * are validated here, never equality with what the form submitted. A returned
- * alias may differ from the stored one, so it is never compared either. `status`
- * is required because every patient detail carries it, though it may be null.
+ * are validated here, never equality with demographics the form submitted.
+ * Enrolled updates must echo the exact generation-bound reference; legacy
+ * aliases may differ. `status` is required, though it may be null.
  * There is no acknowledgement request and no browser-side fence: the caller
  * keeps the in-flight state, renders a deterministic refusal as a known
  * failure, and reconciles an unknown outcome by refreshing records before any
@@ -110,6 +114,8 @@ export async function saveNativePatient(
   const patient = message.patient;
   if (
     !isText(patient.workspace_patient_id) ||
+    (isEnrolledPatientReference(input.workspace_patient_id) &&
+      patient.workspace_patient_id !== input.workspace_patient_id) ||
     !isText(patient.display_name) ||
     !isText(patient.modified) ||
     !("status" in patient) ||

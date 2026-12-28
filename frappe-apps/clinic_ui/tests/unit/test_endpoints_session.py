@@ -38,7 +38,7 @@ class BootstrapSuccessTests(unittest.TestCase):
         enrolled = Settings(role_map=(), allowlist=(), epoch_secret=SECRET.encode())
         with patch(
             "clinic_ui.endpoints.production_read.authorize_if_selected",
-            return_value=(enrolled, fake.current_session, "MGR", ["MGR"]),
+            return_value=(enrolled, fake.current_session, "MGR", ["MGR"], fake.current_session.roles),
         ), patch(
             "clinic_ui.endpoints.session._production_purchase_order_draft_enabled",
             side_effect=lambda _gateway, role: role == "MGR",
@@ -58,7 +58,7 @@ class BootstrapSuccessTests(unittest.TestCase):
         for allowed_action in ("edit", "submit"):
             with self.subTest(allowed_action=allowed_action), patch(
                 "clinic_ui.endpoints.production_read.authorize_if_selected",
-                return_value=(enrolled, fake.current_session, "MGR", ["MGR"]),
+                return_value=(enrolled, fake.current_session, "MGR", ["MGR"], fake.current_session.roles),
             ), patch(
                 "clinic_ui.endpoints.purchase_order_actions.enrolled_actions_enabled",
                 side_effect=lambda _gateway, role, action: role == "MGR" and action == allowed_action,
@@ -83,7 +83,7 @@ class BootstrapSuccessTests(unittest.TestCase):
                 fake.native_stock_can_submit = lambda _doctype: False
             with self.subTest(role=role, allowed=allowed), patch(
                 "clinic_ui.endpoints.production_read.authorize_if_selected",
-                return_value=(enrolled, fake.current_session, role, ["PHA", "MGR"]),
+                return_value=(enrolled, fake.current_session, role, ["PHA", "MGR"], fake.current_session.roles),
             ):
                 capabilities = session_endpoint.bootstrap(fake, workspace=role)["capabilities"]
                 self.assertEqual(capabilities["write.stock.transfer"] == "enabled", allowed)

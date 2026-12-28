@@ -484,10 +484,13 @@ def bootstrap(gateway, workspace=None):
 
     common.require_authorized_session(gateway, view)
     production = production_read.authorize_if_selected(
-        gateway, SUPPORTED_ROLE_CODES, begun=True, bootstrap=True, workspace=workspace
+        gateway, SUPPORTED_ROLE_CODES, begun=True, bootstrap=True, workspace=workspace,
+        include_roles=True,
     )
     if production is not None:
-        settings, view, role, eligible = production
+        from clinic_ui.runtime import production_patient_edit
+
+        settings, view, role, eligible, fresh_roles = production
         csrf_token = gateway.csrf_token()
         if not dto.is_valid_text(csrf_token, dto.MAX_CSRF_TOKEN_LENGTH):
             gateway.deny()
@@ -562,6 +565,10 @@ def bootstrap(gateway, workspace=None):
                     ),
                     write_invoice_submit=write_invoice_submit,
                     write_payment_receive=write_payment_receive,
+                    write_patient_update=(
+                        role in production_patient_edit.ROLE_CODES
+                        and production_patient_edit.writable_fields(gateway, view.user, fresh_roles) is not None
+                    ),
                     write_patient_register=write_patient_register,
                     write_stock_transfer=write_stock_transfer,
                     write_purchase_order_draft=(

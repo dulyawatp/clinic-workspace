@@ -9,6 +9,7 @@ from collections.abc import Mapping
 import re
 
 from clinic_ui.core import owner_clinic_role_assignment as assignment
+from clinic_ui.core.patient_registration_roles import ORDINARY_RECEPTION_EDITOR_ROLE
 from clinic_ui.runtime.staff_access import REC_HEALTHCARE_ADMINISTRATOR
 
 
@@ -52,9 +53,12 @@ def assignment_target_matches(actor, target, roles, site_catalog):
     """Check direct roles only; gateway separately checks live workspace mappings."""
     if not any(isinstance(role, str) and role.casefold() == REC_HEALTHCARE_ADMINISTRATOR.casefold()
                for role in roles):
+        if any(isinstance(role, str) and role.casefold() == ORDINARY_RECEPTION_EDITOR_ROLE.casefold()
+               for role in roles):
+            return False
         return assignment.target_eligible(actor, target, roles) and (
             not isinstance(site_catalog, Mapping)
-            or set(site_catalog) not in assignment.PHARMACY_RELEASE_KEY_SETS
+            or set(site_catalog) - {assignment.RECEPTION_EDITOR_KEY} not in assignment.PHARMACY_RELEASE_KEY_SETS
             or (
                 assignment.release_catalog_matches(site_catalog)
                 and bool(assignment.assignment_allowed_keys(roles, site_catalog))

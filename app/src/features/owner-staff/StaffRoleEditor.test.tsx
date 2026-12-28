@@ -172,6 +172,38 @@ it("reviews only additive changes for an ordinary ADM target and shows native-co
 const reader = { key: "REC_PATIENT_READER", role: "Clinic Reception Patient Reader" };
 const creator = { key: "REC_PATIENT_CREATOR", role: "Clinic Reception Patient Creator" };
 
+it("offers Editor separately and confirms it without granting Reader or Creator", async () => {
+  const [staffMember] = staff;
+  if (!staffMember) throw new Error("Missing staff fixture");
+  const target = { ...staffMember, roles: ["REC"] };
+  const editor = { key: "REC_PATIENT_EDITOR", role: "Clinic Reception Patient Editor" };
+  const roles = ["Healthcare Administrator"];
+  options([reader, creator, editor].map((entry) => ({ ...entry, label: entry.role })), undefined, roles);
+  const writes: unknown[] = [];
+  server.use(http.post(`${api}.confirm_role_assignment`, async ({ request }) => {
+    writes.push(await request.json());
+    return HttpResponse.json({ message: {
+      userId: target.userId, afterRoles: [...roles, editor.role], added: [editor.role], removed: [], profilePreserved: true,
+    } });
+  }));
+  mount("enabled", [target]);
+  await find("owner-staff-list");
+  openTarget();
+  const box = await screen.findByRole("checkbox", { name: editor.role });
+  expect(box).not.toBeChecked();
+  expect(screen.getByRole("checkbox", { name: reader.role })).not.toBeChecked();
+  expect(screen.getByRole("checkbox", { name: creator.role })).not.toBeChecked();
+  fireEvent.click(box);
+  fireEvent.click(get("owner-staff-role-review"));
+  expect(within(get("owner-staff-role-delta")).getByRole("listitem")).toHaveTextContent(editor.role);
+  expect(writes).toEqual([]);
+  fireEvent.click(get("owner-staff-role-save"));
+  expect(await find("owner-staff-role-result")).toBeVisible();
+  expect(writes).toEqual([{
+    userId: target.userId, version: "v1", reviewId: "opaque-1", additions: [editor.key],
+  }]);
+});
+
 it.each([
   { name: "Reader only", selected: [reader] },
   { name: "Creator only", selected: [creator] },

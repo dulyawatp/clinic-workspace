@@ -157,6 +157,12 @@
       "permlevel": 0,
       "permissions": {"Patient": {"create": true}}
     },
+    "REC_PATIENT_EDITOR": {
+      "role": "Clinic Reception Patient Editor",
+      "desk_access": 0,
+      "permlevel": 0,
+      "permissions": {"Patient": {"write": true}}
+    },
     "PHA_ITEM_CREATOR": {
       "role": "Clinic Pharmacy Item Creator",
       "desk_access": 0,

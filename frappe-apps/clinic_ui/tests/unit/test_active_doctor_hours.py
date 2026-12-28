@@ -1050,14 +1050,14 @@ def test_bootstrap_staff_action_is_separate_from_onboarding_probe():
     enrolled = Settings(role_map=(), allowlist=(), epoch_secret=SECRET.encode())
     with patch(
         "clinic_ui.endpoints.production_read.authorize_if_selected",
-        return_value=(enrolled, fake.current_session, "ADM", ["ADM"]),
+        return_value=(enrolled, fake.current_session, "ADM", ["ADM"], fake.current_session.roles),
     ), patch("clinic_ui.endpoints.stock_write.enrolled_transfer_enabled", return_value=False), \
          patch("clinic_ui.endpoints.active_doctor_hours.schedule_available", return_value=True):
         payload = session.bootstrap(fake, workspace="ADM")
     assert "activeSchedule" in payload["staffActions"]
     with patch(
         "clinic_ui.endpoints.production_read.authorize_if_selected",
-        return_value=(enrolled, fake.current_session, "ADM", ["ADM"]),
+        return_value=(enrolled, fake.current_session, "ADM", ["ADM"], fake.current_session.roles),
     ), patch("clinic_ui.endpoints.stock_write.enrolled_transfer_enabled", return_value=False), \
          patch("clinic_ui.endpoints.active_doctor_hours.schedule_available", return_value=False):
         payload = session.bootstrap(fake, workspace="ADM")

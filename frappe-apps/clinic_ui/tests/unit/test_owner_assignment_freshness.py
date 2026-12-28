@@ -1,4 +1,5 @@
 import importlib.util
+import json
 from pathlib import Path
 import unittest
 from unittest.mock import patch
@@ -104,6 +105,41 @@ class OwnerAssignmentFreshnessModuleTests(unittest.TestCase):
     def test_locked_catalog_accepts_132_custom_permissions(self):
         self._assert_locked_release(include_creator=True, custom_count=132)
 
+    def test_locked_full_editor_catalog_and_prior_pin(self):
+        path = Path(__file__).parents[4] / "deploy/clinic-site-template/manifest.json"
+        full = json.loads(path.read_text())["owner_assignment_catalog"]
+        editor_key = "REC_PATIENT_EDITOR"
+        editor = full[editor_key]["role"]
+        prior = {key: value for key, value in full.items() if key != editor_key}
+        self.assertEqual((len(prior), len(full)), (28, 29))
+        rec = "Healthcare Administrator"
+        for catalog, roles, drift, expected, catalog_matches in (
+            (full, (rec,), None, True, True),
+            (full, (rec, editor), None, True, True),
+            (prior, (rec, editor), None, False, True),
+            (prior, (rec,), None, True, True),
+            (full, (editor,), None, False, True),
+            (full, ("Stock Manager", editor), None, False, True),
+            (full, (rec,), "editor_read", False, False),
+        ):
+            with self.subTest(size=len(catalog), roles=roles, drift=drift):
+                facts = self._assert_locked_release(
+                    include_creator=True, catalog=catalog, target_roles=roles, drift=drift, expected=expected,
+                )
+                self.assertIs(facts["catalog_matches"], catalog_matches)
+                if catalog_matches:
+                    self.assertEqual(facts["catalog"], {key: (row["role"],) for key, row in catalog.items()})
+                if expected:
+                    self.assertEqual(editor_key in assignment.assignment_allowed_keys(roles, facts["catalog"]),
+                                     catalog is full)
+        for roles in (("Stock Manager",), ("Clinic Cashier",), ("Physician",)):
+            with self.subTest(roles=roles):
+                before = self._assert_locked_release(include_creator=True, catalog=prior, target_roles=roles)
+                after = self._assert_locked_release(include_creator=True, catalog=full, target_roles=roles)
+                prior_choices = assignment.assignment_allowed_keys(roles, before["catalog"])
+                self.assertTrue(prior_choices)
+                self.assertEqual(assignment.assignment_allowed_keys(roles, after["catalog"]), prior_choices)
+
     def test_pharmacy_target_match_rejects_mixed_direct_roles(self):
         catalog = assignment.release_catalog_definition(include_creator=True)
         reviewed = assignment.site_catalog_definition()
@@ -116,9 +152,10 @@ class OwnerAssignmentFreshnessModuleTests(unittest.TestCase):
                                 include_batch_reader=False, include_payment_method_selector=False,
                                 include_account_reader=False,
                                 target_roles=("Reception",),
-                                drift=None, expected=True, custom_count=1):
+                                drift=None, expected=True, custom_count=1, catalog=None):
         actor, target = "custom@example.test", "peer@example.test"
-        catalog = assignment.release_catalog_definition(include_creator=include_creator)
+        if catalog is None:
+            catalog = assignment.release_catalog_definition(include_creator=include_creator)
         if include_pharmacy:
             reviewed = assignment.site_catalog_definition()
             catalog.update({key: reviewed[key] for key in ("PHA_BATCH_CREATOR", "PHA_PURCHASING")})
@@ -174,8 +211,14 @@ class OwnerAssignmentFreshnessModuleTests(unittest.TestCase):
 
         standard = [{"parent": "User", "role": "Custom Staff Editor"}]
         standard.extend(
-            {"parent": parent, "role": definition["role"], **rights}
+            {"parent": parent, "role": definition["role"], "permlevel": definition["permlevel"],
+             "if_owner": int(definition.get("if_owner", False)), **rights}
             for definition in catalog.values() for parent, rights in definition["permissions"].items()
+        )
+        standard.extend(
+            {"parent": row["doctype"], "role": definition["role"],
+             **{key: value for key, value in row.items() if key != "doctype"}}
+            for definition in catalog.values() for row in definition.get("additional_permissions", ())
         )
         if drift == "right":
             next(row for row in standard if row["role"] == creator)["read"] = 1
@@ -183,6 +226,15 @@ class OwnerAssignmentFreshnessModuleTests(unittest.TestCase):
             standard.append({"parent": "User", "role": creator, "impersonate": 1})
         custom = [{"parent": "Workspace", "role": "Reception", "name": f"custom-{idx:04d}"}
                   for idx in range(custom_count)]
+        editor = assignment.REVIEWED_CATALOG["REC_PATIENT_EDITOR"]["role"]
+        if "ACCOUNTING_SETUP" in catalog:
+            custom.extend(row for row in standard if row["parent"] == "Patient")
+            standard = [row for row in standard if row["parent"] != "Patient"]
+            if "REC_PATIENT_EDITOR" not in catalog:
+                custom.append({"parent": "Patient", "role": editor, "permlevel": 0,
+                               "if_owner": 0, "write": 1})
+            if drift == "editor_read":
+                next(row for row in custom if row["role"] == editor)["read"] = 1
         with (
             patch.object(freshness, "_require_repeatable_read_transaction"),
             patch.object(freshness, "_require_index"),
@@ -199,3 +251,4 @@ class OwnerAssignmentFreshnessModuleTests(unittest.TestCase):
         self.assertEqual(facts["role_rows"]["Custom Staff Editor"]["owner"], "Administrator")
         self.assertEqual(facts["permission_rows"], (standard, custom))
         self.assertIs(facts["native_policy_attested"], False)
+        return facts

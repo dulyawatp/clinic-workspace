@@ -109,6 +109,7 @@ class OwnerClinicRoleAssignmentTest(unittest.TestCase):
         self.assertEqual(manifest["owner_assignment_catalog"], assignment.site_catalog_definition())
         self.assertEqual(manifest["owner_assignment_catalog"], assignment.release_catalog_definition(
             **self._PICK_LIST_FLAGS, include_own_payment_printer=True, include_accounting_setup=True,
+            include_editor=True,
         ))
         dispensing_release = {
             key: manifest["owner_assignment_catalog"][key]
@@ -122,7 +123,12 @@ class OwnerClinicRoleAssignmentTest(unittest.TestCase):
         self.assertEqual(len(old), 27)
         self.assertNotIn("ACCOUNTING_SETUP", old)
         self.assertTrue(assignment.release_catalog_matches(old))
-        new = assignment.site_catalog_definition()
+        new = assignment.release_catalog_definition(
+            **self._PICK_LIST_FLAGS, include_own_payment_printer=True, include_accounting_setup=True,
+        )
+        self.assertEqual(len(new), 28)
+        self.assertEqual({k: v for k, v in assignment.site_catalog_definition().items()
+                          if k != "REC_PATIENT_EDITOR"}, new)
         self.assertTrue(assignment.release_catalog_matches(new))
         self.assertEqual({k: v for k, v in new.items() if k != "ACCOUNTING_SETUP"}, old)
         self.assertFalse(assignment.release_catalog_matches({"ACCOUNTING_SETUP": new["ACCOUNTING_SETUP"]}))
@@ -404,6 +410,42 @@ class OwnerClinicRoleAssignmentTest(unittest.TestCase):
             dict(legacy, REC_PATIENT_CREATOR=self.creator),
         )
 
+    def test_reception_editor_is_an_exact_separate_catalog_opt_in(self):
+        key = "REC_PATIENT_EDITOR"
+        role = "Clinic Reception Patient Editor"
+        flags = dict(self._PICK_LIST_FLAGS, include_own_payment_printer=True, include_accounting_setup=True)
+        base = assignment.release_catalog_definition(**flags)
+        editor = assignment.release_catalog_definition(**flags, include_editor=True)
+        self.assertEqual(editor, dict(base, REC_PATIENT_EDITOR={
+            "role": role, "desk_access": 0, "permlevel": 0,
+            "permissions": {"Patient": {"write": True}},
+        }))
+        self.assertTrue(assignment.release_catalog_matches(editor))
+        self.assertFalse(assignment.release_catalog_matches(dict(editor, REC_PATIENT_EDITOR={
+            **editor[key], "permissions": {"Patient": {"read": True, "write": True}},
+        })))
+        self.assertTrue(policy.is_supplemental_only_role(role))
+        view = policy.SessionView("session", "rec@example.test", "Reception", True, (role,))
+        self.assertIsNone(policy.resolve_role(view, {"REC": (role,)}))
+        allowed = assignment.assignment_allowed_keys
+        reception = "Healthcare Administrator"
+        self.assertEqual(allowed((reception,), editor), allowed((reception,), base) | {key})
+        self.assertEqual(allowed((reception, role, self.creator["role"]), editor),
+                         allowed((reception,), editor))
+        self.assertFalse(allowed((reception, role), base))
+        for roles in ((role,), ("Physician", role), (reception, role.lower()),
+                      ("Stock Manager", role), (reception, role, "System Manager")):
+            with self.subTest(roles=roles):
+                self.assertFalse(allowed(roles, editor))
+        pharmacy = assignment.release_catalog_definition(include_creator=True, include_pharmacy=True)
+        expanded = dict(pharmacy, REC_PATIENT_EDITOR=editor[key])
+        self.assertFalse(assignment.release_catalog_matches(expanded))
+        self.assertNotIn(key, allowed((reception,), expanded))
+        with self.assertRaises(ValueError):
+            assignment.release_catalog_definition(include_creator=True, include_editor=True)
+        for roles in (("Stock Manager",), ("Clinic Cashier",), ("Physician",)):
+            self.assertEqual(allowed(roles, editor), allowed(roles, base))
+
     def test_exact_catalog_match_accepts_legacy_and_reception_releases(self):
         legacy = assignment.release_catalog_definition()
         reception = dict(legacy, REC_PATIENT_CREATOR=self.creator)
@@ -440,7 +482,7 @@ class OwnerClinicRoleAssignmentTest(unittest.TestCase):
         reader_supplements = supplements | {"PHA_BATCH_READER"}
         self.assertEqual(assignment.PHARMACY_READER_SUPPLEMENT_KEYS, reader_supplements)
         self.assertEqual(assignment.PHARMACY_READER_RELEASE_KEYS, reception | reader_supplements)
-        self.assertEqual(assignment.RELEASE_KEY_SETS, (
+        old_releases = (
             legacy, reception, reception | supplements, reception | reader_supplements,
             reception | reader_supplements | {"PHA_PAYMENT_METHOD_SELECTOR"},
             reception | reader_supplements | {"PHA_PAYMENT_METHOD_SELECTOR", "PHA_ACCOUNT_READER"},
@@ -462,6 +504,9 @@ class OwnerClinicRoleAssignmentTest(unittest.TestCase):
             assignment.OWN_MEDICATION_SUBMITTER_RELEASE_KEYS | {"PHA_PICK_LIST_LINK"},
             assignment.PICK_LIST_LINK_RELEASE_KEYS | {"CAS_OWN_PAYMENT_PRINTER"},
             assignment.OWN_PAYMENT_PRINTER_RELEASE_KEYS | {"ACCOUNTING_SETUP"},
+        )
+        self.assertEqual(assignment.RELEASE_KEY_SETS, old_releases + (
+            old_releases[-1] | {"REC_PATIENT_EDITOR"},
         ))
         with self.assertRaises(ValueError):
             assignment.release_catalog_definition(include_pharmacy=True)

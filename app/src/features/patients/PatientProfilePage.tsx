@@ -1,7 +1,7 @@
 import access from "@clinic/contracts/fixtures/access.json" with {
   type: "json",
 };
-import { type KeyboardEvent, type ReactNode, useRef, useState } from "react";
+import { type KeyboardEvent, type ReactNode, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Link, useParams, useSearchParams } from "react-router-dom";
 import { RequireSession } from "../../app/guards";
@@ -28,6 +28,7 @@ import { coreData } from "../../fixtures/data";
 import { formatDate, formatDateTime, formatMoney } from "../../i18n/format";
 import { useLocale } from "../../i18n/LocaleProvider";
 import { nativeTransportEnabled } from "../../transport/native/flag";
+import { isEnrolledPatientReference } from "../../transport/native/patient-write";
 import type { ReadParams } from "../../transport/read/client";
 import { useReadQuery } from "../../transport/read/query";
 import { PageHeader } from "../../ui/PageHeader";
@@ -544,18 +545,27 @@ function NativePatientProfileContent({
   const { caps } = useCapabilities();
   const capability = getCapability(caps, "read.patient");
   const query = useLivePatient(workspacePatientId);
+  const canEdit = getCapability(caps, "write.patient.update") === "enabled";
+  const enrolled = isEnrolledPatientReference(workspacePatientId);
+  const enrolledEdit = enrolled && canEdit;
   const unavailable = t("common.unavailable");
+  const [authorizedThisMount, setAuthorizedThisMount] = useState(false);
+  const currentReadSucceeded = query.isSuccess && query.isFetchedAfterMount;
+  const readDenied = !session?.user.roles.some(
+    (role) => role === "DOC" || role === "REC" || role === "NUR",
+  ) || capability === "denied" || capability === "blocked_unverified";
+  const readBlocked = readDenied || capability === "error_upstream" ||
+    (query.isError && !query.error.retryable);
+
+  useEffect(() => {
+    if (!enrolledEdit || readBlocked) setAuthorizedThisMount(false);
+    else if (currentReadSucceeded) setAuthorizedThisMount(true);
+  }, [currentReadSucceeded, enrolledEdit, readBlocked]);
 
   // Presentation only: the native method re-authorizes every request. A role
   // outside the patient surfaces renders the denial instead of an endless
   // loading state, and no request is made.
-  if (
-    !session?.user.roles.some(
-      (role) => role === "DOC" || role === "REC" || role === "NUR",
-    ) ||
-    capability === "denied" ||
-    capability === "blocked_unverified"
-  )
+  if (readDenied)
     return (
       <div className="shell-page-body">
         <StatePanel
@@ -572,7 +582,10 @@ function NativePatientProfileContent({
       </div>
     );
 
-  if (query.isError) {
+  // A failed fetch also counts as fetched after mount. Never retain cached
+  // demographics or an editor until a read succeeds on this keyed mount.
+  const keepEdit = enrolledEdit && authorizedThisMount && query.data?.editable === true;
+  if (query.isError && !(keepEdit && query.error.retryable)) {
     if (query.error.code === "FORBIDDEN")
       return (
         <div className="shell-page-body">
@@ -613,7 +626,7 @@ function NativePatientProfileContent({
       </div>
     );
   }
-  if (query.isPending || query.isFetching || !query.isFetchedAfterMount)
+  if (query.data === undefined || !query.isFetchedAfterMount || (query.isFetching && !keepEdit))
     return (
       <div className="shell-page-body">
         <StatePanel kind="loading" title={t("common.loading")} />
@@ -637,12 +650,14 @@ function NativePatientProfileContent({
         <header className="patients-profile-header">
           <div className="patients-profile-identity">
             <h2 className="patients-profile-name">{detail.display_name}</h2>
-            <p className="patients-profile-id">
-              <span>{t("patients.workspaceReference")}</span>{" "}
-              <span className="patients-id" data-testid="patient-id">
-                {detail.workspace_patient_id}
-              </span>
-            </p>
+            {!enrolled && (
+              <p className="patients-profile-id">
+                <span>{t("patients.workspaceReference")}</span>{" "}
+                <span className="patients-id" data-testid="patient-id">
+                  {detail.workspace_patient_id}
+                </span>
+              </p>
+            )}
             <dl className="patients-profile-facts">
               <div>
                 <dt>{t("profile.dob")}</dt>
@@ -673,8 +688,20 @@ function NativePatientProfileContent({
           </Link>
         </header>
         <RedactionNotice roles={session?.user.roles ?? []} />
-        {getCapability(caps, "write.patient.update") === "enabled" && detail.editable === true && <PatientWriteForm patient={detail} />}
-        {getCapability(caps, "write.patient.update") === "enabled" && detail.editable === false && <p role="status">{t("patientWrite.notEditable")}</p>}
+        {canEdit && detail.editable === true && (
+          <PatientWriteForm
+            patient={detail}
+            {...(enrolledEdit ? { profileRead: {
+              pending: query.isFetching,
+              failed: query.isError,
+              async reload() {
+                const result = await query.refetch();
+                return result.isSuccess ? result.data : null;
+              },
+            } } : {})}
+          />
+        )}
+        {canEdit && detail.editable === false && <p role="status">{t("patientWrite.notEditable")}</p>}
       </div>
     </>
   );

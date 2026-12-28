@@ -1,12 +1,12 @@
-"""Local synthetic Patient create/edit orchestration (converted lane).
+"""Local synthetic Patient writes and enrolled Reception Patient updates.
 
-This is the converted development lane: it relies on Frappe/Marley document
+The development lane relies on Frappe/Marley document
 permissions, validation, controller lifecycle and native transactions instead
 of the historical operation fence, deployment marker, write budget and
 acknowledgement barrier. Unresolved entries in that historical ledger are never
 read, changed or used to block a converted write.
 
-Order is fixed and test-asserted:
+Development order is fixed and test-asserted:
 
 1. shared read gate (no-store, session, site configuration, clinic role),
 2. explicit same-session CSRF token check (ignores framework bypasses),
@@ -154,6 +154,19 @@ def create(gateway, body, csrf_token=None):
 
 
 def update(gateway, body, csrf_token=None):
+    from clinic_ui.endpoints import production_read
+    from clinic_ui.runtime import production_patient_edit
+
+    production = production_read.authorize_if_selected(
+        gateway, production_patient_edit.ROLE_CODES, strict_selection=True, include_roles=True
+    )
+    if production is not None:
+        _, view, _, fresh_roles = production
+        try:
+            return _update_enrolled(gateway, body, view.user, fresh_roles)
+        finally:
+            gateway.strip_message_channels()
+
     settings, view, _role = common.authorize_patient_write(
         gateway, PATIENT_WRITE_ROLE_CODES, csrf_token
     )
@@ -217,3 +230,76 @@ def update(gateway, body, csrf_token=None):
     return _success(
         gateway, "updated", payload["workspace_patient_id"], native_patient_id
     )
+
+
+def _update_enrolled(gateway, body, actor, fresh_roles):
+    from clinic_ui.runtime import production_patient_edit
+    from clinic_ui.runtime.production_read_gateway import exact_readable
+
+    frappe = gateway.frappe
+    request = frappe.local.request
+    if not gateway.csrf_token_valid(request.headers.get("X-Frappe-CSRF-Token")):
+        gateway.deny()
+    try:
+        valid_transport = (
+            request.method == "POST"
+            and not request.args
+            and not request.form
+            and request.is_json
+            and request.get_json(silent=False) == body
+        )
+    except Exception:
+        valid_transport = False
+    if not valid_transport or not isinstance(body, dict):
+        gateway.deny()
+    try:
+        payload = patient_write.validate_update(body, enrolled=True)
+    except patient_write.WriteInputError:
+        return _respond_error(gateway, HTTP_UNPROCESSABLE, VALIDATION_CODE)
+
+    ref = payload["workspace_patient_id"]
+    name, creation = production_patient_edit.resolve_readable(gateway, ref)
+    definitions = production_patient_edit.writable_fields(gateway, actor, fresh_roles, name)
+    if definitions is None or gateway.native_patient_view(name) is None:
+        gateway.deny()
+    fields = payload["fields"]
+    if (
+        any(definitions[field].reqd and value is None for field, value in fields.items())
+        or not exact_readable(gateway, "Gender", fields["sex"])
+    ):
+        return _respond_error(gateway, HTTP_UNPROCESSABLE, VALIDATION_CODE)
+
+    try:
+        doc = frappe.get_doc("Patient", name)
+    except Exception:
+        gateway.deny()
+    if doc.name != name or doc.creation != creation:
+        gateway.deny()
+    base_modified = payload["base_modified"]
+    if not patient_write.modified_matches(doc.modified, base_modified):
+        return _respond_error(gateway, HTTP_CONFLICT, STALE_CODE)
+    try:
+        gateway.save_enrolled_patient_edit(doc, fields, creation)
+    except patient_write.StaleVersion:
+        _rollback_or_raise(gateway)
+        return _respond_error(gateway, HTTP_CONFLICT, STALE_CODE)
+    except Exception:
+        _rollback_or_raise(gateway)
+        return _respond_error(gateway, HTTP_CONFLICT, UNCERTAIN_CODE)
+    try:
+        # Hooks can advance modified independently. Return the persisted
+        # revision, not the in-memory document timestamp.
+        production_patient_edit.resolve_readable(gateway, ref)
+        detail = gateway.native_patient_view(name)
+        if (
+            detail is None
+            or any(detail[field] != value for field, value in fields.items())
+            or patient_write.modified_matches(base_modified, detail["modified"])
+        ):
+            raise ValueError("Updated Patient could not be verified")
+        result = dto.patient_write_result("updated", ref, detail)
+        gateway.commit()
+    except Exception:
+        _rollback_or_raise(gateway)
+        return _respond_error(gateway, HTTP_CONFLICT, UNCERTAIN_CODE)
+    return gateway.respond_write(HTTP_OK, result)

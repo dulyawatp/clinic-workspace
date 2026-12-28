@@ -26,6 +26,28 @@ Verify staff workflows and company restrictions with the site's own users.
 This metadata check neither provisions employees nor qualifies the whole
 release. Retain approval and readback evidence outside the repository.
 
+### Optional Reception Patient Editor (29-key release)
+
+Use the same role provisioner on new and upgraded sites. Confirm the plan
+adds `Clinic Reception Patient Editor` with Desk off and one unconditional
+level-0 Patient Write grant. Verify no other changes to Patient permissions
+or staff assignments. Reader and Creator remain separate. Write is a native
+Patient permission, not restricted to the four fields in Clinic UI.
+
+The previous 28-key assignment catalog remains valid and does not offer
+Editor. To opt in, an authorized operator must separately add the exact
+`REC_PATIENT_EDITOR` definition from `manifest.json` to the site's current
+reviewed 28-key `clinic_ui_owner_role_assignment_catalog` **and** matching private
+release marker, keeping the existing entries unchanged. Update
+`clinic_ui_owner_assignment_marker_sha256` to match the approved marker.
+Smaller pins still work without Editor. New sites must first qualify the
+complete catalog; provisioning alone does not enable Owner assignment. Review and
+resolve outstanding assignment reviews before changing the pin. Do not put
+Editor in a workspace mapping or Role Profile. After readback, explicitly
+select Editor for each intended, eligible existing Reception account in
+Clinic UI and verify its effective rights. Do not assign a broader base role
+to make a target eligible.
+
 ### Cashier customer read
 
 The base `Clinic Cashier` role grants all current and future holders native

@@ -131,7 +131,7 @@ class EnrolledBootstrapFlagTests(unittest.TestCase):
         gateway, view = enrolled_gateway()
         gateway.csrf_token.return_value = "csrf-token-value-0123456789"
         settings = SimpleNamespace(epoch_secret=b"x" * 32)
-        production = (settings, view, ENROLLED_ROLE, [ENROLLED_ROLE])
+        production = (settings, view, ENROLLED_ROLE, [ENROLLED_ROLE], ("Cashier",))
         with mock.patch("clinic_ui.endpoints.session.common.begin"), \
              mock.patch("clinic_ui.endpoints.session.common.live_view", return_value=view), \
              mock.patch("clinic_ui.endpoints.session.common.require_authorized_session"), \

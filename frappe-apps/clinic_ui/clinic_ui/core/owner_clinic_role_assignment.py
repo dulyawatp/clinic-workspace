@@ -5,6 +5,7 @@ import json
 
 from clinic_ui.core.patient_registration_roles import (
     ORDINARY_RECEPTION_CREATOR_ROLE,
+    ORDINARY_RECEPTION_EDITOR_ROLE,
     ORDINARY_RECEPTION_READER_ROLE,
 )
 from clinic_ui.core.policy import (
@@ -25,6 +26,7 @@ DISPENSING_LINK_KEY = "PHA_DISPENSING_LINK"
 OWN_MEDICATION_SUBMITTER_KEY = "DOC_OWN_MEDICATION_SUBMITTER"
 PICK_LIST_LINK_KEY = "PHA_PICK_LIST_LINK"
 OWN_PAYMENT_PRINTER_KEY = "CAS_OWN_PAYMENT_PRINTER"
+RECEPTION_EDITOR_KEY = "REC_PATIENT_EDITOR"
 
 # Native grants and exact effective rights reviewed in the site template.
 # Standard workspace roles lack an approved exact effect boundary here and
@@ -136,6 +138,12 @@ REVIEWED_CATALOG = {
         "desk_access": 0,
         "permlevel": 0,
         "permissions": {"Patient": {"create"}},
+    },
+    RECEPTION_EDITOR_KEY: {
+        "role": ORDINARY_RECEPTION_EDITOR_ROLE,
+        "desk_access": 0,
+        "permlevel": 0,
+        "permissions": {"Patient": {"write"}},
     },
     "PHA_ITEM_CREATOR": {
         "role": PHARMACY_ITEM_CREATOR_ROLE,
@@ -287,6 +295,7 @@ PICK_LIST_LINK_RELEASE_KEYS = OWN_MEDICATION_SUBMITTER_RELEASE_KEYS | {PICK_LIST
 CASHIER_OWN_PAYMENT_PRINTER_SUPPLEMENT_KEYS = CASHIER_POSTING_SUPPLEMENT_KEYS | {OWN_PAYMENT_PRINTER_KEY}
 OWN_PAYMENT_PRINTER_RELEASE_KEYS = PICK_LIST_LINK_RELEASE_KEYS | {OWN_PAYMENT_PRINTER_KEY}
 ACCOUNTING_SETUP_RELEASE_KEYS = OWN_PAYMENT_PRINTER_RELEASE_KEYS | {"ACCOUNTING_SETUP"}
+RECEPTION_EDITOR_RELEASE_KEYS = ACCOUNTING_SETUP_RELEASE_KEYS | {RECEPTION_EDITOR_KEY}
 CASHIER_SUPPLEMENT_KEY_SETS = (
     CASHIER_SELECTOR_SUPPLEMENT_KEYS, CASHIER_ITEM_READER_SUPPLEMENT_KEYS, CASHIER_ACCOUNT_SELECTOR_SUPPLEMENT_KEYS,
     CASHIER_POSTING_SUPPLEMENT_KEYS, CASHIER_OWN_PAYMENT_PRINTER_SUPPLEMENT_KEYS,
@@ -305,6 +314,7 @@ PHARMACY_SUPPLEMENT_KEY_SETS = (
 )
 RELEASE_KEY_SETS = (
     OWNER_ASSIGNMENT_VERIFIED_KEYS, _RECEPTION_RELEASE_KEYS, *PHARMACY_RELEASE_KEY_SETS,
+    RECEPTION_EDITOR_RELEASE_KEYS,
 )
 _CLINIC_CASHIER = "Clinic Cashier"
 _CASHIER_SUPPLEMENT_NAMES = frozenset(
@@ -446,9 +456,11 @@ def release_catalog_definition(
     include_customer_selector=False, include_item_reader=False, include_account_selector=False,
     include_cashier_posting=False, include_medication_catalog=False, include_dispensing_link=False,
     include_own_medication_submitter=False, include_pick_list_link=False, include_own_payment_printer=False,
-    include_accounting_setup=False,
+    include_accounting_setup=False, include_editor=False,
 ):
     """Exact JSON definitions for the keys verified for Owner assignment."""
+    if type(include_editor) is not bool or (include_editor and include_accounting_setup is not True):
+        raise ValueError("Reception Editor requires the full Accounting Setup catalog release")
     if type(include_accounting_setup) is not bool or (include_accounting_setup and not include_own_payment_printer):
         raise ValueError("Accounting Setup requires the Own Payment Printer catalog release")
     if type(include_own_payment_printer) is not bool:
@@ -520,6 +532,8 @@ def release_catalog_definition(
         keys = _RECEPTION_RELEASE_KEYS
     else:
         keys = OWNER_ASSIGNMENT_VERIFIED_KEYS
+    if include_editor:
+        keys = RECEPTION_EDITOR_RELEASE_KEYS
     return {
         key: definition for key, definition in site_catalog_definition().items()
         if key in keys
@@ -537,7 +551,7 @@ def release_catalog_matches(catalog):
         return json.dumps(dict(catalog), sort_keys=True) == json.dumps(
             release_catalog_definition(
                 include_creator=keys != OWNER_ASSIGNMENT_VERIFIED_KEYS,
-                include_pharmacy=keys in PHARMACY_RELEASE_KEY_SETS,
+                include_pharmacy=keys - {RECEPTION_EDITOR_KEY} in PHARMACY_RELEASE_KEY_SETS,
                 include_batch_reader="PHA_BATCH_READER" in keys,
                 include_payment_method_selector="PHA_PAYMENT_METHOD_SELECTOR" in keys,
                 include_account_reader="PHA_ACCOUNT_READER" in keys,
@@ -551,6 +565,7 @@ def release_catalog_matches(catalog):
                 include_pick_list_link=PICK_LIST_LINK_KEY in keys,
                 include_own_payment_printer=OWN_PAYMENT_PRINTER_KEY in keys,
                 include_accounting_setup="ACCOUNTING_SETUP" in keys,
+                include_editor=RECEPTION_EDITOR_KEY in keys,
             ),
             sort_keys=True,
         )
@@ -687,12 +702,15 @@ def assignment_allowed_keys(roles, catalog):
     if not isinstance(catalog, Mapping) or not _valid_target_roles(roles):
         return frozenset()
     keys = set(catalog)
+    if RECEPTION_EDITOR_KEY in keys and keys != RECEPTION_EDITOR_RELEASE_KEYS:
+        return frozenset()
+    base_keys = keys - {RECEPTION_EDITOR_KEY}
     # Each direct workspace contributes its own optional choices. None of
     # these choices is a workspace grant or an automatic role assignment.
     groups = {}
     if keys in RELEASE_KEY_SETS[1:]:
-        groups[_HEALTHCARE_ADMINISTRATOR] = _RECEPTION_SUPPLEMENT_KEYS
-    if keys in PHARMACY_RELEASE_KEY_SETS:
+        groups[_HEALTHCARE_ADMINISTRATOR] = _RECEPTION_SUPPLEMENT_KEYS | (keys & {RECEPTION_EDITOR_KEY})
+    if base_keys in PHARMACY_RELEASE_KEY_SETS:
         groups[_STOCK_MANAGER] = PHARMACY_PICK_LIST_LINK_SUPPLEMENT_KEYS
         if keys & CASHIER_POSTING_SUPPLEMENT_KEYS:
             groups[_CLINIC_CASHIER] = CASHIER_OWN_PAYMENT_PRINTER_SUPPLEMENT_KEYS
@@ -707,7 +725,9 @@ def assignment_allowed_keys(roles, catalog):
         if len(names) != len(roles) or not names - bases <= {REVIEWED_CATALOG[k]["role"] for k in allowed}:
             return frozenset()
         return allowed
-    reserved = _CASHIER_SUPPLEMENT_NAMES | {_HEALTHCARE_ADMINISTRATOR.casefold()}
+    reserved = _CASHIER_SUPPLEMENT_NAMES | {
+        _HEALTHCARE_ADMINISTRATOR.casefold(), ORDINARY_RECEPTION_EDITOR_ROLE.casefold(),
+    }
     if _CLINIC_CASHIER in groups:
         reserved |= _CASHIER_TARGET_NAMES
     if _STOCK_MANAGER in groups:

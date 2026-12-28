@@ -94,16 +94,33 @@ def _reception_account(frappe, target):
 
 
 def _patient_permissions(frappe, target):
+    from clinic_ui.core import owner_clinic_role_assignment as assignment
+    from clinic_ui.core.patient_registration_roles import ORDINARY_RECEPTION_EDITOR_ROLE
+
     roles = set(frappe.get_roles(target))
-    forbidden = ("write", "delete", "export")
+    editor = ORDINARY_RECEPTION_EDITOR_ROLE
     grants = [
         row for row in frappe.get_meta("Patient", cached=False).permissions
         if row.get("role") in roles
     ]
+    if editor in roles:
+        editor_rows = [row for row in grants if row.get("role") == editor]
+        if len(editor_rows) != 1 or editor_rows[0].get("parent") != "Patient":
+            return False
+        row = editor_rows[0]
+        fields = row if isinstance(row, dict) else row.as_dict(no_private_properties=True)
+        normalized = assignment.normalize_native_permission_row(
+            editor, fields, tuple(assignment.KNOWN_PERMISSION_FLAGS),
+        )
+        if not assignment.reviewed_native_permissions_match(
+            assignment.RECEPTION_EDITOR_KEY, [normalized],
+        ):
+            return False
     # A positive cached permission alone does not establish the current grant.
     base = [row for row in grants if row.get("permlevel") == 0]
     if (
-        any(row.get(right) for row in grants for right in forbidden)
+        any(row.get("delete") or row.get("export") or (row.get("write") and row.get("role") != editor)
+            for row in grants)
         or not any(row.get("read") == 1 and row.get("if_owner") == 0 for row in base)
         or not any(row.get("create") == 1 for row in base)
     ):
@@ -122,7 +139,7 @@ def _patient_permissions(frappe, target):
         return False
     return all(
         bool(frappe.has_permission("Patient", right, user=target, ignore_share_permissions=True)) == expected
-        for right, expected in _RIGHTS.items()
+        for right, expected in dict(_RIGHTS, write=editor in roles).items()
     )
 
 

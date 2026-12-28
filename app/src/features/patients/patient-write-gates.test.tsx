@@ -1,7 +1,8 @@
-import { screen, waitFor } from "@testing-library/react";
+import { useQueryClient } from "@tanstack/react-query";
+import { fireEvent, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { HttpResponse, http } from "msw";
-import { Route, Routes } from "react-router-dom";
+import { Link, Route, Routes } from "react-router-dom";
 import { afterEach, expect, it, vi } from "vitest";
 import { server } from "../../test/msw/server";
 import { renderWithFixtures } from "../../test/render";
@@ -22,6 +23,190 @@ function nativeGenders() {
     HttpResponse.json({ message: { items: ["Female", "Other"] } }),
   );
 }
+
+function EnrolledProfileTest() {
+  const client = useQueryClient();
+  return <>
+    <button type="button" onClick={() => void client.invalidateQueries({ queryKey: ["live-patient"] })}>Refresh profile</button>
+    <Link to="/clinic/patients/cpr1_second">Another patient</Link>
+    <Link to="/clinic/patients/cpr1_first">Original patient</Link>
+    <Routes><Route path="/clinic/patients/:id" element={<PatientProfilePage />} /></Routes>
+  </>;
+}
+
+function enrolledProfile(outcome?: "stale" | "unknown", dob: string | null = null) {
+  vi.stubEnv("VITE_CLINIC_NATIVE", "1");
+  let modified = "v1";
+  let firstName = "Original";
+  let readError: boolean | "malformed" = false;
+  const writes: unknown[] = [];
+  renderWithFixtures(<EnrolledProfileTest />, { path: "/clinic/patients/cpr1_first" });
+  server.use(
+    http.get("/api/method/clinic_ui.api.session.bootstrap", () => HttpResponse.json({ message: {
+      mode: "live", sessionEpoch: "epoch", user: { id: "u", displayName: "Reception", roles: ["REC"] },
+      capabilities: { "read.patient": "enabled", "write.patient.update": "enabled" }, csrfToken: "csrf",
+    } })),
+    http.get("/api/method/clinic_ui.api.patients.view", ({ request }) => {
+      if (readError === "malformed") return HttpResponse.json({ message: {} });
+      if (readError) return new HttpResponse(null, { status: 503 });
+      const ref = new URL(request.url).searchParams.get("workspace_patient_id");
+      const name = ref === "cpr1_second" ? "Second" : firstName;
+      return HttpResponse.json({ message: {
+        workspace_patient_id: ref, display_name: name, first_name: name,
+        last_name: null, sex: "Other", dob, status: "Active", modified, editable: true,
+      } });
+    }),
+    nativeGenders(),
+    http.post("/api/method/clinic_ui.api.patients.update", async ({ request }) => {
+      const body = await request.json() as Record<string, unknown>;
+      writes.push(body);
+      if (writes.length === 1 && outcome === "stale")
+        return HttpResponse.json({ message: { code: "STALE_VERSION" } }, { status: 409 });
+      if (writes.length === 1 && outcome === "unknown") return HttpResponse.error();
+      return HttpResponse.json({ message: { status: "updated", patient: {
+        workspace_patient_id: body.workspace_patient_id, display_name: body.first_name, status: "Active", modified: "v3",
+      } } });
+    }),
+  );
+  return {
+    writes,
+    refresh: () => { modified = "v2"; firstName = "Current"; },
+    failRead: (fail: typeof readError) => { readError = fail; },
+  };
+}
+
+async function openEnrolled(user: ReturnType<typeof userEvent.setup>) {
+  await user.click(await screen.findByRole("button", { name: /^แก้ไข.*ผู้ป่วย/ }));
+  await waitFor(() => expect(screen.getByLabelText("เพศ")).toHaveValue("Other"));
+}
+
+it("keeps the enrolled reference in the history route without displaying a reference row", async () => {
+  enrolledProfile();
+  await screen.findByRole("heading", { name: "Original" });
+  expect(screen.queryByTestId("patient-id")).not.toBeInTheDocument();
+  expect(screen.queryByText("cpr1_first")).not.toBeInTheDocument();
+  expect(screen.queryByText("รหัสอ้างอิงพื้นที่ทำงาน")).not.toBeInTheDocument();
+  expect(screen.getByRole("link", { name: /ประวัติ/ })).toHaveAttribute(
+    "href", "/clinic/patients/cpr1_first?view=history",
+  );
+});
+
+it("uses enrolled copy and accepts missing optional last name and DOB", async () => {
+  const { writes } = enrolledProfile();
+  const user = userEvent.setup();
+  await openEnrolled(user);
+  expect(screen.queryByText("สำหรับข้อมูลผู้ป่วยจำลองเท่านั้น")).toBeNull();
+  expect(screen.getByLabelText(/นามสกุล/)).not.toBeRequired();
+  expect(screen.getByLabelText(/วันเกิด/)).not.toBeRequired();
+  await user.click(screen.getByRole("button", { name: "บันทึก" }));
+  expect(await screen.findByText("บันทึกข้อมูลผู้ป่วยแล้ว")).toBeVisible();
+  expect(writes).toEqual([expect.objectContaining({
+    workspace_patient_id: "cpr1_first", base_modified: "v1", first_name: "Original",
+    last_name: "", dob: "", sex: "Other",
+  })]);
+});
+
+it.each([true, "malformed"] as const)("does not display cached demographics when a revisit fails (%s)", async (failure) => {
+  const { failRead, refresh } = enrolledProfile(undefined, "2000-01-01");
+  const user = userEvent.setup();
+  await screen.findByRole("heading", { name: "Original" });
+  expect(screen.getByText("วันเกิด")).toBeVisible();
+  await user.click(screen.getByRole("link", { name: "Another patient" }));
+  await screen.findByRole("heading", { name: "Second" });
+
+  failRead(failure);
+  await user.click(screen.getByRole("link", { name: "Original patient" }));
+  await waitFor(() => {
+    expect(
+      screen.queryByRole("button", { name: "ลองใหม่" }) ??
+      screen.getByText("โหลดข้อมูลผู้ป่วยล่าสุดไม่ได้ กรุณาลองอีกครั้ง"),
+    ).toBeVisible();
+  });
+  expect(screen.queryByRole("heading", { name: "Original" })).not.toBeInTheDocument();
+  expect(screen.queryByText("วันเกิด")).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "แก้ไขข้อมูลผู้ป่วย" })).not.toBeInTheDocument();
+
+  failRead(false);
+  refresh();
+  await user.click(screen.getByRole("button", { name: "ลองใหม่" }));
+  expect(await screen.findByRole("heading", { name: "Current" })).toBeVisible();
+});
+
+it("rejects an incomplete native date but accepts deliberately clearing it", async () => {
+  const { writes } = enrolledProfile(undefined, "2000-01-01");
+  const user = userEvent.setup();
+  await openEnrolled(user);
+  const date = screen.getByLabelText(/วันเกิด/);
+  expect(date).toHaveValue("2000-01-01");
+  fireEvent.change(date, { target: { value: "" } });
+  // jsdom cannot type individual segments of a native date input. Both
+  // states return an empty value; only the incomplete one reports badInput.
+  const badInput = vi.spyOn((date as HTMLInputElement).validity, "badInput", "get").mockReturnValue(true);
+  await user.click(screen.getByRole("button", { name: "บันทึก" }));
+  expect(screen.queryByRole("alert")).toHaveTextContent("หากระบุวันเกิด");
+  expect(writes).toEqual([]);
+
+  badInput.mockReturnValue(false);
+  await user.click(screen.getByRole("button", { name: "บันทึก" }));
+  expect(await screen.findByText("บันทึกข้อมูลผู้ป่วยแล้ว")).toBeVisible();
+  expect(writes).toEqual([expect.objectContaining({ dob: "" })]);
+});
+
+it("never attaches a refreshed revision to the open draft", async () => {
+  const { writes, refresh } = enrolledProfile();
+  const user = userEvent.setup();
+  await openEnrolled(user);
+  await user.type(screen.getByLabelText("ชื่อ"), " draft");
+  refresh();
+  await user.click(screen.getByRole("button", { name: "Refresh profile" }));
+  await screen.findByRole("heading", { name: "Current" });
+  expect(screen.getByLabelText("ชื่อ")).toHaveValue("Original draft");
+  expect(screen.getByRole("button", { name: "บันทึก" })).toBeDisabled();
+  expect(writes).toEqual([]);
+  await user.click(screen.getByRole("button", { name: "โหลดข้อมูลผู้ป่วยล่าสุด" }));
+  expect(screen.getByLabelText("ชื่อ")).toHaveValue("Current");
+  await user.click(screen.getByRole("button", { name: "บันทึก" }));
+  expect(await screen.findByText("บันทึกข้อมูลผู้ป่วยแล้ว")).toBeVisible();
+  expect(writes).toEqual([expect.objectContaining({ base_modified: "v2", first_name: "Current" })]);
+});
+
+it("does not carry an open draft to another patient", async () => {
+  const { writes } = enrolledProfile();
+  const user = userEvent.setup();
+  await openEnrolled(user);
+  await user.type(screen.getByLabelText("ชื่อ"), " draft");
+  await user.click(screen.getByRole("link", { name: "Another patient" }));
+  await screen.findByRole("heading", { name: "Second" });
+  expect(screen.queryByLabelText("ชื่อ")).toBeNull();
+  await openEnrolled(user);
+  expect(screen.getByLabelText("ชื่อ")).toHaveValue("Second");
+  expect(writes).toEqual([]);
+});
+
+it.each(["stale", "unknown"] as const)("requires successful fresh review after %s", async (outcome) => {
+  const { writes, refresh, failRead } = enrolledProfile(outcome);
+  const user = userEvent.setup();
+  await openEnrolled(user);
+  await user.type(screen.getByLabelText("ชื่อ"), " draft");
+  await user.click(screen.getByRole("button", { name: "บันทึก" }));
+  const notice = outcome === "stale" ? /ข้อมูลผู้ป่วยมีการเปลี่ยนแปลง/ : /ยังไม่ยืนยันผลการบันทึก/;
+  expect(await screen.findByText(notice)).toHaveAttribute("role", "alert");
+  expect(screen.getByRole("button", { name: "บันทึก" })).toBeDisabled();
+  failRead(true);
+  await user.click(screen.getByRole("button", { name: "โหลดข้อมูลผู้ป่วยล่าสุด" }));
+  expect(await screen.findByText("โหลดข้อมูลผู้ป่วยล่าสุดไม่ได้ กรุณาลองอีกครั้ง")).toHaveAttribute("role", "alert");
+  expect(screen.getByRole("button", { name: "บันทึก" })).toBeDisabled();
+  expect(writes).toHaveLength(1);
+  failRead(false);
+  refresh();
+  await user.click(screen.getByRole("button", { name: "โหลดข้อมูลผู้ป่วยล่าสุด" }));
+  await waitFor(() => expect(screen.getByLabelText("ชื่อ")).toHaveValue("Current"));
+  expect(writes).toHaveLength(1);
+  await user.click(screen.getByRole("button", { name: "บันทึก" }));
+  expect(await screen.findByText("บันทึกข้อมูลผู้ป่วยแล้ว")).toBeVisible();
+  expect(writes[0]).toEqual(expect.objectContaining({ base_modified: "v1", first_name: "Original draft" }));
+  expect(writes[1]).toEqual(expect.objectContaining({ base_modified: "v2", first_name: "Current" }));
+});
 
 it.each([
   ["enabled", "read_only", true, false],
@@ -50,6 +235,7 @@ it.each([
   const link = screen.getByRole("link", { name: /Patient One/ });
   await userEvent.click(link);
   await screen.findByRole("heading", { name: "Patient One" });
+  expect(screen.getByTestId("patient-id")).toHaveTextContent("WS-1");
   expect(Boolean(screen.queryByRole("button", { name: "แก้ไขผู้ป่วยจำลอง" }))).toBe(showEdit);
 });
 

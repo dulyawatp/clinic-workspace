@@ -1,5 +1,5 @@
 from datetime import datetime
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 import importlib
 import sys
 from types import ModuleType, SimpleNamespace
@@ -251,7 +251,10 @@ def test_ordinary_registration_route_bootstrap_advertises_only_registration(
     authorization.assert_called_once()
     if defect is None:
         gateway.frappe.db.get_value.assert_called_once()
-        gateway.frappe.has_permission.assert_called_once_with("Patient", ptype="create", user=gateway.user)
+        assert gateway.frappe.has_permission.call_args_list == [
+            call("Patient", ptype="create", user=gateway.user),
+            call("Patient", ptype="read", user=gateway.user),
+        ]
     profile.assert_not_called()
     construct.assert_not_called()
     dispatch.assert_not_called()

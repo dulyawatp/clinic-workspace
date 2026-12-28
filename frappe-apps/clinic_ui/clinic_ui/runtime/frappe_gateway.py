@@ -1131,6 +1131,7 @@ class Gateway(OwnerAssignmentGatewayMixin):
             return False
 
     def _owner_assignment_reception_target_mapped(self):
+        from clinic_ui.core.patient_registration_roles import ORDINARY_RECEPTION_EDITOR_ROLE
         from clinic_ui.runtime.staff_access import rec_healthcare_administrator_assignable
 
         raw_map = self.setting("clinic_ui_production_role_map")
@@ -1141,7 +1142,11 @@ class Gateway(OwnerAssignmentGatewayMixin):
                 isinstance(mapping, Mapping)
                 and all(
                     isinstance(names, (tuple, list))
-                    and all(isinstance(name, str) and name == name.strip() for name in names)
+                    and all(
+                        isinstance(name, str) and name == name.strip()
+                        and name.casefold() != ORDINARY_RECEPTION_EDITOR_ROLE.casefold()
+                        for name in names
+                    )
                     for names in mapping.values()
                 )
                 for mapping in (raw_map, assignable)
@@ -6010,6 +6015,22 @@ class Gateway(OwnerAssignmentGatewayMixin):
         doc.invite_user = 0
         doc.save()
         return native_patient_id
+
+    def save_enrolled_patient_edit(self, doc, fields, creation):
+        """Save a checked Patient through its native controller and latest check."""
+        from clinic_ui.runtime.production_patient_edit import is_patient_timestamp_mismatch
+
+        try:
+            for field, value in fields.items():
+                doc.set(field, value)
+            doc.save()
+        except Exception as exc:
+            if is_patient_timestamp_mismatch(self.frappe, exc, doc):
+                raise patient_write.StaleVersion() from exc
+            raise patient_write.WriteUncertain() from exc
+
+        if doc.get_doc_before_save().creation != creation:
+            raise patient_write.WriteUncertain()
 
     def commit(self):
         """The one explicit site DB commit for a fenced native write."""
@@ -12275,7 +12296,7 @@ class Gateway(OwnerAssignmentGatewayMixin):
         """Return explicitly approved staff roles, or None on any drift."""
         from clinic_ui.core.owner_clinic_role_assignment import PROTECTED_ROLE_NAMES
         from clinic_ui.core.patient_registration_roles import (
-            ORDINARY_RECEPTION_CREATOR_ROLE, ORDINARY_RECEPTION_READER_ROLE,
+            ORDINARY_RECEPTION_CREATOR_ROLE, ORDINARY_RECEPTION_EDITOR_ROLE, ORDINARY_RECEPTION_READER_ROLE,
         )
         from clinic_ui.runtime.staff_maintainer import ACCOUNTING_ROLE, ROLE as CLINICAL_MASTER_MAINTAINER
         from clinic_ui.runtime.staff_access import (
@@ -12300,7 +12321,8 @@ class Gateway(OwnerAssignmentGatewayMixin):
             if not isinstance(mapping, dict) or not mapping or not set(mapping) <= allowed_codes:
                 return None
             supplements = {role.casefold() for role in (
-                ORDINARY_RECEPTION_CREATOR_ROLE, ORDINARY_RECEPTION_READER_ROLE, CLINICAL_MASTER_MAINTAINER,
+                ORDINARY_RECEPTION_CREATOR_ROLE, ORDINARY_RECEPTION_EDITOR_ROLE,
+                ORDINARY_RECEPTION_READER_ROLE, CLINICAL_MASTER_MAINTAINER,
                 ACCOUNTING_ROLE,
             )}
             mgr_adm_names = {role.casefold() for role in MGR_ADM_GENERIC_ROLES.values()}

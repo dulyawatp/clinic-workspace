@@ -126,6 +126,24 @@ describe("native patient writes", () => {
     });
   });
 
+  it.each([true, false])("checks the full enrolled response identity (matching: %s)", async (match) => {
+    const ref = `cpr1_${"a".repeat(803)}`;
+    const update = { ...input, workspace_patient_id: ref, base_modified: "v1", last_name: "", dob: "" };
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      success("updated", {
+        workspace_patient_id: match ? ref : `${ref.slice(0, -1)}b`,
+        display_name: "Canonical name",
+        status: null,
+        modified: "v2",
+      }),
+    );
+    const result = saveNativePatient(update);
+    if (match) await expect(result).resolves.toBeUndefined();
+    else await expect(result).rejects.toBeInstanceOf(PatientWriteOutcomeUnknownError);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body))).toEqual(update);
+  });
+
   it.each([
     ["missing status", { patient: { workspace_patient_id: "alias" } }],
     ["wrong status", { status: "updated", patient: { workspace_patient_id: "alias" } }],

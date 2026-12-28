@@ -6,8 +6,8 @@ current user may read.
 
 ``GET /api/method/clinic_ui.api.patients.genders`` returns the site's own
 readable ``Gender`` master names as ``{"items": [...]}`` so a patient form
-never hardcodes options the site does not have. It is a read on the approved
-development site only and fails closed.
+never hardcodes options the site does not have. It fails closed outside the
+approved development site or enrolled Reception workspace.
 
 ``POST /api/method/clinic_ui.api.patients.create`` and ``...update`` are the
 converted development write lane. They rely on Frappe/Marley permissions,
@@ -16,6 +16,9 @@ deployment marker. Frappe performs the POST CSRF check before the method runs,
 and the endpoint repeats an explicit same-session token check that does not
 honour ``ignore_csrf`` or an allowed referrer. This module never sets
 ``ignore_csrf``.
+
+On an enrolled site ``update`` requires a selected Reception browser session
+and a JSON body, and saves the sealed Patient reference under native rights.
 
 Frappe wraps every returned mapping as ``{"message": ...}``.
 """

@@ -69,7 +69,7 @@ def test_bootstrap_only_advertises_implemented_list_action():
     g.staff_directory_preflight = Mock(return_value=object())
     enrolled = Settings(role_map=(), allowlist=(), epoch_secret=SECRET.encode())
     with patch("clinic_ui.endpoints.production_read.authorize_if_selected",
-               return_value=(enrolled, g.current_session, "REC", ["REC"])), \
+               return_value=(enrolled, g.current_session, "REC", ["REC"], g.current_session.roles)), \
          patch.object(staff_access, "directory_read_allowed", return_value=True):
         payload = session.bootstrap(g, workspace="REC")
     assert payload["staffActions"] == ["list"]
@@ -289,7 +289,7 @@ def test_bootstrap_denied_authority_advertises_no_staff_actions():
     g.frappe = NS(local=NS())
     enrolled = Settings(role_map=(), allowlist=(), epoch_secret=SECRET.encode())
     with patch("clinic_ui.endpoints.production_read.authorize_if_selected",
-               return_value=(enrolled, g.current_session, "REC", ["REC"])), \
+               return_value=(enrolled, g.current_session, "REC", ["REC"], g.current_session.roles)), \
          patch.object(staff_access, "directory_read_allowed", return_value=False):
         payload = session.bootstrap(g, workspace="REC")
     assert payload["staffActions"] == []
@@ -321,7 +321,7 @@ def test_bootstrap_advertises_legacy_directory_when_original_checks_pass():
     g.native_doctype_can_read = Mock(return_value=True)
     enrolled = Settings(role_map=(), allowlist=(), epoch_secret=SECRET.encode())
     with patch("clinic_ui.endpoints.production_read.authorize_if_selected",
-               return_value=(enrolled, g.current_session, "MGR", ["MGR"])), \
+               return_value=(enrolled, g.current_session, "MGR", ["MGR"], g.current_session.roles)), \
          patch.object(staff_access, "directory_read_allowed", return_value=False):
         assert session.bootstrap(g, workspace="MGR")["staffActions"] == ["list"]
 
@@ -399,7 +399,7 @@ def test_unselected_bootstrap_contains_empty_staff_actions():
     g = session_gateway()
     enrolled = Settings(role_map=(), allowlist=(), epoch_secret=SECRET.encode())
     with patch("clinic_ui.endpoints.production_read.authorize_if_selected",
-               return_value=(enrolled, g.current_session, None, ["REC", "PHA"])):
+               return_value=(enrolled, g.current_session, None, ["REC", "PHA"], g.current_session.roles)):
         assert session.bootstrap(g)["staffActions"] == []
 
 
@@ -646,7 +646,7 @@ def test_bootstrap_denied_discovery_does_not_leak_or_erase_prior_state(raises):
         return False
     enrolled = Settings(role_map=(), allowlist=(), epoch_secret=SECRET.encode())
     with patch("clinic_ui.endpoints.production_read.authorize_if_selected",
-               return_value=(enrolled, g.current_session, "REC", ["REC"])), \
+               return_value=(enrolled, g.current_session, "REC", ["REC"], g.current_session.roles)), \
          patch.object(staff_access, "directory_read_allowed", side_effect=probe):
         assert session.bootstrap(g, workspace="REC")["staffActions"] == []
     assert local.flags == {"error_message": "existing"}
@@ -660,7 +660,7 @@ def test_bootstrap_does_not_advertise_list_when_native_preflight_fails():
     g.staff_directory_preflight = Mock(return_value=None)
     enrolled = Settings(role_map=(), allowlist=(), epoch_secret=SECRET.encode())
     with patch("clinic_ui.endpoints.production_read.authorize_if_selected",
-               return_value=(enrolled, g.current_session, "REC", ["REC"])), \
+               return_value=(enrolled, g.current_session, "REC", ["REC"], g.current_session.roles)), \
          patch.object(staff_access, "directory_read_allowed", return_value=True):
         assert session.bootstrap(g, workspace="REC")["staffActions"] == []
     g.staff_directory_preflight.assert_called_once_with()
@@ -681,7 +681,7 @@ def test_bootstrap_real_native_preflight_never_scans_user_directory(privileged):
     g.staff_directory_preflight = adapter.staff_directory_preflight
     enrolled = Settings(role_map=(), allowlist=(), epoch_secret=SECRET.encode())
     with patch("clinic_ui.endpoints.production_read.authorize_if_selected",
-               return_value=(enrolled, g.current_session, "REC", ["REC"])), \
+               return_value=(enrolled, g.current_session, "REC", ["REC"], g.current_session.roles)), \
          patch.object(staff_access, "directory_read_allowed", return_value=True):
         actions = session.bootstrap(g, workspace="REC")["staffActions"]
     assert actions == ([] if privileged else ["list"])

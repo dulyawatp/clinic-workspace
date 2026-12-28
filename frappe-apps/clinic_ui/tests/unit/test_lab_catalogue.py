@@ -1880,7 +1880,7 @@ class SessionDiscoveryTests(unittest.TestCase):
         for available, expected in ((True, True), (False, None)):
             with self.subTest(available=available), patch(
                 "clinic_ui.endpoints.production_read.authorize_if_selected",
-                return_value=(enrolled, fake.current_session, "REC", ["REC"]),
+                return_value=(enrolled, fake.current_session, "REC", ["REC"], fake.current_session.roles),
             ), patch(
                 "clinic_ui.endpoints.session._finance_write_flags", return_value=(False, False)
             ), patch(

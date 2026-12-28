@@ -189,6 +189,49 @@ class PreflightTests(unittest.TestCase):
         frappe.native = {"read": 1, "create": 1, "write": 0, "delete": 0, "export": 0}
         self.assertEqual(self.check(frappe)["checks"]["patient_permissions"], "pass")
 
+    def test_editor_requires_exact_write_without_weakening_registration_check(self):
+        editor = "Clinic Reception Patient Editor"
+        for changes, extra_grants, native_write, expected in (
+            ({}, [], True, "pass"),
+            ({"permlevel": 1}, [], True, "fail"),
+            ({"if_owner": 1}, [], True, "fail"),
+            ({"create": 1}, [], True, "fail"),
+            ({"read": 1}, [], True, "fail"),
+            ({}, [{"role": ROLE, "permlevel": 0, "if_owner": 0, "write": 1}], True, "fail"),
+            ({}, [], False, "fail"),
+        ):
+            with self.subTest(changes=changes, extra_grants=extra_grants, native_write=native_write):
+                frappe = FakeFrappe()
+                frappe.direct_roles.append(editor)
+                frappe.native["write"] = native_write
+                frappe.acl.extend([
+                    {"parent": "Patient", "role": editor, "permlevel": 0, "if_owner": 0, "write": 1,
+                     **changes},
+                    *extra_grants,
+                ])
+                self.assertEqual(self.check(frappe)["checks"]["patient_permissions"], expected)
+
+    def test_editor_registration_handles_native_permission_document_and_verifies_parent(self):
+        class DocPerm:
+            def __init__(self, **fields):
+                self.fields = fields
+
+            def get(self, key):
+                return self.fields.get(key)
+
+            def as_dict(self, *, no_private_properties):
+                assert no_private_properties
+                return self.fields.copy()
+
+        editor = "Clinic Reception Patient Editor"
+        for parent, expected in (("Patient", "pass"), ("Customer", "fail"), (None, "fail")):
+            with self.subTest(parent=parent):
+                frappe = FakeFrappe()
+                frappe.direct_roles.append(editor)
+                frappe.native["write"] = True
+                frappe.acl.append(DocPerm(parent=parent, role=editor, permlevel=0, if_owner=0, write=1))
+                self.assertEqual(self.check(frappe)["checks"]["patient_permissions"], expected)
+
     def test_owner_only_read_denied_even_with_broad_native_read_result(self):
         frappe = FakeFrappe()
         frappe.acl[0]["if_owner"] = 1

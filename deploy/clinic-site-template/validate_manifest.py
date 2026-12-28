@@ -109,6 +109,8 @@ EXPECTED = {
                                "permissions": {"Patient": {"read": True}}},
         "REC_PATIENT_CREATOR": {"role": "Clinic Reception Patient Creator", "desk_access": 0, "permlevel": 0,
                                 "permissions": {"Patient": {"create": True}}},
+        "REC_PATIENT_EDITOR": {"role": "Clinic Reception Patient Editor", "desk_access": 0, "permlevel": 0,
+                               "permissions": {"Patient": {"write": True}}},
         "PHA_ITEM_CREATOR": {"role": "Clinic Pharmacy Item Creator", "desk_access": 0, "permlevel": 0,
                              "permissions": {"Item": {"create": True}}},
         "PHA_ITEM_PRICE_CREATOR": {"role": "Clinic Pharmacy Item Price Creator", "desk_access": 0, "permlevel": 0,
