@@ -64,7 +64,14 @@ class DoctorCertificateOptionsTests(unittest.TestCase):
         self.f.DoesNotExistError = type("NativeMissing", (Exception,), {})
         self.masked = set()
         self.cached_masks = format_tests.permission_cache(self.f)
+        docshare_fields = (
+            "everyone", "impersonate", "notify_by_email", "read", "share", "submit", "write",
+        )
         self.f.get_meta = lambda doctype, *, cached=True: SimpleNamespace(
+            fields=(
+                [SimpleNamespace(fieldtype="Check", fieldname=field) for field in docshare_fields]
+                if doctype == "DocShare" else []
+            ),
             get_masked_fields=lambda: self.cached_masks.setdefault(
                 f"masked_fields::{doctype}::::{self.actor}",
                 [SimpleNamespace(fieldname=field) for kind, field in self.masked if kind == doctype],
@@ -76,12 +83,21 @@ class DoctorCertificateOptionsTests(unittest.TestCase):
         self.f.db.sql = Mock(side_effect=AssertionError("unexpected SQL"))
         self.f.db.commit = Mock(side_effect=AssertionError("unexpected commit"))
         self.f.db.rollback = Mock(side_effect=AssertionError("unexpected rollback"))
+        self.f.db.get_value = Mock(side_effect=self.get_value)
+        self.f.db.get_values = Mock(side_effect=self.get_values)
+        self.f.db.transaction_writes = 0
         self.docs = {(self.note_type, self.certificate): {"clinical_note_type": self.certificate}}
         self.unreadable = set()
+        self.current_names = {
+            "Patient": {"PAT-1": "Patient Example"},
+            "Healthcare Practitioner": {"HP-1": "Doctor Example"},
+        }
         self.shares = [(self.note_type, self.certificate, self.actor, 1, 0)]
+        self.share_overrides = {}
         self.share = Mock(side_effect=self.get_shared)
         frappe = SimpleNamespace(share=SimpleNamespace(
             get_shared=self.share, get_users=self.get_share_users,
+            get_share_name=self.get_share_name,
         ))
         witness = SimpleNamespace(has_checkin_witness=Mock(return_value=True))
         modules = patch.dict(sys.modules, {"frappe": frappe, "clinic_photos.visit.state": witness})
@@ -98,7 +114,30 @@ class DoctorCertificateOptionsTests(unittest.TestCase):
         self.assertEqual(doctype, "Patient Encounter")
         return self.encounters
 
-    def get_document(self, doctype, name):
+    def get_value(self, doctype, name, field=None, **kwargs):
+        if doctype == "User":
+            return {"name": name, "enabled": 1, "user_type": "System User"}
+        return self.current_names.get(doctype, {}).get(name)
+
+    def get_values(self, doctype, filters, field=None, **kwargs):
+        if doctype == "Has Role":
+            return [(role,) for role in self.gateway.current_session.roles]
+        if doctype == "DocShare":
+            rows = [
+                row for row in self.share_rows(filters["share_doctype"], filters["share_name"])
+                if all(
+                    row[key].casefold() == value.casefold() if isinstance(value, str)
+                    else row[key] == value
+                    for key, value in filters.items()
+                )
+            ][:kwargs.get("limit")]
+            if kwargs.get("as_dict"):
+                fields = field if isinstance(field, (list, tuple)) else (field,)
+                return [{key: row.get(key) for key in fields if key is not None} for row in rows]
+            return [[row.get(field)] for row in rows]
+        raise AssertionError(f"unexpected get_values for {doctype}")
+
+    def get_document(self, doctype, name=None, **kwargs):
         if doctype == "Patient Encounter":
             return self.encounter
         if (doctype, name) not in self.docs:
@@ -133,13 +172,25 @@ class DoctorCertificateOptionsTests(unittest.TestCase):
                 matches.append(name)
         return matches
 
-    def get_share_users(self, doctype, name):
+    def share_rows(self, doctype, name):
         return [
-            {"share_doctype": kind, "share_name": target, "user": recipient,
-             "read": read, "everyone": everyone}
-            for kind, target, recipient, read, everyone in self.shares
-            if kind == doctype and target.casefold() == name.casefold()
+            {"name": f"share-{index}", "share_doctype": kind, "share_name": target,
+             "user": recipient, "read": read, "write": 0, "submit": 0, "share": 0,
+             "everyone": everyone, "notify_by_email": 0, "impersonate": 0,
+             **self.share_overrides.get((kind, target, recipient), {})}
+            for index, (kind, target, recipient, read, everyone) in enumerate(self.shares)
+            if kind == doctype and isinstance(target, str)
+            and isinstance(name, str) and target.casefold() == name.casefold()
         ]
+
+    def get_share_users(self, doctype, name):
+        return self.share_rows(doctype, name)
+
+    def get_share_name(self, doctype, name, user, everyone):
+        for row in self.share_rows(doctype, name):
+            if row["user"].casefold() == user.casefold() and row["everyone"] == everyone:
+                return row["name"]
+        return None
 
     def add_format(self, title, *, recipient=None, read=1, everyone=0, **drift):
         name = f"Clinic MC - {title}"
@@ -179,7 +230,7 @@ class DoctorCertificateOptionsTests(unittest.TestCase):
                     "items": [item], "hasNext": False,
                 })
         self.f.db.get_value.assert_not_called()
-        self.f.db.get_values.assert_not_called()
+        self.assertTrue(all(not call.kwargs.get("for_update") for call in self.f.db.get_values.call_args_list))
         self.f.db.sql.assert_not_called()
         self.f.db.commit.assert_not_called()
         self.f.db.rollback.assert_not_called()
@@ -195,12 +246,19 @@ class DoctorCertificateOptionsTests(unittest.TestCase):
         self.add_format("Visit 00 Drift Flags", disabled=1)
         hidden = self.add_format("Visit 00 Unreadable")
         self.unreadable.add((self.print_format, hidden["name"]))
-        self.shares.append((self.print_format, expected[0]["name"], self.actor, 1, 0))
         first, second, third = (self.options(page=page, query="visit") for page in range(1, 4))
         self.assertEqual((first["items"], first["hasNext"]), (expected[:20], True))
         self.assertEqual((second["items"], second["hasNext"]), (expected[20:], False))
         self.assertEqual((third["items"], third["hasNext"]), ([], False))
         self.assertEqual(self.options(query="%")["items"], [])
+        original = self.share.side_effect
+        self.share.side_effect = lambda *args, **kwargs: [
+            *original(*args, **kwargs), expected[0]["name"],
+        ]
+        try:
+            self.assertEqual(self.options(query="visit")["items"], expected[:20])
+        finally:
+            self.share.side_effect = original
 
     def test_no_named_readable_medical_certificate_denies_without_format_lookup(self):
         self.add_format("Visit")
@@ -379,9 +437,242 @@ class DoctorCertificateOptionsTests(unittest.TestCase):
                     self.read_format(layout), {"name": layout, "kind": "layout", "modified": "rev-2"},
                 )
 
-    def test_doctor_list_does_not_expose_shared_publications_before_task4(self):
+    def test_doctor_list_returns_mixed_legacy_and_canonical_layout_options_without_snapshot(self):
         legacy = self.add_format("Visit")
-        self.add_layout("Layout Visit")
+        modified = str(format_tests.LAYOUT_REVISION)
+        layout = self.add_layout("Visit", modified)
+        old_name = "Clinic Layout - Visit"
+        self.docs[self.print_format, old_name] = {
+            **format_tests.layout_row("Visit", modified=modified), "name": old_name,
+        }
+        self.shares.append((self.print_format, old_name, self.actor, 1, 0))
         result = self.options()
-        self.assertEqual(result["items"], [legacy])
+        self.assertEqual(result["items"], [
+            legacy, {"name": layout, "kind": "layout", "modified": modified},
+        ])
+        self.assertEqual(set(result["items"][1]), {"name", "kind", "modified"})
+        self.assertNotIn("SECRET", repr(result))
+        self.assertNotIn("format_data", repr(result))
+        self.assertNotIn("html", repr(result))
         self.assertIs(result["hasNext"], False)
+
+    def test_doctor_list_layout_requires_publication_share_canonical_enabled_and_readonly(self):
+        legacy = self.add_format("Visit")
+        modified = str(format_tests.LAYOUT_REVISION)
+        layout = self.add_layout("Layout Visit", modified)
+        expected = {"name": layout, "kind": "layout", "modified": modified}
+        self.assertEqual(self.options()["items"], [legacy, expected])
+        original = self.docs[self.print_format, layout].copy()
+        for drift in ({"disabled": 1}, {"html": format_tests.INERT_HTML}):
+            with self.subTest(drift=drift):
+                self.docs[self.print_format, layout].update(drift)
+                self.assertEqual(self.options()["items"], [legacy])
+                self.docs[self.print_format, layout].clear()
+                self.docs[self.print_format, layout].update(original)
+        self.docs[self.print_format, layout]["disabled"] = 1
+        self.assertEqual(self.options(query="visit")["items"], [legacy])
+        self.docs[self.print_format, layout].clear()
+        self.docs[self.print_format, layout].update(original)
+        saved = self.shares[:]
+        self.shares = [row for row in saved if row[0] != "Clinical Note Type"]
+        with self.assertRaises(self.f.PermissionError):
+            self.options()
+        self.shares = [
+            row for row in saved
+            if not (row[0] == self.print_format and row[1] == layout)
+        ]
+        self.assertEqual(self.options()["items"], [legacy])
+        self.shares = saved
+        with patch.dict(self.share_overrides, {(self.print_format, layout, self.actor): {"write": 1}}):
+            self.assertEqual(self.options()["items"], [legacy])
+
+    def test_native_equivalent_actor_rows_are_ambiguous_in_both_orders(self):
+        from clinic_ui.runtime import doctor_certificates
+
+        name = self.add_layout("Visit")
+        modified = str(format_tests.LAYOUT_REVISION)
+        for doctype, target in ((self.note_type, self.certificate), (self.print_format, name)):
+            duplicate = (doctype, target, self.actor.upper(), 0, 0)
+            self.share_overrides[doctype, target, self.actor.upper()] = {"write": 1}
+            original = self.shares[:]
+            try:
+                for rows in ([*original, duplicate], [duplicate, *original]):
+                    with self.subTest(doctype=doctype, rows=rows):
+                        self.shares = rows
+                        if doctype == self.note_type:
+                            with self.assertRaises(self.f.PermissionError):
+                                self.options()
+                        else:
+                            self.assertEqual(self.options()["items"], [])
+                        for current in (False, True):
+                            with self.assertRaises(self.f.PermissionError):
+                                doctor_certificates.read_format(self.gateway, self.actor, name, current=current)
+                            with self.assertRaises(self.f.PermissionError):
+                                doctor_certificates.read_layout(
+                                    self.gateway, self.actor, name, modified, current=current,
+                                )
+            finally:
+                self.shares = original
+
+    def test_options_refreshes_warmed_note_type_mask_before_authorization(self):
+        self.add_layout("Visit")
+        note_mask = (self.note_type, "clinical_note_type")
+        self.assertEqual(len(self.options()["items"]), 1)
+        self.f.get_meta(self.note_type).get_masked_fields()
+        self.masked.add(note_mask)
+        with self.assertRaises(self.f.PermissionError):
+            self.options()
+
+    def test_actor_row_does_not_authorize_when_another_recipient_has_public_share(self):
+        from clinic_ui.runtime import doctor_certificates
+
+        name = self.add_layout("Visit")
+        self.assertEqual(len(self.options()["items"]), 1)
+        self.shares.append((self.print_format, name, "another@example.test", 1, 1))
+        self.assertEqual(self.options()["items"], [])
+        for current in (False, True):
+            with self.assertRaises(self.f.PermissionError):
+                doctor_certificates.read_format(self.gateway, self.actor, name, current=current)
+
+    def test_doctor_list_and_read_layout_fail_closed_without_docshare_metadata(self):
+        modified = str(format_tests.LAYOUT_REVISION)
+        layout = self.add_layout("Layout Visit", modified)
+        original = self.f.get_meta
+
+        def missing_docshare(meta):
+            def get_meta(doctype, *, cached=True):
+                if doctype == "DocShare":
+                    return meta(doctype)
+                return original(doctype, cached=cached)
+            return get_meta
+
+        def raise_docshare(doctype):
+            raise RuntimeError("metadata hidden")
+
+        def no_fields(doctype):
+            return SimpleNamespace(fields=None)
+
+        for replacement in (missing_docshare(raise_docshare), missing_docshare(no_fields)):
+            self.f.get_meta = replacement
+            try:
+                with self.assertRaises(self.f.PermissionError):
+                    self.options()
+                with self.assertRaises(self.f.PermissionError):
+                    self.read_layout(layout, modified)
+            finally:
+                self.f.get_meta = original
+        self.f.db.commit.assert_not_called()
+
+    def test_doctor_list_mixed_search_paging_same_title_and_zwj_title(self):
+        modified = str(format_tests.LAYOUT_REVISION)
+        legacy = [self.add_format(f"Visit {number:02}") for number in range(12)]
+        layouts = [self.add_layout(f"Visit {number:02}", modified) for number in range(12)]
+        expected = [
+            *legacy,
+            *({"name": name, "kind": "layout", "modified": modified} for name in layouts),
+        ]
+        first = self.options(page=1, query="visit")
+        self.assertTrue(first["hasNext"])
+        self.assertEqual(first["items"], expected[:20])
+        second = self.options(page=2, query="visit")
+        self.assertEqual(second["items"], expected[20:])
+        self.assertIs(second["hasNext"], False)
+        third = self.options(page=3, query="visit")
+        self.assertEqual((third["items"], third["hasNext"]), ([], False))
+        zwj_layout = self.add_layout("Vis\u200dit", modified)
+        self.assertEqual(self.options(query="Vis\u200dit")["items"], [
+            {"name": zwj_layout, "kind": "layout", "modified": modified},
+        ])
+        self.assertEqual(self.options(query="Visit")["items"], expected[:20])
+        self.assertEqual(self.options(page=2, query="Visit")["items"], expected[20:])
+        for query in (" ", "\tVis\u200dit", "Vis\u200dit\x00", "x" * 141):
+            with self.subTest(query=query):
+                self.assertEqual(
+                    self.options(query=query), (422, {"code": "VALIDATION"}),
+                )
+
+    def read_layout(self, name, modified=str(format_tests.LAYOUT_REVISION)):
+        from clinic_ui.runtime import doctor_certificates
+
+        return doctor_certificates.read_layout(self.gateway, self.actor, name, modified)
+
+    def test_read_layout_returns_only_parsed_canonical_layout_for_current_revision(self):
+        from clinic_ui.core.certificate_publication import parse_snapshot
+        from clinic_ui.runtime import doctor_certificates
+
+        note = (self.note_type, self.certificate, self.actor, 1, 0)
+        modified = str(format_tests.LAYOUT_REVISION)
+        layout = self.add_layout("Visit", modified)
+        parsed = self.read_layout(layout, modified)
+        self.assertEqual(parsed, parse_snapshot(
+            self.docs[self.print_format, layout]["html"],
+        ))
+        self.assertIsInstance(parsed, dict)
+        self.assertEqual(self.read_layout(layout, modified), parsed)
+        for wrong in ("rev-2", modified + "x"):
+            with self.subTest(wrong=wrong), self.assertRaises(doctor_certificates.LayoutConflict):
+                self.read_layout(layout, wrong)
+        self.docs[self.print_format, layout]["modified"] = "rev-2"
+        with self.assertRaises(doctor_certificates.LayoutConflict):
+            self.read_layout(layout, modified)
+        self.docs[self.print_format, layout]["modified"] = format_tests.LAYOUT_REVISION
+        self.docs[self.print_format, layout]["disabled"] = 1
+        with self.assertRaises(doctor_certificates.LayoutConflict):
+            self.read_layout(layout, modified)
+        self.docs[self.print_format, layout]["disabled"] = 0
+        self.docs[self.print_format, layout]["html"] = format_tests.INERT_HTML
+        with self.assertRaises(doctor_certificates.LayoutConflict):
+            self.read_layout(layout, modified)
+        self.f.db.sql.assert_not_called()
+        self.f.db.commit.assert_not_called()
+
+    def test_read_layout_requires_exact_readonly_named_shares_on_both_targets(self):
+        note = (self.note_type, self.certificate, self.actor, 1, 0)
+        modified = str(format_tests.LAYOUT_REVISION)
+        layout = self.add_layout("Visit", modified)
+        exact_format = (self.print_format, layout, self.actor, 1, 0)
+        for shares in (
+            [],
+            [note],
+            [exact_format],
+            [note, (self.print_format, layout, self.actor, 1, 1)],
+            [note, (self.print_format, layout, self.actor, 0, 0)],
+            [note, (self.print_format, layout, "other@example.test", 1, 0)],
+            [note, (self.print_format, layout, self.actor.upper(), 1, 0)],
+            [(self.note_type, self.certificate, self.actor, 1, 1), exact_format],
+            [(self.note_type, self.certificate, self.actor, 0, 0), exact_format],
+        ):
+            self.shares = shares
+            with self.subTest(shares=shares), self.assertRaises(self.f.PermissionError):
+                self.read_layout(layout, modified)
+        self.shares = [note, exact_format]
+        with patch.dict(self.share_overrides, {(self.print_format, layout, self.actor): {"write": 1}}):
+            with self.assertRaises(self.f.PermissionError):
+                self.read_layout(layout, modified)
+        self.shares = [note, exact_format]
+        self.unreadable.add((self.note_type, self.certificate))
+        with self.assertRaises(self.f.PermissionError):
+            self.read_layout(layout, modified)
+        self.unreadable.clear()
+        self.unreadable.add((self.print_format, layout))
+        with self.assertRaises(self.f.PermissionError):
+            self.read_layout(layout, modified)
+
+    def test_read_layout_rechecks_fresh_permissions_and_field_masks(self):
+        layout = self.add_layout("Visit")
+        modified = str(format_tests.LAYOUT_REVISION)
+        for mask in ((self.print_format, "html"), (self.note_type, "clinical_note_type")):
+            with self.subTest(mask=mask):
+                self.masked.add(mask)
+                with self.assertRaises(self.f.PermissionError):
+                    self.read_layout(layout, modified)
+                self.masked.remove(mask)
+        for bad in ("Clinic Layout - Visit", "Clinic MC Layout - <Visit>", "", None):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                self.read_layout(bad, modified)
+        with self.assertRaises(ValueError):
+            self.read_layout(layout, None)
+        with self.assertRaises(ValueError):
+            self.read_layout(layout, "")
+        with self.assertRaises(ValueError):
+            self.read_layout(layout, "x" * 81)

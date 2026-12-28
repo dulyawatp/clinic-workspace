@@ -128,3 +128,22 @@ it("does not replace a new PDF preview with a late reply after Close", async () 
   await act(async () => resolve({ kind: "ready", value: pdf() }));
   expect(create).toHaveBeenCalledExactlyOnceWith(current);
 });
+
+it("reopens the same certificate and passes through the identical released PDF for reprint", async () => {
+  const { create } = previewUrls();
+  const issuedPdf = new Blob([new Uint8Array([37, 80, 68, 70, 45, 0, 255])], { type: "application/pdf" });
+  list.mockResolvedValue(ready(1));
+  openPdf.mockResolvedValue({ kind: "ready", value: issuedPdf });
+  panel();
+  click("open");
+  fireEvent.click(await screen.findByTestId(testId("item")));
+  await within(await screen.findByTestId(testId("preview"))).findByRole("link");
+  click("close");
+  click("item");
+  await within(await screen.findByTestId(testId("preview"))).findByRole("link");
+
+  expect(openPdf).toHaveBeenCalledTimes(2);
+  expect(openPdf.mock.calls.map(([id]) => id)).toEqual([certificate, certificate]);
+  expect(create).toHaveBeenCalledTimes(2);
+  expect(create.mock.calls.every(([blob]) => blob === issuedPdf)).toBe(true);
+});

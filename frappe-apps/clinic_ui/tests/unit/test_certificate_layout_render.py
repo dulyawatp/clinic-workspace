@@ -1,4 +1,5 @@
 import base64
+import importlib
 import json
 import sys
 import unittest
@@ -9,15 +10,8 @@ from types import ModuleType, SimpleNamespace
 from unittest.mock import patch
 
 from clinic_ui.core.certificate_fields import CERTIFICATE_FIELDS, PREFIX
-from clinic_ui.runtime import certificate_layout_render
 from clinic_ui.runtime.certificate_access import UnverifiedAccess
-from clinic_ui.runtime.frappe_gateway import LinkedFieldAccessError
-
-import clinic_ui.runtime as _runtime_package
-
-# Keep focused mock-module tests isolated: only bind the submodule for this module.
-if getattr(_runtime_package, "certificate_layout_render", None) is certificate_layout_render:
-    del _runtime_package.certificate_layout_render
+from clinic_ui.runtime.frappe_gateway import Gateway
 
 
 class Doc(dict):
@@ -61,19 +55,16 @@ def layout(label="Patient & label", opinion_label="Opinion 'label'", static="Sta
 
 
 class FakeMeta:
-    def __init__(self, fields, *, levels=None, masked=None):
+    def __init__(self, fields, *, levels, get_masked_fields):
         self._fields = fields
         self._levels = levels or {}
-        self._masked = set(masked or ())
+        self.get_masked_fields = get_masked_fields
 
     def get_field(self, name):
         return self._fields.get(name)
 
     def get_permlevel_access(self, permission="read", parenttype=None, *, user=None):
         return list(self._levels.get(permission, [0]))
-
-    def get_masked_fields(self):
-        return [SimpleNamespace(fieldname=name) for name in sorted(self._masked)]
 
 
 class CertificateLayoutRenderTests(unittest.TestCase):
@@ -85,29 +76,46 @@ class CertificateLayoutRenderTests(unittest.TestCase):
         self.names = {"Patient": "Patient & <One>", "Healthcare Practitioner": "Doctor 'Two' & Co"}
         self.denied_docs = set()
         self.masked = {}
+        self.mask_cache = {}
         self.levels = {}
         self.meta_overrides = {}
+        self.meta_cache = {}
         self.value_overrides = {}
         self.events = []
         self.print_formats = []
         self.instances = []
         self.validated = []
+        self.validation_flags = []
+        self.deleted_cache_keys = []
+        self.format_value_calls = []
+        self.formatted_calls = []
         self.generator_on_render = None
         self.generator_after_prepare = None
         self.render_result = None
         self.request = Doc(sid="secret")
         self.form_dict = Doc(key="client-key", generator="Typst")
         self.frappe = self.make_frappe()
-        self.gateway = SimpleNamespace(
-            frappe=self.frappe, site="test.clinic",
-            _linked_fields=self.linked_fields,
-        )
+        self.module = self.import_layout_module()
+        self.gateway = Gateway(self.frappe)
         modules = patch.dict(sys.modules, self.modules())
         self.addCleanup(modules.stop)
         modules.start()
-        modules = patch.dict(sys.modules, {"frappe": self.frappe})
-        self.addCleanup(modules.stop)
-        modules.start()
+
+    def import_layout_module(self):
+        package = importlib.import_module("clinic_ui.runtime")
+        had_attribute = hasattr(package, "certificate_layout_render")
+        previous = getattr(package, "certificate_layout_render", None)
+        with patch.dict(sys.modules):
+            module = importlib.import_module("clinic_ui.runtime.certificate_layout_render")
+
+        def restore():
+            if had_attribute:
+                setattr(package, "certificate_layout_render", previous)
+            elif hasattr(package, "certificate_layout_render"):
+                delattr(package, "certificate_layout_render")
+
+        self.addCleanup(restore)
+        return module
 
     def cert_meta_fields(self):
         return {
@@ -144,23 +152,16 @@ class CertificateLayoutRenderTests(unittest.TestCase):
         return fields
 
     def get_meta(self, doctype, *, cached=True):
-        return FakeMeta(
-            self.base_meta(doctype),
-            levels=self.levels.get(doctype),
-            masked=self.masked.get(doctype),
+        if cached and doctype in self.meta_cache:
+            return self.meta_cache[doctype]
+        key = f"masked_fields::{doctype}::::{self.actor}"
+        meta = FakeMeta(
+            self.base_meta(doctype), levels=self.levels.get(doctype),
+            get_masked_fields=lambda: self.mask_cache.setdefault(
+                key, [SimpleNamespace(fieldname=name) for name in self.masked.get(doctype, ())],
+            ),
         )
-
-    def linked_fields(self, doctype, fields, ptype="read", parent_meta=None):
-        meta = self.get_meta(doctype)
-        levels = set(meta.get_permlevel_access(ptype, user=self.actor))
-        masks = meta.get_masked_fields()
-        if masks is None:
-            raise LinkedFieldAccessError("field access unavailable")
-        masked = {item.fieldname for item in masks}
-        for field in fields:
-            definition = meta.get_field(field)
-            if definition is None or definition.permlevel not in levels or field in masked:
-                raise LinkedFieldAccessError("field access denied")
+        self.meta_cache[doctype] = meta
         return meta
 
     def raw_target(self, doctype, field):
@@ -186,9 +187,17 @@ class CertificateLayoutRenderTests(unittest.TestCase):
         return override
 
     def has_permission(self, doctype, ptype="read", doc=None, **kwargs):
+        if doctype == "Clinical Note":
+            self.assertIs(doc, self.note)
+            self.assertFalse(doc.flags.get("ignore_permissions"))
+            return ptype in self.allowed_note_permissions
         if ptype != "read":
             return False
         return (doctype, doc) not in self.denied_docs
+
+    def format_value(self, value, df=None, doc=None):
+        self.format_value_calls.append((value, getattr(df, "fieldname", None)))
+        return str(value) if value is not None else ""
 
     def get_doc(self, doctype, name=None):
         if doctype == "Patient":
@@ -206,6 +215,7 @@ class CertificateLayoutRenderTests(unittest.TestCase):
         raise AssertionError((doctype, name))
 
     def get_formatted(self, fieldname):
+        self.formatted_calls.append(fieldname)
         value = self.note.get(fieldname)
         if fieldname in (PREFIX + "issued_on", PREFIX + "visit_on",
                          PREFIX + "leave_from", PREFIX + "leave_to"):
@@ -234,8 +244,11 @@ class CertificateLayoutRenderTests(unittest.TestCase):
         self.events.append("validate")
         self.assertFalse(hasattr(self.frappe.local, "request"))
         self.assertEqual(self.frappe.local.form_dict, {})
+        self.validation_flags.append(doc.flags.get("ignore_permissions"))
         if self.frappe.flags.get("ignore_print_permissions"):
             return
+        if doc.flags.get("ignore_permissions"):
+            return  # Native has_website_permission accepts this bypass flag.
         if self.deny_validation:
             raise self.frappe.PermissionError("denied")
 
@@ -243,7 +256,9 @@ class CertificateLayoutRenderTests(unittest.TestCase):
         f = ModuleType("frappe")
         f.__path__ = []
         f.session = SimpleNamespace(user=self.actor)
-        f.local = SimpleNamespace(request=self.request, form_dict=self.form_dict)
+        f.local = SimpleNamespace(
+            request=self.request, form_dict=self.form_dict, role_permissions={},
+        )
         f.flags = Doc(ignore_print_permissions=False)
         f._dict = Doc
         f.PermissionError = PermissionError
@@ -252,7 +267,14 @@ class CertificateLayoutRenderTests(unittest.TestCase):
         f.has_permission = self.has_permission
         f.get_doc = self.get_doc
         f.new_doc = self.new_doc
+        f.format_value = self.format_value
+        def delete_value(key):
+            self.deleted_cache_keys.append(key)
+            self.mask_cache.pop(key, None)
+
+        f.cache = SimpleNamespace(delete_value=delete_value)
         f.db = SimpleNamespace(get_value=self.get_value, transaction_writes=0)
+        self.allowed_note_permissions = {"read", "print"}
         self.note = Doc(
             doctype="Clinical Note",
             name="a" * 32,
@@ -364,7 +386,7 @@ class CertificateLayoutRenderTests(unittest.TestCase):
                 value = test.frappe.db.get_value(link_df.options, name, target_fieldname)
                 if value is None:
                     return
-                df["_value"] = value
+                df["_value"] = test.frappe.format_value(value, df=target_df, doc=self.doc)
 
             def _prepare_field(self, df, section, eval_locals):
                 df["renderer"] = df.get("fieldtype", "Data").replace(" ", "")
@@ -381,15 +403,21 @@ class CertificateLayoutRenderTests(unittest.TestCase):
                     for column in value.get("columns", []):
                         for df in column.get("fields", []):
                             if df.get("fieldtype") == "Static Text":
-                                parts.append("<p class=\"static\">" + escape(df.get("text") or "") + "</p>")
+                                lines = (df.get("text") or "").split("\n")
+                                parts.append(
+                                    "<p class=\"static\">"
+                                    + "<br>".join(escape(line) for line in lines)
+                                    + "</p>"
+                                )
                             else:
                                 label = escape(df.get("label") or "")
-                                value = df.get("_value")
-                                if value is None:
-                                    value = self.doc.get_formatted(df.get("fieldname"))
+                                rendered = df.get("_value") or self.doc.get_formatted(
+                                    df.get("fieldname"),
+                                )
                                 parts.append(
                                     "<div><span class=\"label\">" + label
-                                    + "</span><span class=\"value\">" + str(value) + "</span></div>"
+                                    + "</span><span class=\"value\">" + str(rendered)
+                                    + "</span></div>"
                                 )
 
                 if self.print_settings.repeat_header_footer:
@@ -418,12 +446,12 @@ class CertificateLayoutRenderTests(unittest.TestCase):
         return FakeGenerator
 
     def call_linked_names(self):
-        return certificate_layout_render.linked_names(self.gateway, self.note)
+        return self.module.linked_names(self.gateway, self.note)
 
     def call_render(self, *, preview=False, names="default", layout_data=None):
         if names == "default":
             names = (self.names["Patient"], self.names["Healthcare Practitioner"])
-        return certificate_layout_render.render_layout(
+        return self.module.render_layout(
             self.gateway, self.note,
             self.layout if layout_data is None else layout_data,
             names, preview=preview,
@@ -501,7 +529,7 @@ class CertificateLayoutRenderTests(unittest.TestCase):
         self.assertIn("@font-face", format_doc.get("css"))
         self.assertIn("Sarabun", format_doc.get("css"))
         self.assertNotIn("fonts.googleapis.com", format_doc.get("css"))
-        font = (Path(certificate_layout_render.__file__).resolve().parents[1]
+        font = (Path(self.module.__file__).resolve().parents[1]
                 / "core" / "fonts" / "Sarabun-Regular.ttf").read_bytes()
         self.assertIn(base64.b64encode(font).decode("ascii"), format_doc.get("css"))
         stored = json.loads(format_doc.get("format_data"))
@@ -532,6 +560,11 @@ class CertificateLayoutRenderTests(unittest.TestCase):
         self.assertNotIn("Patient &amp;amp; label", body)
         self.assertIn("Section &amp; label", body)
         self.assertIn("Static &amp; text", body)
+        self.assertNotIn("ClinicCertificate", body)
+        self.assertEqual(
+            [field for _value, field in self.format_value_calls],
+            ["patient_name", "practitioner_name"],
+        )
         # Raw persisted values and request context are preserved.
         self.assertEqual(self.note[PREFIX + "opinion"], "Rest <b> & 'quote'\nline two")
         self.assertEqual(self.note[PREFIX + "license"], "Lic <7> & \"q\"")
@@ -552,9 +585,12 @@ class CertificateLayoutRenderTests(unittest.TestCase):
         self.assertTrue(result.startswith(b"%PDF-"))
         self.assertEqual(self.frappe.db.transaction_writes, 4)
 
-    def test_preview_marks_visible_repeated_watermark_and_issue_does_not(self):
+    def test_preview_configures_repeating_watermark_and_issue_does_not(self):
         preview = self.call_render(preview=True)
-        self.assertIn("ตัวอย่างเท่านั้น — PREVIEW ONLY".encode("utf-8"), preview)
+        watermark = "ตัวอย่างเท่านั้น — PREVIEW ONLY".encode("utf-8")
+        self.assertIn(watermark, preview)
+        self.assertIn(b"document-footer-content", preview)
+        self.assertIn(b"color:#9b1c1c !important", preview)
         self.assertEqual(self.instances[0].print_settings.repeat_header_footer, 1)
         footer = json.loads(self.print_formats[0].get("format_data"))["footer"]
         fields = [field for column in footer["columns"] for field in column["fields"]]
@@ -569,7 +605,7 @@ class CertificateLayoutRenderTests(unittest.TestCase):
         self.instances.clear()
         self.print_formats.clear()
         issued = self.call_render(preview=False)
-        self.assertNotIn("PREVIEW ONLY".encode("utf-8"), issued)
+        self.assertNotIn(b"PREVIEW ONLY", issued)
         self.assertEqual(self.instances[0].print_settings.repeat_header_footer, 0)
         self.assertEqual(
             json.loads(self.print_formats[0].get("format_data"))["footer"],
@@ -670,6 +706,84 @@ class CertificateLayoutRenderTests(unittest.TestCase):
         self.frappe.db.transaction_writes = 0
         self.render_result = None
         self.generator_on_render = None
+
+    def test_render_refreshes_metadata_and_denies_revoked_masks_after_preview(self):
+        self.frappe.local.role_permissions[("Patient", self.actor, False)] = {"stale": 1}
+        self.call_render(preview=True)
+        for doctype in ("Clinical Note", "Patient", "Healthcare Practitioner"):
+            self.assertIn(f"masked_fields::{doctype}::::{self.actor}", self.deleted_cache_keys)
+        self.assertNotIn(("Patient", self.actor, False), self.frappe.local.role_permissions)
+        instances_before = len(self.instances)
+        for doctype, field in (
+            ("Patient", "patient_name"),
+            ("Healthcare Practitioner", "practitioner_name"),
+            ("Clinical Note", PREFIX + "opinion"),
+        ):
+            with self.subTest(doctype=doctype), patch.dict(self.masked, {doctype: {field}}):
+                with self.assertRaises(self.frappe.PermissionError):
+                    self.call_render(preview=False)
+                self.assertEqual(len(self.instances), instances_before)
+                self.assertEqual(len(self.print_formats), 1)
+
+    def test_render_blank_leave_dates_use_empty_native_fallback_without_invention(self):
+        self.note[PREFIX + "leave_from"] = None
+        self.note[PREFIX + "leave_to"] = ""
+        result = self.call_render(preview=False)
+        self.assertNotIn(PREFIX + "leave_from", self.formatted_calls)
+        self.assertNotIn(PREFIX + "leave_to", self.formatted_calls)
+        body = result.decode("utf-8")
+        for label in ("Leave from", "Leave to"):
+            self.assertIn(f'{label}</span><span class="value"><!-- --></span>', body)
+        self.assertNotIn("None", body)
+        self.assertIn("23-12-2026", body)
+        self.assertIn("20-12-2026", body)
+
+    def test_render_blocks_inherited_bypass_flag_and_requires_native_read_or_print(self):
+        self.note.flags = Doc(ignore_permissions=True, other=True)
+        original = self.note.flags
+        self.call_render()
+        self.assertEqual(self.validation_flags, [None])
+        self.assertIs(self.note.flags, original)
+        self.assertTrue(self.note.flags.get("ignore_permissions"))
+        self.deny_validation = True
+        with self.assertRaises(self.frappe.PermissionError):
+            self.call_render()
+        self.assertIs(self.note.flags, original)
+        self.deny_validation = False
+        for permissions in ({"read"}, {"print"}):
+            self.allowed_note_permissions = permissions
+            self.call_render()
+        self.allowed_note_permissions = set()
+        self.note.flags = Doc(ignore_permissions=True)
+        self.validated.clear()
+        instances = len(self.instances)
+        with self.assertRaises(self.frappe.PermissionError):
+            self.call_render()
+        self.assertEqual(self.validated, [])
+        self.assertEqual(len(self.instances), instances)
+        self.assertTrue(self.note.flags.get("ignore_permissions"))
+        self.assertIs(self.frappe.local.request, self.request)
+        self.assertIs(self.frappe.local.form_dict, self.form_dict)
+
+    def test_render_escapes_literal_entities_labels_static_text_and_preserves_thai(self):
+        self.note[PREFIX + "opinion"] = "อาการดีขึ้น &lt;b&gt;"
+        rendered = self.call_render(layout_data=layout(
+            label='Patient &lt; & "quotes"',
+            opinion_label="ความเห็น",
+            static="Literal &lt; & 'quotes'\nSecond line",
+        ))
+        stored = json.loads(self.print_formats[0].get("format_data"))
+        patient_label = stored["sections"][0]["columns"][0]["fields"][0]["label"]
+        self.assertRegex(patient_label, r"\AClinicCertificate[0-9a-f]{32}T[0-9]+Z\Z")
+        body = rendered.decode("utf-8")
+        self.assertNotIn("ClinicCertificate", body)
+        self.assertIn("Patient &amp;lt; &amp; &quot;quotes&quot;", body)
+        self.assertNotIn("Patient &amp;amp;lt;", body)
+        self.assertIn("Literal &amp;lt; &amp; &#x27;quotes&#x27;<br>Second line", body)
+        self.assertIn("ความเห็น", body)
+        self.assertIn("อาการดีขึ้น &amp;lt;b&amp;gt;", body)
+        self.assertEqual(self.note[PREFIX + "opinion"], "อาการดีขึ้น &lt;b&gt;")
+        self.assertIn("อาการดีขึ้น".encode("utf-8"), rendered)
 
     def test_render_rejects_invalid_layout_or_note_identity_before_generator(self):
         for bad_layout in (

@@ -136,14 +136,17 @@ def _render_layout(gateway, note, format_name, layout, names):
     fresh = access._read(gateway, formats._DOCTYPE, format_name)
     if fresh is None:
         raise access.UnverifiedAccess
-    state = publications.publication_state(fresh.as_dict(), disabled=0)
+    state = publications.publication_state(fresh, disabled=0)
     if (
         state is None or state["name"] != format_name or state["layout"] != layout
         or f.flags.get("ignore_print_permissions")
     ):
         raise access.UnverifiedAccess
     cached = f.get_cached_doc(formats._DOCTYPE, format_name)
-    if cached.as_dict() != fresh.as_dict():
+    if (
+        publications.publication_state(cached, disabled=0) is None
+        or publications.publication_row(cached) != publications.publication_row(fresh)
+    ):
         raise access.UnverifiedAccess
     return certificate_layout_render.render_layout(gateway, note, layout, names, preview=False)
 

@@ -2,6 +2,7 @@
 
 import base64
 import json
+import re
 from copy import deepcopy
 from html import escape
 from pathlib import Path
@@ -12,6 +13,7 @@ from clinic_ui.core.print_layout import parse_print_layout
 from clinic_ui.core.text import is_wire_safe_text
 from clinic_ui.runtime import certificate_access as access
 from clinic_ui.runtime import certificate_publication as publications
+from clinic_ui.runtime.print_layouts import _preview_text_tokens, _refresh_read_permissions
 
 _FONT = Path(__file__).resolve().parents[1] / "core" / "fonts" / "Sarabun-Regular.ttf"
 _NOTE = "Clinical Note"
@@ -65,8 +67,8 @@ def linked_names(gateway, note):
     f = gateway.frappe
     if note.get("doctype") != _NOTE:
         raise f.PermissionError
+    note_meta = _refresh_read_permissions(f, _NOTE)
     _require_fields(gateway, _NOTE, tuple(_TARGETS))
-    note_meta = f.get_meta(_NOTE)
     result = []
     for link_field, (target_doctype, target_field) in _TARGETS.items():
         link_definition = _definition(note_meta, link_field)
@@ -76,8 +78,9 @@ def linked_names(gateway, note):
             or link_definition.options != target_doctype
         ):
             raise f.PermissionError
+        target_meta = _refresh_read_permissions(f, target_doctype)
         _require_fields(gateway, target_doctype, (target_field,))
-        target_definition = _definition(f.get_meta(target_doctype), target_field)
+        target_definition = _definition(target_meta, target_field)
         if (
             target_definition is None
             or target_definition.fieldtype != "Data"
@@ -191,6 +194,8 @@ def render_layout(gateway, note, layout, names, *, preview: bool):
             field.pop("options", None)
     if type(preview) is not bool:
         raise access.UnverifiedAccess
+    prefix = f"ClinicCertificate{token_hex(16)}T"
+    escaped = _preview_text_tokens(prepared, prefix)
     if preview:
         _preview_layout(prepared)
 
@@ -202,7 +207,9 @@ def render_layout(gateway, note, layout, names, *, preview: bool):
         def get_main_html(self):
             # Site-wide Print Style may inject arbitrary CSS or URLs.
             self.context.print_style = None
-            return super().get_main_html()
+            return re.sub(
+                rf"{prefix}[0-9]+Z", lambda match: escaped[match[0]], super().get_main_html(),
+            )
 
         def _prepare_field(self, df, section, eval_locals):
             super()._prepare_field(df, section, eval_locals)
@@ -223,7 +230,8 @@ def render_layout(gateway, note, layout, names, *, preview: bool):
                 return
             raw = self.doc.get(fieldname)
             if raw in (None, ""):
-                df["_value"] = ""
+                # Native Data uses `_value or doc.get_formatted(...)`.
+                df["_value"] = "<!-- -->"
             elif df.get("fieldtype") == "Small Text":
                 df["_value"] = escape(str(raw)).replace("\n", "<br>")
             else:
@@ -247,9 +255,14 @@ def render_layout(gateway, note, layout, names, *, preview: bool):
         local.form_dict = f._dict()
         from frappe.www.printview import validate_print_permission
 
-        validate_print_permission(note)
         if had_flags:
             note.flags = f._dict()
+        if not (
+            f.has_permission(_NOTE, ptype="read", doc=note)
+            or f.has_permission(_NOTE, ptype="print", doc=note)
+        ):
+            raise f.PermissionError
+        validate_print_permission(note)
         format_doc = _format_document(f, prepared, preview)
         renderer = CertificateLayoutGenerator(format_doc, note)
         if preview:

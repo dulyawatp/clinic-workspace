@@ -15,6 +15,31 @@ const item = {
 const message = { appointment: "APT-1", encounter: "ENC-1", page: 1, items: [item], hasNext: true };
 const list = (page = 1) => listDoctorCertificateOptions("APT-1", "ENC-1", page, "", new AbortController().signal);
 
+it("accepts only name, kind and revision for visual options alongside legacy options", async () => {
+  const layout = { name: `Clinic MC Layout - ${item.config.title}`, kind: "layout", modified: "2026-12-27 08:00:00.000001" };
+  const fetch = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(Response.json({
+    message: { ...message, items: [item, layout] },
+  })).mockResolvedValueOnce(Response.json({
+    message: { ...message, items: [{ ...layout, config: item.config }] },
+  }));
+  expect(await list()).toEqual({ kind: "ready", value: { ...message, items: [item, layout] } });
+  expect(await list()).toEqual({ kind: "unavailable" });
+  expect(fetch).toHaveBeenCalledTimes(2);
+});
+
+it.each([
+  { name: "Fit to work" },
+  { name: "Clinic MC Layout - " },
+  { name: "Clinic MC Layout - <unsafe>" },
+  { modified: " " },
+  { modified: " revision" },
+])("rejects a malformed published visual option (%j)", async (change) => {
+  vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({
+    message: { ...message, items: [{ name: "Clinic MC Layout - Fit to work", kind: "layout", modified: "revision", ...change }] },
+  }));
+  expect(await list()).toEqual({ kind: "unavailable" });
+});
+
 beforeEach(() => {
   session.token = "doctor-csrf";
   setClinicRequestContext({ workspace: "DOC", sessionEpoch: "doctor-epoch" });

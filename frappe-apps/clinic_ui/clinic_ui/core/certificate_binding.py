@@ -87,3 +87,53 @@ def verify_filename(settings, filename, *, site, company, owner, note, file_id, 
     except ValueError:
         return False
     return hmac.compare_digest(tag, expected)
+
+
+_REVIEW_DOMAIN = "clinic-ui-certificate-review:v1"
+_REVIEW_KEYS = (
+    "actor", "site", "company", "appointment", "encounter", "patient", "practitioner",
+    "format", "layoutModified", "encounterModified", "layout", "license", "opinion",
+    "leaveFrom", "leaveTo", "number", "patientName", "doctorName", "issuedDate", "visitDate",
+)
+
+
+def _review_encoded(key_id, binding):
+    if not isinstance(binding, Mapping) or set(binding) != set(_REVIEW_KEYS):
+        raise ValueError("Invalid certificate review binding")
+    if not isinstance(binding["layout"], Mapping):
+        raise ValueError("Invalid certificate review binding")
+    values = []
+    for key in _REVIEW_KEYS:
+        value = binding[key]
+        if key == "layout":
+            values.append(value)
+        elif isinstance(value, str):
+            values.append(value)
+        else:
+            raise ValueError("Invalid certificate review binding")
+    try:
+        metadata = json.dumps(
+            [_REVIEW_DOMAIN, key_id, *values],
+            ensure_ascii=False, separators=(",", ":"), sort_keys=True, allow_nan=False,
+        )
+        return metadata.encode("utf-8")
+    except (TypeError, ValueError, UnicodeEncodeError, RecursionError):
+        raise ValueError("Invalid certificate review binding") from None
+
+
+def review_token(settings, *, binding):
+    """Sign the exact reviewed selection and inputs with a separate domain."""
+    key_id = settings.get("active") if isinstance(settings, Mapping) else None
+    key = _key(settings, key_id)
+    return hmac.new(key, _review_encoded(key_id, binding), digestmod="sha256").hexdigest()
+
+
+def verify_review_token(settings, token, *, binding):
+    """Constant-time verification of a 64 lowercase hex review token."""
+    if not isinstance(token, str) or re.fullmatch(_HEX_256, token) is None:
+        return False
+    try:
+        expected = review_token(settings, binding=binding)
+    except (TypeError, ValueError):
+        return False
+    return hmac.compare_digest(token, expected)

@@ -26,6 +26,11 @@ class Doc(dict):
         return {key: value for key, value in self.items() if key != "flags"}
 
 
+class PublicationDoc(Doc):
+    def as_dict(self):
+        return {**super().as_dict(), "custom_format": int(bool(self["custom_format"]))}
+
+
 class CertificateReleaseTests(unittest.TestCase):
     owner = "doctor@example.test"
     note_id = "a" * 32
@@ -277,13 +282,13 @@ class CertificateReleaseTests(unittest.TestCase):
 
     def configure_visual(self):
         layout = deepcopy(self.visual_layout)
-        publication = Doc({
+        publication = PublicationDoc({
             **publications.NATIVE,
             "doctype": "Print Format", "name": self.visual_name,
             "html": render_snapshot(layout), "modified": "2026-12-23 10:00:00.000001",
             "modified_by": self.owner,
         })
-        cached = Doc(publication)
+        cached = PublicationDoc(publication)
         original_get_doc = self.get_doc
 
         def get_doc(doctype, name=None):
@@ -392,6 +397,19 @@ class CertificateReleaseTests(unittest.TestCase):
                 config=self.config, values=self.values, layout=layout, names=self.visual_names,
             )
         render.assert_not_called()
+        self.assertEqual(self.events, [])
+
+    def test_visual_release_rejects_raw_check_values_hidden_by_as_dict(self):
+        layout, publication, cached, render = self.configure_visual()
+        for side, doc in (("fresh", publication), ("cached", cached)):
+            with self.subTest(side=side), patch.dict(doc, custom_format=2):
+                self.assertEqual(publication.as_dict(), cached.as_dict())
+                self.assertIsNone(publications.publication_state(doc))
+                self.assertIsNotNone(publications.publication_state(doc.as_dict()))
+                with self.assertRaises(UnverifiedAccess):
+                    self.release_visual(layout)
+        render.assert_not_called()
+        self.assertIsNone(self.file)
         self.assertEqual(self.events, [])
 
     def test_visual_release_refuses_changed_recipients_and_second_share_failure(self):

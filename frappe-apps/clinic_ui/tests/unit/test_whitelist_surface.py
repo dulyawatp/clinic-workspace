@@ -33,6 +33,7 @@ EXPECTED_ENDPOINTS = {
     "clinic_ui.api.certificate_access.share_format",
     "clinic_ui.api.certificate_access.create_cashier_group",
     "clinic_ui.api.doctor_certificates.options",
+    "clinic_ui.api.doctor_certificates.preview",
     "clinic_ui.api.doctor_certificates.issue",
     "clinic_ui.api.certificate_queue.list_queue",
     "clinic_ui.api.certificate_queue.open_pdf",
@@ -235,6 +236,7 @@ EXPECTED_METHODS = {
     "clinic_ui.api.certificate_access.share_format": ["POST"],
     "clinic_ui.api.certificate_access.create_cashier_group": ["POST"],
     "clinic_ui.api.doctor_certificates.options": ["POST"],
+    "clinic_ui.api.doctor_certificates.preview": ["POST"],
     "clinic_ui.api.doctor_certificates.issue": ["POST"],
     "clinic_ui.api.certificate_queue.list_queue": ["POST"],
     "clinic_ui.api.certificate_queue.open_pdf": ["POST"],
@@ -572,8 +574,7 @@ class WhitelistSurfaceTests(unittest.TestCase):
                         if (path in (certificate_adapter, certificate_access_adapter, print_layout_adapter)
                                 and ast.unparse(node) == "doc.insert()"):
                             continue
-                        if (path == print_layout_adapter
-                                and ast.unparse(node) in ("publication.save()", "locked.save()")):
+                        if path == print_layout_adapter and ast.unparse(node) == "publication.save()":
                             continue
                         if path == certificate_issue_adapter and ast.unparse(node) == "doc.insert(set_name=number)":
                             continue

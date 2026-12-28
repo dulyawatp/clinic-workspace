@@ -815,7 +815,8 @@ function LinkedVisit({ initial, appointmentRef, enrolledDoctor, annotationCallba
       />
       {enrolledDoctor && confirmedNativeAppointment && encounter && (savedDraft || completed) &&
         sameContext(initial, record) && initial.encounter?.id === encounter.id && (
-          <DoctorCertificateOptions key={visitScope} appointment={context.appointment} encounter={encounter.id} />
+          <DoctorCertificateOptions key={visitScope} appointment={context.appointment} encounter={encounter.id}
+            encounterModified={encounter.modified} />
         )}
       {(feedback || !completed || exitBlocked) && (
         <div className={`linked-visit-actionbar${confirm || exitBlocked ? " linked-visit-actionbar--expanded" : ""}`}>

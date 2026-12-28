@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { type CertificateFormat, certificateFormat } from "./certificate-formats";
+import { certificateFormat, certificateLayoutName, certificateLayoutRevision } from "./certificate-formats";
 import { FRAPPE_CSRF_HEADER, frappeRequest } from "./frappe";
 import { nativeCsrfToken } from "./session";
 
@@ -7,8 +7,14 @@ const errorEnvelope = z.object({
   code: z.string().optional(),
   message: z.object({ code: z.string() }).optional(),
 });
+const certificateOption = z.union([
+  certificateFormat,
+  z.strictObject({ name: certificateLayoutName, kind: z.literal("layout"), modified: certificateLayoutRevision }),
+]);
+export type DoctorCertificateOption = z.infer<typeof certificateOption>;
+
 type Outcome =
-  | { kind: "ready"; value: { appointment: string; encounter: string; page: number; items: CertificateFormat[]; hasNext: boolean } }
+  | { kind: "ready"; value: { appointment: string; encounter: string; page: number; items: DoctorCertificateOption[]; hasNext: boolean } }
   | { kind: "denied" | "expired" | "forbidden" | "invalid" | "unavailable" };
 
 export async function listDoctorCertificateOptions(
@@ -40,7 +46,7 @@ export async function listDoctorCertificateOptions(
         appointment: z.literal(appointment),
         encounter: z.literal(encounter),
         page: z.literal(page),
-        items: z.array(certificateFormat).max(20),
+        items: z.array(certificateOption).max(20),
         hasNext: z.boolean(),
       }) });
       const parsed = receipt.safeParse(await response.json());

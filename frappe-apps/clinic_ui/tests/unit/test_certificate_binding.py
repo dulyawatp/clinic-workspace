@@ -125,3 +125,93 @@ class CertificateBindingTest(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         signed_filename(SETTINGS, **changed)
                     self.assertFalse(verify_filename(SETTINGS, filename, **changed))
+
+
+REVIEW_BINDING = {
+    "actor": "doctor@example.com",
+    "site": "site.example",
+    "company": "Clinic Ω",
+    "appointment": "APT-1",
+    "encounter": "ENC-1",
+    "patient": "PAT-1",
+    "practitioner": "HP-1",
+    "format": "Clinic MC Layout - Visit",
+    "layoutModified": "2026-12-27 12:00:00.000001",
+    "encounterModified": "2026-12-20 08:01:02.123456",
+    "layout": {"header": {"columns": []}, "footer": {"columns": []}, "sections": []},
+    "license": "Doctor #12",
+    "opinion": "Rest <today>",
+    "leaveFrom": "2026-12-23",
+    "leaveTo": "2026-12-24",
+    "number": "a" * 32,
+    "patientName": "Patient Example",
+    "doctorName": "Doctor Example",
+    "issuedDate": "2026-12-23",
+    "visitDate": "2026-12-20",
+}
+
+
+class CertificateReviewSigningTest(unittest.TestCase):
+    def test_review_token_is_64_hex_binds_every_value_and_uses_separate_domain(self):
+        sign = getattr(certificate_binding, "review_token", None)
+        verify = getattr(certificate_binding, "verify_review_token", None)
+        self.assertIsNotNone(sign, "review token signer unavailable")
+        self.assertIsNotNone(verify, "review token verifier unavailable")
+        token = sign(SETTINGS, binding=REVIEW_BINDING)
+        self.assertRegex(token, r"\A[0-9a-f]{64}\Z")
+        self.assertTrue(verify(SETTINGS, token, binding=REVIEW_BINDING))
+        for field, value in {
+            "actor": "other@example.com",
+            "site": "other.example",
+            "company": "Other Clinic",
+            "appointment": "APT-other",
+            "encounter": "ENC-other",
+            "patient": "PAT-other",
+            "practitioner": "HP-other",
+            "format": "Clinic MC Layout - Other",
+            "layoutModified": "rev-2",
+            "encounterModified": "rev-2",
+            "layout": {"header": {"columns": []}, "footer": {"columns": []}, "sections": [{}]},
+            "license": "Other license",
+            "opinion": "Other opinion",
+            "leaveFrom": "2026-12-24",
+            "leaveTo": "2026-12-25",
+            "number": "b" * 32,
+            "patientName": "Other Patient",
+            "doctorName": "Other Doctor",
+            "issuedDate": "2026-12-24",
+            "visitDate": "2026-12-21",
+        }.items():
+            with self.subTest(field=field):
+                self.assertFalse(verify(SETTINGS, token, binding=REVIEW_BINDING | {field: value}))
+        self.assertNotEqual(
+            token, sign(SETTINGS, binding=REVIEW_BINDING | {"layout": {"sections": []}}),
+        )
+
+    def test_review_token_rejects_wrong_shape_invalid_key_and_changed_settings(self):
+        sign = getattr(certificate_binding, "review_token", None)
+        verify = getattr(certificate_binding, "verify_review_token", None)
+        self.assertIsNotNone(sign, "review token signer unavailable")
+        self.assertIsNotNone(verify, "review token verifier unavailable")
+        token = sign(SETTINGS, binding=REVIEW_BINDING)
+        for invalid in ("", token.upper(), "g" * 64, token[:-1], token + "0", None, 1):
+            with self.subTest(token=invalid):
+                self.assertFalse(verify(SETTINGS, invalid, binding=REVIEW_BINDING))
+        rotated = {"active": "key-2", "keys": {"key-2": "34" * 32}}
+        self.assertFalse(verify(rotated, token, binding=REVIEW_BINDING))
+        for settings in (None, {}, {"active": "key-1", "keys": {"key-1": "short"}}):
+            with self.subTest(settings=settings):
+                self.assertFalse(verify(settings, token, binding=REVIEW_BINDING))
+                with self.assertRaises(ValueError) as caught:
+                    sign(settings, binding=REVIEW_BINDING)
+                self.assertNotIn("AB", str(caught.exception))
+        for binding in (
+            None, {}, REVIEW_BINDING | {"extra": "value"},
+            {key: value for key, value in REVIEW_BINDING.items() if key != "layout"},
+            REVIEW_BINDING | {"license": None},
+            REVIEW_BINDING | {"layout": {"sections": [{"label": float("nan")}]}},
+        ):
+            with self.subTest(binding=binding):
+                with self.assertRaises(ValueError):
+                    sign(SETTINGS, binding=binding)
+                self.assertFalse(verify(SETTINGS, token, binding=binding))
