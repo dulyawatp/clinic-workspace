@@ -82,10 +82,69 @@ and new operation key. Patient, Customer and Contact counts stayed at 17,
 17 and 39. All 17 monitored baseline entries, including the accounting
 and stock digests, matched before and after the review.
 
+## Shared email and intentional duplicate confirmation
+
+After service recovery, Reception searched for an unused synthetic email
+and registered a first Patient. A second registration used that email
+with a different name and mobile. The review showed one masked email-only
+match for the first Patient. Reception explicitly confirmed once with
+the same registration payload and operation key. A fresh search returned
+exactly the two expected profiles.
+
+The ordinary operation count went from 18 to 19 to 20. One committed
+receipt per key referenced its corresponding Patient. Patient, Customer
+and Contact counts each increased by two overall. The two Patients had
+distinct Customers and Contacts. Digests of the first Patient, Customer
+and Contact matched before and after the second registration. No User
+matched the address. User and Email Queue counts stayed at 24 and five.
+Invoice, Payment Entry, stock and accounting ledger digests were unchanged.
+This case did not test simultaneous submissions or replay.
+
+## Cashier PDF cache header retest
+
+On the same release, a Cashier and a Pharmacy user in their Cashier
+workspace each opened the previously issued synthetic certificate once
+through Clinic UI. The template was disabled. Both PDF responses returned
+HTTP 200 with `Cache-Control` containing `private` and `no-store` and no
+`public` directive. Both print tabs opened. Both 11,469-byte PDFs matched
+the earlier issued copy byte for byte. The 17 monitored baseline entries
+were unchanged. This verifies the response and print tab, not a physical
+printer. **Audit persistence failed across the restart described below.**
+
+## OrbStack restart and recovery
+
+At about 21:28 Bangkok time, the operator restarted OrbStack during the
+initial email search, before the browser forwarded a registration. No
+submission intent existed. MariaDB reported a clean shutdown and readiness.
+Docker reassigned the database IP. The `db` alias resolved to the new
+address. The backend, worker, scheduler and internal Mailpit had not
+restarted automatically; the web server could not resolve its upstream.
+
+After approval, the operator isolated ingress and reused the same pinned
+containers, volumes, site and release. No restore, migration, site config
+change or role reapplication was performed. The backend passed the route
+barrier in 21.28 seconds. All 17 monitored baseline entries matched the
+pre-interruption snapshot. There were still 18 registration operations,
+17 Patients and zero matches on the proposed email and mobiles. A fresh
+six-artifact backup was verified before resuming work, including 894 base
+tables, six sequences, 61 site archive members and queue Redis. Private
+HTTP and both TLS checks returned 200 and matched seven asset hashes.
+The worker was idle, queues empty and scheduler running at final check.
+
+**Open audit issue:** Access Log remained at five rows after the next
+scheduled deferred insert run at 22:20 Bangkok time. No rows were found
+for the two pre-restart PDF opens, and the Access Log queue was empty.
+Installed Frappe queues these inserts in cache Redis, not queue Redis.
+Cache Redis saved an RDB on shutdown, but its data directory is on
+`tmpfs` with no persistent mount. Startup logs did not show an RDB load.
+This is consistent with losing unflushed audit entries; there was no
+pre-restart queue snapshot to prove their presence. No audit rows were
+backfilled and no PDF was reopened to manufacture evidence. Resolve and
+verify audit durability before production.
+
 ## Outstanding
 
-Live checks did not cover email-only matches, duplicate confirmation,
-identical mobile and telephone,
+Live checks did not cover identical mobile and telephone,
 stale/uncertain edits, permission revocation, shared Contacts, global search
-with a 140-character email, or the Cashier PDF cache header. Do not infer
+with a 140-character email. Do not infer
 these results from automated tests or the successful directory searches.
