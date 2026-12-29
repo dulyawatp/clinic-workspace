@@ -142,9 +142,37 @@ pre-restart queue snapshot to prove their presence. No audit rows were
 backfilled and no PDF was reopened to manufacture evidence. Resolve and
 verify audit durability before production.
 
+## December 29 follow-up: 140-character global search
+
+On the existing private UAT running A4 tree `cd98ffb842075d1fed65d0a00f72dc1420e47380`,
+Frappe accepted the complete synthetic email unchanged. It had a 64-character
+local part and a 62-character subdomain under `example.test`. The controller
+rechecked the 14 backup artifacts and the 18 monitored entries before writing.
+
+Reception opened global search from the top bar in English at 1440×960
+and Thai at 390×844. Both returned zero results before registration.
+After registration, both returned exactly one result matching the opaque
+reference independently resolved for the new Patient under Reception's
+permissions. Each context sent the full address in one native search POST.
+No fallback or exact query in the inspected URLs or browser storage was
+observed. This does not assess server logs or browser internals.
+
+Staff submitted one registration through Clinic UI with a unique synthetic
+mobile and no telephone. The UI acknowledgement and committed receipt
+matched the independently identified Patient, including receipt checks
+against the actor and Patient timestamps. The previous 20 operations
+were unchanged (17 committed, three pending). No retry was made.
+
+Readback found one new Patient, Customer and Contact, two Contact links,
+one primary mobile and one primary email. No invitation was requested.
+User count and the monitored Portal User, Call Log, Email Queue, financial
+and stock records were unchanged. After both matched searches the worker
+was idle, queues empty and all ten services running.
+
 ## Outstanding
 
 Live checks did not cover identical mobile and telephone,
-stale/uncertain edits, permission revocation, shared Contacts, global search
-with a 140-character email. Do not infer
-these results from automated tests or the successful directory searches.
+stale/uncertain edits, permission revocation or shared Contacts.
+The identical-number case was not submitted: a failed native Contact
+save can leave a pending registration operation even if the Patient
+transaction rolls back.
