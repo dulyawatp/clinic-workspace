@@ -6,6 +6,9 @@ app_email = ""
 app_license = "MIT"
 app_version = "0.0.1"
 
+after_install = "clinic_ui.setup_lab_report_folder.ensure_lab_report_folder"
+after_migrate = after_install
+
 # Intentionally minimal. This app declares only its private server-owned
 # billing-handoff DocType, no doc_event, no permission_query_conditions, and no
 # override_whitelisted_methods. It adds read
