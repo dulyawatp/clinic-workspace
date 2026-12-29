@@ -1,11 +1,16 @@
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
+import { Link } from "react-router-dom";
 import { RequireSession } from "../../app/guards";
+import { ROUTES } from "../../app/routes";
+import { useSession } from "../../app/SessionProvider";
 import { getCapability } from "../../domain/capability";
 import { toI18nKey } from "../../domain/errors";
+import { nativeTransportEnabled } from "../../transport/native/flag";
 import { useReadQuery } from "../../transport/read/query";
 import { PageHeader } from "../../ui/PageHeader";
 import { StatePanel } from "../../ui/StatePanel";
+import { PRIVATE_BILLING_HANDOFF_QUERY } from "../finance/CashierPrivateBillingHandoff";
 import { useCapabilities } from "../shell/CapabilityProvider";
 import { BillingHandoff, type CheckoutVisit } from "./BillingHandoff";
 import { CheckoutSamples } from "./CheckoutSamples";
@@ -29,7 +34,54 @@ function CheckoutContent() {
     );
   if (capability === "error_upstream")
     return <StatePanel kind="error" title={t("errors.UPSTREAM_UNAVAILABLE")} />;
-  return <CheckoutView />;
+  return nativeTransportEnabled() ? <NativeCheckout /> : <CheckoutView />;
+}
+
+function NativeCheckout() {
+  const { t } = useTranslation();
+  const { status, session } = useSession();
+  const { caps } = useCapabilities();
+  const activeWorkspace =
+    status === "authenticated" &&
+    session?.mode === "live" &&
+    session.user.roles.length === 1
+      ? session.user.roles[0]
+      : undefined;
+  if (activeWorkspace !== "CAS" && activeWorkspace !== "REC")
+    return (
+      <StatePanel kind="permission-denied" title={t("state.denied.title")} />
+    );
+  const canBook = getCapability(caps, "write.appointment.book") === "enabled";
+  return (
+    <>
+      <PageHeader title={t("nav.checkout")} />
+      <div className="shell-page-body">
+        <div className="reception-card">
+          <p className="queue-note">{t("checkout.native.noCheckout")}</p>
+          {activeWorkspace === "CAS" ? (
+            <Link
+              className="pc-button pc-button--primary"
+              to={`${ROUTES.invoices}${PRIVATE_BILLING_HANDOFF_QUERY}`}
+            >
+              {t("checkout.native.billingQueue")}
+            </Link>
+          ) : canBook ? (
+            <>
+              <p className="queue-note">{t("checkout.native.patientSearch")}</p>
+              <Link
+                className="pc-button pc-button--primary"
+                to={`${ROUTES.reception}?book=1&source=checkout`}
+              >
+                {t("checkout.followUp")}
+              </Link>
+            </>
+          ) : (
+            <p className="queue-note">{t("checkout.followUpUnavailable")}</p>
+          )}
+        </div>
+      </div>
+    </>
+  );
 }
 
 function CheckoutView() {

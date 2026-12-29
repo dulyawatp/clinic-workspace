@@ -1,14 +1,173 @@
 import { render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { HttpResponse, http } from "msw";
-import { expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { CapabilityMap } from "../../domain/capability";
+import { storeLocale } from "../../i18n/locale-storage";
 import { server } from "../../test/msw/server";
 import {
   renderWithFixtures,
   setViewport,
   withFixtures,
 } from "../../test/render";
+import * as readQueries from "../../transport/read/query";
+import { CapabilityProvider } from "../shell/CapabilityProvider";
 import { CheckoutPage } from "./CheckoutPage";
+
+describe.each([
+  {
+    locale: "en",
+    booking: "Book follow-up",
+    billing: "Billing handoff queue",
+    search:
+      "Search for the patient in Reception and confirm their details before booking.",
+    noCheckout: "This page does not change the appointment status.",
+    bookingUnavailable: "Follow-up booking is not enabled for this account.",
+    denied: "Permission denied",
+    unavailable: "The service is unavailable. Try again.",
+  },
+  {
+    locale: "th",
+    booking: "นัดติดตาม",
+    billing: "คิวส่งต่อข้อมูลค่าบริการ",
+    search: "ค้นหาผู้ป่วยในหน้าฝ่ายต้อนรับ แล้วตรวจสอบข้อมูลก่อนจองนัด",
+    noCheckout: "หน้านี้ไม่เปลี่ยนสถานะนัดหมาย",
+    bookingUnavailable: "การจองนัดติดตามไม่เปิดใช้งานสำหรับบัญชีนี้",
+    denied: "ไม่มีสิทธิ์เข้าถึงหน้านี้",
+    unavailable: "ระบบปลายทางไม่พร้อมใช้งาน กรุณาลองใหม่",
+  },
+] as const)(
+  "native checkout in $locale",
+  ({
+    locale,
+    booking,
+    billing,
+    search,
+    noCheckout,
+    bookingUnavailable,
+    denied,
+    unavailable,
+  }) => {
+    function renderNative(
+      role: string,
+      caps: CapabilityMap = {
+        "read.billing": "read_only",
+        "write.appointment.book": "enabled",
+      },
+      capabilityOverride?: CapabilityMap,
+    ) {
+      vi.stubEnv("VITE_CLINIC_NATIVE", "1");
+      storeLocale(locale);
+      const read = vi.spyOn(readQueries, "useReadQuery");
+      const page = withFixtures(
+        capabilityOverride ? (
+          <CapabilityProvider value={capabilityOverride}>
+            <CheckoutPage />
+          </CapabilityProvider>
+        ) : (
+          <CheckoutPage />
+        ),
+        {
+          path: "/clinic/reception/checkout?patient=PRIVATE-PATIENT&visit=PRIVATE-VISIT",
+        },
+      );
+      server.use(
+        http.get("/api/method/clinic_ui.api.session.bootstrap", () =>
+          HttpResponse.json({
+            message: {
+              mode: "live",
+              sessionEpoch: "checkout-epoch",
+              user: {
+                id: "native|checkout",
+                displayName: "Staff",
+                roles: [role],
+              },
+              capabilities: caps,
+              csrfToken: "checkout-csrf-token",
+            },
+          }),
+        ),
+      );
+      render(page);
+      return () => {
+        expect(read).not.toHaveBeenCalled();
+        expect(screen.queryByRole("table")).not.toBeInTheDocument();
+        expect(
+          screen.queryByText("SAMPLE-VIS-CHECKOUT-01"),
+        ).not.toBeInTheDocument();
+      };
+    }
+
+    afterEach(() => {
+      vi.restoreAllMocks();
+      vi.unstubAllEnvs();
+      localStorage.clear();
+    });
+
+    it("offers REC an unseeded follow-up without changing visit status", async () => {
+      const expectNoQueue = renderNative("REC");
+      expect(
+        await screen.findByRole("link", { name: booking }),
+      ).toHaveAttribute("href", "/clinic/reception?book=1&source=checkout");
+      expect(screen.getByText(search)).toBeVisible();
+      expect(screen.getByText(noCheckout)).toBeVisible();
+      expect(
+        screen.queryByRole("link", { name: billing }),
+      ).not.toBeInTheDocument();
+      expectNoQueue();
+    });
+
+    it("offers only the canonical private handoff to CAS", async () => {
+      const expectNoQueue = renderNative("CAS");
+      expect(
+        await screen.findByRole("link", { name: billing }),
+      ).toHaveAttribute("href", "/clinic/invoices?view=billing-handoff");
+      expect(screen.getByText(noCheckout)).toBeVisible();
+      expect(
+        screen.queryByRole("link", { name: booking }),
+      ).not.toBeInTheDocument();
+      expectNoQueue();
+    });
+
+    it("does not offer follow-up when booking is disabled", async () => {
+      const expectNoQueue = renderNative("REC", {
+        "read.billing": "read_only",
+        "write.appointment.book": "read_only",
+      });
+      expect(await screen.findByText(bookingUnavailable)).toBeVisible();
+      expect(screen.getByText(noCheckout)).toBeVisible();
+      expect(screen.queryByRole("link")).not.toBeInTheDocument();
+      expectNoQueue();
+    });
+
+    it("rejects another active workspace even with both capabilities", async () => {
+      const expectNoQueue = renderNative("MGR");
+      expect(await screen.findByText(denied)).toBeVisible();
+      expect(screen.queryByRole("link")).not.toBeInTheDocument();
+      expectNoQueue();
+    });
+
+    it.each([
+      ["denied", denied],
+      ["blocked_unverified", denied],
+      ["error_upstream", unavailable],
+    ] as const)(
+      "preserves the %s billing outcome",
+      async (capability, message) => {
+        // Native bootstrap currently normalizes these states to read_only.
+        // Inject at the provider boundary to verify Checkout respects them.
+        const expectNoQueue = renderNative(
+          "CAS",
+          {},
+          { "read.billing": capability },
+        );
+        expect(await screen.findByText(message)).toBeVisible();
+        expect(screen.queryByRole("link")).not.toBeInTheDocument();
+        expectNoQueue();
+      },
+    );
+  },
+);
 
 it("never shows clinical note content", async () => {
   renderWithFixtures(<CheckoutPage />, { visit: "withNote" });
@@ -100,29 +259,20 @@ it("does not offer checkout follow-up booking to a cashier", async () => {
     name: /นัดติดตาม|follow-up/i,
   });
   expect(button).toBeDisabled();
-  expect(
-    screen.getByText("ฝ่ายต้อนรับเป็นผู้สร้างนัดติดตาม"),
-  ).toBeVisible();
+  expect(screen.getByText("ฝ่ายต้อนรับเป็นผู้สร้างนัดติดตาม")).toBeVisible();
 });
 
 it("renders authored missing-invoice and incomplete-visit sample states", async () => {
   renderWithFixtures(<CheckoutPage />, { visit: "invoiced" });
-  expect(
-    await screen.findByText("ตัวอย่างข้อมูลเช็คเอาท์ที่เขียนไว้"),
-  ).toBeVisible();
+  expect(await screen.findByText("ตัวอย่างข้อมูลเช็คเอาท์ที่เขียนไว้")).toBeVisible();
   expect(screen.getByText("SAMPLE-VIS-CHECKOUT-01")).toBeVisible();
   expect(screen.getByText("SAMPLE-VIS-INCOMPLETE-01")).toBeVisible();
-  expect(
-    screen.getByText("การตรวจเสร็จแล้วแต่ยังไม่มีใบแจ้งหนี้"),
-  ).toBeVisible();
-  expect(
-    screen.getByText("การตรวจยังไม่เสร็จตอนเช็คเอาท์"),
-  ).toBeVisible();
+  expect(screen.getByText("การตรวจเสร็จแล้วแต่ยังไม่มีใบแจ้งหนี้")).toBeVisible();
+  expect(screen.getByText("การตรวจยังไม่เสร็จตอนเช็คเอาท์")).toBeVisible();
   for (const gap of ["การประเมิน", "แผนการรักษา", "หัตถการ"]) {
     expect(screen.getByText(gap)).toBeVisible();
   }
 });
-
 
 it("paginates more than 20 checkout rows and resets to the first page after filtering", async () => {
   const rows = Array.from({ length: 25 }, (_, i) => ({
