@@ -124,6 +124,10 @@ EXPECTED_ENDPOINTS = {
     "clinic_ui.api.lab_reports.upload",
     "clinic_ui.api.reception_checkin.eligibility",
     "clinic_ui.api.reception_checkin.submit",
+    "clinic_ui.api.reception_appointment_changes.options",
+    "clinic_ui.api.reception_appointment_changes.availability",
+    "clinic_ui.api.reception_appointment_changes.reschedule",
+    "clinic_ui.api.reception_appointment_changes.cancel",
     "clinic_ui.api.appointments_cancel_write.cancel",
     "clinic_ui.api.appointments_cancel_write.no_show",
     "clinic_ui.api.encounters_write.save_draft",
@@ -327,6 +331,10 @@ EXPECTED_METHODS = {
     "clinic_ui.api.lab_reports.upload": ["POST"],
     "clinic_ui.api.reception_checkin.eligibility": ["GET"],
     "clinic_ui.api.reception_checkin.submit": ["POST"],
+    "clinic_ui.api.reception_appointment_changes.options": ["POST"],
+    "clinic_ui.api.reception_appointment_changes.availability": ["POST"],
+    "clinic_ui.api.reception_appointment_changes.reschedule": ["POST"],
+    "clinic_ui.api.reception_appointment_changes.cancel": ["POST"],
     "clinic_ui.api.appointments_cancel_write.cancel": ["POST"],
     "clinic_ui.api.appointments_cancel_write.no_show": ["POST"],
     "clinic_ui.api.encounters_write.save_draft": ["POST"],
@@ -547,6 +555,7 @@ class WhitelistSurfaceTests(unittest.TestCase):
         certificate_issue_adapter = PACKAGE_ROOT / "runtime" / "certificate_issue.py"
         certificate_release_adapter = PACKAGE_ROOT / "runtime" / "certificate_release.py"
         active_doctor_hours_adapter = PACKAGE_ROOT / "runtime" / "active_doctor_hours.py"
+        reception_actions_adapter = PACKAGE_ROOT / "runtime" / "reception_appointment_actions.py"
         for path in sorted(PACKAGE_ROOT.rglob("*.py")):
             tree = _tree_without_docstrings(path)
             for node in ast.walk(tree):
@@ -566,6 +575,8 @@ class WhitelistSurfaceTests(unittest.TestCase):
                     ):
                         self.fail(f"{path}: forbidden mutation call frappe.db.{func.attr}")
                     if func.attr in ("insert", "save", "submit", "cancel", "delete"):
+                        if (path == reception_actions_adapter and ast.unparse(node) == "doc.save()"):
+                            continue
                         if (path == recovery_adapter and ast.unparse(func) in ("pick.cancel", "pick.delete")
                                 and not node.args and not node.keywords):
                             continue
@@ -606,6 +617,7 @@ class WhitelistSurfaceTests(unittest.TestCase):
                         certificate_release_adapter,
                         print_layout_adapter,
                         recovery_adapter,
+                        reception_actions_adapter,
                     ) and func.attr in ("sql", "commit"):
                         self.fail(f"{path}: forbidden raw SQL or commit")
                     if path in (certificate_access_adapter, certificate_release_adapter) and func.attr == "add_docshare":

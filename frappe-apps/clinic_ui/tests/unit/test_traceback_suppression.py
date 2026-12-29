@@ -265,6 +265,20 @@ class ErrorEnvelopeSanitizerTests(unittest.TestCase):
                 self.assertEqual(self.body(), {"code": code})
                 self.assertIsNone(self.local.flags.clinic_ui_write_error_code)
 
+    def test_slot_unavailable_round_trips_gateway_and_sanitizer(self):
+        from clinic_ui.runtime.frappe_gateway import Gateway
+
+        self.local.response = {}
+        gateway = Gateway(types.SimpleNamespace(local=self.local))
+        message = gateway.respond_write(409, {"code": "SLOT_UNAVAILABLE"})
+        self.response = FakeResponse(
+            self.json.dumps({"message": message, "_server_messages": ["private"]}),
+            status=self.local.response["http_status_code"],
+        )
+        traceback_module.sanitize_api_error_response(response=self.response)
+        self.assertEqual(self.response.status_code, 409)
+        self.assertEqual(self.body(), {"code": "SLOT_UNAVAILABLE"})
+
     def test_unknown_or_missing_write_code_falls_back_to_status(self):
         for value in (None, "FORGED", "", 5):
             with self.subTest(value=value):

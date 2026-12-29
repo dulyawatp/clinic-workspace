@@ -154,7 +154,7 @@ def suppress_api_tracebacks():
 WRITE_ERROR_CODES = frozenset(
     {
         "WRITE_LOCKED", "OPERATION_CONFLICT", "STALE_VERSION", "STALE_REVIEW",
-        "WRITE_UNCERTAIN", "EMAIL_IN_USE",
+        "WRITE_UNCERTAIN", "EMAIL_IN_USE", "SLOT_UNAVAILABLE",
     }
 )
 
