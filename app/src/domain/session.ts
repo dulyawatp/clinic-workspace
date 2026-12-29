@@ -33,6 +33,8 @@ export interface SessionDTO {
   staffRoleModes?: readonly StaffRoleMode[];
   /** Native discovery only; each catalogue request rechecks authority. */
   labCatalogueRead?: true;
+  /** Native discovery only; each calendar request rechecks authority. */
+  appointmentCalendar?: true;
 }
 
 export function isSelectedReception(session: SessionDTO | null | undefined): boolean {
@@ -73,7 +75,7 @@ export function isRoleList(value: unknown): value is RoleCode[] {
 /**
  * Validate the shared session fields. Native extensions are mapped separately.
  */
-export function isSessionDTO(value: unknown): value is Omit<SessionDTO, "defaultCompany" | "patientContacts" | "paymentSettlement" | "staffActions" | "staffRoleModes" | "labCatalogueRead"> {
+export function isSessionDTO(value: unknown): value is Omit<SessionDTO, "defaultCompany" | "patientContacts" | "paymentSettlement" | "staffActions" | "staffRoleModes" | "labCatalogueRead" | "appointmentCalendar"> {
   if (!isRecord(value) || !isRecord(value.user)) {
     return false;
   }

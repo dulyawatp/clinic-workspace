@@ -15,6 +15,7 @@ import { AppShell } from "../features/shell/AppShell";
 import { LanguageToggle } from "../features/shell/LanguageToggle";
 import { server } from "../test/msw/server";
 import { renderWithFixtures } from "../test/render";
+import { frappeRequest } from "../transport/native/frappe";
 import { App } from "./App";
 import { RequireSession } from "./guards";
 import { RETURN_TO_KEY, rememberReturnTo } from "./return-to";
@@ -107,6 +108,99 @@ function serveNativeCompany(
     }),
   );
 }
+
+it("refreshes calendar discovery without replacing the session and clears it on denial", async () => {
+  let advertised = false;
+  serveNativeCompany(() => ({
+    eligibleWorkspaces: ["REC"],
+    capabilities: { "read.appointment": "read_only" },
+    appointmentCalendar: advertised ? true : undefined,
+  }));
+  const method = "clinic_ui.api.appointments.calendar";
+  server.use(
+    http.get(
+      `/api/method/${method}`,
+      () => new HttpResponse(null, { status: 403 }),
+    ),
+  );
+  try {
+    const { result } = renderHook(useSession, { wrapper: SessionProvider });
+    await waitFor(() => expect(result.current.status).toBe("authenticated"));
+    const generation = result.current.authGeneration;
+    expect(result.current.session?.appointmentCalendar).toBeUndefined();
+    expect(result.current.appointmentCalendarRevoked).toBe(false);
+
+    advertised = true;
+    fireEvent.focus(window);
+    await waitFor(() =>
+      expect(result.current.session?.appointmentCalendar).toBe(true),
+    );
+    expect(result.current.authGeneration).toBe(generation);
+    expect(result.current.appointmentCalendarRevoked).toBe(false);
+
+    advertised = false;
+    await act(async () => {
+      expect((await frappeRequest(method)).status).toBe(403);
+    });
+    await waitFor(() =>
+      expect(result.current.session?.appointmentCalendar).toBeUndefined(),
+    );
+    expect(result.current.appointmentCalendarRevoked).toBe(true);
+    expect(result.current.status).toBe("authenticated");
+    expect(result.current.authGeneration).toBe(generation);
+
+    await act(async () => {
+      expect((await result.current.refresh()).status).toBe("authenticated");
+    });
+    expect(result.current.session?.appointmentCalendar).toBeUndefined();
+    expect(result.current.appointmentCalendarRevoked).toBe(true);
+    expect(result.current.authGeneration).toBeGreaterThan(generation);
+
+    advertised = true;
+    fireEvent.focus(window);
+    await waitFor(() =>
+      expect(result.current.appointmentCalendarRevoked).toBe(false),
+    );
+    expect(result.current.session?.appointmentCalendar).toBe(true);
+  } finally {
+    vi.unstubAllEnvs();
+    sessionStorage.removeItem("clinic.workspace");
+  }
+});
+
+it("records direct refresh loss and clears withdrawal for a replacement identity", async () => {
+  let advertised = true;
+  let epoch = session.sessionEpoch;
+  serveNativeCompany(() => ({
+    sessionEpoch: epoch,
+    eligibleWorkspaces: ["REC"],
+    capabilities: { "read.appointment": "read_only" },
+    appointmentCalendar: advertised ? true : undefined,
+  }));
+  try {
+    const { result } = renderHook(useSession, { wrapper: SessionProvider });
+    await waitFor(() =>
+      expect(result.current.session?.appointmentCalendar).toBe(true),
+    );
+
+    advertised = false;
+    await act(async () => {
+      expect((await result.current.refresh()).status).toBe("authenticated");
+    });
+    expect(result.current.session?.appointmentCalendar).toBeUndefined();
+    expect(result.current.appointmentCalendarRevoked).toBe(true);
+
+    epoch = "replacement-epoch";
+    await act(async () => {
+      expect((await result.current.refresh()).status).toBe("authenticated");
+    });
+    expect(result.current.session?.sessionEpoch).toBe(epoch);
+    expect(result.current.appointmentCalendarRevoked).toBe(false);
+  } finally {
+    vi.unstubAllEnvs();
+    sessionStorage.removeItem("clinic.workspace");
+  }
+});
 
 it.each(["missing", "malformed", "failed"])(
   "clears prior company after a %s discovery refresh result",

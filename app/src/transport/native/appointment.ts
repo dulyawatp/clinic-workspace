@@ -11,7 +11,7 @@ function unavailable(): AppError {
   return { code: "UPSTREAM_UNAVAILABLE", retryable: true };
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
+export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
@@ -61,12 +61,16 @@ function isSafeId(value: unknown): value is string {
   );
 }
 
+export function isProductionPatientReference(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    value.length <= 808 &&
+    /^cpr1_[A-Za-z0-9_-]+$/.test(value)
+  );
+}
+
 function isPatientReference(value: unknown): value is string {
-  if (isSafeId(value)) return true;
-  if (typeof value === "string" && value.startsWith("cpr1_")) {
-    return value.length <= 808 && /^cpr1_[A-Za-z0-9_-]+$/.test(value);
-  }
-  return false;
+  return isSafeId(value) || isProductionPatientReference(value);
 }
 
 function isSafePatientDisplayName(value: unknown): value is string {
@@ -75,13 +79,13 @@ function isSafePatientDisplayName(value: unknown): value is string {
     [...value].length <= 140 && !/[<>\p{Cc}\p{Cf}\p{Cs}]/u.test(value);
 }
 
-function isSafeAppointmentLabel(value: unknown): value is string {
+export function isSafeAppointmentLabel(value: unknown): value is string {
   return typeof value === "string" && value.length > 0 &&
     value.trim() === value && [...value].length <= 140 &&
     !/[<>\p{Cc}\p{Cf}\p{Cs}]/u.test(value);
 }
 
-function readLimitedLink(value: unknown): NativeAppointmentLink | null {
+export function readLimitedLink(value: unknown): NativeAppointmentLink | null {
   if (!isRecord(value) || !hasExactKeys(value, ["id", "label"])) return null;
   if (!isSafeId(value.id) || [...value.id].length > 140 ||
       !isSafeAppointmentLabel(value.label))
@@ -96,8 +100,8 @@ function isPatientNumber(value: unknown): value is string {
     !value.startsWith("-") && !value.endsWith("-");
 }
 
-function isCalendarDate(value: unknown): value is string {
-  if (typeof value !== "string") return false;
+export function isCalendarDate(value: unknown): value is string {
+  if (typeof value !== "string" || value.length !== 10) return false;
   const match = ISO_DATE.exec(value);
   if (match === null) return false;
   const [, yearText, monthText, dayText] = match;
@@ -110,7 +114,9 @@ function isCalendarDate(value: unknown): value is string {
   const year = Number(yearText);
   const month = Number(monthText);
   const day = Number(dayText);
-  const parsed = new Date(Date.UTC(year, month - 1, day));
+  if (year === 0) return false;
+  const parsed = new Date(0);
+  parsed.setUTCFullYear(year, month - 1, day);
   return (
     parsed.getUTCFullYear() === year &&
     parsed.getUTCMonth() === month - 1 &&
@@ -118,7 +124,7 @@ function isCalendarDate(value: unknown): value is string {
   );
 }
 
-function hasExactKeys(
+export function hasExactKeys(
   value: Record<string, unknown>,
   keys: readonly string[],
 ): boolean {

@@ -12,6 +12,10 @@ export function setClinicRequestContext(context: typeof clinicContext): void {
   clinicContext = context;
 }
 
+export function clinicRequestWorkspace(): RoleCode | undefined {
+  return clinicContext?.workspace;
+}
+
 export function setClinicForbiddenHandler(handler: typeof onClinicForbidden): void {
   onClinicForbidden = handler;
 }

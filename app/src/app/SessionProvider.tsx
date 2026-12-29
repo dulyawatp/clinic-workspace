@@ -45,6 +45,8 @@ export interface SessionContextValue {
    * user's rows.
    */
   authGeneration: number;
+  /** Calendar discovery was withdrawn in this identity, not initially absent. */
+  appointmentCalendarRevoked: boolean;
   patientRegistration: PatientRegistrationScope | null;
   /** Resume verification gates doctor hours without unmounting the workspace. */
   nativeHoursAuth: NativeHoursAuth;
@@ -103,6 +105,7 @@ type CheckedSessionState = SessionState & {
 interface SessionSnapshot {
   state: SessionState;
   authGeneration: number;
+  appointmentCalendarRevoked: boolean;
   patientRegistration: PatientRegistrationScope | null;
 }
 
@@ -265,6 +268,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   const [snapshot, setSnapshot] = useState<SessionSnapshot>({
     state: LOADING,
     authGeneration: 0,
+    appointmentCalendarRevoked: false,
     patientRegistration: null,
   });
   // Monotonic request generation: a stalled earlier response never overwrites a
@@ -272,6 +276,9 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   const generation = useRef(0);
   const identity = useRef(identityOf(LOADING));
   const authGeneration = useRef(0);
+  // Retain affirmative discovery through refresh loading/error, never across
+  // a confirmed sign-out or a different authenticated identity.
+  const calendarDiscoveredIdentity = useRef<string>();
   const patientRegistration = useRef<PatientRegistrationScope | null>(null);
   const pendingRegistrationRefresh = useRef<{
     actorId: string;
@@ -405,9 +412,25 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       if (state.status !== "loading") {
         pendingRegistrationRefresh.current = undefined;
       }
+      const appointmentCalendarRevoked =
+        state.status === "authenticated" &&
+        state.session?.appointmentCalendar !== true &&
+        calendarDiscoveredIdentity.current === nextIdentity;
+      if (
+        state.status === "authenticated" &&
+        state.session?.appointmentCalendar === true
+      ) {
+        calendarDiscoveredIdentity.current = nextIdentity;
+      } else if (
+        state.status === "anonymous" ||
+        (state.status === "authenticated" && !appointmentCalendarRevoked)
+      ) {
+        calendarDiscoveredIdentity.current = undefined;
+      }
       setSnapshot({
         state,
         authGeneration: authGeneration.current,
+        appointmentCalendarRevoked,
         patientRegistration: patientRegistration.current,
       });
     },
@@ -652,7 +675,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       const isCurrent = () => generation.current === current && pending === check;
       const updateDiscovery = (
         eligible: RoleCode[],
-        { defaultCompany, staffActions, staffRoleModes, labCatalogueRead }: Pick<SessionDTO, "defaultCompany" | "staffActions" | "staffRoleModes" | "labCatalogueRead"> = {},
+        { defaultCompany, staffActions, staffRoleModes, labCatalogueRead, appointmentCalendar }: Pick<SessionDTO, "defaultCompany" | "staffActions" | "staffRoleModes" | "labCatalogueRead" | "appointmentCalendar"> = {},
       ) => {
         if (!isCurrent()) return;
         const companyUnchanged = defaultCompany === session.defaultCompany;
@@ -663,9 +686,10 @@ export function SessionProvider({ children }: { children: ReactNode }) {
         if (eligible.join("|") === session.eligibleWorkspaces.join("|") &&
             (staffActions ?? []).join("|") === (session.staffActions ?? []).join("|") &&
             (staffRoleModes ?? []).join("|") === (session.staffRoleModes ?? []).join("|") &&
-            labCatalogueRead === session.labCatalogueRead && companyUnchanged) return;
+            labCatalogueRead === session.labCatalogueRead &&
+            appointmentCalendar === session.appointmentCalendar && companyUnchanged) return;
         // Keep auth generation, request context, and other capabilities stable.
-        commit({ status: "authenticated", session: { ...session, eligibleWorkspaces: eligible, defaultCompany, staffActions, staffRoleModes, labCatalogueRead } });
+        commit({ status: "authenticated", session: { ...session, eligibleWorkspaces: eligible, defaultCompany, staffActions, staffRoleModes, labCatalogueRead, appointmentCalendar } });
       };
       if (checksHours) reportHoursAuth("checking");
       void inspectNativeSession().then(
@@ -741,7 +765,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     const onVisibilityChange = () => {
       const session = stateRef.current.session;
       if (document.visibilityState === "visible") {
-        if (session?.user.roles[0] === "DOC" || session?.labCatalogueRead) recheckWorkspace(true);
+        if (session?.user.roles[0] === "DOC" || session?.labCatalogueRead || session?.appointmentCalendar) recheckWorkspace(true);
       } else if (session?.user.roles[0] === "DOC") {
         // A check that started before hiding cannot confirm the next resume.
         if (pending?.checksHours) pending = undefined;
@@ -787,6 +811,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       status: snapshot.state.status,
       session: snapshot.state.session,
       authGeneration: snapshot.authGeneration,
+      appointmentCalendarRevoked: snapshot.appointmentCalendarRevoked,
       patientRegistration: snapshot.patientRegistration,
       nativeHoursAuth: snapshot.state.session?.sessionEpoch === ambiguousHoursEpoch.current && ambiguousHoursEpoch.current !== null
         ? "unavailable"

@@ -178,7 +178,8 @@ function parseBootstrap(body: unknown): {
   if (!isRecord(body) || !isRecord(body.message)) throw unavailable();
   const message = body.message;
   const { csrfToken, paymentSettlement: marker, staffActions: advertisedActions, staffRoleModes: advertisedModes,
-    defaultCompany, labCatalogueRead: advertisedCatalogue, patientContacts: advertisedPatientContacts } = message;
+    defaultCompany, labCatalogueRead: advertisedCatalogue, patientContacts: advertisedPatientContacts,
+    appointmentCalendar: advertisedCalendar } = message;
 
   // Existing validator: roles/epoch/capability shape are unchanged here.
   if (!isSessionDTO(message)) throw unavailable();
@@ -206,6 +207,8 @@ function parseBootstrap(body: unknown): {
   const staffRoleModes = staffActions.includes("roles") && Array.isArray(advertisedModes)
     ? STAFF_ROLE_MODES.filter((mode) => advertisedModes.includes(mode))
     : [];
+  const role = roles[0];
+  const appointmentRead = message.capabilities["read.appointment"];
 
   return {
     session: {
@@ -218,6 +221,8 @@ function parseBootstrap(body: unknown): {
       ...(roles[0] === "REC" && eligible?.includes("REC") && advertisedPatientContacts === true ? { patientContacts: true } : {}),
       ...(marker === "full_balance_v1" ? { paymentSettlement: marker } : {}),
       ...(roles.length === 1 && eligible && advertisedCatalogue === true ? { labCatalogueRead: true } : {}),
+      ...(advertisedCalendar === true && (role === "REC" || role === "DOC") && eligible?.includes(role) &&
+        (appointmentRead === "enabled" || appointmentRead === "read_only") ? { appointmentCalendar: true } : {}),
       ...(staffActions.length ? { staffActions } : {}),
       ...(Array.isArray(advertisedModes) && staffRoleModes.length && staffRoleModes.length === advertisedModes.length
         ? { staffRoleModes } : {}),

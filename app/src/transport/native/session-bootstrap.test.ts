@@ -70,6 +70,45 @@ afterEach(() => {
   clearNativeCsrfToken();
 });
 
+it.each([
+  ["REC", ["REC"], true, "read_only", true],
+  ["DOC", ["DOC"], true, "enabled", true],
+  ["REC", ["REC"], undefined, "read_only", undefined],
+  ["REC", ["REC"], false, "read_only", undefined],
+  ["DOC", ["DOC"], "true", "read_only", undefined],
+  ["DOC", ["DOC"], true, undefined, undefined],
+  ["DOC", ["DOC"], true, "disabled", undefined],
+  ["DOC", undefined, true, "read_only", undefined],
+  ["CAS", ["CAS"], true, "read_only", undefined],
+  [undefined, ["REC", "DOC"], true, undefined, undefined],
+] as const)(
+  "maps calendar discovery only for enrolled readable REC/DOC (%s, %j, %j, %s)",
+  async (role, eligibleWorkspaces, appointmentCalendar, capability, expected) => {
+    server.use(
+      http.get(BOOTSTRAP, () =>
+        HttpResponse.json({
+          message: liveDoctor({
+            user: {
+              id: "native|staff",
+              displayName: "Staff",
+              roles: role ? [role] : [],
+            },
+            eligibleWorkspaces,
+            appointmentCalendar,
+            capabilities: capability ? { "read.appointment": capability } : {},
+          }),
+        }),
+      ),
+    );
+    const session = await inspectNativeSession();
+    expect(session).not.toBeNull();
+    if (expected) expect(session).toHaveProperty("appointmentCalendar", true);
+    else expect(session).not.toHaveProperty("appointmentCalendar");
+    if (capability === "read_only")
+      expect(session?.capabilities["read.appointment"]).toBe("read_only");
+  },
+);
+
 describe("implicit sole Reception bootstrap", () => {
   it("maps selected native company from the explicit bootstrap only", async () => {
     serveReception(
