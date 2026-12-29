@@ -76,7 +76,9 @@ describe("implicit sole Reception bootstrap", () => {
       { defaultCompany: "Selected clinic" },
       { defaultCompany: "Implicit clinic" },
     );
-    expect((await fetchNativeSession())?.defaultCompany).toBe("Selected clinic");
+    expect((await fetchNativeSession())?.defaultCompany).toBe(
+      "Selected clinic",
+    );
   });
 
   it.each([undefined, "  ", 42, { name: "Not a string" }])(
@@ -91,13 +93,15 @@ describe("implicit sole Reception bootstrap", () => {
 
   it("does not map company on the workspace chooser", async () => {
     server.use(
-      http.get(BOOTSTRAP, () => HttpResponse.json({
-        message: soleReception({
-          user: { id: "native|rec", displayName: "Reception", roles: [] },
-          eligibleWorkspaces: ["REC", "CAS"],
-          defaultCompany: "Chooser clinic",
+      http.get(BOOTSTRAP, () =>
+        HttpResponse.json({
+          message: soleReception({
+            user: { id: "native|rec", displayName: "Reception", roles: [] },
+            eligibleWorkspaces: ["REC", "CAS"],
+            defaultCompany: "Chooser clinic",
+          }),
         }),
-      })),
+      ),
     );
     const chooser = await fetchNativeSession();
     expect(chooser?.user.roles).toEqual([]);

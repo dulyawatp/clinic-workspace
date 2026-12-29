@@ -20,7 +20,8 @@ export function useReadQuery<T>(
   options: { suppressAutomaticRefetchOnError?: boolean } = {},
 ) {
   const { status, authGeneration } = useSession();
-  const legacyProfileDisabled = resource === "profile" && nativeTransportEnabled();
+  const legacyProfileDisabled =
+    resource === "profile" && nativeTransportEnabled();
   const refetchUnlessErrored = options.suppressAutomaticRefetchOnError
     ? (query: { state: { status: string } }) => query.state.status !== "error"
     : undefined;

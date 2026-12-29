@@ -24,16 +24,18 @@ it("shows selected native company on Profile without a legacy request or error",
   const bootstrap = "/api/method/clinic_ui.api.session.bootstrap";
   const profile = vi.fn(() => HttpResponse.error());
   server.use(
-    http.get(bootstrap, () => HttpResponse.json({
-      message: {
-        mode: "live",
-        sessionEpoch: "native-profile",
-        user: { id: "doc", displayName: "Native Doctor", roles: ["DOC"] },
-        capabilities: {},
-        csrfToken: "test-token",
-        defaultCompany: "Selected clinic",
-      },
-    })),
+    http.get(bootstrap, () =>
+      HttpResponse.json({
+        message: {
+          mode: "live",
+          sessionEpoch: "native-profile",
+          user: { id: "doc", displayName: "Native Doctor", roles: ["DOC"] },
+          capabilities: {},
+          csrfToken: "test-token",
+          defaultCompany: "Selected clinic",
+        },
+      }),
+    ),
     http.get("/api/read/profile", profile),
   );
   try {
