@@ -10,13 +10,15 @@ import { PageHeader } from "../../ui/PageHeader";
 import { StatePanel } from "../../ui/StatePanel";
 import { WriteGate } from "../../ui/WriteGate";
 import type { NativeLimitedAppointmentRead } from "../../transport/native/appointment";
+import { captureClinicRequestContext } from "../../transport/native/frappe";
+import { normalizeVersion } from "../../transport/native/reception-appointment-changes";
 import {
   cancelNativeAppointment,
   NativeAppointmentWriteError,
   noShowNativeAppointment,
   rescheduleNativeAppointment,
 } from "../../transport/native/appointment-write";
-import { useLiveAppointment } from "./live-appointment";
+import { liveAppointmentQueryKey, useLiveAppointment } from "./live-appointment";
 import { NativeAppointmentCheckIn } from "./NativeAppointmentCheckIn";
 import { ReturnVisitLink } from "./ReturnVisitLink";
 import { NativeLabReportPanel } from "../clinical/NativeLabReports";
@@ -24,6 +26,7 @@ import { NativeVisitPhotos } from "../clinical/NativeVisitPhotos";
 import { ReceptionPhotoSteps } from "../clinical/VisitPhotoCapture";
 import { nativeTransportEnabled } from "../../transport/native/flag";
 import { ReceptionCheckInController } from "./ReceptionCheckInController";
+import { ReceptionAppointmentChanges } from "./ReceptionAppointmentChanges";
 
 const TERMINAL_STATUSES = new Set(["Closed", "Cancelled", "No Show", "Checked Out"]);
 
@@ -43,8 +46,11 @@ function failureKey(code: string): string {
   }
 }
 
-function LimitedAppointmentDetail({ appointment, checkIn, receptionIntake }: {
-  appointment: NativeLimitedAppointmentRead; checkIn?: React.ReactNode; receptionIntake: boolean;
+function LimitedAppointmentDetail({ appointment, checkIn, changes, receptionIntake }: {
+  appointment: NativeLimitedAppointmentRead;
+  checkIn?: React.ReactNode;
+  changes?: React.ReactNode;
+  receptionIntake: boolean;
 }) {
   const { t } = useTranslation();
   const appointmentId = appointment.appointment_id;
@@ -54,7 +60,10 @@ function LimitedAppointmentDetail({ appointment, checkIn, receptionIntake }: {
     ["liveAppointments.reference", appointmentId],
     ["appointment.date", appointment.appointment_date],
     ["appointment.time", appointment.appointment_time],
-    ["appointment.status", appointment.status],
+    ["appointment.doctor", appointment.practitioner?.label],
+    ["appointmentWrite.department", appointment.department?.label],
+    ["receptionAppointmentChanges.serviceUnit", appointment.service_unit?.label],
+    ["appointment.status", t(`managerAppointments.status.${appointment.status}`, { defaultValue: appointment.status })],
   ] as const;
   return (
     <>
@@ -67,11 +76,12 @@ function LimitedAppointmentDetail({ appointment, checkIn, receptionIntake }: {
           style={receptionIntake ? { maxWidth: 1200, margin: "0 auto 14px" } : undefined}>
           <h2 id="live-detail-title">{t("appointment.detail")}</h2>
           <dl className="appointment-detail-list">
-            {fields.map(([label, value]) => value === null ? null : (
+            {fields.map(([label, value]) => value == null ? null : (
               <div key={label}><dt>{t(label)}</dt><dd>{value}</dd></div>
             ))}
           </dl>
           {checkIn}
+          {changes}
         </section>
         {receptionIntake && (
           <div className="visit-workspace visit-preview appointment-intake">
@@ -107,6 +117,7 @@ export function LiveAppointmentPage({ id }: { id: string }) {
     null,
   );
   const [reason, setReason] = useState("");
+  const [keepReceptionIntake, setKeepReceptionIntake] = useState(false);
 
   if (detail.isPending)
     return (
@@ -133,12 +144,55 @@ export function LiveAppointmentPage({ id }: { id: string }) {
     const freshReceptionDetail = nativeTransportEnabled() && status === "authenticated" &&
       session?.mode === "live" && session.user.roles.length === 1 &&
       session.user.roles[0] === "REC" && detail.isFetchedAfterMount;
-    const receptionIntake = freshReceptionDetail && detail.fetchStatus === "idle" &&
+    const fresh = detail.fetchStatus === "idle";
+    const receptionIntake = freshReceptionDetail && (fresh || keepReceptionIntake) &&
       detail.data.reception_intake_eligible === true;
-    return <LimitedAppointmentDetail appointment={detail.data} receptionIntake={receptionIntake}
-      checkIn={freshReceptionDetail && !detail.isFetching && owner ?
-      <ReceptionCheckInController key={`${authGeneration}:${detail.data.appointment_id}:${detail.data.modified}`}
-        appointmentId={detail.data.appointment_id} modified={detail.data.modified} owner={owner} /> : undefined} />;
+    const appointment = detail.data;
+    async function readReceptionDetail() {
+      const current = captureClinicRequestContext();
+      // An already-mounted intake can stay mounted during this explicit
+      // readback. Never start intake from pending cached detail on entry.
+      setKeepReceptionIntake(receptionIntake);
+      try {
+        await queryClient.cancelQueries({ queryKey: detailQueryKey, exact: true });
+        if (!current()) return;
+        const result = await detail.refetch({ cancelRefetch: true });
+        return current() && result.isSuccess && result.data && "patient_number" in result.data
+          ? result.data : undefined;
+      } finally {
+        setKeepReceptionIntake(false);
+      }
+    }
+    async function refreshRelated() {
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["live-appointments"] }),
+        queryClient.invalidateQueries({ queryKey: ["native-reception-queue"] }),
+        queryClient.invalidateQueries({
+          queryKey: ["native-lab-reports", authGeneration, "appointment", appointment.appointment_id],
+        }),
+      ]);
+    }
+    const detailQueryKey = liveAppointmentQueryKey(session?.mode, authGeneration, id, true);
+    return <LimitedAppointmentDetail appointment={appointment} receptionIntake={receptionIntake}
+      changes={freshReceptionDetail && owner ? (
+        <ReceptionAppointmentChanges key={`changes:${authGeneration}:${appointment.appointment_id}`}
+          appointment={appointment} owner={owner} authGeneration={authGeneration}
+          fresh={fresh} readDetail={readReceptionDetail} refreshRelated={refreshRelated} />
+      ) : undefined}
+      checkIn={freshReceptionDetail && owner ?
+      <ReceptionCheckInController key={`checkin:${authGeneration}:${appointment.appointment_id}`}
+        appointmentId={appointment.appointment_id} modified={appointment.modified}
+        status={appointment.status} fresh={fresh} owner={owner}
+        refreshAppointment={async (baseModified) => {
+          const current = captureClinicRequestContext();
+          const saved = await readReceptionDetail();
+          if (!current()) return false;
+          void refreshRelated();
+          const base = normalizeVersion(baseModified);
+          const revision = normalizeVersion(saved?.modified);
+          return saved?.appointment_id === appointment.appointment_id &&
+            saved.status === "Checked In" && Boolean(base && revision && base !== revision);
+        }} /> : undefined} />;
   }
   const appointment = detail.data;
   const canReschedule = appointment.can_reschedule;

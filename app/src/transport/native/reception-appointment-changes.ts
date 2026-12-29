@@ -168,7 +168,7 @@ function isCalendarDate(value: unknown): value is string {
   );
 }
 
-function normalizeVersion(value: unknown): string | null {
+export function normalizeVersion(value: unknown): string | null {
   if (typeof value !== "string") return null;
   const match = VERSION.exec(value);
   if (!match || !isCalendarDate(match[1]) || !match[2] || !TIME.test(match[2]))

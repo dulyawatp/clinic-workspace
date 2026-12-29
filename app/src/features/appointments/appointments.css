@@ -468,6 +468,66 @@
   overflow-wrap: anywhere;
 }
 
+.reception-appointment-changes {
+  margin-block-start: 20px;
+  padding-block-start: 16px;
+  border-block-start: 1px solid var(--stroke, #e7e8eb);
+  overflow-wrap: anywhere;
+}
+
+.reception-appointment-changes h3 {
+  margin: 0 0 8px;
+}
+
+@media (max-width: 600px) {
+  .appointment-card:has(> .reception-appointment-changes) > .appointment-detail-list {
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 8.5rem), 1fr));
+  }
+}
+
+.reception-appointment-changes .reception-change-fields {
+  align-items: start;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr));
+}
+
+.reception-change-fields .appointment-write-inline,
+.reception-change-fields input,
+.reception-change-fields select {
+  min-width: 0;
+}
+
+.reception-change-fields [role="status"]:empty {
+  display: none;
+}
+
+.reception-change-summary {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 13rem), 1fr));
+  gap: 12px 20px;
+  margin: 0;
+  padding: 12px 16px;
+  border: 1px solid var(--stroke, #e7e8eb);
+  border-radius: 6px;
+  font-variant-numeric: tabular-nums;
+}
+
+.reception-change-summary dt {
+  font-size: 0.85rem;
+}
+
+.reception-change-summary dd {
+  margin: 4px 0 0;
+  font-weight: 600;
+}
+
+.reception-change-message {
+  max-width: 65ch;
+}
+
+.reception-change-dialog {
+  overflow-wrap: anywhere;
+}
+
 .live-appointment-link {
   color: #175b5b;
   text-underline-offset: 3px;
