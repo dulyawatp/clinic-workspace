@@ -1,5 +1,5 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useId, useLayoutEffect, useState } from "react";
+import { useId, useLayoutEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Link, useSearchParams } from "react-router-dom";
 import { ROUTES } from "../../app/routes";
@@ -271,21 +271,66 @@ export function NativeCalendar({
   const [type, setType] = useState("");
   const [doctorSearch, setDoctorSearch] = useState("");
   const [typeSearch, setTypeSearch] = useState("");
+  const queryKey = useMemo(
+    () =>
+      [
+        "live-appointments",
+        mode,
+        authGeneration,
+        "calendar",
+        workspace,
+        view,
+        date,
+      ] as const,
+    [mode, authGeneration, workspace, view, date],
+  );
+  const [resumeRead, setResumeRead] = useState<{ key: typeof queryKey }>();
+  const resuming = resumeRead?.key === queryKey;
   const query = useQuery<AppointmentCalendar, AppError>({
-    queryKey: [
-      "live-appointments",
-      mode,
-      authGeneration,
-      "calendar",
-      workspace,
-      view,
-      date,
-    ],
+    queryKey,
     queryFn: ({ signal }) => fetchAppointmentCalendar(view, date, signal),
     retry: false,
     gcTime: 0,
     refetchOnMount: "always",
+    refetchOnWindowFocus: false,
   });
+
+  useLayoutEffect(() => {
+    let listening = true;
+    let lastResume: { type: string; at: number } | undefined;
+    function onResume(event: Event) {
+      if (document.visibilityState !== "visible") {
+        lastResume = undefined;
+        return;
+      }
+      const now = performance.now();
+      // Browsers can deliver both signals for one resume, in either order.
+      // Coalesce only the paired signal, not a second explicit focus.
+      if (
+        lastResume &&
+        lastResume.type !== event.type &&
+        now - lastResume.at < 100
+      ) {
+        lastResume = undefined;
+        return;
+      }
+      lastResume = { type: event.type, at: now };
+      const read = { key: queryKey };
+      setResumeRead(read);
+      // Reset cancels the previous read and refetches only this active window.
+      void queryClient.resetQueries({ queryKey, exact: true }).finally(() => {
+        if (listening)
+          setResumeRead((current) => (current === read ? undefined : current));
+      });
+    }
+    window.addEventListener("focus", onResume);
+    document.addEventListener("visibilitychange", onResume);
+    return () => {
+      listening = false;
+      window.removeEventListener("focus", onResume);
+      document.removeEventListener("visibilitychange", onResume);
+    };
+  }, [queryClient, queryKey]);
 
   // Withdrawal can unmount this branch without changing authGeneration.
   // Remove the scoped cache before a fast rediscovery mounts a new observer.
@@ -305,7 +350,10 @@ export function NativeCalendar({
   );
 
   const data =
-    query.isSuccess && !query.isFetching && query.isFetchedAfterMount
+    !resuming &&
+    query.isSuccess &&
+    query.fetchStatus === "idle" &&
+    query.isFetchedAfterMount
       ? query.data
       : undefined;
   const baseDate = date ?? data?.start_date;
@@ -473,7 +521,7 @@ export function NativeCalendar({
               {t("nativeCalendar.clearFilters")}
             </Button>
           </fieldset>
-          {query.isError && !query.isFetching ? (
+          {!resuming && query.isError && !query.isFetching ? (
             onRetry ? (
               <StatePanel
                 kind="error"

@@ -239,7 +239,7 @@ it("filters duplicate labels with keyboard-accessible search, exact selection an
   expect(screen.getByRole("link", { name: /APT-SECOND/ })).toBeVisible();
 });
 
-it("drops withdrawn filter values during a same-generation masked refetch", async () => {
+it("drops withdrawn filter values on visible window focus with unchanged discovery", async () => {
   const user = userEvent.setup();
   const masked = deferred();
   mount();
@@ -265,8 +265,9 @@ it("drops withdrawn filter values during a same-generation masked refetch", asyn
     await masked.promise;
     return reply(request, withoutWithdrawnData);
   });
-  await user.click(screen.getByRole("button", { name: "Today" }));
-  await screen.findByText("Loading…");
+  expect(document.visibilityState).toBe("visible");
+  fireEvent.focus(window);
+  expect(screen.getByText("Loading…")).toBeVisible();
   const region = screen.getByRole("region", { name: "Appointment calendar" });
   for (const select of [doctor, type]) {
     expect(select).toBeDisabled();
@@ -274,6 +275,7 @@ it("drops withdrawn filter values during a same-generation masked refetch", asyn
   }
   expect(typeSearch).toHaveValue("");
   expect(region.innerHTML).not.toMatch(/DOC-A|Follow-up/);
+  expect(screen.queryByText("First Patient")).not.toBeInTheDocument();
 
   masked.resolve();
   await waitFor(() => expect(doctor).toBeEnabled());
@@ -306,6 +308,80 @@ it("drops withdrawn filter values during a same-generation masked refetch", asyn
     screen.queryByRole("link", { name: /APT-FIRST/ }),
   ).not.toBeInTheDocument();
 });
+
+it.each(["focus", "visibility"] as const)(
+  "cancels a pre-resume read and refreshes once when %s is the first signal",
+  async (first) => {
+    const user = userEvent.setup();
+    const stale = deferred();
+    const fresh = deferred();
+    const visibility = vi.spyOn(document, "visibilityState", "get");
+    try {
+      mount();
+      await screen.findByText("First Patient");
+      const generation = screen.getByTestId("generation").textContent;
+      calendar
+        .mockImplementationOnce(async (request) => {
+          await stale.promise;
+          return reply(request, [
+            { ...row, patient_display_name: "Old response patient" },
+          ]);
+        })
+        .mockImplementation(async (request) => {
+          await fresh.promise;
+          return reply(request, [
+            { ...second, patient_display_name: "Remaining authorized patient" },
+          ]);
+        });
+      await user.click(screen.getByRole("button", { name: "Today" }));
+      await waitFor(() => expect(calendar).toHaveBeenCalledTimes(2));
+      const preResume = calendar.mock.lastCall?.[0];
+
+      visibility.mockReturnValue("hidden");
+      fireEvent(document, new Event("visibilitychange", { bubbles: true }));
+      visibility.mockReturnValue("visible");
+      if (first === "focus") fireEvent.focus(window);
+      fireEvent(document, new Event("visibilitychange", { bubbles: true }));
+      if (first === "visibility") fireEvent.focus(window);
+      await waitFor(() => expect(calendar).toHaveBeenCalledTimes(3));
+      expect(preResume?.signal.aborted).toBe(true);
+      expect(screen.getByText("Loading…")).toBeVisible();
+      expect(
+        screen.queryByText(/First Patient|Old response patient/),
+      ).not.toBeInTheDocument();
+
+      if (first === "focus") {
+        await act(async () => {
+          stale.resolve();
+        });
+        expect(screen.getByText("Loading…")).toBeVisible();
+        expect(
+          screen.queryByText("Old response patient"),
+        ).not.toBeInTheDocument();
+      }
+      fresh.resolve();
+      expect(
+        await screen.findByText("Remaining authorized patient"),
+      ).toBeVisible();
+      if (first === "visibility")
+        await act(async () => {
+          stale.resolve();
+        });
+      expect(
+        screen.queryByText(/First Patient|Old response patient/),
+      ).not.toBeInTheDocument();
+      expect(screen.getByTestId("generation")).toHaveTextContent(
+        generation ?? "",
+      );
+      expect(calendar).toHaveBeenCalledTimes(3);
+      expect(legacyList).not.toHaveBeenCalled();
+    } finally {
+      stale.resolve();
+      fresh.resolve();
+      visibility.mockRestore();
+    }
+  },
+);
 
 it("opens exact detail for simultaneous appointments and lists cancellations without implying occupancy", async () => {
   const user = userEvent.setup();
