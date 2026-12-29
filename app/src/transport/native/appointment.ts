@@ -31,6 +31,15 @@ const LIMITED_ITEM_KEYS = [...COMMON_ITEM_KEYS, "patient_number", "patient_displ
 const DETAIL_KEYS = [...ITEM_KEYS, "modified"] as const;
 const READ_KEYS = [...DETAIL_KEYS, "can_reschedule", "can_checkin"] as const;
 const LIMITED_READ_KEYS = [...LIMITED_ITEM_KEYS, "modified", "can_reschedule", "can_checkin"] as const;
+const LIMITED_OPTIONAL_KEYS = [
+  "can_cancel",
+  "appointment_for",
+  "practitioner",
+  "department",
+  "service_unit",
+  "site_today",
+] as const;
+const APPOINTMENT_FOR_VALUES = ["Practitioner", "Department", "Service Unit"] as const;
 
 const ISO_DATE = /^(\d{4})-(\d{2})-(\d{2})$/;
 const TIME = /^([01]\d|2[0-3]):[0-5]\d(?::[0-5]\d)?$/;
@@ -64,6 +73,20 @@ function isSafePatientDisplayName(value: unknown): value is string {
   return typeof value === "string" && value.length > 0 &&
     value.trim() === value && value !== "XXXXXXXX" &&
     [...value].length <= 140 && !/[<>\p{Cc}\p{Cf}\p{Cs}]/u.test(value);
+}
+
+function isSafeAppointmentLabel(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0 &&
+    value.trim() === value && [...value].length <= 140 &&
+    !/[<>\p{Cc}\p{Cf}\p{Cs}]/u.test(value);
+}
+
+function readLimitedLink(value: unknown): NativeAppointmentLink | null {
+  if (!isRecord(value) || !hasExactKeys(value, ["id", "label"])) return null;
+  if (!isSafeId(value.id) || [...value.id].length > 140 ||
+      !isSafeAppointmentLabel(value.label))
+    return null;
+  return { id: value.id, label: value.label };
 }
 
 /** Transport grammar only; site-specific Patient number qualification is server-owned. */
@@ -174,6 +197,12 @@ export interface NativeLimitedAppointmentItem extends NativeAppointmentFields {
   patient_display_name: string;
 }
 
+export type NativeAppointmentFor = (typeof APPOINTMENT_FOR_VALUES)[number];
+export interface NativeAppointmentLink {
+  id: string;
+  label: string;
+}
+
 /** The six-field detail contract: the list fields plus the version token. */
 export interface NativeAppointmentDetail extends NativeAppointmentItem {
   modified: string;
@@ -192,8 +221,14 @@ interface NativeLegacyAppointmentRead extends NativeAppointmentDetail {
 
 export interface NativeLimitedAppointmentRead extends NativeLimitedAppointmentItem {
   modified: string;
-  can_reschedule: false;
+  can_reschedule: boolean;
   can_checkin: false;
+  can_cancel?: boolean;
+  appointment_for?: NativeAppointmentFor;
+  practitioner?: NativeAppointmentLink;
+  department?: NativeAppointmentLink;
+  service_unit?: NativeAppointmentLink;
+  site_today?: string;
   /** Server-confirmed current queue; appointment_id is the native target. */
   reception_intake_eligible?: true;
   is_fixture?: never;
@@ -248,17 +283,46 @@ export function parseNativeAppointmentRead(
 ): NativeAppointmentRead {
   if (!isRecord(value)) throw unavailable();
   if (Object.hasOwn(value, "patient_number")) {
+    const optionalKeys = LIMITED_OPTIONAL_KEYS.filter((key) => Object.hasOwn(value, key));
     const hasIntake = Object.hasOwn(value, "reception_intake_eligible");
-    if (!hasExactKeys(value, hasIntake ? [...LIMITED_READ_KEYS, "reception_intake_eligible"] : LIMITED_READ_KEYS) ||
+    const hasCancel = Object.hasOwn(value, "can_cancel");
+    if (!hasExactKeys(value, [
+      ...LIMITED_READ_KEYS,
+      ...(hasIntake ? ["reception_intake_eligible"] : []),
+      ...optionalKeys,
+    ]) ||
       (hasIntake && value.reception_intake_eligible !== true) ||
-      value.can_reschedule !== false || value.can_checkin !== false)
+      typeof value.can_reschedule !== "boolean" ||
+      value.can_checkin !== false ||
+      (hasCancel && typeof value.can_cancel !== "boolean") ||
+      (Object.hasOwn(value, "appointment_for") &&
+        (typeof value.appointment_for !== "string" ||
+          !APPOINTMENT_FOR_VALUES.some((option) => option === value.appointment_for))) ||
+      (Object.hasOwn(value, "site_today") &&
+        (typeof value.site_today !== "string" || !isCalendarDate(value.site_today))))
+      throw unavailable();
+    const practitioner = Object.hasOwn(value, "practitioner")
+      ? readLimitedLink(value.practitioner) : undefined;
+    const department = Object.hasOwn(value, "department")
+      ? readLimitedLink(value.department) : undefined;
+    const serviceUnit = Object.hasOwn(value, "service_unit")
+      ? readLimitedLink(value.service_unit) : undefined;
+    if (practitioner === null || department === null || serviceUnit === null)
       throw unavailable();
     const item = readLimitedItemFields(value);
     return {
       ...item,
       modified: readVersion(value.modified, item.appointment_id, expectedId),
-      can_reschedule: false,
+      can_reschedule: value.can_reschedule,
       can_checkin: false,
+      ...(hasCancel ? { can_cancel: value.can_cancel === true } : {}),
+      ...(Object.hasOwn(value, "appointment_for")
+        ? { appointment_for: value.appointment_for as NativeAppointmentFor } : {}),
+      ...(practitioner ? { practitioner } : {}),
+      ...(department ? { department } : {}),
+      ...(serviceUnit ? { service_unit: serviceUnit } : {}),
+      ...(Object.hasOwn(value, "site_today")
+        ? { site_today: value.site_today as string } : {}),
       ...(hasIntake ? { reception_intake_eligible: true } : {}),
     };
   }

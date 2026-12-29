@@ -263,6 +263,38 @@ async function loadBootstrap(workspace?: RoleCode): Promise<{
   return result;
 }
 
+function isSoleReception(session: SessionDTO): boolean {
+  return (
+    session.mode === "live" &&
+    session.user.roles.length === 1 &&
+    session.user.roles[0] === "REC" &&
+    session.eligibleWorkspaces?.length === 1 &&
+    session.eligibleWorkspaces[0] === "REC"
+  );
+}
+
+/**
+ * A single eligible Reception workspace still needs the explicit workspace
+ * bootstrap before its selected actions are advertised. The follow-up is bound
+ * to the same session identity; any difference fails closed.
+ */
+async function loadSelectedBootstrap(workspace?: RoleCode): Promise<{
+  session: SessionDTO;
+  csrfToken: string;
+} | null> {
+  const result = await loadBootstrap(workspace);
+  if (workspace !== undefined || result === null || !isSoleReception(result.session))
+    return result;
+  const explicit = await loadBootstrap("REC");
+  if (explicit === null) return null;
+  if (
+    !isSoleReception(explicit.session) ||
+    identityOf(explicit.session) !== identityOf(result.session) ||
+    explicit.session.user.displayName !== result.session.user.displayName
+  ) throw unavailable();
+  return explicit;
+}
+
 /**
  * GET the Frappe session. `null` means the server reports no session (401);
  * every other failure is an error state, never an anonymous session.
@@ -273,14 +305,14 @@ export async function fetchNativeSession(workspace?: RoleCode): Promise<SessionD
 
 /** Read-only revocation check; may inspect the already selected workspace. */
 export async function inspectNativeSession(workspace?: RoleCode): Promise<SessionDTO | null> {
-  return (await loadBootstrap(workspace))?.session ?? null;
+  return (await loadSelectedBootstrap(workspace))?.session ?? null;
 }
 
 async function fetchValidatedNativeSession(requireClinicIdentity: boolean, workspace?: RoleCode): Promise<SessionDTO | null> {
   const call = ++bootstrapGeneration;
   let result: { session: SessionDTO; csrfToken: string } | null;
   try {
-    result = await loadBootstrap(workspace);
+    result = await loadSelectedBootstrap(workspace);
     if (
       requireClinicIdentity &&
       result !== null &&
@@ -411,6 +443,8 @@ async function sessionToken(): Promise<TokenLookup> {
     };
 
   const call = ++bootstrapGeneration;
+  // Logout reads the implicit bootstrap once; explicit workspace discovery
+  // must not be able to block ending the session.
   const result = await loadBootstrap();
   if (call !== bootstrapGeneration) return { kind: "superseded" };
   commitBootstrap(call, result);

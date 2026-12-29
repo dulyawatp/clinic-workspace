@@ -68,6 +68,51 @@ it("accepts the exact limited read detail and keeps legacy item/write parsers st
   expect(() => parseNativeAppointmentDetail({ ...limitedItem, modified: limitedDetail.modified })).toThrow();
 });
 
+const extendedLimitedDetail = {
+  ...limitedDetail,
+  can_reschedule: true,
+  can_cancel: true,
+  appointment_for: "Practitioner",
+  practitioner: { id: "PR-1", label: "Dr One" },
+  department: { id: "MED-1", label: "Cardiology" },
+  service_unit: { id: "Room A", label: "Front Room" },
+  site_today: "2026-11-25",
+  reception_intake_eligible: true,
+};
+
+it("accepts optional limited action metadata without changing the old shape", () => {
+  expect(parseNativeAppointmentRead(extendedLimitedDetail, "APPT-1")).toEqual(
+    extendedLimitedDetail,
+  );
+  expect(parseNativeAppointmentRead(limitedDetail, "APPT-1")).toEqual(limitedDetail);
+  expect(
+    parseNativeAppointmentRead(
+      { ...limitedDetail, can_cancel: false, appointment_for: "Department" },
+      "APPT-1",
+    ),
+  ).toEqual({ ...limitedDetail, can_cancel: false, appointment_for: "Department" });
+});
+
+it.each([
+  { can_cancel: "true" },
+  { can_cancel: 0 },
+  { appointment_for: "Other" },
+  { appointment_for: null },
+  { practitioner: "PR-1" },
+  { practitioner: { id: "PR-1" } },
+  { practitioner: { id: "PR-1", label: "Dr One", extra: true } },
+  { practitioner: { id: " PR-1", label: "Dr One" } },
+  { practitioner: { id: "PR-1", label: "<b>Dr</b>" } },
+  { department: { id: "MED-1", label: "" } },
+  { service_unit: { id: 1, label: "Room" } },
+  { site_today: "2026-02-30" },
+  { site_today: "2026-11-25T00:00:00" },
+  { site_today: null },
+])("rejects invalid optional limited metadata %j", (change) => {
+  expect(() => parseNativeAppointmentRead({ ...limitedDetail, ...change }))
+    .toThrow(expect.objectContaining({ code: "UPSTREAM_UNAVAILABLE" }));
+});
+
 it("accepts an explicit null patient number on a limited list item", () => {
   const item = { ...limitedItem, patient_number: null };
   expect(readNativeAppointmentListItem(item)).toEqual(item);
@@ -160,7 +205,6 @@ it.each([
   { native_checkin_enabled: false },
   { is_fixture: false },
   { phone: "extra" },
-  { can_reschedule: true },
   { can_checkin: true },
   { can_reschedule: 0 },
   { can_checkin: undefined },
