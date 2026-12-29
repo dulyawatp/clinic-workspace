@@ -58,5 +58,43 @@ All 17 monitored baseline entries matched before and after cutover.
 The original 14 appointments were closed; neither of the two selected
 synthetic Patients had an appointment, fee validity or encounter.
 
-**Scope:** This establishes deployment and the pre-test baseline only.
-It does not establish native appointment outcomes or production readiness.
+## Live Reception checks
+
+The same Reception session initially had neither change capability, then
+received both when the UI selected REC explicitly. A separate Cashier
+login advertised neither. This checks discovery, not direct RPC denial.
+
+Booked two synthetic Patients through Clinic UI. Each gained one appointment
+and one linked Event: an Open visit on December 29 and a Scheduled visit
+for January 4. The latter occupied a single-capacity 08:00 slot. For the
+first visit, recorded consent once, uploaded one synthetic Before image,
+then verified publication, private File linkage and absence of After before
+checking in. Readback showed Checked In, position 1, one witness and one
+consent audit. The occupied slot was absent from the reschedule selection;
+this does not exercise a race after the slot list loads.
+
+The first move attempt stopped locally before forwarding any write. The
+operator checked booking and intake journals as if they were move intents.
+The complete monitored snapshot still matched the post-check-in snapshot.
+The operator now reserves the four booking and intake filenames, retaining
+duplicate and uncertain-write checks for appointment changes. All eight
+operator tests passed. No deployed application code changed.
+
+| Action | Native readback and fresh UI detail |
+|---|---|
+| Change day and practitioner after check-in | December 29 at 10:00 → December 30 at 17:00. Same appointment and Event, still Checked In at position 1. Checked In counts on those dates changed from 1/0 to 0/1. Witness, consent, Before slot and private File metadata matched. |
+| Change time on the same day | January 4 at 08:00 → 08:30. Same Scheduled appointment, practitioner and Event. Both moves retained 30-minute durations and updated the linked Event times. |
+| Cancel the unbilled January 4 appointment | Appointment and Event both Cancelled, not deleted. Appointment modification time changed but the Version count remained two. A subsequent availability check from the other appointment included 08:30. |
+
+Each action forwarded one UI write, returned HTTP 200 and matched its
+receipt revision on a separate read. The 14 previously closed appointments
+were unchanged. Neither synthetic visit gained an invoice item, fee validity
+or encounter. The only change among the 17 baseline entries was File after
+the Before upload. Sales and Purchase Invoices, Payment Entries, GL,
+Payment Ledger and Stock Ledger matched the pre-test snapshots.
+
+**Limits:** No proof yet of stale submission, a slot taken between selection
+and save, direct wrong-role write denial, or live responsive TH/EN coverage.
+The Checked In visit remains on the new date; Reception should not expect
+Marley to issue a new queue number. These results do not establish production
+readiness.
