@@ -29,6 +29,11 @@ def synthetic_appointments(projection=None):
 
 
 @frappe.whitelist(methods=["GET"])
+def calendar(view, date=None):
+    return appointments_endpoint.calendar(Gateway(), view, date=date)
+
+
+@frappe.whitelist(methods=["GET"])
 def view(workspace_appointment_id=None, include_encounter_policy=None):
     return appointments_endpoint.appointment_detail(Gateway(), workspace_appointment_id, include_encounter_policy)
 

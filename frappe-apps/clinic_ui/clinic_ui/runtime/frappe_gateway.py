@@ -3707,6 +3707,69 @@ class Gateway(OwnerAssignmentGatewayMixin):
         except Exception:
             return None
 
+    def native_calendar_appointment(self, appointment, *, practitioner=None, company=None, service_units=None):
+        """Recheck scope and project only readable fields from one document."""
+        frappe = self.frappe
+        doc = frappe.get_doc(APPOINTMENT_DOCTYPE, appointment)
+        allowed = frappe.has_permission(
+            APPOINTMENT_DOCTYPE, ptype="read", doc=doc, user=frappe.session.user,
+        )
+        if type(allowed) not in (bool, int) or getattr(doc, "name", None) != appointment:
+            raise ValueError("calendar appointment unavailable")
+        if allowed != 1:
+            return None
+        fields = APPOINTMENT_DOCFIELD_FIELDS + (
+            ("practitioner",) if practitioner is not None else ("patient_name", "company", "service_unit")
+        )
+        if not self._queue_fields_readable(fields):
+            return None
+        if practitioner is not None:
+            if getattr(doc, "practitioner", None) != practitioner:
+                return None
+        elif getattr(doc, "company", None) != company or getattr(doc, "service_unit", None) not in service_units:
+            return None
+
+        row = {}
+        for field in fields:
+            value = getattr(doc, field, None)
+            value = self._time_value(value) if field == "appointment_time" else self._text_value(value)
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError("calendar appointment field unavailable")
+            row[field] = value if field in ("patient", "patient_name", "company", "service_unit") else value.strip()
+
+        row["calendar_practitioner"] = None
+        row["appointment_type"] = None
+        if self._queue_fields_readable(("practitioner", "practitioner_name")):
+            link = getattr(doc, "practitioner", None)
+            label = getattr(doc, "practitioner_name", None)
+            if (is_wire_safe_text(link, 140) and is_wire_safe_text(label, 140)
+                and "XXXXXXXX" not in (link, label) and "<" not in label and ">" not in label):
+                row["calendar_practitioner"] = {"id": link, "label": label}
+        if self._queue_fields_readable(("appointment_type",)):
+            value = getattr(doc, "appointment_type", None)
+            if is_wire_safe_text(value, 140) and value != "XXXXXXXX" and "<" not in value and ">" not in value:
+                row["appointment_type"] = value
+        return row
+
+    def list_readable_appointments_for_window(self, start_date, end_date, *, practitioner=None, company=None, service_units=None):
+        """Discovery scopes the complete date window before document projection."""
+        filters = {"appointment_date": ["between", [start_date, end_date]]}
+        if practitioner is not None:
+            filters["practitioner"] = practitioner
+        else:
+            filters.update({"company": company, "service_unit": ["in", service_units]})
+        try:
+            rows = self.frappe.get_list(
+                APPOINTMENT_DOCTYPE, filters=filters, fields=["name"],
+                order_by="appointment_date asc, appointment_time asc, name asc",
+                limit_page_length=0,
+            )
+            if isinstance(rows, (list, tuple)):
+                return [row.get("name") for row in rows]
+        except Exception:
+            return None
+        return None
+
     def list_readable_appointments(self, limit):
         """Bounded, permission-aware Patient Appointment names for the user.
 

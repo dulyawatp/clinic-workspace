@@ -66,6 +66,19 @@ def _lab_catalogue_read(gateway):
     )
 
 
+def _reception_calendar_supported(gateway, fresh_roles):
+    from clinic_ui.endpoints import appointments
+
+    profile = appointments._reception_profile_for_roles(gateway, "REC", fresh_roles, deny=False)
+    if profile is None:
+        return False
+    # Legacy snapshot-only REC can still use the old list without Patient read.
+    return (
+        profile.get("patient_identity_mode") == "native"
+        or gateway.native_doctype_can_read("Patient") is True
+    )
+
+
 def _patient_write_flags(gateway, settings, role):
     """Return ``(create, update)`` after the converted native write gate.
 
@@ -496,7 +509,7 @@ def bootstrap(gateway, workspace=None):
         include_roles=True,
     )
     if production is not None:
-        from clinic_ui.runtime import production_patient_edit
+        from clinic_ui.runtime import production_patient_edit, staff_access
 
         settings, view, role, eligible, fresh_roles = production
         csrf_token = gateway.csrf_token()
@@ -609,12 +622,16 @@ def bootstrap(gateway, workspace=None):
                 ),
             )
             result["eligibleWorkspaces"] = eligible
+            if role in ("REC", "DOC") and result["capabilities"].get("read.appointment") in ("enabled", "read_only"):
+                if role == "DOC" or staff_access.safe_discovery_probe(
+                    gateway, lambda: _reception_calendar_supported(gateway, fresh_roles),
+                ):
+                    result["appointmentCalendar"] = True
             if patient_contacts:
                 result["patientContacts"] = True
             if _lab_catalogue_read(gateway):
                 result["labCatalogueRead"] = True
             from clinic_ui.endpoints import active_doctor_hours, owner_doctor_hours, owner_doctor_profile, owner_staff
-            from clinic_ui.runtime import staff_access
             result["staffActions"] = (
                 ["list"] if staff_access.safe_discovery_probe(
                     gateway, lambda: owner_staff.legacy_directory_allowed(

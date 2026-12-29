@@ -27,7 +27,7 @@ the current user holds the native ``Patient Appointment`` write permission.
 """
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date as calendar_date, datetime, timedelta
 
 from clinic_ui.core import (
     appointment_contract, appointment_write, dto, patient_alias, patient_write, write_fence,
@@ -871,7 +871,7 @@ def _reception_appointment(gateway, appointment_id, profile, *, detail=False, st
         return None, None
 
 
-def _production_appointment(gateway, appointment_id, *, detail=False, reception=False, practitioner=None, profile=None, strict=False, reception_row=None, production=None):
+def _production_appointment(gateway, appointment_id, *, detail=False, reception=False, practitioner=None, profile=None, strict=False, reception_row=None, production=None, appointment_row=None):
     from clinic_ui.core import production_patient_ref
     from clinic_ui.endpoints import production_read
     from clinic_ui.runtime.production_read_gateway import exact_readable, patient_creation
@@ -884,6 +884,7 @@ def _production_appointment(gateway, appointment_id, *, detail=False, reception=
         return item
     try:
         row = (
+            appointment_row if appointment_row is not None else
             gateway.native_doctor_appointment(appointment_id, practitioner, detail=detail)
             if practitioner is not None
             else gateway.native_appointment_detail(appointment_id)
@@ -903,7 +904,10 @@ def _production_appointment(gateway, appointment_id, *, detail=False, reception=
         return None
     if strict:
         try:
-            creation = gateway.queue_patient_creation(patient)
+            creation = (
+                gateway.queue_patient_creation(patient, exact_generation=True)
+                if appointment_row is not None else gateway.queue_patient_creation(patient)
+            )
         except Exception:
             gateway.deny()
     else:
@@ -956,6 +960,69 @@ def _native_appointment_name_set(names):
             return None
         seen.add(name)
     return seen
+
+
+def calendar(gateway, view, date=None):
+    from clinic_ui.endpoints import production_read
+
+    common.begin(gateway)
+    production = production_read.authorize_if_selected(
+        gateway, {"REC", "DOC"}, begun=True, include_roles=True, strict_selection=True,
+    )
+    if production is None or view not in ("day", "week", "list"):
+        gateway.deny()
+    profile = _reception_profile_for_roles(gateway, production[2], production[3])
+    if production[2] == "REC" and profile is None:
+        gateway.deny()
+    practitioner = _production_doctor_practitioner(gateway, production)
+    site_today = gateway.site_today()
+    try:
+        today = calendar_date.fromisoformat(site_today)
+        start = today if date is None else calendar_date.fromisoformat(date)
+        if today.isoformat() != site_today or (date is not None and start.isoformat() != date):
+            raise ValueError("invalid calendar date")
+        end = start + timedelta(days=0 if view == "day" else 6)
+    except (TypeError, ValueError, OverflowError):
+        gateway.deny()
+    start_date, end_date = start.isoformat(), end.isoformat()
+    scope = ({"company": profile["company"], "service_units": profile["service_units"]}
+             if profile is not None else {"practitioner": practitioner})
+    names = gateway.list_readable_appointments_for_window(start_date, end_date, **scope)
+    if _native_appointment_name_set(names) is None:
+        gateway.deny()
+
+    items = []
+    for name in names:
+        try:
+            row = gateway.native_calendar_appointment(name, **scope)
+            if row is None:
+                continue
+            day = row["appointment_date"]
+            if calendar_date.fromisoformat(day).isoformat() != day:
+                raise ValueError("invalid appointment date")
+            if not start_date <= day <= end_date:
+                continue
+            # The legacy REC row does not itself recheck the underlying Patient.
+            if (profile is not None and profile.get("patient_identity_mode") != "native"
+                and gateway.queue_patient_creation(row["patient"], exact_generation=True) is None):
+                continue
+        except Exception:
+            gateway.deny()
+        if profile is not None:
+            item, _identity = _reception_appointment(
+                gateway, name, profile, strict=True, reception_row=row,
+            )
+        else:
+            item = _production_appointment(gateway, name, strict=True, appointment_row=row)
+        if item is not None:
+            items.append(dict(item, practitioner=row["calendar_practitioner"],
+                              appointment_type=row["appointment_type"]))
+    items.sort(key=lambda item: (
+        item["appointment_date"],
+        item["appointment_time"] if len(item["appointment_time"]) != 5 else item["appointment_time"] + ":00",
+        item["appointment_id"],
+    ))
+    return {"view": view, "site_today": site_today, "start_date": start_date, "end_date": end_date, "items": items}
 
 
 def synthetic_appointments(gateway, projection=None):

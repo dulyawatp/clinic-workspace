@@ -10,7 +10,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from clinic_ui.core import policy
+from clinic_ui.core import policy, production_enrollment
 from clinic_ui.core.config import APPROVED_WRITE_SITE, Settings
 from clinic_ui.core.epoch import session_epoch
 from clinic_ui.endpoints import session as session_endpoint
@@ -263,6 +263,115 @@ class DenialAssertions(unittest.TestCase):
 
 class AppointmentCapabilityTests(unittest.TestCase):
     """Bootstrap advertises appointment writes only after the full gate."""
+
+    def calendar_gateway(self):
+        from .test_production_read_adapter import gateway as production_gateway
+
+        fake = production_gateway(
+            clinic_ui_production_role_map={"ADM": ["Admin"], "REC": ["Reception"]},
+            clinic_ui_production_reception_appointment_read={
+                "site": "client.example", "company": "Clinic", "service_units": ["Room A"],
+                "role_bundles": [["Admin", "Reception"]], "patient_identity_mode": "native",
+            },
+        )
+        fake.current_session = session_view(sid=SID, roles=("Reception",))
+        fake.fresh_roles = ("Admin", "Reception")
+        fake.frappe.local.request.cookies = {"sid": SID}
+        fake.native_reception_appointment_profile_valid = Mock(return_value=True)
+        return fake
+
+    def test_appointment_calendar_requires_fresh_reception_profile_membership(self):
+        for bundle, probe_fails, supported in (
+            (["Reception"], False, False),
+            (["Admin", "Reception"], False, True),
+            (["Admin", "Reception"], True, False),
+        ):
+            with self.subTest(bundle=bundle, probe_fails=probe_fails):
+                fake = self.calendar_gateway()
+                fake.native_doctype_can_read = Mock(return_value=False)
+                fake.setting("clinic_ui_production_reception_appointment_read")["role_bundles"] = [bundle]
+                if probe_fails:
+                    fake.native_reception_appointment_profile_valid.side_effect = RuntimeError("probe unavailable")
+                with patch.object(production_enrollment, "verify_production_enrollment", return_value=True):
+                    payload = session_endpoint.bootstrap(fake, workspace="REC")
+                self.assertEqual(set(payload["eligibleWorkspaces"]), {"ADM", "REC"})
+                self.assertEqual(payload["user"]["roles"], ["REC"])
+                self.assertEqual(payload["capabilities"]["read.appointment"], "read_only")
+                if supported:
+                    self.assertIs(payload["appointmentCalendar"], True)
+                    self.assertNotIn((("Patient",), {}), fake.native_doctype_can_read.call_args_list)
+                else:
+                    self.assertNotIn("appointmentCalendar", payload)
+                if bundle == ["Reception"]:
+                    fake.native_reception_appointment_profile_valid.assert_not_called()
+                else:
+                    fake.native_reception_appointment_profile_valid.assert_called_once()
+
+    def test_appointment_calendar_legacy_profile_requires_patient_read(self):
+        for patient_read, supported in ((False, False), (True, True), (RuntimeError("unavailable"), False)):
+            with self.subTest(patient_read=patient_read):
+                fake = self.calendar_gateway()
+                profile = fake.setting("clinic_ui_production_reception_appointment_read")
+                del profile["patient_identity_mode"]
+                profile["patient_naming_series"] = "HLC-PAT-.YYYY.-"
+
+                def can_read(doctype, doc=None):
+                    if doctype != "Patient":
+                        return False
+                    if isinstance(patient_read, Exception):
+                        raise patient_read
+                    return patient_read
+
+                fake.native_doctype_can_read = Mock(side_effect=can_read)
+                with patch.object(production_enrollment, "verify_production_enrollment", return_value=True):
+                    payload = session_endpoint.bootstrap(fake, workspace="REC")
+                self.assertEqual(payload["capabilities"]["read.appointment"], "read_only")
+                if supported:
+                    self.assertIs(payload["appointmentCalendar"], True)
+                else:
+                    self.assertNotIn("appointmentCalendar", payload)
+                fake.native_doctype_can_read.assert_any_call("Patient")
+
+    def test_appointment_calendar_advertises_only_enrolled_readable_workspaces(self):
+        for role, read, supported in (
+            ("REC", "read_only", True),
+            ("DOC", "read_only", True),
+            ("REC", "enabled", True),
+            ("DOC", "denied", False),
+            ("REC", "blocked_unverified", False),
+            ("DOC", "error_upstream", False),
+            ("REC", None, False),
+            ("NUR", "read_only", False),
+            (None, "read_only", False),
+        ):
+            with self.subTest(role=role, read=read):
+                fake = self.calendar_gateway()
+                selected = (
+                    Settings(role_map=(), allowlist=(), epoch_secret=SECRET.encode()),
+                    fake.current_session, role, ["REC", "DOC"], fake.fresh_roles,
+                )
+                real_build = session_endpoint.dto.build_bootstrap
+
+                def build(**kwargs):
+                    payload = real_build(**kwargs)
+                    if read is None:
+                        del payload["capabilities"]["read.appointment"]
+                    else:
+                        payload["capabilities"]["read.appointment"] = read
+                    return payload
+
+                with patch(
+                    "clinic_ui.endpoints.production_read.authorize_if_selected", return_value=selected,
+                ), patch.object(session_endpoint.dto, "build_bootstrap", side_effect=build):
+                    payload = session_endpoint.bootstrap(fake, workspace=role)
+                if supported:
+                    self.assertIs(payload["appointmentCalendar"], True)
+                else:
+                    self.assertNotIn("appointmentCalendar", payload)
+
+    def test_appointment_calendar_absent_on_legacy_and_anonymous_bootstrap(self):
+        for fake in (self.appointment_gateway(), gateway(current_session=None)):
+            self.assertNotIn("appointmentCalendar", session_endpoint.bootstrap(fake))
 
     def appointment_gateway(self, **overrides):
         values = {
