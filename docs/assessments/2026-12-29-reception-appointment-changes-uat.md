@@ -93,8 +93,43 @@ or encounter. The only change among the 17 baseline entries was File after
 the Before upload. Sales and Purchase Invoices, Payment Entries, GL,
 Payment Ledger and Stock Ledger matched the pre-test snapshots.
 
-**Limits:** No proof yet of stale submission, a slot taken between selection
-and save, direct wrong-role write denial, or live responsive TH/EN coverage.
+## Changes between selection and save
+
+Before the next two bookings, the Patient digest changed. Comparing the
+verified backup to live rows isolated one synthetic Patient's `idx` change
+from 0 to 1. Substituting the old value in memory reproduced the exact
+original digest. No site data was reverted. The installed Frappe
+`model/utils/link_count.py:72–86` increments this field and the scheduled
+job ran during the interval. This is consistent with link counting, not
+proof of which request contributed the increment. Retained both snapshots
+and used the verified post-change baseline for the following checks.
+
+Two independent Reception browser contexts held a selection open across
+another confirmed move. Each write was authorized separately, with fresh
+readback before the held submission. These were ordered operations, not
+simultaneous requests or a concurrency certification.
+
+- **Stale revision:** On January 11 the second context moved 08:00 to
+  09:30. The first context's pending 09:00 selection received HTTP 409
+  `STALE_VERSION`. Save was absent and Reload was enabled. The
+  appointment and Event remained at 09:30.
+- **Slot taken:** Both selected January 25 at 10:00, maximum one. The
+  January 18 appointment moved there first. A fresh availability read
+  excluded that time. The held January 11 appointment received HTTP 409
+  `SLOT_UNAVAILABLE`. The UI showed an alert, refreshed availability,
+  cleared the selection and disabled Save. Exactly one appointment occupied
+  the destination. Both monitored visit snapshots matched their respective
+  pre-rejection states, including linked Event times and Version counts.
+
+The appointments started on separate dates. A separate booking preflight
+for January 11 at 08:30 stopped at availability after the 08:00 booking.
+It did not establish why. The booking code counts appointments on the same
+date in the returned group for this maximum check, not just overlapping
+times (`app/src/transport/native/appointment-booking.ts:182–195`).
+The 17 monitored baseline entries remained unchanged during both scenarios.
+
+**Limits:** Direct wrong-role write denial and live responsive TH/EN
+coverage remain unverified.
 The Checked In visit remains on the new date; Reception should not expect
 Marley to issue a new queue number. These results do not establish production
 readiness.
