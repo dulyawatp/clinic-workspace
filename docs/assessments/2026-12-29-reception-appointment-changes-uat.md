@@ -128,8 +128,39 @@ date in the returned group for this maximum check, not just overlapping
 times (`app/src/transport/native/appointment-booking.ts:182–195`).
 The 17 monitored baseline entries remained unchanged during both scenarios.
 
-**Limits:** Direct wrong-role write denial and live responsive TH/EN
-coverage remain unverified.
+## Authorization evidence
+
+A separate read-only check on the deployed site evaluated native Patient
+Appointment DocType permissions, fresh role membership and the Reception
+capability predicate for the two synthetic accounts. Reception matched
+an exact bundle and both native permission checks returned true. Cashier
+matched neither bundle, both checks returned false and the predicate
+returned false even when evaluated for REC. The Read helper also returns
+false on exceptions. No appointment document was requested by this check.
+
+The focused `test_reception_appointment_changes.py` run passed 27 tests,
+including exact-role mismatch and revoked Write cases. Those are unit tests,
+not live requests. The ordinary Cashier UI did not advertise these actions;
+no direct mutation request was sent to test denial.
+
+## Live responsive and keyboard checks
+
+In separate Thai and English Reception sessions at 1440 and 390 CSS pixels,
+opened the scheduled appointment, selected an available time without saving,
+closed the editor and opened the cancellation dialog. All four combinations
+passed focus return and overflow checks. The dialog focused the keep action
+first; Tab reached confirmation and Escape closed it without cancelling.
+Scoped axe checks reported no violations in the tested change controls and
+dialog. Reload confirmed the same revision, status, date and time each time.
+
+Reviewed masked captures of all twelve states. The mobile detail mask also
+covers part of the cancellation dialog, so the keyboard and visibility
+checks, not the capture alone, establish the controls' behavior. The
+workspace header displayed no company name in these sessions; that display
+was not evaluated as part of the appointment controls.
+
+**Limits:** Direct wrong-role write denial remains unverified. These were
+browser viewports, not physical-device or full-page accessibility tests.
 The Checked In visit remains on the new date; Reception should not expect
 Marley to issue a new queue number. These results do not establish production
 readiness.
