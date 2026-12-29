@@ -687,15 +687,25 @@ it("does not write a batch when two same-patient orders lack visit-group evidenc
 });
 
 it.each([
-  ["en", "Authorized orders", loadName, "Review order", "Order review", "Close review", "Prescribed quantity", "Stock unit of measure", "No instructions provided."],
-  ["th", "คำสั่งยาที่ได้รับอนุญาต", "โหลดคำสั่งยาที่ได้รับอนุญาต", "ตรวจสอบคำสั่งยา", "รายละเอียดคำสั่งยา", "ปิดรายละเอียด", "จำนวนที่สั่ง", "หน่วยนับในคลัง", "ไม่ได้ระบุคำแนะนำ"],
+  ["en", "Authorized orders", loadName, "Review order", "Order review", "Close review", "Prescribed quantity", "Stock unit of measure",
+    "Medication order comment", "No comment on this medication order.", "",
+    "The stock unit is shown for reference. No conversion has been made from the prescribed quantity."],
+  ["th", "คำสั่งยาที่ได้รับอนุญาต", "โหลดคำสั่งยาที่ได้รับอนุญาต", "ตรวจสอบคำสั่งยา", "รายละเอียดคำสั่งยา", "ปิดรายละเอียด", "จำนวนที่สั่ง", "หน่วยนับในคลัง",
+    "หมายเหตุในคำสั่งยา", "ไม่มีหมายเหตุในคำสั่งยานี้", " \t\n\u00a0 ",
+    "แสดงหน่วยนับในคลังเพื่อใช้อ้างอิงเท่านั้น ยังไม่ได้แปลงจำนวนที่สั่งเป็นหน่วยนับในคลัง"],
 ] as const)("loads a read-only queue and discloses patient details only for explicit review in %s", async (
-  locale, title, load, review, details, close, quantity, stockUom, noInstructions,
+  locale, title, load, review, details, close, quantity, stockUom, commentLabel, noComment, blankComment, noConversion,
 ) => {
   localStorage.setItem(LOCALE_KEY, locale);
   const fetchSpy = vi.spyOn(globalThis, "fetch");
+  const nonemptyComment = "  Demo comment\n<keep as text>  ";
   server.use(http.post(listEndpoint, () => page([row, { ...row, request: "MR-B" }])),
-    http.post(detailEndpoint, () => HttpResponse.json({ message: detail })));
+    http.post(detailEndpoint, async ({ request }) => {
+      const { request: orderId } = await request.json() as { request: string };
+      return HttpResponse.json({
+        message: { ...detail, request: orderId, comment: orderId === "MR-B" ? nonemptyComment : blankComment },
+      });
+    }));
   open();
   const region = within(await screen.findByRole("region", { name: title }));
   const calls = () => fetchSpy.mock.calls.filter(([url]) => url === listEndpoint || url === detailEndpoint);
@@ -708,9 +718,11 @@ it.each([
   expect(calls()).toHaveLength(1);
   await user.click(trigger);
   const reviewRegion = within(await region.findByRole("region", { name: details }));
-  for (const text of [detail.patient, detail.patient_name, detail.dosage_form, quantity, stockUom, detail.stock_uom, noInstructions]) {
+  for (const text of [detail.patient, detail.patient_name, detail.dosage, detail.dosage_form, quantity, stockUom,
+    detail.stock_uom, noComment, noConversion]) {
     expect(await reviewRegion.findByText(text)).toBeVisible();
   }
+  expect(reviewRegion.getByText(commentLabel, { selector: "dt" })).toBeVisible();
   expect(reviewRegion.getAllByRole("button")).toEqual([
     reviewRegion.getByRole("button", { name: close }),
     reviewRegion.getByRole("button", { name: locale === "en" ? checkName : "ตรวจสอบการจัดยา" }),
@@ -729,6 +741,13 @@ it.each([
   expect(region.queryByText(detail.patient_name)).not.toBeInTheDocument();
   expect(region.queryByRole("region", { name: details })).not.toBeInTheDocument();
   expect(trigger).toHaveFocus();
+  await user.click(region.getByRole("button", { name: `${review} MR-B` }));
+  const secondReview = within(await region.findByRole("region", { name: details }));
+  expect(secondReview.getByText(commentLabel, { selector: "dt" })).toBeVisible();
+  const displayedComment = secondReview.getByText(/Demo comment/);
+  expect(displayedComment).toBeVisible();
+  expect(displayedComment.textContent).toBe(nonemptyComment);
+  expect(secondReview.queryByText(noComment)).not.toBeInTheDocument();
 });
 
 it("separates manual review from empty and pages by candidate offset", async () => {

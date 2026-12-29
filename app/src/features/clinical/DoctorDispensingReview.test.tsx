@@ -105,13 +105,16 @@ function mockVerifiedAccess() {
 
 it.each([
   ["en", "Review pharmacy access", "Check current access", authorizationReview, authorizationConfirm, authorizationStatus,
-    "Prescribed quantity", "Pharmacy users with read access", "Authorization recorded. This does not confirm dispensing or delivery.",
+    "Prescribed quantity", "Medication order comment", "No comment on this medication order.",
+    "Pharmacy users with read access", "Authorization recorded. This does not confirm dispensing or delivery.",
     readAccessHint, /If you already confirmed read access.*Check current access.*Do not confirm read access again/],
   ["th", "ตรวจสอบสิทธิ์ห้องยา", "ตรวจสอบสิทธิ์ปัจจุบัน", "ตรวจสอบการอนุญาตจ่ายยา", "ยืนยันการอนุญาตจ่ายยา", "ตรวจสอบสถานะการอนุญาต",
-    "จำนวนที่สั่ง", "ผู้ใช้ในห้องยาที่มีสิทธิ์อ่านแล้ว", "บันทึกการอนุญาตแล้ว ไม่ได้ยืนยันว่าจ่ายยาหรือส่งมอบยาแล้ว",
+    "จำนวนที่สั่ง", "หมายเหตุในคำสั่งยา", "ไม่มีหมายเหตุในคำสั่งยานี้",
+    "ผู้ใช้ในห้องยาที่มีสิทธิ์อ่านแล้ว", "บันทึกการอนุญาตแล้ว ไม่ได้ยืนยันว่าจ่ายยาหรือส่งมอบยาแล้ว",
     /เลือก ยืนยันให้สิทธิ์อ่าน เพื่อให้สิทธิ์แก่ผู้ใช้ที่ระบุ/, /หากยืนยันสิทธิ์อ่านแล้ว.*ตรวจสอบสิทธิ์ปัจจุบัน.*อย่ายืนยันสิทธิ์อ่านซ้ำ/],
 ] as const)("reviews exact order details and records only on separate fresh read in %s", async (
-  locale, shareReview, accessCheck, reviewLabel, confirmLabel, statusLabel, quantityLabel, existingRecipients, recorded, hint, recovery,
+  locale, shareReview, accessCheck, reviewLabel, confirmLabel, statusLabel, quantityLabel, commentLabel, noComment,
+  existingRecipients, recorded, hint, recovery,
 ) => {
   mockVerifiedAccess();
   readAuthorization.mockResolvedValueOnce(authorization)
@@ -136,6 +139,8 @@ it.each([
     expect(panel.getByText(String(value))).toBeVisible();
   }
   expect(panel.getByText(/Demo instructions/).textContent).toBe("  Demo instructions\n<keep as text>  ");
+  expect(panel.getByText(commentLabel, { selector: "dt" })).toBeVisible();
+  expect(panel.queryByText(noComment)).not.toBeInTheDocument();
   expect(screen.queryByText(authorization.review_token)).not.toBeInTheDocument();
   expect(confirmAuthorization).not.toHaveBeenCalled();
   act(() => { button.click(); button.click(); });
@@ -156,10 +161,10 @@ it.each([
 });
 
 it.each([
-  ["en", "Review pharmacy access", checkName, authorizationReview, "No instructions provided.", ""],
-  ["th", "ตรวจสอบสิทธิ์ห้องยา", "ตรวจสอบสิทธิ์ปัจจุบัน", "ตรวจสอบการอนุญาตจ่ายยา", "ไม่ได้ระบุคำแนะนำ", " \t\n\u00a0 "],
-] as const)("shows localized missing instructions for blank comment in %s", async (
-  locale, shareReview, accessCheck, reviewLabel, fallback, comment,
+  ["en", "Review pharmacy access", checkName, authorizationReview, "Medication order comment", "No comment on this medication order.", ""],
+  ["th", "ตรวจสอบสิทธิ์ห้องยา", "ตรวจสอบสิทธิ์ปัจจุบัน", "ตรวจสอบการอนุญาตจ่ายยา", "หมายเหตุในคำสั่งยา", "ไม่มีหมายเหตุในคำสั่งยานี้", " \t\n\u00a0 "],
+] as const)("shows localized comment label and fallback for blank comment in %s", async (
+  locale, shareReview, accessCheck, reviewLabel, commentLabel, fallback, comment,
 ) => {
   mockVerifiedAccess();
   readAuthorization.mockResolvedValue({ ...authorization, comment });
@@ -168,6 +173,7 @@ it.each([
   await user.click(screen.getByRole("button", { name: `${shareReview}: ${order.medication_request}` }));
   await user.click(await screen.findByRole("button", { name: accessCheck }));
   await user.click(await screen.findByRole("button", { name: reviewLabel }));
+  expect(await screen.findByText(commentLabel, { selector: "dt" })).toBeVisible();
   expect(await screen.findByText(fallback)).toBeVisible();
 });
 
@@ -202,7 +208,7 @@ it("keeps a lost authorization status-only across remount, without storing revie
   await user.click(review());
   await user.click(await screen.findByRole("button", { name: checkName }));
   await user.click(await screen.findByRole("button", { name: authorizationReview }));
-  expect(await screen.findByText("No instructions provided.")).toBeVisible();
+  expect(await screen.findByText("No comment on this medication order.")).toBeVisible();
   await user.click(screen.getByRole("button", { name: authorizationConfirm }));
   expect(await screen.findByText(/authorization outcome unknown/i)).toBeVisible();
   const keys = Object.keys(sessionStorage).filter((item) => item.startsWith("clinic.dispensing.authorization."));
