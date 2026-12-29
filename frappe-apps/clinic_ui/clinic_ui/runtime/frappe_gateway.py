@@ -3188,6 +3188,28 @@ class Gateway(OwnerAssignmentGatewayMixin):
             roles=tuple(role for role in (roles or ()) if isinstance(role, str)),
         )
 
+    def native_default_company(self) -> str | None:
+        """Return the ERPNext default only if the current user can select it."""
+        from clinic_ui.runtime.staff_access import safe_discovery_probe
+
+        name = None
+
+        def selectable():
+            from erpnext import get_default_company
+
+            nonlocal name
+            name = get_default_company()
+            if not isinstance(name, str) or not name.strip():
+                return False
+            frappe = self.frappe
+            if not frappe.has_permission("Company", ptype="select", doc=name):
+                return False
+            return frappe.get_list(
+                "Company", filters={"name": name}, pluck="name", limit_page_length=1,
+            ) == [name]
+
+        return name if safe_discovery_probe(self, selectable) else None
+
     def fresh_user_roles(self, user):
         """Read ``user``'s native roles from the ``Has Role`` rows, uncached.
 

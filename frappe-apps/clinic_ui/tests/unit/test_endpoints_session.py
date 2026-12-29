@@ -7,12 +7,14 @@ the network. These tests prove the gate, DTO and no-leak decisions only.
 import json
 import logging
 import unittest
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 from clinic_ui.core import policy
 from clinic_ui.core.config import APPROVED_WRITE_SITE, Settings
 from clinic_ui.core.epoch import session_epoch
 from clinic_ui.endpoints import session as session_endpoint
+from clinic_ui.runtime.frappe_gateway import Gateway
 
 from .fake_gateway import SECRET, Denied, FakeGateway, session_view, settings
 
@@ -32,6 +34,99 @@ def gateway(**overrides):
 
 
 class BootstrapSuccessTests(unittest.TestCase):
+    def test_default_company_select_only(self):
+        name = "Clinic Test Company"
+        for enrolled in (False, True):
+            with self.subTest(enrolled=enrolled):
+                fake = gateway()
+                frappe = SimpleNamespace(
+                    local=SimpleNamespace(),
+                    has_permission=Mock(side_effect=lambda _doctype, *, ptype, doc: ptype == "select"),
+                    get_list=Mock(return_value=[name]),
+                )
+                native = Gateway(frappe)
+                fake.native_default_company = lambda: native.native_default_company()
+                erpnext = SimpleNamespace(get_default_company=Mock(return_value=name))
+                selected = (
+                    Settings(role_map=(), allowlist=(), epoch_secret=SECRET.encode()),
+                    fake.current_session, "NUR", ["NUR"], fake.current_session.roles,
+                ) if enrolled else None
+                with patch.dict("sys.modules", {"erpnext": erpnext}), patch(
+                    "clinic_ui.endpoints.production_read.authorize_if_selected",
+                    return_value=selected,
+                ):
+                    payload = session_endpoint.bootstrap(fake, workspace="NUR")
+
+                self.assertEqual(payload.get("defaultCompany"), name)
+                erpnext.get_default_company.assert_called_once_with()
+                frappe.has_permission.assert_called_once_with("Company", ptype="select", doc=name)
+                frappe.get_list.assert_called_once_with(
+                    "Company", filters={"name": name}, pluck="name", limit_page_length=1,
+                )
+
+    def test_default_company_hidden(self):
+        name = "Private Test Company"
+        capabilities = session_endpoint.bootstrap(gateway())["capabilities"]
+        for case in ("denied", "unlisted", "mismatch", "blank", "missing", "invalid", "exception"):
+            with self.subTest(case=case):
+                fake = gateway()
+                local = SimpleNamespace(
+                    flags=SimpleNamespace(error_message=None),
+                    message_log=["existing"],
+                    response={"_server_messages": "existing"},
+                )
+                frappe = SimpleNamespace(
+                    local=local,
+                    has_permission=Mock(return_value=case != "denied"),
+                    get_list=Mock(return_value={
+                        "unlisted": [], "mismatch": ["Other Company"],
+                    }.get(case, [name])),
+                )
+
+                def fail_list(*args, **kwargs):
+                    local.message_log.append(name)
+                    local.response["_server_messages"] = name
+                    local.flags.error_message = name
+                    raise RuntimeError(name)
+
+                if case == "exception":
+                    frappe.get_list.side_effect = fail_list
+                native = Gateway(frappe)
+                fake.native_default_company = lambda: native.native_default_company()
+                default = {"blank": "  ", "missing": None, "invalid": 1}.get(case, name)
+                erpnext = SimpleNamespace(get_default_company=Mock(return_value=default))
+                with patch.dict("sys.modules", {"erpnext": erpnext}):
+                    payload = session_endpoint.bootstrap(fake)
+
+                self.assertNotIn("defaultCompany", payload)
+                self.assertEqual(payload["capabilities"], capabilities)
+                self.assertNotIn(name, json.dumps(payload))
+                erpnext.get_default_company.assert_called_once_with()
+                if case in ("blank", "missing", "invalid"):
+                    frappe.has_permission.assert_not_called()
+                if case in ("denied", "blank", "missing", "invalid"):
+                    frappe.get_list.assert_not_called()
+                self.assertEqual(local.message_log, ["existing"])
+                self.assertEqual(local.response, {"_server_messages": "existing"})
+                self.assertIsNone(local.flags.error_message)
+
+        fake = gateway()
+        fake.native_default_company = Mock(return_value=name)
+        enrolled = Settings(role_map=(), allowlist=(), epoch_secret=SECRET.encode())
+        with patch(
+            "clinic_ui.endpoints.production_read.authorize_if_selected",
+            return_value=(enrolled, fake.current_session, None, ["NUR", "PHY"], fake.current_session.roles),
+        ):
+            chooser = session_endpoint.bootstrap(fake)
+        self.assertNotIn("defaultCompany", chooser)
+        self.assertEqual(chooser["capabilities"], {})
+        fake.native_default_company.assert_not_called()
+
+        fake = gateway(current_session=None)
+        fake.native_default_company = Mock(return_value=name)
+        self.assertNotIn("defaultCompany", session_endpoint.bootstrap(fake))
+        fake.native_default_company.assert_not_called()
+
     def test_enrolled_owner_does_not_see_ordinary_purchase_actions(self):
         fake = gateway()
         fake.fresh_user_roles = lambda _user: ("System Manager", "Clinic Owner")

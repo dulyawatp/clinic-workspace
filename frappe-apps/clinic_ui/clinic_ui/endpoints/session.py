@@ -41,6 +41,14 @@ from clinic_ui.endpoints import common
 from clinic_ui.runtime import lab_catalogue, sit_payment_slot
 
 
+def _default_company_fields(gateway):
+    try:
+        name = gateway.native_default_company()
+    except Exception:
+        return {}
+    return {"defaultCompany": name} if name is not None else {}
+
+
 def _lab_catalogue_read(gateway):
     """Affirmative, server-discovered external Lab catalogue availability.
 
@@ -636,6 +644,7 @@ def bootstrap(gateway, workspace=None):
                 result["staffActions"].append("activeSchedule")
             if write_payment_receive:
                 result["paymentSettlement"] = "full_balance_v1"
+            result.update(_default_company_fields(gateway))
             return result
         except ValueError:
             gateway.deny()
@@ -718,6 +727,7 @@ def bootstrap(gateway, workspace=None):
         result["eligibleWorkspaces"] = [role]
         if write_payment_receive:
             result["paymentSettlement"] = "full_balance_v1"
+        result.update(_default_company_fields(gateway))
         return result
     except ValueError:
         gateway.deny()
