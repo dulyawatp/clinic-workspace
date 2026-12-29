@@ -10,7 +10,7 @@ import {
   useState,
 } from "react";
 import { ROLE_HOME, surfacePath } from "../design/surfaces";
-import type { RoleCode } from "../domain/capability";
+import { getCapability, type RoleCode } from "../domain/capability";
 import { type AppError, fromWire } from "../domain/errors";
 import { isRoleList, isSessionDTO, type SessionDTO } from "../domain/session";
 import type { LivePatientRegistrationRecovery } from "../features/patients/LivePatientRegistrationFlow";
@@ -673,23 +673,31 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       const check = { generation: current, checksHours, fromForbidden: !onResume };
       pending = check;
       const isCurrent = () => generation.current === current && pending === check;
-      const updateDiscovery = (
-        eligible: RoleCode[],
-        { defaultCompany, staffActions, staffRoleModes, labCatalogueRead, appointmentCalendar }: Pick<SessionDTO, "defaultCompany" | "staffActions" | "staffRoleModes" | "labCatalogueRead" | "appointmentCalendar"> = {},
-      ) => {
+      const updateDiscovery = (eligible: RoleCode[], fresh?: SessionDTO) => {
         if (!isCurrent()) return;
+        const { defaultCompany, staffActions, staffRoleModes, labCatalogueRead, appointmentCalendar } = fresh ?? {};
         const companyUnchanged = defaultCompany === session.defaultCompany;
         if (!session.eligibleWorkspaces) {
           if (!companyUnchanged) commit({ status: "authenticated", session: { ...session, defaultCompany } });
           return;
         }
+        const book = "write.appointment.book";
+        const previousBooking = getCapability(session.capabilities, book);
+        // A chooser or failed recheck is not a selected REC capability read.
+        const booking = role === "REC" && fresh?.user.roles[0] === "REC"
+          ? getCapability(fresh.capabilities, book)
+          : previousBooking;
         if (eligible.join("|") === session.eligibleWorkspaces.join("|") &&
             (staffActions ?? []).join("|") === (session.staffActions ?? []).join("|") &&
             (staffRoleModes ?? []).join("|") === (session.staffRoleModes ?? []).join("|") &&
             labCatalogueRead === session.labCatalogueRead &&
+            booking === previousBooking &&
             appointmentCalendar === session.appointmentCalendar && companyUnchanged) return;
         // Keep auth generation, request context, and other capabilities stable.
-        commit({ status: "authenticated", session: { ...session, eligibleWorkspaces: eligible, defaultCompany, staffActions, staffRoleModes, labCatalogueRead, appointmentCalendar } });
+        const capabilities = booking === previousBooking
+          ? session.capabilities
+          : { ...session.capabilities, [book]: booking };
+        commit({ status: "authenticated", session: { ...session, capabilities, eligibleWorkspaces: eligible, defaultCompany, staffActions, staffRoleModes, labCatalogueRead, appointmentCalendar } });
       };
       if (checksHours) reportHoursAuth("checking");
       void inspectNativeSession().then(

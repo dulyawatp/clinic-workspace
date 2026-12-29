@@ -2,6 +2,7 @@ import { fireEvent, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { HttpResponse, http } from "msw";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { useSession } from "../../app/SessionProvider";
 import { renderWithFixtures } from "../../test/render";
 import { server } from "../../test/msw/server";
 import { clearNativeCsrfToken } from "../../transport/native/session";
@@ -63,6 +64,12 @@ afterEach(() => {
 async function fillBooking() {
   const user = userEvent.setup();
   renderWithFixtures(<AppointmentBooking />, { path: "/clinic/reception?book=1&patient=UNVERIFIED-REFERENCE" });
+  await selectBookingInputs(user);
+  fireEvent.change(screen.getByLabelText("วันที่"), { target: { value: DATE } });
+  return user;
+}
+
+async function selectBookingInputs(user: ReturnType<typeof userEvent.setup>) {
   await user.type(await screen.findByRole("searchbox", { name: "ค้นหาผู้ป่วย" }), "PAT");
   const links: [string, string][] = [
     ["ผู้ป่วย", "PAT-1"],
@@ -74,12 +81,168 @@ async function fillBooking() {
     await screen.findByRole("option", { name: id });
     await user.selectOptions(screen.getByRole("combobox", { name: label }), id);
   }
-  fireEvent.change(screen.getByLabelText("วันที่"), { target: { value: DATE } });
-  return user;
 }
 
 const confirm = () => screen.getByRole("button", { name: "ยืนยันการจอง" });
 const times = () => screen.getByRole("combobox", { name: "เวลา" });
+
+function BookingAuthorization() {
+  const { authGeneration, session } = useSession();
+  const booking = session?.capabilities["write.appointment.book"] === "enabled" ? "enabled" : "denied";
+  return <output data-testid="booking-authorization">
+    {authGeneration}:{booking}
+  </output>;
+}
+
+function mountRegrantableBooking() {
+  let booking: "enabled" | "denied" = "enabled";
+  server.use(http.get("/api/method/clinic_ui.api.session.bootstrap", () => HttpResponse.json({
+    message: {
+      mode: "live",
+      sessionEpoch: "booking-test",
+      user: { id: "native|u1", displayName: "Native Receptionist", roles: ["REC"] },
+      eligibleWorkspaces: ["REC"],
+      capabilities: { "write.appointment.book": booking },
+      csrfToken: "csrf",
+    },
+  })));
+  const fetch = vi.spyOn(globalThis, "fetch");
+  renderWithFixtures(<><BookingAuthorization /><AppointmentBooking /></>, {
+    path: `/clinic/reception?book=1&date=${DATE}`,
+  });
+  const requests = () => fetch.mock.calls.filter(([input]) =>
+    [LINK, AVAILABILITY, BOOK].includes(String(input).split("?")[0] ?? ""),
+  );
+  return {
+    requests,
+    async change(next: typeof booking) {
+      const generation = screen.getByTestId("booking-authorization").textContent?.split(":")[0];
+      booking = next;
+      fireEvent.focus(window);
+      await waitFor(() => expect(screen.getByTestId("booking-authorization")).toHaveTextContent(`${generation}:${next}`));
+    },
+  };
+}
+
+it("clears populated booking inputs and sends no booking requests on same-generation regrant", async () => {
+  const user = userEvent.setup();
+  const lookups = vi.fn(() => availability());
+  server.use(http.post(AVAILABILITY, lookups));
+  const { change, requests } = mountRegrantableBooking();
+  await selectBookingInputs(user);
+  await user.selectOptions(times(), await screen.findByRole("option", { name: /10:00.*10:20/ }));
+  expect(confirm()).toBeEnabled();
+  const previousRequests = requests().length;
+
+  await change("denied");
+  expect(screen.queryByRole("option", { name: "PAT-1" })).not.toBeInTheDocument();
+  expect(screen.queryByRole("combobox", { name: "เวลา" })).not.toBeInTheDocument();
+  await change("enabled");
+  expect(requests()).toHaveLength(previousRequests);
+  expect(screen.queryByRole("option", { name: "PAT-1" })).not.toBeInTheDocument();
+  await user.click(screen.getByRole("button", { name: "เริ่มจองนัด" }));
+  expect(screen.getByLabelText("วันที่")).toHaveValue(DATE);
+  expect(screen.getByRole("searchbox", { name: "ค้นหาผู้ป่วย" })).toHaveValue("");
+  expect(screen.getByRole("combobox", { name: "ผู้ป่วย" })).toHaveValue("");
+  expect(screen.queryByRole("option", { name: "PAT-1" })).not.toBeInTheDocument();
+  for (const label of ["บริษัท", "แพทย์", "ประเภทนัดหมาย", "แผนก (ไม่บังคับ)"]) {
+    expect(screen.getByRole("combobox", { name: label })).toHaveValue("");
+  }
+  expect(times()).toHaveValue("");
+  expect(times()).toBeDisabled();
+  expect(screen.queryByRole("option", { name: /10:00.*10:20/ })).not.toBeInTheDocument();
+  expect(lookups).toHaveBeenCalledTimes(1);
+  expect(confirm()).toBeDisabled();
+});
+
+it("preserves pending and uncertain booking protection across same-generation withdrawal and regrant", async () => {
+  const user = userEvent.setup();
+  let finish!: () => void;
+  const pending = new Promise<void>((resolve) => { finish = resolve; });
+  const book = vi.fn(async () => {
+    await pending;
+    return new HttpResponse(null, { status: 503 });
+  });
+  server.use(http.post(AVAILABILITY, () => availability()), http.post(BOOK, book));
+  const { change, requests } = mountRegrantableBooking();
+  try {
+    await selectBookingInputs(user);
+    await user.selectOptions(times(), await screen.findByRole("option", { name: /10:00.*10:20/ }));
+    await user.click(confirm());
+    await waitFor(() => expect(book).toHaveBeenCalledTimes(1));
+
+    await change("denied");
+    const pendingRequests = requests().length;
+    await change("enabled");
+    expect(requests()).toHaveLength(pendingRequests);
+    await user.click(screen.getByRole("button", { name: "เริ่มจองนัด" }));
+    expect(screen.getByRole("button", { name: "กำลังบันทึก…" })).toBeDisabled();
+    expect(screen.queryByRole("option", { name: "PAT-1" })).not.toBeInTheDocument();
+    expect(requests()).toHaveLength(pendingRequests);
+
+    finish();
+    expect(await screen.findByRole("alert")).toHaveTextContent("ยังไม่ยืนยันผลการนัดหมาย");
+    await change("denied");
+    const uncertainRequests = requests().length;
+    await change("enabled");
+    expect(requests()).toHaveLength(uncertainRequests);
+    expect(screen.getByRole("alert")).toHaveTextContent("ยังไม่ยืนยันผลการนัดหมาย");
+    await user.click(screen.getByRole("button", { name: "เริ่มจองนัด" }));
+    await selectBookingInputs(user);
+    await user.selectOptions(times(), await screen.findByRole("option", { name: /10:00.*10:20/ }));
+    expect(confirm()).toBeDisabled();
+    const form = confirm().closest("form");
+    expect(form).not.toBeNull();
+    const finalRequests = requests().length;
+    if (form) fireEvent.submit(form);
+    expect(requests()).toHaveLength(finalRequests);
+    expect(book).toHaveBeenCalledTimes(1);
+  } finally {
+    finish();
+  }
+});
+
+it("prefills the calendar date but waits for authorized booking inputs", async () => {
+  const user = userEvent.setup();
+  const lookups = vi.fn();
+  server.use(http.post(AVAILABILITY, async ({ request }) => {
+    lookups(await request.json());
+    return availability();
+  }));
+  renderWithFixtures(<AppointmentBooking />, {
+    path: `/clinic/reception?book=1&date=${DATE}`,
+  });
+  const date = await screen.findByLabelText("วันที่");
+  expect(date).toHaveValue(DATE);
+  for (const [label, id] of [
+    ["บริษัท", "Hospital Co"],
+    ["แพทย์", "Doctor One"],
+    ["ประเภทนัดหมาย", "Doctor Visit"],
+  ] as const) {
+    await screen.findByRole("option", { name: id });
+    await user.selectOptions(screen.getByRole("combobox", { name: label }), id);
+  }
+  expect(times()).toBeDisabled();
+  expect(lookups).not.toHaveBeenCalled();
+  await user.type(screen.getByRole("searchbox", { name: "ค้นหาผู้ป่วย" }), "PAT");
+  await user.selectOptions(
+    screen.getByRole("combobox", { name: "ผู้ป่วย" }),
+    await screen.findByRole("option", { name: "PAT-1" }),
+  );
+  await waitFor(() => expect(lookups).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({
+      date: DATE,
+      appointment: expect.objectContaining({ patient: "PAT-1" }),
+    }),
+  ));
+});
+
+it("does not prefill an invalid calendar date", async () => {
+  renderWithFixtures(<AppointmentBooking />, {
+    path: "/clinic/reception?book=1&date=2027-02-29",
+  });
+  expect(await screen.findByLabelText("วันที่")).toHaveValue("");
+});
 
 it("only requests bounded Patient matches for typed text, never the URL reference", async () => {
   const user = userEvent.setup();

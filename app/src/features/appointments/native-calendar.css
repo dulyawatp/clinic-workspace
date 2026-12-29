@@ -1,0 +1,218 @@
+.native-calendar {
+  container-type: inline-size;
+  display: grid;
+  gap: var(--pc-sp-5);
+}
+
+.native-calendar fieldset {
+  min-inline-size: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.native-calendar-toolbar,
+.native-calendar-buttons,
+.native-calendar-summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--pc-sp-2);
+}
+
+.native-calendar-toolbar,
+.native-calendar-summary {
+  justify-content: space-between;
+  gap: var(--pc-sp-3);
+}
+
+.native-calendar-toolbar {
+  border-block-end: 1px solid var(--pc-border);
+  padding-block-end: var(--pc-sp-4);
+}
+
+.native-calendar .native-calendar-summary h2 {
+  margin: 0;
+  font-size: clamp(1.125rem, 2vw, 1.5rem);
+}
+
+.native-calendar-summary p {
+  margin: var(--pc-sp-1) 0 0;
+}
+
+.native-calendar-date {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--pc-sp-2);
+}
+
+.native-calendar-filters {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr)) auto;
+  align-items: end;
+  gap: var(--pc-sp-3);
+}
+
+.native-calendar-filter {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--pc-sp-2);
+}
+
+.native-calendar-filter label {
+  display: block;
+  min-width: 0;
+  margin-block-end: var(--pc-sp-1);
+  font-size: 0.875rem;
+  font-weight: 600;
+}
+
+.native-calendar :is(input, select) {
+  max-width: 100%;
+  min-width: 0;
+  min-height: 2.75rem;
+  padding: 0 var(--pc-sp-2);
+  border: 1px solid var(--pc-field-border);
+  border-radius: var(--pc-radius-m);
+  background: var(--pc-field);
+  color: var(--pc-fg);
+  font: inherit;
+}
+
+.native-calendar-filter :is(input, select) {
+  width: 100%;
+}
+
+.native-calendar :is(.pc-button, .native-calendar-entry) {
+  min-height: 2.75rem;
+}
+
+.native-calendar :is(a, button, input, select):focus-visible {
+  outline: 2px solid var(--pc-primary);
+  outline-offset: 2px;
+}
+
+.native-calendar-results {
+  display: grid;
+  gap: var(--pc-sp-2);
+}
+
+.native-calendar-day {
+  min-width: 0;
+  border-block-start: 2px solid var(--pc-border);
+  padding: var(--pc-sp-3) 0;
+}
+
+.native-calendar .native-calendar-day h3 {
+  margin: 0 0 var(--pc-sp-2);
+  font-size: 0.9rem;
+}
+
+.native-calendar-muted {
+  color: var(--pc-muted);
+  font-size: 0.875rem;
+}
+
+.native-calendar-bookings {
+  display: grid;
+  gap: var(--pc-sp-2);
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 15rem), 1fr));
+  padding: 0;
+  margin: 0;
+  list-style: none;
+}
+
+.native-calendar-entry {
+  display: grid;
+  align-content: start;
+  gap: var(--pc-sp-1);
+  height: 100%;
+  padding: var(--pc-sp-2) var(--pc-sp-3);
+  border: 1px solid var(--pc-border);
+  border-inline-start: 3px solid var(--pc-primary);
+  border-radius: var(--pc-radius-m);
+  background: var(--pc-bg);
+  color: var(--pc-fg);
+  text-decoration: none;
+  overflow-wrap: anywhere;
+  font-size: 0.875rem;
+}
+
+.native-calendar-entry:hover {
+  background: var(--pc-primary-wash);
+}
+
+.native-calendar-entry[data-cancelled] {
+  border-inline-start-color: var(--pc-border);
+}
+
+.native-calendar-entry time {
+  color: var(--pc-primary);
+  font-size: 1rem;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.native-calendar-identity,
+.native-calendar-details {
+  display: grid;
+  min-width: 0;
+}
+
+.native-calendar-details:empty {
+  display: none;
+}
+
+.native-calendar-results[data-view="list"] .native-calendar-bookings {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.native-calendar-reference {
+  color: var(--pc-primary);
+  text-decoration: underline;
+  text-underline-offset: 0.14em;
+}
+
+.native-calendar-status {
+  justify-self: start;
+  border-radius: var(--pc-radius-s);
+  background: var(--pc-primary-wash);
+  padding: 0 var(--pc-sp-2);
+  font-weight: 600;
+}
+
+@container (max-width: 47rem) {
+  .native-calendar-filters {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .native-calendar-filters > button {
+    justify-self: start;
+  }
+}
+
+@container (max-width: 32rem) {
+  .native-calendar-results[data-view="week"] .native-calendar-bookings {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@container (min-width: 48rem) {
+  .native-calendar-results[data-view="list"] .native-calendar-entry {
+    grid-template-columns: 4rem minmax(0, 1fr) minmax(0, 1fr) 9rem;
+    align-items: start;
+    gap: var(--pc-sp-3);
+  }
+  .native-calendar-results[data-view="list"] .native-calendar-status {
+    grid-column: 4;
+  }
+}
+
+@container (min-width: 64rem) {
+  .native-calendar-results[data-view="week"] {
+    grid-template-columns: repeat(7, minmax(0, 1fr));
+  }
+  .native-calendar-results[data-view="week"] .native-calendar-bookings {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

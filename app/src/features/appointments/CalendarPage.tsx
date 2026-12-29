@@ -6,6 +6,7 @@ import { ROUTES } from "../../app/routes";
 import { useSession } from "../../app/SessionProvider";
 import { getCapability } from "../../domain/capability";
 import { toI18nKey } from "../../domain/errors";
+import { nativeTransportEnabled } from "../../transport/native/flag";
 import { useReadQuery } from "../../transport/read/query";
 import { PageHeader } from "../../ui/PageHeader";
 import { StatePanel } from "../../ui/StatePanel";
@@ -15,6 +16,7 @@ import { AppointmentScopeList } from "./AppointmentScopeList";
 import { AvailabilityLegend } from "./AvailabilityLegend";
 import { CalendarGrid } from "./CalendarGrid";
 import { LiveAppointments } from "./LiveAppointments";
+import { NativeCalendar } from "./NativeCalendar";
 
 interface AvailabilityOptions {
   practitioners: Array<{ id: string; name: string }>;
@@ -24,7 +26,26 @@ interface AvailabilityOptions {
 function CalendarContent() {
   const { t } = useTranslation();
   const { caps } = useCapabilities();
-  const { session } = useSession();
+  const { status, session, authGeneration, appointmentCalendarRevoked } =
+    useSession();
+  const role = session?.user.roles[0];
+  const workspace =
+    nativeTransportEnabled() &&
+    status === "authenticated" &&
+    session?.mode === "live" &&
+    session.user.roles.length === 1 &&
+    (role === "REC" || role === "DOC")
+      ? role
+      : undefined;
+  if (workspace && appointmentCalendarRevoked)
+    return (
+      <>
+        <PageHeader title={t("appointment.calendar")} />
+        <div className="shell-page-body">
+          <StatePanel kind="error" title={t("nativeCalendar.unavailable")} />
+        </div>
+      </>
+    );
   const capability = getCapability(caps, "read.appointment");
   if (capability === "denied" || capability === "blocked_unverified")
     return (
@@ -32,6 +53,17 @@ function CalendarContent() {
     );
   if (capability === "error_upstream")
     return <StatePanel kind="error" title={t("errors.UPSTREAM_UNAVAILABLE")} />;
+  if (workspace && session?.appointmentCalendar === true)
+    return (
+      <NativeCalendar
+        key={`${authGeneration}:${workspace}`}
+        workspace={workspace}
+        canBook={
+          workspace === "REC" &&
+          getCapability(caps, "write.appointment.book") === "enabled"
+        }
+      />
+    );
   if (session?.mode === "live") return <LiveAppointments />;
   return <CalendarView />;
 }

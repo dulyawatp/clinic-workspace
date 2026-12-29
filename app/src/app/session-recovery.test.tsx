@@ -10,9 +10,12 @@ import userEvent from "@testing-library/user-event";
 import { HttpResponse, http } from "msw";
 import { Route, Routes } from "react-router-dom";
 import { afterEach, expect, it, vi } from "vitest";
+import { CalendarPage } from "../features/appointments/CalendarPage";
 import { SignInPage } from "../features/auth/SignInPage";
+import { AppointmentBooking } from "../features/reception/AppointmentBooking";
 import { AppShell } from "../features/shell/AppShell";
 import { LanguageToggle } from "../features/shell/LanguageToggle";
+import { LOCALE_KEY } from "../i18n/locale-storage";
 import { server } from "../test/msw/server";
 import { renderWithFixtures } from "../test/render";
 import { frappeRequest } from "../transport/native/frappe";
@@ -108,6 +111,110 @@ function serveNativeCompany(
     }),
   );
 }
+
+function BookingSurfaces({
+  observe,
+}: {
+  observe: (value: ReturnType<typeof useSession>) => void;
+}) {
+  observe(useSession());
+  return (
+    <>
+      <CalendarPage />
+      <AppointmentBooking />
+    </>
+  );
+}
+
+it.each(["focus", "403"] as const)(
+  "rechecks REC booking on %s and removes the real calendar link and open form",
+  async (trigger) => {
+    let booking = "enabled";
+    const bootstrap = vi.fn((workspace: string | null) => ({
+      user: { ...session.user, roles: workspace ? ["REC"] : [] },
+      eligibleWorkspaces: ["REC", "DOC"],
+      ...(workspace && {
+        appointmentCalendar: true,
+        capabilities: {
+          "read.appointment": "read_only",
+          "write.appointment.book": booking,
+          "write.patient.register": booking,
+        },
+      }),
+    }));
+    serveNativeCompany(bootstrap);
+    const calendarMethod = "clinic_ui.api.appointments.calendar";
+    const deniedMethod = "clinic_ui.api.test.booking_recheck";
+    server.use(
+      http.get(`/api/method/${calendarMethod}`, () =>
+        HttpResponse.json({
+          message: {
+            view: "day",
+            site_today: "2026-12-29",
+            start_date: "2026-12-29",
+            end_date: "2026-12-29",
+            items: [],
+          },
+        }),
+      ),
+      http.get(
+        `/api/method/${deniedMethod}`,
+        () => new HttpResponse(null, { status: 403 }),
+      ),
+    );
+    const observe = vi.fn<(value: ReturnType<typeof useSession>) => void>();
+    const priorLocale = localStorage.getItem(LOCALE_KEY);
+    localStorage.setItem(LOCALE_KEY, "en");
+    sessionStorage.setItem("clinic.workspace", `${session.sessionEpoch}:REC`);
+    try {
+      renderWithFixtures(<BookingSurfaces observe={observe} />, {
+        path: `${ROUTES.reception}?book=1&view=day`,
+      });
+      expect(
+        await screen.findByRole("link", { name: "Book appointment" }),
+      ).toBeVisible();
+      expect(
+        screen.getByRole("button", { name: "Confirm booking" }),
+      ).toBeVisible();
+      const before = observe.mock.lastCall?.[0];
+      booking = "denied";
+      bootstrap.mockClear();
+      if (trigger === "focus") fireEvent.focus(window);
+      else {
+        await act(async () => {
+          expect((await frappeRequest(deniedMethod)).status).toBe(403);
+        });
+      }
+      await waitFor(() => {
+        expect(
+          screen.queryByRole("link", { name: "Book appointment" }),
+        ).not.toBeInTheDocument();
+        expect(
+          screen.queryByRole("button", { name: "Confirm booking" }),
+        ).not.toBeInTheDocument();
+      });
+      expect(bootstrap.mock.calls).toEqual([[null], ["REC"]]);
+      expect(
+        screen.getByRole("region", { name: "Appointment calendar" }),
+      ).toBeVisible();
+      const after = observe.mock.lastCall?.[0];
+      expect(after?.session?.capabilities).toEqual({
+        "read.appointment": "read_only",
+        "write.appointment.book": "read_only",
+        "write.patient.register": "enabled",
+      });
+      expect(after?.session?.appointmentCalendar).toBe(true);
+      expect(after?.authGeneration).toBe(before?.authGeneration);
+      expect(after?.patientRegistration).not.toBeNull();
+      expect(after?.patientRegistration).toBe(before?.patientRegistration);
+    } finally {
+      vi.unstubAllEnvs();
+      sessionStorage.removeItem("clinic.workspace");
+      if (priorLocale === null) localStorage.removeItem(LOCALE_KEY);
+      else localStorage.setItem(LOCALE_KEY, priorLocale);
+    }
+  },
+);
 
 it("refreshes calendar discovery without replacing the session and clears it on denial", async () => {
   let advertised = false;

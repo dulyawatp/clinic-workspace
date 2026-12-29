@@ -16,6 +16,7 @@ import {
   type BookingLinkOption,
   type PractitionerBookingLinkField,
 } from "../../transport/native/appointment-booking";
+import { isCalendarDate } from "../../transport/native/appointment";
 import { nativeTransportEnabled } from "../../transport/native/flag";
 import { useCapabilities } from "../shell/CapabilityProvider";
 
@@ -56,12 +57,23 @@ function AppointmentBookingForm() {
   const dateId = useId();
   const timeId = useId();
   const [selected, setSelected] = useState<Partial<Record<PractitionerBookingLinkField, BookingLinkOption>>>({});
-  const [date, setDate] = useState("");
+  const [date, setDate] = useState(() => {
+    const suggested = params.get("date");
+    return params.get("book") === "1" && isCalendarDate(suggested) ? suggested : "";
+  });
   const [slotId, setSlotId] = useState("");
   const dispatched = useRef(false);
   const [saving, setSaving] = useState(false);
   const [failure, setFailure] = useState<AppointmentBookingError | null>(null);
   const [booked, setBooked] = useState<BookedAppointment | null>(null);
+
+  // Permission can change without a new auth generation. Require an explicit
+  // reopen and fresh selections, without touching a dispatched write or its outcome.
+  if (!enabled) {
+    if (open) setOpen(false);
+    if (Object.keys(selected).length > 0) setSelected({});
+    if (slotId) setSlotId("");
+  }
 
   // These links carry a workspace reference (sometimes a fixture alias),
   // not a verified Patient docname. Preserve entry/source, never prefill it.
