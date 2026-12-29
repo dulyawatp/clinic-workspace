@@ -184,7 +184,7 @@ class ProductionReadTests(unittest.TestCase):
         })
         self.assertEqual(detail, {
             **item, "modified": "2026-11-25 09:00:00", "can_reschedule": False,
-            "can_checkin": False, "reception_intake_eligible": True,
+            "can_checkin": False, "can_cancel": False, "reception_intake_eligible": True,
         })
         self.assertEqual(fake.list_readable_appointments_for_date.call_args_list, [
             (("2026-11-25",), {"company": "Clinic", "service_units": ["Room A"]}),
@@ -695,7 +695,8 @@ class ProductionReadTests(unittest.TestCase):
             "patient_number": "HLC-PAT-2026-00001", "patient_display_name": "Example Patient",
         })
         self.assertEqual(detail, {**row, "modified": "2026-11-22T09:00:00",
-                                  "can_reschedule": False, "can_checkin": False})
+                                  "can_reschedule": False, "can_checkin": False,
+                                  "can_cancel": False})
 
     def test_doctor_list_and_detail_project_only_authorized_snapshot(self):
         fake = gateway(clinic_ui_production_role_map={"DOC": ["Doctor"]})

@@ -555,6 +555,19 @@ def bootstrap(gateway, workspace=None):
                         )
                 except Exception:
                     write_patient_register = False
+            write_appointment_reschedule = False
+            write_appointment_cancel = False
+            if role == "REC" and workspace == "REC":
+                try:
+                    from clinic_ui.runtime import production_appointment_changes
+
+                    changes_enabled = production_appointment_changes.enabled_for_reception(
+                        gateway, role, view.user, fresh_roles,
+                    )
+                except Exception:
+                    changes_enabled = False
+                write_appointment_reschedule = changes_enabled
+                write_appointment_cancel = changes_enabled
             result = dto.build_bootstrap(
                 session_epoch=epoch,
                 user_id=view.user,
@@ -563,6 +576,8 @@ def bootstrap(gateway, workspace=None):
                 csrf_token=csrf_token,
                 capabilities=bootstrap_capabilities(
                     write_appointment_book=_production_booking_enabled(gateway, role),
+                    write_appointment_reschedule=write_appointment_reschedule,
+                    write_appointment_cancel=write_appointment_cancel,
                     write_owner_staff=_production_owner_staff_enabled(
                         gateway, role, view.user
                     ),

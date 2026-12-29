@@ -554,9 +554,13 @@ def _reception_profile(gateway, production):
     production_read.require_browser_session(gateway, production[1])
     return profile
 
-def _reception_profile_for_roles(gateway, role, roles):
+def _reception_profile_for_roles(gateway, role, roles, *, deny=True):
     profile = _reception_membership(gateway, role, roles)
     if profile is None:
+        return None
+    def invalid():
+        if deny:
+            gateway.deny()
         return None
     keys = {"site", "company", "service_units", "role_bundles"}
     if not isinstance(profile, dict) or not (
@@ -565,7 +569,7 @@ def _reception_profile_for_roles(gateway, role, roles):
         or (set(profile) == keys | {"patient_identity_mode"}
             and profile["patient_identity_mode"] == "native")
     ):
-        gateway.deny()
+        return invalid()
     units = profile["service_units"]
     def valid_id(value):
         return is_valid_text(value, 140) and value == value.strip()
@@ -574,9 +578,9 @@ def _reception_profile_for_roles(gateway, role, roles):
         or not isinstance(units, list) or not units or len(units) > 100
         or any(not valid_id(unit) for unit in units) or len(set(units)) != len(units)
     ):
-        gateway.deny()
+        return invalid()
     if gateway.native_reception_appointment_profile_valid(profile) is not True:
-        gateway.deny()
+        return invalid()
     return profile
 
 def _require_current_reception_unit(gateway, locked, profile):
@@ -795,7 +799,7 @@ class _ReceptionPatientIdentity:
     creation: datetime
 
 
-def _reception_appointment(gateway, appointment_id, profile, *, detail=False, strict=False, reception_row=None):
+def _reception_appointment(gateway, appointment_id, profile, *, detail=False, strict=False, reception_row=None, production=None):
     """Build limited projection and keep source Patient generation out of it."""
     import re
     import unicodedata
@@ -854,7 +858,12 @@ def _reception_appointment(gateway, appointment_id, profile, *, detail=False, st
         item.update(patient_number=None if native else patient, patient_display_name=display)
         if detail:
             dto.appointment_detail(workspace_patient_id="patient", modified=row["modified"], **fields)
-            item.update(modified=row["modified"], can_reschedule=False, can_checkin=False)
+            item.update(modified=row["modified"], can_reschedule=False, can_checkin=False, can_cancel=False)
+            if production is not None:
+                from clinic_ui.runtime import production_appointment_changes
+                production_appointment_changes.decorate_detail(
+                    gateway, appointment_id, profile, production, row, item,
+                )
         return item, identity
     except (KeyError, TypeError, ValueError):
         if strict:
@@ -862,14 +871,15 @@ def _reception_appointment(gateway, appointment_id, profile, *, detail=False, st
         return None, None
 
 
-def _production_appointment(gateway, appointment_id, *, detail=False, reception=False, practitioner=None, profile=None, strict=False, reception_row=None):
+def _production_appointment(gateway, appointment_id, *, detail=False, reception=False, practitioner=None, profile=None, strict=False, reception_row=None, production=None):
     from clinic_ui.core import production_patient_ref
     from clinic_ui.endpoints import production_read
     from clinic_ui.runtime.production_read_gateway import exact_readable, patient_creation
 
     if profile is not None:
         item, _ = _reception_appointment(
-            gateway, appointment_id, profile, detail=detail, strict=strict, reception_row=reception_row,
+            gateway, appointment_id, profile, detail=detail, strict=strict,
+            reception_row=reception_row, production=production,
         )
         return item
     try:
@@ -1119,11 +1129,13 @@ def appointment_detail(gateway, workspace_appointment_id=None, include_encounter
         practitioner = _production_doctor_practitioner(gateway, production)
         native = profile is not None and profile.get("patient_identity_mode") == "native"
         if native:
-            result, identity = _reception_appointment(gateway, appointment_id, profile, detail=True)
+            result, identity = _reception_appointment(
+                gateway, appointment_id, profile, detail=True, production=production,
+            )
         else:
             result = _production_appointment(
                 gateway, appointment_id, detail=True, reception=production[2] == "REC",
-                practitioner=practitioner, profile=profile,
+                practitioner=practitioner, profile=profile, production=production,
             )
         if result is None:
             gateway.deny()
