@@ -9,7 +9,10 @@ import {
 import { Button } from "../../ui/Button";
 import { ProductionReceptionCheckInView } from "./ProductionReceptionCheckInView";
 import {
-  beginReceptionWrite, receptionWriteKey, updateReceptionWrite, useReceptionWrite,
+  beginReceptionWrite,
+  receptionWriteKey,
+  updateReceptionWrite,
+  useReceptionWrite,
 } from "./reception-appointment-write";
 export function ReceptionCheckInController({
   appointmentId,
@@ -30,12 +33,15 @@ export function ReceptionCheckInController({
   const write = useReceptionWrite(marker);
   const attempt = write?.kind === "checkIn" ? write : undefined;
   const [eligibility, setEligibility] = useState<{
-    modified: string; token: string | null; current: () => boolean;
+    modified: string;
+    token: string | null;
+    current: () => boolean;
   }>();
   const [acknowledged, setAcknowledged] = useState(false);
   const [reading, setReading] = useState(false);
   const readingRef = useRef(false);
-  const success = acknowledged && (status === undefined || status === "Checked In");
+  const success =
+    acknowledged && (status === undefined || status === "Checked In");
 
   useEffect(() => {
     setEligibility(undefined);
@@ -44,13 +50,21 @@ export function ReceptionCheckInController({
     const current = captureClinicRequestContext();
     void fetchReceptionEligibility(appointmentId, modified).then(
       (result) => {
-        if (mounted && current()) setEligibility({
-          modified, token: result.eligible ? result.confirmation : null, current,
-        });
+        if (mounted && current())
+          setEligibility({
+            modified,
+            token: result.eligible ? result.confirmation : null,
+            current,
+          });
       },
-      () => { if (mounted && current()) setEligibility({ modified, token: null, current }); },
+      () => {
+        if (mounted && current())
+          setEligibility({ modified, token: null, current });
+      },
     );
-    return () => { mounted = false; };
+    return () => {
+      mounted = false;
+    };
   }, [appointmentId, modified, fresh, write, success]);
 
   async function readCheckedIn(baseModified: string) {
@@ -59,7 +73,10 @@ export function ReceptionCheckInController({
     setReading(true);
     const current = captureClinicRequestContext();
     try {
-      if ((!refreshAppointment || await refreshAppointment(baseModified)) && current()) {
+      if (
+        (!refreshAppointment || (await refreshAppointment(baseModified))) &&
+        current()
+      ) {
         setAcknowledged(true);
         updateReceptionWrite(marker);
       }
@@ -71,44 +88,92 @@ export function ReceptionCheckInController({
     }
   }
 
-  const review = eligibility?.modified === modified && eligibility.current() ? eligibility : undefined;
+  const review =
+    eligibility?.modified === modified && eligibility.current()
+      ? eligibility
+      : undefined;
   async function confirm() {
     if (!fresh || write || !review?.token || !review.current()) return;
     if (!canSubmitReceptionCheckin()) {
       setEligibility({ ...review, token: null });
       return;
     }
-    if (!beginReceptionWrite(marker, { kind: "checkIn", state: "sending", baseModified: modified })) return;
+    if (
+      !beginReceptionWrite(marker, {
+        kind: "checkIn",
+        state: "sending",
+        baseModified: modified,
+      })
+    )
+      return;
     setEligibility(undefined);
     const current = captureClinicRequestContext();
     try {
       await submitReceptionCheckin(appointmentId, review.token);
     } catch {
-      updateReceptionWrite(marker, { kind: "checkIn", state: "uncertain", baseModified: modified });
+      updateReceptionWrite(marker, {
+        kind: "checkIn",
+        state: "uncertain",
+        baseModified: modified,
+      });
       return;
     }
-    updateReceptionWrite(marker, { kind: "checkIn", state: "confirmed", baseModified: modified });
+    updateReceptionWrite(marker, {
+      kind: "checkIn",
+      state: "confirmed",
+      baseModified: modified,
+    });
     if (current()) await readCheckedIn(modified);
   }
 
-  if (attempt?.state === "confirmed") return <>
-    <ProductionReceptionCheckInView state="success" onConfirm={confirm} />
-    {refreshAppointment && <CheckInReadback fresh={fresh} reading={reading}
-      onRead={() => void readCheckedIn(attempt.baseModified)} />}
-  </>;
-  if (attempt?.state === "uncertain" && refreshAppointment) return (
-    <CheckInReadback uncertain fresh={fresh} reading={reading}
-      onRead={() => void readCheckedIn(attempt.baseModified)} />
-  );
-  if (attempt) return <ProductionReceptionCheckInView
-    state={attempt.state === "sending" ? "submitting" : "uncertain"} onConfirm={confirm} />;
-  if (success) return <ProductionReceptionCheckInView state="success" onConfirm={confirm} />;
+  if (attempt?.state === "confirmed")
+    return (
+      <>
+        <ProductionReceptionCheckInView state="success" onConfirm={confirm} />
+        {refreshAppointment && (
+          <CheckInReadback
+            fresh={fresh}
+            reading={reading}
+            onRead={() => void readCheckedIn(attempt.baseModified)}
+          />
+        )}
+      </>
+    );
+  if (attempt?.state === "uncertain" && refreshAppointment)
+    return (
+      <CheckInReadback
+        uncertain
+        fresh={fresh}
+        reading={reading}
+        onRead={() => void readCheckedIn(attempt.baseModified)}
+      />
+    );
+  if (attempt)
+    return (
+      <ProductionReceptionCheckInView
+        state={attempt.state === "sending" ? "submitting" : "uncertain"}
+        onConfirm={confirm}
+      />
+    );
+  if (success)
+    return (
+      <ProductionReceptionCheckInView state="success" onConfirm={confirm} />
+    );
   if (!fresh || write) return null;
-  return <ProductionReceptionCheckInView
-    state={review ? review.token ? "ready" : "unavailable" : "checking"} onConfirm={confirm} />;
+  return (
+    <ProductionReceptionCheckInView
+      state={review ? (review.token ? "ready" : "unavailable") : "checking"}
+      onConfirm={confirm}
+    />
+  );
 }
 
-function CheckInReadback({ uncertain, fresh, reading, onRead }: {
+function CheckInReadback({
+  uncertain,
+  fresh,
+  reading,
+  onRead,
+}: {
   uncertain?: boolean;
   fresh: boolean;
   reading: boolean;
@@ -117,11 +182,17 @@ function CheckInReadback({ uncertain, fresh, reading, onRead }: {
   const { t } = useTranslation();
   return (
     <div>
-      {uncertain && <p role="alert" className="appointment-write-alert">
-        {t("receptionCheckIn.uncertainClinic")}
-      </p>}
+      {uncertain && (
+        <p role="alert" className="appointment-write-alert">
+          {t("receptionCheckIn.uncertainClinic")}
+        </p>
+      )}
       <Button variant="secondary" disabled={reading || !fresh} onClick={onRead}>
-        {t(uncertain ? "receptionAppointmentChanges.check" : "receptionAppointmentChanges.reload")}
+        {t(
+          uncertain
+            ? "receptionAppointmentChanges.check"
+            : "receptionAppointmentChanges.reload",
+        )}
       </Button>
       {reading && <p role="status">{t("common.loading")}</p>}
     </div>

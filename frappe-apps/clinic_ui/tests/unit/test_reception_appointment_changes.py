@@ -1019,22 +1019,21 @@ class ReceptionAppointmentChangesTests(unittest.TestCase):
         patient_api = "clinic_ui.api.patients"
         with patch.dict(sys.modules, {"frappe": frappe}):
             api = importlib.import_module(module)
-            try:
-                with patch.object(api, "Gateway", return_value=env.gateway), \
-                     patch.object(sys.modules[patient_api], "Gateway", return_value=env.gateway):
-                    self.assertEqual(api.options(**data)["options"][1], {"id": "PR-2", "label": "Dr Two"})
-                    frappe.get_request_header.assert_called_once_with("X-Frappe-CSRF-Token")
-                    for field, invalid in (("args", {"appointment_id": "APT-2"}),
-                                           ("form", {"appointment_id": "APT-2"}),
-                                           ("is_json", False)):
-                        with patch.object(request, field, invalid), self.assertRaises(Denied):
-                            api.options(**data)
-                    frappe.get_request_header.return_value = None
-                    with self.assertRaises(Denied):
+            # The shared request helpers may already be bound to another test's Frappe.
+            patients = sys.modules[patient_api]
+            with patch.object(api, "Gateway", return_value=env.gateway), \
+                 patch.object(patients, "Gateway", return_value=env.gateway), \
+                 patch.object(patients, "frappe", frappe):
+                self.assertEqual(api.options(**data)["options"][1], {"id": "PR-2", "label": "Dr Two"})
+                frappe.get_request_header.assert_called_once_with("X-Frappe-CSRF-Token")
+                for field, invalid in (("args", {"appointment_id": "APT-2"}),
+                                       ("form", {"appointment_id": "APT-2"}),
+                                       ("is_json", False)):
+                    with patch.object(request, field, invalid), self.assertRaises(Denied):
                         api.options(**data)
-            finally:
-                sys.modules.pop(module, None)
-                sys.modules.pop(patient_api, None)
+                frappe.get_request_header.return_value = None
+                with self.assertRaises(Denied):
+                    api.options(**data)
 
 
 if __name__ == "__main__":
