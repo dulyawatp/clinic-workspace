@@ -1,6 +1,7 @@
-import { useQuery } from "@tanstack/react-query";
+import { skipToken, useQuery } from "@tanstack/react-query";
 import { useSession } from "../../app/SessionProvider";
 import type { AppError } from "../../domain/errors";
+import { nativeTransportEnabled } from "../native/flag";
 import { type ReadPage, type ReadParams, readQuery } from "./client";
 
 /**
@@ -19,18 +20,32 @@ export function useReadQuery<T>(
   options: { suppressAutomaticRefetchOnError?: boolean } = {},
 ) {
   const { status, authGeneration } = useSession();
+  const legacyProfileDisabled = resource === "profile" && nativeTransportEnabled();
   const refetchUnlessErrored = options.suppressAutomaticRefetchOnError
     ? (query: { state: { status: string } }) => query.state.status !== "error"
     : undefined;
 
   return useQuery<ReadPage<T>, AppError>({
     queryKey: [resource, params, authGeneration],
-    enabled: status === "authenticated",
-    queryFn: ({ signal }) => readQuery<T>(resource, params, signal),
+    enabled: status === "authenticated" && !legacyProfileDisabled,
+    queryFn: legacyProfileDisabled
+      ? skipToken
+      : ({ signal }) => readQuery<T>(resource, params, signal),
     retry: false,
     retryOnMount: options.suppressAutomaticRefetchOnError ? false : undefined,
     refetchOnMount: refetchUnlessErrored,
     refetchOnWindowFocus: refetchUnlessErrored,
     refetchOnReconnect: refetchUnlessErrored,
   });
+}
+
+export function useProfileCompany(): string | undefined {
+  const { status, session } = useSession();
+  const query = useReadQuery<{ company?: unknown }>("profile");
+  if (status !== "authenticated") return undefined;
+  if (nativeTransportEnabled()) return session?.defaultCompany;
+  const value = query.data?.items[0]?.company;
+  return !query.isError && typeof value === "string" && value.trim()
+    ? value
+    : undefined;
 }

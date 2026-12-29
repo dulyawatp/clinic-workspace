@@ -20,6 +20,8 @@ export interface SessionDTO {
     roles: RoleCode[];
   };
   capabilities: CapabilityMap;
+  /** Authorized ERPNext user default from selected native bootstrap only. */
+  defaultCompany?: string;
   /** Native bootstrap only; assigned choices are not active roles. */
   eligibleWorkspaces?: RoleCode[];
   /** Native discovery for ordinary Reception registration and contact search. */
@@ -71,7 +73,7 @@ export function isRoleList(value: unknown): value is RoleCode[] {
 /**
  * Validate the shared session fields. Native extensions are mapped separately.
  */
-export function isSessionDTO(value: unknown): value is Omit<SessionDTO, "patientContacts" | "paymentSettlement" | "staffActions" | "staffRoleModes" | "labCatalogueRead"> {
+export function isSessionDTO(value: unknown): value is Omit<SessionDTO, "defaultCompany" | "patientContacts" | "paymentSettlement" | "staffActions" | "staffRoleModes" | "labCatalogueRead"> {
   if (!isRecord(value) || !isRecord(value.user)) {
     return false;
   }

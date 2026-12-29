@@ -58,6 +58,106 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+function NativeCompanyProbe() {
+  const { status, session: current, refresh, chooseWorkspace, switchWorkspace } = useSession();
+  return (
+    <>
+      <output data-testid="native-session">{status}:{current?.user.id}:{current?.user.roles[0]}</output>
+      <output data-testid="native-company">{current?.defaultCompany}</output>
+      <button type="button" onClick={() => void refresh()}>Refresh native session</button>
+      <button type="button" onClick={() => void chooseWorkspace("DOC")}>Choose Doctor</button>
+      <button type="button" onClick={() => void switchWorkspace?.("CAS")}>Switch to Cashier</button>
+    </>
+  );
+}
+
+function serveNativeCompany(
+  bootstrap: (workspace: string | null) => Record<string, unknown> | Response,
+) {
+  vi.stubEnv("VITE_CLINIC_NATIVE", "1");
+  server.use(
+    http.get("/api/method/clinic_ui.api.session.bootstrap", ({ request }) => {
+      const data = bootstrap(new URL(request.url).searchParams.get("workspace"));
+      return data instanceof Response ? data : HttpResponse.json({
+        message: { ...session, mode: "live", csrfToken: "test-token", ...data },
+      });
+    }),
+  );
+}
+
+it.each(["missing", "malformed", "failed"])(
+  "clears prior company after a %s discovery refresh result",
+  async (result) => {
+    let refreshed = false;
+    const doctor = { id: "native-doc", displayName: "Doctor", roles: ["DOC"] };
+    serveNativeCompany((workspace) => {
+      if (!workspace) return { user: { ...doctor, roles: [] }, eligibleWorkspaces: ["DOC", "CAS"] };
+      if (refreshed && result === "failed") return new HttpResponse(null, { status: 503 });
+      return {
+        user: doctor,
+        eligibleWorkspaces: ["DOC", "CAS"],
+        ...(!refreshed ? { defaultCompany: "Old clinic" }
+          : result === "malformed" ? { defaultCompany: 42 } : {}),
+      };
+    });
+    try {
+      renderWithFixtures(<NativeCompanyProbe />);
+      await waitFor(() => expect(screen.getByTestId("native-session")).toHaveTextContent("workspace:"));
+      fireEvent.click(screen.getByRole("button", { name: "Choose Doctor" }));
+      await waitFor(() => expect(screen.getByTestId("native-company")).toHaveTextContent("Old clinic"));
+      refreshed = true;
+      fireEvent.focus(window);
+      await waitFor(() => expect(screen.getByTestId("native-company")).toBeEmptyDOMElement());
+      expect(screen.getByTestId("native-session")).toHaveTextContent("authenticated:native-doc:DOC");
+    } finally {
+      vi.unstubAllEnvs();
+      sessionStorage.removeItem("clinic.workspace");
+    }
+  },
+);
+
+it("clears prior company during and after a refresh to another account", async () => {
+  let accountChanged = false;
+  serveNativeCompany(() =>
+    accountChanged
+      ? { sessionEpoch: "new-account", user: { id: "second", displayName: "Second", roles: ["DOC"] } }
+      : { user: { id: "first", displayName: "First", roles: ["DOC"] }, defaultCompany: "First clinic" },
+  );
+  try {
+    renderWithFixtures(<NativeCompanyProbe />);
+    await waitFor(() => expect(screen.getByTestId("native-company")).toHaveTextContent("First clinic"));
+    accountChanged = true;
+    fireEvent.click(screen.getByRole("button", { name: "Refresh native session" }));
+    expect(screen.getByTestId("native-company")).toBeEmptyDOMElement();
+    await waitFor(() => expect(screen.getByTestId("native-session")).toHaveTextContent("authenticated:second:DOC"));
+    expect(screen.getByTestId("native-company")).toBeEmptyDOMElement();
+  } finally {
+    vi.unstubAllEnvs();
+  }
+});
+
+it("clears prior company on a workspace switch with no company in the new workspace", async () => {
+  serveNativeCompany((workspace) => ({
+    user: { id: "multi-role", displayName: "Multi Role", roles: workspace ? [workspace] : [] },
+    eligibleWorkspaces: ["DOC", "CAS"],
+    ...(workspace === "CAS" ? {} : { defaultCompany: workspace ? "Doctor clinic" : "Chooser clinic" }),
+  }));
+  try {
+    renderWithFixtures(<NativeCompanyProbe />);
+    await waitFor(() => expect(screen.getByTestId("native-session")).toHaveTextContent("workspace:"));
+    expect(screen.getByTestId("native-company")).toBeEmptyDOMElement();
+    fireEvent.click(screen.getByRole("button", { name: "Choose Doctor" }));
+    await waitFor(() => expect(screen.getByTestId("native-company")).toHaveTextContent("Doctor clinic"));
+    fireEvent.click(screen.getByRole("button", { name: "Switch to Cashier" }));
+    expect(screen.getByTestId("native-company")).toBeEmptyDOMElement();
+    await waitFor(() => expect(screen.getByTestId("native-session")).toHaveTextContent("authenticated:multi-role:CAS"));
+    expect(screen.getByTestId("native-company")).toBeEmptyDOMElement();
+  } finally {
+    vi.unstubAllEnvs();
+    sessionStorage.removeItem("clinic.workspace");
+  }
+});
+
 it("authenticated login route offers localized keyboard continuation and consumes safe target only after fresh confirmation", async () => {
   rememberReturnTo(`${ROUTES.profile}?view=day&name=Private`);
   const requests = vi.spyOn(globalThis, "fetch");

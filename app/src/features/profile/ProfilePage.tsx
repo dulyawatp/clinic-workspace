@@ -5,11 +5,30 @@ import { RequireSession } from "../../app/guards";
 import { ROUTES } from "../../app/routes";
 import { useSession } from "../../app/SessionProvider";
 import { type AppError, fromWire, toI18nKey } from "../../domain/errors";
-import { useReadQuery } from "../../transport/read/query";
+import { nativeTransportEnabled } from "../../transport/native/flag";
+import { useProfileCompany, useReadQuery } from "../../transport/read/query";
 import { Button } from "../../ui/Button";
 import { PageHeader } from "../../ui/PageHeader";
 import { StatePanel } from "../../ui/StatePanel";
 import { LanguageToggle } from "../shell/LanguageToggle";
+
+function ProxyProfileReadStatus() {
+  const { t } = useTranslation();
+  const query = useReadQuery("profile");
+  if (query.isPending)
+    return <StatePanel kind="loading" title={t("common.loading")} />;
+  if (!query.isError) return null;
+  return (
+    <StatePanel
+      kind="error"
+      title={t("errors.UPSTREAM_UNAVAILABLE")}
+      onRetry={() => {
+        void query.refetch();
+      }}
+      retryLabel={t("action.retry")}
+    />
+  );
+}
 
 function ProfileContent() {
   const {
@@ -20,12 +39,7 @@ function ProfileContent() {
   } = useSession();
   const { t } = useTranslation();
   const navigate = useNavigate();
-  const query = useReadQuery<{ company?: unknown }>("profile");
-  const value = query.data?.items[0]?.company;
-  const company =
-    !query.isError && typeof value === "string" && value.trim()
-      ? value
-      : t("common.unavailable");
+  const company = useProfileCompany() ?? t("common.unavailable");
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<AppError | null>(null);
   const busy = useRef(false);
@@ -97,19 +111,7 @@ function ProfileContent() {
               <LanguageToggle />
             </dd>
           </dl>
-          {query.isPending && (
-            <StatePanel kind="loading" title={t("common.loading")} />
-          )}
-          {query.isError && (
-            <StatePanel
-              kind="error"
-              title={t("errors.UPSTREAM_UNAVAILABLE")}
-              onRetry={() => {
-                void query.refetch();
-              }}
-              retryLabel={t("action.retry")}
-            />
-          )}
+          {!nativeTransportEnabled() && <ProxyProfileReadStatus />}
           <p className="profile-locale-note">{t("profile.localeDeviceOnly")}</p>
           {error && <StatePanel kind="error" title={t(toI18nKey(error))} />}
           <div className="profile-actions" aria-busy={pending}>

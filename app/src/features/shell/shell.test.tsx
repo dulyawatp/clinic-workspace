@@ -97,6 +97,7 @@ beforeEach(() => {
 });
 afterEach(() => {
   vi.restoreAllMocks();
+  vi.unstubAllEnvs();
   vi.unstubAllGlobals();
   dialogMethods.forEach((method, index) => {
     const original = originalDialogMethods[index];
@@ -523,6 +524,47 @@ describe("authenticated responsive shell", () => {
       "/api/read/profile",
     ]);
     expect(screen.queryByText("Demo Clinic (DC)")).toBeNull();
+  });
+
+  it("shows selected native company in the topbar without legacy profile", async () => {
+    vi.stubEnv("VITE_CLINIC_NATIVE", "1");
+    const bootstrap = "/api/method/clinic_ui.api.session.bootstrap";
+    const fetchMock = vi.fn(async (url: string) =>
+      url === bootstrap
+        ? response({
+            message: {
+              ...session("DOC"),
+              mode: "live",
+              csrfToken: "test-token",
+              defaultCompany: "Selected clinic",
+            },
+          })
+        : response({}, 404),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    const client = new QueryClient();
+    render(
+      <QueryClientProvider client={client}>
+        <LocaleProvider initial="en">
+          <SessionProvider>
+            <MemoryRouter>
+              <AppShell>
+                <p>Private content</p>
+              </AppShell>
+            </MemoryRouter>
+          </SessionProvider>
+        </LocaleProvider>
+      </QueryClientProvider>,
+    );
+    expect(await screen.findByTestId("shell-company")).toHaveTextContent(
+      "Selected clinic",
+    );
+    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([bootstrap]);
+    expect(
+      client.getQueryCache().findAll({ queryKey: ["profile"] }).every(
+        ({ state }) => state.status === "pending" && state.fetchStatus === "idle",
+      ),
+    ).toBe(true);
   });
 
   it.each([

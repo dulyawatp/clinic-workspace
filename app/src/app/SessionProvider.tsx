@@ -652,15 +652,20 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       const isCurrent = () => generation.current === current && pending === check;
       const updateDiscovery = (
         eligible: RoleCode[],
-        { staffActions, staffRoleModes, labCatalogueRead }: Pick<SessionDTO, "staffActions" | "staffRoleModes" | "labCatalogueRead"> = {},
+        { defaultCompany, staffActions, staffRoleModes, labCatalogueRead }: Pick<SessionDTO, "defaultCompany" | "staffActions" | "staffRoleModes" | "labCatalogueRead"> = {},
       ) => {
-        if (!session.eligibleWorkspaces || !isCurrent()) return;
+        if (!isCurrent()) return;
+        const companyUnchanged = defaultCompany === session.defaultCompany;
+        if (!session.eligibleWorkspaces) {
+          if (!companyUnchanged) commit({ status: "authenticated", session: { ...session, defaultCompany } });
+          return;
+        }
         if (eligible.join("|") === session.eligibleWorkspaces.join("|") &&
             (staffActions ?? []).join("|") === (session.staffActions ?? []).join("|") &&
             (staffRoleModes ?? []).join("|") === (session.staffRoleModes ?? []).join("|") &&
-            labCatalogueRead === session.labCatalogueRead) return;
+            labCatalogueRead === session.labCatalogueRead && companyUnchanged) return;
         // Keep auth generation, request context, and other capabilities stable.
-        commit({ status: "authenticated", session: { ...session, eligibleWorkspaces: eligible, staffActions, staffRoleModes, labCatalogueRead } });
+        commit({ status: "authenticated", session: { ...session, eligibleWorkspaces: eligible, defaultCompany, staffActions, staffRoleModes, labCatalogueRead } });
       };
       if (checksHours) reportHoursAuth("checking");
       void inspectNativeSession().then(
@@ -722,8 +727,8 @@ export function SessionProvider({ children }: { children: ReactNode }) {
           if (session.eligibleWorkspaces && safeError(cause).code === "FORBIDDEN") {
             generation.current += 1;
             commit(CHECK_ERROR);
-          } else if (session.eligibleWorkspaces) {
-            updateDiscovery(session.eligibleWorkspaces);
+          } else {
+            updateDiscovery(session.eligibleWorkspaces ?? session.user.roles);
           }
         },
       ).finally(() => {

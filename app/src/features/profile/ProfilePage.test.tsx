@@ -19,6 +19,34 @@ import { renderWithFixtures } from "../../test/render";
 import { Topbar } from "../shell/Topbar";
 import { ProfilePage } from "./ProfilePage";
 
+it("shows selected native company on Profile without a legacy request or error", async () => {
+  vi.stubEnv("VITE_CLINIC_NATIVE", "1");
+  const bootstrap = "/api/method/clinic_ui.api.session.bootstrap";
+  const profile = vi.fn(() => HttpResponse.error());
+  server.use(
+    http.get(bootstrap, () => HttpResponse.json({
+      message: {
+        mode: "live",
+        sessionEpoch: "native-profile",
+        user: { id: "doc", displayName: "Native Doctor", roles: ["DOC"] },
+        capabilities: {},
+        csrfToken: "test-token",
+        defaultCompany: "Selected clinic",
+      },
+    })),
+    http.get("/api/read/profile", profile),
+  );
+  try {
+    renderWithFixtures(<ProfilePage />, { path: ROUTES.profile });
+    expect(await screen.findByText("Selected clinic")).toBeVisible();
+    expect(screen.queryByRole("status")).toBeNull();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(profile).not.toHaveBeenCalled();
+  } finally {
+    vi.unstubAllEnvs();
+  }
+});
+
 function RefreshProfile() {
   const client = useQueryClient();
   return (

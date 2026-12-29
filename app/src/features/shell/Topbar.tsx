@@ -3,7 +3,7 @@ import { useTranslation } from "react-i18next";
 import { Link } from "react-router-dom";
 import { ROUTES } from "../../app/routes";
 import { useSession } from "../../app/SessionProvider";
-import { useReadQuery } from "../../transport/read/query";
+import { useProfileCompany } from "../../transport/read/query";
 import { Button } from "../../ui/Button";
 import { LanguageToggle } from "./LanguageToggle";
 import { NotificationsPanel } from "./NotificationsPanel";
@@ -12,12 +12,7 @@ import { NavIcon } from "./SidebarNav";
 /** Mounted only inside authenticated Topbar; never races the session read. */
 function Company() {
   const { t } = useTranslation();
-  const query = useReadQuery<{ company?: unknown }>("profile");
-  const value = query.data?.items[0]?.company;
-  const company =
-    !query.isError && typeof value === "string" && value.trim()
-      ? value
-      : t("common.unavailable");
+  const company = useProfileCompany() ?? t("common.unavailable");
   return (
     <div className="shell-company">
       <span>{t("field.company")}</span>
