@@ -50,6 +50,16 @@ def test_external_lab_identity():
             "read_only": 1, "reqd": 1,
         },
         "provider": {"fieldtype": "Select", "options": ""},
+        "provider_reference": {"fieldtype": "Data"},
+        "sent_at": {"fieldtype": "Datetime"},
+        "sent_by": {"fieldtype": "Link", "options": "User", "read_only": 1},
+        "report_category": {"fieldtype": "Select", "options": ""},
+        "report_file": {"fieldtype": "Link", "options": "File"},
+        "received_at": {"fieldtype": "Datetime", "read_only": 1},
+        "received_by": {"fieldtype": "Link", "options": "User", "read_only": 1},
+        "interpretation": {"fieldtype": "Small Text"},
+        "reviewed_at": {"fieldtype": "Datetime", "read_only": 1},
+        "reviewed_by": {"fieldtype": "Link", "options": "User", "read_only": 1},
         "workflow_state": {
             "fieldtype": "Link", "options": "Workflow State", "read_only": 1,
         },
@@ -86,8 +96,11 @@ def test_external_lab_controller_save_scope():
     assert controller.name == "ClinicExternalLabRequest"
     assert [ast.unparse(base) for base in controller.bases] == ["Document"]
     assert not controller.decorator_list
-    assert all(isinstance(node, (ast.Import, ast.ImportFrom, ast.ClassDef, ast.FunctionDef))
+    assert all(isinstance(node, (ast.Import, ast.ImportFrom, ast.ClassDef, ast.FunctionDef, ast.Assign))
                for node in tree.body)
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            assert isinstance(ast.literal_eval(node.value), (str, tuple))
     public_methods = [
         node for node in controller.body
         if isinstance(node, ast.FunctionDef) and not node.name.startswith("_")
@@ -101,6 +114,13 @@ def test_external_lab_controller_save_scope():
     assert calls <= {
         "self.get_doc_before_save", "_read_exact", "frappe.get_doc",
         "doc.check_permission", "frappe.get_roles", "frappe.throw", "len",
+        "get_workflow_name", "frappe.get_cached_doc", "frappe.get_meta",
+        "get_datetime", "now_datetime", "getattr", "any", "isinstance",
+        "self._verify_prescriber", "self._verify_encounter", "self._validate_evidence",
+        "self._verify_report", "_require_role", "_evidence_value", "_select_option",
+        "fields.splitlines", "value.strip", "previous.interpretation.strip",
+        "file.file_url.startswith", "(file.file_type or '').upper", "_changed",
+        "frappe.get_meta(doctype).get_field",
     }
     assert not any(
         isinstance(node, ast.keyword)

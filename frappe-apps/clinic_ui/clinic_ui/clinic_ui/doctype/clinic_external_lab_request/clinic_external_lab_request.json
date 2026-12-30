@@ -5,6 +5,16 @@
     "service_request",
     "practitioner",
     "provider",
+    "provider_reference",
+    "sent_at",
+    "sent_by",
+    "report_category",
+    "report_file",
+    "received_at",
+    "received_by",
+    "interpretation",
+    "reviewed_at",
+    "reviewed_by",
     "workflow_state"
   ],
   "fields": [
@@ -31,6 +41,66 @@
       "fieldtype": "Select",
       "label": "External Lab Provider",
       "options": ""
+    },
+    {
+      "fieldname": "provider_reference",
+      "fieldtype": "Data",
+      "label": "Provider Reference"
+    },
+    {
+      "fieldname": "sent_at",
+      "fieldtype": "Datetime",
+      "label": "Sent At"
+    },
+    {
+      "fieldname": "sent_by",
+      "fieldtype": "Link",
+      "label": "Sent By",
+      "options": "User",
+      "read_only": 1
+    },
+    {
+      "fieldname": "report_category",
+      "fieldtype": "Select",
+      "label": "Report Category",
+      "options": ""
+    },
+    {
+      "fieldname": "report_file",
+      "fieldtype": "Link",
+      "label": "Report File",
+      "options": "File"
+    },
+    {
+      "fieldname": "received_at",
+      "fieldtype": "Datetime",
+      "label": "Received At",
+      "read_only": 1
+    },
+    {
+      "fieldname": "received_by",
+      "fieldtype": "Link",
+      "label": "Received By",
+      "options": "User",
+      "read_only": 1
+    },
+    {
+      "fieldname": "interpretation",
+      "fieldtype": "Small Text",
+      "label": "Interpretation"
+    },
+    {
+      "fieldname": "reviewed_at",
+      "fieldtype": "Datetime",
+      "label": "Reviewed At",
+      "read_only": 1
+    },
+    {
+      "fieldname": "reviewed_by",
+      "fieldtype": "Link",
+      "label": "Reviewed By",
+      "options": "User",
+      "read_only": 1
     },
     {
       "fieldname": "workflow_state",
