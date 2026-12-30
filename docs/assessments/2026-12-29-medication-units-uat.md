@@ -52,8 +52,44 @@ order comment” / “หมายเหตุในคำสั่งยา”.
 absence of a comment on that order. This is a catalogue-only change,
 with component tests for both languages. It does not add a new field,
 change access, send instructions, or change any stock or billing logic.
-The new text is not yet deployed on UAT.
+The new text was deployed on the same private UAT on 2026-12-30 in
+`69f10d7f1f4e1064d310e51d9dec24cc8b6f4dd1`.
 
 The native findings do not certify a complete patient-instruction flow.
 That would require an approved source, a way to transfer the exact text
 for each prescription and a permission-preserving readback by Pharmacy.
+
+## Recorded-order readback, 2026-12-30
+
+All 14 submitted Medication Requests had a release marker. Thirteen
+had invoiced quantity and a linked Delivery Note Item. This link alone
+does not establish completed delivery. An initial Doctor check on one
+such order did not verify the recorded state. An initial Pharmacy run
+stopped at login because it expected a single workspace. The local
+diagnostic logs are `doc-med/live-1.log` and `pha-med/live-1.log`
+under `.superpowers/sdd/2026-12-30-checkout/`.
+
+One synthetic order remained uninvoiced with no linked Delivery Note
+Item. Its release marker verified, and it had a named read-only Pharmacy
+share. In English at 1440×960 and Thai at 390×844, the assigned Doctor
+opened the submitted encounter from its Closed appointment, reviewed
+pharmacy access, checked current access and saw the recorded authorization.
+The preauthorization facts and confirmation action were absent, as expected.
+The Doctor comment label appears only before authorization and was not
+verified live. No authorization was reset or submitted.
+
+In both layouts the multi-role user chose Pharmacy, not Cashier. The
+authorized queue showed one selectable order alongside the manual review
+notice. Opening that same synthetic order showed the localized medication
+order comment label and empty fallback. The response had a blank comment.
+Each session made two native read POSTs, with no business writes.
+The notice is page-wide: the deployed `runtime/dispensing_orders.py:72–103`
+can flag a candidate linked to a Delivery Note Item. It does not identify
+the cause for each omitted candidate or certify a dispensing failure.
+
+All 18 deployment baseline entries and seven additional record sets
+(Patient Encounter, Drug Prescription, Medication Request, Delivery Note,
+Pick List, Stock Entry and Bin) matched after the checks. The two focused
+component suites passed 99 tests on the deployed candidate. These results
+do not cover a nonempty comment on UAT, a new prescription, actual
+dispensing or a physical mobile device.
