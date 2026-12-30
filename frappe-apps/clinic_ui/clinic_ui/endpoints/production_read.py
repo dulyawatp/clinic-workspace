@@ -46,7 +46,7 @@ def patient_ref_key(gateway):
 def authorize_if_selected(
     gateway, allowed_codes, *, begun=False, bootstrap=False, workspace=None,
     include_roles=False, strict_selection=False, current_actor=False,
-    clinical_note_type_admin=False,
+    clinical_note_type_admin=False, procedure_create=False,
 ):
     """Return production settings and role, or None for the legacy lane."""
     enabled = gateway.setting(ENABLED)
@@ -56,7 +56,8 @@ def authorize_if_selected(
         common.begin(gateway)
     if enabled is not True:
         gateway.deny()
-    if clinical_note_type_admin and (
+    allow_system_manager = clinical_note_type_admin or procedure_create
+    if allow_system_manager and (
         not current_actor or not strict_selection or bootstrap
         or allowed_codes != policy.ADMIN_ROLE_CODES
     ):
@@ -105,7 +106,7 @@ def authorize_if_selected(
                 any(not isinstance(row, (list, tuple)) or len(row) != 1 or
                     not isinstance(row[0], str) or not row[0] for row in rows) or
                 any(row[0] == "Administrator" or (
-                    row[0] == "System Manager" and not clinical_note_type_admin
+                    row[0] == "System Manager" and not allow_system_manager
                 ) for row in rows)):
                 gateway.deny()
             fresh_roles = tuple(row[0] for row in rows if row[0] not in policy.AUTOMATIC_FRAMEWORK_ROLES)

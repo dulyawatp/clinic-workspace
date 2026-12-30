@@ -48,12 +48,16 @@ def _write_enabled(gateway):
 
 def _authorize(
     gateway, csrf_token, *, write=False, clinical_note_type_admin=False, check_cached_roles=False,
+    procedure_create=False,
 ):
     common.begin(gateway)
+    if procedure_create and not write:
+        gateway.deny()
     fresh_actor = write or clinical_note_type_admin
     selected = production_read.authorize_if_selected(
         gateway, ADMIN_ROLE_CODES, begun=True, strict_selection=True, current_actor=fresh_actor,
         include_roles=True, clinical_note_type_admin=clinical_note_type_admin,
+        procedure_create=procedure_create,
     )
     if selected is None:
         gateway.deny()
@@ -194,7 +198,7 @@ def search_procedure_groups(gateway, payload, csrf_token):
 
 
 def create_procedure_template(gateway, payload, csrf_token):
-    _authorize(gateway, csrf_token, write=True)
+    _authorize(gateway, csrf_token, write=True, procedure_create=True)
     _validate(
         gateway, payload, _PROCEDURE_TEMPLATE_FIELDS, "Invalid procedure template fields.",
         name_check=is_procedure_template_name,

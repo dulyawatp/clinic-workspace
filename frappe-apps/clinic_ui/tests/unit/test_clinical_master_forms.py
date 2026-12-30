@@ -5,11 +5,13 @@ import json
 import re
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
 from clinic_ui.core.epoch import session_epoch
-from clinic_ui.core.policy import SessionView
+from clinic_ui.core.policy import ADMIN_ROLE_CODES, SessionView
+from clinic_ui.core.write_fence import LATCH_ACTOR
 
 from clinic_ui.endpoints import clinical_master_forms
 from clinic_ui.runtime.clinical_master_forms import (
@@ -792,6 +794,113 @@ class ClinicalMasterProductionAuthorizationTests(unittest.TestCase):
             clinic_ui_production_clinical_master_write_enabled=True,
             clinic_ui_production_clinical_master_write_site=site,
         )
+
+    def _procedure_create_context(self):
+        gw, settings = self._gateway()
+        self._opt_in(settings, gw.site)
+        roles = (*gw.current_session.roles, "System Manager")
+        gw.current_session = replace(gw.current_session, roles=roles)
+        gw.frappe.db.get_values.return_value = [(role,) for role in roles]
+        gw.frappe.ValidationError = Invalid
+        gw.frappe.throw = Mock(side_effect=Invalid)
+        payload = {
+            "name": "Wound dressing", "description": "Clean and dress wound",
+            "item": "PROC-1", "item_group": "Services",
+        }
+        return gw, settings, payload
+
+    def test_procedure_create_allows_qualified_adm_with_system_manager(self):
+        gw, _, payload = self._procedure_create_context()
+        self.assertEqual(
+            clinical_master_forms.create_procedure_template(gw, payload, "csrf"),
+            {"name": payload["name"]},
+        )
+        gw.create_clinical_master_procedure_template.assert_called_once_with(payload)
+        gw.frappe.db.get_values.assert_called_once_with(
+            "Has Role", {"parent": gw.current_session.user, "parenttype": "User"}, "role",
+            cache=False, for_update=True, wait=False,
+        )
+        for endpoint, body, native in self._operations(gw):
+            with self.assertRaises(Denied):
+                endpoint(gw, body, "csrf")
+            native.assert_not_called()
+
+    def test_system_manager_coexistence_leaves_procedure_create_gates_intact(self):
+        for case in ("workspace", "epoch", "cookie", "csrf", "stale_roles", "no_adm", "disabled_consent",
+                     "wrong_consent_site", "administrator", "administrator_role", "latch"):
+            with self.subTest(case=case):
+                gw, settings, payload = self._procedure_create_context()
+                csrf = "csrf"
+                request = gw.frappe.local.request
+                if case == "workspace":
+                    settings["clinic_ui_production_role_map"]["DOC"] = ["Clinic Clinical Master Maintainer"]
+                    request.headers["X-Clinic-Workspace"] = "DOC"
+                elif case == "epoch":
+                    request.headers["X-Clinic-Session-Epoch"] = "stale"
+                elif case == "cookie":
+                    request.cookies["sid"] = "different"
+                elif case == "csrf":
+                    csrf = "wrong"
+                elif case == "stale_roles":
+                    gw.current_session = replace(gw.current_session, roles=("Item Manager", "System Manager"))
+                elif case == "no_adm":
+                    gw.current_session = replace(gw.current_session, roles=("System Manager",))
+                    gw.frappe.db.get_values.return_value = [("System Manager",)]
+                elif case == "disabled_consent":
+                    settings["clinic_ui_production_clinical_master_write_enabled"] = False
+                elif case == "wrong_consent_site":
+                    settings["clinic_ui_production_clinical_master_write_site"] = "other.example.test"
+                elif case == "administrator_role":
+                    gw.frappe.db.get_values.return_value.append(("Administrator",))
+                    gw.current_session = replace(
+                        gw.current_session, roles=(*gw.current_session.roles, "Administrator"),
+                    )
+                else:
+                    user = "Administrator" if case == "administrator" else LATCH_ACTOR
+                    gw.current_session = replace(gw.current_session, user=user)
+                    gw.frappe.db.get_value.return_value["name"] = user
+                with self.assertRaises(Denied):
+                    clinical_master_forms.create_procedure_template(gw, payload, csrf)
+                gw.create_clinical_master_procedure_template.assert_not_called()
+
+    def test_qualified_system_manager_cannot_override_native_procedure_create_denial(self):
+        gw, _, payload = self._procedure_create_context()
+        denial = Denied("native create denied")
+        gw.create_clinical_master_procedure_template.side_effect = denial
+        with self.assertRaises(Denied) as error:
+            clinical_master_forms.create_procedure_template(gw, payload, "csrf")
+        self.assertIs(error.exception, denial)
+        gw.create_clinical_master_procedure_template.assert_called_once_with(payload)
+
+    def test_procedure_create_mode_cannot_be_supplied_in_payload(self):
+        gw, _, payload = self._procedure_create_context()
+        with self.assertRaises(Invalid):
+            clinical_master_forms.create_procedure_template(gw, dict(payload, procedure_create=True), "csrf")
+        gw.create_clinical_master_procedure_template.assert_not_called()
+        for endpoint, body, native in self._operations(gw):
+            with self.assertRaises(Denied):
+                endpoint(gw, dict(body, procedure_create=True), "csrf")
+            native.assert_not_called()
+
+    def test_procedure_create_mode_requires_write_and_strict_current_adm(self):
+        gw, _, _ = self._procedure_create_context()
+        with self.assertRaises(Denied):
+            clinical_master_forms._authorize(gw, "csrf", procedure_create=True)
+        for codes, options in (
+            (ADMIN_ROLE_CODES, {"current_actor": False}),
+            (ADMIN_ROLE_CODES, {"strict_selection": False}),
+            (ADMIN_ROLE_CODES, {"bootstrap": True}),
+            (frozenset({"ADM", "DOC"}), {}),
+        ):
+            with self.subTest(codes=codes, options=options), self.assertRaises(Denied):
+                clinical_master_forms.production_read.authorize_if_selected(
+                    gw, codes, **dict(
+                        {"procedure_create": True, "current_actor": True, "strict_selection": True},
+                        **options,
+                    ),
+                )
+        gw.frappe.db.get_values.assert_not_called()
+        gw.create_clinical_master_procedure_template.assert_not_called()
 
     def test_practitioner_read_uses_production_only_enrollment_without_write_consent(self):
         gw, _ = self._gateway()
