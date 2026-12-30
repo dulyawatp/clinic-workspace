@@ -25,9 +25,9 @@ def lock_current_linked(gateway, native_appointment_id):
     if not _identity(native_appointment_id):
         raise LinkedEncounterError("linked visit unavailable")
     frappe = gateway.frappe
-    rows = frappe.db.sql(
-        "select name from `tabPatient Encounter` where appointment = %s and docstatus != 2 order by name limit 2 for update",
-        (native_appointment_id,),
+    rows = frappe.db.get_values(
+        "Patient Encounter", {"appointment": native_appointment_id, "docstatus": ["!=", 2]},
+        "name", order_by="name asc", cache=False, for_update=True, limit=2,
     )
     if not isinstance(rows, (list, tuple)) or len(rows) > 1:
         raise LinkedEncounterError("ambiguous linked encounter")

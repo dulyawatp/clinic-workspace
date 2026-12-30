@@ -73,11 +73,7 @@ def order(visit, monkeypatch):
         return read_fields(doctype, fields)
 
     visit.gateway._linked_fields = linked_fields
-    other_sql = visit.gateway.frappe.db.sql
-
     def sql(query, params, *, as_dict=False):
-        if "`tabDocShare`" not in query:
-            return other_sql(query, params)
         assert as_dict and query.startswith("SELECT *, (user IN ")
         assert params == (*visit.current_roster, "Medication Request", "MR-B")
         assert "WHERE share_doctype = %s AND share_name = %s" in query

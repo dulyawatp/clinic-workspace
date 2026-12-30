@@ -158,7 +158,7 @@ class ProductionLinkedTest(unittest.TestCase):
         encounter.name, encounter.appointment = "ENC-1", "APT-1"
         encounter.patient, encounter.practitioner = "PAT-1", "HP-1"
         encounter.docstatus, encounter.creation = 0, "created"
-        self.gateway.frappe.db.sql.return_value = [("ENC-1",)]
+        self.gateway.frappe.db.get_values.return_value = [("ENC-1",)]
         self.gateway.frappe.get_doc.side_effect = [encounter, appointment]
         locked, current = lock_current_linked(self.gateway, "APT-1")
         self.assertIs(locked, appointment)
@@ -166,9 +166,9 @@ class ProductionLinkedTest(unittest.TestCase):
         appointment.check_permission.assert_called_once_with("read")
         encounter.check_permission.assert_called_once_with("read")
         self.assertEqual(self.gateway.frappe.mock_calls, [
-            unittest.mock.call.db.sql(
-                "select name from `tabPatient Encounter` where appointment = %s and docstatus != 2 order by name limit 2 for update",
-                ("APT-1",)),
+            unittest.mock.call.db.get_values(
+                "Patient Encounter", {"appointment": "APT-1", "docstatus": ["!=", 2]},
+                "name", order_by="name asc", cache=False, for_update=True, limit=2),
             unittest.mock.call.get_doc("Patient Encounter", "ENC-1", for_update=True),
             unittest.mock.call.get_doc("Patient Appointment", "APT-1", for_update=True),
         ])
@@ -178,26 +178,42 @@ class ProductionLinkedTest(unittest.TestCase):
 
         appointment = self.gateway.frappe.get_doc.return_value
         appointment.name, appointment.patient, appointment.practitioner = "APT-1", "PAT-1", "HP-1"
-        self.gateway.frappe.db.sql.return_value = []
+        self.gateway.frappe.db.get_values.return_value = []
         self.assertEqual(lock_current_linked(self.gateway, "APT-1"), (appointment, None))
         self.assertEqual(self.gateway.frappe.mock_calls, [
-            unittest.mock.call.db.sql(
-                "select name from `tabPatient Encounter` where appointment = %s and docstatus != 2 order by name limit 2 for update",
-                ("APT-1",)),
+            unittest.mock.call.db.get_values(
+                "Patient Encounter", {"appointment": "APT-1", "docstatus": ["!=", 2]},
+                "name", order_by="name asc", cache=False, for_update=True, limit=2),
             unittest.mock.call.get_doc("Patient Appointment", "APT-1", for_update=True),
             unittest.mock.call.get_doc().check_permission("read"),
         ])
 
-    def test_current_lock_rejects_ambiguous_links(self):
+    def test_current_lock_rejects_ambiguous_and_malformed_links(self):
         from clinic_ui.endpoints.linked_encounter import LinkedEncounterError
         from clinic_ui.runtime.production_linked import lock_current_linked
 
-        for rows in ([("ENC-1",), ("ENC-2",)], [("ENC-1", "extra")], [(None,)], "bad"):
+        for rows, error in (
+            ([("ENC-1",), ("ENC-2",)], "ambiguous linked encounter"),
+            ([("ENC-1", "extra")], "linked visit unavailable"),
+            ([(None,)], "linked visit unavailable"),
+            ("bad", "ambiguous linked encounter"),
+        ):
             with self.subTest(rows=rows):
-                self.gateway.frappe.db.sql.return_value = rows
-                with self.assertRaises(LinkedEncounterError):
+                self.gateway.frappe.db.get_values.return_value = rows
+                with self.assertRaisesRegex(LinkedEncounterError, f"^{error}$"):
                     lock_current_linked(self.gateway, "APT-1")
         self.gateway.frappe.get_doc.assert_not_called()
+
+    def test_current_lock_stops_if_encounter_read_is_denied(self):
+        from clinic_ui.runtime.production_linked import lock_current_linked
+
+        self.gateway.frappe.db.get_values.return_value = [("ENC-1",)]
+        encounter = self.gateway.frappe.get_doc.return_value
+        encounter.check_permission.side_effect = PermissionError("read denied")
+        with self.assertRaisesRegex(PermissionError, "^read denied$"):
+            lock_current_linked(self.gateway, "APT-1")
+        self.gateway.frappe.get_doc.assert_called_once_with("Patient Encounter", "ENC-1", for_update=True)
+        encounter.check_permission.assert_called_once_with("read")
 
     def test_current_lock_rejects_mismatched_locked_identity(self):
         from clinic_ui.endpoints.linked_encounter import LinkedEncounterError
@@ -209,10 +225,11 @@ class ProductionLinkedTest(unittest.TestCase):
         encounter.docstatus, encounter.creation = 0, "created"
         appointment = Mock()
         appointment.name, appointment.patient, appointment.practitioner = "APT-1", "OTHER", "HP-1"
-        self.gateway.frappe.db.sql.return_value = [("ENC-1",)]
+        self.gateway.frappe.db.get_values.return_value = [("ENC-1",)]
         self.gateway.frappe.get_doc.side_effect = [encounter, appointment]
-        with self.assertRaises(LinkedEncounterError):
+        with self.assertRaisesRegex(LinkedEncounterError, "^linked visit unavailable$"):
             lock_current_linked(self.gateway, "APT-1")
+        appointment.check_permission.assert_called_once_with("read")
 
 
 class ProductionOpenTest(unittest.TestCase):

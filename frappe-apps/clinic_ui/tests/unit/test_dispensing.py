@@ -121,9 +121,11 @@ def visit(monkeypatch):
             return state.current_docs[doctype, name]
         return docs[doctype, name]
 
-    def sql(query, params):
-        assert "`tabPatient Encounter`" in query and query.lower().endswith("for update")
-        assert params == ("APT-A",)
+    def get_values(doctype, filters, fieldname, *, order_by, cache, for_update, limit):
+        assert doctype == "Patient Encounter"
+        assert filters == {"appointment": "APT-A", "docstatus": ["!=", 2]}
+        assert fieldname == "name" and order_by == "name asc" and limit == 2
+        assert cache is False and for_update is True
         return [(name,) for name in state.locked_encounters]
 
     def add_reviewed_shares(gateway, request, recipients):
@@ -138,7 +140,7 @@ def visit(monkeypatch):
         frappe=SimpleNamespace(
             session=SimpleNamespace(user=actor),
             get_doc=get_doc,
-            db=SimpleNamespace(sql=sql, get_value=get_value),
+            db=SimpleNamespace(get_values=get_values, get_value=get_value),
             get_list=get_list,
             get_meta=lambda doctype: doctype,
             permissions=SimpleNamespace(has_permission=has_permission),
@@ -382,7 +384,10 @@ def test_confirm_rejects_cached_company_role_revoked_while_pha_role_survives(vis
     frappe.get_doc = lambda dt, name, **kwargs: (
         roster_docs[dt, name] if (dt, name) in roster_docs else get_doc(dt, name, **kwargs)
     )
-    frappe.db.get_values = Mock(return_value=[("Stock Manager",)])
+    get_values = frappe.db.get_values
+    frappe.db.get_values = Mock(side_effect=lambda dt, *args, **kwargs: (
+        [("Stock Manager",)] if dt == "Has Role" else get_values(dt, *args, **kwargs)
+    ))
     frappe.get_roles = lambda user: (
         ["Stock Manager", "Company Selector"] if user == member else ["Stock Manager"]
     )
@@ -397,10 +402,16 @@ def test_confirm_rejects_cached_company_role_revoked_while_pha_role_survives(vis
     assert_confirmation_unavailable(visit, expected)
     assert frappe.db.get_values.call_args_list == [
         call(
-            "Has Role", {"parent": user, "parenttype": "User", "parentfield": "roles"},
-            "role", order_by="name asc", for_update=True, cache=False,
-        )
-        for user in ("pha-a@example.test", member)
+            "Patient Encounter", {"appointment": "APT-A", "docstatus": ["!=", 2]},
+            "name", order_by="name asc", cache=False, for_update=True, limit=2,
+        ),
+        *[
+            call(
+                "Has Role", {"parent": user, "parenttype": "User", "parentfield": "roles"},
+                "role", order_by="name asc", for_update=True, cache=False,
+            )
+            for user in ("pha-a@example.test", member)
+        ],
     ]
 
 
