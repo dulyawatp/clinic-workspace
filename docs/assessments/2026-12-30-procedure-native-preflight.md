@@ -98,3 +98,65 @@ Cashier had general Sales Invoice read but not general Service Request,
 Clinical Procedure or Clinical Procedure Template read. This does not
 rule out document-specific shares. No procedure-specific share or native
 invoice result was tested.
+
+## A10 implementation checks: native invoice lifecycle
+
+Installed Marley `hooks.py:125–129` registers `manage_invoice_submit_cancel`
+on Sales Invoice submission and cancellation. In `healthcare/healthcare/utils.py:1034–1043,1190–1194,1221–1227,1239–1271`
+the handler requires a patient and both line references. On submit it
+rejects a referenced Service Request whose billing status is `Invoiced`.
+It passes the quantity to `update_invoice_details` on submit and the
+negative quantity on cancellation. This is not a general check against
+two new invoices without references, simultaneous submissions or an
+excess quantity against a partially billed order.
+
+`service_request.py:101–125` updates quantity and billing state and looks
+for a linked Clinical Procedure. When the lookup returns `None`, installed
+Frappe `database/database.py:961–963` returns without updating a non-single
+DocType. A performed procedure need not be fabricated before invoicing.
+Frappe `model/document.py:1330–1347` checks freshness of the same document;
+it does not establish uniqueness across two new invoice documents.
+
+The installed Sales Invoice mixin passes quantity and selling price list
+to `get_item_details` and assigns reference fields from the checked
+service (`healthcare/custom_doctype/sales_invoice.py:14–56`). UAT had
+automatic insertion of missing rates enabled and updating existing rates
+disabled. ERPNext `stock/get_item_details.py:1204–1216` also requires a
+rate and Item Price write for that insertion path. Neither checked
+Cashier account had that write permission. This does not prove every
+preview path is side-effect free; compare Item and Item Price before
+and after any live preview. No setting was changed.
+
+The account with overlapping template and catalog permissions had
+document-level Item write on all five synthetic candidates. Installed
+template naming uses `field:template`; existing-item mode requires the
+Item link, not a new Item code or manually entered rate. No template
+was created during this read-only inspection.
+
+Linked mode is not permission-neutral. The installed controller uses
+`frappe.db.get_all` to select a rate without row permissions and
+`frappe.db.set_value` to set the linked Item's disabled field even when
+enabling an already enabled Item. General price read alone is insufficient
+evidence of access to the copied rate. For the overlapping test account,
+four candidate Items each had one visible price and one total price; one
+had none. This observation is not an application rule. Check authorized
+price evidence and actual stored values in the creation transaction,
+return only the template identity, and roll back on mismatch. Do not
+require a positive price merely to create a template.
+
+## Active issue path and release dependencies
+
+`endpoints/cashier_billing_handoff.py:271–283` calls
+`runtime/cashier_visit_issue.py:161–201`. It already reads the exact
+Service Request under the existing native transaction, compares a fresh
+review and checks submitted line identities. The source lookup requires
+an unbilled, pending order and exact quantity. A10 uses one session per
+new order and does not relax this check. The existing reference checks
+do not by themselves prove procedure eligibility. Validate that through
+the active handoff and estimate sources, not the separate unwired
+`cashier_source_locks.py` path. No new duplicate guard is proposed.
+
+The feature branch includes `dc63bea` (Customer-resolved selling price
+list bound through preview, issue and status); the deployed A8–A9 tree
+does not. Qualify the pricing dependency explicitly before deployment.
+Branch tests alone cannot certify the running UAT price selection.
