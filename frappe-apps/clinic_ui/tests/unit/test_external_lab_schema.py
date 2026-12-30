@@ -42,6 +42,7 @@ def test_external_lab_identity():
     expected_fields = {
         "service_request": {
             "fieldtype": "Link", "options": "Service Request", "reqd": 1,
+            "set_only_once": 1,
         },
         "practitioner": {
             "fieldtype": "Link", "options": "Healthcare Practitioner",
@@ -74,17 +75,35 @@ def test_external_lab_permissions():
             assert type(row[flag]) is int and row[flag] == int(flag in RIGHTS[row["role"]])
 
 
-def test_external_lab_no_automatic_dispatch_or_controller_logic():
+def test_external_lab_controller_save_scope():
     assert {entry.name for entry in DOCTYPE.iterdir() if entry.name != "__pycache__"} == {
         "__init__.py", "clinic_external_lab_request.json", "clinic_external_lab_request.py",
     }
     assert not ast.parse((DOCTYPE / "__init__.py").read_text(encoding="utf-8")).body
     source = (DOCTYPE / "clinic_external_lab_request.py").read_text(encoding="utf-8")
-    expected = """\
-from frappe.model.document import Document
+    tree = ast.parse(source)
+    controller, = [node for node in tree.body if isinstance(node, ast.ClassDef)]
+    assert controller.name == "ClinicExternalLabRequest"
+    assert [ast.unparse(base) for base in controller.bases] == ["Document"]
+    assert not controller.decorator_list
+    assert all(isinstance(node, (ast.Import, ast.ImportFrom, ast.ClassDef, ast.FunctionDef))
+               for node in tree.body)
+    public_methods = [
+        node for node in controller.body
+        if isinstance(node, ast.FunctionDef) and not node.name.startswith("_")
+    ]
+    assert [node.name for node in public_methods] == ["validate"]
+    assert all(not node.decorator_list for node in ast.walk(tree)
+               if isinstance(node, ast.FunctionDef))
 
-
-class ClinicExternalLabRequest(Document):
-    pass
-"""
-    assert ast.dump(ast.parse(source)) == ast.dump(ast.parse(expected))
+    # No persistence, dispatch or permission overrides from this controller.
+    calls = {ast.unparse(node.func) for node in ast.walk(tree) if isinstance(node, ast.Call)}
+    assert calls <= {
+        "self.get_doc_before_save", "_read_exact", "frappe.get_doc",
+        "doc.check_permission", "frappe.get_roles", "frappe.throw", "len",
+    }
+    assert not any(
+        isinstance(node, ast.keyword)
+        and node.arg in {"ignore_permissions", "ignore_links", "for_update"}
+        for node in ast.walk(tree)
+    )
