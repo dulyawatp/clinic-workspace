@@ -151,15 +151,31 @@ export async function openLinkedBilling(ref: string, signal: AbortSignal) {
   return parsed.data.message.appointment;
 }
 
-function write(action: "save_linked" | "complete_linked", ref: string, body: object) {
+const procedureRejection = z.strictObject({
+  code: z.enum(["PROCEDURE_SESSION_COUNT", "PROCEDURE_TEMPLATE_UNAVAILABLE", "PROCEDURE_ORDER_UNVERIFIED"]),
+});
+export type LinkedEncounterWriteError = EncounterReadError & {
+  procedureRejection?: z.infer<typeof procedureRejection>["code"];
+};
+
+async function write(action: "save_linked" | "complete_linked", ref: string, body: object) {
   const token = nativeCsrfToken();
   if (!token) throw { code: "FORBIDDEN", retryable: false } satisfies EncounterReadError;
-  return frappeRequest(`${method}${action}`, {
+  const response = await frappeRequest(`${method}${action}`, {
     method: "POST",
     redirect: "error",
     headers: { "Content-Type": "application/json", [FRAPPE_CSRF_HEADER]: token },
     body: JSON.stringify({ appointment_ref: ref, ...body }),
   });
+  if (response.status === 417) {
+    const reason = procedureRejection.safeParse(await response.json().catch(() => null));
+    throw {
+      code: "VALIDATION",
+      retryable: false,
+      ...(reason.success && { procedureRejection: reason.data.code }),
+    } satisfies LinkedEncounterWriteError;
+  }
+  return response;
 }
 
 export async function saveLinkedEncounter(ref: string, expectedVersion: string | null, clinical: LinkedClinical) {

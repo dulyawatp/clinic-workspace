@@ -79,6 +79,8 @@ class LinkedSaveTests(unittest.TestCase):
     def test_existing_draft_uses_locked_doc_and_checks_version(self):
         doc = self.mapped
         doc.name, doc.modified, doc.creation = "ENC-1", "v1", "created"
+        rows = [{"procedure": "PEEL", "no_of_sessions": 2, "service_request": "SR-1"}]
+        doc.procedure_prescription = deepcopy(rows)
         self.appointment.status = self.context["status"] = "Closed"
         with self.assertRaises(LinkedEncounterError):
             save_locked_draft(self.gateway, self.appointment, doc, self.context,
@@ -89,6 +91,7 @@ class LinkedSaveTests(unittest.TestCase):
         self.assertEqual((result.name, result.modified, result.docstatus),
                          ("ENC-1", "v2", 0))
         self.assertEqual(doc.diagnosis, [{"diagnosis": "D"}])
+        self.assertEqual(doc.procedure_prescription, rows)
         self.assertEqual(doc.permissions, ["read", "write"])
         self.assertEqual(doc.operation, "save")
 
@@ -130,6 +133,40 @@ class LinkedSaveTests(unittest.TestCase):
         self.assertIs(result, self.mapped)
         self.assertEqual(applied, [(self.mapped, lab_tests)])
         self.assertEqual(self.mapped.operation, "insert")
+
+    def test_procedure_draft_appends_one_session_without_dispatching_orders(self):
+        self.mapped.procedure_prescription = []
+        self.mapped.lab_test_prescription = [{"lab_test_code": "LAB-1"}]
+        template = SimpleNamespace(
+            name="PEEL", disabled=0, is_billable=1, consume_stock=0,
+            item="SERVICE", check_permission=Mock(),
+        )
+        item = SimpleNamespace(
+            name="SERVICE", disabled=0, is_sales_item=1, is_stock_item=0,
+            check_permission=Mock(),
+        )
+        gateway = Gateway(frappe_module=SimpleNamespace(
+            get_doc=Mock(side_effect=lambda doctype, name: {
+                ("Patient Appointment", "APT-1"): self.snapshot,
+                ("Clinical Procedure Template", "PEEL"): template,
+                ("Item", "SERVICE"): item,
+            }[doctype, name]),
+            PermissionError=PermissionError,
+            DoesNotExistError=KeyError,
+        ))
+        gateway._linked_map = self.gateway._linked_map
+        gateway._linked_fields = Mock()
+        gateway._linked_procedure_schema = Mock()
+        result = save_locked_draft(
+            gateway, self.appointment, None, self.context, None, {"procedures": ["PEEL"]},
+        )
+        self.assertEqual(result.procedure_prescription, [{"procedure": "PEEL", "no_of_sessions": 1}])
+        self.assertEqual(result.lab_test_prescription, [{"lab_test_code": "LAB-1"}])
+        self.assertEqual((result.docstatus, result.submit_orders_on_save, result.operation), (0, 0, "insert"))
+        self.assertEqual(gateway.frappe.get_doc.call_args_list, [
+            call("Patient Appointment", "APT-1"), call("Clinical Procedure Template", "PEEL"),
+            call("Item", "SERVICE"),
+        ])
 
     def test_mapped_binding_mismatch_and_field_permission_fail_closed(self):
         self.mapped.company = "wrong"

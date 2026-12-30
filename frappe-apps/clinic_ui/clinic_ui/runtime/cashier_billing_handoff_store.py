@@ -181,7 +181,10 @@ def _decode_handoff(payload_json):
             rows=tuple(rows),
         )
         validate_handoff(handoff)
-        if any(row.kind == "medication" for row in rows) and payload_json != _canonical_payload(handoff):
+        if (
+            any(row.kind in ("medication", "procedure") for row in rows)
+            and payload_json != _canonical_payload(handoff)
+        ):
             _unavailable()
         return handoff
     except BillingHandoffStoreUnavailable:

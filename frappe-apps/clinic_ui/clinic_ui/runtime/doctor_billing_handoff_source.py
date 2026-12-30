@@ -20,8 +20,10 @@ APPOINTMENT_DOCTYPE = "Patient Appointment"
 ENCOUNTER_DOCTYPE = "Patient Encounter"
 PRACTITIONER_DOCTYPE = "Healthcare Practitioner"
 LAB_CHILD_DOCTYPE = "Lab Prescription"
+PROCEDURE_CHILD_DOCTYPE = "Procedure Prescription"
 SERVICE_REQUEST_DOCTYPE = "Service Request"
 LAB_TEMPLATE_DOCTYPE = "Lab Test Template"
+PROCEDURE_TEMPLATE_DOCTYPE = "Clinical Procedure Template"
 ITEM_DOCTYPE = "Item"
 PATIENT_DOCTYPE = "Patient"
 _APPOINTMENT_UNSUPPORTED_FIELDS = (
@@ -38,6 +40,7 @@ _SYSTEM_COLUMNS = {
     PRACTITIONER_DOCTYPE: frozenset({"name", "modified"}),
     SERVICE_REQUEST_DOCTYPE: frozenset({"name", "docstatus", "modified"}),
     LAB_CHILD_DOCTYPE: frozenset({"name", "parent", "parenttype", "parentfield"}),
+    PROCEDURE_CHILD_DOCTYPE: frozenset({"name", "parent", "parenttype", "parentfield"}),
     LAB_TEMPLATE_DOCTYPE: frozenset({"name", "modified"}),
     ITEM_DOCTYPE: frozenset({"name", "modified"}),
     PATIENT_DOCTYPE: frozenset({"name"}),
@@ -191,7 +194,8 @@ def _submitted_encounter(gateway, appointment, patient, practitioner, company):
 
 
 def _submitted_visit_encounter(
-    gateway, appointment, patient, practitioner, company, *, allow_medications=False,
+    gateway, appointment, patient, practitioner, company, *,
+    allow_medications=False, allow_procedures=False,
 ):
     """Resolve one exact, permission-filtered submitted Encounter."""
     fields = (
@@ -220,6 +224,7 @@ def _submitted_visit_encounter(
         name = rows[0]["name"]
         doc = gateway.frappe.get_doc(ENCOUNTER_DOCTYPE, name)
         doc.check_permission("read")
+        procedures = getattr(doc, "procedure_prescription", None)
         if (
             getattr(doc, "doctype", None) != ENCOUNTER_DOCTYPE
             or getattr(doc, "name", None) != name
@@ -230,7 +235,8 @@ def _submitted_visit_encounter(
             or getattr(doc, "company", None) != company
             or _revision_timestamp(getattr(doc, "modified", None)) is None
             or _revision_timestamp(getattr(doc, "creation", None)) is None
-            or getattr(doc, "procedure_prescription", None) not in (None, [], ())
+            or (allow_procedures and not isinstance(procedures, (list, tuple)))
+            or (not allow_procedures and procedures not in (None, [], ()))
             or getattr(doc, "therapies", None) not in (None, [], ())
         ):
             return None
@@ -246,7 +252,9 @@ def _submitted_visit_encounter(
         return None
 
 
-def _service_request(gateway, name, appointment, encounter, doctor):
+def _service_request(
+    gateway, name, appointment, encounter, doctor, template_doctype=LAB_TEMPLATE_DOCTYPE,
+):
     fields = (
         "patient", "company", "source_doc", "order_group", "template_dt",
         "template_dn", "quantity", "qty_invoiced", "billing_status",
@@ -267,8 +275,8 @@ def _service_request(gateway, name, appointment, encounter, doctor):
             or getattr(request, "company", None) != appointment.company
             or getattr(request, "source_doc", None) != ENCOUNTER_DOCTYPE
             or getattr(request, "order_group", None) != encounter.name
-        or getattr(request, "practitioner", None) != doctor
-            or getattr(request, "template_dt", None) != LAB_TEMPLATE_DOCTYPE
+            or getattr(request, "practitioner", None) != doctor
+            or getattr(request, "template_dt", None) != template_doctype
             or not _identifier(getattr(request, "template_dn", None))
             or getattr(request, "insurance_coverage", None) not in (None, "")
             or not _identifier(getattr(request, "item_code", None))
@@ -292,9 +300,114 @@ def _positive_quantity(value):
     return value if isinstance(value, int) else number
 
 
+def _read_procedure_sources(gateway, appointment, encounter, children, seen_requests):
+    if not _child_fields_readable(
+        gateway, PROCEDURE_CHILD_DOCTYPE, ENCOUNTER_DOCTYPE,
+        ("name", "parent", "parenttype", "parentfield", "procedure", "no_of_sessions", "service_request"),
+    ):
+        return None
+    rows, revisions, entries = [], [], []
+    seen_children = set()
+    for child in children:
+        child_name = getattr(child, "name", None)
+        request_name = getattr(child, "service_request", None)
+        template_name = getattr(child, "procedure", None)
+        sessions = getattr(child, "no_of_sessions", None)
+        if (
+            getattr(child, "doctype", None) != PROCEDURE_CHILD_DOCTYPE
+            or getattr(child, "parent", None) != encounter.name
+            or getattr(child, "parenttype", None) != ENCOUNTER_DOCTYPE
+            or getattr(child, "parentfield", None) != "procedure_prescription"
+            or not _identifier(child_name)
+            or not _identifier(request_name)
+            or not _identifier(template_name)
+            or not _catalogue_display(template_name, procedure=True)
+            or child_name in seen_children
+            or request_name in seen_requests
+            or type(sessions) is not int
+            or sessions != 1
+            or gateway.frappe.has_permission(
+                PROCEDURE_CHILD_DOCTYPE, ptype="read", doc=child, user=gateway.frappe.session.user,
+            ) is not True
+        ):
+            return None
+        request = _service_request(
+            gateway, request_name, appointment, encounter, appointment.practitioner,
+            PROCEDURE_TEMPLATE_DOCTYPE,
+        )
+        if request is None:
+            return None
+        invoiced = getattr(request, "qty_invoiced", None)
+        if (
+            request.template_dn != template_name
+            or _positive_quantity(getattr(request, "quantity", None)) != 1
+            or isinstance(invoiced, bool)
+            or not isinstance(invoiced, (int, float, Decimal))
+            or invoiced != 0
+            or getattr(request, "billing_status", None) != "Pending"
+            or getattr(request, "status", None) != "active-Request Status"
+        ):
+            return None
+        template, item = gateway.validate_procedure_template(template_name)
+        template_revision = _revision_timestamp(getattr(template, "modified", None))
+        if (
+            getattr(template, "doctype", None) != PROCEDURE_TEMPLATE_DOCTYPE
+            or getattr(template, "name", None) != template_name
+            or getattr(template, "item", None) != request.item_code
+            or template_revision is None
+            or getattr(item, "doctype", None) != ITEM_DOCTYPE
+            or getattr(item, "name", None) != request.item_code
+        ):
+            return None
+        rows.append({
+            "source_ref": request.name,
+            "appointment_number": appointment.name,
+            "kind": "procedure",
+            "item_ref": request.item_code,
+            "quantity": 1,
+            "billing_status": "Pending",
+            "state": "present",
+        })
+        revisions.extend((
+            (SERVICE_REQUEST_DOCTYPE, request.name, _revision_timestamp(request.modified)),
+            (PROCEDURE_TEMPLATE_DOCTYPE, template_name, template_revision),
+        ))
+        entries.append({
+            "source_ref": request.name,
+            "item_ref": request.item_code,
+            "service_display": template_name,
+            "source": CATALOGUE_SOURCE,
+        })
+        seen_requests.add(request_name)
+        seen_children.add(child_name)
+    # In mixed service visits, reject any additional visible native request
+    # instead of publishing only the linked subset.
+    requests = gateway.frappe.get_list(
+        SERVICE_REQUEST_DOCTYPE, filters={"order_group": encounter.name}, fields=["name"],
+        order_by="name asc", limit_page_length=len(seen_requests) + 1,
+    )
+    if (
+        not isinstance(requests, (list, tuple))
+        or len(requests) != len(seen_requests)
+        or any(not _exact_request_name(row) for row in requests)
+        or {row["name"] for row in requests} != seen_requests
+    ):
+        return None
+    return rows, revisions, entries
+
+
+def _exact_request_name(row):
+    return isinstance(row, dict) and set(row) == {"name"} and _identifier(row["name"])
+
+
 def _read_source_rows(gateway, appointment, encounter, doctor, *, shared=False):
     labs = getattr(encounter, "lab_test_prescription", None)
-    if not isinstance(labs, (list, tuple)):
+    procedures = getattr(encounter, "procedure_prescription", None)
+    if (
+        not isinstance(labs, (list, tuple))
+        or (shared and not isinstance(procedures, (list, tuple)))
+        or (not shared and procedures not in (None, [], ()))
+    ):
         return None
     if labs and not _child_fields_readable(
         gateway,
@@ -446,6 +559,15 @@ def _read_source_rows(gateway, appointment, encounter, doctor, *, shared=False):
         if shared
         else None
     )
+    if procedures:
+        native = _read_procedure_sources(gateway, appointment, encounter, procedures, seen_requests)
+        if native is None:
+            return None
+        procedure_rows, procedure_revisions, procedure_entries = native
+        rows.extend(procedure_rows)
+        revisions.extend(procedure_revisions)
+        item_refs.extend(row["item_ref"] for row in procedure_rows)
+        shared_catalogue += tuple(procedure_entries)
     return rows, tuple(item_refs), revisions, shared_catalogue
 
 
@@ -755,7 +877,7 @@ def _resolve_doctor_completed_source(
             appointment.practitioner, appointment.company,
         )
         encounter = (
-            _submitted_visit_encounter(*visit, allow_medications=True)
+            _submitted_visit_encounter(*visit, allow_medications=True, allow_procedures=True)
             if shared else _submitted_encounter(*visit)
         )
         if encounter is None:

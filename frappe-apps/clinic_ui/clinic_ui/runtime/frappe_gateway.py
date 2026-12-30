@@ -2733,18 +2733,57 @@ class Gateway(OwnerAssignmentGatewayMixin):
             raise LinkedFieldAccessError("procedure prescription schema unavailable")
         return child
 
+    def validate_procedure_template(self, name):
+        """Read the eligible template and its exact Item under Doctor authority."""
+        unavailable = "procedure template unavailable"
+        if not is_valid_identifier(name):
+            raise LinkedEncounterError(unavailable)
+        frappe = self.frappe
+        try:
+            template = frappe.get_doc("Clinical Procedure Template", name)
+            template.check_permission("read")
+            self._linked_fields(
+                "Clinical Procedure Template",
+                ("template", "disabled", "is_billable", "consume_stock", "item"),
+            )
+            if (
+                template.name != name
+                or template.disabled != 0
+                or template.is_billable != 1
+                or template.consume_stock != 0
+                or not is_valid_identifier(template.item)
+            ):
+                raise LinkedEncounterError(unavailable)
+            item = frappe.get_doc("Item", template.item)
+            item.check_permission("read")
+            self._linked_fields("Item", ("disabled", "is_sales_item", "is_stock_item"))
+            if (
+                item.name != template.item
+                or item.disabled != 0
+                or item.is_sales_item != 1
+                or item.is_stock_item != 0
+            ):
+                raise LinkedEncounterError(unavailable)
+            return template, item
+        except (frappe.PermissionError, frappe.DoesNotExistError):
+            self.suppress_traceback()
+            raise LinkedEncounterError(unavailable) from None
+        except LinkedFieldAccessError:
+            raise LinkedEncounterError(unavailable) from None
+
     def procedure_choices(self, context, search=""):
         if not isinstance(context.get("appointment"), str):
             raise LinkedEncounterError("linked visit unavailable")
         template_meta = self._linked_fields(
-            "Clinical Procedure Template", ("template", "disabled"), "read"
+            "Clinical Procedure Template", ("template", "disabled", "is_billable", "consume_stock"),
+            "read",
         )
         if (template_meta.get_field("template").fieldtype != "Data"
                 or template_meta.get_field("disabled").fieldtype != "Check"):
             raise LinkedFieldAccessError("procedure templates unavailable")
         rows = self.frappe.get_list(
             "Clinical Procedure Template",
-            filters={"disabled": 0},
+            filters={"disabled": 0, "is_billable": 1, "consume_stock": 0},
             or_filters=(
                 [["Clinical Procedure Template", "name", "like", f"%{search}%"],
                  ["Clinical Procedure Template", "template", "like", f"%{search}%"]]
@@ -2759,9 +2798,9 @@ class Gateway(OwnerAssignmentGatewayMixin):
             name = row.get("name")
             if not isinstance(name, str) or not name:
                 raise LinkedFieldAccessError("procedure choice unavailable")
-            template = self.frappe.get_doc("Clinical Procedure Template", name)
-            template.check_permission("read")
-            if template.disabled:
+            try:
+                template, _ = self.validate_procedure_template(name)
+            except LinkedEncounterError:
                 continue
             label = template.template
             items.append({
@@ -2869,16 +2908,11 @@ class Gateway(OwnerAssignmentGatewayMixin):
             return unavailable
 
     def _apply_linked_procedures(self, doc, additions):
-        child_meta = self._linked_procedure_schema("write")
+        self._linked_procedure_schema("write")
         # Validate all additions before appending any child row.
-        templates = []
         for name in additions:
-            template = self.frappe.get_doc("Clinical Procedure Template", name)
-            template.check_permission("read")
-            if template.disabled:
-                raise LinkedEncounterError("procedure template unavailable")
-            templates.append(name)
-        for name in templates:
+            self.validate_procedure_template(name)
+        for name in additions:
             doc.append("procedure_prescription", {
                 "procedure": name,
                 "no_of_sessions": 1,
@@ -3080,7 +3114,87 @@ class Gateway(OwnerAssignmentGatewayMixin):
             doc.save()
 
     def _submit_linked_encounter_native(self, doc):
+        rows = getattr(doc, "procedure_prescription", None)
+        if not rows:
+            doc.submit()
+            return
+
+        doc.check_permission("submit")
+        self._linked_procedure_schema()
+        expected = {}
+        for row in rows:
+            child = self._row_value(row, "name")
+            template = self._row_value(row, "procedure")
+            quantity = self._row_value(row, "no_of_sessions")
+            prior_request = self._row_value(row, "service_request")
+            if not is_valid_identifier(child) or child in expected:
+                raise LinkedEncounterError("procedure order unavailable")
+            if quantity != 1:
+                raise LinkedEncounterError("procedure prescriptions require one session")
+            _, item = self.validate_procedure_template(template)
+            expected[child] = (template, item.name, quantity, prior_request)
+        identity = {
+            field: getattr(doc, field)
+            for field in ("name", "appointment", "patient", "company", "practitioner")
+        }
         doc.submit()
+        self._verify_submitted_procedure_orders(identity, expected)
+
+    def _verify_submitted_procedure_orders(self, identity, expected):
+        """Verify persisted native links; any failure must abort the submit transaction."""
+        unavailable = "procedure order unavailable"
+        frappe = self.frappe
+        try:
+            encounter = frappe.get_doc("Patient Encounter", identity["name"])
+            encounter.check_permission("read")
+            self._linked_fields("Patient Encounter", ("appointment", "patient", "company", "practitioner"))
+            rows = getattr(encounter, "procedure_prescription", None)
+            if (
+                encounter.docstatus != 1
+                or any(getattr(encounter, field, None) != value for field, value in identity.items())
+                or not isinstance(rows, (list, tuple))
+                or len(rows) != len(expected)
+            ):
+                raise LinkedEncounterError(unavailable)
+            self._linked_fields("Service Request", (
+                "source_doc", "order_group", "patient", "company", "practitioner",
+                "template_dt", "template_dn", "item_code", "quantity",
+            ))
+            seen = set()
+            for row in rows:
+                child = self._row_value(row, "name")
+                ref = self._row_value(row, "service_request")
+                if not is_valid_identifier(child) or child not in expected:
+                    raise LinkedEncounterError(unavailable)
+                template, item, quantity, prior_request = expected.pop(child)
+                if (
+                    self._row_value(row, "procedure") != template
+                    or self._row_value(row, "no_of_sessions") != quantity
+                    or not is_valid_identifier(ref)
+                    or ref in seen
+                    or (prior_request and ref != prior_request)
+                ):
+                    raise LinkedEncounterError(unavailable)
+                seen.add(ref)
+                request = frappe.get_doc("Service Request", ref)
+                request.check_permission("read")
+                if (
+                    request.doctype != "Service Request" or request.name != ref
+                    or request.docstatus != 1 or request.source_doc != "Patient Encounter"
+                    or request.order_group != identity["name"]
+                    or request.patient != identity["patient"]
+                    or request.company != identity["company"]
+                    or request.practitioner != identity["practitioner"]
+                    or request.template_dt != "Clinical Procedure Template"
+                    or request.template_dn != template or request.item_code != item
+                    or request.quantity != quantity
+                ):
+                    raise LinkedEncounterError(unavailable)
+        except (frappe.PermissionError, frappe.DoesNotExistError):
+            self.suppress_traceback()
+            raise LinkedEncounterError(unavailable) from None
+        except LinkedFieldAccessError:
+            raise LinkedEncounterError(unavailable) from None
 
     def linked_save(self, context, encounter, clinical):
         if encounter is None:

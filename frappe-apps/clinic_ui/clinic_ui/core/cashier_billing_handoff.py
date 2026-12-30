@@ -19,7 +19,7 @@ MAX_CATALOGUE_ENTRIES = 100
 NATIVE_BILLING_STATUSES = frozenset(
     {"Pending", "Partly Invoiced", "Invoiced"}
 )
-KINDS = frozenset({"consultation", "lab", "medication"})
+KINDS = frozenset({"consultation", "lab", "medication", "procedure"})
 _MAX_SAFE_QUANTITY = 2**53 - 1
 CATALOGUE_SOURCE = "authorized_billing_catalogue"
 
@@ -131,20 +131,32 @@ def _catalogue(source):
     ):
         raise BillingHandoffError("unauthorized billing catalogue")
     entries = {}
+    request_entries = {}
     for entry in catalogue["entries"]:
+        request_bound = isinstance(entry, dict) and "source_ref" in entry
+        keys = CATALOGUE_ENTRY_KEYS | {"source_ref"} if request_bound else CATALOGUE_ENTRY_KEYS
         if (
-            not _exact_keys(entry, CATALOGUE_ENTRY_KEYS)
+            not _exact_keys(entry, keys)
             or not _text(entry["item_ref"])
             or entry["source"] != CATALOGUE_SOURCE
-            or not _catalogue_display(entry["service_display"])
-            or entry["item_ref"] in entries
+            or not _catalogue_display(entry["service_display"], procedure=request_bound)
         ):
             raise BillingHandoffError("invalid billing catalogue entry")
-        entries[entry["item_ref"]] = entry["service_display"].strip()
-    return entries
+        item_ref = entry["item_ref"]
+        label = entry["service_display"].strip()
+        if request_bound:
+            ref = entry["source_ref"]
+            if not _text(ref) or ref in request_entries:
+                raise BillingHandoffError("invalid request catalogue entry")
+            request_entries[ref] = (item_ref, label)
+        else:
+            if item_ref in entries:
+                raise BillingHandoffError("invalid billing catalogue entry")
+            entries[item_ref] = label
+    return entries, request_entries
 
 
-def _catalogue_display(value):
+def _catalogue_display(value, *, procedure=False):
     if not _text(value, max_length=80):
         return False
     # Displays are short catalogue labels, not multiline or sentence-like text.
@@ -152,6 +164,9 @@ def _catalogue_display(value):
         return False
     return all(
         char.isalnum() or char in " &()-/.,"
+        or procedure and (
+            char == "\u0e31" or "\u0e34" <= char <= "\u0e3a" or "\u0e47" <= char <= "\u0e4e"
+        )
         for char in value
     )
 
@@ -169,7 +184,24 @@ def _validate_medication_row(row):
         raise BillingHandoffError("invalid medication snapshot row")
 
 
-def _validate_medication_scope(rows, event, role_code):
+def _validate_procedure_row(row):
+    if (
+        not _text(row.item_ref)
+        or not _catalogue_display(row.service_display, procedure=True)
+        or (
+            (type(row.quantity) is not int or row.quantity != 1)
+            and not (row.state == "unknown" and row.quantity is None)
+        )
+        or row.state == "snapshot" and row.billing_status_at_snapshot != "Pending"
+    ):
+        raise BillingHandoffError("invalid procedure snapshot row")
+
+
+def _validate_source_scope(rows, event, role_code):
+    if any(row.kind == "procedure" for row in rows) and (
+        event != "authorized_reprojection" or role_code != "CAS_SHARED"
+    ):
+        raise BillingHandoffError("invalid procedure snapshot scope")
     if any(row.kind == "medication" for row in rows):
         if (
             event != "authorized_reprojection"
@@ -235,6 +267,7 @@ def _validated_rows(source, catalogue):
         raise BillingHandoffError("invalid source rows")
     seen = set()
     validated = []
+    item_entries, request_entries = catalogue
     for row in rows:
         medication = isinstance(row, dict) and row.get("kind") == "medication"
         row_keys = SOURCE_ROW_KEYS | {"stock_uom"} if medication else SOURCE_ROW_KEYS
@@ -253,7 +286,14 @@ def _validated_rows(source, catalogue):
             raise BillingHandoffError("invalid billing item reference")
         billing_status = row["billing_status"]
         state = row["state"]
-        display = catalogue.get(item_ref) if item_ref is not None else None
+        procedure = row["kind"] == "procedure"
+        if procedure:
+            entry = request_entries.pop(row["source_ref"], None)
+            if entry is None or entry[0] != item_ref:
+                raise BillingHandoffError("missing exact request catalogue entry")
+            display = entry[1]
+        else:
+            display = item_entries.get(item_ref)
         if medication:
             if state not in ("present", "no_charge"):
                 raise BillingHandoffError("unsupported medication source state")
@@ -279,7 +319,9 @@ def _validated_rows(source, catalogue):
             raise BillingHandoffError("unsupported source state")
         if state == "present" and billing_status is None:
             raise BillingHandoffError("present source lacks native billing status")
-        quantity = _quantity(row["quantity"], optional=state == "unknown")
+        quantity = row["quantity"] if procedure else _quantity(
+            row["quantity"], optional=state == "unknown"
+        )
         if display is None:
             state = "unknown"
         validated.append(
@@ -293,6 +335,10 @@ def _validated_rows(source, catalogue):
                 state="snapshot" if state == "present" else "unknown",
             )
         )
+        if procedure:
+            _validate_procedure_row(validated[-1])
+    if request_entries:
+        raise BillingHandoffError("orphan request catalogue entry")
     return tuple(sorted(validated, key=lambda row: (row.kind, row.source_ref)))
 
 
@@ -353,7 +399,7 @@ def produce_handoff(
     event = _validated_context(source, producer, recipient)
     catalogue = _catalogue(source)
     rows = _validated_rows(source, catalogue)
-    _validate_medication_scope(rows, event, recipient["role_code"])
+    _validate_source_scope(rows, event, recipient["role_code"])
     key = _key(
         source["site"],
         source["company"],
@@ -377,7 +423,7 @@ def produce_handoff(
     if matches:
         prior = matches[0]
         if prior.payload_fingerprint == fingerprint:
-            if any(row.kind == "medication" for row in rows):
+            if any(row.kind in ("medication", "procedure") for row in rows):
                 validate_handoff(prior)
             return prior
         raise BillingHandoffError("conflicting retry")
@@ -440,11 +486,12 @@ def validate_handoff(handoff):
         if row.kind == "medication":
             _validate_medication_row(row)
             continue
+        procedure = row.kind == "procedure"
         if (
             row.stock_uom is not None
             or row.item_ref is not None and not _text(row.item_ref)
             or row.service_display is not None
-            and not _catalogue_display(row.service_display)
+            and not _catalogue_display(row.service_display, procedure=procedure)
             or row.billing_status_at_snapshot is not None
             and (
                 not isinstance(row.billing_status_at_snapshot, str)
@@ -453,12 +500,15 @@ def validate_handoff(handoff):
             or row.state not in ("snapshot", "unknown")
         ):
             raise BillingHandoffError("invalid handoff row")
-        _quantity(row.quantity, optional=row.state == "unknown")
+        if procedure:
+            _validate_procedure_row(row)
+        else:
+            _quantity(row.quantity, optional=row.state == "unknown")
         if row.state == "snapshot" and (
             row.service_display is None or row.billing_status_at_snapshot is None
         ):
             raise BillingHandoffError("incomplete snapshot row")
-    _validate_medication_scope(handoff.rows, handoff.source_event, handoff.recipient_role_code)
+    _validate_source_scope(handoff.rows, handoff.source_event, handoff.recipient_role_code)
     source = {
         "site": handoff.site,
         "company": handoff.company,

@@ -20,7 +20,7 @@ from clinic_ui.runtime.cashier_billing_handoff_store import (
     _canonical_payload,
     _decode_handoff,
 )
-from .test_cashier_billing_handoff import mixed_inputs, produce
+from .test_cashier_billing_handoff import mixed_inputs, procedure_inputs, produce
 
 
 APP_ROOT = Path(__file__).resolve().parents[2]
@@ -88,6 +88,31 @@ def make_handoff(
         recipient,
         current_source_revision=revision,
     )
+
+
+class ProcedureHandoffStorageTests(unittest.TestCase):
+    def test_procedure_only_extension_round_trips_exact_shared_rows_without_uom(self):
+        source, producer, recipient = procedure_inputs()
+        source["sources"] = [row for row in source["sources"] if row["kind"] != "medication"]
+        handoff = produce(source, producer, recipient)
+        store = BillingHandoffStore(FakeConnection())
+        store.create_or_replay(handoff)
+        scope = {**recipient, "role_code": "CAS", "user": "cashier@example.test"}
+        self.assertEqual(store.read_shared_visit(scope, handoff.appointment_number), handoff)
+        canonical = _canonical_payload(handoff)
+        rows = [row for row in json.loads(canonical)["rows"] if row["kind"] == "procedure"]
+        self.assertEqual(
+            [(row["source_ref"], row["item_ref"], row["service_display"]) for row in rows],
+            [("SR-2", "ITEM-LAB-A", "ทำแผลที่แขน"), ("SR-3", "ITEM-LAB-A", "Dressing change")],
+        )
+        self.assertTrue(all("stock_uom" not in row for row in rows))
+        for tampered in (
+            canonical.replace('"kind":"procedure"', '"kind":"procedure","stock_uom":null', 1),
+            canonical.replace('"service_display":"ทำแผลที่แขน"', '"service_display":"CBC"', 1),
+            canonical.replace('"kind":"procedure"', '"kind":"lab","kind":"procedure"', 1),
+        ):
+            with self.subTest(tampered=tampered), self.assertRaises(BillingHandoffStoreUnavailable):
+                _decode_handoff(tampered)
 
 
 class MedicationHandoffStorageTests(unittest.TestCase):

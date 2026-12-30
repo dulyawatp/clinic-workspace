@@ -257,15 +257,28 @@ class LinkedEncounterTests(unittest.TestCase):
 
 
 class NativeAdapterTests(unittest.TestCase):
-    def test_procedure_template_lookup_uses_installed_template_field_only(self):
+    def test_procedure_picker_returns_only_eligible_readable_pairs(self):
         template = SimpleNamespace(
-            template="Fictional facial peel", disabled=0, check_permission=Mock()
+            name="FICTIONAL-PEEL", template="Fictional facial peel", disabled=0,
+            is_billable=1, consume_stock=0, item="ITEM-1", check_permission=Mock(),
+        )
+        item = SimpleNamespace(
+            name="ITEM-1", disabled=0, is_stock_item=0, is_sales_item=1,
+            check_permission=Mock(),
+        )
+        hidden = SimpleNamespace(
+            **dict(vars(template), name="HIDDEN", template="Hidden label",
+                   check_permission=Mock(side_effect=PermissionError("Hidden label"))),
         )
         frappe = SimpleNamespace(
             get_list=Mock(return_value=[{
                 "name": "FICTIONAL-PEEL", "template": "Fictional facial peel",
-            }]),
-            get_doc=Mock(return_value=template),
+            }, {"name": "HIDDEN", "template": "Hidden label"}]),
+            get_doc=Mock(side_effect=lambda doctype, name: {
+                ("Clinical Procedure Template", template.name): template,
+                ("Clinical Procedure Template", hidden.name): hidden,
+                ("Item", item.name): item,
+            }[doctype, name]),
             PermissionError=PermissionError,
             DoesNotExistError=KeyError,
         )
@@ -282,11 +295,53 @@ class NativeAdapterTests(unittest.TestCase):
         self.assertEqual(result["items"], [{
             "id": "FICTIONAL-PEEL", "label": "Fictional facial peel",
         }])
-        self.assertIn(("Clinical Procedure Template", ("template", "disabled")), checked)
+        self.assertIn((
+            "Clinical Procedure Template", ("template", "disabled", "is_billable", "consume_stock"),
+        ), checked)
         self.assertEqual(frappe.get_list.call_args.kwargs["fields"], ["name", "template"])
         self.assertIn("template", str(frappe.get_list.call_args.kwargs["or_filters"]))
         self.assertNotIn("procedure_name", str(frappe.get_list.call_args))
         template.check_permission.assert_called_once_with("read")
+        item.check_permission.assert_called_once_with("read")
+
+    def test_procedure_eligibility_returns_exact_docs_and_suppresses_hidden_data(self):
+        template = SimpleNamespace(
+            name="PROC", template="Procedure", disabled=0, is_billable=1,
+            consume_stock=0, item="ITEM", check_permission=Mock(),
+        )
+        item = SimpleNamespace(
+            name="ITEM", disabled=0, is_stock_item=0, is_sales_item=1,
+            check_permission=Mock(),
+        )
+        frappe = SimpleNamespace(
+            get_doc=Mock(side_effect=lambda doctype, name: {
+                ("Clinical Procedure Template", "PROC"): template, ("Item", "ITEM"): item,
+            }[doctype, name]),
+            PermissionError=PermissionError, DoesNotExistError=KeyError,
+            local=SimpleNamespace(message_log=[], response={}, flags=SimpleNamespace()),
+        )
+        gateway = NativeGateway(frappe)
+        gateway._linked_fields = Mock()
+        self.assertEqual(gateway.validate_procedure_template("PROC"), (template, item))
+        for doc, field, value in (
+            (template, "disabled", 1), (template, "is_billable", 0),
+            (template, "consume_stock", 1), (template, "item", ""),
+            (item, "disabled", 1), (item, "is_stock_item", 1),
+            (item, "is_sales_item", 0), (item, "name", "WRONG-ITEM"),
+        ):
+            with self.subTest(field=field):
+                original = getattr(doc, field)
+                setattr(doc, field, value)
+                with self.assertRaises(linked_encounter.LinkedEncounterError):
+                    gateway.validate_procedure_template("PROC")
+                setattr(doc, field, original)
+        item.check_permission.side_effect = PermissionError("private item identity")
+        frappe.local.message_log = ["private item identity"]
+        with self.assertRaisesRegex(
+            linked_encounter.LinkedEncounterError, "^procedure template unavailable$",
+        ):
+            gateway.validate_procedure_template("PROC")
+        self.assertEqual(frappe.local.message_log, [])
 
     def test_procedure_schema_checks_writable_fields_separately_from_readonly_link(self):
         gateway = NativeGateway(ModelFrappe())
@@ -367,15 +422,23 @@ class NativeAdapterTests(unittest.TestCase):
 
     def test_procedure_append_revalidates_every_template_before_mutating(self):
         templates = {
-            "FICTIONAL-PEEL": SimpleNamespace(disabled=0, check_permission=Mock()),
-            "FICTIONAL-LASER": SimpleNamespace(disabled=1, check_permission=Mock()),
+            name: SimpleNamespace(
+                name=name, disabled=0, is_billable=1, consume_stock=consuming,
+                item="ITEM", check_permission=Mock(),
+            )
+            for name, consuming in (("FICTIONAL-PEEL", 0), ("FICTIONAL-LASER", 1))
         }
+        item = SimpleNamespace(
+            name="ITEM", disabled=0, is_stock_item=0, is_sales_item=1,
+            check_permission=Mock(),
+        )
         gateway = NativeGateway(SimpleNamespace(
-            get_doc=lambda doctype, name: templates[name],
+            get_doc=lambda doctype, name: item if doctype == "Item" else templates[name],
             PermissionError=PermissionError,
             DoesNotExistError=KeyError,
         ))
         gateway._linked_procedure_schema = Mock()
+        gateway._linked_fields = Mock()
         doc = SimpleNamespace(procedure_prescription=[])
         doc.append = Mock(side_effect=lambda field, row: doc.procedure_prescription.append(row))
         with self.assertRaises(ValueError):
@@ -383,7 +446,7 @@ class NativeAdapterTests(unittest.TestCase):
                 doc, ["FICTIONAL-PEEL", "FICTIONAL-LASER"]
             )
         self.assertEqual(doc.procedure_prescription, [])
-        templates["FICTIONAL-LASER"].disabled = 0
+        templates["FICTIONAL-LASER"].consume_stock = 0
         gateway._apply_linked_procedures(
             doc, ["FICTIONAL-PEEL", "FICTIONAL-LASER"]
         )

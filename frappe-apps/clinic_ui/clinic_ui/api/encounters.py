@@ -26,12 +26,20 @@ import frappe
 from clinic_ui.api.patients import _body
 from clinic_ui.endpoints import linked_encounter
 from clinic_ui.runtime.frappe_gateway import Gateway
+from clinic_ui.runtime.traceback import PROCEDURE_ERROR_FLAG, PROCEDURE_ERRORS
 
 
-def _linked_call(method, *args):
+def _linked_call(method, *args, procedure_errors=False):
     try:
         return method(Gateway(), *args)
     except linked_encounter.LinkedEncounterError as exc:
+        if procedure_errors and type(exc) is linked_encounter.LinkedEncounterError:
+            code = PROCEDURE_ERRORS.get(str(exc))
+            if code is not None:
+                try:
+                    setattr(frappe.local.flags, PROCEDURE_ERROR_FLAG, code)
+                except Exception:
+                    pass
         frappe.throw(str(exc), frappe.ValidationError)
 
 
@@ -76,12 +84,12 @@ def charge_detail_for_appointment(appointment_ref=None):
 
 @frappe.whitelist(methods=["POST"])
 def save_linked(**form):
-    return _linked_call(linked_encounter.save_linked, _body(form))
+    return _linked_call(linked_encounter.save_linked, _body(form), procedure_errors=True)
 
 
 @frappe.whitelist(methods=["POST"])
 def complete_linked(**form):
-    return _linked_call(linked_encounter.complete_linked, _body(form))
+    return _linked_call(linked_encounter.complete_linked, _body(form), procedure_errors=True)
 
 
 @frappe.whitelist(methods=["GET"])

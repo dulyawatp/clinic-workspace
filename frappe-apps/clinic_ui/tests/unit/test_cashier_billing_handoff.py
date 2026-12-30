@@ -6,6 +6,7 @@ import unittest
 
 from clinic_ui.core.cashier_billing_handoff import (
     BillingHandoffError,
+    _catalogue_display,
     cashier_projection,
     produce_handoff,
     validate_handoff,
@@ -86,6 +87,94 @@ def mixed_inputs():
 
 def produce(*args, **kwargs):
     return produce_handoff(*args, current_source_revision=args[0]["source_revision"], **kwargs)
+
+
+def procedure_inputs():
+    source, producer, recipient = mixed_inputs()
+    for request, label in (("SR-2", "ทำแผลที่แขน"), ("SR-3", "Dressing change")):
+        source["sources"].append(source_row(source_ref=request, kind="procedure"))
+        source["catalogue"]["entries"].append({
+            "source_ref": request,
+            "item_ref": "ITEM-LAB-A",
+            "service_display": label,
+            "source": "authorized_billing_catalogue",
+        })
+    return source, producer, recipient
+
+
+class ProcedureHandoffTests(unittest.TestCase):
+    def test_same_item_keeps_distinct_procedure_and_legacy_labels(self):
+        source, producer, recipient = procedure_inputs()
+        handoff = produce(source, producer, recipient)
+        rows = cashier_projection(handoff, recipient)["rows"]
+        self.assertEqual(
+            [(row["kind"], row["service_display"], row["quantity"]) for row in rows],
+            [
+                ("consultation", "CBC", 1), ("lab", "CBC", 1),
+                ("medication", "CBC", 2), ("medication", "CBC", 1),
+                ("procedure", "ทำแผลที่แขน", 1), ("procedure", "Dressing change", 1),
+            ],
+        )
+        self.assertEqual(set(rows[-1]), {
+            "kind", "service_display", "quantity", "billing_status_at_snapshot", "state",
+        })
+        self.assertFalse(_catalogue_display("ทำแผลที่แขน"))
+
+    def test_procedure_catalogue_rejects_missing_mismatched_or_orphan_entries(self):
+        for case in ("missing", "wrong_item", "orphan", "duplicate", "lab", "control", "non_thai_mark"):
+            with self.subTest(case=case), self.assertRaises(BillingHandoffError):
+                source, producer, recipient = procedure_inputs()
+                entries = source["catalogue"]["entries"]
+                if case == "missing":
+                    entries.pop()
+                elif case == "duplicate":
+                    entries.append(dict(entries[-1]))
+                else:
+                    entries[-1].update({
+                        "wrong_item": {"item_ref": "ITEM-OTHER"},
+                        "orphan": {"source_ref": "SR-ORPHAN"},
+                        "lab": {"source_ref": "SR-1"},
+                        "control": {"service_display": "ทำแผล\u200bที่แขน"},
+                        "non_thai_mark": {"service_display": "Dre\u0301ssing"},
+                    }[case])
+                produce(source, producer, recipient)
+
+    def test_procedure_requires_shared_publication_and_complete_unit_row(self):
+        for case in ("private", "native", "billed", "two", "float", "uom"):
+            with self.subTest(case=case), self.assertRaises(BillingHandoffError):
+                source, producer, recipient = procedure_inputs()
+                source["sources"] = [row for row in source["sources"] if row["kind"] != "medication"]
+                if case == "private":
+                    recipient.update(role_code="CAS", user="cashier@example.test")
+                elif case == "native":
+                    source.update(event="native_submit", native_submit_succeeded=True,
+                                  reprojection_authorized=False)
+                else:
+                    source["sources"][-1].update({
+                        "billed": {"billing_status": "Invoiced"},
+                        "two": {"quantity": 2},
+                        "float": {"quantity": 1.0},
+                        "uom": {"stock_uom": "Session"},
+                    }[case])
+                produce(source, producer, recipient)
+
+    def test_procedure_unknown_projection_preserves_unit_or_null_quantity(self):
+        for quantity in (1, None):
+            with self.subTest(quantity=quantity):
+                source, producer, recipient = procedure_inputs()
+                source["sources"][-1].update(state="unknown", quantity=quantity, billing_status=None)
+                row = cashier_projection(produce(source, producer, recipient), recipient)["rows"][-1]
+                self.assertEqual(row, {
+                    "kind": "procedure", "service_display": "Dressing change", "quantity": quantity,
+                    "billing_status_at_snapshot": None, "state": "unknown",
+                })
+
+    def test_procedure_thai_marks_match_browser_policy(self):
+        for mark in "\u0e31\u0e34\u0e3a\u0e47\u0e4e":
+            with self.subTest(mark=mark):
+                label = f"ก{mark}ก"
+                self.assertTrue(_catalogue_display(label, procedure=True))
+                self.assertFalse(_catalogue_display(label))
 
 
 class MedicationHandoffTests(unittest.TestCase):

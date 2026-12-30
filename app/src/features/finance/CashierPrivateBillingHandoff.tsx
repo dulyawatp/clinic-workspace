@@ -63,6 +63,7 @@ type IssueState = "review" | "issuing" | "checking" | "unconfirmed" | Awaited<Re
 type SnapshotLine = PrivateBillingSnapshot["rows"][number];
 
 function billingKind(kind: SnapshotLine["kind"], th: boolean) {
+  if (kind === "procedure") return th ? "คำขอหัตถการ" : "Procedure order";
   return kind === "medication" ? (th ? "ยา" : "Medication")
     : kind === "lab" ? "Lab" : (th ? "ค่าตรวจแพทย์" : "Consultation");
 }
@@ -133,6 +134,7 @@ function HandoffQueue({ issueAttempted, markIssueAttempt }: {
   };
   const snapshot = selected && typeof selected.state !== "string" ? selected.state : null;
   const hasMedication = snapshot !== null && hasPrivateBillingMedication(snapshot);
+  const hasProcedure = snapshot?.rows.some((row) => row.kind === "procedure");
   const canReviewPricing = snapshot !== null && canReviewPrivateBillingEstimate(snapshot);
   const readyEstimate = canReviewPricing && typeof estimate === "object" ? estimate : null;
   const readyPreview = canReviewPricing && typeof preview === "object" ? preview : null;
@@ -346,9 +348,13 @@ function HandoffQueue({ issueAttempted, markIssueAttempt }: {
                          ? (th
                            ? "ข้อมูลค่าบริการและรายการยา ณ เวลาที่ส่ง ไม่ใช่ใบแจ้งหนี้ปัจจุบันหรือยอดที่ต้องชำระ"
                            : "This shows the services and medication at handoff, not a current invoice or amount due.")
-                         : (th
-                         ? "ข้อมูลค่าตรวจแพทย์และ Lab ณ เวลาที่ส่งเท่านั้น ไม่ใช่ใบแจ้งหนี้ปัจจุบันหรือยอดที่ต้องชำระ"
-                         : "Consultation and Lab snapshot only. This is not a current invoice or amount due.")}</div>
+                          : hasProcedure
+                            ? (th
+                              ? "ข้อมูลค่าบริการ ณ เวลาที่ส่ง รวมถึงคำขอหัตถการ ไม่ใช่ใบแจ้งหนี้ปัจจุบันหรือยอดที่ต้องชำระ"
+                              : "This shows billing information at handoff, including procedure orders. It is not a current invoice or amount due.")
+                            : (th
+                              ? "ข้อมูลค่าตรวจแพทย์และ Lab ณ เวลาที่ส่งเท่านั้น ไม่ใช่ใบแจ้งหนี้ปัจจุบันหรือยอดที่ต้องชำระ"
+                              : "Consultation and Lab snapshot only. This is not a current invoice or amount due.")}</div>
                   </div>
                 </div>
               )}

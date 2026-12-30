@@ -13,9 +13,13 @@ export function isHandoffAppointmentNumber(value: string) {
 }
 
 const number = z.string().refine(isHandoffAppointmentNumber);
-const catalogueLabel = z.string().refine((value) =>
-  isHandoffIdentifier(value, 80) && value.split(/\s+/).length <= 8 &&
-  /^[\p{L}\p{N} &()/.,-]+$/u.test(value));
+function catalogueLabelWith(alphabet: RegExp) {
+  return z.string().refine((value) =>
+    isHandoffIdentifier(value, 80) && value.split(/\s+/).length <= 8 && alphabet.test(value));
+}
+const catalogueLabel = catalogueLabelWith(/^[\p{L}\p{N} &()/.,-]+$/u);
+// Only Thai spelling marks extend the existing procedure catalogue alphabet.
+const procedureCatalogueLabel = catalogueLabelWith(/^[\p{L}\p{N}\u0E31\u0E34-\u0E3A\u0E47-\u0E4E &()/.,-]+$/u);
 const serviceQuantity = z.number().refine((value) => value > 0 && value <= Number.MAX_SAFE_INTEGER);
 const rowFields = {
   kind: z.enum(["consultation", "lab"]),
@@ -24,10 +28,17 @@ const rowFields = {
   billing_status_at_snapshot: z.enum(["Pending", "Partly Invoiced", "Invoiced"]).nullable(),
   state: z.enum(["snapshot", "unknown"]),
 };
-const snapshotServiceRow = z.strictObject({
-  ...rowFields,
-  quantity: serviceQuantity.nullable(),
-}).refine((value) => value.state === "unknown" ||
+const snapshotServiceRow = z.union([
+  z.strictObject({
+    ...rowFields,
+    quantity: serviceQuantity.nullable(),
+  }),
+  z.strictObject({
+    ...rowFields,
+    kind: z.literal("procedure"),
+    service_display: procedureCatalogueLabel.nullable(),
+  }),
+]).refine((value) => value.state === "unknown" ||
   (value.service_display !== null && value.quantity !== null && value.billing_status_at_snapshot !== null));
 const medicationRow = z.strictObject({
   kind: z.literal("medication"),

@@ -15,6 +15,7 @@ import {
   invalidLinkedEncounter,
   type LinkedClinical,
   type LinkedEncounter,
+  type LinkedEncounterWriteError,
   type LinkedNote,
   openLinkedEncounter,
   readLinkedSubmitStatus,
@@ -213,6 +214,11 @@ type NoteEdit = {
 type Write = "save" | "submit";
 type Operation = Write | "note" | "check" | "notes" | "symptom";
 type Uncertain = { kind: "save" } | { kind: "submit"; outcome?: "rejected" | "acknowledged" };
+const procedureRejectionFeedback = {
+  PROCEDURE_SESSION_COUNT: "linkedProcedure.rejectedSessionCount",
+  PROCEDURE_TEMPLATE_UNAVAILABLE: "linkedProcedure.rejectedTemplate",
+  PROCEDURE_ORDER_UNVERIFIED: "linkedProcedure.rejectedOrder",
+} as const;
 type Recovery = { unavailable: boolean; uncertain: Uncertain | null };
 
 // Same-tab recovery marker only. Do not persist record identifiers or any
@@ -568,7 +574,8 @@ function LinkedVisit({ initial, appointmentRef, enrolledDoctor, annotationCallba
         accept(next);
         if (kind === "save" && encounter) setFeedback("linkedEncounter.saved");
       } catch (error) {
-        const code = (error as EncounterReadError | undefined)?.code;
+        const writeError = error as LinkedEncounterWriteError | undefined;
+        const code = writeError?.code;
         const denied = code === "FORBIDDEN" || code === "AUTH_EXPIRED";
         const rejected = code === "VALIDATION" || code === "CONFLICT_STALE";
         if (denied || rejected) clearPending(key);
@@ -583,7 +590,8 @@ function LinkedVisit({ initial, appointmentRef, enrolledDoctor, annotationCallba
           if (kind === "submit" && enrolledDoctor)
             setRecovery({ unavailable: false, uncertain: { kind, outcome: "rejected" } });
         } else if (rejected) {
-          setFeedback("linkedEncounter.writeRejected");
+          const reason = code === "VALIDATION" ? writeError?.procedureRejection : undefined;
+          setFeedback(reason ? procedureRejectionFeedback[reason] : "linkedEncounter.writeRejected");
           if (kind === "submit") setRecovery({ unavailable: false, uncertain: { kind, outcome: "rejected" } });
         } else {
           const pending: Uncertain = { kind: kind === "submit" ? "submit" : "save" };

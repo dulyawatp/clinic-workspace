@@ -717,8 +717,10 @@ it("browses procedure templates on open, stages independent rows, and saves only
   expect(within(procedures.getByRole("region", { name: "Saved procedures" })).getByText(issued.procedure)).toBeVisible();
   expect(procedures.getByText(issued.procedure)).toBeVisible();
   expect(procedures.getByText("Issued")).toBeVisible();
+  expect(procedures.getByText("A linked request is an order, not a record of treatment.")).toBeVisible();
   expect(lookup).not.toHaveBeenCalled();
   await user.click(add);
+  expect(procedures.getByText("One session per row. Drafts can’t be sent for billing until the doctor submits the visit. Saving a draft does not issue an invoice.")).toBeVisible();
   const first = within(procedures.getByRole("group", { name: "New procedure 1" }));
   const input = first.getByRole("searchbox", { name: "Procedure template" });
   expect(input).toHaveFocus();
@@ -1197,6 +1199,79 @@ it("keeps an explicit native rejection separate and requires a fresh review befo
   expect(await screen.findByRole("button", { name: "Review & submit" })).toBeEnabled();
   expect(screen.queryByRole("button", { name: "Confirm submission" })).not.toBeInTheDocument();
   expect(status).toHaveBeenCalledTimes(2);
+  expect(post).toHaveBeenCalledTimes(1);
+});
+
+it.each([
+  {
+    locale: "en", action: "save", code: "PROCEDURE_SESSION_COUNT",
+    feedback: "Each procedure row must be for one session. Review the procedure rows before trying again.",
+  },
+  {
+    locale: "th", action: "save", code: "PROCEDURE_SESSION_COUNT",
+    feedback: "หัตถการแต่ละรายการต้องเป็นการทำหนึ่งครั้ง ตรวจสอบรายการหัตถการก่อนลองอีกครั้ง",
+  },
+  {
+    locale: "en", action: "save", code: "PROCEDURE_TEMPLATE_UNAVAILABLE",
+    feedback: "A procedure template or its linked billing item is no longer eligible or accessible. Check the procedure selection before trying again.",
+  },
+  {
+    locale: "th", action: "save", code: "PROCEDURE_TEMPLATE_UNAVAILABLE",
+    feedback: "แบบหัตถการหรือรายการค่าบริการที่เชื่อมไว้ไม่เข้าเงื่อนไขหรือไม่สามารถเข้าถึงได้แล้ว ตรวจสอบหัตถการที่เลือกก่อนลองอีกครั้ง",
+  },
+  {
+    locale: "en", action: "submit", code: "PROCEDURE_ORDER_UNVERIFIED",
+    feedback: "Clinic could not verify the linked procedure order. Check the encounter status before trying again.",
+  },
+  {
+    locale: "th", action: "submit", code: "PROCEDURE_ORDER_UNVERIFIED",
+    feedback: "Clinic ตรวจสอบยืนยันคำขอหัตถการที่เชื่อมไว้ไม่ได้ ตรวจสอบสถานะการตรวจก่อนลองอีกครั้ง",
+  },
+  {
+    locale: "en", action: "save", code: "PRIVATE_UNKNOWN_CODE",
+    feedback: "Marley rejected this change. Check the current record before trying again.",
+  },
+  {
+    locale: "th", action: "submit", code: "PROCEDURE_ORDER_UNVERIFIED", extra: { message: "PRIVATE_BACKEND_TEXT" },
+    feedback: "Marley ไม่รับการเปลี่ยนแปลงนี้ กรุณาตรวจสอบข้อมูลล่าสุดก่อนลองอีกครั้ง",
+  },
+])("shows scoped procedure 417 feedback for $action in $locale ($code)", async ({ locale, action, code, extra, feedback }) => {
+  localStorage.setItem(LOCALE_KEY, locale);
+  const labels = locale === "th"
+    ? { add: "เพิ่มหัตถการ", save: "บันทึกร่าง", review: "ตรวจทานและส่ง", confirm: "ยืนยัน", check: "ตรวจสอบสถานะการตรวจ" }
+    : { add: "Add procedure", save: "Save draft", review: "Review & submit", confirm: "Confirm submission", check: "Check encounter status" };
+  const post = vi.fn(() => HttpResponse.json({ code, ...extra }, { status: 417 }));
+  const status = vi.fn(() => reply({ appointment: APT, encounter: ENC, docstatus: 0, modified: VERSION, can_issue: true }));
+  server.use(
+    http.get(`${METHOD}open_for_appointment`, () => reply(enrolledDraft)),
+    http.get(`${METHOD}procedure_choices`, () => choices([velvetMask])),
+    http.get(`${METHOD}linked_status`, status),
+    http.post(`${METHOD}${action === "save" ? "save_linked" : "complete_linked"}`, post),
+  );
+  setupEnrolledIssuance();
+  const user = userEvent.setup();
+  if (action === "save") {
+    await user.click(await screen.findByRole("button", { name: labels.add }));
+    await user.click(await screen.findByRole("button", { name: choiceText(velvetMask) }));
+    await user.click(screen.getByRole("button", { name: labels.save }));
+  } else {
+    await user.click(await screen.findByRole("button", { name: labels.review }));
+    await user.click(screen.getByRole("button", { name: labels.confirm }));
+  }
+
+  expect(await screen.findByText(feedback, { selector: '[role="alert"]' })).toBeVisible();
+  expect(screen.queryByText(code)).not.toBeInTheDocument();
+  expect(screen.queryByText("PRIVATE_BACKEND_TEXT")).not.toBeInTheDocument();
+  expect(status).not.toHaveBeenCalled();
+  if (action === "save") {
+    expect(screen.getByText(velvetMask.label)).toBeVisible();
+    expect(screen.getByRole("button", { name: labels.save })).toBeEnabled();
+  } else {
+    expect(screen.queryByRole("button", { name: labels.review })).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: labels.check }));
+    expect(await screen.findByRole("button", { name: labels.review })).toBeEnabled();
+    expect(status).toHaveBeenCalledTimes(1);
+  }
   expect(post).toHaveBeenCalledTimes(1);
 });
 

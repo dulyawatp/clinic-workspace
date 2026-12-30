@@ -191,8 +191,36 @@ it("uses Thai lookup and snapshot labels while preserving the catalogue name", a
   await user.click(await screen.findByRole("button", { name: `เปิดข้อมูลนัด ${number}` }));
   expect(await screen.findByText("Complete Blood Count")).toBeVisible();
   expect(screen.getByText("รอดำเนินการ")).toBeVisible();
-  expect(screen.getByText(/ไม่ใช่ใบแจ้งหนี้ปัจจุบันหรือยอดที่ต้องชำระ/)).toBeVisible();
+  expect(screen.getByText("ข้อมูลค่าตรวจแพทย์และ Lab ณ เวลาที่ส่งเท่านั้น ไม่ใช่ใบแจ้งหนี้ปัจจุบันหรือยอดที่ต้องชำระ")).toBeVisible();
   expect(screen.getByText("ยังไม่ได้ยืนยันราคาและยอดรวม")).toBeVisible();
+});
+
+it.each([
+  {
+    locale: "en", load: openQueue, open: `Open handoff for ${number}`, kind: "Procedure order",
+    explanation: "This shows billing information at handoff, including procedure orders. It is not a current invoice or amount due.",
+  },
+  {
+    locale: "th", load: "โหลดรายการส่งต่อค่าบริการ", open: `เปิดข้อมูลนัด ${number}`, kind: "คำขอหัตถการ",
+    explanation: "ข้อมูลค่าบริการ ณ เวลาที่ส่ง รวมถึงคำขอหัตถการ ไม่ใช่ใบแจ้งหนี้ปัจจุบันหรือยอดที่ต้องชำระ",
+  },
+])("shows the procedure snapshot label and explanation in $locale", async ({ locale, load, open, kind, explanation }) => {
+  localStorage.setItem(LOCALE_KEY, locale);
+  const fetch = vi.spyOn(globalThis, "fetch");
+  const source = snapshot();
+  const name = "ทำแผลที่แขน";
+  server.use(http.post(read, () => HttpResponse.json({ message: {
+    ...source,
+    rows: [...source.rows, { ...source.rows[0], kind: "procedure", service_display: name }],
+  } })));
+  cashier();
+  const user = userEvent.setup();
+  await user.click(await screen.findByRole("button", { name: load }));
+  await user.click(await screen.findByRole("button", { name: open }));
+
+  expect(within(await screen.findByRole("row", { name: new RegExp(name) })).getByRole("cell", { name: kind })).toBeVisible();
+  expect(screen.getByText(explanation)).toBeVisible();
+  expect(fetch.mock.calls.map(([url]) => url)).toEqual([NATIVE_BOOTSTRAP, queue, read]);
 });
 
 it("shows the Thai no-charge label before either pricing action", async () => {
@@ -1074,7 +1102,17 @@ it("clears the queue and aborts a pending snapshot when another Cashier signs in
   expect(screen.queryByText("Prior Session Lab")).toBeNull();
 });
 
-it("publishes only after deliberate Doctor action and shows the verified number for handoff", async () => {
+it.each([
+  {
+    locale: "en", action: "Publish billing handoff", queued: "Handoff published to the company billing queue.",
+    explanation: "Publishing shares the current consultation, lab, medication and submitted procedure orders with authorized cashiers in the company. It does not issue an invoice or change the encounter.",
+  },
+  {
+    locale: "th", action: "ส่งเข้าคิวค่าบริการ", queued: "ส่งข้อมูลเข้าคิวค่าบริการของบริษัทแล้ว",
+    explanation: "การส่งต่อจะแชร์ข้อมูลค่าตรวจ รายการแล็บ รายการยา และคำขอหัตถการที่ส่งแล้วให้แคชเชียร์ที่มีสิทธิ์ในบริษัท โดยไม่ออกใบแจ้งหนี้หรือแก้ไขบันทึกการตรวจ",
+  },
+])("publishes only after deliberate Doctor action and explains the invoice boundary in $locale", async ({ locale, action, queued, explanation }) => {
+  localStorage.setItem(LOCALE_KEY, locale);
   const fetch = vi.spyOn(globalThis, "fetch");
   const requests: unknown[] = [];
   server.use(http.post(publish, async ({ request }) => {
@@ -1084,11 +1122,12 @@ it("publishes only after deliberate Doctor action and shows the verified number 
   }));
   doctor();
   const user = userEvent.setup();
-  const publishButton = await screen.findByRole("button", { name: "Publish billing handoff" });
+  const publishButton = await screen.findByRole("button", { name: action });
+  expect(screen.getByText(explanation)).toBeVisible();
   expect(screen.queryByRole("textbox")).toBeNull();
   expect(requests).toEqual([]);
   await user.click(publishButton);
-  expect(await screen.findByText(/company billing queue/i, { selector: '[role="status"]' })).toBeVisible();
+  expect(await screen.findByText(queued, { selector: '[role="status"]' })).toBeVisible();
   expect(screen.getByText(number)).toBeVisible();
   expect(requests).toEqual([[{ appointment_number: number }, "DOC", "native-csrf"]]);
   expect(fetch.mock.calls.map(([url, init]) => [url, init?.method ?? "GET"])).toEqual([

@@ -1,9 +1,38 @@
 import { HttpResponse, http } from "msw";
 import { expect, it } from "vitest";
 import { server } from "../../test/msw/server";
-import { openLinkedBilling, openLinkedEncounter, searchLabChoices, searchPrescriptionChoices, searchProcedureChoices } from "./linked-encounter";
+import { NATIVE_BOOTSTRAP, nativeSession } from "../../test/network-spy";
+import { completeLinkedEncounter, openLinkedBilling, openLinkedEncounter, saveLinkedEncounter, searchLabChoices, searchPrescriptionChoices, searchProcedureChoices } from "./linked-encounter";
+import { clearNativeCsrfToken, fetchNativeSession } from "./session";
 
 const METHOD = "/api/method/clinic_ui.api.encounters.open_for_appointment";
+
+it("keeps procedure rejection metadata scoped to HTTP 417 encounter writes", async () => {
+  const code = "PROCEDURE_TEMPLATE_UNAVAILABLE";
+  const validation = { code: "VALIDATION", retryable: false };
+  server.use(
+    http.get(NATIVE_BOOTSTRAP, () => nativeSession("DOC", {})),
+    http.get(METHOD, () => HttpResponse.json({ code }, { status: 417 })),
+    http.post("/api/method/clinic_ui.api.encounters.save_linked", () => HttpResponse.json({ code }, { status: 417 })),
+    http.post("/api/method/clinic_ui.api.encounters.complete_linked", () => HttpResponse.json({ code }, { status: 417 })),
+  );
+  await fetchNativeSession();
+  try {
+    await expect(openLinkedEncounter("APPT-1", new AbortController().signal)).rejects.toEqual(validation);
+    await expect(saveLinkedEncounter("APPT-1", null, {})).rejects.toEqual({ ...validation, procedureRejection: code });
+    await expect(completeLinkedEncounter("APPT-1", "ENC-1", "version", "APPT-1"))
+      .rejects.toEqual({ ...validation, procedureRejection: code });
+
+    server.use(
+      http.post("/api/method/clinic_ui.api.encounters.save_linked", () => HttpResponse.json({ code }, { status: 500 })),
+      http.post("/api/method/clinic_ui.api.encounters.complete_linked", () => new HttpResponse("invalid JSON", { status: 417 })),
+    );
+    await expect(saveLinkedEncounter("APPT-1", null, {})).rejects.toEqual({ code: "UPSTREAM_UNAVAILABLE", retryable: true });
+    await expect(completeLinkedEncounter("APPT-1", "ENC-1", "version", "APPT-1")).rejects.toEqual(validation);
+  } finally {
+    clearNativeCsrfToken();
+  }
+});
 
 function response(patient: string) {
   return {

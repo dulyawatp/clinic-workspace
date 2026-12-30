@@ -141,6 +141,7 @@ class DoctorBillingHandoffSourceTests(unittest.TestCase):
             fields_readable.call_args_list,
         )
         gateway.frappe.get_doc.assert_called_once_with("Lab Test Template", "TPL-1")
+        gateway.validate_procedure_template.assert_not_called()
         templates["TPL-1"].check_permission.assert_called_once_with("read")
 
     def test_shared_catalogue_rejects_unsafe_template_label_and_item_collision(self):
@@ -1143,6 +1144,7 @@ assert "order_group = %s" in seen[0][0] and seen[0][1] == ("ENC-1",)
 
     def _medication_publication(
         self, *, state="recorded", extra_request=False, with_medications=True,
+        with_procedures=False,
     ):
         from clinic_ui.runtime import doctor_medication_billing as medications
 
@@ -1188,12 +1190,50 @@ assert "order_group = %s" in seen[0][0] and seen[0][1] == ("ENC-1",)
             (row.doctype, row.name): row
             for row in (appointment, practitioner, encounter, patient, item, request)
         }
+        service_requests = []
+        if with_procedures:
+            service_item = doc(doctype="Item", name="ITEM-SVC", item_code="ITEM-SVC",
+                               modified=encounter.modified)
+            for index, doctype, label in (
+                (1, "Lab Test Template", "CBC"),
+                (2, "Clinical Procedure Template", "ทำแผลที่แขน"),
+                (3, "Clinical Procedure Template", "Dressing change"),
+            ):
+                template = doc(
+                    doctype=doctype, name=label, template=label, lab_test_name=label,
+                    item=service_item.name, modified=f"2026-12-11 09:00:0{index}",
+                    is_billable=1, check_permission=Mock(),
+                )
+                request_id = f"SR-{index}"
+                is_lab = index == 1
+                parentfield = "lab_test_prescription" if is_lab else "procedure_prescription"
+                getattr(encounter, parentfield).append(doc(
+                    doctype="Lab Prescription" if is_lab else "Procedure Prescription",
+                    name=f"CHILD-{index}", service_request=request_id, lab_test_code=label,
+                    procedure=label, no_of_sessions=1, docstatus=1, parent=encounter.name,
+                    parenttype=encounter.doctype, parentfield=parentfield,
+                ))
+                documents[doctype, label] = template
+                documents["Service Request", request_id] = doc(
+                    doctype="Service Request", name=request_id, docstatus=1, patient="PAT-1",
+                    practitioner="HP-1", company="Clinic", order_group="ENC-1",
+                    source_doc="Patient Encounter", template_dt=doctype, template_dn=label,
+                    item_code=service_item.name, quantity=1.0, qty_invoiced=0,
+                    billing_status="Pending", status="active-Request Status",
+                    modified=f"2026-12-11T10:00:0{index}", check_permission=Mock(),
+                )
+                service_requests.append({"name": request_id})
+            gateway.validate_procedure_template.side_effect = lambda name: (
+                documents["Clinical Procedure Template", name], service_item,
+            )
+            frappe.service_requests = service_requests
         masks = {}
         frappe.get_doc.side_effect = lambda doctype, name: documents[doctype, name]
         frappe.has_permission.return_value = True
         frappe.get_list.side_effect = lambda doctype, **_kwargs: {
             "Patient Encounter": [{"name": "ENC-1"}],
             "Medication Request": [{"name": "MR-1"}],
+            "Service Request": service_requests,
         }[doctype]
         frappe.db.count.side_effect = lambda doctype, **_kwargs: {
             "Medication Request": 2 if extra_request else 1,
@@ -1225,6 +1265,135 @@ assert "order_group = %s" in seen[0][0] and seen[0][1] == ("ENC-1",)
                 return source.reproject_completed_encounter(gateway, "APT-1", None)
 
         return publish, frappe, patient, item, masks
+
+    def test_mixed_visit_keeps_request_labels(self):
+        publish, frappe, _, _, _ = self._medication_publication(
+            with_procedures=True, with_medications=False,
+        )
+        handoff = publish()
+        projection = cashier_projection(handoff, {
+            "user": "Clinic", "role_code": "CAS_SHARED", "site": handoff.site,
+            "company": "Clinic", "authorized": True,
+        })
+        self.assertEqual(
+            [(row["kind"], row["service_display"], row["quantity"]) for row in projection["rows"]],
+            [("consultation", "Consultation", 1), ("lab", "CBC", 1),
+             ("procedure", "ทำแผลที่แขน", 1), ("procedure", "Dressing change", 1)],
+        )
+        self.assertEqual([row.source_ref for row in handoff.rows], ["APT-1", "SR-1", "SR-2", "SR-3"])
+        parts = [
+            ("Healthcare Practitioner", "HP-1", "2026-12-11 09:00:00"),
+            ("Patient Appointment", "APT-1", "2026-12-11 09:00:00"),
+            ("Patient Encounter", "ENC-1", "2026-12-11 09:00:00"),
+            ("Lab Test Template", "CBC", "2026-12-11 09:00:01"),
+            ("Clinical Procedure Template", "ทำแผลที่แขน", "2026-12-11 09:00:02"),
+            ("Clinical Procedure Template", "Dressing change", "2026-12-11 09:00:03"),
+            ("Service Request", "SR-1", "2026-12-11 10:00:01"),
+            ("Service Request", "SR-2", "2026-12-11 10:00:02"),
+            ("Service Request", "SR-3", "2026-12-11 10:00:03"),
+        ]
+        revision = sha256("\0".join("\0".join(part) for part in sorted(parts)).encode()).hexdigest()
+        self.assertEqual(handoff.source_revision, revision)
+        self.assertEqual(
+            handoff.event_id,
+            "reprojection-" + sha256(f"APT-1\0ENC-1\0{revision}".encode()).hexdigest(),
+        )
+        frappe.get_doc("Service Request", "SR-2").modified = "2026-12-11 10:00:04"
+        self.assertNotEqual(publish().source_revision, revision)
+        frappe.get_doc("Service Request", "SR-2").modified = "2026-12-11 10:00:02"
+        frappe.get_doc("Clinical Procedure Template", "ทำแผลที่แขน").modified = "2026-12-11 10:00:04"
+        self.assertNotEqual(publish().source_revision, revision)
+
+    def test_procedure_publication_preserves_medication(self):
+        publish, _, _, _, _ = self._medication_publication(with_procedures=True)
+        self.assertEqual(
+            [(row.source_ref, row.kind) for row in publish().rows],
+            [("APT-1", "consultation"), ("SR-1", "lab"), ("MR-1", "medication"),
+             ("SR-2", "procedure"), ("SR-3", "procedure")],
+        )
+
+    def test_shared_lab_publication_requires_explicit_procedure_collection(self):
+        for case in ("missing", "null", "empty_list", "empty_tuple"):
+            with self.subTest(case=case):
+                publish, frappe, _, _, _ = self._medication_publication(
+                    with_procedures=True, with_medications=False,
+                )
+                encounter = frappe.get_doc("Patient Encounter", "ENC-1")
+                if case == "missing":
+                    del encounter.procedure_prescription
+                else:
+                    encounter.procedure_prescription = {
+                        "null": None, "empty_list": [], "empty_tuple": (),
+                    }[case]
+                frappe.service_requests[:] = [{"name": "SR-1"}]
+                if case in ("missing", "null"):
+                    with self.assertRaisesRegex(LinkedEncounterError, "^billing handoff source unavailable$"):
+                        publish()
+                else:
+                    self.assertEqual(
+                        [(row.kind, row.source_ref) for row in publish().rows],
+                        [("consultation", "APT-1"), ("lab", "SR-1")],
+                    )
+                self.assertNotIn(
+                    "Service Request", [call.args[0] for call in frappe.get_list.call_args_list]
+                )
+
+    def test_nonshared_submitted_encounter_still_accepts_absent_procedure_collection(self):
+        for missing in (True, False):
+            with self.subTest(missing=missing):
+                gateway, encounter = self._submitted_encounter_gateway()
+                if missing:
+                    del encounter.procedure_prescription
+                else:
+                    encounter.procedure_prescription = None
+                with patch.object(source, "_projected_fields_readable", return_value=True):
+                    self.assertIs(source._submitted_encounter(
+                        gateway, "APT-1", "PAT-1", "HP-1", "Clinic"
+                    ), encounter)
+
+    def test_draft_is_not_billable(self):
+        publish, frappe, _, _, _ = self._medication_publication(
+            with_procedures=True, with_medications=False,
+        )
+        frappe.get_doc("Patient Encounter", "ENC-1").docstatus = 0
+        with self.assertRaisesRegex(LinkedEncounterError, "^billing handoff source unavailable$"):
+            publish()
+
+    def test_unlinked_or_cancelled_request_blocks_publication(self):
+        for case in ("missing", "duplicate", "orphan", "cancelled", "revoked", "billed",
+                     "template", "item", "sessions", "quantity", "masked", "unrepresentable"):
+            with self.subTest(case=case):
+                publish, frappe, _, _, masks = self._medication_publication(
+                    with_procedures=True, with_medications=False,
+                )
+                child = frappe.get_doc("Patient Encounter", "ENC-1").procedure_prescription[0]
+                request = frappe.get_doc("Service Request", "SR-2")
+                if case == "missing":
+                    child.service_request = None
+                elif case == "duplicate":
+                    child.service_request = "SR-1"
+                elif case == "orphan":
+                    frappe.service_requests.append({"name": "SR-orphan"})
+                elif case == "cancelled":
+                    request.docstatus = 2
+                elif case == "revoked":
+                    request.status = "revoked-Request Status"
+                elif case == "billed":
+                    request.billing_status, request.qty_invoiced = "Invoiced", 1
+                elif case == "template":
+                    request.template_dt = "Lab Test Template"
+                elif case == "item":
+                    request.item_code = "ITEM-OTHER"
+                elif case == "sessions":
+                    child.no_of_sessions = 2
+                elif case == "quantity":
+                    request.quantity = 2
+                elif case == "unrepresentable":
+                    request.template_dn = child.procedure = "Dressing_change"
+                else:
+                    masks["Procedure Prescription"] = ("procedure",)
+                with self.assertRaisesRegex(LinkedEncounterError, "^billing handoff source unavailable$"):
+                    publish()
 
     def test_public_shared_reprojection_preserves_legacy_snapshot_without_medications(self):
         publish, frappe, _patient, _item, _masks = self._medication_publication(

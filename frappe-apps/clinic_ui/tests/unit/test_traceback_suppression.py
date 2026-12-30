@@ -13,6 +13,7 @@ Frappe refuses before a non-guest whitelisted method is called
 database or HTTP layer is claimed.
 """
 
+import importlib
 import sys
 import types
 import unittest
@@ -293,6 +294,92 @@ class ErrorEnvelopeSanitizerTests(unittest.TestCase):
         self.response = FakeResponse("{}", status=422)
         traceback_module.sanitize_api_error_response(response=self.response)
         self.assertEqual(self.body(), {"code": "VALIDATION"})
+
+    def test_procedure_codes_require_417_on_exact_linked_write_paths(self):
+        for prefix in ("/api/method", "/api/v1/method", "/api/v2/method"):
+            for action in ("save_linked", "complete_linked"):
+                with self.subTest(prefix=prefix, action=action):
+                    self.local.request.path = f"{prefix}/clinic_ui.api.encounters.{action}"
+                    self.local.flags.clinic_ui_procedure_error_code = "PROCEDURE_ORDER_UNVERIFIED"
+                    self.response = FakeResponse('{"code":"FORGED","detail":"private"}', status=417)
+                    traceback_module.sanitize_api_error_response(response=self.response)
+                    self.assertEqual(self.response.status_code, 417)
+                    self.assertEqual(self.body(), {"code": "PROCEDURE_ORDER_UNVERIFIED"})
+                    self.assertIsNone(self.local.flags.clinic_ui_procedure_error_code)
+
+    def test_procedure_codes_ignore_wrong_routes_unknown_flags_and_forged_input(self):
+        save = "/api/method/clinic_ui.api.encounters.save_linked"
+        known = "PROCEDURE_TEMPLATE_UNAVAILABLE"
+        sys.modules["frappe"].form_dict = types.SimpleNamespace(
+            cmd="clinic_ui.api.encounters.save_linked",
+            clinic_ui_procedure_error_code=known,
+            reason=known,
+        )
+        for path, status, flag in (
+            (CLINIC_PATH, 417, known),
+            (save + "_extra", 417, known),
+            (save, 417, "FORGED"),
+            (save, 417, None),
+            (save, 422, known),
+        ):
+            with self.subTest(path=path, status=status, flag=flag):
+                self.local.request.path = path
+                self.local.flags.clinic_ui_procedure_error_code = flag
+                self.response = FakeResponse(self.json.dumps({"code": known}), status=status)
+                traceback_module.sanitize_api_error_response(response=self.response)
+                self.assertEqual(self.response.status_code, status)
+                self.assertEqual(self.body(), {"code": "VALIDATION"})
+
+    def test_linked_write_api_sets_only_exact_procedure_reasons_and_still_raises(self):
+        from clinic_ui.endpoints import linked_encounter
+
+        class ValidationError(Exception):
+            http_status_code = 417
+
+        def throw(message, error):
+            raise error(message)
+
+        frappe = sys.modules["frappe"]
+        frappe.whitelist = lambda **kwargs: lambda fn: fn
+        frappe.ValidationError = ValidationError
+        frappe.throw = throw
+        with mock.patch.dict(sys.modules):
+            sys.modules.pop("clinic_ui.api.encounters", None)
+            api = importlib.import_module("clinic_ui.api.encounters")
+            for action, reasons in (
+                ("save_linked", (
+                    ("procedure template unavailable", "PROCEDURE_TEMPLATE_UNAVAILABLE"),
+                    ("procedure template unavailable: secret", "VALIDATION"),
+                )),
+                ("complete_linked", (
+                    ("procedure prescriptions require one session", "PROCEDURE_SESSION_COUNT"),
+                    ("procedure order unavailable", "PROCEDURE_ORDER_UNVERIFIED"),
+                    ("stale encounter", "VALIDATION"),
+                )),
+                ("procedure_choices", (
+                    ("procedure template unavailable", "VALIDATION"),
+                )),
+            ):
+                self.local.request.path = f"/api/method/clinic_ui.api.encounters.{action}"
+                for reason, code in reasons:
+                    self.local.flags.clinic_ui_procedure_error_code = None
+                    with self.subTest(action=action, reason=reason), mock.patch.object(
+                        linked_encounter, action,
+                        side_effect=linked_encounter.LinkedEncounterError(reason),
+                    ), self.assertRaises(ValidationError) as raised:
+                        getattr(api, action)(appointment_ref="APT-1")
+                    self.assertEqual(str(raised.exception), reason)
+                    self.assertEqual(
+                        self.local.flags.clinic_ui_procedure_error_code,
+                        None if code == "VALIDATION" else code,
+                    )
+                    self.response = FakeResponse(
+                        self.json.dumps({"_server_messages": [reason]}),
+                        status=raised.exception.http_status_code,
+                    )
+                    traceback_module.sanitize_api_error_response(response=self.response)
+                    self.assertEqual(self.response.status_code, 417)
+                    self.assertEqual(self.body(), {"code": code})
 
     def test_malformed_non_json_and_empty_bodies_are_replaced(self):
         for body in ("not json", "<html>traceback secret</html>", "", "[]", "null"):

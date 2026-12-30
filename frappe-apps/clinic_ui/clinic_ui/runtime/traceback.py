@@ -24,8 +24,8 @@ hooks cover its own API surface:
   This does not parse or trust Frappe's body, so dev-server tracebacks, v1
   ``_server_messages``/``_error_message``, v2 ``errors[].message``/``title``/
   ``exception``, unknown keys, malformed JSON, HTML and empty bodies cannot
-  survive. The HTTP status is preserved and the classification is derived only
-  from it.
+  survive. The HTTP status is preserved. Classification defaults to the status,
+  with narrow exceptions for allowlisted request-local server codes.
 
 Scope and limits
 ----------------
@@ -158,6 +158,18 @@ WRITE_ERROR_CODES = frozenset(
     }
 )
 
+PROCEDURE_ERROR_FLAG = "clinic_ui_procedure_error_code"
+PROCEDURE_ERRORS = {
+    "procedure prescriptions require one session": "PROCEDURE_SESSION_COUNT",
+    "procedure template unavailable": "PROCEDURE_TEMPLATE_UNAVAILABLE",
+    "procedure order unavailable": "PROCEDURE_ORDER_UNVERIFIED",
+}
+_PROCEDURE_ERROR_PATHS = frozenset(
+    f"/api/{version}method/clinic_ui.api.encounters.{action}"
+    for version in ("", "v1/", "v2/")
+    for action in ("save_linked", "complete_linked")
+)
+
 STATUS_CODES = {
     400: "VALIDATION",
     401: "AUTH_EXPIRED",
@@ -224,12 +236,19 @@ def sanitize_api_error_response(response=None, request=None):
 
         code = None
         if status == 409:
-            flags = getattr(local, "flags", None)
             candidate = getattr(flags, "clinic_ui_write_error_code", None)
             if isinstance(candidate, str) and candidate in WRITE_ERROR_CODES:
                 code = candidate
             try:
                 flags.clinic_ui_write_error_code = None
+            except Exception:
+                pass
+        elif status == 417 and path in _PROCEDURE_ERROR_PATHS:
+            candidate = getattr(flags, PROCEDURE_ERROR_FLAG, None)
+            if isinstance(candidate, str) and candidate in PROCEDURE_ERRORS.values():
+                code = candidate
+            try:
+                setattr(flags, PROCEDURE_ERROR_FLAG, None)
             except Exception:
                 pass
         if code is None:

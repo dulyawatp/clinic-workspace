@@ -109,6 +109,7 @@ export function LinkedProcedures({ procedures, drafts, editable, locked, appoint
     {procedures.complete && !procedures.items.length && !drafts.length && <p className="pc-note">{t("linkedProcedure.empty")}</p>}
     {procedures.items.length > 0 && <section aria-labelledby={savedHeading} className="visit-preview-stack linked-treatment-saved">
     <h4 id={savedHeading} className="linked-treatment-label">{t("linkedTreatment.savedProcedures")}</h4>
+    {procedures.items.some((row) => row.issued) && <p className="pc-note">{t("linkedProcedure.orderHint")}</p>}
     {procedures.items.map((row) => <article className="visit-preview-stack visit-prescription-row" key={row.id}>
       <div className="visit-preview-head">
         <h5 className="linked-treatment-name"><bdi>{row.procedure}</bdi></h5>
