@@ -57,5 +57,37 @@ The branch rendered in offline Chrome with synthetic bootstrap data
 for REC and CAS in both English and Thai, each at 390×844 and 1440×960.
 All eight checks verified the copy, expected link, visible focus,
 44-pixel target and lack of horizontal overflow. They did not click the
-links or exercise live permissions. The replacement still requires
-deployment and click-through acceptance on the private UAT.
+links or exercise live permissions.
+
+## Same-site deployment and live acceptance
+
+The private UAT now runs `69f10d7f1f4e1064d310e51d9dec24cc8b6f4dd1`:
+the deployed A4 tree plus six frontend, catalog and test paths from
+`bd6a09f` and `34f7a84`. Typecheck, 4,924 tests and native build passed
+on that candidate. All 1,873 source blobs and ten generated files were
+checked; all 287 non-UI package files matched A4. No migration, role
+change or site change. The new release stayed in service.
+
+The old web process exited 137 after 60.17 seconds, without OOM or
+restart. Only logs were writable. Queues and deferred cache were empty.
+Before backend detach, 14 fresh backup artifacts passed integrity checks
+(894 tables, six sequences, 70 site archive members). No restore was
+performed. Backup manifest SHA-256:
+`5d6828c6110c9fda3c26302738aa03a9c1eb535c039e690159c1cc223aae1899`.
+Relay stop intent to start completion took 157.71 seconds.
+
+Both roles opened Checkout via navigation and direct URL, then clicked
+their own link in English at 1440×960 and Thai at 390×844. All four
+sessions passed with one login each and no business POSTs.
+
+- Reception reached booking with no patient selected and four master
+  searches returned. No patient search or booking was submitted.
+- Cashier reached the private billing queue's load button. No queue
+  detail, invoice or payment action was requested.
+
+Afterward all ten services ran, all 18 monitored entries matched, and
+the clinic, appointments and checkout routes returned HTTP 200 through
+all three checks with seven asset hashes verified per path to the server.
+Annotation remained enabled, with two annotation versions and one private
+lab file. A8 bilingual labels were present in the deployed bundle; the
+Doctor and Pharmacy screens were not exercised in these sessions.
