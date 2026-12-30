@@ -1,5 +1,10 @@
 # External lab tracking: permission and provider decision
 
+**Decision update:** The clinic approved both optional no-Desk roles and
+the site-specific provider Select. All lab orders at this clinic are
+external. No internal/external choice is needed here. This does not
+authorize automatic dispatch, staff assignment or changes to past orders.
+
 **Offline qualification only.** The proposed `Clinic External Lab Request`
 does not exist on the inspected UAT. No document was imported, no new
 roles were created or assigned, and no Workflow was saved. This assessment
@@ -39,7 +44,7 @@ Read-only inspection on Frappe 16.54.0, ERPNext 16.52.1 and Marley Health
   Neither fixtures nor a post-migration check alone establish that role
   metadata was safe during synchronization.
 
-## Proposed mapping, not a grant
+## Approved mapping, not a grant
 
 Use two optional roles only on the new DocType. Neither role nor any
 assignment to it existed on UAT. Do not extend Physician, Healthcare
@@ -108,7 +113,28 @@ Admin self-service or a provider directory.
 
 ## Gate
 
-Approve the role definitions, pre-sync provisioning approach and provider
-representation before packaging. No automatic grants, patient data
-migration or direct UAT schema edits. The next gate is actual permission
-and workflow evidence, not a successful JSON parse.
+Keep the candidate outside the synchronized app until pre-sync setup is
+covered for both installation and upgrade. `deploy/local-sit/compose.yaml:82`
+uses direct app installation. In the inspected framework, Role is not
+in the default app import list (`model/sync.py:175–187`); fixtures arrive
+after schema sync. A manual prerequisite would not cover every entry point.
+
+The recommended plan amendment is to use `before_install` and
+`before_migrate` for role setup only. Before first adoption on a new
+or existing site, inspect both roles and their assignments. If either
+definition conflicts or either role already has assignments, abort setup
+before any role mutation. Otherwise create only missing definitions with
+Desk off. Do not assign or revoke staff roles. Later upgrades must
+distinguish approved assignments from first-adoption conflicts. Verify
+effective permissions after synchronization. No such hook is active yet.
+
+Two limits remain even with the correct roles:
+
+- `Document.insert` checks create permission before link validation
+  (`document.py:714–717`); `_save` also checks write before validating
+  links. `BaseDocument.get_invalid_links` fetches linked values during
+  validation (`document.py:3039–3076`). A fetched practitioner is
+  not proof that the user was authorized for that order.
+- `BaseDocument._validate_selects` skips Select fields without options.
+  An unconfigured provider list is not a server-enforced allowlist.
+  Qualify the site's real options and denied values before staff access.
