@@ -85,3 +85,39 @@ workspace, fresh account and roles, session epoch, CSRF, site write
 consent and native record and field permissions still apply. Practitioner
 and lab writes keep their existing policy. The first attempt is closed;
 use a distinct synthetic template for the next acceptance run.
+
+## Corrected release and staff readback
+
+`f384fbf` was applied selectively to `012f8d9`. The resulting tree
+`d6085013ce08d70a70bcb5fc64140adfec5f15d9` differs in only two endpoint
+files and one test file. All 1,878 tracked blobs matched, and the ten UI
+assets were byte-identical. Independent review passed. The enrolled
+ADM + System Manager case reproduced the denial before the change.
+Afterward, 67 focused and 87 related tests passed. On the selected tree,
+Clinic passed 11,355 tests (41 skipped) and Photos 2,352 (14 skipped).
+
+The 37 offline cutover checks passed. A fresh 14-artifact backup was
+verified before switching versions (894 tables, six sequences, 70 site
+members; manifest SHA-256
+`9cf0f62afa069f3d3a0431d1878875c320955ca327815f15caaf46e14bb9a263`).
+The old web container exited 137 without OOM or restarts; only logs were
+writable. All ten services returned after 102 seconds. Private TLS, mounted
+modules, three shell routes, asset hashes and the 22-table baseline passed.
+
+**Admin creation passed on UAT.** The same staff account reviewed the
+new case at EN 1440 and TH 390. One Clinic UI create request returned
+HTTP 200. Independent readback found exactly one template named
+`UAT A10B ทำแผล + dressing / 10%`, with the expected owner, description,
+Item, Item code, group and native rate. It was enabled, billable, linked
+to the existing Item and not stock-consuming. The Doctor account passed
+native validation. Only Clinical Procedure Template changed in the 22
+monitored datasets; the Item comparison excludes modification metadata.
+
+**Reception booking committed; receipt check inconclusive.** The
+synthetic patient had no prior appointment. The selected 22:30–23:30
+availability window had no prior booking. The browser verifier stopped at
+submission, but the web log recorded one HTTP 200 creation and independent
+Reception readback found exactly one matching `Open` appointment at
+22:30 with 30-minute duration. Owner, patient, practitioner, company,
+department, date and type matched. No replay. The booking confirmation UI
+is not certified by this readback.
