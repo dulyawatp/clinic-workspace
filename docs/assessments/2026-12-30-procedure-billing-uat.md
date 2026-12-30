@@ -121,3 +121,88 @@ Reception readback found exactly one matching `Open` appointment at
 22:30 with 30-minute duration. Owner, patient, practitioner, company,
 department, date and type matched. No replay. The booking confirmation UI
 is not certified by this readback.
+
+## Reception, Doctor and Cashier — corrected release
+
+The staff sessions below used Clinic UI through the private TLS endpoint
+on the same site. Business writes came from the browser, not Desk or
+direct API scripts. Each action below had one HTTP 200 write request.
+Separate read-only checks reconciled the persisted records.
+
+| Action | Native result |
+| --- | --- |
+| Reception Check-in | Fresh UI detail showed `Checked In`. Reception and Doctor read the same appointment and patient links. One check-in witness and an assigned queue position; no Encounter yet. |
+| Doctor Save draft | One draft Encounter and one Procedure Prescription for the selected template, one session. Appointment became `Closed`; no Service Request or invoice. |
+| Doctor Submit | Same Encounter submitted, with one readable submitted Service Request. Patient, company, practitioner, order group, exact template and Item matched. Quantity 1, `Pending`, invoiced quantity 0. |
+| Doctor Publish | One explicit publication acknowledged in the company queue. The published reference matched the appointment. Still no invoice, including drafts. |
+| Cashier Issue | One submitted, unpaid Sales Invoice for THB 750, owned by the acting Cashier for the expected Customer. Two unit lines: THB 500 against the appointment and THB 250 against the original procedure Service Request. No duplicate invoice. |
+
+A separate read-only check resolved the Customer's selling price list
+and found one applicable price per Item, with the consultation rate
+matching the practitioner charge. The browser operator matched the
+procedure name in the Cashier queue and detail responses, and verified
+the estimate and preview against expected prices in both sessions.
+The `10%` in the template name did not apply a discount. After the
+review-only session the same five datasets differed from the original
+baseline as after publication, with the same row-count deltas. This does
+not establish identical contents for those five datasets. Item Price
+still matched the original baseline, and no invoice existed yet.
+
+After issue, the Service Request was `Invoiced`, invoiced quantity 1.
+Two GL entries balanced at THB 750 debit and THB 750 credit. One Payment
+Ledger Entry recorded THB 750 outstanding. A separate voucher check
+matched the company, Customer and receivable account across the invoice,
+GL and payment ledger. It found zero linked Payment Entry Reference or
+Stock Ledger Entry rows. No payment was taken. `update_stock=0`; no
+linked Stock Ledger Entry, Stock Entry, Bin, Delivery Note or performed
+Clinical Procedure change. No role or User Permission changes.
+
+### Read-only access checks
+
+In fresh Doctor sessions, direct links to Clinic Admin clinical settings
+and the Cashier billing queue showed localized permission-denied pages
+at EN 1440 and TH 390 (four checks). Only home links were available in
+the main area. No business requests were made, and a fresh post-issue
+comparison of all 22 datasets was unchanged. These are UI route checks,
+not attempts to bypass the UI or invoke a denied write RPC.
+
+The Cashier reopened the same submitted invoice through the invoice
+list at EN 1440 and TH 390. Both showed two lines, THB 750 total and
+THB 750 outstanding. The 22 post-issue datasets matched after both
+reads, and the web log still showed just one issue POST.
+
+**Display limitation:** Reopened invoice lines display the sales Item,
+not the procedure template name seen during billing. The separate
+stored appointment charge breakdown was unavailable at both widths.
+The Cashier lacked native read permission for this appointment, Encounter,
+Service Request and template. The `posted` endpoint requires readable
+appointment evidence before returning that breakdown. No additional
+clinical access was granted. This result verifies reopening the invoice,
+not reconstruction of clinical details from it.
+
+### Later baseline check
+
+The first post-issue read did not show an Item or Patient delta. By the
+time the separate reopening baseline was captured, the synthetic Item
+and Patient each had `idx` 1 rather than 0. The subsequent denied-route
+and reopening checks matched that later baseline. Comparing all eight
+Item and twenty Patient rows with the pre-cutover backup showed only
+those two index changes and one Item's `modified` and `modified_by`
+metadata. Substituting the two original index values **in memory only**
+reproduced both original comparison hashes under the observer's stated
+metadata exclusions. No stored data was changed by the comparison.
+The cause and precise timing of the index changes are not established.
+
+### Scope and follow-up
+
+This is one synthetic, non-stock procedure plus consultation. It does
+not certify repeated same-Item requests, concurrent issue, negative
+permissions on live writes, mixed medication visits or payment. It does
+not establish that the procedure was performed or that the site is
+production-ready.
+
+The isolated Chrome session reported `HttpOnly` but not `Secure` for the
+session cookie. The operator verified the exact session over the pinned
+HTTPS origin with private CA validation and no HTTP fallback. The cookie
+and configuration were not changed. Verify cookie attributes independently
+at the reverse proxy and in a direct browser before production approval.
