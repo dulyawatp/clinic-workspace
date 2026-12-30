@@ -58,7 +58,7 @@ sessions matched the same 22 post-issue datasets. No new appointment,
 order, invoice or payment was submitted. The mobile check was a Chrome
 viewport, not a physical device.
 
-## Navigation limitation
+## Navigation limitation in the original release
 
 Someone starting from Patient History cannot use browser Back to open
 an arbitrary visit. The existing linked workspace route needs both an
@@ -67,3 +67,43 @@ The current timeline summary does not carry that appointment reference.
 The two identifiers are not interchangeable. Adding a link must not
 expose appointment details to users who only have access to a history
 summary. This assessment does not add a new permission or endpoint.
+
+## Follow-up: direct Doctor navigation on private UAT
+
+The approved change (`81eb0c3`, `2cedc7a`) supersedes the navigation
+limitation above for eligible Doctor visits. The same site now serves
+`b1e9d87a229929271ab333cecb7d96ecf7746ec9`, a seven-file delta from the
+original release, not the entire development branch. The server derives
+the optional reference from the readable Encounter appointment Link.
+The destination still checks current access and the check-in witness.
+The link does not grant access, launch a draft or copy orders to History.
+
+Before starting the replacement backend, the operator verified a fresh
+14-artifact backup (894 tables, six sequences, 70 site archive members).
+Manifest SHA-256:
+`d3f7e2913c2d919c546eb7fa6ba3a99af931a91f9c6fed8ceb2b9ae36223a418`.
+This was not a restore drill. After cutover all ten services were running;
+private TLS, mounted package and database baseline checks passed.
+
+In English at 1,440 px and Thai at 390 px, the assigned Doctor opened
+History by fresh navigation using the patient reference from the original
+visit. The matching card had the exact appointment/encounter URL. Keyboard
+focus and Enter opened that submitted visit directly, without browser Back.
+Both sessions showed the original issued procedure again. The History card
+and timeline had no horizontal overflow. Neither session sent a business
+POST. This is Chrome viewport coverage, not a physical phone test.
+
+All 24 monitored datasets matched the pre-cutover snapshot after the
+browser checks. Native readback confirmed one linked submitted Service
+Request invoiced 1/1 and one unpaid THB 750 invoice with stock update off.
+Reception could not read this Encounter under native permissions; the
+same-row Reception browser check was therefore not run. Non-Doctor link
+suppression, workspace switching and stale destinations have automated
+coverage, not live acceptance in this case.
+
+Candidate checks: native build and typecheck passed; 5,012 app tests,
+11,357 Clinic tests (41 skipped), 2,352 Photos tests (14 skipped) and
+37 offline cutover checks passed. Branch-wide validation still has three
+pre-existing Proxy capability failures and nested Biome configurations.
+An isolated comparison found the same 1,530 diagnostics by file and rule
+as before the change.
