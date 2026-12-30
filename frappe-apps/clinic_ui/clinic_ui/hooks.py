@@ -6,11 +6,14 @@ app_email = ""
 app_license = "MIT"
 app_version = "0.0.1"
 
+before_install = "clinic_ui.setup_external_lab_roles.ensure_external_lab_roles"
+before_migrate = before_install
+
 after_install = "clinic_ui.setup_lab_report_folder.ensure_lab_report_folder"
 after_migrate = after_install
 
-# Intentionally minimal. This app declares only its private server-owned
-# billing-handoff DocType, no doc_event, no permission_query_conditions, and no
+# Setup hooks provision roles before schema sync and the report folder after.
+# No doc_event, no permission_query_conditions, and no
 # override_whitelisted_methods. It adds read
 # methods, including the Owner staff list, and default-off POST writes under
 # `clinic_ui.api`, one website route family and one narrow `before_request`

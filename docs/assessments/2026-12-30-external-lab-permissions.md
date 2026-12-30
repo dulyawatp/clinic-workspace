@@ -4,6 +4,8 @@
 the site-specific provider Select. All lab orders at this clinic are
 external. No internal/external choice is needed here. This does not
 authorize automatic dispatch, staff assignment or changes to past orders.
+The clinic subsequently approved `before_install` and `before_migrate`
+for role setup only.
 
 **Offline qualification only.** The proposed `Clinic External Lab Request`
 does not exist on the inspected UAT. No document was imported, no new
@@ -62,11 +64,11 @@ interpretation. A Reviewed or Cancelled tracking state must not submit
 or cancel the underlying Service Request. State permissions, corrections,
 private files and transition audit still need qualification.
 
-Proposed provisioning: create the two native roles with Desk access off
+Approved provisioning: create the two native roles with Desk access off
 before the first schema sync on both install and upgrade, verify metadata
 and assignments, then recheck after sync. Do not silently modify an
 existing role. Keep provisioning separate from any later staff assignment.
-No new site hook is included in this assessment.
+The setup hooks are separate from the clinical document controller.
 
 ## Record boundary
 
@@ -102,7 +104,7 @@ read nor select access to Supplier or Supplier Group. No dedicated
 external lab provider master was identified. A Healthcare Service Unit
 is not evidence of an outside provider. Do not broaden purchasing access.
 
-Propose a **site-configured Select** for the sending destination on the
+Use a **site-configured Select** for the sending destination on the
 new document, with a separate optional provider reference. Use the
 clinic's approved names, not hardcoded examples or free-text aliases.
 An authorized setup operator would configure the choices per site.
@@ -113,20 +115,29 @@ Admin self-service or a provider directory.
 
 ## Gate
 
-Keep the candidate outside the synchronized app until pre-sync setup is
-covered for both installation and upgrade. `deploy/local-sit/compose.yaml:82`
+The schema and pre-sync setup must ship together for both installation
+and upgrade. `deploy/local-sit/compose.yaml:82`
 uses direct app installation. In the inspected framework, Role is not
 in the default app import list (`model/sync.py:175–187`); fixtures arrive
 after schema sync. A manual prerequisite would not cover every entry point.
 
-The recommended plan amendment is to use `before_install` and
+The approved plan amendment uses `before_install` and
 `before_migrate` for role setup only. Before first adoption on a new
 or existing site, inspect both roles and their assignments. If either
 definition conflicts or either role already has assignments, abort setup
 before any role mutation. Otherwise create only missing definitions with
-Desk off. Do not assign or revoke staff roles. Later upgrades must
-distinguish approved assignments from first-adoption conflicts. Verify
-effective permissions after synchronization. No such hook is active yet.
+Desk off. Do not assign or revoke staff roles. Only an exact non-custom
+DocType in the Clinic UI module qualifies for upgrade handling. Preserve
+existing compatible roles and their assignments on upgrade; do not recreate
+a missing role with dangling assignments. Verify
+effective permissions after synchronization. No such hook is active on UAT.
+
+The installed framework parsed a copy of the four-field schema in memory.
+`validate_permissions` accepted both rows and `get_valid_dict` matched
+all 17 explicit permission flags on each. Transaction writes: zero.
+This did not insert the DocType or run a migration. Before staff use,
+verify stored Roles, DocPerm and effective permissions after a real sync,
+including repeat migration and any Custom DocPerm overrides.
 
 Two limits remain even with the correct roles:
 

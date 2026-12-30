@@ -36,6 +36,14 @@
 
 ### Task 2: Package the qualified DocType only after the permission decision
 
+**Approved amendment:** Include `clinic_ui/setup_external_lab_roles.py`,
+`clinic_ui/hooks.py` and `tests/unit/test_external_lab_role_setup.py` in
+the same package change. `before_install` and `before_migrate` provision
+only the two optional no-Desk roles before Frappe imports DocPerm. Test
+first adoption, conflicts before mutation, subsequent upgrades and no
+staff assignment. No document lifecycle hooks or new clinical rules.
+The clinic uses external labs only; do not create a global routing rule.
+
 **Files:** `frappe-apps/clinic_ui/clinic_ui/clinic_ui/doctype/clinic_external_lab_request/{__init__.py,clinic_external_lab_request.json,clinic_external_lab_request.py}` and the Task 1 test.
 
 - [ ] Point the contract tests at the actual package. Confirm missing metadata fails. Add only the qualified JSON, module initializer and empty `Document` subclass. No lifecycle hooks. Re-run the Task 1 command and check that the change introduces no unrelated synchronized files.

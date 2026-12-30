@@ -550,6 +550,7 @@ class WhitelistSurfaceTests(unittest.TestCase):
 
     def test_mutation_helpers_are_confined_to_runtime_adapter(self):
         adapter = PACKAGE_ROOT / "runtime" / "frappe_gateway.py"
+        lab_role_setup = PACKAGE_ROOT / "setup_external_lab_roles.py"
         receipt_adapter = PACKAGE_ROOT / "runtime" / "purchase_receipts.py"
         dispensing_adapter = PACKAGE_ROOT / "runtime" / "dispensing_authorization.py"
         recovery_adapter = PACKAGE_ROOT / "runtime" / "dispensing_pick_recovery.py"
@@ -584,6 +585,8 @@ class WhitelistSurfaceTests(unittest.TestCase):
                     ):
                         self.fail(f"{path}: forbidden mutation call frappe.db.{func.attr}")
                     if func.attr in ("insert", "save", "submit", "cancel", "delete"):
+                        if path == lab_role_setup and ast.unparse(node) == "role.insert()":
+                            continue
                         if (path == reception_actions_adapter and ast.unparse(node) == "doc.save()"):
                             continue
                         if (path == recovery_adapter and ast.unparse(func) in ("pick.cancel", "pick.delete")
@@ -644,6 +647,8 @@ class WhitelistSurfaceTests(unittest.TestCase):
                             and isinstance(node.args[0], ast.Constant) and node.args[0].value == "Supplier"):
                         continue
                     if path == print_layout_adapter and ast.unparse(node) == "frappe.new_doc('Print Format')":
+                        continue
+                    if path == lab_role_setup and ast.unparse(node) == "frappe.new_doc('Role')":
                         continue
                     self.fail(f"{path}: forbidden frappe.new_doc")
 
