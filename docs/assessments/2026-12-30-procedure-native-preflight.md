@@ -41,3 +41,60 @@ Native stock consumption, actual lot selection, order-to-issue linkage,
 ledger effects and recovery therefore remain unverified. Do not enable
 the legacy gates or issue materials manually as a substitute for a
 permission-checked workflow.
+
+## Permission overlap on the A8–A9 release
+
+On `69f10d7f1f4e1064d310e51d9dec24cc8b6f4dd1`, a read-only check
+across enabled System Users (excluding Administrator and Guest) found
+five with general Clinical Procedure Template create. Four lacked read
+on Item, Item Group and Item Price. One had all three reads and could
+list five enabled non-stock sales Items and read their Item Groups.
+Four Items had a visible positive THB selling price, without checking
+applicability to a particular patient, date or price list. The same
+account had general Item write but not Item Price write.
+This does not establish that
+any Item is appropriate for a procedure or that the user can create a
+template through Clinic UI. The active clinical master forms support
+practitioner edits and lab creation, not procedure template creation.
+
+The installed Marley `clinical_procedure_template.py:15–51` reads the
+latest Item Price by `valid_from` for a linked Item, without selecting a
+specific selling price list. Validation of a billable template sets the
+linked Item's disabled flag. Non-linked creation can insert an Item and
+Item Price using `ignore_permissions=True` (lines 77–117). Subsequent
+template edits can also change Item details and pricing (lines 132–155).
+Linking an existing Item therefore does not make this a read-only
+catalog operation. No template, Item, price or permission was changed.
+
+## Ordering does not establish a billable visit
+
+Both linked draft and issue settings were enabled. Under the selected
+physician, Patient Encounter read/write/submit, general template read
+and the gateway's parent-aware procedure schema checks for read and
+write passed. No template existed, so no actual template selection or
+procedure order was tested.
+
+The picker and save path (`runtime/frappe_gateway.py:2730–2765,2865–2879`)
+check access and disabled state, not stock consumption or price. Save
+appends a one-session prescription. Native Encounter submission is
+separate from performing a procedure or issuing material.
+
+Even a non-consuming procedure prescription currently excludes the
+visit from Doctor billing handoff (`runtime/doctor_billing_handoff_source.py:233`)
+and Cashier estimate (`runtime/cashier_estimate_sources.py:48–56`).
+Separately, the appointment billing review returns unavailable regardless
+of prescription because the native price lookup can write Item Price
+(`endpoints/cashier_appointment_billing.py:102–119`).
+Reading a procedure line on an existing invoice does not create that
+invoice. Provisioning a template alone could leave staff unable to bill
+the visit through Clinic UI. No restriction was removed.
+
+The installed Marley `healthcare/healthcare/utils.py:34–51,349–369,814–844`
+collects Clinical Procedures and Service Requests separately. The former
+query requires an empty service request and skips appointment-linked
+procedures. The latter reads submitted, not fully invoiced requests and
+uses the template Item, billable flag and remaining quantity. The selected
+Cashier had general Sales Invoice read but not general Service Request,
+Clinical Procedure or Clinical Procedure Template read. This does not
+rule out document-specific shares. No procedure-specific share or native
+invoice result was tested.
