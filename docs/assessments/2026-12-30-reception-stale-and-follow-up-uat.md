@@ -76,3 +76,35 @@ existing lookup but could not read the full Healthcare Practitioner
 document. No extra permission was granted. A separate native comparison
 matched all 35 datasets to the initial snapshot after discovery. No slot was booked by
 this read-only check.
+
+## Live Checkout booking
+
+After the stale edit, a fresh online database and site snapshot passed
+the same four checksum checks. Native `Patient Appointment.duration` was
+configured to fetch `appointment_type.default_duration`, not only when
+empty. The operator repeated the Checkout selection in English, selected
+the 17:00 window and confirmed once. An exclusive intent was recorded
+before the click. Both the unmodified UI request and returned document
+specified **30 minutes**. The success message contained a visible link
+whose text and URL matched the returned appointment ID. No retry or
+check-in followed.
+
+Independent readback found exactly one new **Scheduled** appointment for
+6 January 2027, 17:00–17:30, with the expected patient, practitioner,
+department, company, type, service unit and Reception owner. Video and
+invoicing were off. The original appointment stayed Closed. All
+pre-existing rows in the 35 monitored datasets retained their hashes.
+The only additions in that set were one Patient Appointment, one linked
+Event for the same half hour, and one Communication referencing that
+Event. The other 32 datasets, including the original orders, invoices,
+payments, stock and financial ledgers, were unchanged.
+
+The Communication had medium `Event`, status `Linked`, direction `Sent`
+and no recipients. That direction is not a delivery receipt. Email Queue,
+SMS Log and Notification Log had no observed delta. Google Calendar had
+no configured records and the Event's sync flag was off. These are
+database observations, not an external delivery or network test.
+
+This verifies one ordinary new appointment reached from Checkout. It
+does not verify free follow-up terms, automatic linkage to the previous
+visit, parallel booking, or a second device or locale for this write.
