@@ -15,9 +15,29 @@ class ReadDenied(Exception):
     pass
 
 
+def _reference_groups(filters):
+    assert isinstance(filters, list) and filters and len(filters) % 2 == 1
+    groups = []
+    for index, entry in enumerate(filters):
+        if index % 2:
+            assert entry == "or"
+            continue
+        assert isinstance(entry, list) and len(entry) == 3
+        doctype_clause, conjunction, refs_clause = entry
+        assert conjunction == "and"
+        assert isinstance(doctype_clause, list) and doctype_clause[:2] == ["reference_dt", "="]
+        assert isinstance(refs_clause, list) and refs_clause[:2] == ["reference_dn", "in"]
+        doctype, refs = doctype_clause[2], refs_clause[2]
+        assert isinstance(doctype, str) and isinstance(refs, list)
+        assert all(isinstance(ref, str) for ref in refs)
+        groups.append((doctype, tuple(refs)))
+    return tuple(groups)
+
+
 class Database:
-    def __init__(self, store, events, *, fresh=False):
+    def __init__(self, store, events, *, fresh=False, reference_groups):
         self.store, self.events, self.fresh = store, events, fresh
+        self.reference_groups = reference_groups
         self._conn = object()
 
     def get_value(self, doctype, filters, fields, **options):
@@ -36,7 +56,7 @@ class Database:
         if doctype == "Patient Encounter":
             return [{"name": "ENC-1"}]
         assert doctype == "Sales Invoice Item"
-        assert any("SR-1" in str(group) for group in filters)
+        assert _reference_groups(filters) == self.reference_groups
         return [{"name": "DRAFT-ROW"}] if self.store.get("draft") else []
 
 
@@ -64,9 +84,15 @@ def visit(monkeypatch):
             name, order_group="ENC-1", docstatus=1, qty_invoiced=0, quantity=qty,
             billing_status="Pending", **common,
         )
+    mixed_references = (
+        ("Patient Appointment", ("A-1",)),
+        ("Patient Encounter", ("ENC-1",)),
+        ("Service Request", ("SR-1",)),
+        ("Medication Request", ("MR-1", "MR-2")),
+    )
     events = []
-    db = Database(store, events)
-    fresh = Database(deepcopy(store), events, fresh=True)
+    db = Database(store, events, reference_groups=mixed_references)
+    fresh = Database(deepcopy(store), events, fresh=True, reference_groups=mixed_references)
     local = SimpleNamespace(request=SimpleNamespace(), site="clinic.test")
     frappe = SimpleNamespace(local=local, db=db, session=SimpleNamespace(user="cashier@example.test"))
     gateway = SimpleNamespace(frappe=frappe, site=local.site)
@@ -165,7 +191,7 @@ def test_procedure_reference_survives_issue(visit):
     """Pin the generic Service Request child reference at the issue seam.
 
     Reviewed posting evidence is supplied here directly; procedure source
-    construction is outside this characterization (see task-1-report.md).
+    construction is outside this characterization.
     """
     procedure_request = dict(
         template_dt="Clinical Procedure Template",
@@ -179,6 +205,12 @@ def test_procedure_reference_survives_issue(visit):
     )
     for store in (visit.db.store, visit.fresh.store):
         store["Service Request", "SR-1"].update(procedure_request)
+    procedure_references = (
+        ("Patient Appointment", ("A-1",)),
+        ("Patient Encounter", ("ENC-1",)),
+        ("Service Request", ("SR-1",)),
+    )
+    visit.db.reference_groups = visit.fresh.reference_groups = procedure_references
     lines = (
         mixed_line("CONSULT", "Patient Appointment", "A-1", 1, 300, 300, "Unit"),
         mixed_line("PROC-1", "Service Request", "SR-1", 1, 60, 60, "Unit"),
