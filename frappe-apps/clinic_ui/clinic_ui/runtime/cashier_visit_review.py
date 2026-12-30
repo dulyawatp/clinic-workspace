@@ -23,7 +23,10 @@ _STATUS_ITEM_FIELDS = (
     "item_code", "qty", "rate", "amount", "income_account", "cost_center",
     "sales_order", "so_detail", "delivery_note", "dn_detail",
 )
-_SOURCE_TYPES = {"consultation": APPOINTMENT, "lab": SERVICE_REQUEST, "medication": MEDICATION_REQUEST}
+_SOURCE_TYPES = {
+    "consultation": APPOINTMENT, "lab": SERVICE_REQUEST,
+    "medication": MEDICATION_REQUEST, "procedure": SERVICE_REQUEST,
+}
 
 
 def _invoice_authority(frappe, actor, doc=None):
@@ -132,6 +135,9 @@ def _status_sources(db, invoice, items, handoff):
             ))
             or (doctype == MEDICATION_REQUEST and (
                 source.state == "no_charge" or line.stock_uom != source.stock_uom
+            ))
+            or (source.kind == "procedure" and (
+                quantity != 1 or source.state != "snapshot" or source.billing_status_at_snapshot != "Pending"
             ))
         ):
             return False

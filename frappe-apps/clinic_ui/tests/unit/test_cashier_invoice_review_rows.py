@@ -608,6 +608,48 @@ class MixedMappedEvidenceTests(MixedInvoiceMappingFixture, TestCase):
         self.gateway.map_cashier_invoice.assert_not_called()
         self.db.commit.assert_not_called()
 
+    def test_mixed_procedure_review_and_issue_evidence_use_estimate_resolver(self):
+        self.handoff.rows += (
+            NS(kind="procedure", item_ref="LAB", source_ref="SR-2", quantity=1,
+               service_display="ทำแผลที่แขน", state="snapshot", billing_status_at_snapshot="Pending"),
+        )
+        draft = self.accounted()
+        procedure = NS(**vars(draft.items[1]))
+        procedure.reference_dn = "SR-2"
+        procedure.qty = procedure.stock_qty = 1
+        procedure.amount = procedure.net_amount = procedure.base_amount = procedure.base_net_amount = 20
+        draft.items.append(procedure)
+        for field in (
+            "grand_total", "net_total", "total", "base_grand_total", "base_net_total", "base_total",
+            "rounded_total", "base_rounded_total",
+        ):
+            setattr(draft, field, 560)
+        self.gateway.map_cashier_invoice.side_effect = lambda **_: draft
+
+        with patch.object(cashier_estimate_sources, "resolve_estimate_sources",
+                          wraps=cashier_estimate_sources.resolve_estimate_sources) as resolve:
+            self.assertEqual(pricing.review_invoice_rows(self.gateway, self.handoff), (
+                (("500.00", "500.00"), ("20.00", "10.00"), ("10.00", "20.00"), ("10.00", "10.00"),
+                 ("20.00", "20.00")),
+                "560.00", "Retail",
+            ))
+            resolve.assert_called_once_with(self.gateway, self.handoff)
+            resolve.reset_mock()
+            evidence, document = pricing._mapped_issue_pair(self.gateway, self.handoff, scope=self.scope)
+            resolve.assert_called_once_with(self.gateway, self.handoff)
+        self.sources.assert_not_called()
+        self.assertIs(document, draft)
+        self.assertIsNone(document.name)
+        self.assertEqual(document.update_stock, 0)
+        self.assertEqual(evidence.grand_total, Decimal("560.00"))
+        self.assertEqual(
+            [(line.reference_type, line.reference, line.qty, line.amount) for line in evidence.invoice_lines],
+            [("Patient Appointment", "APT", 1, 500), ("Service Request", "SR", Decimal("0.5"), 10),
+             ("Medication Request", "MR-1", 2, 20), ("Medication Request", "MR-2", 1, 10),
+             ("Service Request", "SR-2", 1, 20)],
+        )
+        self.db.commit.assert_not_called()
+
     def test_mixed_evidence_retains_exact_validated_unsaved_draft_and_stock_uom(self):
         draft = self.accounted()
         self.gateway.map_cashier_invoice.side_effect = lambda **_: draft

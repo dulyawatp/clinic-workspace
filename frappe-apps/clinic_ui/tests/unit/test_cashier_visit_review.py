@@ -2,13 +2,13 @@ from dataclasses import replace
 from datetime import date
 from types import SimpleNamespace as NS
 from unittest import TestCase
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from .test_cashier_billing_handoff import inputs, produce, source_row
 from .test_cashier_invoice_review_rows import InvoiceMappingFixture
 
 
-def _handoff(*, shared=True, **overrides):
+def _handoff(*, shared=True, procedures=False, **overrides):
     source, producer, recipient = inputs()
     source.update(overrides)
     source["sources"] = [
@@ -19,6 +19,14 @@ def _handoff(*, shared=True, **overrides):
         {"item_ref": code, "service_display": label, "source": "authorized_billing_catalogue"}
         for code, label in (("VISIT", "Visit"), ("LAB", "Lab"))
     ])
+    if procedures:
+        source.update(event="authorized_reprojection", native_submit_succeeded=False, reprojection_authorized=True)
+        for ref, label in (("SR-2", "ทำแผลที่แขน"), ("SR-3", "Dressing change")):
+            source["sources"].append(source_row(source_ref=ref, item_ref="LAB", kind="procedure"))
+            source["catalogue"]["entries"].append({
+                "item_ref": "LAB", "source_ref": ref, "service_display": label,
+                "source": "authorized_billing_catalogue",
+            })
     for row in source["sources"]:
         row["appointment_number"] = source["appointment_number"]
     producer.update(site=source["site"], company=source["company"],
@@ -27,6 +35,24 @@ def _handoff(*, shared=True, **overrides):
     if shared:
         recipient.update(user=source["company"], role_code="CAS_SHARED")
     return produce(source, producer, recipient)
+
+
+def _procedure_invoice(invoice, rate=42.50):
+    lab = invoice.items[-1]
+    for field in (
+        "price_list_rate", "rate", "net_rate", "base_rate", "base_net_rate",
+        "amount", "net_amount", "base_amount", "base_net_amount",
+    ):
+        setattr(lab, field, rate)
+    invoice.items.extend(NS(**{**vars(lab), "reference_dn": ref}) for ref in ("SR-2", "SR-3"))
+    invoice.update_stock = 0
+    total = sum(item.amount for item in invoice.items)
+    for field in (
+        "grand_total", "net_total", "total", "base_grand_total", "base_net_total", "base_total",
+        "rounded_total", "base_rounded_total",
+    ):
+        setattr(invoice, field, total)
+    return invoice
 
 
 class CashierVisitReviewTests(InvoiceMappingFixture, TestCase):
@@ -131,6 +157,57 @@ class CashierVisitReviewTests(InvoiceMappingFixture, TestCase):
         self.assertFalse(match(evidence, prices, 142.50))
         self.assertFalse(match(replace(evidence, currency="USD"), prices, total))
 
+    def test_same_item_distinct_requests_keep_two_references(self):
+        self.gateway.map_cashier_invoice.side_effect = lambda **_: _procedure_invoice(self.accounted())
+        evidence, invoice, _ = self.prepare(_handoff(procedures=True))
+        mapped_lines = self.gateway.map_cashier_invoice.call_args.kwargs["lines"]
+        self.assertEqual([
+            (line["reference_dt"], line["reference_dn"], line["item_code"], line["qty"])
+            for line in mapped_lines[1:]
+        ], [("Service Request", ref, "LAB", 1) for ref in ("SR", "SR-2", "SR-3")])
+        self.assertEqual(
+            [(line.reference, line.qty, line.rate) for line in evidence.invoice_lines[1:]],
+            [(ref, 1, 42.50) for ref in ("SR", "SR-2", "SR-3")],
+        )
+        self.assertEqual(evidence.grand_total, 227.50)
+        self.assertEqual(invoice.update_stock, 0)
+        self.assertIsNone(invoice.name)
+
+        invoice.items.pop()  # A native merge cannot quietly omit a charge.
+        self.gateway.map_cashier_invoice.side_effect = lambda **_: invoice
+        self.assertIsNone(self.prepare(_handoff(procedures=True)))
+
+    def test_missing_price_is_not_free(self):
+        # Missing price on first procedure, after consultation and lab priced correctly.
+
+        def query_prices(*args, **kwargs):
+            return [] if self.db.get_values.call_count == 3 else self.query_prices(*args, **kwargs)
+
+        self.db.get_values.side_effect = query_prices
+        self.assertIsNone(self.prepare(_handoff(procedures=True)))
+        self.assertEqual(self.db.get_values.call_count, 3)
+        self.gateway.map_cashier_invoice.assert_not_called()
+
+    def test_current_procedure_price_must_still_match_issue_review(self):
+        from clinic_ui.runtime.cashier_posting_guard import PostingDenied
+        from clinic_ui.runtime.cashier_visit_issue import issue_visit
+
+        handoff = _handoff(procedures=True, appointment_number="APT")
+        self.gateway.map_cashier_invoice.side_effect = lambda **_: _procedure_invoice(
+            self.accounted(), self.rates["LAB"],
+        )
+        _, _, token = self.prepare(handoff)
+        with patch.dict(self.rates, LAB=45):
+            evidence, _, new_token = self.prepare(handoff)
+            self.assertEqual(evidence.invoice_lines[-1].rate, 45)
+            self.assertNotEqual(token, new_token)
+            self.db.get_value.reset_mock()
+            self.gateway.map_cashier_invoice.reset_mock()
+            with self.assertRaises(PostingDenied):
+                issue_visit(self.gateway, handoff, token)
+        self.gateway.map_cashier_invoice.assert_called_once()
+        self.assertNotIn("Patient Appointment", [call.args[0] for call in self.db.get_value.call_args_list])
+
 
 class CashierVisitIssueStatusTests(InvoiceMappingFixture, TestCase):
     def setUp(self):
@@ -186,6 +263,30 @@ class CashierVisitIssueStatusTests(InvoiceMappingFixture, TestCase):
 
     def test_returns_only_exact_submitted_invoice_and_total_without_mapping_or_writes(self):
         self.assertEqual(self.status(), ("SI-1", "142.50"))
+        self.gateway.map_cashier_invoice.assert_not_called()
+        self.db.sql.assert_not_called()
+        self.db.commit.assert_not_called()
+        self.assertEqual(self.db.transaction_writes, 0)
+
+    def test_issue_status_after_lost_response_returns_original(self):
+        from clinic_ui.runtime.cashier_estimate import _invoice_evidence_pair
+        from clinic_ui.runtime.cashier_posting_guard import review_scope
+
+        self.handoff = _handoff(appointment_number="APT", procedures=True)
+        _procedure_invoice(self.invoice)
+        for idx, row in enumerate(self.invoice.items[2:], 3):
+            vars(row).update(name=f"SII-{idx}", idx=idx)
+        scope = review_scope(
+            gateway=self.gateway, actor=self.actor, site=self.gateway.site, company="Clinic",
+            request=self.gateway.frappe.local.request, transaction=self.db,
+        )
+        evidence, _ = _invoice_evidence_pair(self.invoice, "2026-12-17", "227.50", False, scope)
+        self.token = self.review._fingerprint(self.handoff, evidence)
+        self.assertEqual(self.status(), ("SI-1", "227.50"))
+        self.assertEqual(self.status(), ("SI-1", "227.50"))
+        self.invoice.items[-1].reference_dn = "SR-2"
+        changed, _ = _invoice_evidence_pair(self.invoice, "2026-12-17", "227.50", False, scope)
+        self.assertIsNone(self.status(self.review._fingerprint(self.handoff, changed)))
         self.gateway.map_cashier_invoice.assert_not_called()
         self.db.sql.assert_not_called()
         self.db.commit.assert_not_called()

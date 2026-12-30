@@ -439,6 +439,41 @@ class CashierBillingHandoffEstimateTests(unittest.TestCase):
         self.store.read_shared_visit.return_value = complete
         return complete
 
+    def test_unknown_procedure_blocks_whole_visit_estimate_and_preview(self):
+        procedure = types.SimpleNamespace(
+            kind="procedure", service_display="ทำแผลที่แขน", quantity=1, billing_status_at_snapshot=None,
+            state="unknown", source_ref="private-procedure",
+        )
+        self.handoff.rows += (procedure,)
+        pairs = self.price.return_value[0] + (("3.00", "3.00"),)
+        self.price.return_value = pairs, "8.50"
+        self.review_price.return_value = pairs, "8.50", "Retail"
+        self.assertEqual(endpoint.estimate(self.cashier, self.body, "csrf"), {"state": "unavailable"})
+        self.assertEqual(endpoint.preview(self.cashier, self.body, "csrf"), {"state": "unavailable"})
+        self.price.assert_not_called()
+        self.review_price.assert_not_called()
+
+    def test_mixed_preview_preserves_procedure_label_and_minimizes_fields(self):
+        handoff = self.complete_mixed_handoff()
+        procedure = replace(
+            handoff.rows[1], kind="procedure", source_ref="private-procedure", service_display="ทำแผลที่แขน",
+        )
+        self.store.read_shared_visit.return_value = replace(handoff, rows=(*handoff.rows, procedure))
+        self.review_price.return_value = (
+            (("500.00", "500.00"), ("20.00", "20.00"), ("10.00", "20.00"), ("30.00", "30.00")),
+            "570.00", "Retail",
+        )
+        response = endpoint.preview(self.cashier, self.body, "csrf")
+        self.assertEqual(response["state"], "ready")
+        self.assertEqual(response["grand_total"], "570.00")
+        self.assertEqual([row["kind"] for row in response["rows"]], [
+            "consultation", "lab", "medication", "procedure",
+        ])
+        self.assertEqual(response["rows"][-1], {
+            "kind": "procedure", "service_display": "ทำแผลที่แขน", "quantity": 1,
+            "billing_status_at_snapshot": "Pending", "state": "snapshot", "rate": "30.00", "amount": "30.00",
+        })
+
     def test_issue_review_only_on_exact_native_preview(self):
         review = sys.modules["clinic_ui.runtime.cashier_visit_review"]
         evidence = types.SimpleNamespace(selling_price_list="Retail")

@@ -3,13 +3,14 @@
 from decimal import Decimal
 from hashlib import sha256
 
-from clinic_ui.core.cashier_billing_handoff import MAX_ROWS, _MAX_SAFE_QUANTITY
+from clinic_ui.core.cashier_billing_handoff import MAX_ROWS, _MAX_SAFE_QUANTITY, _catalogue_display
 from clinic_ui.runtime.cashier_medication_sources import medication_sources
 from clinic_ui.runtime.doctor_billing_handoff_source import _identifier, _positive_quantity, _revision_timestamp
 from clinic_ui.runtime.medication_billing_rows import _mixed_source_ids
 
 
 _INSURANCE_FIELDS = ("insurance_policy", "insurance_payor", "insurance_coverage")
+_PROCEDURE_TEMPLATE = "Clinical Procedure Template"
 
 
 def _one(db, doctype, name, fields, *, exact=False):
@@ -44,8 +45,10 @@ def _reference_filters(appointment, encounter, labs=(), medications=()):
     return filters
 
 
-def _has_unsupported_sources(db, encounter, *, mixed):
-    children = [("Procedure Prescription", "procedure_prescription"), ("Therapy Plan Detail", "therapies")]
+def _has_unsupported_sources(db, encounter, *, mixed, procedures):
+    children = [("Therapy Plan Detail", "therapies")]
+    if not procedures:
+        children.append(("Procedure Prescription", "procedure_prescription"))
     if not mixed:
         children.append(("Drug Prescription", "drug_prescription"))
     for doctype, field in children:
@@ -68,6 +71,37 @@ def _same_lab_quantity(native, snapshot, *, mixed):
     )
 
 
+def _procedure_template(db, request, child, row):
+    template_name = request["template_dn"]
+    if (
+        not _identifier(child["name"])
+        or not template_name == child["procedure"] == row.service_display
+        or not _catalogue_display(template_name, procedure=True)
+        or type(child["no_of_sessions"]) is not int
+        or type(row.quantity) is not int
+        or isinstance(request["quantity"], bool)
+        or not child["no_of_sessions"] == request["quantity"] == row.quantity == 1
+        or isinstance(request["qty_invoiced"], bool)
+    ):
+        return None
+    template = _one(
+        db, _PROCEDURE_TEMPLATE, template_name, ("disabled", "is_billable", "consume_stock", "item", "modified"),
+        exact=True,
+    )
+    if (
+        not template
+        or template["disabled"] != 0
+        or template["is_billable"] != 1
+        or template["consume_stock"] != 0
+        or template["item"] != row.item_ref
+    ):
+        return None
+    item = _one(db, "Item", row.item_ref, ("disabled", "is_sales_item", "is_stock_item"), exact=True)
+    if not item or item["disabled"] != 0 or item["is_sales_item"] != 1 or item["is_stock_item"] != 0:
+        return None
+    return template
+
+
 def _resolve_sources(db, handoff, *, estimate_only=False):
     appointment_name, company = handoff.appointment_number, handoff.company
     if (
@@ -80,16 +114,19 @@ def _resolve_sources(db, handoff, *, estimate_only=False):
         return None
     consultation = [row for row in handoff.rows if row.kind == "consultation"]
     labs = {row.source_ref: row for row in handoff.rows if row.kind == "lab"}
+    procedures = {row.source_ref: row for row in handoff.rows if row.kind == "procedure"}
+    service_orders = labs | procedures
     medications = {}
     if estimate_only:
         medications = {row.source_ref: row for row in handoff.rows if row.kind == "medication"}
     mixed = bool(medications)
+    exact = mixed or bool(procedures)
     if (
         len(consultation) != 1
-        or len(handoff.rows) != 1 + len(labs) + len(medications)
-        or appointment_name in labs
+        or len(handoff.rows) != 1 + len(service_orders) + len(medications)
+        or appointment_name in service_orders
         or appointment_name in medications
-        or labs.keys() & medications.keys()
+        or service_orders.keys() & medications.keys()
         or not all(_identifier(row.source_ref) and _identifier(row.item_ref) for row in handoff.rows)
     ):
         return None
@@ -97,7 +134,7 @@ def _resolve_sources(db, handoff, *, estimate_only=False):
     appointment = _one(db, "Patient Appointment", appointment_name, (
         "company", "patient", "practitioner", "docstatus", "status", "invoiced",
         "paid_amount", "ref_sales_invoice", "modified", *_INSURANCE_FIELDS,
-    ), exact=mixed)
+    ), exact=exact)
     if (
         not appointment
         or appointment["company"] != company
@@ -109,7 +146,7 @@ def _resolve_sources(db, handoff, *, estimate_only=False):
         or not _identifier(appointment["practitioner"])
     ):
         return None
-    # SQL collation can match nonidentical strings. Recheck mixed visit links exactly.
+    # SQL collation can match nonidentical strings. Recheck exact visit links.
     encounters = db.get_values(
         "Patient Encounter", {"appointment": appointment_name},
         ["name", "appointment", "patient", "practitioner", "company", "docstatus", "invoiced",
@@ -122,21 +159,21 @@ def _resolve_sources(db, handoff, *, estimate_only=False):
     encounter_name = encounter["name"]
     if (
         not _identifier(encounter_name)
-        or (mixed and encounter["appointment"] != appointment_name)
+        or (exact and encounter["appointment"] != appointment_name)
         or encounter["docstatus"] != 1
         or encounter["invoiced"] != 0
         or encounter["company"] != company
         or encounter["patient"] != appointment["patient"]
         or encounter["practitioner"] != appointment["practitioner"]
         or any(row[field] for row in (appointment, encounter) for field in _INSURANCE_FIELDS)
-        or _has_unsupported_sources(db, encounter_name, mixed=mixed)
+        or _has_unsupported_sources(db, encounter_name, mixed=mixed, procedures=procedures)
     ):
         return None
     practitioner_name = appointment["practitioner"]
     practitioner = _one(db, "Healthcare Practitioner", practitioner_name, (
         "status", "user_id", "op_consulting_charge_item", "op_consulting_charge",
         "enable_free_follow_ups", "modified",
-    ), exact=mixed)
+    ), exact=exact)
     charge = consultation[0]
     if (
         not practitioner
@@ -160,26 +197,38 @@ def _resolve_sources(db, handoff, *, estimate_only=False):
         return None
 
     # Read one beyond expected size so an extra source cannot disappear.
-    limit = len(labs) + 1
     requests = db.get_values(
         "Service Request", {"order_group": encounter_name},
         ["name", "order_group", "docstatus", "patient", "company", "source_doc", "practitioner",
          "template_dt", "template_dn", "quantity", "qty_invoiced", "billing_status", "status",
          "item_code", "insurance_coverage", "modified"],
-        as_dict=True, cache=False, order_by=None, limit=limit,
+        as_dict=True, cache=False, order_by=None, limit=len(service_orders) + 1,
     )
-    children = db.get_values(
+    lab_children = db.get_values(
         "Lab Prescription", {"parent": encounter_name, "parenttype": "Patient Encounter",
                              "parentfield": "lab_test_prescription"},
         ["service_request", "lab_test_code", "observation_template", "invoiced",
          "parent", "parenttype", "parentfield"],
-        as_dict=True, cache=False, order_by=None, limit=limit,
+        as_dict=True, cache=False, order_by=None, limit=len(labs) + 1,
     )
-    children_by_ref = {child["service_request"]: child for child in children}
+    procedure_children = db.get_values(
+        "Procedure Prescription", {"parent": encounter_name, "parenttype": "Patient Encounter",
+                                   "parentfield": "procedure_prescription"},
+        ["name", "service_request", "procedure", "no_of_sessions", "parent", "parenttype", "parentfield"],
+        as_dict=True, cache=False, order_by=None, limit=len(procedures) + 1,
+    ) if procedures else ()
+    labs_by_ref = {child["service_request"]: child for child in lab_children}
+    procedures_by_ref = {child["service_request"]: child for child in procedure_children}
     if (
-        not len(requests) == len(children) == len(labs)
-        or not set(children_by_ref) == set(labs) == {request["name"] for request in requests}
-        or _exists(db, "Sales Invoice Item", _reference_filters(appointment_name, encounter_name, labs, medications))
+        len(requests) != len(service_orders)
+        or service_orders.keys() != {request["name"] for request in requests}
+        or len(lab_children) != len(labs)
+        or labs_by_ref.keys() != labs.keys()
+        or len(procedure_children) != len(procedures)
+        or procedures_by_ref.keys() != procedures.keys()
+        or _exists(db, "Sales Invoice Item", _reference_filters(
+            appointment_name, encounter_name, service_orders, medications,
+        ))
     ):
         return None
 
@@ -190,42 +239,59 @@ def _resolve_sources(db, handoff, *, estimate_only=False):
     ]
     for request in requests:
         name = request["name"]
-        row, child = labs[name], children_by_ref[name]
+        row = service_orders[name]
+        procedure = row.kind == "procedure"
+        child = procedures_by_ref[name] if procedure else labs_by_ref[name]
+        parentfield = "procedure_prescription" if procedure else "lab_test_prescription"
+        template_type = _PROCEDURE_TEMPLATE if procedure else "Lab Test Template"
         template_name = request["template_dn"]
         if (
             request["docstatus"] != 1
-            or (mixed and (
+            or (exact and (
                 request["order_group"] != encounter_name
                 or child["parent"] != encounter_name
                 or child["parenttype"] != "Patient Encounter"
-                or child["parentfield"] != "lab_test_prescription"
+                or child["parentfield"] != parentfield
             ))
             or request["status"] != "active-Request Status"
             or not request["billing_status"] == row.billing_status_at_snapshot == "Pending"
             or row.state != "snapshot"
-            or not _same_lab_quantity(request["quantity"], row.quantity, mixed=mixed)
             or request["qty_invoiced"] != 0
             or request["insurance_coverage"]
             or request["source_doc"] != "Patient Encounter"
             or request["company"] != company
             or request["patient"] != appointment["patient"]
             or request["practitioner"] != practitioner_name
-            or request["template_dt"] != "Lab Test Template"
-            or template_name != child["lab_test_code"]
+            or request["template_dt"] != template_type
             or request["item_code"] != row.item_ref
-            or child["observation_template"]
-            or type(child["invoiced"]) is not int
-            or child["invoiced"] != 0
         ):
             return None
-        template = _one(
-            db, "Lab Test Template", template_name, ("disabled", "is_billable", "item", "modified"), exact=mixed,
-        )
-        if not template or template["disabled"] != 0 or template["is_billable"] != 1 or template["item"] != row.item_ref:
-            return None
+        if procedure:
+            template = _procedure_template(db, request, child, row)
+            if not template:
+                return None
+        else:
+            if (
+                not _same_lab_quantity(request["quantity"], row.quantity, mixed=mixed)
+                or template_name != child["lab_test_code"]
+                or child["observation_template"]
+                or type(child["invoiced"]) is not int
+                or child["invoiced"] != 0
+            ):
+                return None
+            template = _one(
+                db, template_type, template_name, ("disabled", "is_billable", "item", "modified"), exact=exact,
+            )
+            if (
+                not template
+                or template["disabled"] != 0
+                or template["is_billable"] != 1
+                or template["item"] != row.item_ref
+            ):
+                return None
         revisions.extend((
             ("Service Request", name, request["modified"]),
-            ("Lab Test Template", template_name, template["modified"]),
+            (template_type, template_name, template["modified"]),
         ))
 
     parts = [(doctype, name, _revision_timestamp(modified)) for doctype, name, modified in revisions]
@@ -236,11 +302,11 @@ def _resolve_sources(db, handoff, *, estimate_only=False):
     if not mixed and (handoff.source_revision != revision or handoff.event_id != event_id):
         return None
 
-    patient = _one(db, "Patient", appointment["patient"], ("status", "customer"), exact=mixed)
+    patient = _one(db, "Patient", appointment["patient"], ("status", "customer"), exact=exact)
     if not patient or patient["status"] != "Active":
         return None
     customer_name = patient["customer"]
-    customer = _one(db, "Customer", customer_name, ("disabled", "customer_type"), exact=mixed)
+    customer = _one(db, "Customer", customer_name, ("disabled", "customer_type"), exact=exact)
     if not customer or customer["disabled"] != 0 or customer["customer_type"] != "Individual":
         return None
     if mixed:
@@ -262,7 +328,7 @@ def resolve_sources(gateway, handoff):
 
 
 def resolve_estimate_sources(gateway, handoff):
-    """Resolve fresh sources for private estimates, not invoice preview or posting."""
+    """Resolve fresh sources for estimates and mixed-visit invoice review and issue."""
     try:
         return _resolve_sources(gateway.frappe.db, handoff, estimate_only=True)
     except Exception:

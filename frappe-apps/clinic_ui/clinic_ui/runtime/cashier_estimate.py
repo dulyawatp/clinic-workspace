@@ -66,14 +66,19 @@ def _price_filters(item_code, price_list, stock_uom, customer, today):
 def _price_line(frappe, row, customer, price_list, today, *, mixed):
     """Require one unambiguous selling price and agreement with native lookup."""
     references = {
-        "consultation": "Patient Appointment", "lab": "Service Request", "medication": "Medication Request",
+        "consultation": "Patient Appointment", "lab": "Service Request",
+        "medication": "Medication Request", "procedure": "Service Request",
     }
     quantity = _quantity(row.quantity)
     medication = row.kind == "medication"
+    procedure = row.kind == "procedure"
     if (
         not quantity or not row.service_display or row.kind not in references
         or ((not mixed or row.kind == "consultation") and quantity != 1)
         or (medication and (not mixed or row.state not in ("snapshot", "no_charge")))
+        or (procedure and (
+            quantity != 1 or row.state != "snapshot" or row.billing_status_at_snapshot != "Pending"
+        ))
     ):
         return None
     item = frappe.db.get_value(
@@ -88,9 +93,10 @@ def _price_line(frappe, row, customer, price_list, today, *, mixed):
     fractional = quantity != quantity.to_integral_value()
     if medication and (row.stock_uom != item.stock_uom or fractional):
         return None
-    if mixed:
+    if mixed or procedure:
         if getattr(item, "name", None) != row.item_ref or getattr(item, "item_code", None) != row.item_ref:
             return None
+    if mixed:
         uom = frappe.db.get_value(
             "UOM", item.stock_uom, ["name", "enabled", "must_be_whole_number"], as_dict=True, cache=False,
         )

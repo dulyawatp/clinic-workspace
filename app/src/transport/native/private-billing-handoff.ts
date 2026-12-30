@@ -50,8 +50,10 @@ const medicationRow = z.strictObject({
 });
 const snapshotRows = z.array(z.union([snapshotServiceRow, medicationRow])).min(1).max(50).refine((rows) => {
   const hasMedication = rows.some((value) => value.kind === "medication");
+  // A published procedure visit can include a lab that is not eligible for pricing.
+  const allowsNonUnitLab = hasMedication || rows.some((value) => value.kind === "procedure");
   if (!rows.every((value) => value.kind === "medication" || value.quantity === null || value.quantity === 1 ||
-    (hasMedication && value.kind === "lab"))) return false;
+    (allowsNonUnitLab && value.kind === "lab"))) return false;
   if (!hasMedication) return true;
   const consultation = rows.findIndex((value) => value.kind === "consultation");
   return consultation !== -1 && !rows.some((value, index) => index !== consultation && value.kind === "consultation");
@@ -65,18 +67,29 @@ const readResponse = z.object({ message: z.discriminatedUnion("state", [
   }),
 ]) });
 const money = z.string().refine((value) => /^(0|[1-9][0-9]*)\.[0-9]{2}$/.test(value) && value !== "0.00");
+const priceFields = { rate: money, amount: money };
+const pricedProcedureRow = z.strictObject({
+  ...priceFields,
+  kind: z.literal("procedure"),
+  service_display: procedureCatalogueLabel,
+  quantity: z.literal(1),
+  billing_status_at_snapshot: z.literal("Pending"),
+  state: z.literal("snapshot"),
+}).refine((value) => value.rate === value.amount);
 const pricedReadyFields = {
   state: z.literal("ready"),
   appointment_number: number,
   currency: z.literal("THB"),
-  rows: z.array(z.strictObject({
-    ...rowFields,
-    service_display: catalogueLabel,
-    quantity: z.literal(1),
-    rate: money,
-    amount: money,
-  }).refine((value) => value.rate === value.amount &&
-    (value.state === "unknown" || value.billing_status_at_snapshot !== null))).min(1).max(50),
+  rows: z.array(z.union([
+    z.strictObject({
+      ...rowFields,
+      ...priceFields,
+      service_display: catalogueLabel,
+      quantity: z.literal(1),
+    }).refine((value) => value.rate === value.amount &&
+      (value.state === "unknown" || value.billing_status_at_snapshot !== null)),
+    pricedProcedureRow,
+  ])).min(1).max(50),
   grand_total: money,
 };
 const pricedUnavailable = z.strictObject({ state: z.literal("unavailable") });
@@ -84,7 +97,6 @@ const estimateResponse = z.object({ message: z.discriminatedUnion("state", [
   pricedUnavailable,
   z.strictObject(pricedReadyFields),
 ]) });
-const priceFields = { rate: money, amount: money };
 const mixedEstimateRow = z.union([
   z.strictObject({
     ...priceFields,
@@ -113,6 +125,7 @@ const mixedEstimateRow = z.union([
     rate: z.literal("0.00"),
     amount: z.literal("0.00"),
   }),
+  pricedProcedureRow,
 ]).refine((value) => value.quantity !== 1 || value.rate === value.amount);
 const mixedEstimateRows = z.array(mixedEstimateRow).min(1).max(50);
 const mixedEstimateResponse = z.strictObject({ message: z.discriminatedUnion("state", [
@@ -151,13 +164,18 @@ export function hasPrivateBillingMedication(snapshot: PrivateBillingSnapshot) {
   return snapshot.rows.some((row) => row.kind === "medication");
 }
 export function canReviewPrivateBillingEstimate(snapshot: PrivateBillingSnapshot): boolean {
-  if (!hasPrivateBillingMedication(snapshot)) return true;
-  return snapshotRows.safeParse(snapshot.rows).success && snapshot.rows.every((row) =>
-    row.service_display !== null && row.quantity !== null &&
-    (row.kind === "consultation"
+  const hasMedication = hasPrivateBillingMedication(snapshot);
+  if (!hasMedication && !snapshot.rows.some((row) => row.kind === "procedure")) return true;
+  return snapshotRows.safeParse(snapshot.rows).success && snapshot.rows.every((row) => {
+    if (!hasMedication && row.kind !== "procedure") {
+      return row.kind !== "lab" || row.quantity === null || row.quantity === 1;
+    }
+    if (row.service_display === null || row.quantity === null) return false;
+    return row.kind === "consultation"
       ? row.state === "unknown" && row.billing_status_at_snapshot === null
       : row.billing_status_at_snapshot === "Pending" &&
-        (row.state === "snapshot" || (row.kind === "medication" && row.state === "no_charge"))));
+        (row.state === "snapshot" || (row.kind === "medication" && row.state === "no_charge"));
+  });
 }
 const queueResponse = z.object({ message: z.discriminatedUnion("state", [
   z.strictObject({ state: z.literal("ready"), items: z.array(z.strictObject({

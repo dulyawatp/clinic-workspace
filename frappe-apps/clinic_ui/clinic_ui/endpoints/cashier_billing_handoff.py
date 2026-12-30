@@ -139,13 +139,14 @@ def _complete_mixed_snapshot(rows):
                 return False
             consultations += 1
         elif (
-            row.kind not in ("lab", "medication")
+            row.kind not in ("lab", "medication", "procedure")
             or (
                 row.state != "snapshot"
                 and not (row.kind == "medication" and row.state == "no_charge")
             )
             or row.billing_status_at_snapshot != "Pending"
             or (row.kind == "medication" and row.stock_uom is None)
+            or (row.kind == "procedure" and row.quantity != 1)
         ):
             return False
     return consultations == 1
@@ -166,7 +167,7 @@ def _price_shared_handoff(gateway, body, csrf_token, *, native_mapping):
         handoff = _authorized_shared_handoff(gateway, body, csrf_token)
         if handoff is None:
             return {"state": "unavailable"}
-        if any(row.kind == "medication" for row in handoff.rows) and not (
+        if any(row.kind in ("medication", "procedure") for row in handoff.rows) and not (
             _complete_mixed_snapshot(handoff.rows)
         ):
             return {"state": "unavailable"}

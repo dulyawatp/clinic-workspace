@@ -10,7 +10,8 @@ from clinic_ui.core.cashier_billing_handoff import (
     CATALOGUE_SOURCE, MAX_ROWS, BillingHandoff, BillingHandoffRow, produce_handoff,
 )
 from clinic_ui.runtime.cashier_estimate_sources import resolve_estimate_sources, resolve_sources
-from clinic_ui.runtime.medication_billing_rows import with_medication_sources
+from clinic_ui.runtime.cashier_medication_sources import medication_sources
+from clinic_ui.runtime.medication_billing_rows import _mixed_source_ids, with_medication_sources
 
 
 STAMP = "2026-04-02 10:30:00"
@@ -19,6 +20,8 @@ ENCOUNTER = ("Patient Encounter", "Encounter One")
 PRACTITIONER = ("Healthcare Practitioner", "Practitioner One")
 PATIENT = ("Patient", "Internal Patient")
 CUSTOMER = ("Customer", "Customer One")
+PROCEDURE = "Clinical Procedure Template"
+PROCEDURE_NAMES = ("ทำแผลที่แขน", "Wound check")
 
 
 class SourceDB:
@@ -54,8 +57,10 @@ class SourceDB:
             "parent", "parenttype", "parentfield", "service_request", "lab_test_code",
             "observation_template", "invoiced",
         ))
-        for doctype in ("Procedure Prescription", "Therapy Plan Detail"):
-            self.table(doctype, ("parent", "parenttype", "parentfield"))
+        self.table("Therapy Plan Detail", ("parent", "parenttype", "parentfield"))
+        self.table("Procedure Prescription", (
+            "parent", "parenttype", "parentfield", "service_request", "procedure", "no_of_sessions",
+        ))
         self.table("Drug Prescription", (
             "parent", "parenttype", "parentfield", "docstatus", "medication_request",
             "medication", "drug_code",
@@ -98,6 +103,18 @@ class SourceDB:
                  parentfield="lab_test_prescription", service_request=ref, lab_test_code=template,
                  observation_template=None, invoiced=0)
         self.add("Lab Test Template", template, disabled=0, is_billable=1, item=item, modified=STAMP)
+
+    def add_procedure(self, index, template, *, child=True):
+        ref = f"Procedure Request {index}"
+        self.add("Service Request", ref, docstatus=1, patient=PATIENT[1], company="Clinic One",
+                 source_doc=ENCOUNTER[0], order_group=ENCOUNTER[1], practitioner=PRACTITIONER[1],
+                 template_dt=PROCEDURE, template_dn=template, quantity=1.0, qty_invoiced=0.0,
+                 billing_status="Pending", status="active-Request Status", item_code="Lab 0",
+                 insurance_coverage=None, modified=STAMP.replace(" ", "T"))
+        if child:
+            self.add("Procedure Prescription", f"Procedure Child {index}", parent=ENCOUNTER[1],
+                     parenttype=ENCOUNTER[0], parentfield="procedure_prescription",
+                     service_request=ref, procedure=template, no_of_sessions=1)
 
     def update(self, source, field, value):
         doctype, name = source
@@ -233,6 +250,125 @@ class CashierEstimateSourceTests(unittest.TestCase):
             current_source_revision=source["source_revision"],
         )
         return handoff, db
+
+    def procedure_fixture(self, *, medication=False, collation="BINARY"):
+        if medication:
+            handoff, db = self.mixed_fixture(collation=collation)
+            gateway = SimpleNamespace(frappe=SimpleNamespace(db=db))
+        else:
+            gateway, handoff = self.fixture(collation=collation)
+            db = gateway.frappe.db
+        # All three procedures share the lab Item; two also share a template.
+        db.add("Item", "Lab 0", disabled=0, is_sales_item=1, is_stock_item=0)
+        for template in PROCEDURE_NAMES:
+            db.add(PROCEDURE, template, disabled=0, is_billable=1, consume_stock=0,
+                   item="Lab 0", modified=STAMP.replace(" ", "T") + ".012345")
+        rows = []
+        parts = [
+            (*source, STAMP)
+            for source in (APPOINTMENT, ENCOUNTER, PRACTITIONER,
+                           ("Service Request", "Request 0"), ("Lab Test Template", "Template 0"))
+        ]
+        for index, template in enumerate((*PROCEDURE_NAMES, PROCEDURE_NAMES[0])):
+            db.add_procedure(index, template)
+            ref = f"Procedure Request {index}"
+            rows.append(BillingHandoffRow(ref, "Lab 0", "procedure", template, 1, "Pending", "snapshot"))
+            parts.extend((("Service Request", ref, STAMP), (PROCEDURE, template, STAMP + ".012345")))
+        revision = sha256("\0".join("\0".join(part) for part in sorted(parts)).encode()).hexdigest()
+        event = "reprojection-" + sha256(f"{APPOINTMENT[1]}\0{ENCOUNTER[1]}\0{revision}".encode()).hexdigest()
+        if medication:
+            meds = {row.source_ref: row for row in handoff.rows if row.kind == "medication"}
+            evidence = medication_sources(db, {"name": ENCOUNTER[1], "patient": PATIENT[1],
+                                                "practitioner": PRACTITIONER[1], "company": handoff.company}, meds)
+            revision, event = _mixed_source_ids(APPOINTMENT[1], revision, event, CUSTOMER[1], *evidence)
+        return gateway, replace(handoff, rows=handoff.rows + tuple(rows), source_revision=revision, event_id=event)
+
+    def test_same_item_distinct_requests_keep_two_references(self):
+        gateway, handoff = self.procedure_fixture()
+        expected = (PATIENT[1], CUSTOMER[1], Decimal("250.75"), PRACTITIONER[1])
+        db = gateway.frappe.db
+        with patch.object(db, "sql", side_effect=AssertionError("direct SQL")):
+            self.assertEqual(resolve_sources(gateway, handoff), expected)
+            self.assertEqual(resolve_estimate_sources(gateway, handoff), expected)
+        posted_checks = [filters for dt, filters, *_ in db.projections if dt == "Sales Invoice Item"]
+        for filters in posted_checks:
+            self.assertIn(
+                [["reference_dt", "=", "Service Request"], "and",
+                 ["reference_dn", "in", ["Procedure Request 0", "Procedure Request 1", "Procedure Request 2",
+                                         "Request 0"]]],
+                filters,
+            )
+        self.assertEqual(len(posted_checks), 2)
+
+    def test_procedure_and_medication_wrap_complete_revision_for_estimate_only(self):
+        gateway, handoff = self.procedure_fixture(medication=True)
+        self.assertEqual(
+            resolve_estimate_sources(gateway, handoff),
+            (PATIENT[1], CUSTOMER[1], Decimal("250.75"), PRACTITIONER[1]),
+        )
+        self.assertIsNone(resolve_sources(gateway, handoff))
+
+    def test_fresh_procedure_resolution_rejects_invalid_links_state_and_eligibility(self):
+        request = ("Service Request", "Procedure Request 0")
+        child = ("Procedure Prescription", "Procedure Child 0")
+        template = (PROCEDURE, PROCEDURE_NAMES[0])
+        item = ("Item", "Lab 0")
+        for source, field, value in (
+            (request, "docstatus", 2), (request, "status", "Other"),
+            (request, "billing_status", "Partly Invoiced"), (request, "qty_invoiced", 0.5),
+            (request, "qty_invoiced", None), (request, "quantity", 1.5), (request, "quantity", "1"),
+            (request, "patient", "Wrong Patient"), (request, "company", "Wrong Company"),
+            (request, "practitioner", "Wrong Doctor"), (request, "source_doc", "Wrong Source"),
+            (request, "order_group", "encounter one"), (request, "template_dt", "Lab Test Template"),
+            (request, "item_code", "Wrong Item"), (request, "insurance_coverage", "Coverage"),
+            (request, "modified", STAMP + ".1"),
+            (child, "parent", "encounter one"), (child, "parenttype", "patient encounter"),
+            (child, "parentfield", "Procedure_Prescription"), (child, "service_request", "Procedure Request 1"),
+            (child, "procedure", PROCEDURE_NAMES[1]), (child, "no_of_sessions", 2),
+            (template, "disabled", 1), (template, "is_billable", 0), (template, "consume_stock", 1),
+            (template, "item", "Wrong Item"), (template, "modified", STAMP + ".1"),
+            (template, "modified", STAMP + "+00:00"),
+            (item, "name", "lab 0"), (item, "disabled", 1), (item, "is_sales_item", 0),
+            (item, "is_stock_item", 1),
+        ):
+            with self.subTest(source=source, field=field, value=value):
+                gateway, handoff = self.procedure_fixture(collation="NOCASE")
+                self.assertIsNotNone(resolve_sources(gateway, handoff))
+                gateway.frappe.db.update(source, field, value)
+                self.assertIsNone(resolve_sources(gateway, handoff))
+
+    def test_unknown_procedure_and_mismatched_snapshot_block_whole_visit(self):
+        gateway, handoff = self.procedure_fixture()
+        self.assertIsNotNone(resolve_sources(gateway, handoff))
+        for changes in (
+            dict(state="unknown", billing_status_at_snapshot=None),
+            dict(state="unknown", billing_status_at_snapshot=None, quantity=None),
+            dict(service_display=PROCEDURE_NAMES[0]),
+            dict(quantity=2),
+            dict(source_ref="Request 0"),
+        ):
+            with self.subTest(changes=changes):
+                rows = list(handoff.rows)
+                rows[3] = replace(rows[3], **changes)
+                altered = replace(handoff, rows=tuple(rows))
+                self.assertIsNone(resolve_sources(gateway, altered))
+                self.assertIsNone(resolve_estimate_sources(gateway, altered))
+
+    def test_orphan_procedure_rejects_whole_order_group_without_procedure_snapshot_or_child(self):
+        for gateway, handoff in (self.fixture(), self.procedure_fixture()):
+            with self.subTest(kinds=tuple(row.kind for row in handoff.rows)):
+                self.assertIsNotNone(resolve_sources(gateway, handoff))
+                gateway.frappe.db.add_procedure(9, PROCEDURE_NAMES[0], child=False)
+                self.assertIsNone(resolve_sources(gateway, handoff))
+                self.assertIsNone(resolve_estimate_sources(gateway, handoff))
+
+    def test_competing_procedure_reference_blocks_whole_visit(self):
+        gateway, handoff = self.procedure_fixture()
+        self.assertIsNotNone(resolve_sources(gateway, handoff))
+        gateway.frappe.db.add("Sales Invoice Item", "Competing", reference_dt="Service Request",
+                              reference_dn="Procedure Request 1")
+        self.assertIsNone(resolve_sources(gateway, handoff))
+        self.assertIsNone(resolve_estimate_sources(gateway, handoff))
 
     def test_visit_sources_use_bounded_frappe_projections_without_raw_sql(self):
         gateway, handoff = self.fixture(2)

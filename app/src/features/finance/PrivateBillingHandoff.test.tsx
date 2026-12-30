@@ -97,6 +97,31 @@ function previewMixedSnapshot() {
     grand_total: "773.00",
   };
 }
+const procedureLabels = ["ทำแผลที่แขน", "ทำแผลที่ขา"] as const;
+function procedureSnapshot(mixed: boolean) {
+  const source = snapshot();
+  const [labRow] = source.rows;
+  if (!labRow) throw new Error("Expected lab snapshot row");
+  const lab = { ...labRow, quantity: mixed ? 1.5 : 1 };
+  return {
+    ...source,
+    rows: [
+      consultationRow, lab, ...(mixed ? [medicationRow] : []),
+      // These requests use one Item upstream; the wire projection omits that Item.
+      ...procedureLabels.map((service_display) => ({ ...lab, kind: "procedure", service_display, quantity: 1 })),
+    ],
+  };
+}
+function pricedProcedureSnapshot(mixed: boolean) {
+  const source = procedureSnapshot(mixed);
+  const rates = ["500.00", mixed ? "101.24" : "125.50", ...(mixed ? ["10.00"] : []), "350.00", "620.00"];
+  const amounts = ["500.00", mixed ? "151.86" : "125.50", ...(mixed ? ["120.00"] : []), "350.00", "620.00"];
+  return {
+    ...source, currency: "THB",
+    rows: source.rows.map((row, index) => ({ ...row, rate: rates[index], amount: amounts[index] })),
+    grand_total: mixed ? "1741.86" : "1595.50",
+  };
+}
 function queueReply(numbers: string[], truncated = false) {
   return { state: "ready", items: numbers.map((appointment_number) => ({
     appointment_number, rows: snapshot(appointment_number, "QUEUE ONLY").rows,
@@ -243,6 +268,185 @@ it("shows the Thai no-charge label before either pricing action", async () => {
   expect(review.queryByRole("columnheader", { name: "ราคาต่อหน่วย (บาท)" })).toBeNull();
   expect(review.queryByText("ยอดรวมโดยประมาณ")).toBeNull();
   expect(fetch.mock.calls.map(([url]) => url)).toEqual([NATIVE_BOOTSTRAP, queue, read]);
+});
+
+it.each([
+  {
+    locale: "en", mixed: false, recover: true, load: openQueue, open: `Open handoff for ${number}`,
+    estimate: "Review estimate", preview: "Preview invoice", previewTitle: "Unsaved invoice preview",
+    review: "Review and issue invoice", confirm: "Confirm and issue invoice", kind: "Procedure order",
+    unit: "THB", table: "Billing source snapshot", estimateTotal: "1595.50", previewTotal: "1600.50",
+    note: "An invoice does not confirm that a procedure was performed.", noPayment: "No payment was taken.",
+  },
+  {
+    locale: "th", mixed: true, recover: false, load: "โหลดรายการส่งต่อค่าบริการ", open: `เปิดข้อมูลนัด ${number}`,
+    estimate: "ตรวจราคาประเมิน", preview: "ดูตัวอย่างใบแจ้งหนี้", previewTitle: "ตัวอย่างใบแจ้งหนี้ที่ยังไม่ได้บันทึก",
+    review: "ทบทวนก่อนออกใบแจ้งหนี้", confirm: "ยืนยันออกใบแจ้งหนี้", kind: "คำขอหัตถการ",
+    unit: "บาท", table: "ข้อมูลค่าบริการ ณ เวลาที่ส่ง", estimateTotal: "1741.86", previewTotal: "1746.86",
+    note: "ใบแจ้งหนี้ไม่ได้ยืนยันว่าทำหัตถการแล้ว", noPayment: "ยังไม่ได้รับชำระเงิน",
+  },
+])("reviews distinct procedure prices and explicitly issues in $locale", async (labels) => {
+  localStorage.setItem(LOCALE_KEY, labels.locale);
+  const fetch = vi.spyOn(globalThis, "fetch");
+  const requests: unknown[] = [];
+  const priced = pricedProcedureSnapshot(labels.mixed);
+  const receipt = { ...issued, grand_total: labels.previewTotal };
+  server.use(
+    http.post(read, () => HttpResponse.json({ message: procedureSnapshot(labels.mixed) })),
+    http.post(estimate, () => HttpResponse.json({ message: priced })),
+    http.post(preview, () => HttpResponse.json({ message: {
+      ...priced, basis: "native_mapping", issue_review: issueReview, grand_total: labels.previewTotal,
+      rows: priced.rows.map((row) => row.service_display === procedureLabels[1]
+        ? { ...row, rate: "625.00", amount: "625.00" } : row),
+    } })),
+    http.post(issue, async ({ request }) => {
+      requests.push(await request.json());
+      return labels.recover ? HttpResponse.error() : HttpResponse.json({ message: receipt });
+    }),
+    http.post(issueStatus, async ({ request }) => {
+      requests.push(await request.json());
+      return HttpResponse.json({ message: receipt });
+    }),
+  );
+  cashier();
+  const user = userEvent.setup();
+  await user.click(await screen.findByRole("button", { name: labels.load }));
+  await user.click(await screen.findByRole("button", { name: labels.open }));
+  await user.click(await screen.findByRole("button", { name: labels.estimate }));
+  expect((await screen.findByText(labels.estimateTotal)).closest("dd")).toHaveTextContent(`${labels.estimateTotal} ${labels.unit}`);
+  const snapshotTable = within(screen.getByRole("table", { name: labels.table }));
+  function expectProcedureRow(table: ReturnType<typeof within>, name: string, price: string, showStatus = false) {
+    const row = table.getByRole("row", { name: new RegExp(name) });
+    const status = labels.locale === "th" ? "รอดำเนินการ" : "Pending";
+    expect(within(row).getAllByRole("cell").map((cell) => cell.textContent))
+      .toEqual([labels.kind, name, "1", ...(showStatus ? [status] : []), price, price]);
+  }
+  expectProcedureRow(snapshotTable, procedureLabels[0], "350.00", true);
+  expectProcedureRow(snapshotTable, procedureLabels[1], "620.00", true);
+  await user.click(screen.getByRole("button", { name: labels.preview }));
+  const nativePreview = within(await screen.findByRole("region", { name: labels.previewTitle }));
+  expectProcedureRow(nativePreview, procedureLabels[0], "350.00");
+  expectProcedureRow(nativePreview, procedureLabels[1], "625.00");
+  await user.click(screen.getByRole("button", { name: labels.review }));
+  expect(screen.getByText(labels.note)).toBeVisible();
+  expect(screen.getAllByText(labels.previewTotal).at(-1)?.parentElement)
+    .toHaveTextContent(`${labels.previewTotal} ${labels.unit}`);
+  expect(fetch.mock.calls.map(([url]) => url)).toEqual([NATIVE_BOOTSTRAP, queue, read, estimate, preview]);
+  await user.click(screen.getByRole("button", { name: labels.confirm }));
+  const result = (await screen.findByText(issued.invoice)).closest('[role="status"]');
+  expect(result).toHaveTextContent(`${labels.previewTotal} ${labels.unit}`);
+  expect(result).toHaveTextContent(labels.noPayment);
+  const body = { appointment_number: number, issue_review: issueReview };
+  expect(requests).toEqual(labels.recover ? [body, body] : [body]);
+  await user.click(screen.getByRole("button", { name: labels.open }));
+  await screen.findByText(procedureLabels[0]);
+  expect(screen.queryByRole("button", { name: labels.preview })).not.toBeInTheDocument();
+  expect(fetch.mock.calls.map(([url]) => url)).toEqual([
+    NATIVE_BOOTSTRAP, queue, read, estimate, preview, issue, ...(labels.recover ? [issueStatus] : []), read,
+  ]);
+});
+
+it.each([false, true])("withholds the whole review for an unknown procedure (medication: %s)", async (mixed) => {
+  const fetch = vi.spyOn(globalThis, "fetch");
+  const source = procedureSnapshot(mixed);
+  server.use(http.post(read, () => HttpResponse.json({ message: {
+    ...source,
+    rows: source.rows.map((row) => row.service_display === procedureLabels[1]
+      ? { ...row, state: "unknown", quantity: null, billing_status_at_snapshot: null } : row),
+  } })));
+  cashier();
+  const user = userEvent.setup();
+  await user.click(await screen.findByRole("button", { name: openQueue }));
+  await user.click(await screen.findByRole("button", { name: `Open handoff for ${number}` }));
+  expect(await screen.findByText(procedureLabels[1])).toBeVisible();
+  expect(screen.getByText("Estimate and invoice preview are unavailable for this visit.")).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Review estimate" })).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Preview invoice" })).not.toBeInTheDocument();
+  expect(fetch.mock.calls.map(([url]) => url)).toEqual([NATIVE_BOOTSTRAP, queue, read]);
+});
+
+it("keeps the queue usable when a procedure visit has a non-unit lab without medication", async () => {
+  const fetch = vi.spyOn(globalThis, "fetch");
+  const source = procedureSnapshot(false);
+  const unsupported = { ...source, rows: source.rows.map((row) => row.kind === "lab" ? { ...row, quantity: 1.5 } : row) };
+  const unrelated = snapshot(second, "Unrelated lab");
+  server.use(
+    http.post(queue, () => HttpResponse.json({ message: {
+      ...queueReply([]),
+      items: [unsupported, unrelated].map(({ appointment_number, rows }) => ({ appointment_number, rows })),
+    } })),
+    http.post(read, async ({ request }) => {
+      const body = await request.json() as { appointment_number: string };
+      return HttpResponse.json({ message: body.appointment_number === number ? unsupported : unrelated });
+    }),
+    http.post(estimate, () => HttpResponse.json({ message: pricedSnapshot(unrelated) })),
+  );
+  cashier();
+  const user = userEvent.setup();
+  await user.click(await screen.findByRole("button", { name: openQueue }));
+  await user.click(await screen.findByRole("button", { name: `Open handoff for ${number}` }));
+  expect(await screen.findByText(procedureLabels[0])).toBeVisible();
+  expect(screen.getByText(procedureLabels[1])).toBeVisible();
+  const lab = within(screen.getByRole("row", { name: /Complete Blood Count/ }));
+  expect(lab.getByRole("cell", { name: "1.5" })).toBeVisible();
+  expect(screen.getByText("Estimate and invoice preview are unavailable for this visit.")).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Review estimate" })).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Preview invoice" })).not.toBeInTheDocument();
+  expect(fetch.mock.calls.map(([url]) => url)).toEqual([NATIVE_BOOTSTRAP, queue, read]);
+
+  await user.click(screen.getByRole("button", { name: `Open handoff for ${second}` }));
+  expect(await screen.findByText("Unrelated lab")).toBeVisible();
+  await user.click(screen.getByRole("button", { name: "Review estimate" }));
+  expect((await screen.findByText("125.50", { selector: "dd bdi" })).closest("dd")).toHaveTextContent("125.50 THB");
+  expect(fetch.mock.calls.map(([url]) => url)).toEqual([NATIVE_BOOTSTRAP, queue, read, read, estimate]);
+});
+
+it.each(["missing price", "swapped procedure rows"])("does not offer procedure issue for %s", async (scenario) => {
+  const fetch = vi.spyOn(globalThis, "fetch");
+  const source = pricedProcedureSnapshot(false);
+  server.use(
+    http.post(read, () => HttpResponse.json({ message: procedureSnapshot(false) })),
+    http.post(preview, () => HttpResponse.json({ message: scenario === "missing price" ? { state: "unavailable" } : {
+      ...source, basis: "native_mapping", issue_review: issueReview,
+      rows: [...source.rows.slice(0, -2), ...source.rows.slice(-2).reverse()],
+    } })),
+  );
+  cashier();
+  const user = userEvent.setup();
+  await user.click(await screen.findByRole("button", { name: openQueue }));
+  await user.click(await screen.findByRole("button", { name: `Open handoff for ${number}` }));
+  await user.click(await screen.findByRole("button", { name: "Preview invoice" }));
+  expect(await screen.findByText("Invoice preview unavailable.")).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Review and issue invoice" })).not.toBeInTheDocument();
+  expect(fetch.mock.calls.map(([url]) => url)).toEqual([NATIVE_BOOTSTRAP, queue, read, preview]);
+});
+
+it.each([
+  { reason: "stale review", status: 409 },
+  { reason: "access revoked", status: 403 },
+])("does not replay procedure issue after $reason", async ({ status }) => {
+  const fetch = vi.spyOn(globalThis, "fetch");
+  server.use(
+    http.post(read, () => HttpResponse.json({ message: procedureSnapshot(false) })),
+    http.post(preview, () => HttpResponse.json({ message: {
+      ...pricedProcedureSnapshot(false), basis: "native_mapping", issue_review: issueReview,
+    } })),
+    http.post(issue, () => new HttpResponse(null, { status })),
+    http.post(issueStatus, () => HttpResponse.json({ message: { state: "unavailable" } })),
+  );
+  cashier();
+  const user = userEvent.setup();
+  await user.click(await screen.findByRole("button", { name: openQueue }));
+  await user.click(await screen.findByRole("button", { name: `Open handoff for ${number}` }));
+  await user.click(await screen.findByRole("button", { name: "Preview invoice" }));
+  await user.click(await screen.findByRole("button", { name: "Review and issue invoice" }));
+  await user.click(screen.getByRole("button", { name: "Confirm and issue invoice" }));
+  expect(await screen.findByText(/check the invoice list and do not issue again/i)).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Confirm and issue invoice" })).not.toBeInTheDocument();
+  expect(screen.queryByText("Invoice issued")).not.toBeInTheDocument();
+  expect(fetch.mock.calls.map(([url]) => url)).toEqual([
+    NATIVE_BOOTSTRAP, queue, read, preview, issue, ...(status === 409 ? [issueStatus] : []),
+  ]);
 });
 
 it("accepts mixed Lab quantities, keeps duplicate medication rows distinct, and clears prior pricing", async () => {

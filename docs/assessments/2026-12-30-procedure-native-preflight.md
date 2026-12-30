@@ -168,3 +168,20 @@ The feature branch includes `dc63bea` (Customer-resolved selling price
 list bound through preview, issue and status); the deployed A8–A9 tree
 does not. Qualify the pricing dependency explicitly before deployment.
 Branch tests alone cannot certify the running UAT price selection.
+
+## Multiple orders for one Item
+
+On the existing UAT site, `Selling Settings.allow_multiple_items` was
+`1` on readback. In the installed ERPNext `selling_controller.py:845–905`,
+this setting permits repeated Item lines. With the setting off, the
+non-stock Sales Invoice check compares Item, description and Sales Order
+or Delivery Note, not the Service Request. Do not merge orders, change
+descriptions or alter the setting to force submission. This check is
+separate from Marley's validation of an already invoiced request.
+
+Installed metadata defines `Procedure Prescription.no_of_sessions` and
+`Service Request.quantity` as Int (default 1), `qty_invoiced` as Float
+(default 0), and `billing_status` as Select (default Pending). The
+prescription stores `service_request` as Data, not a Link. Defaults do
+not establish actual order identity or remaining quantity. Verify both
+from persisted records; these read-only checks are not an invoice test.

@@ -187,12 +187,8 @@ def test_issues_exact_original_native_document_after_current_checks(visit):
     ]
 
 
-def test_procedure_reference_survives_issue(visit):
-    """Pin the generic Service Request child reference at the issue seam.
-
-    Reviewed posting evidence is supplied here directly; procedure source
-    construction is outside this characterization.
-    """
+@pytest.fixture
+def procedure_visit(visit):
     procedure_request = dict(
         template_dt="Clinical Procedure Template",
         template_dn="PROC-TPL-1",
@@ -204,45 +200,81 @@ def test_procedure_reference_survives_issue(visit):
         billing_status="Pending",
     )
     for store in (visit.db.store, visit.fresh.store):
-        store["Service Request", "SR-1"].update(procedure_request)
+        first = store["Service Request", "SR-1"]
+        first.update(procedure_request)
+        store["Service Request", "SR-2"] = dict(first, name="SR-2", template_dn="PROC-TPL-2")
     procedure_references = (
         ("Patient Appointment", ("A-1",)),
         ("Patient Encounter", ("ENC-1",)),
-        ("Service Request", ("SR-1",)),
+        ("Service Request", ("SR-1", "SR-2")),
     )
     visit.db.reference_groups = visit.fresh.reference_groups = procedure_references
     lines = (
         mixed_line("CONSULT", "Patient Appointment", "A-1", 1, 300, 300, "Unit"),
         mixed_line("PROC-1", "Service Request", "SR-1", 1, 60, 60, "Unit"),
+        mixed_line("PROC-1", "Service Request", "SR-2", 1, 60, 60, "Unit"),
     )
     visit.prepare_evidence = lambda scope: mixed_evidence(
-        scope, grand_total=Decimal("360.00"), invoice_lines=lines,
+        scope, grand_total=Decimal("420.00"), invoice_lines=lines,
     )
     visit.invoice.items = [
         mixed_item("CONSULT", "Patient Appointment", "A-1", 1, 300, 300, "Unit"),
         mixed_item("PROC-1", "Service Request", "SR-1", 1, 60, 60, "Unit"),
+        mixed_item("PROC-1", "Service Request", "SR-2", 1, 60, 60, "Unit"),
     ]
     for field in (
         "total", "net_total", "base_total", "base_net_total",
         "grand_total", "base_grand_total", "outstanding_amount",
     ):
-        setattr(visit.invoice, field, 360)
+        setattr(visit.invoice, field, 420)
+    return visit
+
+
+def test_procedure_reference_survives_issue(procedure_visit):
+    """Supply reviewed evidence directly to pin posting and exact readback."""
+    visit = procedure_visit
     assert visit.invoice.name is None
     assert visit.events == []
 
-    assert _issue(visit) == ("SI-POSTED", "360.00")
-    procedure = visit.invoice.items[1]
-    assert procedure.reference_dt == "Service Request"
-    assert procedure.reference_dn == "SR-1"
+    assert _issue(visit) == ("SI-POSTED", "420.00")
+    assert [(line.item_code, line.reference_dt, line.reference_dn) for line in visit.invoice.items[1:]] == [
+        ("PROC-1", "Service Request", "SR-1"), ("PROC-1", "Service Request", "SR-2"),
+    ]
     assert visit.invoice.update_stock == 0
-    assert visit.events[:6] == [
+    assert visit.events[:7] == [
         ("lock", "Patient Appointment", "A-1"),
         ("lock", "Patient Encounter", "ENC-1"),
         ("lock", "Service Request", "SR-1"),
+        ("lock", "Service Request", "SR-2"),
         "fresh", "insert", "submit",
     ]
+    for name in ("SR-1", "SR-2"):
+        request = visit.db.store["Service Request", name]
+        assert (request["qty_invoiced"], request["billing_status"]) == (1, "Invoiced")
+
+    # Even a new unsaved mapping with the old digest cannot post again.
+    visit.invoice.name = None
+    visit.invoice.docstatus = 0
+    with pytest.raises(guard.PostingDenied):
+        _issue(visit)
     assert visit.events.count("insert") == 1
     assert visit.events.count("submit") == 1
+
+
+@pytest.mark.parametrize("change", ["price", "quantity", "authorization"])
+def test_stale_review_never_posts(procedure_visit, change):
+    visit = procedure_visit
+    if change == "price":
+        visit.fresh_review = "updated-price-digest"
+    if change == "quantity":
+        visit.fresh.store["Service Request", "SR-2"]["quantity"] = 2
+    if change == "authorization":
+        visit.fresh_review = None
+    with pytest.raises(guard.PostingDenied):
+        _issue(visit)
+    assert "fresh" in visit.events
+    assert "insert" not in visit.events
+    assert "submit" not in visit.events
 
 
 @pytest.mark.parametrize("change", ["stale-review", "fresh-digest", "missing-membership", "draft", "revision", "billed"])

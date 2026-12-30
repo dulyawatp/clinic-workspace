@@ -403,6 +403,9 @@ function HandoffQueue({ issueAttempted, markIssueAttempt }: {
                       <div>{th
                         ? "การยืนยันจะออกใบแจ้งหนี้สำหรับนัดนี้ แต่จะไม่รับชำระเงิน"
                         : "Confirming issues an invoice for this appointment but does not take payment."}</div>
+                      {hasProcedure && <div>{th
+                        ? "ใบแจ้งหนี้ไม่ได้ยืนยันว่าทำหัตถการแล้ว"
+                        : "An invoice does not confirm that a procedure was performed."}</div>}
                       <div className="cashier-handoff-estimate-action">
                         <Button variant="primary" onClick={() => void confirmIssue()}>
                           {th ? "ยืนยันออกใบแจ้งหนี้" : "Confirm and issue invoice"}
