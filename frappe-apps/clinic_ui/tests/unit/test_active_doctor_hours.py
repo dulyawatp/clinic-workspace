@@ -700,6 +700,73 @@ def test_add_slot_preserves_friday_and_adds_positive_checkin_wednesday(harness):
     assert result == h.detail()
 
 
+def _many_slot_schedule(harness, count):
+    harness.add_unit()
+    schedule = harness.add_schedule("sched-1", [
+        slot_row(
+            f"existing-{i + 1}", "Monday",
+            f"{i // 3:02d}:{i % 3 * 20:02d}:00",
+            f"{i // 3:02d}:{i % 3 * 20 + 10:02d}:00", 10, 1,
+        )
+        for i in range(count)
+    ])
+    harness.add_practitioner("doc-1", "Dr Same Name", attachments=[("sched-1", "unit-1")])
+    return schedule
+
+
+def test_detail_reads_more_than_56_slots(harness):
+    schedule = _many_slot_schedule(harness, 58)
+
+    schedules = harness.detail()["schedules"]
+
+    assert len(schedules) == 1
+    slots = schedules[0]["slots"]
+    assert [(slot["from_time"], slot["to_time"]) for slot in slots] == [
+        (row.from_time[:5], row.to_time[:5]) for row in schedule.time_slots
+    ]
+
+
+def test_add_slot_appends_57th_row_and_confirms_receipt(harness):
+    schedule = _many_slot_schedule(harness, 56)
+    before = harness.detail()["schedules"][0]
+    names = [row.name for row in schedule.time_slots]
+    slot = {
+        "day": "Wednesday", "from_time": "09:00", "to_time": "10:00",
+        "duration": 30, "maximum_appointments": 2,
+    }
+
+    result = harness.add_slot({
+        "practitioner": "doc-1", "schedule": "sched-1", "unit": "unit-1",
+        "version": before["version"], "slot": slot,
+    })
+
+    assert "code" not in result, result
+    assert harness.frappe.save_calls == [("Practitioner Schedule", "sched-1")]
+    assert [row.name for row in schedule.time_slots] == [*names, "sched-1-slot-57"]
+    saved = result["schedules"][0]
+    assert saved["version"] != before["version"]
+    assert saved["slots"] == [*before["slots"], slot]
+    assert result == harness.detail()
+
+
+def test_add_slot_rejects_overlap_with_final_row_beyond_56_without_save(harness):
+    schedule = _many_slot_schedule(harness, 58)
+    before = harness.detail()
+    last = schedule.time_slots[-1]
+
+    assert len(before["schedules"]) == 1
+    assert harness.add_slot({
+        "practitioner": "doc-1", "schedule": "sched-1", "unit": "unit-1",
+        "version": before["schedules"][0]["version"],
+        "slot": {
+            "day": last.day, "from_time": last.from_time[:5], "to_time": last.to_time[:5],
+            "duration": 10, "maximum_appointments": 1,
+        },
+    }) == {"code": "VALIDATION"}
+    assert harness.frappe.save_calls == []
+    assert harness.detail() == before
+
+
 def test_add_slot_does_not_convert_timed_zero_maximum_schedule(harness):
     h = harness
     h.friday_schedule()

@@ -53,6 +53,24 @@ const addPayload = {
 };
 const priorSlots: readonly ActiveSlot[] = [existingSlot];
 const otherSlot: ActiveSlot = { ...existingSlot, day: "Monday" };
+const manyPriorSlots: ActiveSlot[] = Array.from({ length: 56 }, (_, i) => {
+  const hour = String(Math.floor(i / 4)).padStart(2, "0");
+  const minute = (i % 4) * 15;
+  return {
+    day: "Monday",
+    from_time: `${hour}:${String(minute).padStart(2, "0")}`,
+    to_time: `${hour}:${minute + 10}`,
+    duration: 10,
+    maximum_appointments: 1,
+  };
+});
+const manySlotReceipt: ActiveHours = {
+  ...updated,
+  schedules: updated.schedules.map((schedule) => ({
+    ...schedule,
+    slots: [...manyPriorSlots, newSlot],
+  })),
+};
 
 beforeEach(() => {
   session.token = "active-csrf";
@@ -145,6 +163,13 @@ it("reads active hours with exact practitioner and CSRF-protected POST", async (
   }));
 });
 
+it("reads active hours with 57 valid slots in order", async () => {
+  vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ message: manySlotReceipt }));
+
+  expect(await readActiveHours("HP-2", new AbortController().signal))
+    .toEqual({ kind: "ready", value: manySlotReceipt });
+});
+
 it.each(["", " HP-2", "HP-2 ", "x".repeat(141), "HP\n2"])(
   "does not read active hours for invalid practitioner %j",
   async (practitioner) => {
@@ -182,6 +207,14 @@ it("adds one slot with exact payload and verifies the updated active hours recei
       "X-Frappe-CSRF-Token": "active-csrf",
     }),
   }));
+});
+
+it("confirms the 57th slot receipt without retry", async () => {
+  const fetch = vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ message: manySlotReceipt }));
+
+  expect(await addActiveSlot(addPayload, new AbortController().signal, manyPriorSlots))
+    .toEqual({ kind: "ready", value: manySlotReceipt });
+  expect(fetch).toHaveBeenCalledTimes(1);
 });
 
 it.each([

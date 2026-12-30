@@ -157,7 +157,7 @@ def _new_slot(slot):
 
 def _slots_from_schedule(schedule):
     rows = getattr(schedule, "time_slots", None)
-    if not isinstance(rows, (list, tuple)) or len(rows) > 56:
+    if not isinstance(rows, (list, tuple)):
         raise ValueError("Invalid time slots")
     return [_slot_view(row) for row in rows]
 
@@ -634,8 +634,6 @@ def add_slot(
         or _slots_from_schedule(schedule) != fresh_target["slots"]
     ):
         raise StaleRevision()
-    if len(fresh_target["slots"]) >= 56:
-        raise InvalidSlot("Schedule is full")
     schedule.append("time_slots", dict(normalized))
     try:
         schedule.save()

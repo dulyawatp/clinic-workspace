@@ -30,7 +30,7 @@ const selection = { schedule: text, unit: text, version: text };
 const hoursSchema = z.strictObject({
   practitioner: text,
   name: text,
-  schedules: z.array(z.strictObject({ ...selection, slots: z.array(slotSchema).max(56) })).max(32),
+  schedules: z.array(z.strictObject({ ...selection, slots: z.array(slotSchema) })).max(32),
 }).refine(({ schedules }) =>
   new Set(schedules.map(({ schedule, unit }) => JSON.stringify([schedule, unit]))).size === schedules.length);
 const additionSchema = z.strictObject({
