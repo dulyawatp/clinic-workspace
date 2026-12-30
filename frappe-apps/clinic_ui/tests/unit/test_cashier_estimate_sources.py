@@ -12,6 +12,7 @@ from clinic_ui.core.cashier_billing_handoff import (
 from clinic_ui.runtime.cashier_estimate_sources import resolve_estimate_sources, resolve_sources
 from clinic_ui.runtime.cashier_medication_sources import medication_sources
 from clinic_ui.runtime.medication_billing_rows import _mixed_source_ids, with_medication_sources
+from .test_cashier_billing_handoff import NATIVE_PROCEDURE_NAMES
 
 
 STAMP = "2026-04-02 10:30:00"
@@ -251,7 +252,7 @@ class CashierEstimateSourceTests(unittest.TestCase):
         )
         return handoff, db
 
-    def procedure_fixture(self, *, medication=False, collation="BINARY"):
+    def procedure_fixture(self, *, medication=False, collation="BINARY", names=PROCEDURE_NAMES):
         if medication:
             handoff, db = self.mixed_fixture(collation=collation)
             gateway = SimpleNamespace(frappe=SimpleNamespace(db=db))
@@ -260,7 +261,7 @@ class CashierEstimateSourceTests(unittest.TestCase):
             db = gateway.frappe.db
         # All three procedures share the lab Item; two also share a template.
         db.add("Item", "Lab 0", disabled=0, is_sales_item=1, is_stock_item=0)
-        for template in PROCEDURE_NAMES:
+        for template in names:
             db.add(PROCEDURE, template, disabled=0, is_billable=1, consume_stock=0,
                    item="Lab 0", modified=STAMP.replace(" ", "T") + ".012345")
         rows = []
@@ -269,7 +270,7 @@ class CashierEstimateSourceTests(unittest.TestCase):
             for source in (APPOINTMENT, ENCOUNTER, PRACTITIONER,
                            ("Service Request", "Request 0"), ("Lab Test Template", "Template 0"))
         ]
-        for index, template in enumerate((*PROCEDURE_NAMES, PROCEDURE_NAMES[0])):
+        for index, template in enumerate((*names, names[0])):
             db.add_procedure(index, template)
             ref = f"Procedure Request {index}"
             rows.append(BillingHandoffRow(ref, "Lab 0", "procedure", template, 1, "Pending", "snapshot"))
@@ -299,6 +300,19 @@ class CashierEstimateSourceTests(unittest.TestCase):
                 filters,
             )
         self.assertEqual(len(posted_checks), 2)
+
+    def test_native_procedure_names_are_looked_up_exactly_for_estimate_and_issue(self):
+        for name in NATIVE_PROCEDURE_NAMES:
+            with self.subTest(name=name):
+                gateway, handoff = self.procedure_fixture(names=(name, PROCEDURE_NAMES[1]))
+                db = gateway.frappe.db
+                expected = (PATIENT[1], CUSTOMER[1], Decimal("250.75"), PRACTITIONER[1])
+                self.assertEqual(resolve_estimate_sources(gateway, handoff), expected)
+                self.assertEqual(resolve_sources(gateway, handoff), expected)
+                self.assertEqual(
+                    [key for doctype, key, _ in db.value_reads if doctype == PROCEDURE],
+                    [name, PROCEDURE_NAMES[1], name] * 2,
+                )
 
     def test_procedure_and_medication_wrap_complete_revision_for_estimate_only(self):
         gateway, handoff = self.procedure_fixture(medication=True)

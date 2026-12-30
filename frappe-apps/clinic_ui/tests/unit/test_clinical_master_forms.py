@@ -615,6 +615,28 @@ class ClinicalMasterFormsTests(unittest.TestCase):
                 with self.assertRaises(Invalid):
                     clinical_master_forms.create_procedure_template(self.gateway, invalid, "csrf")
 
+    def test_procedure_create_preserves_native_name_but_rejects_wire_unsafe_names(self):
+        payload = {
+            "name": "Wound care + dressing / wrap (25%)",
+            "description": "Clean and dress wound", "item": "PROC-1", "item_group": "Services",
+        }
+        self.gateway.create_clinical_master_procedure_template.side_effect = (
+            lambda submitted: {"name": submitted["name"]}
+        )
+        self.assertEqual(clinical_master_forms.create_procedure_template(
+            self.gateway, payload, "csrf"
+        ), {"name": payload["name"]})
+        self.gateway.create_clinical_master_procedure_template.assert_called_once_with(payload)
+        self.gateway.create_clinical_master_procedure_template.reset_mock()
+        for name in ("Wound\u200bcare", "Wound\x85care", "Wound\ue000care", "𐐀" * 141):
+            with self.subTest(name=name), self.assertRaisesRegex(
+                Invalid, r"^Invalid procedure template fields\.$",
+            ):
+                clinical_master_forms.create_procedure_template(
+                    self.gateway, payload | {"name": name}, "csrf"
+                )
+        self.gateway.create_clinical_master_procedure_template.assert_not_called()
+
     def test_procedure_description_accepts_multiline_small_text(self):
         payload = {
             "name": "Wound dressing",

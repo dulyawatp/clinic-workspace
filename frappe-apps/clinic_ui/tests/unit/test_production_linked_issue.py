@@ -107,6 +107,31 @@ class ProductionLinkedIssueTests(unittest.TestCase):
         for request in requests.values():
             request.check_permission.assert_called_once_with("read")
 
+    def test_wire_unsafe_procedure_name_is_denied_before_native_submit(self):
+        self.gateway._linked_fields = Mock()
+        self.gateway._linked_procedure_schema = Mock()
+        self.gateway._verify_submitted_procedure_orders = Mock()
+        for name in ("Wound\x85care", "Wound\u200bcare", "Wound\ue000care", "A < B", "𐐀" * 141):
+            with self.subTest(name=name):
+                self.gateway.frappe.get_doc.side_effect = lambda doctype, ref: {
+                    ("Clinical Procedure Template", name): SimpleNamespace(
+                        name=name, disabled=0, is_billable=1, consume_stock=0, item="SERVICE",
+                        check_permission=Mock(),
+                    ),
+                    ("Item", "SERVICE"): SimpleNamespace(
+                        name="SERVICE", disabled=0, is_sales_item=1, is_stock_item=0,
+                        check_permission=Mock(),
+                    ),
+                }[doctype, ref]
+                draft = {"name": "PROC-ROW-1", "procedure": name, "no_of_sessions": 1}
+                self.encounter.procedure_prescription = [draft.copy()]
+                with self.assertRaisesRegex(LinkedEncounterError, "^procedure template unavailable$"):
+                    self.submit()
+                self.gateway.frappe.get_doc.assert_not_called()
+                self.encounter.submit.assert_not_called()
+                self.assertEqual(self.encounter.docstatus, 0)
+                self.assertEqual(self.encounter.procedure_prescription, [draft])
+
     def test_multi_session_procedure_cannot_submit_and_keeps_original_draft(self):
         self.set_up_procedure_submit()
         self.encounter.procedure_prescription[0]["no_of_sessions"] = 2

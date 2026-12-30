@@ -146,6 +146,11 @@ html:has(.linked-visit-actionbar) { scroll-padding-block-end: 7rem; }
   background: color-mix(in srgb, var(--primary) 3%, var(--surface));
 }
 
+.linked-procedure-name {
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
 .linked-treatment-name {
   margin: 0;
   color: var(--ink);

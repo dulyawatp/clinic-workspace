@@ -5,7 +5,7 @@ import re
 from html.parser import HTMLParser
 
 from clinic_ui.core.policy import ADMIN_ROLE_CODES, AUTOMATIC_FRAMEWORK_ROLES
-from clinic_ui.core.text import is_wire_safe_text
+from clinic_ui.core.text import is_procedure_template_name, is_wire_safe_text
 from clinic_ui.core.write_fence import LATCH_ACTOR
 from clinic_ui.endpoints import common, production_read
 from clinic_ui.runtime.clinical_master_forms import (
@@ -87,11 +87,11 @@ def _charge_rate(value):
     return type(value) in (int, float) and math.isfinite(value) and 0 <= value < 10**12
 
 
-def _validate(gateway, payload, expected, message):
+def _validate(gateway, payload, expected, message, *, name_check=_text):
     if (
         not isinstance(payload, dict)
         or payload.keys() != expected
-        or not _text(payload.get("name"))
+        or not name_check(payload.get("name"))
     ):
         gateway.frappe.throw(message, gateway.frappe.ValidationError)
 
@@ -195,7 +195,10 @@ def search_procedure_groups(gateway, payload, csrf_token):
 
 def create_procedure_template(gateway, payload, csrf_token):
     _authorize(gateway, csrf_token, write=True)
-    _validate(gateway, payload, _PROCEDURE_TEMPLATE_FIELDS, "Invalid procedure template fields.")
+    _validate(
+        gateway, payload, _PROCEDURE_TEMPLATE_FIELDS, "Invalid procedure template fields.",
+        name_check=is_procedure_template_name,
+    )
     description = payload["description"]
     if (
         not isinstance(description, str)

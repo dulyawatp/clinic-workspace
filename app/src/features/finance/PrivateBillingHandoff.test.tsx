@@ -248,6 +248,49 @@ it.each([
   expect(fetch.mock.calls.map(([url]) => url)).toEqual([NATIVE_BOOTSTRAP, queue, read]);
 });
 
+it.each([
+  {
+    locale: "en", load: openQueue, open: `Open handoff for ${number}`, previewAction: "Preview invoice",
+    caption: "Invoice preview lines", review: "Review and issue invoice", confirm: "Confirm and issue invoice",
+  },
+  {
+    locale: "th", load: "โหลดรายการส่งต่อค่าบริการ", open: `เปิดข้อมูลนัด ${number}`, previewAction: "ดูตัวอย่างใบแจ้งหนี้",
+    caption: "รายการในตัวอย่างใบแจ้งหนี้", review: "ทบทวนก่อนออกใบแจ้งหนี้", confirm: "ยืนยันออกใบแจ้งหนี้",
+  },
+])("renders exact native procedure names as text in $locale", async ({ locale, load, open, previewAction, caption, review, confirm }) => {
+  localStorage.setItem(LOCALE_KEY, locale);
+  const names = ["ทำแผลที่แขน  + dressing (left/right) 10% &lt;em&gt;", "𠀀".repeat(140)];
+  const source = procedureSnapshot(false);
+  const rows = source.rows.filter((row) => row.kind === "procedure")
+    .map((row, index) => ({ ...row, service_display: names[index] }));
+  server.use(
+    http.post(queue, () => HttpResponse.json({ message: {
+      ...queueReply([number]), items: [{ appointment_number: number, rows }],
+    } })),
+    http.post(read, () => HttpResponse.json({ message: { ...source, rows } })),
+    http.post(preview, () => HttpResponse.json({ message: {
+      ...source, basis: "native_mapping", currency: "THB", grand_total: "420.00", issue_review: issueReview,
+      rows: rows.map((row) => ({ ...row, rate: "210.00", amount: "210.00" })),
+    } })),
+    http.post(issue, () => HttpResponse.error()),
+    http.post(issueStatus, () => HttpResponse.json({ message: { ...issued, grand_total: "420.00" } })),
+  );
+  cashier();
+  const user = userEvent.setup();
+  const exact = { normalizer: (text: string) => text };
+  await user.click(await screen.findByRole("button", { name: load }));
+  await user.click(await screen.findByRole("button", { name: open }));
+  for (const name of names) expect(await screen.findByText(name, exact)).toBeVisible();
+  await user.click(screen.getByRole("button", { name: previewAction }));
+  const table = await screen.findByRole("table", { name: caption });
+  for (const name of names) expect(within(table).getByText(name, exact)).toBeVisible();
+  expect(table.querySelector("em")).toBeNull();
+  await user.click(screen.getByRole("button", { name: review }));
+  await user.click(screen.getByRole("button", { name: confirm }));
+  expect(await screen.findByText(issued.invoice)).toBeVisible();
+  for (const name of names) expect(screen.getByText(name, exact)).toBeVisible();
+});
+
 it("shows the Thai no-charge label before either pricing action", async () => {
   localStorage.setItem(LOCALE_KEY, "th");
   const fetch = vi.spyOn(globalThis, "fetch");

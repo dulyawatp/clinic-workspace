@@ -487,7 +487,7 @@ function InvoicePreview({ result }: { result: ReadyPreview }) {
                 <tr role="row" key={index}>
                   <td role="cell">{billingKind(row.kind, th)}</td>
                   <td role="cell">
-                    <strong><bdi>{row.service_display}</bdi></strong>
+                    <strong><bdi className={row.kind === "procedure" ? "cashier-handoff-procedure-name" : undefined}>{row.service_display}</bdi></strong>
                     {row.state === "no_charge" && <>{" "}<Badge tone="neutral">{noChargeLabel(th)}</Badge></>}
                   </td>
                   <td role="cell" className="pc-num" data-label={qtyLabel}>
@@ -549,7 +549,7 @@ function Snapshot({ result, estimate }: { result: PrivateBillingSnapshot; estima
               return (
                 <tr role="row" key={index}>
                   <td role="cell">{billingKind(row.kind, th)}</td>
-                  <td role="cell">{row.service_display === null ? unknown : <strong><bdi>{row.service_display}</bdi></strong>}</td>
+                  <td role="cell">{row.service_display === null ? unknown : <strong><bdi className={row.kind === "procedure" ? "cashier-handoff-procedure-name" : undefined}>{row.service_display}</bdi></strong>}</td>
                   <td role="cell" className="pc-num" data-label={th ? "จำนวน" : "Qty"}>
                     {row.kind === "medication" ? <bdi>{displayedQuantity}</bdi> : displayedQuantity}
                   </td>

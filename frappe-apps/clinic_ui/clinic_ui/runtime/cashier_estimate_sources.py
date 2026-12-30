@@ -3,7 +3,8 @@
 from decimal import Decimal
 from hashlib import sha256
 
-from clinic_ui.core.cashier_billing_handoff import MAX_ROWS, _MAX_SAFE_QUANTITY, _catalogue_display
+from clinic_ui.core.cashier_billing_handoff import MAX_ROWS, _MAX_SAFE_QUANTITY
+from clinic_ui.core.text import is_procedure_template_name
 from clinic_ui.runtime.cashier_medication_sources import medication_sources
 from clinic_ui.runtime.doctor_billing_handoff_source import _identifier, _positive_quantity, _revision_timestamp
 from clinic_ui.runtime.medication_billing_rows import _mixed_source_ids
@@ -14,7 +15,8 @@ _PROCEDURE_TEMPLATE = "Clinical Procedure Template"
 
 
 def _one(db, doctype, name, fields, *, exact=False):
-    if not _identifier(name):
+    valid_name = is_procedure_template_name if doctype == _PROCEDURE_TEMPLATE else _identifier
+    if not valid_name(name):
         return None
     projection = ["name", *fields] if exact else list(fields)
     row = db.get_value(doctype, name, projection, as_dict=True, cache=False)
@@ -76,7 +78,6 @@ def _procedure_template(db, request, child, row):
     if (
         not _identifier(child["name"])
         or not template_name == child["procedure"] == row.service_display
-        or not _catalogue_display(template_name, procedure=True)
         or type(child["no_of_sessions"]) is not int
         or type(row.quantity) is not int
         or isinstance(request["quantity"], bool)

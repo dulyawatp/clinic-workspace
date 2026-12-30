@@ -36,3 +36,8 @@ def is_wire_safe_text(value, max_length=MAX_TEXT_LENGTH):
     """Opt-in text rule compatible with JS trim and Unicode ``\\p{C}`` rejection."""
     return (isinstance(value, str) and 0 < len(value) <= max_length and value == value.strip()
             and not any(category(char).startswith("C") for char in value))
+
+
+def is_procedure_template_name(value):
+    """Exact wire-safe native procedure name, not a free-text billing label."""
+    return is_wire_safe_text(value, 140) and "<" not in value and ">" not in value

@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { FRAPPE_CSRF_HEADER, frappeRequest } from "./frappe";
+import { procedureTemplateName } from "./procedure-template-name";
 import { nativeCsrfToken } from "./session";
 
 const text = (max: number) => z.string().min(1).max(max).refine((value) =>
@@ -49,8 +50,9 @@ const procedureDescription = z.string().refine((value) => {
   }
   return !hasDescriptionMarkup(value);
 }).transform((value) => value.trim());
-const procedureInput = z.strictObject({
-  name: label, description: procedureDescription, item: label, item_group: label,
+const procedureIdentity = z.strictObject({ name: procedureTemplateName });
+const procedureInput = procedureIdentity.extend({
+  description: procedureDescription, item: label, item_group: label,
 });
 
 export type PractitionerCharge = z.infer<typeof currentCharge>;
@@ -136,6 +138,6 @@ export function searchProcedureGroups(query: string, page: number, signal: Abort
 export function createProcedureTemplate(input: z.infer<typeof procedureInput>): Promise<ClinicalMasterOutcome<{ name: string }>> {
   const parsed = procedureInput.safeParse({ ...input, name: input.name.trim() });
   return parsed.success
-    ? request("create_procedure_template", parsed.data, identity)
+    ? request("create_procedure_template", parsed.data, procedureIdentity)
     : Promise.resolve({ state: "invalid" });
 }

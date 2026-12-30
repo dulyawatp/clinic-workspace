@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { frappeRequest, FRAPPE_CSRF_HEADER } from "./frappe";
+import { procedureTemplateName } from "./procedure-template-name";
 import { nativeCsrfToken } from "./session";
 
 function isHandoffIdentifier(value: string, max = 140) {
@@ -13,13 +14,9 @@ export function isHandoffAppointmentNumber(value: string) {
 }
 
 const number = z.string().refine(isHandoffAppointmentNumber);
-function catalogueLabelWith(alphabet: RegExp) {
-  return z.string().refine((value) =>
-    isHandoffIdentifier(value, 80) && value.split(/\s+/).length <= 8 && alphabet.test(value));
-}
-const catalogueLabel = catalogueLabelWith(/^[\p{L}\p{N} &()/.,-]+$/u);
-// Only Thai spelling marks extend the existing procedure catalogue alphabet.
-const procedureCatalogueLabel = catalogueLabelWith(/^[\p{L}\p{N}\u0E31\u0E34-\u0E3A\u0E47-\u0E4E &()/.,-]+$/u);
+const catalogueLabel = z.string().refine((value) =>
+  isHandoffIdentifier(value, 80) && value.split(/\s+/).length <= 8 &&
+  /^[\p{L}\p{N} &()/.,-]+$/u.test(value));
 const serviceQuantity = z.number().refine((value) => value > 0 && value <= Number.MAX_SAFE_INTEGER);
 const rowFields = {
   kind: z.enum(["consultation", "lab"]),
@@ -36,7 +33,7 @@ const snapshotServiceRow = z.union([
   z.strictObject({
     ...rowFields,
     kind: z.literal("procedure"),
-    service_display: procedureCatalogueLabel.nullable(),
+    service_display: procedureTemplateName.nullable(),
   }),
 ]).refine((value) => value.state === "unknown" ||
   (value.service_display !== null && value.quantity !== null && value.billing_status_at_snapshot !== null));
@@ -71,7 +68,7 @@ const priceFields = { rate: money, amount: money };
 const pricedProcedureRow = z.strictObject({
   ...priceFields,
   kind: z.literal("procedure"),
-  service_display: procedureCatalogueLabel,
+  service_display: procedureTemplateName,
   quantity: z.literal(1),
   billing_status_at_snapshot: z.literal("Pending"),
   state: z.literal("snapshot"),

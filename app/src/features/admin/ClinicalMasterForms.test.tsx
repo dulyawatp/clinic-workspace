@@ -366,7 +366,7 @@ it("pages authorized procedure choices, selects by keyboard and posts only the r
   open();
   const form = await procedureRegion();
   const name = form.getByLabelText("Template name");
-  expect(name).toHaveAttribute("maxlength", "140");
+  expect(name).not.toHaveAttribute("maxlength");
   await user.type(name, `  ${procedureInput.name}  `);
   const description = `Wound > 5 cm.\nSize < 5 cm.\ndose < threshold and pulse > 90\nKeep &gt; as written.\n${procedureInput.description}`;
   expect(description.length).toBeGreaterThan(140);
@@ -401,6 +401,27 @@ it("pages authorized procedure choices, selects by keyboard and posts only the r
   expect(groupReads).toEqual([{ body: { query: "Treatment", page: 1 }, workspace: "ADM", epoch: "native-epoch", csrf: "native-csrf" }]);
   expect(writes).toEqual([{ body: { ...procedureInput, description }, workspace: "ADM", epoch: "native-epoch", csrf: "native-csrf" }]);
 });
+
+it.each(["Wound care + dressing (left/right) 10%", "𠀀".repeat(140)])(
+  "lets Admin enter and receive the exact native procedure name %s",
+  async (nativeName) => {
+    procedureChoices();
+    const writes = record("create_procedure_template", () => HttpResponse.json({ message: { name: nativeName } }));
+    const user = userEvent.setup();
+    open();
+    const form = await fillProcedure(user);
+    const name = form.getByLabelText("Template name");
+    await user.clear(name);
+    await user.paste(nativeName);
+    expect(name).toHaveValue(nativeName);
+    expect(form.getByText(nativeName)).toBeVisible();
+    await user.click(form.getByRole("button", { name: "Create procedure template" }));
+    expect(await form.findByText(`Created procedure template ${nativeName}.`)).toBeVisible();
+    expect(writes).toEqual([{
+      body: { ...procedureInput, name: nativeName }, workspace: "ADM", epoch: "native-epoch", csrf: "native-csrf",
+    }]);
+  },
+);
 
 it("invalidates an authorized procedure choice as soon as its input is edited", async () => {
   procedureChoices();

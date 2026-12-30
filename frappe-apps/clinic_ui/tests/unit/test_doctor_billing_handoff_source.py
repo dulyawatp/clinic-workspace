@@ -14,6 +14,7 @@ from clinic_ui.core.cashier_billing_handoff import cashier_projection
 from clinic_ui.endpoints.linked_encounter import LinkedEncounterError
 from clinic_ui.runtime import doctor_billing_handoff_source as source, production_linked
 from clinic_ui.runtime.frappe_gateway import Gateway
+from .test_cashier_billing_handoff import NATIVE_PROCEDURE_NAMES
 
 
 class DoctorBillingHandoffSourceTests(unittest.TestCase):
@@ -1144,7 +1145,7 @@ assert "order_group = %s" in seen[0][0] and seen[0][1] == ("ENC-1",)
 
     def _medication_publication(
         self, *, state="recorded", extra_request=False, with_medications=True,
-        with_procedures=False,
+        with_procedures=False, procedure_name="ทำแผลที่แขน",
     ):
         from clinic_ui.runtime import doctor_medication_billing as medications
 
@@ -1196,7 +1197,7 @@ assert "order_group = %s" in seen[0][0] and seen[0][1] == ("ENC-1",)
                                modified=encounter.modified)
             for index, doctype, label in (
                 (1, "Lab Test Template", "CBC"),
-                (2, "Clinical Procedure Template", "ทำแผลที่แขน"),
+                (2, "Clinical Procedure Template", procedure_name),
                 (3, "Clinical Procedure Template", "Dressing change"),
             ):
                 template = doc(
@@ -1304,6 +1305,18 @@ assert "order_group = %s" in seen[0][0] and seen[0][1] == ("ENC-1",)
         frappe.get_doc("Clinical Procedure Template", "ทำแผลที่แขน").modified = "2026-12-11 10:00:04"
         self.assertNotEqual(publish().source_revision, revision)
 
+    def test_shared_publication_keeps_exact_native_procedure_names(self):
+        for name in NATIVE_PROCEDURE_NAMES:
+            with self.subTest(name=name):
+                publish, frappe, _, _, _ = self._medication_publication(
+                    with_procedures=True, with_medications=False, procedure_name=name,
+                )
+                row = next(row for row in publish().rows if row.source_ref == "SR-2")
+                self.assertEqual(row.service_display, name)
+                self.assertEqual(row.item_ref, "ITEM-SVC")
+                request = frappe.get_doc("Service Request", "SR-2")
+                self.assertEqual(request.template_dn, name)
+
     def test_procedure_publication_preserves_medication(self):
         publish, _, _, _, _ = self._medication_publication(with_procedures=True)
         self.assertEqual(
@@ -1389,7 +1402,7 @@ assert "order_group = %s" in seen[0][0] and seen[0][1] == ("ENC-1",)
                 elif case == "quantity":
                     request.quantity = 2
                 elif case == "unrepresentable":
-                    request.template_dn = child.procedure = "Dressing_change"
+                    request.template_dn = child.procedure = "Dressing <change>"
                 else:
                     masks["Procedure Prescription"] = ("procedure",)
                 with self.assertRaisesRegex(LinkedEncounterError, "^billing handoff source unavailable$"):

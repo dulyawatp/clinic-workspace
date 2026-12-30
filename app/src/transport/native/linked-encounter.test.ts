@@ -237,6 +237,9 @@ it.each([
   { items: [pearlTemplate] },
   { items: [pearlTemplate, pearlTemplate], complete: true },
   { items: Array.from({ length: 21 }, (_, index) => ({ ...pearlTemplate, id: `${pearlTemplate.id}-${index}` })), complete: false },
+  ...["Wound\u200Bcare", "Wound < dressing", "𠀀".repeat(141)].map((id) => ({
+    items: [{ ...pearlTemplate, id }], complete: true,
+  })),
 ])("rejects malformed or unbounded procedure choices", async (message) => {
   server.use(http.get(procedureLookup, () => HttpResponse.json({ message })));
   await expect(searchProcedureChoices("APPT-1", "", new AbortController().signal))

@@ -20,7 +20,7 @@ from clinic_ui.runtime.cashier_billing_handoff_store import (
     _canonical_payload,
     _decode_handoff,
 )
-from .test_cashier_billing_handoff import mixed_inputs, procedure_inputs, produce
+from .test_cashier_billing_handoff import NATIVE_PROCEDURE_NAMES, mixed_inputs, procedure_inputs, produce
 
 
 APP_ROOT = Path(__file__).resolve().parents[2]
@@ -91,6 +91,20 @@ def make_handoff(
 
 
 class ProcedureHandoffStorageTests(unittest.TestCase):
+    def test_native_names_round_trip_and_project_without_normalization(self):
+        for name in NATIVE_PROCEDURE_NAMES:
+            with self.subTest(name=name):
+                handoff = produce(*procedure_inputs(name))
+                store = BillingHandoffStore(FakeConnection())
+                store.create_or_replay(handoff)
+                scope = {
+                    "site": handoff.site, "company": handoff.company, "authorized": True,
+                    "role_code": "CAS", "user": "cashier@example.test",
+                }
+                persisted = store.read_shared_visit(scope, handoff.appointment_number)
+                self.assertEqual(persisted, handoff)
+                self.assertEqual(persisted.rows[-2].service_display, name)
+
     def test_procedure_only_extension_round_trips_exact_shared_rows_without_uom(self):
         source, producer, recipient = procedure_inputs()
         source["sources"] = [row for row in source["sources"] if row["kind"] != "medication"]

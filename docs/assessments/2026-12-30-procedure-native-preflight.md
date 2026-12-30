@@ -185,3 +185,18 @@ Installed metadata defines `Procedure Prescription.no_of_sessions` and
 prescription stores `service_request` as Data, not a Link. Defaults do
 not establish actual order identity or remaining quantity. Verify both
 from persisted records; these read-only checks are not an invoice test.
+
+## Procedure names at the billing boundary
+
+The installed Frappe `validate_name` preserved `Wound care + dressing`,
+`Wound care / 10%`, Thai text and a 140-character name. It also accepted
+141 characters in isolation; the actual limit comes from the columns.
+Read-only schema inspection showed `varchar(140)` for the template name,
+`Clinical Procedure Template.template`, `Procedure Prescription.procedure`
+and `Service Request.template_dn`. The validator rejects angle brackets.
+
+Use the exact authorized template name for this request, not the shorter
+generic catalogue label policy. Do not truncate or replace it with the
+description, an Item alias or clinical notes. Other charge kinds retain
+their existing display rules. The naming and schema checks made no
+database writes and do not replace a full native submission test.

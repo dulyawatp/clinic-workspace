@@ -766,6 +766,35 @@ it("browses procedure templates on open, stages independent rows, and saves only
   expect(procedures.queryByRole("button", { name: "Remove procedure" })).not.toBeInTheDocument();
 });
 
+it("selects a full native procedure name by prefix and retains legacy saved text", async () => {
+  const name = `Wound${"𠀀".repeat(135)}`;
+  const legacy = { id: "LEGACY-ROW", procedure: "Archived <legacy> template", issued: true };
+  const row = { id: "SYNTHETIC-ROW", procedure: name, issued: false };
+  const save = vi.fn(async ({ request }: { request: Request }) => {
+    expect(await request.json()).toMatchObject({ clinical: { procedures: [name] } });
+    return reply(withProcedures(legacy, row));
+  });
+  server.use(
+    http.get(`${METHOD}open_for_appointment`, () => reply(withProcedures(legacy))),
+    http.get(`${METHOD}procedure_choices`, ({ request }) => new URL(request.url).searchParams.get("search") === "Wound"
+      ? choices([{ id: name, label: name }]) : choices([])),
+    http.post(`${METHOD}save_linked`, save),
+  );
+  setup(canonical, "DOC");
+  const user = userEvent.setup();
+  const procedures = within(await screen.findByRole("region", { name: "Procedures" }));
+  expect(procedures.getByText(legacy.procedure)).toBeVisible();
+  await user.click(procedures.getByRole("button", { name: "Add procedure" }));
+  await user.type(procedures.getByRole("searchbox", { name: "Procedure template" }), "Wound");
+  await user.click(await procedures.findByRole("button", { name }));
+  expect(procedures.getByText(name)).toBeVisible();
+  await user.click(screen.getByRole("button", { name: "Save draft" }));
+  const saved = within(procedures.getByRole("region", { name: "Saved procedures" }));
+  expect(await saved.findByText(name)).toBeVisible();
+  expect(saved.getByText(legacy.procedure)).toBeVisible();
+  expect(save).toHaveBeenCalledTimes(1);
+});
+
 it("retains staged procedure details without retrying an ambiguous save", async () => {
   const save = vi.fn(() => HttpResponse.error());
   server.use(

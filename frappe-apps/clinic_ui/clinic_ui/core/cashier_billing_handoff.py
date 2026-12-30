@@ -12,7 +12,7 @@ import json
 import math
 from decimal import Decimal
 
-from clinic_ui.core.text import is_wire_safe_text
+from clinic_ui.core.text import is_procedure_template_name, is_wire_safe_text
 
 MAX_ROWS = 50
 MAX_CATALOGUE_ENTRIES = 100
@@ -135,15 +135,16 @@ def _catalogue(source):
     for entry in catalogue["entries"]:
         request_bound = isinstance(entry, dict) and "source_ref" in entry
         keys = CATALOGUE_ENTRY_KEYS | {"source_ref"} if request_bound else CATALOGUE_ENTRY_KEYS
+        valid_display = is_procedure_template_name if request_bound else _catalogue_display
         if (
             not _exact_keys(entry, keys)
             or not _text(entry["item_ref"])
             or entry["source"] != CATALOGUE_SOURCE
-            or not _catalogue_display(entry["service_display"], procedure=request_bound)
+            or not valid_display(entry["service_display"])
         ):
             raise BillingHandoffError("invalid billing catalogue entry")
         item_ref = entry["item_ref"]
-        label = entry["service_display"].strip()
+        label = entry["service_display"]
         if request_bound:
             ref = entry["source_ref"]
             if not _text(ref) or ref in request_entries:
@@ -156,7 +157,7 @@ def _catalogue(source):
     return entries, request_entries
 
 
-def _catalogue_display(value, *, procedure=False):
+def _catalogue_display(value):
     if not _text(value, max_length=80):
         return False
     # Displays are short catalogue labels, not multiline or sentence-like text.
@@ -164,9 +165,6 @@ def _catalogue_display(value, *, procedure=False):
         return False
     return all(
         char.isalnum() or char in " &()-/.,"
-        or procedure and (
-            char == "\u0e31" or "\u0e34" <= char <= "\u0e3a" or "\u0e47" <= char <= "\u0e4e"
-        )
         for char in value
     )
 
@@ -187,7 +185,7 @@ def _validate_medication_row(row):
 def _validate_procedure_row(row):
     if (
         not _text(row.item_ref)
-        or not _catalogue_display(row.service_display, procedure=True)
+        or not is_procedure_template_name(row.service_display)
         or (
             (type(row.quantity) is not int or row.quantity != 1)
             and not (row.state == "unknown" and row.quantity is None)
@@ -490,8 +488,8 @@ def validate_handoff(handoff):
         if (
             row.stock_uom is not None
             or row.item_ref is not None and not _text(row.item_ref)
-            or row.service_display is not None
-            and not _catalogue_display(row.service_display, procedure=procedure)
+            or not procedure and row.service_display is not None
+            and not _catalogue_display(row.service_display)
             or row.billing_status_at_snapshot is not None
             and (
                 not isinstance(row.billing_status_at_snapshot, str)

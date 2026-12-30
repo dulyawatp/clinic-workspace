@@ -11,6 +11,7 @@ from clinic_ui.core.cashier_billing_handoff import (
     _catalogue_display,
     produce_handoff,
 )
+from clinic_ui.core.text import is_procedure_template_name
 from clinic_ui.endpoints import production_read
 from clinic_ui.endpoints.linked_encounter import LinkedEncounterError
 from clinic_ui.runtime.production_linked import billing_appointment
@@ -255,6 +256,9 @@ def _submitted_visit_encounter(
 def _service_request(
     gateway, name, appointment, encounter, doctor, template_doctype=LAB_TEMPLATE_DOCTYPE,
 ):
+    valid_template_name = (
+        is_procedure_template_name if template_doctype == PROCEDURE_TEMPLATE_DOCTYPE else _identifier
+    )
     fields = (
         "patient", "company", "source_doc", "order_group", "template_dt",
         "template_dn", "quantity", "qty_invoiced", "billing_status",
@@ -277,7 +281,7 @@ def _service_request(
             or getattr(request, "order_group", None) != encounter.name
             or getattr(request, "practitioner", None) != doctor
             or getattr(request, "template_dt", None) != template_doctype
-            or not _identifier(getattr(request, "template_dn", None))
+            or not valid_template_name(getattr(request, "template_dn", None))
             or getattr(request, "insurance_coverage", None) not in (None, "")
             or not _identifier(getattr(request, "item_code", None))
             or _revision_timestamp(getattr(request, "modified", None)) is None
@@ -320,8 +324,7 @@ def _read_procedure_sources(gateway, appointment, encounter, children, seen_requ
             or getattr(child, "parentfield", None) != "procedure_prescription"
             or not _identifier(child_name)
             or not _identifier(request_name)
-            or not _identifier(template_name)
-            or not _catalogue_display(template_name, procedure=True)
+            or not is_procedure_template_name(template_name)
             or child_name in seen_children
             or request_name in seen_requests
             or type(sessions) is not int

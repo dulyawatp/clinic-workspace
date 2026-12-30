@@ -855,7 +855,7 @@ function LinkedVisit({ initial, appointmentRef, enrolledDoctor, annotationCallba
                   </div>}
                   {pendingProcedures.length > 0 && <div>
                     <h3>{t("workspace.procedures")}</h3>
-                    <ul>{pendingProcedures.map((row) => <li key={row.id}><bdi>{row.procedure}</bdi></li>)}</ul>
+                    <ul>{pendingProcedures.map((row) => <li key={row.id}><bdi className="linked-procedure-name">{row.procedure}</bdi></li>)}</ul>
                   </div>}
                   {pendingLabOrders.length > 0 && <div>
                     <h3>{t("linkedLab.orders")}</h3>

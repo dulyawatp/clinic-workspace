@@ -13,7 +13,7 @@ export type ProcedureDraft = { key: number; choice: PrescriptionChoice | null };
 const maxAdditions = 100;
 
 function ProcedureChoiceText({ choice }: { choice: PrescriptionChoice }) {
-  return <><span>{choice.label}</span>{choice.id !== choice.label && <small> · {choice.id}</small>}</>;
+  return <><bdi className="linked-procedure-name">{choice.label}</bdi>{choice.id !== choice.label && <small className="linked-procedure-name"> · {choice.id}</small>}</>;
 }
 
 export function procedureChange(drafts: ProcedureDraft[], procedures: ProcedureProjection): string[] | null {
@@ -61,7 +61,7 @@ function ProcedurePicker({ appointmentRef, visitScope, draft, locked, onSelect }
                 ? <ul className="visit-preview-choices">
                   {query.data.items.map((choice) => <li key={choice.id}>
                     <button type="button" onClick={() => { onSelect(choice); picker.choose(); }}>
-                      {choice.label === choice.id ? choice.label : `${choice.label} · ${choice.id}`}
+                      <bdi className="linked-procedure-name">{choice.label === choice.id ? choice.label : `${choice.label} · ${choice.id}`}</bdi>
                     </button>
                   </li>)}
                 </ul>
@@ -112,7 +112,7 @@ export function LinkedProcedures({ procedures, drafts, editable, locked, appoint
     {procedures.items.some((row) => row.issued) && <p className="pc-note">{t("linkedProcedure.orderHint")}</p>}
     {procedures.items.map((row) => <article className="visit-preview-stack visit-prescription-row" key={row.id}>
       <div className="visit-preview-head">
-        <h5 className="linked-treatment-name"><bdi>{row.procedure}</bdi></h5>
+        <h5 className="linked-treatment-name"><bdi className="linked-procedure-name">{row.procedure}</bdi></h5>
         {row.issued && <Badge tone="success">{t("linkedProcedure.issued")}</Badge>}
       </div>
       {!row.issued && <p className="pc-note">{t("linkedProcedure.noRequest")}</p>}

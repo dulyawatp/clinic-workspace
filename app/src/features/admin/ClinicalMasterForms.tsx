@@ -293,9 +293,9 @@ function ProcedureForm() {
 
   return (
     <Card title={t(`${COPY}procedureTitle`)} hint={t(`${COPY}procedureHint`)}>
-      <form className="clinical-master-form" onSubmit={create} onChange={() => setSaved(undefined)} aria-busy={pending}>
+      <form className="clinical-master-form clinical-master-form--procedure" onSubmit={create} onChange={() => setSaved(undefined)} aria-busy={pending}>
         <Field label={t(`${COPY}procedureName`)} value={name} onChange={(event) => setName(event.target.value)}
-          disabled={disabled} maxLength={140} required />
+          disabled={disabled} required />
         <label className="pc-field">
           <span className="pc-field__label">{t(`${COPY}procedureDescription`)}</span>
           <textarea name="description" value={description} onChange={(event) => setDescription(event.target.value)}
@@ -314,7 +314,7 @@ function ProcedureForm() {
           <section className="clinical-master-form__detail procedure-review" aria-labelledby={review}>
             <h3 id={review}>{t(`${COPY}procedureReview`)}</h3>
             <dl className="pc-field-grid">
-              <div><dt>{t(`${COPY}procedureName`)}</dt><dd>{name.trim()}</dd></div>
+              <div><dt>{t(`${COPY}procedureName`)}</dt><dd className="procedure-review__name"><bdi>{name.trim()}</bdi></dd></div>
               <div><dt>{t(`${COPY}procedureItem`)}</dt><dd>{procedureChoiceText(item)}</dd></div>
               <div><dt>{t(`${COPY}procedureGroup`)}</dt><dd>{procedureChoiceText(group)}</dd></div>
             </dl>

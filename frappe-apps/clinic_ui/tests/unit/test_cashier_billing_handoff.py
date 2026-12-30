@@ -89,14 +89,28 @@ def produce(*args, **kwargs):
     return produce_handoff(*args, current_source_revision=args[0]["source_revision"], **kwargs)
 
 
-def procedure_inputs():
+NATIVE_PROCEDURE_NAMES = (
+    "Wound care + dressing",
+    "Wound care (left arm)",
+    "Wound care / dressing",
+    "Wound care 25%",
+    "ทำแผลที่แขน",
+    "A B C D E F G H I",
+    "A" * 81,
+    "𐐀" * 140,
+    "ก\u0e31\u0e34\u0e3a\u0e47\u0e4eก",
+    "Dre\u0301ssing",
+)
+
+
+def procedure_inputs(label="ทำแผลที่แขน"):
     source, producer, recipient = mixed_inputs()
-    for request, label in (("SR-2", "ทำแผลที่แขน"), ("SR-3", "Dressing change")):
+    for request, display in (("SR-2", label), ("SR-3", "Dressing change")):
         source["sources"].append(source_row(source_ref=request, kind="procedure"))
         source["catalogue"]["entries"].append({
             "source_ref": request,
             "item_ref": "ITEM-LAB-A",
-            "service_display": label,
+            "service_display": display,
             "source": "authorized_billing_catalogue",
         })
     return source, producer, recipient
@@ -121,7 +135,7 @@ class ProcedureHandoffTests(unittest.TestCase):
         self.assertFalse(_catalogue_display("ทำแผลที่แขน"))
 
     def test_procedure_catalogue_rejects_missing_mismatched_or_orphan_entries(self):
-        for case in ("missing", "wrong_item", "orphan", "duplicate", "lab", "control", "non_thai_mark"):
+        for case in ("missing", "wrong_item", "orphan", "duplicate", "lab", "control", "markup"):
             with self.subTest(case=case), self.assertRaises(BillingHandoffError):
                 source, producer, recipient = procedure_inputs()
                 entries = source["catalogue"]["entries"]
@@ -135,7 +149,7 @@ class ProcedureHandoffTests(unittest.TestCase):
                         "orphan": {"source_ref": "SR-ORPHAN"},
                         "lab": {"source_ref": "SR-1"},
                         "control": {"service_display": "ทำแผล\u200bที่แขน"},
-                        "non_thai_mark": {"service_display": "Dre\u0301ssing"},
+                        "markup": {"service_display": "<b>Wound care</b>"},
                     }[case])
                 produce(source, producer, recipient)
 
@@ -169,12 +183,27 @@ class ProcedureHandoffTests(unittest.TestCase):
                     "billing_status_at_snapshot": None, "state": "unknown",
                 })
 
-    def test_procedure_thai_marks_match_browser_policy(self):
-        for mark in "\u0e31\u0e34\u0e3a\u0e47\u0e4e":
-            with self.subTest(mark=mark):
-                label = f"ก{mark}ก"
-                self.assertTrue(_catalogue_display(label, procedure=True))
+    def test_procedure_projects_exact_native_names(self):
+        for label in NATIVE_PROCEDURE_NAMES:
+            with self.subTest(label=label):
+                source, producer, recipient = procedure_inputs(label)
+                rows = cashier_projection(produce(source, producer, recipient), recipient)["rows"]
+                self.assertEqual(rows[-2]["service_display"], label)
+
+    def test_rejects_invalid_procedure_names_and_preserves_legacy_label_rules(self):
+        for label in ("", " ", " Wound care", "Wound care ", "𐐀" * 141,
+                      "A < B", "A > B", "Wound\x85care", "Wound\u200bcare",
+                      "Wound\ncare", "Wound\ud800care", "Private\ue000name"):
+            with self.subTest(label=label), self.assertRaises(BillingHandoffError):
+                produce(*procedure_inputs(label))
+        for label in ("Wound care + dressing", "Wound care 25%", "A B C D E F G H I",
+                      "A" * 81, "ทำแผลที่แขน", "Dre\u0301ssing"):
+            with self.subTest(legacy_label=label):
                 self.assertFalse(_catalogue_display(label))
+                source, producer, recipient = inputs()
+                source["catalogue"]["entries"][0]["service_display"] = label
+                with self.assertRaises(BillingHandoffError):
+                    produce(source, producer, recipient)
 
 
 class MedicationHandoffTests(unittest.TestCase):

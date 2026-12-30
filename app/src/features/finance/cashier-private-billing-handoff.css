@@ -29,6 +29,10 @@
 .cashier-handoff-lines .pc-data td {
   vertical-align: top;
 }
+.cashier-handoff-procedure-name {
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
 
 .cashier-handoff-status-note {
   margin-block: var(--pc-sp-2) 0;

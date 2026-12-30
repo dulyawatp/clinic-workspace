@@ -3,11 +3,13 @@ import type { AppError } from "../../domain/errors";
 import { mapHttpError } from "../error-map";
 import type { EncounterReadError } from "./encounter-read";
 import { frappeRequest, FRAPPE_CSRF_HEADER } from "./frappe";
+import { procedureTemplateName } from "./procedure-template-name";
 import { classifyNativeForbidden, nativeCsrfToken } from "./session";
 
-const id = z.string().max(256).refine((value) =>
+const isDisplayIdentifier = (value: string) =>
   value.trim() !== "" && value.trim() === value &&
-    !Array.from(value).some((char) => char.charCodeAt(0) < 32 || char.charCodeAt(0) === 127));
+    !Array.from(value).some((char) => char.charCodeAt(0) < 32 || char.charCodeAt(0) === 127);
+const id = z.string().max(256).refine(isDisplayIdentifier);
 const patientId = z.string().refine((value) => value.startsWith("cpr1_")
   ? value.length <= 808 && /^cpr1_[A-Za-z0-9_-]+$/.test(value)
   : id.safeParse(value).success);
@@ -57,7 +59,10 @@ const medications = z.union([
   z.object({ ...unavailableMedications, display_items: z.never().optional() }),
   z.strictObject({ ...unavailableMedications, display_items: z.array(displayMedication).min(1).max(100) }),
 ]);
-const procedure = z.object({ id, procedure: id, issued: z.boolean() }).strict();
+// Historic names are display-only. A name ineligible for a new order or billing
+// must not invalidate the saved encounter projection.
+const savedProcedureName = z.string().refine((value) => Array.from(value).length <= 256 && isDisplayIdentifier(value));
+const procedure = z.object({ id, procedure: savedProcedureName, issued: z.boolean() }).strict();
 const procedures = z.discriminatedUnion("state", [
   z.object({ state: z.literal("available"), complete: z.boolean(), items: z.array(procedure).max(100) }),
   z.object({ state: z.literal("unavailable"), complete: z.literal(false), items: z.tuple([]) }),
@@ -248,13 +253,16 @@ export async function createComplaint(complaints: string): Promise<string> {
 export type PrescriptionMaster = "Prescription Dosage" | "Prescription Duration" | "Dosage Form";
 const prescriptionChoice = z.object({ id, label: z.string().refine((label) => Boolean(label.trim())) });
 const prescriptionChoices = z.object({ items: z.array(prescriptionChoice).max(20), complete: z.boolean() });
+const procedureChoices = prescriptionChoices.extend({
+  items: z.array(prescriptionChoice.extend({ id: procedureTemplateName })).max(20),
+});
 export type PrescriptionChoice = z.infer<typeof prescriptionChoice>;
 export type PrescriptionChoices = z.infer<typeof prescriptionChoices>;
 
 export async function searchProcedureChoices(ref: string, search: string, signal: AbortSignal): Promise<PrescriptionChoices> {
   const params = new URLSearchParams({ appointment_ref: ref, search });
   const response = await frappeRequest(`${method}procedure_choices?${params}`, { signal, redirect: "error" });
-  const parsed = z.object({ message: prescriptionChoices }).safeParse(await json(response, signal));
+  const parsed = z.object({ message: procedureChoices }).safeParse(await json(response, signal));
   if (!parsed.success) throw invalidLinkedEncounter;
   const result = parsed.data.message;
   if (new Set(result.items.map((item) => item.id)).size !== result.items.length) throw invalidLinkedEncounter;

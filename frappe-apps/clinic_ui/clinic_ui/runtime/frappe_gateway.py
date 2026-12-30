@@ -53,7 +53,13 @@ from clinic_ui.core import (
     stock_contract,
     write_fence,
 )
-from clinic_ui.core.text import is_valid_identifier, is_valid_text, is_wire_safe_text, normalize_identifier
+from clinic_ui.core.text import (
+    is_procedure_template_name,
+    is_valid_identifier,
+    is_valid_text,
+    is_wire_safe_text,
+    normalize_identifier,
+)
 from clinic_ui.runtime.owner_assignment_gateway import OwnerAssignmentGatewayMixin
 from clinic_ui.runtime.staff_access import CREATE_FIELDS as _STAFF_CREATE_FIELDS, staff_allowed
 from clinic_ui.runtime.traceback import UNSAFE_V1_KEYS, WRITE_ERROR_CODES
@@ -2736,7 +2742,7 @@ class Gateway(OwnerAssignmentGatewayMixin):
     def validate_procedure_template(self, name):
         """Read the eligible template and its exact Item under Doctor authority."""
         unavailable = "procedure template unavailable"
-        if not is_valid_identifier(name):
+        if not is_procedure_template_name(name):
             raise LinkedEncounterError(unavailable)
         frappe = self.frappe
         try:

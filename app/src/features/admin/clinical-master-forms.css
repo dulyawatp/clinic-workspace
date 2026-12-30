@@ -52,6 +52,11 @@
 .procedure-review .pc-field-grid {
   gap: var(--pc-sp-2) var(--pc-sp-4);
 }
+.procedure-review__name,
+.clinical-master-form--procedure [role="status"] {
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
 
 .lab-catalogue {
   display: grid;

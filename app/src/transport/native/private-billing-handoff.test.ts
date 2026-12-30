@@ -97,16 +97,33 @@ it("accepts distinct procedure labels from a mixed snapshot in read and queue", 
 });
 
 it.each([
-  ["non-Thai combining mark", { ...procedure, service_display: "Cafe\u0301" }],
   ["format control", { ...procedure, service_display: "ทำ\u200Bแผล" }],
-  ["newline", { ...procedure, service_display: "ทำแผล\nที่แขน" }],
+  ["C1 control", { ...procedure, service_display: "Wound\u0085care" }],
   [
-    "too many words",
-    { ...procedure, service_display: "ทำ แผล ที่ แขน 1 2 3 4 5" },
+    "private use character",
+    { ...procedure, service_display: "Wound\uE000care" },
+  ],
+  ["unpaired surrogate", { ...procedure, service_display: "Wound\ud800care" }],
+  ["newline", { ...procedure, service_display: "ทำแผล\nที่แขน" }],
+  ["opening angle bracket", { ...procedure, service_display: "A < B" }],
+  ["closing angle bracket", { ...procedure, service_display: "A > B" }],
+  ["surrounding whitespace", { ...procedure, service_display: " Wound care" }],
+  ["blank name", { ...procedure, service_display: " " }],
+  [
+    "more than 140 code points",
+    { ...procedure, service_display: "𠀀".repeat(141) },
   ],
   [
-    "more than 80 code points",
-    { ...procedure, service_display: "ก่".repeat(41) },
+    "plus in lab label",
+    { ...procedure, kind: "lab", service_display: "A + B" },
+  ],
+  [
+    "more than eight words in lab label",
+    { ...procedure, kind: "lab", service_display: "Lab A B C D E F G H" },
+  ],
+  [
+    "more than 80 code points in lab label",
+    { ...procedure, kind: "lab", service_display: "A".repeat(81) },
   ],
   ["Thai mark in consultation", { ...procedure, kind: "consultation" }],
   ["Thai mark in lab", { ...procedure, kind: "lab" }],
@@ -127,6 +144,52 @@ it.each([
   await expect(listPrivateBillingHandoffs(signal)).rejects.toMatchObject({
     name: "ZodError",
   });
+});
+
+it("preserves exact native procedure names through queue, read, estimate and preview", async () => {
+  const names = [
+    "Wound care + dressing",
+    "Wound care  (left/right) 10%",
+    "ทำแผลที่แขน",
+    "One two three four five six seven eight nine",
+    "A".repeat(81),
+    "𠀀".repeat(140),
+    "Cafe\u0301 &lt;em&gt;",
+  ];
+  const rows = names.map((service_display) => ({
+    ...procedure,
+    service_display,
+  }));
+  serveSnapshot(rows);
+  const { signal } = new AbortController();
+  await expect(listPrivateBillingHandoffs(signal)).resolves.toEqual({
+    numbers: [appointment],
+    truncated: false,
+  });
+  const snapshot = await readPrivateBillingHandoff(appointment, signal);
+  expect(snapshot).toEqual({
+    state: "ready",
+    appointment_number: appointment,
+    rows,
+  });
+  if (snapshot.state !== "ready") throw new Error("Expected ready snapshot");
+  const priced = {
+    ...snapshot,
+    currency: "THB",
+    grand_total: "1470.00",
+    rows: rows.map((row) => ({ ...row, rate: "210.00", amount: "210.00" })),
+  };
+  const preview = { ...priced, basis: "native_mapping" };
+  server.use(
+    http.post(`${rpc}estimate`, () => HttpResponse.json({ message: priced })),
+    http.post(`${rpc}preview`, () => HttpResponse.json({ message: preview })),
+  );
+  await expect(reviewPrivateBillingEstimate(snapshot, signal)).resolves.toEqual(
+    priced,
+  );
+  await expect(previewPrivateBillingInvoice(snapshot, signal)).resolves.toEqual(
+    preview,
+  );
 });
 
 it("reads a procedure plus non-unit lab without medication but sends no pricing requests", async () => {
@@ -171,7 +234,7 @@ it.each([
   ["Item ID", { item_ref: "ITEM-PRIVATE" }],
   ["clinical notes", { notes: "PRIVATE NOTE" }],
   ["stock unit", { stock_uom: "Session" }],
-  ["non-Thai combining mark", { service_display: "Cafe\u0301" }],
+  ["unsafe markup", { service_display: "<em>Wound care</em>" }],
   ["different Thai catalogue label", { service_display: "ทำแผลที่ขา" }],
   ["different quantity", { quantity: 2 }],
   ["unknown status", { state: "unknown", billing_status_at_snapshot: null }],
