@@ -47,5 +47,39 @@ action. The operator did not invoke preview, save, submit or payment.
 All six remained unbilled and the 28 baseline fields were unchanged.
 
 This closes the [deployed action gap](2026-12-31-native-functional-checkpoint.md)
-for these six single-line sources only. It is not proof of mapping,
-posting, payment, multi-line behavior or schedule changes.
+for these six single-line sources only.
+
+## Clinic Admin — append with existing appointments
+
+After a fresh verified backup, a synthetic administrator opened the exact
+practitioner, service unit and unshared schedule. The initial read-only
+check expected storage order on screen. It stopped without sending an
+add. The operator was corrected to check weekday/time order in the UI and
+preserve the native child order check separately.
+
+The four existing intervals matched. After review, one confirmation added
+Friday 18:00–18:30, duration 30 minutes, capacity one. The response was
+HTTP 200. A fresh authenticated administrator session saw all five rows.
+The native comparison confirmed one additional child (36→37 site-wide),
+the intended modifier, unchanged original child identities, values and
+order, and unchanged practitioner links and other schedules. The dataset
+of all 20 appointments, including the nine for this practitioner, matched
+its pre-save hash. Only the schedule and slot datasets changed among the 28
+monitored fields. The interval remains in place. This was not a test of
+57 slots on UAT, editing or cancelling hours, or concurrent booking.
+
+## Pharmacy — native Purchase Invoice previews
+
+With the accepted schedule change as the new baseline, a separate backup
+was verified. The Pharmacy user opened each of the six receipts and
+requested one preview per receipt in Clinic UI. All six returned HTTP 200.
+The server responses matched independently collected receipt revisions,
+child identities, company, supplier, item, quantity, UOM, rate, currency
+and total. The operator also checked displayed facts; child IDs and source
+revisions are response checks, not visible fields. These were single-line
+THB sources.
+
+All 28 monitored fields matched after preview, including the two existing
+Purchase Invoices and nine Payment Entries. No invoice was saved, submitted
+or paid in this check. Multi-line, posting and settlement acceptance remain
+separate.
