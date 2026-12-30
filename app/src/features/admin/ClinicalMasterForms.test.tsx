@@ -1,11 +1,12 @@
-import { act, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { http, HttpResponse } from "msw";
 import { MemoryRouter } from "react-router-dom";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { afterEach, assert, beforeEach, expect, it, vi } from "vitest";
 import { RequireSession } from "../../app/guards";
 import { appRoutes } from "../../app/router";
 import { ROUTES } from "../../app/routes";
+import { useSession } from "../../app/SessionProvider";
 import { LOCALE_KEY } from "../../i18n/locale-storage";
 import { server } from "../../test/msw/server";
 import { NATIVE_BOOTSTRAP } from "../../test/network-spy";
@@ -198,6 +199,9 @@ it("does not use generic master capability to open dedicated forms without ADM e
   const form = within(await screen.findByRole("region", { name: "External lab test template" }));
   expect(form.getByText("This form requires an enrolled Clinic Admin workspace.")).toBeVisible();
   expect(form.queryByRole("button")).not.toBeInTheDocument();
+  const procedure = within(await screen.findByRole("region", { name: "Billable procedure template" }));
+  expect(procedure.getByText("This form requires an enrolled Clinic Admin workspace.")).toBeVisible();
+  expect(procedure.queryByRole("searchbox")).not.toBeInTheDocument();
 });
 
 it("does not show success or allow another lab submit after an explicit permission denial", async () => {
@@ -319,4 +323,400 @@ it("requires a fresh practitioner load after a stale version", async () => {
   expect(form.queryByRole("button", { name: "Save consultation charge" })).not.toBeInTheDocument();
   expect(form.getByRole("button", { name: "Load practitioner" })).toBeEnabled();
   expect(Object.values(sessionStorage)).not.toContain("pending");
+});
+
+const procedureInput = {
+  name: "Wound check",
+  description: `Inspect wound.\n${"Record the condition of the wound and surrounding skin. ".repeat(3)}\nReplace dressing.`,
+  item: "SVC-002",
+  item_group: "GROUP-02",
+};
+const procedureItem = { name: procedureInput.item, label: "Wound care", item_group: "GROUP-01" };
+const procedureGroup = { name: procedureInput.item_group, label: "Treatment services" };
+const procedurePage = (items: readonly unknown[], has_more = false) =>
+  HttpResponse.json({ message: { items, has_more } });
+const procedureRegion = async () => within(await screen.findByRole("region", { name: "Billable procedure template" }));
+async function fillProcedure(user: ReturnType<typeof userEvent.setup>) {
+  const form = await procedureRegion();
+  await user.type(form.getByLabelText("Template name"), procedureInput.name);
+  fireEvent.change(form.getByLabelText("Description"), { target: { value: procedureInput.description } });
+  await user.type(form.getByRole("searchbox", { name: "Billable item" }), "Wound");
+  await user.click(await form.findByRole("button", { name: /Wound care.*SVC-002/ }));
+  await user.type(form.getByRole("searchbox", { name: "Item group" }), "Treatment");
+  await user.click(await form.findByRole("button", { name: /Treatment services.*GROUP-02/ }));
+  return form;
+}
+function procedureChoices() {
+  record("search_procedure_items", () => procedurePage([procedureItem]));
+  record("search_procedure_groups", () => procedurePage([procedureGroup]));
+}
+
+it("pages authorized procedure choices, selects by keyboard and posts only the reviewed fields", async () => {
+  const older = { ...procedureItem, name: "SVC-001" };
+  let first = true;
+  const itemReads = record("search_procedure_items", () => {
+    if (!first) return procedurePage([procedureItem]);
+    first = false;
+    return procedurePage([older], true);
+  });
+  const groupReads = record("search_procedure_groups", () => procedurePage([procedureGroup]));
+  const writes = record("create_procedure_template", () => HttpResponse.json({ message: { name: procedureInput.name } }));
+  const user = userEvent.setup();
+  setViewport(1440);
+  open();
+  const form = await procedureRegion();
+  const name = form.getByLabelText("Template name");
+  expect(name).toHaveAttribute("maxlength", "140");
+  await user.type(name, `  ${procedureInput.name}  `);
+  const description = `Wound > 5 cm.\nSize < 5 cm.\ndose < threshold and pulse > 90\nKeep &gt; as written.\n${procedureInput.description}`;
+  expect(description.length).toBeGreaterThan(140);
+  fireEvent.change(form.getByLabelText("Description"), { target: { value: ` \n${description}\n ` } });
+  const item = form.getByRole("searchbox", { name: "Billable item" });
+  await user.type(item, "Wound");
+  expect(await form.findByRole("button", { name: /Wound care.*SVC-001/ })).toBeVisible();
+  await user.click(form.getByRole("button", { name: "Next page" }));
+  const choice = await form.findByRole("button", { name: /Wound care.*SVC-002/ });
+  expect(form.getByRole("heading", { name: "Search results" })).toHaveFocus();
+  expect(form.queryByRole("button", { name: /SVC-001/ })).not.toBeInTheDocument();
+  expect(form.queryByRole("button", { name: "Next page" })).not.toBeInTheDocument();
+  await user.click(item);
+  await user.keyboard("{ArrowDown}");
+  expect(choice).toHaveFocus();
+  await user.keyboard("{Enter}");
+  expect(item).toHaveFocus();
+  await user.type(form.getByRole("searchbox", { name: "Item group" }), "Treatment");
+  await user.click(await form.findByRole("button", { name: /Treatment services.*GROUP-02/ }));
+  const review = within(form.getByRole("region", { name: "Review procedure settings" }));
+  expect(review.getByText(/Wound care.*SVC-002/)).toBeVisible();
+  expect(review.getByText(/Treatment services.*GROUP-02/)).toBeVisible();
+  expect(review.getByText("Does not consume stock")).toBeVisible();
+  expect(form.queryByLabelText(/rate|price/i)).not.toBeInTheDocument();
+  await user.keyboard("{Enter}"); // Focus returned to group search, not Create.
+  expect(writes).toHaveLength(0);
+  await user.click(form.getByRole("button", { name: "Create procedure template" }));
+  expect(await form.findByText("Created procedure template Wound check.")).toBeVisible();
+  expect(itemReads.map((call) => (call as { body: unknown }).body)).toEqual([
+    { query: "Wound", page: 1 }, { query: "Wound", page: 2 },
+  ]);
+  expect(groupReads).toEqual([{ body: { query: "Treatment", page: 1 }, workspace: "ADM", epoch: "native-epoch", csrf: "native-csrf" }]);
+  expect(writes).toEqual([{ body: { ...procedureInput, description }, workspace: "ADM", epoch: "native-epoch", csrf: "native-csrf" }]);
+});
+
+it("invalidates an authorized procedure choice as soon as its input is edited", async () => {
+  procedureChoices();
+  const writes = record("create_procedure_template", () => HttpResponse.json({ message: { name: procedureInput.name } }));
+  const user = userEvent.setup();
+  open();
+  const form = await fillProcedure(user);
+  const create = form.getByRole("button", { name: "Create procedure template" });
+  expect(create).toBeEnabled();
+  const input = form.getByRole("searchbox", { name: "Billable item" });
+  await user.clear(input);
+  expect(create).toBeDisabled();
+  await user.type(input, "SVC-002{Enter}");
+  const element = create.closest("form");
+  assert(element);
+  fireEvent.submit(element);
+  expect(writes).toHaveLength(0);
+  expect(form.queryByRole("region", { name: "Review procedure settings" })).not.toBeInTheDocument();
+  await user.keyboard("{Escape}");
+  expect(input).toHaveFocus();
+  expect(form.queryByRole("heading", { name: "Search results" })).not.toBeInTheDocument();
+  await user.keyboard("{ArrowDown}");
+  expect(await form.findByRole("button", { name: /Wound care.*SVC-002/ })).toBeVisible();
+});
+
+it("requires a nonblank procedure description even on programmatic submit", async () => {
+  procedureChoices();
+  const writes = record("create_procedure_template", () => HttpResponse.json({ message: { name: procedureInput.name } }));
+  const user = userEvent.setup();
+  open();
+  const form = await fillProcedure(user);
+  const description = form.getByRole("textbox", { name: "Description" });
+  expect(description).toBeRequired();
+  expect(description).not.toHaveAttribute("maxlength");
+  fireEvent.change(description, { target: { value: " \n\t " } });
+  const create = form.getByRole("button", { name: "Create procedure template" });
+  expect(create).toBeDisabled();
+  const element = create.closest("form");
+  assert(element);
+  fireEvent.submit(element);
+  expect(writes).toHaveLength(0);
+  expect(Object.values(sessionStorage)).not.toContain("pending");
+});
+
+it.each([
+  "<strong>Inspect wound</strong>",
+  '<br title="size < 5">',
+  "<!-- hidden -->",
+  "Inspect wound</p>",
+  "Inspect\u0007wound",
+])(
+  "does not send unsafe procedure description %j",
+  async (value) => {
+    procedureChoices();
+    const writes = record("create_procedure_template", () => HttpResponse.json({ message: { name: procedureInput.name } }));
+    const user = userEvent.setup();
+    open();
+    const form = await fillProcedure(user);
+    fireEvent.change(form.getByLabelText("Description"), { target: { value } });
+    await user.click(form.getByRole("button", { name: "Create procedure template" }));
+    expect(await form.findByRole("alert")).toHaveTextContent(/Check the template name, description/);
+    expect(writes).toHaveLength(0);
+    expect(Object.values(sessionStorage)).not.toContain("pending");
+  },
+);
+
+it("ignores an older procedure lookup that arrives after the query changes", async () => {
+  let release = () => {};
+  const older = new Promise<void>((resolve) => { release = resolve; });
+  const queries: string[] = [];
+  server.use(http.post(`${rpc}search_procedure_items`, async ({ request }) => {
+    const { query } = await request.json() as { query: string };
+    queries.push(query);
+    if (query === "Old") {
+      await older;
+      return procedurePage([{ ...procedureItem, label: "Stale match" }]);
+    }
+    return procedurePage([procedureItem]);
+  }));
+  const user = userEvent.setup();
+  open();
+  const form = await procedureRegion();
+  const input = form.getByRole("searchbox", { name: "Billable item" });
+  await user.type(input, "Old");
+  try {
+    await waitFor(() => expect(queries).toEqual(["Old"]));
+    await user.clear(input);
+    await user.type(input, "New");
+    expect(await form.findByRole("button", { name: /Wound care.*SVC-002/ })).toBeVisible();
+  } finally {
+    await act(async () => { release(); });
+  }
+  expect(form.queryByRole("button", { name: /Stale match/ })).not.toBeInTheDocument();
+  expect(queries).toEqual(["Old", "New"]);
+});
+
+it.each([{}, { name: "Different template" }])("does not replay a pending or uncertain procedure create after receipt %j", async (receipt) => {
+  procedureChoices();
+  let release = () => {};
+  const pending = new Promise<void>((resolve) => { release = resolve; });
+  const writes: unknown[] = [];
+  server.use(http.post(`${rpc}create_procedure_template`, async ({ request }) => {
+    writes.push(await request.json());
+    await pending;
+    return HttpResponse.json({ message: receipt });
+  }));
+  const user = userEvent.setup();
+  const view = open();
+  const form = await fillProcedure(user);
+  const create = form.getByRole("button", { name: "Create procedure template" });
+  const element = create.closest("form");
+  assert(element);
+  try {
+    fireEvent.submit(element);
+    fireEvent.submit(element);
+    await waitFor(() => expect(writes).toEqual([procedureInput]));
+    expect(Object.values(sessionStorage)).toContain("pending");
+    expect(JSON.stringify(sessionStorage)).not.toContain(procedureInput.description);
+  } finally {
+    release();
+  }
+  const notice = /Couldn’t confirm creation.*Don’t submit again.*authorized/i;
+  expect(await form.findByRole("alert")).toHaveTextContent(notice);
+  fireEvent.submit(element);
+  view.unmount();
+  open();
+  const remounted = await procedureRegion();
+  expect(remounted.getByRole("alert")).toHaveTextContent(notice);
+  const locked = remounted.getByRole("button", { name: "Create procedure template" });
+  expect(locked).toBeDisabled();
+  const remountedForm = locked.closest("form");
+  assert(remountedForm);
+  fireEvent.submit(remountedForm);
+  expect(writes).toHaveLength(1);
+  expect(remounted.queryByText(/Created procedure template/)).not.toBeInTheDocument();
+});
+
+it("clears a denied Item and creates with a newly selected authorized Item without remounting", async () => {
+  const alternate = { ...procedureItem, name: "SVC-003", label: "Dressing service" };
+  record("search_procedure_items", () => procedurePage([procedureItem, alternate]));
+  record("search_procedure_groups", () => procedurePage([procedureGroup]));
+  let first = true;
+  const writes = record("create_procedure_template", () => {
+    if (!first) return HttpResponse.json({ message: { name: procedureInput.name } });
+    first = false;
+    return HttpResponse.json({}, { status: 403 });
+  });
+  const user = userEvent.setup();
+  open();
+  const form = await fillProcedure(user);
+  const create = form.getByRole("button", { name: "Create procedure template" });
+  const element = create.closest("form");
+  assert(element);
+  await user.click(create);
+  expect(await form.findByRole("alert")).toHaveTextContent("You don’t have permission for this action.");
+  expect(create).toBeDisabled();
+  expect(form.queryByRole("region", { name: "Review procedure settings" })).not.toBeInTheDocument();
+  expect(Object.values(sessionStorage)).not.toContain("pending");
+  fireEvent.submit(element);
+  expect(writes).toHaveLength(1);
+  const picker = form.getByRole("searchbox", { name: "Billable item" });
+  expect(picker).toBeEnabled();
+  expect(picker).toHaveValue("");
+  expect(form.getByLabelText("Template name")).toHaveValue(procedureInput.name);
+  expect(form.getByLabelText("Description")).toHaveValue(procedureInput.description);
+  expect(form.getByRole("searchbox", { name: "Item group" })).toHaveValue("Treatment services · GROUP-02");
+  await user.type(picker, "Dressing");
+  await user.click(await form.findByRole("button", { name: /Dressing service.*SVC-003/ }));
+  expect(form.queryByRole("alert")).not.toBeInTheDocument();
+  expect(create).toBeEnabled();
+  await user.click(create);
+  expect(await form.findByText(`Created procedure template ${procedureInput.name}.`)).toBeVisible();
+  expect(writes.map((call) => (call as { body: unknown }).body)).toEqual([
+    procedureInput, { ...procedureInput, item: alternate.name },
+  ]);
+});
+
+function deferredProcedureReply() {
+  let release = () => {};
+  let complete = () => {};
+  const pending = new Promise<void>((resolve) => { release = resolve; });
+  const completed = new Promise<void>((resolve) => { complete = resolve; });
+  let signal: AbortSignal | undefined;
+  return {
+    get signal() { return signal; },
+    async send(request: Request, response: Response) {
+      signal = request.signal;
+      await pending;
+      complete();
+      return response;
+    },
+    async finish() {
+      await act(async () => {
+        release();
+        if (signal) await completed;
+      });
+    },
+  };
+}
+
+it("aborts a pending procedure lookup on workspace switch without surfacing or replaying old choices", async () => {
+  const pending = deferredProcedureReply();
+  const queries: string[] = [];
+  server.use(http.post(`${rpc}search_procedure_items`, async ({ request }) => {
+    const { query } = await request.json() as { query: string };
+    queries.push(query);
+    if (query === "Old") return pending.send(request, procedurePage([{ ...procedureItem, label: "Old owner match" }]));
+    return procedurePage([procedureItem]);
+  }));
+  setViewport(1440);
+  sessionStorage.setItem("clinic.workspace", "native-epoch:ADM");
+  server.use(http.get(NATIVE_BOOTSTRAP, ({ request }) => {
+    const role = new URL(request.url).searchParams.get("workspace");
+    return HttpResponse.json({ message: {
+      mode: "live", sessionEpoch: "native-epoch", csrfToken: "native-csrf",
+      user: { id: "admin@example.test", displayName: "Admin", roles: role ? [role] : [] },
+      eligibleWorkspaces: ["ADM", "REC"], capabilities: {},
+    } });
+  }));
+  const { router } = renderWithDataRouter(appRoutes, { role: "ADM", initialEntries: [ROUTES.adminClinical] });
+  const user = userEvent.setup();
+  const switchWorkspace = async (role: string) => {
+    await user.click(await screen.findByRole("button", { name: "Account" }));
+    await user.click(screen.getByRole("button", { name: "Switch workspace" }));
+    await user.click(await screen.findByRole("button", { name: role }));
+  };
+  const form = await procedureRegion();
+  await user.type(form.getByRole("searchbox", { name: "Billable item" }), "Old");
+  try {
+    await waitFor(() => expect(pending.signal).toBeDefined());
+    await switchWorkspace("Receptionist");
+    await screen.findByRole("button", { name: "Account" });
+    expect(screen.queryByRole("searchbox", { name: "Billable item" })).not.toBeInTheDocument();
+    expect(pending.signal?.aborted).toBe(true);
+    await switchWorkspace("Administrator");
+    await screen.findByTestId("admin-home");
+    await act(async () => { await router.navigate(ROUTES.adminClinical); });
+  } finally {
+    await pending.finish();
+  }
+  const current = await procedureRegion();
+  const item = current.getByRole("searchbox", { name: "Billable item" });
+  expect(item).toHaveValue("");
+  expect(current.queryByRole("button", { name: /Old owner match/ })).not.toBeInTheDocument();
+  expect(queries).toEqual(["Old"]);
+  await user.type(item, "Wound");
+  expect(await current.findByRole("button", { name: /Wound care.*SVC-002/ })).toBeVisible();
+  expect(queries).toEqual(["Old", "Wound"]);
+});
+
+function TestRefreshOwner() {
+  const { refresh, session } = useSession();
+  return <button type="button" onClick={() => { void refresh(); }}>Refresh {session?.sessionEpoch}</button>;
+}
+
+it("does not show a late create receipt or replay it after replacing the ADM session epoch", async () => {
+  procedureChoices();
+  const pending = deferredProcedureReply();
+  const writes: unknown[] = [];
+  server.use(http.post(`${rpc}create_procedure_template`, async ({ request }) => {
+    writes.push({ epoch: request.headers.get("X-Clinic-Session-Epoch"), body: await request.json() });
+    return pending.send(request, HttpResponse.json({ message: { name: procedureInput.name } }));
+  }));
+  let epoch = "original-epoch";
+  server.use(http.get(NATIVE_BOOTSTRAP, () => HttpResponse.json({
+    message: {
+      mode: "live", sessionEpoch: epoch, csrfToken: `csrf-${epoch}`,
+      user: { id: `${epoch}@example.test`, displayName: "Admin", roles: ["ADM"] },
+      eligibleWorkspaces: ["ADM"], capabilities: {},
+    },
+  })));
+  renderWithFixtures(<><TestRefreshOwner /><RequireSession><AdminClinicalPage /></RequireSession></>, {
+    role: "ADM", path: ROUTES.adminClinical,
+  });
+  const user = userEvent.setup();
+  const form = await fillProcedure(user);
+  const create = form.getByRole("button", { name: "Create procedure template" });
+  let delivered = false;
+  const observeReceipt = ({ request }: { request: Request }) => {
+    if (new URL(request.url).pathname === `${rpc}create_procedure_template`) delivered = true;
+  };
+  server.events.on("response:mocked", observeReceipt);
+  try {
+    await user.click(create);
+    await waitFor(() => expect(pending.signal).toBeDefined());
+    epoch = "replacement-epoch";
+    await user.click(screen.getByRole("button", { name: "Refresh original-epoch" }));
+    await screen.findByRole("button", { name: "Refresh replacement-epoch" });
+    expect(create).not.toBeInTheDocument();
+    const current = await procedureRegion();
+    expect(current.getByLabelText("Template name")).toHaveValue("");
+    expect(current.getByRole("alert")).toHaveTextContent(/Couldn’t confirm creation/);
+    await pending.finish();
+    await waitFor(() => expect(delivered).toBe(true));
+  } finally {
+    server.events.removeListener("response:mocked", observeReceipt);
+    await pending.finish();
+  }
+  const current = await procedureRegion();
+  expect(current.queryByText(/Created procedure template/)).not.toBeInTheDocument();
+  expect(current.getByRole("alert")).toHaveTextContent(/Couldn’t confirm creation/);
+  const locked = current.getByRole("button", { name: "Create procedure template" });
+  expect(locked).toBeDisabled();
+  const element = locked.closest("form");
+  assert(element);
+  fireEvent.submit(element);
+  expect(Object.values(sessionStorage)).toContain("pending");
+  expect(writes).toEqual([{ epoch: "original-epoch", body: procedureInput }]);
+});
+
+it("shows Thai procedure controls in the narrow layout", async () => {
+  localStorage.setItem(LOCALE_KEY, "th");
+  setViewport(390);
+  open();
+  const form = within(await screen.findByRole("region", { name: "แม่แบบหัตถการที่คิดค่าบริการ" }));
+  expect(form.getByRole("searchbox", { name: "รายการคิดค่าบริการ" })).toBeVisible();
+  expect(form.getByRole("searchbox", { name: "กลุ่มรายการ" })).toBeVisible();
+  expect(form.getByRole("button", { name: "สร้างแม่แบบหัตถการ" })).toBeDisabled();
 });

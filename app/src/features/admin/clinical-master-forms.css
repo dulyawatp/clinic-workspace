@@ -28,6 +28,31 @@
   margin-top: calc(-1 * var(--pc-sp-4));
 }
 
+.procedure-picker__results,
+.procedure-review {
+  display: grid;
+  gap: var(--pc-sp-2);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.procedure-picker__results h3,
+.procedure-picker__results p,
+.procedure-picker__hint,
+.procedure-review h3,
+.procedure-review p,
+.procedure-review dl,
+.procedure-review dd {
+  margin: 0;
+}
+.procedure-picker__results h3,
+.procedure-review dt {
+  font-size: var(--pc-fs-small);
+  font-weight: 600;
+}
+.procedure-review .pc-field-grid {
+  gap: var(--pc-sp-2) var(--pc-sp-4);
+}
+
 .lab-catalogue {
   display: grid;
   gap: var(--pc-sp-4);

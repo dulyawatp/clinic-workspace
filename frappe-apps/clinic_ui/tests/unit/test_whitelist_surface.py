@@ -15,6 +15,9 @@ EXPECTED_ENDPOINTS = {
     "clinic_ui.api.clinical_master_forms.practitioner",
     "clinic_ui.api.clinical_master_forms.save_practitioner",
     "clinic_ui.api.clinical_master_forms.create_lab",
+    "clinic_ui.api.clinical_master_forms.search_procedure_items",
+    "clinic_ui.api.clinical_master_forms.search_procedure_groups",
+    "clinic_ui.api.clinical_master_forms.create_procedure_template",
     "clinic_ui.api.clinical_master_forms.search_labs",
     "clinic_ui.api.clinical_master_forms.lab_details",
     "clinic_ui.api.clinical_master_forms.list_note_types",
@@ -223,6 +226,9 @@ EXPECTED_METHODS = {
     "clinic_ui.api.clinical_master_forms.practitioner": ["POST"],
     "clinic_ui.api.clinical_master_forms.save_practitioner": ["POST"],
     "clinic_ui.api.clinical_master_forms.create_lab": ["POST"],
+    "clinic_ui.api.clinical_master_forms.search_procedure_items": ["POST"],
+    "clinic_ui.api.clinical_master_forms.search_procedure_groups": ["POST"],
+    "clinic_ui.api.clinical_master_forms.create_procedure_template": ["POST"],
     "clinic_ui.api.clinical_master_forms.search_labs": ["POST"],
     "clinic_ui.api.clinical_master_forms.lab_details": ["POST"],
     "clinic_ui.api.clinical_master_forms.list_note_types": ["POST"],
@@ -557,6 +563,7 @@ class WhitelistSurfaceTests(unittest.TestCase):
         certificate_issue_adapter = PACKAGE_ROOT / "runtime" / "certificate_issue.py"
         certificate_release_adapter = PACKAGE_ROOT / "runtime" / "certificate_release.py"
         active_doctor_hours_adapter = PACKAGE_ROOT / "runtime" / "active_doctor_hours.py"
+        procedure_template_adapter = PACKAGE_ROOT / "runtime" / "procedure_template_setup.py"
         reception_actions_adapter = PACKAGE_ROOT / "runtime" / "reception_appointment_actions.py"
         for path in sorted(PACKAGE_ROOT.rglob("*.py")):
             tree = _tree_without_docstrings(path)
@@ -608,6 +615,9 @@ class WhitelistSurfaceTests(unittest.TestCase):
                             continue
                         if (path == payment_settings_adapter and ast.unparse(func) in (
                                 "account.insert", "doc.save", "native.insert", "destination.save")
+                                and not node.args and not node.keywords):
+                            continue
+                        if (path == procedure_template_adapter and ast.unparse(func) == "template.insert"
                                 and not node.args and not node.keywords):
                             continue
                         if (path == active_doctor_hours_adapter and ast.unparse(func) == "schedule.save"

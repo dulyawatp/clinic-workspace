@@ -1,6 +1,8 @@
 import base64
 import hashlib
+import importlib.util
 import json
+import re
 import tempfile
 import unittest
 from pathlib import Path
@@ -16,6 +18,7 @@ from clinic_ui.runtime.clinical_master_forms import (
     ClinicalMasterWriteUncertain,
 )
 from clinic_ui.runtime.frappe_gateway import Gateway
+from clinic_ui.runtime.procedure_template_setup import SearchUnavailable
 
 
 class Denied(Exception):
@@ -58,6 +61,16 @@ class ClinicalMasterFormsTests(unittest.TestCase):
             }),
             save_clinical_master_practitioner=Mock(return_value={"name": "P-1"}),
             create_clinical_master_lab=Mock(return_value={"name": "External lab"}),
+            search_clinical_master_procedure_items=Mock(
+                return_value={"items": [], "has_more": False}
+            ),
+            search_clinical_master_procedure_groups=Mock(
+                return_value={"items": [], "has_more": False}
+            ),
+            create_clinical_master_procedure_template=Mock(
+                return_value={"name": "Wound dressing"}
+            ),
+            strip_message_channels=Mock(),
         )
         self.enrollment = patch(
             "clinic_ui.endpoints.production_read.authorize_if_selected",
@@ -519,6 +532,164 @@ class ClinicalMasterFormsTests(unittest.TestCase):
             clinical_master_forms.create_lab(self.gateway, {}, "bad")
         self.gateway.create_clinical_master_lab.assert_not_called()
 
+    def test_procedure_items_passthrough_and_strict_search_fields(self):
+        expected = {
+            "items": [{"name": "PROC-1", "label": "Wound dressing", "item_group": "Services"}],
+            "has_more": False,
+        }
+        self.gateway.search_clinical_master_procedure_items.return_value = expected
+        result = clinical_master_forms.search_procedure_items(
+            self.gateway, {"query": "dress", "page": 51}, "csrf"
+        )
+        self.assertEqual(result, expected)
+        self.gateway.search_clinical_master_procedure_items.assert_called_once_with("dress", 51)
+        self.gateway.strip_message_channels.assert_called_once_with()
+        for payload in (
+            {"query": "dress"},
+            {"query": "dress", "page": 1, "extra": "x"},
+            {"query": "", "page": 1},
+            {"query": "dress", "page": True},
+            {"query": "dress", "page": 0},
+            {"query": "dress", "page": 1.0},
+            {"query": "a" * 141, "page": 1},
+        ):
+            with self.subTest(payload=payload):
+                with self.assertRaises(Invalid):
+                    clinical_master_forms.search_procedure_items(self.gateway, payload, "csrf")
+
+    def test_procedure_groups_passthrough_and_search_unavailable_is_sanitized(self):
+        self.gateway.search_clinical_master_procedure_groups.return_value = {
+            "items": [{"name": "Services", "label": "Services"}], "has_more": False,
+        }
+        self.assertEqual(
+            clinical_master_forms.search_procedure_groups(
+                self.gateway, {"query": "serv", "page": 1}, "csrf"
+            ),
+            {"items": [{"name": "Services", "label": "Services"}], "has_more": False},
+        )
+        self.gateway.search_clinical_master_procedure_groups.side_effect = SearchUnavailable()
+        self.gateway.strip_message_channels.reset_mock()
+        self.assertEqual(
+            clinical_master_forms.search_procedure_groups(
+                self.gateway, {"query": "serv", "page": 1}, "csrf"
+            ),
+            {"status": 503, "code": "UNAVAILABLE"},
+        )
+        self.gateway.strip_message_channels.assert_called_once_with()
+
+    def test_procedure_search_native_denial_is_preserved(self):
+        self.gateway.search_clinical_master_procedure_items.side_effect = Denied()
+        with self.assertRaises(Denied):
+            clinical_master_forms.search_procedure_items(
+                self.gateway, {"query": "dress", "page": 1}, "csrf"
+            )
+
+    def test_create_procedure_template_is_strict_and_returns_native_identity_only(self):
+        payload = {
+            "name": "Wound dressing", "description": "Clean and dress wound",
+            "item": "PROC-1", "item_group": "Services",
+        }
+        self.assertEqual(
+            clinical_master_forms.create_procedure_template(self.gateway, payload, "csrf"),
+            {"name": "Wound dressing"},
+        )
+        self.gateway.create_clinical_master_procedure_template.assert_called_once_with(payload)
+        self.assertNotIn("rate", self.gateway.create_clinical_master_procedure_template.call_args.args[0])
+        for invalid in (
+            payload | {"extra": "x"},
+            payload | {"name": ""},
+            payload | {"description": ""},
+            payload | {"description": " \r\n\t "},
+            payload | {"description": "A\x00B"},
+            payload | {"description": "<b>Bold</b>"},
+            payload | {"description": '<br title="size < 5">'},
+            payload | {"description": "Wound </strong>"},
+            payload | {"description": "Wound<!-- note -->"},
+            payload | {"description": "Wound <!DOCTYPE html>"},
+            payload | {"description": "Wound <?note?>"},
+            payload | {"name": "<script>"},
+            payload | {"item": "a" * 141},
+            payload | {"item_group": " Services "},
+        ):
+            with self.subTest(invalid=invalid):
+                with self.assertRaises(Invalid):
+                    clinical_master_forms.create_procedure_template(self.gateway, invalid, "csrf")
+
+    def test_procedure_description_accepts_multiline_small_text(self):
+        payload = {
+            "name": "Wound dressing",
+            "description": "Wound > 5 cm\nSize < 5 cm\n" + "Review dressing instructions. " * 6 + "Done.",
+            "item": "PROC-1",
+            "item_group": "Services",
+        }
+        self.assertEqual(clinical_master_forms.create_procedure_template(
+            self.gateway, payload, "csrf"
+        ), {"name": payload["name"]})
+        self.gateway.create_clinical_master_procedure_template.assert_called_once_with(payload)
+
+    def test_procedure_description_accepts_plain_comparisons_between_words(self):
+        payload = {
+            "name": "Wound dressing", "description": "dose < threshold and pulse > 90",
+            "item": "PROC-1", "item_group": "Services",
+        }
+        self.assertEqual(clinical_master_forms.create_procedure_template(
+            self.gateway, payload, "csrf"
+        ), {"name": payload["name"]})
+        self.gateway.create_clinical_master_procedure_template.assert_called_once_with(payload)
+
+    def test_direct_procedure_rpc_trims_surrounding_description_whitespace(self):
+        path = Path(clinical_master_forms.__file__).parents[1] / "api" / "clinical_master_forms.py"
+        spec = importlib.util.spec_from_file_location("_procedure_template_rpc_test", path)
+        api = importlib.util.module_from_spec(spec)
+        with patch.dict("sys.modules", {
+            "frappe": SimpleNamespace(whitelist=lambda **_: lambda fn: fn),
+            "clinic_ui.api.patients": SimpleNamespace(
+                _body=lambda form: {k: v for k, v in form.items() if k != "csrf_token"},
+                _csrf_token=lambda form: form.get("csrf_token"),
+            ),
+        }):
+            spec.loader.exec_module(api)
+        api.Gateway = lambda: self.gateway
+        payload = {
+            "name": "Wound dressing", "description": "Wound > 5 cm\nSize < 5 cm",
+            "item": "PROC-1", "item_group": "Services",
+        }
+        self.assertEqual(api.create_procedure_template(
+            **(payload | {"description": f" \t{payload['description']}\n ", "csrf_token": "csrf"})
+        ), {"name": payload["name"]})
+        self.gateway.create_clinical_master_procedure_template.assert_called_once_with(payload)
+
+    def test_create_procedure_template_conflict_uncertain_and_malformed_readback(self):
+        payload = {
+            "name": "Wound dressing", "description": "Clean and dress wound",
+            "item": "PROC-1", "item_group": "Services",
+        }
+        self.gateway.create_clinical_master_procedure_template.side_effect = (
+            ClinicalMasterOperationConflict()
+        )
+        self.assertEqual(
+            clinical_master_forms.create_procedure_template(self.gateway, payload, "csrf"),
+            {"status": 409, "code": "OPERATION_CONFLICT"},
+        )
+        self.gateway.create_clinical_master_procedure_template.side_effect = (
+            ClinicalMasterWriteUncertain()
+        )
+        self.assertEqual(
+            clinical_master_forms.create_procedure_template(self.gateway, payload, "csrf"),
+            {"status": 409, "code": "WRITE_UNCERTAIN"},
+        )
+        self.assertEqual(self.gateway.strip_message_channels.call_count, 2)
+        self.gateway.create_clinical_master_procedure_template.side_effect = None
+        self.gateway.create_clinical_master_procedure_template.return_value = {
+            "name": "Wound dressing", "rate": 500,
+        }
+        self.assertEqual(
+            clinical_master_forms.create_procedure_template(self.gateway, payload, "csrf"),
+            {"status": 409, "code": "WRITE_UNCERTAIN"},
+        )
+        self.gateway.rollback.assert_called_once_with()
+        self.gateway.deny.assert_not_called()
+
 
 class ClinicalMasterProductionAuthorizationTests(unittest.TestCase):
     def _gateway(self, site="clinic-18093-uat.local"):
@@ -570,6 +741,16 @@ class ClinicalMasterProductionAuthorizationTests(unittest.TestCase):
             clinical_master_practitioner=Mock(return_value={"name": "P-1"}),
             save_clinical_master_practitioner=Mock(return_value={"name": "P-1"}),
             create_clinical_master_lab=Mock(return_value={"name": "LAB-1"}),
+            search_clinical_master_procedure_items=Mock(
+                return_value={"items": [], "has_more": False}
+            ),
+            search_clinical_master_procedure_groups=Mock(
+                return_value={"items": [], "has_more": False}
+            ),
+            create_clinical_master_procedure_template=Mock(
+                return_value={"name": "Wound dressing"}
+            ),
+            strip_message_channels=Mock(),
         )
         return gw, settings
 
@@ -678,6 +859,627 @@ class ClinicalMasterProductionAuthorizationTests(unittest.TestCase):
             with self.assertRaises(Denied):
                 endpoint(gw, body, "csrf")
             native.assert_called_once()
+
+    def test_procedure_setup_reuses_enrollment_write_consent_and_active_workspace(self):
+        gw, settings = self._gateway()
+        payload = {
+            "name": "Wound dressing", "description": "Clean and dress wound",
+            "item": "PROC-1", "item_group": "Services",
+        }
+        self.assertEqual(
+            clinical_master_forms.search_procedure_items(
+                gw, {"query": "wound", "page": 1}, "csrf"
+            ),
+            {"items": [], "has_more": False},
+        )
+        gw.search_clinical_master_procedure_items.assert_called_once_with("wound", 1)
+        with self.assertRaises(Denied):
+            clinical_master_forms.create_procedure_template(gw, payload, "csrf")
+        gw.create_clinical_master_procedure_template.assert_not_called()
+        self._opt_in(settings, gw.site)
+        self.assertEqual(
+            clinical_master_forms.create_procedure_template(gw, payload, "csrf"),
+            {"name": "Wound dressing"},
+        )
+        gw.create_clinical_master_procedure_template.assert_called_once_with(payload)
+
+        gw2, settings2 = self._gateway()
+        self._opt_in(settings2, gw2.site)
+        gw2.frappe.local.request.headers["X-Clinic-Workspace"] = "DOC"
+        for endpoint, body, native in (
+            (clinical_master_forms.search_procedure_items, {"query": "wound", "page": 1},
+             gw2.search_clinical_master_procedure_items),
+            (clinical_master_forms.create_procedure_template, payload,
+             gw2.create_clinical_master_procedure_template),
+        ):
+            with self.assertRaises(Denied):
+                endpoint(gw2, body, "csrf")
+            native.assert_not_called()
+
+        gw3, settings3 = self._gateway()
+        self._opt_in(settings3, gw3.site)
+        gw3.frappe.db.get_values.return_value = [("Clinic Clinical Master Maintainer",)]
+        with self.assertRaises(Denied):
+            clinical_master_forms.create_procedure_template(gw3, payload, "csrf")
+        gw3.create_clinical_master_procedure_template.assert_not_called()
+
+    def test_procedure_search_denies_stale_cached_native_roles(self):
+        gw, _ = self._gateway()
+        gw.fresh_user_roles.return_value = ("Item Manager",)
+        with self.assertRaises(Denied):
+            clinical_master_forms.search_procedure_groups(
+                gw, {"query": "Services", "page": 1}, "csrf"
+            )
+        gw.search_clinical_master_procedure_groups.assert_not_called()
+
+
+class _ProcedureMeta:
+    def __init__(self, fields, masked=(), permitted=None):
+        self.fields = set(fields)
+        self.masked = set(masked)
+        self.permitted = dict(permitted or {})
+
+    def has_field(self, field):
+        return field in self.fields
+
+    def get_permitted_fieldnames(self, **kwargs):
+        permission_type = kwargs.get("permission_type")
+        if permission_type in self.permitted:
+            return sorted(self.permitted[permission_type])
+        return sorted(self.fields)
+
+    def get_masked_fields(self):
+        return [SimpleNamespace(fieldname=field) for field in sorted(self.masked)]
+
+    def get_field(self, field):
+        if field not in self.fields:
+            return None
+        return SimpleNamespace(is_virtual=0)
+
+
+class _FakeProcedureDoc:
+    def __init__(self, doctype, values, frappe):
+        self.doctype = doctype
+        self.frappe = frappe
+        self.name = values.get("name")
+        self.check_permission = Mock()
+        self._get_missing_mandatory_fields = Mock(return_value=[])
+        self.insert = Mock(side_effect=self._insert)
+        self.rate = values.get("rate", 0)
+        for key, value in values.items():
+            setattr(self, key, value)
+
+    def _insert(self):
+        self.name = self.template
+        all_prices = sorted(
+            self.frappe.prices + self.frappe.hidden_prices,
+            key=lambda row: str(row.get("valid_from") or ""),
+            reverse=True,
+        )
+        if getattr(self, "link_existing_item", 0) and getattr(self, "item", None):
+            if all_prices:
+                self.rate = all_prices[0].get("price_list_rate")
+        self.frappe.db.set_value("Item", self.item, "disabled", 0)
+        if self.name in self.frappe.templates or self.frappe.late_collision:
+            raise Conflict("Native duplicate name details")
+        self.frappe.templates[self.name] = self
+        self.frappe.insert_count += 1
+        if self.frappe.template_insert_hook is not None:
+            self.frappe.template_insert_hook(self)
+
+
+class _ProcedureFakeFrappe:
+    def __init__(self):
+        self.PermissionError = Denied
+        self.ValidationError = Invalid
+        self.DoesNotExistError = Denied
+        self.local = SimpleNamespace(site="site.example.test")
+        self.session = SimpleNamespace(user="adm@example.test")
+        self.items = {
+            "PROC-1": SimpleNamespace(
+                name="PROC-1", item_code="PROC-1", item_name="Wound dressing",
+                item_group="Services", description="Dressing item", disabled=0,
+                is_stock_item=0, is_sales_item=1, is_purchase_item=0,
+                include_item_in_manufacturing=0, stock_uom="Unit",
+            ),
+        }
+        self.groups = {
+            "Services": SimpleNamespace(
+                name="Services", item_group_name="Clinical Services", is_group=0,
+            ),
+        }
+        self.prices = [{
+            "name": "PRICE-1", "item_code": "PROC-1", "price_list": "Standard Selling",
+            "price_list_rate": 300, "valid_from": "2026-12-01", "valid_upto": None,
+            "currency": "THB", "uom": "Unit", "selling": 1,
+        }]
+        self.hidden_prices = []
+        self.templates = {}
+        self.hidden_templates = set()
+        self.deny_template_document_create = False
+        self.late_collision = False
+        self.insert_count = 0
+        self.template_insert_hook = None
+        self.denied_permissions = set()
+        self.masked_fields = {}
+        self.denied_fields = {}
+        self.meta = {
+            "Item": _ProcedureMeta(
+                ("item_code", "item_name", "item_group", "description", "disabled",
+                 "is_stock_item", "is_sales_item", "is_purchase_item",
+                 "include_item_in_manufacturing", "stock_uom"),
+            ),
+            "Item Group": _ProcedureMeta(("is_group", "item_group_name")),
+            "Item Price": _ProcedureMeta(
+                ("item_code", "price_list", "price_list_rate", "valid_from",
+                 "valid_upto", "currency", "uom", "selling"),
+            ),
+            "Clinical Procedure Template": _ProcedureMeta(
+                ("template", "description", "item", "item_group", "item_code",
+                 "link_existing_item", "is_billable", "consume_stock", "disabled",
+                 "rate"),
+            ),
+        }
+        self.permission_calls = []
+        self.db = SimpleNamespace(
+            exists=Mock(side_effect=self._exists),
+            count=Mock(side_effect=lambda doctype, filters: sum(
+                row["item_code"] == filters["item_code"]
+                for row in self.prices + self.hidden_prices
+            )),
+            set_value=Mock(side_effect=self._set_value),
+            rollback=Mock(),
+            get_value=Mock(),
+        )
+        self.template_probes = []
+        self.list_calls = []
+
+    def get_meta(self, doctype):
+        meta = self.meta[doctype]
+        if doctype in self.masked_fields:
+            meta.masked = set(self.masked_fields[doctype])
+        if doctype in self.denied_fields:
+            meta.permitted = dict(self.denied_fields[doctype])
+        return meta
+
+    def _exists(self, doctype, name):
+        if doctype == "Clinical Procedure Template":
+            return name in self.templates
+        if doctype == "Item":
+            return name in self.items
+        return None
+
+    def _set_value(self, doctype, name, field, value=None, **kwargs):
+        if doctype == "Item":
+            doc = self.items.get(name)
+            if doc is not None:
+                if isinstance(field, dict):
+                    for key, item_value in field.items():
+                        setattr(doc, key, item_value)
+                else:
+                    setattr(doc, field, value)
+            return
+        if doctype == "Item Price":
+            for row in self.prices:
+                if row.get("name") == name:
+                    if isinstance(field, dict):
+                        row.update(field)
+                    else:
+                        row[field] = value
+                    return
+        raise AssertionError(f"unexpected set_value {doctype} {name} {field}")
+
+    def has_permission(self, doctype, ptype="read", doc=None, user=None, **kwargs):
+        self.permission_calls.append((doctype, ptype, doc, user))
+        if (doctype, ptype) in self.denied_permissions:
+            return False
+        if doc is not None and (doctype, ptype, getattr(doc, "name", None)) in self.denied_permissions:
+            return False
+        return True
+
+    def get_doc(self, target, name=None, **kwargs):
+        if isinstance(target, dict):
+            assert target.get("doctype") == "Clinical Procedure Template"
+            probe = _FakeProcedureDoc(target["doctype"], target, self)
+            if self.deny_template_document_create:
+                probe.check_permission.side_effect = Denied
+            self.template_probes.append(probe)
+            return probe
+        if target == "Item":
+            if name not in self.items:
+                raise self.DoesNotExistError()
+            return self.items[name]
+        if target == "Item Group":
+            if name not in self.groups:
+                raise self.DoesNotExistError()
+            return self.groups[name]
+        if target == "Item Price":
+            return SimpleNamespace(**next(row for row in self.prices if row["name"] == name))
+        if target == "Clinical Procedure Template":
+            if name not in self.templates:
+                raise self.DoesNotExistError()
+            return self.templates[name]
+        raise AssertionError(f"unexpected get_doc {target} {name}")
+
+    def _select(self, rows, fields, filters, limit_start, limit_page_length):
+        selected = []
+        for row in rows:
+            values = row if isinstance(row, dict) else row.__dict__
+            if any(values.get(key) != expected for key, expected in (filters or {}).items()):
+                continue
+            selected.append({
+                field: values.get(field) if field != "name" else values.get("name")
+                for field in fields
+            })
+        start = limit_start or 0
+        if limit_page_length:
+            return selected[start:start + limit_page_length]
+        return selected[start:]
+
+    def get_list(self, doctype, **query):
+        self.list_calls.append((doctype, query))
+        fields = list(query.get("fields") or ["name"])
+        filters = query.get("filters") or {}
+        limit_start = query.get("limit_start") or 0
+        limit_page_length = query.get("limit_page_length")
+        if doctype == "Item":
+            rows = sorted(self.items.values(), key=lambda doc: doc.name)
+        elif doctype == "Item Group":
+            rows = sorted(self.groups.values(), key=lambda doc: doc.name)
+        elif doctype == "Item Price":
+            rows = sorted(self.prices, key=lambda row: row.get("name"))
+        elif doctype == "Clinical Procedure Template":
+            rows = [doc for name, doc in self.templates.items() if name not in self.hidden_templates]
+        else:
+            raise AssertionError(f"unexpected get_list {doctype}")
+        if query.get("or_filters"):
+            def matches(doc, field, pattern):
+                literal = re.sub(r"\\(.)", r"\1", pattern[1:-1]).casefold()
+                return literal in getattr(doc, field).casefold()
+
+            rows = [
+                row for row in rows if any(
+                    matches(row, field, pattern)
+                    for field, operator, pattern in query["or_filters"] if operator == "like"
+                )
+            ]
+        result = self._select(rows, fields, filters, limit_start, limit_page_length)
+        if doc_doctype_denied(self, doctype):
+            raise self.PermissionError()
+        return result
+
+
+def doc_doctype_denied(frappe, doctype):
+    return (doctype, "list") in frappe.denied_permissions
+
+
+class ProcedureTemplateSetupGatewayTests(unittest.TestCase):
+    def setUp(self):
+        self.payload = {
+            "name": "Wound dressing",
+            "description": "Clean and dress wound",
+            "item": "PROC-1",
+            "item_group": "Services",
+        }
+
+    def _gateway(self):
+        f = _ProcedureFakeFrappe()
+        gateway = Gateway(f)
+        return f, gateway
+
+    def test_search_procedure_items_uses_authorized_enabled_non_stock_sales_items(self):
+        f, gateway = self._gateway()
+        f.items["PROC-2"] = SimpleNamespace(
+            name="PROC-2", item_code="PROC-2", item_name="Wound review",
+            item_group="Services", description="", disabled=0,
+            is_stock_item=0, is_sales_item=1, is_purchase_item=0,
+            include_item_in_manufacturing=0, stock_uom="Unit",
+        )
+        f.items["PROC-3"] = SimpleNamespace(
+            name="PROC-3", item_code="PROC-3", item_name="Wound stock",
+            item_group="Services", description="", disabled=0,
+            is_stock_item=1, is_sales_item=1, is_purchase_item=0,
+            include_item_in_manufacturing=0, stock_uom="Unit",
+        )
+        f.items["PROC-4"] = SimpleNamespace(
+            name="PROC-4", item_code="PROC-4", item_name="Wound not sales",
+            item_group="Services", description="", disabled=0,
+            is_stock_item=0, is_sales_item=0, is_purchase_item=0,
+            include_item_in_manufacturing=0, stock_uom="Unit",
+        )
+        f.items["PROC-5"] = SimpleNamespace(
+            name="PROC-5", item_code="PROC-5", item_name="Wound disabled",
+            item_group="Services", description="", disabled=1,
+            is_stock_item=0, is_sales_item=1, is_purchase_item=0,
+            include_item_in_manufacturing=0, stock_uom="Unit",
+        )
+        f.items["OTHER-1"] = SimpleNamespace(
+            name="OTHER-1", item_code="OTHER-1", item_name="Unrelated service",
+            item_group="Services", description="", disabled=0,
+            is_stock_item=0, is_sales_item=1, is_purchase_item=0,
+            include_item_in_manufacturing=0, stock_uom="Unit",
+        )
+        result = gateway.search_clinical_master_procedure_items("wound", 1)
+        self.assertEqual(result, {
+            "items": [
+                {"name": "PROC-1", "label": "Wound dressing", "item_group": "Services"},
+                {"name": "PROC-2", "label": "Wound review", "item_group": "Services"},
+            ],
+            "has_more": False,
+        })
+        self.assertNotIn("rate", result["items"][0])
+
+    def test_search_procedure_items_pages_by_name_and_label(self):
+        f, gateway = self._gateway()
+        for index in range(25):
+            name = f"PROC-{index:03d}"
+            f.items[name] = SimpleNamespace(
+                name=name, item_code=name, item_name=f"Service {index}",
+                item_group="Services", description="", disabled=0,
+                is_stock_item=0, is_sales_item=1, is_purchase_item=0,
+                include_item_in_manufacturing=0, stock_uom="Unit",
+            )
+        first = gateway.search_clinical_master_procedure_items("Service", 1)
+        second = gateway.search_clinical_master_procedure_items("Service", 2)
+        self.assertEqual(len(first["items"]), 20)
+        self.assertTrue(first["has_more"])
+        self.assertEqual(len(second["items"]), 5)
+        self.assertFalse(second["has_more"])
+        by_name = gateway.search_clinical_master_procedure_items("PROC-004", 1)
+        self.assertEqual([row["name"] for row in by_name["items"]], ["PROC-004"])
+
+    def test_search_procedure_groups_returns_authorized_group_options_including_roots(self):
+        f, gateway = self._gateway()
+        f.groups["All Item Groups"] = SimpleNamespace(
+            name="All Item Groups", item_group_name="All Item Groups", is_group=1,
+        )
+        result = gateway.search_clinical_master_procedure_groups("all", 1)
+        self.assertEqual(result, {
+            "items": [{"name": "All Item Groups", "label": "All Item Groups"}],
+            "has_more": False,
+        })
+        self.assertEqual(gateway.search_clinical_master_procedure_groups("clinical", 1), {
+            "items": [{"name": "Services", "label": "Clinical Services"}],
+            "has_more": False,
+        })
+
+    def test_native_search_pages_past_50_without_skipping_eligible_items(self):
+        f, gateway = self._gateway()
+        for index in range(1003):
+            name = f"SERV-{index:04d}"
+            f.items[name] = SimpleNamespace(
+                name=name, item_name="A 10%_service", item_group="Services",
+                disabled=0, is_stock_item=0, is_sales_item=1,
+            )
+        f.items["SERV-0999"].is_stock_item = 1
+        first = gateway.search_clinical_master_procedure_items("10%_", 50)
+        self.assertEqual(first["items"][-1]["name"], "SERV-1000")
+        self.assertTrue(first["has_more"])
+        result = gateway.search_clinical_master_procedure_items("10%_", 51)
+        self.assertEqual([row["name"] for row in result["items"]], ["SERV-1001", "SERV-1002"])
+        self.assertFalse(result["has_more"])
+        self.assertEqual(len(f.list_calls), 2)
+        self.assertEqual(f.list_calls[-1], ("Item", {
+            "filters": {"disabled": 0, "is_stock_item": 0, "is_sales_item": 1},
+            "or_filters": [["name", "like", r"%10\%\_%"], ["item_name", "like", r"%10\%\_%"]],
+            "fields": ["name"],
+            "order_by": "name asc",
+            "limit_start": 1000,
+            "limit_page_length": 21,
+        }))
+
+    def test_search_rejects_masked_projection_fields(self):
+        f, gateway = self._gateway()
+        f.masked_fields["Item"] = {"item_name"}
+        with self.assertRaises(Denied):
+            gateway.search_clinical_master_procedure_items("wound", 1)
+
+    def test_search_fails_closed_when_list_and_document_permissions_disagree(self):
+        f, gateway = self._gateway()
+        f.denied_permissions.add(("Item", "read", "PROC-1"))
+        with self.assertRaises(SearchUnavailable):
+            gateway.search_clinical_master_procedure_items("wound", 1)
+
+    def test_linked_template_preserves_item_and_prices(self):
+        f, gateway = self._gateway()
+        item_before = dict(f.items["PROC-1"].__dict__)
+        prices_before = [dict(row) for row in f.prices]
+        result = gateway.create_clinical_master_procedure_template(self.payload)
+        self.assertEqual(result, {"name": "Wound dressing"})
+        self.assertNotIn("rate", result)
+        template = f.templates["Wound dressing"]
+        self.assertEqual(template.template, self.payload["name"])
+        self.assertEqual(template.description, self.payload["description"])
+        self.assertEqual(template.item, "PROC-1")
+        self.assertEqual(template.item_code, "PROC-1")
+        self.assertEqual(template.item_group, "Services")
+        self.assertEqual(
+            (template.link_existing_item, template.is_billable, template.consume_stock),
+            (1, 1, 0),
+        )
+        self.assertEqual(template.rate, 300)
+        self.assertEqual(f.items["PROC-1"].__dict__, item_before)
+        self.assertEqual(f.prices, prices_before)
+        self.assertEqual(f.insert_count, 1)
+        self.assertEqual(f.prices[0]["price_list_rate"], 300)
+        self.assertNotIn(
+            "Item Price", [call.args[0] for call in f.db.set_value.call_args_list]
+        )
+
+    def test_denied_item_write_does_not_insert_template(self):
+        f, gateway = self._gateway()
+        f.denied_permissions.add(("Item", "write", "PROC-1"))
+        self.assertEqual(len(gateway.search_clinical_master_procedure_items("wound", 1)["items"]), 1)
+        with self.assertRaises(Denied):
+            gateway.create_clinical_master_procedure_template(self.payload)
+        self.assertEqual(f.insert_count, 0)
+        self.assertEqual(f.templates, {})
+        self.assertTrue(all(probe.insert.call_count == 0 for probe in f.template_probes))
+
+    def test_no_insert_on_disabled_stock_or_non_sales_item(self):
+        for field, value in (
+            ("disabled", 1), ("is_stock_item", 1), ("is_sales_item", 0),
+        ):
+            with self.subTest(field=field):
+                f, gateway = self._gateway()
+                setattr(f.items["PROC-1"], field, value)
+                with self.assertRaises(Invalid):
+                    gateway.create_clinical_master_procedure_template(self.payload)
+                self.assertEqual(f.insert_count, 0)
+                self.assertTrue(all(probe.insert.call_count == 0 for probe in f.template_probes))
+
+    def test_no_insert_when_group_is_missing_or_unauthorized(self):
+        f, gateway = self._gateway()
+        with self.assertRaises(Denied):
+            gateway.create_clinical_master_procedure_template({**self.payload, "item_group": "Missing"})
+        f.denied_permissions.add(("Item Group", "read"))
+        with self.assertRaises(Denied):
+            gateway.create_clinical_master_procedure_template(self.payload)
+        self.assertEqual(f.insert_count, 0)
+
+    def test_no_insert_when_template_create_denied_or_masked(self):
+        f, gateway = self._gateway()
+        f.denied_permissions.add(("Clinical Procedure Template", "create"))
+        with self.assertRaises(Denied):
+            gateway.create_clinical_master_procedure_template(self.payload)
+        self.assertEqual(f.insert_count, 0)
+        f, gateway = self._gateway()
+        f.masked_fields["Clinical Procedure Template"] = {"description"}
+        with self.assertRaises(Denied):
+            gateway.create_clinical_master_procedure_template(self.payload)
+        self.assertEqual(f.insert_count, 0)
+
+    def test_absent_price_is_not_a_template_create_failure(self):
+        f, gateway = self._gateway()
+        f.prices = []
+        result = gateway.create_clinical_master_procedure_template(self.payload)
+        self.assertEqual(result, {"name": "Wound dressing"})
+        self.assertEqual(f.templates["Wound dressing"].rate, 0)
+
+    def test_hidden_zero_price_never_looks_like_no_prices(self):
+        f, gateway = self._gateway()
+        f.hidden_prices = [dict(f.prices[0], price_list_rate=0)]
+        f.prices = []
+        with self.assertRaises(Denied):
+            gateway.create_clinical_master_procedure_template(self.payload)
+        self.assertEqual(f.insert_count, 0)
+
+    def test_hidden_price_appearing_after_insert_rolls_back_template(self):
+        f, gateway = self._gateway()
+        f.template_insert_hook = lambda _doc: f.hidden_prices.append({
+            "name": "PRICE-HIDDEN", "item_code": "PROC-1", "price_list": "Hidden",
+            "price_list_rate": 777, "valid_from": "2026-12-20", "valid_upto": None,
+            "currency": "THB", "uom": "Unit", "selling": 1,
+        })
+        with self.assertRaises(ClinicalMasterWriteUncertain):
+            gateway.create_clinical_master_procedure_template(self.payload)
+        f.db.rollback.assert_called_once_with()
+
+    def test_older_visible_rate_is_not_evidence_but_tied_latest_rate_is(self):
+        f, gateway = self._gateway()
+        f.prices.extend([
+            dict(f.prices[0], name="PRICE-2", valid_from="2026-12-03", price_list_rate=400),
+            dict(f.prices[0], name="PRICE-3", valid_from="2026-12-03", price_list_rate=500),
+        ])
+        f.template_insert_hook = lambda doc: setattr(doc, "rate", 300)
+        with self.assertRaises(ClinicalMasterWriteUncertain):
+            gateway.create_clinical_master_procedure_template(self.payload)
+        f.db.rollback.assert_called_once_with()
+
+        f.templates.clear()
+        f.template_insert_hook = lambda doc: setattr(doc, "rate", 500)
+        self.assertEqual(
+            gateway.create_clinical_master_procedure_template(self.payload),
+            {"name": self.payload["name"]},
+        )
+
+    def test_distinct_authorized_group_not_required_to_match_items_group(self):
+        f, gateway = self._gateway()
+        f.groups["Other"] = SimpleNamespace(name="Other", item_group_name="Other", is_group=1)
+        gateway.create_clinical_master_procedure_template(self.payload | {"item_group": "Other"})
+        self.assertEqual(f.templates[self.payload["name"]].item_group, "Other")
+        self.assertEqual(f.items["PROC-1"].item_group, "Services")
+
+    def test_controller_price_or_item_change_rolls_back_uncertain(self):
+        f, gateway = self._gateway()
+        f.template_insert_hook = lambda _doc: f.prices[0].update(price_list_rate=999)
+        with self.assertRaises(ClinicalMasterWriteUncertain):
+            gateway.create_clinical_master_procedure_template(self.payload)
+        f.db.rollback.assert_called_once_with()
+
+        f, gateway = self._gateway()
+        f.template_insert_hook = lambda _doc: setattr(f.items["PROC-1"], "item_name", "Changed")
+        with self.assertRaises(ClinicalMasterWriteUncertain):
+            gateway.create_clinical_master_procedure_template(self.payload)
+        f.db.rollback.assert_called_once_with()
+
+    def test_template_readback_rejects_different_native_fields(self):
+        for field, value in (
+            ("name", "Other template"), ("item_code", "OTHER"), ("consume_stock", 1),
+        ):
+            with self.subTest(field=field):
+                f, gateway = self._gateway()
+                f.template_insert_hook = lambda doc: setattr(doc, field, value)
+                with self.assertRaises(ClinicalMasterWriteUncertain):
+                    gateway.create_clinical_master_procedure_template(self.payload)
+                f.db.rollback.assert_called_once_with()
+
+    def test_existing_template_is_operation_conflict_before_insert(self):
+        f, gateway = self._gateway()
+        f.templates[self.payload["name"]] = SimpleNamespace(name=self.payload["name"])
+        with self.assertRaises(ClinicalMasterOperationConflict):
+            gateway.create_clinical_master_procedure_template(self.payload)
+        self.assertEqual(f.insert_count, 0)
+        f.template_probes[0].check_permission.assert_called_once_with("create")
+        f.template_probes[0].insert.assert_not_called()
+        f.db.exists.assert_not_called()
+
+    def test_denied_existing_template_is_not_an_operation_conflict(self):
+        for denial in ("list", "document", "late"):
+            with self.subTest(denial=denial):
+                f, gateway = self._gateway()
+                doctype, name = "Clinical Procedure Template", self.payload["name"]
+                if denial != "late":
+                    f.templates[name] = SimpleNamespace(name=name)
+                if denial == "list":
+                    f.hidden_templates.add(name)
+                elif denial == "document":
+                    f.denied_permissions.add((doctype, "read", name))
+                else:
+                    f.late_collision = True
+                with self.assertRaises(ClinicalMasterWriteUncertain):
+                    gateway.create_clinical_master_procedure_template(self.payload)
+                self.assertEqual(f.insert_count, 0)
+                f.template_probes[0].insert.assert_called_once_with()
+                f.db.rollback.assert_called_once_with()
+                f.db.exists.assert_not_called()
+
+    def test_concrete_template_create_denial_precedes_duplicate_lookup(self):
+        f, gateway = self._gateway()
+        f.templates[self.payload["name"]] = SimpleNamespace(name=self.payload["name"])
+        f.deny_template_document_create = True
+        with self.assertRaises(Denied):
+            gateway.create_clinical_master_procedure_template(self.payload)
+        f.template_probes[0].insert.assert_not_called()
+        self.assertNotIn("Clinical Procedure Template", [doctype for doctype, _ in f.list_calls])
+        f.db.exists.assert_not_called()
+
+    def test_unreadable_price_or_item_price_fields_deny_before_insert(self):
+        f, gateway = self._gateway()
+        f.denied_permissions.add(("Item Price", "read", "PRICE-1"))
+        with self.assertRaises(Denied):
+            gateway.create_clinical_master_procedure_template(self.payload)
+        self.assertEqual(f.insert_count, 0)
+        f, gateway = self._gateway()
+        f.denied_fields["Item Price"] = {"read": ["item_code", "valid_from"]}
+        with self.assertRaises(Denied):
+            gateway.create_clinical_master_procedure_template(self.payload)
+        self.assertEqual(f.insert_count, 0)
+        f, gateway = self._gateway()
+        f.masked_fields["Item Price"] = {"price_list_rate"}
+        with self.assertRaises(Denied):
+            gateway.create_clinical_master_procedure_template(self.payload)
+        self.assertEqual(f.insert_count, 0)
 
 
 if __name__ == "__main__":

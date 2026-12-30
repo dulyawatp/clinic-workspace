@@ -13488,6 +13488,21 @@ class Gateway(OwnerAssignmentGatewayMixin):
             raise ClinicalMasterWriteUncertain() from exc
         return {"name": saved.name}
 
+    def search_clinical_master_procedure_items(self, query, page):
+        from clinic_ui.runtime.procedure_template_setup import ProcedureSetup
+
+        return ProcedureSetup(self).search_items(query, page)
+
+    def search_clinical_master_procedure_groups(self, query, page):
+        from clinic_ui.runtime.procedure_template_setup import ProcedureSetup
+
+        return ProcedureSetup(self).search_groups(query, page)
+
+    def create_clinical_master_procedure_template(self, payload):
+        from clinic_ui.runtime.procedure_template_setup import create_template
+
+        return create_template(self, payload)
+
     def _staff_directory_roles_safe(self, roles, *, cache=None, budget=None, automatic=False):
         """Classify native role effects without treating role names as authority."""
         from clinic_ui.core import owner_clinic_role_assignment as assignment

@@ -1,14 +1,19 @@
-import { type ComponentProps, type FormEvent, useRef, useState } from "react";
+import { type ComponentProps, type FormEvent, useId, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { nativeWriteMarkerOwner, useSession } from "../../app/SessionProvider";
 import { Button, Card } from "../../design/components";
 import { hasLabCatalogueRead } from "../../domain/session";
 import {
   createExternalLabTemplate,
+  createProcedureTemplate,
   loadPractitionerCharge,
   type PractitionerCharge,
+  type ProcedureChoice,
   savePractitionerCharge,
+  searchProcedureGroups,
+  searchProcedureItems,
 } from "../../transport/native/clinical-master-forms";
+import { ProcedureLinkPicker, procedureChoiceText } from "./ProcedureLinkPicker";
 import "./clinical-master-forms.css";
 
 const COPY = "clinicalMasters.";
@@ -17,6 +22,7 @@ type WriteLock = "uncertain" | "storageUnavailable";
 // Fixed per-tab markers: never store identity, session, record, or payload data.
 const PRACTITIONER_LOCK = "clinic.clinical-master.practitioner.pending";
 const LAB_LOCK = "clinic.clinical-master.lab.pending";
+const PROCEDURE_LOCK = "clinic.clinical-master.procedure.pending";
 
 function readWriteLock(key: string): WriteLock | undefined {
   try {
@@ -66,7 +72,7 @@ function Message({ error, success }: { error?: string; success?: string }) {
 
 export function ClinicalMasterForms() {
   const { t } = useTranslation();
-  const { status, session } = useSession();
+  const { status, session, authGeneration } = useSession();
   const owner = nativeWriteMarkerOwner(session);
   if (status !== "authenticated" || !owner || session?.user.roles[0] !== "ADM" ||
       !session.eligibleWorkspaces?.includes("ADM")) {
@@ -78,6 +84,9 @@ export function ClinicalMasterForms() {
         <Card title={t(`${COPY}labTitle`)}>
           <p className="pc-note">{t(`${COPY}workspaceRequired`)}</p>
         </Card>
+        <Card title={t(`${COPY}procedureTitle`)}>
+          <p className="pc-note">{t(`${COPY}workspaceRequired`)}</p>
+        </Card>
       </>
     );
   }
@@ -85,6 +94,7 @@ export function ClinicalMasterForms() {
     <>
       <PractitionerForm key={`${owner}:practitioner`} />
       <LabForm key={`${owner}:lab`} />
+      <ProcedureForm key={`${owner}:${authGeneration}:procedure`} />
     </>
   );
 }
@@ -231,6 +241,95 @@ function LabForm() {
         <div><Button type="submit" disabled={disabled}>{t(`${COPY}${pending ? "creating" : "create"}`)}</Button></div>
         <Message error={error && t(`${COPY}${error === "uncertain" && hasLabCatalogueRead(session) ? "labUncertain" : error}`)}
           success={saved && t(`${COPY}created`, { name: saved })} />
+      </form>
+    </Card>
+  );
+}
+
+function ProcedureForm() {
+  const { t } = useTranslation();
+  const review = useId();
+  const active = useRef(false);
+  const [name, setName] = useState("");
+  const [description, setDescription] = useState("");
+  const [item, setItem] = useState<ProcedureChoice>();
+  const [group, setGroup] = useState<ProcedureChoice>();
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState<string | undefined>(() => readWriteLock(PROCEDURE_LOCK));
+  const [saved, setSaved] = useState<string>();
+  const disabled = pending || error === "uncertain" || error === "storageUnavailable";
+  const ready = name.trim() && description.trim() && item && group;
+  const errorCopy = error === "uncertain" ? "procedureUncertain"
+    : error === "invalid" || error === "stale" ? "procedureInvalid" : error;
+
+  async function create(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (active.current || disabled || !ready) return;
+    const blocked = acquireWriteLock(PROCEDURE_LOCK);
+    if (blocked) {
+      setError(blocked);
+      return;
+    }
+    active.current = true;
+    setPending(true);
+    setError(undefined);
+    setSaved(undefined);
+    const result = await createProcedureTemplate({ name, description, item: item.name, item_group: group.name });
+    if (result.state !== "uncertain") releaseWriteLock(PROCEDURE_LOCK);
+    if (result.state === "confirmed") {
+      setName("");
+      setDescription("");
+      setItem(undefined);
+      setGroup(undefined);
+      setSaved(result.value.name);
+    } else {
+      // A selectable Item can still fail the native write permission check.
+      if (result.state === "denied") setItem(undefined);
+      setError(result.state);
+    }
+    active.current = false;
+    setPending(false);
+  }
+
+  return (
+    <Card title={t(`${COPY}procedureTitle`)} hint={t(`${COPY}procedureHint`)}>
+      <form className="clinical-master-form" onSubmit={create} onChange={() => setSaved(undefined)} aria-busy={pending}>
+        <Field label={t(`${COPY}procedureName`)} value={name} onChange={(event) => setName(event.target.value)}
+          disabled={disabled} maxLength={140} required />
+        <label className="pc-field">
+          <span className="pc-field__label">{t(`${COPY}procedureDescription`)}</span>
+          <textarea name="description" value={description} onChange={(event) => setDescription(event.target.value)}
+            disabled={disabled} required />
+        </label>
+        <div className="pc-field-grid">
+          <ProcedureLinkPicker label={t(`${COPY}procedureItem`)} disabled={disabled} lookup={searchProcedureItems}
+            selected={item} onSelect={(choice) => {
+              setItem(choice);
+              if (choice && error === "denied") setError(undefined);
+            }} />
+          <ProcedureLinkPicker label={t(`${COPY}procedureGroup`)} disabled={disabled} lookup={searchProcedureGroups}
+            selected={group} onSelect={setGroup} />
+        </div>
+        {ready && (
+          <section className="clinical-master-form__detail procedure-review" aria-labelledby={review}>
+            <h3 id={review}>{t(`${COPY}procedureReview`)}</h3>
+            <dl className="pc-field-grid">
+              <div><dt>{t(`${COPY}procedureName`)}</dt><dd>{name.trim()}</dd></div>
+              <div><dt>{t(`${COPY}procedureItem`)}</dt><dd>{procedureChoiceText(item)}</dd></div>
+              <div><dt>{t(`${COPY}procedureGroup`)}</dt><dd>{procedureChoiceText(group)}</dd></div>
+            </dl>
+            <p className="pc-note">{t(`${COPY}procedureBillable`)} · <span>{t(`${COPY}procedureNoStock`)}</span></p>
+          </section>
+        )}
+        <div>
+          <Button type="submit" disabled={disabled || !ready}>
+            {t(`${COPY}${pending ? "procedureCreating" : "procedureCreate"}`)}
+          </Button>
+        </div>
+        <Message
+          error={errorCopy && t(`${COPY}${errorCopy}`)}
+          success={saved && t(`${COPY}procedureCreated`, { name: saved })}
+        />
       </form>
     </Card>
   );

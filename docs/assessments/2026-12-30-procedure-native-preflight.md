@@ -144,6 +144,14 @@ price evidence and actual stored values in the creation transaction,
 return only the template identity, and roll back on mismatch. Do not
 require a positive price merely to create a template.
 
+Frappe `model/document.py:714–742` runs the controller's validation
+before the template database insert. Rollback therefore matters even
+on a late duplicate-name failure. A concurrent Item disable between the
+eligibility read and Marley's unconditional enable could be overwritten;
+a later read of an enabled Item would not detect that intervening edit.
+No new lock was introduced. Test this race separately before production
+qualification; sequential UAT evidence cannot certify it.
+
 ## Active issue path and release dependencies
 
 `endpoints/cashier_billing_handoff.py:271–283` calls
