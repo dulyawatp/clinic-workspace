@@ -3,10 +3,17 @@
 from clinic_ui.core.text import is_valid_text
 from clinic_ui.endpoints.linked_encounter import LinkedEncounterError
 from clinic_ui.runtime.production_read_gateway import exact_readable, _projected_fields_readable
+from clinic_ui.runtime.staff_access import safe_discovery_probe
 
 
 def _identity(value):
     return is_valid_text(value, 140) and value == value.strip()
+
+
+def _linked_encounter_rows(gateway, appointment):
+    return gateway.frappe.get_all("Patient Encounter", filters={
+        "appointment": appointment, "docstatus": ["!=", 2],
+    }, fields=["name"], limit_page_length=2)
 
 
 def lock_current_linked(gateway, native_appointment_id):
@@ -179,6 +186,29 @@ def read_context(gateway, native_appointment_id, actor, *, locked_appointment=No
         return context, patient_ref
     except Exception:
         raise LinkedEncounterError("linked visit unavailable") from None
+
+
+def history_appointment_ref(gateway, encounter, actor) -> str | None:
+    """Project the exact link for an already authorized history row, without a witness."""
+    appointment = getattr(encounter, "appointment", None)
+    if (
+        not _identity(appointment)
+        or appointment == "XXXXXXXX"
+        or getattr(encounter, "docstatus", None) not in (0, 1)
+        or not _projected_fields_readable(
+            gateway, "Patient Encounter", ("appointment", "patient", "practitioner")
+        )
+    ):
+        return None
+
+    def authorized_binding():
+        context, _ = _appointment_identity(gateway, appointment, actor, need_patient_ref=False)
+        if context["patient"] != encounter.patient or context["practitioner"] != encounter.practitioner:
+            return False
+        # Check for conflicting bindings only after authorization. Never map a draft.
+        return _linked_encounter_rows(gateway, appointment) == [{"name": encounter.name}]
+
+    return appointment if safe_discovery_probe(gateway, authorized_binding) else None
 
 
 def billing_appointment(gateway, native_appointment_id, actor):

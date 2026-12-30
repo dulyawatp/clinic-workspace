@@ -125,6 +125,62 @@ class Frappe:
         raise exc(message)
 
 
+class LinkedHistoryFrappe(Frappe):
+    def __init__(self):
+        super().__init__()
+        self.rows[24].update(appointment="APT-1")
+        self.appointment = {
+            "name": "APT-1", "patient": "PAT-1", "practitioner": "DR-1",
+            "status": "Checked In", "procedure_template": None, "therapy_type": None,
+            "template_dt": None,
+        }
+        self.practitioners = [{"name": "DR-1", "user_id": "doctor", "status": "Active"}]
+        self.meta["Patient Appointment"] = Meta(dict.fromkeys(self.appointment))
+        self.meta["Healthcare Practitioner"] = Meta(dict.fromkeys(self.practitioners[0]))
+        self.meta["Patient Encounter"].fields["appointment"] = "Patient Appointment"
+        self.fresh_roles = ["Physician", "Nurse"]
+        self.db.get_all = Mock(side_effect=lambda *args, **kwargs: self.fresh_roles)
+        self.doc_reads = []
+        self.uniqueness_reads = []
+
+    def get_site_path(self, *parts):
+        return "/synthetic/" + "/".join(parts)
+
+    def get_list(self, doctype, **kwargs):
+        if doctype == "Healthcare Practitioner":
+            self.queries.append((doctype, kwargs))
+            return [row for row in self.practitioners if all(
+                row[key] == value for key, value in kwargs["filters"].items()
+            )][:kwargs["limit_page_length"]]
+        return super().get_list(doctype, **kwargs)
+
+    def get_all(self, doctype, *, filters, fields, limit_page_length):
+        self.uniqueness_reads.append((doctype, filters, fields, limit_page_length))
+        assert doctype == "Patient Encounter"
+        assert filters["docstatus"] == ["!=", 2]
+        assert fields == ["name"] and limit_page_length == 2
+        return [{"name": row["name"]} for row in self.rows
+                if row.get("appointment") == filters["appointment"] and row["docstatus"] != 2][:2]
+
+    def get_doc(self, doctype, name):
+        self.doc_reads.append((doctype, name))
+        if doctype == "Patient Appointment" and name == self.appointment["name"]:
+            data = self.appointment
+        elif doctype == "Patient" and name in ("PAT-1", "PAT-2"):
+            data = {"name": name}
+        elif doctype == "Patient Encounter":
+            return super().get_doc(doctype, name)
+        else:
+            raise Missing()
+
+        def check_permission(ptype):
+            if not self.has_permission(doctype, ptype, name, self.session.user):
+                self.local.response["_server_messages"] = name
+                raise Denied()
+
+        return SimpleNamespace(**data, check_permission=check_permission)
+
+
 class EncounterReadTests(unittest.TestCase):
     def setUp(self):
         self.frappe = Frappe()
@@ -159,6 +215,135 @@ class EncounterReadTests(unittest.TestCase):
             with patch("clinic_ui.runtime.production_read_gateway.patient_creation", return_value=datetime(2026, 1, 2)):
                 with self.assertRaises(Denied):
                     self.gateway.list_patient_encounters(ref)
+
+    def _linked_history_fixture(self):
+        from clinic_ui.core import production_enrollment
+        from clinic_ui.core.epoch import session_epoch
+        from .fake_gateway import SECRET, session_view
+        from .test_production_read_adapter import CREATION, gateway, patient_ref
+
+        self.frappe = LinkedHistoryFrappe()
+        self.gateway = Gateway(self.frappe)
+        configured = gateway(clinic_ui_production_role_map={"DOC": ["Physician"], "NUR": ["Nurse"]})
+        self.gateway._site_config = configured._settings.copy()
+        view = session_view(user=self.frappe.session.user, roles=("Physician", "Nurse"))
+        self.frappe.local.site = configured.site
+        self.frappe.local.response = {}
+        self.frappe.local.request = SimpleNamespace(
+            headers={"X-Clinic-Workspace": "DOC",
+                     "X-Clinic-Session-Epoch": session_epoch(SECRET.encode(), configured.site, view.sid)},
+            cookies={"sid": view.sid},
+        )
+        self.enterContext(patch.object(Gateway, "current_session", new_callable=PropertyMock, return_value=view))
+        self.enterContext(patch.object(production_enrollment, "verify_production_enrollment", return_value=True))
+        self.enterContext(patch("clinic_ui.runtime.production_read_gateway.patient_creation", return_value=CREATION))
+        self.enterContext(patch.object(self.gateway, "native_patient_view", return_value={"patient_name": "Patient One"}))
+        return patient_ref("PAT-1")
+
+    def test_doctor_history_links_exact_readable_visit(self):
+        ref = self._linked_history_fixture()
+        self.frappe.rows.append({
+            **self.frappe.rows[24], "name": "CANCELLED-ENC", "patient": "PAT-2", "docstatus": 2,
+        })
+        checks = [
+            ("Patient Encounter", {"patient": "PAT-1"}),
+            ("Patient Appointment", {"name": "APT-1"}),
+            ("Healthcare Practitioner", {"user_id": "doctor", "status": "Active"}),
+        ]
+        headers = self.frappe.local.request.headers
+        headers["X-Clinic-Workspace"] = "NUR"
+        baseline = self.gateway.list_patient_encounters(ref)
+        self.assertEqual(baseline["nextOffset"], 20)
+        self.assertNotIn("appointmentRef", baseline["items"][0])
+        self.assertFalse(any(doctype == "Patient Appointment" for doctype, _ in self.frappe.doc_reads))
+        headers["X-Clinic-Workspace"] = "DOC"
+        for docstatus, status in ((0, "Checked In"), (1, "Closed")):
+            with self.subTest(docstatus=docstatus):
+                self.frappe.rows[24]["docstatus"] = docstatus
+                self.frappe.appointment["status"] = status
+                self.frappe.doc_reads.clear()
+                self.frappe.queries.clear()
+                self.frappe.uniqueness_reads.clear()
+                page = self.gateway.list_patient_encounters(ref)
+                row = page["items"][0]
+                self.assertEqual(row["appointmentRef"], "APT-1")
+                self.assertEqual(row["docstatus"], docstatus)
+                self.assertEqual(page["items"][1:], baseline["items"][1:])
+                self.assertEqual(page["nextOffset"], 20)
+                self.assertEqual([(doctype, query["filters"]) for doctype, query in self.frappe.queries
+                                  if doctype != "Patient"], checks)
+                self.assertEqual(self.frappe.doc_reads.count(("Patient Appointment", "APT-1")), 1)
+                self.assertEqual(self.frappe.doc_reads.count(("Patient", "PAT-1")), 1)
+                self.assertEqual(self.frappe.doc_reads.count(("Patient Encounter", "ENC-24")), 1)
+                self.assertEqual(self.frappe.uniqueness_reads, [
+                    ("Patient Encounter", {"appointment": "APT-1", "docstatus": ["!=", 2]}, ["name"], 2)
+                ])
+        self.assertNotIn("appointmentRef", self.gateway.view_patient_encounter("ENC-24"))
+        self.frappe.db.sql.assert_not_called()
+        for write in (self.frappe.db.set_value, self.frappe.db.commit, self.frappe.db.rollback,
+                      self.frappe.insert, self.frappe.save, self.frappe.delete_doc, *self.frappe.document_writes):
+            write.assert_not_called()
+
+    def test_doctor_history_omits_unavailable_visit_without_losing_page(self):
+        ref = self._linked_history_fixture()
+        frappe = self.frappe
+        encounter = frappe.rows[24]
+        meta = frappe.meta["Patient Encounter"]
+        frappe.denied_docs.add("OTHER-ENCOUNTER")
+        frappe.query_denied_docs.add("OTHER-ENCOUNTER")
+        mapper = self.enterContext(patch.object(self.gateway, "_linked_map"))
+        witness = self.enterContext(patch("clinic_ui.runtime.production_linked.read_context"))
+        headers = frappe.local.request.headers
+        headers["X-Clinic-Workspace"] = "NUR"
+        baseline = self.gateway.list_patient_encounters(ref)
+        headers["X-Clinic-Workspace"] = "DOC"
+        for label, change in (
+            ("no link", patch.dict(encounter, appointment=None)),
+            ("missing Link field", patch.object(meta, "fields", {"patient": None, "practitioner": None,
+                                                                 "encounter_date": None})),
+            ("masked Link", patch.object(meta, "masked", ("appointment",))),
+            ("unavailable mask metadata", patch.object(meta, "masked", None)),
+            ("unreadable Link", patch.object(meta, "levels", {"appointment": 1})),
+            ("masked appointment patient", patch.object(frappe.meta["Patient Appointment"], "masked", ("patient",))),
+            ("cancelled encounter", patch.dict(encounter, docstatus=2)),
+            ("cancelled appointment", patch.dict(frappe.appointment, status="Cancelled")),
+            ("different patient", patch.dict(frappe.appointment, patient="PAT-2")),
+            ("different practitioner", patch.dict(encounter, practitioner="DR-2")),
+            ("inactive assignment", patch.dict(frappe.practitioners[0], status="Inactive")),
+            ("ambiguous assignment", patch.object(frappe, "practitioners", frappe.practitioners * 2)),
+            ("appointment denied in list", patch.object(frappe, "query_denied_docs", {"APT-1"})),
+            ("appointment denied in doc", patch.object(frappe, "denied_docs", {"APT-1", "OTHER-ENCOUNTER"})),
+            ("unavailable appointment", patch.dict(encounter, appointment="APT-MISSING")),
+            ("ambiguous hidden encounter", patch.object(frappe, "rows", frappe.rows + [
+                {**encounter, "name": "OTHER-ENCOUNTER", "patient": "PAT-2"},
+            ])),
+            ("link disappeared", patch.object(frappe, "get_all", return_value=[])),
+            ("link replaced", patch.object(frappe, "get_all", return_value=[{"name": "OTHER-ENCOUNTER"}])),
+            ("uniqueness unavailable", patch.object(frappe, "get_all", side_effect=Denied())),
+        ):
+            with self.subTest(case=label), change:
+                frappe.uniqueness_reads.clear()
+                page = self.gateway.list_patient_encounters(ref)
+                row = page["items"][0]
+                self.assertEqual(row["id"], "ENC-24")
+                self.assertNotIn("appointmentRef", row)
+                self.assertEqual(page["items"][1:], baseline["items"][1:])
+                self.assertEqual(page["nextOffset"], 20)
+                self.assertNotIn("_server_messages", frappe.local.response)
+                if label != "ambiguous hidden encounter":
+                    self.assertEqual(frappe.uniqueness_reads, [])
+        with patch.object(frappe, "fresh_roles", ["Nurse"]):
+            with self.assertRaises(Denied):
+                self.gateway.list_patient_encounters(ref)
+            headers["X-Clinic-Workspace"] = "NUR"
+            self.assertEqual(self.gateway.list_patient_encounters(ref), baseline)
+        with patch.dict(self.gateway._site_config, clinic_ui_production_read_enabled=False):
+            legacy = self.gateway.list_patient_encounters("PAT-1")
+        self.assertEqual(legacy, {**baseline, "items": [
+            {**row, "patientId": "PAT-1"} for row in baseline["items"]
+        ]})
+        mapper.assert_not_called()
+        witness.assert_not_called()
 
     def test_production_history_checks_patient_query_and_accepts_maximum_reference(self):
         from clinic_ui.core import production_patient_ref

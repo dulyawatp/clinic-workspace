@@ -2368,9 +2368,9 @@ class Gateway(OwnerAssignmentGatewayMixin):
         return doc
 
     def linked_find(self, context):
-        rows = self.frappe.get_all("Patient Encounter", filters={
-            "appointment": context["appointment"], "docstatus": ["!=", 2],
-        }, fields=["name"], limit_page_length=2)
+        from clinic_ui.runtime.production_linked import _linked_encounter_rows
+
+        rows = _linked_encounter_rows(self, context["appointment"])
         if len(rows) > 1:
             raise LinkedEncounterError("ambiguous linked encounter")
         if not rows:
@@ -4283,10 +4283,13 @@ class Gateway(OwnerAssignmentGatewayMixin):
         from clinic_ui.core import production_patient_ref
         from clinic_ui.core.policy import PATIENT_VIEW_ROLE_CODES
         from clinic_ui.endpoints import production_read
+        from clinic_ui.runtime.production_linked import history_appointment_ref
 
         self.mark_no_store()
         self.suppress_traceback()
-        production = production_read.authorize_if_selected(self, PATIENT_VIEW_ROLE_CODES) is not None
+        selected = production_read.authorize_if_selected(self, PATIENT_VIEW_ROLE_CODES)
+        production = selected is not None
+        doctor = selected[1].user if isinstance(selected, tuple) and selected[2] == "DOC" else None
         if production:
             decoded = production_patient_ref.decode(
                 production_read.patient_ref_key(self), self.site, patient_ref
@@ -4330,7 +4333,12 @@ class Gateway(OwnerAssignmentGatewayMixin):
                     continue
             except (self.frappe.PermissionError, self.frappe.DoesNotExistError):
                 continue
-            items.append(self._encounter_summary(doc, production))
+            item = self._encounter_summary(doc, production)
+            if doctor is not None and item["id"] == self._row_value(row, "name"):
+                appointment = history_appointment_ref(self, doc, doctor)
+                if appointment is not None:
+                    item["appointmentRef"] = appointment
+            items.append(item)
         return {
             "items": items,
             "nextOffset": offset + 20 if len(rows) > 20 and offset + 20 <= 1000000 else None,
