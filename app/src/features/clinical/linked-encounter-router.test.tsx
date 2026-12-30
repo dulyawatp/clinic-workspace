@@ -2739,6 +2739,47 @@ it("opens the same read-only patient timeline from Patient History and the encou
 });
 
 const historyRow = { id: ENC, patientId: PAT, patientName: "Native patient", practitioner: null, encounterDate: null, docstatus: 1 };
+
+it.each([
+  ["exact", "Native patient"],
+  ["replacement", "Encounter could not be loaded."],
+  ["denied", "Permission denied"],
+] as const)("opens an exact Doctor history link without write or fallback (%s)", async (outcome, heading) => {
+  const row = { ...historyRow, id: "ENC-1", appointmentRef: "APT-1" };
+  const savedReads = vi.fn();
+  const linkedReads = vi.fn();
+  server.use(
+    http.get(`${METHOD}list_for_patient`, () => reply({ items: [row], nextOffset: null })),
+    http.get(`${METHOD}open_for_appointment`, ({ request }) => {
+      linkedReads(new URL(request.url).searchParams.get("appointment_ref"));
+      if (outcome === "denied") return new HttpResponse(null, { status: 403 });
+      return reply({
+        ...completed, context: { ...completed.context, appointment: row.appointmentRef },
+        encounter: { ...completed.encounter, id: outcome === "replacement" ? "ENC-REPLACEMENT" : row.id },
+      });
+    }),
+    http.get(`${METHOD}view`, ({ request }) => {
+      savedReads(new URL(request.url).searchParams.get("encounter_id"));
+      return reply({ ...row, symptoms: [], diagnoses: [] });
+    }),
+  );
+  const posts = postSpy();
+  try {
+    const { router } = setup(`${ROUTES.patient(PAT)}?view=history`, "DOC");
+    await userEvent.setup().click(await screen.findByRole("link", { name: "Open visit" }));
+    expect(await screen.findByRole("heading", { name: heading })).toBeVisible();
+    const { pathname, search } = router.state.location;
+    expect(`${pathname}${search}`).toBe(ROUTES.linkedVisit("APT-1", "ENC-1"));
+    expect(linkedReads.mock.calls).toEqual([["APT-1"]]);
+    expect(savedReads.mock.calls).toEqual(outcome === "exact" ? [["ENC-1"]] : []);
+    expect(screen.queryByText("ENC-REPLACEMENT")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Save draft" })).not.toBeInTheDocument();
+    expect(posts.posts).toEqual([]);
+  } finally {
+    posts.stop();
+  }
+});
+
 const historyNote = (name: string, text: string, clinicalNoteType: string | null = "Progress Note") => ({
   doctype: "Clinical Note", name, patient: PAT, reference_doc: "Patient Encounter", reference_name: ENC,
   note: text, clinical_note_type: clinicalNoteType,

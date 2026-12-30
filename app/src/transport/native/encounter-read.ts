@@ -2,6 +2,7 @@ import { z } from "zod";
 import type { AppError } from "../../domain/errors";
 import { mapHttpError } from "../error-map";
 import { frappeRequest } from "./frappe";
+import { isAppointmentRef } from "./linked-encounter";
 import { classifyNativeForbidden } from "./session";
 
 const documentId = z.string().refine((value) => value.trim() !== "");
@@ -17,8 +18,12 @@ const detail = summary.extend({
   symptoms: z.array(z.string()).nullable(),
   diagnoses: z.array(z.string()).nullable(),
 });
+const historyRow = summary.extend({ appointmentRef: z.unknown().optional() }).transform(({ appointmentRef, ...row }) => ({
+  ...row,
+  ...(typeof appointmentRef === "string" && isAppointmentRef(appointmentRef) ? { appointmentRef } : {}),
+}));
 const page = z.object({
-  items: z.array(summary).max(20),
+  items: z.array(historyRow).max(20),
   nextOffset: z.number().int().min(1).max(1_000_000).nullable(),
 });
 

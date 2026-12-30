@@ -9,7 +9,8 @@ import { useSession } from "../../app/SessionProvider";
 import { LOCALE_KEY } from "../../i18n/locale-storage";
 import { server } from "../../test/msw/server";
 import { NATIVE_BOOTSTRAP, nativeSession, postSpy } from "../../test/network-spy";
-import { renderWithDataRouter } from "../../test/render";
+import { renderWithDataRouter, setViewport } from "../../test/render";
+import { viewNativeEncounter } from "../../transport/native/encounter-read";
 
 const list = "/api/method/clinic_ui.api.encounters.list_for_patient";
 const view = "/api/method/clinic_ui.api.encounters.view";
@@ -24,6 +25,7 @@ const row = {
   encounterDate: "2026-11-20",
   docstatus: 0,
 };
+const linkedRow = { ...row, id: "ENC-1", patientId: ref, docstatus: 1, appointmentRef: "APT-1" };
 const reply = (message: unknown) => HttpResponse.json({ message });
 const record = (id: string, name = row.patientName) => ({
   ...row, id, patientName: name, symptoms: ["Headache"], diagnoses: [],
@@ -66,6 +68,97 @@ beforeEach(() => {
 afterEach(() => {
   vi.unstubAllEnvs();
   localStorage.removeItem(LOCALE_KEY);
+});
+
+it.each([
+  ["en", 1440, "Open visit"],
+  ["th", 390, "เปิดการตรวจ"],
+] as const)("shows the exact keyboard-focusable visit link in %s history", async (locale, width, label) => {
+  localStorage.setItem(LOCALE_KEY, locale);
+  setViewport(width);
+  server.use(http.get(list, () => reply({ items: [linkedRow], nextOffset: null })));
+  setup(`${ROUTES.patient(ref)}?view=history`);
+
+  const link = await screen.findByRole("link", { name: label });
+  expect(link).toHaveAttribute("href", ROUTES.linkedVisit("APT-1", "ENC-1"));
+  expect(link.getAttribute("href")).not.toContain("launch");
+  const card = link.closest("article");
+  expect(card).toHaveAccessibleName(/ENC-1/);
+  const user = userEvent.setup();
+  for (let i = 0; i < 40 && document.activeElement !== link; i++) await user.tab();
+  expect(link).toHaveFocus();
+});
+
+it("keeps history summaries and pagination without linking unusable references", async () => {
+  const withoutLink = [
+    { ...row, id: "ENC-ABSENT", patientId: ref },
+    { ...linkedRow, id: "ENC-MALFORMED", appointmentRef: "wsa1_bad" },
+    { ...linkedRow, id: "ENC-NUMBER", appointmentRef: 42 },
+    { ...linkedRow, id: "ENC-OTHER-PATIENT", patientId: "other-patient" },
+    { ...linkedRow, id: "ENC-CANCELLED", docstatus: 2 },
+  ];
+  server.use(http.get(list, ({ request }) => new URL(request.url).searchParams.get("offset") === "0"
+    ? reply({ items: withoutLink, nextOffset: 20 })
+    : reply({ items: [linkedRow], nextOffset: null })));
+  setup(`${ROUTES.patient(ref)}?view=history`);
+
+  const more = await screen.findByRole("button", { name: "Load more visits" });
+  for (const { id } of withoutLink) expect(screen.getByRole("heading", { name: `Visit ${id}` })).toBeVisible();
+  expect(screen.queryByRole("link", { name: "Open visit" })).not.toBeInTheDocument();
+  await userEvent.setup().click(more);
+  expect(await screen.findByRole("link", { name: "Open visit" })).toHaveAttribute("href", ROUTES.linkedVisit("APT-1", "ENC-1"));
+  expect(screen.getByRole("heading", { name: "Visit ENC-ABSENT" })).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Load more visits" })).not.toBeInTheDocument();
+});
+
+function SwitchControl() {
+  const { switchWorkspace } = useSession();
+  return <><button type="button" onClick={() => void switchWorkspace?.("PHA")}>Switch to Pharmacy</button><Outlet /></>;
+}
+
+it("drops the cached Doctor link on workspace switch and ignores a ref in the non-Doctor response", async () => {
+  const pending = deferred();
+  const history = `${ROUTES.patient(ref)}?view=history`;
+  const reads = vi.fn();
+  const workspace = vi.fn();
+  server.use(
+    http.get(NATIVE_BOOTSTRAP, async ({ request }) => {
+      const selection = new URL(request.url).searchParams.get("workspace");
+      workspace(selection);
+      if (selection === "PHA") await pending.promise;
+      return reply({
+        mode: "live", sessionEpoch: "history-switch",
+        user: { id: "native|staff", displayName: "Native Staff", roles: [selection ?? "DOC"] },
+        eligibleWorkspaces: ["DOC", "PHA"], capabilities: { "read.patient": "enabled" }, csrfToken: "native-csrf",
+      });
+    }),
+    http.get(list, () => {
+      reads();
+      return reply({ items: [linkedRow], nextOffset: null });
+    }),
+  );
+  const { router } = renderWithDataRouter([{ element: <SwitchControl />, children: appRoutes }], {
+    initialEntries: [history], sessionMode: "live", role: "DOC",
+  });
+  try {
+    expect(await screen.findByRole("link", { name: "Open visit" })).toBeVisible();
+    await userEvent.setup().click(screen.getByRole("button", { name: "Switch to Pharmacy" }));
+    await waitFor(() => expect(workspace).toHaveBeenCalledWith("PHA"));
+    expect(screen.queryByRole("link", { name: "Open visit" })).not.toBeInTheDocument();
+    await act(async () => pending.finish());
+    await waitFor(() => expect(router.state.location.pathname).not.toBe(ROUTES.patient(ref)));
+    await act(async () => router.navigate(history));
+    expect(await screen.findByRole("heading", { name: "Visit ENC-1" })).toBeVisible();
+    expect(screen.queryByRole("link", { name: "Open visit" })).not.toBeInTheDocument();
+    expect(reads).toHaveBeenCalledTimes(2);
+  } finally {
+    pending.finish();
+  }
+});
+
+it("does not project appointmentRef on the saved-encounter detail", async () => {
+  server.use(http.get(view, () => reply({ ...record(id), appointmentRef: "APT-1" })));
+  await expect(viewNativeEncounter(id, new AbortController().signal)).resolves.toEqual(record(id));
 });
 
 it("opens read-only native patient history and reads a bare saved encounter with GET only", async () => {

@@ -20,7 +20,9 @@ import { approvedVisitNarrative, SAMPLE_REPORT, sampleLabFiles, samplePhotoSides
 export function NativeVisitTimeline({ patientRef }: { patientRef: string }) {
   const { t } = useTranslation();
   const { locale } = useLocale();
-  const { authGeneration } = useSession();
+  const { authGeneration, session, status } = useSession();
+  const canOpenVisit = status === "authenticated" && session?.mode === "live" &&
+    session.user.roles.length === 1 && session.user.roles[0] === "DOC";
   const key = ["native-visit-history", authGeneration, patientRef] as const;
   const query = useInfiniteQuery<NativeEncounterPage, EncounterReadError, InfiniteData<NativeEncounterPage>, typeof key, number>({
     queryKey: key,
@@ -79,6 +81,13 @@ export function NativeVisitTimeline({ patientRef }: { patientRef: string }) {
                         <EncounterStatus status={visit.docstatus} />
                       </div>
                       <p className="pc-note">{t("clinical.practitioner")}: {visit.practitioner || t("common.unavailable")}</p>
+                      {canOpenVisit && visit.patientId === patientRef && visit.docstatus !== 2 && visit.appointmentRef && (
+                        <div className="pc-row">
+                          <Link className="pc-button pc-button--secondary" to={ROUTES.linkedVisit(visit.appointmentRef, visit.id)}>
+                            {t("doctor.openVisit")}
+                          </Link>
+                        </div>
+                      )}
                     </div>
                     <div className="visit-history-report">
                       <LabReportDisclosure encounterId={visit.id} />
