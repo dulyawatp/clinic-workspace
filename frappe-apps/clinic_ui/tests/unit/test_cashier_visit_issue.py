@@ -1,11 +1,14 @@
 from contextlib import contextmanager
 from copy import deepcopy
+from decimal import Decimal
 from types import SimpleNamespace
 
 import pytest
 
 from clinic_ui.runtime import cashier_posting_guard as guard
-from tests.unit.test_cashier_posting_guard import mixed_evidence, mixed_invoice
+from tests.unit.test_cashier_posting_guard import (
+    mixed_evidence, mixed_invoice, mixed_item, mixed_line,
+)
 
 
 class ReadDenied(Exception):
@@ -33,7 +36,7 @@ class Database:
         if doctype == "Patient Encounter":
             return [{"name": "ENC-1"}]
         assert doctype == "Sales Invoice Item"
-        assert any("MR-2" in str(group) for group in filters)
+        assert any("SR-1" in str(group) for group in filters)
         return [{"name": "DRAFT-ROW"}] if self.store.get("draft") else []
 
 
@@ -78,6 +81,7 @@ def visit(monkeypatch):
         issue=issue, gateway=gateway, handoff=handoff, review="review-1", fresh_review="review-1",
         events=events, db=db, fresh=fresh, mutate=None, persist=True, update_counters=True,
         invoice=invoice, mutate_insert=None, mutate_submit=None, deny_read=False,
+        prepare_evidence=None,
     )
 
     def insert():
@@ -126,13 +130,14 @@ def visit(monkeypatch):
             frappe.db = db
 
     def prepare(gateway, handoff):
+        evidence = state.prepare_evidence or mixed_evidence
         if frappe.db is fresh:
             return (
-                mixed_evidence({**scope, "transaction": fresh}),
+                evidence({**scope, "transaction": fresh}),
                 deepcopy(invoice),
                 state.fresh_review,
             ) if state.fresh_review else None
-        return mixed_evidence(scope), invoice, "review-1"
+        return evidence(scope), invoice, "review-1"
 
     invoice.insert, invoice.submit, frappe.get_doc = insert, submit, get_doc
     monkeypatch.setattr(issue, "invoice_review_transaction", read_only)
@@ -154,6 +159,58 @@ def test_issues_exact_original_native_document_after_current_checks(visit):
         ("lock", "Medication Request", "MR-2"),
         "fresh", "insert", "submit",
     ]
+
+
+def test_procedure_reference_survives_issue(visit):
+    """Pin the generic Service Request child reference at the issue seam.
+
+    Reviewed posting evidence is supplied here directly; procedure source
+    construction is outside this characterization (see task-1-report.md).
+    """
+    procedure_request = dict(
+        template_dt="Clinical Procedure Template",
+        template_dn="PROC-TPL-1",
+        item_code="PROC-1",
+        status="active-Request Status",
+        docstatus=1,
+        quantity=1,
+        qty_invoiced=0,
+        billing_status="Pending",
+    )
+    for store in (visit.db.store, visit.fresh.store):
+        store["Service Request", "SR-1"].update(procedure_request)
+    lines = (
+        mixed_line("CONSULT", "Patient Appointment", "A-1", 1, 300, 300, "Unit"),
+        mixed_line("PROC-1", "Service Request", "SR-1", 1, 60, 60, "Unit"),
+    )
+    visit.prepare_evidence = lambda scope: mixed_evidence(
+        scope, grand_total=Decimal("360.00"), invoice_lines=lines,
+    )
+    visit.invoice.items = [
+        mixed_item("CONSULT", "Patient Appointment", "A-1", 1, 300, 300, "Unit"),
+        mixed_item("PROC-1", "Service Request", "SR-1", 1, 60, 60, "Unit"),
+    ]
+    for field in (
+        "total", "net_total", "base_total", "base_net_total",
+        "grand_total", "base_grand_total", "outstanding_amount",
+    ):
+        setattr(visit.invoice, field, 360)
+    assert visit.invoice.name is None
+    assert visit.events == []
+
+    assert _issue(visit) == ("SI-POSTED", "360.00")
+    procedure = visit.invoice.items[1]
+    assert procedure.reference_dt == "Service Request"
+    assert procedure.reference_dn == "SR-1"
+    assert visit.invoice.update_stock == 0
+    assert visit.events[:6] == [
+        ("lock", "Patient Appointment", "A-1"),
+        ("lock", "Patient Encounter", "ENC-1"),
+        ("lock", "Service Request", "SR-1"),
+        "fresh", "insert", "submit",
+    ]
+    assert visit.events.count("insert") == 1
+    assert visit.events.count("submit") == 1
 
 
 @pytest.mark.parametrize("change", ["stale-review", "fresh-digest", "missing-membership", "draft", "revision", "billed"])
