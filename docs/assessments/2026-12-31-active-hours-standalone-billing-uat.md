@@ -83,3 +83,26 @@ All 28 monitored fields matched after preview, including the two existing
 Purchase Invoices and nine Payment Entries. No invoice was saved, submitted
 or paid in this check. Multi-line, posting and settlement acceptance remain
 separate.
+
+## Pharmacy — one standalone draft
+
+After the six previews, one synthetic single-line source was selected
+for a separate draft test. A fresh online database and site backup verified
+against manifest SHA-256
+`39f06929b25b3611f92292b3fc0b57fffb37933bb9f912becb90ce5ff08c14de`.
+The receipt was submitted and unbilled, with no existing invoice links
+by receipt or child. The supplier was enabled, the synthetic bill number
+unused and the bill date matched the site date.
+
+Pharmacy reviewed the full quantity and amount again through Clinic UI
+and confirmed once. The UI showed a saved unpaid draft (HTTP 200). Its
+identity and revision matched the independent native readback. Exactly
+one Purchase Invoice and one child were added. The draft belonged to the
+acting Pharmacy user, had `docstatus=0` and `update_stock=0`, and matched
+the source and child, supplier, company, bill number and date, item, UOM,
+quantity, rate, currency and total.
+
+Existing invoice rows and the receipt were unchanged. No payment, GL,
+Payment Ledger, Stock Ledger, Bin or Serial and Batch Bundle change was
+detected. The invoice count rose from two to three; Payment Entries
+remained at nine. This check ended at draft. Do not repeat the Save.
