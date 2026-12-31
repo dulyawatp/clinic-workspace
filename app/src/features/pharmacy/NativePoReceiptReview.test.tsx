@@ -517,6 +517,31 @@ it("blocks zero, reviews 6 against a remainder of 5, and shows a definite native
   expect(panel.queryByRole("button", { name: "Confirm and post receipt" })).not.toBeInTheDocument();
 });
 
+it("shows the specific allowance rejection from the automatic native submit without retrying", async () => {
+  const writes = vi.fn();
+  const actual = await vi.importActual<typeof import("../../transport/native/po-receipts")>(
+    "../../transport/native/po-receipts",
+  );
+  server.use(http.post("/api/method/clinic_ui.api.po_receipts.submit", async ({ request }) => {
+    writes(await request.json());
+    return HttpResponse.json({ code: "OVER_RECEIPT_ALLOWANCE" }, { status: 417 });
+  }));
+  const user = userEvent.setup();
+  const panel = await findVersionedSource(user);
+  await screen.findByText("Native session authenticated");
+  status.mockResolvedValueOnce(saved);
+  submit.mockImplementationOnce(actual.submitPoReceipt);
+  await user.type(panel.getByLabelText("Supplier delivery note"), "DN-1");
+  await user.click(panel.getByRole("button", { name: "Check receipt status" }));
+  await user.click(await panel.findByRole("button", { name: "Review posting" }));
+  await user.click(panel.getByRole("button", { name: "Confirm and post receipt" }));
+  expect(await panel.findByRole("alert")).toHaveTextContent(/^The received quantity exceeds what ERPNext allows\.$/);
+  expect(writes).toHaveBeenCalledExactlyOnceWith({ ...receiptInput, name: saved.name, modified: saved.modified });
+  expect(submit).toHaveBeenCalledTimes(1);
+  expect(status).toHaveBeenCalledTimes(1);
+  expect(panel.queryByRole("button", { name: "Confirm and post receipt" })).not.toBeInTheDocument();
+});
+
 it("does not preview a versioned line without an explicit native create allow", async () => {
   const user = userEvent.setup();
   permission.mockResolvedValue(false);

@@ -26,7 +26,7 @@ import { NativeReceiptDraft } from "./NativeReceiptDraft";
 import { SupplierInvoiceDraft } from "./SupplierInvoiceDraft";
 
 type Stage = "search" | "prepare" | "lookup" | "lotLookup" | "save" | "submit";
-type Problem = Stage | "permission" | "denied" | "notFound" | "unknown" | "stillUnknown";
+type Problem = Stage | "permission" | "denied" | "notFound" | "unknown" | "stillUnknown" | "overReceiptAllowance";
 type UnknownWrite = Pick<PoReceipt, "qty" | "warehouse" | "uom"> &
   ({ kind: "save" } | { kind: "submit"; name: string });
 
@@ -216,7 +216,9 @@ export function NativePoReceiptReview() {
           return;
         }
       }
-      setProblem(uncertain ? "stillUnknown" : kind === "denied" ? "denied" : action);
+      setProblem(uncertain ? "stillUnknown" : kind === "denied" ? "denied" :
+        action === "submit" && error instanceof PoReceiptError && error.reason === "OVER_RECEIPT_ALLOWANCE"
+          ? "overReceiptAllowance" : action);
     } finally {
       if (!signal.aborted && active.current === controller) {
         active.current = null;

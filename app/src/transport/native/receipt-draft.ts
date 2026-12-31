@@ -1,5 +1,6 @@
 import { z } from "zod";
-import { FRAPPE_CSRF_HEADER, frappeRequest } from "./frappe";
+import { captureClinicRequestContext, FRAPPE_CSRF_HEADER, frappeRequest } from "./frappe";
+import { readReceiptRejectionReason, type ReceiptRejectionReason } from "./receipt-rejection";
 import { nativeCsrfToken } from "./session";
 
 const text = z.string().min(1).refine((value) => value.trim() === value && !/[\p{C}]/u.test(value));
@@ -42,18 +43,26 @@ export type DraftInput = Delivery & Pick<Receipt, "item_code" | "stock_uom" | "w
 
 export class ReceiptRequestError extends Error {
   constructor(readonly kind: "unavailable" | "denied" | "rejected" | "conflict",
-    readonly conflictCode?: "STALE_VERSION" | "OPERATION_CONFLICT") { super(kind); }
+    readonly conflictCode?: "STALE_VERSION" | "OPERATION_CONFLICT",
+    readonly reason?: ReceiptRejectionReason) { super(kind); }
 }
 
 export async function requestReceipt<T>(action: string, body: object, schema: z.ZodType<T>, signal?: AbortSignal,
   namespace: "purchase_receipts" | "receipt_batch_master" = "purchase_receipts") {
   const token = nativeCsrfToken();
   if (!token) throw new ReceiptRequestError("denied");
+  const lotSubmitCurrent = namespace === "purchase_receipts" && action === "submit_lot_draft"
+    ? captureClinicRequestContext() : undefined;
   const response = await frappeRequest(`clinic_ui.api.${namespace}.${action}`, {
     method: "POST", headers: { "Content-Type": "application/json", [FRAPPE_CSRF_HEADER]: token },
     body: JSON.stringify(body), signal,
   });
   if (response.status === 401 || response.status === 403) throw new ReceiptRequestError("denied");
+  if (response.status === 417 && lotSubmitCurrent) {
+    const reason = await readReceiptRejectionReason(response);
+    if (!lotSubmitCurrent() || nativeCsrfToken() !== token) throw new ReceiptRequestError("unavailable");
+    throw new ReceiptRequestError("rejected", undefined, reason);
+  }
   if (response.status === 409) {
     const body: unknown = await response.json().catch(() => null);
     const issue = z.object({ code: z.enum(["STALE_VERSION", "OPERATION_CONFLICT"]) });

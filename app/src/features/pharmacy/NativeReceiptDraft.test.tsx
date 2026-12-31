@@ -714,7 +714,10 @@ function mockExistingLot() {
   return lot;
 }
 
-it("reviews 6 against a remainder of 5 only when the PO lot split totals 6", async () => {
+it.each([
+  { code: "VALIDATION_ERROR", expected: "ERPNext did not post the receipt. Check its status before reviewing it again." },
+  { code: "OVER_RECEIPT_ALLOWANCE", expected: "The received quantity exceeds what ERPNext allows." },
+])("reviews 6 against 5 with a matching lot split and handles native $code", async ({ code, expected }) => {
   const lot = mockExistingLot();
   const source = { purchase_order: "PO-1", purchase_order_item: "PO-ROW-2", po_modified: "po-version" };
   const entered = { ...input, ...source, qty: 6, lots: [{ batch_no: lot.name, qty: 6 }] };
@@ -730,7 +733,7 @@ it("reviews 6 against a remainder of 5 only when the PO lot split totals 6", asy
     }),
     http.post(`${method}submit_lot_draft`, async ({ request }) => {
       posts(await request.json());
-      return HttpResponse.json({ code: "VALIDATION_ERROR" }, { status: 422 });
+      return HttpResponse.json({ code }, { status: 417 });
     }),
   );
   const user = userEvent.setup();
@@ -771,7 +774,7 @@ it("reviews 6 against a remainder of 5 only when the PO lot split totals 6", asy
   expect(saved.getByText(/ERPNext checks how much can be received when you post/)).toBeVisible();
   expect(posts).not.toHaveBeenCalled();
   await user.click(saved.getByRole("button", { name: "Confirm and post receipt" }));
-  expect(await saved.findByRole("alert")).toHaveTextContent("ERPNext did not post the receipt.");
+  expect((await saved.findByRole("alert")).textContent).toBe(expected);
   expect(posts).toHaveBeenCalledExactlyOnceWith({ name: receipt.name, version: receipt.version });
   expect(saved.queryByRole("button", { name: "Confirm and post receipt" })).not.toBeInTheDocument();
 });

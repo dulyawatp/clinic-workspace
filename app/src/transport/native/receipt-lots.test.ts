@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { frappeRequest } from "./frappe";
+import { postReceipt } from "./receipt-draft";
 import {
   type LotDraftInput,
   type LotReceipt,
@@ -72,6 +73,39 @@ beforeEach(() => {
 });
 
 describe("PO-linked receipt lots", () => {
+  it("classifies only the exact allowance rejection from signed lot submit", async () => {
+    mocked.mockResolvedValueOnce(new Response('{"code":"OVER_RECEIPT_ALLOWANCE"}', { status: 417 }));
+    await expect(postReceiptLotDraft(linked))
+      .rejects.toMatchObject({ kind: "rejected", reason: "OVER_RECEIPT_ALLOWANCE", message: "rejected" });
+    expect(mocked).toHaveBeenCalledExactlyOnceWith("clinic_ui.api.purchase_receipts.submit_lot_draft", expect.objectContaining({
+      body: JSON.stringify({ name: linked.name, version: linked.version }),
+    }));
+  });
+  it.each([
+    [417, '{"code":"OVER_RECEIPT_ALLOWANCE","extra":true}', "rejected"],
+    [417, '["OVER_RECEIPT_ALLOWANCE"]', "rejected"],
+    [417, '{"code":"OVER_RECEIPT_ALLOWANCE"', "rejected"],
+    [417, '{"code":"VALIDATION_ERROR"}', "rejected"],
+    [422, '{"code":"OVER_RECEIPT_ALLOWANCE"}', "rejected"],
+    [403, '{"code":"OVER_RECEIPT_ALLOWANCE"}', "denied"],
+    [500, '{"code":"OVER_RECEIPT_ALLOWANCE"}', "unavailable"],
+  ])("keeps %s with body %j on the existing lot submit fallback", async (status, body, kind) => {
+    mocked.mockResolvedValueOnce(new Response(body, { status }));
+    const pending = postReceiptLotDraft(linked);
+    await expect(pending).rejects.toMatchObject({ kind });
+    await expect(pending).rejects.not.toHaveProperty("reason", "OVER_RECEIPT_ALLOWANCE");
+    expect(mocked).toHaveBeenCalledTimes(1);
+  });
+  it.each([
+    () => saveReceiptLotDraft(linkedInput, "THB"),
+    () => readReceiptLotStatus(target, signal),
+    () => postReceipt(linked),
+  ])("does not expose the specific 417 reason from another receipt endpoint", async (request) => {
+    mocked.mockResolvedValueOnce(new Response('{"code":"OVER_RECEIPT_ALLOWANCE"}', { status: 417 }));
+    const pending = request();
+    await expect(pending).rejects.toMatchObject({ kind: "rejected" });
+    await expect(pending).rejects.not.toHaveProperty("reason", "OVER_RECEIPT_ALLOWANCE");
+  });
   it("sends the flat source on create and signed edit of the selected child", async () => {
     const edited = { ...linked, version: "edited" };
     const workingCopy = { ...linkedInput, currency: linked.currency, lots: linked.lots };

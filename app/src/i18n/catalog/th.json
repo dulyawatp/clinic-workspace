@@ -3991,6 +3991,7 @@
   "poReceiptReview.problem.denied": "คุณไม่มีสิทธิ์ดำเนินการนี้",
   "poReceiptReview.problem.save": "ERPNext ไม่ได้บันทึกร่าง โปรดเตรียมข้อมูลตรวจทานอีกครั้งก่อนบันทึก",
   "poReceiptReview.problem.submit": "ERPNext ไม่ได้ยืนยันใบรับ โปรดตรวจสอบสถานะก่อนตรวจทานอีกครั้ง",
+  "poReceiptReview.problem.overReceiptAllowance": "จำนวนรับสินค้าเกินเกณฑ์ที่ ERPNext อนุญาต",
   "poReceiptReview.problem.unknown": "ยังไม่ทราบผล โปรดตรวจสอบสถานะใบรับด้วยเลขที่ใบส่งของนี้ก่อนดำเนินการต่อ",
   "poReceiptReview.problem.stillUnknown": "ยังไม่ทราบผล โปรดตรวจสอบสถานะใบรับอีกครั้งด้วยเลขที่ใบส่งของเดิม",
   "purchaseActions.title": "ตรวจทานใบสั่งซื้อที่มีอยู่",

@@ -21,7 +21,8 @@ import {
   receiptActor, receiptDraftGuardKeys, receiptIntentHash, receiptPostGuardKey, withReceiptDraftLock,
 } from "./receipt-write-intent";
 
-type Feedback = "unavailable" | "denied" | "rejected" | "conflict" | "lotStale" | "draftUnknown" | "postUnknown" | "notFound" | "storage";
+type Feedback = "unavailable" | "denied" | "rejected" | "conflict" | "lotStale" | "draftUnknown" | "postUnknown" |
+  "notFound" | "storage" | "overReceiptAllowance";
 type SupplierFeedback = "created" | "existing" | "unknown" | "refreshFailed" | "searchFailed" | "notListed" | "denied" | "rejected";
 type SupplierResults = Awaited<ReturnType<typeof searchReceiptSuppliers>>;
 const matchSupplier = (value: string) => value.trim().normalize("NFC").toLowerCase();
@@ -454,7 +455,8 @@ export function NativeReceiptDraft({ item, lockItem, showReview, itemEntry, dire
   function writeFailure(error: unknown, key: string, onUnknown: () => void) {
     if (error instanceof ReceiptRequestError && error.kind !== "unavailable") {
       clear(key);
-      setFeedback(error.kind);
+      setFeedback(error.reason === "OVER_RECEIPT_ALLOWANCE" && receipt && isLotReceipt(receipt) && lotPoSource(receipt)
+        ? "overReceiptAllowance" : error.kind);
     } else onUnknown();
   }
 
@@ -810,7 +812,8 @@ export function NativeReceiptDraft({ item, lockItem, showReview, itemEntry, dire
   }
 
   const notice = feedback && <p ref={feedbackRef} tabIndex={-1} role="alert" className="pc-error">
-    {feedback === "rejected" && postBlocked === "rejected" && receipt && isLotReceipt(receipt) && lotPoSource(receipt)
+    {feedback === "overReceiptAllowance" ? t("poReceiptReview.problem.overReceiptAllowance") :
+      feedback === "rejected" && postBlocked === "rejected" && receipt && isLotReceipt(receipt) && lotPoSource(receipt)
       ? t("poReceiptReview.problem.submit") :
       feedback === "lotStale" ? t(poPreview && !receipt ? "poReceiptReview.manualStale" : "receiptLots.stale") :
       directReview && feedback === "draftUnknown" ? t("receiptList.draftUnconfirmed") : label(feedback)}

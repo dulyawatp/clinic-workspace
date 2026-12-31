@@ -3991,6 +3991,7 @@
   "poReceiptReview.problem.denied": "You do not have permission for this action.",
   "poReceiptReview.problem.save": "ERPNext did not save the draft. Prepare the review again before saving.",
   "poReceiptReview.problem.submit": "ERPNext did not post the receipt. Check its status before reviewing it again.",
+  "poReceiptReview.problem.overReceiptAllowance": "The received quantity exceeds what ERPNext allows.",
   "poReceiptReview.problem.unknown": "Result unknown. Check receipt status for this delivery note before continuing.",
   "poReceiptReview.problem.stillUnknown": "Result still unknown. Check receipt status again using the same delivery note.",
   "purchaseActions.title": "Review an existing purchase order",

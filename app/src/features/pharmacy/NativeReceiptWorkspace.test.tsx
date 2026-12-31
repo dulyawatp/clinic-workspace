@@ -490,6 +490,28 @@ it("labels a linked draft editable when native review permits corrective edits b
   expect(screen.queryByRole("button", { name: "Review posting" })).not.toBeInTheDocument();
 });
 
+it("shows the approved Thai allowance message when posting a reopened PO lot draft", async () => {
+  localStorage.setItem(LOCALE_KEY, "th");
+  splitHandlers(() => splitReview);
+  const posts = vi.fn();
+  server.use(
+    http.post(`${method}lot_status`, () => reply({
+      ...splitReview, purchase_order: "PO-SYNTHETIC", purchase_order_item: "PO-LINE-2", po_modified: "po-v1",
+    })),
+    http.post(`${method}submit_lot_draft`, async ({ request }) => {
+      posts(await request.json());
+      return HttpResponse.json({ code: "OVER_RECEIPT_ALLOWANCE" }, { status: 417 });
+    }),
+  );
+  open(`?receipt=${name}`);
+  const user = userEvent.setup();
+  await user.click(await screen.findByRole("button", { name: "ตรวจทานเพื่อยืนยันใบรับ" }));
+  await user.click(screen.getByRole("button", { name: "ยืนยันใบรับและรับเข้าสต็อก" }));
+  expect((await screen.findByRole("alert")).textContent).toBe("จำนวนรับสินค้าเกินเกณฑ์ที่ ERPNext อนุญาต");
+  expect(posts).toHaveBeenCalledExactlyOnceWith({ name, version: splitReview.version });
+  expect(screen.queryByRole("button", { name: "ยืนยันใบรับและรับเข้าสต็อก" })).not.toBeInTheDocument();
+});
+
 it("edits the exact PO child, then requires fresh review when the revision is stale or access is revoked", async () => {
   const persisted = { ...splitReview, purchase_order: "PO-SYNTHETIC", purchase_order_item: "PO-LINE-2", po_modified: "po-v1" };
   const writes = vi.fn();

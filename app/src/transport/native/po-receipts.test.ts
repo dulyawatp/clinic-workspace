@@ -187,6 +187,48 @@ describe("native purchase-order receipt transport", () => {
       ["clinic_ui.api.po_receipts.submit", request],
     ]);
   });
+  it("classifies the exact native 417 submit response without exposing raw text", async () => {
+    mocks.request.mockResolvedValueOnce(new Response(' { "code": "OVER_RECEIPT_ALLOWANCE" }\n', { status: 417 }));
+    await expect(submitPoReceipt({ ...input, name: saved.name, modified: saved.modified }))
+      .rejects.toMatchObject({ kind: "rejected", reason: "OVER_RECEIPT_ALLOWANCE", message: "rejected" });
+    expect(mocks.request).toHaveBeenCalledTimes(1);
+  });
+  it.each([
+    [417, '{"code":"OVER_RECEIPT_ALLOWANCE","message":"private traceback"}', "rejected"],
+    [417, '{"code":"OTHER","code":"OVER_RECEIPT_ALLOWANCE"}', "rejected"],
+    [417, '{"message":{"code":"OVER_RECEIPT_ALLOWANCE"}}', "rejected"],
+    [417, '{"code":"OVER_RECEIPT_ALLOWANCE"', "rejected"],
+    [417, "", "rejected"],
+    [422, '{"code":"OVER_RECEIPT_ALLOWANCE"}', "rejected"],
+    [403, '{"code":"OVER_RECEIPT_ALLOWANCE"}', "denied"],
+    [500, '{"code":"OVER_RECEIPT_ALLOWANCE"}', "uncertain"],
+  ])("keeps %s with body %j on the existing submit fallback", async (status, body, kind) => {
+    mocks.request.mockResolvedValueOnce(new Response(body, { status }));
+    const pending = submitPoReceipt({ ...input, name: saved.name, modified: saved.modified });
+    await expect(pending).rejects.toMatchObject({ kind });
+    await expect(pending).rejects.not.toHaveProperty("reason", "OVER_RECEIPT_ALLOWANCE");
+    expect(mocks.request).toHaveBeenCalledTimes(1);
+  });
+  it.each([
+    () => savePoReceipt(input),
+    () => previewPoReceipt(base),
+    () => readPoReceipt(input),
+  ])("does not expose the specific 417 reason from a non-submit endpoint", async (request) => {
+    mocks.request.mockResolvedValueOnce(new Response('{"code":"OVER_RECEIPT_ALLOWANCE"}', { status: 417 }));
+    const pending = request();
+    await expect(pending).rejects.toMatchObject({ kind: "rejected" });
+    await expect(pending).rejects.not.toHaveProperty("reason", "OVER_RECEIPT_ALLOWANCE");
+  });
+  it("keeps a submit uncertain if context changes during the 417 body read", async () => {
+    const text = vi.fn(async () => {
+      mocks.current.mockReturnValue(false);
+      return '{"code":"OVER_RECEIPT_ALLOWANCE"}';
+    });
+    mocks.request.mockResolvedValueOnce({ status: 417, ok: false, text });
+    await expect(submitPoReceipt({ ...input, name: saved.name, modified: saved.modified }))
+      .rejects.toMatchObject({ kind: "uncertain" });
+    expect(mocks.request).toHaveBeenCalledTimes(1);
+  });
 
   it.each([
     ["a null name", { ...saved, name: null }],

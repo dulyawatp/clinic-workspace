@@ -1,4 +1,5 @@
 import { FRAPPE_CSRF_HEADER, frappeRequest, captureClinicRequestContext } from "./frappe";
+import { readReceiptRejectionReason, type ReceiptRejectionReason } from "./receipt-rejection";
 import { nativeCsrfToken } from "./session";
 
 export interface PoReceiptBase {
@@ -40,7 +41,8 @@ export type PoReceiptDelivery = PoReceiptBase & { supplier_delivery_note: string
 export type PoReceiptSubmitInput = PoReceiptInput & { name: string; modified: string };
 
 export class PoReceiptError extends Error {
-  constructor(readonly kind: "denied" | "rejected" | "uncertain" | "unavailable") {
+  constructor(readonly kind: "denied" | "rejected" | "uncertain" | "unavailable",
+    readonly reason?: ReceiptRejectionReason) {
     super(kind);
     this.name = "PoReceiptError";
   }
@@ -144,6 +146,11 @@ async function call(
   }
   if (!current()) throw new PoReceiptError(fallback);
   if (response.status === 401 || response.status === 403) throw new PoReceiptError("denied");
+  if (response.status === 417 && endpoint === "submit") {
+    const reason = await readReceiptRejectionReason(response);
+    if (!current()) throw new PoReceiptError(fallback);
+    throw new PoReceiptError("rejected", reason);
+  }
   if (response.status === 400 || response.status === 417 || response.status === 422)
     throw new PoReceiptError("rejected");
   if (response.status === 409) {
