@@ -115,6 +115,8 @@ class LotReceiptTest(unittest.TestCase):
         self.gateway = Gateway(self.frappe)
         self.gateway.mark_no_store = Mock()
         self.gateway.csrf_token_valid = lambda token: token == "token"
+        self.settings = {"clinic_ui_receipt_batch_create_enabled": True}
+        self.gateway.setting = self.settings.get
         auth = patch.object(production_read, "authorize_if_selected", return_value=(
             Row(epoch_secret=b"private-test-epoch-secret" * 2), Row(user="pha"), "PHA",
         ))
@@ -1208,6 +1210,44 @@ class LotReceiptTest(unittest.TestCase):
 
     # --- PO linkage -----------------------------------------------------
 
+    def test_linked_direct_requests_require_po_configuration_and_current_actor(self):
+        draft = self.api.save_lot_draft(self.gateway, PO_DRAFT, "token")
+        self.matching[:] = ["PR-1"]
+        self.events.clear()
+        edit = {**PO_DRAFT, "name": "PR-1", "version": draft["version"]}
+        submit = {field: edit[field] for field in ("name", "version")}
+        recovery = {**PO_SOURCE, **{field: PO_DRAFT[field] for field in self.api.DELIVERY_KEY}}
+        operations = (
+            (self.api.save_lot_draft, {**PO_DRAFT, "supplier_delivery_note": "DN-2"}),
+            (self.api.save_lot_draft, edit),
+            (self.api.save_lot_draft, {**EDIT, "version": draft["version"]}),
+            (self.api.submit_lot_draft, submit),
+            (self.api.lot_status, {"name": "PR-1"}),
+            (self.api.lot_status, recovery),
+            (self.api.lot_status, {field: recovery[field] for field in self.api.DELIVERY_KEY}),
+        )
+        for enabled, deny_current_actor in ((False, False), (True, True)):
+            self.settings["clinic_ui_receipt_batch_create_enabled"] = enabled
+            self.auth.side_effect = lambda *args, **kwargs: (
+                None if deny_current_actor and kwargs.get("current_actor") else self.auth.return_value
+            )
+            for call, payload in operations:
+                with self.subTest(call=call.__name__, payload=payload, enabled=enabled):
+                    with self.assertRaises(Denied):
+                        call(self.gateway, payload, "token")
+        self.assertTrue({"map", "allocate", "insert", "save", "submit"}.isdisjoint(
+            event[0] for event in self.events
+        ))
+
+    def test_standalone_draft_does_not_require_linked_po_policy(self):
+        self.settings.clear()
+        self.auth.side_effect = lambda *args, **kwargs: (
+            None if kwargs.get("current_actor") else self.auth.return_value
+        )
+        created = self.api.save_lot_draft(self.gateway, DRAFT, "token")
+        self.assertIsNone(created["purchase_order"])
+        self.assertTrue(created["can_submit"])
+
     def test_exact_second_sku_posts_then_recovers_completed_order_read_only(self):
         draft = self.api.save_lot_draft(self.gateway, PO_DRAFT, "token")
         self.assertIn(("map", "PO-1", {"filtered_children": ["POI-2"]}), self.events)
@@ -1277,19 +1317,24 @@ class LotReceiptTest(unittest.TestCase):
         self.assertEqual(self.api.save_lot_draft(
             self.gateway, {**edit, "version": fresh["version"]}, "token"),
             {"code": "STALE_VERSION"})
-        edit.update(po_modified=fresh["po_modified"], version=fresh["version"])
         self.second_po_item["received_qty"] = 1
+        reduced = self.api.lot_status(self.gateway, {"name": "PR-1"}, "token")
+        self.assertTrue(reduced["can_save"])
+        self.assertFalse(reduced["can_submit"])
+        self.assertNotEqual(reduced["version"], fresh["version"])
+        edit.update(po_modified=reduced["po_modified"], version=reduced["version"])
         with self.assertRaises(Invalid):
             self.api.save_lot_draft(self.gateway, edit, "token")
-        with self.assertRaises(Invalid):
+        with self.assertRaises(Denied):
             self.api.submit_lot_draft(
-                self.gateway, {"name": "PR-1", "version": fresh["version"]}, "token")
+                self.gateway, {"name": "PR-1", "version": reduced["version"]}, "token")
         self.assertTrue({"save", "submit"}.isdisjoint(event[0] for event in self.events))
         edited = self.api.save_lot_draft(self.gateway, {
             **edit, "qty": 9, "lots": [{"batch_no": "LOT-B", "qty": 9}],
         }, "token")
         self.assertEqual((edited["name"], edited["purchase_order_item"], edited["qty"]),
                          ("PR-1", "POI-2", 9))
+        self.assertTrue(edited["can_submit"])
         self.assertEqual(self.ledger, [])
 
     def test_post_with_wrong_native_child_progress_propagates_for_request_rollback(self):

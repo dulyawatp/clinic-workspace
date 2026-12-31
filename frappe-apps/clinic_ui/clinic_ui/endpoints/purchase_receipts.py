@@ -749,6 +749,19 @@ def _lot_payload(frappe, payload, *, edit):
     }
 
 
+def _lot_linked(doc):
+    return any(
+        line.get(field) not in (None, "")
+        for line in doc.get("items") or () for field in LOT_PO_LINKS
+    )
+
+
+def _authorize_linked_lot(gateway, csrf_token):
+    from clinic_ui.endpoints import po_receipts
+
+    po_receipts._authorize(gateway, csrf_token)
+
+
 def _lot_item(gateway, item_code, stock_uom=None, *, invalid=_invalid):
     frappe = gateway.frappe
     _require_choice(gateway, "Item", item_code)
@@ -999,12 +1012,14 @@ def _lot_review_with_price_list(gateway, doc, *, lock=False, key=None, source="e
            for field in LOT_PO_LINKS},
         lots=lots,
     )
-    linked = any(result[field] is not None for field in LOT_PO_LINKS)
-    order_open = True
+    linked = _lot_linked(doc)
+    order_open = within_remaining = True
     if linked:
         po, poi = _lot_po(gateway, result, invalid=invalid)
         result["po_modified"] = po_receipts._version(po.get("modified"))
-        order_open = po_receipts._remaining(po, poi) is not None
+        remaining = po_receipts._remaining(po, poi)
+        order_open = remaining is not None
+        within_remaining = order_open and Decimal(str(result["qty"])) <= remaining
     result["docstatus"] = int(doc.get("docstatus"))
     result["can_save"] = bool(source == "exact-review" and not doc.get("docstatus")
                               and posting_date == frappe.utils.nowdate()
@@ -1012,7 +1027,7 @@ def _lot_review_with_price_list(gateway, doc, *, lock=False, key=None, source="e
                               and _lot_can_write(frappe, doc, line, bundle, "write")
                               and _delivery_scope(frappe))
     result["can_submit"] = bool(
-        result["can_save"] and _lot_can_write(frappe, doc, line, bundle, "submit")
+        result["can_save"] and within_remaining and _lot_can_write(frappe, doc, line, bundle, "submit")
     )
     if not _lot_ledger_matches(frappe, doc, line, posted=bool(result["docstatus"])):
         invalid(frappe)
@@ -1142,16 +1157,23 @@ def _lot_readback(gateway, doc, result, parsed, bundle_name, currency):
         _invalid(gateway.frappe)
 
 
-def _lot_draft_doc(gateway, name, version, signing_key):
+def _lot_draft_doc(gateway, name, version, signing_key, csrf_token):
     frappe = gateway.frappe
     initial = _named(gateway, name)
     _lot_visible(gateway, initial)
+    linked = _lot_linked(initial)
+    if linked:
+        _authorize_linked_lot(gateway, csrf_token)
+    if not _lot_settings_supported(frappe, linked=linked):
+        _invalid(frappe)
     key = {field: initial.get(field) for field in DELIVERY_KEY}
     if initial.get("docstatus") != 0 or not all(_text(value) for value in key.values()):
         _invalid(frappe)
     _require_choice(gateway, "Supplier", key["supplier"])
     _lock_supplier(gateway, key["supplier"])
     doc = _named(gateway, name, lock=True)
+    if _lot_linked(doc) != linked:
+        return None, None, None
     reviewed, price_list_facts = _lot_review_with_price_list(
         gateway, doc, lock=True, key=signing_key,
     )
@@ -1174,9 +1196,12 @@ def save_lot_draft(gateway, payload, csrf_token):
         if not all(frappe.has_permission(BUNDLE, ptype=ptype) for ptype in ("read", "create")):
             gateway.deny()
     parsed = _lot_payload(frappe, payload, edit=edit)
-    if not _lot_settings_supported(frappe, linked=bool(parsed["purchase_order"])):
-        _invalid(frappe)
     if not edit:
+        linked = bool(parsed["purchase_order"])
+        if linked:
+            _authorize_linked_lot(gateway, csrf_token)
+        if not _lot_settings_supported(frappe, linked=linked):
+            _invalid(frappe)
         matches, _ = _delivery_matches(gateway, parsed["key"], lock=True)
         if matches:
             return gateway.respond_write(409, {"code": "OPERATION_CONFLICT"})
@@ -1185,7 +1210,7 @@ def save_lot_draft(gateway, payload, csrf_token):
         return result
 
     doc, reviewed, price_list_facts = _lot_draft_doc(
-        gateway, parsed["name"], parsed["version"], signing_key,
+        gateway, parsed["name"], parsed["version"], signing_key, csrf_token,
     )
     if doc is None:
         return gateway.respond_write(409, {"code": "STALE_VERSION"})
@@ -1246,17 +1271,25 @@ def lot_status(gateway, payload, csrf_token):
     if set(payload) == {"name"}:
         if not _text(payload["name"]):
             _invalid(gateway.frappe)
-        result = _lot_review(gateway, _named(gateway, payload["name"]), key=signing_key)
+        doc = _named(gateway, payload["name"])
+        if _lot_linked(doc):
+            _authorize_linked_lot(gateway, csrf_token)
+        result = _lot_review(gateway, doc, key=signing_key)
         gateway.strip_message_channels()
         return result
     fields = set(payload)
     if (fields not in (set(DELIVERY_KEY), set(DELIVERY_KEY) | LOT_PO_FIELDS)
             or not all(_text(value) for value in payload.values())):
         _invalid(gateway.frappe)
+    linked_source = "purchase_order" in payload
+    if linked_source:
+        _authorize_linked_lot(gateway, csrf_token)
     key = {field: payload[field] for field in DELIVERY_KEY}
     docs, exact = _delivery_matches(gateway, key)
     if len(docs) > 1 or not exact:
         return gateway.respond_write(409, {"code": "OPERATION_CONFLICT"})
+    if docs and not linked_source and _lot_linked(docs[0]):
+        _authorize_linked_lot(gateway, csrf_token)
     result = (_lot_review(gateway, docs[0], key=signing_key, source="delivery-key-recovery")
               if docs else None)
     # Posting may advance the PO revision. Recover only the same native links,
@@ -1272,6 +1305,9 @@ def submit_lot_draft(gateway, payload, csrf_token):
     if set(payload) != {"name", "version"} or not all(_text(value) for value in payload.values()):
         _invalid(frappe)
     initial = _named(gateway, payload["name"])
+    linked = _lot_linked(initial)
+    if linked:
+        _authorize_linked_lot(gateway, csrf_token)
     if initial.get("docstatus") == 1:
         # The posted state does not prove which reviewed draft produced it.
         # Recover read-only with lot_status; never return submit success here.
@@ -1279,9 +1315,7 @@ def submit_lot_draft(gateway, payload, csrf_token):
     if not _delivery_scope(frappe):
         gateway.deny()
     _lot_visible(gateway, initial)
-    if not _lot_settings_supported(
-        frappe, linked=any(line.get("purchase_order") for line in initial.get("items") or ()),
-    ):
+    if not _lot_settings_supported(frappe, linked=linked):
         _invalid(frappe)
     key = {field: initial.get(field) for field in DELIVERY_KEY}
     if not all(_text(value) for value in key.values()):
@@ -1289,7 +1323,7 @@ def submit_lot_draft(gateway, payload, csrf_token):
     _require_choice(gateway, "Supplier", key["supplier"])
     _lock_supplier(gateway, key["supplier"])
     doc = _named(gateway, payload["name"], lock=True)
-    if doc.get("docstatus") == 1:
+    if doc.get("docstatus") == 1 or _lot_linked(doc) != linked:
         return gateway.respond_write(409, {"code": "STALE_VERSION"})
     reviewed, price_list_facts = _lot_review_with_price_list(
         gateway, doc, lock=True, key=signing_key,
