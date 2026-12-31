@@ -257,6 +257,20 @@ Selecting it did not print or attach a file. The post-search native
 snapshot matched the settled state. History confirms the payment; the
 zero balance was verified in ERPNext, not inferred from the search.
 
+### Pharmacy-only navigation
+
+An enabled Stock Manager with only the PHA workspace opened
+`/clinic/payments` directly. The CAS-03 guard showed Permission denied.
+The payment page and its forms were absent. The browser forwarded no
+business RPC. Before navigation, one Account, one Customer and the paid
+invoice had changed only in `idx` since the peer search. Substituting the
+backed-up indices in memory reproduced the earlier table digests. The
+fresh, unmodified native snapshots matched exactly across navigation.
+
+This proves UI denial only. The account had native non-share Payment
+Entry read permission but lacked Sales Invoice and Company read. No
+history, print or attachment endpoint denial was exercised.
+
 ## Medication without charge
 
 Both installed Medication Linked Item rows were billable. In the installed
