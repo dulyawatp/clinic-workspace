@@ -50,6 +50,9 @@ DRAFT = {
     "lots": [{"batch_no": "LOT-A", "qty": 6}, {"batch_no": "LOT-B", "qty": 4}],
 }
 EDIT = {**DRAFT, "name": "PR-1", "version": "version-1"}
+PO_SOURCE = {"purchase_order": "PO-1", "purchase_order_item": "POI-2",
+             "po_modified": "2026-11-30 09:00:00.000000"}
+PO_DRAFT = {**DRAFT, **PO_SOURCE}
 BANK_RULE = {"doc": "Clinic Bank", "applicable_for": "Bank Account", "is_default": 0}
 RECEIPT_SCOPE = (
     "Purchase Receipt", "Purchase Receipt Item", "Batch", "Item",
@@ -100,6 +103,8 @@ class LotReceiptTest(unittest.TestCase):
         self.frappe.defaults.get_defaults.return_value = {}
         self.frappe.get_attr.side_effect = {
             "frappe.model.create_new.get_user_default_value": lambda *args: self.actor_default,
+            "erpnext.buying.doctype.purchase_order.purchase_order.make_purchase_receipt":
+                self.map_receipt,
         }.__getitem__
         self.frappe.db.get_single_value.side_effect = lambda dt, field, **kw: (
             self.batch_setting if field == "enable_serial_and_batch_no_for_item"
@@ -129,11 +134,13 @@ class LotReceiptTest(unittest.TestCase):
         self.bundle = self.make_bundle()
         self.bundle_docs = {"SBB-1": self.bundle}
         self.doc = self.make_receipt()
-        self.po = Row(name="PO-1", docstatus=1, supplier="Supplier", company="Clinic", currency="THB")
+        self.po = Row(name="PO-1", docstatus=1, supplier="Supplier", company="Clinic",
+                      currency="THB", modified=PO_SOURCE["po_modified"], status="To Receive")
         self.po_item = Row(name="POI-1", parent="PO-1", parenttype="Purchase Order", docstatus=1,
                            parentfield="items",
                            item_code="SKU", uom="Box", conversion_factor=1, qty=10,
-                           received_qty=0, returned_qty=0)
+                            received_qty=0, returned_qty=0, rate=50)
+        self.second_po_item = Row(self.po_item, name="POI-2")
         self.allocator = patch.object(native, "allocate_bundle", side_effect=self.allocate)
         self.allocator.start()
         self.addCleanup(self.allocator.stop)
@@ -143,9 +150,6 @@ class LotReceiptTest(unittest.TestCase):
         linker = patch.object(native, "select_link", side_effect=self.select_link)
         linker.start()
         self.addCleanup(linker.stop)
-        self.po_writes = patch.object(self.api, "LOT_PO_WRITES_VERIFIED", False)
-        self.po_writes.start()
-        self.addCleanup(self.po_writes.stop)
 
     @staticmethod
     def throw(message, exc):
@@ -196,6 +200,9 @@ class LotReceiptTest(unittest.TestCase):
             return self.default_tax
         if doctype == "Price List":
             return self.price_lists.get(filters)
+        if doctype == "Purchase Order Item":
+            row = self.second_po_item if filters["name"] == "POI-2" else self.po_item
+            return row.get("received_qty") if row.parent == filters["parent"] else None
         raise AssertionError(doctype)
 
     def get_values(self, doctype, filters, *fields, **kwargs):
@@ -290,10 +297,28 @@ class LotReceiptTest(unittest.TestCase):
         if doctype == "Purchase Order":
             return self.make_doc("Purchase Order", self.po)
         if doctype == "Purchase Order Item":
-            return self.make_doc("Purchase Order Item", self.po_item)
+            row = self.second_po_item if name == "POI-2" else self.po_item
+            return self.make_doc("Purchase Order Item", row)
         raise AssertionError(doctype)
 
+    def map_receipt(self, name, *, args):
+        self.events.append(("map", name, args))
+        items = [row for row in (self.po_item, self.second_po_item)
+                 if row.name in args["filtered_children"]]
+        return self.make_receipt(Row(
+            doctype="Purchase Receipt", docstatus=0, company="Clinic", supplier="Supplier",
+            currency="THB", conversion_rate=1,
+            items=[Row(
+                item_code=row.item_code, warehouse="Stores", uom=row.uom, stock_uom="Box",
+                conversion_factor=1, qty=row.qty - row.received_qty, rate=row.rate,
+                purchase_order=row.parent, purchase_order_item=row.name,
+            ) for row in items],
+        ))
+
     def insert_receipt(self, doc):
+        self.doc = doc
+        if "supplier_delivery_note" not in doc.data:
+            doc.data["supplier_delivery_note"] = doc.supplier_delivery_note
         self.events.append(("insert", dict(doc.data)))
         doc.data["name"] = doc.data.get("name") or "PR-1"
         doc.data["docstatus"] = 0
@@ -334,7 +359,10 @@ class LotReceiptTest(unittest.TestCase):
                            incoming_rate=line["valuation_rate"],
                            serial_and_batch_bundle=line["serial_and_batch_bundle"])]
         if line.get("purchase_order_item"):
-            self.po_item["received_qty"] = self.po_item.get("received_qty", 0) + line["qty"]
+            item = self.second_po_item if line.purchase_order_item == "POI-2" else self.po_item
+            item["received_qty"] += line["qty"]
+            if item.received_qty == item.qty:
+                self.po.update(status="Completed", modified="2026-11-30 10:22:00.000000")
 
     def allocate(self, frappe, doc, line, entries, warehouse, *, bundle=None):
         self.events.append(("allocate", [dict(entry) for entry in entries], warehouse, dict(line)))
@@ -343,6 +371,7 @@ class LotReceiptTest(unittest.TestCase):
             self.bundle.data["modified"] = "2026-11-30 10:20:40.000003"
             return self.bundle
         bundle = self.make_bundle(entries)
+        self.bundle = bundle
         self.bundle_docs[bundle.data["name"]] = bundle
         return bundle
 
@@ -1179,60 +1208,135 @@ class LotReceiptTest(unittest.TestCase):
 
     # --- PO linkage -----------------------------------------------------
 
-    def test_po_link_writes_stay_fail_closed_until_verified(self):
-        payload = {**DRAFT, "purchase_order": "PO-1", "purchase_order_item": "POI-1"}
-        with self.assertRaises(Invalid):
-            self.api.save_lot_draft(self.gateway, payload, "token")
+    def test_exact_second_sku_posts_then_recovers_completed_order_read_only(self):
+        draft = self.api.save_lot_draft(self.gateway, PO_DRAFT, "token")
+        self.assertIn(("map", "PO-1", {"filtered_children": ["POI-2"]}), self.events)
         self.assertNotIn("new", [event[0] for event in self.events])
-        self.doc.data["items"][0].update(purchase_order="PO-1", purchase_order_item="POI-1")
-        with self.assertRaises(Invalid):
-            self.api.submit_lot_draft(self.gateway, {"name": "PR-1", "version": self.version()}, "token")
+        self.assertEqual({key: draft[key] for key in PO_SOURCE}, PO_SOURCE)
+        self.assertEqual(self.ledger, [])
+        self.matching[:] = ["PR-1"]
+        self.assertEqual(self.api.save_lot_draft(self.gateway, PO_DRAFT, "token"),
+                         {"code": "OPERATION_CONFLICT"})
+        with patch.object(native, "_posting_boundary", return_value=None):
+            with self.assertRaises(Invalid):
+                self.api.submit_lot_draft(
+                    self.gateway, {"name": "PR-1", "version": draft["version"]}, "token")
         self.assertNotIn("submit", [event[0] for event in self.events])
+        with patch.object(native, "_posting_boundary", return_value=("reviewed",)):
+            posted = self.api.submit_lot_draft(
+                self.gateway, {"name": "PR-1", "version": draft["version"]}, "token")
+        self.assertEqual((posted["docstatus"], self.po.status), (1, "Completed"))
+        self.assertEqual((self.po_item.received_qty, self.second_po_item.received_qty), (0, 10))
+        recovery = {**PO_SOURCE, **{key: PO_DRAFT[key] for key in self.api.DELIVERY_KEY}}
+        recovered = self.api.lot_status(self.gateway, recovery, "token")
+        self.assertEqual((recovered["name"], recovered["docstatus"], recovered["po_modified"]),
+                         ("PR-1", 1, self.po.modified))
+        self.assertFalse(recovered["can_submit"])
+        self.assertEqual(self.api.lot_status(
+            self.gateway, {**recovery, "purchase_order_item": "POI-1"}, "token"),
+            {"code": "OPERATION_CONFLICT"})
+        self.assertEqual(self.api.submit_lot_draft(
+            self.gateway, {"name": "PR-1", "version": draft["version"]}, "token"),
+            {"code": "STALE_VERSION"})
+        self.assertEqual([event[0] for event in self.events].count("submit"), 1)
 
-    def test_verified_po_link_requires_mapping_permission_select_and_remainder(self):
-        self.po_writes.stop()
-        self.po_writes = patch.object(self.api, "LOT_PO_WRITES_VERIFIED", True)
-        self.po_writes.start()
-        self.addCleanup(self.po_writes.stop)
-        payload = {**DRAFT, "purchase_order": "PO-1", "purchase_order_item": "POI-1"}
-        result = self.api.save_lot_draft(self.gateway, payload, "token")
-        self.assertEqual((result["purchase_order"], result["purchase_order_item"]),
-                         ("PO-1", "POI-1"))
-        new = next(event[1] for event in self.events if event[0] == "new")
-        self.assertEqual((new["items"][0]["purchase_order"],
-                          new["items"][0]["purchase_order_item"]), ("PO-1", "POI-1"))
-        self.events.clear()
-        self.po_item["received_qty"] = 1
+    def test_linked_create_rejects_wrong_child_stale_closed_reduced_or_invalid_allocation(self):
+        self.assertEqual(self.api.save_lot_draft(
+            self.gateway, {**PO_DRAFT, "po_modified": "older"}, "token"),
+            {"code": "STALE_VERSION"})
+        for changes, payload in (
+            ({"parent": "PO-OTHER"}, PO_DRAFT),
+            ({"received_qty": 1}, PO_DRAFT),
+            ({}, {**PO_DRAFT, "rate": 51}),
+            ({}, {**PO_DRAFT, "lots": [{"batch_no": "LOT-A", "qty": 9}]}),
+        ):
+            with self.subTest(changes=changes, payload=payload):
+                with patch.dict(self.second_po_item, changes), self.assertRaises(Invalid):
+                    self.api.save_lot_draft(self.gateway, payload, "token")
+        wrong_mapper = lambda name, **kwargs: self.map_receipt(
+            name, args={"filtered_children": ["POI-1"]},
+        )
+        with patch.object(self.frappe, "get_attr", return_value=wrong_mapper), self.assertRaises(Invalid):
+            self.api.save_lot_draft(self.gateway, PO_DRAFT, "token")
+        self.po["status"] = "Closed"
         with self.assertRaises(Invalid):
-            self.api.save_lot_draft(self.gateway, payload, "token")
-        self.assertNotIn("new", [event[0] for event in self.events])
-        self.po_item["received_qty"] = 0
-        self.frappe.has_permission.side_effect = lambda doctype, ptype, **kw: not (
-            doctype == "Purchase Order" and ptype == "read")
-        with self.assertRaises(Denied):
-            self.api.save_lot_draft(self.gateway, payload, "token")
-        self.assertNotIn("new", [event[0] for event in self.events])
+            self.api.save_lot_draft(self.gateway, PO_DRAFT, "token")
+        self.assertTrue({"allocate", "insert"}.isdisjoint(event[0] for event in self.events))
+
+    def test_linked_edit_and_submit_bind_reviewed_revision_and_recheck_remainder(self):
+        draft = self.api.save_lot_draft(self.gateway, PO_DRAFT, "token")
+        self.matching[:] = ["PR-1"]
+        edit = {**PO_DRAFT, "name": "PR-1", "version": draft["version"]}
+        submit = {key: edit[key] for key in ("name", "version")}
+        self.po["modified"] = "2026-11-30 10:34:00.000000"
+        self.assertEqual(self.api.save_lot_draft(self.gateway, edit, "token"),
+                         {"code": "STALE_VERSION"})
+        self.assertEqual(self.api.submit_lot_draft(self.gateway, submit, "token"),
+                         {"code": "STALE_VERSION"})
+        fresh = self.api.lot_status(self.gateway, {"name": "PR-1"}, "token")
+        self.assertEqual(self.api.save_lot_draft(
+            self.gateway, {**edit, "version": fresh["version"]}, "token"),
+            {"code": "STALE_VERSION"})
+        edit.update(po_modified=fresh["po_modified"], version=fresh["version"])
+        self.second_po_item["received_qty"] = 1
+        with self.assertRaises(Invalid):
+            self.api.save_lot_draft(self.gateway, edit, "token")
+        with self.assertRaises(Invalid):
+            self.api.submit_lot_draft(
+                self.gateway, {"name": "PR-1", "version": fresh["version"]}, "token")
+        self.assertTrue({"save", "submit"}.isdisjoint(event[0] for event in self.events))
+        edited = self.api.save_lot_draft(self.gateway, {
+            **edit, "qty": 9, "lots": [{"batch_no": "LOT-B", "qty": 9}],
+        }, "token")
+        self.assertEqual((edited["name"], edited["purchase_order_item"], edited["qty"]),
+                         ("PR-1", "POI-2", 9))
+        self.assertEqual(self.ledger, [])
+
+    def test_post_with_wrong_native_child_progress_propagates_for_request_rollback(self):
+        draft = self.api.save_lot_draft(self.gateway, PO_DRAFT, "token")
+        self.matching[:] = ["PR-1"]
+
+        def wrong_progress(doc):
+            self.submit_receipt(doc)
+            self.second_po_item["received_qty"] = 0
+            self.po_item["received_qty"] = 10
+
+        with (patch.object(native, "_posting_boundary", return_value=("reviewed",)),
+              patch.object(native, "post_receipt", side_effect=wrong_progress)):
+            with self.assertRaises(Invalid):
+                self.api.submit_lot_draft(
+                    self.gateway, {"name": "PR-1", "version": draft["version"]}, "token")
+        self.assertIn(("submit", "PR-1"), self.events)
+        self.frappe.db.commit.assert_not_called()
 
     def test_partial_po_link_is_rejected_and_edit_cannot_drop_it(self):
+        for key in PO_SOURCE:
+            with self.assertRaises(Invalid):
+                self.api.save_lot_draft(
+                    self.gateway, {k: v for k, v in PO_DRAFT.items() if k != key}, "token")
+        draft = self.api.save_lot_draft(self.gateway, PO_DRAFT, "token")
+        self.matching[:] = ["PR-1"]
         with self.assertRaises(Invalid):
-            self.api.save_lot_draft(self.gateway, {**DRAFT, "purchase_order": "PO-1"}, "token")
-        self.doc.data["items"][0].update(purchase_order="PO-1", purchase_order_item="POI-1")
-        with self.assertRaises(Invalid):
-            self.api.save_lot_draft(self.gateway, {**EDIT, "version": self.version()}, "token")
+            self.api.save_lot_draft(self.gateway, {**EDIT, "version": draft["version"]}, "token")
         self.assertNotIn("save", [event[0] for event in self.events])
 
-    def test_po_receipt_readback_requires_actor_read_and_selectable_scope(self):
-        self.po_writes.stop()
-        self.po_writes = patch.object(self.api, "LOT_PO_WRITES_VERIFIED", True)
-        self.po_writes.start()
-        self.addCleanup(self.po_writes.stop)
-        self.doc.data["items"][0].update(purchase_order="PO-1", purchase_order_item="POI-1")
-        self.assertEqual(self.api.lot_status(self.gateway, {"name": "PR-1"}, "token")["purchase_order"],
-                         "PO-1")
+    def test_linked_review_and_mutations_require_current_child_and_batch_access(self):
+        draft = self.api.save_lot_draft(self.gateway, PO_DRAFT, "token")
+        self.matching[:] = ["PR-1"]
         self.frappe.has_permission.side_effect = lambda doctype, ptype, **kw: not (
             doctype == "Purchase Order Item" and ptype == "read")
         with self.assertRaises(Denied):
             self.api.lot_status(self.gateway, {"name": "PR-1"}, "token")
+        with self.assertRaises(Denied):
+            self.api.submit_lot_draft(
+                self.gateway, {"name": "PR-1", "version": draft["version"]}, "token")
+        self.frappe.has_permission.side_effect = None
+        self.frappe.has_permission.side_effect = lambda doctype, ptype, **kw: not (
+            doctype == "Batch" and ptype == "select")
+        with self.assertRaises(Invalid):
+            self.api.save_lot_draft(
+                self.gateway, {**PO_DRAFT, "name": "PR-1", "version": draft["version"]}, "token")
+        self.assertTrue({"save", "submit"}.isdisjoint(event[0] for event in self.events))
 
 
 if __name__ == "__main__":

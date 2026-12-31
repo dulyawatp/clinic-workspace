@@ -178,6 +178,8 @@ class PoReceiptTest(unittest.TestCase):
     def get_value(self, doctype, filters, *fields, **kwargs):
         if doctype == "Company":
             return "THB"
+        if doctype == "Purchase Taxes and Charges Template":
+            return None
         if doctype == "Supplier":
             self.events.append(("supplier_lock", filters, kwargs.get("for_update")))
             return filters
@@ -394,11 +396,32 @@ class PoReceiptTest(unittest.TestCase):
         )
         self.assertEqual(self.map_calls, [])
 
-    def test_preview_requires_automatic_batch_series_no_serial_and_price_safety(self):
+    def test_manual_preview_exposes_exact_mapped_price_without_enabling_automatic_save(self):
         self.item["create_new_batch"] = 0
+        self.item["batch_number_series"] = ""
+        self.item["shelf_life_in_days"] = 0
+        self.item["meta"] = self.get_meta("Item")
+        self.frappe.db.get_single_value.side_effect = lambda dt, field, **kw: (
+            1 if field == "enable_serial_and_batch_no_for_item" else None
+        )
+        with patch.object(native, "select_link", return_value=[{"value": "PO-1"}]):
+            preview = po_receipts.preview(self.gateway, dict(BASE), "token")
+        self.assertEqual(
+            {field: preview[field] for field in (
+                "batch_mode", "rate", "currency", "warehouse", "uom", "can_submit",
+            )},
+            {"batch_mode": "manual", "rate": 10.0, "currency": "THB",
+             "warehouse": "WH-1", "uom": "Box", "can_submit": False},
+        )
         with self.assertRaises(Invalid):
-            po_receipts.preview(self.gateway, dict(BASE), "token")
-        self.item["create_new_batch"] = 1
+            po_receipts.save_draft_from_order(
+                self.gateway, {**BASE, "qty": 3, "warehouse": "WH-1",
+                               "supplier_delivery_note": "DN-1"}, "token",
+            )
+        self.assertEqual(self.map_calls, [(self.frappe, "PO-1", "POI-1")])
+        self.assertEqual(self.insert_calls, [])
+
+    def test_preview_requires_automatic_batch_series_no_serial_and_price_safety(self):
         self.item["batch_number_series"] = ""
         with self.assertRaises(Invalid):
             po_receipts.preview(self.gateway, dict(BASE), "token")

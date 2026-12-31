@@ -1,4 +1,4 @@
-"""Enrolled PHA automatic-batch Purchase Receipt from a Purchase Order line."""
+"""Enrolled PHA Purchase Receipt preview and automatic-batch PO workflow."""
 
 from datetime import datetime
 from decimal import Decimal
@@ -210,13 +210,18 @@ def _require_choices(gateway, base, *, warehouse=None):
         )
 
 
-def _load_item(gateway, item_code, stock_uom=None):
+def _load_item(gateway, item_code, stock_uom=None, *, allow_manual=False):
     frappe = gateway.frappe
     try:
         item = frappe.get_doc(ITEM, item_code)
     except (frappe.DoesNotExistError, frappe.PermissionError):
         gateway.deny()
     receipts._require_doc_permission(gateway, ITEM, item, "read")
+    if allow_manual:
+        _require_readable(gateway, frappe.get_meta(ITEM), item, ("create_new_batch",))
+        if item.get("create_new_batch") in (0, False, None):
+            receipts._check_lot_item(gateway, item, item_code, stock_uom, invalid=_invalid)
+            return item
     _require_readable(gateway, frappe.get_meta(ITEM), item, ITEM_FIELDS)
     if (
         item.get("name") not in (None, item_code)
@@ -244,6 +249,18 @@ def _load_item(gateway, item_code, stock_uom=None):
 def _require_price_safe(frappe):
     if receipts._item_price_safe(frappe) is not True:
         _invalid(frappe)
+
+
+def _remaining(po, poi):
+    if not _docstatus(po, 1) or po.get("status") in ("Closed", "On Hold", "Completed"):
+        return None
+    ordered, received = poi.get("qty"), poi.get("received_qty")
+    if not receipts._positive(ordered) or not (
+        received in (0, None) or receipts._positive(received)
+    ):
+        return None
+    remaining = Decimal(str(ordered)) - Decimal(str(received or 0))
+    return remaining if remaining > 0 else None
 
 
 def _load_order_line(gateway, base, *, lock, mode):
@@ -276,35 +293,20 @@ def _load_order_line(gateway, base, *, lock, mode):
     ):
         _invalid(frappe)
     if mode == "full":
-        if (
-            not _docstatus(po, 1)
-            or po.get("status") in ("Closed", "On Hold", "Completed")
-            or _version(po.get("modified")) != base["po_modified"]
-        ):
-            if _version(po.get("modified")) != base["po_modified"]:
-                raise _Stale()
-            _invalid(frappe)
-        ordered, received = poi.get("qty"), poi.get("received_qty")
-        if (
-            not receipts._positive(ordered)
-            or not (
-                received in (0, None)
-                or receipts._positive(received)
-            )
-        ):
-            _invalid(frappe)
-        remaining = Decimal(str(ordered)) - Decimal(str(received or 0))
-        if remaining <= 0:
+        if _version(po.get("modified")) != base["po_modified"]:
+            raise _Stale()
+        remaining = _remaining(po, poi)
+        if remaining is None:
             _invalid(frappe)
         return po, poi, remaining
     return po, poi, None
 
 
-def _item_and_order(gateway, base, *, lock, mode="full"):
+def _item_and_order(gateway, base, *, lock, mode="full", allow_manual=False):
     _require_batch_permissions(gateway, create=False)
     _require_choices(gateway, base)
     po, poi, remaining = _load_order_line(gateway, base, lock=lock, mode=mode)
-    item = _load_item(gateway, base["item_code"])
+    item = _load_item(gateway, base["item_code"], allow_manual=allow_manual)
     if poi.get("uom") != item.get("stock_uom"):
         _invalid(gateway.frappe)
     _require_price_safe(gateway.frappe)
@@ -385,6 +387,28 @@ def _mapped(gateway, doc, base, remaining, item, po, poi):
         is_group=0, disabled=0, company=base["company"],
     )
     return line
+
+
+def _map_manual_receipt(gateway, base, item, po, poi):
+    frappe = gateway.frappe
+    remaining = _remaining(po, poi)
+    if remaining is None:
+        _invalid(frappe)
+    doc = runtime_po.map_receipt(frappe, base["purchase_order"], base["purchase_order_item"])
+    line = _mapped(gateway, doc, base, remaining, item, po, poi)
+    _require_readable(gateway, frappe.get_meta(RECEIPT), doc, ("currency",))
+    _require_readable(gateway, frappe.get_meta(LINE), doc, ("rate",), RECEIPT)
+    receipts._lot_write_context(
+        gateway, doc.get("company"), doc.get("supplier"), line.get("warehouse"), doc.get("currency"),
+    )
+    if (doc.get("conversion_rate") != 1
+            or any(doc.get(field) for field in receipts.HEADER_EXCLUDED if field != "buying_price_list")
+            or receipts._lot_line_excluded(line)
+            or line.get("item_tax_rate") not in (None, "", "{}")
+            or doc.get("set_warehouse") not in (None, "", line.get("warehouse"))):
+        _invalid(frappe)
+    receipts._buying_price_list_facts(frappe, doc, invalid=_invalid)
+    return doc, line, remaining
 
 
 def _has_return_or_subcontract(doc, line):
@@ -520,13 +544,20 @@ def preview(gateway, payload, csrf_token):
     _valid_payload(frappe, payload, BASE_FIELDS)
     base = _base(payload)
     try:
-        po, poi, item, remaining = _item_and_order(gateway, base, lock=False)
+        po, poi, item, remaining = _item_and_order(gateway, base, lock=False, allow_manual=True)
     except _Stale:
         return _stale(gateway)
-    doc = runtime_po.map_receipt(
-        frappe, base["purchase_order"], base["purchase_order_item"],
-    )
-    line = _mapped(gateway, doc, base, remaining, item, po, poi)
+    manual = item.get("create_new_batch") in (0, False, None)
+    if manual:
+        if (not receipts._lot_settings_supported(frappe, linked=True)
+                or not _docstatus(poi, 1) or not receipts._po_selectable(gateway, po)):
+            _invalid(frappe)
+        doc, line, _ = _map_manual_receipt(gateway, base, item, po, poi)
+    else:
+        doc = runtime_po.map_receipt(
+            frappe, base["purchase_order"], base["purchase_order_item"],
+        )
+        line = _mapped(gateway, doc, base, remaining, item, po, poi)
     gateway.strip_message_channels()
     return {
         **base,
@@ -538,6 +569,8 @@ def preview(gateway, payload, csrf_token):
         "warehouse": line.get("warehouse"),
         "uom": line.get("uom"),
         "can_submit": False,
+        **({"batch_mode": "manual", "rate": float(line.get("rate")), "currency": doc.get("currency")}
+           if manual else {}),
     }
 
 

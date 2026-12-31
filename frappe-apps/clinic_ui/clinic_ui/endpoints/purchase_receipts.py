@@ -1,4 +1,4 @@
-"""Single-line standalone native stock receipt; no accounting or stock writes of our own."""
+"""Single-line native stock receipts; no accounting or stock writes of our own."""
 
 import hashlib
 import hmac
@@ -49,21 +49,18 @@ LINE_EXCLUDED = (
 LOT_MAX = 200
 _UNSELECTABLE = object()
 LOT_PAYLOAD = {*DELIVERY_KEY, "item_code", "stock_uom", "warehouse", "qty", "rate", "lots"}
-LOT_PO_FIELDS = {"purchase_order", "purchase_order_item"}
-# Native PO mapping and ordinary-actor PO read/selection were not established by
-# the disposable lifecycle evidence. Receipts stay readable, but no Clinic PO
-# write or PO-linked lot review is served until that gate clears.
-LOT_PO_WRITES_VERIFIED = False
+LOT_PO_LINKS = ("purchase_order", "purchase_order_item")
+LOT_PO_FIELDS = {*LOT_PO_LINKS, "po_modified"}
 LOT_ITEM_FILTERS = {
     "disabled": 0, "is_stock_item": 1, "is_purchase_item": 1, "is_fixed_asset": 0,
     "has_batch_no": 1, "has_serial_no": 0, "create_new_batch": 0,
     "inspection_required_before_purchase": 0, "has_variants": 0,
 }
-LOT_LINE_EXCLUDED = tuple(set(LINE_EXCLUDED) - {"serial_and_batch_bundle", *LOT_PO_FIELDS})
+LOT_LINE_EXCLUDED = tuple(set(LINE_EXCLUDED) - {"serial_and_batch_bundle", *LOT_PO_LINKS})
 LOT_LINE_FIELDS = (
     "item_code", "stock_uom", "uom", "warehouse", "qty", "stock_qty", "received_qty",
     "rate", "net_rate", "valuation_rate", "amount", "net_amount", "conversion_factor",
-    "serial_and_batch_bundle", *sorted(LOT_PO_FIELDS),
+    "serial_and_batch_bundle", *LOT_PO_LINKS,
 )
 
 
@@ -160,8 +157,8 @@ def _item_price_safe(frappe):
         return False
 
 
-def _lot_settings_supported(frappe):
-    return (_purchase_settings_supported(frappe)
+def _lot_settings_supported(frappe, *, linked=False):
+    return ((_item_price_safe(frappe) if linked else _purchase_settings_supported(frappe))
             and frappe.db.get_single_value(
                 "Stock Settings", "enable_serial_and_batch_no_for_item", cache=False,
             ) in (1, "1"))
@@ -747,8 +744,7 @@ def _lot_payload(frappe, payload, *, edit):
         "item_code": payload["item_code"], "stock_uom": payload["stock_uom"],
         "warehouse": payload["warehouse"],
         "lots": _lot_entries(frappe, payload["lots"], payload["qty"]),
-        "purchase_order": payload.get("purchase_order"),
-        "purchase_order_item": payload.get("purchase_order_item"),
+        **{field: payload.get(field) for field in LOT_PO_FIELDS},
         **({"name": payload["name"], "version": payload["version"]} if edit else {}),
     }
 
@@ -761,14 +757,18 @@ def _lot_item(gateway, item_code, stock_uom=None, *, invalid=_invalid):
     except (frappe.DoesNotExistError, frappe.PermissionError):
         gateway.deny()
     _require_doc_permission(gateway, "Item", item, "read")
+    _check_lot_item(gateway, item, item_code, stock_uom, invalid=invalid)
+    return item
+
+
+def _check_lot_item(gateway, item, item_code, stock_uom=None, *, invalid=_invalid):
     _require_lot_fields(gateway, item.meta, item.get_permlevel_access("read"),
                         (*LOT_ITEM_FILTERS, "stock_uom"))
     if (item.get("name") != item_code or not _text(item.get("stock_uom"))
             or (stock_uom is not None and item.get("stock_uom") != stock_uom)
             or any((item.get(field) or 0) != value for field, value in LOT_ITEM_FILTERS.items())
             or item.get("taxes")):
-        invalid(frappe)
-    return item
+        invalid(gateway.frappe)
 
 
 def _lot_sources(gateway, item_code, entries):
@@ -787,46 +787,30 @@ def _lot_write_context(gateway, company, supplier, warehouse, currency):
         _invalid(frappe)
 
 
-def _lot_po(gateway, *, company, supplier, currency, item_code, stock_uom, qty,
-            purchase_order, purchase_order_item, check_remaining, invalid=_invalid):
-    if bool(purchase_order) != bool(purchase_order_item):
+def _lot_po(gateway, facts, *, invalid=_invalid):
+    from clinic_ui.endpoints import po_receipts
+
+    if not all(_text(facts[field]) for field in LOT_PO_LINKS):
         invalid(gateway.frappe)
-    if not purchase_order:
+    po, poi, _ = po_receipts._load_order_line(gateway, facts, lock=False, mode="status")
+    if (not po_receipts._docstatus(po, 1) or not po_receipts._docstatus(poi, 1)
+            or po.get("currency") != facts["currency"] or poi.get("uom") != facts["stock_uom"]
+            or not po_receipts._version(po.get("modified")) or not _po_selectable(gateway, po)):
+        invalid(gateway.frappe)
+    return po, poi
+
+
+def _lot_po_mapping(gateway, facts, item):
+    from clinic_ui.endpoints import po_receipts
+
+    po, poi = _lot_po(gateway, facts)
+    if po_receipts._version(po.get("modified")) != facts["po_modified"]:
         return None, None
-    if not LOT_PO_WRITES_VERIFIED:
-        invalid(gateway.frappe)
-    frappe = gateway.frappe
-    try:
-        po = frappe.get_doc("Purchase Order", purchase_order)
-        poi = frappe.get_doc("Purchase Order Item", purchase_order_item)
-    except (frappe.DoesNotExistError, frappe.PermissionError):
-        gateway.deny()
-    _require_doc_permission(gateway, "Purchase Order", po, "read")
-    _require_doc_permission(gateway, "Purchase Order Item", poi, "read")
-    if po.get("name") != purchase_order or poi.get("name") != purchase_order_item:
-        invalid(frappe)
-    _require_lot_fields(gateway, po.meta, po.get_permlevel_access("read"),
-                        ("company", "supplier", "currency", "items", "status"))
-    _require_lot_fields(gateway, poi.meta, po.get_permlevel_access("read"),
-                        ("item_code", "uom", "conversion_factor", "qty", "received_qty"),
-                        "Purchase Order")
-    if (po.get("docstatus") != 1 or po.get("status") in ("Closed", "On Hold", "Completed")
-            or po.get("company") != company
-            or po.get("supplier") != supplier or po.get("currency") != currency
-            or poi.get("parent") != po.get("name") or poi.get("parenttype") != "Purchase Order"
-            or poi.get("parentfield") != "items" or poi.get("docstatus") != 1
-            or poi.get("item_code") != item_code or poi.get("uom") != stock_uom
-            or poi.get("conversion_factor") != 1):
-        invalid(frappe)
-    if not _po_selectable(gateway, po):
-        invalid(frappe)
-    if check_remaining:
-        ordered, received = poi.get("qty"), poi.get("received_qty")
-        if not _positive(ordered) or not (received == 0 or _positive(received)):
-            invalid(frappe)
-        if Decimal(str(qty)) > Decimal(str(ordered)) - Decimal(str(received)):
-            invalid(frappe)
-    return po.get("name"), poi.get("name")
+    doc, mapped, remaining = po_receipts._map_manual_receipt(gateway, facts, item, po, poi)
+    if (mapped.get("warehouse") != facts["warehouse"] or mapped.get("rate") != facts["rate"]
+            or Decimal(str(facts["qty"])) > remaining):
+        _invalid(gateway.frappe)
+    return doc, poi.get("received_qty") or 0
 
 
 def _po_selectable(gateway, po):
@@ -967,6 +951,8 @@ def _lot_ledger_matches(frappe, doc, line, *, posted):
 
 def _lot_review_with_price_list(gateway, doc, *, lock=False, key=None, source="exact-review",
                                 invalid=_invalid):
+    from clinic_ui.endpoints import po_receipts
+
     frappe = gateway.frappe
     _lot_visible(gateway, doc)
     items = doc.get("items")
@@ -993,14 +979,6 @@ def _lot_review_with_price_list(gateway, doc, *, lock=False, key=None, source="e
     _require_choice(gateway, "Warehouse", line.get("warehouse"), company=doc.get("company"))
     price_list_facts = _buying_price_list_facts(frappe, doc, invalid=invalid)
     _lot_item(gateway, line.get("item_code"), line.get("stock_uom"), invalid=invalid)
-    purchase_order, purchase_order_item = _lot_po(
-        gateway, company=doc.get("company"), supplier=doc.get("supplier"),
-        currency=doc.get("currency"), item_code=line.get("item_code"),
-        stock_uom=line.get("stock_uom"), qty=line.get("stock_qty"),
-        purchase_order=line.get("purchase_order"),
-        purchase_order_item=line.get("purchase_order_item"),
-        check_remaining=False, invalid=invalid,
-    )
     bundle = _lot_bundle(gateway, doc, line, lock=lock)
     lots = _lot_allocations(gateway, line, bundle)
     posting_date = str(doc.get("posting_date") or "")
@@ -1017,13 +995,20 @@ def _lot_review_with_price_list(gateway, doc, *, lock=False, key=None, source="e
         name=doc.get("name"), qty=float(line.get("qty")), rate=float(line.get("rate")),
         net_total=float(doc.get("net_total")), grand_total=float(doc.get("grand_total")),
         posting_date=posting_date,
-        purchase_order=purchase_order, purchase_order_item=purchase_order_item,
+        **{field: None if line.get(field) in (None, "") else line.get(field)
+           for field in LOT_PO_LINKS},
         lots=lots,
     )
+    linked = any(result[field] is not None for field in LOT_PO_LINKS)
+    order_open = True
+    if linked:
+        po, poi = _lot_po(gateway, result, invalid=invalid)
+        result["po_modified"] = po_receipts._version(po.get("modified"))
+        order_open = po_receipts._remaining(po, poi) is not None
     result["docstatus"] = int(doc.get("docstatus"))
     result["can_save"] = bool(source == "exact-review" and not doc.get("docstatus")
                               and posting_date == frappe.utils.nowdate()
-                              and _lot_settings_supported(frappe)
+                               and order_open and _lot_settings_supported(frappe, linked=linked)
                               and _lot_can_write(frappe, doc, line, bundle, "write")
                               and _delivery_scope(frappe))
     result["can_submit"] = bool(
@@ -1101,30 +1086,29 @@ def _lot_insert(gateway, parsed, signing_key):
     key = parsed["key"]
     item_code, stock_uom = parsed["item_code"], parsed["stock_uom"]
     warehouse = parsed["warehouse"]
-    _lot_item(gateway, item_code, stock_uom)
+    item = _lot_item(gateway, item_code, stock_uom)
     currency = _company_currency(frappe, key["company"])
     if not _currency(currency):
         _invalid(frappe)
     _lot_write_context(gateway, key["company"], key["supplier"], warehouse, currency)
-    purchase_order, purchase_order_item = _lot_po(
-        gateway, company=key["company"], supplier=key["supplier"], currency=currency,
-        item_code=item_code, stock_uom=stock_uom, qty=parsed["qty"],
-        purchase_order=parsed["purchase_order"],
-        purchase_order_item=parsed["purchase_order_item"], check_remaining=True,
-    )
     _lot_sources(gateway, item_code, parsed["lots"])
-    line = {
-        "item_code": item_code, "warehouse": warehouse, "uom": stock_uom,
-        "stock_uom": stock_uom, "conversion_factor": 1,
-        "qty": parsed["qty"], "received_qty": parsed["qty"], "rate": parsed["rate"],
-    }
-    if purchase_order:
-        line.update(purchase_order=purchase_order, purchase_order_item=purchase_order_item)
-    doc = frappe.get_doc({
-        "doctype": RECEIPT, **key, "currency": currency, "conversion_rate": 1,
-        "set_warehouse": warehouse, "items": [line],
-    })
-    row = doc.get("items")[0]
+    if parsed["purchase_order"]:
+        doc, _ = _lot_po_mapping(gateway, {**parsed, **key, "currency": currency}, item)
+        if doc is None:
+            return gateway.respond_write(409, {"code": "STALE_VERSION"})
+        doc.supplier_delivery_note = key["supplier_delivery_note"]
+        row = doc.get("items")[0]
+        row.qty = row.stock_qty = row.received_qty = parsed["qty"]
+    else:
+        doc = frappe.get_doc({
+            "doctype": RECEIPT, **key, "currency": currency, "conversion_rate": 1,
+            "set_warehouse": warehouse, "items": [{
+                "item_code": item_code, "warehouse": warehouse, "uom": stock_uom,
+                "stock_uom": stock_uom, "conversion_factor": 1,
+                "qty": parsed["qty"], "received_qty": parsed["qty"], "rate": parsed["rate"],
+            }],
+        })
+        row = doc.get("items")[0]
     _require_permission(gateway, doc, "create")
     _lot_precision(frappe, row, parsed["qty"], parsed["lots"])
     posting_date = frappe.utils.nowdate()
@@ -1151,7 +1135,7 @@ def _lot_readback(gateway, doc, result, parsed, bundle_name, currency):
     if (result["docstatus"] != 0 or result["currency"] != currency
             or doc.get("items")[0].get("serial_and_batch_bundle") != bundle_name
             or any(result[field] != parsed["key"][field] for field in DELIVERY_KEY)
-            or any(result[field] != parsed[field] for field in (
+            or any(result.get(field) != parsed[field] for field in (
                 "item_code", "stock_uom", "warehouse", "qty", "rate", *LOT_PO_FIELDS))
             or {lot["batch_no"]: lot["qty"] for lot in result["lots"]}
             != {lot["batch_no"]: lot["qty"] for lot in parsed["lots"]}):
@@ -1184,14 +1168,14 @@ def save_lot_draft(gateway, payload, csrf_token):
     edit = "name" in payload
     if edit and not _delivery_scope(frappe):
         gateway.deny()
-    if not _lot_settings_supported(frappe):
-        _invalid(frappe)
     if not edit:
         if not frappe.has_permission(RECEIPT, ptype="create"):
             gateway.deny()
         if not all(frappe.has_permission(BUNDLE, ptype=ptype) for ptype in ("read", "create")):
             gateway.deny()
     parsed = _lot_payload(frappe, payload, edit=edit)
+    if not _lot_settings_supported(frappe, linked=bool(parsed["purchase_order"])):
+        _invalid(frappe)
     if not edit:
         matches, _ = _delivery_matches(gateway, parsed["key"], lock=True)
         if matches:
@@ -1214,9 +1198,10 @@ def save_lot_draft(gateway, payload, csrf_token):
             or reviewed["item_code"] != parsed["item_code"]
             or reviewed["stock_uom"] != parsed["stock_uom"]
             or reviewed["warehouse"] != parsed["warehouse"]
-            or reviewed["purchase_order"] != parsed["purchase_order"]
-            or reviewed["purchase_order_item"] != parsed["purchase_order_item"]):
+            or any(reviewed[field] != parsed[field] for field in LOT_PO_LINKS)):
         _invalid(frappe)
+    if reviewed.get("po_modified") != parsed["po_modified"]:
+        return gateway.respond_write(409, {"code": "STALE_VERSION"})
     bundle = _lot_bundle(gateway, doc, line, lock=True)
     _require_lot_fields(gateway, frappe.get_meta(LINE), doc.get_permlevel_access("write"),
                         ("qty", "received_qty", "rate"), RECEIPT)
@@ -1226,13 +1211,13 @@ def save_lot_draft(gateway, payload, csrf_token):
                         ("batch_no", "qty", "warehouse"), BUNDLE)
     _lot_precision(frappe, line, parsed["qty"], parsed["lots"])
     _lot_sources(gateway, parsed["item_code"], parsed["lots"])
-    _lot_po(
-        gateway, company=reviewed["company"], supplier=reviewed["supplier"],
-        currency=reviewed["currency"], item_code=parsed["item_code"],
-        stock_uom=parsed["stock_uom"], qty=parsed["qty"],
-        purchase_order=parsed["purchase_order"],
-        purchase_order_item=parsed["purchase_order_item"], check_remaining=True,
-    )
+    if parsed["purchase_order"]:
+        item = _lot_item(gateway, parsed["item_code"], parsed["stock_uom"])
+        mapped, _ = _lot_po_mapping(
+            gateway, {**reviewed, "qty": parsed["qty"], "rate": parsed["rate"]}, item,
+        )
+        if mapped is None:
+            return gateway.respond_write(409, {"code": "STALE_VERSION"})
     if not _unique_delivery(frappe, reviewed, lock=True):
         return gateway.respond_write(409, {"code": "OPERATION_CONFLICT"})
     old_line, old_date = line.get("name"), str(doc.get("posting_date"))
@@ -1264,13 +1249,20 @@ def lot_status(gateway, payload, csrf_token):
         result = _lot_review(gateway, _named(gateway, payload["name"]), key=signing_key)
         gateway.strip_message_channels()
         return result
-    if set(payload) != set(DELIVERY_KEY) or not all(_text(value) for value in payload.values()):
+    fields = set(payload)
+    if (fields not in (set(DELIVERY_KEY), set(DELIVERY_KEY) | LOT_PO_FIELDS)
+            or not all(_text(value) for value in payload.values())):
         _invalid(gateway.frappe)
-    docs, exact = _delivery_matches(gateway, payload)
+    key = {field: payload[field] for field in DELIVERY_KEY}
+    docs, exact = _delivery_matches(gateway, key)
     if len(docs) > 1 or not exact:
         return gateway.respond_write(409, {"code": "OPERATION_CONFLICT"})
     result = (_lot_review(gateway, docs[0], key=signing_key, source="delivery-key-recovery")
               if docs else None)
+    # Posting may advance the PO revision. Recover only the same native links,
+    # without treating a recovery token as authority to edit or submit.
+    if result and any(result[field] != payload.get(field) for field in LOT_PO_LINKS):
+        return gateway.respond_write(409, {"code": "OPERATION_CONFLICT"})
     gateway.strip_message_channels()
     return result
 
@@ -1286,9 +1278,11 @@ def submit_lot_draft(gateway, payload, csrf_token):
         return gateway.respond_write(409, {"code": "STALE_VERSION"})
     if not _delivery_scope(frappe):
         gateway.deny()
-    if not _lot_settings_supported(frappe):
-        _invalid(frappe)
     _lot_visible(gateway, initial)
+    if not _lot_settings_supported(
+        frappe, linked=any(line.get("purchase_order") for line in initial.get("items") or ()),
+    ):
+        _invalid(frappe)
     key = {field: initial.get(field) for field in DELIVERY_KEY}
     if not all(_text(value) for value in key.values()):
         _invalid(frappe)
@@ -1312,16 +1306,25 @@ def submit_lot_draft(gateway, payload, csrf_token):
     line = doc.get("items")[0]
     _lot_precision(frappe, line, reviewed["qty"], reviewed["lots"])
     old_line, old_bundle = line.get("name"), line.get("serial_and_batch_bundle")
-    _lot_po(
-        gateway, company=reviewed["company"], supplier=reviewed["supplier"],
-        currency=reviewed["currency"], item_code=reviewed["item_code"],
-        stock_uom=reviewed["stock_uom"], qty=reviewed["qty"],
-        purchase_order=reviewed["purchase_order"],
-        purchase_order_item=reviewed["purchase_order_item"], check_remaining=True,
-    )
+    if reviewed["purchase_order"]:
+        item = _lot_item(gateway, reviewed["item_code"], reviewed["stock_uom"])
+        mapped, received = _lot_po_mapping(gateway, reviewed, item)
+        if mapped is None:
+            return gateway.respond_write(409, {"code": "STALE_VERSION"})
+        if not native._posting_boundary(frappe):
+            _invalid(frappe)
     if not _unique_delivery(frappe, reviewed, lock=True):
         return gateway.respond_write(409, {"code": "OPERATION_CONFLICT"})
     native.post_receipt(doc)
+    if reviewed["purchase_order"]:
+        # ERPNext owns progress updates; a mismatch aborts the request.
+        progress = frappe.db.get_value(
+            "Purchase Order Item", {"name": reviewed["purchase_order_item"],
+                                    "parent": reviewed["purchase_order"]}, "received_qty",
+        )
+        expected = Decimal(str(received)) + Decimal(str(reviewed["qty"]))
+        if progress is None or progress <= 0 or not _matches(progress, expected):
+            _invalid(frappe)
     doc = _named(gateway, reviewed["name"], lock=True)
     result, posted_price_list_facts = _lot_review_with_price_list(
         gateway, doc, lock=True, key=signing_key,
