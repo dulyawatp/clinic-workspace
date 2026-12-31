@@ -75,6 +75,24 @@ The private, host and backend checks each returned HTTP 200 for three
 routes and matched seven asset hashes. These are service and integrity
 checks, not proof of a successful cashier transaction or a restore drill.
 
+## Two-operator receipt lookup
+
+The original cashier opened Payments from the role home. The different
+dual-role operator selected Cashier and opened Payments from the cashier
+workspace. Each searched once by the same synthetic payment number in a
+fresh Chrome session, selected the matching row, and saw the original
+invoice, THB 500 transfer and enabled receipt and file-selection controls.
+The operator blocked unrelated card requests, so this does not validate
+the unpaid invoice list, appointment queue or finance preview.
+
+Before the first search, two Batch indices and one PO index changed.
+Restoring only those values in memory reproduced the prior hashes. A fresh
+baseline then matched after both searches across all 45 checks and the
+separate receipt, File and Access Log evidence. The invoice and payment
+each had two balanced GL entries; the payment ledger amounts were +500
+and −500, with no stock entries for either document. No payment, receipt
+print or upload was requested by these search runs.
+
 ## Medication without charge
 
 Both installed Medication Linked Item rows were billable. In the installed
