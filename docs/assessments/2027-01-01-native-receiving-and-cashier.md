@@ -133,6 +133,21 @@ No account was disabled or re-enabled. Do not claim session revocation
 or a safe staff update until the post-logout, pre-write freshness check
 and independent post-commit reconciliation have been qualified.
 
+## Outstanding invoices in Cashier
+
+In separate Chrome sessions, the original cashier and the dual-role
+operator in Cashier each opened Payments and made one invoice-list
+request. Both saw all five outstanding THB invoices on the first page.
+Invoice numbers, order, posting dates and outstanding amounts matched
+each user's permission-filtered ERPNext list. The settled THB 500 invoice
+was absent from both the response and the table.
+
+Both lists and all 45 monitored checks plus the receipt audit matched
+before and after. Neither operator selected an invoice or collected money.
+This does not test pagination, customer labels or denial in other roles.
+The native resource request uses the signed-in user's permissions, not a
+Cashier workspace header.
+
 ## Medication without charge
 
 Both installed Medication Linked Item rows were billable. In the installed
