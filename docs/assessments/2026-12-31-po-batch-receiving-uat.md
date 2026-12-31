@@ -50,3 +50,13 @@ The first comparison flagged Item changes. The order item's last purchase
 rate was THB 5. Substituting its prior THB 25 in memory reproduced the
 entire previous Item digest. No database value was reset and the order
 was not resubmitted.
+
+## Automatic-batch receipt draft
+
+After a fresh backup, Pharmacy previewed the submitted PO through Clinic
+UI. The preview created no receipt. A separate session selected the same
+child and saved once (HTTP 200). Independent readback found one receipt
+with the exact delivery reference and one linked row, 5 Nos at THB 5.
+The draft was eligible for submission. Only Purchase Receipt and Purchase
+Receipt Item changed. The PO still showed zero received, and the draft
+had no Batch, bundle, Stock Ledger or GL entries.
