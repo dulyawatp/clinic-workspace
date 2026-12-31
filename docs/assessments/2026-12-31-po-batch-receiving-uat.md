@@ -60,3 +60,28 @@ with the exact delivery reference and one linked row, 5 Nos at THB 5.
 The draft was eligible for submission. Only Purchase Receipt and Purchase
 Receipt Item changed. The PO still showed zero received, and the draft
 had no Batch, bundle, Stock Ledger or GL entries.
+
+## Automatic-batch receipt posting
+
+Before posting, the PO `idx` changed from 0 to 1. Substituting 0 in
+memory reproduced the previous full PO digest. The PO revision was
+unchanged. A new verified backup captured the current state.
+
+Pharmacy reopened the draft by PO line and delivery reference in a
+fresh Clinic UI session. The read-only review changed no monitored data.
+One separate confirmation returned HTTP 200. Native readback and a
+second independent check verified:
+
+- The same receipt and PO were `To Bill`. The selected row received
+  5 of 5 Nos and the PO showed 100% received, zero billed.
+- One enabled Batch had a 365-day shelf life from the posting date.
+  Its inward bundle contained one 5-unit entry. The receipt row,
+  bundle and single Stock Ledger entry linked to the same transaction.
+- Physical quantity increased from 5 to 10 Nos, ordered quantity fell
+  from 41 to 36, projected quantity remained 46 and stock value increased
+  from THB 125 to THB 150.
+- Two GL entries debited inventory THB 25 and credited Stock Received
+  But Not Billed THB 25. No purchase invoice or payment was created.
+
+This covers one full automatic-batch receipt. It does not establish
+partial receipt, concurrent submissions or manual lot acceptance.
