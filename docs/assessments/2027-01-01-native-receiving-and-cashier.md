@@ -203,6 +203,24 @@ item had a THB 500 selling price. This was not an invoice or a payment:
 the 45 monitored checks and settled-receipt evidence matched immediately
 before and after publication, and there was no invoice line for this visit.
 
+### Consultation invoice
+
+The cashier reviewed one consultation in the shared queue. The estimate
+and native invoice preview each showed THB 500. The review issued no
+invoice and changed none of the monitored records. A busy queue stopped
+the initial backup before it created any output. After a fresh state
+comparison and verified backup, the cashier issued once. The resulting
+submitted invoice was Unpaid, with THB 500 outstanding, one appointment
+line and `update_stock=0`. GL debited receivables and credited income
+THB 500 each. The payment ledger recorded THB 500 due.
+
+The invoice line's `price_list_rate` and `base_price_list_rate` were zero,
+not its selling price. In the installed Marley `set_healthcare_services`
+(`healthcare/healthcare/custom_doctype/sales_invoice.py:44–47,86`), the
+mapper assigns `rate` and calculates `amount`. Here the rate, amount,
+net and base values were all THB 500, with no discount. The same field
+pattern was present on the prior paid consultation. No price was edited.
+
 ## Medication without charge
 
 Both installed Medication Linked Item rows were billable. In the installed
