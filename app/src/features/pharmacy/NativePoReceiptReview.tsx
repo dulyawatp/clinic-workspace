@@ -95,7 +95,7 @@ export function NativePoReceiptReview() {
   const note = deliveryNote.trim();
   const qty = Number(quantity);
   const validNote = !!note && !/[\u0000-\u001f\u007f]/.test(note);
-  const validQuantity = !!preview && Number.isFinite(qty) && qty > 0 && qty <= preview.qty;
+  const validQuantity = !!preview && Number.isFinite(qty) && qty > 0;
   const canReviewDraft = !!base && validNote && validQuantity;
   const canPost = receipt?.docstatus === 0 && receipt.can_submit && !!receipt.name &&
     !!receipt.modified && !!receipt.supplier_delivery_note;
@@ -229,6 +229,7 @@ export function NativePoReceiptReview() {
   const facts = details && [
     ...(receipt ? [[t("poReceiptReview.receipt"), receipt.name]] : []),
     ...(receipt || draftReview ? [[t("poReceiptReview.deliveryNote"), receipt?.supplier_delivery_note ?? draftReview?.supplier_delivery_note]] : []),
+    ...(draftReview && preview ? [[t("poReceiptReview.availableQuantity"), preview.qty]] : []),
     [t(receipt || draftReview ? "poReceiptReview.receivedQuantity" : base ? "poReceiptReview.availableQuantity" : "poReceiptReview.quantity"), details.qty],
     [t("poReceiptReview.uom"), details.uom],
     [t("receiptDraft.warehouse"), details.warehouse],
@@ -348,14 +349,14 @@ export function NativePoReceiptReview() {
           <div className="admin-write-fields">
             <label className="admin-write-field">
               {t("poReceiptReview.receivedQuantity")}
-              <input type="number" step="any" min={0} max={preview.qty} value={quantity} disabled={!!stage}
+              <input type="number" step="any" min={0} value={quantity} disabled={!!stage}
                 aria-invalid={quantity !== "" && !validQuantity}
                 aria-describedby={quantityHint}
                 onChange={(event) => setQuantity(event.target.value)}
               />
             </label>
             <p id={quantityHint} className={quantity !== "" && !validQuantity ? "pc-error" : "pc-note"}>
-              {t("poReceiptReview.quantityRange", { max: preview.qty })}
+              {t("poReceiptReview.positiveQuantity")} {t("poReceiptReview.quantityCheckedAtPosting")}
             </p>
           </div>
           <div className="ops-form__actions">
@@ -366,14 +367,18 @@ export function NativePoReceiptReview() {
             }}>{t("poReceiptReview.reviewDraft")}</Button>
           </div>
         </>}
-        {draftReview && <div className="ops-form__actions">
-          <Button type="button" variant="secondary" disabled={!!stage}
-            onClick={() => setDraftReview(null)}>{t("poReceiptReview.editDraft")}</Button>
-          <Button type="button" variant="primary" disabled={!!stage}
-            onClick={() => void run("save")}>{t("poReceiptReview.saveDraft")}</Button>
-        </div>}
+        {draftReview && <>
+          <p className="pc-note">{t("poReceiptReview.quantityCheckedAtPosting")}</p>
+          <div className="ops-form__actions">
+            <Button type="button" variant="secondary" disabled={!!stage}
+              onClick={() => setDraftReview(null)}>{t("poReceiptReview.editDraft")}</Button>
+            <Button type="button" variant="primary" disabled={!!stage}
+              onClick={() => void run("save")}>{t("poReceiptReview.saveDraft")}</Button>
+          </div>
+        </>}
         {canPost && !uncertain && <>
           <p className="pc-note">{t(reviewPosting ? "poReceiptReview.postWarning" : "poReceiptReview.automaticBatch")}</p>
+          {reviewPosting && <p className="pc-note">{t("poReceiptReview.quantityCheckedAtPosting")}</p>}
           <div className="ops-form__actions">
             {reviewPosting ? <>
               <Button type="button" variant="secondary" disabled={!!stage}

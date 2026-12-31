@@ -15,6 +15,7 @@ import {
   readNativeProcurementDraft,
   readPurchaseOrderReceiptSource,
 } from "../../transport/native/native-procurement-mapping";
+import { PoReceiptError } from "../../transport/native/po-receipts";
 import { readPurchasePermission } from "../../transport/native/purchase-permission";
 import { clearNativeCsrfToken } from "../../transport/native/session";
 import { PharmacyReceivePage } from "./PharmacyReceivePage";
@@ -457,10 +458,11 @@ it("locks source and dispatch during a save and keeps the same delivery note loc
 it("requires the same posted name and reviewed values after an unknown posting result", async () => {
   const user = userEvent.setup();
   const panel = await findVersionedSource(user);
-  const posted = { ...saved, docstatus: 1, modified: "posted-version", can_submit: false };
-  status.mockResolvedValueOnce(saved).mockResolvedValueOnce(saved)
+  const reviewed = { ...saved, qty: 6 };
+  const posted = { ...reviewed, docstatus: 1, modified: "posted-version", can_submit: false };
+  status.mockResolvedValueOnce(reviewed).mockResolvedValueOnce(reviewed)
     .mockResolvedValueOnce({ ...posted, name: "PR-2" })
-    .mockResolvedValueOnce({ ...posted, qty: 0.75 })
+    .mockResolvedValueOnce({ ...posted, qty: 5 })
     .mockResolvedValueOnce({ ...posted, warehouse: "WH-OTHER" })
     .mockResolvedValueOnce({ ...posted, uom: "Pack" })
     .mockResolvedValueOnce(posted);
@@ -478,19 +480,41 @@ it("requires the same posted name and reviewed values after an unknown posting r
   }
   await user.click(panel.getByRole("button", { name: "Check receipt status" }));
   expect(await panel.findByRole("status")).toHaveTextContent(/receipt posted/i);
-  expect(submit).toHaveBeenCalledTimes(1);
+  expect(submit).toHaveBeenCalledExactlyOnceWith({ ...receiptInput, qty: 6, name: saved.name, modified: saved.modified });
 });
 
-it("explains why an entered quantity greater than the available quantity cannot be reviewed", async () => {
+it("blocks zero, reviews 6 against a remainder of 5, and shows a definite native posting rejection", async () => {
   const user = userEvent.setup();
   const panel = await findVersionedSource(user);
+  preview.mockResolvedValueOnce({ ...availability, qty: 5 });
+  save.mockResolvedValueOnce({ ...saved, qty: 6 });
+  submit.mockRejectedValueOnce(new PoReceiptError("rejected"));
   await user.click(panel.getByRole("button", { name: "Prepare review" }));
   const quantity = await panel.findByLabelText("Quantity received");
+  expect(panel.getByText("5")).toBeVisible();
   await user.type(panel.getByLabelText("Supplier delivery note"), "DN-1");
-  await user.type(quantity, "1.5");
-  expect(quantity).toHaveAccessibleDescription("Enter a quantity greater than zero and no more than 1.25.");
-  expect(panel.getByRole("button", { name: "Review draft" })).toBeDisabled();
+  await user.type(quantity, "0");
+  const review = panel.getByRole("button", { name: "Review draft" });
+  expect(review).toBeDisabled();
+  expect(quantity).toHaveAttribute("aria-invalid", "true");
+  await user.clear(quantity);
+  await user.type(quantity, "6");
+  expect(review).toBeEnabled();
+  expect(quantity).not.toHaveAttribute("max");
+  expect(quantity).toHaveAccessibleDescription(/ERPNext checks how much can be received when you post/);
+  await user.click(review);
+  expect(panel.getByText("5")).toBeVisible();
+  expect(panel.getByText("6")).toBeVisible();
   expect(save).not.toHaveBeenCalled();
+  await user.click(panel.getByRole("button", { name: "Save draft" }));
+  await user.click(await panel.findByRole("button", { name: "Review posting" }));
+  expect(panel.getByText(/ERPNext checks how much can be received when you post/)).toBeVisible();
+  expect(save).toHaveBeenCalledExactlyOnceWith({ ...receiptInput, qty: 6 });
+  expect(submit).not.toHaveBeenCalled();
+  await user.click(panel.getByRole("button", { name: "Confirm and post receipt" }));
+  expect(await panel.findByRole("alert")).toHaveTextContent("ERPNext did not post the receipt.");
+  expect(submit).toHaveBeenCalledExactlyOnceWith({ ...receiptInput, qty: 6, name: saved.name, modified: saved.modified });
+  expect(panel.queryByRole("button", { name: "Confirm and post receipt" })).not.toBeInTheDocument();
 });
 
 it("does not preview a versioned line without an explicit native create allow", async () => {

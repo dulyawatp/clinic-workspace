@@ -171,6 +171,22 @@ describe("native purchase-order receipt transport", () => {
     });
     expect(JSON.parse(init.body)).toEqual(input);
   });
+  it("keeps the mapped 5 separate from the entered 6 and propagates native submit rejection", async () => {
+    const entered = { ...input, qty: 6 };
+    const reviewed = { ...saved, qty: entered.qty };
+    const request = { ...entered, name: reviewed.name, modified: reviewed.modified };
+    mocks.request.mockResolvedValueOnce(response(200, previewed))
+      .mockResolvedValueOnce(response(200, reviewed))
+      .mockResolvedValueOnce(response(422, { exception: "private traceback" }));
+    await expect(previewPoReceipt(base)).resolves.toMatchObject({ qty: 5 });
+    await expect(savePoReceipt(entered)).resolves.toEqual(reviewed);
+    await expect(submitPoReceipt(request)).rejects.toMatchObject({ kind: "rejected" });
+    expect(mocks.request.mock.calls.map(([method, init]) => [method, JSON.parse(init.body)])).toEqual([
+      ["clinic_ui.api.po_receipts.preview", base],
+      ["clinic_ui.api.po_receipts.save", entered],
+      ["clinic_ui.api.po_receipts.submit", request],
+    ]);
+  });
 
   it.each([
     ["a null name", { ...saved, name: null }],

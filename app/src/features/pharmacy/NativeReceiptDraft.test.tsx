@@ -9,6 +9,7 @@ import { setClinicRequestContext } from "../../transport/native/frappe";
 import { server } from "../../test/msw/server";
 import { NATIVE_BOOTSTRAP } from "../../test/network-spy";
 import { renderWithFixtures } from "../../test/render";
+import { NativeReceiptDraft } from "./NativeReceiptDraft";
 import { PharmacyReceivePage } from "./PharmacyReceivePage";
 import { receiptDraftGuardKeys } from "./receipt-write-intent";
 
@@ -712,6 +713,68 @@ function mockExistingLot() {
   );
   return lot;
 }
+
+it("reviews 6 against a remainder of 5 only when the PO lot split totals 6", async () => {
+  const lot = mockExistingLot();
+  const source = { purchase_order: "PO-1", purchase_order_item: "PO-ROW-2", po_modified: "po-version" };
+  const entered = { ...input, ...source, qty: 6, lots: [{ batch_no: lot.name, qty: 6 }] };
+  const saves = vi.fn();
+  const posts = vi.fn();
+  server.use(
+    http.post(`${method}save_lot_draft`, async ({ request }) => {
+      saves(await request.json());
+      return reply({
+        ...receipt, ...entered, can_save: true, posting_date: "2026-12-31",
+        net_total: 174.78, grand_total: 174.78, lots: [{ ...entered.lots[0], expiry_date: lot.expiry_date }],
+      });
+    }),
+    http.post(`${method}submit_lot_draft`, async ({ request }) => {
+      posts(await request.json());
+      return HttpResponse.json({ code: "VALIDATION_ERROR" }, { status: 422 });
+    }),
+  );
+  const user = userEvent.setup();
+  renderWithFixtures(<NativeReceiptDraft poPreview={{
+    ...input, ...source, qty: 5, uom: input.stock_uom, batch_mode: "manual", currency: "THB",
+    name: null, modified: null, supplier_delivery_note: null, docstatus: 0, can_submit: false,
+  }} initialReference={input.supplier_delivery_note} lockItem={vi.fn()} />, { role: "PHA", sessionMode: "live" });
+  const quantity = screen.getByLabelText("Quantity received");
+  expect(quantity).toHaveValue(5);
+  expect(screen.getByText("5 Box")).toBeVisible();
+  await user.click(screen.getByRole("button", { name: "Add lot" }));
+  await user.click(await screen.findByRole("button", { name: /LOT-A.*2030-03-01/ }));
+  const review = screen.getByRole("button", { name: "Review draft" });
+  expect(review).toBeEnabled();
+  await user.clear(quantity);
+  await user.type(quantity, "0");
+  expect(review).toBeDisabled();
+  expect(quantity).toHaveAttribute("aria-invalid", "true");
+  await user.clear(quantity);
+  await user.type(quantity, "6");
+  expect(quantity).toHaveAttribute("aria-invalid", "false");
+  expect(review).toBeDisabled();
+  const assigned = screen.getByRole("spinbutton", { name: /assigned quantity/i });
+  await user.clear(assigned);
+  await user.type(assigned, "6");
+  expect(review).toBeEnabled();
+  expect(quantity).not.toHaveAttribute("max");
+  expect(quantity).toHaveAccessibleDescription(/ERPNext checks how much can be received when you post/);
+  await user.click(review);
+  expect(saves).not.toHaveBeenCalled();
+  await user.click(screen.getByRole("button", { name: "Save draft" }));
+  const saved = within(await screen.findByRole("region", { name: "Review saved receipt" }));
+  expect(saved.getByText("6 Box", { selector: ".receipt-review-facts bdi" })).toBeVisible();
+  expect(saved.getByText("6 of 6 Box assigned")).toBeVisible();
+  expect(saved.getAllByText("THB 174.78")).toHaveLength(2);
+  expect(saves).toHaveBeenCalledExactlyOnceWith(entered);
+  await user.click(saved.getByRole("button", { name: "Review posting" }));
+  expect(saved.getByText(/ERPNext checks how much can be received when you post/)).toBeVisible();
+  expect(posts).not.toHaveBeenCalled();
+  await user.click(saved.getByRole("button", { name: "Confirm and post receipt" }));
+  expect(await saved.findByRole("alert")).toHaveTextContent("ERPNext did not post the receipt.");
+  expect(posts).toHaveBeenCalledExactlyOnceWith({ name: receipt.name, version: receipt.version });
+  expect(saved.queryByRole("button", { name: "Confirm and post receipt" })).not.toBeInTheDocument();
+});
 
 it("discards the old quantity, lot rows and delivery reference when switching companies", async () => {
   options({ batch: 1, lotCapability: true, companies: [

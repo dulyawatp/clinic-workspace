@@ -126,16 +126,19 @@ describe("PO-linked receipt lots", () => {
   });
 
   it("recovers a lost save exactly once by read-only delivery key, even with an advanced revision", async () => {
+    const entered = { ...linkedInput, qty: 6, lots: [{ batch_no: "LOT-1", qty: 5 }, { batch_no: "LOT-2", qty: 1 }] };
+    const found = { ...recovered, qty: entered.qty, net_total: 60, grand_total: 60,
+      lots: entered.lots.map((lot) => ({ ...lot, expiry_date: null })) };
     const lost = new Error("lost response");
-    mocked.mockRejectedValueOnce(lost).mockResolvedValueOnce(reply(recovered));
-    await expect(saveReceiptLotDraft(linkedInput, "THB")).rejects.toBe(lost);
-    await expect(readReceiptLotStatus(linkedInput, signal)).resolves.toEqual(recovered);
+    mocked.mockRejectedValueOnce(lost).mockResolvedValueOnce(reply(found));
+    await expect(saveReceiptLotDraft(entered, "THB")).rejects.toBe(lost);
+    await expect(readReceiptLotStatus(entered, signal)).resolves.toEqual(found);
     expect(mocked.mock.calls.map(([method, init]) => [method, JSON.parse(String(init?.body))])).toEqual([
-      ["clinic_ui.api.purchase_receipts.save_lot_draft", linkedInput],
+      ["clinic_ui.api.purchase_receipts.save_lot_draft", entered],
       ["clinic_ui.api.purchase_receipts.lot_status", recoveryKey],
     ]);
-    await expect(saveReceiptLotDraft(linkedInput, "THB", recovered)).rejects.toMatchObject({ kind: "rejected" });
-    await expect(postReceiptLotDraft(recovered)).rejects.toMatchObject({ kind: "rejected" });
+    await expect(saveReceiptLotDraft(entered, "THB", found)).rejects.toMatchObject({ kind: "rejected" });
+    await expect(postReceiptLotDraft(found)).rejects.toMatchObject({ kind: "rejected" });
     expect(mocked).toHaveBeenCalledTimes(2);
   });
 

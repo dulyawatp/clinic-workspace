@@ -321,7 +321,7 @@ export function NativeReceiptDraft({ item, lockItem, showReview, itemEntry, dire
     (poPreview ? Array.from(delivery.supplier_delivery_note).every((char) =>
       char.charCodeAt(0) >= 32 && char.charCodeAt(0) !== 127) : supplierNames.includes(supplier)));
   const validPoQuantity = !!poPreview && Number.isFinite(newLotCopy.received) &&
-    newLotCopy.received > 0 && newLotCopy.received <= poPreview.qty;
+    newLotCopy.received > 0;
   const canCreate = poPreview ? !!(poSource && canFind && lotWriteAllowed && !lotStale && !lotPicking &&
     validPoQuantity && canSaveReceiptLots(newLotCopy, 1)) :
     canFind && options?.can_create === true && optionsCurrent.current?.() &&
@@ -810,7 +810,9 @@ export function NativeReceiptDraft({ item, lockItem, showReview, itemEntry, dire
   }
 
   const notice = feedback && <p ref={feedbackRef} tabIndex={-1} role="alert" className="pc-error">
-    {feedback === "lotStale" ? t(poPreview && !receipt ? "poReceiptReview.manualStale" : "receiptLots.stale") :
+    {feedback === "rejected" && postBlocked === "rejected" && receipt && isLotReceipt(receipt) && lotPoSource(receipt)
+      ? t("poReceiptReview.problem.submit") :
+      feedback === "lotStale" ? t(poPreview && !receipt ? "poReceiptReview.manualStale" : "receiptLots.stale") :
       directReview && feedback === "draftUnknown" ? t("receiptList.draftUnconfirmed") : label(feedback)}
   </p>;
   if (receipt) {
@@ -888,7 +890,10 @@ export function NativeReceiptDraft({ item, lockItem, showReview, itemEntry, dire
           <p role="status" className="pc-note">{t("receiptLots.postedUnconfirmed")}</p>}
         {posted && postBlocked === "unknown" && <div className="pc-row">
           <Button disabled={busy} onClick={check}>{label("check")}</Button></div>}
-        {reviewingPost && linked && <p role="status" className="pc-note">{t("poReceiptReview.manualPostWarning")}</p>}
+        {reviewingPost && linked && <>
+          <p className="pc-note">{t("poReceiptReview.quantityCheckedAtPosting")}</p>
+          <p role="status" className="pc-note">{t("poReceiptReview.manualPostWarning")}</p>
+        </>}
         {posted ? !poPreview && !directReview && postBlocked !== "unknown" && <div className="pc-row" key="done"><Button onClick={() => {
           setReceipt(undefined); setPostBlocked(undefined); setDirectDraftGuard("clear"); setReference(""); setQty(""); setRate("");
           setLots([]); setLotEdit(undefined); setLotStale(false);
@@ -933,12 +938,12 @@ export function NativeReceiptDraft({ item, lockItem, showReview, itemEntry, dire
             onChange={(event) => { setReference(event.target.value); setFeedback(undefined); }} />
         </label>
         <label className="admin-write-field">{t("poReceiptReview.receivedQuantity")}
-          <input type="number" step="any" min={0} max={poPreview.qty} value={qty} readOnly={readOnly} disabled={busy}
+          <input type="number" step="any" min={0} value={qty} readOnly={readOnly} disabled={busy}
             aria-invalid={!validPoQuantity} aria-describedby={`${receiptFormId}-po-qty`}
             onChange={(event) => setQty(event.target.value)} />
         </label>
         <p id={`${receiptFormId}-po-qty`} className={validPoQuantity ? "pc-note" : "pc-error"}>
-          {t("poReceiptReview.quantityRange", { max: poPreview.qty })}
+          {t("poReceiptReview.positiveQuantity")} {t("poReceiptReview.quantityCheckedAtPosting")}
         </p>
       </div>
       <NativeReceiptLots value={newLotCopy} onChange={(next) => {
