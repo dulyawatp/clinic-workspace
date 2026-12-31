@@ -167,3 +167,26 @@ linked to the exact PO child, one draft bundle and two batch entries.
 The PO remained 0% received. No other monitored rows changed, including
 Bin, Stock Ledger Entry and GL Entry. This does not establish draft
 editing, fresh-session reopen or submission.
+
+## Manual linked draft: reallocation and reopen
+
+Pharmacy reopened the saved revision in a fresh session. Before editing,
+the submitted PO's `idx` changed from 1 to 2. Restoring only that value
+in memory reproduced the previous table digest. The checks below used
+the exact new digest without exempting `idx` from later comparisons.
+
+With a separate verified backup before each edit, Pharmacy changed the
+allocation from 2 + 3 to 1 + 4, then back to 2 + 3. Each edit saved once.
+A fresh session after each save confirmed the quantities without writing.
+The receipt, child, bundle, PO links, batches, delivery reference, 5 Nos
+and THB 25 were preserved. All three signed revisions were distinct;
+only the version differed between the original and final UI responses.
+
+The first observer rejected changed timestamps and voucher links. The
+pre-edit dump and ERPNext validation path explained the changes: the
+receipt and bundle shared the new posting time, while replacement entries
+carried the preceding bundle time and linked to the receipt. Read-only
+verification reconstructed the original hashes and checked both edits
+without repeating either save. The 45 monitored datasets showed no
+unrelated changes or stock or accounting movement. The restored draft
+was eligible for Submit; this is not posting or concurrency acceptance.
