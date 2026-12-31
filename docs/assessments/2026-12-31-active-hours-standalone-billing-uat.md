@@ -330,3 +330,18 @@ and the response revision matched ERPNext. Exactly one draft and two
 ordered lines were added, each linked to its own receipt row. The total
 was THB 31 with `update_stock=0`. No other monitored dataset changed,
 including the receipt, stock, GL, Payment Ledger and payments.
+
+## Two-line supplier invoice submission
+
+After a separate verified backup and read-only review, Pharmacy confirmed
+the same draft once in Clinic UI (HTTP 200). The native invoice ID and
+revision matched the response. Both invoice row IDs and receipt links
+were preserved. The receipt became `Completed`, 100% billed, with
+THB 10 and THB 21 billed against the respective rows.
+
+The invoice was `Unpaid`, outstanding THB 31. Two GL entries debited
+Stock Received But Not Billed and credited supplier payables for THB 31.
+One Payment Ledger Entry reflected the liability. `update_stock=0`;
+there was no invoice stock entry or payment reference. Stock balances,
+stock history and other monitored records outside the expected changes
+matched. This verifies invoicing, not settlement. Do not submit again.
