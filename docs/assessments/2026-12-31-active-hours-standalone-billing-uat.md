@@ -345,3 +345,17 @@ One Payment Ledger Entry reflected the liability. `update_stock=0`;
 there was no invoice stock entry or payment reference. Stock balances,
 stock history and other monitored records outside the expected changes
 matched. This verifies invoicing, not settlement. Do not submit again.
+
+## Partial supplier payment on the two-line invoice
+
+One Item `idx` had advanced from 1 to 2. Substitution in memory
+reproduced the prior Item digest. No stored value was changed to
+reconcile the snapshots. A fresh backup captured the new state.
+
+Pharmacy reviewed the THB 31 invoice and the native Cash account, then
+recorded one simulated THB 10 payment through Clinic UI (HTTP 200).
+One submitted Payment Entry allocated THB 10 to the invoice. Two GL
+entries debited supplier payables and credited cash; one Payment Ledger
+Entry reduced the liability by THB 10. The invoice became `Partly Paid`.
+The outstanding amount and net payable were both THB 21. Stock and
+unrelated monitored rows matched. No external transfer was initiated.
