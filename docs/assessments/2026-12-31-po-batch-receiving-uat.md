@@ -112,3 +112,16 @@ date from the site date. One create action returned HTTP 200, and
 independent readback matched the enabled Batch at zero quantity with
 no serial/batch entries. Only Batch changed among the monitored tables.
 Both unexpired lots were selectable. No receipt was saved in this step.
+
+## Manual-batch item order submission
+
+After a separate verified backup, Pharmacy opened the same draft in a
+fresh Clinic UI session. The read-only review did not change the monitored
+data. One Submit returned HTTP 200. Independent readback matched the
+submitted revision, original child and THB 25 total. The PO was `To
+Receive and Bill`, with zero received and no linked receipt.
+
+Ordered and projected quantities each rose from 0 to 5 Nos. Actual
+quantity and stock value stayed at zero. Only the PO, its child and the
+target Bin changed. Neither Batch changed. Manual allocation and receipt
+posting still require acceptance on the new release.
