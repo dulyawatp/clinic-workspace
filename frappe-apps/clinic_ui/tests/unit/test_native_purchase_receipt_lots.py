@@ -6,6 +6,7 @@ permissions, payload shape, same-ID versioning, readback and ledger guards.
 """
 
 import importlib
+import json
 import math
 import sys
 import unittest
@@ -36,6 +37,16 @@ class Row(dict):
 
     def precision(self, field):
         return 6
+
+
+class EnvelopeResponse:
+    def __init__(self, status=417):
+        self.status_code = status
+        self.body = ""
+        self.mimetype = "application/json"
+
+    def set_data(self, value):
+        self.body = value
 
 
 def _has_permission(doctype=None, ptype="read", doc=None, user=None, throw=False, *,
@@ -1343,6 +1354,52 @@ class LotReceiptTest(unittest.TestCase):
         self.assertEqual(self.api.lot_status(self.gateway, {"name": draft["name"]}, "token"), draft)
         self.assertEqual((self.second_po_item.received_qty, self.ledger), (0, []))
         self.frappe.db.commit.assert_not_called()
+
+    def test_native_over_allowance_returns_sanitized_code_and_preserves_lot_submit_rollback(self):
+        from clinic_ui.runtime import traceback as traceback_module
+
+        class OverAllowanceError(Exception):
+            http_status_code = 417
+
+        error = OverAllowanceError("private overage detail")
+        self.second_po_item["qty"] = 5
+        draft = self.api.save_lot_draft(self.gateway, {
+            **PO_DRAFT, "qty": 6,
+            "lots": [{"batch_no": "LOT-A", "qty": 2}, {"batch_no": "LOT-B", "qty": 4}],
+        }, "token")
+        self.matching[:] = [draft["name"]]
+        self.doc.submit.side_effect = error
+        self.frappe.local.initialised = True
+        self.frappe.local.request = Row(
+            path="/api/method/clinic_ui.api.purchase_receipts.submit_lot_draft",
+        )
+        erpnext = ModuleType("erpnext")
+        controllers = ModuleType("erpnext.controllers")
+        status_updater = ModuleType("erpnext.controllers.status_updater")
+        status_updater.OverAllowanceError = OverAllowanceError
+        erpnext.controllers = controllers
+        controllers.status_updater = status_updater
+        with patch.dict(sys.modules, {
+            "frappe": self.frappe,
+            "erpnext": erpnext,
+            "erpnext.controllers": controllers,
+            "erpnext.controllers.status_updater": status_updater,
+        }), patch.object(native, "_posting_boundary", return_value=("reviewed",)):
+            with self.assertRaises(OverAllowanceError) as raised:
+                self.api.submit_lot_draft(
+                    self.gateway, {"name": draft["name"], "version": draft["version"]}, "token",
+                )
+        self.assertIs(raised.exception, error)
+        self.doc.submit.assert_called_once_with()
+        self.frappe.db.commit.assert_not_called()
+        self.assertEqual((self.second_po_item.received_qty, self.ledger), (0, []))
+        response = EnvelopeResponse()
+        with patch.dict(sys.modules, {"frappe": self.frappe}):
+            traceback_module.sanitize_api_error_response(response=response)
+        self.assertEqual(response.status_code, 417)
+        self.assertEqual(json.loads(response.body), {"code": "OVER_RECEIPT_ALLOWANCE"})
+        self.assertNotIn("private", response.body)
+        self.assertIsNone(self.frappe.local.flags.clinic_ui_receipt_error_code)
 
     def test_full_receipt_recovers_exhausted_completed_order_read_only(self):
         single = {**PO_DRAFT, "purchase_order_item": "POI-1"}

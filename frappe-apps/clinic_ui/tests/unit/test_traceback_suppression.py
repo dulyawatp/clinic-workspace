@@ -14,6 +14,7 @@ database or HTTP layer is claimed.
 """
 
 import importlib
+import json
 import sys
 import types
 import unittest
@@ -23,6 +24,12 @@ from clinic_ui.runtime import traceback as traceback_module
 
 CLINIC_PATH = "/api/method/clinic_ui.api.patients.view"
 DIRECTORY_SEARCH_PATH = "/api/method/clinic_ui.api.directory.search_patients"
+OVER_RECEIPT_FLAG = "clinic_ui_receipt_error_code"
+OVER_RECEIPT_CODE = "OVER_RECEIPT_ALLOWANCE"
+OVER_RECEIPT_PATHS = (
+    "/api/method/clinic_ui.api.po_receipts.submit",
+    "/api/method/clinic_ui.api.purchase_receipts.submit_lot_draft",
+)
 
 
 class FakeFlags(types.SimpleNamespace):
@@ -329,6 +336,137 @@ class ErrorEnvelopeSanitizerTests(unittest.TestCase):
                 traceback_module.sanitize_api_error_response(response=self.response)
                 self.assertEqual(self.response.status_code, status)
                 self.assertEqual(self.body(), {"code": "VALIDATION"})
+
+    def test_over_receipt_code_requires_417_on_both_exact_receipt_submit_paths(self):
+        for path in OVER_RECEIPT_PATHS:
+            with self.subTest(path=path):
+                self.local.request.path = path
+                self.local.flags.clinic_ui_receipt_error_code = OVER_RECEIPT_CODE
+                self.response = FakeResponse(
+                    self.json.dumps({
+                        "code": "FORGED",
+                        "exception": "private allowance detail",
+                        "_server_messages": ["private stock detail"],
+                    }),
+                    status=417,
+                )
+                traceback_module.sanitize_api_error_response(response=self.response)
+                self.assertEqual(self.response.status_code, 417)
+                self.assertEqual(self.body(), {"code": OVER_RECEIPT_CODE})
+                raw = self.response.get_data(as_text=True)
+                for leaked in ("private", "FORGED", "_server_messages"):
+                    self.assertNotIn(leaked, raw)
+                self.assertIsNone(self.local.flags.clinic_ui_receipt_error_code)
+
+    def test_over_receipt_code_rejects_wrong_path_status_and_forged_missing_or_cleared_flag(self):
+        po_path = OVER_RECEIPT_PATHS[0]
+        lot_path = OVER_RECEIPT_PATHS[1]
+        for path, status in (
+            (po_path, 422),
+            (lot_path, 400),
+            (po_path, 409),
+            (po_path, 500),
+        ):
+            with self.subTest(path=path, status=status):
+                self.local.request.path = path
+                self.local.flags.clinic_ui_receipt_error_code = OVER_RECEIPT_CODE
+                self.response = FakeResponse("{}", status=status)
+                traceback_module.sanitize_api_error_response(response=self.response)
+                self.assertEqual(self.response.status_code, status)
+                self.assertEqual(
+                    self.body(), {"code": traceback_module.generic_error_code(status)},
+                )
+                self.assertIsNone(self.local.flags.clinic_ui_receipt_error_code)
+        for path in (
+            "/api/method/clinic_ui.api.purchase_receipts.submit",
+            po_path + "_extra",
+            "/api/v1/method/clinic_ui.api.po_receipts.submit",
+            "/api/v2/method/clinic_ui.api.purchase_receipts.submit_lot_draft",
+            "/api/method/clinic_ui.api.encounters.save_linked",
+        ):
+            with self.subTest(wrong_path=path):
+                self.local.request.path = path
+                self.local.flags.clinic_ui_receipt_error_code = OVER_RECEIPT_CODE
+                self.response = FakeResponse(
+                    self.json.dumps({"code": OVER_RECEIPT_CODE, "detail": "private"}),
+                    status=417,
+                )
+                traceback_module.sanitize_api_error_response(response=self.response)
+                self.assertEqual(self.body(), {"code": "VALIDATION"})
+                self.assertNotIn("private", self.response.get_data(as_text=True))
+                self.assertIsNone(self.local.flags.clinic_ui_receipt_error_code)
+        for flag in (None, "FORGED", True, OVER_RECEIPT_CODE + "_EXTRA"):
+            with self.subTest(forged_flag=flag):
+                self.local.request.path = po_path
+                if flag is None:
+                    if hasattr(self.local.flags, "clinic_ui_receipt_error_code"):
+                        del self.local.flags.clinic_ui_receipt_error_code
+                else:
+                    self.local.flags.clinic_ui_receipt_error_code = flag
+                self.response = FakeResponse(
+                    self.json.dumps({
+                        "code": OVER_RECEIPT_CODE,
+                        "message": f"private {flag}",
+                    }),
+                    status=417,
+                )
+                traceback_module.sanitize_api_error_response(response=self.response)
+                self.assertEqual(self.body(), {"code": "VALIDATION"})
+                self.assertNotIn("private", self.response.get_data(as_text=True))
+                self.assertIsNone(
+                    getattr(self.local.flags, "clinic_ui_receipt_error_code", None),
+                )
+
+        self.local.request.path = lot_path
+        self.local.flags.clinic_ui_receipt_error_code = OVER_RECEIPT_CODE
+        first = FakeResponse("{}", status=417)
+        traceback_module.sanitize_api_error_response(response=first)
+        self.assertEqual(json.loads(first.get_data(as_text=True)), {"code": OVER_RECEIPT_CODE})
+        cleared = FakeResponse("{}", status=417)
+        traceback_module.sanitize_api_error_response(response=cleared)
+        self.assertEqual(json.loads(cleared.get_data(as_text=True)), {"code": "VALIDATION"})
+
+    def test_receipt_submit_marks_only_exact_native_over_allowance_error(self):
+        from clinic_ui.runtime import purchase_receipts
+
+        class OverAllowanceError(Exception):
+            pass
+
+        class ImpostorOverAllowanceError(Exception):
+            pass
+
+        class SubclassOverAllowanceError(OverAllowanceError):
+            pass
+
+        erpnext = types.ModuleType("erpnext")
+        controllers = types.ModuleType("erpnext.controllers")
+        status_updater = types.ModuleType("erpnext.controllers.status_updater")
+        status_updater.OverAllowanceError = OverAllowanceError
+        erpnext.controllers = controllers
+        controllers.status_updater = status_updater
+        with mock.patch.dict(sys.modules, {
+            "frappe": sys.modules["frappe"],
+            "erpnext": erpnext,
+            "erpnext.controllers": controllers,
+            "erpnext.controllers.status_updater": status_updater,
+        }):
+            for error, marked in (
+                (OverAllowanceError("exact"), True),
+                (ImpostorOverAllowanceError("same name elsewhere"), False),
+                (SubclassOverAllowanceError("subclass"), False),
+                (RuntimeError("other submit error"), False),
+            ):
+                with self.subTest(error=type(error).__name__, marked=marked):
+                    self.local.flags.clinic_ui_receipt_error_code = None
+                    doc = mock.Mock()
+                    doc.submit.side_effect = error
+                    with self.assertRaises(Exception) as raised:
+                        purchase_receipts.post_receipt(doc)
+                    self.assertIs(raised.exception, error)
+                    self.assertEqual(
+                        self.local.flags.clinic_ui_receipt_error_code,
+                        OVER_RECEIPT_CODE if marked else None,
+                    )
 
     def test_linked_write_api_sets_only_exact_procedure_reasons_and_still_raises(self):
         from clinic_ui.endpoints import linked_encounter

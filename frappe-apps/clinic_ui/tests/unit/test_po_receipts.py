@@ -1,6 +1,7 @@
 """Focused tests for the enrolled PHA automatic-batch PO receipt lane."""
 
 import importlib
+import json
 import sys
 import types
 import unittest
@@ -32,6 +33,16 @@ class Row(dict):
 class RowDoc(Row):
     def get_permlevel_access(self, ptype="read"):
         return [0]
+
+
+class EnvelopeResponse:
+    def __init__(self, status=417):
+        self.status_code = status
+        self.body = ""
+        self.mimetype = "application/json"
+
+    def set_data(self, value):
+        self.body = value
 
 
 BASE = {
@@ -1010,6 +1021,47 @@ class PoReceiptTest(unittest.TestCase):
             self.gateway, self.docs["PR-1"], self.po, self.poi,
         )
         self.frappe.db.commit.assert_not_called()
+
+    def test_native_over_allowance_returns_sanitized_code_and_preserves_auto_submit_rollback(self):
+        from clinic_ui.runtime import traceback as traceback_module
+
+        class OverAllowanceError(Exception):
+            http_status_code = 417
+
+        error = OverAllowanceError("private overage detail")
+        self.saved_doc()
+        self.matching = ["PR-1"]
+        self.docs["PR-1"]["submit"] = Mock(side_effect=error)
+        self.frappe.local.initialised = True
+        self.frappe.local.request = Row(
+            path="/api/method/clinic_ui.api.po_receipts.submit",
+        )
+        erpnext = types.ModuleType("erpnext")
+        controllers = types.ModuleType("erpnext.controllers")
+        status_updater = types.ModuleType("erpnext.controllers.status_updater")
+        status_updater.OverAllowanceError = OverAllowanceError
+        erpnext.controllers = controllers
+        controllers.status_updater = status_updater
+        with patch.dict(sys.modules, {
+            "frappe": self.frappe,
+            "erpnext": erpnext,
+            "erpnext.controllers": controllers,
+            "erpnext.controllers.status_updater": status_updater,
+        }), patch.object(
+            runtime_po, "post_and_verify",
+            side_effect=lambda gateway, doc, po, poi: native.post_receipt(doc),
+        ):
+            with self.assertRaises(OverAllowanceError) as raised:
+                po_receipts.submit_order_receipt(self.gateway, dict(SUBMIT_INPUT), "token")
+        self.assertIs(raised.exception, error)
+        self.frappe.db.commit.assert_not_called()
+        response = EnvelopeResponse()
+        with patch.dict(sys.modules, {"frappe": self.frappe}):
+            traceback_module.sanitize_api_error_response(response=response)
+        self.assertEqual(response.status_code, 417)
+        self.assertEqual(json.loads(response.body), {"code": "OVER_RECEIPT_ALLOWANCE"})
+        self.assertNotIn("private", response.body)
+        self.assertIsNone(self.frappe.local.flags.clinic_ui_receipt_error_code)
 
     def test_submit_post_readback_mismatch_or_native_error_escapes_for_rollback(self):
         self.saved_doc()

@@ -1,5 +1,8 @@
 """Native Purchase Receipt and Supplier lifecycle calls; the request owns the transaction."""
 
+from clinic_ui.runtime.traceback import OVER_RECEIPT_ALLOWANCE, RECEIPT_ERROR_FLAG
+
+
 def insert_draft(doc):
     doc.insert()
 
@@ -8,8 +11,27 @@ def save_draft(doc):
     doc.save()
 
 
+def _mark_over_allowance_error(error):
+    try:
+        from erpnext.controllers.status_updater import OverAllowanceError
+    except Exception:
+        return
+    if type(error) is not OverAllowanceError:
+        return
+    try:
+        import frappe
+
+        setattr(frappe.local.flags, RECEIPT_ERROR_FLAG, OVER_RECEIPT_ALLOWANCE)
+    except Exception:
+        return
+
+
 def post_receipt(doc):
-    doc.submit()
+    try:
+        doc.submit()
+    except Exception as error:
+        _mark_over_allowance_error(error)
+        raise
 
 
 _MEDICAL_RECORD_MODULE = (

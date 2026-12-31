@@ -169,6 +169,14 @@ _PROCEDURE_ERROR_PATHS = frozenset(
     for version in ("", "v1/", "v2/")
     for action in ("save_linked", "complete_linked")
 )
+RECEIPT_ERROR_FLAG = "clinic_ui_receipt_error_code"
+OVER_RECEIPT_ALLOWANCE = "OVER_RECEIPT_ALLOWANCE"
+_OVER_RECEIPT_ERROR_PATHS = frozenset(
+    {
+        "/api/method/clinic_ui.api.po_receipts.submit",
+        "/api/method/clinic_ui.api.purchase_receipts.submit_lot_draft",
+    }
+)
 
 STATUS_CODES = {
     400: "VALIDATION",
@@ -235,6 +243,11 @@ def sanitize_api_error_response(response=None, request=None):
             return
 
         code = None
+        receipt_error = getattr(flags, RECEIPT_ERROR_FLAG, None)
+        try:
+            setattr(flags, RECEIPT_ERROR_FLAG, None)
+        except Exception:
+            pass
         if status == 409:
             candidate = getattr(flags, "clinic_ui_write_error_code", None)
             if isinstance(candidate, str) and candidate in WRITE_ERROR_CODES:
@@ -251,6 +264,13 @@ def sanitize_api_error_response(response=None, request=None):
                 setattr(flags, PROCEDURE_ERROR_FLAG, None)
             except Exception:
                 pass
+        elif (
+            status == 417
+            and path in _OVER_RECEIPT_ERROR_PATHS
+            and isinstance(receipt_error, str)
+            and receipt_error == OVER_RECEIPT_ALLOWANCE
+        ):
+            code = receipt_error
         if code is None:
             code = generic_error_code(status)
 
