@@ -196,3 +196,14 @@ and mode, monitored business data and permission datasets were unchanged.
 Broad Batch master writes and the Doctor finish hook remained off.
 Activation alone is not acceptance of Item creation, multi-line receiving
 or invoice posting.
+
+### Pharmacy browser readback
+
+In two fresh Pharmacy sessions, Clinic UI returned HTTP 200 for both
+options requests. The enabled Set up product form matched the option
+counts (seven item groups, 239 units) and native stock, purchase and
+sales defaults. New receipt opened the delivery workspace. Record delivery
+became enabled after a read-only item search, selection and local form
+entry. Neither form was submitted. Nonessential background reads were
+blocked by the test operator, so this is not a full page integration
+test. The post-check matched the configuration and all monitored data.
