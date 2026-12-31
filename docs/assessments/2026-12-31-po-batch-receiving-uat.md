@@ -266,3 +266,30 @@ A fresh Pharmacy session opened the posted receipt and previewed the
 same PO child with 3 Nos available, without business writes. Repeating
 the 45-check readback reproduced the same evidence digest. The second
 receipt and final PO balance are separate acceptance steps.
+
+### Second receipt: 3 of 5 Nos, completing receipt of the order
+
+Before the second receipt, substituting only the former `idx` values
+in memory reproduced the earlier PO, first receipt and Item digests.
+The second review used the exact current snapshot, the PO revision
+after the first receipt, the same child and a distinct delivery note.
+Pharmacy previewed 3 available and reviewed 3. Separate verified backups
+preceded one Save and one Submit, each HTTP 200.
+
+| Check | First receipt | Second receipt | Combined |
+| --- | ---: | ---: | ---: |
+| Nos received | 2 | 3 | 5 |
+| Stock value increase (THB) | 10 | 15 | 25 |
+| Inventory debit (THB) | 10 | 15 | 25 |
+| Stock received but not billed credit (THB) | 10 | 15 | 25 |
+
+The two receipts had distinct automatic batches, bundles and stock
+ledger entries. Four GL entries balanced. The final Bin held 15 Nos,
+36 ordered and 51 projected, with value THB 175. The PO was `To Bill`,
+100% received, zero remaining and 0% billed. Fresh read-only UI recovery
+opened the second receipt and confirmed 5 received on the same PO child.
+The 45-check readback reproduced the same digest after reopening.
+
+The item and global over-receipt allowances were both zero and the site
+had no override role configured. This case did not attempt excess
+receipt or establish nonzero tolerance, concurrency, invoicing or payment.
