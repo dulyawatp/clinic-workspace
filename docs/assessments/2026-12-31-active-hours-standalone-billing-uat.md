@@ -289,3 +289,23 @@ THB 31, and existing receipt rows were unchanged. Only the two receipt
 datasets changed among the 28 baseline and 16 supplemental checks.
 Neither Item had stock history. This establishes draft creation, not
 stock posting, supplier billing or settlement. Do not repeat the Save.
+
+## Posting the same two-line receipt
+
+Before posting, one Item `idx` changed from 0 to 1. Substituting its
+prior value in memory reproduced the exact earlier Item digest. The
+trigger was not established. A fresh backup captured the updated state.
+Pharmacy reopened the draft and reviewed it for posting in Clinic UI.
+The read-only rehearsal stopped at confirmation. In a fresh session,
+both status reads agreed on the document, ordered children and versions.
+One Post receipt action returned HTTP 200 and the posted UI matched.
+
+Independent readback found the original receipt submitted as `To Bill`.
+Two child-linked Stock Ledger Entries and two Bins showed first inward
+movements of 2 Nos (THB 10) and 3 Nos (THB 21). Two GL entries debited
+inventory and credited Stock Received But Not Billed for THB 31.
+The initial comparison flagged Item changes. The two last purchase
+rates were now THB 5 and THB 7. Restoring only those values to zero
+in memory reproduced the exact pre-posting Item digest. No stored
+records were edited during reconciliation. Other monitored records matched, with
+no Purchase Invoice, payment or Payment Ledger change. Do not post again.
