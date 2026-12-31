@@ -85,3 +85,16 @@ second independent check verified:
 
 This covers one full automatic-batch receipt. It does not establish
 partial receipt, concurrent submissions or manual lot acceptance.
+
+## Manual-batch item order draft
+
+The first read-only run stopped before opening the browser because the
+existing synthetic item used a different identifier prefix. The test
+operator accepted that exact identifier for the manual case only. The
+second review found no existing match and did not create an order.
+
+After a separate verified backup, Pharmacy saved one new PO draft
+through Clinic UI (HTTP 200). Native readback matched its identifier,
+revision and single item, 5 Nos at THB 5. Only the PO and its child
+table changed. No receipt was linked. This did not test submission or
+manual lot allocation.
