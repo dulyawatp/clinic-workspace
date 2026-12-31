@@ -62,6 +62,7 @@ const previewed = {
   uom: "Nos",
   can_submit: false,
 };
+const manual = { ...previewed, batch_mode: "manual", rate: 10, currency: "THB" };
 
 const saved = {
   ...input,
@@ -102,6 +103,36 @@ describe("native purchase-order receipt transport", () => {
       headers: { "content-type": "application/json", "X-Frappe-CSRF-Token": "csrf" },
     });
     expect(JSON.parse(init.body)).toEqual(base);
+  });
+
+  it("previews a manual lot receipt for the exact selected child with mapped price and currency", async () => {
+    const selected = { ...base, purchase_order_item: "PO-ROW-2" };
+    const mapped = { ...manual, ...selected, warehouse: "MAPPED" };
+    mocks.request.mockResolvedValue(response(200, mapped));
+
+    await expect(previewPoReceipt(selected)).resolves.toEqual(mapped);
+    expect(mocks.request).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(mocks.request.mock.calls[0]?.[1].body ?? "null")).toEqual(selected);
+  });
+
+  it.each([
+    { batch_mode: "automatic" },
+    { rate: undefined },
+    { rate: "10" },
+    { rate: 0 },
+    { rate: Infinity },
+    { currency: undefined },
+    { currency: " THB" },
+    { purchase_order_item: "PO-ROW-2" },
+    { surprise: true },
+  ])("refuses malformed or mismatched manual previews (%j)", async (overrides) => {
+    mocks.request.mockResolvedValue(response(200, { ...manual, ...overrides }));
+    await expect(previewPoReceipt(base)).rejects.toMatchObject({ kind: "unavailable" });
+  });
+
+  it("does not accept manual fields in an automatic save response", async () => {
+    mocks.request.mockResolvedValue(response(200, { ...saved, batch_mode: "manual", rate: 10, currency: "THB" }));
+    await expect(savePoReceipt(input)).rejects.toMatchObject({ kind: "uncertain" });
   });
 
   it.each([

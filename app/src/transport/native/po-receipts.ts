@@ -27,6 +27,14 @@ export interface PoReceipt extends PoReceiptBase {
   can_submit: boolean;
 }
 
+export type ManualPoReceiptPreview = PoReceipt & {
+  batch_mode: "manual";
+  rate: number;
+  currency: string;
+};
+
+export type PoReceiptPreview = ManualPoReceiptPreview | (PoReceipt & { batch_mode?: never });
+
 export type PoReceiptDelivery = PoReceiptBase & { supplier_delivery_note: string };
 
 export type PoReceiptSubmitInput = PoReceiptInput & { name: string; modified: string };
@@ -196,6 +204,15 @@ function receiptShape(value: unknown): PoReceipt | null {
   };
 }
 
+function previewShape(value: unknown): PoReceiptPreview | null {
+  if (!record(value) || !Object.hasOwn(value, "batch_mode")) return receiptShape(value);
+  const { batch_mode, rate, currency, ...fields } = value;
+  if (batch_mode !== "manual" || typeof rate !== "number" || !Number.isFinite(rate) || rate <= 0 ||
+      typeof currency !== "string" || !/^[A-Z]{3}$/.test(currency)) return null;
+  const receipt = receiptShape(fields);
+  return receipt ? { ...receipt, batch_mode, rate, currency } : null;
+}
+
 function sameBase(receipt: PoReceipt, base: PoReceiptBase): boolean {
   return BASE_KEYS.every((key) => receipt[key] === base[key]);
 }
@@ -210,10 +227,10 @@ function sameDeliveryFields(receipt: PoReceipt, input: PoReceiptInput): boolean 
 export async function previewPoReceipt(
   base: PoReceiptBase,
   signal?: AbortSignal,
-): Promise<PoReceipt> {
+): Promise<PoReceiptPreview> {
   if (!validBase(base)) throw new PoReceiptError("rejected");
   const message = await call("read", "preview", base, signal);
-  const receipt = receiptShape(message);
+  const receipt = previewShape(message);
   if (
     !receipt ||
     !sameBase(receipt, base) ||

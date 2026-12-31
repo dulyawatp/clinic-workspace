@@ -7,7 +7,7 @@ import { captureClinicRequestContext } from "../../transport/native/frappe";
 import {
   readReceiptDetail, readReceipts, type ReceiptDetail, type ReceiptFilter, type ReceiptItem, type ReceiptPage, type ReceiptSummary,
 } from "../../transport/native/receipt-browse";
-import { type LotReceipt, readReceiptLotStatus, standaloneLotReceipt } from "../../transport/native/receipt-lots";
+import { type LotReceipt, readReceiptLotStatus } from "../../transport/native/receipt-lots";
 import { NativeReceiptDraft } from "./NativeReceiptDraft";
 import { NativeDeliveryWorkspace } from "./NativeDeliveryWorkspace";
 import { SupplierInvoiceDraft } from "./SupplierInvoiceDraft";
@@ -252,7 +252,7 @@ function ReceiptDetailView({ name, query, invoiceLocked, onInvoiceLock }: {
           const lotReview = await readReceiptLotStatus({ name }, controller.signal);
           if (current()) {
             const item = detail.items.length === 1 ? detail.items[0] : undefined;
-            const matches = lotReview && standaloneLotReceipt(lotReview) &&
+            const matches = lotReview && lotReview.name === name &&
               lotReview.docstatus === detail.summary.docstatus && item?.item_code === lotReview.item_code &&
               item.qty === lotReview.qty && item.uom === lotReview.stock_uom &&
               (detail.summary.posting_date === null || detail.summary.posting_date === lotReview.posting_date);

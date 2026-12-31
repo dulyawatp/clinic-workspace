@@ -464,7 +464,7 @@ it("keeps posted lot receipts read-only", async () => {
   }
 });
 
-it("does not mount standalone editing for a PO-linked lot snapshot", async () => {
+it("does not mount lot editing for an incomplete PO-linked snapshot", async () => {
   splitHandlers(() => splitReview);
   server.use(http.post(`${method}lot_status`, () =>
     reply({ ...splitReview, purchase_order: "PO-SYNTHETIC", purchase_order_item: "PO-LINE-SYNTHETIC" })));
@@ -472,6 +472,62 @@ it("does not mount standalone editing for a PO-linked lot snapshot", async () =>
   expect(await screen.findByRole("alert")).toHaveTextContent(/lot assignments aren’t available/i);
   expect(screen.queryByRole("button", { name: "Edit lots" })).not.toBeInTheDocument();
   expect(screen.queryByRole("button", { name: "Post receipt" })).not.toBeInTheDocument();
+});
+
+it("labels a linked draft editable when native review permits corrective edits but not posting", async () => {
+  const persisted = {
+    ...splitReview, purchase_order: "PO-SYNTHETIC", purchase_order_item: "PO-LINE-2", po_modified: "po-reduced",
+    can_save: true, can_submit: false,
+  };
+  splitHandlers(() => splitReview);
+  server.use(http.post(`${method}lot_status`, () => reply(persisted)));
+  open(`?receipt=${name}`);
+  const user = userEvent.setup();
+  expect(await screen.findByRole("heading", { name: "Draft · Editable" })).toBeVisible();
+  expect(screen.queryByRole("heading", { name: "Draft · Read-only" })).not.toBeInTheDocument();
+  await user.click(await screen.findByRole("button", { name: "Edit lots" }));
+  expect(screen.getByRole("button", { name: "Save draft" })).toBeDisabled();
+  expect(screen.queryByRole("button", { name: "Review posting" })).not.toBeInTheDocument();
+});
+
+it("edits the exact PO child, then requires fresh review when the revision is stale or access is revoked", async () => {
+  const persisted = { ...splitReview, purchase_order: "PO-SYNTHETIC", purchase_order_item: "PO-LINE-2", po_modified: "po-v1" };
+  const writes = vi.fn();
+  splitHandlers(() => splitReview);
+  let revoked = false;
+  server.use(
+    http.post(`${method}lot_status`, () => revoked
+      ? HttpResponse.json({ code: "PERMISSION_DENIED" }, { status: 403 }) : reply(persisted)),
+    http.post(`${method}save_lot_draft`, async ({ request }) => {
+      writes(await request.json());
+      return HttpResponse.json({ code: "STALE_VERSION" }, { status: 409 });
+    }),
+  );
+  open(`?receipt=${name}`);
+  const user = userEvent.setup();
+  await user.click(await screen.findByRole("button", { name: "Edit lots" }));
+  expect(screen.getByText(persisted.purchase_order_item)).toBeVisible();
+  const quantities = screen.getAllByRole("spinbutton");
+  const [first, second] = quantities;
+  if (!first || !second) throw new Error("Expected both lot quantities");
+  await user.clear(first);
+  await user.type(first, "5");
+  expect(screen.getByRole("button", { name: "Save draft" })).toBeDisabled();
+  await user.clear(second);
+  await user.type(second, "5");
+  await user.click(screen.getByRole("button", { name: "Save draft" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent(/changed/i);
+  expect(writes).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+    name, version: persisted.version, purchase_order: persisted.purchase_order,
+    purchase_order_item: persisted.purchase_order_item, po_modified: persisted.po_modified,
+    lots: [{ batch_no: "LOT-A", qty: 5 }, { batch_no: "LOT-B", qty: 5 }],
+  }));
+  revoked = true;
+  await user.click(screen.getByRole("button", { name: "Reload saved receipt" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent(/lot assignments aren’t available/i);
+  expect(screen.queryByText(persisted.purchase_order_item)).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Review posting" })).not.toBeInTheDocument();
+  expect(writes).toHaveBeenCalledTimes(1);
 });
 
 it.each([

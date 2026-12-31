@@ -17,11 +17,15 @@ import {
   type PoReceipt,
   type PoReceiptBase,
   type PoReceiptInput,
+  type PoReceiptPreview,
 } from "../../transport/native/po-receipts";
 import { readPurchasePermission } from "../../transport/native/purchase-permission";
+import { ReceiptRequestError } from "../../transport/native/receipt-draft";
+import { type LotReceipt, readReceiptLotStatus } from "../../transport/native/receipt-lots";
+import { NativeReceiptDraft } from "./NativeReceiptDraft";
 import { SupplierInvoiceDraft } from "./SupplierInvoiceDraft";
 
-type Stage = "search" | "prepare" | "lookup" | "save" | "submit";
+type Stage = "search" | "prepare" | "lookup" | "lotLookup" | "save" | "submit";
 type Problem = Stage | "permission" | "denied" | "notFound" | "unknown" | "stillUnknown";
 type UnknownWrite = Pick<PoReceipt, "qty" | "warehouse" | "uom"> &
   ({ kind: "save" } | { kind: "submit"; name: string });
@@ -42,11 +46,13 @@ export function NativePoReceiptReview() {
   const [source, setSource] = useState<PurchaseOrderReceiptSource | null>(null);
   const [lineId, setLineId] = useState("");
   const [review, setReview] = useState<Readonly<Record<string, unknown>> | null>(null);
-  const [preview, setPreview] = useState<PoReceipt | null>(null);
+  const [preview, setPreview] = useState<PoReceiptPreview | null>(null);
+  const [manualLocked, setManualLocked] = useState(false);
   const [deliveryNote, setDeliveryNote] = useState("");
   const [quantity, setQuantity] = useState("");
   const [draftReview, setDraftReview] = useState<PoReceiptInput | null>(null);
   const [receipt, setReceipt] = useState<PoReceipt | null>(null);
+  const [recoveredLot, setRecoveredLot] = useState<LotReceipt | null>(null);
   const [reviewPosting, setReviewPosting] = useState(false);
   const [uncertain, setUncertain] = useState<UnknownWrite | null>(null);
   const [stage, setStage] = useState<Stage | null>(null);
@@ -67,6 +73,7 @@ export function NativePoReceiptReview() {
     setQuantity("");
     setDraftReview(null);
     setReceipt(null);
+    setRecoveredLot(null);
     setReviewPosting(false);
   }
 
@@ -93,12 +100,13 @@ export function NativePoReceiptReview() {
   const canPost = receipt?.docstatus === 0 && receipt.can_submit && !!receipt.name &&
     !!receipt.modified && !!receipt.supplier_delivery_note;
   // Search remains cancellable by editing the query, before any line is selected.
-  const lockSource = invoiceLocked || !!uncertain || (!!stage && stage !== "search");
+  const manual = preview?.batch_mode === "manual" ? preview : null;
+  const lockSource = invoiceLocked || manualLocked || !!uncertain || (!!stage && stage !== "search");
 
   async function run(action: Stage) {
-    if (active.current || invoiceLock.current || !orderId || (uncertain && action !== "lookup")) return;
+    if (active.current || invoiceLock.current || manualLocked || !orderId || (uncertain && action !== "lookup")) return;
     if (action === "prepare" && (source?.purchaseOrder !== orderId || !line || receipt || draftReview)) return;
-    if (action === "lookup" && (!base || !validNote || receipt)) return;
+    if ((action === "lookup" || action === "lotLookup") && (!base || !validNote || receipt || recoveredLot)) return;
     if (action === "save" && (!draftReview || !preview || receipt)) return;
     if (action === "submit" && (!base || !canPost || !reviewPosting)) return;
     const controller = new AbortController();
@@ -122,6 +130,20 @@ export function NativePoReceiptReview() {
           if (found.purchaseOrder === orderId) setSource(found);
           else setProblem("search");
         }
+        return;
+      }
+      if (action === "lotLookup" && base) {
+        const { purchase_order, purchase_order_item, po_modified, company, supplier } = base;
+        const found = await readReceiptLotStatus({
+          purchase_order, purchase_order_item, po_modified, company, supplier, supplier_delivery_note: note,
+        }, signal);
+        if (!current()) return;
+        if (found) {
+          setRecoveredLot(found);
+          setPreview(null);
+          setDraftReview(null);
+          setReview(null);
+        } else setProblem("notFound");
         return;
       }
       if (action === "lookup" && base) {
@@ -183,7 +205,7 @@ export function NativePoReceiptReview() {
       else setProblem("prepare");
     } catch (error) {
       if (!current()) return;
-      const kind = error instanceof PoReceiptError ? error.kind : undefined;
+      const kind = error instanceof PoReceiptError || error instanceof ReceiptRequestError ? error.kind : undefined;
       if (attempted) {
         setReceipt(null);
         setDraftReview(null);
@@ -203,7 +225,7 @@ export function NativePoReceiptReview() {
     }
   }
 
-  const details = receipt ?? (draftReview && preview ? { ...preview, ...draftReview } : preview) ?? review;
+  const details = manual ? null : receipt ?? (draftReview && preview ? { ...preview, ...draftReview } : preview) ?? review;
   const facts = details && [
     ...(receipt ? [[t("poReceiptReview.receipt"), receipt.name]] : []),
     ...(receipt || draftReview ? [[t("poReceiptReview.deliveryNote"), receipt?.supplier_delivery_note ?? draftReview?.supplier_delivery_note]] : []),
@@ -268,7 +290,7 @@ export function NativePoReceiptReview() {
                 </select>
               </label>
             </div>
-            {base && !receipt && <div className="admin-write-fields">
+            {base && !receipt && !manual && !recoveredLot && <div className="admin-write-fields">
               <label className="admin-write-field">
                 {t("poReceiptReview.deliveryNote")}
                 <input value={deliveryNote} maxLength={140} disabled={!!stage || !!uncertain || !!draftReview}
@@ -279,14 +301,18 @@ export function NativePoReceiptReview() {
                 />
               </label>
             </div>}
-            {!receipt && <div className="ops-form__actions">
+            {!receipt && !recoveredLot && <div className="ops-form__actions">
               {!uncertain && !draftReview && <Button type="button" variant={preview ? "secondary" : "primary"}
-                disabled={!!stage || !line} onClick={() => void run("prepare")}>
+                disabled={!!stage || !line || manualLocked} onClick={() => void run("prepare")}>
                 {t("poReceiptReview.prepare")}
               </Button>}
-              {base && <Button type="button" variant="secondary" disabled={!!stage || !validNote}
+              {base && !manual && <Button type="button" variant="secondary" disabled={!!stage || !validNote}
                 onClick={() => void run("lookup")}>
                 {t("poReceiptReview.lookup")}
+              </Button>}
+              {base && !manual && !uncertain && <Button type="button" variant="secondary" disabled={!!stage || !validNote}
+                onClick={() => void run("lotLookup")}>
+                {t("poReceiptReview.manualLookup")}
               </Button>}
             </div>}
           </> : <p className="pc-note">{t("poReceiptReview.empty")}</p>}
@@ -313,7 +339,11 @@ export function NativePoReceiptReview() {
             ))}
           </dl>
         </>}
-        {preview && !draftReview && !uncertain && <>
+        {manual && <NativeReceiptDraft poPreview={manual} initialReference={deliveryNote} lockItem={setManualLocked} />}
+        {recoveredLot && <NativeReceiptDraft directReview={{
+          receipt: recoveredLot, readOnly: true, canPost: false, stockVerified: false, postingDate: recoveredLot.posting_date,
+        }} />}
+        {preview && !manual && !draftReview && !uncertain && <>
           <p className="pc-note">{t("poReceiptReview.automaticBatch")}</p>
           <div className="admin-write-fields">
             <label className="admin-write-field">
@@ -363,7 +393,8 @@ export function NativePoReceiptReview() {
             }}
           />
         )}
-        {!receipt && !uncertain && (!base || !!preview) && <p className="pc-note">{t("poReceiptReview.notSaved")}</p>}
+        {!manual && !receipt && !recoveredLot && !uncertain && (!base || !!preview) &&
+          <p className="pc-note">{t("poReceiptReview.notSaved")}</p>}
       </div>
     </Card>
   );

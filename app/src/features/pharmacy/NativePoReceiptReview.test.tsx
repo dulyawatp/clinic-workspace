@@ -1,4 +1,5 @@
-import { act, screen, within } from "@testing-library/react";
+import { webcrypto } from "node:crypto";
+import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { http, HttpResponse } from "msw";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
@@ -71,6 +72,15 @@ const saved = {
   qty: 0.5, can_submit: true,
 };
 const receiptInput = { ...base, supplier_delivery_note: "DN-1", qty: 0.5, warehouse: "WH-NATIVE" };
+const manual = { ...availability, batch_mode: "manual", rate: 12.5, currency: "THB" };
+const lotMethod = "/api/method/clinic_ui.api.purchase_receipts.";
+const linkedDraft = {
+  ...base, name: "PR-MANUAL", version: "lot-version", docstatus: 0, supplier_delivery_note: "DN-1",
+  warehouse: manual.warehouse, stock_uom: manual.uom, currency: manual.currency, rate: manual.rate,
+  qty: manual.qty, net_total: 15.625, grand_total: 15.625, posting_date: "2026-12-31",
+  can_save: true, can_submit: true,
+  lots: [{ batch_no: "LOT-A", qty: 0.75, expiry_date: null }, { batch_no: "LOT-B", qty: 0.5, expiry_date: null }],
+};
 
 beforeEach(() => {
   vi.stubEnv("VITE_CLINIC_NATIVE", "1");
@@ -87,6 +97,7 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.unstubAllEnvs();
+  vi.unstubAllGlobals();
   clearNativeCsrfToken();
   localStorage.removeItem(LOCALE_KEY);
 });
@@ -95,6 +106,191 @@ function SessionReady() {
   const { status } = useSession();
   return status === "authenticated" ? <output>Native session authenticated</output> : null;
 }
+
+async function enterManualLots(user: ReturnType<typeof userEvent.setup>) {
+  vi.stubGlobal("crypto", webcrypto);
+  read.mockResolvedValue({ ...source, company: base.company, modified: base.po_modified });
+  preview.mockResolvedValue(manual);
+  server.use(http.post(`${lotMethod}lot_options`, () => HttpResponse.json({ message: {
+    item_code: base.item_code, stock_uom: manual.uom,
+    lots: [{ name: "LOT-A", expiry_date: null }, { name: "LOT-B", expiry_date: null }], has_more: false,
+  } })));
+  open();
+  const panel = await findSource(user);
+  await user.selectOptions(panel.getByLabelText("Purchase order line"), base.purchase_order_item);
+  await user.type(panel.getByLabelText("Supplier delivery note"), "DN-1");
+  await user.click(panel.getByRole("button", { name: "Prepare review" }));
+  expect(await panel.findByText("THB 12.5")).toBeVisible();
+  expect(preview).toHaveBeenCalledExactlyOnceWith(base, expect.any(AbortSignal));
+  expect(panel.queryByText(/ERPNext assigns the batch/)).not.toBeInTheDocument();
+  await user.click(panel.getByRole("button", { name: "Add lot" }));
+  await user.click(await panel.findByRole("button", { name: /^LOT-A/ }));
+  const first = panel.getByRole("spinbutton", { name: /assigned quantity/i });
+  await user.clear(first);
+  await user.type(first, "0.75");
+  expect(panel.getByRole("button", { name: "Review draft" })).toBeDisabled();
+  await user.click(panel.getByRole("button", { name: "Add lot" }));
+  await user.click(await panel.findByRole("button", { name: /^LOT-B/ }));
+  await user.click(panel.getByRole("button", { name: "Review draft" }));
+  return panel;
+}
+
+it("saves the selected duplicate line and posts only after separate confirmation", async () => {
+  const writes = vi.fn();
+  const posts = vi.fn();
+  server.use(
+    http.post(`${lotMethod}save_lot_draft`, async ({ request }) => {
+      writes(await request.json());
+      return HttpResponse.json({ message: linkedDraft });
+    }),
+    http.post(`${lotMethod}submit_lot_draft`, async ({ request }) => {
+      posts(await request.json());
+      return HttpResponse.json({ message: {
+        ...linkedDraft, docstatus: 1, version: "posted", po_modified: "po-updated", can_save: false, can_submit: false,
+      } });
+    }),
+  );
+  const user = userEvent.setup();
+  const panel = await enterManualLots(user);
+  expect(writes).not.toHaveBeenCalled();
+  await user.click(panel.getByRole("button", { name: "Save draft" }));
+  await user.click(await panel.findByRole("button", { name: "Review posting" }));
+  expect(panel.getByText("Posting adds the quantities shown above to their assigned lots.")).toBeVisible();
+  expect(writes).toHaveBeenCalledExactlyOnceWith({
+    ...base, supplier_delivery_note: "DN-1", warehouse: manual.warehouse, stock_uom: manual.uom,
+    qty: manual.qty, rate: manual.rate, lots: [{ batch_no: "LOT-A", qty: 0.75 }, { batch_no: "LOT-B", qty: 0.5 }],
+  });
+  expect(posts).not.toHaveBeenCalled();
+  expect(save).not.toHaveBeenCalled();
+  expect(submit).not.toHaveBeenCalled();
+  await user.click(panel.getByRole("button", { name: "Confirm and post receipt" }));
+  expect(await panel.findByRole("heading", { name: "Posted · Read-only" })).toBeVisible();
+  expect(posts).toHaveBeenCalledExactlyOnceWith({ name: linkedDraft.name, version: linkedDraft.version });
+});
+
+it("checks a lost save by exact delivery and child without offering a second write", async () => {
+  const writes = vi.fn();
+  const checks = vi.fn();
+  server.use(
+    http.post(`${lotMethod}save_lot_draft`, () => { writes(); return HttpResponse.error(); }),
+    http.post(`${lotMethod}lot_status`, async ({ request }) => {
+      checks(await request.json());
+      return HttpResponse.json({ message: {
+        ...linkedDraft, purchase_order_item: checks.mock.calls.length === 1 ? "LINE-1" : base.purchase_order_item,
+        po_modified: "read-revision", can_save: false, can_submit: false,
+      } });
+    }),
+  );
+  const user = userEvent.setup();
+  const panel = await enterManualLots(user);
+  await user.click(panel.getByRole("button", { name: "Save draft" }));
+  expect(await panel.findByText(/Draft save couldn’t be confirmed/)).toBeVisible();
+  expect(panel.getByLabelText("Purchase order line")).toBeDisabled();
+  const check = panel.getByRole("button", { name: "Find receipt by delivery reference" });
+  await user.click(check);
+  expect(await panel.findByRole("alert")).toHaveTextContent(/Draft save couldn’t be confirmed/);
+  expect(panel.queryByText(linkedDraft.name)).not.toBeInTheDocument();
+  await user.click(check);
+  expect(await panel.findByRole("heading", { name: "Draft · Read-only" })).toBeVisible();
+  expect(checks.mock.calls).toEqual(Array.from({ length: 2 }, () => [{
+    company: base.company, supplier: base.supplier, supplier_delivery_note: "DN-1",
+    purchase_order: base.purchase_order, purchase_order_item: base.purchase_order_item, po_modified: base.po_modified,
+  }]));
+  for (const action of ["Save draft", "Edit lots", "Review posting", "Confirm and post receipt"])
+    expect(panel.queryByRole("button", { name: action })).not.toBeInTheDocument();
+  expect(writes).toHaveBeenCalledTimes(1);
+});
+
+it("reopens an already posted manual receipt from a Completed order without preview or writes", async () => {
+  const checks = vi.fn();
+  const writes = vi.fn();
+  read.mockResolvedValue({ ...source, company: base.company, modified: "po-completed" });
+  server.use(
+    http.post(`${lotMethod}lot_status`, async ({ request }) => {
+      checks(await request.json());
+      return HttpResponse.json({ message: {
+        ...linkedDraft, docstatus: 1, version: "posted", po_modified: "po-completed", can_save: false, can_submit: false,
+      } });
+    }),
+    http.post(`${lotMethod}save_lot_draft`, () => { writes(); return HttpResponse.error(); }),
+    http.post(`${lotMethod}submit_lot_draft`, () => { writes(); return HttpResponse.error(); }),
+  );
+  const user = userEvent.setup();
+  open();
+  const panel = await findSource(user);
+  await user.selectOptions(panel.getByLabelText("Purchase order line"), base.purchase_order_item);
+  await user.type(panel.getByLabelText("Supplier delivery note"), "DN-1");
+  await user.click(panel.getByRole("button", { name: "Find saved lot receipt" }));
+  expect(await panel.findByRole("heading", { name: "Posted · Read-only" })).toBeVisible();
+  expect(panel.getByText(linkedDraft.name)).toBeVisible();
+  expect(checks).toHaveBeenCalledExactlyOnceWith({
+    company: base.company, supplier: base.supplier, supplier_delivery_note: "DN-1",
+    purchase_order: base.purchase_order, purchase_order_item: base.purchase_order_item, po_modified: "po-completed",
+  });
+  for (const action of ["Save draft", "Edit lots", "Review posting", "Confirm and post receipt"])
+    expect(panel.queryByRole("button", { name: action })).not.toBeInTheDocument();
+  for (const call of [permission, preview, map, status, save, submit, writes]) expect(call).not.toHaveBeenCalled();
+});
+
+it("does not replay a lost linked submit and confirms only exact posted readback with an advanced PO revision", async () => {
+  const writes = vi.fn();
+  const posts = vi.fn();
+  const checks = vi.fn();
+  server.use(
+    http.post(`${lotMethod}save_lot_draft`, () => { writes(); return HttpResponse.json({ message: linkedDraft }); }),
+    http.post(`${lotMethod}submit_lot_draft`, async ({ request }) => {
+      posts(await request.json());
+      return HttpResponse.error();
+    }),
+    http.post(`${lotMethod}lot_status`, async ({ request }) => {
+      checks(await request.json());
+      return HttpResponse.json({ message: {
+        ...linkedDraft, docstatus: 1, version: "posted", po_modified: "po-advanced", can_save: false, can_submit: false,
+        purchase_order_item: checks.mock.calls.length === 1 ? "LINE-1" : linkedDraft.purchase_order_item,
+      } });
+    }),
+  );
+  const user = userEvent.setup();
+  const panel = await enterManualLots(user);
+  await user.click(panel.getByRole("button", { name: "Save draft" }));
+  await user.click(await panel.findByRole("button", { name: "Review posting" }));
+  await user.click(panel.getByRole("button", { name: "Confirm and post receipt" }));
+  const check = await panel.findByRole("button", { name: "Check receipt status" });
+  expect(panel.getByLabelText("Purchase order line")).toBeDisabled();
+  expect(panel.queryByRole("button", { name: "Review posting" })).not.toBeInTheDocument();
+  await user.click(check);
+  await waitFor(() => {
+    expect(checks).toHaveBeenCalledTimes(1);
+    expect(check).toBeEnabled();
+  });
+  expect(panel.getByRole("alert")).toBeVisible();
+  expect(panel.queryByRole("heading", { name: "Posted · Read-only" })).not.toBeInTheDocument();
+  await user.click(check);
+  expect(await panel.findByRole("heading", { name: "Posted · Read-only" })).toBeVisible();
+  expect(writes).toHaveBeenCalledTimes(1);
+  expect(posts).toHaveBeenCalledExactlyOnceWith({ name: linkedDraft.name, version: linkedDraft.version });
+  expect(checks.mock.calls).toEqual([[{ name: linkedDraft.name }], [{ name: linkedDraft.name }]]);
+  expect(panel.queryByRole("button", { name: "Confirm and post receipt" })).not.toBeInTheDocument();
+});
+
+it.each([
+  [409, "STALE_VERSION", /The purchase order changed/],
+  [403, "PERMISSION_DENIED", /Access to this receipt action was denied/],
+] as const)("requires a fresh review after a %s linked save response", async (status, code, notice) => {
+  const writes = vi.fn();
+  server.use(http.post(`${lotMethod}save_lot_draft`, () => {
+    writes();
+    return HttpResponse.json({ code }, { status });
+  }));
+  const user = userEvent.setup();
+  const panel = await enterManualLots(user);
+  await user.click(panel.getByRole("button", { name: "Save draft" }));
+  expect(await panel.findByRole("alert")).toHaveTextContent(notice);
+  expect(panel.getByRole("button", { name: "Find purchase order" })).toBeEnabled();
+  for (const action of ["Save draft", "Edit draft", "Review posting"])
+    expect(panel.queryByRole("button", { name: action })).not.toBeInTheDocument();
+  expect(writes).toHaveBeenCalledTimes(1);
+});
 
 function open({
   query = "", role = "PHA", enrolled = true,

@@ -4,12 +4,13 @@ import { useSession } from "../../app/SessionProvider";
 import { Button, Card } from "../../design/components";
 import { captureClinicRequestContext } from "../../transport/native/frappe";
 import { type InventoryRows } from "../../transport/native/inventory-read";
+import type { ManualPoReceiptPreview } from "../../transport/native/po-receipts";
 import {
   createReceiptDraft, createReceiptSupplier, type Delivery, type DraftInput, postReceipt, type ReceiptOptions,
   readReceiptOptions, readReceiptStatus, ReceiptRequestError, sameDelivery, searchReceiptSuppliers, type SupplierConfirmation,
 } from "../../transport/native/receipt-draft";
 import {
-  isLotReceipt, type LotDraftInput, type LotReceipt, postReceiptLotDraft, readReceiptLotOptions, readReceiptLotStatus,
+  isLotReceipt, type LotDraftInput, type LotPoSource, type LotReceipt, postReceiptLotDraft, readReceiptLotOptions, readReceiptLotStatus,
   type ReceiptRecord, sameReceiptRecord, saveReceiptLotDraft, standaloneLotReceipt,
 } from "../../transport/native/receipt-lots";
 import { canSaveReceiptLots, type LotWorkingCopy, NativeReceiptLots, type ReceiptLotChoice } from "./NativeReceiptLots";
@@ -34,11 +35,13 @@ function draftKey(delivery: Delivery) {
   const keys = receiptDraftGuardKeys(delivery);
   return existingReceiptDraftGuard(keys) ?? keys[0];
 }
-async function draftFingerprint(intent: DraftInput & { currency: string; lots?: LotDraftInput["lots"] }, editName?: string) {
+async function draftFingerprint(intent: DraftInput & { currency: string; lots?: LotDraftInput["lots"];
+  purchase_order?: string | null; purchase_order_item?: string | null }, editName?: string) {
   // Canonical wire values in fixed order. Store only the hash, never the form values.
   const values = [
     intent.company, intent.supplier, intent.supplier_delivery_note, intent.item_code, intent.stock_uom,
     intent.warehouse, intent.currency, intent.qty, intent.rate,
+    ...(intent.purchase_order ? [intent.purchase_order, intent.purchase_order_item] : []),
     ...(intent.lots ? [editName ?? null,
       intent.lots.map(({ batch_no, qty }) => [batch_no, qty] as const)
         .sort(([first], [second]) => first < second ? -1 : first > second ? 1 : 0)] : []),
@@ -112,13 +115,28 @@ function hasPendingPost(receipt: ReceiptRecord) {
 
 type DirectReview = {
   receipt: ReceiptRecord; canPost: boolean; stockVerified: boolean; explanation?: string; postingDate: ReactNode;
-  itemIdentity?: ReactNode; onReload?: () => void; postedInvoiceDraft?: ReactNode;
+  itemIdentity?: ReactNode; onReload?: () => void; postedInvoiceDraft?: ReactNode; readOnly?: true;
 };
 type Props = {
   item?: InventoryRows["items"]; lockItem: (locked: boolean) => void; showReview: (reviewing: boolean) => void;
   itemEntry?: ReactNode;
-  directReview?: never;
-} | { directReview: DirectReview; item?: never; lockItem?: never; showReview?: never; itemEntry?: never };
+  directReview?: never; poPreview?: never; initialReference?: never;
+} | {
+  directReview: DirectReview; item?: never; lockItem?: never; showReview?: never; itemEntry?: never;
+  poPreview?: never; initialReference?: never;
+} | {
+  poPreview: ManualPoReceiptPreview; initialReference: string; lockItem: (locked: boolean) => void;
+  directReview?: never; item?: never; showReview?: never; itemEntry?: never;
+};
+
+function lotPoSource(receipt: LotReceipt | ManualPoReceiptPreview): LotPoSource | undefined {
+  const { purchase_order, purchase_order_item, po_modified } = receipt;
+  return purchase_order && purchase_order_item && po_modified ? { purchase_order, purchase_order_item, po_modified } : undefined;
+}
+
+function sameLotSource(first: LotReceipt, second: LotReceipt) {
+  return first.purchase_order === second.purchase_order && first.purchase_order_item === second.purchase_order_item;
+}
 
 function lotCopy(receipt: LotReceipt): LotWorkingCopy {
   return { received: receipt.qty, rows: receipt.lots.map((row, index) => ({
@@ -155,7 +173,7 @@ function reviewGuardRequired(review: DirectReview | undefined) {
   return review?.receipt.docstatus === 0 && (review.canPost || (isLotReceipt(review.receipt) && review.receipt.can_save));
 }
 
-export function NativeReceiptDraft({ item, lockItem, showReview, itemEntry, directReview }: Props) {
+export function NativeReceiptDraft({ item, lockItem, showReview, itemEntry, directReview, poPreview, initialReference }: Props) {
   const { t } = useTranslation();
   const { session } = useSession();
   const actor = receiptActor(session);
@@ -165,9 +183,9 @@ export function NativeReceiptDraft({ item, lockItem, showReview, itemEntry, dire
   const receiptFormId = useId();
   const [company, setCompany] = useState("");
   const [supplier, setSupplier] = useState("");
-  const [reference, setReference] = useState("");
+  const [reference, setReference] = useState(initialReference ?? "");
   const [warehouse, setWarehouse] = useState("");
-  const [qty, setQty] = useState("");
+  const [qty, setQty] = useState(poPreview ? String(poPreview.qty) : "");
   const [rate, setRate] = useState("");
   const [options, setOptions] = useState<ReceiptOptions>();
   const enableNewLots = options?.can_assign_receipt_lots === true;
@@ -180,6 +198,8 @@ export function NativeReceiptDraft({ item, lockItem, showReview, itemEntry, dire
     directReview && (directReview.receipt.docstatus === 0 || isLotReceipt(directReview.receipt)) &&
       hasPendingPost(directReview.receipt) ? "unknown" : undefined);
   const [posting, setPosting] = useState(false);
+  const [reviewingPost, setReviewingPost] = useState(false);
+  const [reviewingLots, setReviewingLots] = useState(false);
   const [postRecovery, setPostRecovery] = useState<{ draft: LotReceipt; marker: string; current: () => boolean }>();
   const [stockVerified, setStockVerified] = useState(directReview?.stockVerified ?? false);
   const [receipt, setReceipt] = useState<ReceiptRecord | undefined>(directReview?.receipt);
@@ -194,6 +214,7 @@ export function NativeReceiptDraft({ item, lockItem, showReview, itemEntry, dire
   const inFlight = useRef(false);
   const life = useRef<AbortController>();
   const heading = useRef<HTMLHeadingElement>(null);
+  const lotDraftHeading = useRef<HTMLHeadingElement>(null);
   const feedbackRef = useRef<HTMLParagraphElement>(null);
   const [supplierMode, setSupplierMode] = useState<"find" | "add" | "check">();
   const [supplierPage, setSupplierPage] = useState<{ results: SupplierResults; offset: number }>();
@@ -220,7 +241,7 @@ export function NativeReceiptDraft({ item, lockItem, showReview, itemEntry, dire
     return () => { controller.abort(); supplierWork.current?.abort(); };
   }, []);
   useEffect(() => {
-    if (directReview) return;
+    if (directReview || poPreview) return;
     const controller = new AbortController();
     const contextCurrent = captureClinicRequestContext();
     void readReceiptOptions(company, controller.signal).then((next) => {
@@ -239,7 +260,7 @@ export function NativeReceiptDraft({ item, lockItem, showReview, itemEntry, dire
       }
     });
     return () => controller.abort();
-  }, [company, revision, directReview]);
+  }, [company, revision, directReview, poPreview]);
   useEffect(() => {
     if (!directReview || !reviewGuardRequired(directReview)) return;
     const controller = new AbortController();
@@ -249,8 +270,11 @@ export function NativeReceiptDraft({ item, lockItem, showReview, itemEntry, dire
     return () => controller.abort();
   }, [directReview]);
   useEffect(() => { if (receipt) heading.current?.focus(); }, [receipt?.name, receipt?.docstatus]); // focus only on step changes
+  useEffect(() => { lotDraftHeading.current?.focus(); }, [reviewingLots]);
   useEffect(() => { if (feedback) feedbackRef.current?.focus(); }, [feedback]);
-  useEffect(() => { setQty(""); setRate(""); setWarehouse(""); setLots([]); setLotDiscovery(undefined); }, [item?.item_code]);
+  useEffect(() => {
+    if (!poPreview) { setQty(""); setRate(""); setWarehouse(""); setLots([]); setLotDiscovery(undefined); }
+  }, [item?.item_code, poPreview]);
   useEffect(() => {
     if (!enableNewLots || !lotWriteAllowed || item?.has_batch_no !== 1 || !options?.can_create || !optionsCurrent.current?.()) {
       setLotOptions(undefined);
@@ -264,7 +288,10 @@ export function NativeReceiptDraft({ item, lockItem, showReview, itemEntry, dire
     }).catch(() => { if (!controller.signal.aborted) setLotOptions("unavailable"); });
     return () => controller.abort();
   }, [enableNewLots, lotWriteAllowed, item, options]);
-  useEffect(() => { lockItem?.(busy || draftUnknown || Boolean(receipt)); }, [busy, draftUnknown, receipt, lockItem]);
+  const lockEntry = busy || (poPreview
+    ? (!receipt && draftUnknown) || postBlocked === "unknown" || directDraftGuard === "blocked"
+    : draftUnknown || Boolean(receipt));
+  useEffect(() => { lockItem?.(lockEntry); }, [lockEntry, lockItem]);
   useEffect(() => { showReview?.(Boolean(receipt)); }, [receipt, showReview]);
   useEffect(() => {
     if (supplierBusy) return;
@@ -275,19 +302,29 @@ export function NativeReceiptDraft({ item, lockItem, showReview, itemEntry, dire
     supplierFocus.current = undefined;
   }, [supplierMode, supplierBusy]);
 
-  const currency = options?.companies.find(({ name }) => name === company)?.currency;
+  const currency = poPreview?.currency ?? options?.companies.find(({ name }) => name === company)?.currency;
   const warehouses = options?.warehouses.filter((entry) => entry.company === company) ?? [];
   const eligibleItem = item && item.has_batch_no === 0 &&
     options?.items.some(({ name, stock_uom }) => name === item.item_code && stock_uom === item.stock_uom);
   const eligibleLot = enableNewLots && lotWriteAllowed && item?.has_batch_no === 1 && typeof lotOptions === "object" &&
     lotOptions.item === item.item_code && lotOptions.unit === item.stock_uom && lotOptions.current();
   const newLotCopy = { received: Number(qty), rows: lots };
-  const delivery = { company, supplier, supplier_delivery_note: reference.trim() };
+  const delivery = {
+    company: poPreview?.company ?? company, supplier: poPreview?.supplier ?? supplier,
+    supplier_delivery_note: reference.trim(),
+  };
+  const poSource = poPreview && lotPoSource(poPreview);
   const supplierNames = options?.suppliers.map(({ name }) => name) ?? [];
   if (retainedSupplier?.current() && retainedSupplier.name === supplier && !supplierNames.includes(supplier))
     supplierNames.unshift(supplier);
-  const canFind = Boolean(currency && supplierNames.includes(supplier) && delivery.supplier_delivery_note);
-  const canCreate = canFind && options?.can_create === true && optionsCurrent.current?.() &&
+  const canFind = Boolean(currency && delivery.supplier_delivery_note &&
+    (poPreview ? Array.from(delivery.supplier_delivery_note).every((char) =>
+      char.charCodeAt(0) >= 32 && char.charCodeAt(0) !== 127) : supplierNames.includes(supplier)));
+  const validPoQuantity = !!poPreview && Number.isFinite(newLotCopy.received) &&
+    newLotCopy.received > 0 && newLotCopy.received <= poPreview.qty;
+  const canCreate = poPreview ? !!(poSource && canFind && lotWriteAllowed && !lotStale && !lotPicking &&
+    validPoQuantity && canSaveReceiptLots(newLotCopy, 1)) :
+    canFind && options?.can_create === true && optionsCurrent.current?.() &&
     (eligibleItem || (eligibleLot && !lotPicking && !lotDiscovery && canSaveReceiptLots(newLotCopy, 1))) &&
     warehouses.some(({ name }) => name === warehouse) &&
     Number.isFinite(Number(qty)) && Number(qty) > 0 && Number.isFinite(Number(rate)) && Number(rate) > 0;
@@ -456,24 +493,33 @@ export function NativeReceiptDraft({ item, lockItem, showReview, itemEntry, dire
   function draftWriteFailure(error: unknown, release: () => boolean, unknown: () => void, edit = false) {
     if (!(error instanceof ReceiptRequestError) || error.kind === "unavailable" || !release()) {
       unknown();
-    } else if (edit && error.kind === "conflict") {
+    } else if ((edit || poPreview) && error.kind === "conflict") {
       setLotStale(true);
       setFeedback(error.conflictCode === "STALE_VERSION" ? "lotStale" : "conflict");
+    } else if ((poPreview || (receipt && isLotReceipt(receipt) && lotPoSource(receipt))) && error.kind === "denied") {
+      setLotStale(true);
+      setFeedback("denied");
     } else setFeedback(error.kind);
   }
 
   function save() {
-    if (!canCreate || !item || !currency || draftUnknown || receipt || !optionsCurrent.current?.()) return;
+    const itemCode = poPreview?.item_code ?? item?.item_code;
+    const stockUnit = poPreview?.uom ?? item?.stock_uom;
+    if (!canCreate || !currency || !itemCode || !stockUnit || draftUnknown || receipt ||
+        (poPreview ? !reviewingLots || !poSource : !optionsCurrent.current?.())) return;
     void run(async (signal) => {
       const contextCurrent = captureClinicRequestContext();
-      const current = () => !signal.aborted && contextCurrent() && optionsCurrent.current?.() === true;
+      const current = () => !signal.aborted && contextCurrent() && (!!poPreview || optionsCurrent.current?.() === true);
       const unknown = () => { setDraftUnknown(true); setFeedback("draftUnknown"); };
-      const input = { ...delivery, item_code: item.item_code, stock_uom: item.stock_uom,
-        warehouse, qty: Number(qty), rate: Number(rate), ...(eligibleLot && { lots: split(newLotCopy) }) };
+      const common = { ...delivery, item_code: itemCode, stock_uom: stockUnit,
+        warehouse: poPreview?.warehouse ?? warehouse, qty: newLotCopy.received, rate: poPreview?.rate ?? Number(rate) };
+      const lotFields = { ...common, lots: split(newLotCopy) };
+      const lotInput: LotDraftInput | undefined = poSource ? { ...lotFields, ...poSource } : eligibleLot ? lotFields : undefined;
+      const input = lotInput ?? common;
       await guardedDraftWrite(delivery, () => draftFingerprint({ ...input, currency }), current, unknown,
         async (fingerprint, release) => {
           try {
-            const result = input.lots ? await saveReceiptLotDraft({ ...input, lots: input.lots }, currency) : await createReceiptDraft(input, currency);
+            const result = lotInput ? await saveReceiptLotDraft(lotInput, currency) : await createReceiptDraft(common, currency);
             if (!current()) return;
             const persisted = await draftFingerprint(result);
             if (!current()) return;
@@ -497,6 +543,21 @@ export function NativeReceiptDraft({ item, lockItem, showReview, itemEntry, dire
         const marker = localStorage.getItem(key);
         const fingerprint = await recoverableFingerprint(marker, actor);
         if (!current()) return;
+        if (poPreview && poSource) {
+          const result = await readReceiptLotStatus({ ...delivery, ...poSource }, signal);
+          if (!current()) return;
+          if (draftUnknown || marker !== null) {
+            setDraftUnknown(true);
+            const verified = await clearRecoveredDraft(key, marker, result, actor, current);
+            if (!current()) return;
+            if (!verified) { setFeedback("draftUnknown"); return; }
+          }
+          if (!result) { setFeedback("notFound"); return; }
+          setDraftUnknown(false);
+          setStockVerified(false);
+          setReceipt(result);
+          return;
+        }
         const lotMarker = fingerprint?.startsWith("lot-intent-v1:") || fingerprint?.startsWith("lot-edit-v1:");
         const result = lotMarker || (marker === null && eligibleLot)
           ? await readReceiptLotStatus(delivery, signal) : await readReceiptStatus(delivery, signal);
@@ -523,7 +584,7 @@ export function NativeReceiptDraft({ item, lockItem, showReview, itemEntry, dire
         setStockVerified(false); // Exact-reference status does not verify an empty ledger for a draft.
         setDraftUnknown(false);
         setReceipt(result);
-      } catch { if (current()) setFeedback("unavailable"); }
+      } catch { if (current()) setFeedback(poPreview && draftUnknown ? "draftUnknown" : "unavailable"); }
     });
   }
 
@@ -555,6 +616,7 @@ export function NativeReceiptDraft({ item, lockItem, showReview, itemEntry, dire
     if (!receipt || receipt.docstatus !== 0 || !receipt.can_submit || postBlocked || lotEdit || lotStale ||
         (isLotReceipt(receipt) ? !lotWriteAllowed : directReview?.canPost === false) || directDraftGuard !== "clear") return;
     void run(async (signal) => {
+      setReviewingPost(false);
       const key = receiptPostGuardKey(receipt.name);
       const unknown = () => { setPostBlocked("unknown"); setFeedback("postUnknown"); };
       const currentContext = captureClinicRequestContext();
@@ -613,7 +675,8 @@ export function NativeReceiptDraft({ item, lockItem, showReview, itemEntry, dire
         const result = isLotReceipt(receipt) ? await readReceiptLotStatus({ name: receipt.name }, signal)
           : await readReceiptStatus({ name: receipt.name }, signal);
         if (signal.aborted || !currentContext()) return;
-        if (result && isLotReceipt(result) && actor && result.docstatus === 0 && standaloneLotReceipt(result) &&
+        if (!directReview?.readOnly && result && isLotReceipt(result) && isLotReceipt(receipt) && actor && result.docstatus === 0 &&
+            sameLotSource(receipt, result) &&
             (result.can_save || result.can_submit) && marker &&
             /^lot-post-409-v1:[a-f0-9]{64}:[a-f0-9]{64}$/.test(marker) &&
             marker.startsWith(`${postConflictPrefix}${await postLotScope(result.name, actor)}:`)) {
@@ -667,7 +730,7 @@ export function NativeReceiptDraft({ item, lockItem, showReview, itemEntry, dire
           const current = await readReceiptLotStatus({ name: receipt.name }, signal);
           if (!stillCurrent()) return;
           const keys = receiptDraftGuardKeys(receipt);
-          if (!current || !standaloneLotReceipt(current) || !sameDelivery(current, receipt) ||
+          if (!current || !sameLotSource(current, receipt) || !sameDelivery(current, receipt) ||
               current.item_code !== receipt.item_code || current.stock_uom !== receipt.stock_uom ||
               !(marker === null ? existingReceiptDraftGuard(keys) === undefined
                 : await clearRecoveredDraft(key, marker, current, actor, stillCurrent))) {
@@ -697,8 +760,10 @@ export function NativeReceiptDraft({ item, lockItem, showReview, itemEntry, dire
       const contextCurrent = captureClinicRequestContext();
       const current = () => !signal.aborted && contextCurrent();
       const { company, supplier, supplier_delivery_note, item_code, stock_uom, warehouse, rate, currency } = receipt;
-      const input: LotDraftInput = { company, supplier, supplier_delivery_note, item_code, stock_uom,
+      const common = { company, supplier, supplier_delivery_note, item_code, stock_uom,
         warehouse, rate, qty: lotEdit.received, lots: split(lotEdit) };
+      const source = lotPoSource(receipt);
+      const input: LotDraftInput = source ? { ...common, ...source } : common;
       const unknown = () => { setDirectDraftGuard("blocked"); setFeedback("draftUnknown"); };
       if (hasPendingPost(receipt)) { setPostBlocked("unknown"); return; }
       await guardedDraftWrite(receipt, () => draftFingerprint({ ...input, currency }, receipt.name), current, unknown,
@@ -745,22 +810,26 @@ export function NativeReceiptDraft({ item, lockItem, showReview, itemEntry, dire
   }
 
   const notice = feedback && <p ref={feedbackRef} tabIndex={-1} role="alert" className="pc-error">
-    {feedback === "lotStale" ? t("receiptLots.stale") :
+    {feedback === "lotStale" ? t(poPreview && !receipt ? "poReceiptReview.manualStale" : "receiptLots.stale") :
       directReview && feedback === "draftUnknown" ? t("receiptList.draftUnconfirmed") : label(feedback)}
   </p>;
   if (receipt) {
     const displayed = postRecovery?.draft ?? receipt;
     const posted = displayed.docstatus === 1;
     const lotReceipt = isLotReceipt(displayed) ? displayed : undefined;
+    const linked = lotReceipt && lotPoSource(lotReceipt);
     const canEditLots = lotWriteAllowed && lotReceipt?.can_save && !posted && !postBlocked && !lotStale && directDraftGuard === "clear";
     const changedLots = lotReceipt && lotEdit && (lotEdit.received !== lotReceipt.qty ||
       lotEdit.rows.length !== lotReceipt.lots.length || lotEdit.rows.some((row) =>
         !lotReceipt.lots.some((saved) => saved.batch_no === row.lot && saved.qty === Number(row.qty))));
     const unchanged = !posted && stockVerified && !posting && !postBlocked;
+    const correctiveEdit = linked && lotReceipt.can_save && !lotReceipt.can_submit;
+    const readOnlyDraft = linked && !lotReceipt.can_save && !lotReceipt.can_submit;
     const disposition = t(posted ? "receiptList.postedReview" : postRecovery ? "receiptList.draftReadOnly" :
       posting ? "receiptList.posting" : postBlocked === "unknown" ? "receiptList.postUnconfirmed" :
-        unchanged ? "receiptList.draftReview" : directReview?.canPost === false ? "receiptList.draftReadOnly" :
-          "receiptList.draftUnverified");
+         readOnlyDraft ? "receiptList.draftReadOnly" : correctiveEdit ? "receiptList.draftEditable" :
+         unchanged ? "receiptList.draftReview" : !linked && directReview?.canPost === false ? "receiptList.draftReadOnly" :
+         "receiptList.draftUnverified");
     const facts = [
       ["receiptDraft.item", (!postRecovery && directReview?.receipt.item_code === displayed.item_code
         ? directReview.itemIdentity : undefined) ?? displayed.item_code],
@@ -772,12 +841,17 @@ export function NativeReceiptDraft({ item, lockItem, showReview, itemEntry, dire
       ["receiptDraft.receiptId", displayed.name], ["receiptDraft.supplier", displayed.supplier],
       ["receiptDraft.reference", displayed.supplier_delivery_note], ["receiptDraft.company", displayed.company],
       ["receiptDraft.net", `${displayed.currency} ${displayed.net_total}`],
+      ...(linked ? [
+        ["purchaseActions.order", linked.purchase_order],
+        ["poReceiptReview.lineField", linked.purchase_order_item],
+      ] as Array<[string, ReactNode]> : []),
       ...(lotReceipt
         ? [["receiptList.postingDate", receiptDate(lotReceipt.posting_date)] as [string, ReactNode]]
         : directReview ? [["receiptList.postingDate", directReview.postingDate ?? t("receiptList.hidden")] as [string, ReactNode]] : []),
     ];
-    return <section className="pc-card receipt-review" aria-label={label(posted ? "posted" : "review")}>
-      <div className="pc-card__body pc-stack">
+    const inline = poPreview || directReview?.readOnly;
+    return <section className={inline ? "receipt-review" : "pc-card receipt-review"} aria-label={label(posted ? "posted" : "review")}>
+      <div className={inline ? "pc-stack" : "pc-card__body pc-stack"}>
         <h2 ref={heading} tabIndex={-1} aria-live="polite">{disposition}</h2>
         {unchanged && !directReview && <p className="pc-note">{label("noStock")}</p>}
         <dl className="receipt-draft-facts receipt-review-facts">
@@ -801,7 +875,9 @@ export function NativeReceiptDraft({ item, lockItem, showReview, itemEntry, dire
         </div>}
         {notice}
         {directReview?.explanation ? <p className="pc-note">{directReview.explanation}</p> :
-          !posted && !receipt.can_submit && <p className="pc-note">{label("cannotPost")}</p>}
+          !posted && !receipt.can_submit && <p className="pc-note">
+            {correctiveEdit ? t("receiptList.editLotsCannotPost") : label("cannotPost")}
+          </p>}
         {!posted && directDraftGuard === "checking" && <p role="status" className="pc-note">{t("receiptList.checkingDraft")}</p>}
         {!posted && directDraftGuard === "blocked" && feedback !== "draftUnknown" && <p role="status" className="pc-note">
           {t("receiptList.draftUnconfirmed")}
@@ -812,7 +888,8 @@ export function NativeReceiptDraft({ item, lockItem, showReview, itemEntry, dire
           <p role="status" className="pc-note">{t("receiptLots.postedUnconfirmed")}</p>}
         {posted && postBlocked === "unknown" && <div className="pc-row">
           <Button disabled={busy} onClick={check}>{label("check")}</Button></div>}
-        {posted ? !directReview && postBlocked !== "unknown" && <div className="pc-row" key="done"><Button onClick={() => {
+        {reviewingPost && linked && <p role="status" className="pc-note">{t("poReceiptReview.manualPostWarning")}</p>}
+        {posted ? !poPreview && !directReview && postBlocked !== "unknown" && <div className="pc-row" key="done"><Button onClick={() => {
           setReceipt(undefined); setPostBlocked(undefined); setDirectDraftGuard("clear"); setReference(""); setQty(""); setRate("");
           setLots([]); setLotEdit(undefined); setLotStale(false);
         }}>{label("another")}</Button></div> : <div className="pc-row" key="review-actions">
@@ -821,14 +898,65 @@ export function NativeReceiptDraft({ item, lockItem, showReview, itemEntry, dire
           {postBlocked === "unknown" && (postRecovery
             ? <Button key="post-review" disabled={busy} onClick={reviewAfterPostConflict}>{t("receiptLots.reviewCurrentDraft")}</Button>
             : <Button key="post-check" disabled={busy} onClick={check}>{label("check")}</Button>)}
-          {lotReceipt && canEditLots && !lotEdit && <Button disabled={busy} onClick={() => {
+          {lotReceipt && canEditLots && !lotEdit && !reviewingPost && <Button disabled={busy} onClick={() => {
             setLotEdit(lotCopy(lotReceipt)); setFeedback(undefined);
           }}>{t("receiptLots.edit")}</Button>}
           {!postBlocked && !lotEdit && !lotStale && directDraftGuard === "clear" &&
             (lotReceipt ? lotWriteAllowed : directReview?.canPost !== false) && receipt.can_submit &&
-            <Button key="post" variant="primary" disabled={busy} onClick={post}>{label("post")}</Button>}
+            (linked ? reviewingPost ? <>
+              <Button variant="secondary" disabled={busy} onClick={() => setReviewingPost(false)}>
+                {t("poReceiptReview.backToDraft")}
+              </Button>
+              <Button key="post" variant="primary" disabled={busy} onClick={post}>{t("poReceiptReview.confirmPost")}</Button>
+            </> : <Button key="review-post" variant="primary" disabled={busy}
+              onClick={() => setReviewingPost(true)}>{t("poReceiptReview.reviewPosting")}</Button> :
+              <Button key="post" variant="primary" disabled={busy} onClick={post}>{label("post")}</Button>)}
         </div>}
         {posted && !postBlocked && directReview?.postedInvoiceDraft}
+      </div>
+    </section>;
+  }
+
+  if (poPreview) {
+    const readOnly = reviewingLots || draftUnknown || lotStale;
+    return <section className="pc-stack" aria-label={t("poReceiptReview.manualLots")}>
+      <h3 ref={lotDraftHeading} tabIndex={-1}>{t(reviewingLots ? "poReceiptReview.draftReview" : "poReceiptReview.manualLots")}</h3>
+      <dl className="receipt-draft-facts receipt-review-facts">
+        <div><dt>{t("receiptDraft.item")}</dt><dd><bdi>{poPreview.item_code}</bdi></dd></div>
+        <div><dt>{t("receiptDraft.warehouse")}</dt><dd><bdi>{poPreview.warehouse}</bdi></dd></div>
+        <div><dt>{t("poReceiptReview.availableQuantity")}</dt><dd><bdi>{poPreview.qty} {poPreview.uom}</bdi></dd></div>
+        <div><dt>{t("receiptList.unitCost")}</dt><dd><bdi>{poPreview.currency} {poPreview.rate}</bdi></dd></div>
+      </dl>
+      <div className="admin-write-fields">
+        <label className="admin-write-field">{t("poReceiptReview.deliveryNote")}
+          <input value={reference} maxLength={140} readOnly={readOnly} disabled={busy}
+            onChange={(event) => { setReference(event.target.value); setFeedback(undefined); }} />
+        </label>
+        <label className="admin-write-field">{t("poReceiptReview.receivedQuantity")}
+          <input type="number" step="any" min={0} max={poPreview.qty} value={qty} readOnly={readOnly} disabled={busy}
+            aria-invalid={!validPoQuantity} aria-describedby={`${receiptFormId}-po-qty`}
+            onChange={(event) => setQty(event.target.value)} />
+        </label>
+        <p id={`${receiptFormId}-po-qty`} className={validPoQuantity ? "pc-note" : "pc-error"}>
+          {t("poReceiptReview.quantityRange", { max: poPreview.qty })}
+        </p>
+      </div>
+      <NativeReceiptLots value={newLotCopy} onChange={(next) => {
+        setLots(next.rows);
+        if (next.received !== newLotCopy.received) setQty(String(next.received));
+      }} stockUnit={poPreview.uom} receiveUnit={poPreview.uom} factor={1} search={searchLots(poPreview.item_code, poPreview.uom)}
+        master={actor ? lotMaster(poPreview.item_code, poPreview.uom, actor) : undefined} onPicking={setLotPicking}
+        readOnly={readOnly} disabled={busy || !lotWriteAllowed || !validPoQuantity} />
+      {notice}
+      {busy ? <p role="status" className="pc-note">{t("purchaseActions.working")}</p> :
+        !draftUnknown && <p className="pc-note">{t("poReceiptReview.notSaved")}</p>}
+      <div className="pc-row">
+        {!draftUnknown && !lotStale && (reviewingLots ? <>
+          <Button variant="secondary" disabled={busy} onClick={() => setReviewingLots(false)}>{t("poReceiptReview.editDraft")}</Button>
+          <Button variant="primary" disabled={busy || !canCreate} onClick={save}>{t("poReceiptReview.saveDraft")}</Button>
+        </> : <Button variant="primary" disabled={busy || !canCreate}
+          onClick={() => { setFeedback(undefined); setReviewingLots(true); }}>{t("poReceiptReview.reviewDraft")}</Button>)}
+        <Button variant={draftUnknown ? "primary" : "secondary"} disabled={busy || !canFind} onClick={find}>{label("find")}</Button>
       </div>
     </section>;
   }
