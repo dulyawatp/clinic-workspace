@@ -207,3 +207,16 @@ became enabled after a read-only item search, selection and local form
 entry. Neither form was submitted. Nonessential background reads were
 blocked by the test operator, so this is not a full page integration
 test. The post-check matched the configuration and all monitored data.
+
+### Two stock items for the standalone delivery
+
+Pharmacy created two synthetic consumables through Clinic UI, with a
+separate verified backup, form check and single Save for each. The first
+was independently reconciled before the second. The operator explicitly
+cleared the native sales default and left stock and purchasing enabled.
+
+Each readback matched one Pharmacy-owned Item and one UOM Conversion
+Detail (`Nos`, factor 1). Effective valuation was FIFO. Neither item had
+opening stock, a sales price, serial tracking, Batch tracking or expiry.
+No Item Price, Batch, Bin or ledger entries were added. This step did not
+receive any goods.
