@@ -359,3 +359,18 @@ entries debited supplier payables and credited cash; one Payment Ledger
 Entry reduced the liability by THB 10. The invoice became `Partly Paid`.
 The outstanding amount and net payable were both THB 21. Stock and
 unrelated monitored rows matched. No external transfer was initiated.
+
+## Final supplier payment on the two-line invoice
+
+After a separate backup and read-only review, Pharmacy used the same
+Cash account and a distinct reference to record the remaining THB 21
+once through Clinic UI (HTTP 200). The final payment added two balanced
+GL entries and one Payment Ledger Entry reducing the liability by THB 21.
+The two submitted Payment Entries allocated THB 10 and THB 21 to the
+same invoice. ERPNext showed `Paid`, zero outstanding and zero net
+payable. Stock and unrelated monitored rows were unchanged.
+
+The result screen no longer offered another payment, and a separate
+read returned `can_pay=false`. No duplicate request was sent. This
+checks the paid state, not concurrent or replayed requests. Both payments
+were simulated on private UAT; no external transfer was initiated.
