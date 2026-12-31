@@ -221,6 +221,42 @@ mapper assigns `rate` and calculates `amount`. Here the rate, amount,
 net and base values were all THB 500, with no discount. The same field
 pattern was present on the prior paid consultation. No price was edited.
 
+### Cash collection with a lost response
+
+The first browser stopped before confirmation because its payment method
+selector did not match. No receive request reached the web service and
+the native records matched the unpaid baseline. Before collection, five
+rows changed only in `idx`. Substituting their backed-up indices in memory
+reproduced the original digests across 89 tables. No site data was edited.
+The operator used a fresh verified backup and separate browser profile.
+
+The cashier confirmed Cash once. The relay received a genuine HTTP 200
+with the matching invoice, payment and zero balance, then withheld that
+response from the browser. The page showed the uncertain-result alert,
+disabled confirmation and payment method selection, and retained the
+pending marker. Web logs showed one receive POST. The original browser
+profile was preserved, not reopened or cleared.
+
+Native readback found one submitted THB 500 Payment Entry allocated to
+the new invoice. Its balance was zero and its status Paid. Cash was
+debited THB 500 and receivables credited THB 500. The payment ledger
+offset the invoice with THB −500. The five prior outstanding invoices
+retained their balances. This does not prove server-side idempotency or
+that a second submission would be safe.
+
+The first reconciliation stopped because the history observer also
+mirrors the global Payment Entry Reference digest. Both copies matched
+their respective before/after tables. Exactly one allocation was added;
+all other references and the earlier receipt were unchanged. The
+read-only reconciliation passed without another payment request.
+
+A different active staff account selected Cashier and searched by invoice
+and posting date in a fresh session. Exactly one receipt matched the
+payment, invoice, customer name, date, Cash method and THB 500 amount.
+Selecting it did not print or attach a file. The post-search native
+snapshot matched the settled state. History confirms the payment; the
+zero balance was verified in ERPNext, not inferred from the search.
+
 ## Medication without charge
 
 Both installed Medication Linked Item rows were billable. In the installed
