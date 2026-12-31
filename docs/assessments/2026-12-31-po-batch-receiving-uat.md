@@ -190,3 +190,38 @@ verification reconstructed the original hashes and checked both edits
 without repeating either save. The 45 monitored datasets showed no
 unrelated changes or stock or accounting movement. The restored draft
 was eligible for Submit; this is not posting or concurrency acceptance.
+
+## Manual linked receipt: native posting
+
+Before posting, only the manual PO's `idx` changed from 2 to 3.
+Substituting 2 in memory reproduced the prior PO digest. After a fresh
+verified online backup, Pharmacy reviewed the final draft and confirmed
+posting once. HTTP 200 passed the response check, but the browser failed
+its subsequent posted-screen check. No second submission was attempted.
+
+Independent native readback confirmed one linked submitted receipt.
+Both receipt and PO were `To Bill`: 5 Nos received (100%), 0% billed.
+Actual stock rose from 0 to 5 Nos, ordered fell from 5 to 0, projected
+remained 5 and stock value rose from THB 0 to 25. One stock ledger entry
+recorded +5 Nos and THB +25. Both batches used batchwise valuation;
+the warehouse FIFO queue was empty. Two GL entries debited inventory
+and credited stock received but not billed by THB 25 each.
+
+The initial observer mistook a new receipt reference on an existing
+Batch for a new Batch. The two existing batches now held 2 and 3 Nos.
+The first retained its earlier reference; the second had previously
+had none. In-memory substitution of the prior quantities, modification
+times and second reference reproduced the full prior Batch digest.
+Read-only reconciliation passed all 45 monitored checks, with no
+additional Batch, linked invoice, payment or unrelated monitored change.
+This verifies the native posting, not the immediate confirmation screen.
+
+### Fresh-session posted receipt recovery
+
+Pharmacy searched for and opened the same posted receipt in a fresh
+Clinic UI session. The read-only check matched the original intent,
+receipt, PO child, both lots (2 + 3 Nos) and THB 25. Neither Save nor
+Submit was available. The browser made zero business writes. Repeating
+the independent 45-check readback produced the same evidence digest.
+This establishes recovery by reopening, not what the first session
+displayed immediately after confirmation. No submission was repeated.
