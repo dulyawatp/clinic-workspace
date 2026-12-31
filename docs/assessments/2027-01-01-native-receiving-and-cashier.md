@@ -181,6 +181,28 @@ Reception actor. The other appointments, calendar links and all other
 monitored datasets, including invoices, payments and ledgers, matched.
 This verifies the saved check-in, not the original confirmation screen.
 
+A fresh Reception session opened that appointment once. The visible
+identity, date, time and Checked In status matched the independently
+verified revision. The recovery run sent no business write and recorded a
+separate readback result, leaving the missing original receipt untouched.
+
+### Consultation and handoff
+
+The assigned doctor saved an empty consultation draft, submitted that
+same encounter, then published it to the shared billing queue. Each
+action used a separate backup and a single confirmed request. All 12
+backup file checksums matched. Marley marked the appointment Closed on
+draft save, before the encounter was submitted. The encounter became
+Completed on submission. Its native print defaults were symptoms off and
+diagnosis on; neither flag indicated that clinical content was present.
+The encounter's seen list changed from null to the assigned doctor only.
+
+Publication created one shared handoff for one consultation, with no
+medication, lab or procedure orders. The active non-stock consultation
+item had a THB 500 selling price. This was not an invoice or a payment:
+the 45 monitored checks and settled-receipt evidence matched immediately
+before and after publication, and there was no invoice line for this visit.
+
 ## Medication without charge
 
 Both installed Medication Linked Item rows were billable. In the installed
