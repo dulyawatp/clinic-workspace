@@ -225,3 +225,24 @@ Submit was available. The browser made zero business writes. Repeating
 the independent 45-check readback produced the same evidence digest.
 This establishes recovery by reopening, not what the first session
 displayed immediately after confirmation. No submission was repeated.
+
+## Partial receiving: separate order established
+
+A later readback of the manual receipt still passed the 45 checks.
+The receipt's prior digest was reproducible by substituting its former
+`idx`. The GL digest was reproducible with the old entry names,
+modification times and rename flags. The stock ledger entry had a new
+name. Its original modification time was unavailable: economic and
+voucher checks passed and unrelated rows matched, but the change was
+not proven to be metadata only. Both snapshots were retained. The new
+PO checks used the exact later snapshot.
+
+Pharmacy created and submitted a separate automatic-batch PO for
+5 Nos at THB 5 each, using a verified backup before each action. Each
+action returned HTTP 200 once. The new order was identified by comparing
+matching order names before and after Save, then checking the browser
+result, child and revision. Draft creation added only the order and
+one child. Submit changed only those records and the target Bin:
+ordered 36 → 41, projected 46 → 51, actual 10 Nos and value THB 150
+unchanged. The order was `To Receive and Bill`, zero received, with
+no linked receipt. This establishes the order, not partial receipt.
