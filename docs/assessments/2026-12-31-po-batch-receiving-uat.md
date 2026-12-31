@@ -343,3 +343,32 @@ the post-rejection baseline before shutdown, before reopening and after
 reopening. All ten services ran, with the previous four containers stopped.
 Three routes returned HTTP 200 and seven asset hashes matched through each
 of the private, host and backend paths. No allowance changed at cutover.
+
+### Native over-receipt acceptance on `523cbc94`
+
+Pharmacy used Clinic UI for six fresh orders of five units at THB 5 each.
+Each receipt was submitted once and reopened in a fresh session.
+
+| Item allowance | Attempt | Automatic Batch | Manual Lot |
+| --- | ---: | --- | --- |
+| 0% | 6 | Rejected, draft retained | 2 + 4 rejected, draft retained |
+| 20% | 7 | Rejected, draft retained | 2 + 5 rejected, draft retained |
+| 20% | 6 | Posted | 2 + 4 posted |
+
+All four rejections returned HTTP 417 with only `OVER_RECEIPT_ALLOWANCE`
+as the code. The receipt panel showed the approved English and Thai alerts.
+All 45 monitored checks matched across each rejected submit, including stock
+and accounting. The earlier generic 417 is not counted.
+
+Each accepted PO line recorded 6 received against 5 ordered. ERPNext showed
+100% received and 0% billed. Each stock ledger entry added six units worth
+THB 30. Together the receipts debited inventory and credited stock received
+but not billed by THB 60 each. No invoice or payment was created.
+
+Only the synthetic item's allowance changed, one item at a time, through
+native Item saves by the authorized admin. Both were verified back at 0%;
+global settings and roles were not changed. There were 24 transaction and
+four configuration backups. Before the seven-unit manual submit, the queue
+check stopped backup preparation. The prior hashes matched after accounting
+for `idx` changes alone in memory. A fresh baseline and verified backup
+preceded the single submit. This does not establish concurrency safety.
