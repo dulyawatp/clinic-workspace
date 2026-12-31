@@ -125,3 +125,39 @@ for THB 5 each. One Payment Ledger entry matched the invoice and liability.
 Stock Ledger, Bin, bundles and Payment Entries were unchanged. Only the
 target invoice, receipt, their children and the two ledger datasets
 changed among the monitored fields. No payment was initiated in this step.
+
+## Pharmacy — partial and final supplier payments
+
+The synthetic Pharmacy user used the previously exercised native Cash
+mapping in THB. No bank transfer was made. Both confirmations were through
+Clinic UI in separate sessions. Each had a separate verified backup,
+read-only bill and method check, unused reference and exclusive intent.
+
+The first pre-payment check stopped **before** any payment intent. Only
+the target Purchase Invoice's `idx` had changed, from 0 to 1. Substituting
+0 in memory reproduced the original invoice dataset digest. The other
+27 fields, invoice revision, THB 5 outstanding and net payable matched;
+no payment allocation existed. Frappe's `model/utils/link_count.py:36–46`
+samples document links and `:72–86` increments parent `idx`. The scheduled
+job's last execution was 07:16:17 Bangkok time, between the backup at
+07:12:44 and detection at 07:17:14. This is consistent with link counting,
+not proof of the cause. The original backup was retained. No database
+repair or general `idx` exception was applied. A new exact snapshot and
+backup were verified before the first confirmation.
+
+| Confirmation | Outstanding and net payable | Native status | New GL / Payment Ledger rows |
+| --- | --- | --- | --- |
+| THB 2 | 5 → 3 | Partly Paid | 2 / 1 |
+| THB 3 | 3 → 0 | Paid | 2 / 1 |
+
+The second session used the verified first payment and updated invoice
+revision. Each confirmation returned HTTP 200 and matched one submitted
+Payment Entry, one full allocation to this invoice, zero unallocated
+amount, a payable debit, an equal Cash credit and a negative Payment
+Ledger entry. Both revisions advanced. The final independent read matched
+two distinct payments and references totaling THB 5. No stock, bundle,
+receipt or unrelated posting changes were observed. All ten services were
+running. No payment or confirmation should be replayed.
+
+This establishes single-line standalone receipt settlement, not
+multi-line billing, recovery after lost payment responses or concurrency.
