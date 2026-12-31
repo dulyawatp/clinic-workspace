@@ -125,3 +125,28 @@ Ordered and projected quantities each rose from 0 to 5 Nos. Actual
 quantity and stock value stayed at zero. Only the PO, its child and the
 target Bin changed. Neither Batch changed. Manual allocation and receipt
 posting still require acceptance on the new release.
+
+## Linked manual lots: deployment, not receipt acceptance
+
+The existing private UAT now serves selective tree `c1d35075` in place
+of `66971def`. Before downtime, in-memory substitution reproduced the
+prior PO digest (`idx` only) and the prior ledger digests for two GL
+entries and one stock entry (`name`, `modified`, `to_rename` only).
+The automatic receipt still accounted for 5 Nos and THB 25. No database
+rows were adjusted to reconcile the snapshots.
+
+Source recovery capture preceded shutdown. The offline backup verified
+15 files, 895 tables, six sequences and 70 site archive members. The
+old scheduler exited 143 and web exited 137; neither reported an OOM
+kill. Backend and worker exited 0. The relay was down for 146 seconds.
+All 30 recorded actions had paired receipts. Ten services were running,
+the four replaced roles had exited, and the queues were empty.
+
+Three routes returned HTTP 200 and seven asset hashes matched through
+the backend, private web and HTTPS host. The 28 baseline and 16
+supplemental checks matched. The 45 cutover and 25 recovery tests ran
+offline; no live restore was performed.
+
+The first read-only Pharmacy browser check stopped at `manual-preview`.
+Independent readback found 0% received and no linked receipt rows.
+This run establishes neither successful allocation nor posting.
