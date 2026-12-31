@@ -64,6 +64,17 @@ Clinic and site template: 11,624 passed, 41 skipped; Photos: 2,352 passed,
 14 skipped. Independent review found no blocker to synthetic UAT. This was
 not a deployment.
 
+## Cashier history deployment
+
+The same private UAT subsequently switched from `523cbc94` to `abb1eb97`.
+The offline backup verified 15 files, 895 tables, six sequences and 70
+site members. The relay was interrupted for about 147 seconds. The 45
+monitored checks matched before shutdown, before reopening and after
+reopening. All ten services ran, with all four prior containers stopped.
+The private, host and backend checks each returned HTTP 200 for three
+routes and matched seven asset hashes. These are service and integrity
+checks, not proof of a successful cashier transaction or a restore drill.
+
 ## Medication without charge
 
 Both installed Medication Linked Item rows were billable. In the installed
