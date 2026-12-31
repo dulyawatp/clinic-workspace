@@ -93,6 +93,46 @@ each had two balanced GL entries; the payment ledger amounts were +500
 and −500, with no stock entries for either document. No payment, receipt
 print or upload was requested by these search runs.
 
+## Cross-shift receipt and private evidence
+
+In two subsequent sessions the dual-role operator selected Cashier and
+found that same transfer. The first opened the receipt once and verified
+all six rendered rows in the popup. This was a browser receipt, not a
+physical print or a PDF download. The second attached a PNG clearly marked
+as a synthetic test, not a bank document. The original collector remained
+the payment owner. Each action had its own verified four-file backup.
+
+Immediate readback matched all 45 monitored checks after opening the
+receipt. After attachment, only File changed (24 → 25). The new private
+File belonged to the second operator, was linked to the exact Payment Entry
+and matched the synthetic bytes. Excluding it reproduced the original File
+digest. The original invoice, payment, GL, payment ledger and stock checks
+were unchanged. The print audit was pending on both immediate readbacks.
+A later read-only check found exactly one persisted `Print` Access Log for
+that Payment Entry and `Clinic Payment Receipt`, attributed to the second
+operator. Excluding it reproduced the original Access Log digest. No
+manual flush, repeat print or repeat upload was used. Both staff accounts
+were active; this is not a former-employee test.
+
+## Remaining account lifecycle boundary
+
+The staff directory displays enabled state but has no public activation
+action. `_activation_options` and `staff_activation.py` are not a write
+path. The tested admin's User write permission alone does not qualify it.
+
+In the installed Frappe version, `Document._save` checks freshness at
+`document.py:825`, runs validation at 831 and writes the User at 845.
+`User.validate` calls `check_enable_disable` (`user.py:244,382–393`).
+With a login manager, disabling another user invokes logout. When it
+deletes an active session, `sessions.py:97–100` commits before the User
+write. That can release the earlier lock and leave the account enabled
+but logged out if saving subsequently fails. Disabling also clears three
+notification preferences; re-enabling does not restore them.
+
+No account was disabled or re-enabled. Do not claim session revocation
+or a safe staff update until the post-logout, pre-write freshness check
+and independent post-commit reconciliation have been qualified.
+
 ## Medication without charge
 
 Both installed Medication Linked Item rows were billable. In the installed
