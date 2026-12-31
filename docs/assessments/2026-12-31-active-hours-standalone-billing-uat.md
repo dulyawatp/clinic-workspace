@@ -266,4 +266,26 @@ without the workflow's bundle timing context had rejected the two
 bundled receipts; that probe is not the posted recovery path. Neither
 check wrote business data. These are backend checks, not a browser Save.
 The failed delivery reference remained absent and was not replayed.
-Creating and posting a new two-line receipt is still unverified.
+Creation and posting were not part of that read-only check.
+
+## Two-line draft after the pricing fix
+
+On `66971def`, Pharmacy used a new synthetic delivery reference after
+confirming that the failed reference was still absent. A fresh online
+database and site backup was verified before the new action. The
+read-only form check passed, followed by one Record delivery action in
+a fresh Clinic UI session. The Save and automatic status read both
+returned HTTP 200. The reopened draft had the same two ordered native
+child IDs as the Save response and the independent ERPNext readback.
+
+| Stock unit | Quantity | Unit cost (THB) | Amount (THB) |
+| --- | ---: | ---: | ---: |
+| Nos | 2 | 5 | 10 |
+| Nos | 3 | 7 | 21 |
+
+Exactly one standalone Purchase Receipt (`docstatus=0`) and two child
+rows were added. The native buying default validated, the total was
+THB 31, and existing receipt rows were unchanged. Only the two receipt
+datasets changed among the 28 baseline and 16 supplemental checks.
+Neither Item had stock history. This establishes draft creation, not
+stock posting, supplier billing or settlement. Do not repeat the Save.
