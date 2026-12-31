@@ -150,3 +150,20 @@ offline; no live restore was performed.
 The first read-only Pharmacy browser check stopped at `manual-preview`.
 Independent readback found 0% received and no linked receipt rows.
 This run establishes neither successful allocation nor posting.
+
+## Manual linked draft: 2 + 3 Nos
+
+The diagnostic run received HTTP 200 for preview. The browser check
+expected the generic review heading, which the manual path replaces
+with a lot-specific heading. Only the test driver changed. Pharmacy
+then selected the submitted PO line, reviewed 5 Nos at THB 5 and
+allocated 2 and 3 Nos to the two existing batches. The read-only
+review left the PO at 0% received with no linked receipt rows.
+
+After a separate verified online backup, Pharmacy repeated the review
+and clicked Save Draft once. HTTP 200 and the saved screen matched.
+Independent readback found one draft Purchase Receipt with one item
+linked to the exact PO child, one draft bundle and two batch entries.
+The PO remained 0% received. No other monitored rows changed, including
+Bin, Stock Ledger Entry and GL Entry. This does not establish draft
+editing, fresh-session reopen or submission.
