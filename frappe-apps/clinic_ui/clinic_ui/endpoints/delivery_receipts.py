@@ -151,6 +151,8 @@ def _delivery_visible(gateway, doc):
         ("set_warehouse", "conversion_rate", "total_qty", "total", "base_total", "base_net_total",
          "base_grand_total", *header_excluded),
     )
+    if doc.get("buying_price_list"):
+        receipts._require_lot_fields(gateway, doc.meta, access, ("price_list_currency", "plc_conversion_rate"))
     receipts._require_lot_fields(gateway, line_meta, access, ("item_tax_rate", *line_excluded), receipts.RECEIPT)
     return header_excluded, line_excluded
 
@@ -175,7 +177,7 @@ def _delivery_review(gateway, doc, signing_key, *, source, creating=False, edit_
             or not _identifier(name) or not doc.get("modified") or posting_date != canonical_date
             or not all(_identifier(value) for value in key.values())
             or not receipts._currency(currency) or doc.get("conversion_rate") != 1
-            or any(doc.get(field) for field in header_excluded)):
+            or any(doc.get(field) for field in header_excluded if field != "buying_price_list")):
         _invalid(frappe)
 
     warehouse = rows[0].get("warehouse")
@@ -187,7 +189,10 @@ def _delivery_review(gateway, doc, signing_key, *, source, creating=False, edit_
     if currency != receipts._company_currency(frappe, key["company"]):
         _invalid(frappe)
 
+    price_list_facts = receipts._buying_price_list_facts(frappe, doc, invalid=_invalid)
     metadata = _lot_edit_metadata(gateway, doc, header_excluded, line_excluded) if editing else None
+    if editing and price_list_facts is not None:
+        metadata.append(price_list_facts)
     expected_bundle_time = (datetime.fromisoformat(f"{posting_date} {metadata[0]}")
                             if verify_bundle_time else None)
     items, bundle_versions, seen = [], [], set()
@@ -321,6 +326,8 @@ def _delivery_review(gateway, doc, signing_key, *, source, creating=False, edit_
     if editing:
         edit_state.update(metadata=metadata, bundles=edit_bundles)
         claims.append(metadata)
+    elif price_list_facts is not None:
+        claims.append(price_list_facts)
     if posting:
         edit_state["posting_identity"] = [(line, bundle, entries) for line, bundle, entries, *_ in posting_facts]
         claims.append([_posting_wire(posting_facts), [str(row.get("modified")) for row in rows],

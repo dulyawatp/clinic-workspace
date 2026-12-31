@@ -76,7 +76,8 @@ class DeliveryPayloadTests(unittest.TestCase):
                 payload = _payload(_row())
                 del payload[field]
                 self.assert_invalid(payload)
-        for field in ("name", "version", "currency", "posting_date", "docstatus", "company_id"):
+        for field in ("name", "version", "currency", "posting_date", "docstatus", "company_id",
+                      "buying_price_list", "price_list_currency", "plc_conversion_rate"):
             with self.subTest(extra=field):
                 self.assert_invalid(_payload(_row(), **{field: "extra"}))
 
@@ -318,6 +319,46 @@ class DeliveryStatusTests(DeliveryFixture, unittest.TestCase):
         with self.assertRaises(legacy.Denied):
             self.status(key)
         self.assertEqual(self.status()["name"], "PR-1")
+
+    def test_review_rejects_buying_list_that_differs_from_native_defaults_or_currency(self):
+        f = self.fixture
+        for target, field, value in (
+            (vars(f), "buying_default", "Other Buying"),
+            (vars(f), "actor_default", "Other Buying"),
+            (vars(f), "actor_default", None),
+            (f.doc.data, "price_list_currency", "USD"),
+            (f.doc.data, "plc_conversion_rate", 2),
+        ):
+            with self.subTest(field=field, value=value):
+                f.set_header_buying_list("Clinic Buying")
+                target[field] = value
+                with self.assertRaises(legacy.Invalid):
+                    self.status()
+        for field, value in (("enabled", 0), ("buying", 0), ("currency", "USD")):
+            with self.subTest(field=field):
+                f.set_header_buying_list("Clinic Buying")
+                f.price_lists["Clinic Buying"][field] = value
+                with self.assertRaises(legacy.Invalid):
+                    self.status()
+
+    def test_populated_buying_list_requires_all_pricing_fields_visible(self):
+        f = self.fixture
+        f.set_header_buying_list("Clinic Buying")
+        for field in ("buying_price_list", "price_list_currency", "plc_conversion_rate"):
+            with self.subTest(field=field):
+                f.doc.meta.get_masked_fields.return_value = [legacy.Row(fieldname=field)]
+                with self.assertRaises(legacy.Denied):
+                    self.status()
+
+    def test_exact_and_key_recovery_versions_bind_buying_list_without_wire_fields(self):
+        f = self.fixture
+        f.matching = ["PR-1"]
+        key = {"company": "Clinic", "supplier": "Supplier", "supplier_delivery_note": "DN-1"}
+        without_list = self.status(), self.status(key)
+        f.set_header_buying_list("Clinic Buying")
+        for old, priced in zip(without_list, (self.status(), self.status(key)), strict=True):
+            self.assertNotEqual(priced["version"], old["version"])
+            self.assertEqual(priced, {**old, "version": priced["version"]})
 
     def test_legacy_blank_bundle_owners_remain_readable_by_name_and_key(self):
         f = self.fixture
@@ -562,6 +603,59 @@ class DeliveryWriterFixture(DeliveryFixture):
 
 
 class DeliveryCreateTests(DeliveryWriterFixture, unittest.TestCase):
+    def test_two_line_thb31_draft_and_key_recovery_with_and_without_native_buying_list(self):
+        f = self.fixture
+        self.workflow_flag = True
+        f.item["has_batch_no"] = 0
+        payload = _payload(_row(item_code="PLAIN", qty=2, rate=5), _row(qty=3, rate=7))
+        key = {"company": "Clinic", "supplier": "Supplier", "supplier_delivery_note": "DN-1"}
+        expected = dict(
+            key, name="PR-1", docstatus=0, warehouse="Stores", currency="THB", posting_date="2026-11-30",
+            net_total=31, grand_total=31, can_save=False, can_submit=False,
+            items=[
+                dict(line_id="NEW-1", item_code="PLAIN", stock_uom="Box", qty=2, rate=5,
+                     allocation_state="not_required", lots=[]),
+                dict(line_id="NEW-2", item_code="SKU", stock_uom="Box", qty=3, rate=7,
+                     allocation_state="not_required", lots=[]),
+            ],
+        )
+        pricing = dict(buying_price_list="Clinic Buying", price_list_currency="THB", plc_conversion_rate=1)
+
+        def native_pricing(doc):
+            self.assertFalse(pricing.keys() & doc.data.keys())
+            doc.data.update(pricing)
+
+        for native_default in (False, True):
+            with self.subTest(native_default=native_default):
+                f.matching = []
+                self.events.clear()
+                if native_default:
+                    f.set_buying_default("Clinic Buying")
+                    self.changed_readback = native_pricing
+                with self.api_module() as api:
+                    created = api.save_delivery_draft(**payload, csrf_token="token")
+                    recovered = api.delivery_status(**key, csrf_token="token")
+                self.assertEqual(self.events, [("insert", "Purchase Receipt")])
+                for result in (created, recovered):
+                    self.assertRegex(result["version"], r"\A[0-9a-f]{64}\Z")
+                    self.assertEqual(result, {**expected, "version": result["version"]})
+                self.assertNotEqual(created["version"], recovered["version"])
+                self.assertEqual(f.doc.get("buying_price_list"), "Clinic Buying" if native_default else None)
+        self.assertEqual(f.ledger, [])
+        self.assertEqual(self.gl, [])
+        f.frappe.db.commit.assert_not_called()
+
+    def test_invalid_native_buying_list_on_create_readback_raises_for_rollback(self):
+        f = self.fixture
+        f.set_buying_default("Clinic Buying")
+        self.changed_readback = lambda doc: doc.data.update(
+            buying_price_list="Clinic Buying", price_list_currency="THB", plc_conversion_rate=2,
+        )
+        with self.assertRaises(legacy.Invalid):
+            self.save(self.mixed())
+        self.assertEqual(self.events, [("insert", "Purchase Receipt")])
+        f.frappe.db.commit.assert_not_called()
+
     def test_create_mixed_empty_tracked_draft_reopens_exactly(self):
         f = self.fixture
         result = self.save(self.mixed())
@@ -859,6 +953,24 @@ class DeliveryEditTests(DeliveryWriterFixture, unittest.TestCase):
 
     def edit(self, payload):
         return delivery_receipts._edit_delivery_draft_lots(self.fixture.gateway, payload, "token")
+
+    def test_buying_list_change_stales_edit_before_any_native_write(self):
+        f = self.fixture
+        f.set_header_buying_list("Clinic Buying")
+        payload = self.edit_payload()
+        f.set_header_buying_list("Other Buying")
+        self.assertEqual(self.edit(payload), {"code": "STALE_VERSION"})
+        self.assertEqual(self.events, [])
+
+    def test_valid_buying_list_drift_after_lot_save_raises_for_rollback(self):
+        f = self.fixture
+        f.set_header_buying_list("Clinic Buying")
+        payload = self.edit_payload()
+        self.changed_readback = lambda doc: f.set_header_buying_list("Other Buying")
+        with self.assertRaises(legacy.Invalid):
+            self.edit(payload)
+        f.doc.save.assert_called_once()
+        f.frappe.db.commit.assert_not_called()
 
     def attach_sibling(self):
         f = self.fixture
@@ -1625,6 +1737,24 @@ class DeliveryPostingTests(DeliveryWriterFixture, unittest.TestCase):
         return delivery_receipts._submit_delivery_draft(
             self.fixture.gateway, {"name": "PR-1", "version": version, **changes}, "token",
         )
+
+    def test_buying_list_change_stales_submit_before_native_write(self):
+        f = self.fixture
+        f.set_header_buying_list("Clinic Buying")
+        version = self.status()["submit_version"]
+        f.set_header_buying_list("Other Buying")
+        self.assertEqual(self.submit(version), {"code": "STALE_VERSION"})
+        self.assertEqual(self.events, [])
+
+    def test_valid_buying_list_drift_after_submit_raises_for_rollback(self):
+        f = self.fixture
+        f.set_header_buying_list("Clinic Buying")
+        version = self.status()["submit_version"]
+        self.readback_changes = lambda: f.set_header_buying_list("Other Buying")
+        with self.assertRaises(legacy.Invalid):
+            self.submit(version)
+        self.assertEqual(self.events, [("submit", "PR-1")])
+        f.frappe.db.commit.assert_not_called()
 
     def test_posts_exact_once_and_recovers_verified_same_id_without_create_authority(self):
         f = self.fixture
