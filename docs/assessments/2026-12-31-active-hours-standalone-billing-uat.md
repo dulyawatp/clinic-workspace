@@ -309,3 +309,24 @@ rates were now THB 5 and THB 7. Restoring only those values to zero
 in memory reproduced the exact pre-posting Item digest. No stored
 records were edited during reconciliation. Other monitored records matched, with
 no Purchase Invoice, payment or Payment Ledger change. Do not post again.
+
+## Two-line supplier invoice preview
+
+Before preview, the receipt revision was unchanged and substituting
+`idx=0` for `1` in memory reproduced the previous receipt digest. The
+GL and Stock Ledger dataset digests also differed from the posting
+snapshot. The receipt’s current quantities, values, accounts and links
+reconciled; all other rows in those tables matched. No cause is assigned
+to the differences. A new backup captured the current state.
+
+Pharmacy opened the same `To Bill` receipt in Clinic UI. Preview returned
+HTTP 200 with both source row IDs, 2 × THB 5 and 3 × THB 7, total THB 31.
+The rendered lines matched. There were no existing invoice links to the
+receipt or either row, and the monitored datasets matched after preview.
+
+In a new session, Pharmacy reviewed and saved one draft (HTTP 200).
+The displayed invoice and the native readback agreed on the saved ID
+and the response revision matched ERPNext. Exactly one draft and two
+ordered lines were added, each linked to its own receipt row. The total
+was THB 31 with `update_stock=0`. No other monitored dataset changed,
+including the receipt, stock, GL, Payment Ledger and payments.
