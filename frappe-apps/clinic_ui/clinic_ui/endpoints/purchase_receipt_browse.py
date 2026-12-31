@@ -293,7 +293,7 @@ def _optional_review(gateway, doc, summary, items):
         return None, "unavailable"
 
 
-def _lot_review_available(gateway, doc, items):
+def _lot_review_available(gateway, doc, items, csrf_token):
     """True only for a positively supported, authorized single-line lot receipt.
 
     Legacy receipts pay one field check: without a visible bundle on the single
@@ -315,6 +315,12 @@ def _lot_review_available(gateway, doc, items):
                                  parenttype=native.RECEIPT)
         if "serial_and_batch_bundle" not in fields or not lines[0].get("serial_and_batch_bundle"):
             return False
+        if native._lot_linked(doc):
+            name = doc.get("name")
+            status = native.lot_status(gateway, {"name": name}, csrf_token)
+            return (isinstance(status, dict) and status.get("name") == name
+                    and type(status.get("docstatus")) is int
+                    and status["docstatus"] == doc.get("docstatus"))
         native._lot_review(gateway, doc, invalid=_unsupported)
         return True
     except Exception:
@@ -401,7 +407,7 @@ def receipt_detail(gateway, payload, csrf_token):
     review, state = _optional_review(gateway, doc, summary, items)
     detail = {
         "summary": summary, "items": items, "review": review, "review_state": state,
-        "lot_review_available": _lot_review_available(gateway, doc, items),
+        "lot_review_available": _lot_review_available(gateway, doc, items, csrf_token),
     }
     if _delivery_review_available(gateway, name, summary["docstatus"], csrf_token):
         detail["delivery_review_available"] = True

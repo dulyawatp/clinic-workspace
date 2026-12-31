@@ -718,6 +718,41 @@ class PurchaseReceiptBrowseTest(unittest.TestCase):
             self.assertFalse(self.detail("PR-1")["lot_review_available"])
         self.assert_no_writes()
 
+    def test_linked_lot_review_hint_follows_exact_status_authorization(self):
+        doc = self.docs["PR-1"]
+        doc.data["items"][0].update(
+            serial_and_batch_bundle="SBB-1", purchase_order="PO-1", purchase_order_item="POI-1",
+        )
+        self.native.auth.return_value = (
+            fixtures.Row(epoch_secret=b"test-key"), fixtures.Row(user="pha"), "PHA",
+        )
+        gateway = self.native.gateway
+        native = purchase_receipt_browse.native
+        flags = {"clinic_ui_receipt_batch_create_enabled": True}
+        with (patch.object(gateway, "setting", side_effect=flags.get),
+              patch.object(native, "_lot_review", return_value={"name": "PR-1", "docstatus": 0})
+              as review):
+            self.assertTrue(self.detail("PR-1")["lot_review_available"])
+            self.assertEqual(native.lot_status(gateway, {"name": "PR-1"}, "token")["name"], "PR-1")
+            flags["clinic_ui_receipt_batch_create_enabled"] = False
+            review.reset_mock()
+            self.assertFalse(self.detail("PR-1")["lot_review_available"])
+            with self.assertRaises(fixtures.Denied):
+                native.lot_status(gateway, {"name": "PR-1"}, "token")
+            flags["clinic_ui_receipt_batch_create_enabled"] = True
+            self.native.auth.side_effect = lambda *args, **kwargs: (
+                None if kwargs.get("current_actor") else self.native.auth.return_value
+            )
+            self.assertFalse(self.detail("PR-1")["lot_review_available"])
+            with self.assertRaises(fixtures.Denied):
+                native.lot_status(gateway, {"name": "PR-1"}, "token")
+            self.native.auth.side_effect = None
+            self.assertFalse(purchase_receipt_browse._lot_review_available(
+                gateway, doc, [{"item_code": "SKU"}], "wrong",
+            ))
+            review.assert_not_called()
+        self.assert_no_writes()
+
     def test_bad_inputs_and_missing_enrollment_cannot_browse(self):
         with self.assertRaises(fixtures.Denied):
             self.list(token="wrong")

@@ -828,16 +828,17 @@ def _lot_po_mapping(gateway, facts, item):
 
 def _po_selectable(gateway, po):
     frappe = gateway.frappe
+    name = po.get("name")
     try:
         rows = native.select_link(
-            "Purchase Order", po.get("name"),
-            {"company": po.get("company"), "supplier": po.get("supplier")}, 10)
+            "Purchase Order", "",
+            {"name": name, "company": po.get("company"), "supplier": po.get("supplier")}, 1)
     except frappe.PermissionError:
         return False
     for row in rows or ():
         value = row.get("value") if isinstance(row, dict) else (
             row[0] if isinstance(row, (list, tuple)) and row else None)
-        if value == po.get("name"):
+        if value == name:
             return True
     return False
 

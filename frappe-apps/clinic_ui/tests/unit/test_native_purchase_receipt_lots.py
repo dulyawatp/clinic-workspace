@@ -137,12 +137,14 @@ class LotReceiptTest(unittest.TestCase):
         self.bundle_docs = {"SBB-1": self.bundle}
         self.doc = self.make_receipt()
         self.po = Row(name="PO-1", docstatus=1, supplier="Supplier", company="Clinic",
-                      currency="THB", modified=PO_SOURCE["po_modified"], status="To Receive")
+                      currency="THB", modified=PO_SOURCE["po_modified"], status="To Receive",
+                      per_billed=100)
         self.po_item = Row(name="POI-1", parent="PO-1", parenttype="Purchase Order", docstatus=1,
                            parentfield="items",
                            item_code="SKU", uom="Box", conversion_factor=1, qty=10,
                             received_qty=0, returned_qty=0, rate=50)
         self.second_po_item = Row(self.po_item, name="POI-2")
+        self.po_items = [self.po_item, self.second_po_item]
         self.allocator = patch.object(native, "allocate_bundle", side_effect=self.allocate)
         self.allocator.start()
         self.addCleanup(self.allocator.stop)
@@ -203,8 +205,8 @@ class LotReceiptTest(unittest.TestCase):
         if doctype == "Price List":
             return self.price_lists.get(filters)
         if doctype == "Purchase Order Item":
-            row = self.second_po_item if filters["name"] == "POI-2" else self.po_item
-            return row.get("received_qty") if row.parent == filters["parent"] else None
+            return next((row.received_qty for row in self.po_items
+                         if row.name == filters["name"] and row.parent == filters["parent"]), None)
         raise AssertionError(doctype)
 
     def get_values(self, doctype, filters, *fields, **kwargs):
@@ -299,14 +301,15 @@ class LotReceiptTest(unittest.TestCase):
         if doctype == "Purchase Order":
             return self.make_doc("Purchase Order", self.po)
         if doctype == "Purchase Order Item":
-            row = self.second_po_item if name == "POI-2" else self.po_item
-            return self.make_doc("Purchase Order Item", row)
+            for row in self.po_items:
+                if row.name == name:
+                    return self.make_doc("Purchase Order Item", row)
+            raise Missing()
         raise AssertionError(doctype)
 
     def map_receipt(self, name, *, args):
         self.events.append(("map", name, args))
-        items = [row for row in (self.po_item, self.second_po_item)
-                 if row.name in args["filtered_children"]]
+        items = [row for row in self.po_items if row.name in args["filtered_children"]]
         return self.make_receipt(Row(
             doctype="Purchase Receipt", docstatus=0, company="Clinic", supplier="Supplier",
             currency="THB", conversion_rate=1,
@@ -361,10 +364,11 @@ class LotReceiptTest(unittest.TestCase):
                            incoming_rate=line["valuation_rate"],
                            serial_and_batch_bundle=line["serial_and_batch_bundle"])]
         if line.get("purchase_order_item"):
-            item = self.second_po_item if line.purchase_order_item == "POI-2" else self.po_item
+            item = next(row for row in self.po_items if row.name == line.purchase_order_item)
             item["received_qty"] += line["qty"]
-            if item.received_qty == item.qty:
-                self.po.update(status="Completed", modified="2026-11-30 10:22:00.000000")
+            self.po.modified = "2026-11-30 10:22:00.000000"
+            if self.po.per_billed == 100 and all(row.received_qty == row.qty for row in self.po_items):
+                self.po.status = "Completed"
 
     def allocate(self, frappe, doc, line, entries, warehouse, *, bundle=None):
         self.events.append(("allocate", [dict(entry) for entry in entries], warehouse, dict(line)))
@@ -1248,7 +1252,26 @@ class LotReceiptTest(unittest.TestCase):
         self.assertIsNone(created["purchase_order"])
         self.assertTrue(created["can_submit"])
 
-    def test_exact_second_sku_posts_then_recovers_completed_order_read_only(self):
+    def test_po_selector_filters_exact_native_name_instead_of_search_window(self):
+        filters = {"name": "PO-1", "company": "Clinic", "supplier": "Supplier"}
+
+        def select(doctype, query, scoped_filters, limit):
+            if (doctype, query, scoped_filters) == ("Purchase Order", "", filters):
+                return [{"value": "PO-1"}]
+            return [{"value": f"PO-1-{i}"} for i in range(limit)]
+
+        with patch.object(native, "select_link", side_effect=select) as lookup:
+            self.assertTrue(self.api._po_selectable(self.gateway, self.po))
+            lookup.assert_called_once_with("Purchase Order", "", filters, 1)
+            lookup.side_effect = None
+            for denied in ([], [{"value": "PO-10"}], [("po-1",)]):
+                with self.subTest(denied=denied):
+                    lookup.return_value = denied
+                    self.assertFalse(self.api._po_selectable(self.gateway, self.po))
+            lookup.side_effect = Denied()
+            self.assertFalse(self.api._po_selectable(self.gateway, self.po))
+
+    def test_exact_second_sku_posts_while_identical_sibling_is_pending(self):
         draft = self.api.save_lot_draft(self.gateway, PO_DRAFT, "token")
         self.assertIn(("map", "PO-1", {"filtered_children": ["POI-2"]}), self.events)
         self.assertNotIn("new", [event[0] for event in self.events])
@@ -1265,19 +1288,30 @@ class LotReceiptTest(unittest.TestCase):
         with patch.object(native, "_posting_boundary", return_value=("reviewed",)):
             posted = self.api.submit_lot_draft(
                 self.gateway, {"name": "PR-1", "version": draft["version"]}, "token")
-        self.assertEqual((posted["docstatus"], self.po.status), (1, "Completed"))
+        self.assertEqual((posted["docstatus"], self.po.status), (1, "To Receive"))
         self.assertEqual((self.po_item.received_qty, self.second_po_item.received_qty), (0, 10))
-        recovery = {**PO_SOURCE, **{key: PO_DRAFT[key] for key in self.api.DELIVERY_KEY}}
+        self.assertEqual([event[0] for event in self.events].count("submit"), 1)
+
+    def test_full_receipt_recovers_exhausted_completed_order_read_only(self):
+        single = {**PO_DRAFT, "purchase_order_item": "POI-1"}
+        self.po_items = [self.po_item]
+        draft = self.api.save_lot_draft(self.gateway, single, "token")
+        self.matching[:] = ["PR-1"]
+        submit = {"name": "PR-1", "version": draft["version"]}
+        with patch.object(native, "_posting_boundary", return_value=("reviewed",)):
+            posted = self.api.submit_lot_draft(self.gateway, submit, "token")
+        self.assertEqual((posted["docstatus"], self.po.status), (1, "Completed"))
+        self.assertEqual(self.po_item.received_qty, self.po_item.qty)
+        recovery = {key: single[key] for key in (*PO_SOURCE, *self.api.DELIVERY_KEY)}
         recovered = self.api.lot_status(self.gateway, recovery, "token")
         self.assertEqual((recovered["name"], recovered["docstatus"], recovered["po_modified"]),
                          ("PR-1", 1, self.po.modified))
         self.assertFalse(recovered["can_submit"])
         self.assertEqual(self.api.lot_status(
-            self.gateway, {**recovery, "purchase_order_item": "POI-1"}, "token"),
+            self.gateway, {**recovery, "purchase_order_item": "POI-2"}, "token"),
             {"code": "OPERATION_CONFLICT"})
-        self.assertEqual(self.api.submit_lot_draft(
-            self.gateway, {"name": "PR-1", "version": draft["version"]}, "token"),
-            {"code": "STALE_VERSION"})
+        self.assertEqual(self.api.submit_lot_draft(self.gateway, submit, "token"),
+                         {"code": "STALE_VERSION"})
         self.assertEqual([event[0] for event in self.events].count("submit"), 1)
 
     def test_linked_create_rejects_wrong_child_stale_closed_reduced_or_invalid_allocation(self):
