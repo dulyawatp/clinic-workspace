@@ -148,6 +148,39 @@ This does not test pagination, customer labels or denial in other roles.
 The native resource request uses the signed-in user's permissions, not a
 Cashier workspace header.
 
+## New consultation for the payment recovery test
+
+Reception searched by practitioner name and selected the exact synthetic
+practitioner for 18:00–18:30 on January 1. Native link search succeeded,
+but the optional Healthcare Practitioner resource lookup returned 403.
+The browser displayed only the practitioner ID in the dropdown. The
+operator knew the expected ID from the fixture; this does **not** establish
+that staff can distinguish similarly named practitioners. The installed
+DocType uses `practitioner_name` as its title but has
+`show_title_field_in_link` off. No permissions or site settings changed.
+
+The first backup preflight stopped while the queue was nonempty, before
+creating a backup or sending a booking. After confirming unchanged state
+and an idle worker, the new backup passed four checksum checks. One
+booking request produced an Open appointment and a private Event with
+the patient and practitioner as participants. The native Event also had
+one linked Communication with medium Event, not an email. The appointment
+Version recorded the Event link and changes from zero to null for paid
+amount and queue position. Neither change represented a payment.
+
+After a separate verified backup, Reception confirmed check-in. The
+browser verifier stopped at submission without a success receipt. In the
+window from 10 seconds before to 30 seconds after the recorded intent,
+the web service logged one check-in POST (HTTP 200) and two appointment
+views (both HTTP 200). No second check-in was attempted.
+
+Independent readback found the same appointment Checked In at position
+1, one new transition Version and one matching check-in witness. The
+appointment's `_seen` changed from null to a list containing only the
+Reception actor. The other appointments, calendar links and all other
+monitored datasets, including invoices, payments and ledgers, matched.
+This verifies the saved check-in, not the original confirmation screen.
+
 ## Medication without charge
 
 Both installed Medication Linked Item rows were billable. In the installed
