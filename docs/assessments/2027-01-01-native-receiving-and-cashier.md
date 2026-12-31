@@ -1,0 +1,58 @@
+# Native receiving and cashier checks — 1 January 2027
+
+## Starting state
+
+Private UAT still served `523cbc94`. The site date was 1 January 2027,
+with one applicable fiscal year ending 31 December 2027. Neither the
+accounting nor the stock freeze date blocked the test date. Both synthetic
+lots were enabled and unexpired. Pharmacy had native read, write, create
+and submit permission on Purchase Order, Purchase Receipt and Serial and
+Batch Bundle. The tested clinic admin had no Purchase Receipt read, create
+or submit permission. These checks alone do not prove a UI or RPC denial.
+
+In a separate Chrome session, the synthetic admin selected the Administrator
+workspace and opened `/clinic/pharmacy/receive` directly. The PHA-05 guard
+displayed “Permission denied” and the receiving surface was absent. The
+browser allowed only login, session bootstrap and pinned page assets, not
+business RPCs. This proves navigation denial, not server-side submit denial.
+
+Of 45 monitored checks, 38 were unchanged since the last allowance restore.
+The seven remaining digests matched after substituting prior values in
+memory only: name, modified and to_rename on four GL and two stock ledger
+entries; modified on three appointments; and idx on one each of Purchase
+Order, Batch, Item and Serial and Batch Bundle. No balance, appointment
+status or lot quantity change was needed to reproduce the earlier digests.
+This comparison does not identify the process that changed the metadata.
+
+## Cashier handover prerequisites
+
+The original synthetic cashier and a different dual-role operator could
+both list one specified settled THB 500 patient transfer. Each had native
+non-share Payment Entry write and linked invoice, company and customer
+read. The invoice was Paid with zero outstanding and one exact appointment
+link. A pharmacy-only operator could also see the Payment Entry and had
+write on it, but lacked the linked invoice and company reads. Clinic UI
+filtering does not establish native Payment Entry isolation.
+
+Explicit Payment Entry print was false. The installed Frappe
+`frappe.www.printview.validate_print_permission` accepts document read
+or print. No role change is justified by that flag alone. These were
+read-only checks, not proof of history search, printing, attachment,
+collector deactivation or interrupted-payment recovery.
+
+Offline candidate `abb1eb97` applies only the 21-file `dadaeba` change to
+`523cbc94` (matching stable patch ID), including `runtime/visit_settlement.py`
+and the whitelist test. Typecheck and native build passed. App: 5,172 passed;
+Clinic and site template: 11,624 passed, 41 skipped; Photos: 2,352 passed,
+14 skipped. Independent review found no blocker to synthetic UAT. This was
+not a deployment.
+
+## Medication without charge
+
+Both installed Medication Linked Item rows were billable. In the installed
+Marley `medication.py`, `update_item_and_item_price` disables an existing
+linked Item when it is non-billable (lines 95–122); `insert_item` also
+initializes a newly created non-billable Item as disabled (line 145).
+Switching an existing medication to non-billable is therefore not a safe
+way to test free dispensing. No medication was changed. Mixed and wholly
+free native posting remain unverified; a missing price is not a free line.
