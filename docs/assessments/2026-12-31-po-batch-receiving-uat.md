@@ -329,3 +329,17 @@ The browser did not capture a specific exception class. This release's
 sanitizer maps receipt HTTP 417 to generic validation. The evidence shows
 no posting effects but **does not prove the rejection reason**. The original
 draft is excluded from the subsequent six-case matrix.
+
+### Sanitized rejection release
+
+The same private UAT now serves selective tree `523cbc94`, with just the
+17-file delta for `fe0a515` and `2f66282` over `dc58a236`. Typecheck and
+native build passed. App: 5,157 passed; Clinic: 11,514 passed, 41 skipped;
+Photos: 2,352 passed, 14 skipped.
+
+The drained backup verified 15 files, 895 tables, six sequences and 70 site
+members. The relay interruption was about 157 seconds. All 45 checks matched
+the post-rejection baseline before shutdown, before reopening and after
+reopening. All ten services ran, with the previous four containers stopped.
+Three routes returned HTTP 200 and seven asset hashes matched through each
+of the private, host and backend paths. No allowance changed at cutover.
