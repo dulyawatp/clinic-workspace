@@ -16,6 +16,23 @@ displayed “Permission denied” and the receiving surface was absent. The
 browser allowed only login, session bootstrap and pinned page assets, not
 business RPCs. This proves navigation denial, not server-side submit denial.
 
+## Sequential stale receipt submission
+
+Pharmacy created a fresh five-unit PO at THB 5 per unit and a linked manual
+receipt draft split 2 + 3 across two existing lots. Session A held the
+posting confirmation. A second session for the same operator saved 1 + 4
+on that draft. After independent native readback and a fresh verified
+backup, A submitted the original version once. The server returned HTTP
+409 `STALE_VERSION`. Session C reopened the 1 + 4 draft; its signed version
+matched the edited document, not the version A submitted.
+
+All 45 monitored checks matched immediately before and after the stale
+attempt. The order remained 0% received. No stock movement, invoice or
+ledger posting resulted. Five backup manifests and 20 file checksums were
+verified. An initial login check stopped before any order request, and a
+queue check stopped one backup preparation before stale submission. Neither
+caused a business retry. This was sequential, not a concurrent posting test.
+
 Of 45 monitored checks, 38 were unchanged since the last allowance restore.
 The seven remaining digests matched after substituting prior values in
 memory only: name, modified and to_rename on four GL and two stock ledger
@@ -53,6 +70,9 @@ Both installed Medication Linked Item rows were billable. In the installed
 Marley `medication.py`, `update_item_and_item_price` disables an existing
 linked Item when it is non-billable (lines 95–122); `insert_item` also
 initializes a newly created non-billable Item as disabled (line 145).
+The installed `patient_encounter.py:541–550` linked-item search excludes
+disabled Items. Clinic's `runtime/cashier_estimate.py:443–451` separately
+withholds issue when the handoff contains a no-charge medication.
 Switching an existing medication to non-billable is therefore not a safe
 way to test free dispensing. No medication was changed. Mixed and wholly
 free native posting remain unverified; a missing price is not a free line.
