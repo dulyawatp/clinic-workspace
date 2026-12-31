@@ -239,3 +239,31 @@ delivery review rejected the header at `delivery_receipts.py:179` in
 read-only checks. This demonstrates a compatibility gap, not a captured
 traceback for the failed Save. The HTTP status alone cannot establish
 whether another validation also failed.
+
+## Pricing compatibility release — private UAT
+
+Selective tree `66971def35639c8cd9f1094014d476943e4fc35f` applies only
+the delivery pricing fix and tests from `b690738` to `647cec9`. The
+302-file package differed only in `endpoints/delivery_receipts.py`; all
+ten UI files were retained. The reviewed implementation reuses the
+ordinary receipt validation for the actor's native buying default and
+includes validated pricing facts in the review and change checks.
+
+Before switching, the operator captured the running C+B roles and
+verified a drained 15-file backup (manifest SHA-256
+`48b8da48d013d1a24218c0ce19cfd91178ea9cb566476e6a54bb9360608e11e9`).
+The original private relay was restored after offline checks. The stop
+and start completion receipts were 160 seconds apart. All ten services
+were running; the four previous application roles remained stopped.
+All 28 baseline fields and 16 supplemental datasets matched. The three
+approved switches remained enabled. No proxy change or migration was
+performed.
+
+With the Pharmacy identity, a read-only backend check using the full
+posted-receipt recovery helper accepted all six standalone receipts:
+four ordinary and two with bundles. A preliminary lower-level probe
+without the workflow's bundle timing context had rejected the two
+bundled receipts; that probe is not the posted recovery path. Neither
+check wrote business data. These are backend checks, not a browser Save.
+The failed delivery reference remained absent and was not replayed.
+Creating and posting a new two-line receipt is still unverified.
