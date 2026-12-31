@@ -1292,6 +1292,58 @@ class LotReceiptTest(unittest.TestCase):
         self.assertEqual((self.po_item.received_qty, self.second_po_item.received_qty), (0, 10))
         self.assertEqual([event[0] for event in self.events].count("submit"), 1)
 
+    def test_linked_lot_overage_reaches_native_submit(self):
+        self.second_po_item.update(qty=7, received_qty=2)
+        draft = self.api.save_lot_draft(self.gateway, {
+            **PO_DRAFT, "qty": 5, "lots": [{"batch_no": "LOT-A", "qty": 5}],
+        }, "token")
+        self.matching[:] = [draft["name"]]
+        edit = {
+            **PO_DRAFT, "name": draft["name"], "version": draft["version"], "qty": 6,
+            "lots": [{"batch_no": "LOT-A", "qty": 2}, {"batch_no": "LOT-B", "qty": 4}],
+        }
+        with self.assertRaises(Invalid):
+            self.api.save_lot_draft(self.gateway, {
+                **edit, "lots": [{"batch_no": "LOT-A", "qty": 5}],
+            }, "token")
+        self.assertNotIn("save", [event[0] for event in self.events])
+        edited = self.api.save_lot_draft(self.gateway, edit, "token")
+        self.assertEqual((edited["qty"], edited["grand_total"], edited["can_submit"]), (6, 300, True))
+        review = self.api.lot_status(self.gateway, {"name": draft["name"]}, "token")
+        self.assertEqual(review, edited)
+        self.assertEqual([lot["qty"] for lot in review["lots"]], [2, 4])
+        self.assertEqual((self.second_po_item.received_qty, self.ledger), (2, []))
+
+        with patch.object(native, "_posting_boundary", return_value=("reviewed",)):
+            posted = self.api.submit_lot_draft(
+                self.gateway, {"name": review["name"], "version": review["version"]}, "token",
+            )
+        self.doc.submit.assert_called_once_with()
+        self.assertEqual((posted["qty"], posted["grand_total"], posted["docstatus"]), (6, 300, 1))
+        self.assertEqual(posted["lots"], review["lots"])
+        self.assertEqual((self.po_item.received_qty, self.second_po_item.received_qty), (0, 8))
+        self.assertEqual([row["actual_qty"] for row in self.ledger], [6])
+        self.frappe.db.commit.assert_not_called()
+
+    def test_linked_lot_native_overage_rejection_leaves_draft_and_escapes_for_rollback(self):
+        self.second_po_item["qty"] = 5
+        draft = self.api.save_lot_draft(self.gateway, {
+            **PO_DRAFT, "qty": 6,
+            "lots": [{"batch_no": "LOT-A", "qty": 2}, {"batch_no": "LOT-B", "qty": 4}],
+        }, "token")
+        self.assertTrue(draft["can_submit"])
+        self.matching[:] = [draft["name"]]
+        self.doc.submit.side_effect = Invalid("native over-receipt rejected")
+        with (patch.object(native, "_posting_boundary", return_value=("reviewed",)),
+              self.assertRaisesRegex(Invalid, "^native over-receipt rejected$")):
+            self.api.submit_lot_draft(
+                self.gateway, {"name": draft["name"], "version": draft["version"]}, "token",
+            )
+        self.doc.submit.assert_called_once_with()
+        self.assertEqual(self.api.lot_status(self.gateway, {"name": draft["name"]}, "token"), draft)
+        self.assertEqual((self.second_po_item.received_qty, self.ledger), (0, []))
+        self.frappe.db.commit.assert_not_called()
+
     def test_full_receipt_recovers_exhausted_completed_order_read_only(self):
         single = {**PO_DRAFT, "purchase_order_item": "POI-1"}
         self.po_items = [self.po_item]
@@ -1314,13 +1366,13 @@ class LotReceiptTest(unittest.TestCase):
                          {"code": "STALE_VERSION"})
         self.assertEqual([event[0] for event in self.events].count("submit"), 1)
 
-    def test_linked_create_rejects_wrong_child_stale_closed_reduced_or_invalid_allocation(self):
+    def test_linked_create_rejects_wrong_child_stale_closed_or_invalid_allocation(self):
         self.assertEqual(self.api.save_lot_draft(
             self.gateway, {**PO_DRAFT, "po_modified": "older"}, "token"),
             {"code": "STALE_VERSION"})
         for changes, payload in (
             ({"parent": "PO-OTHER"}, PO_DRAFT),
-            ({"received_qty": 1}, PO_DRAFT),
+            ({"received_qty": 10}, PO_DRAFT),
             ({}, {**PO_DRAFT, "rate": 51}),
             ({}, {**PO_DRAFT, "lots": [{"batch_no": "LOT-A", "qty": 9}]}),
         ):
@@ -1337,7 +1389,7 @@ class LotReceiptTest(unittest.TestCase):
             self.api.save_lot_draft(self.gateway, PO_DRAFT, "token")
         self.assertTrue({"allocate", "insert"}.isdisjoint(event[0] for event in self.events))
 
-    def test_linked_edit_and_submit_bind_reviewed_revision_and_recheck_remainder(self):
+    def test_linked_edit_and_submit_bind_reviewed_revision_and_require_open_child(self):
         draft = self.api.save_lot_draft(self.gateway, PO_DRAFT, "token")
         self.matching[:] = ["PR-1"]
         edit = {**PO_DRAFT, "name": "PR-1", "version": draft["version"]}
@@ -1351,24 +1403,18 @@ class LotReceiptTest(unittest.TestCase):
         self.assertEqual(self.api.save_lot_draft(
             self.gateway, {**edit, "version": fresh["version"]}, "token"),
             {"code": "STALE_VERSION"})
-        self.second_po_item["received_qty"] = 1
-        reduced = self.api.lot_status(self.gateway, {"name": "PR-1"}, "token")
-        self.assertTrue(reduced["can_save"])
-        self.assertFalse(reduced["can_submit"])
-        self.assertNotEqual(reduced["version"], fresh["version"])
-        edit.update(po_modified=reduced["po_modified"], version=reduced["version"])
-        with self.assertRaises(Invalid):
+        self.second_po_item["received_qty"] = 10
+        closed = self.api.lot_status(self.gateway, {"name": "PR-1"}, "token")
+        self.assertFalse(closed["can_save"])
+        self.assertFalse(closed["can_submit"])
+        self.assertNotEqual(closed["version"], fresh["version"])
+        edit.update(po_modified=closed["po_modified"], version=closed["version"])
+        with self.assertRaises(Denied):
             self.api.save_lot_draft(self.gateway, edit, "token")
         with self.assertRaises(Denied):
             self.api.submit_lot_draft(
-                self.gateway, {"name": "PR-1", "version": reduced["version"]}, "token")
+                self.gateway, {"name": "PR-1", "version": closed["version"]}, "token")
         self.assertTrue({"save", "submit"}.isdisjoint(event[0] for event in self.events))
-        edited = self.api.save_lot_draft(self.gateway, {
-            **edit, "qty": 9, "lots": [{"batch_no": "LOT-B", "qty": 9}],
-        }, "token")
-        self.assertEqual((edited["name"], edited["purchase_order_item"], edited["qty"]),
-                         ("PR-1", "POI-2", 9))
-        self.assertTrue(edited["can_submit"])
         self.assertEqual(self.ledger, [])
 
     def test_post_with_wrong_native_child_progress_propagates_for_request_rollback(self):

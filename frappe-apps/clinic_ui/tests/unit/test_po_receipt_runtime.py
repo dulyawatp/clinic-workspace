@@ -65,8 +65,30 @@ class AutomaticReceiptTests(unittest.TestCase):
         self.post_receipt.assert_called_once_with(self.doc)
         self.frappe.db.commit.assert_not_called()
 
-    def test_over_receipt_before_dispatch(self):
-        self.poi["received_qty"] = 4
+    def test_open_child_overage_dispatches_and_verifies_actual_progress(self):
+        self.poi.update(qty=7, received_qty=2)
+        for doc in (self.doc, self.posted):
+            doc["items"][0].update(qty=6, stock_qty=6)
+        self._lot_allocations.return_value[0]["qty"] = 6
+        self.frappe.db.get_value.return_value = 8
+        self.assertIs(self.post(), self.posted)
+        self.native_post_once()
+        self.frappe.db.get_value.assert_any_call(
+            "Purchase Order Item", {"name": "LINE-2", "parent": "PO-1"},
+            "received_qty", for_update=True,
+        )
+
+    def test_native_overage_rejection_escapes_without_posted_readback_or_commit(self):
+        self.poi.update(qty=7, received_qty=2)
+        self.doc["items"][0].update(qty=6, stock_qty=6)
+        self.post_receipt.side_effect = ValueError("native over-receipt rejected")
+        with self.assertRaisesRegex(ValueError, "^native over-receipt rejected$"):
+            self.post()
+        self.native_post_once()
+        self.frappe.get_doc.assert_not_called()
+
+    def test_fulfilled_child_rejected_before_dispatch(self):
+        self.poi["received_qty"] = self.poi["qty"]
         with self.assertRaises(ValueError):
             self.post()
         self.post_receipt.assert_not_called()

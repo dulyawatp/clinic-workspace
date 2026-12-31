@@ -41,7 +41,7 @@ def post_and_verify(gateway, doc, po, poi):
     qty = line.get("qty")
     if (
         not receipts._positive(qty) or not receipts._positive(ordered)
-        or received < 0 or qty > ordered - received
+        or received < 0 or received >= ordered
         or not receipts._matches(qty, line.get("stock_qty"))
         or line.get("purchase_order") != po.get("name")
         or line.get("purchase_order_item") != poi.get("name")

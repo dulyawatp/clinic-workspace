@@ -819,9 +819,8 @@ def _lot_po_mapping(gateway, facts, item):
     po, poi = _lot_po(gateway, facts)
     if po_receipts._version(po.get("modified")) != facts["po_modified"]:
         return None, None
-    doc, mapped, remaining = po_receipts._map_manual_receipt(gateway, facts, item, po, poi)
-    if (mapped.get("warehouse") != facts["warehouse"] or mapped.get("rate") != facts["rate"]
-            or Decimal(str(facts["qty"])) > remaining):
+    doc, mapped, _ = po_receipts._map_manual_receipt(gateway, facts, item, po, poi)
+    if mapped.get("warehouse") != facts["warehouse"] or mapped.get("rate") != facts["rate"]:
         _invalid(gateway.frappe)
     return doc, poi.get("received_qty") or 0
 
@@ -1014,13 +1013,11 @@ def _lot_review_with_price_list(gateway, doc, *, lock=False, key=None, source="e
         lots=lots,
     )
     linked = _lot_linked(doc)
-    order_open = within_remaining = True
+    order_open = True
     if linked:
         po, poi = _lot_po(gateway, result, invalid=invalid)
         result["po_modified"] = po_receipts._version(po.get("modified"))
-        remaining = po_receipts._remaining(po, poi)
-        order_open = remaining is not None
-        within_remaining = order_open and Decimal(str(result["qty"])) <= remaining
+        order_open = po_receipts._remaining(po, poi) is not None
     result["docstatus"] = int(doc.get("docstatus"))
     result["can_save"] = bool(source == "exact-review" and not doc.get("docstatus")
                               and posting_date == frappe.utils.nowdate()
@@ -1028,7 +1025,7 @@ def _lot_review_with_price_list(gateway, doc, *, lock=False, key=None, source="e
                               and _lot_can_write(frappe, doc, line, bundle, "write")
                               and _delivery_scope(frappe))
     result["can_submit"] = bool(
-        result["can_save"] and within_remaining and _lot_can_write(frappe, doc, line, bundle, "submit")
+        result["can_save"] and _lot_can_write(frappe, doc, line, bundle, "submit")
     )
     if not _lot_ledger_matches(frappe, doc, line, posted=bool(result["docstatus"])):
         invalid(frappe)
@@ -1240,7 +1237,7 @@ def save_lot_draft(gateway, payload, csrf_token):
     if parsed["purchase_order"]:
         item = _lot_item(gateway, parsed["item_code"], parsed["stock_uom"])
         mapped, _ = _lot_po_mapping(
-            gateway, {**reviewed, "qty": parsed["qty"], "rate": parsed["rate"]}, item,
+            gateway, {**reviewed, "rate": parsed["rate"]}, item,
         )
         if mapped is None:
             return gateway.respond_write(409, {"code": "STALE_VERSION"})

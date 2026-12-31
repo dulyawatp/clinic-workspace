@@ -742,7 +742,7 @@ class PoReceiptTest(unittest.TestCase):
             po_receipts.submit_order_receipt(self.gateway, dict(SUBMIT_INPUT), "token")
         self.assertEqual(self.post_calls, [])
 
-    def test_submit_rejects_bad_payload_changed_fields_over_receipt_owner_and_permissions(self):
+    def test_submit_rejects_bad_payload_changed_fields_fulfilled_child_and_owner(self):
         self.saved_doc()
         self.matching = ["PR-1"]
         for payload in (
@@ -770,7 +770,7 @@ class PoReceiptTest(unittest.TestCase):
             {"code": "STALE_VERSION"},
         )
         self.docs["PR-1"]["owner"] = self.frappe.session.user
-        self.poi["received_qty"] = 3
+        self.poi["received_qty"] = 5
         with self.assertRaises(Invalid):
             po_receipts.submit_order_receipt(self.gateway, dict(SUBMIT_INPUT), "token")
         self.assertEqual(self.post_calls, [])
@@ -990,6 +990,26 @@ class PoReceiptTest(unittest.TestCase):
             kinds.index(("purchase_order_item", "POI-1", True)),
             kinds.index(("post", "PR-1")),
         )
+
+    def test_open_po_overage_reaches_native_submit(self):
+        preview = po_receipts.preview(self.gateway, BASE, "token")
+        self.assertEqual(preview["qty"], 5)
+        draft = po_receipts.save_draft_from_order(self.gateway, {**SAVE_INPUT, "qty": 6}, "token")
+        self.assertEqual((draft["qty"], draft["docstatus"], draft["can_submit"]), (6, 0, True))
+
+        self.matching = [draft["name"]]
+        status = po_receipts.status(
+            self.gateway, {**BASE, "supplier_delivery_note": "DN-1"}, "token",
+        )
+        self.assertEqual(status, draft)
+        posted = po_receipts.submit_order_receipt(
+            self.gateway, {**SUBMIT_INPUT, "qty": draft["qty"]}, "token",
+        )
+        self.assertEqual((posted["qty"], posted["docstatus"], posted["can_submit"]), (6, 1, False))
+        runtime_po.post_and_verify.assert_called_once_with(
+            self.gateway, self.docs["PR-1"], self.po, self.poi,
+        )
+        self.frappe.db.commit.assert_not_called()
 
     def test_submit_post_readback_mismatch_or_native_error_escapes_for_rollback(self):
         self.saved_doc()

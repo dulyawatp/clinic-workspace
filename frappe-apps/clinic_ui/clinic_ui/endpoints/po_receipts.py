@@ -607,10 +607,7 @@ def save_draft_from_order(gateway, payload, csrf_token):
         frappe, base["purchase_order"], base["purchase_order_item"],
     )
     line = _mapped(gateway, doc, base, remaining, item, po, poi)
-    if (
-        warehouse != line.get("warehouse")
-        or Decimal(str(qty)) > remaining
-    ):
+    if warehouse != line.get("warehouse"):
         _invalid(frappe)
     receipts._require_doc_permission(gateway, RECEIPT, doc, "create")
     _assign(doc, "supplier_delivery_note", key["supplier_delivery_note"])
@@ -699,21 +696,12 @@ def status(gateway, payload, csrf_token):
     version = _version(po.get("modified"))
     if version is None:
         _invalid(frappe)
-    can_submit = False
-    if review["docstatus"] == 0 and version == base["po_modified"]:
-        ordered, received = poi.get("qty"), poi.get("received_qty")
-        if (
-            _docstatus(po, 1)
-            and po.get("status") not in ("Closed", "On Hold", "Completed")
-            and receipts._positive(ordered)
-            and (received in (0, None) or receipts._positive(received))
-        ):
-            remaining = Decimal(str(ordered)) - Decimal(str(received or 0))
-            can_submit = (
-                remaining > 0
-                and Decimal(str(review["qty"])) <= remaining
-                and _can_submit(gateway, doc, base, po, poi)
-            )
+    can_submit = (
+        review["docstatus"] == 0
+        and version == base["po_modified"]
+        and _remaining(po, poi) is not None
+        and _can_submit(gateway, doc, base, po, poi)
+    )
     result = _dto(base, review, po_modified=version, can_submit=can_submit)
     gateway.strip_message_channels()
     return result
@@ -775,14 +763,13 @@ def submit_order_receipt(gateway, payload, csrf_token):
         is_group=0, disabled=0, company=base["company"],
     )
     try:
-        po, poi, item, remaining = _item_and_order(
+        po, poi, item, _ = _item_and_order(
             gateway, base, lock=True, mode="full",
         )
     except _Stale:
         return _stale(gateway)
     if (
         review["uom"] != item.get("stock_uom")
-        or Decimal(str(review["qty"])) > remaining
         or not _matches_po_fields(doc, po, poi)
     ):
         _invalid(frappe)
