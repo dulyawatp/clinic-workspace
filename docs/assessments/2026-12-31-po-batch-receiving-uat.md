@@ -98,3 +98,17 @@ through Clinic UI (HTTP 200). Native readback matched its identifier,
 revision and single item, 5 Nos at THB 5. Only the PO and its child
 table changed. No receipt was linked. This did not test submission or
 manual lot allocation.
+
+## Additional manual Batch
+
+The first backup precheck stopped before creating a backup folder.
+In-memory substitution of the two synthetic
+items' prior `idx` values reproduced the earlier Item digest. A new
+verified backup covered the current state.
+
+The manual item tracked expiry with zero shelf-life days. Pharmacy
+entered an expiry date in Clinic UI; ERPNext supplied the manufacturing
+date from the site date. One create action returned HTTP 200, and
+independent readback matched the enabled Batch at zero quantity with
+no serial/batch entries. Only Batch changed among the monitored tables.
+Both unexpired lots were selectable. No receipt was saved in this step.
