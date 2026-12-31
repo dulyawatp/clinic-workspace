@@ -27,3 +27,26 @@ separate check. Three private routes returned HTTP 200.
 
 This enabled the automatic-batch submit path, not manual lot allocation.
 No receipt was submitted, role changed or stock posted by this step.
+
+## New automatic-batch order draft
+
+After a separate backup and read-only form review, Pharmacy created
+one synthetic order through Clinic UI (HTTP 200). Its ID matched the
+native draft. The single child had 5 Nos at THB 5, total THB 25, with
+the company's default warehouse. No existing order rows changed.
+Only Purchase Order and Purchase Order Item changed among the monitored
+datasets. No receipt linked to the new draft. This is not submission.
+
+## Automatic-batch order submission
+
+After a new verified backup, a separate Pharmacy session reviewed the
+same draft. One Submit returned HTTP 200. Native readback confirmed the
+same order, child and submitted revision with status `To Receive and Bill`.
+The warehouse Bin's ordered quantity increased from 36 to 41 Nos and
+projected quantity from 41 to 46. Physical stock remained 5 Nos worth
+THB 125. No receipt, batch, Stock Ledger or GL entry was added.
+
+The first comparison flagged Item changes. The order item's last purchase
+rate was THB 5. Substituting its prior THB 25 in memory reproduced the
+entire previous Item digest. No database value was reset and the order
+was not resubmitted.
