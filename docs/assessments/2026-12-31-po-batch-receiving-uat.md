@@ -316,3 +316,16 @@ stopped. Three routes returned HTTP 200 through each of the private,
 host and backend checks, with seven matching asset hashes. This was not
 a restore drill or a test of excess receipt. No Item allowance changed
 during deployment.
+
+### Initial zero-allowance control on `dc58a236`
+
+Pharmacy saved and submitted one 5-unit PO, then saved a 6-unit automatic
+receipt draft. Each step returned HTTP 200. One receipt submission returned
+HTTP 417. Fresh readback found the identical draft and the same PO child,
+with no quantity received. The 45 monitored values matched the pre-submit
+snapshot, including 29 stock ledger entries and 98 GL entries. No retry.
+
+The browser did not capture a specific exception class. This release's
+sanitizer maps receipt HTTP 417 to generic validation. The evidence shows
+no posting effects but **does not prove the rejection reason**. The original
+draft is excluded from the subsequent six-case matrix.

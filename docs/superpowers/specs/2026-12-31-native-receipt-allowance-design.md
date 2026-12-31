@@ -31,3 +31,15 @@ the zero-allowance control. Use Clinic UI for all business transactions.
 Verify the actual receipt, PO child, lots, Bin, stock and accounting
 effects independently. Restore and read back the original setting after
 each window, including on failure; never replay ambiguous writes.
+
+## Approved rejection message
+
+Generic HTTP 417 does not identify the native rule that rejected a receipt.
+Keep the error sanitizer and its generic fallback. Only ERPNext's
+`OverAllowanceError` during receipt submission may produce the fixed
+`OVER_RECEIPT_ALLOWANCE` code. Show “จำนวนรับสินค้าเกินเกณฑ์ที่ ERPNext อนุญาต”
+or its English equivalent. Never forward exception text, parse a user-supplied
+reason, or calculate the limit in Clinic. Keep the original rollback path.
+
+Use fresh orders for all six cases. Preserve the earlier unclassified HTTP
+417 and draft as separate evidence, not a classified denial or a retry target.
