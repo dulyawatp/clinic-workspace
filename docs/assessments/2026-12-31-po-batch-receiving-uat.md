@@ -246,3 +246,23 @@ one child. Submit changed only those records and the target Bin:
 ordered 36 → 41, projected 46 → 51, actual 10 Nos and value THB 150
 unchanged. The order was `To Receive and Bill`, zero received, with
 no linked receipt. This establishes the order, not partial receipt.
+
+### First receipt: 2 of 5 Nos
+
+Pharmacy previewed 5 available and reviewed 2 without saving. The first
+backup preflight stopped at the queue check before creating any backup.
+After all three queues were empty and the worker was idle, a verified
+backup preceded one Save Draft (HTTP 200). Only a receipt and its item
+were added. A separate verified backup preceded one Submit (HTTP 200).
+
+The exact PO line showed 2 received and 3 remaining, 40% received and
+0% billed. The PO remained `To Receive and Bill`. One automatic Batch,
+one bundle and one entry were added. A single stock ledger entry
+increased quantity by 2 and value by THB 10. Actual stock rose to 12,
+ordered fell to 39, projected stayed 51 and value rose to THB 160.
+Inventory debit and stock received but not billed credit were THB 10 each.
+
+A fresh Pharmacy session opened the posted receipt and previewed the
+same PO child with 3 Nos available, without business writes. Repeating
+the 45-check readback reproduced the same evidence digest. The second
+receipt and final PO balance are separate acceptance steps.
