@@ -220,3 +220,22 @@ Detail (`Nos`, factor 1). Effective valuation was FIFO. Neither item had
 opening stock, a sales price, serial tracking, Batch tracking or expiry.
 No Item Price, Batch, Bin or ledger entries were added. This step did not
 receive any goods.
+
+### Two-line draft — not accepted
+
+The Pharmacy form passed a read-only check for two untracked items
+(2 × THB 5 and 3 × THB 7). A separate verified backup preceded one
+Record delivery action. The request returned HTTP 417. Readback found
+no receipt with the delivery reference; all 28 monitored datasets and
+the supplemental Item, Batch, permission and bundle checks were unchanged.
+The action was not repeated. No posting or supplier invoice followed.
+
+On the deployed `647cec9` build, the native new-document default matched
+the actor's and Buying Settings' buying price list. All eight submitted
+receipts for this supplier and company had `buying_price_list` as their
+only populated excluded header field. On the six standalone receipts,
+the ordinary price-list helper accepted the pricing facts, but the
+delivery review rejected the header at `delivery_receipts.py:179` in
+read-only checks. This demonstrates a compatibility gap, not a captured
+traceback for the failed Save. The HTTP status alone cannot establish
+whether another validation also failed.
