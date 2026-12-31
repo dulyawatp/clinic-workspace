@@ -106,3 +106,22 @@ Existing invoice rows and the receipt were unchanged. No payment, GL,
 Payment Ledger, Stock Ledger, Bin or Serial and Batch Bundle change was
 detected. The invoice count rose from two to three; Payment Entries
 remained at nine. This check ended at draft. Do not repeat the Save.
+
+## Pharmacy — post the same invoice without payment
+
+After a new verified backup (manifest SHA-256
+`5c4d93932f90706613d1eb114965077e54e5cb64b1fbacd04b104320169850bd`),
+a separate Pharmacy session opened the exact draft. The stored draft
+already showed the full outstanding amount, but there were no voucher GL
+or Payment Ledger rows yet. The operator checked the source quantity and
+rate, bill, revision, posting period, write/submit rights and the UI's
+Submit action before a single reviewed confirmation.
+
+Clinic UI returned HTTP 200. The same invoice advanced to `docstatus=1`,
+Unpaid, THB 5 outstanding. Its new revision matched the independent
+readback. The receipt became Completed and 100% billed. Two GL entries
+debited Stock Received But Not Billed and credited the supplier payable
+for THB 5 each. One Payment Ledger entry matched the invoice and liability.
+Stock Ledger, Bin, bundles and Payment Entries were unchanged. Only the
+target invoice, receipt, their children and the two ledger datasets
+changed among the monitored fields. No payment was initiated in this step.
