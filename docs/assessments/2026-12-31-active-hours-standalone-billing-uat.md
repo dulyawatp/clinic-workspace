@@ -161,3 +161,38 @@ running. No payment or confirmation should be replayed.
 
 This establishes single-line standalone receipt settlement, not
 multi-line billing, recovery after lost payment responses or concurrency.
+
+## Multi-line receiving — UAT configuration
+
+The Pharmacy user's native readback (`stock-receipts.log:1`) checked
+read permission and one child row on all ten visible receipts, with zero
+writes. The existing one-row
+entry form cannot create the multi-line source needed for a billing test.
+The Pharmacy actor had native Item create and Purchase Receipt create,
+read, write and submit permissions, but the deployed application also
+required site switches for Item creation and the delivery workspace.
+
+Before changing configuration, 26 of 28 monitored datasets still matched
+the settlement snapshot. Changing only the target invoice's `idx` from 3
+back to 1 in memory reproduced the prior invoice digest. The 76 GL rows
+outside the invoice and its two payments matched the pre-posting digest.
+The six voucher rows matched their accounts, supplier payable, THB
+amounts and submitted state, with `to_rename=0`. Installed ERPNext's
+`gl_entry.py:473–490` can rename temporary rows and change `modified`.
+This is a possible explanation, not proof of the exact changes to all
+six rows. No records were repaired or replayed.
+
+After a fresh verified database and site backup, only the following
+site-local settings were enabled on the existing private UAT:
+
+- `clinic_ui_purchase_stock_item_create_enabled`
+- `clinic_ui_delivery_receipt_workflow_enabled`
+- `clinic_ui_delivery_receipt_draft_enabled`
+
+The three booleans apply to eligible site users, not just the test
+account. They do not grant ERPNext permissions. The archived configuration
+matched all other keys and values. Common configuration, file ownership
+and mode, monitored business data and permission datasets were unchanged.
+Broad Batch master writes and the Doctor finish hook remained off.
+Activation alone is not acceptance of Item creation, multi-line receiving
+or invoice posting.
