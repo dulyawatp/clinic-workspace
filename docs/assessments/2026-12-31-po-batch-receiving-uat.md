@@ -293,3 +293,26 @@ The 45-check readback reproduced the same digest after reopening.
 The item and global over-receipt allowances were both zero and the site
 had no override role configured. This case did not attempt excess
 receipt or establish nonzero tolerance, concurrency, invoicing or payment.
+
+### Native allowance release — deployment only
+
+The same private UAT now serves selective tree `dc58a236` (14 files
+over `c1d35075`, from `10d8b97` and `6a81c57`). The native build and
+typecheck passed. Candidate results: app 5,130 passed; Clinic 11,509
+passed, 41 skipped; Photos 2,352 passed, 14 skipped.
+
+Before shutdown, the two partial receipts had new ledger identifiers.
+In-memory reconciliation reproduced the prior GL, Item and receipt
+digests. Both stock movements still matched their quantities, valuation,
+balances and links, but the original full SLE digest was not recovered.
+All 27 unrelated SLEs and 94 unrelated GL entries matched using voucher
+type and number. The new baseline used exact current records.
+
+The drained backup verified 15 files, 895 tables, six sequences and 70
+site archive members. The private relay was interrupted for about 149
+seconds. All 45 checks matched before shutdown, before reopening and
+after reopening. Ten services ran; the four old containers remained
+stopped. Three routes returned HTTP 200 through each of the private,
+host and backend checks, with seven matching asset hashes. This was not
+a restore drill or a test of excess receipt. No Item allowance changed
+during deployment.
