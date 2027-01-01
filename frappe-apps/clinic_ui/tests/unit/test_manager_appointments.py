@@ -42,8 +42,7 @@ class ManagerAppointmentsTests(unittest.TestCase):
         return manager_appointments.report(self.gateway)
 
     def test_bounded_projection_and_cohort(self):
-        result = manager_appointments._project(self.gateway, "Clinic A", date(2026, 11, 30),
-                                               date(2026, 12, 6), "Scheduled", 0)
+        result = self.report(period="week", anchor="2026-12-01", status="Scheduled")
         self.assertEqual((result["start"], result["end"]), ("2026-11-30", "2026-12-06"))
         self.assertEqual((result["total"], result["filtered_total"], result["limit"]), (3, 2, 25))
         self.assertEqual(result["status_counts"], [
@@ -55,12 +54,19 @@ class ManagerAppointmentsTests(unittest.TestCase):
                                            "status": "Scheduled", "practitioner": None}])
         self.frappe.db.sql.assert_called_once()
         self.assertNotIn("scheduled", str(result))
-        self.assertIn("Clinic A", self.frappe.db.sql.call_args_list[0].args[1])
-        sql = self.frappe.db.sql.call_args.args[0]
-        self.assertEqual(sql.count("company = %s AND BINARY company = BINARY %s"), 2)
-        self.assertIn("BINARY status AS status", sql)
-        self.assertIn("GROUP BY BINARY status", sql)
-        self.assertIn("BINARY status = BINARY %s", sql)
+        sql, params = self.frappe.db.sql.call_args.args
+        self.assertEqual(params, (
+            "Clinic A", "Clinic A", "2026-11-30", "2026-12-06",
+            "Clinic A", "Clinic A", "2026-11-30", "2026-12-06", "Scheduled", 25, 0,
+        ))
+        count_sql, row_sql = sql.split(" UNION ALL ")
+        for branch in (count_sql, row_sql):
+            self.assertIn("WHERE company = %s AND BINARY company = BINARY %s "
+                          "AND appointment_date BETWEEN %s AND %s", branch)
+        self.assertIn("BINARY status AS status", count_sql)
+        self.assertIn("GROUP BY BINARY status", count_sql)
+        self.assertNotIn("BINARY status = BINARY %s", count_sql)
+        self.assertIn("BINARY status = BINARY %s", row_sql)
         self.assertNotIn("page.practitioner", sql)
         self.assertNotIn("status, practitioner", sql)
 
@@ -161,6 +167,7 @@ class ManagerAppointmentsTests(unittest.TestCase):
         self.frappe.has_permission.return_value = False
         with self.assertRaises(PermissionError):
             self.report(period="week")
+        self.frappe.db.sql.assert_not_called()
 
     def test_conflicting_permission_flags_fail_closed(self):
         self.frappe.get_all.return_value = [{
