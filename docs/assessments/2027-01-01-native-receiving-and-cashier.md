@@ -114,11 +114,11 @@ operator. Excluding it reproduced the original Access Log digest. No
 manual flush, repeat print or repeat upload was used. Both staff accounts
 were active; this is not a former-employee test.
 
-## Remaining account lifecycle boundary
+## Account lifecycle boundary before the activation release
 
-The staff directory displays enabled state but has no public activation
-action. `_activation_options` and `staff_activation.py` are not a write
-path. The tested admin's User write permission alone does not qualify it.
+At this stage the staff directory displayed enabled state but had no
+public activation action. The tested admin's User write permission alone
+did not qualify a write path.
 
 In the installed Frappe version, `Document._save` checks freshness at
 `document.py:825`, runs validation at 831 and writes the User at 845.
@@ -129,9 +129,9 @@ write. That can release the earlier lock and leave the account enabled
 but logged out if saving subsequently fails. Disabling also clears three
 notification preferences; re-enabling does not restore them.
 
-No account was disabled or re-enabled. Do not claim session revocation
-or a safe staff update until the post-logout, pre-write freshness check
-and independent post-commit reconciliation have been qualified.
+No account was disabled or re-enabled in that earlier test. See the
+controlled handover on `819b874` below for the subsequent write and
+independent post-commit reconciliation.
 
 ## Outstanding invoices in Cashier
 
@@ -315,7 +315,7 @@ No new Contact job was observed. This is a failed acceptance case, not
 a successful disable or proof of a particular permission failure.
 No replay, inverse action or disabled-collector handover was attempted.
 
-### Native authority follow-up (not deployed)
+### Native authority follow-up (pre-deployment evaluation)
 
 An isolated read-only evaluation of the two proposed gateway methods on
 the installed site changed activation eligibility for the other synthetic
@@ -331,3 +331,43 @@ change, not an enabled-only change. Do not assume the remaining sessions
 would be unusable, or classify the handover as accepted. Recheck after
 natural expiry or qualify a separate synthetic case. Do not replay the
 previous action or change site session policy to make the test pass.
+
+### Former cashier handover — controlled UAT, 819b874
+
+The selective release added the runtime changes from `8c979bd` and
+`2ae6dd8` to `6124e5b`, with unchanged browser assets. All 15 cutover
+backup files matched their hashes. The relay stop-to-start interval was
+123 seconds. All 45 monitored datasets matched before reopening and
+afterward. This was not a restore drill.
+
+The new case used the original single-role cashier, not the dual-role
+account above. Each action had its own fresh Clinic Admin review, online
+backup (four verified files), confirmation and independent status GET.
+
+- Disable: one POST and one status GET, both HTTP 200. Native User was
+  disabled; all 34 sessions disappeared and 34 logout records were added.
+- While disabled, another cashier used their own login and found the
+  exact settled THB 570 cash receipt in Clinic UI. A separate native read
+  confirmed the Payment Entry owner remained the disabled cashier.
+  All 45 datasets matched across the lookup.
+  No payment, printing or attachment action was attempted.
+- Enable: one POST and one status GET, both HTTP 200. Native User and
+  Notification Settings were enabled with zero sessions. A fresh Chrome
+  login reached the Cashier workspace and created one new active session
+  distinct from the original 34. One successful login explained the
+  activity difference. The User payload digest changed on login; last
+  login advanced, but the digest alone cannot isolate every changed field.
+
+Within the 45 monitored datasets, both account changes affected only
+Contact, Contact Email, DocShare and Has Role. User, Notification Settings,
+sessions and audit records were checked separately. Contact data, role
+membership, business documents and GL, payment and stock ledgers remained
+unchanged. Each window had one finished site/actor-matched `create_contact`
+job and no new failed jobs in the observed default queue. The job description alone does not identify
+the target. Contact audit metadata changed. Native re-enabling did not
+restore `allowed_in_mentions` or `thread_notify`. No preferences were
+manually reset.
+
+The previous 403 did not recur. This does not identify its exact cause,
+establish session revocation above the native selection limit, or certify
+concurrent use or production readiness.
