@@ -400,6 +400,12 @@ create File. These predicates alone do not authorize every receipt
 operation. They did not provide a case with a denied linked document.
 No permission was withdrawn to manufacture one.
 
+An aggregate check also found one other enabled account mapped only to
+CAS without general non-share Payment Entry read. It was not among the
+authorized test logins used here. Role mapping does not prove a usable
+browser session or permission on a particular document. No login, reset,
+grant or account change was attempted for it.
+
 Both linked medication Items were enabled and billable. The installed
 Sales Invoice Item has `is_free_item`, but the site had no Pricing Rules,
 zero-rate Item Prices, free or zero-rate Sales Invoice Items, or zero-total
@@ -417,6 +423,17 @@ on an explicitly free medication, and the issue path at 443–451 does not
 issue a no-charge medication handoff. A promotion may add a different
 quantity than the doctor ordered. No Pricing Rule was created and no
 prescription or stock mapping was changed.
+
+An alternative, discounting the original medication row by 100%, would
+avoid adding a second line but does not supply the Doctor's no-charge
+authorization. The installed Pricing Rule has a percentage field; there
+were no active rules or promotional schemes and no submitted Sales Invoice
+Items with a 100% discount. In this release, mapped billable rows must
+retain the positive source price (`cashier_estimate.py:349–364`) and
+posting rejects a nonzero line discount (`cashier_posting_guard.py:488–489`).
+No discount was applied. Supporting this option would require an approved
+decision about who authorizes the exact medication and quantity, plus
+invoice and stock reconciliation. This is not a configuration-only fix.
 
 ### Supplier payment reconciliation — 819b874
 
@@ -478,3 +495,20 @@ This establishes same-tab recovery after loss of a successful response,
 not a server-side idempotency guarantee. The fresh session confirmed the
 balance only, after recovery. It did not recover an interrupted request
 from a closed tab or prove the identity of a payment from balance alone.
+
+### Supplier payment excluded from patient receipt history — 819b874
+
+The dual-role actor owned the submitted THB 2 supplier payment above and
+had native non-share read access to it. On the same posting date, one
+customer receipt was eligible for this actor and did not match the
+supplier payment identifier. In a fresh Chrome session the actor explicitly
+selected Cashier and searched History once by the exact supplier Payment
+Entry identifier and date. The live history endpoint returned HTTP 200,
+an empty list and `has_more: false`. The UI showed no matches and offered
+no receipt selection, printing or file upload. The web log contained one
+login POST and one history POST, with no print or attachment request.
+All 45 monitored datasets matched; the observer recorded only a new
+login and session. No additional payment was made.
+
+This is a negative result for the Customer/Receive filter on an otherwise
+readable Supplier/Pay document, not a denied session or a 403 test.
