@@ -283,3 +283,34 @@ withholds issue when the handoff contains a no-charge medication.
 Switching an existing medication to non-billable is therefore not a safe
 way to test free dispensing. No medication was changed. Mixed and wholly
 free native posting remain unverified; a missing price is not a free line.
+
+## Staff activation — controlled private UAT cutover
+
+Selective tree `6124e5b` applied only 17 files from `5b42bfc` and
+`44b63d4` to `abb1eb9`. Typecheck and native build passed (chunk size
+warning). App: 5,187 passed; Clinic: 11,699 passed, 41 skipped; Photos:
+2,352 passed, 14 skipped.
+
+All 15 backup hashes matched before detaching the previous backend.
+The relay was unavailable for about 160 seconds. The four replacement
+services started on the same site. The worker was idle and the scheduler
+running. Private, host and backend checks returned HTTP 200 for four
+routes including staff management, with seven asset hashes matching.
+All 45 business comparisons matched before and after reopening. No restore
+was performed.
+
+The synthetic admin opened the exact disable review in Clinic UI.
+The first operator confirmation failed local JSON format validation
+before dispatch. No intent or activation POST was observed. Independent
+readback matched the pre-action snapshot, including the enabled account
+and 34 sessions. The abandoned review and backup are not reusable.
+
+After independent review, a new isolated run used a fresh UI review
+and a four-file backup bound to the complete pre-action evidence.
+The exact account review returned HTTP 200. The only activation POST
+returned HTTP 403. The native before and after snapshots were identical:
+the collector remained enabled with 34 sessions, no additional logout
+records, and unchanged permissions, preferences, Contact and ledgers.
+No new Contact job was observed. This is a failed acceptance case, not
+a successful disable or proof of a particular permission failure.
+No replay, inverse action or disabled-collector handover was attempted.
