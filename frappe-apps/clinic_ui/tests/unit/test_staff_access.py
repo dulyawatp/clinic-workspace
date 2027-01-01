@@ -21,6 +21,41 @@ from clinic_ui.runtime.staff_creation_freshness import staff_role_edit_current
 
 from .fake_gateway import SECRET
 
+
+def test_activation_deployment_qualification_uses_no_metadata_sql(monkeypatch):
+    from clinic_ui.runtime import owner_assignment_automation, owner_assignment_site_policy
+    activation = SimpleNamespace(logout_runtime_matches=None)
+    monkeypatch.setitem(sys.modules, "clinic_ui.runtime.staff_activation", activation)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("activation must not consult storage SQL")
+
+    connection = SimpleNamespace(cursor=forbidden)
+    conf = {"db_name": "clinic", "db_type": "mariadb"}
+    frappe = SimpleNamespace(
+        db=SimpleNamespace(_conn=connection, sql=forbidden), conf=conf,
+        local=SimpleNamespace(site="clinic.test"), flags=SimpleNamespace(),
+    )
+    gateway = SimpleNamespace(
+        frappe=frappe, site="clinic.test", refresh_site_config=lambda: None, _configuration=lambda: conf,
+    )
+    checks = []
+    for module, name in (
+        (owner_assignment_site_policy, "enrolled"),
+        (owner_assignment_site_policy, "_native_matches"),
+        (owner_assignment_site_policy, "_linked_meta_matches"),
+        (owner_assignment_site_policy, "_observe_linked_creation_hooks"),
+        (owner_assignment_automation, "_pinned_runtime"),
+        (activation, "logout_runtime_matches"),
+    ):
+        monkeypatch.setattr(module, name, lambda *args, name=name: not checks.append(name), raising=False)
+
+    assert Gateway.staff_activation_deployment_ready(gateway, connection) is True
+    assert len(checks) == 6
+    monkeypatch.setattr(owner_assignment_site_policy, "_linked_meta_matches", lambda _: False)
+    assert Gateway.staff_activation_deployment_ready(gateway, connection) is False
+
+
 CREATE_FIELDS = (
     "email", "first_name", "last_name", "enabled", "user_type",
     "send_welcome_email", "roles",
@@ -6244,9 +6279,15 @@ def test_profile_options_stays_internal(profile_read, monkeypatch):
     assert not hasattr(rpc, "profile_options")
     assert not hasattr(rpc, "staff_profile_edit_current")
     assert not hasattr(rpc, "_activation_options")
-    assert not hasattr(rpc, "activation_options")
+    assert not hasattr(rpc, "_update_activation")
+    assert hasattr(rpc, "activation_options")
+    assert hasattr(rpc, "activation_status")
+    assert hasattr(rpc, "update_activation")
     assert "profile_options" not in whitelisted
     assert "staff_profile_edit_current" not in whitelisted
+    assert "activation_options" in whitelisted
+    assert "activation_status" in whitelisted
+    assert "update_activation" in whitelisted
     assert "role_options" in whitelisted
 
 

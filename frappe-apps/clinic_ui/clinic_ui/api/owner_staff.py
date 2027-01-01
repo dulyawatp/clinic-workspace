@@ -25,7 +25,10 @@ def _raise_rpc_error(status, code=None):
 def _rpc_result(call):
     try:
         result = call()
-    except owner_staff.RoleAssignmentWriteUncertain as failure:
+    except (
+        owner_staff.RoleAssignmentWriteUncertain,
+        owner_staff.ActivationWriteUncertain,
+    ) as failure:
         _raise_rpc_error(failure.http_status_code, failure.safe_code)
 
     if isinstance(result, tuple) and len(result) == 2:
@@ -125,6 +128,45 @@ def confirm_role_assignment(**form):
     csrf = _csrf_token(form)
     return _rpc_result(
         lambda: owner_staff.confirm_role_assignment(gateway, body, csrf),
+    )
+
+
+@frappe.whitelist(methods=["GET"])
+def activation_options(user_id=None, enabled=None):
+    _require_rpc_context(
+        "GET", "clinic_ui.api.owner_staff.activation_options",
+    )
+    if type(enabled) is not str or enabled not in ("true", "false"):
+        _raise_rpc_error(422)
+    gateway = Gateway()
+    return _rpc_result(
+        lambda: owner_staff.activation_options(
+            gateway, user_id, enabled == "true",
+        ),
+    )
+
+
+@frappe.whitelist(methods=["GET"])
+def activation_status(user_id=None):
+    _require_rpc_context(
+        "GET", "clinic_ui.api.owner_staff.activation_status",
+    )
+    gateway = Gateway()
+    return _rpc_result(
+        lambda: owner_staff.activation_status(gateway, user_id),
+    )
+
+
+@frappe.whitelist(methods=["POST"])
+def update_activation(**form):
+    _require_rpc_context(
+        "POST", "clinic_ui.api.owner_staff.update_activation",
+    )
+    gateway = Gateway()
+    body = _body(form)
+    csrf = _csrf_token(form)
+    return _rpc_result(
+        lambda: owner_staff.update_activation(gateway, body, csrf),
     )
 
 

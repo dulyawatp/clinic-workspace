@@ -28,3 +28,14 @@ Check actual sessions, account state, audit, roles, and prior receipts and
 ledger balances. Confirm another authorized cashier can work with the
 original receipt while its collector is disabled. No production change,
 new privilege, custom lock or core modification.
+
+## Native lifecycle boundary
+
+Use native lifecycle boundaries, not Python stack inspection, caller
+identity or an empty callback queue, to distinguish the logout interval
+from protected persistence. Normal Activity Log cache and realtime work
+must still run. Verify authority and the original revision on current
+records immediately after native validation, before the User write.
+Bind transaction checks to the concrete request database and connection.
+Never mistake the request proxy for the database instance. Keep an
+uncertain result separate from a fresh observation of account status.

@@ -804,6 +804,38 @@ class Gateway(OwnerAssignmentGatewayMixin):
             and self.frappe.db._conn is connection
         )
 
+    def staff_activation_deployment_ready(self, connection):
+        """Check installed native code, metadata and hooks, not physical storage."""
+        from clinic_ui.runtime.owner_assignment_automation import _pinned_runtime
+        from clinic_ui.runtime.owner_assignment_site_policy import (
+            _linked_meta_matches,
+            _linked_scope_matches,
+            _native_matches,
+            _observe_linked_creation_hooks,
+            enrolled,
+        )
+        from clinic_ui.runtime.staff_activation import logout_runtime_matches
+
+        self.refresh_site_config()
+        conf = self._configuration()
+        db_name = conf.get("db_name")
+        return (
+            connection is not None
+            and self.frappe.db._conn is connection
+            and not getattr(self.frappe, "in_test", False)
+            and not getattr(self.frappe.flags, "in_install", False)
+            and isinstance(db_name, str) and bool(db_name)
+            and _linked_scope_matches(self.frappe, self.site, conf, db_name)
+            and enrolled(self.frappe, self.site, conf) is True
+            and _native_matches(self.frappe) is True
+            and _linked_meta_matches(self.frappe) is True
+            and _observe_linked_creation_hooks(self.frappe) is True
+            and _pinned_runtime(self.frappe) is True
+            and logout_runtime_matches(self.frappe) is True
+            and self.frappe.db._conn is connection
+            and _linked_scope_matches(self.frappe, self.site, self._configuration(), db_name)
+        )
+
     @staticmethod
     def _staff_role_other_fields(doc):
         """Take an independent projection of User contents outside the role table."""

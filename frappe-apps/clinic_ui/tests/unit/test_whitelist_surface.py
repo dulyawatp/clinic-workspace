@@ -156,6 +156,9 @@ EXPECTED_ENDPOINTS = {
     "clinic_ui.api.owner_staff.confirm_role_assignment",
     "clinic_ui.api.owner_staff.reconcile_role_assignment",
     "clinic_ui.api.owner_staff.close_unused_role_assignment",
+    "clinic_ui.api.owner_staff.activation_options",
+    "clinic_ui.api.owner_staff.activation_status",
+    "clinic_ui.api.owner_staff.update_activation",
     "clinic_ui.api.active_doctor_hours.search",
     "clinic_ui.api.active_doctor_hours.detail",
     "clinic_ui.api.active_doctor_hours.add_slot",
@@ -367,6 +370,9 @@ EXPECTED_METHODS = {
     "clinic_ui.api.owner_staff.confirm_role_assignment": ["POST"],
     "clinic_ui.api.owner_staff.reconcile_role_assignment": ["GET"],
     "clinic_ui.api.owner_staff.close_unused_role_assignment": ["POST"],
+    "clinic_ui.api.owner_staff.activation_options": ["GET"],
+    "clinic_ui.api.owner_staff.activation_status": ["GET"],
+    "clinic_ui.api.owner_staff.update_activation": ["POST"],
     "clinic_ui.api.active_doctor_hours.search": ["POST"],
     "clinic_ui.api.active_doctor_hours.detail": ["POST"],
     "clinic_ui.api.active_doctor_hours.add_slot": ["POST"],
@@ -566,6 +572,7 @@ class WhitelistSurfaceTests(unittest.TestCase):
         active_doctor_hours_adapter = PACKAGE_ROOT / "runtime" / "active_doctor_hours.py"
         procedure_template_adapter = PACKAGE_ROOT / "runtime" / "procedure_template_setup.py"
         reception_actions_adapter = PACKAGE_ROOT / "runtime" / "reception_appointment_actions.py"
+        staff_activation_adapter = PACKAGE_ROOT / "runtime" / "staff_activation.py"
         for path in sorted(PACKAGE_ROOT.rglob("*.py")):
             tree = _tree_without_docstrings(path)
             for node in ast.walk(tree):
@@ -588,6 +595,9 @@ class WhitelistSurfaceTests(unittest.TestCase):
                         if path == lab_role_setup and ast.unparse(node) == "role.insert()":
                             continue
                         if (path == reception_actions_adapter and ast.unparse(node) == "doc.save()"):
+                            continue
+                        if (path == staff_activation_adapter and ast.unparse(node) == "doc.save()"
+                                and not node.args and not node.keywords):
                             continue
                         if (path == recovery_adapter and ast.unparse(func) in ("pick.cancel", "pick.delete")
                                 and not node.args and not node.keywords):

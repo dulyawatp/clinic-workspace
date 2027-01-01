@@ -3,10 +3,11 @@
 from clinic_ui.core import owner_clinic_role_assignment as assignment
 from clinic_ui.core import owner_staff_contract as contract
 from clinic_ui.core.policy import SUPPORTED_ROLE_CODES
-from clinic_ui.endpoints import production_read
+from clinic_ui.endpoints import production_read, staff_activation
 from clinic_ui.runtime import staff_access, staff_maintainer, staff_role_summary
 
 ROLE_ASSIGNMENT_CAPABILITY = "write.owner.staff.role_assignment"
+ActivationWriteUncertain = staff_activation.ActivationWriteUncertain
 
 
 class RoleAssignmentWriteUncertain(Exception):
@@ -381,6 +382,67 @@ def _activation_options(gateway, user_id, enabled):
     return result
 
 
+def activation_options(gateway, user_id, enabled):
+    """Return the current state for one exact desired transition."""
+    return _activation_options(gateway, user_id, enabled)
+
+
+def activation_status(gateway, user_id):
+    """Report current state after fresh read-only authorization; never writes."""
+    from datetime import datetime
+
+    from clinic_ui.core.text import is_wire_safe_text
+
+    production = production_read.authorize_if_selected(
+        gateway, SUPPORTED_ROLE_CODES, strict_selection=True,
+    )
+    if production is None or not is_wire_safe_text(user_id, 140):
+        gateway.deny()
+    _, view, _ = production
+    result = {}
+
+    def same_session():
+        session = gateway.frappe.session
+        return session.user == view.user and session.sid == view.sid
+
+    def read():
+        if user_id in (view.user, "Administrator", "Guest"):
+            return False
+        company = staff_access.role_actor_company(gateway, view)
+        if company is None or not same_session():
+            return False
+        doc = gateway.frappe.get_doc("User", user_id)
+        if (
+            doc is None or not same_session()
+            or not gateway.frappe.has_permission(
+                "User", ptype="read", user=view.user, doc=doc,
+                ignore_share_permissions=True, throw=False,
+            ) is True
+            or not staff_access.activation_status_fields_read_allowed(
+                gateway, doc, view.user,
+            )
+            or not same_session()
+            or staff_access.role_actor_company(gateway, view) != company
+        ):
+            return False
+        current, modified = doc.enabled, doc.modified
+        if isinstance(modified, datetime):
+            modified = str(modified)
+        if (
+            type(current) is not int or current not in (0, 1)
+            or not is_wire_safe_text(modified, 64)
+            or doc.doctype != "User" or doc.name != user_id or doc.email != user_id
+            or not same_session()
+        ):
+            return False
+        result.update(userId=user_id, version=modified, enabled=bool(current))
+        return True
+
+    if not staff_access.safe_discovery_probe(gateway, read):
+        gateway.deny()
+    return result
+
+
 def _reset_options(gateway, user_id):
     """Review one exact enabled target; this does not authorize password reset."""
     from datetime import datetime
@@ -430,6 +492,11 @@ def _reset_options(gateway, user_id):
     if not staff_access.safe_discovery_probe(gateway, read):
         gateway.deny()
     return result
+
+
+def update_activation(gateway, body, csrf):
+    """Run one reviewed native account status transition."""
+    return staff_activation._update_activation(gateway, body, csrf)
 
 
 def update_roles(gateway, body, csrf):

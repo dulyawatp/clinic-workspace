@@ -36,6 +36,7 @@ Only the original private UAT, synthetic staff, verified backups and Clinic UI b
 - [ ] Run `PYTHONPATH=frappe-apps/clinic_ui python3 -m pytest -q frappe-apps/clinic_ui/tests/unit/test_staff_activation.py` and confirm missing operation failures.
 - [ ] Verify installed validation order and native freshness mechanism before enabling POST. Qualify an isolated User controller calling `super().validate()` once, with no global hook, override or monkeypatch. After validation, compare a fresh native ORM read with the original persisted snapshot and reauthorize actor, SID, CSRF, Company, permissions and protected links. Reuse `_activation_options`, `_propose` and `_require_readback`. Stop if freshness cannot be proven; never roll back to a savepoint invalidated by logout.
 - [ ] Test unexpected commit, actor default loss, notification failure and asynchronous Contact effects. Hold live activation if the admin's defaults or unrelated records could change.
+- [ ] Reproduce proxy identity and pending native Activity Log callbacks separately. Both must permit normal disable. Use the native validation boundary instead of inspecting frames or requiring empty callback queues. Preserve native callback execution, reject stale post-logout authority, and classify unexpected persistence as uncertain.
 - [ ] Run the same tests plus `test_staff_access.py`; require all pass and independent review before committing.
 
 ### Task 2: Confirmation and recovery

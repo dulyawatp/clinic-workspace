@@ -261,6 +261,35 @@ def _activation_fields_read_allowed(gateway, doc, actor):
     return _exact_user_fields_read_allowed(gateway, doc, actor, operation="activation")
 
 
+def activation_status_fields_read_allowed(gateway, doc, actor):
+    """Corroborate read-only status disclosure after an independent request."""
+    return _exact_user_fields_read_allowed(gateway, doc, actor, operation="activation_status")
+
+
+def activation_logout_defaults_safe(gateway, actor, connection=None):
+    """Delegate native logout-default locking without weakening the guard."""
+    try:
+        from clinic_ui.runtime import staff_activation as activation
+
+        return activation.activation_logout_defaults_safe(
+            gateway, actor, connection=connection,
+        ) is True
+    except Exception:
+        return False
+
+
+def activation_write_ready(gateway, connection, *, target=None, desired=None):
+    """Delegate deployment and exact native target qualification."""
+    try:
+        from clinic_ui.runtime import staff_activation as activation
+
+        return activation.activation_write_ready(
+            gateway, connection, target=target, desired=desired,
+        ) is True
+    except Exception:
+        return False
+
+
 def _reset_fields_read_allowed(gateway, doc, actor):
     """Corroborate exact disclosure and parent write, not reset authority."""
     return _exact_user_fields_read_allowed(gateway, doc, actor, operation="reset")
@@ -280,11 +309,13 @@ def _exact_user_fields_read_allowed(gateway, doc, actor, *, operation):
         write_fields = _PROFILE_FIELDS
     elif operation == "activation":
         write_fields = _ACTIVATION_FIELDS
-    elif operation in {"reset", "reset_write"}:
+    elif operation in {"reset", "reset_write", "activation_status"}:
         write_fields = ()
     else:
         return False
-    read_fields = ("enabled", "email", "modified") if operation in {"reset", "reset_write"} else (
+    read_fields = ("enabled", "email", "modified") if operation in {
+        "reset", "reset_write", "activation_status",
+    } else (
         *write_fields, "email", "modified",
     )
 
@@ -317,7 +348,8 @@ def _exact_user_fields_read_allowed(gateway, doc, actor, *, operation):
 
         # Email is also identity evidence: name/email equality must not echo a
         # masked email. Standard modified keeps its exact-document read rule.
-        required = {"read": {0}, "write": {0}, "mask": set()}
+        required = {"read": {0}, "write": set() if operation == "activation_status" else {0},
+                    "mask": set()}
         for name in read_fields:
             field, observed = meta.get_field(name), current.get_field(name)
             if name == "modified" and field is None and observed is None:
@@ -329,7 +361,7 @@ def _exact_user_fields_read_allowed(gateway, doc, actor, *, operation):
                     return False
                 if name == "enabled" and (
                     definition.fieldtype != "Check" or definition.options not in (None, "")
-                    or (operation == "activation" and (
+                    or (operation in {"activation", "activation_status"} and (
                         type(definition.read_only) not in (int, bool) or definition.read_only != 1
                     ))
                 ):
