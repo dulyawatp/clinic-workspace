@@ -512,3 +512,33 @@ login and session. No additional payment was made.
 
 This is a negative result for the Customer/Receive filter on an otherwise
 readable Supplier/Pay document, not a denied session or a 403 test.
+
+### Restricted Cashier: receipt history denied — 819b874
+
+Clinic Admin used Add Staff once to create a new synthetic System User
+with only the direct `Clinic Cashier` role. The native Contact matched
+the user and primary email. No welcome email was sent. The native Forgot
+Password form produced one message addressed only to the new account in
+internal Mailpit. Password setup cleared the reset key and started one
+session. A fresh Chrome login started a second session.
+
+The account could open the Cashier workspace but lacked Payment Entry
+read permission, both generally and on the known THB 570 Customer/Receive
+receipt, with and without shares. Searching by its exact identifier and
+posting date through the normal History form produced one genuine
+`payment_receipt.history` HTTP 403. No receipt or print/upload controls
+were offered. The web log showed only login and history POSTs in the
+lookup window. All 45 monitored datasets matched across that window.
+
+Clinic Admin disabled the account once through Clinic UI. Independent
+readback confirmed disabled User and Notification Settings, two logout
+records and zero remaining sessions. No existing account's roles were
+changed. Four separate pre-action backups passed 16 artifact checksum
+checks. Across the four actions, only Contact, Contact Email, DocShare
+and Has Role changed within the 45 monitored datasets. No stock or
+accounting movement was recorded.
+
+This proves denial of history for a Cashier lacking Payment Entry read.
+It does not establish which permission check returned the 403, denial of
+print or attachment RPCs, or loss of access to a single linked document
+for a Cashier who otherwise has Payment Entry read.
