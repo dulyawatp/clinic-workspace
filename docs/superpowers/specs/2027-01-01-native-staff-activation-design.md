@@ -39,3 +39,12 @@ records immediately after native validation, before the User write.
 Bind transaction checks to the concrete request database and connection.
 Never mistake the request proxy for the database instance. Keep an
 uncertain result separate from a fresh observation of account status.
+
+## Native authority for activation
+
+For activation only, evaluate actual User permissions and role effects
+instead of rejecting a role because its name contains `admin` or
+`manager`. Do not make a `Stock Manager` exception or grant a role.
+Keep protected identities, protected roles, mapped management roles,
+and field, session and revision checks. Profile editing and assignment
+are separate operations. Disabling a User is not proof of session removal.

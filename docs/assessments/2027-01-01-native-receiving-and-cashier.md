@@ -314,3 +314,20 @@ records, and unchanged permissions, preferences, Contact and ledgers.
 No new Contact job was observed. This is a failed acceptance case, not
 a successful disable or proof of a particular permission failure.
 No replay, inverse action or disabled-collector handover was attempted.
+
+### Native authority follow-up (not deployed)
+
+An isolated read-only evaluation of the two proposed gateway methods on
+the installed site changed activation eligibility for the other synthetic
+collector (Pharmacy and Cashier) from denied to allowed. The same account
+remained ineligible for profile editing and for an already-enabled
+transition. No account, role or receipt was modified. This was not a
+browser write test and does not explain the earlier collector's HTTP 403.
+
+The installed `get_sessions_to_clear` selected 100 of 184 session rows.
+At the last observation 175 were newer than the native expiry threshold.
+`User.on_update` only performs its extra forced clear on a user type
+change, not an enabled-only change. Do not assume the remaining sessions
+would be unusable, or classify the handover as accepted. Recheck after
+natural expiry or qualify a separate synthetic case. Do not replay the
+previous action or change site session policy to make the test pass.

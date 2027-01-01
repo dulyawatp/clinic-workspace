@@ -4666,7 +4666,7 @@ def test_activation_target_requires_exact_opposite_native_state(profile_read, st
 @pytest.mark.parametrize("issue", [
     "missing_doc", "missing_desired", "malformed_doc",
     "empty_id", "malformed_id", "name", "email", "doctype", "actor", "self",
-    "Administrator", "Guest",
+    "self_case", "Administrator", "administrator", "Guest", "guest", "configured_owner_case",
 ])
 def test_activation_target_rejects_invalid_identity_before_permissions(profile_read, issue):
     value, target, _, events = profile_read
@@ -4681,9 +4681,14 @@ def test_activation_target_rejects_invalid_identity_before_permissions(profile_r
         del kwargs["enabled"]
     elif issue == "malformed_doc":
         kwargs["doc"] = {}
-    elif issue in {"empty_id", "malformed_id", "self", "Administrator", "Guest"}:
-        target = {"empty_id": "", "malformed_id": " peer", "self": actor}.get(issue, issue)
+    elif issue in {"empty_id", "malformed_id", "self", "self_case",
+                   "Administrator", "administrator", "Guest", "guest"}:
+        target = {
+            "empty_id": "", "malformed_id": " peer", "self": actor, "self_case": actor.upper(),
+        }.get(issue, issue)
         doc.name = doc.email = target
+    elif issue == "configured_owner_case":
+        value._site_config["clinic_ui_owner_role_assignment_owner_user"] = target.upper()
     elif issue in {"name", "email", "doctype"}:
         setattr(doc, issue, "not-exact")
     elif issue == "actor":
@@ -4699,7 +4704,9 @@ def test_activation_target_rejects_invalid_identity_before_permissions(profile_r
 
 @pytest.mark.parametrize("issue", [
     "missing_state", "website", "profile", "profiles", "social", "protected",
-    "privileged", "role_bundle", "role_effect", "no_desk",
+    "Healthcare Administrator", "healthcare administrator", "System Manager", "system manager",
+    "Workspace Manager", "workspace manager", "role_bundle", "role_bundle_case",
+    "role_effect", "disabled_role", "no_desk",
     "mask", "field_read", "role_child_read", "social_child_read",
     "read", "write", "share_only",
 ])
@@ -4718,15 +4725,22 @@ def test_activation_target_reuses_exact_protections(profile_read, issue):
         doc.role_profiles = [SimpleNamespace(role_profile="Managed")]
     elif issue == "social":
         doc.social_logins = [SimpleNamespace(provider="external")]
-    elif issue in {"protected", "privileged"}:
-        role = "Owner" if issue == "protected" else "Custom Manager"
+    elif issue in {
+        "protected", "Healthcare Administrator", "healthcare administrator",
+        "System Manager", "system manager", "Workspace Manager", "workspace manager",
+    }:
+        role = "Owner" if issue == "protected" else issue
         doc.roles = [*doc.roles, SimpleNamespace(role=role)]
         f.documents[("Role", role)] = {"name": role, "disabled": 0, "desk_access": 1}
         grant(f, "Role", "read", doc=role)
     elif issue == "role_bundle":
         role_map["MGR"] = ["Clinic Cashier"]
+    elif issue == "role_bundle_case":
+        role_map["ADM"] = ["clinic cashier"]
     elif issue == "role_effect":
         f.meta["User"].permissions.append({"role": "Clinic Cashier", "write": 1})
+    elif issue == "disabled_role":
+        f.documents[("Role", "Clinic Cashier")]["disabled"] = 1
     elif issue == "no_desk":
         f.documents[("Role", "Clinic Cashier")]["desk_access"] = 0
     elif issue == "mask":
@@ -4746,6 +4760,45 @@ def test_activation_target_reuses_exact_protections(profile_read, issue):
         target, f.session.user, role_map, doc=doc, enabled=False,
     ) is False
     assert f.profile_documents == [doc]
+    assert events == []
+
+
+@pytest.mark.parametrize("desired", [False, True], ids=["disable", "enable"])
+@pytest.mark.parametrize("role", ["Stock Manager", "Custom Manager", "Custom Admin"])
+def test_activation_target_uses_role_effects_not_labels(profile_read, desired, role):
+    value, target, record, events = profile_read
+    f = value.frappe
+    record["enabled"] = int(not desired)
+    record["roles"].append(SimpleNamespace(role=role))
+    f.documents[("Role", role)] = {"name": role, "disabled": 0, "desk_access": 1}
+    grant(f, "Role", "read", doc=role)
+    doc = f.get_doc("User", target)
+    role_map = value._staff_role_map()
+
+    assert value._staff_activation_target(
+        target, f.session.user, role_map, doc=doc, enabled=desired,
+    )
+    assert f.profile_user_checks == [("read", True), ("write", True)]
+    f.meta["User"].permissions.append({"role": role, "write": 1})
+    assert not value._staff_activation_target(
+        target, f.session.user, role_map, doc=doc, enabled=desired,
+    )
+    assert events == []
+
+
+@pytest.mark.parametrize("role", ["Stock Manager", "Custom Manager", "Custom Admin"])
+@pytest.mark.parametrize("review", [owner_staff.profile_options, owner_staff._reset_options])
+def test_admin_manager_labels_still_block_profile_and_reset_review(activation_read, role, review):
+    value, target, record, events = activation_read
+    f = value.frappe
+    assert review(value, target)["userId"] == target
+    f.profile_documents.clear()
+    record["roles"].append(SimpleNamespace(role=role))
+    f.documents[("Role", role)] = {"name": role, "disabled": 0, "desk_access": 1}
+    grant(f, "Role", "read", doc=role)
+
+    with pytest.raises(PermissionError):
+        review(value, target)
     assert events == []
 
 

@@ -38,6 +38,9 @@ Only the original private UAT, synthetic staff, verified backups and Clinic UI b
 - [ ] Test unexpected commit, actor default loss, notification failure and asynchronous Contact effects. Hold live activation if the admin's defaults or unrelated records could change.
 - [ ] Reproduce proxy identity and pending native Activity Log callbacks separately. Both must permit normal disable. Use the native validation boundary instead of inspecting frames or requiring empty callback queues. Preserve native callback execution, reject stale post-logout authority, and classify unexpected persistence as uncertain.
 - [ ] Run the same tests plus `test_staff_access.py`; require all pass and independent review before committing.
+- [ ] Activation follow-up: in `frappe-apps/clinic_ui/tests/unit/test_staff_access.py`, reproduce rejection of benign `Stock Manager` and admin-labelled roles for both directions. Keep protected identity, native User administration effects, share-only and profile-edit denials covered.
+- [ ] In `frappe-apps/clinic_ui/clinic_ui/runtime/frappe_gateway.py`, remove substring classification only for activation; retain exact protections and native authorization. Run the staff suites and independent review before inclusion with the lazy-connection correction.
+- [ ] On UAT, review eligibility separately from a write. Do not reuse a spent request or assume that Frappe clears every session. Require complete session reconciliation for acceptance.
 
 ### Task 2: Confirmation and recovery
 

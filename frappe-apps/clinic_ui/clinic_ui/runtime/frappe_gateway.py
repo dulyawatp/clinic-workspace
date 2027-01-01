@@ -4687,6 +4687,12 @@ class Gateway(OwnerAssignmentGatewayMixin):
         """Veto an ineligible activation target; does not authorize the action."""
         if doc is None or type(enabled) is not bool or not is_wire_safe_text(user, 140):
             return False
+        if (
+            not isinstance(actor, str)
+            or user.casefold() in (actor.casefold(), "administrator", "guest")
+            or self._staff_system_manager_owner(user)
+        ):
+            return False
         return self._staff_user_target(
             user, actor, role_map, doc=doc, activation_state=enabled,
         )
@@ -4735,15 +4741,25 @@ class Gateway(OwnerAssignmentGatewayMixin):
                 or doc.user_emails or doc.user_image or doc.banner_image
                 or any(not isinstance(role, str) or not role for role in roles)
                 or len(set(roles)) != len(roles)
-                or any(any(word in role.casefold() for word in ("admin", "manager"))
-                       for role in roles)
-                or any(set(roles).intersection(role_map.get(code, ())) for code in ("MGR", "ADM"))
+                or (activation_state is None and any(
+                    any(word in role.casefold() for word in ("admin", "manager")) for role in roles
+                ))
             ):
+                return False
+            target_roles = set(roles)
+            mapped_management = {role for code in ("MGR", "ADM") for role in role_map.get(code, ())}
+            if activation_state is not None:
+                target_roles = {role.casefold() for role in roles}
+                mapped_management = {role.casefold() for role in mapped_management}
+            if target_roles.intersection(mapped_management):
                 return False
             if exact:
                 from clinic_ui.core.owner_clinic_role_assignment import PROTECTED_ROLE_NAMES
 
-                if set(roles).intersection(PROTECTED_ROLE_NAMES) or not self.staff_role_edit_effects_safe(roles):
+                protected_roles = PROTECTED_ROLE_NAMES
+                if activation_state is not None:
+                    protected_roles = {role.casefold() for role in protected_roles | {"Workspace Manager"}}
+                if target_roles.intersection(protected_roles) or not self.staff_role_edit_effects_safe(roles):
                     return False
             return self.owner_roles_keep_desk(roles)
         except Exception:
