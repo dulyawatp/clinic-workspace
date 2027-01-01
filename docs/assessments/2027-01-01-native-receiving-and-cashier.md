@@ -443,3 +443,38 @@ the original review and exactly one qualifying later payment. A fresh
 invoice lookup can confirm the current balance, not recover that review
 or prove that a particular interrupted payment succeeded. Do not repost
 based on a missing or ambiguous status.
+
+### Lost supplier payment response — controlled UAT, 819b874
+
+This was a new synthetic transaction, not a retry of either settled
+invoice. The Pharmacy + Cashier operator explicitly selected Pharmacy.
+The native preview of one standalone, unbilled receipt (1 × THB 5)
+left all 45 monitored datasets unchanged. Save, Submit and partial
+payment each had a separate confirmation and a separate four-file
+backup with verified hashes. No money was transferred.
+
+1. One Save created one linked Purchase Invoice draft and one line.
+   One Submit completed billing of the receipt, left THB 5 outstanding,
+   posted two balanced GL entries and one payable ledger entry of +5,
+   and made no stock movement.
+2. Pharmacy recorded THB 2 Cash once. The test relay retained the
+   genuine, validated HTTP 200 result and dropped delivery to the browser.
+   Clinic UI showed uncertainty. In the same tab, **Check payment status** sent
+   the original reviewed values to `payment_status` once. Web logs showed
+   one `pay` and one `payment_status`, both HTTP 200. No second payment
+   was sent.
+3. The upstream message, recovered message and independent ERPNext
+   readback identified the same submitted Payment Entry and exact THB 2
+   allocation. GL debited supplier payables and credited Cash by THB 2.
+   One payable ledger entry of −2 left THB 3 due, matching the Partly
+   Paid invoice. No stock or unrelated ledger change was observed.
+4. A fresh Chrome login and one invoice detail request showed THB 5
+   total and THB 3 outstanding. The action to record another payment
+   was available for the remaining balance and was not used. All 45
+   datasets matched the post-payment snapshot before and after lookup.
+   Leave the remaining THB 3 unpaid; do not replay this case.
+
+This establishes same-tab recovery after loss of a successful response,
+not a server-side idempotency guarantee. The fresh session confirmed the
+balance only, after recovery. It did not recover an interrupted request
+from a closed tab or prove the identity of a payment from balance alone.
