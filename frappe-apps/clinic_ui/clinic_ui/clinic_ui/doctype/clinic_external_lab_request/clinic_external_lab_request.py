@@ -12,10 +12,18 @@ DISPATCH = ("provider", "provider_reference", "sent_at")
 RECEIPT = ("report_category", "report_file")
 REVIEW = ("interpretation",)
 AUDIT = ("sent_by", "received_by", "received_at", "reviewed_by", "reviewed_at")
+STATE_STATUS = (("Ordered", 0), ("Sent", 0), ("Received", 1), ("Reviewed", 1))
+TRANSITIONS = (("Ordered", "Sent"), ("Sent", "Received"), ("Received", "Reviewed"))
 
 
 class ClinicExternalLabRequest(Document):
     def validate(self) -> None:
+        self._validate_request()
+
+    def before_update_after_submit(self) -> None:
+        self._validate_request()
+
+    def _validate_request(self) -> None:
         previous = self.get_doc_before_save()
         if previous is not None and self.service_request != previous.service_request:
             frappe.throw("Service Request cannot be changed.")
@@ -35,6 +43,8 @@ class ClinicExternalLabRequest(Document):
             or order.practitioner != self.practitioner
         ):
             frappe.throw("External lab request requires a submitted active lab order with matching practitioner.")
+        if previous is not None and self.practitioner != previous.practitioner:
+            frappe.throw("Practitioner cannot be changed.")
 
         workflow_name = get_workflow_name(self.doctype)
         if not workflow_name:
@@ -48,8 +58,8 @@ class ClinicExternalLabRequest(Document):
             frappe.throw("External Lab Request Workflow must use workflow_state and start at Ordered.")
 
         if previous is None:
-            if self.workflow_state not in (None, "", "Ordered"):
-                frappe.throw("External lab requests must start at Ordered.")
+            if self.docstatus != 0 or self.workflow_state not in (None, "", "Ordered"):
+                frappe.throw("External lab requests must start at Ordered in draft.")
             self._verify_prescriber(order)
             if _changed(self, previous, DISPATCH + RECEIPT + REVIEW + AUDIT):
                 frappe.throw("External lab evidence cannot be set on creation.")
@@ -60,10 +70,13 @@ class ClinicExternalLabRequest(Document):
 
     def _validate_evidence(self, previous, order):
         state = self.workflow_state
+        if (
+            (previous.workflow_state, previous.docstatus) not in STATE_STATUS
+            or (state, self.docstatus) not in STATE_STATUS
+        ):
+            frappe.throw("External lab state does not match document status.")
         if previous.workflow_state == "Reviewed":
             frappe.throw("Reviewed external lab requests cannot be saved.")
-        if state not in ("Ordered", "Sent", "Received", "Reviewed"):
-            frappe.throw("Invalid external lab evidence state.")
         if _changed(self, previous, AUDIT):
             frappe.throw("External lab audit fields are set by the server.")
 
@@ -84,8 +97,10 @@ class ClinicExternalLabRequest(Document):
                 self._verify_report(self.report_file)
             return
 
-        # Native Workflow checks transition rules. Evidence must already be saved
-        # before the action, with no evidence changes in the transition save.
+        # Keep native Workflow authorization; also enforce the lifecycle sequence.
+        if (previous.workflow_state, state) not in TRANSITIONS:
+            frappe.throw("Invalid external lab state transition.")
+        # Evidence must already be saved, with no changes in the transition save.
         if _changed(self, previous, DISPATCH + RECEIPT + REVIEW):
             frappe.throw("Save external lab evidence before taking a Workflow action.")
         actor = frappe.session.user
@@ -113,8 +128,6 @@ class ClinicExternalLabRequest(Document):
             self._verify_report(previous.report_file)
             self.reviewed_by = actor
             self.reviewed_at = now_datetime()
-        else:
-            frappe.throw("An external lab request cannot return to Ordered.")
 
     def _verify_prescriber(self, order):
         _require_role(DOCTOR)

@@ -105,14 +105,16 @@ def test_external_lab_controller_save_scope():
         node for node in controller.body
         if isinstance(node, ast.FunctionDef) and not node.name.startswith("_")
     ]
-    assert [node.name for node in public_methods] == ["validate"]
+    assert [node.name for node in public_methods] == ["validate", "before_update_after_submit"]
+    for hook in public_methods:
+        assert [ast.unparse(statement) for statement in hook.body] == ["self._validate_request()"]
     assert all(not node.decorator_list for node in ast.walk(tree)
                if isinstance(node, ast.FunctionDef))
 
     # No persistence, dispatch or permission overrides from this controller.
     calls = {ast.unparse(node.func) for node in ast.walk(tree) if isinstance(node, ast.Call)}
     assert calls <= {
-        "self.get_doc_before_save", "_read_exact", "frappe.get_doc",
+        "self._validate_request", "self.get_doc_before_save", "_read_exact", "frappe.get_doc",
         "doc.check_permission", "frappe.get_roles", "frappe.throw", "len",
         "get_workflow_name", "frappe.get_cached_doc", "frappe.get_meta",
         "get_datetime", "now_datetime", "getattr", "any", "isinstance",

@@ -137,7 +137,7 @@ def lab(monkeypatch):
     doc.practitioner = PRACTITIONER[1]
     doc.doctype = TRACKING
     doc.name = "EXT-LAB-1"
-    doc.workflow_state = "Ordered"
+    _propose(doc, "Ordered")
     for field in EVIDENCE:
         setattr(doc, field, None)
     return SimpleNamespace(
@@ -147,12 +147,25 @@ def lab(monkeypatch):
     )
 
 
-def _previous(lab, state):
+def _propose(doc, state):
+    doc.workflow_state = state
+    doc.docstatus = int(state in ("Received", "Reviewed"))
+
+
+def _previous(lab):
+    doc = lab.doc
     lab.doc.before = SimpleNamespace(
-        service_request=lab.doc.service_request, workflow_state=state,
-        **{field: getattr(lab.doc, field) for field in EVIDENCE},
+        service_request=doc.service_request, practitioner=doc.practitioner,
+        workflow_state=doc.workflow_state, docstatus=doc.docstatus,
+        **{field: getattr(doc, field) for field in EVIDENCE},
     )
-    lab.doc.workflow_state = state
+
+
+def _run_hook(doc):
+    if doc.before is not None and doc.before.docstatus == doc.docstatus == 1:
+        doc.before_update_after_submit()
+    else:
+        doc.validate()
 
 
 def test_doctor_can_create_ordered(lab):
@@ -221,7 +234,7 @@ def test_matching_empty_patient_or_company_fails(lab, field):
 
 
 def test_changed_order_is_rejected_before_lookup(lab):
-    _previous(lab, "Ordered")
+    _previous(lab)
     lab.doc.service_request = "REQ-2"
     with pytest.raises(ValidationError):
         lab.doc.validate()
@@ -236,12 +249,12 @@ def test_reception_cannot_create_or_enter_reviewed(lab, review):
     lab.roles[:] = [RECEPTION]
     lab.denied.update([PRACTITIONER, ENCOUNTER])
     with pytest.raises(PermissionError):
-        lab.doc.validate()
+        _run_hook(lab.doc)
     assert PRACTITIONER not in lab.reads and ENCOUNTER not in lab.reads
 
 
 def test_reception_save_only_checks_order(lab):
-    _previous(lab, "Ordered")
+    _previous(lab)
     lab.roles[:] = [RECEPTION]
     lab.denied.update([PRACTITIONER, ENCOUNTER])
     lab.doc.validate()
@@ -249,7 +262,7 @@ def test_reception_save_only_checks_order(lab):
 
 
 def test_reception_save_checks_fetched_practitioner(lab):
-    _previous(lab, "Ordered")
+    _previous(lab)
     lab.roles[:] = [RECEPTION]
     lab.doc.practitioner = "HP-2"
     with pytest.raises(ValidationError):
@@ -261,24 +274,27 @@ def _prepared(lab, target):
     lab.doc.provider = "External Lab A"
     lab.doc.sent_at = TIMESTAMP
     if target == "Sent":
-        _previous(lab, "Ordered")
+        _propose(lab.doc, "Ordered")
+        _previous(lab)
         return
     lab.doc.sent_by = ACTOR
     lab.doc.report_category = "Chemistry"
     lab.doc.report_file = FILE[1]
     if target == "Received":
-        _previous(lab, "Sent")
+        _propose(lab.doc, "Sent")
+        _previous(lab)
         return
     lab.doc.received_by = ACTOR
     lab.doc.received_at = TIMESTAMP
     lab.doc.interpretation = "Results discussed."
-    _previous(lab, "Received")
+    _propose(lab.doc, "Received")
+    _previous(lab)
 
 
 def test_preparation_then_transition_uses_persisted_inputs_and_stamps_audit(lab):
     doc = lab.doc
     doc.validate()
-    _previous(lab, "Ordered")
+    _previous(lab)
     lab.roles[:] = [RECEPTION]
     lab.session.user = RECEPTION_ACTOR
     doc.provider = "External Lab A"
@@ -287,39 +303,41 @@ def test_preparation_then_transition_uses_persisted_inputs_and_stamps_audit(lab)
     doc.validate()
     assert doc.sent_by is None
 
-    _previous(lab, "Ordered")
+    _previous(lab)
     doc.sent_at = str(TIMESTAMP)
     doc.workflow_state = "Sent"
     doc.validate()
     assert doc.sent_by == RECEPTION_ACTOR
     assert doc.sent_at == str(TIMESTAMP)
 
-    _previous(lab, "Sent")
+    _previous(lab)
     doc.report_category = "Chemistry"
     doc.report_file = FILE[1]
     doc.validate()
     assert doc.received_at is None and doc.received_by is None
 
-    _previous(lab, "Sent")
-    doc.workflow_state = "Received"
+    _previous(lab)
+    _propose(doc, "Received")
     doc.validate()
-    assert (doc.received_at, doc.received_by) == (TIMESTAMP, RECEPTION_ACTOR)
+    assert (doc.docstatus, doc.received_by) == (1, RECEPTION_ACTOR)
+    assert doc.received_at == TIMESTAMP
     assert PRACTITIONER not in lab.reads[3:] and ENCOUNTER not in lab.reads[3:]
 
-    _previous(lab, "Received")
+    _previous(lab)
     doc.received_at = str(TIMESTAMP)
     lab.roles[:] = [DOCTOR]
     lab.session.user = ACTOR
     doc.interpretation = "Results discussed."
-    doc.validate()
+    doc.before_update_after_submit()
     assert doc.reviewed_at is None and doc.reviewed_by is None
     assert PRACTITIONER in lab.checks[3:]
 
-    _previous(lab, "Received")
+    _previous(lab)
     doc.received_at = TIMESTAMP
     doc.workflow_state = "Reviewed"
-    doc.validate()
-    assert (doc.reviewed_at, doc.reviewed_by) == (TIMESTAMP, ACTOR)
+    doc.before_update_after_submit()
+    assert (doc.docstatus, doc.reviewed_by) == (1, ACTOR)
+    assert doc.reviewed_at == TIMESTAMP
 
 
 @pytest.mark.parametrize(("field", "value"), [
@@ -330,7 +348,7 @@ def test_preparation_then_transition_uses_persisted_inputs_and_stamps_audit(lab)
 def test_requires_configured_ordered_workflow(lab, field, value, existing):
     setattr(lab.workflow, field, value)
     if existing:
-        _previous(lab, "Ordered")
+        _previous(lab)
     with pytest.raises(ValidationError):
         lab.doc.validate()
 
@@ -342,6 +360,89 @@ def test_new_record_must_start_ordered(lab, state):
         lab.doc.validate()
 
 
+@pytest.mark.parametrize("state", [None, ""])
+def test_new_draft_accepts_blank_workflow_state(lab, state):
+    lab.doc.workflow_state = state
+    lab.doc.validate()
+
+
+@pytest.mark.parametrize(("prior", "proposed", "prepared"), [
+    (None, ("Ordered", 1), None),
+    (("Ordered", 0), ("Ordered", 1), "Sent"),
+    (("Ordered", 0), ("Sent", 1), "Sent"),
+    (("Sent", 0), ("Sent", 1), "Received"),
+    (("Sent", 0), ("Received", 0), "Received"),
+    (("Sent", 1), ("Received", 1), "Received"),
+    (("Received", 0), ("Reviewed", 1), "Reviewed"),
+    (("Received", 1), ("Reviewed", 0), "Reviewed"),
+    (("Received", 1), ("Received", 2), "Reviewed"),
+    (("Draft", 0), ("Sent", 0), "Sent"),
+    (("Ordered", 0), ("Received", 1), "Received"),
+    (("Ordered", 0), ("Reviewed", 1), "Reviewed"),
+    (("Sent", 0), ("Reviewed", 1), "Reviewed"),
+    (("Received", 1), ("Sent", 0), "Sent"),
+])
+def test_wrong_state_status_pair(lab, prior, proposed, prepared):
+    lab.roles[:] = [DOCTOR, RECEPTION]
+    if prior is not None:
+        _prepared(lab, prepared)
+        lab.doc.workflow_state, lab.doc.docstatus = prior
+        _previous(lab)
+    lab.doc.workflow_state, lab.doc.docstatus = proposed
+    with pytest.raises(ValidationError):
+        _run_hook(lab.doc)
+
+
+@pytest.mark.parametrize("review", [False, True])
+def test_submitted_review_authority(lab, review):
+    _prepared(lab, "Reviewed")
+    lab.roles[:] = [DOCTOR, RECEPTION]
+    lab.session.user = "other-doctor@example.test"
+    if review:
+        lab.doc.workflow_state = "Reviewed"
+    else:
+        lab.doc.interpretation = "Other doctor's notes."
+    with pytest.raises(ValidationError, match="Only the assigned active practitioner"):
+        lab.doc.before_update_after_submit()
+
+
+def test_dual_role_prescriber_can_receive_and_review(lab):
+    _prepared(lab, "Received")
+    lab.roles[:] = [DOCTOR, RECEPTION]
+    doc = lab.doc
+    _propose(doc, "Received")
+    doc.validate()
+    assert (doc.docstatus, doc.received_by) == (1, ACTOR)
+    _previous(lab)
+    doc.interpretation = "Results discussed."
+    doc.before_update_after_submit()
+    _previous(lab)
+    doc.workflow_state = "Reviewed"
+    doc.before_update_after_submit()
+    assert (doc.docstatus, doc.reviewed_by) == (1, ACTOR)
+
+
+@pytest.mark.parametrize(("field", "value"), [
+    ("service_request", "REQ-2"),
+    ("practitioner", "HP-2"),
+    ("provider", "External Lab B"),
+    ("report_category", "Changed"),
+    ("report_file", "FILE-2"),
+    ("received_by", RECEPTION_ACTOR),
+    ("received_at", "2026-12-31 10:00:00"),
+    ("reviewed_by", ACTOR),
+    ("reviewed_at", TIMESTAMP),
+])
+def test_submitted_evidence_immutable(lab, field, value):
+    _prepared(lab, "Reviewed")
+    if field == "practitioner":
+        # Even a matching change on the order cannot rebind the request.
+        lab.order.practitioner = value
+    setattr(lab.doc, field, value)
+    with pytest.raises(ValidationError):
+        lab.doc.before_update_after_submit()
+
+
 @pytest.mark.parametrize(("previous", "target", "role"), [
     ("Ordered", "Received", RECEPTION), ("Ordered", "Reviewed", DOCTOR),
     ("Sent", "Reviewed", DOCTOR), ("Sent", "Ordered", RECEPTION),
@@ -349,7 +450,7 @@ def test_new_record_must_start_ordered(lab, state):
 ])
 def test_skipped_or_out_of_phase_state_has_no_valid_evidence(lab, previous, target, role):
     _prepared(lab, {"Ordered": "Sent", "Sent": "Received", "Received": "Reviewed"}[previous])
-    lab.doc.workflow_state = target
+    _propose(lab.doc, target)
     lab.roles[:] = [role]
     with pytest.raises(ValidationError):
         lab.doc.validate()
@@ -365,11 +466,11 @@ def test_skipped_or_out_of_phase_state_has_no_valid_evidence(lab, previous, targ
 ])
 def test_transition_rejects_changed_inputs(lab, target, field, value, role):
     _prepared(lab, target)
-    lab.doc.workflow_state = target
+    _propose(lab.doc, target)
     lab.roles[:] = [role]
     setattr(lab.doc, field, value)
     with pytest.raises(ValidationError):
-        lab.doc.validate()
+        _run_hook(lab.doc)
 
 
 @pytest.mark.parametrize(("field", "value"), [
@@ -380,7 +481,7 @@ def test_transition_rejects_changed_inputs(lab, target, field, value, role):
     ("reviewed_at", TIMESTAMP),
 ])
 def test_same_state_rejects_forged_audit(lab, field, value):
-    _previous(lab, "Ordered")
+    _previous(lab)
     setattr(lab.doc, field, value)
     with pytest.raises(ValidationError):
         lab.doc.validate()
@@ -391,7 +492,7 @@ def test_same_state_rejects_forged_audit(lab, field, value):
 @pytest.mark.parametrize("value", [0, 1, False, True, "0000-00-00 00:00:00", "not-a-date"])
 def test_invalid_timestamp_cannot_pass_as_empty_evidence(lab, existing, field, value):
     if existing:
-        _previous(lab, "Ordered")
+        _previous(lab)
         lab.roles[:] = [RECEPTION]
     setattr(lab.doc, field, value)
     with pytest.raises(ValidationError, match=field):
@@ -403,7 +504,7 @@ def test_same_state_accepts_matching_datetime_representations(lab):
     lab.doc.sent_at = str(TIMESTAMP)
     lab.doc.received_at = str(TIMESTAMP)
     lab.roles[:] = [RECEPTION]
-    lab.doc.validate()
+    lab.doc.before_update_after_submit()
 
 
 @pytest.mark.parametrize(("target", "field", "role"), [
@@ -412,11 +513,11 @@ def test_same_state_accepts_matching_datetime_representations(lab):
 ])
 def test_transition_rejects_even_correct_client_actor(lab, target, field, role):
     _prepared(lab, target)
-    lab.doc.workflow_state = target
+    _propose(lab.doc, target)
     lab.roles[:] = [role]
     setattr(lab.doc, field, ACTOR)
     with pytest.raises(ValidationError):
-        lab.doc.validate()
+        _run_hook(lab.doc)
 
 
 @pytest.mark.parametrize(("state", "field", "value", "role", "error"), [
@@ -431,11 +532,12 @@ def test_transition_rejects_even_correct_client_actor(lab, target, field, role):
     ("Received", "interpretation", "Wrong actor.", RECEPTION, PermissionError),
 ])
 def test_same_state_rejects_wrong_role_premature_or_final_evidence(lab, state, field, value, role, error):
-    _previous(lab, state)
+    _propose(lab.doc, state)
+    _previous(lab)
     lab.roles[:] = [role]
     setattr(lab.doc, field, value)
     with pytest.raises(error):
-        lab.doc.validate()
+        _run_hook(lab.doc)
     assert FILE not in lab.reads
 
 
@@ -449,7 +551,7 @@ def test_dispatch_requires_configured_provider_and_sent_time(lab, provider, opti
     _prepared(lab, "Sent")
     lab.doc.provider = provider
     lab.doc.sent_at = sent_at
-    _previous(lab, "Ordered")
+    _previous(lab)
     lab.doc.workflow_state = "Sent"
     lab.config["provider"] = options
     lab.roles[:] = [RECEPTION]
@@ -463,8 +565,8 @@ def test_dispatch_requires_configured_provider_and_sent_time(lab, provider, opti
 def test_receipt_requires_configured_category(lab, category, options):
     _prepared(lab, "Received")
     lab.doc.report_category = category
-    _previous(lab, "Sent")
-    lab.doc.workflow_state = "Received"
+    _previous(lab)
+    _propose(lab.doc, "Received")
     lab.config["report_category"] = options
     lab.roles[:] = [RECEPTION]
     with pytest.raises(ValidationError):
@@ -479,16 +581,17 @@ def test_receipt_requires_configured_category(lab, category, options):
 @pytest.mark.parametrize(("target", "role"), [("Received", RECEPTION), ("Reviewed", DOCTOR)])
 def test_receipt_and_review_require_exact_private_report(lab, field, value, target, role):
     _prepared(lab, target)
-    lab.doc.workflow_state = target
+    _propose(lab.doc, target)
     lab.roles[:] = [role]
     setattr(lab.file, field, value)
     with pytest.raises(ValidationError):
-        lab.doc.validate()
+        _run_hook(lab.doc)
 
 
 @pytest.mark.parametrize("file_type", ["PDF", "JPG", "PNG"])
 def test_reception_can_prepare_readable_report(lab, file_type):
-    _previous(lab, "Sent")
+    _propose(lab.doc, "Sent")
+    _previous(lab)
     lab.roles[:] = [RECEPTION]
     lab.file.file_type = file_type
     lab.doc.report_file = FILE[1]
@@ -498,7 +601,7 @@ def test_reception_can_prepare_readable_report(lab, file_type):
 
 def test_unreadable_report_rejected(lab):
     _prepared(lab, "Received")
-    lab.doc.workflow_state = "Received"
+    _propose(lab.doc, "Received")
     lab.roles[:] = [RECEPTION]
     lab.denied.add(FILE)
     with pytest.raises(PermissionError):
@@ -509,8 +612,8 @@ def test_unreadable_report_rejected(lab):
 def test_receipt_requires_report_link(lab):
     _prepared(lab, "Received")
     lab.doc.report_file = None
-    _previous(lab, "Sent")
-    lab.doc.workflow_state = "Received"
+    _previous(lab)
+    _propose(lab.doc, "Received")
     lab.roles[:] = [RECEPTION]
     with pytest.raises(ValidationError):
         lab.doc.validate()
@@ -520,10 +623,10 @@ def test_receipt_requires_report_link(lab):
 def test_review_requires_nonblank_persisted_interpretation(lab, interpretation):
     _prepared(lab, "Reviewed")
     lab.doc.interpretation = interpretation
-    _previous(lab, "Received")
+    _previous(lab)
     lab.doc.workflow_state = "Reviewed"
     with pytest.raises(ValidationError):
-        lab.doc.validate()
+        lab.doc.before_update_after_submit()
 
 
 @pytest.mark.parametrize("review", [False, True])
@@ -538,16 +641,17 @@ def test_revoked_or_wrong_practitioner_cannot_prepare_or_review(lab, review, fie
     else:
         lab.doc.interpretation = "Notes."
     with pytest.raises(ValidationError):
-        lab.doc.validate()
+        lab.doc.before_update_after_submit()
     assert PRACTITIONER in lab.checks
 
 
-@pytest.mark.parametrize("state", ["Reviewed", "Received", "Ordered"])
+@pytest.mark.parametrize("state", ["Reviewed", "Received", "Sent", "Ordered"])
 def test_reviewed_record_cannot_be_saved_or_reopened(lab, state):
     _prepared(lab, "Reviewed")
     lab.doc.reviewed_by = ACTOR
     lab.doc.reviewed_at = TIMESTAMP
-    _previous(lab, "Reviewed")
+    _propose(lab.doc, "Reviewed")
+    _previous(lab)
     lab.doc.workflow_state = state
     with pytest.raises(ValidationError):
-        lab.doc.validate()
+        lab.doc.before_update_after_submit()
