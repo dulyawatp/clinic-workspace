@@ -392,6 +392,14 @@ release. The earlier browser denial stopped before any business RPC;
 neither that result nor these checks establish live RPC denial for
 history, printing or upload.
 
+To look for a genuine negative case without changing access, both
+credentialed Cashier actors were checked against all seven submitted
+customer receipts owned by those two accounts in the test company. All
+five permissions above passed for every pair, and both actors could
+create File. These predicates alone do not authorize every receipt
+operation. They did not provide a case with a denied linked document.
+No permission was withdrawn to manufacture one.
+
 Both linked medication Items were enabled and billable. The installed
 Sales Invoice Item has `is_free_item`, but the site had no Pricing Rules,
 zero-rate Item Prices, free or zero-rate Sales Invoice Items, or zero-total
@@ -399,6 +407,16 @@ Sales Invoices. The parent Medication lacks `is_billable`; it is a linked
 row field here. No medication, price or billing policy was changed. A
 free-item field alone does not demonstrate a supported path from a
 prescription to invoicing and stock delivery.
+
+The installed ERPNext Product Discount path is not equivalent to marking
+a prescribed medication free. `erpnext/accounts/doctype/pricing_rule/utils.py`
+sets `pricing_rules` and `is_free_item` on the free item (762–765), then
+matches or appends a rule-specific line (787–806). Clinic's
+`runtime/cashier_estimate.py:32–47` rejects nonempty pricing-rule provenance
+on an explicitly free medication, and the issue path at 443–451 does not
+issue a no-charge medication handoff. A promotion may add a different
+quantity than the doctor ordered. No Pricing Rule was created and no
+prescription or stock mapping was changed.
 
 ### Supplier payment reconciliation — 819b874
 
