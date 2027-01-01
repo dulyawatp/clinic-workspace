@@ -58,3 +58,69 @@ Do not rely on parent-role withdrawal alone to secure an uploader's copy.
 Keep Workflow and staff grants inactive until original retention and review
 of the exact displayed evidence are demonstrated. No site-wide File rule,
 permission expansion or clinical correction policy was introduced.
+
+## Certificate letterhead
+
+Both enabled UAT Letter Heads had template markers in their content,
+including the default. Neither had a footer or separate header/footer image.
+Without share permissions the synthetic Clinic Admin had native read,
+create and write; Doctor, Reception, Cashier and Pharmacy had read only.
+These are DocType permission checks, not evidence of a Clinic UI editor.
+
+The installed `frappe/www/printview.py:302–305,590–591` resolves and renders
+letterhead content with document context unless disabled. Clinical Note has
+no Letter Head link on this site. The current certificate renderer uses
+`no_letterhead=1` (`runtime/certificate_layout_render.py:205`), consistent
+with the [certificate design](../superpowers/specs/2026-12-22-certificate-queue-design.md)
+excluding both dynamic UAT letterheads. No template was rendered, modified
+or substituted. The existing preview watermark is not a clinic footer.
+An approved static header, footer and signature are still needed to qualify
+branded output; do not automatically select the site's dynamic default.
+
+## Staff and documents: live read-only matrix
+
+Four fresh Chrome profiles used Clinic UI on the original private UAT
+with CA-verified upstream connections: Thai at 390 CSS pixels and English
+at 1440, each with synthetic Clinic Admin and Reception sessions.
+
+- Clinic Admin selected the correct workspace and opened the staff list
+  and clinical administration lists (note types and certificate formats).
+- Reception was denied staff, clinical administration, management reports
+  and payments. Staff used its own denial screen; the other three showed
+  the corresponding route guard. No protected business request was
+  forwarded in those Reception checks. These are navigation denials,
+  **not** proof of a backend RPC 403.
+- All 12 route checks passed without document-level horizontal overflow.
+  Initial operator attempts stopped on staff navigation: the read allowlist
+  omitted the native doctor hours lookup. After unchanged-data readback,
+  only that parameterless GET was added for the admin staff page.
+  No application permissions were changed.
+
+The four-file online backup verified before testing. The 51 monitored
+entries matched afterward. Authentication sessions are not part of that
+comparison. This was not an edit, a role change or a certificate issue.
+
+## Registration: genuine committed response lost
+
+A separate four-file online backup covered the fresh scope including a
+seal over row-level evidence. The controller checked the synthetic name
+and mobile were unused before a new Reception submission. The browser
+relay recorded the genuine committed HTTP 200 result privately and dropped
+delivery once. Clinic UI showed uncertainty. The same tab and session
+used **Check registration status** once with the original operation key,
+received the same workspace reference and returned to the directory with
+the success notice. Web logs showed one `register` POST and one
+`registration_status` POST, both 200.
+
+Independent native readback matched the upstream Patient ID, site, actor,
+key and timestamps. There was one new Patient, one Customer, one primary
+Contact, two exact Dynamic Links, one primary mobile row and one committed
+operation. Committed operations increased from 19 to 20; the four pending
+operations and all prior monitored rows remained unchanged. Checks included
+User identity/access fields, portal users, addresses, Contact Email,
+communications, the email queue and SMS log, appointments, orders, clinical records,
+finance and stock. No second submission or pending-record cleanup occurred.
+
+This establishes recovery for a lost committed response in the same
+session only, not recovery after browser restart, revocation, uncommitted
+outcomes or concurrent submissions.
