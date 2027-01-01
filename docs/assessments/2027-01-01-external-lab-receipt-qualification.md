@@ -1,8 +1,10 @@
 # External lab receipt: pre-activation checks
 
-**Hold activation.** Only the first backend increment of the
+**Hold activation.** The [targeted upgrade below](#targeted-uat-upgrade)
+supersedes the original installation status, not the clinical release gates.
+At initial inspection only the first backend increment of the
 [option C design](../superpowers/specs/2027-01-01-external-lab-receipt-submission-design.md)
-is implemented through `3db5c68` on the feature branch, not installed on
+was implemented through `3db5c68` on the feature branch, not installed on
 private UAT (`819b874`). These checks used the installed Frappe 16.54.0
 source, metadata and unsaved documents in read-only transactions. No
 staff assignment, Workflow activation, file operation or patient action.
@@ -71,3 +73,37 @@ including by the original uploader. Use two orders in one visit and verify
 unchanged clinical orders, billing and stock. No File hook or additional
 correction privilege is authorized by this assessment. Keep the workflow
 closed where a required protection cannot be demonstrated.
+
+## Targeted UAT upgrade
+
+The original private UAT now runs selective tree
+`4335c5f4fda0b35f8c3f0d6df5a80cad854d3559` based on `819b874`. Only the
+tracking controller and JSON changed in the 305-file runtime package;
+all ten UI files were unchanged. Clinic and template tests passed 11,926
+(41 skipped), Photos 2,352 (14 skipped), offline operator checks 68.
+
+With ingress and writers stopped, the database, sites and queue backup
+verified 15/15 artifacts (895 tables, six sequences, 71 archive members).
+Manifest SHA-256: `d7f494d189a545c6320e5172d267f3283e79ebb1bb30e0019524bdd5a9c6e9f6`.
+No restore was exercised. One targeted native `reload_doc` ran as a
+synthetic System Manager without a permission reset or general migration.
+
+Fresh readback found 14 fields, 25 physical columns, no `amended_from`,
+synchronous submission, attachment protection and the four expected
+post-submit fields. Stored and effective permissions matched both packaged
+roles. All five enabled test users remained denied. Tracking records,
+Workflow, staff assignments and custom permission overrides remained zero.
+Only the expected DocPerm digest changed among 45 datasets; its row count
+and all unrelated DocPerm rows matched. Five Service Requests and 17 Patient
+Encounters matched separate before/after digests. The previously rejected
+unsaved Workflow now passes `validate_docstatus()` with 0/0/1/1; this does
+not validate all links, authorize actions or activate the Workflow.
+
+The relay stop-to-start interval was 206.7 seconds. Four shell routes
+returned HTTP 200 with seven asset hashes verified. Private HTTPS `/clinic`
+passed CA verification. Worker idle, queues empty and scheduler running.
+
+The [site initialization checklist](../../deploy/clinic-site-template/README.md#external-lab-baseline-for-every-site)
+uses app hooks and packaged defaults, not a site patch. Branch and selective
+wheels matched their respective sources, with identical lab roles, module,
+controller and DocType. No new site or repeat migration was exercised.
