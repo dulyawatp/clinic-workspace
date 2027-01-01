@@ -35,7 +35,7 @@ def picking(preparation, monkeypatch):
     state.stored_roles = state.cached_roles[:-1]
     state.link_changes = {}
     state.fresh_masks = set()
-    state.pick_values = frappe.db.get_values
+    base_values = frappe.db.get_values
     base_get, base_meta, base_sql = frappe.get_doc, frappe.get_meta, frappe.db.sql
     base_permission, base_list = frappe.permissions.has_permission, frappe.get_list
 
@@ -78,25 +78,6 @@ def picking(preparation, monkeypatch):
 
     def sql(query, params, **kwargs):
         query = " ".join(query.split())
-        if query.endswith("FOR UPDATE"):
-            assert not state.fresh
-            match = re.fullmatch(r"SELECT (.+) FROM `tab([^`]+)` WHERE name = %s(?: LIMIT 2)? FOR UPDATE", query)
-            assert match
-            fields, doctype = match.groups()
-            name, = params
-            state.locks.append((doctype, name))
-            if doctype == "Pick List Item":
-                stored = base_sql(
-                    "SELECT name, parent, parenttype, parentfield, custom_medication_request "
-                    "FROM `tabPick List Item` WHERE name = %s LIMIT 2", params,
-                )
-                values = dict(zip(
-                    ("name", "parent", "parenttype", "parentfield", "custom_medication_request"),
-                    stored[0], strict=True,
-                ))
-            else:
-                values = vars(state.docs[doctype, name])
-            return [tuple(values[field] for field in fields.split(", "))]
         if "FROM `tabBin`" in query:
             assert query.startswith("SELECT 1 ") and "LIMIT 2" in query
             item, warehouse = params
@@ -105,6 +86,25 @@ def picking(preparation, monkeypatch):
                 if (state.docs["Bin", name].item_code, state.docs["Bin", name].warehouse) == (item, warehouse)
             ][:2]
         return base_sql(query, params, **kwargs)
+
+    def get_values(doctype, filters, fields, **kwargs):
+        if kwargs["as_dict"]:
+            return base_values(doctype, filters, fields, **kwargs)
+        if doctype == "Pick List Item":
+            if kwargs["for_update"]:
+                assert not state.fresh
+                state.locks.append((doctype, filters["name"]))
+            return base_values(doctype, filters, fields, **kwargs)
+        assert not state.fresh
+        assert kwargs == dict(as_dict=False, cache=False, order_by=None, limit=2, for_update=True)
+        assert filters.keys() == {"name"}
+        assert fields == (["name", "modified"] if doctype in ("Medication Request", "Pick List") else ["name"])
+        state.locks.append((doctype, filters["name"]))
+        return [
+            tuple(getattr(doc, field) for field in fields)
+            for (kind, name), doc in state.docs.items()
+            if kind == doctype and name.casefold() == filters["name"].casefold()
+        ][:kwargs["limit"]]
 
     def get_list(doctype, *, filters, **kwargs):
         if doctype == "Bin" and "warehouse" in filters:
@@ -191,6 +191,7 @@ def picking(preparation, monkeypatch):
     frappe.get_meta, frappe.get_doc, frappe.get_list, frappe.new_doc = meta, get_doc, get_list, new_doc
     frappe.get_roles = lambda user: state.cached_roles
     state.gateway.fresh_user_roles = lambda user: state.stored_roles
+    state.pick_values = frappe.db.get_values = get_values
     frappe.db.sql, frappe.db.commit = sql, commit
     for name in ("_new_dispensing_pick", "_insert_dispensing_pick", "_submit_dispensing_pick"):
         setattr(state.gateway, name, MethodType(getattr(Gateway, name), state.gateway))
@@ -204,10 +205,12 @@ def billed(picking, orders_billed, monkeypatch):
     billed_values = db.get_values
 
     def get_values(doctype, *args, **kwargs):
-        lookup = picking.pick_values if doctype in ("Pick List", "Pick List Item") else billed_values
-        return lookup(doctype, *args, **kwargs)
+        if not kwargs["as_dict"] or doctype in ("Pick List", "Pick List Item"):
+            return picking.pick_values(doctype, *args, **kwargs)
+        return billed_values(doctype, *args, **kwargs)
 
     monkeypatch.setattr(db, "get_values", get_values)
+    picking.locks = orders_billed.locks
     return orders_billed
 
 
@@ -442,6 +445,13 @@ def test_billed_preparation_creates_and_submits_without_settling(picking, billed
     confirm(picking, confirmation(review(picking, None, version=version), "submit"))
     assert [action for action, _ in picking.writes] == ["insert", "submit"]
     assert billed.invoice.status == status and billed.line.delivered_qty == 0
+    assert picking.locks == [
+        ("Sales Invoice", "SI-1"), ("Medication Request", "MR-B"), ("Bin", "BIN-A"),
+        ("Pick List Item", "PICK-1"),
+        ("Sales Invoice", "SI-1"), ("Medication Request", "MR-B"), ("Pick List", "PICK"),
+        ("Pick List Item", "PICK-1"), ("Bin", "BIN-A"), ("Pick List Item", "PICK-1"),
+        ("Pick List Item", "PICK-1"),
+    ]
 
 
 def test_billed_pick_locks_invoice_before_request_and_detects_fresh_change(picking, billed):
@@ -450,8 +460,7 @@ def test_billed_pick_locks_invoice_before_request_and_detects_fresh_change(picki
     picking.on_fresh = lambda: setattr(billed.invoice, "modified", "2026-12-22 11:00:00")
     with pytest.raises(LinkedEncounterError):
         confirm(picking, expected)
-    assert billed.locks == [("Sales Invoice", "SI-1")]
-    assert picking.fresh_locks == [("Medication Request", "MR-B"), ("Bin", "BIN-A")]
+    assert picking.fresh_locks == [("Sales Invoice", "SI-1"), ("Medication Request", "MR-B"), ("Bin", "BIN-A")]
     assert picking.writes == []
 
 
@@ -633,6 +642,28 @@ def test_stale_or_mismatched_confirmation_cannot_lock_or_write(picking, change):
     with pytest.raises(LinkedEncounterError):
         confirm(picking, expected)
     assert picking.writes == picking.locks == []
+
+
+@pytest.mark.parametrize("rows", [
+    [],
+    [("MR-B", VERSION), ("MR-B", VERSION)],
+    [("mr-b", VERSION)],
+    [("MR-B", "2026-12-20 00:00:00")],
+], ids=["missing", "duplicate", "wrong-case", "stale"])
+def test_request_lock_requires_exact_current_row_before_write(picking, monkeypatch, rows):
+    expected = confirmation(review(picking), "create")
+    db = picking.gateway.frappe.db
+    native_values = db.get_values
+
+    def get_values(doctype, filters, fields, **kwargs):
+        result = native_values(doctype, filters, fields, **kwargs)
+        return rows if doctype == "Medication Request" and not kwargs["as_dict"] else result
+
+    monkeypatch.setattr(db, "get_values", get_values)
+    with pytest.raises(LinkedEncounterError):
+        confirm(picking, expected)
+    assert picking.locks == [("Medication Request", "MR-B")]
+    assert picking.writes == []
 
 
 @pytest.mark.parametrize("action", ["create", "submit"])

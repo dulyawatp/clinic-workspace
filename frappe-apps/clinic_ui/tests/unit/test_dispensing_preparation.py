@@ -16,10 +16,11 @@ from .test_dispensing_orders import VERSION, orders
 def preparation(orders):
     state = orders
     frappe = state.gateway.frappe
-    base_sql, base_permission = frappe.db.sql, frappe.permissions.has_permission
+    base_permission = frappe.permissions.has_permission
     base_meta, base_fields = frappe.get_meta, state.gateway._fields_readable
     state.native_denied, state.masks, state.lists, state.pick_checks = set(), set(), [], []
     state.stored_checks, state.readable_picks = [], set()
+    state.stored_lock_modes = []
     state.stored_pick_rows = {}
     state.link_level = True
     state.bin_names = []
@@ -118,19 +119,6 @@ def preparation(orders):
             db.execute("PRAGMA query_only = ON")
             state.stored_pick_rows[name]["docstatus"] = status
 
-        def sql(query, params, **kwargs):
-            if "`tabPick List Item`" not in query:
-                return base_sql(query, params, **kwargs)
-            assert not kwargs
-            normalized = " ".join(query.split())
-            assert params in (("PICK-1",), ("PICK-C-1",)) and params[0][:-2] in state.readable_picks
-            state.stored_checks.append(params)
-            assert normalized == (
-                "SELECT name, parent, parenttype, parentfield, custom_medication_request "
-                "FROM `tabPick List Item` WHERE name = %s LIMIT 2"
-            )
-            return db.execute(query.replace("%s", "?"), params).fetchall()
-
         def get_list(doctype, *, filters, fields, limit_page_length, order_by):
             assert fields == ["name"] and order_by == "name asc"
             state.lists.append(doctype)
@@ -157,7 +145,21 @@ def preparation(orders):
                 names = sorted(state.bin_names)
             return [{"name": name} for name in names[:limit_page_length or None]]
 
-        def get_values(doctype, filters, fields, *, as_dict, cache, order_by, limit):
+        def get_values(doctype, filters, fields, *, as_dict, cache, order_by, limit, for_update=None):
+            if doctype == "Pick List Item" and not as_dict:
+                assert filters.keys() == {"name"} and not cache and order_by is None and limit == 2
+                assert isinstance(for_update, bool)
+                params = (filters["name"],)
+                assert params in (("PICK-1",), ("PICK-C-1",)) and params[0][:-2] in state.readable_picks
+                if fields == ["name"]:
+                    assert for_update
+                else:
+                    assert fields == ["name", "parent", "parenttype", "parentfield", "custom_medication_request"]
+                    state.stored_checks.append(params)
+                    state.stored_lock_modes.append(for_update)
+                return db.execute(
+                    f"SELECT {', '.join(fields)} FROM `tabPick List Item` WHERE name = ? LIMIT ?", (*params, limit),
+                ).fetchall()
             assert as_dict and not cache
             if doctype == "Pick List":
                 assert fields == ["name", "docstatus", "status"] and order_by is None and limit == 2
@@ -200,7 +202,7 @@ def preparation(orders):
             return []
 
         frappe.db.get_values = get_values
-        frappe.db.sql, frappe.get_list, frappe.get_meta = sql, get_list, meta
+        frappe.get_list, frappe.get_meta = get_list, meta
         frappe.permissions.has_permission = has_permission
         state.gateway._fields_readable = fields_readable
         state.pick, state.warehouse, state.bin_row = pick, warehouse, bin_row
@@ -211,6 +213,43 @@ def preparation(orders):
 
 def review(state, *, request="MR-B", version=VERSION):
     return review_preparation(state.gateway, request, version)
+
+
+@pytest.mark.parametrize("for_update", [False, True])
+def test_stored_child_identity_uses_conditional_native_lock(preparation, for_update):
+    preparation.pick()
+    pick = _read_doc(preparation.gateway.frappe, "Pick List", "PICK", ACTOR)
+    order = dict(company="A", request="MR-B", item_code="ITEM-A", stock_uom="Box", quantity=4)
+
+    _check_pick(preparation.gateway, order, ACTOR, pick, for_update=for_update)
+
+    assert preparation.stored_lock_modes == [for_update]
+
+
+@pytest.mark.parametrize("rows", [
+    [],
+    [("PICK-1", "PICK", "Pick List", "locations", "MR-B")] * 2,
+    [("pick-1", "PICK", "Pick List", "locations", "MR-B")],
+    [("PICK-1", "pick", "Pick List", "locations", "MR-B")],
+    [("PICK-1", "PICK", "pick list", "locations", "MR-B")],
+    [("PICK-1", "PICK", "Pick List", "Locations", "MR-B")],
+    [("PICK-1", "PICK", "Pick List", "locations", "MR-C")],
+], ids=["missing", "duplicate", "name", "parent", "parenttype", "parentfield", "request"])
+def test_stored_child_identity_must_match_all_five_fields(preparation, monkeypatch, rows):
+    preparation.pick()
+    frappe = preparation.gateway.frappe
+    pick = _read_doc(frappe, "Pick List", "PICK", ACTOR)
+    order = dict(company="A", request="MR-B", item_code="ITEM-A", stock_uom="Box", quantity=4)
+    native_values = frappe.db.get_values
+
+    def get_values(doctype, filters, fields, **kwargs):
+        result = native_values(doctype, filters, fields, **kwargs)
+        return rows if doctype == "Pick List Item" and not kwargs["as_dict"] else result
+
+    monkeypatch.setattr(frappe.db, "get_values", get_values)
+    with pytest.raises(ValueError):
+        _check_pick(preparation.gateway, order, ACTOR, pick)
+    assert preparation.stored_lock_modes == [False]
 
 
 def assert_state(state, expected):
@@ -456,7 +495,7 @@ def tracked_structure(preparation, monkeypatch):
         return _read_doc(frappe, "Pick List", pick.name, ACTOR), row
 
     def get_values(doctype, filters, fields, **kwargs):
-        if doctype == "Pick List Item" and filters == {"name": "PICK-1"}:
+        if doctype == "Pick List Item" and filters == {"name": "PICK-1"} and kwargs["as_dict"]:
             assert kwargs == dict(as_dict=True, cache=False, order_by=None, limit=2)
             assert "PICK" in state.readable_picks
             state.allocation_reads.append(fields)

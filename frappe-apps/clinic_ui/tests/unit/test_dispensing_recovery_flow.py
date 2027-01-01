@@ -20,6 +20,9 @@ def flow(picking, billed, monkeypatch):
     picking.flow_invoice = billed.invoice
     picking.flow_links_checked = []
     picking.flow_document_locks = []
+    # Recovery traces document locks below, including the billed invoice.
+    # Keep fresh_locks limited to the separate database reads.
+    picking.locks = []
     # Plain stock and stable persisted/cached roles are native policy inputs.
     assert (picking.item.is_stock_item, picking.item.has_batch_no, picking.item.has_serial_no) == (1, 0, 0)
     assert set(picking.stored_roles) <= set(picking.cached_roles)

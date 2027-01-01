@@ -270,10 +270,12 @@ def prepared_medication(gateway, request_name, version):
 
 
 def _lock(frappe, doctype, name, *, version=None):
-    # All call sites supply fixed table names. Collation cannot widen the
-    # identity accepted by the app; name equality can use the primary key.
-    fields = "name, modified" if version is not None else "name"
-    rows = frappe.db.sql(f"SELECT {fields} FROM `tab{doctype}` WHERE name = %s FOR UPDATE", (name,))
+    # Collation cannot widen the identity accepted by the app.
+    fields = ["name", "modified"] if version is not None else ["name"]
+    rows = frappe.db.get_values(
+        doctype, {"name": name}, fields,
+        as_dict=False, cache=False, order_by=None, limit=2, for_update=True,
+    )
     if len(rows) != 1 or rows[0][0] != name or (version is not None and _version(rows[0][1]) != version):
         raise ValueError()
 

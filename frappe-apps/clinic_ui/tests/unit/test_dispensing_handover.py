@@ -105,26 +105,25 @@ def visit(monkeypatch):
             return not equivalents(row.get(field), operand)
         return equivalents(row.get(field), value)
 
-    def get_values(doctype, filters, fields, *, limit=None, **kwargs):
+    def get_values(doctype, filters, fields, *, as_dict=False, limit=None, order_by=None, for_update=False, **kwargs):
+        if for_update:
+            events.append((doctype, filters["name"]))
         values = [vars(doc) for (kind, _), doc in documents.items() if kind == doctype] + rows.get(doctype, [])
-        if kwargs.get("order_by") == "name asc":
+        if order_by == "name asc":
             values.sort(key=lambda row: row["name"].casefold())
-        return [{field: row[field] for field in fields} for row in values
-                if all(matches(row, field, value) for field, value in filters.items())][:limit]
+        matched = [row for row in values if all(matches(row, field, value) for field, value in filters.items())][:limit]
+        if as_dict:
+            return [{field: row[field] for field in fields} for row in matched]
+        return [tuple(row[field] for field in fields) for row in matched]
 
     def get_doc(doctype, name, *, for_update=False):
         if for_update:
             events.append((doctype, name))
         return documents[doctype, name]
 
-    def sql(query, args):
-        assert "WHERE name = %s LIMIT 2" in query and "FOR UPDATE" not in query
-        row = documents["Pick List Item", args[0]]
-        return [(row.name, row.parent, row.parenttype, row.parentfield, row.custom_medication_request)]
-
-    db = Doc(get_values=get_values, sql=sql)
+    db = Doc(get_values=get_values)
     db.get_value = lambda doctype, name, fields, **kw: next(
-        iter(get_values(doctype, {"name": name}, fields, limit=1)), None,
+        iter(get_values(doctype, {"name": name}, fields, limit=1, **kw)), None,
     )
     denied = set()
 

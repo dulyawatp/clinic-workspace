@@ -203,10 +203,9 @@ def _check_pick(gateway, order, actor, pick, *, for_update=False):
         raise ValueError()
     # Hydration can replace child parent fields. Check stored identity after
     # authorizing the parent and child fields; never project these values.
-    stored = frappe.db.sql(
-        "SELECT name, parent, parenttype, parentfield, custom_medication_request "
-        "FROM `tabPick List Item` WHERE name = %s LIMIT 2" + (" FOR UPDATE" if for_update else ""),
-        (row.name,),
+    stored = frappe.db.get_values(
+        _LOCATION, {"name": row.name}, ["name", "parent", "parenttype", "parentfield", "custom_medication_request"],
+        as_dict=False, cache=False, order_by=None, limit=2, for_update=for_update,
     )
     expected = (row.name, pick.name, _PICK, "locations", order["request"])
     if not isinstance(stored, (list, tuple)) or tuple(stored) != (expected,):
