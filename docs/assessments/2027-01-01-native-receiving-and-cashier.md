@@ -542,3 +542,27 @@ This proves denial of history for a Cashier lacking Payment Entry read.
 It does not establish which permission check returned the 403, denial of
 print or attachment RPCs, or loss of access to a single linked document
 for a Cashier who otherwise has Payment Entry read.
+
+### Remaining receipt and no-charge cases — 819b874
+
+History renders print only for a selected result and attachment only
+when that result has `can_attach` (`ReceiptHistory.tsx:197–206`). The
+other controls require a confirmed collection and ready receipt
+(`NativeCashierPaymentPage.tsx:630–663`). The two authorized test
+Cashiers who could read the THB 570 receipt both passed the native
+non-share Payment Entry write and File create checks. Switching
+workspaces is not revocation. No payment was made to expose controls.
+The receipt, scope and evidence suites passed 163 tests on the release
+tree, including revoked and share-only cases. These are automated checks,
+not live print or attachment denials.
+
+On Marley 16.6.1, the Medication update path can disable the linked Item
+when non-billable (`medication.py:95–124`); the encounter query selects
+enabled Items (`patient_encounter.py:549`). Both UAT links were billable.
+The Clinic estimate can represent an explicitly non-billable medication
+at zero (`cashier_estimate.py:116–118`), but issue review rejects that
+state (`cashier_estimate.py:450`, `cashier_visit_review.py:137`). This
+affects mixed visits too. Wholly free visits have a second obstacle:
+`dispensing_settlement.py:49–116` requires a positive invoice and an
+allocated receipt. No zero payment, price override or change to a
+medication master was attempted.
