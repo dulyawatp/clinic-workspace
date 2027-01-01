@@ -371,3 +371,57 @@ manually reset.
 The previous 403 did not recur. This does not identify its exact cause,
 establish session revocation above the native selection limit, or certify
 concurrent use or production readiness.
+
+### Receipt permission and free-item checks — 819b874
+
+Native document permission checks on the same synthetic THB 570 payment,
+ignoring shares, gave the following results. These are permission checks,
+not requests to print or attach anything.
+
+| Actor | Payment Entry read / write | Sales Invoice read | Company read | Customer read |
+| --- | --- | --- | --- | --- |
+| Pharmacy only | yes / yes | no | no | yes |
+| Cashier | yes / yes | yes | yes | yes |
+| Pharmacy + Cashier | yes / yes | yes | yes | yes |
+
+The shared receipt logic requires a Cashier session and readable linked
+documents. Pharmacy alone lacks two of those document permissions, but the
+workspace restriction does not remove its native Payment Entry rights.
+The five receipt/history/evidence test files passed 217 checks on this
+release. The earlier browser denial stopped before any business RPC;
+neither that result nor these checks establish live RPC denial for
+history, printing or upload.
+
+Both linked medication Items were enabled and billable. The installed
+Sales Invoice Item has `is_free_item`, but the site had no Pricing Rules,
+zero-rate Item Prices, free or zero-rate Sales Invoice Items, or zero-total
+Sales Invoices. The parent Medication lacks `is_billable`; it is a linked
+row field here. No medication, price or billing policy was changed. A
+free-item field alone does not demonstrate a supported path from a
+prescription to invoicing and stock delivery.
+
+### Supplier payment reconciliation — 819b874
+
+A read-only native check identified one submitted, paid THB 31 supplier
+invoice for the synthetic Pharmacy operator, linked to two lines of a
+single receipt. Its two submitted supplier payments allocated THB 10 and
+THB 21. The six GL entries balanced per voucher; the payable ledger had
++31, −10 and −21 against the same invoice. Neither the invoice nor the
+payments generated a Stock Ledger Entry. The receipt's own stock effects
+are outside this three-voucher check.
+
+In a fresh Chrome session the dual-role operator selected Pharmacy and
+used Find purchase invoice. The exact submitted invoice showed zero
+outstanding. Find was the only button in the settlement panel; neither
+Submit nor Pay was available. The web log showed one successful login
+and one successful `supplier_settlement.detail` request, with no other
+POSTs in the observation window. The initial receipt list request was
+blocked locally to isolate the lookup. All 45 monitored datasets and
+the native invoice projection matched before and after.
+
+The release's supplier and selected cashier tests passed 360 checks; the
+supplier settlement UI and transport passed 55. `payment_status` needs
+the original review and exactly one qualifying later payment. A fresh
+invoice lookup can confirm the current balance, not recover that review
+or prove that a particular interrupted payment succeeded. Do not repost
+based on a missing or ambiguous status.
