@@ -141,6 +141,26 @@
   gap: var(--pc-sp-3);
 }
 
+.owner-staff-activation-status {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--pc-sp-3) var(--pc-sp-5);
+  margin: 0;
+}
+
+.owner-staff-activation-status dt {
+  font-weight: 600;
+}
+
+.owner-staff-activation-status dd {
+  margin: var(--pc-sp-1) 0 0;
+}
+
+.owner-staff-activation-warning {
+  border-inline-start: 2px solid currentColor;
+  padding-inline-start: var(--pc-sp-3);
+}
+
 .owner-staff-assignment h4 {
   margin: 0;
 }

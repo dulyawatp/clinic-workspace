@@ -62,6 +62,74 @@ const envelope = z.object({
 
 export type OwnerStaffPageData = z.infer<typeof envelope>["message"];
 
+const activationText = (max: number) => z.string().min(1).refine((value) =>
+  Array.from(value).length <= max && value === value.trim() && !/\p{C}/u.test(value));
+const activationProjection = z.strictObject({
+  userId: activationText(140),
+  version: activationText(64),
+  enabled: z.boolean(),
+});
+const activationEnvelope = z.object({ message: activationProjection });
+export type StaffActivationSnapshot = z.infer<typeof activationProjection>;
+export type StaffActivationResult = "saved" | "denied" | "expired" | "validation" | "stale" | "uncertain";
+
+async function readActivation(
+  method: "activation_options" | "activation_status",
+  userId: string,
+  signal: AbortSignal,
+  desired?: boolean,
+): Promise<StaffActivationSnapshot> {
+  const query = new URLSearchParams({ user_id: userId });
+  if (desired !== undefined) query.set("enabled", String(desired));
+  const response = await frappeRequest(`clinic_ui.api.owner_staff.${method}?${query}`, { method: "GET", signal });
+  if (!response.ok) throw mapHttpError(response.status, null);
+  const { data } = activationEnvelope.safeParse(await response.json().catch(() => null));
+  if (!data || data.message.userId !== userId || data.message.enabled === desired) {
+    throw { code: "UPSTREAM_UNAVAILABLE", retryable: true } satisfies AppError;
+  }
+  return data.message;
+}
+
+export function activationOptions(userId: string, desired: boolean, signal: AbortSignal) {
+  return readActivation("activation_options", userId, signal, desired);
+}
+
+export function activationStatus(userId: string, signal: AbortSignal) {
+  return readActivation("activation_status", userId, signal);
+}
+
+export async function updateActivation(input: StaffActivationSnapshot): Promise<StaffActivationResult> {
+  const proposal = activationProjection.safeParse(input);
+  if (!proposal.success) return "validation";
+  const { userId, version, enabled } = proposal.data;
+  const token = nativeCsrfToken();
+  if (!token) return "expired";
+  try {
+    const response = await frappeRequest("clinic_ui.api.owner_staff.update_activation", {
+      method: "POST",
+      headers: { "content-type": "application/json", [FRAPPE_CSRF_HEADER]: token },
+      body: JSON.stringify({ userId, version, enabled }),
+    });
+    if (response.status === 401) return "expired";
+    if (response.status === 403) return "denied";
+    if (response.status === 422) return "validation";
+    const body: unknown = await response.json().catch(() => null);
+    if (response.status === 409) {
+      const { data } = errorEnvelope.safeParse(body);
+      if ((data?.message?.code ?? data?.code) === "STALE_VERSION") return "stale";
+    }
+    if (response.ok) {
+      const { data } = activationEnvelope.safeParse(body);
+      if (data?.message.userId === userId && data.message.enabled === enabled && data.message.version !== version) {
+        return "saved";
+      }
+    }
+  } catch {
+    // A dispatched request may have logged the target out or changed status.
+  }
+  return "uncertain";
+}
+
 const text = z.string().min(1);
 const roles = z.array(text);
 const reviewId = z.string().min(1).max(256);

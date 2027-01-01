@@ -6,7 +6,9 @@ import { useSession } from "../../app/SessionProvider";
 import { Badge, Button, Card, PageHeader } from "../../design/components";
 import { fromWire } from "../../domain/errors";
 import { STAFF_ACTIONS, type StaffAction, type StaffRoleMode } from "../../domain/session";
+import { captureClinicRequestContext } from "../../transport/native/frappe";
 import {
+  activationOptions,
   canCloseUnusedOwnerReview,
   closeUnusedNativeOwnerRoleAssignment,
   listNativeOwnerStaff,
@@ -27,6 +29,13 @@ import { AddCashier } from "./AddCashier";
 import { AddDoctor } from "./AddDoctor";
 import { AddStaff } from "./AddStaffForm";
 import { GenericStaffRoleEditor } from "./GenericStaffRoleEditor";
+import {
+  type StaffActivationEntry,
+  activationReviewFailure,
+  pendingStaffActivation,
+  resumeStaffActivation,
+  StaffActivation,
+} from "./StaffActivation";
 import { StaffRoleEditor, StaffRoleReceipt, type RoleOptionsFailure, type StaffIdentity } from "./StaffRoleEditor";
 import "./owner-staff.css";
 
@@ -84,10 +93,12 @@ function StaffDenied() {
   );
 }
 
-function StaffWorkspace({ actions, roleModes, reviewKey }: {
+function StaffWorkspace({ actions, roleModes, reviewKey, actorSession, activationScope }: {
   actions: readonly StaffAction[];
   roleModes: readonly StaffRoleMode[];
   reviewKey: string;
+  actorSession: string;
+  activationScope: string;
 }) {
   const { t } = useTranslation();
   const { staffGenericWritePending: genericSaving, hasPendingStaffGenericWrite, beginStaffGenericWrite } = useSession();
@@ -101,6 +112,9 @@ function StaffWorkspace({ actions, roleModes, reviewKey }: {
   const searchInput = useRef<HTMLInputElement>(null);
   const searchId = useId();
   const editTrigger = useRef<HTMLButtonElement | null>(null);
+  const activationRequest = useRef<AbortController | null>(null);
+  const activationTrigger = useRef<HTMLButtonElement | null>(null);
+  const [activation, setActivation] = useState<StaffActivationEntry | null>(null);
   const reconciliationHeading = useRef<HTMLHeadingElement>(null);
   const [editing, setEditing] = useState<Editing | null>(null);
   const [exactAccount, setExactAccount] = useState("");
@@ -127,11 +141,22 @@ function StaffWorkspace({ actions, roleModes, reviewKey }: {
 
   useLayoutEffect(() => {
     ownsReview.current = true;
+    const pending = resumeStaffActivation(actorSession, activationScope);
+    if (mayList && pending && readPendingReview(reviewKey) === null) {
+      const controller = new AbortController();
+      const contextCurrent = captureClinicRequestContext();
+      activationRequest.current = controller;
+      setActivation({
+        userId: pending.userId, desired: pending.desired, pending,
+        isCurrent: () => !controller.signal.aborted && contextCurrent(),
+      });
+    }
     return () => {
       ownsReview.current = false;
       optionRequest.current?.abort();
+      activationRequest.current?.abort();
     };
-  }, []);
+  }, [activationScope, actorSession, mayList, reviewKey]);
 
   useEffect(() => {
     if (mayGrant && pendingReview !== null && !editing) reconciliationHeading.current?.focus();
@@ -175,11 +200,47 @@ function StaffWorkspace({ actions, roleModes, reviewKey }: {
   const showCloseUnused = pendingReview !== null && canCloseUnusedOwnerReview(pendingReview) &&
     (reconciliation === "unknown" || reconciliation === "closing");
   const size = page?.pageSize ?? OWNER_STAFF_PAGE_SIZE;
-  const previous = !editing && start > 0 && result.kind !== "loading";
-  const next = !editing && page?.hasMore === true;
+  const previous = !editing && !activation && start > 0 && result.kind !== "loading";
+  const next = !editing && !activation && page?.hasMore === true;
+
+  function openActivation(staff: OwnerStaffPageData["staff"][number], trigger: HTMLButtonElement) {
+    if (!ownsReview.current || !mayList || editing || activationRequest.current ||
+      pendingReview !== null || hasPendingStaffGenericWrite() || readPendingReview(reviewKey) !== null) return;
+    const controller = new AbortController();
+    const contextCurrent = captureClinicRequestContext();
+    activationRequest.current = controller;
+    activationTrigger.current = trigger;
+    const { userId } = staff;
+    const isCurrent = () => !controller.signal.aborted && contextCurrent();
+    const pending = pendingStaffActivation(actorSession, userId);
+    if (pending) {
+      pending.resume = true;
+      setActivation({ userId, desired: pending.desired, pending, isCurrent });
+      return;
+    }
+    const desired = !staff.enabled;
+    const review = activationOptions(userId, desired, controller.signal).then(
+      (current) => ({ kind: "review" as const, current }),
+      activationReviewFailure,
+    );
+    setActivation({ userId, desired, review, isCurrent });
+  }
+
+  function closeActivation(refresh: boolean) {
+    activationRequest.current?.abort();
+    activationRequest.current = null;
+    setActivation(null);
+    const trigger = activationTrigger.current;
+    activationTrigger.current = null;
+    if (refresh || !trigger?.isConnected) pageLabel.current?.focus();
+    else trigger.focus();
+    if (refresh) loadAt();
+  }
 
   function openRoleOperation(mode: StaffRoleMode, staff: StaffIdentity, trigger?: HTMLButtonElement) {
-    if (!ownsReview.current || !roleModes.includes(mode) || hasPendingStaffGenericWrite() || readPendingReview(reviewKey) !== null) return;
+    if (!ownsReview.current || activationRequest.current || !roleModes.includes(mode) ||
+      pendingStaffActivation(actorSession, staff.userId) || hasPendingStaffGenericWrite() ||
+      readPendingReview(reviewKey) !== null) return;
     if (trigger) editTrigger.current = trigger;
     optionRequest.current?.abort();
     const controller = new AbortController();
@@ -266,8 +327,9 @@ function StaffWorkspace({ actions, roleModes, reviewKey }: {
   const exactAccountId = useId();
   const validExactAccount = exactAccount.length > 0 && exactAccount.length <= 140 &&
     exactAccount === exactAccount.trim() && !/[\x00-\x1f\x7f]/.test(exactAccount);
-  const roleActionsBlocked = pendingReview !== null || genericSaving;
-  const exactButtonsBlocked = roleActionsBlocked || Boolean(editing) || !validExactAccount;
+  const roleActionsBlocked = pendingReview !== null || genericSaving || Boolean(activation);
+  const exactButtonsBlocked = roleActionsBlocked || Boolean(editing) || !validExactAccount ||
+    Boolean(pendingStaffActivation(actorSession, exactAccount));
   const accounts = (mayCreate || mayList || mayGrant || mayEdit) ? (
     <Card title={t(mayList ? "ownerStaff.directory" : "ownerStaff.accounts")} flush>
       {mayCreate && (
@@ -284,7 +346,7 @@ function StaffWorkspace({ actions, roleModes, reviewKey }: {
           aria-labelledby={`${searchId}-label`}
           onSubmit={(event) => {
             event.preventDefault();
-            if (editing) return;
+            if (editing || activationRequest.current) return;
             const term = searchDraft.trim();
             setSearchDraft(term);
             if (term !== query) loadAt(0, term);
@@ -303,19 +365,19 @@ function StaffWorkspace({ actions, roleModes, reviewKey }: {
                 enterKeyHint="search"
                 maxLength={140}
                 value={searchDraft}
-                disabled={Boolean(editing)}
+                disabled={Boolean(editing || activation)}
                 aria-describedby={`${searchId}-hint`}
                 onChange={(event) => setSearchDraft(event.target.value)}
                 data-testid="owner-staff-search"
               />
             </div>
             <div className="owner-staff-search-actions">
-              <Button type="submit" variant="primary" disabled={Boolean(editing)} data-testid="owner-staff-search-submit">
+              <Button type="submit" variant="primary" disabled={Boolean(editing || activation)} data-testid="owner-staff-search-submit">
                 {t("action.search")}
               </Button>
               <Button
                 type="button"
-                disabled={Boolean(editing) || (!searchDraft && !query)}
+                disabled={Boolean(editing || activation) || (!searchDraft && !query)}
                 data-testid="owner-staff-search-clear"
                 onClick={() => {
                   setSearchDraft("");
@@ -450,6 +512,16 @@ function StaffWorkspace({ actions, roleModes, reviewKey }: {
           }}
         />
       )}
+      {activation && (
+        <StaffActivation
+          {...activation}
+          actorSession={actorSession}
+          scope={activationScope}
+          mayConfirm={() => ownsReview.current && mayList && !editing && pendingReview === null && !hasPendingStaffGenericWrite() &&
+            readPendingReview(reviewKey) === null}
+          onClose={closeActivation}
+        />
+      )}
       {mayGrant && pendingReview !== null && !editing && (
         <section className="owner-staff-edit owner-staff-assignment" aria-labelledby="owner-staff-review-outcome">
           <h3 id="owner-staff-review-outcome" ref={reconciliationHeading} tabIndex={-1}>
@@ -511,6 +583,7 @@ function StaffWorkspace({ actions, roleModes, reviewKey }: {
             const accountStatus = staff.enabled
               ? "ownerStaff.enabled"
               : "ownerStaff.disabled";
+            const pendingActivation = pendingStaffActivation(actorSession, staff.userId);
             const roles = staff.roles
               .map((role) => t(`role.${role.toLowerCase()}.short`))
               .join(", ");
@@ -518,9 +591,9 @@ function StaffWorkspace({ actions, roleModes, reviewKey }: {
             // Neither legacy `editable` nor the directory response's legacy
             // capability proves that a reviewed grant is available. The
             // explicit target preview is the authority for this editor.
-            const canCheckEligibility = mayGrant && staff.enabled &&
+            const canCheckEligibility = !pendingActivation && mayGrant && staff.enabled &&
               staff.protectedReason !== "self" && staff.protectedReason !== "protected_identity";
-            const canInspect = mayEdit && staff.enabled &&
+            const canInspect = !pendingActivation && mayEdit && staff.enabled &&
               staff.protectedReason !== "self" && staff.protectedReason !== "protected_identity";
             const reasonKey = staff.protectedReason
               ? (reasonKeys.get(staff.protectedReason) ??
@@ -549,6 +622,16 @@ function StaffWorkspace({ actions, roleModes, reviewKey }: {
                       <Badge tone={staff.enabled ? "success" : "neutral"}>
                         {t(accountStatus)}
                       </Badge>
+                      <div className="owner-staff-edit-trigger">
+                        <Button
+                          aria-label={t(pendingActivation ? "ownerStaff.activation.checkFor" : "ownerStaff.activation.reviewFor", { userId: staff.userId })}
+                          aria-disabled={roleActionsBlocked || Boolean(editing)}
+                          data-testid="owner-staff-activation-review"
+                          onClick={(event) => openActivation(staff, event.currentTarget)}
+                        >
+                          {t(pendingActivation ? "ownerStaff.activation.check" : "ownerStaff.activation.review")}
+                        </Button>
+                      </div>
                     </dd>
                   </div>
                   <div>
@@ -646,6 +729,7 @@ export function OwnerStaffRoute() {
   const actions = STAFF_ACTIONS.filter((action) => session?.staffActions?.includes(action));
   const roleModes = allowed ? staffRoleModesFor(session) : [];
   const actorSession = JSON.stringify([session?.sessionEpoch, session?.user.id]);
+  const activationScope = JSON.stringify([actorSession, session?.user.roles[0], session?.defaultCompany]);
 
   return (
     <div data-testid="owner-staff">
@@ -655,10 +739,12 @@ export function OwnerStaffRoute() {
       />
       <div className="pc-page__body">
         {allowed ? <StaffWorkspace
-          key={JSON.stringify([actorSession, session.user.roles[0], actions, roleModes])}
+          key={JSON.stringify([activationScope, actions, roleModes])}
           actions={actions}
           roleModes={roleModes}
           reviewKey={`${assignmentReviewKey}:${actorSession}`}
+          actorSession={actorSession}
+          activationScope={activationScope}
         /> : <StaffDenied />}
       </div>
     </div>
