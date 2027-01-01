@@ -10,8 +10,8 @@ DOCTYPE = (
 )
 METADATA = DOCTYPE / "clinic_external_lab_request.json"
 RIGHTS = {
-    "Clinic External Lab Doctor": {"read", "write", "create"},
-    "Clinic External Lab Reception": {"read", "write"},
+    "Clinic External Lab Doctor": {"read", "write", "create", "submit"},
+    "Clinic External Lab Reception": {"read", "write", "submit"},
 }
 # Installed DocPerm checkboxes from Task 1.
 CHECKBOXES = {
@@ -30,14 +30,20 @@ def test_external_lab_identity():
     meta = _load_meta()
     # Allow only qualified metadata; no uncontrolled flags or dispatch actions.
     assert set(meta) == {
-        "autoname", "doctype", "field_order", "fields", "module", "name",
-        "naming_rule", "permissions", "track_changes",
+        "autoname", "doctype", "field_order", "fields", "is_submittable",
+        "module", "name", "naming_rule", "permissions", "protect_attached_files",
+        "track_changes",
     }
     assert meta["doctype"] == "DocType"
     assert meta["module"] == "Clinic UI"
     assert meta["name"] == "Clinic External Lab Request"
     assert type(meta["track_changes"]) is int and meta["track_changes"] == 1
     assert (meta["autoname"], meta["naming_rule"]) == ("hash", "Random")
+    assert meta["is_submittable"] == meta["protect_attached_files"] == 1
+    assert not meta.get("queue_in_background")
+    assert {f["fieldname"] for f in meta["fields"] if f.get("allow_on_submit")} == {
+        "interpretation", "workflow_state", "reviewed_by", "reviewed_at",
+    }
 
     expected_fields = {
         "service_request": {
@@ -57,11 +63,14 @@ def test_external_lab_identity():
         "report_file": {"fieldtype": "Link", "options": "File"},
         "received_at": {"fieldtype": "Datetime", "read_only": 1},
         "received_by": {"fieldtype": "Link", "options": "User", "read_only": 1},
-        "interpretation": {"fieldtype": "Small Text"},
-        "reviewed_at": {"fieldtype": "Datetime", "read_only": 1},
-        "reviewed_by": {"fieldtype": "Link", "options": "User", "read_only": 1},
+        "interpretation": {"fieldtype": "Small Text", "allow_on_submit": 1},
+        "reviewed_at": {"fieldtype": "Datetime", "read_only": 1, "allow_on_submit": 1},
+        "reviewed_by": {
+            "fieldtype": "Link", "options": "User", "read_only": 1, "allow_on_submit": 1,
+        },
         "workflow_state": {
             "fieldtype": "Link", "options": "Workflow State", "read_only": 1,
+            "allow_on_submit": 1,
         },
     }
     names = [field["fieldname"] for field in meta["fields"]]
@@ -77,10 +86,10 @@ def test_external_lab_permissions():
     rows = _load_meta()["permissions"]
     assert len(rows) == len(RIGHTS)
     assert {row["role"] for row in rows} == RIGHTS.keys()
+    assert all(r["submit"] == 1 and not r["cancel"] and not r["amend"] for r in rows)
     for row in rows:
         assert set(row) == CHECKBOXES | {"role", "permlevel"}
         assert type(row["permlevel"]) is int and row["permlevel"] == 0
-        assert row["submit"] == row["cancel"] == row["amend"] == 0
         for flag in CHECKBOXES:
             assert type(row[flag]) is int and row[flag] == int(flag in RIGHTS[row["role"]])
 

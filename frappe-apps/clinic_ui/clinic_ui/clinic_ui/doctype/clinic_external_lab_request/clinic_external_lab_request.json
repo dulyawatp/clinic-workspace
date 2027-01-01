@@ -85,17 +85,20 @@
       "read_only": 1
     },
     {
+      "allow_on_submit": 1,
       "fieldname": "interpretation",
       "fieldtype": "Small Text",
       "label": "Interpretation"
     },
     {
+      "allow_on_submit": 1,
       "fieldname": "reviewed_at",
       "fieldtype": "Datetime",
       "label": "Reviewed At",
       "read_only": 1
     },
     {
+      "allow_on_submit": 1,
       "fieldname": "reviewed_by",
       "fieldtype": "Link",
       "label": "Reviewed By",
@@ -103,6 +106,7 @@
       "read_only": 1
     },
     {
+      "allow_on_submit": 1,
       "fieldname": "workflow_state",
       "fieldtype": "Link",
       "label": "Workflow State",
@@ -110,6 +114,7 @@
       "read_only": 1
     }
   ],
+  "is_submittable": 1,
   "module": "Clinic UI",
   "name": "Clinic External Lab Request",
   "naming_rule": "Random",
@@ -132,7 +137,7 @@
       "role": "Clinic External Lab Doctor",
       "select": 0,
       "share": 0,
-      "submit": 0,
+      "submit": 1,
       "write": 1
     },
     {
@@ -153,9 +158,10 @@
       "role": "Clinic External Lab Reception",
       "select": 0,
       "share": 0,
-      "submit": 0,
+      "submit": 1,
       "write": 1
     }
   ],
+  "protect_attached_files": 1,
   "track_changes": 1
 }
