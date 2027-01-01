@@ -46,9 +46,9 @@ def _company(gateway, actor):
     scopes = frappe.get_all(
         "User Permission", filters={"user": actor, "allow": "Company"},
         fields=["user", "allow", "for_value", "apply_to_all_doctypes", "applicable_for"],
-        limit_page_length=1001,
+        limit_page_length=0,
     )
-    if not isinstance(scopes, (list, tuple)) or len(scopes) > 1000:
+    if not isinstance(scopes, (list, tuple)):
         gateway.deny()
     companies = []
     for scope in scopes:

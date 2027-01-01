@@ -122,6 +122,29 @@ class ManagerPayablesTests(unittest.TestCase):
             "company": "Clinic A", "offset": 0, "has_more": False, "rows": [],
         })
 
+    def unrelated_rules(self):
+        return [dict(self.scope, for_value=f"Other {i}", applicable_for="Patient Appointment")
+                for i in range(1001)]
+
+    def test_single_applicable_rule_after_many_unrelated_rules(self):
+        self.frappe.get_all.return_value = self.unrelated_rules() + [self.scope]
+        self.assertEqual(report(self.gateway)["company"], "Clinic A")
+        self.frappe.get_all.assert_called_once_with(
+            "User Permission", filters={"user": "manager", "allow": "Company"},
+            fields=["user", "allow", "for_value", "apply_to_all_doctypes", "applicable_for"],
+            limit_page_length=0,
+        )
+
+    def test_late_conflict_duplicate_or_malformed_rule_denied_before_company_read(self):
+        rules = [self.scope] + self.unrelated_rules()
+        for tail in (dict(self.scope, for_value="Clinic B"), dict(self.scope),
+                     dict(self.scope, applicable_for="Patient Appointment", for_value="")):
+            with self.subTest(tail=tail), self.assertRaises(Denied):
+                self.frappe.get_all.return_value = rules + [tail]
+                report(self.gateway)
+        self.frappe.get_doc.assert_not_called()
+        self.frappe.get_list.assert_not_called()
+
     def test_missing_ambiguous_or_malformed_company_scope_denied(self):
         for rules in ([], [dict(self.scope, applicable_for="Patient Appointment")],
                       [self.scope, dict(self.scope)], [dict(self.scope, user="Manager")],
