@@ -1276,6 +1276,68 @@ def test_activation_allows_native_logout_with_request_db_proxy(activation_write)
     assert context.store.commits == 2
 
 
+@pytest.mark.parametrize(("initially_connected", "auth_effect", "allowed"), [
+    (False, "first connection", True),
+    (True, "replacement database", False),
+    (False, "replacement database", False),
+    (True, "replacement connection", False),
+    (False, "still disconnected", False),
+])
+def test_activation_lazy_connection_during_authorization(
+    activation_write, monkeypatch, initially_connected, auth_effect, allowed,
+):
+    from copy import copy
+
+    from clinic_ui.runtime.frappe_gateway import Gateway
+
+    context = activation_write
+    frappe, store = context.frappe, context.store
+    database = store.db
+    connection = database._conn
+    if not initially_connected:
+        database._conn = None
+    frappe.db = _DbProxy(frappe.local)
+    auth_reads = []
+    get_value = database.get_value
+
+    def read_value(doctype, filters, fieldname="name", **kwargs):
+        if (doctype, filters) != ("User", _ACTOR):
+            return get_value(doctype, filters, fieldname, **kwargs)
+        if fieldname == "full_name":
+            auth_reads.append((frappe.local.db, database._conn))
+            if len(auth_reads) == 1:
+                if auth_effect == "first connection":
+                    database._conn = connection
+                elif auth_effect == "replacement database":
+                    replacement = copy(database)
+                    replacement._conn = connection
+                    frappe.local.db = replacement
+                elif auth_effect == "replacement connection":
+                    database._conn = object()
+        return store.users[_ACTOR][fieldname]
+
+    monkeypatch.setattr(database, "get_value", read_value)
+    monkeypatch.setattr(_Gateway, "current_session", Gateway.current_session, raising=False)
+
+    def authorize(gateway, *args, **kwargs):
+        view = gateway.current_session
+        assert view.user == _ACTOR and view.enabled
+        settings, _, workspace = context.selection["value"]
+        return settings, view, workspace
+
+    monkeypatch.setattr(production_read, "authorize_if_selected", authorize)
+
+    if allowed:
+        assert _invoke_update(context)["enabled"] is False
+        assert store.save_attempts == 1 and store.commits == 2
+        assert frappe.local.db is database and database._conn is connection
+    else:
+        with pytest.raises(PermissionError):
+            _invoke_update(context)
+        assert store.save_attempts == store.commits == store.rollbacks == 0
+    assert auth_reads[:1] == [(database, connection if initially_connected else None)]
+
+
 def test_activation_rejects_database_replacement_on_same_connection(activation_write):
     from copy import copy
 

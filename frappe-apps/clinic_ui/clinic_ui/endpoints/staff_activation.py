@@ -342,9 +342,12 @@ def _update_activation(gateway, body, csrf):
     try:
         database = frappe.local.db
         connection = database._conn
+        scope = _activation_scope(gateway, csrf)
+        # Native authorization reads may open the first connection on this database.
+        if connection is None:
+            connection = database._conn
         if not runtime.database_current(database, connection):
             raise _ActivationDenied
-        scope = _activation_scope(gateway, csrf)
         actor = scope[0]
         if not (
             isinstance(body, dict) and set(body) == _INPUT_KEYS
