@@ -54,6 +54,12 @@ No File was created, read from storage, altered or deleted. This is not an
 HTTP authorization or role-revocation test. In particular it does not
 negate the separate protection on deletion of a submitted parent's files.
 
+File change tracking was enabled. The installed `validate_file_on_disk`
+(`file.py:469–477`) checks local existence, not equality with the bytes
+shown to the reviewer. `validate_attachment_references` (`:196–214`)
+returns immediately without an attached DocType. Neither method by itself
+proves retention. This source inspection did not attempt detachment.
+
 Do not rely on parent-role withdrawal alone to secure an uploader's copy.
 Keep Workflow and staff grants inactive until original retention and review
 of the exact displayed evidence are demonstrated. No site-wide File rule,
@@ -201,3 +207,48 @@ in either dimension was the breadcrumb back to the Manager home page.
 It was 18 pixels tall with approximately 209 pixels of clearance from
 other measured report controls on desktop and 57 on mobile. This was a
 geometry check, not a full accessibility audit or a physical touch test.
+
+### Company permission scope (branch only)
+
+The Manager on UAT had three Company rules, one applicable to Purchase
+Invoice. The old and unbounded native reads returned the same three.
+That site does not exercise the old 1,000-rule rejection. The branch
+now reads all Company rules for the current actor and still requires
+exactly one applicable rule. Invoice pagination and native read checks
+are unchanged. Cost scales with this actor's Company rules, not with
+the number of invoices.
+
+Automated tests exercised a valid rule after 1,001 unrelated rules and
+denied a late conflict, duplicate or malformed rule before Company or
+invoice lookup. A test-only in-memory truncation to 1,001 rules caused
+both regressions to be detected. No permission was granted or removed.
+
+## Dispensing identity reads: installed API qualification
+
+On the installed Frappe release, `db.get_values` with a scalar name
+filter, `as_dict=False`, `cache=False`, `order_by=None` and `limit=2`
+generated parameterized name equality. Five field selections, ten input
+strings (including operator-like text) and both locking modes yielded
+100 matching SQL shapes with `run=False`. Only the locking variants
+included `FOR UPDATE`. The installed tables all had `name` as the sole
+primary key column. No locking statement was executed by the probe.
+
+Unlocked lookups agreed with the independently listed native tuples:
+14 Medication Requests and 16 Pick Lists with modification times,
+16 Pick List Items and 6 Bins by name, and the same 16 child rows with
+their stored parent, parent type, parent field and medication request.
+These are 68 comparisons, not 68 distinct records. The probe wrote nothing.
+These database reads do not provide document authorization.
+
+The separate Bin ambiguity check needs only evidence of a second match,
+including one the actor cannot view. Passing `["1"]` to `get_values`
+compiled a quoted column named `1`, not the literal constant `1`.
+The existing anonymous check was retained rather than retrieving hidden
+Bin names or checking only the actor's visible balances.
+
+This qualifies the API shape, not a deployment, pick confirmation,
+concurrent stock reservation or ledger outcome. Cashier issue admission
+is a separate path: `wait=False` generated `NOWAIT`, but the tested
+`get_values` calls did not preserve the explicit index hints in
+`runtime/cashier_source_locks.py`. A query builder example compiled with
+an index hint; that alone does not establish equivalent lock behavior.
