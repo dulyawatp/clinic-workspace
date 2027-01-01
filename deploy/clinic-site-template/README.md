@@ -6,6 +6,43 @@ interactive and blockers remain open. No production parity is claimed.
 
 ## Site role deployment
 
+### External lab baseline for every site
+
+Install the same `clinic_ui` package on every new site after ERPNext and
+Marley Health. Do not copy a reference site's database, Role assignments
+or Workflow. The app's `before_install` and `before_migrate` hooks prepare
+`Clinic External Lab Doctor` and `Clinic External Lab Reception` before
+native schema sync. The app-owned `Clinic External Lab Request` JSON is
+the source of field and permission defaults, not a manual UAT patch.
+
+On an existing site, inventory records, Workflow state mappings, role
+conflicts, Custom DocPerm, Custom Field and Property Setter overrides
+before upgrade. Resolve incompatible records or definitions explicitly;
+do not reset overrides, change existing staff assignments or convert
+draft receipts automatically. Back up before a change.
+
+After installation or upgrade, and again after a repeat sync, verify:
+
+- Both dedicated roles are enabled, custom, without Desk access. The
+  Doctor has read/write/create/submit, Reception read/write/submit only.
+  Compare the packaged rows, stored DocPerm and effective permissions.
+  Neither role gets Cancel, Amend, Delete or Share from this DocType.
+- The tracking document is submittable with change tracking, attachment
+  protection and synchronous submission. Compare its 14 packaged fields
+  with installed metadata, accounting for native `amended_from` if
+  generated. Only `interpretation`, `reviewed_by`, `reviewed_at` and
+  `workflow_state` allow updates after submit; the last three are read-only.
+- New site initialization does not assign these roles to staff or activate
+  a Workflow. Configure the site's own providers and report categories
+  separately. The approved state mapping is Ordered/Sent = draft and
+  Received/Reviewed = submitted. Do not modify shared Workflow definitions.
+
+An installed schema is not clinical acceptance. Keep staff access closed
+until the [receipt release checks](../../docs/assessments/2027-01-01-external-lab-receipt-qualification.md)
+pass. A targeted upgrade on an existing site does not prove a fresh install.
+
+### General clinic role deployment
+
 After migration on each new or upgraded site, run the following from the
 Bench root with its own interpreter and this release's template directory.
 
