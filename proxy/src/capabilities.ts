@@ -50,6 +50,7 @@ export type Capability =
   | "write.stock.adjust"
   | "write.stock.consume"
   | "write.purchase_order.draft"
+  | "write.purchase_order.edit"
   | "write.purchase_order.submit"
   | "write.invoice.submit"
   | "write.invoice.void_amend"
@@ -104,6 +105,7 @@ export const CAPABILITY_NAMES = [
   "write.stock.adjust",
   "write.stock.consume",
   "write.purchase_order.draft",
+  "write.purchase_order.edit",
   "write.purchase_order.submit",
   "write.invoice.submit",
   "write.invoice.void_amend",
