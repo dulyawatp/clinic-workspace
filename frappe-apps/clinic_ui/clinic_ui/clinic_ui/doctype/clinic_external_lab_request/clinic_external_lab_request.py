@@ -49,13 +49,22 @@ class ClinicExternalLabRequest(Document):
         workflow_name = get_workflow_name(self.doctype)
         if not workflow_name:
             frappe.throw("An active External Lab Request Workflow is required.")
-        workflow = frappe.get_cached_doc("Workflow", workflow_name)
+        # Match the fresh Workflow read used by Frappe after controller hooks.
+        workflow = frappe.get_doc("Workflow", workflow_name)
+        states = [
+            (getattr(row, "state", None), getattr(row, "doc_status", None))
+            for row in workflow.states or ()
+        ]
         if (
             workflow.workflow_state_field != "workflow_state"
-            or not workflow.states
-            or workflow.states[0].state != "Ordered"
+            or not states
+            or states[0][0] != "Ordered"
         ):
             frappe.throw("External Lab Request Workflow must use workflow_state and start at Ordered.")
+        if len(states) != len(STATE_STATUS) or any(
+            (state, str(status)) not in states for state, status in STATE_STATUS
+        ):
+            frappe.throw("External Lab Request Workflow must use draft Ordered/Sent and submitted Received/Reviewed exactly once.")
 
         if previous is None:
             if self.docstatus != 0 or self.workflow_state not in (None, "", "Ordered"):

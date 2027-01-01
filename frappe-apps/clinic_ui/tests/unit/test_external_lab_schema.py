@@ -125,7 +125,7 @@ def test_external_lab_controller_save_scope():
     assert calls <= {
         "self._validate_request", "self.get_doc_before_save", "_read_exact", "frappe.get_doc",
         "doc.check_permission", "frappe.get_roles", "frappe.throw", "len",
-        "get_workflow_name", "frappe.get_cached_doc", "frappe.get_meta",
+        "get_workflow_name", "frappe.get_meta", "str",
         "get_datetime", "now_datetime", "getattr", "any", "isinstance",
         "self._verify_prescriber", "self._verify_encounter", "self._validate_evidence",
         "self._verify_report", "_require_role", "_evidence_value", "_select_option",

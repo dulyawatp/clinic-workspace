@@ -70,7 +70,10 @@ def lab(monkeypatch):
     documents = {ORDER: order, PRACTITIONER: practitioner, ENCOUNTER: encounter, FILE: file}
     workflow = SimpleNamespace(
         name="External Lab Workflow", workflow_state_field="workflow_state",
-        states=[SimpleNamespace(state="Ordered")],
+        states=[
+            SimpleNamespace(state=state, doc_status=status)
+            for state, status in (("Ordered", "0"), ("Sent", "0"), ("Received", "1"), ("Reviewed", "1"))
+        ],
     )
     config = {"provider": "\nExternal Lab A\nExternal Lab B", "report_category": "\nChemistry"}
 
@@ -78,15 +81,14 @@ def lab(monkeypatch):
         assert doctype == TRACKING
         return workflow.name
 
-    def get_cached_doc(doctype, name):
-        assert (doctype, name) == ("Workflow", workflow.name)
-        return workflow
-
     def get_meta(doctype):
         assert doctype == TRACKING
         return SimpleNamespace(get_field=lambda field: SimpleNamespace(options=config[field]))
 
     def get_doc(doctype, name):
+        if doctype == "Workflow":
+            assert name == workflow.name
+            return workflow
         key = (doctype, name)
         reads.append(key)
         return documents[key]
@@ -116,8 +118,7 @@ def lab(monkeypatch):
 
     monkeypatch.setitem(sys.modules, "frappe", SimpleNamespace(
         get_doc=get_doc, get_roles=get_roles, session=session,
-        throw=throw, PermissionError=PermissionError, get_cached_doc=get_cached_doc,
-        get_meta=get_meta,
+        throw=throw, PermissionError=PermissionError, get_meta=get_meta,
     ))
     monkeypatch.setitem(sys.modules, "frappe.model.document", SimpleNamespace(Document=Document))
     monkeypatch.setitem(sys.modules, "frappe.model.workflow", SimpleNamespace(
@@ -351,6 +352,55 @@ def test_requires_configured_ordered_workflow(lab, field, value, existing):
         _previous(lab)
     with pytest.raises(ValidationError):
         lab.doc.validate()
+
+
+@pytest.mark.parametrize(("field", "status"), [
+    ("Ordered", "1"), ("Sent", "1"), ("Received", "0"), ("Reviewed", "0"),
+    ("Received", 1), ("Received", "01"), ("Received", None),
+])
+def test_workflow_rejects_wrong_native_doc_status(lab, field, status):
+    row, = [row for row in lab.workflow.states if row.state == field]
+    row.doc_status = status
+    with pytest.raises(ValidationError, match="Workflow"):
+        lab.doc.validate()
+
+
+@pytest.mark.parametrize("change", ["missing", "duplicate", "extra", "missing_status", "missing_state"])
+def test_workflow_rejects_invalid_state_rows(lab, change):
+    states = lab.workflow.states
+    if change == "missing":
+        states.pop()
+    elif change == "duplicate":
+        states[-1] = states[-2]
+    elif change == "extra":
+        states.append(SimpleNamespace(state="Other", doc_status="1"))
+    elif change == "missing_status":
+        del states[-1].doc_status
+    else:
+        del states[0].state
+    _prepared(lab, "Reviewed")
+    lab.doc.workflow_state = "Reviewed"
+    with pytest.raises(ValidationError, match="Workflow"):
+        lab.doc.before_update_after_submit()
+    assert (lab.doc.reviewed_by, lab.doc.reviewed_at) == (None, None)
+
+
+def test_workflow_only_requires_ordered_to_be_first(lab):
+    lab.workflow.states[1:] = reversed(lab.workflow.states[1:])
+    lab.doc.validate()
+
+
+def test_misconfigured_receipt_is_rejected_before_stamping(lab):
+    _prepared(lab, "Received")
+    lab.roles[:] = [RECEPTION]
+    lab.session.user = RECEPTION_ACTOR
+    doc = lab.doc
+    _propose(doc, "Received")
+    # Native submit would otherwise rewrite Received to Reviewed.
+    lab.workflow.states[2].doc_status = "0"
+    with pytest.raises(ValidationError, match="Workflow"):
+        doc.validate()
+    assert (doc.received_by, doc.received_at, doc.reviewed_by, doc.reviewed_at) == (None, None, None, None)
 
 
 @pytest.mark.parametrize("state", ["Sent", "Received", "Reviewed", "Draft"])
