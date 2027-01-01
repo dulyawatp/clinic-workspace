@@ -124,3 +124,80 @@ finance and stock. No second submission or pending-record cleanup occurred.
 This establishes recovery for a lost committed response in the same
 session only, not recovery after browser restart, revocation, uncommitted
 outcomes or concurrent submissions.
+
+## Cross-workspace navigation
+
+After reconciling registration, another verified four-file backup anchored
+the following read-only checks. Each role used a single-workspace staff
+account and fresh Chrome sessions in Thai at 390 and English at 1440.
+
+| Workspace | Denied routes in both profiles | Checks |
+| --- | --- | ---: |
+| Doctor | Staff, clinical administration, Manager reports, patient payments | 8 |
+| Cashier | Staff, clinical administration, Manager reports, Pharmacy receiving | 8 |
+| Pharmacy only | Staff, clinical administration, Manager reports, patient payments | 8 |
+| Manager | Staff, clinical administration, Pharmacy receiving, Doctor home | 8 |
+
+All 32 showed the expected route-specific denials without a business
+request. No staff route was skipped. No horizontal page overflow was
+observed. All 51 monitored entries matched afterward. Together with the
+earlier 12 checks, this covers six workspaces, **not** every permission
+combination. In particular the Pharmacy account had native Payment Entry
+read and Manager had native Purchase Receipt read at DocType level.
+Navigation restrictions do not revoke those native permissions.
+
+Each of the six enabled test users had one Contact linked by User and
+exactly one matching primary Contact Email at inspection. That is not
+proof of safe deferred contact synchronization. Profile editing still
+lacks release qualification and was not enabled.
+
+The site had 13 submitted appointment-linked encounters for 13 distinct
+patients. No one patient provided two eligible visits for a multi-visit or
+cross-practitioner history test. No historical appointment was repurposed.
+
+## Manager appointment report and schedule coverage
+
+The Manager's company permission for Patient Appointment matched the
+configured reporting company. Independent native counts agreed with
+the browser response, displayed status buckets and table row counts in the DOM
+in English at 1440 and Thai at 390:
+
+| Selection | All appointments | Matching rows |
+| --- | ---: | ---: |
+| 28 Dec 2026 – 3 Jan 2027 | 4 Closed | 4 |
+| January 2027 | 3 Scheduled, 1 Closed, 1 Cancelled | 5 |
+| January 2027, Scheduled | Same monthly breakdown | 3 |
+
+All three filters had labels and were reachable by Tab. Neither viewport
+showed document overflow. The smallest measured target dimension was
+18 CSS pixels; size alone does not establish a spacing violation. The
+report used GETs, with no business write. A separate verified online
+backup preceded this check and all 51 monitored entries matched afterward.
+
+As of 2 January, all three Scheduled appointments dated that day or later
+fit exactly one enabled schedule interval for the same practitioner, service
+unit and weekday, including their full duration. This compares times, not
+stored slot identities. Installed Patient Appointment has no schedule or
+slot field. `PractitionerSchedule.validate` checks maximum appointments
+against interval duration, not the impact of removing an existing interval.
+No schedule was edited. Shortening or removing booked hours remains untested.
+
+## Manager payables
+
+In both profiles the Manager followed the Payables link from appointment
+reports. Five submitted non-return Purchase Invoices matched the authorized
+company: THB 191 gross, THB 3 outstanding. The outstanding amount was not
+paid. No business write was sent. All 52 monitored entries, including the
+payables projection, matched after this separately backed-up check.
+
+The comparison preserved duplicate rows and covered posting date, due date,
+currency, gross and outstanding amounts. It excluded invoice and supplier
+identifiers, so it does not prove their mapping. Payables is a separate
+permissioned report, not the aggregate-only customer finance dashboard.
+Five rows did not exercise pagination.
+
+On the appointment report the only measured control under 24 CSS pixels
+in either dimension was the breadcrumb back to the Manager home page.
+It was 18 pixels tall with approximately 209 pixels of clearance from
+other measured report controls on desktop and 57 on mobile. This was a
+geometry check, not a full accessibility audit or a physical touch test.
