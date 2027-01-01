@@ -406,6 +406,17 @@ def test_submitted_review_authority(lab, review):
         lab.doc.before_update_after_submit()
 
 
+def test_doctor_only_prescriber_cannot_submit_receipt(lab):
+    _prepared(lab, "Received")
+    lab.roles[:] = [DOCTOR]
+    lab.session.user = ACTOR
+    doc = lab.doc
+    _propose(doc, "Received")
+    with pytest.raises(PermissionError, match=rf"^{RECEPTION} is required for this external lab action\.$"):
+        doc.validate()
+    assert (doc.received_by, doc.received_at) == (None, None)
+
+
 def test_dual_role_prescriber_can_receive_and_review(lab):
     _prepared(lab, "Received")
     lab.roles[:] = [DOCTOR, RECEPTION]
