@@ -188,6 +188,32 @@ slot field. `PractitionerSchedule.validate` checks maximum appointments
 against interval duration, not the impact of removing an existing interval.
 No schedule was edited. Shortening or removing booked hours remains untested.
 
+## Known issue: gaps between appointments of different lengths
+
+For a single Practitioner Availability window, Marley Health 16.6.1
+starts at the window opening and advances by the selected Appointment
+Type's default duration **before** reading existing bookings
+(`patient_appointment.py:918–963`, `build_availability_data`). It does
+not restart the sequence at the end of each existing appointment.
+
+For example, with overlap disabled and a 09:00–12:00 window, a booking
+from 09:00 to 09:15 blocks the 09:00–09:30 candidate. The next 30-minute
+candidate starts at 09:30, not 09:15. A 15-minute appointment can still
+start at 09:15 if otherwise eligible. Back-to-back bookings are allowed
+when the previous end coincides with an available start.
+
+Decision: keep the native starts for Clinic UI booking and rescheduling.
+Do not synthesize off-grid times, introduce a mandatory break or modify
+existing schedules. The selection logic in
+`app/src/transport/native/appointment-booking.ts:154–201` filters native
+candidates rather than generating replacements.
+
+Evidence: the isolated installed slot loop produced 12 and 6 candidates
+respectively for 15 and 30 minutes. This was a read-only calculation,
+not a live mixed-duration booking. UAT had one 30-minute Appointment Type
+and no Practitioner Availability records. Existing Practitioner Schedule
+rows are a separate source of times.
+
 ## Manager payables
 
 In both profiles the Manager followed the Payables link from appointment
