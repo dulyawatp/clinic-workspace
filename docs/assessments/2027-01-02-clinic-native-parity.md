@@ -180,6 +180,29 @@ guard and isolated route, and review a fresh writer-excluded backup plan.
 Any data drift or unknown write outcome requires reconciliation before
 considering fallback. No replacement services were started.
 
+### Offline recovery checks — not a recovery drill
+
+The retained generation has five service roles, including the shared
+relay. The proposed replacement has four; the relay is not duplicated.
+The backup must be verified **before** detaching and stopping the
+original backend, with other writers excluded. That is different from
+the later incident state where both generations are stopped.
+
+Ten synthetic recovery checks plus thirteen archive-verifier tests
+passed. The revised model rejects an early network detach, missing or
+additional routes, split default routes, an online backup identifier
+relabeled as offline, and startup evidence at or beyond the single
+90-second deadline. Its positive result means only that the supplied
+observations are internally consistent. It cannot establish the origin
+of those observations, enforce one-time use across incidents, or prove
+that stopped services will restart within the deadline.
+
+Separately, the running source had three empty queues, no intermediate
+jobs, no entries in the checked started, scheduled, deferred or failed
+registries and no pending deferred Access Log inserts at observation
+time. This was not writer exclusion. No queue snapshot, backend stop,
+restore, relaunch or candidate deployment took place.
+
 ## Local verification — not a site acceptance run
 
 Chrome exercised the editor against the Python endpoint test harness,
