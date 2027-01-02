@@ -17,6 +17,20 @@
   access controls, patient privacy, accounting and stock accuracy, and
   protection against duplicate transactions.
 
+## Appointment scheduling through Clinic UI
+
+- Keep practitioner working hours separate from appointment length. Use
+  `Appointment Type.default_duration` for the selected service. For booking
+  and rescheduling, use the slots Marley returns for that type, practitioner
+  and date. Preserve existing appointments.
+- Allow back-to-back visits when Marley offers the previous visit's end time
+  as a valid start. If it does not, document the gap as a known issue and
+  continue with native slots. Do not invent start times or require a buffer.
+- Verify mixed durations through Clinic UI on private UAT. Check `Practitioner
+  Schedule` and `Practitioner Availability` separately; compare offered starts
+  with saved appointment times and durations. The [slot calculation example](docs/assessments/2027-01-02-native-recovery-and-access.md#known-issue-gaps-between-appointments-of-different-lengths)
+  is not an end-to-end result or a rule to hardcode.
+
 ## Trace the active path
 
 - `/clinic` and its deep links share `frappe-apps/clinic_ui/clinic_ui/www/clinic.py`.
