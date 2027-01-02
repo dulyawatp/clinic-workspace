@@ -2,6 +2,14 @@
 
 ## Native Frappe/ERPNext first
 
+- Require native functional parity for every Clinic UI workflow across
+  Reception, Doctor, Pharmacy, Cashier, Manager and Clinic Admin. Staff
+  should complete authorized clinic tasks without switching to Desk.
+- Compare the installed native forms, actions, defaults and modes as well
+  as the APIs. Preserve the approved role boundaries. A supported option
+  missing from Clinic UI is an implementation gap, not a native limitation.
+  Verify allowed and denied paths and the resulting native records before
+  claiming parity; matching the screen or calling the API is not enough.
 - Check the installed Frappe, ERPNext and Marley Health versions for native
   configuration, permissions and APIs before implementing a clinic workflow.
 - Use native DocTypes, Document ORM, validation, transactions and the document
