@@ -203,6 +203,32 @@ registries and no pending deferred Access Log inserts at observation
 time. This was not writer exclusion. No queue snapshot, backend stop,
 restore, relaunch or candidate deployment took place.
 
+### January 3 — source reconciliation and isolated package copies
+
+On the next site day 58 of 59 monitored values matched the January 2
+online backup. For Patient Appointment, all 21 keys matched. Three
+Scheduled records had new modification timestamps. Substituting only
+the old timestamps in memory reproduced the original full digest.
+The installed daily status update saves eligible appointments even
+if their status stays unchanged. This is consistent with that code,
+not proof of the executing job. No values were written back.
+
+The new observation uses the actual January 3 values. All 59 matched
+on both sides of preparing a separate copy of each runtime package.
+The private copies were reopened and compared with the original build
+inventories: 306 Clinic UI files and 89 photo files. Python compilation
+and JSON parsing passed. Neither copy includes a dependency tree, a test
+directory or an active site configuration. The source services and their
+mounts were not changed. The original private host continued to serve
+four routes and seven verified web assets.
+
+The existing Python roles have no mount covering or nested within the
+proposed photo package path. That establishes path availability only;
+it does not prove that the new packages are imported, permissions are
+correct at runtime, or the candidate has passed UAT. The online backup
+and this read-only observation cannot replace the writer-excluded
+backup required for transition.
+
 ## Local verification — not a site acceptance run
 
 Chrome exercised the editor against the Python endpoint test harness,
